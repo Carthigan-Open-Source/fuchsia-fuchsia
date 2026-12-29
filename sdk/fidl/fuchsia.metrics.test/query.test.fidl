@@ -46,9 +46,9 @@ closed protocol MetricEventLoggerQuerier {
     ///
     /// This is a no-op if a logger for the given `project_id` does not exist.
     /// Notably, it does _not_ create a new logger with `project_id` if one
-    /// does not already exist.
+    /// does not already exist. Returns once the logger state has been cleared.
     strict ResetLogger(struct {
         project_id uint32;
         method LogMethod;
-    });
+    }) -> ();
 };

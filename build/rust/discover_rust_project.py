@@ -74,7 +74,7 @@ def main() -> int:
             f.write(f"[{timestamp}] discover_args: {discoverArgs}\n")
 
     gn_rust_project_json = args.workspace_dir / "rust-project.json"
-    with open(gn_rust_project_json, "r") as f:
+    with open(gn_rust_project_json) as f:
         gn_rust_project = json.load(f)
 
     # Amend the GN rust project to consider everything not in

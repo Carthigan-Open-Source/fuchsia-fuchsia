@@ -2,57 +2,39 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/dist/resource.gni")
 
-fuchsia_component_manifest("manifest") {
-  component_name = "sysmem"
-  manifest = "meta/sysmem.cml"
+resource("test_format_costs_arm_mali") {
+  deps = [ "//src/sysmem/format_costs/arm_mali" ]
+  sources =
+      [ get_label_info("//src/sysmem/format_costs/arm_mali", "target_out_dir") +
+        "/arm_mali.format_costs_persistent_fidl" ]
+  outputs = [ "data/format_costs/arm_mali.format_costs_persistent_fidl" ]
 }
 
-fuchsia_structured_config_rust_lib("config_rust_lib") {
-  cm_label = ":manifest"
-  name = "sysmem_config"
+resource("test_format_costs_intel") {
+  deps = [ "//src/sysmem/format_costs/intel" ]
+  sources =
+      [ get_label_info("//src/sysmem/format_costs/intel", "target_out_dir") +
+        "/intel.format_costs_persistent_fidl" ]
+  outputs = [ "data/format_costs/intel.format_costs_persistent_fidl" ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sysmem/server/rust:bin migrate
-fuchsia_component("sysmem_cmp") {
-  component_name = "sysmem"
-  cm_label = ":manifest"
-  deps = [ "rust:bin" ]
+resource("test_format_costs_powervr") {
+  deps = [ "//src/sysmem/format_costs/powervr" ]
+  sources =
+      [ get_label_info("//src/sysmem/format_costs/powervr", "target_out_dir") +
+        "/powervr.format_costs_persistent_fidl" ]
+  outputs = [ "data/format_costs/powervr.format_costs_persistent_fidl" ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sysmem/server/rust:bin migrate
-fuchsia_package("pkg") {
-  package_name = "sysmem"
-  deps = [ ":sysmem_cmp" ]
-}
-
-template("test_format_costs_file") {
-  resource(target_name) {
-    _input = invoker.format_costs
-    deps = [ _input ]
-    sources =
-        [ get_label_info(_input, "target_out_dir") + "/" +
-          get_label_info(_input, "name") + ".format_costs_persistent_fidl" ]
-    outputs = "data/format_costs/" + get_label_info(_input, "name") +
-              ".format_costs_persistent_fidl"
-  }
-}
-
-test_format_costs_file("test_format_costs_arm_mali") {
-  format_costs = "//src/sysmem/format_costs/arm_mali"
-}
-
-test_format_costs_file("test_format_costs_intel") {
-  format_costs = "//src/sysmem/format_costs/intel"
-}
-
-test_format_costs_file("test_format_costs_powervr") {
-  format_costs = "//src/sysmem/format_costs/powervr"
-}
-
-test_format_costs_file("test_format_costs_video_decoder_nv12") {
-  format_costs = "//src/sysmem/format_costs/video_decoder_nv12"
+resource("test_format_costs_video_decoder_nv12") {
+  deps = [ "//src/sysmem/format_costs/video_decoder_nv12" ]
+  sources = [ get_label_info("//src/sysmem/format_costs/video_decoder_nv12",
+                             "target_out_dir") +
+              "/video_decoder_nv12.format_costs_persistent_fidl" ]
+  outputs =
+      [ "data/format_costs/video_decoder_nv12.format_costs_persistent_fidl" ]
 }
 
 group("tests") {
@@ -84,6 +66,25 @@ group("tests") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+fuchsia_component_manifest("manifest") {
+  component_name = "sysmem"
+  manifest = "meta/sysmem.cml"
+}
+
+fuchsia_structured_config_rust_lib("config_rust_lib") {
+  cm_label = ":manifest"
+  name = "sysmem_config"
+  visibility = [
+    ":*",
+    "//src/sysmem/server/rust:*",
+  ]
+}
+
+fuchsia_component("sysmem_cmp") {
+  cm_label = ":manifest"
+  deps = [ "//src/sysmem/server/rust:bin" ]
+}
 
 fidl("fuchsia.sysmem2.internal") {
   sources = [ "combined_token.fidl" ]

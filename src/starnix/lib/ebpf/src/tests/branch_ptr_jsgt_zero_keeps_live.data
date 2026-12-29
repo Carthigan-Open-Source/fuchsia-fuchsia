@@ -7,4 +7,4 @@ exit
 ldxdw %r0, [%r4]
 exit
 -- error
-reading unwritten value from the stack
+at PC 5: reading unwritten value from the stack

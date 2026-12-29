@@ -10,7 +10,6 @@ import pathlib
 import re
 import tempfile
 import unittest
-from typing import Dict, Tuple
 
 import gpt
 
@@ -77,7 +76,7 @@ _TEST_DISK_SPEC = {
 
 def default_test_spec(
     num_partitions: int, *, disk_size_mib: int = 1, part_size_kib: int = 64
-) -> Dict:
+) -> dict:
     """Returns a partition spec for testing.
 
     The idea is that this returns a reasonable default, and tests can then
@@ -99,7 +98,7 @@ def default_test_spec(
     }
 
 
-def create_and_read_gpt(spec: Dict) -> Tuple[Dict, str]:
+def create_and_read_gpt(spec: dict) -> tuple[dict, str]:
     """Wraps create_gpt() to also fetch the resulting partitions.
 
     create_gpt() provides the raw mbr/primary/backup blobs, this

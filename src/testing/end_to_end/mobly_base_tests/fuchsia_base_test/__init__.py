@@ -20,9 +20,8 @@ import fuchsia_async_extension
 import mobly_logger_extension  # noqa: F401  # Patches the Mobly logger on import.
 from fuchsia_base_test import requirements
 from honeydew import errors
+from honeydew.affordances.ui.screenshot import types as screenshot_types
 from honeydew.affordances.ui_navigation import errors as ui_navigation_errors
-from honeydew.auxiliary_devices.power_switch import power_switch
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.typing import custom_types
@@ -200,6 +199,12 @@ class FuchsiaTestCases(fuchsia_async_extension.TestCases):
 
     def screenshot_file_path(self, screenshot_name: str) -> pathlib.Path:
         return self.test.screenshot_file_path(screenshot_name)
+
+    def take_screenshot(
+        self, name: str, standardize: bool = False
+    ) -> screenshot_types.ScreenshotImage:
+        """Takes and saves a screenshot; see `FuchsiaBaseTest.take_screenshot()`."""
+        return self.test.take_screenshot(name, standardize)
 
     async def ensure(self, *reqs: requirements.Requirement) -> None:
         """Satisfies requirements imperatively; see `FuchsiaBaseTest.ensure()`."""
@@ -579,9 +584,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         if switch is not None:
             try:
                 switch.power_on()
-            except (power_switch.PowerSwitchError, errors.HoneydewError) as err:
-                # `HoneydewError` covers e.g. `HoneydewTimeoutError` from
-                # `host_shell.run()`, which implementations do not wrap.
+            except errors.HoneydewError as err:
+                # Covers both `PowerSwitchError` (via `AuxiliaryDeviceError`)
+                # and `HoneydewTimeoutError` from `host_shell.run()`.
                 _LOGGER.warning(
                     "Failed to power on power switch for %s with error: %s",
                     device.device_name,
@@ -590,12 +595,9 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
         if hub is not None:
             try:
                 hub.power_on()
-            except (
-                usb_power_hub.UsbPowerHubError,
-                errors.HoneydewError,
-            ) as err:
-                # `HoneydewError` covers e.g. `HoneydewTimeoutError` from
-                # `host_shell.run()`, which implementations do not wrap.
+            except errors.HoneydewError as err:
+                # Covers both `UsbPowerHubError` (via `AuxiliaryDeviceError`)
+                # and `HoneydewTimeoutError` from `host_shell.run()`.
                 _LOGGER.warning(
                     "Failed to power on USB power hub for %s with error: %s",
                     device.device_name,
@@ -721,6 +723,43 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             ValueError: If `screenshot_name` contains a path separator.
         """
         return self.timestamped_output_file_path(screenshot_name, "png")
+
+    def take_screenshot(
+        self, name: str, standardize: bool = False
+    ) -> screenshot_types.ScreenshotImage:
+        """Takes a screenshot of `self.dut` and saves it in `output_dir()`.
+
+        An all black screenshot is only logged as a warning, since it may be
+        expected, e.g. if the display is off.
+
+        Args:
+            name: Name of the screenshot, without directories. The file is
+                named by `screenshot_file_path()`.
+            standardize: Whether to standardize the image even if the DUT's
+                `standardize_screenshots` doesn't ask for it.
+
+        Returns:
+            The screenshot.
+
+        Raises:
+            errors.HoneydewError: If taking the screenshot fails.
+            OSError: If saving the screenshot fails.
+            ValueError: If `name` contains a path separator, or if the image
+                can't be decoded or encoded.
+        """
+        path = self.screenshot_file_path(name)
+        screenshot = self.dut.screenshot.take(
+            standardize=standardize
+            or getattr(self.dut, "standardize_screenshots", False)
+        )
+        if screenshot.is_black():
+            _LOGGER.warning(
+                "Screenshot %s is all black, which may be expected.", name
+            )
+        _LOGGER.info("Saving screenshot to %s", path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        screenshot.save(str(path))
+        return screenshot
 
     def _local_time_str(self) -> str:
         return time.strftime("%H-%M-%S", time.localtime())
@@ -1114,7 +1153,7 @@ class FuchsiaBaseTest(fuchsia_async_extension.AsyncBaseTestClass):
             raise errors.FatalDeviceError(
                 f"{fx_device.device_name} is unhealthy and unable to recover it"
             ) from err
-        except (power_switch.PowerSwitchError, errors.HoneydewError) as err:
+        except errors.HoneydewError as err:
             _LOGGER.warning(
                 "Power cycling %s failed with error '%s'.",
                 fx_device.device_name,

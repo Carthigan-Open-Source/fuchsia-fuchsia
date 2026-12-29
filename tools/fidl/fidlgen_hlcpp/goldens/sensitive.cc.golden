@@ -176,6 +176,7 @@ void SensitiveTable::Decode(::fidl::Decoder* _decoder, SensitiveTable* _value, s
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -595,6 +596,7 @@ void NonSensitiveTable::Decode(::fidl::Decoder* _decoder, NonSensitiveTable* _va
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }

@@ -14,7 +14,9 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <algorithm>
 #include <array>
+#include <limits>
 
 #include "src/lib/fidl/contrib/fpromise/client.h"
 #include "src/ui/lib/escher/escher.h"
@@ -225,6 +227,184 @@ bool IsValidImage(const allocation::ImageMetadata& metadata) {
 
 }  // anonymous namespace
 
+std::pmr::vector<vk::Rect2D> ComputeAlignedDamageRenderAreas(
+    std::span<const types::Rectangle> damage_rects, vk::Extent2D fb_extent,
+    vk::Extent2D granularity, std::pmr::memory_resource* resource) {
+  FX_DCHECK(resource != nullptr);
+  if (damage_rects.empty() || fb_extent.width == 0 || fb_extent.height == 0) {
+    return std::pmr::vector<vk::Rect2D>(resource);
+  }
+
+  // Heuristics trading off per-pass setup overhead against tile-bandwidth savings: cap partial
+  // rendering at 3 passes, fall back to a full-frame render above 70% framebuffer coverage, and
+  // collapse very large input sets into a single bounding box to bound coalescing work.
+  constexpr size_t kMaxPartialRenderAreas = 3;
+  constexpr uint64_t kMaxPartialAreaNumerator = 7;
+  constexpr uint64_t kMaxPartialAreaDenominator = 10;
+  constexpr size_t kMaxCoalesceInputRects = 64;
+  const uint32_t gw = std::max(1u, granularity.width);
+  const uint32_t gh = std::max(1u, granularity.height);
+
+  struct Bounds {
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+
+    uint64_t Area() const {
+      return static_cast<uint64_t>(x1 - x0) * static_cast<uint64_t>(y1 - y0);
+    }
+    bool Overlaps(const Bounds& o) const {
+      return x0 < o.x1 && o.x0 < x1 && y0 < o.y1 && o.y0 < y1;
+    }
+    bool OverlapsOrTouches(const Bounds& o) const {
+      return x0 <= o.x1 && o.x0 <= x1 && y0 <= o.y1 && o.y0 <= y1;
+    }
+    Bounds Union(const Bounds& o) const {
+      return {
+          .x0 = std::min(x0, o.x0),
+          .y0 = std::min(y0, o.y0),
+          .x1 = std::max(x1, o.x1),
+          .y1 = std::max(y1, o.y1),
+      };
+    }
+  };
+
+  std::pmr::vector<Bounds> rects(resource);
+  rects.reserve(std::min(damage_rects.size(), kMaxCoalesceInputRects + 1));
+
+  // Merge strictly overlapping pairs or touching pairs that share an exact full edge (zero waste),
+  // leaving corner-touching and L-shaped pairs separate.
+  auto should_merge_unconditionally = [](const Bounds& a, const Bounds& b) {
+    return a.Overlaps(b) || (a.OverlapsOrTouches(b) && a.Union(b).Area() == a.Area() + b.Area());
+  };
+
+  auto absorb_into = [&rects, &should_merge_unconditionally](size_t idx) {
+    bool merged = true;
+    while (merged) {
+      merged = false;
+      for (size_t k = 0; k < rects.size(); ++k) {
+        if (k == idx) {
+          continue;
+        }
+        if (should_merge_unconditionally(rects[idx], rects[k])) {
+          rects[idx] = rects[idx].Union(rects[k]);
+          const size_t last = rects.size() - 1;
+          if (k != last) {
+            rects[k] = rects[last];
+            if (idx == last) {
+              idx = k;
+            }
+          }
+          rects.pop_back();
+          merged = true;
+          break;
+        }
+      }
+    }
+  };
+
+  bool overflowed = false;
+  Bounds bounding_box{};
+  for (const types::Rectangle& r : damage_rects) {
+    if (r.width() <= 0 || r.height() <= 0) {
+      continue;
+    }
+    const int64_t clamped_x0 = std::clamp<int64_t>(r.x(), 0, static_cast<int64_t>(fb_extent.width));
+    const int64_t clamped_y0 =
+        std::clamp<int64_t>(r.y(), 0, static_cast<int64_t>(fb_extent.height));
+    const int64_t clamped_x1 = std::clamp<int64_t>(static_cast<int64_t>(r.x()) + r.width(), 0,
+                                                   static_cast<int64_t>(fb_extent.width));
+    const int64_t clamped_y1 = std::clamp<int64_t>(static_cast<int64_t>(r.y()) + r.height(), 0,
+                                                   static_cast<int64_t>(fb_extent.height));
+    if (clamped_x1 <= clamped_x0 || clamped_y1 <= clamped_y0) {
+      continue;
+    }
+
+    const uint32_t aligned_x0 = (static_cast<uint32_t>(clamped_x0) / gw) * gw;
+    const uint32_t aligned_y0 = (static_cast<uint32_t>(clamped_y0) / gh) * gh;
+    const uint64_t ceil_x1 = ((static_cast<uint64_t>(clamped_x1) + gw - 1) / gw) * gw;
+    const uint64_t ceil_y1 = ((static_cast<uint64_t>(clamped_y1) + gh - 1) / gh) * gh;
+    const uint32_t aligned_x1 = static_cast<uint32_t>(std::min<uint64_t>(ceil_x1, fb_extent.width));
+    const uint32_t aligned_y1 =
+        static_cast<uint32_t>(std::min<uint64_t>(ceil_y1, fb_extent.height));
+    const Bounds aligned{.x0 = aligned_x0, .y0 = aligned_y0, .x1 = aligned_x1, .y1 = aligned_y1};
+
+    if (overflowed) {
+      bounding_box = bounding_box.Union(aligned);
+      continue;
+    }
+
+    rects.push_back(aligned);
+    absorb_into(rects.size() - 1);
+    if (rects.size() > kMaxCoalesceInputRects) {
+      bounding_box = rects[0];
+      for (size_t i = 1; i < rects.size(); ++i) {
+        bounding_box = bounding_box.Union(rects[i]);
+      }
+      rects.clear();
+      overflowed = true;
+    }
+  }
+
+  if (overflowed) {
+    rects.assign(1, bounding_box);
+  }
+
+  // Returning empty when all rectangles clamp to empty intentionally signals a full-frame
+  // fallback; callers intending a no-op frame filter upstream or skip `Render()`.
+  if (rects.empty()) {
+    return std::pmr::vector<vk::Rect2D>(resource);
+  }
+
+  const uint64_t fb_area =
+      static_cast<uint64_t>(fb_extent.width) * static_cast<uint64_t>(fb_extent.height);
+  auto exceeds_area_limit = [&rects, fb_area] {
+    uint64_t total_area = 0;
+    for (const Bounds& b : rects) {
+      total_area += b.Area();
+    }
+    return total_area * kMaxPartialAreaDenominator > fb_area * kMaxPartialAreaNumerator;
+  };
+
+  if (exceeds_area_limit()) {
+    return std::pmr::vector<vk::Rect2D>(resource);
+  }
+
+  while (rects.size() > kMaxPartialRenderAreas) {
+    size_t best_i = 0;
+    size_t best_j = 1;
+    uint64_t best_waste = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < rects.size(); ++i) {
+      for (size_t j = i + 1; j < rects.size(); ++j) {
+        const uint64_t merged_area = rects[i].Union(rects[j]).Area();
+        const uint64_t separate_area = rects[i].Area() + rects[j].Area();
+        const uint64_t waste = merged_area > separate_area ? merged_area - separate_area : 0;
+        if (waste < best_waste) {
+          best_waste = waste;
+          best_i = i;
+          best_j = j;
+        }
+      }
+    }
+    rects[best_i] = rects[best_i].Union(rects[best_j]);
+    rects[best_j] = rects.back();
+    rects.pop_back();
+    absorb_into(best_i);
+    if (exceeds_area_limit()) {
+      return std::pmr::vector<vk::Rect2D>(resource);
+    }
+  }
+
+  std::pmr::vector<vk::Rect2D> result(resource);
+  result.reserve(rects.size());
+  for (const Bounds& b : rects) {
+    result.emplace_back(vk::Offset2D(static_cast<int32_t>(b.x0), static_cast<int32_t>(b.y0)),
+                        vk::Extent2D(b.x1 - b.x0, b.y1 - b.y0));
+  }
+  return result;
+}
+
 // `VkRenderer`-private slot record whose fields `VkRenderer` manages directly.
 struct VkRenderer::VkGpuCollection final : public Renderer::GpuCollection {
   VkGpuCollection(GlobalBufferCollectionId collection_id, vk::Device vk_device,
@@ -314,6 +494,7 @@ struct VkRenderer::VkGpuImage final : public Renderer::GpuImage {
 VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
     : escher_(std::move(escher)),
       vk_device_(escher_->vk_device()),
+      vk_main_queue_(escher_->device()->vk_main_queue()),
       vk_loader_(escher_->device()->dispatch_loader()),
       is_virtual_gpu_(escher_->device()->caps().is_virtual_gpu),
       vk_physical_device_memory_properties_([this] {
@@ -325,8 +506,9 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
       readback_collections_(4, &pool_resource_),
       render_target_map_(8, &pool_resource_),
       readback_image_map_(4, &pool_resource_),
-      pending_render_targets_(&pool_resource_),
-      main_dispatcher_(async_get_default_dispatcher()) {
+      keep_release_semaphores_alive_(is_virtual_gpu_),
+      main_dispatcher_(async_get_default_dispatcher()),
+      pending_semaphore_waits_(&pool_resource_) {
   auto gpu_uploader = escher::BatchGpuUploader::New(escher_, /*frame_trace_number*/ 0);
   FX_DCHECK(gpu_uploader);
 
@@ -341,6 +523,14 @@ VkRenderer::VkRenderer(escher::EscherWeakPtr escher)
 
 VkRenderer::~VkRenderer() {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+
+  // `WaitIdle()` must finish before canceling pending waits and returning their
+  // `escher::SemaphorePtr` references to `SemaphorePool`; explicit `clear()` keeps that ordering
+  // independent of member declaration order.
+  if (!pending_semaphore_waits_.empty()) {
+    WaitIdle();
+    pending_semaphore_waits_.clear();
+  }
 
   for (const auto* collections : {&render_target_collections_, &readback_collections_}) {
     for (const auto& [collection_id, collection] : *collections) {
@@ -362,6 +552,12 @@ VkRenderer::CreateGpuCollection(GlobalBufferCollectionId collection_id,
   if (collection_id == allocation::kInvalidId || !token.is_valid()) {
     return fit::error(ImportImageError::kCollectionFailed);
   }
+
+  // Opt in to any speculative constraints oplock attached to this token before transferring it to
+  // Vulkan (sysmem validates size-independence before activating the oplock).
+  // TODO(https://fxbug.dev/597767836): Skip opt-in on post-allocation late weak tokens if a hint
+  // is plumbed from RegisterBufferCollection.
+  oplock_participant_.OptIn(token.borrow(), collection_id);
 
   auto vk_collection = SetConstraintsAndCreateVulkanBufferCollection(
       collection_id, std::move(token), BufferCollectionUsage::kClientImage, std::nullopt);
@@ -565,10 +761,13 @@ VkRenderer::SetConstraintsAndCreateVulkanBufferCollection(
 
   vk::ImageConstraintsInfoFUCHSIA vk_image_constraints;
   const auto image_format_constraints = GetVulkanImageFormatConstraints(usage, size);
+  // Readback images are CPU-visible transfer destinations blitted from an unprotected render
+  // target, so they must not negotiate protected memory.
+  const bool allow_protected =
+      escher_->allow_protected_memory() && usage != BufferCollectionUsage::kReadback;
   vk_image_constraints.setFormatConstraints(image_format_constraints)
-      .setFlags(escher_->allow_protected_memory()
-                    ? vk::ImageConstraintsInfoFlagBitsFUCHSIA::eProtectedOptional
-                    : vk::ImageConstraintsInfoFlagsFUCHSIA{})
+      .setFlags(allow_protected ? vk::ImageConstraintsInfoFlagBitsFUCHSIA::eProtectedOptional
+                                : vk::ImageConstraintsInfoFlagsFUCHSIA{})
       .setBufferCollectionConstraints(
           vk::BufferCollectionConstraintsInfoFUCHSIA().setMinBufferCount(1u));
 
@@ -741,6 +940,17 @@ fpromise::promise<> VkRenderer::ImportBufferCollection(
           auto& result, auto completer) mutable {
         TRACE_DURATION("gfx", "flatland::VkRenderer::ImportBufferCollection[end]");
         TRACE_FLOW_END("gfx", "flatland::VkRenderer::ImportBufferCollection", flow_id);
+        // The caller dropped the promise, so the collection is not registered. Each token is
+        // released before it is closed so that sysmem does not fail the client's shared collection.
+        if (completer.was_canceled()) {
+          if (result.ok() && result->has_tokens()) {
+            for (auto& dup_token : result->tokens()) {
+              (void)fidl::WireCall(dup_token)->Release();
+            }
+          }
+          (void)token->Release();
+          return;
+        }
         if (!result.ok() || !result->has_tokens()) {
           FX_LOGS(ERROR) << "ImportBufferCollection failed to duplicate token: "
                          << result.status_string();
@@ -860,9 +1070,18 @@ bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metada
     FX_LOGS(ERROR) << "Could not extract render target.";
     return false;
   }
+  if (image->use_protected_memory() && readback_image_map_.contains(metadata.identifier)) {
+    FX_LOGS(ERROR) << "Cannot pair protected render target with readback image (image_id="
+                   << metadata.identifier << ").";
+    return false;
+  }
 
   image->set_swapchain_layout(vk::ImageLayout::eColorAttachmentOptimal);
   auto depth_texture = CreateDepthTexture(escher_.get(), image);
+  if (!depth_texture) {
+    FX_LOGS(ERROR) << "Could not create depth texture.";
+    return false;
+  }
 
   auto output_image_view = escher::ImageView::New(image);
   auto framebuffer = compositor_.CreateFramebuffer(output_image_view, depth_texture);
@@ -877,7 +1096,6 @@ bool VkRenderer::ImportRenderTargetImage(const allocation::ImageMetadata& metada
       .framebuffer = std::move(framebuffer),
       .color_conversion_framebuffer = nullptr,
   };
-  pending_render_targets_.insert(metadata.identifier);
   return true;
 }
 
@@ -887,6 +1105,17 @@ bool VkRenderer::ImportReadbackImage(const allocation::ImageMetadata& metadata,
       metadata, BufferCollectionUsage::kReadback, collection, vk::ImageUsageFlagBits::eTransferDst);
   if (!readback_image) {
     FX_LOGS(ERROR) << "Could not extract readback image.";
+    return false;
+  }
+  if (readback_image->use_protected_memory()) {
+    FX_LOGS(ERROR) << "Cannot import protected memory as readback image (image_id="
+                   << metadata.identifier << ").";
+    return false;
+  }
+  if (const auto rt_it = render_target_map_.find(metadata.identifier);
+      rt_it != render_target_map_.end() && rt_it->second.image->use_protected_memory()) {
+    FX_LOGS(ERROR) << "Cannot pair readback image with protected render target (image_id="
+                   << metadata.identifier << ").";
     return false;
   }
 
@@ -944,11 +1173,10 @@ void VkRenderer::ReleaseBufferImage(allocation::GlobalImageId image_id) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(image_id != allocation::kInvalidImageId);
 
-  if (render_target_map_.contains(image_id)) {
-    render_target_map_.erase(image_id);
-    readback_image_map_.erase(image_id);
-    pending_render_targets_.erase(image_id);
-  }
+  render_target_map_.erase(image_id);
+  // A readback image may be registered without a render target, e.g. when
+  // `ScreenCaptureBufferCollectionImporter` rolls back a failed fallback render target import.
+  readback_image_map_.erase(image_id);
 }
 
 escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metadata,
@@ -1102,57 +1330,41 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
 
   utils::PmrStackArena<8192> arena;
 
-  if (render_args.apply_color_conversion) {
-    auto it = render_target_map_.find(render_target.identifier);
-    if (it != render_target_map_.end() && !it->second.color_conversion_framebuffer) {
-      escher::ImagePtr matching_transient_image = nullptr;
-      const auto& target_image = it->second.image;
-      for (const auto& [id, rt] : render_target_map_) {
-        if (rt.color_conversion_framebuffer) {
-          auto candidate =
-              escher::RectangleCompositor::GetTransientImage(rt.color_conversion_framebuffer);
-          if (escher::RectangleCompositor::CanShareTransientImage(candidate, target_image)) {
-            matching_transient_image = std::move(candidate);
-            break;
-          }
+  // Grab the output image and framebuffer. If `output_image` is backed by protected memory, render
+  // using a protected `escher::Frame`; otherwise replace any protected layer with black below.
+  const auto target_it = render_target_map_.find(render_target.identifier);
+  FX_CHECK(target_it != render_target_map_.end());
+  auto& target = target_it->second;
+  const auto& output_image = target.image;
+
+  if (render_args.apply_color_conversion && !target.color_conversion_framebuffer) {
+    escher::ImagePtr matching_transient_image = nullptr;
+    for (const auto& [id, rt] : render_target_map_) {
+      if (rt.color_conversion_framebuffer) {
+        auto candidate =
+            escher::RectangleCompositor::GetTransientImage(rt.color_conversion_framebuffer);
+        if (escher::RectangleCompositor::CanShareTransientImage(candidate, output_image)) {
+          matching_transient_image = std::move(candidate);
+          break;
         }
       }
-      auto output_image_view = escher::ImageView::New(target_image);
-      auto depth_texture = CreateDepthTexture(escher_.get(), target_image);
-      it->second.color_conversion_framebuffer = compositor_.CreateColorConversionFramebuffer(
+    }
+    auto output_image_view = escher::ImageView::New(output_image);
+    auto depth_texture = CreateDepthTexture(escher_.get(), output_image);
+    if (depth_texture) {
+      target.color_conversion_framebuffer = compositor_.CreateColorConversionFramebuffer(
           std::move(output_image_view), std::move(depth_texture),
           std::move(matching_transient_image));
     }
   }
 
-  // If the |render_target| is protected, we should switch to a protected escher::Frame. Otherwise,
-  // we should ensure that there is no protected content in |images|.
-  FX_DCHECK(render_target_map_.find(render_target.identifier) != render_target_map_.end());
-  const bool render_in_protected_mode =
-      render_target_map_.at(render_target.identifier).image->use_protected_memory();
-
-  // Escher's frame class acts as a command buffer manager that we use to create a
-  // command buffer and submit it to the device queue once we are done.
-  const auto frame = escher_->NewFrame(
-      "flatland::VkRenderer", ++frame_number_, /*enable_gpu_logging=*/false,
-      /*requested_type=*/escher::CommandBuffer::Type::kGraphics, render_in_protected_mode);
-  auto command_buffer = frame->cmds();
-  if (disable_lazy_pipeline_creation_) {
-    command_buffer->DisableLazyPipelineCreation();
+  const auto& framebuffer =
+      render_args.apply_color_conversion ? target.color_conversion_framebuffer : target.framebuffer;
+  if (!framebuffer) {
+    FX_LOGS(ERROR) << "Framebuffer is null; skipping render.";
+    return;
   }
-
-  // Transition pending render targets to their correct layout.
-  // TODO(https://fxbug.dev/42129471): The way we are transitioning image layouts here and in the
-  // rest of Scenic is incorrect for "external" images. It just happens to be working by luck on our
-  // current hardware.
-  for (auto target_id : pending_render_targets_) {
-    FX_DCHECK(render_target_map_.find(target_id) != render_target_map_.end());
-    const auto& target = render_target_map_.at(target_id);
-    command_buffer->impl()->TransitionImageLayout(
-        target.image, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
-        VK_QUEUE_FAMILY_FOREIGN_EXT, escher_->device()->vk_main_queue_family());
-  }
-  pending_render_targets_.clear();
+  const bool render_in_protected_mode = output_image->use_protected_memory();
 
   TRACE_DURATION_BEGIN("gfx", "VkRenderer::Render[transform_display_list]");
   std::pmr::vector<escher::Rectangle2D> normalized_rects(arena.resource());
@@ -1242,20 +1454,61 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
   }
   TRACE_DURATION_END("gfx", "VkRenderer::Render[transform_display_list]");
 
-  // Grab the output image and framebuffer.
-  const auto& target = render_target_map_.at(render_target.identifier);
-  const auto& output_image = target.image;
-  const auto& framebuffer =
-      render_args.apply_color_conversion ? target.color_conversion_framebuffer : target.framebuffer;
-  if (!framebuffer) {
-    FX_LOGS(ERROR) << "Framebuffer is null; skipping render.";
-    return;
+  // Protected command buffers may read unprotected memory, so a protected frame can sample
+  // unprotected client textures, but Vulkan forbids a protected command buffer from writing to
+  // unprotected memory and treats an image layout transition as a write access. Transition any
+  // newly sampled unprotected slots in a separate unprotected command buffer submitted to the same
+  // main queue before creating and submitting the protected `escher::Frame`.
+  if (render_in_protected_mode) {
+    escher::CommandBufferPtr unprotected_command_buffer;
+    for (VkGpuImage* slot : slots_to_transition) {
+      if (!slot->is_protected && !slot->layout_transitioned) {
+        if (!unprotected_command_buffer) {
+          unprotected_command_buffer =
+              escher::CommandBuffer::NewForGraphics(escher_.get(), /*use_protected_memory=*/false);
+        }
+        unprotected_command_buffer->TransitionImageLayout(slot->texture->image(),
+                                                          vk::ImageLayout::eUndefined,
+                                                          vk::ImageLayout::eShaderReadOnlyOptimal);
+        slot->layout_transitioned = true;
+        ++layout_transitions_for_testing_;
+      }
+    }
+    const vk::Queue submit_queue = fail_unprotected_transition_submit_for_testing_
+                                       ? vk::Queue()
+                                       : escher_->device()->vk_main_queue();
+    if (unprotected_command_buffer && !unprotected_command_buffer->Submit(submit_queue, nullptr)) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to submit unprotected layout transitions; "
+                        "skipping render.";
+      // Clear `layout_transitioned` so a subsequent `Render()` retries the `eUndefined` to
+      // `eShaderReadOnlyOptimal` barrier (`CommandBuffer::TransitionImageLayout()` does not
+      // read `Image::layout()`, and returning early skips `DrawBatch()` / `BindTexture()`).
+      for (VkGpuImage* slot : slots_to_transition) {
+        if (!slot->is_protected && slot->layout_transitioned) {
+          slot->layout_transitioned = false;
+          --layout_transitions_for_testing_;
+        }
+      }
+      return;
+    }
   }
 
-  // Recheck `layout_transitioned` because one slot can appear in several layers
+  // Escher's `Frame` class acts as a command buffer manager that we use to create a
+  // command buffer and submit it to the device queue once we are done.
+  const auto frame = escher_->NewFrame(
+      "flatland::VkRenderer", ++frame_number_, /*enable_gpu_logging=*/false,
+      /*requested_type=*/escher::CommandBuffer::Type::kGraphics, render_in_protected_mode);
+  auto command_buffer = frame->cmds();
+  if (disable_lazy_pipeline_creation_) {
+    command_buffer->DisableLazyPipelineCreation();
+  }
+
+  // Recheck `layout_transitioned` because one slot can appear in several layers, and in a
+  // protected frame unprotected slots were already transitioned above
   // (see https://fxbug.dev/42129471 on external image transitions).
   for (VkGpuImage* slot : slots_to_transition) {
     if (!slot->layout_transitioned) {
+      FX_DCHECK(slot->is_protected == render_in_protected_mode);
       command_buffer->impl()->TransitionImageLayout(slot->texture->image(),
                                                     vk::ImageLayout::eUndefined,
                                                     vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -1264,15 +1517,50 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
     }
   }
 
+  // Compute tile-aligned partial render areas if this render target already holds valid pixels
+  // rendered with the same color-conversion mode. Partial rendering is disabled when
+  // `display_frame_number` is set because the debug frame-counter overlay blits directly onto
+  // `output_image` outside `damage_rects` and would otherwise leave stale digits from prior frames.
+  std::pmr::vector<vk::Rect2D> aligned_render_areas(arena.resource());
+  if (target.initialized &&
+      render_args.apply_color_conversion == target.last_apply_color_conversion &&
+      !render_args.damage_rects.empty() && !render_args.display_frame_number.has_value()) {
+    const vk::Extent2D granularity = framebuffer->render_pass()->render_area_granularity();
+    aligned_render_areas = ComputeAlignedDamageRenderAreas(
+        render_args.damage_rects, vk::Extent2D{output_image->width(), output_image->height()},
+        granularity, arena.resource());
+  }
+  const bool use_partial_render = !aligned_render_areas.empty();
+
   // Transition to eColorAttachmentOptimal for rendering.  Note the src queue family is FOREIGN,
   // since we assume that this image was previously presented to the display controller.
+  // When doing a partial update on an already-initialized render target, transition from `eGeneral`
+  // so undamaged pixels outside `aligned_render_areas` are preserved. Use `ImageBarrier()` with
+  // `eTopOfPipe` and an empty `src_access` mask rather than `TransitionImageLayout(eGeneral, ...)`
+  // so this acquire barrier does not stall `eColorAttachmentOutput` behind earlier compute work.
   auto render_image_layout = vk::ImageLayout::eColorAttachmentOptimal;
-  command_buffer->impl()->TransitionImageLayout(output_image, vk::ImageLayout::eUndefined,
-                                                render_image_layout, VK_QUEUE_FAMILY_FOREIGN_EXT,
-                                                escher_->device()->vk_main_queue_family());
+  const vk::ImageLayout old_layout =
+      use_partial_render ? vk::ImageLayout::eGeneral : vk::ImageLayout::eUndefined;
+  last_acquire_old_layout_for_testing_ = old_layout;
+  if (use_partial_render) {
+    command_buffer->ImageBarrier(
+        output_image, old_layout, render_image_layout, vk::PipelineStageFlagBits::eTopOfPipe,
+        vk::AccessFlags(), vk::PipelineStageFlagBits::eColorAttachmentOutput,
+        vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite,
+        VK_QUEUE_FAMILY_FOREIGN_EXT, escher_->device()->vk_main_queue_family());
+  } else {
+    command_buffer->impl()->TransitionImageLayout(output_image, old_layout, render_image_layout,
+                                                  VK_QUEUE_FAMILY_FOREIGN_EXT,
+                                                  escher_->device()->vk_main_queue_family());
+  }
 
   // Now the compositor can finally draw.
-  compositor_.DrawBatch(command_buffer, normalized_rects, textures, color_data, framebuffer);
+  compositor_.DrawBatch(command_buffer, normalized_rects, textures, color_data, framebuffer,
+                        aligned_render_areas);
+  // If `display_frame_number` is set, the debug overlay below blits outside `damage_rects`, so
+  // force a full-frame render if a subsequent frame disables the overlay.
+  target.initialized = !render_args.display_frame_number.has_value();
+  target.last_apply_color_conversion = render_args.apply_color_conversion;
 
   if (render_args.display_frame_number.has_value()) {
     // Prepare string and positioning for frame counter overlay.
@@ -1311,43 +1599,79 @@ void VkRenderer::Render(const ImageMetadata& render_target, std::span<const Reso
 
   // Create vk::semaphores from the zx::events.
   std::vector<escher::SemaphorePtr> semaphores;
-  for (auto& fence_original : render_args.release_fences) {
-    // Since the original fences are passed in by const reference, we
-    // duplicate them here so that the duped fences can be moved into
-    // the create info struct of the semaphore.
+  if (!render_args.release_fences.empty()) {
+    // Reserve room for the keepalive semaphore appended below when enabled (virtual GPUs).
+    semaphores.reserve(render_args.release_fences.size() +
+                       (keep_release_semaphores_alive_ ? 1 : 0));
+  }
+  for (const auto& fence_original : render_args.release_fences) {
+    // Duplicate the caller's fence with `ZX_DEFAULT_EVENT_RIGHTS` (`ZX_RIGHT_TRANSFER`,
+    // `ZX_RIGHT_DUPLICATE`, `ZX_RIGHT_WAIT`, `ZX_RIGHT_INSPECT`, and `ZX_RIGHT_SIGNAL`), which
+    // validates that `fence_original` is a valid handle possessing all rights required by
+    // `AllocateAndImport()` and `vkImportSemaphoreZirconHandleFUCHSIA()`.
     zx::event fence_copy;
-    {
-      const auto status = fence_original.duplicate(ZX_RIGHT_SAME_RIGHTS, &fence_copy);
-      FX_DCHECK(status == ZX_OK);
+    if (const zx_status_t status = fence_original.duplicate(ZX_DEFAULT_EVENT_RIGHTS, &fence_copy);
+        status != ZX_OK) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to duplicate release fence with default event "
+                        "rights: "
+                     << zx_status_get_string(status);
+      continue;
     }
 
-    const auto sema = escher_->semaphore_pool()->AllocateAndImport(std::move(fence_copy));
+    // Vulkan binary signal semaphores must be unsignaled when queued for device signaling
+    // (VUID-vkQueueSubmit-pSignalSemaphores-00067).
+    if (const zx_status_t status = fence_copy.signal(ZX_EVENT_SIGNALED, 0); status != ZX_OK) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to unsignal release fence: "
+                     << zx_status_get_string(status);
+      continue;
+    }
+
+    auto sema = escher_->semaphore_pool()->AllocateAndImport(std::move(fence_copy));
 
     // Create a flow event that ends in the magma system driver.
     if (TRACE_ENABLED()) {
       TRACE_FLOW_BEGIN("gfx", "semaphore", sema->koid());
     }
 
-    // TODO(https://fxbug.dev/42174813): Semaphore lifetime should be guaranteed by Escher. This
-    // wait is a workaround for the issue where we destroy semaphores before they are signalled.
-    if (is_virtual_gpu_) {
-      TRACE_DURATION("gfx", "VkRenderer::Render[WaitOnce]");
-      auto wait = std::make_shared<async::WaitOnce>(fence_original.get(), ZX_EVENT_SIGNALED,
-                                                    ZX_WAIT_ASYNC_TIMESTAMP);
-      zx_status_t wait_status =
-          wait->Begin(async_get_default_dispatcher(),
-                      [copy_ref = wait, sema](async_dispatcher_t*, async::WaitOnce*, zx_status_t,
-                                              const zx_packet_signal_t*) {
-                        // Let these fall out of scope.
-                      });
-      FX_DCHECK(wait_status == ZX_OK);
-    }
+    semaphores.emplace_back(std::move(sema));
+  }
 
-    semaphores.emplace_back(sema);
+  // TODO(https://fxbug.dev/42174813): Semaphore lifetime should be guaranteed by Escher. This
+  // wait is a workaround for the issue where we destroy semaphores before they are signalled.
+  // Wait on a renderer-private keepalive event appended after caller release fences so that
+  // callers closing or signaling their own event handles cannot cancel the wait or drop
+  // semaphore references before the virtual GPU finishes signaling. Assumes the Goldfish
+  // virtual-GPU ICD signals `VkSubmitInfo::pSignalSemaphores` in array order, so `keepalive_fence`
+  // signaling implies all preceding caller semaphores have finished signaling.
+  zx::event keepalive_fence;
+  if (keep_release_semaphores_alive_ && !semaphores.empty()) {
+    zx::event keepalive_fence_copy;
+    if (zx::event::create(0, &keepalive_fence) == ZX_OK &&
+        keepalive_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &keepalive_fence_copy) == ZX_OK) {
+      semaphores.emplace_back(
+          escher_->semaphore_pool()->AllocateAndImport(std::move(keepalive_fence_copy)));
+    } else {
+      keepalive_fence.reset();
+    }
   }
 
   // Submit the commands and wait for them to finish.
   frame->EndFrame(semaphores, nullptr, /*skip_escher_cleanup=*/true);
+
+  if (keepalive_fence.is_valid()) {
+    TRACE_DURATION("gfx", "VkRenderer::Render[WaitOnce]");
+    auto wait_it = pending_semaphore_waits_.emplace(
+        pending_semaphore_waits_.end(), std::move(keepalive_fence), std::move(semaphores));
+    const zx_status_t wait_status = wait_it->wait.Begin(
+        async_get_default_dispatcher(),
+        [this, wait_it](async_dispatcher_t*, async::WaitOnce*, zx_status_t,
+                        const zx_packet_signal_t*) { pending_semaphore_waits_.erase(wait_it); });
+    if (wait_status != ZX_OK) {
+      FX_LOGS(ERROR) << "VkRenderer::Render: failed to begin wait on keepalive fence: "
+                     << zx_status_get_string(wait_status);
+      pending_semaphore_waits_.erase(wait_it);
+    }
+  }
 }
 
 void VkRenderer::SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
@@ -1372,6 +1696,9 @@ void VkRenderer::SetColorConversionValues(const fidl::Array<float, 9>& coefficie
   const glm::vec4 glm_preoffsets(preoffsets[0], preoffsets[1], preoffsets[2], 0.0);
   const glm::vec4 glm_postoffsets(postoffsets[0], postoffsets[1], postoffsets[2], 0.0);
   compositor_.SetColorConversionParams({glm_matrix, glm_preoffsets, glm_postoffsets});
+  for (auto& [id, target] : render_target_map_) {
+    target.initialized = false;
+  }
 }
 
 fuchsia_images2::PixelFormat VkRenderer::ChoosePreferredRenderTargetFormat(
@@ -1435,10 +1762,42 @@ void VkRenderer::WrapGpuImage(VkGpuImage& slot, GlobalImageId id) {
                                                       std::move(sampler), std::move(escher_image));
 }
 
+std::optional<vk::ImageLayout> VkRenderer::render_target_layout_for_testing(
+    GlobalImageId image_id) const {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+
+  const auto it = render_target_map_.find(image_id);
+  if (it == render_target_map_.end()) {
+    return std::nullopt;
+  }
+  return it->second.image->layout();
+}
+
+std::vector<zx_koid_t> VkRenderer::pending_semaphore_wait_koids_for_testing() const {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+
+  std::vector<zx_koid_t> koids;
+  koids.reserve(pending_semaphore_waits_.size());
+  for (const auto& pending : pending_semaphore_waits_) {
+    zx_info_handle_basic_t info = {};
+    const zx_status_t status =
+        pending.fence.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+    koids.push_back(status == ZX_OK ? info.koid : ZX_KOID_INVALID);
+  }
+  return koids;
+}
+
 bool VkRenderer::WaitIdle() {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
-  return vk_device_.waitIdle() == vk::Result::eSuccess;
+  // TODO(https://fxbug.dev/599420541): On Goldfish and gfxstream virtual GPUs,
+  // `vkDeviceWaitIdle()` forwards to the host encoder without draining `ResourceTracker`'s worker
+  // pool tasks that signal imported Zircon semaphore events; only `vkQueueWaitIdle()` drains them.
+  bool ok = true;
+  if (is_virtual_gpu_) {
+    ok = vk_main_queue_.waitIdle(vk_loader_) == vk::Result::eSuccess;
+  }
+  return (vk_device_.waitIdle(vk_loader_) == vk::Result::eSuccess) && ok;
 }
 
 void VkRenderer::WarmPipelineCache() {
@@ -1468,6 +1827,19 @@ void VkRenderer::BlitRenderTarget(escher::CommandBuffer* command_buffer,
                                   const ImageMetadata& metadata) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "VkRenderer::BlitRenderTarget");
+
+  FX_DCHECK(command_buffer->use_protected_memory() == source_image->use_protected_memory());
+  // Defense-in-depth: `ImportRenderTargetImage()` and `ImportReadbackImage()` reject pairing a
+  // protected render target with a readback image under the same `GlobalImageId`, because Vulkan
+  // forbids transitioning or blitting across mismatched protected-memory modes on a single command
+  // buffer.
+  FX_DCHECK(source_image->use_protected_memory() == dest_image->use_protected_memory());
+  if (source_image->use_protected_memory() != dest_image->use_protected_memory()) {
+    FX_LOGS(ERROR) << "VkRenderer::BlitRenderTarget: skipping blit due to protected-memory "
+                      "mismatch (image_id="
+                   << metadata.identifier << ").";
+    return;
+  }
 
   command_buffer->TransitionImageLayout(source_image, *source_image_layout,
                                         vk::ImageLayout::eTransferSrcOptimal);

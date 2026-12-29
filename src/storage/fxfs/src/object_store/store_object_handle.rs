@@ -926,6 +926,24 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         Ok(result)
     }
 
+    /// Returns whether this object uses a data encryption key supported by driver-paged fsverity
+    /// (unencrypted or two-key `EncryptionKey::Fxfs`), without unwrapping any keys.
+    ///
+    /// Legacy pre-v69 `FxfsSingleKey` and inline-crypto `FscryptInoLblk*` keys return `Ok(false)`.
+    pub async fn has_fxfs_two_key(&self) -> Result<bool, Error> {
+        if !self.is_encrypted {
+            return Ok(true);
+        }
+        let keys = self.store().get_keys(self.object_id).await?;
+        if let Some((_, key)) = keys.iter().find(|(id, _)| *id == FSCRYPT_KEY_ID) {
+            Ok(matches!(key, EncryptionKey::Fxfs(_)))
+        } else {
+            Ok(keys.iter().any(|(id, key)| {
+                *id == VOLUME_DATA_KEY_ID && matches!(key, EncryptionKey::Fxfs(_))
+            }))
+        }
+    }
+
     /// Unwraps the raw 64-byte two-key `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID`
     /// if present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
     /// `KeyManager`.
@@ -2189,15 +2207,51 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
     #[trace]
     pub async fn write_new_attr<'a>(
         &self,
-        mut transaction: Transaction<'a>,
+        transaction: Transaction<'a>,
         attribute_id: AttributeId,
         data: &[u8],
     ) -> Result<Transaction<'a>, Error> {
+        self.write_new_attr_with_value(
+            transaction,
+            attribute_id,
+            data,
+            ObjectValue::attribute(data.len() as u64, false),
+        )
+        .await
+    }
+
+    /// Like [`Self::write_new_attr`], but stores `value` (an attribute variant whose size must
+    /// equal `data.len()`) as the attribute record.
+    pub async fn write_new_attr_with_value<'a>(
+        &self,
+        mut transaction: Transaction<'a>,
+        attribute_id: AttributeId,
+        data: &[u8],
+        value: ObjectValue,
+    ) -> Result<Transaction<'a>, Error> {
+        debug_assert!(matches!(
+            value,
+            ObjectValue::Attribute { size, .. } | ObjectValue::BlobMetadataAttribute { size, .. }
+                if size == data.len() as u64
+        ));
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self
+                .store()
+                .tree()
+                .exists(&ObjectKey::attribute(
+                    self.object_id(),
+                    attribute_id,
+                    AttributeKey::Attribute,
+                ))
+                .await?,
+            "write_new_attr_with_value called on an existing attribute"
+        );
         transaction.add(
             self.store().store_object_id,
             Mutation::replace_or_insert_object(
                 ObjectKey::attribute(self.object_id(), attribute_id, AttributeKey::Attribute),
-                ObjectValue::attribute(data.len() as u64, false),
+                value,
             ),
         );
         let chunks = data.chunks(WRITE_ATTR_BATCH_SIZE);
@@ -2333,29 +2387,6 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         attribute_id: AttributeId,
         data: &[u8],
     ) -> Result<NeedsTrim, Error> {
-        self.write_attr_with_value(
-            transaction,
-            attribute_id,
-            data,
-            ObjectValue::attribute(data.len() as u64, false),
-        )
-        .await
-    }
-
-    // Like `write_attr`, but stores `value` (an attribute variant whose size must equal
-    // `data.len()`) as the attribute record.
-    pub(crate) async fn write_attr_with_value(
-        &self,
-        transaction: &mut Transaction<'_>,
-        attribute_id: AttributeId,
-        data: &[u8],
-        value: ObjectValue,
-    ) -> Result<NeedsTrim, Error> {
-        debug_assert!(matches!(
-            value,
-            ObjectValue::Attribute { size, .. } | ObjectValue::BlobMetadataAttribute { size, .. }
-                if size == data.len() as u64
-        ));
         let rounded_len = self.block_size().align_up(data.len() as u64).unwrap();
         let store = self.store();
         let tree = store.tree();
@@ -2393,7 +2424,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             self.store().store_object_id,
             Mutation::replace_or_insert_object(
                 ObjectKey::attribute(self.object_id(), attribute_id, AttributeKey::Attribute),
-                value,
+                ObjectValue::attribute(data.len() as u64, false),
             ),
         );
         if should_trim {

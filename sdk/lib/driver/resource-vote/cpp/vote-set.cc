@@ -29,19 +29,34 @@ uint64_t NextId() {
   return next_id.fetch_add(1, std::memory_order_relaxed);
 }
 
-void DefaultLog(LogSeverity severity, const std::string& message) {
+void DefaultLogAt(LogSeverity severity, const std::string& message,
+                  const std::source_location& loc) {
   if (!fdf::Logger::HasGlobalInstance()) {
-    fprintf(stderr, "[resource-vote] %s\n", message.c_str());
+    if (severity != LogSeverity::kDebug) {
+      fprintf(stderr, "[resource-vote] %s\n", message.c_str());
+    }
     return;
   }
+  FuchsiaLogSeverity fuchsia_severity = FUCHSIA_LOG_WARNING;
   switch (severity) {
+    case LogSeverity::kDebug:
+      fuchsia_severity = FUCHSIA_LOG_DEBUG;
+      break;
+    case LogSeverity::kInfo:
+      fuchsia_severity = FUCHSIA_LOG_INFO;
+      break;
     case LogSeverity::kWarning:
-      fdf::warn("{}", message);
+      fuchsia_severity = FUCHSIA_LOG_WARNING;
       break;
     case LogSeverity::kError:
-      fdf::error("{}", message);
+      fuchsia_severity = FUCHSIA_LOG_ERROR;
       break;
   }
+  fdf::Logger::GlobalInstance()->log(fuchsia_severity, loc, "{}", message);
+}
+
+void DefaultLog(LogSeverity severity, const std::string& message) {
+  DefaultLogAt(severity, message, std::source_location::current());
 }
 
 }  // namespace internal

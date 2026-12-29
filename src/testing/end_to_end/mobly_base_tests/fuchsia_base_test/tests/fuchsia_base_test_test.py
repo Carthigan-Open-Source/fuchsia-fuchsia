@@ -6,6 +6,7 @@
 import pathlib
 import tempfile
 import threading
+import typing
 import unittest
 from unittest import mock
 
@@ -13,8 +14,18 @@ import fuchsia_base_test
 from fuchsia_controller_py import ZxStatus
 from honeydew import errors
 from honeydew.affordances.android_diagnostics import android_diagnostics
-from honeydew.auxiliary_devices.power_switch import power_switch
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
+from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
+from honeydew.auxiliary_devices.power_switch import (
+    power_switch,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub,
+)
 from honeydew.device_classes import android_device
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.adb import adb as adb_transport
@@ -105,7 +116,7 @@ class FuchsiaBaseTestTests(unittest.IsolatedAsyncioTestCase):
         device.diagnostics = mock.create_autospec(
             android_diagnostics.AndroidDiagnostics, instance=True
         )
-        return device
+        return typing.cast(mock.Mock, device)
 
     def _mock_android_devices(self) -> list[mock.Mock]:
         """Replaces the devices with two Android devices, and returns them."""
@@ -213,7 +224,7 @@ class FuchsiaBaseTestTests(unittest.IsolatedAsyncioTestCase):
             fuchsia_base_test.AdbBugreportOn.NEVER,
         )
         for user_params, expected in [
-            ({}, fuchsia_base_test.AdbBugreportOn.NEVER),
+            (dict[str, str](), fuchsia_base_test.AdbBugreportOn.NEVER),
             (
                 {"adb_bugreport_on": "teardown_test"},
                 fuchsia_base_test.AdbBugreportOn.TEARDOWN_TEST,
@@ -384,8 +395,12 @@ class FuchsiaBaseTestTests(unittest.IsolatedAsyncioTestCase):
         """Test teardown_class() still powers on all devices when powering on
         fails."""
         switch, hub = self._mock_power_switch_and_usb_power_hub()
-        switch.power_on.side_effect = power_switch.PowerSwitchError("error")
-        hub.power_on.side_effect = usb_power_hub.UsbPowerHubError("error")
+        switch.power_on.side_effect = power_switch_errors.PowerSwitchError(
+            "error"
+        )
+        hub.power_on.side_effect = usb_power_hub_errors.UsbPowerHubError(
+            "error"
+        )
 
         await self.test_obj.teardown_class()
 

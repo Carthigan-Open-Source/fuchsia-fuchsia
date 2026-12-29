@@ -11,4 +11,4 @@ stdw [%r2-8], 0
 mov %r0, 0
 exit
 -- error
-store through a non-pointer value
+at PC 5: store through a non-pointer value

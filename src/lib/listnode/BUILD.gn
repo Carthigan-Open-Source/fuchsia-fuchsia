@@ -32,7 +32,6 @@ source_set("listnode") {
   visibility = [
     ":*",
     "//src/camera/drivers/usb_video:*",
-    "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/third_party/igc:*",
     "//src/devices/block/drivers/virtio:*",
     "//src/sys/bin/psutils:*",

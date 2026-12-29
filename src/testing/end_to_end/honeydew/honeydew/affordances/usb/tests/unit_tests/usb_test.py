@@ -12,6 +12,9 @@ from honeydew import affordances_capable, errors
 from honeydew.affordances.usb import errors as usb_errors
 from honeydew.affordances.usb import usb
 from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub as usb_power_hub_interface,
 )
 from honeydew.transports.ffx import ffx as ffx_transport
@@ -162,7 +165,7 @@ class UsbTests(unittest.TestCase):
     def test_disconnect_wraps_usb_power_hub_error(self) -> None:
         """Verifies disconnect() wraps UsbPowerHubError in UsbError and skips wait_for_offline()."""
         self.mock_power_hub.power_off.side_effect = (
-            usb_power_hub_interface.UsbPowerHubError("power_off failed")
+            usb_power_hub_errors.UsbPowerHubError("power_off failed")
         )
         with self.assertRaises(usb_errors.UsbError):
             self.usb_obj.disconnect()
@@ -295,7 +298,7 @@ class UsbTests(unittest.TestCase):
         after_connect_cb = mock.MagicMock(__qualname__="after_connect_cb")
         self.usb_obj.register_for_after_connect(after_connect_cb)
         self.mock_power_hub.power_on.side_effect = (
-            usb_power_hub_interface.UsbPowerHubError("power_on failed")
+            usb_power_hub_errors.UsbPowerHubError("power_on failed")
         )
         with self.assertRaises(usb_errors.UsbError):
             self.usb_obj.connect()
@@ -337,7 +340,7 @@ class UsbTests(unittest.TestCase):
 
     def test_set_role_wraps_usb_power_hub_error(self) -> None:
         """Verifies set_role() wraps UsbPowerHubError in UsbError."""
-        cause = usb_power_hub_interface.UsbPowerHubError("set_usb_role failed")
+        cause = usb_power_hub_errors.UsbPowerHubError("set_usb_role failed")
         self.mock_power_hub.set_usb_role.side_effect = cause
         with self.assertRaises(usb_errors.UsbError) as ctx:
             self.usb_obj.set_role(usb_power_hub_interface.UsbRole.HOST)

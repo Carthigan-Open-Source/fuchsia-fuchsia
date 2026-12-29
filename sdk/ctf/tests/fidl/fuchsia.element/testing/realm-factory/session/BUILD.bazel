@@ -19,7 +19,6 @@ fx_cc_binary(
     name = "reference-element-bin",
     testonly = True,
     srcs = ["reference_element.cc"],
-    gn_output_name = "reference-element",
     deps = [
         "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_hlcpp",
         "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
@@ -55,7 +54,6 @@ fx_cc_binary(
     name = "reference-graphical-presenter-bin",
     testonly = True,
     srcs = ["reference_graphical_presenter.cc"],
-    gn_output_name = "reference-graphical-presenter",
     deps = [
         "//sdk/fidl/fuchsia.element:fuchsia.element_hlcpp",
         "//sdk/lib/async-loop:async-loop-cpp",
@@ -90,7 +88,6 @@ fx_cc_binary(
     name = "reference-session-bin",
     testonly = True,
     srcs = ["reference_session.cc"],
-    gn_output_name = "reference-session",
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
@@ -121,8 +118,7 @@ fx_component(
     compiled_manifest = ":reference-session_manifest",
     visibility = ["//sdk/ctf/tests/fidl/fuchsia.element/testing/realm-factory:__pkg__"],
     deps = [
-        # Child components launched by reference-session (moved from
-        # reference-session-bin's GN deps since fx_cc_binary only accepts C++ deps).
+        # Child components launched by reference-session.
         ":reference-element",
         ":reference-graphical-presenter",
         ":reference-session-bin_packaged",

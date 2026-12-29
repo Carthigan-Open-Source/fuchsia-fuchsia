@@ -6,7 +6,7 @@
 #define SRC_DEVICES_BLOCK_DRIVERS_USB_MASS_STORAGE_USB_MASS_STORAGE_H_
 
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <inttypes.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
@@ -32,7 +32,6 @@
 #include <fbl/ref_ptr.h>
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/ums.h>
-#include <usb/usb.h>
 
 namespace ums {
 
@@ -125,6 +124,8 @@ class UsbMassStorageDevice : public fdf::DriverBase2, public scsi::Controller {
     sync_completion_t completion;
   };
 
+  zx_status_t ClearEndpointHalt(uint8_t ep_addr);
+  zx_status_t ResetEndpoint(uint8_t ep_addr);
   zx_status_t Reset();
 
   // Sends a Command Block Wrapper (command portion of request)
@@ -162,7 +163,7 @@ class UsbMassStorageDevice : public fdf::DriverBase2, public scsi::Controller {
   void CloseEndpoints();
   void ShutdownDevicesAndEndpoints();
 
-  usb::UsbDevice usb_;
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_;
 
   uint32_t tag_send_ = 0;  // next tag to send in CBW
 
@@ -171,7 +172,7 @@ class UsbMassStorageDevice : public fdf::DriverBase2, public scsi::Controller {
   uint8_t max_lun_ = 0;  // index of last logical unit
 
   uint32_t max_transfer_bytes_ =
-      0;  // maximum transfer size reported by usb_get_max_transfer_size()
+      0;  // maximum transfer size reported by fuchsia.hardware.usb/Usb.GetMaxTransferSize()
 
   uint8_t interface_number_ = 0;
 

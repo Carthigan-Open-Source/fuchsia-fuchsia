@@ -284,7 +284,7 @@ def cmc_merge_test_suite(name, visibility = None, extra_build_only_tests = []):
         name = "fx_manifest_profile_merge_test",
         expected_manifest_short_path = "build/bazel/rules/components/tests/part_b.cml",
         expected_merged_short_path = "build/bazel/rules/components/tests/example_fx_manifest_merge.cml",
-        expected_shard_short_path = "build/config/profile/instrumentation_data.cml",
+        expected_shard_short_path = "sdk/lib/sys/testing/profile.shard.cml",
         target_under_test = ":example_fx_manifest",
     )
 

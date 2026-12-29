@@ -129,7 +129,10 @@ practices, refer to the `rust_driver_best_practices` skill.
 * **Type Safety and Encapsulation**:
   * **Newtypes for Static Distinction**: Use the newtype pattern to provide
     static type distinctions (e.g., `struct UserId(u64)` rather than a plain
-    `u64`). See [C-NEWTYPE].
+    `u64`). For Zircon handles, prefer an existing domain wrapper or typed FIDL
+    endpoint (`ClientEnd`/`ServerEnd`) over raw `zx::*` handles at internal
+    boundaries. If no wrapper exists, a FIDL `type` alias can still help
+    readability, though it is not a static newtype. See [C-NEWTYPE].
   * **Arguments Convey Meaning**: Use custom types or enums for arguments to
     convey precise meaning, instead of using boolean flag parameters or nested
     `Option` types. See [C-CUSTOM-TYPE].
@@ -314,6 +317,8 @@ review the change. Verify that:
 - [ ] Unsafe operations within `unsafe` functions are wrapped in an explicit
   `unsafe` block.
 - [ ] Public types implement `Debug` and getter methods avoid `get_`.
+- [ ] New internal APIs prefer existing domain wrappers over raw `zx::*` handles
+  and use newtypes where static type distinction matters.
 - [ ] Checked math is used on external or untrusted input.
 
 ---

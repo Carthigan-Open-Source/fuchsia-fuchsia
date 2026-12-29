@@ -218,6 +218,7 @@ static_library("cpp") {
     "//src/storage/conformance/conformance_harness/memfs:*",
     "//src/storage/conformance/conformance_harness/minfs:*",
     "//src/storage/f2fs:*",
+    "//src/storage/f2fs/test:*",
     "//src/storage/fs_test:*",
     "//src/storage/lib:*",
     "//src/storage/lib/fs_management/cpp:*",

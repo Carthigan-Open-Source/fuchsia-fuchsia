@@ -81,11 +81,12 @@ type CompositionMode = strict enum {
 /// Stateful properties associated with a Layer.
 ///
 /// All fields are sticky: [`SetLayerProperties`] merges the provided table into the
-/// layer's stored properties, and stored values persist across [`SetLayerImage`] calls
-/// and across composition mode changes. Fields not used by the current composition mode
-/// keep their values, and take effect again when a mode that uses them is re-entered.
-/// Nothing is cleared implicitly; [`ResetLayer`] is the only operation that forgets
-/// stored properties.
+/// layer's stored properties, and stored values persist across
+/// [`fuchsia.ui.composition/Flatland.Present`] cycles, [`SetLayerImage`] calls,
+/// [`ResetLayerImage`] calls, and composition mode changes. Fields not used by the
+/// current composition mode keep their values, and take effect again when a mode that
+/// uses them is re-entered. Nothing is cleared implicitly; [`ResetLayer`] is the only
+/// operation that forgets stored properties.
 ///
 /// **Hints (Safety and Performance Semantics)**:
 /// Hints (such as [`hint_damage_rects`] and [`hint_visible_rects`]) are optional
@@ -187,8 +188,41 @@ type LayerProperties = table {
     /// Default: No transformation (identity).
     6: transform FlipThenRotate;
 
-    /// A hint describing the region of the source image that has changed since the last frame.
-    /// Specified in the coordinate space of the source image (buffer).
+    /// A hint describing the region of the source image that has changed since the last frame,
+    /// matching Android HWC3 `LayerCommand.damage` semantics. Specified in the coordinate space
+    /// of the source image (buffer).
+    ///
+    /// Semantics:
+    /// - Empty vector `[]`: the entire `sample_rect` is damaged (default).
+    /// - Single all-zero rect `[{0, 0, 0, 0}]`: layer image contents are unchanged since the
+    ///   previous frame.
+    /// - Non-empty valid rects: only the listed sub-regions changed.
+    ///
+    /// Persistence and merging:
+    /// - Like all other [`LayerProperties`] fields, `hint_damage_rects` is sticky across
+    ///   [`fuchsia.ui.composition/Flatland.Present`] cycles, [`SetLayerImage`] calls,
+    ///   [`ResetLayerImage`] calls, and composition mode changes; only [`ResetLayer`] resets it
+    ///   to its default `[]`.
+    /// - Within a single `Present` cycle, later [`SetLayerProperties`] calls specifying
+    ///   `hint_damage_rects` overwrite earlier ones, and call order relative to [`SetLayerImage`]
+    ///   does not matter.
+    /// - When [`SetLayerImage`] is called without a companion [`SetLayerProperties`] specifying
+    ///   `hint_damage_rects`, Scenic applies the layer's stored sticky `hint_damage_rects` to the
+    ///   new image update (initially `[]` for full damage). Clients that previously set partial
+    ///   damage or `[{0, 0, 0, 0}]` must explicitly update `hint_damage_rects` (e.g. to `[]` for
+    ///   full damage) when a subsequent image update damages a different region.
+    ///
+    /// In-place updates and static layers:
+    /// - Specifying any non-sentinel `hint_damage_rects` (including `[]`) via
+    ///   [`SetLayerProperties`] without [`SetLayerImage`] signals an in-place content update on
+    ///   the bound image. Rebinding the same `image_id` via [`SetLayerImage`] also signals an
+    ///   in-place content update.
+    /// - Omitting `hint_damage_rects` without [`SetLayerImage`] leaves the layer's content
+    ///   static (the stored sticky `hint_damage_rects` is not re-applied without a content
+    ///   update).
+    /// - Combining [`SetLayerImage`] with `[{0, 0, 0, 0}]` (either in the same `Present` cycle or
+    ///   via a sticky stored `[{0, 0, 0, 0}]`) rebinds the image while hinting that its pixels are
+    ///   unchanged.
     ///
     /// Default: Empty vector (interpreted as the entire sample rect being damaged).
     ///
@@ -330,8 +364,9 @@ open protocol Flatland2 {
     ///
     /// The binding is legal in any composition mode, and is sticky: it survives composition
     /// mode changes, and is replaced only by a later [`SetLayerImage`] call (or cleared by
-    /// [`ResetLayer`]/[`ResetLayerImage`]). The image is displayed only while the layer's
-    /// composition mode is `IMAGE`.
+    /// [`ResetLayer`]/[`ResetLayerImage`]). Rebinding the same `image_id` counts as a new
+    /// binding and signals an in-place content update. The image is displayed only while
+    /// the layer's composition mode is `IMAGE`.
     ///
     /// The bound image must be large enough for the layer's stored `sample_rect`; this is
     /// checked at [`fuchsia.ui.composition/Flatland.Present`], not here. See

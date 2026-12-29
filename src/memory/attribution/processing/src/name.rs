@@ -2,7 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bstr::{BStr, ByteSlice};
+use bstr::BStr;
+use safe_string::TermSafe;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -98,12 +99,12 @@ impl ZXName {
     }
 }
 
-impl std::fmt::Display for ZXName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Escapes non-UTF-8 sequences and control characters.
-        self.as_bstr().chars().try_for_each(|ch| {
-            if ch.is_control() { write!(f, "{}", ch.escape_default()) } else { f.write_char(ch) }
-        })
+/// Formats as UTF-8, replacing invalid UTF-8 byte sequences with `U+FFFD`
+/// (`char::REPLACEMENT_CHARACTER`) and escaping control and Unicode `Bidi_Control` characters via
+/// `char::escape_default`.
+impl fmt::Display for ZXName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&TermSafe::display_escaped_bytes(self.as_bytes()), f)
     }
 }
 
@@ -267,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn display_escapes_control_characters() {
+    fn display_escapes_control_and_bidi_characters() {
         assert_eq!(
             r"vmo\u{1b}[2J\u{1b}[H",
             ZXName::from_string_lossy("vmo\x1b[2J\x1b[H").to_string()
@@ -284,6 +285,23 @@ mod tests {
             r#"normal_vmo:1.2-a'"\"#,
             ZXName::from_string_lossy(r#"normal_vmo:1.2-a'"\"#).to_string()
         );
+        assert_eq!(
+            r"a\u{202e}b\u{2066}c",
+            ZXName::from_string_lossy("a\u{202e}b\u{2066}c").to_string()
+        );
+        // Printable non-ASCII UTF-8 stays intact.
+        assert_eq!("café", ZXName::from_string_lossy("café").to_string());
+        // Truncated multi-byte UTF-8 sequence emits a single maximal-subpart U+FFFD, including
+        // when a 3-byte Bidi_Control sequence is split across the ZX_MAX_NAME_LEN - 1 boundary.
+        assert_eq!("\u{FFFD}", ZXName::from_bytes_lossy(b"\xf0\x9f\x98").to_string());
+        let split_bidi = format!("{}\u{202e}", "a".repeat(ZX_MAX_NAME_LEN - 2));
+        assert_eq!(
+            format!("{}\u{FFFD}", "a".repeat(ZX_MAX_NAME_LEN - 2)),
+            ZXName::from_string_lossy(&split_bidi).to_string()
+        );
+        // Formatter width and precision are honored.
+        assert_eq!("    a\\nb", format!("{:>8}", ZXName::from_string_lossy("a\nb")));
+        assert_eq!("a\\n", format!("{:.3}", ZXName::from_string_lossy("a\nb")));
     }
 
     #[test]

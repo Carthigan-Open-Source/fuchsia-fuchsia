@@ -4,7 +4,9 @@
 
 use crate::errors::FxfsError;
 use crate::fsck::errors::FsckIssue;
-use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options, repair_warnings};
+use crate::fsck::{
+    FsckOptions, FsckResult, fsck_volume_with_options, fsck_with_options, repair_warnings,
+};
 use crate::hooks::HooksHandle;
 use crate::log::*;
 use crate::metrics;
@@ -69,6 +71,16 @@ const TRIM_AFTER_BOOT_TIMER: Duration = Duration::from_secs(60 * 60);
 // After the initial trim, perform another trim every 24 hours.
 const TRIM_INTERVAL_TIMER: Duration = Duration::from_secs(60 * 60 * 24);
 
+// Batching bounds for periodic trim.  Each batch performs one allocator LSM-tree query, temporarily
+// reserves at most `TRIM_MAX_BATCH_BYTES` (and at most `TRIM_MAX_EXTENTS_PER_BATCH` extents), and
+// issues one device trim per extent of up to `TRIM_MAX_EXTENT_SIZE`.  `TRIM_MAX_EXTENT_SIZE` is
+// kept at 4 MiB as a conservative unsplit UNMAP/TRIM request size until downstream block layers or
+// drivers split trim requests by device limits; larger batches still cut LSM query overhead by up
+// to 32x on large free regions while checking pause state between individual trim calls.
+const TRIM_MAX_EXTENTS_PER_BATCH: usize = 128;
+const TRIM_MAX_EXTENT_SIZE: u64 = 4 * 1024 * 1024;
+const TRIM_MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How often to clean the transfer buffer.
 // TODO(https://fxbug.dev/489725256) Configure the task to run when fxfs is idle.
 const CLEAN_TRANSFER_BUFFER_INTERVAL: Duration = Duration::from_secs(60);
@@ -91,9 +103,17 @@ impl WakeLease {
     }
 }
 
+#[derive(Debug)]
+pub enum PowerSource {
+    /// Connected to external power, with an optional unmonitored wake lease to hold while working.
+    External(Option<WakeLease>),
+    /// Running on battery power; pause background work and drop any previously held wake lease.
+    Battery,
+}
+
 pub trait PowerManager: Send + Sync {
-    /// Returns a stream of battery status changes (true if using battery).
-    fn watch_battery(self: Arc<Self>) -> BoxStream<'static, (bool, Option<WakeLease>)>;
+    /// Waits `delay` and returns a stream of external/battery power source updates.
+    fn watch_power_source(self: Arc<Self>, delay: Duration) -> BoxStream<'static, PowerSource>;
 }
 
 /// Services registration of layer and fsverity files with a platform-specific block driver pager.
@@ -342,6 +362,11 @@ impl std::ops::Deref for OpenFxFilesystem {
     }
 }
 
+struct FsckBeforeOpen {
+    on_error: Box<dyn Fn(&FsckIssue) + Send + Sync>,
+    on_result: Option<Box<dyn FnOnce(&FsckResult) + Send>>,
+}
+
 pub struct FxFilesystemBuilder {
     trace: bool,
     options: Options,
@@ -349,7 +374,7 @@ pub struct FxFilesystemBuilder {
     on_new_allocator: Option<Box<dyn Fn(Arc<Allocator>) + Send + Sync>>,
     on_new_store: Option<Box<dyn Fn(&ObjectStore) + Send + Sync>>,
     fsck_after_every_transaction: bool,
-    fsck_before_open: Option<Box<dyn Fn(&FsckIssue) + Send + Sync>>,
+    fsck_before_open: Option<FsckBeforeOpen>,
     driver_pager: Option<Arc<dyn DriverPager>>,
 }
 
@@ -446,16 +471,22 @@ impl FxFilesystemBuilder {
     /// If set, `open` checks the filesystem after replaying the journal and fails if the check
     /// fails.  Nothing is written or flushed to the device before the check.  Defaults to `false`.
     pub fn fsck_before_open(mut self, fsck_before_open: bool) -> Self {
-        self.fsck_before_open = fsck_before_open.then(|| Box::new(FsckIssue::log) as _);
+        self.fsck_before_open = fsck_before_open
+            .then(|| FsckBeforeOpen { on_error: Box::new(FsckIssue::log), on_result: None });
         self
     }
 
-    /// Enables `fsck_before_open` using `on_error` to handle any [`FsckIssue`]s encountered.
-    pub fn fsck_before_open_on_error(
+    /// Enables `fsck_before_open` using `on_error` to handle any [`FsckIssue`]s encountered and
+    /// `on_result` to observe the [`FsckResult`] when the check succeeds.
+    pub fn fsck_before_open_with_callbacks(
         mut self,
         on_error: impl Fn(&FsckIssue) + Send + Sync + 'static,
+        on_result: impl FnOnce(&FsckResult) + Send + 'static,
     ) -> Self {
-        self.fsck_before_open = Some(Box::new(on_error));
+        self.fsck_before_open = Some(FsckBeforeOpen {
+            on_error: Box::new(on_error),
+            on_result: Some(Box::new(on_result)),
+        });
         self
     }
 
@@ -642,18 +673,21 @@ impl FxFilesystemBuilder {
                 .context("Journal replay failed")?;
             filesystem.root_store().set_trace(self.trace);
 
-            if let Some(on_error) = self.fsck_before_open {
+            if let Some(FsckBeforeOpen { on_error, on_result }) = self.fsck_before_open {
                 // Replay doesn't write to or flush the device, so check here, before anything
                 // below touches it.  This leaves a filesystem that fails the check as it was
                 // found.
-                fsck_warnings = fsck_with_options(
+                let result = fsck_with_options(
                     filesystem.clone(),
                     &FsckOptions { on_error, ..Default::default() },
                 )
                 .trace(trace_future_args!("fsck"))
                 .await
-                .context("Fsck failed")?
-                .warnings;
+                .context("Fsck failed")?;
+                if let Some(on_result) = on_result {
+                    on_result(&result);
+                }
+                fsck_warnings = result.warnings;
             }
 
             if !read_only {
@@ -670,6 +704,8 @@ impl FxFilesystemBuilder {
                 filesystem.device().flush().await.context("Device flush failed")?;
 
                 // The device has now been flushed, so the replayed super-block is durable.
+                // This won't panic because `replay` above succeeded and registered the root parent
+                // store.
                 filesystem.journal.zero_journal_before_checkpoint();
 
                 // Queue all purged entries for tombstoning.  Don't start the reaper yet because
@@ -916,6 +952,9 @@ impl FxFilesystem {
             self.object_manager()
                 .apply_transaction(transaction, &journal_checkpoint)
                 .expect("Transactions must not fail in image_builder_mode");
+            // Checksums are not journaled in `image_builder_mode`, so discard them here so
+            // `CommittedTransaction::continue_transaction` sees a clean transaction state.
+            let _ = transaction.take_checksums();
             self.object_manager().did_commit_transaction(transaction, 0, &[]);
             0
         } else {
@@ -1132,6 +1171,7 @@ impl Filesystem for FxFilesystem {
     }
 }
 
+#[fxfs_trace::trace]
 impl FxFilesystem {
     fn maybe_start_flush_task(&self) {
         if self.journal.image_builder_mode().is_some() {
@@ -1160,13 +1200,9 @@ impl FxFilesystem {
         // This task will be cancelled when the filesystem is closed.
         let Some((mut next_timer, _)) = self.options.trim_config else { return };
         loop {
-            fasync::Timer::new(next_timer.clone()).await;
-
-            // The timer has fired indicating a trim is now due.  If we have a power manager, we
-            // now check to see if there's an external power source.
-            let start = Instant::now();
+            let mut start: Option<Instant> = None;
             let result = if let Some(pm) = &self.options.power_manager {
-                let mut watcher = pm.clone().watch_battery();
+                let mut watcher = pm.clone().watch_power_source(next_timer);
 
                 // The pauser starts paused.
                 let pauser = Pauser::new(self.options.trim_charger_wait);
@@ -1175,24 +1211,29 @@ impl FxFilesystem {
                     async {
                         let mut wake_lease: Option<WakeLease> = None;
                         loop {
-                            let Some((using_battery, new_lease)) = watcher.next_latest().await
-                            else {
+                            let Some(source) = watcher.next_latest().await else {
                                 // If we lose the connection to the watcher, unpause and do not
                                 // worry about monitoring the power source.
+                                start.get_or_insert_with(Instant::now);
                                 pauser.set_pause(false);
                                 drop(wake_lease); // Silence the compiler warnings.
                                 return;
                             };
 
-                            // Pause if the device is using battery.
-                            pauser.set_pause(using_battery);
-
-                            // Hold onto a wake lease if we are using an external power source (and
-                            // we are therefore unpaused).
-                            if using_battery {
-                                wake_lease = None;
-                            } else if new_lease.is_some() {
-                                wake_lease = new_lease;
+                            match source {
+                                PowerSource::External(new_lease) => {
+                                    // Hold onto the unmonitored wake lease (if provided) while on
+                                    // an external power source.
+                                    start.get_or_insert_with(Instant::now);
+                                    wake_lease = new_lease;
+                                    pauser.set_pause(false);
+                                }
+                                PowerSource::Battery => {
+                                    // Pause trimming and drop the wake lease as soon as notified
+                                    // off charger.
+                                    pauser.set_pause(true);
+                                    wake_lease = None;
+                                }
                             }
                         }
                     }
@@ -1211,10 +1252,12 @@ impl FxFilesystem {
                 // Now that trim has completed, we don't need to watch the power source any more, so
                 // we just drop the pauser and the future monitoring the power source.
             } else {
+                fasync::Timer::new(next_timer.clone()).await;
+                start = Some(Instant::now());
                 self.do_trim(None).await
             };
 
-            let duration = start.elapsed();
+            let duration = start.map_or(Duration::ZERO, |s| s.elapsed());
             match result {
                 Ok(bytes_trimmed) => info!(
                     "Trimmed {bytes_trimmed} bytes in {duration:?}.  Next trim in \
@@ -1232,9 +1275,8 @@ impl FxFilesystem {
     }
 
     // Returns the number of bytes trimmed.
-    async fn do_trim(&self, pauser: Option<&Pauser>) -> Result<usize, Error> {
-        const MAX_EXTENTS_PER_BATCH: usize = 8;
-        const MAX_EXTENT_SIZE: usize = 256 * 1024;
+    #[trace]
+    async fn do_trim(&self, pauser: Option<&Pauser>) -> Result<u64, Error> {
         let mut offset = 0;
         let mut bytes_trimmed = 0;
         loop {
@@ -1242,16 +1284,30 @@ impl FxFilesystem {
             if let Some(pauser) = pauser {
                 pauser.maybe_pause().await;
             }
-            let trimmable_extents =
-                allocator.take_for_trimming(offset, MAX_EXTENT_SIZE, MAX_EXTENTS_PER_BATCH).await?;
-            for device_range in trimmable_extents.extents() {
-                self.device.trim(device_range.clone()).await?;
-                bytes_trimmed += device_range.length()? as usize;
-            }
-            if let Some(device_range) = trimmable_extents.extents().last() {
-                offset = device_range.end;
-            } else {
+            let trimmable_extents = allocator
+                .take_for_trimming(
+                    offset,
+                    TRIM_MAX_EXTENT_SIZE,
+                    TRIM_MAX_EXTENTS_PER_BATCH,
+                    TRIM_MAX_BATCH_BYTES,
+                )
+                .await?;
+            if trimmable_extents.extents().is_empty() {
                 break;
+            }
+            for device_range in trimmable_extents.extents() {
+                if pauser.is_some_and(Pauser::is_paused) {
+                    // Drop `trimmable_extents` before pausing on the next iteration so paused
+                    // trim does not hold space reservations, and resume from `offset`.
+                    break;
+                }
+                let len = device_range.length()?;
+                self.device
+                    .trim(device_range.clone())
+                    .trace(trace_future_args!("FxFilesystem::device_trim", "len" => len))
+                    .await?;
+                bytes_trimmed += len;
+                offset = device_range.end;
             }
         }
         Ok(bytes_trimmed)
@@ -1354,7 +1410,9 @@ impl FxFilesystem {
         let mut iter = volume_directory.iter(&mut merger).await?;
         while let Some((name, id, _)) = iter.get() {
             if let Some(store) = object_manager.store(id) {
-                root.record_child(name.to_string(), |n| store.record_data(n));
+                root.record_child(String::from_utf8_lossy(name).into_owned(), |n| {
+                    store.record_data(n)
+                });
             }
             iter.advance().await?;
         }
@@ -1463,6 +1521,10 @@ impl Pauser {
         }
     }
 
+    fn is_paused(&self) -> bool {
+        *self.pause.lock()
+    }
+
     fn set_pause(&self, v: bool) {
         let mut guard = self.pause.lock();
         if *guard == v {
@@ -1495,7 +1557,10 @@ impl<T: ?Sized + Unpin> NextLatest for T where T: Stream {}
 
 #[cfg(test)]
 mod tests {
-    use super::{FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, SyncOptions};
+    use super::{
+        FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, Pauser, SyncOptions,
+        TRIM_MAX_BATCH_BYTES, TRIM_MAX_EXTENT_SIZE,
+    };
     use crate::errors::FxfsError;
     use crate::fsck::{fsck, fsck_volume};
     use crate::hooks::Hooks;
@@ -1504,6 +1569,8 @@ mod tests {
     use crate::lsm_tree::persistent_layer::PersistentLayerWriter;
     use crate::lsm_tree::types::{Item, LayerWriter};
     use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, WriteObjectHandle};
+    use crate::object_store::allocator::Allocator;
+    use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
     use crate::object_store::directory::{Directory, replace_child};
     use crate::object_store::journal::JournalOptions;
     use crate::object_store::journal::super_block::SuperBlockInstance;
@@ -1518,15 +1585,18 @@ mod tests {
     use crate::testing::AsyncPausePoint;
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
-    use futures::FutureExt;
+    #[cfg(target_os = "fuchsia")]
+    use futures::StreamExt;
     use futures::channel::oneshot;
     use futures::future::{Shared, join_all};
     use futures::stream::{FuturesUnordered, TryStreamExt};
+    use futures::{FutureExt, poll};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use rustc_hash::FxHashMap as HashMap;
     use std::ops::Range;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
     use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
     use storage_device::fake_device::{self, FakeDevice};
@@ -2556,6 +2626,75 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_image_builder_mode_multi_batch_write_attr() {
+        const BLOCK_SIZE: u32 = 4096;
+        // 8 MiB device to hold a multi-batch `BLOB_METADATA` attribute (> `WRITE_ATTR_BATCH_SIZE`).
+        let device = DeviceHolder::new(FakeDevice::new(2048, BLOCK_SIZE));
+        let attr_data: Vec<u8> =
+            (0..(2 * WRITE_ATTR_BATCH_SIZE + 123)).map(|i| (i % 251) as u8).collect();
+        let uncompressed_size = 64 * 1024 * 1024u64;
+
+        let device = {
+            let fs = FxFilesystemBuilder::new()
+                .image_builder_mode(Some(SuperBlockInstance::A))
+                .format(device)
+                .await
+                .expect("format failed");
+            fs.enable_allocations();
+            {
+                let root_store = fs.root_store();
+                let root_directory =
+                    Directory::open(&root_store, root_store.root_directory_object_id())
+                        .await
+                        .expect("open failed");
+                let mut transaction = root_store
+                    .new_transaction(
+                        lock_keys![LockKey::object(
+                            root_store.store_object_id(),
+                            root_directory.object_id()
+                        )],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new transaction");
+                let handle = root_directory
+                    .create_child_file(&mut transaction, "blob")
+                    .await
+                    .expect("create file");
+                transaction.commit().await.expect("commit");
+                handle
+                    .write_new_blob_metadata_attr(&attr_data, uncompressed_size)
+                    .await
+                    .expect("write_new_blob_metadata_attr failed");
+            }
+            fs.close().await.expect("close");
+            fs.take_device().await
+        };
+
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("open failed");
+        fsck(fs.clone()).await.expect("fsck failed");
+        let root_store = fs.root_store();
+        let root_directory = Directory::open(&root_store, root_store.root_directory_object_id())
+            .await
+            .expect("open failed");
+        let (object_id, descriptor, _) =
+            root_directory.lookup("blob").await.expect("lookup failed").unwrap();
+        assert_eq!(descriptor, ObjectDescriptor::File);
+        let handle = ObjectStore::open_object(&root_store, object_id, HandleOptions::default())
+            .await
+            .expect("open failed");
+        let (read_data, read_size) = handle
+            .read_blob_metadata_attr()
+            .await
+            .expect("read_blob_metadata_attr failed")
+            .expect("BLOB_METADATA should exist");
+        assert_eq!(read_data.as_ref(), attr_data.as_slice());
+        assert_eq!(read_size, Some(uncompressed_size));
+        fs.close().await.expect("close");
+    }
+
+    #[fuchsia::test]
     async fn test_image_builder_mode_large_store_can_major_compact() {
         const BLOCK_SIZE: u32 = 4096;
         let device = DeviceHolder::new(FakeDevice::new(8192, BLOCK_SIZE));
@@ -2810,228 +2949,350 @@ mod tests {
     }
 
     #[cfg(target_os = "fuchsia")]
-    #[fuchsia::test(allow_stalls = false)]
-    async fn test_trim_with_power_manager() {
-        use anyhow::Error;
-        use async_trait::async_trait;
-        use fuchsia_async::TestExecutor;
-        use futures::StreamExt;
+    struct MockPowerManager {
+        on_battery: Mutex<bool>,
+        disconnected: AtomicBool,
+        grant_wake_lease: bool,
+        event: event_listener::Event,
+        wake_lease: Mutex<Option<zx::EventPair>>,
+        observed_delays: Mutex<Vec<Duration>>,
+    }
 
-        TestExecutor::advance_to(fasync::MonotonicInstant::ZERO).await;
-
-        #[derive(Default)]
-        struct MockPowerManager {
-            on_battery: Mutex<bool>,
-            event: event_listener::Event,
-            wake_lease: Mutex<Option<zx::EventPair>>,
-        }
-
-        impl MockPowerManager {
-            fn set_on_battery(&self, v: bool) {
-                *self.on_battery.lock() = v;
-                self.event.notify(usize::MAX);
-            }
-
-            fn is_lease_held(&self) -> bool {
-                self.wake_lease.lock().as_ref().is_some_and(|handle| {
-                    handle
-                        .wait_one(
-                            zx::Signals::EVENTPAIR_PEER_CLOSED,
-                            zx::MonotonicInstant::INFINITE_PAST,
-                        )
-                        .is_err()
-                })
+    #[cfg(target_os = "fuchsia")]
+    impl MockPowerManager {
+        fn new(grant_wake_lease: bool) -> Self {
+            Self {
+                on_battery: Mutex::new(false),
+                disconnected: AtomicBool::new(false),
+                grant_wake_lease,
+                event: event_listener::Event::new(),
+                wake_lease: Mutex::new(None),
+                observed_delays: Mutex::new(Vec::new()),
             }
         }
 
-        impl super::PowerManager for MockPowerManager {
-            fn watch_battery(
-                self: Arc<Self>,
-            ) -> futures::stream::BoxStream<'static, (bool, Option<super::WakeLease>)> {
-                futures::stream::unfold(true, move |first| {
-                    let this = self.clone();
-                    async move {
-                        if !first {
-                            this.event.listen().await;
+        fn set_on_battery(&self, v: bool) {
+            *self.on_battery.lock() = v;
+            self.event.notify(usize::MAX);
+        }
+
+        fn disconnect(&self) {
+            self.disconnected.store(true, Ordering::SeqCst);
+            self.event.notify(usize::MAX);
+        }
+
+        fn is_disconnected(&self) -> bool {
+            self.disconnected.load(Ordering::SeqCst)
+        }
+
+        fn observed_delays(&self) -> Vec<Duration> {
+            self.observed_delays.lock().clone()
+        }
+
+        fn is_lease_held(&self) -> bool {
+            self.wake_lease.lock().as_ref().is_some_and(|handle| {
+                handle
+                    .wait_one(
+                        zx::Signals::EVENTPAIR_PEER_CLOSED,
+                        zx::MonotonicInstant::INFINITE_PAST,
+                    )
+                    .is_err()
+            })
+        }
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    impl super::PowerManager for MockPowerManager {
+        fn watch_power_source(
+            self: Arc<Self>,
+            delay: Duration,
+        ) -> futures::stream::BoxStream<'static, super::PowerSource> {
+            self.observed_delays.lock().push(delay);
+            futures::stream::unfold(true, move |first| {
+                let this = self.clone();
+                async move {
+                    if first {
+                        fasync::Timer::new(delay).await;
+                    } else {
+                        let listener = this.event.listen();
+                        if this.is_disconnected() {
+                            return None;
                         }
-                        let val = *this.on_battery.lock();
-                        let handle = if val {
-                            None
-                        } else {
-                            let (h1, h2) = zx::EventPair::create();
-                            *this.wake_lease.lock() = Some(h2);
-                            Some(super::WakeLease::new(h1))
-                        };
-                        Some(((val, handle), false))
+                        listener.await;
                     }
-                })
-                .boxed()
-            }
+                    if this.is_disconnected() {
+                        return None;
+                    }
+                    let on_battery = *this.on_battery.lock();
+                    let source = if on_battery {
+                        super::PowerSource::Battery
+                    } else if this.grant_wake_lease {
+                        let (lease_token, lease_peer) = zx::EventPair::create();
+                        *this.wake_lease.lock() = Some(lease_peer);
+                        super::PowerSource::External(Some(super::WakeLease::new(lease_token)))
+                    } else {
+                        super::PowerSource::External(None)
+                    };
+                    Some((source, false))
+                }
+            })
+            .boxed()
         }
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    struct TrimTrackingDevice {
+        inner: DeviceHolder,
+        trim_count: Arc<AtomicU32>,
+        power_manager: Arc<MockPowerManager>,
+        trim_pause: AsyncPausePoint,
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[async_trait::async_trait]
+    impl storage_device::Device for TrimTrackingDevice {
+        fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+            self.inner.allocate_buffer(size)
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+        async fn read_with_opts(
+            &self,
+            offset: u64,
+            buffer: storage_device::buffer::MutableBufferRef<'_>,
+            opts: storage_device::ReadOptions,
+        ) -> Result<(), anyhow::Error> {
+            self.inner.read_with_opts(offset, buffer, opts).await
+        }
+        async fn write_with_opts(
+            &self,
+            offset: u64,
+            buffer: storage_device::buffer::BufferRef<'_>,
+            opts: storage_device::WriteOptions,
+        ) -> Result<(), anyhow::Error> {
+            self.inner.write_with_opts(offset, buffer, opts).await
+        }
+        async fn trim(&self, range: std::ops::Range<u64>) -> Result<(), anyhow::Error> {
+            if self.power_manager.grant_wake_lease && !self.power_manager.is_disconnected() {
+                assert!(self.power_manager.is_lease_held());
+            }
+            self.trim_count.fetch_add(1, Ordering::SeqCst);
+            self.trim_pause.pause().await;
+            self.inner.trim(range).await
+        }
+        async fn flush(&self) -> Result<(), anyhow::Error> {
+            self.inner.flush().await
+        }
+        async fn close(&self) -> Result<(), anyhow::Error> {
+            self.inner.close().await
+        }
+        fn supports_trim(&self) -> bool {
+            true
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+        fn snapshot(&self) -> Result<DeviceHolder, anyhow::Error> {
+            Ok(DeviceHolder::new(TrimTrackingDevice {
+                inner: self.inner.snapshot()?,
+                trim_count: self.trim_count.clone(),
+                power_manager: self.power_manager.clone(),
+                trim_pause: self.trim_pause.clone(),
+            }))
+        }
+        fn reopen(&self, read_only: bool) {
+            self.inner.reopen(read_only)
+        }
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    const TRIM_TEST_INITIAL_DELAY: Duration = Duration::from_millis(50);
+    #[cfg(target_os = "fuchsia")]
+    const TRIM_TEST_INTERVAL: Duration = Duration::from_millis(100);
+    #[cfg(target_os = "fuchsia")]
+    const TRIM_TEST_CHARGER_WAIT: Duration = Duration::from_millis(10);
+
+    #[cfg(target_os = "fuchsia")]
+    async fn setup_trim_test_fs(
+        pm: Arc<MockPowerManager>,
+    ) -> (super::OpenFxFilesystem, Arc<AtomicU32>, AsyncPausePoint) {
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::ZERO).await;
 
         let trim_count = Arc::new(AtomicU32::new(0));
-
-        struct TrimTrackingDevice {
-            inner: DeviceHolder,
-            trim_count: Arc<AtomicU32>,
-            power_manager: Arc<MockPowerManager>,
-        }
-
-        #[async_trait]
-        impl storage_device::Device for TrimTrackingDevice {
-            fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
-                self.inner.allocate_buffer(size)
-            }
-            fn block_size(&self) -> u32 {
-                self.inner.block_size()
-            }
-            fn block_count(&self) -> u64 {
-                self.inner.block_count()
-            }
-            async fn read_with_opts(
-                &self,
-                offset: u64,
-                buffer: storage_device::buffer::MutableBufferRef<'_>,
-                opts: storage_device::ReadOptions,
-            ) -> Result<(), Error> {
-                self.inner.read_with_opts(offset, buffer, opts).await
-            }
-            async fn write_with_opts(
-                &self,
-                offset: u64,
-                buffer: storage_device::buffer::BufferRef<'_>,
-                opts: storage_device::WriteOptions,
-            ) -> Result<(), Error> {
-                self.inner.write_with_opts(offset, buffer, opts).await
-            }
-            async fn trim(&self, range: std::ops::Range<u64>) -> Result<(), Error> {
-                assert!(self.power_manager.is_lease_held());
-                self.trim_count.fetch_add(1, Ordering::SeqCst);
-                self.inner.trim(range).await
-            }
-            async fn flush(&self) -> Result<(), Error> {
-                self.inner.flush().await
-            }
-            async fn close(&self) -> Result<(), Error> {
-                self.inner.close().await
-            }
-            fn supports_trim(&self) -> bool {
-                true
-            }
-            fn is_read_only(&self) -> bool {
-                self.inner.is_read_only()
-            }
-            fn snapshot(&self) -> Result<DeviceHolder, Error> {
-                Ok(DeviceHolder::new(TrimTrackingDevice {
-                    inner: self.inner.snapshot()?,
-                    trim_count: self.trim_count.clone(),
-                    power_manager: self.power_manager.clone(),
-                }))
-            }
-            fn reopen(&self, read_only: bool) {
-                self.inner.reopen(read_only)
-            }
-        }
-
-        let pm = Arc::new(MockPowerManager::default());
-
-        // Start on battery.
-        pm.set_on_battery(true);
+        let trim_pause = AsyncPausePoint::default();
 
         let fake_device = FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE);
         let device = DeviceHolder::new(TrimTrackingDevice {
             inner: DeviceHolder::new(fake_device),
             trim_count: trim_count.clone(),
             power_manager: pm.clone(),
+            trim_pause: trim_pause.clone(),
         });
 
         let fs = FxFilesystemBuilder::new()
-            .power_manager(pm.clone())
-            .trim_config(Some((Duration::ZERO, Duration::from_millis(100))))
-            .trim_charger_wait(Duration::from_millis(10))
+            .power_manager(pm)
+            .trim_config(Some((TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL)))
+            .trim_charger_wait(TRIM_TEST_CHARGER_WAIT)
             .format(device)
             .await
             .expect("format failed");
 
-        // Initially on battery, so no trim should happen.
-        TestExecutor::advance_to(fasync::MonotonicInstant::after(
-            Duration::from_millis(500).into(),
-        ))
-        .await;
-        let _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        (fs, trim_count, trim_pause)
+    }
 
+    #[cfg(target_os = "fuchsia")]
+    async fn advance_by(duration: Duration) {
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::after(duration.into())).await;
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[test_case(true; "with_wake_lease")]
+    #[test_case(false; "without_wake_lease")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_trim_with_power_manager(grant_wake_lease: bool) {
+        let pm = Arc::new(MockPowerManager::new(grant_wake_lease));
+        // Start on battery.
+        pm.set_on_battery(true);
+        let (fs, trim_count, trim_pause) = setup_trim_test_fs(pm.clone()).await;
+
+        // Initially on battery, so no trim should happen even past `TRIM_TEST_INITIAL_DELAY`.
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY]);
+
+        advance_by(Duration::from_millis(500)).await;
         assert_eq!(trim_count.load(Ordering::SeqCst), 0);
 
-        // Make some things to trim.
-        {
-            let root_store = fs.root_store();
-            let root_directory =
-                Directory::open(&root_store, root_store.root_directory_object_id())
-                    .await
-                    .expect("open failed");
-            let mut transaction = fs
-                .root_store()
-                .new_transaction(
-                    lock_keys![LockKey::object(
-                        root_store.store_object_id(),
-                        root_directory.object_id()
-                    )],
-                    Options::default(),
-                )
-                .await
-                .expect("new_transaction failed");
-            let handle = root_directory
-                .create_child_file(&mut transaction, "test")
-                .await
-                .expect("create_child_file failed");
-            transaction.commit().await.expect("commit failed");
-            handle.allocate(0..4096).await.expect("allocate failed");
-            // Now delete it to make it trimmable.
-            let mut transaction = fs
-                .root_store()
-                .new_transaction(
-                    lock_keys![
-                        LockKey::object(root_store.store_object_id(), root_directory.object_id()),
-                        LockKey::object(root_store.store_object_id(), handle.object_id()),
-                    ],
-                    Options::default(),
-                )
-                .await
-                .expect("new_transaction failed");
-            replace_child(&mut transaction, None, (&root_directory, "test"))
-                .await
-                .expect("delete failed");
-            transaction.commit().await.expect("commit failed");
-            fs.root_store()
-                .tombstone_object(handle.object_id(), Options::default(), None)
-                .await
-                .expect("tombstone failed");
-        }
+        // Arm a pause point on the first extent so we can unplug mid-trim.
+        let (mut trim_paused, resume_trim) = trim_pause.arm();
 
         // Put on external power source.
         pm.set_on_battery(false);
 
-        // Trim should start after 10ms.
-        TestExecutor::advance_to(fasync::MonotonicInstant::after(Duration::from_millis(10).into()))
-            .await;
+        // Trim should start after `TRIM_TEST_CHARGER_WAIT` and pause inside the first extent.
+        advance_by(TRIM_TEST_CHARGER_WAIT).await;
 
-        let _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert_eq!(trim_paused.try_recv(), Ok(Some(())));
+        assert_eq!(trim_count.load(Ordering::SeqCst), 1);
+        if grant_wake_lease {
+            assert!(pm.is_lease_held());
+        }
+
+        // Unplug mid-trim: any held wake lease must be dropped immediately.
+        pm.set_on_battery(true);
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
+
+        // Release the in-flight trim extent. `do_trim` pauses before the next extent while on
+        // battery.
+        resume_trim.send(()).unwrap();
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        let count_while_paused = trim_count.load(Ordering::SeqCst);
+        assert_eq!(count_while_paused, 1);
+
+        advance_by(Duration::from_millis(500)).await;
+        assert_eq!(trim_count.load(Ordering::SeqCst), count_while_paused);
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
+
+        // Plug back in: trimming resumes and finishes the remaining extents, releases any held
+        // wake lease upon completion, and schedules the second cycle with `TRIM_TEST_INTERVAL`.
+        pm.set_on_battery(false);
+        advance_by(TRIM_TEST_CHARGER_WAIT).await;
+
+        let count_after_first_cycle = trim_count.load(Ordering::SeqCst);
+        assert!(count_after_first_cycle > count_while_paused);
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL]);
+
+        // Second cycle: verify `watch_power_source` waits for `TRIM_TEST_INTERVAL` before
+        // starting, then finishes and reschedules with `TRIM_TEST_INTERVAL`.
+        advance_by(TRIM_TEST_INTERVAL - Duration::from_millis(1)).await;
+        assert_eq!(trim_count.load(Ordering::SeqCst), count_after_first_cycle);
+
+        advance_by(Duration::from_millis(1) + TRIM_TEST_CHARGER_WAIT).await;
+
+        assert!(trim_count.load(Ordering::SeqCst) > count_after_first_cycle);
+        if grant_wake_lease {
+            assert!(!pm.is_lease_held());
+        }
+        assert_eq!(
+            pm.observed_delays(),
+            vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL, TRIM_TEST_INTERVAL]
+        );
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_trim_watcher_fallback_initial_disconnect() {
+        let pm = Arc::new(MockPowerManager::new(true));
+        pm.disconnect();
+        let (fs, trim_count, _trim_pause) = setup_trim_test_fs(pm.clone()).await;
+
+        // Before `TRIM_TEST_INITIAL_DELAY` elapses, no trim runs.
+        advance_by(TRIM_TEST_INITIAL_DELAY - Duration::from_millis(1)).await;
+        assert_eq!(trim_count.load(Ordering::SeqCst), 0);
+
+        // Once the disconnected watcher ends (`None`), `trim_task` unpauses, trims without a
+        // wake lease, and schedules the next cycle with `TRIM_TEST_INTERVAL`.
+        advance_by(Duration::from_millis(1) + TRIM_TEST_CHARGER_WAIT).await;
 
         assert!(trim_count.load(Ordering::SeqCst) > 0);
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL]);
 
-        // Reset trim count and take off charger.
-        trim_count.store(0, Ordering::SeqCst);
-        pm.set_on_battery(true);
+        fs.close().await.expect("close failed");
+    }
 
-        // Wait and ensure no more trims.
-        TestExecutor::advance_to(fasync::MonotonicInstant::after(
-            Duration::from_millis(500).into(),
-        ))
-        .await;
+    #[cfg(target_os = "fuchsia")]
+    #[test_case(false; "while_external")]
+    #[test_case(true; "while_paused_on_battery")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_trim_watcher_fallback_mid_trim_disconnect(pause_on_battery_first: bool) {
+        let pm = Arc::new(MockPowerManager::new(true));
+        let (fs, trim_count, trim_pause) = setup_trim_test_fs(pm.clone()).await;
 
-        let _ = TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        let (mut trim_paused, resume_trim) = trim_pause.arm();
+        advance_by(TRIM_TEST_INITIAL_DELAY + TRIM_TEST_CHARGER_WAIT).await;
 
-        assert_eq!(trim_count.load(Ordering::SeqCst), 0);
+        assert_eq!(trim_paused.try_recv(), Ok(Some(())));
+        assert_eq!(trim_count.load(Ordering::SeqCst), 1);
+        assert!(pm.is_lease_held());
+
+        if pause_on_battery_first {
+            // Pause on battery first, then verify a watcher disconnect unpauses and finishes trim.
+            pm.set_on_battery(true);
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+            assert!(!pm.is_lease_held());
+
+            resume_trim.send(()).unwrap();
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+            assert_eq!(trim_count.load(Ordering::SeqCst), 1);
+
+            pm.disconnect();
+            advance_by(TRIM_TEST_CHARGER_WAIT).await;
+        } else {
+            // Disconnecting mid-trim while holding a wake lease must drop the lease immediately
+            // and allow the remaining extents to complete unpaused.
+            pm.disconnect();
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+            assert!(!pm.is_lease_held());
+
+            resume_trim.send(()).unwrap();
+            let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        }
+
+        assert!(trim_count.load(Ordering::SeqCst) > 1);
+        assert_eq!(pm.observed_delays(), vec![TRIM_TEST_INITIAL_DELAY, TRIM_TEST_INTERVAL]);
 
         fs.close().await.expect("close failed");
     }
@@ -3045,13 +3306,13 @@ mod tests {
             .await
             .expect("format failed");
 
-        let max_extent_size = fs.device().size() as usize;
+        let max_extent_size = fs.device().size();
         const EXTENTS_PER_BATCH: usize = usize::MAX;
 
         // Hold onto trimmable extents to simulate an in-flight trim operation.
         let allocator = fs.allocator();
         let _trimmable_extents = allocator
-            .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH)
+            .take_for_trimming(0, max_extent_size, EXTENTS_PER_BATCH, u64::MAX)
             .await
             .expect("take_for_trimming failed");
 
@@ -3059,6 +3320,264 @@ mod tests {
         // should return FxfsError::AlreadyBound rather than panicking.
         let res = fs.do_trim(None).await;
         assert!(matches!(res, Err(e) if FxfsError::AlreadyBound.matches(&e)));
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_do_trim_batches_large_free_region() {
+        /// Wraps a small `FakeDevice` while reporting a larger virtual block count so tests can
+        /// exercise multi-batch, multi-MiB trims without allocating hundreds of MiB of RAM.
+        struct VirtualSizeTrimDevice {
+            inner: FakeDevice,
+            virtual_block_count: u64,
+            trimmed_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+            allocator: Arc<OnceLock<Arc<Allocator>>>,
+            peak_reserved_bytes: Arc<AtomicU64>,
+        }
+
+        #[async_trait::async_trait]
+        impl Device for VirtualSizeTrimDevice {
+            fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+                self.inner.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.virtual_block_count
+            }
+            async fn read_with_opts(
+                &self,
+                offset: u64,
+                buffer: MutableBufferRef<'_>,
+                opts: ReadOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.read_with_opts(offset, buffer, opts).await
+            }
+            async fn write_with_opts(
+                &self,
+                offset: u64,
+                buffer: BufferRef<'_>,
+                opts: WriteOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.write_with_opts(offset, buffer, opts).await
+            }
+            async fn trim(&self, range: Range<u64>) -> Result<(), anyhow::Error> {
+                if let Some(allocator) = self.allocator.get() {
+                    let reserved = allocator.trim_reserved_bytes();
+                    assert!(
+                        reserved > 0 && reserved <= TRIM_MAX_BATCH_BYTES,
+                        "trim_reserved_bytes {reserved} out of expected (0, {TRIM_MAX_BATCH_BYTES}]"
+                    );
+                    self.peak_reserved_bytes.fetch_max(reserved, Ordering::SeqCst);
+                }
+                let inner_size = self.inner.size();
+                if range.start < inner_size {
+                    let backed_end = std::cmp::min(range.end, inner_size);
+                    self.inner.trim(range.start..backed_end).await?;
+                }
+                self.trimmed_ranges.lock().push(range);
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), anyhow::Error> {
+                self.inner.close().await
+            }
+            async fn flush(&self) -> Result<(), anyhow::Error> {
+                self.inner.flush().await
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+            fn supports_trim(&self) -> bool {
+                true
+            }
+        }
+
+        const BLOCK_SIZE: u32 = 4096;
+        // 8 MiB backed storage for superblocks/journal/metadata, 160 MiB virtual device size so
+        // `do_trim` spans multiple `TRIM_MAX_BATCH_BYTES` (64 MiB) batches and
+        // `TRIM_MAX_EXTENT_SIZE` (4 MiB) extents.
+        const BACKED_BLOCKS: u64 = (8 * 1024 * 1024) / BLOCK_SIZE as u64;
+        const VIRTUAL_BLOCKS: u64 = (160 * 1024 * 1024) / BLOCK_SIZE as u64;
+        let trimmed_ranges = Arc::new(Mutex::new(Vec::new()));
+        let allocator_slot = Arc::new(OnceLock::new());
+        let peak_reserved_bytes = Arc::new(AtomicU64::new(0));
+        let device = DeviceHolder::new(VirtualSizeTrimDevice {
+            inner: FakeDevice::new(BACKED_BLOCKS, BLOCK_SIZE),
+            virtual_block_count: VIRTUAL_BLOCKS,
+            trimmed_ranges: trimmed_ranges.clone(),
+            allocator: allocator_slot.clone(),
+            peak_reserved_bytes: peak_reserved_bytes.clone(),
+        });
+
+        let fs = FxFilesystemBuilder::new()
+            .trim_config(None)
+            .format(device)
+            .await
+            .expect("format failed");
+        let _ = allocator_slot.set(fs.allocator());
+
+        let bytes_trimmed = fs.do_trim(None).await.expect("do_trim failed");
+        let ranges = trimmed_ranges.lock().clone();
+        assert!(!ranges.is_empty());
+
+        let mut total = 0u64;
+        let mut prev_end = 0u64;
+        let mut max_seen_extent = 0u64;
+        for range in &ranges {
+            assert!(range.start >= prev_end, "non-monotonic trim range: {range:?} < {prev_end}");
+            let len = range.length().expect("invalid range");
+            assert!(len > 0 && len <= TRIM_MAX_EXTENT_SIZE);
+            assert!(fs.block_size().is_aligned(range.start));
+            assert!(fs.block_size().is_aligned(len));
+            max_seen_extent = max_seen_extent.max(len);
+            total += len;
+            prev_end = range.end;
+        }
+        assert_eq!(bytes_trimmed, total);
+        assert_eq!(max_seen_extent, TRIM_MAX_EXTENT_SIZE);
+        assert_eq!(peak_reserved_bytes.load(Ordering::SeqCst), TRIM_MAX_BATCH_BYTES);
+        assert_eq!(fs.allocator().trim_reserved_bytes(), 0);
+        // With 4 MiB extents on a ~158 MiB free tail, trimming must take far fewer RPCs than the
+        // old 256 KiB cap (~630 RPCs) and span multiple 64 MiB batches.
+        assert!(ranges.len() <= 48, "expected coalesced large trim extents, got {}", ranges.len());
+        assert!(bytes_trimmed > 2 * TRIM_MAX_BATCH_BYTES);
+
+        // Verify live filesystem metadata within the backed 8 MiB region was untouched.
+        fsck(fs.clone()).await.expect("fsck failed after trim");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_do_trim_pauses_mid_batch_and_releases_reservation() {
+        struct PauseOnFirstTrimDevice {
+            inner: FakeDevice,
+            pauser: Arc<Pauser>,
+            trimmed_ranges: Arc<Mutex<Vec<Range<u64>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Device for PauseOnFirstTrimDevice {
+            fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+                self.inner.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            async fn read_with_opts(
+                &self,
+                offset: u64,
+                buffer: MutableBufferRef<'_>,
+                opts: ReadOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.read_with_opts(offset, buffer, opts).await
+            }
+            async fn write_with_opts(
+                &self,
+                offset: u64,
+                buffer: BufferRef<'_>,
+                opts: WriteOptions,
+            ) -> Result<(), anyhow::Error> {
+                self.inner.write_with_opts(offset, buffer, opts).await
+            }
+            async fn trim(&self, range: Range<u64>) -> Result<(), anyhow::Error> {
+                self.inner.trim(range.clone()).await?;
+                let mut trimmed = self.trimmed_ranges.lock();
+                trimmed.push(range);
+                if trimmed.len() == 1 {
+                    self.pauser.set_pause(true);
+                }
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), anyhow::Error> {
+                self.inner.close().await
+            }
+            async fn flush(&self) -> Result<(), anyhow::Error> {
+                self.inner.flush().await
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+            fn supports_trim(&self) -> bool {
+                true
+            }
+        }
+
+        let pauser = Arc::new(Pauser::new(Duration::ZERO));
+        pauser.set_pause(false);
+        let trimmed_ranges = Arc::new(Mutex::new(Vec::new()));
+        let device = DeviceHolder::new(PauseOnFirstTrimDevice {
+            inner: FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE),
+            pauser: pauser.clone(),
+            trimmed_ranges: trimmed_ranges.clone(),
+        });
+        let fs = FxFilesystemBuilder::new()
+            .trim_config(None)
+            .format(device)
+            .await
+            .expect("format failed");
+
+        // Create multiple non-adjacent free extents so a single batch contains multiple extents.
+        let bs = fs.block_size().get();
+        let allocator = fs.allocator();
+        let allocated_range = {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let r = allocator
+                .allocate(&mut txn, fs.root_store().store_object_id(), 16 * bs)
+                .await
+                .expect("allocate failed");
+            txn.commit().await.expect("commit failed");
+            r
+        };
+        {
+            let mut txn = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            for i in (0..16).step_by(2) {
+                let start = allocated_range.start + i * bs;
+                allocator
+                    .deallocate(&mut txn, fs.root_store().store_object_id(), start..start + bs)
+                    .await
+                    .expect("deallocate failed");
+            }
+            txn.commit().await.expect("commit failed");
+        }
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        let mut trim_fut = pin!(fs.do_trim(Some(&pauser)));
+        assert!(poll!(trim_fut.as_mut()).is_pending());
+
+        // Switching to battery during the first extent must stop before the second extent and drop
+        // `TrimmableExtents` so no space remains reserved while paused.
+        let first_range = {
+            let trimmed = trimmed_ranges.lock();
+            assert_eq!(trimmed.len(), 1);
+            trimmed[0].clone()
+        };
+        assert_eq!(allocator.trim_reserved_bytes(), 0);
+
+        // Resuming must continue from `first_range.end` without re-trimming `first_range`.
+        pauser.set_pause(false);
+        let bytes_trimmed = trim_fut.await.expect("do_trim failed");
+        let ranges = trimmed_ranges.lock().clone();
+        assert!(ranges.len() > 1);
+        assert_eq!(ranges[0], first_range);
+        assert!(ranges[1].start >= first_range.end);
+        let total: u64 = ranges.iter().map(|r| r.length().unwrap()).sum();
+        assert_eq!(bytes_trimmed, total);
+        assert_eq!(allocator.trim_reserved_bytes(), 0);
 
         fs.close().await.expect("close failed");
     }

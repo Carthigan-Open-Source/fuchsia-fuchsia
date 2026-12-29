@@ -8,8 +8,6 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Skipped by bazel2gn because BUILD.gn defines component_id_index with install_host_tools.
-# @bazel2gn:skip
 rustc_binary(
     name = "component_id_index",
     srcs = ["src/main.rs"],

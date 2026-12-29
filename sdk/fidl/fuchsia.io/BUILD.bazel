@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/vx:fidl_curry_library.bzl", "fidl_curry_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -28,5 +29,19 @@ fidl_library(
     deps = [
         "//sdk/fidl/fuchsia.unknown",
         "//zircon/vdso/zx",
+    ],
+)
+
+fidl_curry_library(
+    name = "fuchsia_io",
+    extra_types = ["fuchsia.io/DirentType"],
+    facets = [
+        "server",
+        "async_client",
+    ],
+    protocols = [
+        "fuchsia.io/Directory",
+        "fuchsia.io/File",
+        "fuchsia.io/Node",
     ],
 )

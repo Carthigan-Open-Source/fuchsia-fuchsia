@@ -197,7 +197,7 @@ async fn test_overlay(overlay_enabled: bool) {
         entries.sort();
         if overlay_enabled && partition_info.name.as_deref() == Some("super_and_userdata") {
             // Ensure that the original partition information can be queried
-            assert_eq!(entries, vec!["mapper", "overlay", "volume"]);
+            assert_eq!(entries, vec!["mapper", "overlay", "read_only_volume", "volume"]);
             let overlay = fuchsia_component::client::connect_to_named_protocol_at_dir_root::<
                 fpartitions::OverlayPartitionMarker,
             >(&dir, "overlay")
@@ -242,7 +242,7 @@ async fn test_overlay(overlay_enabled: bool) {
                 .expect("read failed");
             assert_eq!(b"userdata", &buf[..8]);
         } else {
-            assert_eq!(entries, vec!["mapper", "partition", "volume"]);
+            assert_eq!(entries, vec!["mapper", "partition", "read_only_volume", "volume"]);
         }
         found_partitions.push(partition_info);
     }
@@ -717,6 +717,7 @@ async fn test_merged_partition_io_mapping() {
         .map(|entry| entry.name)
         .collect::<Vec<_>>();
     let mut merged = None;
+    let mut merged_ro = None;
     for partition in partitions {
         let volume = fuchsia_component::client::connect_to_named_protocol_at_dir_root::<
             fblock::BlockMarker,
@@ -727,11 +728,20 @@ async fn test_merged_partition_io_mapping() {
             assert!(metadata.start_block_offset.is_none());
             assert!(metadata.flags.is_none());
             merged = Some(volume);
+            merged_ro = Some(
+                fuchsia_component::client::connect_to_named_protocol_at_dir_root::<
+                    fblock::BlockMarker,
+                >(
+                    &partition_service_dir, &format!("{}/read_only_volume", partition)
+                )
+                .unwrap(),
+            );
             break;
         }
     }
 
     let volume = merged.unwrap();
+    let ro_volume = merged_ro.unwrap();
     let block_client = RemoteBlockClient::new(volume).await.unwrap();
 
     // Write different patterns to the logical chunks:
@@ -750,5 +760,44 @@ async fn test_merged_partition_io_mapping() {
     let mut buf2 = vec![0u8; 50 * BLOCK_SIZE as usize];
     vmo_clone.read(&mut buf2, 250 * BLOCK_SIZE as u64).unwrap();
     assert_eq!(&buf2[..], &write_data[100 * BLOCK_SIZE as usize..]);
+
+    // Verify reading across both discontiguous extents via read_only_volume succeeds and writes,
+    // trims, and out-of-bounds reads fail as expected.
+    let ro_info = ro_volume.get_info().await.unwrap().unwrap();
+    assert!(ro_info.flags.contains(fblock::DeviceFlag::READONLY));
+    assert_eq!(ro_info.block_count, 150);
+    let ro_client = RemoteBlockClient::new(ro_volume).await.unwrap();
+    let mut ro_read = vec![0u8; 150 * BLOCK_SIZE as usize];
+    ro_client
+        .read_at(MutableBufferSlice::Memory(&mut ro_read[..]), 0)
+        .await
+        .expect("read_only_volume read across discontiguous extents failed");
+    assert_eq!(ro_read, write_data);
+
+    let mut oob_one = vec![0u8; BLOCK_SIZE as usize];
+    assert_eq!(
+        ro_client
+            .read_at(MutableBufferSlice::Memory(&mut oob_one[..]), 150 * BLOCK_SIZE as u64)
+            .await,
+        Err(zx::Status::OUT_OF_RANGE)
+    );
+    let mut oob_straddle = vec![0u8; 2 * BLOCK_SIZE as usize];
+    assert_eq!(
+        ro_client
+            .read_at(MutableBufferSlice::Memory(&mut oob_straddle[..]), 149 * BLOCK_SIZE as u64)
+            .await,
+        Err(zx::Status::OUT_OF_RANGE)
+    );
+
+    let err = ro_client
+        .write_at(BufferSlice::Memory(&vec![0xcc; BLOCK_SIZE as usize]), 0)
+        .await
+        .expect_err("write to read_only_volume must fail");
+    assert_eq!(err, zx::Status::ACCESS_DENIED);
+    assert_eq!(ro_client.trim(0..BLOCK_SIZE as u64).await, Err(zx::Status::ACCESS_DENIED));
+
+    let mut verify_buf = vec![0u8; BLOCK_SIZE as usize];
+    vmo_clone.read(&mut verify_buf, 50 * BLOCK_SIZE as u64).unwrap();
+    assert_eq!(&verify_buf[..], &write_data[0..BLOCK_SIZE as usize]);
     gpt.shutdown().await.unwrap();
 }

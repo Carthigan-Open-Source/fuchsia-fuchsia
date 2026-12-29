@@ -3,8 +3,9 @@
 # found in the LICENSE file.
 
 import unittest
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence
+from typing import Any
 
 from dataclasses_json_lite import config, dataclass_json
 
@@ -15,8 +16,8 @@ class DataclassesJsonLite(unittest.TestCase):
         @dataclass
         class MyClass:
             number: int
-            numbers: List[int]
-            maybe_number: Optional[int] = None
+            numbers: list[int]
+            maybe_number: int | None = None
             maybe_number2: int | None = None
 
         self.assertEqual(
@@ -49,7 +50,7 @@ class DataclassesJsonLite(unittest.TestCase):
         @dataclass
         class MyClass:
             number: int = field(metadata=config(field_name="n"))
-            numbers: List[int] = field(metadata=config(field_name="ns"))
+            numbers: list[int] = field(metadata=config(field_name="ns"))
             numbers2: Sequence[int] = field(metadata=config(field_name="ns2"))
 
         self.assertEqual(
@@ -69,7 +70,7 @@ class DataclassesJsonLite(unittest.TestCase):
         @dataclass
         class MyClass:
             member: UserClass
-            members: List[List[UserClass]]
+            members: list[list[UserClass]]
 
         self.assertEqual(
             MyClass(
@@ -92,7 +93,7 @@ class DataclassesJsonLite(unittest.TestCase):
             name: str
             age: int
 
-        def decoder(json_data: List[Any]) -> UserClass:
+        def decoder(json_data: list[Any]) -> UserClass:
             return UserClass(*json_data)
 
         @dataclass_json()

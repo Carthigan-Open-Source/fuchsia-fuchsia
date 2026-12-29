@@ -5,11 +5,13 @@
 use crate::fuse_attr::{create_dir_attr, create_file_attr, create_symlink_attr};
 use crate::fuse_errors::FxfsResult;
 use event_listener::{Event, Listener as _};
+use fuchsia_sync::Mutex;
 use fuse3::raw::prelude::*;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{FxFilesystem, OpenFxFilesystem};
 use fxfs::log::info;
 use fxfs::object_handle::ObjectProperties;
+use fxfs::object_store::transaction::{LockKey, lock_keys};
 use fxfs::object_store::volume::root_volume;
 use fxfs::object_store::{
     DataObjectHandle, Directory, HandleOptions, NewChildStoreOptions, ObjectDescriptor, ObjectKey,
@@ -17,7 +19,7 @@ use fxfs::object_store::{
 };
 use fxfs_crypto::Crypt;
 use rustc_hash::FxHashMap as HashMap;
-use std::ffi::OsStr;
+use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::process;
@@ -25,7 +27,6 @@ use std::sync::{Arc, OnceLock};
 use storage_device::DeviceHolder;
 use storage_device::fake_device::FakeDevice;
 use storage_device::file_backed_device::FileBackedDevice;
-use tokio::sync::RwLock;
 
 const DEFAULT_DEVICE_BLOCK_SIZE: u32 = 512;
 const DEFAULT_DEVICE_SIZE: u64 = 1024u64.pow(4);
@@ -56,13 +57,42 @@ extern "C" fn handle_sigterm(_signal: i32) {
     CLOSE_EVENT.get().unwrap().notify(usize::MAX);
 }
 
+enum OpenObject {
+    File(Arc<DataObjectHandle<ObjectStore>>),
+    Directory(Arc<Directory<ObjectStore>>),
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedObjectKind {
+    File,
+    Directory,
+}
+
+impl OpenObject {
+    fn check_kind(&self, expected: ExpectedObjectKind) -> FxfsResult<()> {
+        match (self, expected) {
+            (OpenObject::File(_), ExpectedObjectKind::File)
+            | (OpenObject::Directory(_), ExpectedObjectKind::Directory) => Ok(()),
+            (OpenObject::Directory(_), ExpectedObjectKind::File) => Err(FxfsError::NotFile.into()),
+            (OpenObject::File(_), ExpectedObjectKind::Directory) => Err(FxfsError::NotDir.into()),
+        }
+    }
+}
+
+struct CachedObject {
+    object: OpenObject,
+    open_count: u32,
+    to_be_purged: bool,
+}
+
 pub struct FuseFs {
     pub fs: OpenFxFilesystem,
     pub default_store: Arc<ObjectStore>,
     pub mount_path: String,
-    // Each entry in object_handle_cache stores an object_handle and a counter that is incremented
-    // on its open/create and decremented on its release.
-    pub object_handle_cache: Arc<RwLock<HashMap<u64, (Arc<DataObjectHandle<ObjectStore>>, u32)>>>,
+    // Each entry in object_handle_cache stores an open file or directory handle, a counter that is
+    // incremented on open/create/opendir and decremented on release/releasedir, and whether the
+    // object was unlinked/replaced while open and must be tombstoned on final release.
+    object_handle_cache: Mutex<HashMap<u64, CachedObject>>,
 }
 
 impl FuseFs {
@@ -131,12 +161,7 @@ impl FuseFs {
             .await
             .expect("failed to open default store");
 
-        Self {
-            fs,
-            default_store,
-            mount_path,
-            object_handle_cache: Arc::new(RwLock::new(HashMap::default())),
-        }
+        Self { fs, default_store, mount_path, object_handle_cache: Mutex::new(HashMap::default()) }
     }
 
     /// Open an existing FxFilesystem using given device and cryption
@@ -155,12 +180,7 @@ impl FuseFs {
             .await
             .expect("failed to open default store");
 
-        Self {
-            fs,
-            default_store,
-            mount_path,
-            object_handle_cache: Arc::new(RwLock::new(HashMap::default())),
-        }
+        Self { fs, default_store, mount_path, object_handle_cache: Mutex::new(HashMap::default()) }
     }
 
     /// Listen to the signals to gracefully close the filesystem.
@@ -201,9 +221,54 @@ impl FuseFs {
         Directory::open(&self.default_store, self.default_store.root_directory_object_id()).await
     }
 
+    /// Return true if `object_id` has an active tombstone graveyard entry (`ObjectValue::Some`,
+    /// distinct from legacy `ObjectValue::Trim` entries).
+    pub async fn is_in_graveyard(&self, object_id: u64) -> FxfsResult<bool> {
+        Ok(matches!(self.default_store.graveyard_entry(object_id).await?, Some(ObjectValue::Some)))
+    }
+
     /// Open the directory with specified object id.
-    pub async fn open_dir(&self, object_id: u64) -> FxfsResult<Directory<ObjectStore>> {
-        Directory::open(&self.default_store, object_id).await
+    pub async fn open_dir(&self, object_id: u64) -> FxfsResult<Arc<Directory<ObjectStore>>> {
+        if let Some(entry) = self.object_handle_cache.lock().get(&object_id) {
+            return match &entry.object {
+                OpenObject::Directory(dir) => Ok(dir.clone()),
+                OpenObject::File(_) => Err(FxfsError::NotDir.into()),
+            };
+        }
+        if self.is_in_graveyard(object_id).await? {
+            return Err(FxfsError::NotFound.into());
+        }
+        Ok(Arc::new(Directory::open(&self.default_store, object_id).await?))
+    }
+
+    /// Insert a newly created open file handle into the cache with open count 1.
+    pub fn insert_open_file(&self, object_id: u64, handle: Arc<DataObjectHandle<ObjectStore>>) {
+        let prev = self.object_handle_cache.lock().insert(
+            object_id,
+            CachedObject { object: OpenObject::File(handle), open_count: 1, to_be_purged: false },
+        );
+        assert!(prev.is_none(), "newly created object {} already in cache", object_id);
+    }
+
+    /// Mark `object_id` to be purged on final release if it is currently open.
+    /// Return `Some(object_id)` if the object has no open handles and should be tombstoned now,
+    /// or `None` if tombstoning is deferred until the last open handle is released.
+    pub fn mark_to_be_purged(&self, object_id: u64) -> Option<u64> {
+        let mut cache = self.object_handle_cache.lock();
+        if let Some(entry) = cache.get_mut(&object_id) {
+            entry.to_be_purged = true;
+            if let OpenObject::Directory(dir) = &entry.object {
+                dir.set_deleted();
+            }
+            None
+        } else {
+            Some(object_id)
+        }
+    }
+
+    /// Return true if `object_id` is open and pending purge on final release.
+    pub fn is_to_be_purged(&self, object_id: u64) -> bool {
+        self.object_handle_cache.lock().get(&object_id).is_some_and(|entry| entry.to_be_purged)
     }
 
     /// Get the handle of an object with specified id.
@@ -211,18 +276,23 @@ impl FuseFs {
         &self,
         object_id: u64,
     ) -> FxfsResult<Arc<DataObjectHandle<ObjectStore>>> {
-        {
-            // Check in the cache if the handle of requested object exists.
-            // Functions that have a matching create/open call should have the object handle in cache.
-            if let Some((object_handle, 0)) = self.object_handle_cache.read().await.get(&object_id)
-            {
-                info!("Cache hit for handle of object {}", object_id);
-                return Ok(object_handle.clone());
-            }
+        // Check in the cache if the handle of requested object exists.
+        // Functions that have a matching create/open call should have the object handle in cache.
+        if let Some(entry) = self.object_handle_cache.lock().get(&object_id) {
+            return match &entry.object {
+                OpenObject::File(object_handle) => {
+                    info!("Cache hit for handle of object {}", object_id);
+                    Ok(object_handle.clone())
+                }
+                OpenObject::Directory(_) => Err(FxfsError::NotFile.into()),
+            };
         }
 
-        // If object handle is not in cache, then it is called by functions that do not have a matching
-        // create/open call. Hence do not store the handle in cache.
+        // If object handle is not in cache, then it is called by functions that do not have a
+        // matching create/open call. Hence do not store the handle in cache.
+        if self.is_in_graveyard(object_id).await? {
+            return Err(FxfsError::NotFound.into());
+        }
         let handle = Arc::new(
             ObjectStore::open_object(&self.default_store, object_id, HandleOptions::default())
                 .await?,
@@ -231,46 +301,111 @@ impl FuseFs {
         Ok(handle)
     }
 
-    /// Load the handle of an object with specified id into cache.
-    /// Increase the cache counter by 1 if the handle is already in cache.
-    pub async fn load_object_handle(
+    fn try_increment_cached_object(
         &self,
         object_id: u64,
-    ) -> FxfsResult<Arc<DataObjectHandle<ObjectStore>>> {
-        let mut object_handle_cache = self.object_handle_cache.write().await;
-
-        if let Some((handle, counter)) = object_handle_cache.get_mut(&object_id) {
-            *counter += 1;
-            Ok(handle.clone())
+        expected: ExpectedObjectKind,
+    ) -> FxfsResult<bool> {
+        let mut cache = self.object_handle_cache.lock();
+        if let Some(entry) = cache.get_mut(&object_id) {
+            entry.object.check_kind(expected)?;
+            entry.open_count += 1;
+            Ok(true)
         } else {
-            let handle = Arc::new(
-                ObjectStore::open_object(&self.default_store, object_id, HandleOptions::default())
-                    .await?,
-            );
-
-            object_handle_cache.insert(object_id, (handle.clone(), 1));
-
-            Ok(handle)
+            Ok(false)
         }
     }
 
-    /// Reduce the counter of object handle with specified id in cache by 1.
-    /// Remove the object from cache if the counter reaches 0.
-    pub async fn release_object_handle(&self, object_id: u64) {
-        let mut object_handle_cache = self.object_handle_cache.write().await;
-
-        if let Some((_, counter)) = object_handle_cache.get_mut(&object_id) {
-            if *counter == 1 {
-                object_handle_cache.remove(&object_id);
-            } else {
-                *counter -= 1;
-            }
-        } else {
-            panic!(
-                "release does not have a matching open/create: {} not found in cache.",
-                object_id
-            );
+    async fn load_open_object(
+        &self,
+        object_id: u64,
+        expected: ExpectedObjectKind,
+    ) -> FxfsResult<()> {
+        if self.try_increment_cached_object(object_id, expected)? {
+            return Ok(());
         }
+
+        // Serialize against concurrent unlink/rmdir/rename commits and tombstoning for this object.
+        let _guard = self
+            .fs
+            .lock_manager()
+            .read_lock(lock_keys![LockKey::object(self.default_store.store_object_id(), object_id)])
+            .await;
+
+        if self.try_increment_cached_object(object_id, expected)? {
+            return Ok(());
+        }
+
+        if self.is_in_graveyard(object_id).await? {
+            return Err(FxfsError::NotFound.into());
+        }
+
+        let opened = match expected {
+            ExpectedObjectKind::File => OpenObject::File(Arc::new(
+                ObjectStore::open_object(&self.default_store, object_id, HandleOptions::default())
+                    .await?,
+            )),
+            ExpectedObjectKind::Directory => OpenObject::Directory(Arc::new(
+                Directory::open(&self.default_store, object_id).await?,
+            )),
+        };
+
+        let mut cache = self.object_handle_cache.lock();
+        match cache.entry(object_id) {
+            Entry::Occupied(mut occupied) => {
+                occupied.get().object.check_kind(expected)?;
+                occupied.get_mut().open_count += 1;
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(CachedObject { object: opened, open_count: 1, to_be_purged: false });
+            }
+        }
+        Ok(())
+    }
+
+    /// Load the handle of an object with specified id into cache.
+    /// Increase the cache counter by 1 if the handle is already in cache.
+    pub async fn load_object_handle(&self, object_id: u64) -> FxfsResult<()> {
+        self.load_open_object(object_id, ExpectedObjectKind::File).await
+    }
+
+    /// Load the handle of a directory with specified id into cache.
+    /// Increase the cache counter by 1 if the handle is already in cache.
+    pub async fn load_dir_handle(&self, object_id: u64) -> FxfsResult<()> {
+        self.load_open_object(object_id, ExpectedObjectKind::Directory).await
+    }
+
+    /// Reduce the counter of object handle with specified id in cache by 1.
+    /// Remove the object from cache and tombstone it if marked to be purged once the counter
+    /// reaches 0.
+    pub async fn release_object_handle(&self, object_id: u64) -> FxfsResult<()> {
+        let removed = {
+            let mut cache = self.object_handle_cache.lock();
+            if let Some(entry) = cache.get_mut(&object_id) {
+                if entry.open_count == 1 {
+                    cache.remove(&object_id)
+                } else {
+                    entry.open_count -= 1;
+                    None
+                }
+            } else {
+                panic!(
+                    "release does not have a matching open/create: {} not found in cache.",
+                    object_id
+                );
+            }
+        };
+
+        if let Some(entry) = removed {
+            let to_be_purged = entry.to_be_purged;
+            drop(entry);
+            if to_be_purged {
+                self.fs
+                    .tombstone_object(self.default_store.store_object_id(), object_id, None)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Get the properties of an object with specified id.
@@ -292,12 +427,16 @@ impl FuseFs {
 
     /// Get the type of an object with specified id.
     pub async fn get_object_type(&self, object_id: u64) -> FxfsResult<ObjectDescriptor> {
-        {
-            // If the requested object exists in the handle cache, then it must be a file.
-            if self.object_handle_cache.clone().read().await.contains_key(&object_id) {
-                info!("Cache hit for handle of object {}", object_id);
-                return Ok(ObjectDescriptor::File);
-            }
+        if let Some(entry) = self.object_handle_cache.lock().get(&object_id) {
+            info!("Cache hit for handle of object {}", object_id);
+            return Ok(match entry.object {
+                OpenObject::File(_) => ObjectDescriptor::File,
+                OpenObject::Directory(_) => ObjectDescriptor::Directory,
+            });
+        }
+
+        if self.is_in_graveyard(object_id).await? {
+            return Err(FxfsError::NotFound.into());
         }
 
         self.default_store
@@ -331,16 +470,24 @@ impl FuseFs {
                     properties.data_attribute_size,
                     properties.creation_time,
                     properties.modification_time,
+                    properties.refs as u32,
                 ))
             }
             ObjectDescriptor::File => {
                 let properties = self.get_object_properties(object_id, object_type.clone()).await?;
+                // Objects in the graveyard keep a single on-disk ref, so report 0 links while
+                // unlinked open handles remain.
+                let nlink = if self.is_to_be_purged(object_id) && properties.refs == 1 {
+                    0
+                } else {
+                    properties.refs as u32
+                };
                 Ok(create_file_attr(
                     object_id,
                     properties.data_attribute_size,
                     properties.creation_time,
                     properties.modification_time,
-                    properties.refs as u32,
+                    nlink,
                 ))
             }
             // Volume attributes are treated as directory attributes.
@@ -351,23 +498,13 @@ impl FuseFs {
                     properties.data_attribute_size,
                     properties.creation_time,
                     properties.modification_time,
+                    properties.refs as u32,
                 ))
             }
             ObjectDescriptor::Symlink => {
                 Ok(create_symlink_attr(object_id, Timestamp::now(), Timestamp::now()))
             }
         }
-    }
-}
-
-pub trait FuseStrParser {
-    fn osstr_to_str(&self) -> FxfsResult<&str>;
-}
-
-impl FuseStrParser for OsStr {
-    /// Convert from OsStr to str.
-    fn osstr_to_str(&self) -> FxfsResult<&str> {
-        if let Some(s) = self.to_str() { Ok(s) } else { Err(FxfsError::InvalidArgs.into()) }
     }
 }
 
@@ -401,24 +538,24 @@ mod tests {
         fs.load_object_handle(object_id).await.expect("load_object_handle failed");
         fs.load_object_handle(object_id).await.expect("load_object_handle failed");
         {
-            let cache = fs.object_handle_cache.read().await;
+            let cache = fs.object_handle_cache.lock();
             let handle = cache.get(&object_id);
             assert!(handle.is_some());
-            assert_eq!(handle.unwrap().1, 3);
+            assert_eq!(handle.unwrap().open_count, 3);
         }
 
-        fs.release_object_handle(object_id).await;
-        fs.release_object_handle(object_id).await;
+        fs.release_object_handle(object_id).await.expect("release_object_handle failed");
+        fs.release_object_handle(object_id).await.expect("release_object_handle failed");
         {
-            let cache = fs.object_handle_cache.read().await;
+            let cache = fs.object_handle_cache.lock();
             let handle = cache.get(&object_id);
             assert!(handle.is_some());
-            assert_eq!(handle.unwrap().1, 1);
+            assert_eq!(handle.unwrap().open_count, 1);
         }
 
-        fs.release_object_handle(object_id).await;
+        fs.release_object_handle(object_id).await.expect("release_object_handle failed");
         {
-            let cache = fs.object_handle_cache.read().await;
+            let cache = fs.object_handle_cache.lock();
             let handle = cache.get(&object_id);
             assert!(handle.is_none());
         }

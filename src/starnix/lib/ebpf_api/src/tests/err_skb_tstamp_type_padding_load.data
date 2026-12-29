@@ -1,0 +1,8 @@
+# Verify that a 32-bit load of `skb->tstamp_type` is rejected: the field is one byte and
+# is followed by 3 bytes of padding.
+-- asm
+ldxw %r0, [%r1+180]
+mov %r0, 0
+exit
+-- error
+at PC 0: no struct field at this offset

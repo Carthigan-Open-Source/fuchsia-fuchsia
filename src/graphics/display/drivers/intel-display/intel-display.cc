@@ -790,6 +790,7 @@ display::EngineInfo Controller::CompleteCoordinatorConnection() {
       .max_layer_count = 8,
       .max_connected_display_count = 1,
       .is_capture_supported = false,
+      .is_split_vsync_supported = false,
   });
 }
 

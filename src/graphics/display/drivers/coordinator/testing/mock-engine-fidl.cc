@@ -29,6 +29,7 @@ struct MockEngineFidl::Expectation {
   StartCaptureChecker start_capture_checker;
   ReleaseCaptureChecker release_capture_checker;
   NotifyExpectedPresentChecker notify_expected_present_checker;
+  SetVsyncEnabledChecker set_vsync_enabled_checker;
 };
 
 MockEngineFidl::MockEngineFidl() = default;
@@ -112,6 +113,11 @@ void MockEngineFidl::ExpectReleaseCapture(ReleaseCaptureChecker checker) {
 void MockEngineFidl::ExpectNotifyExpectedPresent(NotifyExpectedPresentChecker checker) {
   std::lock_guard<std::mutex> lock(mutex_);
   expectations_.push_back({.notify_expected_present_checker = std::move(checker)});
+}
+
+void MockEngineFidl::ExpectSetVsyncEnabled(SetVsyncEnabledChecker checker) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  expectations_.push_back({.set_vsync_enabled_checker = std::move(checker)});
 }
 
 void MockEngineFidl::CheckAllCallsReplayed() {
@@ -312,6 +318,19 @@ void MockEngineFidl::NotifyExpectedPresent(
   ZX_ASSERT_MSG(call_expectation.notify_expected_present_checker != nullptr,
                 "Received call type does not match expected call type");
   call_expectation.notify_expected_present_checker(request, arena);
+}
+
+void MockEngineFidl::SetVsyncEnabled(
+    fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request, fdf::Arena& arena,
+    SetVsyncEnabledCompleter::Sync& completer) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ZX_ASSERT_MSG(call_index_ < expectations_.size(), "All expected calls were already received");
+  Expectation& call_expectation = expectations_[call_index_];
+  ++call_index_;
+
+  ZX_ASSERT_MSG(call_expectation.set_vsync_enabled_checker != nullptr,
+                "Received call type does not match expected call type");
+  call_expectation.set_vsync_enabled_checker(request, arena);
 }
 
 void MockEngineFidl::handle_unknown_method(

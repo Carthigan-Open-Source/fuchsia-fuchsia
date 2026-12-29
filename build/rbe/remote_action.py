@@ -31,7 +31,6 @@ from pathlib import Path, PurePosixPath
 from typing import (
     AbstractSet,
     Any,
-    Optional,
     TypeAlias,
 )
 
@@ -484,7 +483,7 @@ class ReproxyLogEntry(object):
         build_id: str,
         casfs_virtualize: bool,
         fallback_downloader: DownloaderCallback | None = None,
-    ) -> Optional[DownloadStubInfo]:
+    ) -> DownloadStubInfo | None:
         type = "file"
         if path in self.output_file_digests:
             digest = self.output_file_digests[path]

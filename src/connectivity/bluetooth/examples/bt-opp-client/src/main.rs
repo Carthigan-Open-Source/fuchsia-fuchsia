@@ -8,7 +8,7 @@ use bt_obex::header::{Header, HeaderSet};
 use bt_obex::profile::{connect_to_obex_service, parse_obex_search_result};
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::{Attribute, ProtocolDescriptor};
-use fuchsia_bluetooth::types::PeerId;
+use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_component::client::connect_to_protocol;
 use futures::stream::StreamExt;
 use log::{info, warn};
@@ -18,7 +18,7 @@ use profile_client::{ProfileClient, ProfileEvent};
 // TODO(https://fxbug.dev/42083292): Replace this with a well-formatted OPP type.
 const EXAMPLE_DATA: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
-async fn write_example_data(id: PeerId, mut client: ObexClient) -> Result<(), Error> {
+async fn write_example_data(id: PeerId, mut client: ObexClient<Channel>) -> Result<(), Error> {
     // An OPP client write requires sending Connect, Put, Disconnect.
     info!(id:%; "Attempting to initiate OBEX session");
     let input = HeaderSet::from_header(Header::Description("example OPP client service".into()));

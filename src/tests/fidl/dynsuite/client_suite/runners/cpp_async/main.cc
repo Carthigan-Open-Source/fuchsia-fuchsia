@@ -348,11 +348,8 @@ class RunnerServer : public fidl::Server<fidl_clientsuite::Runner> {
       // C++ async bindings hit ZX_DEBUG_ASSERT(failure.status() != ZX_OK) in
       // IncomingHeaderAndMessage when delivering a ZX_OK epitaph to a two-way call.
       case fidl_clientsuite::Test::kReceiveEpitaphDuringTwoWayCallOk:
-      // C++ IncomingHeaderAndMessage only validates epitaph txid == 0 and magic number; it does
-      // not validate byte length (24), 0 handles, zero padding, or the V2 at-rest flag.
-      case fidl_clientsuite::Test::kReceiveEpitaphTooShort:
-      case fidl_clientsuite::Test::kReceiveEpitaphExtraBytes:
-      case fidl_clientsuite::Test::kReceiveEpitaphWithHandle:
+      // C++ IncomingHeaderAndMessage validates epitaph txid == 0, magic number, byte length (24),
+      // and 0 handles, but does not validate zero padding or the V2 at-rest flag.
       case fidl_clientsuite::Test::kReceiveEpitaphNonZeroPadding:
       case fidl_clientsuite::Test::kReceiveEpitaphV1:
         completer.Reply(false);

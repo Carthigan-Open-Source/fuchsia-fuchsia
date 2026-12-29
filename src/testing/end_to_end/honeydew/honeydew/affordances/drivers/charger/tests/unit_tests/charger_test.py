@@ -366,7 +366,7 @@ class ChargerTests(unittest.IsolatedAsyncioTestCase):
         mock_proxy.get_spec.side_effect = fcp.ZxStatus(
             fcp.ZxStatus.ZX_ERR_PEER_CLOSED
         )
-        with self.assertRaises(charger_errors.HoneydewChargerError):
+        with self.assertRaises(charger_errors.ChargerError):
             await self.charger_obj.get_spec()
 
     async def test_get_status_success_and_errors(self) -> None:
@@ -399,7 +399,7 @@ class ChargerTests(unittest.IsolatedAsyncioTestCase):
         mock_proxy.get_status.side_effect = fcp.FcTransportStatus(
             fcp.FcTransportStatus.FC_ERR_TRANSPORT
         )
-        with self.assertRaises(charger_errors.HoneydewChargerError):
+        with self.assertRaises(charger_errors.ChargerError):
             await self.charger_obj.get_status()
 
     async def test_configure_watch_and_watch(self) -> None:
@@ -457,7 +457,7 @@ class ChargerTests(unittest.IsolatedAsyncioTestCase):
         mock_proxy.watch.side_effect = fcp.ZxStatus(
             fcp.ZxStatus.ZX_ERR_TIMED_OUT
         )
-        with self.assertRaises(charger_errors.HoneydewChargerError):
+        with self.assertRaises(charger_errors.ChargerError):
             await self.charger_obj.watch()
 
         mock_proxy.configure_watch.return_value = _fidl_err(
@@ -469,7 +469,7 @@ class ChargerTests(unittest.IsolatedAsyncioTestCase):
         mock_proxy.configure_watch.side_effect = fcp.FcTransportStatus(
             fcp.FcTransportStatus.FC_ERR_TRANSPORT
         )
-        with self.assertRaises(charger_errors.HoneydewChargerError):
+        with self.assertRaises(charger_errors.ChargerError):
             await self.charger_obj.configure_watch()
 
     async def test_is_debug_supported(self) -> None:
@@ -593,5 +593,5 @@ class ChargerTests(unittest.IsolatedAsyncioTestCase):
         mock_debug_proxy.clear_control.side_effect = fcp.ZxStatus(
             fcp.ZxStatus.ZX_ERR_IO
         )
-        with self.assertRaises(charger_errors.HoneydewChargerError):
+        with self.assertRaises(charger_errors.ChargerError):
             await self.charger_obj.clear_overrides()

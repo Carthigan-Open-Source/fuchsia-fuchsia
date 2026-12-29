@@ -27,7 +27,7 @@ void LinearNavigationAction::Run(a11y::gesture_util_v2::GestureContext gesture_c
   auto a11y_focus = screen_reader_context_->GetA11yFocusManager()->GetA11yFocus();
   if (!a11y_focus || a11y_focus->view_ref_koid == ZX_KOID_INVALID) {
     auto* speaker = screen_reader_context_->speaker();
-    auto promise = speaker->SpeakMessageByIdPromise(fuchsia::intl::l10n::MessageIds::NO_FOCUS_ALERT,
+    auto promise = speaker->SpeakMessageByIdPromise(fuchsia_intl_l10n::MessageIds::kNoFocusAlert,
                                                     {.interrupt = true, .save_utterance = false});
     screen_reader_context_->executor()->schedule_task(std::move(promise));
     FX_LOGS(INFO) << "Linear Navigation Action: No view is in focus.";
@@ -79,11 +79,11 @@ void LinearNavigationAction::Run(a11y::gesture_util_v2::GestureContext gesture_c
     fpromise::promise<> promise;
     switch (direction_) {
       case kNextAction:
-        promise = speaker->SpeakMessageByIdPromise(fuchsia::intl::l10n::MessageIds::LAST_ELEMENT,
+        promise = speaker->SpeakMessageByIdPromise(fuchsia_intl_l10n::MessageIds::kLastElement,
                                                    {.interrupt = true, .save_utterance = false});
         break;
       case kPreviousAction:
-        promise = speaker->SpeakMessageByIdPromise(fuchsia::intl::l10n::MessageIds::FIRST_ELEMENT,
+        promise = speaker->SpeakMessageByIdPromise(fuchsia_intl_l10n::MessageIds::kFirstElement,
                                                    {.interrupt = true, .save_utterance = false});
         break;
     }

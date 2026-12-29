@@ -214,4 +214,16 @@ closed protocol Port {
     strict GetPowerDependencyToken() -> (resource struct {
         token fuchsia.power.broker.DependencyToken:optional;
     });
+    /// Connects to an [`InterfaceManagementWatcher`] for this port.
+    ///
+    /// Only one watcher may be connected at a time.
+    ///
+    /// + request `watcher` handle to the watcher. Closed with:
+    ///   - `ZX_ERR_ALREADY_BOUND` if a watcher is already connected.
+    ///   - `ZX_ERR_NOT_SUPPORTED` if this port does not support interface
+    ///     management.
+    ///   - `ZX_ERR_CANCELED` if the port is removed.
+    strict GetInterfaceManagementWatcher(resource struct {
+        watcher server_end:InterfaceManagementWatcher;
+    });
 };

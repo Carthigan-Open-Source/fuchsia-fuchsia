@@ -5,6 +5,7 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
@@ -17,7 +18,6 @@ fx_cc_library(
         "//sdk/lib/fidl/cpp/wire",
         "//src/zircon/lib/zircon",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
         "//sdk/lib/device-watcher/cpp",
@@ -29,17 +29,19 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# GN places this legacy Zircon binary under $root_out_dir/zircon-migrated.
-# @bazel2gn:raw_attribute:output_dir = "$root_out_dir/zircon-migrated"
 fx_cc_binary(
     name = "acpidump",
     srcs = ["main.cc"],
-    gn_output_name = "acpidump",
-    visibility = ["//visibility:private"],
     deps = [":src"],
 )
 
-# @bazel2gn:skip
+fx_packaged_binary(
+    name = "acpidump_packaged",
+    binary = ":acpidump",
+    binary_name = "acpidump",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_cc_test_binary(
     name = "test",
     srcs = ["acpidump_test.cc"],

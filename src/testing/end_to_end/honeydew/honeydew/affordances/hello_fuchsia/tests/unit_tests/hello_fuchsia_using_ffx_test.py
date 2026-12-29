@@ -76,11 +76,9 @@ class HelloFuchsiaUsingFfxTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_greeting_error(self) -> None:
-        """Test for HelloFuchsiaUsingFfx.greeting() raising HelloFuchsiaAffordanceError."""
+        """Test for HelloFuchsiaUsingFfx.greeting() raising HelloFuchsiaError."""
         self.ffx_obj.get_target_name.return_value = _TARGET_NAME
-        with self.assertRaises(
-            hello_fuchsia_errors.HelloFuchsiaAffordanceError
-        ):
+        with self.assertRaises(hello_fuchsia_errors.HelloFuchsiaError):
             await self.hello_fuchsia_obj.greeting(name=_TARGET_NAME)
 
     async def test_greeting_ffx_error(self) -> None:
@@ -88,9 +86,7 @@ class HelloFuchsiaUsingFfxTests(unittest.IsolatedAsyncioTestCase):
         self.ffx_obj.get_target_name.side_effect = ffx_errors.FfxCommandError(
             "FFX error"
         )
-        with self.assertRaises(
-            hello_fuchsia_errors.HelloFuchsiaAffordanceError
-        ):
+        with self.assertRaises(hello_fuchsia_errors.HelloFuchsiaError):
             await self.hello_fuchsia_obj.greeting()
 
 

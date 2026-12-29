@@ -21,7 +21,7 @@ namespace accessibility_test {
 namespace {
 
 using a11y::ScreenReaderContext;
-using fuchsia::intl::l10n::MessageIds;
+using fuchsia_intl_l10n::MessageIds;
 using testing::ElementsAre;
 
 class ChangeSemanticLevelAction : public ScreenReaderActionTest {
@@ -57,8 +57,8 @@ TEST_F(ChangeSemanticLevelAction, NoChangeForNonSliderNode) {
   EXPECT_EQ(mock_screen_reader_context()->semantic_level(),
             ScreenReaderContext::SemanticLevel::kDefault);
   EXPECT_THAT(mock_speaker()->message_ids(),
-              ElementsAre(MessageIds::DEFAULT_NAVIGATION_GRANULARITY,
-                          MessageIds::DEFAULT_NAVIGATION_GRANULARITY));
+              ElementsAre(MessageIds::kDefaultNavigationGranularity,
+                          MessageIds::kDefaultNavigationGranularity));
 }
 
 // TODO(https://fxbug.dev/42141781): Enable when word and character navigation exist.
@@ -82,8 +82,8 @@ TEST_F(ChangeSemanticLevelAction, DISABLED_CyclesForwardThroughLevelsForNonSlide
   EXPECT_EQ(mock_screen_reader_context()->semantic_level(),
             ScreenReaderContext::SemanticLevel::kDefault);
   EXPECT_THAT(mock_speaker()->message_ids(),
-              ElementsAre(MessageIds::CHARACTER_GRANULARITY, MessageIds::WORD_GRANULARITY,
-                          MessageIds::DEFAULT_NAVIGATION_GRANULARITY));
+              ElementsAre(MessageIds::kCharacterGranularity, MessageIds::kWordGranularity,
+                          MessageIds::kDefaultNavigationGranularity));
 }
 
 // TODO(https://fxbug.dev/42141781): Enable when word and character navigation exist.
@@ -107,8 +107,8 @@ TEST_F(ChangeSemanticLevelAction, DISABLED_CyclesBackwardThroughLevelsForNonSlid
   EXPECT_EQ(mock_screen_reader_context()->semantic_level(),
             ScreenReaderContext::SemanticLevel::kDefault);
   EXPECT_THAT(mock_speaker()->message_ids(),
-              ElementsAre(MessageIds::WORD_GRANULARITY, MessageIds::CHARACTER_GRANULARITY,
-                          MessageIds::DEFAULT_NAVIGATION_GRANULARITY));
+              ElementsAre(MessageIds::kWordGranularity, MessageIds::kCharacterGranularity,
+                          MessageIds::kDefaultNavigationGranularity));
 }
 
 TEST_F(ChangeSemanticLevelAction, CyclesForwardThroughLevelsForSliderNode) {
@@ -134,9 +134,9 @@ TEST_F(ChangeSemanticLevelAction, CyclesForwardThroughLevelsForSliderNode) {
   RunLoopUntilIdle();
   EXPECT_EQ(mock_screen_reader_context()->semantic_level(),
             ScreenReaderContext::SemanticLevel::kDefault);
-  EXPECT_THAT(mock_speaker()->message_ids(),
-              ElementsAre(MessageIds::ADJUST_VALUE_GRANULARITY,
-                          MessageIds::DEFAULT_NAVIGATION_GRANULARITY));
+  EXPECT_THAT(
+      mock_speaker()->message_ids(),
+      ElementsAre(MessageIds::kAdjustValueGranularity, MessageIds::kDefaultNavigationGranularity));
 }
 
 TEST_F(ChangeSemanticLevelAction, CyclesBackwardThroughLevelsForSliderNode) {
@@ -160,9 +160,9 @@ TEST_F(ChangeSemanticLevelAction, CyclesBackwardThroughLevelsForSliderNode) {
   RunLoopUntilIdle();
   EXPECT_EQ(mock_screen_reader_context()->semantic_level(),
             ScreenReaderContext::SemanticLevel::kDefault);
-  EXPECT_THAT(mock_speaker()->message_ids(),
-              ElementsAre(MessageIds::ADJUST_VALUE_GRANULARITY,
-                          MessageIds::DEFAULT_NAVIGATION_GRANULARITY));
+  EXPECT_THAT(
+      mock_speaker()->message_ids(),
+      ElementsAre(MessageIds::kAdjustValueGranularity, MessageIds::kDefaultNavigationGranularity));
 }
 
 TEST_F(ChangeSemanticLevelAction, CyclesForwardThroughLevelsForSliderNodeNoRangeValue) {
@@ -193,9 +193,9 @@ TEST_F(ChangeSemanticLevelAction, CyclesForwardThroughLevelsForSliderNodeNoRange
   RunLoopUntilIdle();
   EXPECT_EQ(mock_screen_reader_context()->semantic_level(),
             ScreenReaderContext::SemanticLevel::kDefault);
-  EXPECT_THAT(mock_speaker()->message_ids(),
-              ElementsAre(MessageIds::ADJUST_VALUE_GRANULARITY,
-                          MessageIds::DEFAULT_NAVIGATION_GRANULARITY));
+  EXPECT_THAT(
+      mock_speaker()->message_ids(),
+      ElementsAre(MessageIds::kAdjustValueGranularity, MessageIds::kDefaultNavigationGranularity));
 }
 
 }  // namespace

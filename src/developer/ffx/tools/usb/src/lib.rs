@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fho::subtool_suite::{FfxSubtoolSuite, Subtool, SubtoolBox, SubtoolSuite};
+use fho::{Subtool, SubtoolSuite};
 
 mod args;
 mod diagnostics;
@@ -11,19 +11,13 @@ pub use args::{DiagnosticsCommand, UsbCommand, UsbSubCommand};
 pub use diagnostics::DiagnosticsTool;
 pub use usb_diagnostics::device_state_to_str;
 
-pub struct UsbSuite;
-
-impl SubtoolSuite for UsbSuite {
-    type Command = UsbCommand;
-
-    fn new_subtool(cmd: UsbCommand) -> Box<dyn SubtoolBox> {
-        match cmd.subcommand {
-            UsbSubCommand::Diagnostics(cmd) => Subtool::<diagnostics::DiagnosticsTool>::new(cmd),
+impl SubtoolSuite for UsbCommand {
+    fn into_subtool(self) -> Subtool {
+        match self.subcommand {
+            UsbSubCommand::Diagnostics(cmd) => Subtool::new::<diagnostics::DiagnosticsTool>(cmd),
         }
     }
 }
-
-pub type UsbSuiteTool = FfxSubtoolSuite<UsbSuite>;
 
 #[cfg(test)]
 mod tests {

@@ -64,6 +64,9 @@ fuchsia_buttons::GpioButtonsMetadata ConvertMetadata(
           case buttons_metadata::GpioButtonId::kPower:
             config.id(fuchsia_buttons::GpioButtonId::kPower);
             break;
+          case buttons_metadata::GpioButtonId::kLid:
+            config.id(fuchsia_buttons::GpioButtonId::kLid);
+            break;
         }
       }
       if (btn.gpio_a_index.has_value()) {
@@ -206,6 +209,9 @@ zx::result<> Buttons::Start(fdf::DriverContext context) {
         break;
       case fuchsia_buttons::GpioButtonId::kFunction:
         name = "function";
+        break;
+      case fuchsia_buttons::GpioButtonId::kLid:
+        name = "lid";
         break;
       default:
         fdf::error("Button {} has unknown id: {}", i, static_cast<uint32_t>(button_id));

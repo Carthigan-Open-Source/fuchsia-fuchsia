@@ -184,9 +184,15 @@ Vfs::DeprecatedOpenResult Vfs::DeprecatedOpen(fbl::RefPtr<Vnode> vndir, std::str
     return validated.error_value();
   }
 
-  // |node_reference| requests that we don't actually open the underlying Vnode, but use the
-  // connection as a reference to the Vnode.
-  if (!(options.flags & fuchsia_io::OpenFlags::kNodeReference) && !vn.is_open()) {
+  // |node_reference| opens the vnode as a node reference (tracking open_count() without invoking
+  // OpenNode()).
+  if (options.flags & fuchsia_io::OpenFlags::kNodeReference) {
+    ZX_DEBUG_ASSERT(!vn.is_open());
+    fbl::RefPtr<Vnode> vnode = vn.CloseAndTake();
+    vnode->OpenNodeReference();
+    return DeprecatedOpenResult::Ok{.vnode = std::move(vnode), .options = options};
+  }
+  if (!vn.is_open()) {
     if (zx::result result = vn.Open(); result.is_error()) {
       return result.error_value();
     }
@@ -304,6 +310,12 @@ zx::result<Vfs::OpenResult> Vfs::Open(fbl::RefPtr<Vnode> vndir, std::string_view
 
   // If the Vnode is already opened (e.g. it was just created) we can return early.
   if (vn.is_open()) {
+    if (*protocol == VnodeProtocol::kNode) {
+      // `Create()` opened the vnode with `Open()`. Acquire the node reference before closing the
+      // regular open so `open_count()` never drops to zero and triggers `OnZeroOpenCount()`.
+      vn->OpenNodeReference();
+      return OpenResult::Local(vn.CloseAndTake(), *protocol);
+    }
     return OpenResult::Local(vn.TakeAsOpened(), *protocol);
   }
 

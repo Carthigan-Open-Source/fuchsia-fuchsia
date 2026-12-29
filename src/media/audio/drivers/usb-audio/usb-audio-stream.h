@@ -28,7 +28,6 @@
 #include <fbl/ref_ptr.h>
 #include <fbl/vector.h>
 #include <usb-endpoint/usb-endpoint-client.h>
-#include <usb/usb.h>
 
 #include "debug-logging.h"
 

@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -13,9 +14,15 @@ fx_cc_binary(
     disable_build_flags = select({
         "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
     }),
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
         "//src/zircon/lib/zircon",
     ],
+)
+
+fx_packaged_binary(
+    name = "syscall-check_packaged",
+    binary = ":syscall-check",
+    binary_name = "syscall-check",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

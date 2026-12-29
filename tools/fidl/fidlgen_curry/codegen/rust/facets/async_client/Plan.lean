@@ -79,7 +79,7 @@ def asyncMethodIdent (name : String) : String :=
 inductive AsyncTy where
   | prim (p : FidlPrimType)
   | enumTy (declName rsName : String) (p : FidlPrimType) (strict : Bool)
-  | bitsTy (declName rsName : String) (p : FidlPrimType)
+  | bitsTy (declName rsName : String) (p : FidlPrimType) (strict : Bool) (mask : Nat)
   | handle (kind : RustHandleKind) (nullable : Bool) (objType : Nat := 0) (rights : Nat := 0x80000000)
   | string (maxLen : Option Nat) (nullable : Bool)
   | bytes (maxLen : Option Nat) (nullable : Bool)
@@ -199,7 +199,7 @@ def classifyAsyncType (lib : IrLibrary) : Nat → IrType → AsyncTy
       | some (.bits b) =>
         if nullable then .raw
         else match primOfSubtype? b.subtype with
-          | some p => .bitsTy n (typeIdent n) p
+          | some p => .bitsTy n (typeIdent n) p b.strict b.mask
           | none => .raw
       | some (.protocol _) =>
         .handle (.clientEnd n s!"{typeIdent n}Marker") nullable zxEndpointObjType zxEndpointRights
@@ -228,12 +228,12 @@ def classifyAsyncType (lib : IrLibrary) : Nat → IrType → AsyncTy
     | .array _ _ _ => .raw
 
 def AsyncTy.borrows : AsyncTy → Bool
-  | .prim _ | .enumTy _ _ _ _ | .bitsTy _ _ _ | .handle .. => false
+  | .prim _ | .enumTy _ _ _ _ | .bitsTy _ _ _ _ _ | .handle .. => false
   | .tableTy _ _ b _ _ _ | .unionTy _ _ b _ _ _ => b
   | _ => true
 
 def AsyncTy.hasOol : AsyncTy → Bool
-  | .prim _ | .enumTy _ _ _ _ | .bitsTy _ _ _ | .handle .. => false
+  | .prim _ | .enumTy _ _ _ _ | .bitsTy _ _ _ _ _ | .handle .. => false
   | _ => true
 
 def AsyncTy.encodable : AsyncTy → Bool | .raw => false | _ => true
@@ -265,7 +265,7 @@ def fieldsDecodable (fs : List AsyncField) : Bool :=
 /-! ### TargetAbi Return-Slot & Stack-Budget Modeling -/
 
 def rustValueLayout (target : TargetAbi) : AsyncTy → Nat × Nat
-  | .prim p | .enumTy _ _ p _ | .bitsTy _ _ p => primRustLayout p
+  | .prim p | .enumTy _ _ p _ | .bitsTy _ _ p _ _ => primRustLayout p
   | .handle .. => (4, 4)
   | .string _ _ | .bytes _ _ | .raw | .structVec .. => (2 * target.ptrBytes, target.ptrBytes)
   | .boolVec _ _ | .scalarVec _ _ _ => (4 * target.ptrBytes, target.ptrBytes)

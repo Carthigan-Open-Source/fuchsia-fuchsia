@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import List
 
 try:
     global CGPT_BIN
@@ -54,7 +53,7 @@ class ManifestImage:
     def __init__(
         self,
         name: str,
-        guids: List[str],
+        guids: list[str],
         type: str,
         dest_name: str | None = None,
     ):

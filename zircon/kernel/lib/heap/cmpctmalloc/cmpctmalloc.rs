@@ -891,7 +891,7 @@ const fn round_up(val: usize, align: usize) -> usize {
 /// panic with no concurrent mutation of `THE_HEAP`) and `header` points to a valid `Header`.
 #[cfg_attr(not(feature = "userspace"), sanitize(address = "off"))]
 unsafe fn dump_free(header: *mut Header) {
-    // This function accesses header->size so it has to be NO_ASAN
+    // This function accesses header->size so it needs `#[sanitize(address = "off")]`.
     // SAFETY: Caller guarantees `header` is a valid `Header` pointer.
     unsafe {
         let size = (*header).size;
@@ -912,7 +912,7 @@ unsafe fn dump_free(header: *mut Header) {
 /// kernel panic with no concurrent mutation of `THE_HEAP`.
 #[cfg_attr(not(feature = "userspace"), sanitize(address = "off"))]
 unsafe fn cmpct_dump_locked(options: CmpctDumpOptions) {
-    // This function accesses Free * that are poisoned so it has to be NO_ASAN
+    // This function accesses Free * that are poisoned so it needs `#[sanitize(address = "off")]`.
     // SAFETY: Caller guarantees `TheHeapLock` is held (or all other CPUs are halted in a kernel
     // panic with no concurrent mutation of `THE_HEAP`) and all nodes on `free_lists` are valid
     // `Free` pointers.
@@ -1411,7 +1411,7 @@ unsafe fn add_to_heap(new_area: *mut c_void, size: usize) {
 #[cfg_attr(not(feature = "userspace"), sanitize(address = "off"))]
 unsafe fn heap_grow(mut size: usize) -> bool {
     // This function accesses field members of Header which are poisoned so it
-    // has to be NO_ASAN.
+    // needs `#[sanitize(address = "off")]`.
 
     // We expect to never have been asked to grow by more than the maximum
     // allocation
@@ -2019,6 +2019,8 @@ mod tests {
     use core::mem::size_of;
     use core::ptr;
     use ksync::lock;
+    use rand::rngs::SmallRng;
+    use rand::{RngExt as _, SeedableRng as _};
 
     use super::{
         CmpctDumpOptions, Free, Header, SizeToIndexRet, THE_HEAP, TheHeapLock, cmpct_alloc,
@@ -2183,11 +2185,7 @@ mod tests {
     /// The caller must ensure that the heap has been initialized and `TheHeapLock`
     /// is not held on the current thread.
     pub unsafe fn cmpct_test() {
-        let mut rng_state: u32 = 1;
-        let mut rand = || -> u32 {
-            rng_state = rng_state.wrapping_mul(1103515245).wrapping_add(12345);
-            (rng_state >> 16) & 0x7fff
-        };
+        let mut rng = SmallRng::seed_from_u64(1);
         cmpct_test_buckets();
         // SAFETY: Caller guarantees the heap is initialized and `TheHeapLock` is not held.
         unsafe {
@@ -2220,7 +2218,7 @@ mod tests {
         ptr.fill(ptr::null_mut());
 
         for i in 0..32768 {
-            let index = (rand() as usize) % 16;
+            let index = rng.random_range(0..16usize);
 
             if (i % (16 * 1024)) == 0 {
                 kprintln!("pass {}", i);
@@ -2233,9 +2231,9 @@ mod tests {
                 unsafe { cmpct_free(ptr[index]) };
                 ptr[index] = ptr::null_mut();
             }
-            let align = 1usize << (rand() % 8);
+            let align = 1usize << rng.random_range(0..8);
             // SAFETY: `align` is a power of two and the heap is initialized.
-            ptr[index] = unsafe { cmpct_memalign(align, (rand() as usize) % 32768) };
+            ptr[index] = unsafe { cmpct_memalign(align, rng.random_range(0..32768usize)) };
             // printf("ptr[0x%x] = %p, align 0x%x\n", index, ptr[index], align);
 
             debug_assert_eq!(ptr[index].addr() % align, 0);

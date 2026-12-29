@@ -38,7 +38,7 @@ def main():
     print("component = %s" % args.component)
     print("output @ %s" % outdir)
 
-    with open(args.inspect, "r") as f:
+    with open(args.inspect) as f:
         inspect = json.loads(f.read())
 
     for entry in inspect:

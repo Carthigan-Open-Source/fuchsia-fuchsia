@@ -2,13 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod compressed_child;
+
+use compressed_child::ErofsCompressedChildBuffer;
 use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
+use fuchsia_sync::Mutex;
 #[cfg(test)]
 use mapping::BlobRegistration as _;
 use mapping::{
     DeliveryAlignment, DeliveryCommand, DeliveryHandler, PENDING_DELIVERY_COMMANDS_CAPACITY,
     PagePrecommit, PageRequest, RawDeliveryCommand,
 };
+use std::collections::HashMap;
 #[cfg(test)]
 use std::num::NonZero;
 use std::ops::Range;
@@ -34,6 +39,10 @@ const VERIFICATION_FLUSH_THRESHOLD: usize = 32 * 1024;
 pub struct Verifier {
     sender: Arc<SyncSender<RawDeliveryCommand>>,
     headroom: usize,
+    // Read-only handles to externally paged parent blob VMOs registered via
+    // `MapperSession.RegisterVmo` so child sessions' `"child-pager"` threads can read verified
+    // metadata (such as EROFS zmaps) directly from the backing VMO.
+    registered_vmos: Mutex<HashMap<u64, Arc<zx::Vmo>>>,
 }
 
 impl Verifier {
@@ -51,7 +60,41 @@ impl Verifier {
         } else {
             0
         };
-        Ok(Self { sender, headroom })
+        Ok(Self { sender, headroom, registered_vmos: Mutex::new(HashMap::new()) })
+    }
+
+    /// Registers a readable handle to the externally paged VMO for `key` so child sessions can
+    /// read verified metadata (such as EROFS zmaps) directly from `vmo`.
+    ///
+    /// # Caller preconditions
+    /// - `vmo` must be backed by the root session's pager (`"blob-pager"`) rather than a child
+    ///   session so faulting on evicted zmap pages cannot deadlock `"child-pager"`.
+    /// - Callers must call `zx::Pager::detach_vmo` when retiring a registered parent VMO or
+    ///   tearing down the session so any in-flight `parent_vmo.read()` fails synchronously with
+    ///   `ZX_ERR_BAD_STATE`, and must serialize `register_vmo` before `CloseBlob` or pair it with
+    ///   [`Self::unregister_vmo`].
+    #[allow(dead_code)] // Wired up by `MapperSession` in the follow-up CL.
+    pub(crate) fn register_vmo(&self, key: u64, vmo: zx::Vmo) -> Result<(), zx::Status> {
+        let info = vmo.basic_info()?;
+        if !info.rights.contains(zx::Rights::READ) {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
+        let prev = self.registered_vmos.lock().insert(key, Arc::new(vmo));
+        drop(prev);
+        Ok(())
+    }
+
+    /// Releases a previously registered VMO handle for `key`.
+    pub(crate) fn unregister_vmo(&self, key: u64) {
+        let removed = self.registered_vmos.lock().remove(&key);
+        drop(removed);
+    }
+
+    /// Releases all registered VMO handles on this verifier (e.g. during session teardown).
+    #[allow(dead_code)] // Wired up by `MapperSession` in the follow-up CL.
+    pub(crate) fn clear_registered_vmos(&self) {
+        let removed = std::mem::take(&mut *self.registered_vmos.lock());
+        drop(removed);
     }
 
     fn reserve_payload(
@@ -65,17 +108,36 @@ impl Verifier {
     }
 
     fn fail_range(&self, key: u64, range: Range<u64>, status: zx::Status) {
-        let max_chunk = page_size().align_down(u32::MAX as u64);
+        self.fail_range_with_trace(key, range, status, 0);
+    }
+
+    pub(super) fn fail_range_with_trace(
+        &self,
+        key: u64,
+        range: Range<u64>,
+        status: zx::Status,
+        mut trace_flow_id: u64,
+    ) {
+        let max_chunk = page_size().align_down(u64::from(u32::MAX));
         let mut offset = range.start;
         while offset < range.end {
             let len = std::cmp::min(range.end - offset, max_chunk) as u32;
+            let flow_id = std::mem::take(&mut trace_flow_id);
             let cmd =
                 DeliveryCommand::FailRange { key, target_offset: offset, length: len, status };
-            if let Err(error) = self.sender.push(RawDeliveryCommand::from(cmd)) {
+            if let Err(error) =
+                self.sender.push(RawDeliveryCommand::from(cmd).with_trace_flow_id(flow_id))
+            {
                 log::warn!(error:?, key, offset, len, status:?; "Failed to push FailRange command");
+                if flow_id != 0 {
+                    fuchsia_trace::flow_end!("storage", "page_fault", flow_id.into());
+                }
                 break;
             }
-            offset += len as u64;
+            offset += u64::from(len);
+        }
+        if trace_flow_id != 0 {
+            fuchsia_trace::flow_end!("storage", "page_fault", trace_flow_id.into());
         }
     }
 
@@ -136,14 +198,8 @@ impl DeliveryHandler for Verifier {
             key,
             original_range: original_range.clone(),
             read_range: original_range,
-            total_len: 0,
-            read_alignment: 0,
-            flush_threshold: usize::MAX,
             committed_len: 0,
-            delivered_len: 0,
-            payload: None,
-            child_target_offset: None,
-            trace_flow_id: 0,
+            inner: BufferInner::Root(StandardBuffer::new()),
             failure_status: None,
         }
     }
@@ -161,14 +217,8 @@ impl DeliveryHandler for Verifier {
             key: child_key,
             original_range: parent_byte_range.clone(),
             read_range: parent_byte_range,
-            total_len: 0,
-            read_alignment: 0,
-            flush_threshold: usize::MAX,
             committed_len: 0,
-            delivered_len: 0,
-            payload: None,
-            child_target_offset: Some(child_target_offset),
-            trace_flow_id: 0,
+            inner: BufferInner::Child { child_target_offset, standard: StandardBuffer::new() },
             failure_status: None,
         }
     }
@@ -231,16 +281,62 @@ impl DeliveryHandler for Verifier {
             log::warn!(error:?, key, status:?; "Failed to push FailBlob command");
         }
     }
+
+    fn begin_child_compressed_delivery(
+        self: &Arc<Self>,
+        child_key: u64,
+        child_range: Range<u64>,
+        header: erofs_zmap::CompressedWindowHeader,
+        runs: &[erofs_zmap::RawParentRun],
+        extents: erofs_zmap::PlannedWindowExtents,
+        _child_file_size: u64,
+        trace_flow_id: u64,
+        on_request: impl FnMut(Buffer),
+    ) -> Result<(), anyhow::Error> {
+        compressed_child::begin_erofs_delivery(
+            self,
+            child_key,
+            child_range,
+            header,
+            runs,
+            extents,
+            trace_flow_id,
+            on_request,
+        )
+    }
+
+    fn fail_child_compressed_range(
+        &self,
+        child_key: u64,
+        child_range: Range<u64>,
+        status: zx::Status,
+        trace_flow_id: u64,
+    ) {
+        self.fail_range_with_trace(child_key, child_range, status, trace_flow_id);
+    }
+
+    fn get_vmo(&self, key: u64) -> Option<Arc<zx::Vmo>> {
+        self.registered_vmos.lock().get(&key).cloned()
+    }
+
+    fn unregister_file(&self, key: u64) {
+        self.unregister_vmo(key);
+    }
 }
 
-/// Implementation of [`PageRequest`] for verifier deliveries that writes directly into reserved
-/// `delivery_vmo` pages and forwards chunks via the delivery queue without bounce-buffering.
+/// Identifies whether a standard [`Buffer`] delivers directly to a parent blob or to an
+/// uncompressed child file.
+#[derive(Debug, Clone, Copy)]
+enum StandardTarget {
+    /// Direct parent blob delivery via [`DeliveryCommand::Data`].
+    Root,
+    /// Uncompressed child file delivery via [`DeliveryCommand::ChildData`].
+    Child { child_target_offset: u64 },
+}
+
+/// State specific to standard (`Root` and uncompressed `Child`) verifier deliveries.
 #[derive(Debug)]
-pub struct Buffer {
-    verifier: Arc<Verifier>,
-    key: u64,
-    original_range: Range<u64>,
-    read_range: Range<u64>,
+struct StandardBuffer {
     total_len: usize,
     // Verification chunk alignment (`0` when unset or not page-aligned), used for both incremental
     // flushes and drop-time flushes of complete committed chunks.
@@ -248,59 +344,69 @@ pub struct Buffer {
     // Precomputed byte threshold at which intermediate `read_alignment` chunks are flushed to the
     // verifier queue (`usize::MAX` if incremental flushing is disabled).
     flush_threshold: usize,
-    // Bytes committed into `self.payload` so far via calls to [`DataBuffer::commit`].
-    committed_len: usize,
     // Bytes delivered to the verifier queue so far.
     delivered_len: usize,
     payload: Option<OwnedPayloadBuffer<RawDeliveryCommand>>,
-    // Starting page-aligned logical byte offset in the child VMO when servicing a child file
-    // mapped over a parent blob (`original_range` holds the corresponding parent byte range).
-    child_target_offset: Option<u64>,
     trace_flow_id: u64,
-    failure_status: Option<zx::Status>,
 }
 
-impl Buffer {
+impl StandardBuffer {
+    fn new() -> Self {
+        Self {
+            total_len: 0,
+            read_alignment: 0,
+            flush_threshold: usize::MAX,
+            delivered_len: 0,
+            payload: None,
+            trace_flow_id: 0,
+        }
+    }
+
     fn make_delivery_command(
-        child_target_offset: Option<u64>,
+        target: StandardTarget,
         original_range: &Range<u64>,
         key: u64,
         chunk_offset: u64,
         aligned_size: usize,
         payload_offset: u32,
     ) -> DeliveryCommand {
-        if let Some(base_child_offset) = child_target_offset {
-            let chunk_end = chunk_offset + aligned_size as u64;
-            let slice_start = std::cmp::max(chunk_offset, original_range.start);
-            let slice_end = std::cmp::min(chunk_end, original_range.end);
-            let in_chunk_offset = (slice_start - chunk_offset) as u32;
-            let child_target_offset = base_child_offset + (slice_start - original_range.start);
-            let child_length = (slice_end.saturating_sub(slice_start)) as u32;
-            DeliveryCommand::ChildData {
-                parent_offset: chunk_offset,
-                offset: payload_offset,
-                length: aligned_size as u32,
-                child_key: key,
-                child_target_offset,
-                in_chunk_offset,
-                child_length,
+        match target {
+            StandardTarget::Child { child_target_offset: base_child_offset } => {
+                let chunk_end = chunk_offset + aligned_size as u64;
+                let slice_start = std::cmp::max(chunk_offset, original_range.start);
+                let slice_end = std::cmp::min(chunk_end, original_range.end);
+                let in_chunk_offset = (slice_start - chunk_offset) as u32;
+                let child_target_offset = base_child_offset + (slice_start - original_range.start);
+                let child_length = (slice_end.saturating_sub(slice_start)) as u32;
+                DeliveryCommand::ChildData {
+                    parent_offset: chunk_offset,
+                    offset: payload_offset,
+                    length: aligned_size as u32,
+                    child_key: key,
+                    child_target_offset,
+                    in_chunk_offset,
+                    child_length,
+                }
             }
-        } else {
-            DeliveryCommand::Data {
+            StandardTarget::Root => DeliveryCommand::Data {
                 key,
                 target_offset: chunk_offset,
                 length: aligned_size as u32,
                 offset: payload_offset,
-            }
+            },
         }
     }
 
     fn deliver_chunk(
         &mut self,
+        target: StandardTarget,
+        original_range: &Range<u64>,
+        read_range: &Range<u64>,
+        key: u64,
         size: usize,
         trace_flow_id: u64,
     ) -> Result<(), ChunkedArchiveError> {
-        let offset = self.read_range.start + self.delivered_len as u64;
+        let offset = read_range.start + self.delivered_len as u64;
         let aligned_size = page_size().align_up(size as u64).unwrap() as usize;
         let payload = self.payload.as_mut().expect("prepare must be called before commit");
         if aligned_size > size {
@@ -308,9 +414,9 @@ impl Buffer {
         }
         let payload_offset = payload.offset();
         let cmd = Self::make_delivery_command(
-            self.child_target_offset,
-            &self.original_range,
-            self.key,
+            target,
+            original_range,
+            key,
             offset,
             aligned_size,
             payload_offset,
@@ -325,82 +431,90 @@ impl Buffer {
         Ok(())
     }
 
-    fn undelivered_target_range(&self) -> Option<Range<u64>> {
+    fn undelivered_target_range(
+        &self,
+        target: StandardTarget,
+        original_range: &Range<u64>,
+        read_range: &Range<u64>,
+    ) -> Option<Range<u64>> {
         if self.payload.is_some() && self.delivered_len >= self.total_len {
             return None;
         }
-        let delivered_end = self.read_range.start + self.delivered_len as u64;
-        let fail_start = std::cmp::max(delivered_end, self.original_range.start);
-        let fail_end = self.original_range.end;
+        let delivered_end = read_range.start + self.delivered_len as u64;
+        let fail_start = std::cmp::max(delivered_end, original_range.start);
+        let fail_end = original_range.end;
         if fail_start >= fail_end {
             return None;
         }
-        let (raw_start, raw_end) = if let Some(child_target_offset) = self.child_target_offset {
-            let child_start = child_target_offset + (fail_start - self.original_range.start);
-            (child_start, child_start + (fail_end - fail_start))
-        } else {
-            (fail_start, fail_end)
+        let (raw_start, raw_end) = match target {
+            StandardTarget::Child { child_target_offset } => {
+                let child_start = child_target_offset + (fail_start - original_range.start);
+                (child_start, child_start + (fail_end - fail_start))
+            }
+            StandardTarget::Root => (fail_start, fail_end),
         };
         let ps = page_size();
         let aligned_start = ps.align_down(raw_start);
         let aligned_end = ps.align_up(raw_end)?;
         (aligned_start < aligned_end).then_some(aligned_start..aligned_end)
     }
-}
 
-impl DataBuffer for Buffer {
-    fn range(&self) -> Range<u64> {
-        self.read_range.clone()
-    }
-
-    /// Returns a mutable slice into the mapped transfer buffer.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `prepare()` has not been called prior to accessing this method.
-    fn mut_ptr_slice(&mut self) -> MutPtrByteSlice<'_> {
+    fn mut_ptr_slice(&mut self, committed_len: usize) -> MutPtrByteSlice<'_> {
         let payload =
             self.payload.as_mut().expect("prepare must be called before accessing mut_ptr_slice");
         // `payload.commit_prefix()` in `deliver_chunk()` already advances `payload` past
         // `self.delivered_len`, so slice relative to the remaining uncommitted payload.
-        let start = self.committed_len - self.delivered_len;
-        let remaining = self.total_len - self.committed_len;
+        let start = committed_len - self.delivered_len;
+        let remaining = self.total_len - committed_len;
         payload.data_mut().subslice_mut(start..start + remaining)
     }
 
-    fn commit(&mut self, size: usize) -> Result<(), ChunkedArchiveError> {
-        debug_assert!(self.committed_len + size <= self.total_len);
-        self.committed_len += size;
+    fn commit(
+        &mut self,
+        committed_len: &mut usize,
+        size: usize,
+        target: StandardTarget,
+        original_range: &Range<u64>,
+        read_range: &Range<u64>,
+        key: u64,
+    ) -> Result<(), ChunkedArchiveError> {
+        debug_assert!(*committed_len + size <= self.total_len);
+        *committed_len += size;
 
-        let undelivered = self.committed_len - self.delivered_len;
-        if self.committed_len < self.total_len {
+        let undelivered = *committed_len - self.delivered_len;
+        if *committed_len < self.total_len {
             // Once at least `self.flush_threshold` (32 KiB, rounded to a multiple of
             // `read_alignment`) has been committed, deliver complete `read_alignment` chunks so
             // verification overlaps with decompressing the remainder of the readahead window.
             if undelivered >= self.flush_threshold {
                 let to_deliver = (undelivered / self.read_alignment) * self.read_alignment;
-                self.deliver_chunk(to_deliver, 0)?;
+                self.deliver_chunk(target, original_range, read_range, key, to_deliver, 0)?;
             }
         } else if undelivered > 0 {
             // Deliver any remaining bytes once the entire prepared range has been committed,
             // attaching the page-fault flow ID to the final chunk.
             let trace_flow_id = std::mem::take(&mut self.trace_flow_id);
-            self.deliver_chunk(undelivered, trace_flow_id)?;
+            self.deliver_chunk(
+                target,
+                original_range,
+                read_range,
+                key,
+                undelivered,
+                trace_flow_id,
+            )?;
         }
 
         Ok(())
     }
-}
 
-impl PageRequest for Buffer {
     fn prepare(
         &mut self,
-        read_range: Range<u64>,
+        verifier: &Verifier,
+        read_range: &Range<u64>,
         delivery_alignment: DeliveryAlignment,
     ) -> Result<(), ChunkedArchiveError> {
         assert!(self.payload.is_none(), "prepare must only be called once");
-        self.read_range = read_range;
-        let total_len = (self.read_range.end - self.read_range.start) as usize;
+        let total_len = (read_range.end - read_range.start) as usize;
         self.total_len = total_len;
         // Intermediate prefix flushes via `OwnedPayloadBuffer::commit_prefix` and
         // `DeliveryCommand::Data` must be page-aligned; only the final chunk of a request may have
@@ -423,7 +537,7 @@ impl PageRequest for Buffer {
             self.read_alignment = 0;
             self.flush_threshold = usize::MAX;
         }
-        self.payload = Some(self.verifier.reserve_payload(total_len)?);
+        self.payload = Some(verifier.reserve_payload(total_len)?);
         Ok(())
     }
 
@@ -438,13 +552,203 @@ impl PageRequest for Buffer {
         }
     }
 
+    fn on_drop(
+        &mut self,
+        verifier: &Verifier,
+        key: u64,
+        target: StandardTarget,
+        original_range: &Range<u64>,
+        read_range: &Range<u64>,
+        committed_len: usize,
+        failure_status: Option<zx::Status>,
+    ) {
+        // Only emit `FailRange` when `set_failure_status` was explicitly set; normal
+        // cancellation or out-of-range drops leave `failure_status` as `None` to avoid poisoning
+        // live blobs.
+        if let Some(status) = failure_status {
+            // Flush any complete verification-aligned chunks committed before the failure so
+            // healthy pages (including `original_range` on a trailing readahead error) are
+            // delivered instead of discarded.
+            if self.payload.is_some() && self.read_alignment > 0 {
+                let undelivered = committed_len - self.delivered_len;
+                let to_deliver = (undelivered / self.read_alignment) * self.read_alignment;
+                let chunk_start = read_range.start + self.delivered_len as u64;
+                let chunk_end = chunk_start + to_deliver as u64;
+                let overlaps_target = match target {
+                    StandardTarget::Root => true,
+                    StandardTarget::Child { .. } => {
+                        chunk_start < original_range.end && chunk_end > original_range.start
+                    }
+                };
+                if to_deliver > 0 && overlaps_target {
+                    let trace_flow_id = std::mem::take(&mut self.trace_flow_id);
+                    let _ = self.deliver_chunk(
+                        target,
+                        original_range,
+                        read_range,
+                        key,
+                        to_deliver,
+                        trace_flow_id,
+                    );
+                }
+            }
+            if let Some(range) = self.undelivered_target_range(target, original_range, read_range) {
+                // Release any reserved payload buffer before pushing the header-only failure.
+                self.payload = None;
+                verifier.fail_range(key, range, status);
+            }
+        }
+    }
+}
+
+/// Delivery mode and mode-specific state for a [`Buffer`], keeping standard-delivery fields
+/// mutually exclusive with [`ErofsCompressedChildBuffer`].
+#[derive(Debug)]
+enum BufferInner {
+    /// Direct parent blob delivery via [`DeliveryCommand::Data`].
+    Root(StandardBuffer),
+    /// Uncompressed child file delivery via [`DeliveryCommand::ChildData`].
+    Child { child_target_offset: u64, standard: StandardBuffer },
+    /// Compressed EROFS child delivery via [`DeliveryCommand::ChildCompressedData`] (see
+    /// [`compressed_child`]).
+    ErofsChildCompressed(ErofsCompressedChildBuffer),
+}
+
+/// Implementation of [`PageRequest`] for verifier deliveries that writes directly into reserved
+/// `delivery_vmo` pages and forwards chunks via the delivery queue without bounce-buffering.
+#[derive(Debug)]
+pub struct Buffer {
+    verifier: Arc<Verifier>,
+    key: u64,
+    original_range: Range<u64>,
+    read_range: Range<u64>,
+    // Bytes committed so far via calls to [`DataBuffer::commit`].
+    committed_len: usize,
+    inner: BufferInner,
+    failure_status: Option<zx::Status>,
+}
+
+impl Buffer {
+    /// Creates a [`Buffer`] bound to a single parent run of a compressed EROFS child window.
+    fn new_erofs_child_compressed(
+        verifier: Arc<Verifier>,
+        child_key: u64,
+        run_range: Range<u64>,
+        compressed: ErofsCompressedChildBuffer,
+    ) -> Self {
+        Self {
+            verifier,
+            key: child_key,
+            original_range: run_range.clone(),
+            read_range: run_range,
+            committed_len: 0,
+            inner: BufferInner::ErofsChildCompressed(compressed),
+            failure_status: None,
+        }
+    }
+}
+
+impl DataBuffer for Buffer {
+    fn range(&self) -> Range<u64> {
+        self.read_range.clone()
+    }
+
+    /// Returns a mutable slice into the mapped transfer buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prepare()` has not been called prior to accessing this method.
+    fn mut_ptr_slice(&mut self) -> MutPtrByteSlice<'_> {
+        match &mut self.inner {
+            BufferInner::Root(standard) | BufferInner::Child { standard, .. } => {
+                standard.mut_ptr_slice(self.committed_len)
+            }
+            BufferInner::ErofsChildCompressed(compressed) => {
+                compressed.mut_ptr_slice(self.committed_len)
+            }
+        }
+    }
+
+    fn commit(&mut self, size: usize) -> Result<(), ChunkedArchiveError> {
+        match &mut self.inner {
+            BufferInner::Root(standard) => standard.commit(
+                &mut self.committed_len,
+                size,
+                StandardTarget::Root,
+                &self.original_range,
+                &self.read_range,
+                self.key,
+            ),
+            BufferInner::Child { child_target_offset, standard } => standard.commit(
+                &mut self.committed_len,
+                size,
+                StandardTarget::Child { child_target_offset: *child_target_offset },
+                &self.original_range,
+                &self.read_range,
+                self.key,
+            ),
+            BufferInner::ErofsChildCompressed(compressed) => {
+                compressed.commit(&mut self.committed_len, size, self.key).inspect_err(|_| {
+                    self.failure_status = Some(zx::Status::IO_DATA_INTEGRITY);
+                })
+            }
+        }
+    }
+}
+
+impl PageRequest for Buffer {
+    fn prepare(
+        &mut self,
+        read_range: Range<u64>,
+        delivery_alignment: DeliveryAlignment,
+    ) -> Result<(), ChunkedArchiveError> {
+        match &mut self.inner {
+            BufferInner::Root(standard) | BufferInner::Child { standard, .. } => {
+                self.read_range = read_range;
+                standard.prepare(&self.verifier, &self.read_range, delivery_alignment)
+            }
+            BufferInner::ErofsChildCompressed(compressed) => {
+                compressed.prepare(self.key, &self.read_range, &read_range).inspect_err(|_| {
+                    self.failure_status = Some(zx::Status::IO_DATA_INTEGRITY);
+                })
+            }
+        }
+    }
+
+    fn precommit(&self) -> PagePrecommit {
+        match &self.inner {
+            BufferInner::Root(standard) | BufferInner::Child { standard, .. } => {
+                standard.precommit()
+            }
+            BufferInner::ErofsChildCompressed(compressed) => compressed.precommit(),
+        }
+    }
+
     fn with_trace_flow_id(mut self, trace_flow_id: u64) -> Self {
-        self.trace_flow_id = trace_flow_id;
+        match &mut self.inner {
+            BufferInner::Root(standard) | BufferInner::Child { standard, .. } => {
+                standard.trace_flow_id = trace_flow_id;
+            }
+            BufferInner::ErofsChildCompressed(_) => {
+                assert_eq!(
+                    trace_flow_id, 0,
+                    "erofs compressed child buffers own their trace flow on the delivery window"
+                );
+            }
+        }
         self
     }
 
     fn trace_flow_id(&self) -> u64 {
-        self.trace_flow_id
+        match &self.inner {
+            BufferInner::Root(standard) | BufferInner::Child { standard, .. } => {
+                standard.trace_flow_id
+            }
+            // Compressed child buffers own their trace flow at the window level (inside
+            // `ErofsCompressedChildBuffer`), not per parent read callback, so `File`'s read loop
+            // must see `0` and avoid double-ending the flow on parent read errors.
+            BufferInner::ErofsChildCompressed(_) => 0,
+        }
     }
 
     fn forwards_trace_flow(&self) -> bool {
@@ -452,14 +756,27 @@ impl PageRequest for Buffer {
     }
 
     fn split_at(&mut self, mid: u64) -> Self {
-        assert!(self.payload.is_none(), "split_at must be called before prepare");
         assert!(mid > self.original_range.start && mid < self.original_range.end);
         let head_range = self.original_range.start..mid;
-        let head_child_target_offset = self.child_target_offset.as_mut().map(|offset| {
-            let head_offset = *offset;
-            *offset += mid - head_range.start;
-            head_offset
-        });
+        let head_len = (mid - head_range.start) as usize;
+        let head_inner = match &mut self.inner {
+            BufferInner::Root(standard) => {
+                assert!(standard.payload.is_none(), "split_at must be called before prepare");
+                BufferInner::Root(StandardBuffer::new())
+            }
+            BufferInner::Child { child_target_offset, standard } => {
+                assert!(standard.payload.is_none(), "split_at must be called before prepare");
+                let head_offset = *child_target_offset;
+                *child_target_offset += mid - head_range.start;
+                BufferInner::Child {
+                    child_target_offset: head_offset,
+                    standard: StandardBuffer::new(),
+                }
+            }
+            BufferInner::ErofsChildCompressed(compressed) => BufferInner::ErofsChildCompressed(
+                compressed.split_at(Arc::clone(&self.verifier), self.key, head_len),
+            ),
+        };
         self.original_range.start = mid;
         self.read_range.start = mid;
         Buffer {
@@ -467,14 +784,8 @@ impl PageRequest for Buffer {
             key: self.key,
             original_range: head_range.clone(),
             read_range: head_range,
-            read_alignment: 0,
-            flush_threshold: usize::MAX,
-            total_len: 0,
             committed_len: 0,
-            delivered_len: 0,
-            payload: None,
-            child_target_offset: head_child_target_offset,
-            trace_flow_id: 0,
+            inner: head_inner,
             failure_status: self.failure_status,
         }
     }
@@ -486,30 +797,27 @@ impl PageRequest for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // Only emit `FailRange` when `set_failure_status` was explicitly set; normal
-        // cancellation or out-of-range drops leave `failure_status` as `None` to avoid poisoning
-        // live blobs.
-        if let Some(status) = self.failure_status {
-            // Flush any complete verification-aligned chunks committed before the failure so
-            // healthy pages (including `original_range` on a trailing readahead error) are
-            // delivered instead of discarded.
-            if self.payload.is_some() && self.read_alignment > 0 {
-                let undelivered = self.committed_len - self.delivered_len;
-                let to_deliver = (undelivered / self.read_alignment) * self.read_alignment;
-                let chunk_start = self.read_range.start + self.delivered_len as u64;
-                let chunk_end = chunk_start + to_deliver as u64;
-                let overlaps_target = self.child_target_offset.is_none()
-                    || (chunk_start < self.original_range.end
-                        && chunk_end > self.original_range.start);
-                if to_deliver > 0 && overlaps_target {
-                    let trace_flow_id = std::mem::take(&mut self.trace_flow_id);
-                    let _ = self.deliver_chunk(to_deliver, trace_flow_id);
-                }
-            }
-            if let Some(range) = self.undelivered_target_range() {
-                // Release any reserved payload buffer before pushing the header-only failure.
-                self.payload = None;
-                self.verifier.fail_range(self.key, range, status);
+        match &mut self.inner {
+            BufferInner::Root(standard) => standard.on_drop(
+                &self.verifier,
+                self.key,
+                StandardTarget::Root,
+                &self.original_range,
+                &self.read_range,
+                self.committed_len,
+                self.failure_status,
+            ),
+            BufferInner::Child { child_target_offset, standard } => standard.on_drop(
+                &self.verifier,
+                self.key,
+                StandardTarget::Child { child_target_offset: *child_target_offset },
+                &self.original_range,
+                &self.read_range,
+                self.committed_len,
+                self.failure_status,
+            ),
+            BufferInner::ErofsChildCompressed(compressed) => {
+                compressed.on_drop(&self.verifier, self.key, self.failure_status);
             }
         }
     }
@@ -1080,7 +1388,7 @@ mod tests {
     fn test_verifier_concurrent_page_ins_and_metadata_registrations_under_contention() {
         use mapping::reader::BlockService;
         use mapping::{
-            BLOCK_SIZE, Extent, Extents, Files, MAPPINGS_COMMAND, RawMappingCommand,
+            BLOCK_SIZE, Extent, Extents, ExtentsRef, Files, MappingPayload, RawMappingCommand,
             TARGET_READ_AHEAD_SIZE, process_mapping_command,
         };
         use storage_device::buffer::OwnedBuffer;
@@ -1180,30 +1488,16 @@ mod tests {
         let meta_extents =
             Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(TARGET_READ_AHEAD_SIZE))], 0)
                 .unwrap();
-        let mut data_only_payload = Vec::new();
-        for w in Extents::encode_extents(&data_extents) {
-            data_only_payload.extend_from_slice(&w.to_le_bytes());
-        }
-        let mut with_meta_payload = data_only_payload.clone();
-        for w in Extents::encode_extents(&meta_extents) {
-            with_meta_payload.extend_from_slice(&w.to_le_bytes());
-        }
 
         // Map key 1 (no metadata on disk) so it's immediately loaded for page faults.
         {
-            let mut buf = mapping_sender.reserve_payload(data_only_payload.len()).unwrap();
-            let offset = buf.offset();
-            buf.data().copy_from_slice(&data_only_payload);
-            buf.commit(RawMappingCommand {
-                opcode: MAPPINGS_COMMAND,
-                offset,
-                key: 1,
+            MappingPayload::Blob {
                 stored_size: TARGET_READ_AHEAD_SIZE,
                 uncompressed_size: TARGET_READ_AHEAD_SIZE,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count: 1,
-            })
+                data_extents: data_extents.as_ref(),
+                metadata_extents: ExtentsRef::EMPTY,
+            }
+            .send_sync(&mut mapping_sender, 1)
             .unwrap();
             let msg = mapping_receiver.claim().unwrap();
             process_mapping_command(msg, &mapping_receiver, &files).unwrap();
@@ -1260,21 +1554,14 @@ mod tests {
             })
             .collect();
 
+        let with_meta_payload = MappingPayload::Blob {
+            stored_size: TARGET_READ_AHEAD_SIZE,
+            uncompressed_size: TARGET_READ_AHEAD_SIZE,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: meta_extents.as_ref(),
+        };
         for key in 100..(100 + METADATA_BLOBS) {
-            let mut buf = mapping_sender.reserve_payload(with_meta_payload.len()).unwrap();
-            let offset = buf.offset();
-            buf.data().copy_from_slice(&with_meta_payload);
-            buf.commit(RawMappingCommand {
-                opcode: MAPPINGS_COMMAND,
-                offset,
-                key,
-                stored_size: TARGET_READ_AHEAD_SIZE,
-                uncompressed_size: TARGET_READ_AHEAD_SIZE,
-                device_offset: 0,
-                metadata_count: 1,
-                extent_count: 1,
-            })
-            .unwrap();
+            with_meta_payload.send_sync(&mut mapping_sender, key).unwrap();
             let msg = mapping_receiver.claim().unwrap();
             process_mapping_command(msg, &mapping_receiver, &files).unwrap();
         }
@@ -1583,5 +1870,57 @@ mod tests {
         );
         drop(child_fail);
         assert!(receiver.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_verifier_prepare_register_blob_supports_8_mib_metadata() {
+        let delivery_queue = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).unwrap();
+        let verifier = Verifier::new(delivery_queue).unwrap();
+
+        // A 16 MiB delivery VMO exposes an 8 MiB maximum contiguous buddy allocation, covering
+        // Merkle metadata for blobs up to ~2 GiB uncompressed (262,144 * 32 B = 8 MiB).
+        let max_metadata_bytes = 8 * 1024 * 1024;
+        let reg = verifier
+            .prepare_register_blob(900, max_metadata_bytes)
+            .expect("8 MiB prepare_register_blob failed");
+        assert_eq!(reg.payload.remaining_len(), max_metadata_bytes);
+        drop(reg);
+
+        let err = verifier
+            .prepare_register_blob(901, max_metadata_bytes + zx::system_get_page_size() as usize)
+            .expect_err("reservation above 8 MiB must fail");
+        assert_eq!(err.downcast_ref::<zx::Status>(), Some(&zx::Status::NO_MEMORY));
+    }
+
+    #[fuchsia::test]
+    fn test_verifier_register_and_unregister_vmo() {
+        let delivery_vmo = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).unwrap();
+        let verifier = Verifier::new(delivery_vmo).expect("Verifier::new failed");
+        let vmo = zx::Vmo::create(4096).unwrap();
+
+        let no_read = vmo.duplicate_handle(zx::Rights::BASIC).unwrap();
+        assert_eq!(verifier.register_vmo(1, no_read), Err(zx::Status::ACCESS_DENIED));
+        assert!(verifier.get_vmo(1).is_none());
+
+        let ro = vmo.duplicate_handle(zx::Rights::READ | zx::Rights::BASIC).unwrap();
+        verifier.register_vmo(1, ro).expect("register_vmo failed");
+        assert!(verifier.get_vmo(1).is_some());
+
+        // `unregister_vmo` and `DeliveryHandler::unregister_file` both drop the handle, and
+        // `clear_registered_vmos` drops all remaining handles.
+        verifier.unregister_vmo(1);
+        assert!(verifier.get_vmo(1).is_none());
+
+        verifier
+            .register_vmo(2, vmo.duplicate_handle(zx::Rights::READ | zx::Rights::BASIC).unwrap())
+            .expect("register_vmo key 2 failed");
+        verifier.unregister_file(2);
+        assert!(verifier.get_vmo(2).is_none());
+
+        verifier
+            .register_vmo(3, vmo.duplicate_handle(zx::Rights::READ | zx::Rights::BASIC).unwrap())
+            .expect("register_vmo key 3 failed");
+        verifier.clear_registered_vmos();
+        assert!(verifier.get_vmo(3).is_none());
     }
 }

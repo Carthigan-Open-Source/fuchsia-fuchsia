@@ -8,7 +8,7 @@ labeled with a number NN.MM which is used for the bug and enable/disable
 commands. """
 
 import sys
-from typing import Sequence, Tuple
+from collections.abc import Sequence
 
 import data_structure
 import util
@@ -64,8 +64,8 @@ class CLI:
     def _build_ui_structs(self) -> None:
         self.test_case_dict = {}
         self.print_list: Sequence[
-            Tuple[str, data_structure.TestSuite]
-            | Tuple[str, data_structure.TestCase]
+            tuple[str, data_structure.TestSuite]
+            | tuple[str, data_structure.TestCase]
         ] = []
         for i, suite in enumerate(self.tests.tests):
             self.print_list.append((str(i), suite))

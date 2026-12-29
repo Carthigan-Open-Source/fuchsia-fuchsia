@@ -7,7 +7,7 @@ import asyncio
 import os
 import sys
 import unittest
-from typing import Any, Dict
+from typing import Any
 
 from dap_test_framework import (
     DapTestCase,
@@ -49,7 +49,7 @@ class TestDapDisconnect(DapTestCase):
         callback_run_future = asyncio.get_running_loop().create_future()
 
         async def close_socket_on_disconnect(
-            writer: asyncio.StreamWriter, value: Dict[str, Any]
+            writer: asyncio.StreamWriter, value: dict[str, Any]
         ) -> None:
             try:
                 writer.close()

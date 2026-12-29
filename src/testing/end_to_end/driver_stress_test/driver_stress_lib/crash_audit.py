@@ -7,7 +7,6 @@ import logging
 
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import types as ffx_types
-from mobly import signals
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -27,7 +26,7 @@ def audit_driver_crashes(
         start_time: Optional start timestamp string for filtering logs via '--since'.
 
     Raises:
-        TestFailure: If fatal errors or target crashes are detected.
+        AssertionError: If fatal errors or target crashes are detected.
     """
     _LOGGER.info("Auditing system logs for driver '%s' crashes...", moniker)
 
@@ -47,7 +46,7 @@ def audit_driver_crashes(
             "Fatal exception logged by Zircon exception broker for '%s'!",
             moniker,
         )
-        raise signals.TestFailure(
+        raise AssertionError(
             f"Fatal unhandled exception detected for driver '{moniker}'."
         )
 
@@ -64,14 +63,14 @@ def audit_driver_crashes(
 
     if "{{{bt:" in logs:
         _LOGGER.error("Symbolized backtrace markup detected in system logs!")
-        raise signals.TestFailure(
+        raise AssertionError(
             f"Fatal backtrace detected during stress testing of '{moniker}'."
         )
 
     for line in logs.splitlines():
         if "ERROR" in line and f"[{moniker}]" in line:
             _LOGGER.error("Target driver error log detected: %s", line)
-            raise signals.TestFailure(
+            raise AssertionError(
                 f"Critical error logged by driver '{moniker}': {line}"
             )
 

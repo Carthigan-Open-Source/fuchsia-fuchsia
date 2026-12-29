@@ -309,38 +309,58 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
   mmio_ = mmio;
   dma_buffer::ContiguousBuffer* container;
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   token_++;
   hci_ = hci;
   stalled_ = false;
   return AllocBuffer(&container);
 }
 
+void TransferRing::DetachEventRing() {
+  fbl::AutoLock l(&mutex_);
+  ring_ = nullptr;
+}
 zx_status_t TransferRing::DeinitIfActive() {
+  TakeBuffersAndDeinitIfActive(nullptr);
+  return ZX_OK;
+}
+void TransferRing::TakeBuffersAndDeinitIfActive(
+    fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>>* out) {
   fbl::AutoLock l(&mutex_);
   if (!trbs_) {
-    return ZX_OK;
+    return;
   }
-  return DeinitLocked();
+  DeinitLocked(out);
 }
 zx_status_t TransferRing::Deinit() {
   fbl::AutoLock l(&mutex_);
   if (!trbs_) {
     return ZX_ERR_BAD_STATE;
   }
-  return DeinitLocked();
+  DeinitLocked();
+  return ZX_OK;
 }
-zx_status_t TransferRing::DeinitLocked() {
+void TransferRing::DeinitLocked(
+    fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>>* out) {
   trbs_ = nullptr;
-  dequeue_trb_ = nullptr;
+  trb_start_phys_ = 0;
+  SetDequeueTrbLocked(nullptr);
+  capacity_ = 0;
   pcs_ = true;
-  buffers_.clear();
+  stalled_ = false;
+  if (out != nullptr) {
+    out->splice(out->end(), buffers_);
+  } else {
+    buffers_.clear();
+  }
   virt_to_buffer_.clear();
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   phys_to_buffer_.clear();
   if (ring_) {
     ring_->RemovePressure();
+    ring_ = nullptr;
   }
-  return ZX_OK;
 }
 
 CRCR TransferRing::TransferRing::phys(uint8_t cap_length) {
@@ -362,6 +382,42 @@ zx::result<CRCR> TransferRing::TransferRing::PeekCommandRingControlRegister(uint
   ZX_ASSERT(trb_start_phys_);
   cr.set_RCS(pcs_);
   return zx::ok(cr);
+}
+
+zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegister(uint8_t cap_length) {
+  fbl::AutoLock l(&mutex_);
+  if (!trbs_) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  const zx_paddr_t enqueue_phys = VirtToPhysLocked(trbs_);
+  // Per xHCI 1.2 Section 6.4.3.9, SetTRDequeuePointer encodes a 16-byte-aligned
+  // pointer in bits 63:4 and DCS in bit 0. Segments are page-aligned, so
+  // 16-byte physical alignment also guarantees TRB virtual alignment.
+  if (!enqueue_phys || (enqueue_phys & 0xf) != 0) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  if (Control::FromTRB(trbs_).Type() == Control::Link) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  CRCR cr = CRCR::Get(cap_length).FromValue(enqueue_phys);
+  cr.set_RCS(pcs_);
+  return zx::ok(cr);
+}
+
+void TransferRing::AdvanceDequeueIfUnchanged(uint64_t expected_generation,
+                                             zx_paddr_t dequeue_phys) {
+  fbl::AutoLock l(&mutex_);
+  if (!trbs_ || dequeue_generation_ != expected_generation || !dequeue_phys ||
+      (dequeue_phys & 0xf) != 0) {
+    return;
+  }
+  TRB* const target = PhysToVirtLocked(dequeue_phys);
+  // Segments are page-aligned, so 16-byte physical alignment also guarantees
+  // TRB virtual alignment.
+  if (!target || Control::FromTRB(target).Type() == Control::Link || dequeue_trb_ == target) {
+    return;
+  }
+  SetDequeueTrbLocked(target);
 }
 
 zx_paddr_t TransferRing::VirtToPhys(TRB* trb) {
@@ -430,7 +486,7 @@ zx_status_t TransferRing::CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* con
                static_cast<const void*>((*context)->trb), static_cast<const void*>(trb));
     return ZX_ERR_IO;
   }
-  dequeue_trb_ = trb;
+  SetDequeueTrbLocked(trb);
 
   if (trb != (*context)->trb) {
     fdf::warn(
@@ -451,7 +507,7 @@ zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContex
   }
   if (trb != nullptr && trb == pending_trbs_.front().trb) {
     *context = pending_trbs_.pop_front();
-    dequeue_trb_ = trb;
+    SetDequeueTrbLocked(trb);
     return ZX_OK;
   }
   if (trb != nullptr) {
@@ -464,14 +520,19 @@ zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContex
   return ZX_ERR_IO;
 }
 
-fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs() {
+fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs(
+    bool advance_dequeue) {
   fbl::AutoLock l(&mutex_);
+  resynchronize_.store(false, std::memory_order_release);
+  if (advance_dequeue) {
+    SetDequeueTrbLocked(trbs_);
+  }
   return std::move(pending_trbs_);
 }
 
 fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBsUntil(TRB* end) {
   fbl::AutoLock l(&mutex_);
-  dequeue_trb_ = end;
+  SetDequeueTrbLocked(end);
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> retval;
   while (!pending_trbs_.is_empty()) {
     if (pending_trbs_.front().trb == end) {
@@ -587,6 +648,9 @@ zx::result<ContiguousTRBInfo> TransferRing::AllocateContiguous(size_t count) {
 }
 
 zx_status_t TransferRing::AllocBuffer(dma_buffer::ContiguousBuffer** out) {
+  if (ring_ == nullptr) {
+    return ZX_ERR_BAD_STATE;
+  }
   std::unique_ptr<dma_buffer::ContiguousBuffer> buffer;
   {
     std::unique_ptr<dma_buffer::ContiguousBuffer> buffer_tmp;
@@ -612,7 +676,7 @@ zx_status_t TransferRing::AllocBuffer(dma_buffer::ContiguousBuffer** out) {
     trbs_ = trbs;
     capacity_ = count;
     trb_start_phys_ = phys;
-    dequeue_trb_ = trbs_;
+    SetDequeueTrbLocked(trbs_);
   }
   control.set_EntTC(1);
   trbs[count - 1].ptr = trb_start_phys_;

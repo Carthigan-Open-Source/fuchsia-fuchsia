@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -80,4 +81,19 @@ fx_component(
     compiled_manifest = ":component_manifest",
     visibility = ["//visibility:private"],
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "diagnostics_detect_realm_factory",
+    testonly = True,
+    components = [
+        ":component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    subpackages = [
+        "//src/diagnostics/detect/integration/target:pkg",
+        "//src/lib/fake-clock/svc:pkg",
+    ],
+    visibility = ["//src/diagnostics/detect/integration:__pkg__"],
 )

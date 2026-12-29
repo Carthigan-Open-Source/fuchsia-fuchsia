@@ -78,9 +78,40 @@ impl FuchsiaPkgPinnedAbsolutePackageUrl {
         self.hash
     }
 
+    /// The Repository URL behind this URL (this URL without the path).
+    pub fn repository(&self) -> &RepositoryUrl {
+        self.unpinned.repository()
+    }
+
+    /// The hostname of the repository.
+    pub fn host(&self) -> &str {
+        self.unpinned.host()
+    }
+
+    /// The package name.
+    pub fn name(&self) -> &PackageName {
+        self.unpinned.name()
+    }
+
+    /// The optional package variant.
+    pub fn variant(&self) -> Option<&PackageVariant> {
+        self.unpinned.variant()
+    }
+
+    /// The path ("name[/variant]").
+    pub fn path(&self) -> String {
+        self.unpinned.path()
+    }
+
     /// Change the repository to `repository`.
     pub fn set_repository(&mut self, repository: RepositoryUrl) -> &mut Self {
         self.unpinned.set_repository(repository);
+        self
+    }
+
+    /// Clear the variant if there is one.
+    pub fn clear_variant(&mut self) -> &mut Self {
+        self.unpinned.clear_variant();
         self
     }
 
@@ -104,24 +135,6 @@ impl Ord for FuchsiaPkgPinnedAbsolutePackageUrl {
 impl PartialOrd for FuchsiaPkgPinnedAbsolutePackageUrl {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-// FuchsiaPkgPinnedAbsolutePackageUrl does not maintain any invariants on its `unpinned` field in
-// addition to those already maintained by FuchsiaPkgUnpinnedAbsolutePackageUrl so this is safe.
-impl std::ops::Deref for FuchsiaPkgPinnedAbsolutePackageUrl {
-    type Target = FuchsiaPkgUnpinnedAbsolutePackageUrl;
-
-    fn deref(&self) -> &Self::Target {
-        &self.unpinned
-    }
-}
-
-// FuchsiaPkgPinnedAbsolutePackageUrl does not maintain any invariants on its `unpinned` field in
-// addition to those already maintained by FuchsiaPkgUnpinnedAbsolutePackageUrl so this is safe.
-impl std::ops::DerefMut for FuchsiaPkgPinnedAbsolutePackageUrl {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.unpinned
     }
 }
 

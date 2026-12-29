@@ -2,7 +2,7 @@
 
 **Fxblob** ([`/src/storage/fxfs/platform/src/fuchsia/fxblob`][fxblob-src]) is
 Fuchsia's content-addressable blob filesystem, implemented as the `blob` volume
-in [Fxfs][fxfs-section]. It is optimized for write-once, read-often files such
+in [Fxfs][fxfs-doc]. It is optimized for write-once, read-often files such
 as binaries, libraries, and read-only package data.
 
 When mounted, Fxblob presents a single flat logical directory containing all
@@ -97,7 +97,7 @@ length), and each non-leaf node is significantly wider (in particular, each
 non-leaf node can contain up to 8192 / 32 == 256 children).
 
 [fxblob-src]: /src/storage/fxfs/platform/src/fuchsia/fxblob
-[fxfs-section]: /docs/concepts/filesystems/filesystems.md#fxfs
+[fxfs-doc]: /docs/concepts/filesystems/fxfs.md
 [fshost-doc]: /docs/concepts/filesystems/fshost.md
 [compression-doc]: /docs/concepts/filesystems/random-access-compression.md
 [rfc-0207]: /docs/contribute/governance/rfcs/0207_offline_blob_compression.md

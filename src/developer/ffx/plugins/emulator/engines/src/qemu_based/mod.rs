@@ -956,6 +956,12 @@ pub(crate) trait QemuBasedEngine: EmulatorEngine {
                                 connection_errors.last().unwrap()
                             );
                         }
+                        KnockError::NoTargetRegistry(e) => {
+                            writeln!(out).ok();
+                            return Err(
+                                ffx_target::FfxTargetCrateError::from(e).into_command_error()
+                            );
+                        }
                         KnockError::Critical(e) => {
                             // End the line of progress dots before the error is printed.
                             writeln!(out).ok();

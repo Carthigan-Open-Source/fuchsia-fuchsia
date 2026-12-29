@@ -8,7 +8,6 @@ License: Apache-2.0, BSD-3-Clause, MIT, MIT-Khronos-old
 License File: src/LICENSE
 License File: src/third_party/LICENSE.glslang
 License File: src/third_party/LICENSE.spirv-tools
-Non-License File: src/license-checker.cfg
 
 Description:
   A collection of tools, libraries and tests for shader compilation.

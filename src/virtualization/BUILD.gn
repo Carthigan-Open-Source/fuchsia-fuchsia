@@ -43,6 +43,7 @@ group("tests") {
     ":bazel_tests",
     "bin:tests",
     "lib:tests",
+    "packages/debian_guest:host_tests",
     "tests/smoke",
 
     # Build some of the components that are normally packaged into some of the

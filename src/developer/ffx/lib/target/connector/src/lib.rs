@@ -29,7 +29,7 @@ fn is_target_not_found(err: &ffx_command_error::Error) -> bool {
     matches!(
         err.downcast_ref::<target_errors::FfxTargetError>(),
         Some(target_errors::FfxTargetError::OpenTargetError {
-            err: fidl_fuchsia_developer_ffx_common::OpenTargetError::TargetNotFound,
+            err: target_errors::OpenTargetError::TargetNotFound,
             ..
         })
     )
@@ -261,7 +261,7 @@ mod tests {
                 assert!(matches!(
                     inner,
                     target_errors::FfxTargetError::OpenTargetError {
-                        err: fidl_fuchsia_developer_ffx_common::OpenTargetError::TargetNotFound,
+                        err: target_errors::OpenTargetError::TargetNotFound,
                         ..
                     }
                 ));
@@ -281,7 +281,7 @@ mod tests {
 
         let resolution = ffx_target::Resolution::mock(|| {
             Err(target_errors::FfxTargetError::OpenTargetError {
-                err: fidl_fuchsia_developer_ffx_common::OpenTargetError::TargetNotFound,
+                err: target_errors::OpenTargetError::TargetNotFound,
                 target: None,
                 targets: vec![],
                 target_source: None,
@@ -316,7 +316,7 @@ mod tests {
 
         let resolution = ffx_target::Resolution::mock(|| {
             Err(target_errors::FfxTargetError::OpenTargetError {
-                err: fidl_fuchsia_developer_ffx_common::OpenTargetError::TargetNotFound,
+                err: target_errors::OpenTargetError::TargetNotFound,
                 target: None,
                 targets: vec![],
                 target_source: None,

@@ -46,6 +46,16 @@ struct Allocator<T[N]> {
 // diagnosed as a leak.  The CallWith method provides a way to operate on
 // the pointer without it implicitly appearing in any place like stacks or
 // registers that LSan's scans could observe after CallWith returns.
+//
+// Allocate and CallWith do the real work in a call frame that is never
+// inlined, so the unobfuscated pointer is only ever in call-clobbered
+// registers and in the stack below the caller's frame.  Then they scrub
+// that dead stack (ClobberStack) and finally the call-clobbered registers
+// (ClobberRegisters).  The register scrubbing is always inlined into the
+// caller so that it's the last thing to touch those registers: the epilogue
+// of any function returning in between is free to load stale words from the
+// dead stack into call-clobbered registers (e.g. x86 `pop %rax` used as a
+// compact way to adjust the stack pointer when optimizing for size).
 template <typename T>
 class LeakedAllocation {
  public:
@@ -66,16 +76,17 @@ class LeakedAllocation {
     return *this;
   }
 
-  [[nodiscard, gnu::noinline]] bool Allocate() {
+  [[nodiscard, gnu::always_inline]] bool Allocate() {
     // The real work is done in another call frame that won't be inlined.  That
     // means all the local state of the real function's call frame will be only
     // in the call-clobbered registers and/or the stack below this call frame.
     bool ok = DoAllocate();
 
-    // This function is never inlined, and it clobbers all the call-clobbered
-    // registers just in case so that the unobfuscated pointer value should
-    // not appear in any registers or live stack after it returns.
-    ClobberRegistersAndStack();
+    // Scrub the dead stack and then all the call-clobbered registers so that
+    // the unobfuscated pointer value should not appear in any registers or
+    // live stack after this.
+    ClobberStack();
+    ClobberRegisters();
 
     return ok;
   }
@@ -86,9 +97,10 @@ class LeakedAllocation {
   // scrubs registers so on return it's safe to assume that the pointer
   // value does not appear in registers or live stack.
   template <typename F>
-  [[gnu::noinline]] void CallWith(F func) const {
+  [[gnu::always_inline]] void CallWith(F func) const {
     DoCallWith(std::move(func));
-    ClobberRegistersAndStack();
+    ClobberStack();
+    ClobberRegisters();
   }
 
   ~LeakedAllocation() {
@@ -121,13 +133,19 @@ class LeakedAllocation {
     func(get());
   }
 
-  // Caller should use [[gnu::noinline]] too.
-  [[gnu::noinline]] static void ClobberRegistersAndStack() {
-    // Wipe out a sizable range in both the machine stack and unsafe stack,
-    // just in case either or both is in use and gets a pointer value stored.
+  // Wipe out a sizable range in both the machine stack and unsafe stack,
+  // just in case either or both is in use and gets a pointer value stored.
+  // This must be followed by ClobberRegisters() in the same caller, since
+  // this function's own epilogue might reload stale stack words into
+  // call-clobbered registers.
+  [[gnu::noinline]] static void ClobberStack() {
     ClobberUnsafeStack();
     ClobberMachineStack();
+  }
 
+  // Zero all the call-clobbered registers.  This is always inlined so that no
+  // function epilogue runs between this and the code that relies on it.
+  [[gnu::always_inline]] static void ClobberRegisters() {
 #ifdef __aarch64__
     __asm__ volatile("mov x0, xzr" ::: "x0");
     __asm__ volatile("mov x1, xzr" ::: "x1");

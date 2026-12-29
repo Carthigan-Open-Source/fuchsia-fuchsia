@@ -38,7 +38,7 @@ _GIDL_DEPS = [
             ":conformance_utils",
             "@com_google_googletest//:gtest",
         ] + select({
-            "@platforms//os:fuchsia": ["//sdk/ctf/tests/pkg/fidl/cpp:handle_util"],
+            "@platforms//os:fuchsia": ["//sdk/lib/fidl/hlcpp/tests:handle_util"],
             "//conditions:default": [],
         }),
     )

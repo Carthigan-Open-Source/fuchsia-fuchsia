@@ -208,14 +208,6 @@ class FakeAdbDriver {
       EXPECT_TRUE(fidl::WireSendEvent(*binding_)->OnStatusChanged(flags).ok());
     }
 
-    void QueueTx(QueueTxRequest&, QueueTxCompleter::Sync& completer) override {
-      completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
-    }
-
-    void Receive(ReceiveCompleter::Sync& completer) override {
-      completer.Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
-    }
-
     void ExpectReceive(std::vector<uint8_t> vec) { bulk_out_.ExpectReceive(std::move(vec)); }
 
     void ExpectReceive(apacket packet) {

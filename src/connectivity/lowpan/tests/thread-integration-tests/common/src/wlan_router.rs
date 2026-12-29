@@ -52,6 +52,9 @@ const WLAN_IPV4_SUBNET: Subnet<ip::Ipv4Addr> = net_subnet_v4!("192.168.1.0/24");
 /// The host number of the router's own address in [`WLAN_IPV4_SUBNET`].
 const ROUTER_IPV4_HOST: u8 = 1;
 
+/// The host number of the first address [`Ipv4Dhcp`] leases in [`WLAN_IPV4_SUBNET`].
+pub(crate) const FIRST_LEASED_IPV4_HOST: u8 = ROUTER_IPV4_HOST + 1;
+
 /// Name of the router's realm.
 pub(crate) const NAME: &str = "wlan-router";
 
@@ -80,18 +83,66 @@ const PREFIX_VALID_LIFETIME: zx::MonotonicDuration =
 const PREFIX_PREFERRED_LIFETIME: zx::MonotonicDuration =
     zx::MonotonicDuration::from_seconds(24 * 60 * 60);
 
+/// Options for the WLAN router, for [`crate::ThreadTestNetworkBuilder::add_wlan_router_with`].
+///
+/// The default is a home Wi-Fi router's configuration, with both IPv4 and IPv6.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WlanRouterOptions {
+    /// Whether the router runs IPv4: it has an IPv4 address, leases one to each other host on the
+    /// WLAN, and holds [`INTERNET_HOST_V4`].
+    ///
+    /// If false, the hosts on the WLAN have no IPv4 addresses and nothing answers at
+    /// [`INTERNET_HOST_V4`]. Unlike most IPv6-only networks, the router provides no NAT64 either
+    /// (no PREF64 option in its advertisements, no DNS64): the only NAT64 the Thread nodes get is a
+    /// Thread Border Router's own.
+    pub ipv4_enabled: bool,
+}
+
+impl Default for WlanRouterOptions {
+    fn default() -> Self {
+        Self { ipv4_enabled: true }
+    }
+}
+
+/// The DHCP server of a [`WlanRouter`] with IPv4 enabled, as far as the fixture needs one: it
+/// leases the addresses after the router's own in [`WLAN_IPV4_SUBNET`], in order.
+#[derive(Debug)]
+pub(crate) struct Ipv4Dhcp {
+    /// The host number of the next address [`Ipv4Dhcp::lease`] leases.
+    next_host: u8,
+}
+
+impl Ipv4Dhcp {
+    /// Configures `interface`, the WLAN interface of another host, as a DHCP lease would: with the
+    /// next free address in [`WLAN_IPV4_SUBNET`], and a default route through the router.
+    pub(crate) async fn lease(
+        &mut self,
+        interface: &netemul::TestInterface<'_>,
+    ) -> Result<(), anyhow::Error> {
+        let host = self.next_host;
+        self.next_host = host.checked_add(1).context("out of IPv4 addresses to lease")?;
+        interface
+            .add_address_and_subnet_route(wlan_ipv4_address(host))
+            .await
+            .context("assigning the leased IPv4 address")?;
+        let fnet::Subnet { addr: router, prefix_len: _ } = wlan_ipv4_address(ROUTER_IPV4_HOST);
+        interface.add_default_route(router).await.context("adding the IPv4 default route")
+    }
+}
+
 /// The WLAN router: a netemul realm with just a netstack, on the WLAN network.
 ///
-/// It configures the other hosts on the WLAN as a home router does. Over IPv4, it leases each an
-/// address and a default route through itself, as its DHCP server would: see
-/// [`WlanRouter::lease_ipv4`]. Over IPv6, it advertises [`WLAN_ROUTER_PREFIX`] as on-link and for
-/// stateless address autoconfiguration, and itself as the default router, in Router Advertisements
-/// it sends periodically and in answer to Router Solicitations.
+/// It configures the other hosts on the WLAN as a home router does. Over IPv4, its DHCP server
+/// leases each an address and a default route through itself (see [`WlanRouter::dhcp_server`]),
+/// unless [`WlanRouterOptions::ipv4_enabled`] is false. Over IPv6, it advertises
+/// [`WLAN_ROUTER_PREFIX`] as on-link and for stateless address autoconfiguration, and itself as the
+/// default router, in Router Advertisements it sends periodically and in answer to Router
+/// Solicitations.
 ///
-/// [`INTERNET_HOST_V6`] and [`INTERNET_HOST_V4`] are its own addresses, so its netstack answers
-/// pings to them, standing for the internet. Its replies follow its routes: to the hosts on
-/// the WLAN directly, and to Thread nodes through the routes to their prefixes that Thread Border
-/// Routers advertise. Must be used on a local executor.
+/// [`INTERNET_HOST_V6`] and, with IPv4 enabled, [`INTERNET_HOST_V4`] are its own addresses, so its
+/// netstack answers pings to them, standing for the internet. Its replies follow its routes: to the
+/// hosts on the WLAN directly, and to Thread nodes through the routes to their prefixes that Thread
+/// Border Routers advertise. Must be used on a local executor.
 pub(crate) struct WlanRouter<'a> {
     // Dropped first: it sends through the netstack of `realm`.
     _advertisements: fasync::Task<()>,
@@ -100,30 +151,39 @@ pub(crate) struct WlanRouter<'a> {
     // Dropped before `realm`: it holds a clone of it.
     _wlan_interface: netemul::TestInterface<'a>,
     realm: netemul::TestRealm<'a>,
-    /// The host number of the next address [`WlanRouter::lease_ipv4`] leases.
-    next_ipv4_host: u8,
+    /// Its DHCP server, or `None` if IPv4 is disabled.
+    dhcp: Option<Ipv4Dhcp>,
 }
 
 impl<'a> WlanRouter<'a> {
-    /// Creates the router's realm and its interface on `wlan`, assigns its addresses, and starts
-    /// advertising.
+    /// Creates the router's realm and its interface on `wlan`, assigns its addresses (IPv4 ones
+    /// only if `options` enables IPv4), and starts advertising.
     pub(crate) async fn new(
         sandbox: &'a netemul::TestSandbox,
         wlan: &netemul::TestNetwork<'a>,
+        options: WlanRouterOptions,
     ) -> Result<WlanRouter<'a>, anyhow::Error> {
+        let WlanRouterOptions { ipv4_enabled } = options;
         let realm =
             sandbox.create_realm(NAME, [realm::netstack_child()]).context("creating realm")?;
         let wlan_interface = realm::join_wlan(&realm, wlan, NAME).await?;
-        wlan_interface
-            .add_address_and_subnet_route(wlan_ipv4_address(ROUTER_IPV4_HOST))
-            .await
-            .context("assigning the router's IPv4 address")?;
-        for addr in [IpAddr::V4(INTERNET_HOST_V4), IpAddr::V6(INTERNET_HOST_V6)] {
+        let dhcp = if ipv4_enabled {
             wlan_interface
-                .add_address(host_subnet(addr))
+                .add_address_and_subnet_route(wlan_ipv4_address(ROUTER_IPV4_HOST))
                 .await
-                .with_context(|| format!("assigning {addr}"))?;
-        }
+                .context("assigning the router's IPv4 address")?;
+            wlan_interface
+                .add_address(host_subnet(IpAddr::V4(INTERNET_HOST_V4)))
+                .await
+                .with_context(|| format!("assigning {INTERNET_HOST_V4}"))?;
+            Some(Ipv4Dhcp { next_host: FIRST_LEASED_IPV4_HOST })
+        } else {
+            None
+        };
+        wlan_interface
+            .add_address(host_subnet(IpAddr::V6(INTERNET_HOST_V6)))
+            .await
+            .with_context(|| format!("assigning {INTERNET_HOST_V6}"))?;
         // The router reaches the addresses hosts form from its prefix on the link.
         wlan_interface
             .add_subnet_route(WLAN_ROUTER_PREFIX.into_ext())
@@ -145,31 +205,20 @@ impl<'a> WlanRouter<'a> {
         )
         .await;
         let advertisements = advertisement_task(&realm, &wlan_interface).await?;
-        info!("WLAN router advertising {WLAN_ROUTER_PREFIX}");
+        info!("WLAN router ({options:?}) advertising {WLAN_ROUTER_PREFIX}");
         Ok(WlanRouter {
             _advertisements: advertisements,
             _all_routers_membership: all_routers_membership,
             _wlan_interface: wlan_interface,
             realm,
-            next_ipv4_host: ROUTER_IPV4_HOST + 1,
+            dhcp,
         })
     }
 
-    /// Configures `interface`, the WLAN interface of another host, as the router's DHCP server
-    /// would: with the next free address in the WLAN's IPv4 subnet, and a default route through
-    /// the router.
-    pub(crate) async fn lease_ipv4(
-        &mut self,
-        interface: &netemul::TestInterface<'_>,
-    ) -> Result<(), anyhow::Error> {
-        let host = self.next_ipv4_host;
-        self.next_ipv4_host = host.checked_add(1).context("out of IPv4 addresses to lease")?;
-        interface
-            .add_address_and_subnet_route(wlan_ipv4_address(host))
-            .await
-            .context("assigning the leased IPv4 address")?;
-        let fnet::Subnet { addr: router, prefix_len: _ } = wlan_ipv4_address(ROUTER_IPV4_HOST);
-        interface.add_default_route(router).await.context("adding the IPv4 default route")
+    /// Its DHCP server, which leases the other hosts their IPv4 addresses, or `None` if IPv4 is
+    /// disabled: the hosts then have no IPv4 addresses.
+    pub(crate) fn dhcp_server(&mut self) -> Option<&mut Ipv4Dhcp> {
+        self.dhcp.as_mut()
     }
 }
 
@@ -180,11 +229,11 @@ impl std::fmt::Debug for WlanRouter<'_> {
             _all_routers_membership: _,
             _wlan_interface: _,
             realm,
-            next_ipv4_host,
+            dhcp,
         } = self;
         f.debug_struct("WlanRouter")
             .field("name", &realm.name())
-            .field("next_ipv4_host", next_ipv4_host)
+            .field("dhcp", dhcp)
             .finish_non_exhaustive()
     }
 }
@@ -201,7 +250,7 @@ fn host_subnet(addr: IpAddr) -> fnet::Subnet {
 /// The address of host number `host` in [`WLAN_IPV4_SUBNET`], with the subnet's prefix length.
 ///
 /// Panics if that is not a host address of the subnet.
-fn wlan_ipv4_address(host: u8) -> fnet::Subnet {
+pub(crate) fn wlan_ipv4_address(host: u8) -> fnet::Subnet {
     let network = u32::from_be_bytes(WLAN_IPV4_SUBNET.network().ipv4_bytes());
     let addr = ip::Ipv4Addr::new((network + u32::from(host)).to_be_bytes());
     let subnet = AddrSubnet::new(addr, WLAN_IPV4_SUBNET.prefix())
@@ -336,22 +385,32 @@ fn router_advertisement() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{INTERNET_HOST_V6, WLAN_ROUTER_PREFIX, WlanRouter};
+    use super::{
+        FIRST_LEASED_IPV4_HOST, INTERNET_HOST_V4, INTERNET_HOST_V6, ROUTER_IPV4_HOST,
+        WLAN_ROUTER_PREFIX, WlanRouter, WlanRouterOptions, host_subnet, wlan_ipv4_address,
+    };
     use crate::WLAN_NETWORK_NAME;
-    use crate::realm::{RouteKind, WLAN_INTERFACE_NAME, wait_for_ipv6_route};
+    use crate::realm::{RouteKind, WLAN_INTERFACE_NAME, ipv4_addresses, wait_for_ipv6_route};
     use crate::utilities::RealmExt as _;
     use crate::wifi_node::WifiNode;
     use net_declare::net_subnet_v6;
     use net_types::ip;
+    use std::collections::HashSet;
+    use std::net::IpAddr;
+    use test_case::test_case;
 
     /// A Wi-Fi node forms an address from the prefix the router advertises, routes that prefix on
-    /// the link and everything else through the router, and reaches [`INTERNET_HOST_V6`] behind it.
+    /// the link and everything else through the router, and reaches [`INTERNET_HOST_V6`] behind it,
+    /// whether or not the router has IPv4 enabled.
+    #[test_case(WlanRouterOptions::default() ; "default_options")]
+    #[test_case(WlanRouterOptions { ipv4_enabled: false } ; "ipv4_disabled")]
     #[fuchsia::test]
-    async fn wifi_node_reaches_internet() {
+    async fn wifi_node_reaches_internet(options: WlanRouterOptions) {
         let sandbox = netemul::TestSandbox::new().expect("create sandbox");
         let wlan =
             sandbox.create_network(WLAN_NETWORK_NAME).await.expect("creating the WLAN network");
-        let _router = WlanRouter::new(&sandbox, &wlan).await.expect("creating the WLAN router");
+        let _router =
+            WlanRouter::new(&sandbox, &wlan, options).await.expect("creating the WLAN router");
         let wifi_node =
             WifiNode::new(&sandbox, &wlan, "wifi-1").await.expect("creating the Wi-Fi node");
 
@@ -367,5 +426,44 @@ mod tests {
         wait_for_ipv6_route(realm, WLAN_INTERFACE_NAME, net_subnet_v6!("::/0"), RouteKind::OffLink)
             .await;
         realm.ping_until_answered(INTERNET_HOST_V6).await;
+    }
+
+    /// By default, a router holds its address in the WLAN's IPv4 subnet and [`INTERNET_HOST_V4`],
+    /// and its DHCP server leases a Wi-Fi node the next address. With IPv4 disabled, it has no IPv4
+    /// address and no DHCP server, so the node has no IPv4 address either.
+    #[test_case(WlanRouterOptions::default() ; "default_options")]
+    #[test_case(WlanRouterOptions { ipv4_enabled: false } ; "ipv4_disabled")]
+    #[fuchsia::test]
+    async fn ipv4_addresses_follow_router_options(options: WlanRouterOptions) {
+        let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+        let wlan =
+            sandbox.create_network(WLAN_NETWORK_NAME).await.expect("creating the WLAN network");
+        let mut router =
+            WlanRouter::new(&sandbox, &wlan, options).await.expect("creating the WLAN router");
+        let wifi_node =
+            WifiNode::new(&sandbox, &wlan, "wifi-1").await.expect("creating the Wi-Fi node");
+        let (router_addresses, wifi_node_addresses) = if options.ipv4_enabled {
+            router
+                .dhcp_server()
+                .expect("router with IPv4 enabled has a DHCP server")
+                .lease(wifi_node.wlan_interface())
+                .await
+                .expect("leasing an IPv4 address");
+            (
+                HashSet::from([
+                    wlan_ipv4_address(ROUTER_IPV4_HOST),
+                    host_subnet(IpAddr::V4(INTERNET_HOST_V4)),
+                ]),
+                HashSet::from([wlan_ipv4_address(FIRST_LEASED_IPV4_HOST)]),
+            )
+        } else {
+            if let Some(dhcp) = router.dhcp_server() {
+                panic!("router with IPv4 disabled has a DHCP server: {dhcp:?}");
+            }
+            (HashSet::new(), HashSet::new())
+        };
+        // The router only holds its interface open otherwise; the test reads its addresses.
+        assert_eq!(ipv4_addresses(&router._wlan_interface).await, router_addresses);
+        assert_eq!(ipv4_addresses(wifi_node.wlan_interface()).await, wifi_node_addresses);
     }
 }

@@ -230,12 +230,15 @@ where
             if entry.key == key {
                 let old_value = entry.value.clone();
                 // SAFETY: We have exclusive access to the bucket because we have exclusive access
-                // to the table.
+                // to the table. `remove_with` unlinks the entry from `self.insertion_chain` before
+                // scheduling deferred deallocation so no new reader can reach it through either
+                // path after `rcu_drop` is scheduled.
                 unsafe {
-                    let removed_entry = cursor.remove();
-                    self.insertion_chain.remove(&scope, removed_entry);
-                    let entry = bucket.push_front(&scope, Entry::new(key, value));
-                    self.insertion_chain.push_back(&scope, entry);
+                    cursor.remove_with(|removed_entry| {
+                        self.insertion_chain.remove(scope, removed_entry);
+                    });
+                    let entry = bucket.push_front(scope, Entry::new(key, value));
+                    self.insertion_chain.push_back(scope, entry);
                 };
                 return InsertionResult::Updated(old_value);
             }
@@ -273,10 +276,13 @@ where
             if entry.key.borrow() == key {
                 let old_value = entry.value.clone();
                 // SAFETY: We have exclusive access to the bucket because we have exclusive access
-                // to the table.
+                // to the table. `remove_with` unlinks the entry from `self.insertion_chain` before
+                // scheduling deferred deallocation so no new reader can reach it through either
+                // path after `rcu_drop` is scheduled.
                 unsafe {
-                    let removed_entry = cursor.remove();
-                    self.insertion_chain.remove(&scope, removed_entry);
+                    cursor.remove_with(|removed_entry| {
+                        self.insertion_chain.remove(&scope, removed_entry);
+                    });
                 };
                 self.num_entries.fetch_sub(1, Ordering::Relaxed);
                 return Some(old_value);
@@ -306,7 +312,7 @@ where
         old_table: &[Bucket<K, V>],
     ) -> &'a [Bucket<K, V>] {
         let new_size = if old_table.is_empty() { INITIAL_CAPACITY } else { old_table.len() * 2 };
-        let mut new_table = Vec::new();
+        let mut new_table = Vec::with_capacity(new_size);
         let new_insertion_chain = RcuIntrusiveList::default();
         new_table.resize_with(new_size, Default::default);
 
@@ -314,18 +320,22 @@ where
             let bucket = self.get_bucket(&new_table, &entry.key);
             let key = entry.key.clone();
             let value = entry.value.clone();
-            // SAFETY: We have exclusive access to new_table_vec because we just created it.
+            // SAFETY: We have exclusive access to `new_table` and `new_insertion_chain` because we
+            // just created them.
             unsafe {
-                let entry = bucket.push_front(&scope, Entry::new(key, value));
-                new_insertion_chain.push_back(&scope, entry);
+                let entry = bucket.push_front(scope, Entry::new(key, value));
+                new_insertion_chain.push_back(scope, entry);
             };
         }
 
-        self.table.update(new_table);
+        // Publish the new insertion chain before retiring `old_table` via `self.table.update` so
+        // no reader entering after retirement can still reach entries owned by `old_table`
+        // through `self.insertion_chain`.
         // SAFETY: Our caller promises to exclude concurrent writers.
         unsafe {
-            self.insertion_chain.update(&scope, new_insertion_chain);
+            self.insertion_chain.update(scope, new_insertion_chain);
         }
+        self.table.update(new_table);
         self.table.as_slice(scope)
     }
 

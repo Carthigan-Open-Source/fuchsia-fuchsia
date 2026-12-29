@@ -30,6 +30,11 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+exports_files(
+    ["meta/build_info.cml"],
+    visibility = ["//src/developer/build_info/vx:__pkg__"],
+)
+
 fx_cc_library(
     name = "lib",
     srcs = ["build_info.cc"],

@@ -9,15 +9,18 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
+    "fx_test_component",
 )
 load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_cpp_elf_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -42,6 +45,13 @@ fx_component(
     name = "component",
     compiled_manifest = ":manifest",
     deps = [":netsvc_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "netsvc",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_cc_binary(
@@ -121,6 +131,51 @@ fx_cc_test_binary(
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+fx_packaged_binary(
+    name = "netsvc-test-packaged",
+    testonly = True,
+    binary = ":netsvc-test",
+    binary_name = "netsvc-test",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "netsvc-test-manifest",
+    testonly = True,
+    component_name = "netsvc-test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/netsvc-test.cml",
+)
+
+fx_test_component(
+    name = "netsvc-test-component",
+    compiled_manifest = ":netsvc-test-manifest",
+    deps = [":netsvc-test-packaged"],
+)
+
+fx_package(
+    name = "netsvc-tests-package",
+    package_name = "netsvc-tests",
+    testonly = True,
+    components = ["//src/bringup/bin/device-name-provider:component"],
+    test_components = [":netsvc-test-component"],
+)
+
+# TODO(https://fxbug.dev/355757666): Fix cause of ERROR logs
+# We get a test flake only on coverage builders that is not reproducible
+# locally, owed purely to an error log from driver test realm in an
+# otherwise-passing test.
+# See https://fxbug.dev/42081776.
+fx_test(
+    name = "netsvc-tests",
+    max_log_severity = "ERROR",
+    package = ":netsvc-tests-package",
 )
 
 # This component only exists to be included in the integration tests.

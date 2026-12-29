@@ -54,6 +54,10 @@ _FUCHSIA_TEST_INFO_FIELDS = {
         package_manifest: A File value for the package manifest. Its blob source
             paths are relative to the manifest itself, so it can be published
             from any working directory.
+        package_deps: A list of File values for runtime dependency package
+            manifests. Their blob source paths may be relative to the manifest
+            or to the Bazel execroot; `bazel_test_packages.py` rewrites them
+            on export.
         test_components: A list of structs describing each test component in
             the package, with `component_name`, `package_url`, and `realm`
             fields. `realm` is the non-hermetic test realm moniker to run the
@@ -256,6 +260,17 @@ def _fx_test_impl(ctx):
         **LOCAL_ONLY_ACTION_KWARGS
     )
 
+    dep_manifests = []
+    dep_files = []
+    seen_dep_labels = {package_label: True}
+    for dep in ctx.attr.package_deps:
+        if dep.label in seen_dep_labels:
+            continue
+        seen_dep_labels[dep.label] = True
+        dep_info = dep[FuchsiaPackageInfo]
+        dep_manifests.append(dep_info.package_manifest)
+        dep_files.extend(dep_info.files)
+
     unstripped_binaries = ctx.attr.package[DebugSymbolManifestInfo].unstripped_binaries
 
     return [
@@ -266,7 +281,7 @@ def _fx_test_impl(ctx):
         # `GenerateDebugSymbols`.
         DefaultInfo(
             files = depset(
-                [package_manifest] + package_info.files,
+                direct = [package_manifest] + dep_manifests + package_info.files + dep_files,
                 transitive = [unstripped_binaries],
             ),
             executable = stub_executable(ctx),
@@ -281,6 +296,7 @@ def _fx_test_impl(ctx):
             packaged_test = struct(
                 package_name = package_info.package_name,
                 package_manifest = package_manifest,
+                package_deps = dep_manifests,
                 test_components = test_component_entries,
                 create_no_exception_channel = ctx.attr.create_no_exception_channel,
                 max_log_severity = ctx.attr.max_log_severity,
@@ -349,6 +365,12 @@ fx_test = rule(
             ],
             aspects = [collect_debug_symbols_manifest_aspect],
             mandatory = True,
+        ),
+        "package_deps": attr.label_list(
+            doc = "Runtime dependency packages to export and publish alongside this test package. " +
+                  "Their manifests are passed through unmodified; `bazel_test_packages.py` rewrites " +
+                  "blob paths on export. Duplicates and `package` itself are ignored.",
+            providers = [FuchsiaPackageInfo],
         ),
         "create_no_exception_channel": attr.bool(
             doc = "True if the test runner should not create an exception channel on the test's job. Defaults to False.",

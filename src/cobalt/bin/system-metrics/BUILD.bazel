@@ -1,0 +1,111 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
+
+package(default_applicable_licenses = ["//:license"])
+
+metrics_registry(
+    name = "metrics_registry",
+    generate_binarypb = False,
+    generate_cc = True,
+    namespace = "fuchsia_system_metrics",
+    # This must match the ID of our Cobalt project as specified in:
+    # third_party/cobalt_config/projects.yaml
+    project_id = 1334068210,
+)
+
+fx_cc_library(
+    name = "system_metrics_daemon_lib",
+    srcs = [
+        "activity_listener.cc",
+        "cpu_stats_fetcher_impl.cc",
+        "system_metrics_daemon.cc",
+    ],
+    hdrs = [
+        "activity_listener.h",
+        "cpu_stats_fetcher.h",
+        "cpu_stats_fetcher_impl.h",
+        "system_metrics_daemon.h",
+    ],
+    # GN inherits -Wno-conversion transitively via //src/cobalt/bin/utils:clock
+    # -> //third_party/abseil-cpp:abseil_config and //third_party/glog:glog_config
+    # public_configs, masking -Wfloat-conversion in system_metrics_daemon.cc,
+    # whereas Bazel copts do not propagate and //build/config:Wno-conversion has
+    # restricted GN visibility.
+    # TODO(https://fxbug.dev/592360908): Fix conversion warning and remove this copt.
+    # @bazel2gn:skip
+    copts = ["-Wno-conversion"],
+    visibility = ["//src/cobalt/bin/system-metrics/testing:__pkg__"],
+    deps = [
+        ":metrics_registry_cc",
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp",
+        "//sdk/fidl/fuchsia.ui.activity:fuchsia.ui.activity_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/diagnostics/reader/cpp:archive_reader",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/cobalt/bin/utils:clock",
+        "//src/cobalt/bin/utils:error_utils",
+        "//src/lib/cobalt/cpp:metric_event_builder",
+        "//src/lib/fsl",
+        "//src/lib/fxl:fxl_cli",
+        "//src/lib/timekeeper",
+        "//src/lib/timekeeper:system",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/trace-provider",
+        "//zircon/system/ulib/zx",
+        "@cobalt//:buckets_config",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "system-metrics",
+    srcs = ["system_metrics_main.cc"],
+    gn_output_name = "cobalt_system_metrics",
+    deps = [
+        ":system_metrics_daemon_lib",
+        "//sdk/lib/sys/cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "cobalt_system_metrics_bin",
+    binary = ":system-metrics",
+    binary_name = "cobalt_system_metrics",
+)
+
+fx_component_manifest(
+    name = "cobalt_system_metrics_manifest",
+    component_name = "cobalt_system_metrics",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/cobalt_system_metrics.cml",
+)
+
+fx_component(
+    name = "cobalt_system_metrics_component",
+    compiled_manifest = ":cobalt_system_metrics_manifest",
+    visibility = ["//src/ui/bin/system_monitor/tests:__pkg__"],
+    deps = [":cobalt_system_metrics_bin"],
+)

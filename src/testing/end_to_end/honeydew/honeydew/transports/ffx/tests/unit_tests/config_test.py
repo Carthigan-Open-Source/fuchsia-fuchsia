@@ -3,7 +3,9 @@
 # found in the LICENSE file.
 """Unit tests for ffx.config.py."""
 
+import functools
 import json
+import operator
 import os
 import unittest
 from pathlib import Path
@@ -125,7 +127,7 @@ class FfxConfigTests(unittest.TestCase):
         with self.assertRaises(ffx_errors.FfxConfigError):
             ffx_config_obj.close()
 
-    @mock.patch("honeydew.transports.ffx.config.os.environ", {}, autospec=False)
+    @mock.patch.dict(os.environ, clear=True)
     @mock.patch(
         "honeydew.transports.ffx.config.os.path.exists",
         return_value=False,
@@ -167,7 +169,9 @@ class FfxConfigTests(unittest.TestCase):
     @mock.patch("honeydew.transports.ffx.config.os.path.exists", autospec=True)
     def test_setup_with_ssh_keys_fallback(self, mock_exists: mock.Mock) -> None:
         """Test case for FfxConfig.setup() with SSH keys fallback"""
-        mock_exists.side_effect = lambda p: p == "/path/to/key1.pub"
+        mock_exists.side_effect = functools.partial(
+            operator.eq, "/path/to/key1.pub"
+        )
 
         ffx_config_obj: ffx_config.FfxConfig = ffx_config.FfxConfig()
         ffx_config_obj.setup(
@@ -281,8 +285,8 @@ class FfxConfigTests(unittest.TestCase):
             "proxy": {"timeout_secs": _PROXY_TIMEOUT_SECS},
             "ssh": {
                 "keepalive_timeout": _SSH_KEEPALIVE_TIMEOUT,
-                "priv": [],
-                "pub": [],
+                "priv": list[str](),
+                "pub": list[str](),
                 "auth-sock": "/tmp/ssh_auth_sock",
                 "identities-only": True,
             },
@@ -365,8 +369,8 @@ class FfxConfigTests(unittest.TestCase):
     @mock.patch("honeydew.transports.ffx.config.os.path.exists", autospec=True)
     def test_setup_shared_data_ambient(self, mock_exists: mock.Mock) -> None:
         """Test case for FfxConfig.setup() falling back to ambient shared_data directory"""
-        mock_exists.side_effect = (
-            lambda p: p == "/mock/state/Fuchsia/ffx/shared"
+        mock_exists.side_effect = functools.partial(
+            operator.eq, "/mock/state/Fuchsia/ffx/shared"
         )
         ffx_config_obj = ffx_config.FfxConfig()
         ffx_config_obj.setup(

@@ -39,22 +39,18 @@ type ReverseOrdinalUnionStruct = struct {
     u ReverseOrdinalUnion;
 };
 
-@bindings_denylist("dart")
 type RecursiveVectorUnion = strict union {
     1: vec vector<RecursiveVectorUnion:optional>;
 };
 
-@bindings_denylist("dart")
 type RecursiveVectorUnionStruct = struct {
     u RecursiveVectorUnion;
 };
 
-@bindings_denylist("dart")
 type MutualRecursionUnion = strict union {
     1: s MutualRecursionUnionStruct;
 };
 
-@bindings_denylist("dart")
 type MutualRecursionUnionStruct = struct {
     u MutualRecursionUnion:optional;
 };
@@ -127,4 +123,25 @@ type FlexibleValueUnionThenResourceHandle = resource struct {
 
 type VectorOfFlexibleResourceUnionStruct = resource struct {
     v vector<SampleResourceUnion>;
+};
+
+type ValueUnionThenResourceUnion = resource struct {
+    first SampleUnion;
+    second SampleResourceUnion;
+};
+
+type EmptyFlexibleUnionThenEmptyResourceUnion = resource struct {
+    empty_value EmptyFlexibleUnion;
+    empty_resource EmptyFlexibleResourceUnion;
+};
+
+type ValueUnionThenResourceTable = resource struct {
+    first SampleUnion;
+    second TableFieldInlinedHandle;
+};
+
+type VectorOfValueUnionsThenResourceUnion = resource struct {
+    unions vector<SampleUnion>;
+    unknown_after SampleResourceUnion;
+    known_after handle:CHANNEL;
 };

@@ -2,11 +2,26 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/resource-vote/cpp/node-start-tracker.h>
 #include <lib/zx/clock.h>
+#include <zircon/status.h>
+
+#include <format>
+#include <source_location>
 
 namespace fdf_resource_vote {
+namespace {
+
+void Log(const LogSink& log_sink, LogSeverity severity, const std::string& message,
+         const std::source_location& loc = std::source_location::current()) {
+  if (log_sink) {
+    log_sink(severity, message);
+    return;
+  }
+  internal::DefaultLogAt(severity, message, loc);
+}
+
+}  // namespace
 
 class NodeStartTracker::Node : public std::enable_shared_from_this<NodeStartTracker::Node> {
  public:
@@ -40,15 +55,32 @@ class NodeStartTracker::Node : public std::enable_shared_from_this<NodeStartTrac
 
           if (result.is_error()) {
             if (result.error_value().is_framework_error()) {
-              if (result.error_value().framework_error().status() == ZX_ERR_PEER_CLOSED) {
-                fdf::warn("NodeController closed for {}", self->key_);
+              const fidl::Error& error = result.error_value().framework_error();
+              if (error.is_dispatcher_shutdown()) {
+                Log(self->tracker_->log_sink_, LogSeverity::kDebug,
+                    std::format("WaitForDriver canceled for {}: {}", self->key_,
+                                error.FormatDescription()));
+                self->is_arming_ = false;
+                return;
+              }
+              if (error.status() == ZX_ERR_PEER_CLOSED) {
+                Log(self->tracker_->log_sink_, LogSeverity::kWarning,
+                    std::format("NodeController closed for {}", self->key_));
               } else {
-                fdf::warn("WaitForDriver framework error for {}: {}", self->key_,
-                          result.error_value().framework_error().FormatDescription());
+                Log(self->tracker_->log_sink_, LogSeverity::kWarning,
+                    std::format("WaitForDriver framework error for {}: {}", self->key_,
+                                error.FormatDescription()));
               }
             } else {
-              fdf::warn("WaitForDriver error for {}: {}", self->key_,
-                        static_cast<int32_t>(result.error_value().domain_error()));
+              zx_status_t status = result.error_value().domain_error();
+              if (status == ZX_ERR_CANCELED) {
+                Log(self->tracker_->log_sink_, LogSeverity::kDebug,
+                    std::format("WaitForDriver canceled for {}", self->key_));
+              } else {
+                Log(self->tracker_->log_sink_, LogSeverity::kWarning,
+                    std::format("WaitForDriver error for {}: {}", self->key_,
+                                zx_status_get_string(status)));
+              }
             }
             self->is_arming_ = false;
             self->has_started_ = true;
@@ -71,17 +103,27 @@ class NodeStartTracker::Node : public std::enable_shared_from_this<NodeStartTrac
                 tracker->on_node_started_(key, arm_time);
               }
               break;
-            case fuchsia_driver_framework::DriverResult::Tag::kMatchError:
-              fdf::warn("WaitForDriver returned match_error for {}: {}", key,
-                        static_cast<int32_t>(result.value().match_error().value()));
+            case fuchsia_driver_framework::DriverResult::Tag::kMatchError: {
+              zx_status_t status = result.value().match_error().value();
+              if (status == ZX_ERR_NOT_FOUND) {
+                Log(tracker->log_sink_, LogSeverity::kInfo,
+                    std::format("Node {} did not match a driver/composite.", key));
+              } else {
+                Log(tracker->log_sink_, LogSeverity::kWarning,
+                    std::format("WaitForDriver returned match_error for {}: {}", key,
+                                zx_status_get_string(status)));
+              }
               break;
+            }
             case fuchsia_driver_framework::DriverResult::Tag::kStartError:
-              fdf::warn("WaitForDriver returned start_error for {}: {}", key,
-                        static_cast<int32_t>(result.value().start_error().value()));
+              Log(tracker->log_sink_, LogSeverity::kWarning,
+                  std::format("WaitForDriver returned start_error for {}: {}", key,
+                              zx_status_get_string(result.value().start_error().value())));
               break;
             default:
-              fdf::warn("WaitForDriver returned unknown DriverResult tag for {}: {}", key,
-                        static_cast<uint64_t>(result.value().Which()));
+              Log(tracker->log_sink_, LogSeverity::kWarning,
+                  std::format("WaitForDriver returned unknown DriverResult tag for {}: {}", key,
+                              static_cast<uint64_t>(result.value().Which())));
               break;
           }
 

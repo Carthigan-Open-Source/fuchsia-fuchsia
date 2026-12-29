@@ -8,6 +8,7 @@
 #ifndef SRC_UI_SCENIC_LIB_FLATLAND_IMAGE_IMPORT_IMAGE_IMPORTER_IMPL_H_
 #define SRC_UI_SCENIC_LIB_FLATLAND_IMAGE_IMPORT_IMAGE_IMPORTER_IMPL_H_
 
+#include <fidl/fuchsia.sysmem2/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
@@ -44,6 +45,7 @@
 #include "src/ui/scenic/lib/flatland/image_import/image_importer.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_collection.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
+#include "src/ui/scenic/lib/flatland/image_import/oplock_participant.h"
 #include "src/ui/scenic/lib/flatland/image_import/undisplayed_frame_deferral.h"
 #include "src/ui/scenic/lib/flatland/renderer/renderer.h"
 #include "src/ui/scenic/lib/scheduling/median_duration_predictor.h"
@@ -177,7 +179,7 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   FrameOutcome PrepareForDirectToDisplay(std::span<ImportedImage* const> images) override;
   void PrepareForGpuComposition(std::span<ImportedImage* const> images) override;
   void OnFrameCommitted(const FrameReport& report) override;
-  void OnVsync(display::WireConfigStamp stamp, zx::time_monotonic timestamp) override;
+  void OnDisplayConfigLatched(display::WireConfigStamp stamp) override;
 
   // Main thread only, invoked after every rendered or skipped frame. Ends
   // `undisplayed_frame_deferral_` on a skipped frame and calls
@@ -381,6 +383,12 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // (DESIGN.md#dispatcher).
   void ScheduleDispatcher();
 
+  // Main thread only. No-ops unless `NeverShownImports::kWhenIdle`; armed
+  // lazily from `OnFrameCommitted()` so a 120 Hz frame does not cancel and
+  // repost `idle_timer_task_` on every commit.
+  void ArmIdleTimer();
+  void OnIdleTimer(zx::time_monotonic now);
+
   // Main thread only, and runs only as the task `ScheduleDispatcher()` posts,
   // never directly: `next_wakeup_()` is accurate only between main-loop tasks,
   // and presents posted meanwhile must run first (DESIGN.md#dispatcher). Starts
@@ -506,12 +514,20 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   zx::duration current_frame_display_inflight_wait_{0};
   zx::duration current_frame_gpu_wait_{0};
   // Whether the last `ImageImporter::FrameBlockedUs` trace counter sample was nonzero, so
-  // `OnVsync()` zeroes it (DESIGN.md#metrics).
+  // `OnDisplayConfigLatched()` zeroes it (DESIGN.md#metrics).
   bool frame_blocked_counter_nonzero_ = false;
   std::unordered_map<allocation::GlobalBufferCollectionId, std::unique_ptr<PendingRegistration>>
       pending_registrations_;
+  // Main-thread-only revocation token for sysmem constraints oplocks, reset in `StopOnMain()`.
+  // `ImageImporterImpl` opts in the nodes it binds or releases (`token`, `group_client_end`,
+  // `empty_child`, `display_check_token`), while downstream owners opt in `gpu_token`
+  // (`VkRenderer`) and `child0` (display coordinator/driver). Callers that attach a speculative
+  // oplock to a Flatland token must still register allocated collections with Flatland (e.g., via
+  // post-allocation `BufferCollection.AttachToken`).
+  OplockParticipant oplock_participant_;
   std::vector<WaitItem> waiters_scratch_;
   async::TaskClosure wakeup_retry_task_;
+  async::TaskClosure idle_timer_task_;
   FrameMetrics frame_metrics_;
   uint64_t reply_channel_readable_calls_for_test_ = 0;
   std::function<void()> stop_drain_entered_hook_for_test_;
@@ -520,7 +536,8 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // Raw entry count (`display_queue_.size() + gpu_queue_.size()`), intentionally
   // including stale entries so queue pruning still runs while vectors retain
   // `shared_ptr`s. Stored with `seq_cst` to form Dekker store-load barriers with
-  // `idle_` and `gpu_only_image_presented_`.
+  // `idle_` (in `OnIdleTimer()` / `ImportImage()`) and
+  // `gpu_only_image_presented_` (in `SignalWhenReady()` / `PredictedNextKind()`).
   alignas(kCacheLineBytes) std::atomic<uint32_t> queued_jobs_{0};
   // Number of queued jobs across `display_queue_` and `gpu_queue_` whose
   // `frame_stamp_` is non-zero (Class 1 or Class 2). Updated with `seq_cst` in
@@ -546,11 +563,12 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // `collections_mutex_` fences `ImportImage()`'s registry insertion and `queue_mutex_` fences the
   // `gpu_queue_nonempty_.wait()` predicate before `notify_all()`.
   std::atomic<bool> stopping_{false};
-  // True from the first vsync at least `config_.idle_after` after the last
-  // composed frame until the next `OnFrameCommitted()`. Maintained only for
-  // `NeverShownImports::kWhenIdle`, where it lets never-named (Class 3) imports
-  // run (DESIGN.md#priority). Tracks frames, not imports. Written only on main;
-  // synchronized with `queued_jobs_` via `seq_cst` store-load ordering on ARM64.
+  // True once `config_.idle_after` has elapsed since the last composed frame
+  // (observed via `idle_timer_task_`) until the next `OnFrameCommitted()`.
+  // Maintained only for `NeverShownImports::kWhenIdle`, where it lets
+  // never-named (Class 3) imports run (DESIGN.md#priority).
+  // Tracks frames, not imports. Written only on main; synchronized with
+  // `queued_jobs_` via `seq_cst` store-load ordering on ARM64.
   std::atomic<bool> idle_{false};
 
   // Group 2: collection and live-image registries. Acquired before

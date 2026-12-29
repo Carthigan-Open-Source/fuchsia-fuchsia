@@ -12,14 +12,20 @@
 #include <lib/zx/time.h>
 #include <math.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <list>
 #include <string>
+#include <vector>
 
 #include "src/ui/scenic/lib/scheduling/frame_metrics_registry.cb.h"
 
 using CobaltFrameStatus =
     cobalt_registry::ScenicLatchToActualPresentationMigratedMetricDimensionFrameStatus;
+using cobalt_registry::kScenicLatchToActualPresentationMigratedIntBucketsFloor;
+using cobalt_registry::kScenicLatchToActualPresentationMigratedIntBucketsNumBuckets;
+using cobalt_registry::kScenicLatchToActualPresentationMigratedIntBucketsStepSize;
 using cobalt_registry::kScenicRenderTimeMigratedIntBucketsFloor;
 using cobalt_registry::kScenicRenderTimeMigratedIntBucketsNumBuckets;
 using cobalt_registry::kScenicRenderTimeMigratedIntBucketsStepSize;
@@ -43,17 +49,7 @@ FrameStats::FrameStats(inspect::Node inspect_node, metrics::Metrics* metrics_log
     ReportStats(&insp);
     return fpromise::make_ok_promise(std::move(insp));
   });
-  InitializeFrameTimeBucketConfig();
   cobalt_logging_task_.PostDelayed(async_get_default_dispatcher(), kCobaltDataCollectionInterval);
-}
-
-void FrameStats::InitializeFrameTimeBucketConfig() {
-  cobalt::IntegerBuckets bucket_proto;
-  cobalt::LinearIntegerBuckets* linear = bucket_proto.mutable_linear();
-  linear->set_floor(kScenicRenderTimeMigratedIntBucketsFloor);
-  linear->set_num_buckets(kScenicRenderTimeMigratedIntBucketsNumBuckets);
-  linear->set_step_size(kScenicRenderTimeMigratedIntBucketsStepSize);
-  frame_times_bucket_config_ = cobalt::config::IntegerBucketConfig::CreateFromProto(bucket_proto);
 }
 
 void FrameStats::RecordFrame(Timestamps timestamps, zx::duration display_vsync_interval) {
@@ -79,8 +75,26 @@ void FrameStats::RecordFrame(Timestamps timestamps, zx::duration display_vsync_i
                                                       timestamps.render_start_time)]++;
 }
 
+/* static */
 uint32_t FrameStats::GetCobaltBucketIndex(zx::duration duration) {
-  return frame_times_bucket_config_->BucketIndex(duration.to_usecs() / 100);
+  static_assert(kScenicRenderTimeMigratedIntBucketsStepSize > 0);
+  static_assert(kScenicRenderTimeMigratedIntBucketsNumBuckets > 0);
+  static_assert(kScenicLatchToActualPresentationMigratedIntBucketsFloor ==
+                kScenicRenderTimeMigratedIntBucketsFloor);
+  static_assert(kScenicLatchToActualPresentationMigratedIntBucketsNumBuckets ==
+                kScenicRenderTimeMigratedIntBucketsNumBuckets);
+  static_assert(kScenicLatchToActualPresentationMigratedIntBucketsStepSize ==
+                kScenicRenderTimeMigratedIntBucketsStepSize);
+  static_assert(kNumHistogramBuckets == kScenicRenderTimeMigratedIntBucketsNumBuckets + 2);
+
+  const int64_t tenths_of_ms = duration.to_usecs() / 100;
+  if (tenths_of_ms < kScenicRenderTimeMigratedIntBucketsFloor) {
+    return 0;
+  }
+  const uint64_t offset = static_cast<uint64_t>(tenths_of_ms) -
+                          static_cast<uint64_t>(kScenicRenderTimeMigratedIntBucketsFloor);
+  const uint64_t bucket = (offset / kScenicRenderTimeMigratedIntBucketsStepSize) + 1;
+  return static_cast<uint32_t>(std::min<uint64_t>(bucket, kNumHistogramBuckets - 1));
 }
 
 void FrameStats::RecordDroppedFrame(const Timestamps& timestamps) {
@@ -150,39 +164,45 @@ void FrameStats::LogFrameTimes() {
     // Stop logging frame times into Cobalt;
     return;
   }
-  if (!cobalt_on_time_frame_times_histogram_.empty()) {
-    metrics_logger_->LogLatchToActualPresentation(
-        CobaltFrameStatus::OnTime,
-        CreateMetricsBucketsFromHistogram(cobalt_on_time_frame_times_histogram_));
-    cobalt_on_time_frame_times_histogram_.clear();
-  }
-  if (!cobalt_dropped_frame_times_histogram_.empty()) {
-    metrics_logger_->LogLatchToActualPresentation(
-        CobaltFrameStatus::Dropped,
-        CreateMetricsBucketsFromHistogram(cobalt_dropped_frame_times_histogram_));
-    cobalt_dropped_frame_times_histogram_.clear();
-  }
-  if (!cobalt_delayed_frame_times_histogram_.empty()) {
-    metrics_logger_->LogLatchToActualPresentation(
-        CobaltFrameStatus::Delayed,
-        CreateMetricsBucketsFromHistogram(cobalt_delayed_frame_times_histogram_));
-    cobalt_delayed_frame_times_histogram_.clear();
-  }
-  if (!cobalt_render_times_histogram_.empty()) {
-    metrics_logger_->LogRenderTime(
-        CreateMetricsBucketsFromHistogram(cobalt_render_times_histogram_));
-    cobalt_render_times_histogram_.clear();
-  }
+  auto flush_histogram = [](CobaltFrameHistogram& histogram, auto log_fn) {
+    std::vector<fuchsia_metrics::HistogramBucket> buckets =
+        CreateMetricsBucketsFromHistogram(histogram);
+    if (!buckets.empty()) {
+      log_fn(std::move(buckets));
+      histogram.fill(0);
+    }
+  };
+  flush_histogram(cobalt_on_time_frame_times_histogram_,
+                  [this](std::vector<fuchsia_metrics::HistogramBucket> buckets) {
+                    metrics_logger_->LogLatchToActualPresentation(CobaltFrameStatus::OnTime,
+                                                                  std::move(buckets));
+                  });
+  flush_histogram(cobalt_dropped_frame_times_histogram_,
+                  [this](std::vector<fuchsia_metrics::HistogramBucket> buckets) {
+                    metrics_logger_->LogLatchToActualPresentation(CobaltFrameStatus::Dropped,
+                                                                  std::move(buckets));
+                  });
+  flush_histogram(cobalt_delayed_frame_times_histogram_,
+                  [this](std::vector<fuchsia_metrics::HistogramBucket> buckets) {
+                    metrics_logger_->LogLatchToActualPresentation(CobaltFrameStatus::Delayed,
+                                                                  std::move(buckets));
+                  });
+  flush_histogram(cobalt_render_times_histogram_,
+                  [this](std::vector<fuchsia_metrics::HistogramBucket> buckets) {
+                    metrics_logger_->LogRenderTime(std::move(buckets));
+                  });
   cobalt_logging_task_.PostDelayed(async_get_default_dispatcher(), kCobaltDataCollectionInterval);
 }
 
+/* static */
 std::vector<fuchsia_metrics::HistogramBucket> FrameStats::CreateMetricsBucketsFromHistogram(
     const CobaltFrameHistogram& histogram) {
   TRACE_DURATION("gfx", "FrameStats::CreateCobaltBucketsFromHistogram");
   std::vector<fuchsia_metrics::HistogramBucket> buckets;
-  for (const auto& pair : histogram) {
-    fuchsia_metrics::HistogramBucket bucket({.index = pair.first, .count = pair.second});
-    buckets.push_back(std::move(bucket));
+  for (uint32_t i = 0; i < histogram.size(); ++i) {
+    if (histogram[i] > 0) {
+      buckets.push_back(fuchsia_metrics::HistogramBucket({.index = i, .count = histogram[i]}));
+    }
   }
   return buckets;
 }

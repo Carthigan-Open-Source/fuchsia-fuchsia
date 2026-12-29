@@ -22,9 +22,6 @@ host_py_test(
     name = "decorators_test",
     testonly = True,
     srcs = ["decorators_test.py"],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing implicit-any-lambda
-    # Pyrefly error in decorators_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = ["//src/testing/end_to_end/honeydew"],
 )

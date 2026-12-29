@@ -10,6 +10,10 @@ group("alpine") {
   }
 }
 
+# This package is also defined in BUILD.bazel. bazel2gn cannot express
+# starnix_docker_container(), so the GN definition stays hand-written while GN
+# targets still use it.
+# LINT.IfChange
 if (target_cpu == "x64" || target_cpu == "arm64") {
   # The Alpine system image was created using the Dockerfile in this directory.
   starnix_docker_container("alpine_package") {
@@ -25,3 +29,4 @@ if (target_cpu == "x64" || target_cpu == "arm64") {
     ]
   }
 }
+# LINT.ThenChange(BUILD.bazel)

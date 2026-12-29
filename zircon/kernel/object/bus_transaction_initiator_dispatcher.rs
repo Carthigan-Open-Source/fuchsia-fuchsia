@@ -10,24 +10,14 @@ use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{
-    ZX_DEFAULT_BTI_RIGHTS, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, zx_info_bti_t, zx_rights_t,
-};
+use zx_types::{ZX_DEFAULT_BTI_RIGHTS, ZX_MAX_NAME_LEN, zx_info_bti_t, zx_rights_t};
 
-use super::bus_transaction_initiator_dispatcher_ffi::cpp_bus_transaction_initiator_dispatcher_create;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::pinned_memory_token_dispatcher::PinnedMemoryTokenDispatcher;
 use super::{IOMMU_FLAG_PERM_WRITE, KernelHandle};
 use crate::iommu::{Bti, Iommu};
 use crate::vm::pinned_vm_object::PinnedVmObject;
 use crate::vm::vm_object::VmObject;
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    BusTransactionInitiatorDispatcherState,
-    object_constants::kBusTransactionInitiatorDispatcherStateSize,
-    object_constants::kBusTransactionInitiatorDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_BTI_CREATE_COUNT, "dispatcher.bti.create", Sum);
 define_kcounter!(DISPATCHER_BTI_DESTROY_COUNT, "dispatcher.bti.destroy", Sum);
@@ -35,7 +25,6 @@ define_kcounter!(DISPATCHER_BTI_DESTROY_COUNT, "dispatcher.bti.destroy", Sum);
 /// Internal state storage for `BusTransactionInitiatorDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct BusTransactionInitiatorDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"BTID") }>,
@@ -53,14 +42,12 @@ pub struct BusTransactionInitiatorDispatcherState {
 
 impl BusTransactionInitiatorDispatcherState {
     /// Initializes the `BusTransactionInitiatorDispatcherState`.
-    pub fn init(
-        _dispatcher: *const BusTransactionInitiatorDispatcher,
-        bti: &Bti,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    #[inline]
+    fn init(bti: Bti) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_BTI_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
-            bti: bti.clone(),
+            bti,
             zero_handles: false.into(),
             lock <- KMutex::init(),
         })
@@ -79,45 +66,40 @@ impl PinnedDrop for BusTransactionInitiatorDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-    /// Dispatcher for Bus Transaction Initiator (BTI) objects.
-    pub struct BusTransactionInitiatorDispatcher,
-    BusTransactionInitiatorDispatcherState,
-    ZX_OBJ_TYPE_BTI,
-    object_constants::kBusTransactionInitiatorDispatcherStateOffset
-);
+/// Dispatcher for Bus Transaction Initiator (BTI) objects.
+pub type BusTransactionInitiatorDispatcher =
+    TypedDispatcher<BusTransactionInitiatorDispatcherState>;
 
-impl BusTransactionInitiatorDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_BTI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `BusTransactionInitiatorDispatcher` is the unique concrete dispatcher type registered
+// for `ZX_OBJ_TYPE_BTI` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for BusTransactionInitiatorDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::BusTransactionInitiator;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_BTI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = BusTransactionInitiatorDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for BusTransactionInitiatorDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &BusTransactionInitiatorDispatcher) {
+        BusTransactionInitiatorDispatcher::on_zero_handles(disp);
     }
 
     #[inline]
     fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name)
+        disp: &BusTransactionInitiatorDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        BusTransactionInitiatorDispatcher::get_name(disp, out_name)
     }
 
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name(self, name)
+    fn set_name(disp: &BusTransactionInitiatorDispatcher, name: &[u8]) -> Result<(), Status> {
+        BusTransactionInitiatorDispatcher::set_name(disp, name)
     }
 }
 
@@ -125,14 +107,10 @@ impl BusTransactionInitiatorDispatcher {
     /// Creates a new BusTransactionInitiatorDispatcher and returns its kernel handle and rights.
     pub fn create(iommu: &Iommu, bti_id: u64) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let bti = iommu.create_bti(bti_id)?;
-        // SAFETY: `cpp_bus_transaction_initiator_dispatcher_create` initializes `out` on `ZX_OK`;
-        // on any other status, no dispatcher has been constructed, `bti` has not been retained,
-        // and `out` is left uninitialized.
-        let handle = unsafe {
-            KernelHandle::create(|out| cpp_bus_transaction_initiator_dispatcher_create(&bti, out))
-        };
-        match handle {
-            Ok(handle) => Ok((handle, ZX_DEFAULT_BTI_RIGHTS)),
+        match Self::alloc_with_state(0, |_, _| {
+            BusTransactionInitiatorDispatcherState::init(bti.clone())
+        }) {
+            Ok(disp) => Ok((KernelHandle::new(disp), ZX_DEFAULT_BTI_RIGHTS)),
             Err(status) => {
                 // The driver's BTI exists but no dispatcher ever will, so nothing retained `bti`
                 // or will call `on_zero_handles`. Tell it what the dispatcher would have told it
@@ -241,7 +219,7 @@ impl BusTransactionInitiatorDispatcher {
 
     /// Called when the handle count drops to zero.
     // Not inlined: acquiring the BTI lock would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();

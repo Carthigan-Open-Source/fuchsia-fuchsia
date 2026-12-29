@@ -10,10 +10,14 @@
 #include <fidl/fuchsia.ui.input.internal/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
+#include <lib/zx/clock.h>
 #include <zircon/syscalls.h>
 
 #include <algorithm>
 
+#include "src/ui/scenic/lib/display/fixed_rate_vsync_estimator.h"
+#include "src/ui/scenic/lib/display/vrr_vsync_estimator.h"
+#include "src/ui/scenic/lib/display/vsync_interval_estimator.h"
 #include "src/ui/scenic/lib/utils/logging.h"
 
 namespace display {
@@ -44,60 +48,6 @@ static_assert(fuchsia_ui_display_singleton::kMaxCountFrameIntervalPowerHints ==
 
 constexpr int64_t kMillihertzPerHertz = 1'000;
 
-// Maximum VSync multiple `k = round(delta / reference_period)` used to calibrate VRR intervals
-// (covers 240Hz TE down to 15Hz and 120Hz TE down to 7.5Hz while ignoring long idle gaps).
-constexpr int64_t kMaxVrrHarmonicMultiple = 16;
-
-// Computes positive half-up integer division `round(dividend / divisor)` without overflow.
-int64_t DivideRoundHalfUp(int64_t dividend, int64_t divisor) {
-  FX_DCHECK(dividend > 0);
-  FX_DCHECK(divisor > 0);
-  const int64_t quotient = dividend / divisor;
-  const int64_t remainder = dividend % divisor;
-  return quotient + (remainder >= (divisor - remainder) ? 1 : 0);
-}
-
-// Estimates a single-period VSync interval from an inter-VSync `delta` on a discrete TE-grid VRR
-// display. Continuous-blanking VRR displays permitted by `fuchsia.hardware.display.types/VrrConfig`
-// are not exposed by any driver today and would require a `VrrConfig` capability distinction.
-//
-// Normalizes bounded multiples (`1 <= k <= 16`) against `reference_period`, rejecting ambiguous
-// near-half-period jitter (`residual > 3/8 * reference_period`) and candidates outside +/-20% of
-// `nominal_period` (preventing `T/2` and `2*T` lock-in and allowing downward drift on >=240Hz TE
-// panels). Assumes hardware-stamped VSync timestamps and gradual oscillator drift (`< 1 / (2 * k)`
-// per step); drivers with large software/IPC delivery jitter could otherwise shift the median into
-// an adjacent `k +/- 1` harmonic within +/-20% (tracked under https://fxbug.dev/586679499).
-std::optional<zx::duration> EstimateVrrVsyncInterval(zx::duration delta,
-                                                     zx::duration reference_period,
-                                                     zx::duration nominal_period) {
-  if (delta <= zx::duration(0) || reference_period <= zx::duration(0) ||
-      nominal_period <= zx::duration(0)) {
-    return std::nullopt;
-  }
-
-  const int64_t k = DivideRoundHalfUp(delta.get(), reference_period.get());
-  if (k < 1 || k > kMaxVrrHarmonicMultiple) {
-    return std::nullopt;
-  }
-
-  const int64_t remainder = delta.get() % reference_period.get();
-  const int64_t residual = std::min(remainder, reference_period.get() - remainder);
-  const int64_t max_residual = reference_period.get() / 4 + reference_period.get() / 8;
-  if (residual > max_residual) {
-    return std::nullopt;
-  }
-
-  const zx::duration candidate_interval(DivideRoundHalfUp(delta.get(), k));
-  const zx::duration min_allowed_interval =
-      std::max(zx::duration(1), nominal_period - nominal_period / 5);
-  const zx::duration max_allowed_interval = nominal_period + nominal_period / 5;
-  if (candidate_interval < min_allowed_interval || candidate_interval > max_allowed_interval) {
-    return std::nullopt;
-  }
-
-  return candidate_interval;
-}
-
 zx::duration NominalRefreshPeriod(const WireDisplayMode& mode) {
   if (mode.refresh_rate_millihertz == 0) {
     return zx::duration(0);
@@ -113,6 +63,15 @@ zx::duration ComputeVsyncPeriod(
     return zx::duration(*vrr_config->vsync_period());
   }
   return NominalRefreshPeriod(mode);
+}
+
+std::unique_ptr<VsyncIntervalEstimator> CreateVsyncIntervalEstimator(
+    const std::optional<fuchsia_ui_display_singleton::VrrConfig>& vrr_config,
+    zx::duration vsync_period) {
+  if (vrr_config.has_value()) {
+    return std::make_unique<VrrVsyncEstimator>(vsync_period);
+  }
+  return std::make_unique<FixedRateVsyncEstimator>();
 }
 
 std::optional<fuchsia_ui_display_singleton::VrrConfig> ComputeSingletonVrrConfig(
@@ -165,6 +124,13 @@ Display::Display(WireDisplayId id, const WireDisplayMode& mode, uint32_t width_i
       max_layer_count_(max_layer_count),
       vsync_period_(ComputeVsyncPeriod(mode, vrr_config)),
       vrr_config_(ComputeSingletonVrrConfig(mode, vrr_config)),
+      vsync_tick_mode_(vrr_config_.has_value() ? VsyncTickMode::kOnDemand
+                                               : VsyncTickMode::kContinuous),
+      vsync_ticks_requested_(vsync_tick_mode_ == VsyncTickMode::kContinuous),
+      vsync_ticks_requested_since_(vsync_tick_mode_ == VsyncTickMode::kContinuous
+                                       ? zx::clock::get_monotonic()
+                                       : zx::time_monotonic::infinite_past()),
+      vsync_interval_estimator_(CreateVsyncIntervalEstimator(vrr_config_, vsync_period_)),
       pixel_formats_(std::move(pixel_formats)) {
   zx_status_t status = zx::event::create(0, &ownership_event_);
   FX_DCHECK(status == ZX_OK);
@@ -183,8 +149,8 @@ Display::Display(WireDisplayId id, const WireDisplayMode& mode, uint32_t width_i
         *vrr_config_->min_frame_interval() > vsync_period_.get()) {
       // Discrete TE-grid VRR panels express `min_frame_interval` as an integer multiple of
       // `vsync_period` (modulo 1ns millihertz rounding).
-      const int64_t multiple =
-          DivideRoundHalfUp(*vrr_config_->min_frame_interval(), vsync_period_.get());
+      const int64_t multiple = VrrVsyncEstimator::DivideRoundHalfUp(
+          *vrr_config_->min_frame_interval(), vsync_period_.get());
       vsync_timing_->set_min_vsync_multiple(std::max<int64_t>(1, multiple));
     }
   }
@@ -197,6 +163,8 @@ Display::Display(WireDisplayId id, uint32_t width_in_px, uint32_t height_in_px,
                               .refresh_rate_millihertz = 60'000},
               0, 0, max_layer_count, {fuchsia_images2::PixelFormat::kB8G8R8A8}) {}
 
+Display::~Display() = default;
+
 void Display::Claim() {
   FX_DCHECK(!claimed_);
   claimed_ = true;
@@ -207,45 +175,108 @@ void Display::Unclaim() {
   claimed_ = false;
 }
 
-Display::VsyncCallbackId Display::AddVsyncCallback(VsyncCallback callback) {
-  const VsyncCallbackId id = ++next_vsync_callback_id_;
+Display::CallbackId Display::AddVsyncCallback(VsyncCallback callback) {
+  FX_CHECK(callback);
+  const CallbackId id = ++next_callback_id_;
   FX_DCHECK(!vsync_callbacks_.contains(id));
   vsync_callbacks_[id] = std::move(callback);
+  UpdateVsyncEnabledRequest();
   return id;
 }
 
-void Display::RemoveVsyncCallback(VsyncCallbackId id) {
+void Display::RemoveVsyncCallback(CallbackId id) {
   if (!vsync_callbacks_.erase(id)) {
     FX_LOGS(ERROR) << "Removing an unregistered vsync callback.";
+    return;
+  }
+  UpdateVsyncEnabledRequest();
+}
+
+Display::CallbackId Display::AddConfigLatchedCallback(ConfigLatchedCallback callback) {
+  FX_CHECK(callback);
+  const CallbackId id = ++next_callback_id_;
+  FX_DCHECK(!config_latched_callbacks_.contains(id));
+  config_latched_callbacks_[id] = std::move(callback);
+  return id;
+}
+
+void Display::RemoveConfigLatchedCallback(CallbackId id) {
+  if (!config_latched_callbacks_.erase(id)) {
+    FX_LOGS(ERROR) << "Removing an unregistered config latched callback.";
   }
 }
 
-void Display::UpdateVsyncInterval(zx::time_monotonic timestamp) {
-  if (vsync_timing_->last_vsync_time() <= zx::time(0)) {
-    return;
-  }
+void Display::SetHardwareVsyncEdgeCallback(HardwareVsyncEdgeCallback callback) {
+  FX_DCHECK(!hardware_vsync_edge_callback_ || !callback)
+      << "HardwareVsyncEdgeCallback is already registered; clear it before re-registering.";
+  hardware_vsync_edge_callback_ = std::move(callback);
+}
 
-  const zx::duration time_since_last_vsync = timestamp - vsync_timing_->last_vsync_time();
-  if (!vrr_config_.has_value()) {
-    // Fixed-rate and emulator displays may report an uncalibrated or placeholder refresh rate, or
-    // experience single-IRQ delivery jitter, so smooth empirical inter-VSync deltas via
-    // `MedianDurationPredictor`.
-    if (time_since_last_vsync >= zx::duration(0) && time_since_last_vsync < kMaximumVsyncInterval) {
-      vsync_timing_->AddVsyncInterval(std::max(kMinimumVsyncInterval, time_since_last_vsync));
+void Display::SetVsyncEnabledRequester(VsyncEnabledRequester requester) {
+  vsync_enabled_requester_ = std::move(requester);
+  last_requested_vsync_enabled_.reset();
+  UpdateVsyncEnabledRequest();
+}
+
+void Display::UpdateVsyncEnabledRequest() {
+  const bool requested =
+      (vsync_tick_mode_ == VsyncTickMode::kContinuous) || !vsync_callbacks_.empty();
+  if (requested != vsync_ticks_requested_) {
+    vsync_ticks_requested_ = requested;
+    if (requested) {
+      vsync_ticks_requested_since_ = zx::clock::get_monotonic();
     }
+  }
+  if (!vsync_enabled_requester_ || last_requested_vsync_enabled_ == requested) {
     return;
   }
+  last_requested_vsync_enabled_ = requested;
+  TRACE_INSTANT("gfx", "Display::RequestVsyncEnabled", TRACE_SCOPE_PROCESS, "enabled", requested);
+  vsync_enabled_requester_(requested);
+}
 
-  if (const std::optional<zx::duration> estimated_interval = EstimateVrrVsyncInterval(
-          time_since_last_vsync, vsync_timing_->vsync_interval(), vsync_period_);
-      estimated_interval.has_value()) {
-    vsync_timing_->AddVsyncInterval(*estimated_interval);
+void Display::UpdateVrrVsyncInterval(zx::time_monotonic timestamp,
+                                     std::optional<zx::time_monotonic>& baseline) {
+  FX_DCHECK(vrr_config_.has_value());
+  if (timestamp <= zx::time_monotonic(0)) {
+    return;
+  }
+  if (baseline.has_value() && timestamp > *baseline) {
+    const zx::duration time_since_last = timestamp - *baseline;
+    if (const std::optional<zx::duration> estimated_interval =
+            vsync_interval_estimator_->EstimateInterval(time_since_last,
+                                                        vsync_timing_->vsync_interval());
+        estimated_interval.has_value()) {
+      vsync_timing_->AddVsyncInterval(*estimated_interval);
+    }
+  }
+  if (!baseline.has_value() || timestamp > *baseline) {
+    baseline = timestamp;
   }
 }
 
-void Display::OnVsync(zx::time_monotonic timestamp, WireConfigStamp displayed_config_stamp) {
-  UpdateVsyncInterval(timestamp);
-  vsync_timing_->set_last_vsync_time(timestamp);
+void Display::OnVsync(zx::time_monotonic timestamp) {
+  if (vrr_config_.has_value()) {
+    UpdateVrrVsyncInterval(timestamp, last_vrr_tick_time_);
+  } else {
+    if (vsync_interval_baseline_.has_value() && timestamp > *vsync_interval_baseline_) {
+      const zx::duration time_since_last_vsync = timestamp - *vsync_interval_baseline_;
+      if (const std::optional<zx::duration> estimated_interval =
+              vsync_interval_estimator_->EstimateInterval(time_since_last_vsync,
+                                                          vsync_timing_->vsync_interval());
+          estimated_interval.has_value()) {
+        vsync_timing_->AddVsyncInterval(*estimated_interval);
+      }
+    }
+    if (!vsync_interval_baseline_.has_value() || timestamp > *vsync_interval_baseline_) {
+      vsync_interval_baseline_ = timestamp;
+    }
+  }
+
+  last_vsync_tick_time_ = std::max(last_vsync_tick_time_, timestamp);
+  if (timestamp > vsync_timing_->last_vsync_time()) {
+    vsync_timing_->set_last_vsync_time(timestamp);
+  }
 
   TRACE_INSTANT("gfx", "Display::OnVsync", TRACE_SCOPE_PROCESS, "Timestamp", timestamp.get(),
                 "Vsync interval", vsync_timing_->vsync_interval().get());
@@ -253,9 +284,45 @@ void Display::OnVsync(zx::time_monotonic timestamp, WireConfigStamp displayed_co
   for (const auto& [id, callback] : vsync_callbacks_) {
     FLATLAND_VERBOSE_LOG << "Display::OnVsync(): display_id=" << display_id_.value()
                          << "  callback_id=" << id << "  timestamp=" << timestamp.get()
-                         << "  displayed_config_stamp=" << displayed_config_stamp.value
                          << "  ... invoking vsync callback";
-    callback(display_id_, timestamp, displayed_config_stamp);
+    callback(display_id_, timestamp);
+  }
+  // Notify `FrameScheduler::OnHardwareVsyncEdge()` on pure VSync ticks as well
+  // as config latches (matching pre-split `OnVsync` behavior): future-target
+  // barriers have no accompanying latch, and `DefaultFrameScheduler`
+  // intentionally handles hardware edges arriving while a prior frame is still
+  // in flight via `deferred_render_` (and Coordinator orders `OnConfigLatched`
+  // strictly before `OnVsync2` when both occur on the same hardware edge).
+  if (hardware_vsync_edge_callback_) {
+    hardware_vsync_edge_callback_(timestamp);
+  }
+}
+
+void Display::OnConfigLatched(zx::time_monotonic timestamp, WireConfigStamp latched_config_stamp) {
+  // On VRR displays, `VrrVsyncEstimator` normalizes bounded TE-grid multiples (`k in [1, 16]`),
+  // so hardware latch edges keep VRR drift tracking alive even when `OnVsync2` ticks are off.
+  // On fixed-rate displays, latches update the phase anchor only so sub-refresh cadences never
+  // corrupt `FixedRateVsyncEstimator`.
+  if (vrr_config_.has_value()) {
+    UpdateVrrVsyncInterval(timestamp, last_vrr_latch_time_);
+  }
+  if (timestamp > vsync_timing_->last_vsync_time()) {
+    vsync_timing_->set_last_vsync_time(timestamp);
+  }
+  last_latched_config_stamp_ = latched_config_stamp;
+
+  TRACE_INSTANT("gfx", "Display::OnConfigLatched", TRACE_SCOPE_PROCESS, "Timestamp",
+                timestamp.get(), "config_stamp", latched_config_stamp.value);
+
+  for (const auto& [id, callback] : config_latched_callbacks_) {
+    FLATLAND_VERBOSE_LOG << "Display::OnConfigLatched(): display_id=" << display_id_.value()
+                         << "  callback_id=" << id << "  timestamp=" << timestamp.get()
+                         << "  latched_config_stamp=" << latched_config_stamp.value
+                         << "  ... invoking config latched callback";
+    callback(display_id_, timestamp, latched_config_stamp);
+  }
+  if (hardware_vsync_edge_callback_) {
+    hardware_vsync_edge_callback_(timestamp);
   }
 }
 

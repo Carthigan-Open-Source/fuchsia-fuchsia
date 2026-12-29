@@ -1,0 +1,104 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "a11y_manager_apptests",
+    srcs = ["app_unittest.cc"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    deps = [
+        "//:glm",
+        "//sdk/fidl/fuchsia.accessibility:fuchsia.accessibility_hlcpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fostr/fidl/fuchsia.accessibility",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/json_parser",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/a11y/bin/a11y_manager:lib",
+        "//src/ui/a11y/bin/a11y_manager/tests/mocks",
+        "//src/ui/a11y/bin/a11y_manager/tests/util",
+        "//src/ui/a11y/lib/annotation/tests/mocks",
+        "//src/ui/a11y/lib/screen_reader/tests/mocks",
+        "//src/ui/a11y/lib/semantics/tests/mocks",
+        "//src/ui/a11y/lib/testing:input",
+        "//src/ui/a11y/lib/util",
+        "//src/ui/a11y/lib/util/tests/mocks",
+        "//src/ui/a11y/lib/view/tests/mocks",
+        "@com_google_googletest//:gtest",
+        "@rapidjson",
+    ],
+)
+
+resource(
+    name = "l10n_en_resource",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:en/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../../lib/screen_reader/i18n/en/l10n.json
+    dest = "data/assets/locales/en/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:l10n_to_json_en"],
+)
+
+fx_packaged_binary(
+    name = "a11y_manager_apptests_packaged_bin",
+    testonly = True,
+    binary = ":a11y_manager_apptests",
+    binary_name = "a11y_manager_apptests",
+)
+
+fx_component_manifest(
+    name = "a11y-tests-manifest",
+    testonly = True,
+    component_name = "a11y-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/a11y_manager_apptests.cml",
+)
+
+fx_test_component(
+    name = "a11y-tests-component",
+    compiled_manifest = ":a11y-tests-manifest",
+    deps = [
+        ":a11y_manager_apptests_packaged_bin",
+    ],
+)
+
+fx_package(
+    name = "a11y-tests-package",
+    package_name = "a11y-tests",
+    resources = [
+        ":l10n_en_resource",
+        # Fuchsia's ICU does not have libicudata.so, and the locale data MUST
+        # be loaded from a file instead.
+        "//src/intl:icudtl",
+    ],
+    test_components = [":a11y-tests-component"],
+)
+
+fx_test(
+    name = "a11y-tests",
+    max_log_severity = "ERROR",
+    package = ":a11y-tests-package",
+)

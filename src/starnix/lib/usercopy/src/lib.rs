@@ -403,13 +403,30 @@ impl Usercopy {
         Ok(Self { shutdown_event, join_handle: Some(join_handle), restricted_address_range })
     }
 
+    /// Returns whether `start_addr..start_addr + count` starts at a non-zero address and lies
+    /// entirely within `self.restricted_address_range` without overflowing `usize`.
+    ///
+    /// Address 0 is treated as invalid because the error encoding cannot distinguish a fault at 0
+    /// from the absence of a fault.
+    #[inline]
+    fn contains_range(&self, start_addr: usize, count: usize) -> bool {
+        start_addr != 0
+            && self.restricted_address_range.contains(&start_addr)
+            && start_addr
+                .checked_add(count)
+                .is_some_and(|end_addr| end_addr <= self.restricted_address_range.end)
+    }
+
     /// Copies bytes from the source address to the destination address.
+    ///
+    /// If `count > 0` and the user/restricted-mode buffer does not lie entirely within
+    /// `self.restricted_address_range` (including starting at `0` or overflowing `usize`), returns
+    /// `0` without accessing either buffer.
     ///
     /// # Safety
     ///
     /// Only one of `source`/`dest` may be an address to a buffer owned by user/restricted-mode
-    /// (`ret_dest` indicates whether the user-owned buffer is `dest` when `true`), and when
-    /// `count > 0` that address must not be below `self.restricted_address_range.start`.
+    /// (`ret_dest` indicates whether the user-owned buffer is `dest` when `true`).
     /// The other must be a valid Starnix/normal-mode buffer that will never cause a fault
     /// when the first `count` bytes are read/written.
     pub unsafe fn raw_hermetic_copy(
@@ -419,22 +436,23 @@ impl Usercopy {
         count: usize,
         ret_dest: bool,
     ) -> usize {
-        let faultable_addr = if ret_dest { dest as usize } else { source as usize };
-        debug_assert!(count == 0 || faultable_addr >= self.restricted_address_range.start);
-        #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
-        unsafe {
-            do_hermetic_copy(hermetic_copy, dest as usize, source as usize, count, ret_dest)
+        if count == 0 {
+            return 0;
         }
+        let faultable_addr = if ret_dest { dest as usize } else { source as usize };
+        if !self.contains_range(faultable_addr, count) {
+            return 0;
+        }
+        // SAFETY: The non-user buffer is valid for `count` bytes per the caller contract, and
+        // `faultable_addr..faultable_addr + count` lies within `self.restricted_address_range`.
+        unsafe { do_hermetic_copy(hermetic_copy, dest as usize, source as usize, count, ret_dest) }
     }
 
     /// Zeros `count` bytes to starting at `dest_addr`.
     ///
     /// Returns the number of bytes zeroed.
     pub fn zero(&self, dest_addr: usize, count: usize) -> usize {
-        // Assumption: The address 0 is invalid and cannot be mapped.  The error encoding scheme has
-        // a collision on the value 0 - it could mean that there was a fault at the address 0 or
-        // that there was no fault. We want to treat an attempt to copy to 0 as a fault always.
-        if dest_addr == 0 || !self.restricted_address_range.contains(&dest_addr) {
+        if !self.contains_range(dest_addr, count) {
             return 0;
         }
 
@@ -465,10 +483,7 @@ impl Usercopy {
     ///
     /// Returns the number of bytes copied.
     pub fn copyout(&self, source: &[u8], dest_addr: usize) -> usize {
-        // Assumption: The address 0 is invalid and cannot be mapped.  The error encoding scheme has
-        // a collision on the value 0 - it could mean that there was a fault at the address 0 or
-        // that there was no fault. We want to treat an attempt to copy to 0 as a fault always.
-        if dest_addr == 0 || !self.restricted_address_range.contains(&dest_addr) {
+        if !self.contains_range(dest_addr, source.len()) {
             return 0;
         }
 
@@ -491,25 +506,21 @@ impl Usercopy {
         source_addr: usize,
         dest: &'a mut [MaybeUninit<u8>],
     ) -> (&'a mut [u8], &'a mut [MaybeUninit<u8>]) {
-        // Assumption: The address 0 is invalid and cannot be mapped.  The error encoding scheme has
-        // a collision on the value 0 - it could mean that there was a fault at the address 0 or
-        // that there was no fault. We want to treat an attempt to copy from 0 as a fault always.
-        let read_count =
-            if source_addr == 0 || !self.restricted_address_range.contains(&source_addr) {
-                0
-            } else {
-                // SAFETY: `dest` is a valid Starnix-owned buffer and `source_addr` is the user-mode
-                // buffer.
-                unsafe {
-                    do_hermetic_copy(
-                        hermetic_copy,
-                        dest.as_ptr() as usize,
-                        source_addr,
-                        dest.len(),
-                        false,
-                    )
-                }
-            };
+        let read_count = if !self.contains_range(source_addr, dest.len()) {
+            0
+        } else {
+            // SAFETY: `dest` is a valid Starnix-owned buffer and `source_addr` is the user-mode
+            // buffer.
+            unsafe {
+                do_hermetic_copy(
+                    hermetic_copy,
+                    dest.as_ptr() as usize,
+                    source_addr,
+                    dest.len(),
+                    false,
+                )
+            }
+        };
 
         // SAFETY: `dest`'s first `read_count` bytes are initialized.
         unsafe { assume_initialized_until(dest, read_count) }
@@ -536,14 +547,19 @@ impl Usercopy {
             if source_addr == 0 || !self.restricted_address_range.contains(&source_addr) {
                 0
             } else {
-                // SAFETY: `dest` is a valid Starnix-owned buffer and `source_addr` is the user-mode
-                // buffer.
+                // Clamp the scan to `self.restricted_address_range.end` so valid short
+                // NUL-terminated strings near the top of the range succeed even when `dest`
+                // extends past `end`, while unterminated strings stop at `end` without faulting
+                // outside the faultable range.
+                let max_count = dest.len().min(self.restricted_address_range.end - source_addr);
+                // SAFETY: `dest` is a valid Starnix-owned buffer and `source_addr..source_addr +
+                // max_count` lies within `self.restricted_address_range`.
                 unsafe {
                     do_hermetic_copy(
                         hermetic_copy_until_null_byte,
                         dest.as_ptr() as usize,
                         source_addr,
-                        dest.len(),
+                        max_count,
                         false,
                     )
                 }
@@ -559,6 +575,9 @@ impl Usercopy {
         load_fn: unsafe extern "C" fn(usize) -> u64,
         addr: usize,
     ) -> Result<u32, ()> {
+        if !self.contains_range(addr, std::mem::size_of::<u32>()) {
+            return Err(());
+        }
         #[allow(
             clippy::undocumented_unsafe_blocks,
             reason = "Force documented unsafe blocks in Starnix"
@@ -585,6 +604,9 @@ impl Usercopy {
         addr: usize,
         value: u32,
     ) -> Result<(), ()> {
+        if !self.contains_range(addr, std::mem::size_of::<u32>()) {
+            return Err(());
+        }
         #[allow(
             clippy::undocumented_unsafe_blocks,
             reason = "Force documented unsafe blocks in Starnix"
@@ -615,6 +637,9 @@ impl Usercopy {
         expected: u32,
         desired: u32,
     ) -> Result<Result<u32, u32>, ()> {
+        if !self.contains_range(addr, std::mem::size_of::<u32>()) {
+            return Err(());
+        }
         let mut expected = expected;
         #[allow(
             clippy::undocumented_unsafe_blocks,
@@ -634,6 +659,9 @@ impl Usercopy {
         expected: u32,
         desired: u32,
     ) -> Result<Result<u32, u32>, ()> {
+        if !self.contains_range(addr, std::mem::size_of::<u32>()) {
+            return Err(());
+        }
         let mut expected = expected;
         #[allow(
             clippy::undocumented_unsafe_blocks,
@@ -1375,5 +1403,305 @@ mod test {
         .unwrap();
 
         assert_eq!(unsafe { *(m.addr as *mut u32) }, 0x00000000);
+    }
+
+    /// Reserves a 2-page child VMAR, maps only the first page, leaves the second page strictly
+    /// unmapped, and sets `Usercopy`'s `restricted_address_range` to the exact mapped page so
+    /// `end` is immediately followed by an unmapped, non-faultable guard page.
+    struct GuardedTopPageUsercopy {
+        vmar: zx::Vmar,
+        usercopy: Usercopy,
+        start: usize,
+        end: usize,
+    }
+
+    impl GuardedTopPageUsercopy {
+        fn new() -> Self {
+            let page_size = zx::system_get_page_size() as usize;
+            let (vmar, base) = fuchsia_runtime::vmar_root_self()
+                .allocate(
+                    0,
+                    page_size * 2,
+                    zx::VmarFlags::CAN_MAP_READ
+                        | zx::VmarFlags::CAN_MAP_WRITE
+                        | zx::VmarFlags::CAN_MAP_SPECIFIC,
+                )
+                .unwrap();
+            let vmo = zx::Vmo::create(page_size as u64).unwrap();
+            let mapped_addr = vmar
+                .map(
+                    0,
+                    &vmo,
+                    0,
+                    page_size,
+                    zx::VmarFlags::SPECIFIC | zx::VmarFlags::PERM_READ | zx::VmarFlags::PERM_WRITE,
+                )
+                .unwrap();
+            assert_eq!(mapped_addr, base);
+            let end = mapped_addr + page_size;
+            let usercopy = Usercopy::new_for_test(mapped_addr..end);
+            Self { vmar, usercopy, start: mapped_addr, end }
+        }
+
+        fn as_slice_mut(&mut self) -> &mut [u8] {
+            // SAFETY: `self.start..self.end` is mapped read-write for the lifetime of `self.vmar`
+            // and exclusively borrowed via `&mut self`.
+            unsafe { std::slice::from_raw_parts_mut(self.start as *mut u8, self.end - self.start) }
+        }
+    }
+
+    impl std::ops::Drop for GuardedTopPageUsercopy {
+        fn drop(&mut self) {
+            // SAFETY: `self.vmar` is uniquely owned by `self` and no references into its mapping
+            // can outlive `self`.
+            unsafe { self.vmar.destroy() }.unwrap();
+        }
+    }
+
+    #[::fuchsia::test]
+    fn zero_at_range_end() {
+        let mut guarded = GuardedTopPageUsercopy::new();
+        guarded.as_slice_mut().fill(0xa5);
+
+        // Straddling, at `end`, and overflowing ranges must return 0 without modifying memory.
+        assert_eq!(guarded.usercopy.zero(guarded.end - 8, 9), 0);
+        assert_eq!(guarded.usercopy.zero(guarded.end - 8, 16), 0);
+        assert_eq!(guarded.usercopy.zero(guarded.end - 1, 2), 0);
+        assert_eq!(guarded.usercopy.zero(guarded.end, 1), 0);
+        assert_eq!(guarded.usercopy.zero(guarded.end, 0), 0);
+        assert_eq!(guarded.usercopy.zero(guarded.end - 8, usize::MAX), 0);
+        assert_eq!(guarded.usercopy.zero(usize::MAX - 2, 4), 0);
+        assert!(guarded.as_slice_mut().iter().all(|&b| b == 0xa5));
+
+        // Exact fit at the end of the range succeeds.
+        assert_eq!(guarded.usercopy.zero(guarded.end - 8, 8), 8);
+        let len = guarded.end - guarded.start;
+        assert_eq!(&guarded.as_slice_mut()[len - 8..], &[0; 8]);
+        assert_eq!(guarded.as_slice_mut()[len - 9], 0xa5);
+    }
+
+    #[::fuchsia::test]
+    fn copyout_at_range_end() {
+        let mut guarded = GuardedTopPageUsercopy::new();
+        guarded.as_slice_mut().fill(0x5a);
+        let source = [0x11u8; 16];
+
+        assert_eq!(guarded.usercopy.copyout(&source[..9], guarded.end - 8), 0);
+        assert_eq!(guarded.usercopy.copyout(&source, guarded.end - 8), 0);
+        assert_eq!(guarded.usercopy.copyout(&source[..1], guarded.end), 0);
+        assert_eq!(guarded.usercopy.copyout(&[], guarded.end), 0);
+        assert!(guarded.as_slice_mut().iter().all(|&b| b == 0x5a));
+
+        assert_eq!(guarded.usercopy.copyout(&source[..8], guarded.end - 8), 8);
+        let len = guarded.end - guarded.start;
+        assert_eq!(&guarded.as_slice_mut()[len - 8..], &[0x11; 8]);
+        assert_eq!(guarded.as_slice_mut()[len - 9], 0x5a);
+    }
+
+    #[::fuchsia::test]
+    fn copyin_at_range_end() {
+        let mut guarded = GuardedTopPageUsercopy::new();
+        let len = guarded.end - guarded.start;
+        guarded.as_slice_mut()[len - 8..].copy_from_slice(b"abcdefgh");
+
+        let mut dest = [0xccu8; 16];
+        let (read, unread) =
+            guarded.usercopy.copyin(guarded.end - 8, slice_to_maybe_uninit_mut(&mut dest[..9]));
+        assert!(read.is_empty());
+        assert_eq!(unread.len(), 9);
+        assert_eq!(dest, [0xcc; 16]);
+
+        let (read, unread) =
+            guarded.usercopy.copyin(guarded.end - 8, slice_to_maybe_uninit_mut(&mut dest));
+        assert!(read.is_empty());
+        assert_eq!(unread.len(), 16);
+        assert_eq!(dest, [0xcc; 16]);
+
+        let (read, unread) =
+            guarded.usercopy.copyin(guarded.end, slice_to_maybe_uninit_mut(&mut dest[..1]));
+        assert!(read.is_empty());
+        assert_eq!(unread.len(), 1);
+        assert_eq!(dest, [0xcc; 16]);
+
+        let (read, unread) =
+            guarded.usercopy.copyin(guarded.end - 8, slice_to_maybe_uninit_mut(&mut dest[..8]));
+        assert_eq!(read, b"abcdefgh");
+        assert!(unread.is_empty());
+    }
+
+    #[::fuchsia::test]
+    fn copyin_until_null_byte_at_range_end() {
+        let mut guarded = GuardedTopPageUsercopy::new();
+        let len = guarded.end - guarded.start;
+        let mut dest = [0xeeu8; 64];
+
+        // Short NUL-terminated string inside the top page succeeds even when `dest` extends past
+        // `end`.
+        guarded.as_slice_mut()[len - 16..].copy_from_slice(b"/dev/null\0xxxxxx");
+        let (read, unread) = guarded
+            .usercopy
+            .copyin_until_null_byte(guarded.end - 16, slice_to_maybe_uninit_mut(&mut dest));
+        assert_eq!(read, b"/dev/null\0");
+        assert_eq!(unread.len(), dest.len() - b"/dev/null\0".len());
+
+        // NUL terminator placed at the very last byte `end - 1` succeeds.
+        guarded.as_slice_mut()[len - 5..].copy_from_slice(b"test\0");
+        let (read, unread) = guarded
+            .usercopy
+            .copyin_until_null_byte(guarded.end - 5, slice_to_maybe_uninit_mut(&mut dest));
+        assert_eq!(read, b"test\0");
+        assert_eq!(unread.len(), dest.len() - 5);
+
+        // Unterminated string reaching `end` stops cleanly at `end` without crossing into the
+        // unmapped guard page.
+        guarded.as_slice_mut()[len - 16..].fill(b'a');
+        let (read, unread) = guarded
+            .usercopy
+            .copyin_until_null_byte(guarded.end - 16, slice_to_maybe_uninit_mut(&mut dest));
+        assert_eq!(read, &[b'a'; 16]);
+        assert_eq!(unread.len(), dest.len() - 16);
+
+        // Starting at `end` returns empty without faulting.
+        let (read, unread) = guarded
+            .usercopy
+            .copyin_until_null_byte(guarded.end, slice_to_maybe_uninit_mut(&mut dest));
+        assert!(read.is_empty());
+        assert_eq!(unread.len(), dest.len());
+    }
+
+    #[::fuchsia::test]
+    fn raw_hermetic_copy_at_range_end() {
+        let mut guarded = GuardedTopPageUsercopy::new();
+        let len = guarded.end - guarded.start;
+        guarded.as_slice_mut()[len - 8..].copy_from_slice(b"12345678");
+
+        let mut kernel_buf = [0x77u8; 16];
+        let out_of_bounds_cases = [
+            (0usize, 1usize),
+            (guarded.start - 1, 1),
+            (guarded.start - 4, 8),
+            (guarded.end - 8, 9),
+            (guarded.end - 8, 16),
+            (guarded.end - 1, 2),
+            (guarded.end, 1),
+            (guarded.end - 8, usize::MAX),
+            (usize::MAX - 2, 4),
+        ];
+
+        for (addr, count) in out_of_bounds_cases {
+            // SAFETY: Each `addr..addr + count` is outside `restricted_address_range` or overflows
+            // `usize`, so `raw_hermetic_copy` returns `0` before accessing either buffer.
+            let copied_in = unsafe {
+                guarded.usercopy.raw_hermetic_copy(
+                    kernel_buf.as_mut_ptr(),
+                    addr as *const u8,
+                    count,
+                    false,
+                )
+            };
+            assert_eq!(copied_in, 0);
+            assert_eq!(kernel_buf, [0x77; 16]);
+
+            // SAFETY: Same as above, with the out-of-range pointer as `dest`.
+            let copied_out = unsafe {
+                guarded.usercopy.raw_hermetic_copy(
+                    addr as *mut u8,
+                    kernel_buf.as_ptr(),
+                    count,
+                    true,
+                )
+            };
+            assert_eq!(copied_out, 0);
+            assert_eq!(&guarded.as_slice_mut()[len - 8..], b"12345678");
+        }
+
+        // Zero-length copies return 0 without accessing memory.
+        // SAFETY: `count == 0` returns `0` immediately without dereferencing either pointer.
+        let zero_in = unsafe {
+            guarded.usercopy.raw_hermetic_copy(
+                kernel_buf.as_mut_ptr(),
+                guarded.end as *const u8,
+                0,
+                false,
+            )
+        };
+        assert_eq!(zero_in, 0);
+        // SAFETY: Same as above, with `ret_dest = true`.
+        let zero_out = unsafe {
+            guarded.usercopy.raw_hermetic_copy(guarded.end as *mut u8, kernel_buf.as_ptr(), 0, true)
+        };
+        assert_eq!(zero_out, 0);
+
+        // Exact fit at the end of the range succeeds in both directions.
+        // SAFETY: `kernel_buf` is valid for 8 bytes and `guarded.end - 8..guarded.end` is mapped
+        // inside `restricted_address_range`.
+        let exact_in = unsafe {
+            guarded.usercopy.raw_hermetic_copy(
+                kernel_buf.as_mut_ptr(),
+                (guarded.end - 8) as *const u8,
+                8,
+                false,
+            )
+        };
+        assert_eq!(exact_in, 8);
+        assert_eq!(&kernel_buf[..8], b"12345678");
+
+        kernel_buf[..8].copy_from_slice(b"hgfedcba");
+        // SAFETY: `kernel_buf` is valid for 8 bytes and `guarded.end - 8..guarded.end` is mapped
+        // read-write inside `restricted_address_range`.
+        let exact_out = unsafe {
+            guarded.usercopy.raw_hermetic_copy(
+                (guarded.end - 8) as *mut u8,
+                kernel_buf.as_ptr(),
+                8,
+                true,
+            )
+        };
+        assert_eq!(exact_out, 8);
+        assert_eq!(&guarded.as_slice_mut()[len - 8..], b"hgfedcba");
+    }
+
+    #[::fuchsia::test]
+    fn atomic_u32_at_range_end() {
+        let guarded = GuardedTopPageUsercopy::new();
+        let last_word = guarded.end - std::mem::size_of::<u32>();
+        // SAFETY: `guarded.end` is page-aligned, so `last_word` is 4-byte aligned and mapped
+        // read-write within `guarded`'s uniquely owned page.
+        unsafe { *(last_word as *mut u32) = 0xdeadbeef };
+
+        for bad_addr in [0, guarded.start - 4, guarded.end - 2, guarded.end, usize::MAX - 1] {
+            assert_eq!(guarded.usercopy.atomic_load_u32_relaxed(bad_addr), Err(()));
+            assert_eq!(guarded.usercopy.atomic_load_u32_acquire(bad_addr), Err(()));
+            assert_eq!(guarded.usercopy.atomic_store_u32_relaxed(bad_addr, 0x11111111), Err(()));
+            assert_eq!(guarded.usercopy.atomic_store_u32_release(bad_addr, 0x22222222), Err(()));
+            assert_eq!(
+                guarded
+                    .usercopy
+                    .atomic_compare_exchange_u32_acq_rel(bad_addr, 0xdeadbeef, 0x33333333),
+                Err(())
+            );
+            assert_eq!(
+                guarded
+                    .usercopy
+                    .atomic_compare_exchange_weak_u32_acq_rel(bad_addr, 0xdeadbeef, 0x44444444),
+                Err(())
+            );
+        }
+        // SAFETY: `last_word` is 4-byte aligned, initialized above, and mapped read-write.
+        assert_eq!(unsafe { *(last_word as *const u32) }, 0xdeadbeef);
+
+        // The last aligned 32-bit word completely inside the range succeeds.
+        assert_eq!(guarded.usercopy.atomic_load_u32_relaxed(last_word), Ok(0xdeadbeef));
+        assert_eq!(guarded.usercopy.atomic_load_u32_acquire(last_word), Ok(0xdeadbeef));
+        assert_eq!(guarded.usercopy.atomic_store_u32_relaxed(last_word, 0x12345678), Ok(()));
+        assert_eq!(guarded.usercopy.atomic_store_u32_release(last_word, 0x87654321), Ok(()));
+        assert_eq!(
+            guarded.usercopy.atomic_compare_exchange_u32_acq_rel(last_word, 0x87654321, 0xaabbccdd),
+            Ok(Ok(0x87654321))
+        );
+        assert_eq!(
+            guarded.usercopy.atomic_compare_exchange_weak_u32_acq_rel(last_word, 0x0, 0x1),
+            Ok(Err(0xaabbccdd))
+        );
     }
 }

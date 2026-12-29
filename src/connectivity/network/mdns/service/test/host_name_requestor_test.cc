@@ -4,7 +4,10 @@
 
 #include "src/connectivity/network/mdns/service/agents/host_name_requestor.h"
 
+#include <fuchsia/net/mdns/cpp/fidl.h>
 #include <lib/zx/time.h>
+
+#include <algorithm>
 
 #include <gtest/gtest.h>
 
@@ -808,12 +811,152 @@ TEST_F(HostNameRequestorTest, IgnoreWireLoopbackAddresses) {
       inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWireless, IpVersions::kV4);
   under_test.ReceiveResource(DnsResource(kHostFullName, inet::IpAddress::kV4Loopback),
                              MdnsResourceSection::kAnswer, sender_address);
+  under_test.ReceiveResource(DnsResource(kHostFullName, inet::IpAddress(127, 0, 0, 2)),
+                             MdnsResourceSection::kAnswer, sender_address);
   under_test.ReceiveResource(DnsResource(kHostFullName, inet::IpAddress::kV6Loopback),
                              MdnsResourceSection::kAnswer, sender_address);
   under_test.EndOfMessage();
 
   EXPECT_FALSE(subscriber.addresses_changed_called());
   ExpectNoOther();
+}
+
+// Tests that adding, updating, and removing a local proxy host preserves wire-derived addresses.
+TEST_F(HostNameRequestorTest, LocalProxyHostMergesWithWireAddresses) {
+  HostNameRequestor under_test(this, kHostName, Media::kBoth, IpVersions::kBoth, kExcludeLocal,
+                               kIncludeLocalProxies);
+  SetAgent(under_test);
+
+  under_test.Start(kLocalHostFullName);
+
+  Subscriber subscriber;
+  under_test.AddSubscriber(&subscriber);
+  EXPECT_FALSE(subscriber.addresses_changed_called());
+
+  auto message = ExpectOutboundMessage(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kA);
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kAaaa);
+  ExpectNoOtherQuestionOrResource(message.get());
+  ExpectNoOther();
+
+  // Learn a wire-derived address.
+  const inet::IpAddress kWireIp(192, 168, 1, 200);
+  const DnsResource wire_resource(kHostFullName, kWireIp);
+  const HostAddress kWireAddress(kWireIp, kInterfaceId, zx::sec(wire_resource.time_to_live_));
+  ReplyAddress sender_address(
+      inet::SocketAddress(192, 168, 1, 200, inet::IpPort::From_uint16_t(5353)),
+      inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWireless, IpVersions::kV4);
+  under_test.ReceiveResource(wire_resource, MdnsResourceSection::kAnswer, sender_address);
+  under_test.EndOfMessage();
+
+  EXPECT_TRUE(subscriber.addresses_changed_called());
+  EXPECT_TRUE(VerifyAddresses(std::vector<HostAddress>{kWireAddress}, subscriber.addresses()));
+  ExpectRenewCall(wire_resource);
+  ExpectNoOther();
+
+  // Removing a proxy host when none is active must not drop wire-derived addresses.
+  under_test.OnRemoveProxyHost(kHostFullName);
+  EXPECT_FALSE(subscriber.addresses_changed_called());
+
+  // Adding a proxy host merges its addresses with the wire-derived address.
+  const HostAddress kProxyAddress1(inet::IpAddress(0xfd00, 1), 0,
+                                   zx::sec(DnsResource::kShortTimeToLive));
+  under_test.OnAddProxyHost(kHostFullName, {kProxyAddress1});
+  EXPECT_TRUE(subscriber.addresses_changed_called());
+  EXPECT_TRUE(VerifyAddresses(std::vector<HostAddress>{kWireAddress, kProxyAddress1},
+                              subscriber.addresses()));
+
+  // A subscriber added later receives the merged set.
+  Subscriber late_subscriber;
+  under_test.AddSubscriber(&late_subscriber);
+  EXPECT_TRUE(late_subscriber.addresses_changed_called());
+  EXPECT_TRUE(VerifyAddresses(std::vector<HostAddress>{kWireAddress, kProxyAddress1},
+                              late_subscriber.addresses()));
+
+  // Updating the proxy host replaces only the proxy addresses, not the wire-derived address.
+  const HostAddress kProxyAddress2(inet::IpAddress(0xfd00, 2), 0,
+                                   zx::sec(DnsResource::kShortTimeToLive));
+  under_test.OnAddProxyHost(kHostFullName, {kProxyAddress2});
+  EXPECT_TRUE(subscriber.addresses_changed_called());
+  EXPECT_TRUE(VerifyAddresses(std::vector<HostAddress>{kWireAddress, kProxyAddress2},
+                              subscriber.addresses()));
+
+  // Removing the proxy host clears only the proxy addresses and keeps the wire-derived address.
+  under_test.OnRemoveProxyHost(kHostFullName);
+  EXPECT_TRUE(subscriber.addresses_changed_called());
+  EXPECT_TRUE(VerifyAddresses(std::vector<HostAddress>{kWireAddress}, subscriber.addresses()));
+  ExpectNoOther();
+}
+
+// Tests that merging proxy addresses preserves wire-derived addresses and does not exceed
+// |MAX_ADDRESSES|.
+TEST_F(HostNameRequestorTest, LocalProxyHostMergeCapsAtMaxAddresses) {
+  HostNameRequestor under_test(this, kHostName, Media::kBoth, IpVersions::kBoth, kExcludeLocal,
+                               kIncludeLocalProxies);
+  SetAgent(under_test);
+
+  under_test.Start(kLocalHostFullName);
+
+  Subscriber subscriber;
+  under_test.AddSubscriber(&subscriber);
+
+  auto message = ExpectOutboundMessage(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kA);
+  ExpectQuestion(message.get(), kHostFullName, DnsType::kAaaa);
+  ExpectNoOtherQuestionOrResource(message.get());
+  ExpectNoOther();
+
+  const DnsResource wire_resource1(kHostFullName, inet::IpAddress(192, 168, 1, 200));
+  const DnsResource wire_resource2(kHostFullName, inet::IpAddress(192, 168, 1, 201));
+  const HostAddress kWire1(inet::IpAddress(192, 168, 1, 200), kInterfaceId,
+                           zx::sec(wire_resource1.time_to_live_));
+  const HostAddress kWire2(inet::IpAddress(192, 168, 1, 201), kInterfaceId,
+                           zx::sec(wire_resource2.time_to_live_));
+  ReplyAddress sender_address(
+      inet::SocketAddress(192, 168, 1, 200, inet::IpPort::From_uint16_t(5353)),
+      inet::IpAddress(192, 168, 1, 100), kInterfaceId, Media::kWireless, IpVersions::kV4);
+  under_test.ReceiveResource(wire_resource1, MdnsResourceSection::kAnswer, sender_address);
+  under_test.ReceiveResource(wire_resource2, MdnsResourceSection::kAnswer, sender_address);
+  under_test.EndOfMessage();
+  EXPECT_TRUE(subscriber.addresses_changed_called());
+  ExpectRenewCall(wire_resource1);
+  ExpectRenewCall(wire_resource2);
+
+  std::vector<HostAddress> proxy_addresses;
+  proxy_addresses.reserve(fuchsia::net::mdns::MAX_ADDRESSES);
+  for (uint16_t i = 0; i < fuchsia::net::mdns::MAX_ADDRESSES; ++i) {
+    proxy_addresses.emplace_back(inet::IpAddress(0xfd00, static_cast<uint16_t>(i + 1)), 0,
+                                 zx::sec(DnsResource::kShortTimeToLive));
+  }
+  under_test.OnAddProxyHost(kHostFullName, proxy_addresses);
+
+  EXPECT_TRUE(subscriber.addresses_changed_called());
+  auto reported = subscriber.addresses();
+  EXPECT_EQ(fuchsia::net::mdns::MAX_ADDRESSES, reported.size());
+  EXPECT_NE(std::ranges::find(reported, kWire1), reported.end());
+  EXPECT_NE(std::ranges::find(reported, kWire2), reported.end());
+  ExpectNoOther();
+}
+
+// Tests that proxy host notifications are ignored when subscribing to the local host.
+TEST_F(HostNameRequestorTest, LocalHostIgnoresProxyHost) {
+  HostNameRequestor under_test(this, kLocalHostName, Media::kBoth, IpVersions::kBoth, kIncludeLocal,
+                               kIncludeLocalProxies);
+  SetAgent(under_test);
+  SetLocalHostAddresses(kHostAddresses);
+
+  under_test.Start(kLocalHostFullName);
+  ExpectNoOther();
+
+  Subscriber subscriber;
+  under_test.AddSubscriber(&subscriber);
+  EXPECT_TRUE(subscriber.addresses_changed_called());
+  EXPECT_TRUE(VerifyAddresses(kHostAddresses, subscriber.addresses()));
+
+  under_test.OnAddProxyHost(
+      kLocalHostFullName,
+      {HostAddress(inet::IpAddress(0xfd00, 1), 0, zx::sec(DnsResource::kShortTimeToLive))});
+  EXPECT_FALSE(subscriber.addresses_changed_called());
 }
 
 }  // namespace mdns::test

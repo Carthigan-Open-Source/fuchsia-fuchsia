@@ -40,11 +40,13 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 host_rustc_test(
     name = "fxfs_serialization_test",
     crate = ":serialization",
 )
 
+# @bazel2gn:skip
 host_rustc_test(
     name = "fxfs_serialization_derive_test",
     srcs = ["tests/derive_tests.rs"],
@@ -55,6 +57,7 @@ host_rustc_test(
     ],
 )
 
+# @bazel2gn:skip
 host_rustc_test(
     name = "fxfs_serialization_compat_test",
     srcs = [
@@ -89,6 +92,7 @@ rustc_proc_macro(
     ],
 )
 
+# @bazel2gn:skip
 host_rustc_test(
     name = "fxfs_serialization_macros_test",
     crate = ":fxfs_serialization_macros.actual",

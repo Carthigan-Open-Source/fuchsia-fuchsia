@@ -24,7 +24,6 @@ use netlink_packet_core::{
     ErrorMessage, NETLINK_HEADER_LEN, NLM_F_ACK, NLMSG_ERROR, NetlinkBuffer, NetlinkDeserializable,
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable,
 };
-use netlink_packet_generic::message::EmptyDeserializeOptions as EmptyDeserializeGenlOptions;
 use netlink_packet_route::{RouteNetlinkMessage, RouteNetlinkMessageParseMode};
 use netlink_packet_sock_diag::SockDiagRequest;
 use netlink_packet_sock_diag::message::EmptyDeserializeOptions as EmptyDeserializeSockDiagOptions;
@@ -48,8 +47,8 @@ use crate::vfs::buffers::{
     OwnedMessageData, UnixControlData,
 };
 use crate::vfs::socket::{
-    GenericMessage, GenericNetlinkClientHandle, Socket, SocketAddress, SocketHandle,
-    SocketMessageFlags, SocketOps, SocketPeer, SocketProtocol, SocketShutdownFlags, SocketType,
+    Socket, SocketAddress, SocketHandle, SocketMessageFlags, SocketOps, SocketPeer, SocketProtocol,
+    SocketShutdownFlags, SocketType,
 };
 use starnix_logging::{log_debug, log_error, log_warn, track_stub};
 use starnix_uapi::auth::{CAP_AUDIT_CONTROL, CAP_AUDIT_WRITE, CAP_NET_ADMIN, Credentials};
@@ -58,12 +57,11 @@ use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     AF_NETLINK, MAX_LINKS, NETLINK_ADD_MEMBERSHIP, NETLINK_AUDIT, NETLINK_CONNECTOR,
     NETLINK_CRYPTO, NETLINK_DNRTMSG, NETLINK_DROP_MEMBERSHIP, NETLINK_ECRYPTFS, NETLINK_FIB_LOOKUP,
-    NETLINK_FIREWALL, NETLINK_GENERIC, NETLINK_IP6_FW, NETLINK_ISCSI, NETLINK_KOBJECT_UEVENT,
-    NETLINK_NETFILTER, NETLINK_NFLOG, NETLINK_RDMA, NETLINK_ROUTE, NETLINK_SCSITRANSPORT,
-    NETLINK_SELINUX, NETLINK_SMC, NETLINK_SOCK_DIAG, NETLINK_UNUSED, NETLINK_USERSOCK,
-    NETLINK_XFRM, NLM_F_MULTI, NLMSG_DONE, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_SNDBUF,
-    SO_SNDBUFFORCE, SO_TIMESTAMP, SOL_SOCKET, errno, error, nlmsghdr, sockaddr_nl, socklen_t,
-    ucred,
+    NETLINK_FIREWALL, NETLINK_IP6_FW, NETLINK_ISCSI, NETLINK_KOBJECT_UEVENT, NETLINK_NETFILTER,
+    NETLINK_NFLOG, NETLINK_RDMA, NETLINK_ROUTE, NETLINK_SCSITRANSPORT, NETLINK_SELINUX,
+    NETLINK_SMC, NETLINK_SOCK_DIAG, NETLINK_UNUSED, NETLINK_USERSOCK, NETLINK_XFRM, NLM_F_MULTI,
+    NLMSG_DONE, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_SNDBUF, SO_SNDBUFFORCE, SO_TIMESTAMP,
+    SOL_SOCKET, errno, error, nlmsghdr, sockaddr_nl, socklen_t, ucred,
 };
 
 // From netlink/socket.go in gVisor.
@@ -72,7 +70,7 @@ pub const SOCKET_DEFAULT_SIZE: usize = 16 * 1024;
 pub const SOCKET_MAX_SIZE: usize = 4 << 20;
 
 // From linux/socket.go in gVisor.
-const SOL_NETLINK: u32 = 270;
+pub const SOL_NETLINK: u32 = 270;
 
 pub fn new_netlink_socket(
     kernel: &Arc<Kernel>,
@@ -88,12 +86,17 @@ pub fn new_netlink_socket(
     if let Some(factory) = builtin_netlink_factory(protocol) {
         return factory(kernel, protocol);
     }
-    let Some(custom_protocol) =
-        kernel.expando.peek::<NetlinkProtocolRegistry>().and_then(|r| r.get(protocol))
+    let Some(entry) =
+        kernel.expando.peek::<NetlinkProtocolRegistry>().and_then(|r| r.get_entry(protocol))
     else {
         return error!(EPROTONOSUPPORT);
     };
-    Ok(Box::new(NetlinkSocketAdapter(CustomNetlinkSocket::new(custom_protocol))))
+    match entry {
+        NetlinkProtocolEntry::Factory(factory) => factory(kernel, protocol),
+        NetlinkProtocolEntry::Custom(custom_protocol) => {
+            Ok(Box::new(NetlinkSocketAdapter::new(CustomNetlinkSocket::new(custom_protocol))))
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -129,7 +132,7 @@ impl NetlinkAddress {
     }
 }
 
-struct NetlinkSocketInner {
+pub struct NetlinkSocketState {
     /// The [`MessageQueue`] that contains messages from netlink to the client.
     receive_buffer: MessageQueue,
 
@@ -155,18 +158,18 @@ struct NetlinkSocketInner {
     strict_chk: bool,
 }
 
-type NetlinkSocketInnerHandle = Arc<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>;
+pub type NetlinkSocketStateHandle = Arc<LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock>>;
 
-/// Shared socket behavior for Netlink families backed by [`NetlinkSocketInner`].
-trait NetlinkSocketOps: Send + Sync + 'static {
-    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>;
+/// Shared socket behavior for Netlink families backed by [`NetlinkSocketState`].
+pub trait NetlinkSocketOps: Send + Sync + 'static {
+    fn state(&self) -> &LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock>;
 
     fn connect(&self, current_task: &CurrentTask, peer: SocketPeer) -> Result<(), Errno> {
-        self.inner().lock().connect(current_task, peer)
+        self.state().lock().connect(current_task, peer)
     }
 
     fn bind(&self, current_task: &CurrentTask, socket_address: SocketAddress) -> Result<(), Errno> {
-        self.inner().lock().bind(current_task, socket_address)
+        self.state().lock().bind(current_task, socket_address)
     }
 
     fn read(
@@ -174,7 +177,7 @@ trait NetlinkSocketOps: Send + Sync + 'static {
         data: &mut dyn OutputBuffer,
         flags: SocketMessageFlags,
     ) -> Result<MessageReadInfo, Errno> {
-        self.inner().lock().read_datagram(data, flags)
+        self.state().lock().read_datagram(data, flags)
     }
 
     fn write(
@@ -201,11 +204,19 @@ trait NetlinkSocketOps: Send + Sync + 'static {
         optname: u32,
         optval: SockOptValue,
     ) -> Result<(), Errno> {
-        NetlinkSocketInner::setsockopt(self.inner(), current_task, level, optname, optval)
+        NetlinkSocketState::setsockopt(self.state(), current_task, level, optname, optval)
     }
 }
 
-struct NetlinkSocketAdapter<T: NetlinkSocketOps>(T);
+pub struct NetlinkSocketAdapter<T: NetlinkSocketOps> {
+    ops: T,
+}
+
+impl<T: NetlinkSocketOps> NetlinkSocketAdapter<T> {
+    pub fn new(ops: T) -> Self {
+        Self { ops }
+    }
+}
 
 impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
     fn connect(
@@ -214,7 +225,7 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         current_task: &CurrentTask,
         peer: SocketPeer,
     ) -> Result<(), Errno> {
-        self.0.connect(current_task, peer)
+        self.ops.connect(current_task, peer)
     }
 
     fn listen(&self, _socket: &Socket, _backlog: i32, _credentials: ucred) -> Result<(), Errno> {
@@ -231,7 +242,7 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         current_task: &CurrentTask,
         socket_address: SocketAddress,
     ) -> Result<(), Errno> {
-        self.0.bind(current_task, socket_address)
+        self.ops.bind(current_task, socket_address)
     }
 
     fn read(
@@ -241,7 +252,7 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         data: &mut dyn OutputBuffer,
         flags: SocketMessageFlags,
     ) -> Result<MessageReadInfo, Errno> {
-        self.0.read(data, flags)
+        self.ops.read(data, flags)
     }
 
     fn write(
@@ -252,7 +263,7 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         dest_address: &mut Option<SocketAddress>,
         ancillary_data: &mut Vec<AncillaryData>,
     ) -> Result<usize, Errno> {
-        self.0.write(socket, current_task, data, dest_address, ancillary_data)
+        self.ops.write(socket, current_task, data, dest_address, ancillary_data)
     }
 
     fn wait_async(
@@ -263,7 +274,7 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         events: FdEvents,
         handler: EventHandler,
     ) -> WaitCanceler {
-        self.0.inner().lock().wait_async(waiter, events, handler)
+        self.ops.state().lock().wait_async(waiter, events, handler)
     }
 
     fn query_events(
@@ -271,23 +282,23 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         _socket: &Socket,
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
-        Ok(self.0.inner().lock().query_events() & FdEvents::POLLIN)
+        Ok(self.ops.state().lock().query_events() & FdEvents::POLLIN)
     }
 
     fn shutdown(&self, _socket: &Socket, _how: SocketShutdownFlags) -> Result<(), Errno> {
-        self.0.shutdown()
+        self.ops.shutdown()
     }
 
     fn close(&self, current_task: &CurrentTask, _socket: &Socket) {
-        self.0.close(current_task)
+        self.ops.close(current_task)
     }
 
     fn getsockname(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.0.inner().lock().getsockname()
+        self.ops.state().lock().getsockname()
     }
 
     fn getpeername(&self, _socket: &Socket) -> Result<SocketAddress, Errno> {
-        self.0.inner().lock().getpeername()
+        self.ops.state().lock().getpeername()
     }
 
     fn getsockopt(
@@ -298,7 +309,7 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         optname: u32,
         _optlen: u32,
     ) -> Result<Vec<u8>, Errno> {
-        self.0.inner().lock().getsockopt(level, optname)
+        self.ops.state().lock().getsockopt(level, optname)
     }
 
     fn setsockopt(
@@ -309,14 +320,14 @@ impl<T: NetlinkSocketOps> SocketOps for NetlinkSocketAdapter<T> {
         optname: u32,
         optval: SockOptValue,
     ) -> Result<(), Errno> {
-        self.0.setsockopt(current_task, level, optname, optval)
+        self.ops.setsockopt(current_task, level, optname, optval)
     }
 }
 
 /// Weak-referenced listener list for broadcast Netlink protocols, snapshotting live listeners
 /// under terminal lock `L` before callers acquire [`NetlinkSocketInnerLock`].
 struct NetlinkListeners<L> {
-    listeners: LockDepMutex<Vec<Weak<LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>>>, L>,
+    listeners: LockDepMutex<Vec<Weak<LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock>>>, L>,
 }
 
 impl<L: LockLevel> Default for NetlinkListeners<L> {
@@ -326,7 +337,7 @@ impl<L: LockLevel> Default for NetlinkListeners<L> {
 }
 
 impl<L: LockLevel> NetlinkListeners<L> {
-    fn register(&self, inner: &NetlinkSocketInnerHandle) {
+    fn register(&self, inner: &NetlinkSocketStateHandle) {
         let weak = Arc::downgrade(inner);
         let mut listeners = self.listeners.lock();
         let mut already_registered = false;
@@ -344,13 +355,13 @@ impl<L: LockLevel> NetlinkListeners<L> {
         }
     }
 
-    fn unregister(&self, inner: &NetlinkSocketInnerHandle) {
+    fn unregister(&self, inner: &NetlinkSocketStateHandle) {
         let weak = Arc::downgrade(inner);
         let mut listeners = self.listeners.lock();
         listeners.retain(|l| l.strong_count() > 0 && !Weak::ptr_eq(l, &weak));
     }
 
-    fn snapshot(&self) -> Vec<NetlinkSocketInnerHandle> {
+    fn snapshot(&self) -> Vec<NetlinkSocketStateHandle> {
         let mut listeners = self.listeners.lock();
         let mut sockets = Vec::with_capacity(listeners.len());
         listeners.retain(|l| {
@@ -365,8 +376,8 @@ impl<L: LockLevel> NetlinkListeners<L> {
     }
 }
 
-impl NetlinkSocketInner {
-    fn new() -> Self {
+impl NetlinkSocketState {
+    pub fn new() -> Self {
         Self {
             receive_buffer: MessageQueue::new(SOCKET_DEFAULT_SIZE),
             send_buf_size: SOCKET_DEFAULT_SIZE,
@@ -540,7 +551,7 @@ impl NetlinkSocketInner {
         Ok((requested_capacity as usize).saturating_mul(2).clamp(SOCKET_MIN_SIZE, max_size))
     }
 
-    fn setsockopt(
+    pub fn setsockopt(
         inner: &LockDepMutex<Self, NetlinkSocketInnerLock>,
         current_task: &CurrentTask,
         level: u32,
@@ -596,13 +607,13 @@ impl NetlinkSocketInner {
 }
 
 struct NflogNetlinkSocket {
-    inner: NetlinkSocketInnerHandle,
+    inner: NetlinkSocketStateHandle,
     listeners: Arc<NetlinkListeners<NflogListenersLock>>,
 }
 
 impl NflogNetlinkSocket {
     fn new(kernel: &Kernel) -> Self {
-        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
+        let inner = Arc::new(LockDepMutex::new(NetlinkSocketState::new()));
         let listeners = kernel.expando.get::<NetlinkListeners<NflogListenersLock>>();
         listeners.register(&inner);
         Self { inner, listeners }
@@ -616,7 +627,7 @@ impl Drop for NflogNetlinkSocket {
 }
 
 impl NetlinkSocketOps for NflogNetlinkSocket {
-    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+    fn state(&self) -> &LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock> {
         &self.inner
     }
 
@@ -690,23 +701,23 @@ pub fn send_fake_nflog_message(kernel: &Kernel, uid: u32) {
 /// Used as a placeholder implementation for protocol families that lack a real
 /// implementation.
 struct StubbedNetlinkSocket {
-    inner: LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock>,
+    inner: LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock>,
 }
 
 impl StubbedNetlinkSocket {
     pub fn new(protocol: u32) -> Self {
         track_stub!(TODO("https://fxbug.dev/278565021"), "Creating StubbedNetlinkSocket", protocol);
-        StubbedNetlinkSocket { inner: NetlinkSocketInner::new().into() }
+        StubbedNetlinkSocket { inner: NetlinkSocketState::new().into() }
     }
 
     /// Locks and returns the inner state of the Socket.
-    fn lock(&self) -> LockDepGuard<'_, NetlinkSocketInner> {
+    fn lock(&self) -> LockDepGuard<'_, NetlinkSocketState> {
         self.inner.lock()
     }
 }
 
 impl NetlinkSocketOps for StubbedNetlinkSocket {
-    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+    fn state(&self) -> &LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock> {
         &self.inner
     }
 
@@ -779,7 +790,7 @@ impl NetlinkSocketOps for StubbedNetlinkSocket {
 
 /// Socket implementation for the NETLINK_KOBJECT_UEVENT family of netlink sockets.
 struct UEventNetlinkSocket {
-    inner: NetlinkSocketInnerHandle,
+    inner: NetlinkSocketStateHandle,
     device_listener_key:
         LockDepMutex<Option<DeviceListenerKey>, UEventNetlinkSocketDeviceListenerKeyLock>,
 }
@@ -788,7 +799,7 @@ impl Default for UEventNetlinkSocket {
     #[allow(clippy::let_and_return)]
     fn default() -> Self {
         let result = Self {
-            inner: Arc::new(NetlinkSocketInner::new().into()),
+            inner: Arc::new(NetlinkSocketState::new().into()),
             device_listener_key: Default::default(),
         };
         #[cfg(any(test, debug_assertions))]
@@ -802,14 +813,14 @@ impl Default for UEventNetlinkSocket {
 
 impl UEventNetlinkSocket {
     /// Locks and returns the inner state of the Socket.
-    fn lock(&self) -> LockDepGuard<'_, NetlinkSocketInner> {
+    fn lock(&self) -> LockDepGuard<'_, NetlinkSocketState> {
         self.inner.lock()
     }
 
     fn register_listener(
         &self,
         current_task: &CurrentTask,
-        state: LockDepGuard<'_, NetlinkSocketInner>,
+        state: LockDepGuard<'_, NetlinkSocketState>,
     ) {
         if state.address.is_none() {
             return;
@@ -824,7 +835,7 @@ impl UEventNetlinkSocket {
 }
 
 impl NetlinkSocketOps for UEventNetlinkSocket {
-    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+    fn state(&self) -> &LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock> {
         &self.inner
     }
 
@@ -855,7 +866,7 @@ impl NetlinkSocketOps for UEventNetlinkSocket {
     }
 }
 
-impl DeviceListener for NetlinkSocketInnerHandle {
+impl DeviceListener for NetlinkSocketStateHandle {
     fn on_device_event(&self, action: UEventAction, device: Device, context: UEventContext) {
         let path = device.path_from_depth(0);
 
@@ -884,7 +895,7 @@ impl DeviceListener for NetlinkSocketInnerHandle {
 #[derive(Clone)]
 pub struct NetlinkToClientSender<M> {
     /// The inner socket implementation, which holds a message queue.
-    inner: NetlinkSocketInnerHandle,
+    inner: NetlinkSocketStateHandle,
 
     /// `PhantomData<fn(M) -> M>` is used instead of `PhantomData<M>` in order
     /// to ensure that the type is invariant over `M` and that it implements
@@ -893,7 +904,7 @@ pub struct NetlinkToClientSender<M> {
 }
 
 impl<M> NetlinkToClientSender<M> {
-    fn new(inner: NetlinkSocketInnerHandle) -> Self {
+    pub fn new(inner: NetlinkSocketStateHandle) -> Self {
         NetlinkToClientSender { _message_type: Default::default(), inner }
     }
 }
@@ -1007,7 +1018,7 @@ impl NetlinkContext for NetlinkContextImpl {
 /// An abstraction over common networking-specific netlink sockets.
 struct NetlinkSocket<C: NetlinkClient> {
     /// The inner Netlink socket implementation
-    inner: NetlinkSocketInnerHandle,
+    inner: NetlinkSocketStateHandle,
     /// The implementation of a client (socket connection) to a netlink protocol
     /// family.
     client: C,
@@ -1031,7 +1042,7 @@ impl<C: NetlinkClient> NetlinkSocket<C> {
             >,
         ) -> Result<C, NewClientError>,
     ) -> Result<Self, Errno> {
-        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
+        let inner = Arc::new(LockDepMutex::new(NetlinkSocketState::new()));
         let (message_sender, message_receiver) = mpsc::unbounded();
         let client = match make_client(NetlinkToClientSender::new(inner.clone()), message_receiver)
         {
@@ -1079,7 +1090,7 @@ impl<C: NetlinkClient + 'static> NetlinkSocketOps for NetlinkSocket<C>
 where
     Self: DeserializeOptionsProvider<Message = C::Request>,
 {
-    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+    fn state(&self) -> &LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock> {
         &self.inner
     }
 
@@ -1194,94 +1205,42 @@ where
                     .map_err(|InvalidModernGroupError| errno!(EINVAL))?;
                 Ok(())
             }
-            _ => NetlinkSocketInner::setsockopt(&self.inner, current_task, level, optname, optval),
+            _ => NetlinkSocketState::setsockopt(&self.inner, current_task, level, optname, optval),
         }
     }
 }
 
-/// Socket implementation for the NETLINK_GENERIC family of netlink sockets.
-struct GenericNetlinkSocket {
-    inner: NetlinkSocketInnerHandle,
-    client: GenericNetlinkClientHandle<NetlinkToClientSender<GenericMessage>>,
-    message_sender: mpsc::UnboundedSender<NetlinkMessage<GenericMessage>>,
+/// Raw message payload for `NETLINK_AUDIT` sockets.
+#[derive(Clone, Debug)]
+struct AuditNetlinkMessage {
+    message_type: u16,
+    payload: Vec<u8>,
 }
 
-impl GenericNetlinkSocket {
-    pub fn new(kernel: &Kernel) -> Result<Self, Errno> {
-        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
-        let (message_sender, message_receiver) = mpsc::unbounded();
-        match kernel
-            .generic_netlink()
-            .new_generic_client(NetlinkToClientSender::new(inner.clone()), message_receiver)
-        {
-            Ok(client) => Ok(Self { inner, client, message_sender }),
-            Err(e) => {
-                log_warn!(
-                    tag = NETLINK_LOG_TAG;
-                    "Failed to connect to generic netlink server. Errno: {:?}",
-                    e
-                );
-                error!(EPIPE)
-            }
-        }
+impl NetlinkDeserializable for AuditNetlinkMessage {
+    type DeserializeOptions = ();
+    type Error = DecodeError;
+
+    fn deserialize(
+        header: &NetlinkHeader,
+        payload: &[u8],
+        _options: (),
+    ) -> Result<Self, Self::Error> {
+        Ok(Self { message_type: header.message_type, payload: payload.to_vec() })
     }
 }
 
-impl NetlinkSocketOps for GenericNetlinkSocket {
-    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
-        &self.inner
+impl NetlinkSerializable for AuditNetlinkMessage {
+    fn message_type(&self) -> u16 {
+        self.message_type
     }
 
-    fn write(
-        &self,
-        socket: &Socket,
-        current_task: &CurrentTask,
-        data: &mut dyn InputBuffer,
-        _dest_address: &mut Option<SocketAddress>,
-        _ancillary_data: &mut Vec<AncillaryData>,
-    ) -> Result<usize, Errno> {
-        let bytes = data.read_all()?;
-        match NetlinkMessage::<GenericMessage>::deserialize(&bytes, EmptyDeserializeGenlOptions) {
-            Err(e) => {
-                log_warn!("Failed to process write; data could not be deserialized: {:?}", e);
-                error!(EINVAL)
-            }
-            Ok(msg) => {
-                security::check_netlink_send_access(current_task, socket, msg.header.message_type)?;
-                match self.message_sender.unbounded_send(msg) {
-                    Ok(()) => Ok(bytes.len()),
-                    Err(e) => {
-                        log_warn!("Netlink receiver unexpectedly disconnected for socket: {:?}", e);
-                        error!(EPIPE)
-                    }
-                }
-            }
-        }
+    fn buffer_len(&self) -> usize {
+        self.payload.len()
     }
 
-    fn shutdown(&self) -> Result<(), Errno> {
-        track_stub!(TODO("https://fxbug.dev/322875507"), "GenericNetlinkSocket::shutdown");
-        Ok(())
-    }
-
-    fn setsockopt(
-        &self,
-        current_task: &CurrentTask,
-        level: u32,
-        optname: u32,
-        optval: SockOptValue,
-    ) -> Result<(), Errno> {
-        match (level, optname) {
-            (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP) => {
-                let group_id: u32 = optval.read(current_task)?;
-                self.client.add_membership(ModernGroup(group_id))
-            }
-            (SOL_NETLINK, NETLINK_DROP_MEMBERSHIP) => {
-                let group_id: u32 = optval.read(current_task)?;
-                self.client.drop_membership(ModernGroup(group_id))
-            }
-            _ => NetlinkSocketInner::setsockopt(&self.inner, current_task, level, optname, optval),
-        }
+    fn serialize(&self, buffer: &mut [u8]) {
+        buffer.copy_from_slice(&self.payload);
     }
 }
 
@@ -1292,8 +1251,10 @@ pub struct AuditNetlinkClient {
     /// The waiters queue present in `AuditNetlinkSocket`.
     waiters: WaitQueue,
     /// Optional response from the `AuditLogger`.
-    audit_response:
-        LockDepMutex<Option<NetlinkMessage<GenericMessage>>, AuditNetlinkClientAuditResponseLock>,
+    audit_response: LockDepMutex<
+        Option<NetlinkMessage<AuditNetlinkMessage>>,
+        AuditNetlinkClientAuditResponseLock,
+    >,
 }
 
 impl AuditNetlinkClient {
@@ -1323,14 +1284,14 @@ impl AuditNetlinkClient {
     fn process_request(
         self: &Arc<Self>,
         current_task: &CurrentTask,
-        nl_message: NetlinkMessage<GenericMessage>,
-    ) -> Result<Option<NetlinkMessage<GenericMessage>>, Errno> {
+        nl_message: NetlinkMessage<AuditNetlinkMessage>,
+    ) -> Result<Option<NetlinkMessage<AuditNetlinkMessage>>, Errno> {
         let (nl_header, nl_payload) = nl_message.into_parts();
         let audit_request_type = AuditRequest::try_from(nl_header.message_type as u32)?;
         self.check_audit_access(current_task, &audit_request_type)?;
 
-        // If there is no GenericMessage, return an ErrorMessage.
-        let NetlinkPayload::InnerMessage(GenericMessage::Other { payload, .. }) = nl_payload else {
+        // If there is no AuditNetlinkMessage, return an ErrorMessage.
+        let NetlinkPayload::InnerMessage(AuditNetlinkMessage { payload, .. }) = nl_payload else {
             return error!(EINVAL);
         };
         match audit_request_type {
@@ -1368,7 +1329,7 @@ impl AuditNetlinkClient {
         self.get_nl_response(flags).or_else(|| self.read_audit_log()).ok_or_else(|| errno!(EAGAIN))
     }
 
-    fn process_get_status(&self, sequence_number: u32) -> NetlinkMessage<GenericMessage> {
+    fn process_get_status(&self, sequence_number: u32) -> NetlinkMessage<AuditNetlinkMessage> {
         AuditNetlinkClient::build_audit_nlmsg(
             sequence_number,
             AUDIT_GET as u16,
@@ -1381,7 +1342,7 @@ impl AuditNetlinkClient {
         current_task: &CurrentTask,
         nl_hdr: NetlinkHeader,
         nl_payload: Vec<u8>,
-    ) -> Result<Option<NetlinkMessage<GenericMessage>>, Errno> {
+    ) -> Result<Option<NetlinkMessage<AuditNetlinkMessage>>, Errno> {
         let Some(status) = audit_status::read_from_bytes(nl_payload.as_bytes()).ok() else {
             return error!(EINVAL);
         };
@@ -1394,7 +1355,7 @@ impl AuditNetlinkClient {
         &self,
         nl_hdr: NetlinkHeader,
         nl_payload: Vec<u8>,
-    ) -> Result<Option<NetlinkMessage<GenericMessage>>, Errno> {
+    ) -> Result<Option<NetlinkMessage<AuditNetlinkMessage>>, Errno> {
         let audit_msg = String::from_utf8_lossy(nl_payload.as_bytes());
         self.audit_logger.audit_log(nl_hdr.message_type, move || audit_msg);
         Ok((nl_hdr.flags & NLM_F_ACK != 0)
@@ -1416,11 +1377,9 @@ impl AuditNetlinkClient {
         seq_number: u32,
         msg_type: u16,
         payload: Vec<u8>,
-    ) -> NetlinkMessage<GenericMessage> {
-        // The family in GenericMessage can be used for message type, not only for the Netlink Family,
-        // because after finalizing the message, the message type is equal to family.
+    ) -> NetlinkMessage<AuditNetlinkMessage> {
         let nl_payload =
-            NetlinkPayload::InnerMessage(GenericMessage::Other { family: msg_type, payload });
+            NetlinkPayload::InnerMessage(AuditNetlinkMessage { message_type: msg_type, payload });
         let mut nl_header = NetlinkHeader::default();
         nl_header.sequence_number = seq_number;
         let mut message = NetlinkMessage::new(nl_header, nl_payload);
@@ -1431,7 +1390,7 @@ impl AuditNetlinkClient {
     fn build_audit_ack(
         error: Result<(), Errno>,
         req_header: NetlinkHeader,
-    ) -> NetlinkMessage<GenericMessage> {
+    ) -> NetlinkMessage<AuditNetlinkMessage> {
         let error = {
             assert_eq!(req_header.buffer_len(), NETLINK_HEADER_LEN);
             let mut buffer = vec![0; NETLINK_HEADER_LEN];
@@ -1452,7 +1411,7 @@ impl AuditNetlinkClient {
             error
         };
 
-        let payload = NetlinkPayload::<GenericMessage>::Error(error);
+        let payload = NetlinkPayload::<AuditNetlinkMessage>::Error(error);
         let mut resp_header = NetlinkHeader::default();
         resp_header.message_type = NLMSG_ERROR;
         resp_header.sequence_number = req_header.sequence_number;
@@ -1461,7 +1420,7 @@ impl AuditNetlinkClient {
         message
     }
 
-    fn serialize_nlmsg(message: NetlinkMessage<GenericMessage>) -> Vec<u8> {
+    fn serialize_nlmsg(message: NetlinkMessage<AuditNetlinkMessage>) -> Vec<u8> {
         let mut buf = vec![0; message.buffer_len()];
         message.serialize(&mut buf);
         buf
@@ -1512,10 +1471,7 @@ impl SocketOps for AuditNetlinkSocket {
         _dest_address: &mut Option<SocketAddress>,
         _ancillary_data: &mut Vec<AncillaryData>,
     ) -> Result<usize, Errno> {
-        match NetlinkMessage::<GenericMessage>::deserialize(
-            &(data.peek_all()?),
-            EmptyDeserializeGenlOptions,
-        ) {
+        match NetlinkMessage::<AuditNetlinkMessage>::deserialize(&(data.peek_all()?), ()) {
             Ok(nl_message) => {
                 let header = nl_message.header;
                 security::check_netlink_send_access(current_task, socket, header.message_type)?;
@@ -1688,29 +1644,41 @@ impl CustomNetlinkProtocol {
     }
 }
 
-type BuiltinNetlinkFactory = fn(&Arc<Kernel>, u32) -> Result<Box<dyn SocketOps>, Errno>;
+pub type NetlinkSocketFactory = fn(&Arc<Kernel>, u32) -> Result<Box<dyn SocketOps>, Errno>;
 
-fn builtin_netlink_factory(protocol: u32) -> Option<BuiltinNetlinkFactory> {
+#[derive(Clone)]
+enum NetlinkProtocolEntry {
+    Factory(NetlinkSocketFactory),
+    Custom(Arc<CustomNetlinkProtocol>),
+}
+
+impl std::fmt::Debug for NetlinkProtocolEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Factory(_) => f.write_str("Factory"),
+            Self::Custom(protocol) => f.debug_tuple("Custom").field(protocol).finish(),
+        }
+    }
+}
+
+fn builtin_netlink_factory(protocol: u32) -> Option<NetlinkSocketFactory> {
     match protocol {
         NETLINK_ROUTE => Some(|kernel, _| {
-            Ok(Box::new(NetlinkSocketAdapter(NetlinkSocket::new(|sender, receiver| {
+            Ok(Box::new(NetlinkSocketAdapter::new(NetlinkSocket::new(|sender, receiver| {
                 kernel.network_netlink().new_route_client(sender, receiver)
             })?)))
         }),
         NETLINK_SOCK_DIAG => Some(|kernel, _| {
-            Ok(Box::new(NetlinkSocketAdapter(NetlinkSocket::new(|sender, receiver| {
+            Ok(Box::new(NetlinkSocketAdapter::new(NetlinkSocket::new(|sender, receiver| {
                 kernel.network_netlink().new_sock_diag_client(sender, receiver)
             })?)))
         }),
-        NETLINK_NFLOG => {
-            Some(|kernel, _| Ok(Box::new(NetlinkSocketAdapter(NflogNetlinkSocket::new(kernel)))))
-        }
+        NETLINK_NFLOG => Some(|kernel, _| {
+            Ok(Box::new(NetlinkSocketAdapter::new(NflogNetlinkSocket::new(kernel))))
+        }),
         NETLINK_AUDIT => Some(|kernel, _| Ok(Box::new(AuditNetlinkSocket::new(kernel)?))),
         NETLINK_KOBJECT_UEVENT => {
-            Some(|_, _| Ok(Box::new(NetlinkSocketAdapter(UEventNetlinkSocket::default()))))
-        }
-        NETLINK_GENERIC => {
-            Some(|kernel, _| Ok(Box::new(NetlinkSocketAdapter(GenericNetlinkSocket::new(kernel)?))))
+            Some(|_, _| Ok(Box::new(NetlinkSocketAdapter::new(UEventNetlinkSocket::default()))))
         }
         NETLINK_USERSOCK
         | NETLINK_FIREWALL
@@ -1727,20 +1695,21 @@ fn builtin_netlink_factory(protocol: u32) -> Option<BuiltinNetlinkFactory> {
         | NETLINK_RDMA
         | NETLINK_CRYPTO
         | NETLINK_SMC => Some(|_, protocol| {
-            Ok(Box::new(NetlinkSocketAdapter(StubbedNetlinkSocket::new(protocol))))
+            Ok(Box::new(NetlinkSocketAdapter::new(StubbedNetlinkSocket::new(protocol))))
         }),
         _ => None,
     }
 }
 
-/// Per-[`Kernel`] registry for dynamically registered custom Netlink protocols (`< MAX_LINKS`).
+/// Per-[`Kernel`] registry for dynamically registered Netlink protocols (`< MAX_LINKS`).
 ///
-/// Starnix modules may register custom protocols in unassigned slots for the lifetime of the
-/// [`Kernel`]; built-in Netlink protocols are dispatched statically and cannot be overridden.
+/// Starnix modules may register protocol factories or custom protocols in unassigned slots for
+/// the lifetime of the [`Kernel`]; built-in Netlink protocols are dispatched statically and
+/// cannot be overridden.
 #[derive(Debug)]
 pub struct NetlinkProtocolRegistry {
     protocols: LockDepMutex<
-        [Option<Arc<CustomNetlinkProtocol>>; MAX_LINKS as usize],
+        [Option<NetlinkProtocolEntry>; MAX_LINKS as usize],
         NetlinkProtocolRegistryLock,
     >,
 }
@@ -1752,17 +1721,11 @@ impl Default for NetlinkProtocolRegistry {
 }
 
 impl NetlinkProtocolRegistry {
-    /// Registers a custom Netlink `protocol` number with a [`CustomNetlinkHandler`] to
-    /// handle userspace-to-kernel messages written to sockets of this protocol.
-    ///
-    /// Returns `EINVAL` if `protocol` is `NETLINK_UNUSED` or outside the valid Netlink
-    /// protocol range (`< MAX_LINKS`), or `EEXIST` if `protocol` is already registered
-    /// (including built-in protocols).
-    pub fn register_with_handler(
+    fn register_entry<T>(
         &self,
         protocol: u32,
-        handler: Arc<dyn CustomNetlinkHandler>,
-    ) -> Result<Arc<CustomNetlinkProtocol>, Errno> {
+        make_entry: impl FnOnce() -> (NetlinkProtocolEntry, T),
+    ) -> Result<T, Errno> {
         if protocol == NETLINK_UNUSED || protocol >= MAX_LINKS {
             return error!(EINVAL);
         }
@@ -1774,28 +1737,66 @@ impl NetlinkProtocolRegistry {
         if slot.is_some() {
             return error!(EEXIST);
         }
-        let entry = Arc::new(CustomNetlinkProtocol::new(protocol, handler));
-        *slot = Some(Arc::clone(&entry));
-        Ok(entry)
+        let (entry, result) = make_entry();
+        *slot = Some(entry);
+        Ok(result)
     }
 
-    fn get(&self, protocol: u32) -> Option<Arc<CustomNetlinkProtocol>> {
+    /// Registers a Netlink `protocol` backed by a [`NetlinkSocketFactory`].
+    ///
+    /// Returns `EINVAL` if `protocol` is `NETLINK_UNUSED` or outside the valid Netlink
+    /// protocol range (`< MAX_LINKS`), or `EEXIST` if `protocol` is already registered
+    /// (including built-in protocols).
+    pub fn register_factory(
+        &self,
+        protocol: u32,
+        factory: NetlinkSocketFactory,
+    ) -> Result<(), Errno> {
+        self.register_entry(protocol, || (NetlinkProtocolEntry::Factory(factory), ()))
+    }
+
+    /// Registers a custom Netlink `protocol` number with a [`CustomNetlinkHandler`] to
+    /// handle userspace-to-kernel messages written to sockets of this protocol.
+    ///
+    /// Returns `EINVAL` if `protocol` is `NETLINK_UNUSED` or outside the valid Netlink
+    /// protocol range (`< MAX_LINKS`), or `EEXIST` if `protocol` is already registered
+    /// (including built-in protocols).
+    pub fn register_with_handler(
+        &self,
+        protocol: u32,
+        handler: Arc<dyn CustomNetlinkHandler>,
+    ) -> Result<Arc<CustomNetlinkProtocol>, Errno> {
+        self.register_entry(protocol, || {
+            let entry = Arc::new(CustomNetlinkProtocol::new(protocol, handler));
+            (NetlinkProtocolEntry::Custom(Arc::clone(&entry)), entry)
+        })
+    }
+
+    fn get_entry(&self, protocol: u32) -> Option<NetlinkProtocolEntry> {
         if protocol >= MAX_LINKS {
             return None;
         }
         self.protocols.lock()[protocol as usize].clone()
     }
+
+    #[cfg(test)]
+    fn get(&self, protocol: u32) -> Option<Arc<CustomNetlinkProtocol>> {
+        match self.get_entry(protocol) {
+            Some(NetlinkProtocolEntry::Custom(custom)) => Some(custom),
+            _ => None,
+        }
+    }
 }
 
 /// Socket implementation for dynamically registered custom Netlink protocols.
 struct CustomNetlinkSocket {
-    inner: NetlinkSocketInnerHandle,
+    inner: NetlinkSocketStateHandle,
     protocol: Arc<CustomNetlinkProtocol>,
 }
 
 impl CustomNetlinkSocket {
     fn new(protocol: Arc<CustomNetlinkProtocol>) -> Self {
-        Self { inner: Arc::new(NetlinkSocketInner::new().into()), protocol }
+        Self { inner: Arc::new(NetlinkSocketState::new().into()), protocol }
     }
 }
 
@@ -1806,7 +1807,7 @@ impl Drop for CustomNetlinkSocket {
 }
 
 impl NetlinkSocketOps for CustomNetlinkSocket {
-    fn inner(&self) -> &LockDepMutex<NetlinkSocketInner, NetlinkSocketInnerLock> {
+    fn state(&self) -> &LockDepMutex<NetlinkSocketState, NetlinkSocketInnerLock> {
         &self.inner
     }
 
@@ -1919,9 +1920,9 @@ mod tests {
             (0, message.buffer_len())
         };
 
-        let socket_inner = Arc::new(LockDepMutex::new(NetlinkSocketInner {
+        let socket_inner = Arc::new(LockDepMutex::new(NetlinkSocketState {
             receive_buffer: MessageQueue::new(initial_queue_size),
-            ..NetlinkSocketInner::new()
+            ..NetlinkSocketState::new()
         }));
 
         let mut sender = NetlinkToClientSender::<RouteNetlinkMessage>::new(socket_inner.clone());
@@ -1988,6 +1989,55 @@ mod tests {
     }
 
     #[::fuchsia::test]
+    async fn test_netlink_protocol_register_factory() {
+        crate::testing::spawn_kernel_and_run_sync(|current_task| {
+            // NETLINK_GENERIC is unregistered by default in starnix_core and does not eagerly
+            // initialize the registry Expando slot.
+            assert_eq!(
+                new_custom_socket(current_task, SocketType::Raw, starnix_uapi::NETLINK_GENERIC)
+                    .err()
+                    .expect("unregistered NETLINK_GENERIC should fail"),
+                EPROTONOSUPPORT
+            );
+            assert!(current_task.kernel().expando.peek::<NetlinkProtocolRegistry>().is_none());
+
+            let registry = current_task.kernel().netlink_protocols();
+            let stub_factory: NetlinkSocketFactory = |_, protocol| {
+                Ok(Box::new(NetlinkSocketAdapter::new(StubbedNetlinkSocket::new(protocol))))
+            };
+
+            // Invalid and conflicting registrations are rejected.
+            assert_eq!(
+                registry.register_factory(NETLINK_UNUSED, stub_factory).unwrap_err(),
+                EINVAL
+            );
+            assert_eq!(registry.register_factory(MAX_LINKS, stub_factory).unwrap_err(), EINVAL);
+            assert_eq!(registry.register_factory(NETLINK_ROUTE, stub_factory).unwrap_err(), EEXIST);
+
+            // Registering NETLINK_GENERIC succeeds, blocks duplicate registration, and creates sockets.
+            registry
+                .register_factory(starnix_uapi::NETLINK_GENERIC, stub_factory)
+                .expect("register_factory should succeed");
+            assert_eq!(
+                registry.register_factory(starnix_uapi::NETLINK_GENERIC, stub_factory).unwrap_err(),
+                EEXIST
+            );
+            assert_eq!(
+                registry
+                    .register_with_handler(starnix_uapi::NETLINK_GENERIC, noop_handler())
+                    .unwrap_err(),
+                EEXIST
+            );
+            assert!(registry.get(starnix_uapi::NETLINK_GENERIC).is_none());
+            assert!(
+                new_custom_socket(current_task, SocketType::Raw, starnix_uapi::NETLINK_GENERIC)
+                    .is_ok()
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
     async fn test_custom_netlink_registration_and_validation() {
         crate::testing::spawn_kernel_and_run_sync(|current_task| {
             const CUSTOM_PROTOCOL: u32 = 29;
@@ -2008,7 +2058,7 @@ mod tests {
                 EEXIST
             );
             assert_eq!(
-                registry.register_with_handler(NETLINK_GENERIC, noop_handler()).unwrap_err(),
+                registry.register_with_handler(NETLINK_AUDIT, noop_handler()).unwrap_err(),
                 EEXIST
             );
             assert_eq!(

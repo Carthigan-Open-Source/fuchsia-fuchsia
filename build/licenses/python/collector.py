@@ -66,6 +66,8 @@ class CollectorErrorKind(enum.Enum):
 
     THIRD_PARTY_RESOURCE_WITHOUT_LICENSE = 7
 
+    BAZEL_UNLICENSED_TARGET = 8
+
     def explanation(self) -> str:
         messages = {
             CollectorErrorKind.THIRD_PARTY_TARGET_WITHOUT_APPLICABLE_LICENSES: """
@@ -92,7 +94,10 @@ The `License File: ...` specified in the README.fuchsia file does not exist.
 """
             + _readme_fallback_note,
             CollectorErrorKind.NO_LICENSE_FILE_IN_README: """
-The README.fuchsia file of the target is missing a `License File: ...` value.
+The README.fuchsia file of the target is missing a `License File: ...` (or
+`Generated Notice File: ...`) value. If the target intentionally has no
+license, set `applicable_licenses = ["//build/licenses:no_license"]` in GN,
+or mark first-party projects with `First Party: yes`.
 """
             + _readme_fallback_note,
             CollectorErrorKind.NO_PACKAGE_NAME_IN_README: """
@@ -125,6 +130,14 @@ Notes:
    in all GN paths.
 2. If a README.fuchsia file exists but you still see this error, it could
    be due to other errors, which should be printed above/below.
+""",
+            CollectorErrorKind.BAZEL_UNLICENSED_TARGET: """
+A Bazel package depended on by this target transitively depends on a
+third-party or prebuilt Bazel target without license metadata.
+
+Add a `license(...)` target and attach it via `default_applicable_licenses`
+or `applicable_licenses` in the offending Bazel target's BUILD.bazel file,
+or update `collection_policy.bzl` if the target does not ship.
 """,
         }
 
@@ -182,6 +195,9 @@ class Collector:
         default_factory=dict
     )
     unique_resources: set[GnLabel] = dataclasses.field(default_factory=set)
+    checked_bazel_collections: set[GnLabel] = dataclasses.field(
+        default_factory=set
+    )
     errors: list[CollectorError] = dataclasses.field(default_factory=list)
     stats: CollectorStats = dataclasses.field(default_factory=CollectorStats)
 
@@ -242,21 +258,58 @@ class Collector:
             license_metadata_label
         ]
 
+        if (
+            license_metadata.bazel_licenses_collection_file is not None
+            and license_metadata.bazel_licenses_collection_file
+            not in self.checked_bazel_collections
+        ):
+            self.checked_bazel_collections.add(
+                license_metadata.bazel_licenses_collection_file
+            )
+            self._check_bazel_licenses_collection(
+                collection_file=license_metadata.bazel_licenses_collection_file,
+                used_by_target=used_by_target,
+            )
+
         self._add_license(
             public_name=license_metadata.public_package_name,
             license_files=license_metadata.license_files,
             collection_hint=f"From {license_metadata.target_label} used by {used_by_target}",
         )
 
+    def _check_bazel_licenses_collection(
+        self, collection_file: GnLabel, used_by_target: GnLabel
+    ) -> None:
+        collection_data = self.file_access.read_json(collection_file)
+        unlicensed_targets = collection_data.get("unlicensed_targets", [])
+        root_target = collection_data.get("root_target", "")
+        for entry in unlicensed_targets:
+            bazel_label = entry.get("label", "<unknown>")
+            build_file_path = entry.get("build_file_path", "<unknown>")
+            rule_kind = entry.get("rule_kind", "<unknown>")
+            resources = entry.get("unlicensed_resources")
+            detail = f"{bazel_label} in {build_file_path} (rule={rule_kind})"
+            if resources:
+                detail += f" resources={', '.join(resources[:5])}"
+            if root_target:
+                detail += f" via {root_target}"
+            self._add_error(
+                CollectorError(
+                    kind=CollectorErrorKind.BAZEL_UNLICENSED_TARGET,
+                    target_label=used_by_target,
+                    debug_hint=detail,
+                )
+            )
+
     def _add_license_from_readme(
         self,
         label: GnLabel,
         resource_of: GnLabel | None,
         is_empty_readme_ok: bool,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         readme = self.readmes_db.find_readme_for_label(label)
         if not readme:
-            return False
+            return False, False
 
         due_to = str(label)
         if resource_of:
@@ -271,9 +324,11 @@ class Collector:
                         debug_hint=f"In {readme.readme_label}, needed for {due_to}",
                     )
                 )
-            return False
+            return False, False
 
         if not readme.license_files:
+            if readme.first_party:
+                return False, True
             if not is_empty_readme_ok:
                 self._add_error(
                     CollectorError(
@@ -282,7 +337,7 @@ class Collector:
                         debug_hint=f"In {readme.readme_label}, needed for {due_to}",
                     )
                 )
-            return False
+            return False, False
 
         # Ensure files actually exist:
         for lic_file in readme.license_files:
@@ -294,7 +349,7 @@ class Collector:
                         debug_hint=f"Looking for {lic_file} specified in {readme.readme_label}, needed for {due_to}",
                     )
                 )
-                return False
+                return False, False
 
         self.stats.licenses_from_readmes += len(readme.license_files)
         self._add_license(
@@ -302,7 +357,7 @@ class Collector:
             license_files=tuple(readme.license_files),
             collection_hint=f"For {due_to} via {readme.readme_label}",
         )
-        return True
+        return True, False
 
     def _add_licenses_for_golib(
         self, label: GnLabel, original_label: GnLabel | None = None
@@ -401,6 +456,7 @@ class Collector:
             return False
 
         license_found = False
+        is_first_party_readme = False
         is_group_target = False
         resources = None
 
@@ -446,7 +502,10 @@ class Collector:
                 label,
                 is_empty_readme_ok,
             )
-            license_found = self._add_license_from_readme(
+            (
+                license_found,
+                is_first_party_readme,
+            ) = self._add_license_from_readme(
                 label=label,
                 resource_of=resource_of,
                 is_empty_readme_ok=is_empty_readme_ok,
@@ -466,7 +525,9 @@ class Collector:
                     resources_have_licenses = False
 
         if not license_found:
-            if not self._label_requires_licenses(label):
+            if is_first_party_readme or not self._label_requires_licenses(
+                label
+            ):
                 license_found = self._add_default_license(label)
             elif resource_of:
                 # 3p resources require licenses too, unless the target that references them
@@ -505,7 +566,8 @@ class Collector:
         self.stats = CollectorStats()
         self.errors.clear()
         self.unique_licenses.clear()
-        self.unique_resources
+        self.checked_bazel_collections.clear()
+        self.unique_resources.clear()
 
         for (
             target_metadata

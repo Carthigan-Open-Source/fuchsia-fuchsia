@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::mm::{MemoryAccessor, MemoryAccessorExt};
-use crate::task::{CurrentTask, Pid, Task, ThreadGroupReadGuard, WaitQueue, Waiter};
+use crate::task::{CurrentTask, Pid, Task, ThreadGroupReadGuard, WaitQueue};
 use crate::time::IntervalTimerHandle;
 use fuchsia_rcu::RcuDroppable;
 use fuchsia_trace::{TraceCategoryContext, trace_site_t};
@@ -37,19 +37,19 @@ pub const SI_DETAIL_SIZE: usize = SI_MAX_SIZE_AS_USIZE - SI_HEADER_SIZE;
 /// Internal signal that cannot be masked, blocked or ignored.
 #[derive(Debug)]
 pub enum KernelSignal {
-    Freeze(Waiter),
+    Freeze,
 }
 
 /// Signal info wrapper around user and internal signals.
 pub enum KernelSignalInfo {
     User(SignalInfo),
-    Freeze(Waiter),
+    Freeze,
 }
 
 impl From<KernelSignal> for KernelSignalInfo {
     fn from(value: KernelSignal) -> Self {
         match value {
-            KernelSignal::Freeze(waiter) => KernelSignalInfo::Freeze(waiter),
+            KernelSignal::Freeze => KernelSignalInfo::Freeze,
         }
     }
 }
@@ -423,9 +423,20 @@ impl SignalState {
         self.queue.num_queued()
     }
 
+    pub fn is_default(&self) -> bool {
+        let Self { alt_stack, signal_wait: _, mask, saved_mask, queue } = self;
+        alt_stack.is_none()
+            && *mask == SigSet::default()
+            && saved_mask.is_none()
+            && queue.is_empty()
+    }
+
     pub fn reset_to_default(&mut self) {
-        self.queue.clear();
-        *self = SignalState::default();
+        let Self { alt_stack, signal_wait: _, mask, saved_mask, queue } = self;
+        *alt_stack = None;
+        *mask = SigSet::default();
+        *saved_mask = None;
+        queue.clear();
     }
 
     pub(crate) fn queued_count(&self, signal: Signal) -> usize {
@@ -1095,7 +1106,7 @@ impl WaitingOptions {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::task::PidEntry;
+    use crate::task::{PidEntry, Waiter};
     use starnix_uapi::signals::{SIGCHLD, SIGPWR, SIGUSR1, SIGUSR2};
     use starnix_uapi::{CLD_EXITED, SA_NOCLDWAIT, SA_RESTART};
 
@@ -1215,5 +1226,41 @@ mod test {
             .expect("as_siginfo_bytes"),
             sigchld_bytes.as_slice()
         );
+    }
+
+    #[::fuchsia::test]
+    fn test_signal_state_reset_to_default_in_place_preserves_signal_wait() {
+        let mut signals = SignalState::default();
+        let wait_key = signals.signal_wait.key();
+
+        signals.alt_stack = Some(sigaltstack { ss_size: 4096, ..Default::default() });
+        signals.set_mask(SigSet::from(SIGUSR2));
+        signals.set_temporary_mask(SigSet::from(SIGUSR1));
+        assert!(signals.enqueue(SignalInfo::kernel(SIGUSR1)));
+        let rt_signal = Signal::try_from(UncheckedSignal::from(uapi::SIGRTMIN)).unwrap();
+        assert!(signals.enqueue(SignalInfo::kernel(rt_signal)));
+
+        let waiter = Waiter::new();
+        let _canceler = signals.signal_wait.wait_async(&waiter);
+        assert_eq!(signals.signal_wait.len(), 1);
+        assert_eq!(waiter.wait_queues_len(), 1);
+
+        assert!(!signals.is_default());
+        signals.reset_to_default();
+
+        assert!(signals.is_default());
+        assert_eq!(signals.signal_wait.key(), wait_key);
+        assert!(signals.alt_stack.is_none());
+        assert_eq!(signals.mask(), SigSet::default());
+        assert_eq!(signals.saved_mask(), None);
+        assert!(signals.is_empty());
+        assert_eq!(signals.pending(), SigSet::default());
+        assert_eq!(signals.signal_wait.len(), 1);
+        assert_eq!(waiter.wait_queues_len(), 1);
+
+        // Enqueuing after reset wakes the existing waiter registered on `signal_wait`.
+        assert!(signals.enqueue(SignalInfo::kernel(SIGUSR2)));
+        assert_eq!(waiter.wait_queues_len(), 0);
+        assert!(signals.signal_wait.is_empty());
     }
 }

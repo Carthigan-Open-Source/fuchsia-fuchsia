@@ -122,7 +122,6 @@ fx_component(
     compiled_manifest = ":manifest",
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "package",
     package_name = "shutdown-shim",

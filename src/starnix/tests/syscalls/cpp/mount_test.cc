@@ -32,9 +32,11 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <latch>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -67,11 +69,10 @@ class MountTest : public ::testing::Test {
     // same test binaries on Linux and on Starnix so we can be sure the semantics
     // match. As a side effect, this means that the mounted directories will not
     // be viewable in traditional ways, e.g. ffx component explore.
-    // TODO(https://fxbug.dev/317285180) don't skip on baseline
     int rv = unshare(CLONE_NEWNS);
     if (rv == -1 && errno == EPERM) {
       // GTest does not support GTEST_SKIP() from a suite setup, so record that we want to skip
-      // every test here and skip in SetUp().
+      // every test here and skip/fail in SetUp().
       skip_mount_tests = true;
       return;
     }
@@ -82,9 +83,7 @@ class MountTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    if (skip_mount_tests) {
-      GTEST_SKIP() << "Permission denied for unshare(CLONE_NEWNS), skipping suite.";
-    }
+    SKIP_UNLESS_PRIVILEGED(!skip_mount_tests) << "Permission denied for unshare(CLONE_NEWNS)";
 
     ASSERT_FALSE(temp_dir_.path().empty());
     ASSERT_THAT(mount(nullptr, temp_dir_.path().c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
@@ -442,6 +441,220 @@ TEST_F(MountTest, ErofsRejectsCasefoldMountOption) {
   EXPECT_THAT(test_helper::ScopedMount::Mount(scoped_loop_device.path(), mount_dir, "erofs",
                                               MS_RDONLY, "casefold=1"),
               SyscallResultIsErrno(EINVAL));
+}
+
+TEST_F(MountTest, ErofsSpecialNodes) {
+  constexpr size_t kBlockSize = 4096;
+  constexpr size_t kInodeSlotSize = 32;
+  constexpr size_t kSuperblockOffset = 1024;
+  constexpr size_t kDirentSize = 12;
+  constexpr uint32_t kErofsMagic = 0xE0F5E1E2;
+  constexpr uint32_t kMetaBlock = 1;
+  constexpr uint32_t kDirDataBlock = 2;
+  constexpr uint32_t kTotalBlocks = 3;
+
+  auto put_le16 = [](uint8_t *dst, uint16_t val) {
+    uint32_t v = val;
+    dst[0] = static_cast<uint8_t>(v & 0xffu);
+    dst[1] = static_cast<uint8_t>((v >> 8u) & 0xffu);
+  };
+  auto put_le32 = [](uint8_t *dst, uint32_t val) {
+    dst[0] = static_cast<uint8_t>(val & 0xffu);
+    dst[1] = static_cast<uint8_t>((val >> 8u) & 0xffu);
+    dst[2] = static_cast<uint8_t>((val >> 16u) & 0xffu);
+    dst[3] = static_cast<uint8_t>((val >> 24u) & 0xffu);
+  };
+  auto put_le64 = [&](uint8_t *dst, uint64_t val) {
+    put_le32(dst, static_cast<uint32_t>(val & 0xffffffffu));
+    put_le32(dst + 4, static_cast<uint32_t>(val >> 32u));
+  };
+  auto new_encode_dev = [](uint32_t maj, uint32_t min) -> uint32_t {
+    return (min & 0xffu) | ((maj & 0xfffu) << 8u) | ((min & 0xfff00u) << 12u);
+  };
+
+  // Use 12-bit majors above 511 to avoid Linux DYN_MAJOR_RANGE collisions and cover extended
+  // majors and minors (> 255).
+  constexpr uint32_t kChrMajor = 0xabc;
+  constexpr uint32_t kChrMinor = 0x1234;
+  constexpr uint32_t kBlkMajor = 0xabd;
+  constexpr uint32_t kBlkMinor = 0x205;
+  constexpr uint32_t kZeroMajor = 1;
+  constexpr uint32_t kZeroMinor = 5;
+
+  std::vector<uint8_t> image(kTotalBlocks * kBlockSize, 0);
+  uint8_t *sb = image.data() + kSuperblockOffset;
+  put_le32(sb + 0, kErofsMagic);
+  sb[12] = 12;           // blkszbits (4096)
+  put_le16(sb + 14, 0);  // root_nid
+  put_le64(sb + 16, 6);  // inos
+  put_le32(sb + 36, kTotalBlocks);
+  put_le32(sb + 40, kMetaBlock);
+
+  uint8_t *meta = image.data() + (kMetaBlock * kBlockSize);
+
+  auto write_compact = [&](uint64_t nid, uint16_t mode, uint16_t nlink, uint32_t size,
+                           uint32_t raw_u, uint32_t ino) {
+    uint8_t *slot = meta + (nid * kInodeSlotSize);
+    put_le16(slot + 0, 0);  // compact inode, FlatPlain layout
+    put_le16(slot + 4, mode);
+    put_le16(slot + 6, nlink);
+    put_le32(slot + 8, size);
+    put_le32(slot + 16, raw_u);
+    put_le32(slot + 20, ino);
+  };
+  auto write_extended = [&](uint64_t nid, uint16_t mode, uint32_t nlink, uint64_t size,
+                            uint32_t raw_u, uint32_t ino) {
+    uint8_t *slot = meta + (nid * kInodeSlotSize);
+    put_le16(slot + 0, 1);  // extended inode, FlatPlain layout
+    put_le16(slot + 4, mode);
+    put_le64(slot + 8, size);
+    put_le32(slot + 16, raw_u);
+    put_le32(slot + 20, ino);
+    put_le32(slot + 44, nlink);
+  };
+
+  constexpr uint64_t kChrNid = 1;
+  constexpr uint64_t kBlkNid = 2;  // extended: occupies slots 2..3
+  constexpr uint64_t kFifoNid = 4;
+  constexpr uint64_t kSockNid = 5;  // extended: occupies slots 5..6
+  constexpr uint64_t kZeroNid = 7;
+
+  write_compact(kChrNid, S_IFCHR | 0600, 1, 0, new_encode_dev(kChrMajor, kChrMinor), 2);
+  write_extended(kBlkNid, S_IFBLK | 0600, 1, 0, new_encode_dev(kBlkMajor, kBlkMinor), 3);
+  write_compact(kFifoNid, S_IFIFO | 0644, 1, 0, 0, 4);
+  write_extended(kSockNid, S_IFSOCK | 0755, 1, 0, 0, 5);
+  write_compact(kZeroNid, S_IFCHR | 0444, 1, 0, new_encode_dev(kZeroMajor, kZeroMinor), 6);
+
+  struct DirentSpec {
+    const char *name;
+    uint64_t nid;
+    uint8_t file_type;
+  };
+  constexpr DirentSpec kDirents[] = {
+      {.name = ".", .nid = 0, .file_type = 2},
+      {.name = "..", .nid = 0, .file_type = 2},
+      {.name = "blk", .nid = kBlkNid, .file_type = 4},
+      {.name = "chr", .nid = kChrNid, .file_type = 3},
+      {.name = "fifo", .nid = kFifoNid, .file_type = 5},
+      {.name = "sock", .nid = kSockNid, .file_type = 6},
+      {.name = "zero", .nid = kZeroNid, .file_type = 3},
+  };
+  constexpr size_t kDirentCount = std::size(kDirents);
+  uint8_t *dir_block = image.data() + (kDirDataBlock * kBlockSize);
+  size_t name_off = kDirentCount * kDirentSize;
+  for (size_t i = 0; i < kDirentCount; ++i) {
+    uint8_t *entry = dir_block + (i * kDirentSize);
+    put_le64(entry + 0, kDirents[i].nid);
+    put_le16(entry + 8, static_cast<uint16_t>(name_off));
+    entry[10] = kDirents[i].file_type;
+    size_t len = strlen(kDirents[i].name);
+    memcpy(dir_block + name_off, kDirents[i].name, len);
+    name_off += len;
+  }
+
+  write_compact(0, S_IFDIR | 0755, 2, static_cast<uint32_t>(name_off), kDirDataBlock, 1);
+
+  // Use MUTABLE_STORAGE when available because Starnix loop devices cannot create slice VMO
+  // children over resizable tmpfs files; fall back to TestPath when running without it.
+  const char *mutable_storage = getenv("MUTABLE_STORAGE");
+  std::string image_parent = (mutable_storage != nullptr && mutable_storage[0] != '\0')
+                                 ? std::string(mutable_storage)
+                                 : TestPath("");
+  test_helper::ScopedTempDir image_dir(image_parent);
+  ASSERT_FALSE(image_dir.path().empty());
+  std::string image_path = image_dir.path() + "/erofs_special.img";
+  ASSERT_TRUE(
+      files::WriteFile(image_path, reinterpret_cast<const char *>(image.data()), image.size()));
+  fbl::unique_fd erofs_image(open(image_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(erofs_image.is_valid()) << strerror(errno);
+
+  auto loop_res = test_helper::ScopedLoopDevice::Create(erofs_image.get());
+  ASSERT_THAT(loop_res, SyscallResultIsOk());
+  auto scoped_loop_device = std::move(loop_res.value());
+
+  std::string mount_dir = TestPath("erofs_special");
+  auto res = test_helper::ScopedMount::CreateDirAndMount(scoped_loop_device.path(), mount_dir,
+                                                         "erofs", MS_RDONLY, nullptr);
+  if (!test_helper::IsStarnix() && res.is_error() && res.error_value() == ENODEV) {
+    GTEST_SKIP() << "erofs filesystem is not supported by kernel.";
+  }
+  ASSERT_THAT(res, SyscallResultIsOk());
+  auto scoped_mount = std::move(res.value());
+
+  // TODO(https://fxbug.dev/598108570): Return ENXIO instead of ENODEV for unregistered devices.
+  const int kUnregisteredDevErrno = test_helper::IsStarnix() ? ENODEV : ENXIO;
+
+  struct stat st{};
+  std::string chr_path = mount_dir + "/chr";
+  ASSERT_THAT(stat(chr_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  EXPECT_EQ(major(st.st_rdev), kChrMajor);
+  EXPECT_EQ(minor(st.st_rdev), kChrMinor);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd fd(open(chr_path.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(kUnregisteredDevErrno));
+  }
+
+  std::string blk_path = mount_dir + "/blk";
+  ASSERT_THAT(stat(blk_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISBLK(st.st_mode));
+  EXPECT_EQ(major(st.st_rdev), kBlkMajor);
+  EXPECT_EQ(minor(st.st_rdev), kBlkMinor);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd fd(open(blk_path.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(kUnregisteredDevErrno));
+  }
+
+  // Verify real driver dispatch on a registered character device (/dev/zero, 1:5).
+  std::string zero_path = mount_dir + "/zero";
+  ASSERT_THAT(stat(zero_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  EXPECT_EQ(major(st.st_rdev), kZeroMajor);
+  EXPECT_EQ(minor(st.st_rdev), kZeroMinor);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd zero_fd(open(zero_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(zero_fd.is_valid()) << strerror(errno);
+    uint8_t zero_buf[16];
+    memset(zero_buf, 0xaa, sizeof(zero_buf));
+    ASSERT_THAT(read(zero_fd.get(), zero_buf, sizeof(zero_buf)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(zero_buf))));
+    EXPECT_THAT(zero_buf, ::testing::Each(uint8_t{0}));
+  }
+
+  std::string fifo_path = mount_dir + "/fifo";
+  ASSERT_THAT(stat(fifo_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISFIFO(st.st_mode));
+  EXPECT_EQ(st.st_rdev, 0u);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  fbl::unique_fd reader(open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(reader.is_valid()) << strerror(errno);
+  fbl::unique_fd writer(open(fifo_path.c_str(), O_WRONLY | O_NONBLOCK));
+  ASSERT_TRUE(writer.is_valid()) << strerror(errno);
+  constexpr char kPayload[] = "hello";
+  ASSERT_THAT(write(writer.get(), kPayload, sizeof(kPayload) - 1),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+  char buf[16] = {};
+  ASSERT_THAT(read(reader.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+  EXPECT_EQ(std::string_view(buf, sizeof(kPayload) - 1), "hello");
+
+  std::string sock_path = mount_dir + "/sock";
+  ASSERT_THAT(stat(sock_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  EXPECT_EQ(st.st_rdev, 0u);
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(st.st_blocks, 0);
+  {
+    fbl::unique_fd fd(open(sock_path.c_str(), O_RDONLY));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(ENXIO));
+  }
 }
 
 TEST_F(MountTest, RemountReadOnlyToReadWriteIgnored) {
@@ -931,13 +1144,7 @@ TEST_F(MountTest, UnlinkMountpointErrnoPrecedence) {
   constexpr uid_t kNonOwnerUid = 1000;
   constexpr gid_t kNonOwnerGid = 1000;
 
-  ASSERT_THAT(MakeFile("bind_src_file").get(), SyscallSucceeds());
-  ASSERT_THAT(chown(TestPath("bind_src_file").c_str(), kNonOwnerUid, kNonOwnerGid),
-              SyscallSucceeds());
   ASSERT_THAT(MakeFile("bind_src_root_file").get(), SyscallSucceeds());
-  ASSERT_THAT(MakeDir("bind_src_dir"), SyscallSucceeds());
-  ASSERT_THAT(chown(TestPath("bind_src_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
-              SyscallSucceeds());
   ASSERT_THAT(MakeDir("bind_src_root_dir"), SyscallSucceeds());
 
   // Read-only parent superblock: EROFS takes precedence over EBUSY, entry-type mismatches,
@@ -1003,10 +1210,15 @@ TEST_F(MountTest, UnlinkMountpointErrnoPrecedence) {
   EXPECT_THAT(rmdir(TestPath("ro_child_dir").c_str()), SyscallFailsWithErrno(EBUSY));
   EXPECT_THAT(unlink(TestPath("ro_child_file").c_str()), SyscallFailsWithErrno(EBUSY));
 
-  if (!test_helper::CanSwitchUids(kNonOwnerUid)) {
-    ASSERT_FALSE(test_helper::IsStarnix());
-    GTEST_SKIP() << "Cannot switch UIDs in this environment.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kNonOwnerUid))
+      << "Cannot switch UIDs in this environment.";
+
+  ASSERT_THAT(MakeFile("bind_src_file").get(), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_file").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
+  ASSERT_THAT(MakeDir("bind_src_dir"), SyscallSucceeds());
+  ASSERT_THAT(chown(TestPath("bind_src_dir").c_str(), kNonOwnerUid, kNonOwnerGid),
+              SyscallSucceeds());
 
   // Non-writable, non-writable-sticky, and sticky directories on a writable mount.
   ASSERT_THAT(MakeDir("nowrite"), SyscallSucceeds());
@@ -1282,6 +1494,181 @@ TEST_F(MountTest, BusyWithMmap) {
   ASSERT_THAT(umount(dir.c_str()), SyscallFailsWithErrno(EBUSY));
   SAFE_SYSCALL(munmap(mmap_addr, page_size));
   ASSERT_THAT(umount(dir.c_str()), SyscallSucceeds());
+}
+
+// Verifies that closing the main ptmx descriptor unlinks a devpts replica
+// entry even when a single-file bind mount is attached to it so the old bind
+// mount cannot shadow a subsequently reused replica index, while keeping the
+// bind mount attached to the unlinked entry until the devpts mount is detached
+// with MNT_DETACH.
+TEST_F(MountTest, DevPtsReplicaBindMountPreservedUntilDetach) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  const std::string dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  const std::string pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  auto cleanup_pts = fit::defer([&] { umount2(pts_dir.c_str(), MNT_DETACH); });
+
+  const std::string backing_path = TestPath("dev/backing");
+  {
+    fbl::unique_fd backing_fd = MakeFile("dev/backing");
+    ASSERT_THAT(backing_fd.get(), SyscallSucceeds());
+  }
+  struct stat backing_st = {};
+  ASSERT_THAT(stat(backing_path.c_str(), &backing_st), SyscallSucceeds());
+
+  fbl::unique_fd ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(ptmx.get(), SyscallSucceeds());
+  int pty_id = -1;
+  ASSERT_THAT(ioctl(ptmx.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+  const std::string replica_path = pts_dir + "/" + std::to_string(pty_id);
+
+  ASSERT_THAT(mount(backing_path.c_str(), replica_path.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+
+  const std::string deleted_path = replica_path + "\\040(deleted)";
+  auto expect_mountinfo_replica = [&](bool expected) {
+    auto mounts = test_helper::ReadMountInfo();
+    ASSERT_THAT(mounts, SyscallResultIsOk());
+    bool found_exact = false;
+    bool found_deleted = false;
+    for (const auto &entry : mounts.value()) {
+      if (entry.mount_point == replica_path) {
+        found_exact = true;
+      }
+      if (entry.mount_point == deleted_path) {
+        found_deleted = true;
+      }
+    }
+    EXPECT_EQ(found_exact, expected);
+    // On Linux, /proc/<pid>/mountinfo omits the "(deleted)" suffix even after
+    // the underlying devpts entry is unlinked.
+    EXPECT_FALSE(found_deleted);
+  };
+
+  struct stat mounted_st = {};
+  ASSERT_THAT(stat(replica_path.c_str(), &mounted_st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISREG(mounted_st.st_mode));
+  EXPECT_EQ(mounted_st.st_dev, backing_st.st_dev);
+  EXPECT_EQ(mounted_st.st_ino, backing_st.st_ino);
+  ASSERT_NO_FATAL_FAILURE(expect_mountinfo_replica(true));
+
+  ptmx.reset();
+
+  struct stat after_close_st = {};
+  EXPECT_THAT(stat(replica_path.c_str(), &after_close_st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(umount2(replica_path.c_str(), 0), SyscallFailsWithErrno(ENOENT));
+
+  {
+    fbl::unique_fd reused_ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(reused_ptmx.get(), SyscallSucceeds());
+    int reused_id = -1;
+    ASSERT_THAT(ioctl(reused_ptmx.get(), TIOCGPTN, &reused_id), SyscallSucceeds());
+    EXPECT_EQ(reused_id, pty_id);
+    struct stat reused_st = {};
+    ASSERT_THAT(stat(replica_path.c_str(), &reused_st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISCHR(reused_st.st_mode));
+  }
+  EXPECT_THAT(stat(replica_path.c_str(), &after_close_st), SyscallFailsWithErrno(ENOENT));
+
+  ASSERT_NO_FATAL_FAILURE(expect_mountinfo_replica(true));
+  EXPECT_THAT(umount2(pts_dir.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+  ASSERT_THAT(umount2(pts_dir.c_str(), MNT_DETACH), SyscallSucceeds());
+  cleanup_pts.cancel();
+  ASSERT_NO_FATAL_FAILURE(expect_mountinfo_replica(false));
+}
+
+// Verifies that after the main ptmx descriptor closes, reopening a single-file
+// bind mount or O_PATH handle of /dev/pts/<id> fails with EIO (while an
+// existing replica descriptor keeps the terminal alive, after it closes, and
+// after a new ptmx reuses the same PTY index), and TIOCSCTTY on an existing
+// replica descriptor fails with EIO.
+TEST_F(MountTest, DevPtsBindMountedReplicaRejectsOpenAndTiocscttyAfterPtmxClose) {
+  ASSERT_SUCCESS(MakeDir("dev"));
+  const std::string dev_dir = TestPath("dev");
+  ASSERT_THAT(mount("tmpfs", dev_dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_dev = fit::defer([&] { umount2(dev_dir.c_str(), MNT_DETACH); });
+
+  ASSERT_SUCCESS(MakeDir("dev/pts"));
+  const std::string pts_dir = TestPath("dev/pts");
+  ASSERT_THAT(mount("devpts", pts_dir.c_str(), "devpts", 0, "newinstance,ptmxmode=0666"),
+              SyscallSucceeds());
+  auto cleanup_pts = fit::defer([&] { umount2(pts_dir.c_str(), MNT_DETACH); });
+
+  const std::string bound_path = TestPath("dev/bound_replica");
+  {
+    fbl::unique_fd target_fd = MakeFile("dev/bound_replica");
+    ASSERT_THAT(target_fd.get(), SyscallSucceeds());
+  }
+
+  fbl::unique_fd ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(ptmx.get(), SyscallSucceeds());
+  int unlock = 0;
+  ASSERT_THAT(ioctl(ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+  int pty_id = -1;
+  ASSERT_THAT(ioctl(ptmx.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+  const std::string replica_path = pts_dir + "/" + std::to_string(pty_id);
+
+  ASSERT_THAT(mount(replica_path.c_str(), bound_path.c_str(), nullptr, MS_BIND, nullptr),
+              SyscallSucceeds());
+  auto cleanup_bind = fit::defer([&] { umount2(bound_path.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd replica_fd(open(replica_path.c_str(), O_RDWR | O_NOCTTY));
+  ASSERT_THAT(replica_fd.get(), SyscallSucceeds());
+  fbl::unique_fd replica_path_fd(open(replica_path.c_str(), O_PATH | O_NOCTTY));
+  ASSERT_THAT(replica_path_fd.get(), SyscallSucceeds());
+  const std::string reopen_opath = "/proc/self/fd/" + std::to_string(replica_path_fd.get());
+  {
+    fbl::unique_fd bound_open(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(bound_open.get(), SyscallSucceeds());
+    fbl::unique_fd opath_open(open(reopen_opath.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(opath_open.get(), SyscallSucceeds());
+  }
+
+  ptmx.reset();
+
+  {
+    fbl::unique_fd post_close_fd(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(post_close_fd.get(), SyscallFailsWithErrno(EIO));
+  }
+  // Both session leaders and non-leaders must fail with EIO when attaching a
+  // closed terminal via TIOCSCTTY.
+  for (bool become_session_leader : {true, false}) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      if (become_session_leader) {
+        ASSERT_THAT(setsid(), SyscallSucceeds());
+      }
+      EXPECT_THAT(ioctl(replica_fd.get(), TIOCSCTTY, 0), SyscallFailsWithErrno(EIO));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  replica_fd.reset();
+  {
+    fbl::unique_fd post_close_fd(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(post_close_fd.get(), SyscallFailsWithErrno(EIO));
+  }
+
+  {
+    fbl::unique_fd reused_ptmx(open((pts_dir + "/ptmx").c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(reused_ptmx.get(), SyscallSucceeds());
+    ASSERT_THAT(ioctl(reused_ptmx.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    int reused_id = -1;
+    ASSERT_THAT(ioctl(reused_ptmx.get(), TIOCGPTN, &reused_id), SyscallSucceeds());
+    ASSERT_EQ(reused_id, pty_id);
+
+    fbl::unique_fd stale_bound_fd(open(bound_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(stale_bound_fd.get(), SyscallFailsWithErrno(EIO));
+    fbl::unique_fd stale_opath_fd(open(reopen_opath.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(stale_opath_fd.get(), SyscallFailsWithErrno(EIO));
+    fbl::unique_fd fresh_replica_fd(open(replica_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(fresh_replica_fd.get(), SyscallSucceeds());
+  }
 }
 
 TEST_F(MountTest, DevPtsUnmountWithOpenPtmx) {
@@ -1756,9 +2143,6 @@ TEST_F(MountTest, NoDev) {
 }
 
 TEST_F(MountTest, CannotExecFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("a"));
   auto dir = TestPath("a");
   ASSERT_THAT(mount(nullptr, dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -1784,9 +2168,6 @@ TEST_F(MountTest, CannotExecFromNoexecMount) {
 }
 
 TEST_F(MountTest, CannotExecScriptFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("noexec_mount"));
   auto noexec_dir = TestPath("noexec_mount");
   ASSERT_THAT(mount(nullptr, noexec_dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -1819,9 +2200,6 @@ TEST_F(MountTest, CannotExecScriptFromNoexecMount) {
 }
 
 TEST_F(MountTest, CannotExecScriptWithInterpFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("noexec_mount"));
   auto noexec_dir = TestPath("noexec_mount");
   ASSERT_THAT(mount(nullptr, noexec_dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -1854,9 +2232,6 @@ TEST_F(MountTest, CannotExecScriptWithInterpFromNoexecMount) {
 }
 
 TEST_F(MountTest, CannotExecElfWithPtInterpFromNoexecMount) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
   ASSERT_SUCCESS(MakeDir("noexec_mount"));
   auto noexec_dir = TestPath("noexec_mount");
   ASSERT_THAT(mount(nullptr, noexec_dir.c_str(), "tmpfs", MS_NOEXEC, nullptr), SyscallSucceeds());
@@ -2345,10 +2720,7 @@ TEST_F(ProcMountsTest, Basic) {
 }
 
 TEST_F(ProcMountsTest, MountAdded) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   auto before_mounts = read_mounts();
 
@@ -2370,9 +2742,7 @@ TEST_F(ProcMountsTest, MountAdded) {
 }
 
 TEST_F(ProcMountsTest, FilesystemMountOptions) {
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   std::optional<test_helper::ScopedTempDir> temp_dir;
   temp_dir.emplace();
@@ -2400,11 +2770,56 @@ TEST_F(ProcMountsTest, FilesystemMountOptions) {
   temp_dir.reset();
 }
 
-TEST_F(ProcMountsTest, RemountBindReadOnlyFlagInheritance) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
+// Linux procfs `gid=` mount option accepts a single leading `'+'` and rejects double `'+'` or
+// negative values with EINVAL.
+TEST_F(ProcMountsTest, ProcMountAcceptsLeadingPlusGid) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
+
+  test_helper::ScopedTempDir temp_dir;
+  auto expect_gid_option = [&](std::optional<std::string_view> expected_gid) {
+    std::string opts = MountOptionsFor(temp_dir.path());
+    std::optional<test_helper::MountInfo> mount_info =
+        test_helper::ReadMountInfoLine(temp_dir.path());
+    ASSERT_TRUE(mount_info.has_value());
+
+    if (expected_gid.has_value()) {
+      EXPECT_TRUE(cpp23::contains(opts, *expected_gid)) << "opts: " << opts;
+      EXPECT_TRUE(cpp23::contains(mount_info->super_options, *expected_gid))
+          << "super_options: " << mount_info->super_options;
+    } else {
+      EXPECT_FALSE(opts.empty());
+      EXPECT_FALSE(cpp23::contains(opts, "gid=")) << "opts: " << opts;
+      EXPECT_FALSE(cpp23::contains(mount_info->super_options, "gid="))
+          << "super_options: " << mount_info->super_options;
+    }
+  };
+
+  {
+    auto proc_mount = test_helper::ScopedMount::Mount("none", temp_dir.path(), "proc", 0, "gid=+0");
+    ASSERT_THAT(proc_mount, SyscallResultIsOk());
+    ASSERT_NO_FATAL_FAILURE(expect_gid_option(std::nullopt));
   }
+
+  {
+    auto proc_mount =
+        test_helper::ScopedMount::Mount("none", temp_dir.path(), "proc", 0, "gid=+3009");
+    ASSERT_THAT(proc_mount, SyscallResultIsOk());
+    ASSERT_NO_FATAL_FAILURE(expect_gid_option("gid=3009"));
+
+    ASSERT_THAT(mount("none", temp_dir.path().c_str(), "proc", MS_REMOUNT, "gid=+0"),
+                SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_gid_option(std::nullopt));
+  }
+
+  for (const char *invalid : {"gid=++0", "gid=-1"}) {
+    EXPECT_THAT(test_helper::ScopedMount::Mount("none", temp_dir.path(), "proc", 0, invalid),
+                SyscallResultIsErrno(EINVAL))
+        << "option: " << invalid;
+  }
+}
+
+TEST_F(ProcMountsTest, RemountBindReadOnlyFlagInheritance) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   test_helper::ScopedTempDir base;
   ASSERT_THAT(mount(nullptr, base.path().c_str(), "tmpfs", MS_RDONLY, nullptr), SyscallSucceeds());
@@ -2436,9 +2851,7 @@ TEST_F(ProcMountsTest, RemoteBundleRemountReadOnlyToReadWrite) {
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "RemoteBundle only exists on Starnix, skipping.";
   }
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   // Identify a remote_bundle mount. In the Starnix test environment, "/" is typically a
   // remote_bundle mount.
@@ -2479,9 +2892,7 @@ TEST_F(ProcMountsTest, RemoteBundleAtRootIsReadOnly) {
   if (!test_helper::IsStarnix()) {
     GTEST_SKIP() << "RemoteBundle only exists on Starnix, skipping.";
   }
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   auto mount_info = test_helper::ReadMountInfoLine("/");
   if (mount_info->fs_type != "remote_bundle") {
@@ -2562,10 +2973,7 @@ class ProcMountinfoPerMountFlagsTest
       public ::testing::WithParamInterface<ProcMountinfoTestParams> {};
 
 TEST_P(ProcMountinfoPerMountFlagsTest, FlagReporting) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   test_helper::ScopedTempDir temp_dir;
   ASSERT_THAT(mount("none", temp_dir.path().c_str(), "tmpfs", GetParam().flag, nullptr),
@@ -2598,10 +3006,7 @@ class ProcMountinfoSuperblockFlagsTest
       public ::testing::WithParamInterface<ProcMountinfoTestParams> {};
 
 TEST_P(ProcMountinfoSuperblockFlagsTest, FlagReporting) {
-  // TODO(https://fxbug.dev/317285180) don't skip on baseline
-  if (!test_helper::HasSysAdmin()) {
-    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN}));
 
   test_helper::ScopedTempDir temp_dir;
   ASSERT_THAT(mount("none", temp_dir.path().c_str(), "tmpfs", GetParam().flag, nullptr),
@@ -2704,9 +3109,7 @@ inline int sys_pivot_root(const char *new_root, const char *put_old) {
 }
 
 TEST_F(MountTest, PivotRootSuccess) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2758,9 +3161,7 @@ TEST_F(MountTest, PivotRootSuccess) {
 }
 
 TEST_F(MountTest, PivotRootDotDot) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2795,9 +3196,7 @@ TEST_F(MountTest, PivotRootDotDot) {
 }
 
 TEST_F(MountTest, PivotRootErrors) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2885,9 +3284,7 @@ TEST_F(MountTest, PivotRootErrors) {
 }
 
 TEST_F(MountTest, PivotRootUpdatesOtherTasksInNamespace) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2953,9 +3350,7 @@ TEST_F(MountTest, PivotRootUpdatesOtherTasksInNamespace) {
 }
 
 TEST_F(MountTest, PivotRootWithoutCapability) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ScopedTempDir temp_dir;
   std::string root = temp_dir.path() + "/root";
@@ -2987,7 +3382,7 @@ class DetachedMountTest : public MountTest {
  public:
   void SetUp() override {
     MountTest::SetUp();
-    if (IsSkipped()) {
+    if (IsSkipped() || HasFatalFailure()) {
       return;
     }
 
@@ -3081,9 +3476,7 @@ TEST_F(DetachedMountTest, UnmountFails) {
 }
 
 TEST_F(DetachedMountTest, PivotRootFails) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   EXPECT_THAT(sys_pivot_root(parent_path_.c_str(), (parent_path_ + "/sub").c_str()),
               SyscallFailsWithErrno(EINVAL));
@@ -3109,9 +3502,7 @@ TEST_F(DetachedMountTest, PivotRootFails) {
 }
 
 TEST_F(DetachedMountTest, UnsharePreservesDetachedState) {
-  if (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT)) {
-    GTEST_SKIP() << "Not running with sysadmin/chroot capabilities, skipping.";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
@@ -3513,11 +3904,6 @@ TEST_F(MountTest, RemotefsMntDetachKeepsLeaseUntilFdClosed) {
 // Covers recursive bind, unshare(CLONE_NEWNS), unmount + replacement submount propagation, and
 // non-propagation back upstream (beyond gVisor's mountinfo-only BindSlaveToSlave test).
 TEST_F(MountTest, ClonedDownstreamPreservesUpstreamPropagation) {
-  if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
-    GTEST_SKIP()
-        << "MountTest.ClonedDownstreamPreservesUpstreamPropagation requires CAP_SYS_ADMIN.";
-  }
-
   ASSERT_SUCCESS(MakeDir("shared"));
   ASSERT_SUCCESS(MakeDir("downstream"));
   ASSERT_SUCCESS(MakeDir("downstream_bind"));
@@ -3641,8 +4027,20 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
   EXPECT_THAT(rename(mounted_link.c_str(), mounted.c_str()), SyscallSucceeds());
   EXPECT_THAT(rename(mounted.c_str(), mounted_link.c_str()), SyscallSucceeds());
 
+  // Verify the file bind mount is still intact.
+  std::string content;
+  ASSERT_TRUE(files::ReadFileToString(mounted, &content));
+  EXPECT_EQ(content, kBindContent);
+
+  ASSERT_SUCCESS(Unmount("mounted", 0));
+  ASSERT_SUCCESS(Unmount("mounted_dir", 0));
+  EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
+
   // In a sticky directory, an unprivileged overwrite of a root-owned bind-mounted file fails with
   // EPERM rather than EBUSY.
+  constexpr uid_t kNonOwnerUid = 1000;
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids(kNonOwnerUid))
+      << "Cannot switch UIDs in this environment.";
   ASSERT_SUCCESS(MakeDir("sticky"));
   ASSERT_THAT(chmod(TestPath("sticky").c_str(), S_ISVTX | S_IRWXU | S_IRWXG | S_IRWXO),
               SyscallSucceeds());
@@ -3654,7 +4052,6 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    constexpr uid_t kNonOwnerUid = 1000;
     ASSERT_THAT(setresgid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
     ASSERT_THAT(setresuid(kNonOwnerUid, kNonOwnerUid, kNonOwnerUid), SyscallSucceeds());
     fbl::unique_fd owned_fd(openat(sticky_fd.get(), "owned", O_CREAT | O_RDWR, 0644));
@@ -3663,22 +4060,38 @@ TEST_F(MountTest, UnlinkAndRenameBindMountedFile) {
                 SyscallFailsWithErrno(EPERM));
   });
   ASSERT_TRUE(helper.WaitForChildren());
+}
 
-  // Verify the file bind mount is still intact.
+TEST_F(MountTest, FailedMountPreservesSiblingMount) {
+  ASSERT_SUCCESS(MakeOwnMount("sibling_a"));
+  ASSERT_SUCCESS(MakeDir("sibling_a/mp"));
+  ASSERT_SUCCESS(MakeDir("sibling_b"));
+  ASSERT_SUCCESS(Mount("sibling_a", "sibling_b", MS_BIND));
+  ASSERT_THAT(mount("none", TestPath("sibling_a/mp").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+  ASSERT_SUCCESS(MakeOwnMount("shared_parent"));
+  ASSERT_SUCCESS(Mount(nullptr, "shared_parent", MS_SHARED));
+  ASSERT_SUCCESS(MakeDir("shared_parent/src"));
+  ASSERT_THAT(mount("none", TestPath("shared_parent/src").c_str(), "tmpfs", 0, nullptr),
+              SyscallSucceeds());
+
+  ASSERT_TRUE(files::WriteFile(TestPath("sibling_a/mp/marker"), "present"));
+  ASSERT_THAT(MakeFile("file").get(), SyscallSucceeds());
+
+  // Failing mounts against the shared target entry through a sibling bind mount must not hide the
+  // existing submount attached on `sibling_a/mp`.
+  EXPECT_THAT(Mount("file", "sibling_b/mp", MS_BIND), SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(Mount("shared_parent/src", "sibling_b/mp", MS_MOVE), SyscallFailsWithErrno(EINVAL));
+
   std::string content;
-  ASSERT_TRUE(files::ReadFileToString(mounted, &content));
-  EXPECT_EQ(content, kBindContent);
-
-  ASSERT_SUCCESS(Unmount("mounted", 0));
-  ASSERT_SUCCESS(Unmount("mounted_dir", 0));
-  EXPECT_THAT(unlink(mounted.c_str()), SyscallSucceeds());
+  ASSERT_TRUE(files::ReadFileToString(TestPath("sibling_a/mp/marker"), &content));
+  EXPECT_EQ(content, "present");
+  EXPECT_FALSE(FileExists("sibling_b/mp/marker"));
+  EXPECT_THAT(Unmount("sibling_a/mp", 0), SyscallSucceeds());
 }
 
 TEST_F(MountTest, ProcMountsSnapshotOnOpen) {
-  if (!test_helper::IsStarnix() &&
-      (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_SYS_CHROOT))) {
-    GTEST_SKIP() << "Requires CAP_SYS_ADMIN and CAP_SYS_CHROOT";
-  }
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_SYS_CHROOT}));
 
   ASSERT_SUCCESS(MakeDir("proc_chroot"));
   std::string chroot_dir = TestPath("proc_chroot");

@@ -402,6 +402,8 @@ template("rust_auxiliary") {
         args += [
           "--aliased-deps-map",
           rebase_path(_aliased_deps_map, root_build_dir),
+          "--target-out-dir",
+          rebase_path(target_out_dir, root_build_dir),
         ]
       }
       if (quiet_rustdoc) {

@@ -14,7 +14,7 @@ visibility("private")
 def _vendor_pkg(*parts):
     """Builds a synthetic vendor package path for tests.
 
-    Constructed dynamically so `bazel_vendor_paths` does not reject literal
+    Constructed dynamically so `bazel_no_disallowed_vendor_paths` does not reject literal
     `"vendor/..."` strings in this public test file.
     """
     return "/".join(["vendor"] + list(parts))
@@ -22,7 +22,7 @@ def _vendor_pkg(*parts):
 def _vendor_label(pkg, target):
     """Builds a synthetic Bazel label under a vendor package for tests.
 
-    Constructed dynamically so `bazel_vendor_paths` does not reject literal
+    Constructed dynamically so `bazel_no_disallowed_vendor_paths` does not reject literal
     `"//vendor/..."` strings in this public test file.
     """
     return "//%s:%s" % (pkg, target)

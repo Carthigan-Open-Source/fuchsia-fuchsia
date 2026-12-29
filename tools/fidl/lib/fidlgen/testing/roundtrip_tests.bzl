@@ -11,7 +11,6 @@ load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
 
 visibility("private")
 
-# LINT.IfChange(roundtrip_tests)
 # Perform a round-trip of the IR: valid JSON IR is read into its Go
 # representation by fidlgen, marshaled back to JSON, and validated against
 # schema.json.
@@ -61,5 +60,3 @@ def fidlgen_roundtrip_tests(*, name, visibility = None):
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
     )
-
-# LINT.ThenChange(//tools/fidl/lib/fidlgen/BUILD.gn:roundtrip_tests)

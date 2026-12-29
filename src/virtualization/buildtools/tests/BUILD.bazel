@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/virtualization/buildtools:romfs_image.bzl", "romfs_image")
+load(":romfs_image_test.bzl", "romfs_image_test_suite")
+
+package(default_applicable_licenses = ["//:license"])
+
+_NOT_RISCV64 = select({
+    "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
+
+write_file(
+    name = "test_foo",
+    out = "foo",
+    content = ["bar"],
+)
+
+romfs_image(
+    name = "static_romfs",
+    testonly = True,
+    srcs = [":test_foo"],
+    output = "sub/test.img",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_cc_binary(
+    name = "cpp_helper",
+    testonly = True,
+    srcs = ["hello.cc"],
+    tags = ["manual"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"] + _NOT_RISCV64,
+)
+
+rustc_binary(
+    name = "rust_helper_bin",
+    testonly = True,
+    srcs = ["hello.rs"],
+    binary_name = "rust_renamed",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = _NOT_RISCV64,
+)
+
+romfs_image(
+    name = "linux_romfs",
+    testonly = True,
+    srcs = [":test_foo"],
+    linux_srcs = [
+        ":cpp_helper",
+        ":rust_helper_bin",
+    ],
+    output = "syscall_test_deps.romfs",
+    tags = ["manual"],
+    target_compatible_with = _NOT_RISCV64,
+)
+
+resource(
+    name = "linux_romfs_resource",
+    testonly = True,
+    src = ":linux_romfs",
+    dest = "data/syscall_test_deps.romfs",
+    tags = ["manual"],
+    target_compatible_with = _NOT_RISCV64,
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":linux_romfs",
+        ":linux_romfs_resource",
+        ":static_romfs",
+    ],
+    target_compatible_with = _NOT_RISCV64,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+romfs_image_test_suite(
+    name = "tests",
+    linux_target = ":linux_romfs",
+    resource_target = ":linux_romfs_resource",
+    static_target = ":static_romfs",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

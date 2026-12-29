@@ -6,6 +6,7 @@
 
 DEVICE_TYPE_MAPPING: dict[str, str] = {
     "Astro": "astro",
+    "Hickory": "hickory",
     "Intel NUC Kit NUC11TNHv5": "nuc11",
     "Iris": "iris",
     "Nelson": "nelson",

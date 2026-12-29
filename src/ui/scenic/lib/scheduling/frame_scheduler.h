@@ -76,6 +76,11 @@ class FrameScheduler {
   virtual std::vector<FuturePresentationInfo> GetFuturePresentationInfos(
       zx::duration requested_prediction_span) = 0;
 
+  // Marks `session_id` as opting out of `OnFramePresented` callbacks so the scheduler can skip
+  // per-present latch-timestamp tracking and callback map construction for it. Must be called
+  // before the session schedules updates; cleared automatically by `RemoveSession()`.
+  virtual void SetSessionSkipsOnFramePresented(SessionId session_id) = 0;
+
   // Removes all references to |session_id|.
   virtual void RemoveSession(SessionId session_id) = 0;
 

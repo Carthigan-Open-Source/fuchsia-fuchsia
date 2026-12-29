@@ -123,7 +123,7 @@ class IpAddress {
   // Returns the V6 address that is the mapping of this address, which must be a V4 address.
   IpAddress mapped_as_v6() const;
 
-  // Indicates whether this address is a loopback address.
+  // Indicates whether this address is a loopback address (IPv4: in 127.0.0.0/8, IPv6: ::1).
   bool is_loopback() const;
 
   // Indicates whether this address is link-local (IPv4: in 169.254.0.0/16, IPv6: in fe80::/10).

@@ -31,11 +31,13 @@ source_set("mocks") {
   testonly = true
   sources = [ "mock_tts_manager.cc" ]
   public = [ "mock_tts_manager.h" ]
-  deps =
-      [ "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_hlcpp" ]
   visibility = [
     ":*",
     "//src/ui/a11y/lib/screen_reader/tests:*",
   ]
-  public_deps = [ "//src/ui/a11y/lib/tts" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_cpp",
+    "//sdk/lib/fit",
+    "//src/ui/a11y/lib/tts",
+  ]
 }

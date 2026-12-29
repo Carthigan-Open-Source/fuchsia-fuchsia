@@ -1058,7 +1058,9 @@ TEST_F(TunTest, Status) {
     ASSERT_EQ(port_status.flags(), fuchsia_hardware_network::wire::StatusFlags());
   }
 
-  ASSERT_OK(tun_port->SetOnline(true).status());
+  zx::eventpair lease, lease_peer;
+  ASSERT_OK(zx::eventpair::create(0, &lease, &lease_peer));
+  ASSERT_OK(tun_port->SetOnlineWithLease(true, std::move(lease)).status());
 
   {
     fidl::WireResult watch_status_result = watcher->WatchStatus();
@@ -1067,7 +1069,14 @@ TEST_F(TunTest, Status) {
         watch_status_result.value().port_status;
     ASSERT_EQ(port_status.mtu(), kDefaultMtu);
     ASSERT_EQ(port_status.flags(), fuchsia_hardware_network::wire::StatusFlags::kOnline);
+    ASSERT_TRUE(watch_status_result.value().wake_lease.is_valid());
   }
+
+  // Setting the same online state drops the wake lease immediately.
+  zx::eventpair noop_lease, noop_lease_peer;
+  ASSERT_OK(zx::eventpair::create(0, &noop_lease, &noop_lease_peer));
+  ASSERT_OK(tun_port->SetOnlineWithLease(true, std::move(noop_lease)).status());
+  ASSERT_OK(noop_lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), nullptr));
 }
 
 MATCHER(MacEq, "") {

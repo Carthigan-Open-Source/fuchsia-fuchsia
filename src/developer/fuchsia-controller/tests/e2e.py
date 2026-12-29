@@ -14,7 +14,6 @@ import typing
 import unittest
 
 import fidl_fuchsia_controller_test as fc_test
-import fidl_fuchsia_developer_ffx as ffx_fidl
 from fuchsia_controller_py import (
     Channel,
     Context,
@@ -148,7 +147,7 @@ class TestSocketServer(fc_test.TestingServer):
 
 
 class EndToEnd(unittest.IsolatedAsyncioTestCase):
-    def _get_default_config(self) -> typing.Dict[str, str]:
+    def _get_default_config(self) -> dict[str, str]:
         return {}
 
     def _get_isolate_dir(self) -> IsolateDir:
@@ -186,31 +185,28 @@ class EndToEnd(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         (ch0, ch1) = ctx.channel_create()
         async_ch1 = AsyncChannel(ch1)
-        echo_proxy = ffx_fidl.EchoClient(ch0)
+        echo_proxy = fc_test.EchoClient(ch0)
         coro = echo_proxy.echo_string(value="foo")
         buf, _ = await async_ch1.read()
         txid = int.from_bytes(buf[0:4], sys.byteorder)
 
         ordinal = next(
             ord
-            for ord, info in ffx_fidl.EchoServer.method_map.items()
+            for ord, info in fc_test.EchoServer.method_map.items()
             if info.name == "echo_string"
         )
 
         def encode_message(obj: typing.Any) -> tuple[bytes, list[typing.Any]]:
-            if obj is not None:
-                payload, handles = obj.encode()
-            else:
-                payload, handles = b"", []
             header = struct.pack("<IHBBQ", txid, 0x02, 0x00, 0x01, ordinal)
+            payload, handles = obj.encode()
             return header + payload, handles
 
         encoded_bytes, _ = encode_message(
-            ffx_fidl.EchoEchoStringRequest(value="foo")
+            fc_test.EchoEchoStringRequest(value="foo")
         )
         self.assertEqual(buf, encoded_bytes)
         msg = encode_message(
-            ffx_fidl.EchoEchoStringResponse(response="otherthing")
+            fc_test.EchoEchoStringResponse(response="otherthing")
         )
         async_ch1.write(msg)
         result = await coro
@@ -671,7 +667,7 @@ ctx_strict.close()
         self.assertEqual(ctx.config_get_string("some.nested.key"), "nested_val")
 
     def test_config_get_dict_nested(self) -> None:
-        config: typing.Dict[str, typing.Any] = self._get_default_config()
+        config: dict[str, typing.Any] = self._get_default_config()
         config["some"] = {"dict": {"nested": "dict_val"}}
         ctx = Context(config=config)
         self.addCleanup(ctx.close)
@@ -689,9 +685,9 @@ ctx_strict.close()
         ctx = Context()
         tc_server, tc_client = ctx.channel_create()
         list_server, list_client = ctx.channel_create()
-        tc_proxy = ffx_fidl.TargetCollectionClient(tc_client)
-        query = ffx_fidl.TargetQuery(string_matcher="foobar")
-        tc_proxy.list_targets(query=query, reader=list_client.take())
+        tc_proxy = fc_test.ItemCollectionClient(tc_client)
+        query = fc_test.ItemQuery(string_matcher="foobar")
+        tc_proxy.list_items(query=query, reader=list_client.take())
         async_tc_server = AsyncChannel(tc_server)
         buf, hdls = await async_tc_server.read()
         self.assertEqual(len(hdls), 1)

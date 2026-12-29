@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <lib/synchronous-executor/executor.h>
+#include <zircon/assert.h>
 
 #include <condition_variable>
 #include <mutex>
@@ -22,9 +23,13 @@ synchronous_executor::~synchronous_executor() {
     {
       std::scoped_lock lock(mutex_);
       scheduler_.take_all_tasks(&tasks);
-    }
-    if (tasks.empty()) {
-      break;
+      if (tasks.empty()) {
+        // No leaked tickets or external suspended_task handles (which point at
+        // |resolver_|, a member of this instance) may outlive the executor.
+        ZX_ASSERT_MSG(!scheduler_.has_outstanding_tickets(),
+                      "synchronous_executor destroyed with outstanding tickets");
+        break;
+      }
     }
   }
 }
@@ -84,8 +89,12 @@ synchronous_executor* synchronous_executor::context_impl::executor() const { ret
 
 fpromise::suspended_task synchronous_executor::context_impl::suspend_task() {
   std::lock_guard<std::mutex> lock(executor_->mutex_);
-  // One ref for us, another for the promise itself
-  ticket_ = executor_->scheduler_.obtain_ticket(2);
+  if (!ticket_.has_value()) {
+    // One ref for us, another for the promise itself.
+    ticket_ = executor_->scheduler_.obtain_ticket(2);
+  } else {
+    executor_->scheduler_.duplicate_ticket(ticket_.value());
+  }
   return fpromise::suspended_task(&executor_->resolver_, ticket_.value());
 }
 

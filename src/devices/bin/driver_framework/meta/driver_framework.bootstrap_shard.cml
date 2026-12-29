@@ -133,6 +133,12 @@
             availability: "optional",
         },
         {
+            config: "fuchsia.scenic.EnableMultiDisplay",
+            from: "parent",
+            to: "#boot-drivers",
+            availability: "optional",
+        },
+        {
             config: "fuchsia.platform.bus.SoftwareDeviceNames",
             from: "parent",
             to: "#boot-drivers",
@@ -588,6 +594,7 @@
                 "fuchsia.hardware.trippoint.DebugService",
                 "fuchsia.hardware.ufs.Service",
                 "fuchsia.hardware.usb.policy.RoleService",
+                "fuchsia.hardware.usb.policy.Service",
                 "fuchsia.hardware.vsock.Service",
                 "fuchsia.storage.ftl.Service",
                 "fuchsia.sysinfo.Service",

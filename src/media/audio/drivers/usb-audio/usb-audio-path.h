@@ -44,16 +44,16 @@ class AudioPath : public fbl::DoublyLinkedListable<std::unique_ptr<AudioPath>> {
     bool  cur_mute() const { return feature_unit_ ? feature_unit_->mute_cur() : false; }
   // clang-format on
 
-  float SetGain(const usb_protocol_t& proto, float db) {
-    return feature_unit_ ? feature_unit_->SetVol(proto, db) : 0.0f;
+  float SetGain(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, float db) {
+    return feature_unit_ ? feature_unit_->SetVol(usb, db) : 0.0f;
   }
 
-  bool SetMute(const usb_protocol_t& proto, bool mute) {
-    return feature_unit_ ? feature_unit_->SetMute(proto, mute) : false;
+  bool SetMute(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, bool mute) {
+    return feature_unit_ ? feature_unit_->SetMute(usb, mute) : false;
   }
 
-  bool SetAgc(const usb_protocol_t& proto, bool enabled) {
-    return feature_unit_ ? feature_unit_->SetAgc(proto, enabled) : false;
+  bool SetAgc(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, bool enabled) {
+    return feature_unit_ ? feature_unit_->SetAgc(usb, enabled) : false;
   }
 
  private:
@@ -74,7 +74,7 @@ class AudioPath : public fbl::DoublyLinkedListable<std::unique_ptr<AudioPath>> {
   //
   static std::unique_ptr<AudioPath> Create(uint32_t unit_count);
   void AddUnit(uint32_t ndx, fbl::RefPtr<AudioUnit> unit);
-  zx_status_t Setup(const usb_protocol_t& proto);
+  zx_status_t Setup(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb);
 
   AudioPath(std::unique_ptr<fbl::RefPtr<AudioUnit>[]> units, uint32_t unit_count)
       : units_(std::move(units)), unit_count_(unit_count) {}

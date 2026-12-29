@@ -31,6 +31,6 @@ illustrative purposes only.
 
 ### Prerequisites
 
-* `--with=//src/lib/intl` in your `fx set` command line.
+* `--with=//src/lib/intl/lookup` in your `fx set` command line.
 * `fx build`
 

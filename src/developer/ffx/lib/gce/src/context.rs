@@ -44,6 +44,8 @@ pub const GCE_SUBNETWORK_KEY: &str = "gce.subnetwork";
 pub const GCE_SSH_INGRESS_SOURCE_RANGE_KEY: &str = "gce.ssh_ingress_source_range";
 /// Config key controlling whether to skip SSH firewall rule checks/creation.
 pub const GCE_SKIP_FIREWALL_CHECK_KEY: &str = "gce.skip_firewall_check";
+/// Config key controlling whether GCE VMs are created with nested virtualization enabled.
+pub const GCE_ENABLE_NESTED_VIRTUALIZATION_KEY: &str = "gce.enable_nested_virtualization";
 /// Config key specifying default GCE instance labels (JSON object or comma-separated `k=v`).
 pub const GCE_INSTANCE_LABELS_KEY: &str = "gce.instance_labels";
 /// Config key specifying maximum instance run duration in seconds (0 disables).
@@ -455,30 +457,47 @@ pub fn resolve_subnetwork(
         .and_then(|s| normalize_subnetwork(zone, &s))
 }
 
-/// Resolves whether SSH ingress firewall rule inspection/creation should be skipped, checking
-/// `--skip-firewall-check` and `gce.skip_firewall_check`.
-pub fn resolve_skip_firewall_check(context: &EnvironmentContext, flag: bool) -> Result<bool> {
+fn resolve_config_bool(
+    context: &EnvironmentContext,
+    key: &'static str,
+    flag: bool,
+) -> Result<bool> {
     if flag {
         return Ok(true);
     }
-    match context.get::<serde_json::Value, _>(GCE_SKIP_FIREWALL_CHECK_KEY) {
+    match context.get::<serde_json::Value, _>(key) {
         Ok(serde_json::Value::Bool(b)) => Ok(b),
         Ok(serde_json::Value::Null) | Err(_) => Ok(false),
         Ok(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "" | "false" => Ok(false),
             "true" => Ok(true),
             _ => Err(GceError::InvalidConfig {
-                key: GCE_SKIP_FIREWALL_CHECK_KEY,
+                key,
                 value: s,
                 expected: "a boolean (`true` or `false`)",
             }),
         },
         Ok(other) => Err(GceError::InvalidConfig {
-            key: GCE_SKIP_FIREWALL_CHECK_KEY,
+            key,
             value: other.to_string(),
             expected: "a boolean (`true` or `false`)",
         }),
     }
+}
+
+/// Resolves whether SSH ingress firewall rule inspection/creation should be skipped, checking
+/// `--skip-firewall-check` and `gce.skip_firewall_check`.
+pub fn resolve_skip_firewall_check(context: &EnvironmentContext, flag: bool) -> Result<bool> {
+    resolve_config_bool(context, GCE_SKIP_FIREWALL_CHECK_KEY, flag)
+}
+
+/// Resolves whether hardware nested virtualization should be enabled on the GCE VM, checking
+/// `--enable-nested-virtualization` and `gce.enable_nested_virtualization`.
+pub fn resolve_enable_nested_virtualization(
+    context: &EnvironmentContext,
+    flag: bool,
+) -> Result<bool> {
+    resolve_config_bool(context, GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, flag)
 }
 
 /// Resolves the SSH ingress CIDR source range(s) from `gce.ssh_ingress_source_range` (comma-
@@ -1299,6 +1318,62 @@ mod tests {
         assert!(matches!(
             resolve_instance_scheduling(&bad_env.context, None).unwrap_err(),
             GceError::InvalidConfig { key: GCE_MAX_RUN_DURATION_SECONDS_KEY, .. }
+        ));
+    }
+
+    #[fuchsia::test]
+    fn test_resolve_enable_nested_virtualization() {
+        let default_env = ffx_config::test_init().expect("default env");
+        assert!(!resolve_enable_nested_virtualization(&default_env.context, false).unwrap());
+        assert!(resolve_enable_nested_virtualization(&default_env.context, true).unwrap());
+
+        let bool_true_env = ffx_config::test_env()
+            .user_config(GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, true)
+            .build()
+            .expect("bool true env");
+        assert!(resolve_enable_nested_virtualization(&bool_true_env.context, false).unwrap());
+
+        let bool_false_env = ffx_config::test_env()
+            .user_config(GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, false)
+            .build()
+            .expect("bool false env");
+        assert!(!resolve_enable_nested_virtualization(&bool_false_env.context, false).unwrap());
+        assert!(resolve_enable_nested_virtualization(&bool_false_env.context, true).unwrap());
+
+        let str_true_env = ffx_config::test_env()
+            .user_config(GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, " TRUE ")
+            .build()
+            .expect("str true env");
+        assert!(resolve_enable_nested_virtualization(&str_true_env.context, false).unwrap());
+
+        let str_false_env = ffx_config::test_env()
+            .user_config(GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, "false")
+            .build()
+            .expect("str false env");
+        assert!(!resolve_enable_nested_virtualization(&str_false_env.context, false).unwrap());
+
+        let str_empty_env = ffx_config::test_env()
+            .user_config(GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, "")
+            .build()
+            .expect("str empty env");
+        assert!(!resolve_enable_nested_virtualization(&str_empty_env.context, false).unwrap());
+
+        let bad_str_env = ffx_config::test_env()
+            .user_config(GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, "yes")
+            .build()
+            .expect("bad str env");
+        assert!(matches!(
+            resolve_enable_nested_virtualization(&bad_str_env.context, false).unwrap_err(),
+            GceError::InvalidConfig { key: GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, .. }
+        ));
+
+        let bad_type_env = ffx_config::test_env()
+            .user_config(GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, 1)
+            .build()
+            .expect("bad type env");
+        assert!(matches!(
+            resolve_enable_nested_virtualization(&bad_type_env.context, false).unwrap_err(),
+            GceError::InvalidConfig { key: GCE_ENABLE_NESTED_VIRTUALIZATION_KEY, .. }
         ));
     }
 }

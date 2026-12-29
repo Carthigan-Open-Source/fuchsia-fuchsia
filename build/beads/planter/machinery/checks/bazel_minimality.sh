@@ -84,6 +84,7 @@ import sys
 
 sys.path.insert(0, sys.argv[4])
 import planter_check_lib as pcl
+import readme_scope
 from scope_allowlists import (
     ALLOWED_BAZEL_RULES_ALLOWLIST_FILES,
     ALLOWED_GLOBAL_FILES,
@@ -335,7 +336,7 @@ for _raw_u in git_lines(["ls-files", "--others", "--exclude-standard"]):
     _ws_u = pcl.to_workspace_path(_raw_u, repo_prefix)
     if (
         not _ws_u
-        or _ws_u.startswith("third_party/bazel_vendor/")
+        or _ws_u.startswith(("third_party/bazel_vendor/", "build/info/jiri_generated/"))
         or "/__pycache__/" in _ws_u
         or _ws_u.startswith("__pycache__/")
         or _ws_u.endswith(".pyc")
@@ -354,6 +355,7 @@ if _env_changed is not None:
             )
         )
         and ("/" in ws_l or not re.fullmatch(r"CoderReport[\w.-]*\.json", ws_l))
+        and not l.strip().startswith("build/info/jiri_generated/")
     }
     untracked = [f for f in untracked if f in changed]
 else:
@@ -1323,6 +1325,9 @@ def is_surgical_upstream_dep_repair(norm: str) -> bool:
             extra.add("alwayslink")
         return {"hdrs", "visibility"} | extra
 
+    zx_host_public_deps = {"//zircon/system/public", "//sdk/lib/zircon-assert"}
+    zx_host_rules = {"idk_cc_source_library_zx", "fx_cc_source_library_zx"}
+
     def _non_repair_attrs(tree):
         snap = []
         for stmt in tree.body:
@@ -1332,15 +1337,43 @@ def is_surgical_upstream_dep_repair(norm: str) -> bool:
             if fn in ancillary_repair_fns:
                 continue
             skip_attrs = _repairable_attrs_for_rule(fn)
-            kws = {
-                kw.arg: ast.dump(kw.value)
-                for kw in stmt.value.keywords
-                if kw.arg not in skip_attrs
-            }
-            snap.append((_canon_repair_rule(fn), kws))
+            kws = {}
+            zx_nfd = set()
+            for kw in stmt.value.keywords:
+                if kw.arg in skip_attrs:
+                    continue
+                if (
+                    kw.arg == "non_fuchsia_deps"
+                    and fn in zx_host_rules
+                    and isinstance(kw.value, ast.List)
+                    and all(
+                        isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                        for elt in kw.value.elts
+                    )
+                ):
+                    kept = [
+                        elt
+                        for elt in kw.value.elts
+                        if elt.value not in zx_host_public_deps
+                    ]
+                    zx_nfd = {
+                        elt.value
+                        for elt in kw.value.elts
+                        if elt.value in zx_host_public_deps
+                    }
+                    if kept:
+                        kws[kw.arg] = ast.dump(ast.List(elts=kept, ctx=kw.value.ctx))
+                    continue
+                kws[kw.arg] = ast.dump(kw.value)
+            snap.append((_canon_repair_rule(fn), kws, zx_nfd))
         return snap
 
-    return _non_repair_attrs(base_tree) == _non_repair_attrs(cur_tree)
+    base_snap = _non_repair_attrs(base_tree)
+    cur_snap = _non_repair_attrs(cur_tree)
+    return len(base_snap) == len(cur_snap) and all(
+        b_fn == c_fn and b_kws == c_kws and b_zx.issubset(c_zx)
+        for (b_fn, b_kws, b_zx), (c_fn, c_kws, c_zx) in zip(base_snap, cur_snap)
+    )
 
 
 # Check whether a deleted out-of-package .cml file was referenced by an in-scope
@@ -2503,6 +2536,11 @@ def is_allowed_scope(path: str) -> bool:
         return False
     # Allow //docs/ includecode repoints that follow a BUILD.gn region moved to BUILD.bazel.
     if pcl.is_includecode_repoint_edit(workdir, change_base, norm):
+        return True
+    # Allow existing README.md target-label updates tied to changed/migrated build packages.
+    if readme_scope.is_package_readme_label_update(
+        workdir, change_base, norm, changed, target_dirs
+    ):
         return True
     # Allow strictly removal-only cleanup of stale in-scope shac bazel_lint allowlist entries.
     if pcl.is_allowed_shac_bazel_lint_allowlist_removal(
@@ -4147,6 +4185,53 @@ for rel_path, full_path in bazel_files:
             break
         return False
 
+    # Check whether an fx_packaged_binary target in the same BUILD.bazel wraps
+    # `target_name_ref` under a `binary_name` matching `norm_crate` (modulo `-`/`_`).
+    def _has_packaged_binary_name(
+        pkg_source: str,
+        pkg_rel_path: str,
+        cur_pkg_dir: str,
+        target_name_ref: str,
+        norm_crate: str,
+    ) -> bool:
+        expected_labels = {f":{target_name_ref}"}
+        if cur_pkg_dir:
+            expected_labels.add(f"//{cur_pkg_dir}:{target_name_ref}")
+            if os.path.basename(cur_pkg_dir) == target_name_ref:
+                expected_labels.add(f"//{cur_pkg_dir}")
+        try:
+            pkg_tree = ast.parse(pkg_source, filename=pkg_rel_path)
+        except SyntaxError:
+            return False
+        for sub in ast.walk(pkg_tree):
+            if not isinstance(sub, ast.Call):
+                continue
+            fn_name = (
+                sub.func.id
+                if isinstance(sub.func, ast.Name)
+                else (sub.func.attr if isinstance(sub.func, ast.Attribute) else "")
+            )
+            if fn_name != "fx_packaged_binary":
+                continue
+            bin_label = ""
+            bin_name = ""
+            for kw in sub.keywords:
+                if (
+                    kw.arg == "binary"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    bin_label = kw.value.value.lstrip("@")
+                elif (
+                    kw.arg == "binary_name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                ):
+                    bin_name = kw.value.value
+            if bin_label in expected_labels and bin_name.replace("-", "_") == norm_crate:
+                return True
+        return False
+
     # Check that unit-test rustc_test / host_rustc_test targets use `crate = ":<lib>"` and
     # omit `crate_name` when not synced to GN (renaming generic test targets directly),
     # except when GN `non_test_deps` swaps a dependency for a `testutils` variant (in which
@@ -4350,17 +4435,51 @@ for rel_path, full_path in bazel_files:
                             f"`\"{lib_crate_name or norm_t}_test\"` only when `bazel2gn` must emit a "
                             "disambiguated GN `output_name`).")
         elif "crate_name" in k_map:
-            # A standalone rustc_test/host_rustc_test (no `crate`, no sibling library) already gets
-            # name.replace("-", "_") as its crate and GN output name in both builds.
+            # A standalone rustc_test/host_rustc_test (no `crate`, no sibling library) uses
+            # `crate_name` in rules_rust to set `--crate-name` (defaulting to
+            # `name.replace("-", "_")`). Allow a non-default `crate_name` when synced to GN or
+            # when it preserves a GN `output_name`/`crate_name` from base BUILD.gn or matches
+            # a wrapping `fx_packaged_binary(binary_name = ...)` (needed for `--crate-name`
+            # build-command parity on package cutovers).
             c_name, c_line = k_map["crate_name"]
+            norm_t = t_name.replace("-", "_")
+            norm_c = c_name.replace("-", "_")
+            base_gn_norm = base_gn_text.replace("-", "_")
+            preserves_standalone_crate_name = norm_c != norm_t and (
+                f'"{norm_c}"' in base_gn_norm
+                or _has_packaged_binary_name(source, rel_path, pkg_dir, t_name, norm_c)
+            )
             if (
-                c_name.replace("-", "_") == t_name.replace("-", "_") or not is_synced_to_gn
+                norm_c == norm_t
+                or (not is_synced_to_gn and not preserves_standalone_crate_name)
             ) and not is_preexisting_target_attr(
                 r_name, t_name, f'crate_name="{c_name}"'
             ):
-                _emit(findings, "redundant_default_attribute", "error", rel_path, c_line, f"Target '{t_name}' ({r_name}) specifies `crate_name = \"{c_name}\"`, which is "
-                        "unnecessary (either identical to `name` or on a target not synced to GN).", f"Remove `crate_name` from `{t_name}` in '{rel_path}' (renaming `name` directly if "
-                        f"needed) and re-run `fx bazel2gn -d {pkg_dir}` if dual-building.")
+                if norm_c == norm_t:
+                    msg = (
+                        f"Target '{t_name}' ({r_name}) specifies `crate_name = \"{c_name}\"`, "
+                        "which is already the default derived from `name` (modulo `-`/`_`)."
+                    )
+                else:
+                    msg = (
+                        f"Target '{t_name}' ({r_name}) specifies `crate_name = \"{c_name}\"`, "
+                        "which is unnecessary on a target not synced to GN (unless preserving "
+                        "a GN `output_name`/`crate_name` or matching a wrapping "
+                        "`fx_packaged_binary`)."
+                    )
+                _emit(
+                    findings,
+                    "redundant_default_attribute",
+                    "error",
+                    rel_path,
+                    c_line,
+                    msg,
+                    (
+                        f"Remove `crate_name` from `{t_name}` in '{rel_path}' (renaming `name` "
+                        f"directly if needed) and re-run `fx bazel2gn -d {pkg_dir}` if "
+                        "dual-building."
+                    ),
+                )
         if ("crate_name" not in k_map or not is_synced_to_gn) and not is_preexisting_target_attr(r_name, t_name):
             for cm_line, cm_txt in preceding_comment_lines(getattr(call_node, "lineno", 1)):
                 if "crate_name" in cm_txt and "output_name" in cm_txt:
@@ -4513,11 +4632,15 @@ for rel_path, full_path in bazel_files:
 
     def check_invalid_todo_format():
         """Flag added or modified TODO comments missing an https://fxbug.dev/ link."""
+        todo_re = re.compile(r"^\s*#.*?\bTODO\b")
         base_nonempty = [
             re.sub(r"\s+", "", ln)
             for ln in base_bazel_text.splitlines()
             if ln.strip()
         ]
+        base_bazel_counts = {}
+        for b_norm in base_nonempty:
+            base_bazel_counts[b_norm] = base_bazel_counts.get(b_norm, 0) + 1
         cur_nonempty = []
         cur_linenos = []
         for idx_l, raw_l in enumerate(src_lines, start=1):
@@ -4543,8 +4666,26 @@ for rel_path, full_path in bazel_files:
                 if bi not in matched_base:
                     rem_base_counts[b_norm] = rem_base_counts.get(b_norm, 0) + 1
 
+        # Allow pre-existing legacy TODO lines copied verbatim from hand-authored
+        # (pre-sentinel) BUILD.gn at change_base, capped by counts not already in
+        # base_bazel_text so duplicated or newly invented bare TODOs stay flagged.
+        rem_base_gn_counts = {}
+        if os.path.basename(rel_path) == "BUILD.bazel" and base_gn_text:
+            gn_handwritten = re.split(
+                r"(?m)^##\s*BAZEL2GN SENTINEL", base_gn_text, maxsplit=1
+            )[0]
+            base_gn_counts = {}
+            for gn_line in gn_handwritten.splitlines():
+                if todo_re.search(gn_line):
+                    gn_norm = re.sub(r"\s+", "", gn_line)
+                    base_gn_counts[gn_norm] = base_gn_counts.get(gn_norm, 0) + 1
+            for gn_norm, gn_count in base_gn_counts.items():
+                extra = gn_count - base_bazel_counts.get(gn_norm, 0)
+                if extra > 0:
+                    rem_base_gn_counts[gn_norm] = extra
+
         for idx_l, raw_l in enumerate(src_lines, start=1):
-            if not re.search(r"^\s*#.*?\bTODO\b", raw_l):
+            if not todo_re.search(raw_l):
                 continue
             if "https://fxbug.dev/" in raw_l:
                 continue
@@ -4553,6 +4694,9 @@ for rel_path, full_path in bazel_files:
             norm_l = re.sub(r"\s+", "", raw_l)
             if rem_base_counts.get(norm_l, 0) > 0:
                 rem_base_counts[norm_l] -= 1
+                continue
+            if rem_base_gn_counts.get(norm_l, 0) > 0:
+                rem_base_gn_counts[norm_l] -= 1
                 continue
             _emit(
                 findings,
@@ -4563,7 +4707,10 @@ for rel_path, full_path in bazel_files:
                 "Line contains a TODO comment without the required tracking bug format.",
                 (
                     f"Update the TODO in '{rel_path}' to use the "
-                    "`TODO(https://fxbug.dev/<id>)` format."
+                    "`TODO(https://fxbug.dev/<id>)` format. If migrating a "
+                    "pre-existing TODO from BUILD.gn, preserve the original "
+                    "line verbatim instead of rewriting a bare legacy bug ID "
+                    "into an unverified fxbug.dev URL."
                 ),
             )
 
@@ -4856,6 +5003,12 @@ for rel_path, full_path in bazel_files:
             if inner == outer or inner not in libs:
                 continue
             r_id, k_strs, _ = libs[inner]
+            # Do not ask to fold/rename a pre-existing BUILD.bazel target or remove a pre-existing
+            # alias: dropping pre-existing targets violates migration_sanity/dropped_preexisting_bazel_target.
+            if is_preexisting_target_attr(r_id, inner) or (
+                outer in aliases and is_preexisting_target_attr("alias", outer)
+            ):
+                continue
             if r_id.startswith(("rustc_", "rust_")):
                 eff_crate = k_strs.get("crate_name", inner)
                 if eff_crate != outer and eff_crate != outer.replace("-", "_"):
@@ -4911,13 +5064,42 @@ for rel_path, full_path in bazel_files:
                         ext_files.append(ws_f)
             if ext_files:
                 continue
-            _emit(findings, "redundant_forwarding_alias", "error", rel_path, alias_line, f"Target '{outer}' (`alias` to `:{inner}`) and '{inner}' (`{r_id}`) in "
+            if outer in aliases:
+                msg = (
+                    f"Target '{outer}' (`alias` to `:{inner}`) and '{inner}' (`{r_id}`) in "
                     f"'{rel_path}' preserve a redundant single-target forwarding indirection "
-                    f"when no external caller depends on `//{pkg_dir}:{inner}`.", f"Fold `:{inner}` directly into `{r_id}(name = \"{outer}\", ...)` in "
+                    f"when no external caller depends on `//{pkg_dir}:{inner}`."
+                )
+                rem = (
+                    f"Fold `:{inner}` directly into `{r_id}(name = \"{outer}\", ...)` in "
                     f"'{rel_path}' (removing `alias(name = \"{outer}\")`, omitting `crate_name` "
                     f"when it matches `{outer}`, updating any same-package unit test "
                     f"`crate = \":{outer}\"`, and removing `group(\"{outer}\")` from "
-                    f"'{pkg_dir}/BUILD.gn'), then re-run `fx bazel2gn -d {pkg_dir}`.")
+                    f"'{pkg_dir}/BUILD.gn'), then re-run `fx bazel2gn -d {pkg_dir}`."
+                )
+            else:
+                msg = (
+                    f"Target '{inner}' (`{r_id}` with `crate_name = \"{outer}\"`) in "
+                    f"'{rel_path}' and `group(\"{outer}\")` in '{pkg_dir}/BUILD.gn' preserve "
+                    f"a redundant single-target forwarding indirection when no external caller "
+                    f"depends on `//{pkg_dir}:{inner}`."
+                )
+                rem = (
+                    f"Fold `:{inner}` directly into `{r_id}(name = \"{outer}\", ...)` in "
+                    f"'{rel_path}' (omitting `crate_name` when it matches `{outer}`, updating "
+                    f"any same-package unit test `crate = \":{outer}\"`, and removing "
+                    f"`group(\"{outer}\")` from '{pkg_dir}/BUILD.gn'), then re-run "
+                    f"`fx bazel2gn -d {pkg_dir}`."
+                )
+            _emit(
+                findings,
+                "redundant_forwarding_alias",
+                "error",
+                rel_path,
+                alias_line,
+                msg,
+                rem,
+            )
 
     # Check for commented-out dependency or source entries carried over into BUILD.bazel lists.
     def check_commented_out_deps(tree_node):
@@ -5147,25 +5329,28 @@ for rel_path, full_path in bazel_files:
                     is_dual_build_pkg = "## BAZEL2GN SENTINEL" in gf.read()
             except OSError:
                 pass
-        # Host-tool macros (`ffx_tool`, `*_binary_host_tool`) inherit or declare
-        # `target_compatible_with` and accept `HOST_OS_CONSTRAINTS` on call sites,
-        # whereas `forbid_tcw_macros` reject `target_compatible_with`.
+        # Host-tool and host-test macros (`ffx_tool`, `*_binary_host_tool`,
+        # `host_*_test`, `wrap_host_rust_test`) inherit or declare
+        # `target_compatible_with` (defaulting to `HOST_OS_CONSTRAINTS`) and
+        # accept `HOST_OS_CONSTRAINTS` on call sites, whereas `forbid_tcw_macros`
+        # reject `target_compatible_with`.
         accept_tcw_host_macros = {
             "cc_binary_host_tool",
             "ffx_tool",
             "go_binary_host_tool",
+            "host_cc_test",
+            "host_go_test",
             "host_py_test",
+            "host_rustc_test",
             "py_binary_host_tool",
             "py_zipapp_binary",
             "rustc_binary_host_tool",
+            "wrap_host_rust_test",
         }
         forbid_tcw_macros = (
             {
                 "ffx_plugin",
                 "idk_ffx_tool",
-                "host_rustc_test",
-                "wrap_host_rust_test",
-                "host_cc_test",
                 "host_shac_test",
             }
             | resolve_workspace_forbid_tcw_macros(tree_node)
@@ -5444,19 +5629,17 @@ for rel_path, full_path in bazel_files:
 
         if not host_guarded_names:
             return
-        # Omit py_zipapp_binary and host_py_test: both default target_compatible_with
-        # to HOST_OS_CONSTRAINTS internally.
+        # Omit py_zipapp_binary, host_py_test, and ffx_tool: all three default
+        # target_compatible_with to HOST_OS_CONSTRAINTS internally and are not
+        # converted by bazel2gn.
         host_lib_bin_rules = {
             "rustc_library",
             "rustc_binary",
-            "rustc_binary_host_tool",
-            "ffx_tool",
             "fx_cc_library",
             "fx_cc_binary",
             "fx_cc_test_binary",
             "cc_library",
             "cc_binary",
-            "cc_binary_host_tool",
             "go_library",
             "go_binary",
             "go_binary_host_tool",
@@ -5464,8 +5647,33 @@ for rel_path, full_path in bazel_files:
             "py_binary",
             "py_binary_host_tool",
         }
-        if is_dual_build_pkg:
-            host_lib_bin_rules.add("idk_go_binary_host_tool")
+        # Host-tool macros that default target_compatible_with = HOST_OS_CONSTRAINTS
+        # in Bazel only need it explicitly when synced to GN by bazel2gn (a
+        # dual-build package where the target is not marked `# @bazel2gn:skip`),
+        # because bazel2gn does not implicitly wrap them in `if (is_host)`.
+        dual_build_default_host_rules = {
+            "cc_binary_host_tool",
+            "rustc_binary_host_tool",
+            "idk_cc_binary_host_tool",
+            "idk_go_binary_host_tool",
+            "idk_rustc_binary_host_tool",
+        }
+
+        def _stmt_has_bazel2gn_skip(node):
+            idx = min(getattr(node, "lineno", 1) - 2, len(src_lines) - 1)
+            while idx >= 0:
+                s_ln = src_lines[idx].strip()
+                if not s_ln:
+                    idx -= 1
+                    continue
+                if s_ln.startswith("#"):
+                    if "@bazel2gn:skip" in s_ln:
+                        return True
+                    idx -= 1
+                    continue
+                break
+            return False
+
         for stmt_node in tree_node.body:
             if not (
                 isinstance(stmt_node, ast.Expr)
@@ -5486,18 +5694,55 @@ for rel_path, full_path in bazel_files:
                     t_name = kw.value.value
                 elif kw.arg == "target_compatible_with":
                     has_tcw = True
-            if not t_name or has_tcw:
+            if not t_name or has_tcw or t_name not in host_guarded_names:
                 continue
             seg = ast.get_source_segment(source, stmt_node) or ""
             if seg and re.sub(r"\s+", "", seg) in base_bazel_flat:
                 continue
-            if rule_id in host_lib_bin_rules and t_name in host_guarded_names:
-                _emit(findings, "missing_host_os_constraints", "error", rel_path, getattr(call_n, "lineno", 1), f"Target '{t_name}' ({rule_id}) in '{rel_path}' was guarded by "
+            if rule_id in host_lib_bin_rules:
+                _emit(
+                    findings,
+                    "missing_host_os_constraints",
+                    "error",
+                    rel_path,
+                    getattr(call_n, "lineno", 1),
+                    (
+                        f"Target '{t_name}' ({rule_id}) in '{rel_path}' was guarded by "
                         f"`if (is_host)` in `{pkg_dir}/BUILD.gn` but omits "
-                        "`target_compatible_with = HOST_OS_CONSTRAINTS`.", "Add `load(\"//build/bazel/platforms:constraints.bzl\", "
-                        "\"HOST_OS_CONSTRAINTS\")` and `target_compatible_with = "
+                        "`target_compatible_with = HOST_OS_CONSTRAINTS`."
+                    ),
+                    (
+                        'Add `load("//build/bazel/platforms:constraints.bzl", '
+                        '"HOST_OS_CONSTRAINTS")` and `target_compatible_with = '
                         f"HOST_OS_CONSTRAINTS` on '{t_name}' in '{rel_path}', then "
-                        f"re-run `fx bazel2gn -d {pkg_dir}` if dual-building.")
+                        f"re-run `fx bazel2gn -d {pkg_dir}` if dual-building."
+                    ),
+                )
+            elif (
+                is_dual_build_pkg
+                and rule_id in dual_build_default_host_rules
+                and not _stmt_has_bazel2gn_skip(stmt_node)
+            ):
+                _emit(
+                    findings,
+                    "missing_host_os_constraints",
+                    "error",
+                    rel_path,
+                    getattr(call_n, "lineno", 1),
+                    (
+                        f"Target '{t_name}' ({rule_id}) in '{rel_path}' was guarded by "
+                        f"`if (is_host)` in `{pkg_dir}/BUILD.gn` and is synced by `bazel2gn`, "
+                        "but omits `target_compatible_with = HOST_OS_CONSTRAINTS` "
+                        "(so `bazel2gn` emits it outside `if (is_host)`)."
+                    ),
+                    (
+                        'Add `load("//build/bazel/platforms:constraints.bzl", '
+                        '"HOST_OS_CONSTRAINTS")` and `target_compatible_with = '
+                        f"HOST_OS_CONSTRAINTS` on '{t_name}' in '{rel_path}' and re-run "
+                        f"`fx bazel2gn -d {pkg_dir}` (or mark '{t_name}' `# @bazel2gn:skip` "
+                        "if `BUILD.gn` uses a hand-written `bazel_host_tool` bridge)."
+                    ),
+                )
 
     # Extract GN target names guarded solely by `if (is_fuchsia)` or `assert(is_fuchsia)`.
     def _find_gn_is_fuchsia_targets(gn_src):
@@ -6221,10 +6466,25 @@ for rel_path, full_path in bazel_files:
                 "//build/bazel/rules/cc:fx_cc_binary.bzl",
                 "build/bazel/rules/cc/fx_cc_binary.bzl",
             ),
+            "cc_shared_library": (
+                "fx_cc_shared_library",
+                "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
+                "build/bazel/rules/cc/fx_cc_shared_library.bzl",
+            ),
+            "cc_test": (
+                "fx_cc_binary",
+                "//build/bazel/rules/cc:fx_cc_binary.bzl",
+                "build/bazel/rules/cc/fx_cc_binary.bzl",
+            ),
             "rust_library": (
                 "rustc_library",
                 "//build/bazel/rules/rust:rustc_library.bzl",
                 "build/bazel/rules/rust/rustc_library.bzl",
+            ),
+            "rust_library_group": (
+                "rustc_library_group",
+                "//build/bazel/rules/rust:rustc_library_group.bzl",
+                "build/bazel/rules/rust/rustc_library_group.bzl",
             ),
             "rust_binary": (
                 "rustc_binary",
@@ -6260,12 +6520,40 @@ for rel_path, full_path in bazel_files:
             wrapper_rule, wrapper_bzl, wrapper_path = UNWRAPPED_FUCHSIA_RULES[rule_name]
             if os.path.isfile(os.path.join(workdir, wrapper_path)):
                 pkg_d = os.path.dirname(rel_path).strip("/")
-                _emit(findings, "unwrapped_external_language_rule", "error", rel_path, getattr(node, "lineno", 1), f"Target '{target_name}' in '{rel_path}' uses unwrapped `{rule_name}()` "
-                        f"instead of the Fuchsia-specific wrapper `{wrapper_rule}()` from "
-                        f"`{wrapper_bzl}` (see "
-                        "https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common#use_fuchsia-specific_wrappers).", f"Replace `load(..., \"{rule_name}\")` and `{rule_name}(...)` in "
-                        f"'{rel_path}' with `load(\"{wrapper_bzl}\", \"{wrapper_rule}\")` and "
-                        f"`{wrapper_rule}(...)`, then re-run `fx bazel2gn -d {pkg_d}` if dual-building.")
+                _wrap_zx_hint = (
+                    " (or `fx_cc_{source,static}_library_zx()` for Zircon libraries)"
+                    if rule_name == "cc_library"
+                    else (
+                        " (or `fx_cc_shared_library_zx()` for Zircon libraries)"
+                        if rule_name == "cc_shared_library"
+                        else ""
+                    )
+                )
+                _wrap_msg = (
+                    f"Target '{target_name}' in '{rel_path}' uses unwrapped `{rule_name}()` "
+                    f"instead of the Fuchsia-specific wrapper `{wrapper_rule}()`{_wrap_zx_hint} "
+                    f"from `{wrapper_bzl}` (see "
+                    "https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/common"
+                    "#use-fuchsia-specific-wrappers)."
+                )
+                _wrap_rem = (
+                    f"Load `{wrapper_rule}` from `{wrapper_bzl}` and use `{wrapper_rule}(...)`"
+                    f"{_wrap_zx_hint} for target '{target_name}' in '{rel_path}'. Keep any "
+                    f"pre-existing `load(..., \"{rule_name}\")` only if untouched allowlisted "
+                    f"target(s) in the same file still call `{rule_name}()` (do not rewrite "
+                    "untouched allowlisted targets; shac suppresses the upstream `load()` once "
+                    f"only allowlisted targets call it), then re-run `fx bazel2gn -d {pkg_d}` "
+                    "if dual-building."
+                )
+                _emit(
+                    findings,
+                    "unwrapped_external_language_rule",
+                    "error",
+                    rel_path,
+                    getattr(node, "lineno", 1),
+                    _wrap_msg,
+                    _wrap_rem,
+                )
 
         # 1. Redundant crate_name matching name (or name with '-' -> '_').
         # On rustc_binary, bazel2gn maps crate_name to GN output_name, so crate_name is intentional when output_name is needed.
@@ -6871,6 +7159,7 @@ for rel_path, full_path in bazel_files:
         "fx_packaged_binary",
         "fx_test",
         "fx_test_component",
+        "fx_test_component_with_expectations",
         "fx_unittest_component",
         "golden_test",
         "host_cc_test",
@@ -6882,27 +7171,97 @@ for rel_path, full_path in bazel_files:
         "wrap_host_rust_test",
     }
 
-    # Collect fx_test_component names referenced as ":name" (or "name") from any
-    # fx_package(test_components = [...]) in this file; bazel2gn translates those.
+    # Return True when a statement, kwarg, or list element carries `# @bazel2gn:skip`
+    # on an immediately preceding comment line or as a suffix comment on its start/end line.
+    def _has_bazel2gn_skip(start_lineno: int, end_lineno: int | None = None) -> bool:
+        if 1 <= start_lineno <= len(src_lines):
+            if re.search(r"#\s*@bazel2gn:skip\b", src_lines[start_lineno - 1]):
+                return True
+        if (
+            end_lineno is not None
+            and end_lineno != start_lineno
+            and 1 <= end_lineno <= len(src_lines)
+        ):
+            if re.search(r"#\s*@bazel2gn:skip\b", src_lines[end_lineno - 1]):
+                return True
+        idx = start_lineno - 2
+        while idx >= 0:
+            s_line = src_lines[idx].strip()
+            if not s_line:
+                break
+            if s_line.startswith("#"):
+                if re.match(r"^#\s*@bazel2gn:skip\b", s_line):
+                    return True
+                idx -= 1
+                continue
+            break
+        return False
+
+    # Inspect a package call's `test_components` kwarg, returning whether any entry is
+    # un-skipped (so bazel2gn translates an `fx_package` to `fuchsia_test_package`) and
+    # the set of same-file target names referenced by those entries.
+    def _unskipped_test_components(call: ast.Call) -> tuple[bool, set[str]]:
+        for kw in call.keywords:
+            if kw.arg != "test_components":
+                continue
+            kw_start = getattr(kw, "lineno", None) or getattr(
+                kw.value, "lineno", call.lineno
+            )
+            kw_end = getattr(kw, "end_lineno", None) or getattr(
+                kw.value, "end_lineno", kw_start
+            )
+            if _has_bazel2gn_skip(kw_start, kw_end):
+                return (False, set())
+            val = kw.value
+            if isinstance(val, ast.List):
+                has_any = False
+                local_names: set[str] = set()
+                for elt in val.elts:
+                    elt_start = getattr(elt, "lineno", kw_start)
+                    elt_end = getattr(elt, "end_lineno", elt_start)
+                    if _has_bazel2gn_skip(elt_start, elt_end):
+                        continue
+                    has_any = True
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        lbl = elt.value.strip()
+                        if lbl.startswith(":"):
+                            local_names.add(lbl[1:])
+                        elif ":" not in lbl and "/" not in lbl and lbl:
+                            local_names.add(lbl)
+                return (has_any, local_names)
+            local_names = set()
+            for sub in ast.walk(val):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    sub_start = getattr(sub, "lineno", kw_start)
+                    sub_end = getattr(sub, "end_lineno", sub_start)
+                    if _has_bazel2gn_skip(sub_start, sub_end):
+                        continue
+                    lbl = sub.value.strip()
+                    if lbl.startswith(":"):
+                        local_names.add(lbl[1:])
+                    elif ":" not in lbl and "/" not in lbl and lbl:
+                        local_names.add(lbl)
+            return (True, local_names)
+        return (False, set())
+
+    # Collect same-file test component names listed in un-skipped `test_components` of
+    # any un-skipped `fx_package` or `ctf_fx_package` in this file; bazel2gn translates
+    # those test components (and the test `fx_package` itself).
     def _packaged_test_component_names(mod) -> set[str]:
         names: set[str] = set()
-        for node in ast.walk(mod):
+        for stmt in getattr(mod, "body", ()):
             if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "fx_package"
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id in ("fx_package", "ctf_fx_package")
             ):
                 continue
-            for kw in node.keywords:
-                if kw.arg != "test_components":
-                    continue
-                for sub in ast.walk(kw.value):
-                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                        lbl = sub.value.strip()
-                        if lbl.startswith(":"):
-                            names.add(lbl[1:])
-                        elif ":" not in lbl and "/" not in lbl:
-                            names.add(lbl)
+            stmt_end = getattr(stmt, "end_lineno", stmt.lineno)
+            if _has_bazel2gn_skip(stmt.lineno, stmt_end):
+                continue
+            _, local_names = _unskipped_test_components(stmt.value)
+            names.update(local_names)
         return names
 
     def check_redundant_bazel2gn_overwrites() -> set[int]:
@@ -6918,10 +7277,17 @@ for rel_path, full_path in bazel_files:
         except OSError:
             pass
 
-        # fx_test_component has no standalone GN equivalent, but bazel2gn DOES translate it
-        # (to fuchsia_test_component) when an fx_package in the same file lists it in
-        # test_components, so overwrites inside such components are not redundant.
+        # bazel2gn translates `fx_package` targets with un-skipped `test_components`
+        # (to `fuchsia_test_package`) as well as same-file `fx_test_component`,
+        # `fx_unittest_component`, and `fx_test_component_with_expectations` targets
+        # listed in `test_components` of an un-skipped `fx_package` or `ctf_fx_package`,
+        # so overwrites inside those targets are active rather than redundant.
         packaged_test_components = _packaged_test_component_names(tree)
+        conditional_test_component_rules = (
+            "fx_test_component",
+            "fx_unittest_component",
+            "fx_test_component_with_expectations",
+        )
 
         untranslated_spans: list[tuple[int, int, str, str, bool]] = []
         visibility_spans: list[tuple[int, int, str, str, bool]] = []
@@ -6945,24 +7311,20 @@ for rel_path, full_path in bazel_files:
                     t_name = kw.value.value
                 elif kw.arg == "visibility":
                     vis_kw_node = kw
-            is_skipped = False
-            idx = stmt.lineno - 2
-            while idx >= 0:
-                s_line = src_lines[idx].strip()
-                if not s_line:
-                    idx -= 1
-                    continue
-                if s_line.startswith("#"):
-                    if "@bazel2gn:skip" in s_line:
-                        is_skipped = True
-                    idx -= 1
-                    continue
-                break
+            is_skipped = _has_bazel2gn_skip(stmt.lineno, end_line)
+            is_translated_test_package = (
+                rule_name == "fx_package"
+                and not is_skipped
+                and _unskipped_test_components(stmt.value)[0]
+            )
             is_packaged_test_component = (
-                rule_name == "fx_test_component" and t_name in packaged_test_components
+                rule_name in conditional_test_component_rules
+                and t_name in packaged_test_components
             )
             if (
-                rule_name in untranslated_bazel2gn_rules and not is_packaged_test_component
+                rule_name in untranslated_bazel2gn_rules
+                and not is_translated_test_package
+                and not is_packaged_test_component
             ) or is_skipped:
                 untranslated_spans.append(
                     (stmt.lineno, end_line, rule_name, t_name, is_skipped)
@@ -7086,6 +7448,17 @@ for rel_path, full_path in bazel_files:
                 )
                 if skipped:
                     reasons.append(f"{tgt_desc} is marked `# @bazel2gn:skip`")
+                elif r_name == "fx_package":
+                    reasons.append(
+                        "`bazel2gn` only translates `fx_package` targets with "
+                        "un-skipped `test_components`"
+                    )
+                elif r_name in conditional_test_component_rules:
+                    reasons.append(
+                        f"`bazel2gn` only translates `{r_name}` targets listed in "
+                        "`test_components` of an un-skipped `fx_package` or "
+                        "`ctf_fx_package`"
+                    )
                 else:
                     reasons.append(f"`bazel2gn` does not translate `{r_name}` targets")
             if is_tp_mapped:
@@ -7095,13 +7468,34 @@ for rel_path, full_path in bazel_files:
                 )
 
             flagged.add(lno)
-            _emit(findings, "redundant_bazel2gn_overwrite", "error", rel_path, lno, f"Line {lno} of '{rel_path}' has a redundant "
-                    f"`# @bazel2gn:{directive}:{gn_spec_val}` annotation because "
-                    + " and ".join(reasons)
-                    + ".", f"Remove the `# @bazel2gn:{directive}:{gn_spec_val}` comment on "
-                    f"line {lno} of '{rel_path}', re-run `fx bazel2gn -d {pkg_dir}` (which "
-                    "translates mapped external repository labels to the exact GN target "
-                    "automatically), and set `disputed_findings` to `[]`.")
+            msg = (
+                f"Line {lno} of '{rel_path}' has a redundant "
+                f"`# @bazel2gn:{directive}:{gn_spec_val}` annotation because "
+                + " and ".join(reasons)
+                + "."
+            )
+            if is_tp_mapped:
+                rem = (
+                    f"Remove the `# @bazel2gn:{directive}:{gn_spec_val}` comment on "
+                    f"line {lno} of '{rel_path}', re-run `fx bazel2gn -d {pkg_dir}` "
+                    "(which translates mapped external repository labels to the exact "
+                    "GN target automatically), and set `disputed_findings` to `[]`."
+                )
+            else:
+                rem = (
+                    f"Remove the `# @bazel2gn:{directive}:{gn_spec_val}` comment on "
+                    f"line {lno} of '{rel_path}', re-run `fx bazel2gn -d {pkg_dir}`, "
+                    "and set `disputed_findings` to `[]`."
+                )
+            _emit(
+                findings,
+                "redundant_bazel2gn_overwrite",
+                "error",
+                rel_path,
+                lno,
+                msg,
+                rem,
+            )
         return flagged
 
     redundant_overwrite_lines = check_redundant_bazel2gn_overwrites()

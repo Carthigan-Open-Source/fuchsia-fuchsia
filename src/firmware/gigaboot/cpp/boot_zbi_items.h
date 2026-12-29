@@ -9,7 +9,6 @@
 #include <lib/zbi-format/driver-config.h>
 #include <lib/zbi-format/memory.h>
 #include <lib/zbi/zbi.h>
-#include <lib/zircon_boot/zbi_utils.h>
 #include <lib/zx/result.h>
 
 #include <optional>

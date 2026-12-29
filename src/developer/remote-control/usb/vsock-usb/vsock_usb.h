@@ -58,6 +58,8 @@ class VsockUsb : public fdf::DriverBase2,
 
   void SetCallback(fuchsia_hardware_vsockbridge::wire::UsbSetCallbackRequest* request,
                    SetCallbackCompleter::Sync& completer) override;
+  void SetTransferMtu(fuchsia_hardware_vsockbridge::wire::UsbSetTransferMtuRequest* request,
+                      SetTransferMtuCompleter::Sync& completer) override;
 
   // UsbFunctionInterface methods.
   void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
@@ -72,6 +74,20 @@ class VsockUsb : public fdf::DriverBase2,
   uint8_t BulkInAddress() const { return descriptors_.in_ep.b_endpoint_address; }
   // Endpoint address of our OUT endpoint.
   uint8_t BulkOutAddress() const { return descriptors_.out_ep.b_endpoint_address; }
+
+  // Probed bulk transfer buffer size (MTU) allocated for IN and OUT requests.
+  size_t Mtu() const { return mtu_; }
+  // Active USB bulk transfer MTU for the current link.
+  size_t ActiveMtu() const { return active_mtu_; }
+  // Identifier of the most recently created link session.
+  uint64_t CurrentLinkId() const { return current_link_id_; }
+
+  // Default USB-VSOCK transfer MTU used at the start of every link for V0-V2 compatibility.
+  static constexpr size_t kDefaultMtu = 1024;
+  // Bulk transfer buffer size used when an endpoint does not advertise scatter-gather DMA support.
+  static constexpr size_t kFallbackMtu = 4ul * 1024;
+  // Multi-page bulk transfer buffer size used when both endpoints advertise scatter-gather DMA.
+  static constexpr size_t kScatterGatherMtu = 32ul * 1024;
 
   // Whether there are any pending requests.
   bool HasPendingRequests() {
@@ -151,15 +167,16 @@ class VsockUsb : public fdf::DriverBase2,
   // on the RCS socket.
   class Running {
    public:
-    Running(zx::socket socket, zx::socket peer_socket, VsockUsb* owner)
+    Running(zx::socket socket, zx::socket peer_socket, size_t tx_threshold, VsockUsb* owner)
         : socket_(std::move(socket)),
           peer_socket_(std::move(peer_socket)),
+          tx_threshold_(tx_threshold),
           read_waiter_(
               std::make_unique<async::WaitMethod<VsockUsb, &VsockUsb::HandleSocketReadable>>(
                   owner, socket_.get(), ZX_SOCKET_READABLE | ZX_SOCKET_PEER_CLOSED)),
           write_waiter_(
               std::make_unique<async::WaitMethod<VsockUsb, &VsockUsb::HandleSocketWritable>>(
-                  owner, socket_.get(), ZX_SOCKET_WRITABLE)),
+                  owner, socket_.get(), ZX_SOCKET_WRITE_THRESHOLD | ZX_SOCKET_PEER_CLOSED)),
           owner_(owner) {}
     Running(Running&&) = default;
     Running& operator=(Running&& other) noexcept {
@@ -168,6 +185,7 @@ class VsockUsb : public fdf::DriverBase2,
       peer_socket_ = std::move(other.peer_socket_);
       socket_out_queue_ = std::move(other.socket_out_queue_);
       socket_is_new_ = other.socket_is_new_;
+      tx_threshold_ = other.tx_threshold_;
       read_waiter_ = std::move(other.read_waiter_);
       write_waiter_ = std::move(other.write_waiter_);
       owner_ = other.owner_;
@@ -180,6 +198,13 @@ class VsockUsb : public fdf::DriverBase2,
     State SendData(uint8_t* data, size_t len, size_t* actual, zx_status_t* status) &&;
     // Whether we have data waiting to be written to socket_.
     bool WritesWaiting() const { return !socket_out_queue_.empty(); }
+    // Size in bytes of the front pending socket write, or 0 if no writes are queued.
+    size_t NextPendingWriteSize() const {
+      return socket_out_queue_.empty() ? 0 : socket_out_queue_.front().size();
+    }
+    // Updates ZX_PROP_SOCKET_TX_THRESHOLD to max(active_mtu, front pending write size) so
+    // ZX_SOCKET_WRITE_THRESHOLD does not wake before the next queued datagram can fit.
+    void UpdateTxThreshold(size_t active_mtu);
     // Whether we are waiting to read data from the host.
     static bool ReadsWaiting() { return true; }
 
@@ -220,6 +245,7 @@ class VsockUsb : public fdf::DriverBase2,
     std::optional<zx::socket> peer_socket_;
     std::queue<std::vector<uint8_t>> socket_out_queue_;
     bool socket_is_new_ = true;
+    size_t tx_threshold_ = 0;
     std::unique_ptr<async::WaitMethod<VsockUsb, &VsockUsb::HandleSocketReadable>> read_waiter_;
     std::unique_ptr<async::WaitMethod<VsockUsb, &VsockUsb::HandleSocketWritable>> write_waiter_;
     VsockUsb* owner_;
@@ -277,7 +303,7 @@ class VsockUsb : public fdf::DriverBase2,
    public:
     explicit Callback(fidl::WireSharedClient<fuchsia_hardware_vsockbridge::Callback> fidl)
         : fidl_(std::move(fidl)) {}
-    void operator()(zx::socket socket);
+    void operator()(zx::socket socket, uint32_t mtu, uint64_t link_id);
 
    private:
     fidl::WireSharedClient<fuchsia_hardware_vsockbridge::Callback> fidl_;
@@ -320,8 +346,20 @@ class VsockUsb : public fdf::DriverBase2,
     if (std::holds_alternative<Running>(state_)) {
       state_ = Unconfigured();
       SyncInspectState();
+      AbortPendingMtuChange(ZX_ERR_CANCELED);
     }
   }
+
+  // Bulk OUT transfer length rounded up to the USB max packet size so controller TRBs stay
+  // packet-aligned while never exceeding the VMO buffer size `mtu_`.
+  size_t BulkOutTransferSize() const {
+    return ((active_mtu_ + kMaxPacketSize - 1) / kMaxPacketSize) * kMaxPacketSize;
+  }
+
+  void BeginBulkOutResize(size_t new_mtu);
+  zx_status_t QueueBulkOutRequests(bool flush_cache);
+  void CheckMtuChangeComplete();
+  void AbortPendingMtuChange(zx_status_t status);
 
   // Get an IN request ready for use.
   std::optional<usb::FidlRequest> PrepareTx();
@@ -377,14 +415,21 @@ class VsockUsb : public fdf::DriverBase2,
   // Number of USB requests in both free_read_pool_ and free_write_pool_.
   static constexpr size_t kRequestPoolSize = 8;
 
-  // Amount of data buffer allocated for requests in free_read_pool_ and free_write_pool_.
-  static constexpr size_t kMtu = 1024;
-
   // USB max packet size for our interface descriptor.
   static constexpr uint16_t kMaxPacketSize = 512;
 
+  static_assert(kDefaultMtu % kMaxPacketSize == 0);
+  static_assert(kFallbackMtu % kMaxPacketSize == 0);
+  static_assert(kScatterGatherMtu % kMaxPacketSize == 0);
+
+  // Runtime bulk transfer buffer size allocated for IN and OUT requests.
+  size_t mtu_ = kFallbackMtu;
+  // Active USB bulk transfer MTU for the current link (starts at kDefaultMtu for V0-V2 hosts).
+  size_t active_mtu_ = kDefaultMtu;
+
   std::optional<Callback> callback_;
   uint64_t callback_id_ = 0;
+  uint64_t current_link_id_ = 0;
 
   fidl::SyncClient<fuchsia_driver_framework::NodeController> node_controller_;
   fidl::ServerBindingGroup<fuchsia_hardware_vsockbridge::Usb> device_binding_group_;
@@ -450,6 +495,11 @@ class VsockUsb : public fdf::DriverBase2,
   bool bulk_in_endpoint_dead_ = false;
   std::optional<SetConfiguredCompleter::Async> unconfigure_completer_;
   std::optional<SetConfiguredCompleter::Async> pending_configure_completer_;
+  std::optional<SetTransferMtuCompleter::Async> mtu_change_completer_;
+  size_t pending_mtu_ = kDefaultMtu;
+  uint64_t bulk_out_resize_gen_ = 0;
+  bool bulk_out_resize_in_progress_ = false;
+  bool mtu_change_out_cancelled_ = false;
 
   void CheckUnconfigureComplete();
 

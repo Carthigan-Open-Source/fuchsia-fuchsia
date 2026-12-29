@@ -6,8 +6,8 @@ import logging
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanRequestRejectedError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanRequestRejectedError,
 )
 from legacy_access_point.access_point import setup_ap
 from legacy_access_point.ap_lib import hostapd_constants, hostapd_security
@@ -196,7 +196,7 @@ class StartStopClientConnectionsTest(
         )
 
         # Subsequent attempt to connect fails.
-        with asserts.assert_raises(HoneydewWlanRequestRejectedError) as context:
+        with asserts.assert_raises(WlanRequestRejectedError) as context:
             await self.dut.wlan_policy.connect(self.ssid, self.security_type)
         asserts.assert_equal(
             context.exception.reason,

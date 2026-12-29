@@ -3,8 +3,8 @@
 # found in the LICENSE file.
 """Errors for Media affordance."""
 
-from honeydew.errors import HoneydewError
+from honeydew import errors
 
 
-class MediaError(HoneydewError):
+class MediaError(errors.AffordanceError):
     """Raised when there is an error in Media affordance."""

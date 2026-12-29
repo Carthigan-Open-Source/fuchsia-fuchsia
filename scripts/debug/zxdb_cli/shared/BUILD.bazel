@@ -210,6 +210,7 @@ host_py_test(
     deps = [
         ":protocol_lib",
         ":test_helpers",
+        "//third_party/pylibs/pydantic",
     ],
 )
 
@@ -275,6 +276,6 @@ genrule(
 golden_test(
     name = "schema_golden_check",
     goldens = {
-        "//scripts:debug/zxdb_cli/schema.json": ":generate_schema",
+        "//scripts/debug/zxdb_cli:schema.json": ":generate_schema",
     },
 )

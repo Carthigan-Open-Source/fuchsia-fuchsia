@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/cpp/banjo.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
@@ -22,13 +23,13 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include <fbl/condition_variable.h>
 #include <fbl/mutex.h>
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/request-fidl.h>
-#include <usb/usb.h>
 
 // clang-format off
 
@@ -169,6 +170,10 @@ class Ax88772b : public fdf::DriverBase2, public ddk::EthernetImplProtocol<Ax887
   uint64_t tx_endpoint_delay() const { return tx_endpoint_delay_.load(std::memory_order_relaxed); }
 
  private:
+  [[nodiscard]] zx_status_t ControlOut(uint8_t request, uint16_t value, uint16_t index);
+  [[nodiscard]] zx_status_t ControlIn(uint8_t request, uint16_t value, uint16_t index,
+                                      std::span<uint8_t> read_buffer);
+  [[nodiscard]] zx_status_t ResetEndpoint(uint8_t ep_addr);
   [[nodiscard]] zx_status_t SetValue(uint8_t request, uint16_t value);
   [[nodiscard]] zx_status_t GetValue(uint8_t request, uint16_t* value_addr);
   [[nodiscard]] zx_status_t MdioRead(uint8_t offset, uint16_t* value);
@@ -197,7 +202,7 @@ class Ax88772b : public fdf::DriverBase2, public ddk::EthernetImplProtocol<Ax887
   void TakeStopCompleterIfDrainedLocked(std::optional<fdf::StopCompleter>& out)
       __TA_REQUIRES(mutex_);
 
-  usb::UsbDevice usb_;
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_;
 
   uint8_t phy_id_ = 0;
   std::array<uint8_t, ETH_MAC_SIZE> mac_addr_ = {};
@@ -228,6 +233,7 @@ class Ax88772b : public fdf::DriverBase2, public ddk::EthernetImplProtocol<Ax887
   bool unbound_ __TA_GUARDED(mutex_) = false;
   bool tx_submitting_ __TA_GUARDED(mutex_) = false;
   bool endpoints_unbound_ __TA_GUARDED(mutex_) = false;
+  bool tx_aborted_ __TA_GUARDED(mutex_) = false;
 
   eth::BorrowedOperationQueue<> pending_tx_queue_ __TA_GUARDED(mutex_);
 

@@ -4,8 +4,8 @@
 
 import logging
 import os
+from collections.abc import Callable
 from enum import Enum
-from typing import Callable
 
 import fx_cmd
 from async_utils.command import (

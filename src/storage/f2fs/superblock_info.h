@@ -5,6 +5,8 @@
 #ifndef SRC_STORAGE_F2FS_SUPERBLOCK_INFO_H_
 #define SRC_STORAGE_F2FS_SUPERBLOCK_INFO_H_
 
+#include <limits>
+
 #include "src/storage/f2fs/bitmap.h"
 #include "src/storage/f2fs/common.h"
 #include "src/storage/f2fs/layout.h"
@@ -162,6 +164,40 @@ class SuperblockInfo {
     ZX_ASSERT(valid_node_count_ >= count);
     valid_node_count_ -= count;
     valid_block_count_ -= count;
+  }
+
+  bool TryReserveNodeSpace(bool is_inode) __TA_EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    auto valid_block_count = safemath::CheckAdd<block_t>(valid_block_count_, 1);
+    auto valid_node_count = safemath::CheckAdd<nid_t>(valid_node_count_, 1);
+    if (!valid_block_count.IsValid() || !valid_node_count.IsValid() ||
+        valid_block_count.ValueOrDie() > total_block_count_ ||
+        valid_node_count.ValueOrDie() > max_node_count_) {
+      return false;
+    }
+    if (is_inode) {
+      auto valid_inode_count = safemath::CheckAdd<nid_t>(valid_inode_count_, 1);
+      if (!valid_inode_count.IsValid() || valid_inode_count.ValueOrDie() > max_node_count_) {
+        return false;
+      }
+      valid_inode_count_ = valid_inode_count.ValueOrDie();
+    }
+    using AllocCount = decltype(alloc_block_count_);
+    alloc_block_count_ = safemath::CheckAdd<AllocCount>(alloc_block_count_, 1)
+                             .ValueOrDefault(std::numeric_limits<AllocCount>::max());
+    valid_node_count_ = valid_node_count.ValueOrDie();
+    valid_block_count_ = valid_block_count.ValueOrDie();
+    return true;
+  }
+
+  bool TryDecValidNodeCount(uint32_t count) __TA_EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    if (valid_block_count_ < count || valid_node_count_ < count) {
+      return false;
+    }
+    valid_node_count_ -= count;
+    valid_block_count_ -= count;
+    return true;
   }
   nid_t GetValidNodeCount() __TA_EXCLUDES(mutex_) {
     fs::SharedLock lock(mutex_);

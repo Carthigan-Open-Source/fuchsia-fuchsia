@@ -21,6 +21,7 @@ use crate::object_store::{
     ObjectKind, ObjectStore, ObjectValue, load_store_info,
 };
 use anyhow::{Context, Error, anyhow};
+use fuchsia_inspect::{ExponentialHistogramParams, HistogramProperty as _, Node};
 use fuchsia_sync::Mutex;
 use futures::try_join;
 use fxfs_crypto::Crypt;
@@ -41,7 +42,29 @@ mod tests;
 
 /// General stats about filesystem fragmentation
 pub const NUM_FRAGMENTATION_HISTOGRAM_SLOTS: usize = 12;
-#[derive(Default, Debug)]
+
+/// Exponential histogram parameters matching [`FragmentationStats::extent_size`] and
+/// [`FragmentationStats::free_space`] bucket boundaries in bytes:
+/// `[0, 8 KiB), [8 KiB, 16 KiB), ..., [4 MiB, 8 MiB), [8 MiB, +inf)`.
+pub const FRAGMENTATION_SIZE_HISTOGRAM_PARAMS: ExponentialHistogramParams<u64> =
+    ExponentialHistogramParams {
+        floor: 0,
+        initial_step: 8192,
+        step_multiplier: 2,
+        buckets: NUM_FRAGMENTATION_HISTOGRAM_SLOTS - 1,
+    };
+
+/// Exponential histogram parameters matching [`FragmentationStats::extent_count`] bucket
+/// boundaries: `[0, 2), [2, 4), ..., [1024, 2048), [2048, +inf)`.
+pub const FRAGMENTATION_COUNT_HISTOGRAM_PARAMS: ExponentialHistogramParams<u64> =
+    ExponentialHistogramParams {
+        floor: 0,
+        initial_step: 2,
+        step_multiplier: 2,
+        buckets: NUM_FRAGMENTATION_HISTOGRAM_SLOTS - 1,
+    };
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct FragmentationStats {
     /// Histogram of extent size in bytes. Slot `i` covers `[2^i, 2^(i+1) - 1]` 4 KiB blocks
     /// (with slot 0 covering `<= 4 KiB` and slot 11 covering `>= 8 MiB`):
@@ -83,6 +106,51 @@ impl FragmentationStats {
             self.graveyard_extents += extents;
         }
     }
+
+    /// Records these fragmentation statistics into the given Inspect `node`.
+    pub fn record_inspect(&self, node: &Node) {
+        record_fragmentation_histogram(
+            node,
+            "extent_size",
+            FRAGMENTATION_SIZE_HISTOGRAM_PARAMS,
+            &self.extent_size,
+            4096,
+        );
+        record_fragmentation_histogram(
+            node,
+            "extent_count",
+            FRAGMENTATION_COUNT_HISTOGRAM_PARAMS,
+            &self.extent_count,
+            1,
+        );
+        record_fragmentation_histogram(
+            node,
+            "free_space",
+            FRAGMENTATION_SIZE_HISTOGRAM_PARAMS,
+            &self.free_space,
+            4096,
+        );
+        node.record_uint("max_extent_count", self.max_extent_count);
+        node.record_uint("graveyard_objects", self.graveyard_objects);
+        node.record_uint("graveyard_extents", self.graveyard_extents);
+    }
+}
+
+fn record_fragmentation_histogram(
+    node: &Node,
+    name: &str,
+    params: ExponentialHistogramParams<u64>,
+    buckets: &[u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
+    base_value: u64,
+) {
+    let histogram = node.create_uint_exponential_histogram(name, params);
+    for (i, &count) in buckets.iter().enumerate() {
+        if count > 0 {
+            histogram
+                .insert_multiple(base_value << i, usize::try_from(count).unwrap_or(usize::MAX));
+        }
+    }
+    node.record(histogram);
 }
 
 /// Filesystem statistics and warnings gathered during an fsck run.
@@ -91,6 +159,12 @@ pub struct FsckResult {
     pub fragmentation: FragmentationStats,
     /// Warnings detected during the fsck run.
     pub warnings: Vec<FsckWarning>,
+}
+
+/// Records an fsck warning count and fragmentation summary into the given Inspect `node`.
+pub fn record_fsck_inspect(node: &Node, warnings: u64, fragmentation: &FragmentationStats) {
+    node.record_uint("warnings", warnings);
+    node.record_child("fragmentation", |n| fragmentation.record_inspect(n));
 }
 
 pub struct FsckOptions<'a> {

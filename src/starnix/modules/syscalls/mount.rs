@@ -178,7 +178,7 @@ fn do_mount_create(
 
     let options = FileSystemOptions {
         source: source.into(),
-        flags: flags.file_system_flags().into(),
+        flags: flags.file_system_flags(),
         params: MountParams::parse(data.as_ref())?,
     };
 

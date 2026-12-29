@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include <rapidjson/document.h>
+
 #include "src/developer/forensics/feedback/constants.h"
 #include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/production_encoding.h"
@@ -25,7 +27,6 @@
 #include "src/developer/forensics/utils/storage_size.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
-#include "third_party/rapidjson/include/rapidjson/document.h"
 
 namespace forensics::feedback {
 
@@ -39,9 +40,9 @@ using feedback_data::system_log_recorder::ReaderError;
 
 namespace {
 
-// Cobalt previous-boot log compression ratio metrics show >98% of boots decompress to less than 6x
-// their compressed size.
-constexpr uint64_t kPreallocationMultiplier = 6;
+// Persisted system logs typically decompress to roughly 8x-10x their compressed size.
+// Preallocating 10x avoids most buffer reallocations during decoding without over-reserving.
+constexpr uint64_t kPreallocationMultiplier = 10;
 
 std::string PreviousBootLogAttachmentKey(const size_t index) {
   FX_CHECK(index >= 1);

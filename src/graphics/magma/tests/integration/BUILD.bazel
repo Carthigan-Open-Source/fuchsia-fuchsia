@@ -132,12 +132,14 @@ fx_package(
     testonly = True,
     components = [":magma-conformance-tests-child-component"],
     resources = [":test-device-resources"],
-    visibility = ["//src/graphics/drivers/msd-intel-gen/tests/conformance:__pkg__"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/tests/conformance:__pkg__",
+        "//src/graphics/drivers/msd-intel-gen/tests/conformance:__pkg__",
+    ],
 )
 
 # TODO(https://fxbug.dev/592360908): Kept hand-written above ## BAZEL2GN SENTINEL in BUILD.gn
 # because kept GN target magma-conformance-tests-generic-hermetic calls get_target_outputs() on it.
-# @bazel2gn:skip
 fx_component_manifest(
     name = "magma-conformance-tests-generic-component-manifest",
     testonly = True,
@@ -148,7 +150,6 @@ fx_component_manifest(
 
 # TODO(https://fxbug.dev/592360908): Kept hand-written above ## BAZEL2GN SENTINEL in BUILD.gn
 # because kept GN target magma-conformance-tests-generic-hermetic calls get_target_outputs() on it.
-# @bazel2gn:skip
 fx_test_component(
     name = "magma-conformance-tests-generic-component",
     compiled_manifest = ":magma-conformance-tests-generic-component-manifest",
@@ -207,7 +208,10 @@ cml_shard(
     name = "meta/magma_conformance_tests.shard",
     includes = ["//sdk/lib/syslog:client.shard"],
     shard = "meta/magma_conformance_tests.shard.cml",
-    visibility = ["//src/graphics/drivers/msd-intel-gen/tests/conformance:__pkg__"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali/tests/conformance:__pkg__",
+        "//src/graphics/drivers/msd-intel-gen/tests/conformance:__pkg__",
+    ],
 )
 
 # Conformance tests for generic vendor (runs only on devices with a

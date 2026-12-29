@@ -14,8 +14,9 @@ use crate::object_store::object_record::EncryptedCasefoldChild;
 use crate::object_store::{
     AttributeId, AttributeKey, BytesAndNodes, ChildValue, DirType, ExtendedAttributeValue, Extent,
     ExtentMode, ExtentValue, FSCRYPT_KEY_ID, FsverityMetadata, MAX_INLINE_SYMLINK_SIZE,
-    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore, ObjectValue,
-    PosixAttributes, PosixOwner, ProjectId, ProjectProperty, RootDigest, VOLUME_DATA_KEY_ID,
+    OBJECT_ID_HI_MASK, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore,
+    ObjectValue, PosixAttributes, PosixOwner, ProjectId, ProjectProperty, RootDigest,
+    VOLUME_DATA_KEY_ID,
 };
 use crate::range::RangeExt;
 use anyhow::{Error, bail};
@@ -287,9 +288,9 @@ impl<K: Copy + Ord> UsageTracker<K> {
 fn dir_wrapping_key_id(key: &WrappedKey) -> Option<WrappingKeyId> {
     match key {
         WrappedKey::Fxfs(key) | WrappedKey::FxfsSingleKey(key) => Some(key.wrapping_key_id),
-        WrappedKey::FscryptInoLblk32Dir(key) | WrappedKey::FscryptInoLblk64Dir(key) => {
-            Some(key.key_identifier)
-        }
+        WrappedKey::FscryptInoLblk32Dir(key)
+        | WrappedKey::FscryptInoLblk64Dir(key)
+        | WrappedKey::FscryptInoLblk64Hctr2Dir(key) => Some(key.key_identifier),
         _ => None,
     }
 }
@@ -304,6 +305,7 @@ struct ScannedStore<'a> {
     is_encrypted: bool,
     current_object: Option<CurrentObject>,
     root_dir_id: u64,
+    graveyard_dir_id: u64,
     project_usages: UsageTracker<ProjectId>,
     /// The most recently unwrapped fscrypt directory cipher, keyed by directory object ID, used to
     /// verify casefold hashes of encrypted children.  Child records for a directory are contiguous
@@ -331,6 +333,7 @@ impl<'a> ScannedStore<'a> {
         is_root_store: bool,
         is_encrypted: bool,
         root_dir_id: u64,
+        graveyard_dir_id: u64,
     ) -> Self {
         Self {
             fsck,
@@ -342,6 +345,7 @@ impl<'a> ScannedStore<'a> {
             is_encrypted,
             current_object: None,
             root_dir_id,
+            graveyard_dir_id,
             project_usages: UsageTracker::new(),
             casefold_dir_cipher: None,
             unavailable_wrapping_keys: HashSet::default(),
@@ -605,7 +609,9 @@ impl<'a> ScannedStore<'a> {
                                 ))?;
                             }
                             match key_type {
-                                KeyType::FscryptInoLblk32File | KeyType::FscryptInoLblk64File => {
+                                KeyType::FscryptInoLblk32File
+                                | KeyType::FscryptInoLblk64File
+                                | KeyType::FscryptInoLblk64Hctr2File => {
                                     if matches!(
                                         self.objects.get(&current_file.object_id),
                                         Some(
@@ -618,7 +624,9 @@ impl<'a> ScannedStore<'a> {
                                         ))?;
                                     }
                                 }
-                                KeyType::FscryptInoLblk32Dir | KeyType::FscryptInoLblk64Dir => {
+                                KeyType::FscryptInoLblk32Dir
+                                | KeyType::FscryptInoLblk64Dir
+                                | KeyType::FscryptInoLblk64Hctr2Dir => {
                                     if !matches!(
                                         self.objects.get(&current_file.object_id),
                                         Some(
@@ -825,7 +833,8 @@ impl<'a> ScannedStore<'a> {
                                     }
                                     Some(
                                         KeyType::FscryptInoLblk32File
-                                        | KeyType::FscryptInoLblk64File,
+                                        | KeyType::FscryptInoLblk64File
+                                        | KeyType::FscryptInoLblk64Hctr2File,
                                     ) if attribute_id != AttributeId::DATA
                                         && attribute_id != AttributeId::FSVERITY_MERKLE =>
                                     {
@@ -956,9 +965,21 @@ impl<'a> ScannedStore<'a> {
                     ))?;
                 }
             },
-            ObjectKeyData::GraveyardEntry { .. } => {}
-            ObjectKeyData::GraveyardAttributeEntry { .. } => {}
-            ObjectKeyData::GraveyardTrimEntry { .. } => {}
+            ObjectKeyData::GraveyardEntry { .. }
+            | ObjectKeyData::GraveyardAttributeEntry { .. }
+            | ObjectKeyData::GraveyardTrimEntry { .. } => {
+                // Valid graveyard entries belong to the store's graveyard object and are
+                // processed via `Graveyard::iter` after the main scan completes (once all
+                // target objects have been discovered). Reject graveyard keys attached to any
+                // other object ID, since `Graveyard::iter` will not visit them.
+                if key.object_id != self.graveyard_dir_id {
+                    self.fsck.error(FsckError::UnexpectedRecordInObjectStore(
+                        self.store_id,
+                        key.into(),
+                        value.into(),
+                    ))?;
+                }
+            }
             ObjectKeyData::AllocatedSize => match value {
                 ObjectValue::None => {}
                 ObjectValue::AllocatedSize(size) => match self.objects.get_mut(&key.object_id) {
@@ -1063,10 +1084,7 @@ impl<'a> ScannedStore<'a> {
                             child_id,
                         ))?;
                     }
-                    let cf = fxfs_unicode::CasefoldStr::new(name);
-                    let casefolded =
-                        cf.casefold_normalized_chars().flat_map(fxfs_unicode::utf8_bytes);
-                    let expected_hash = fscrypt::direntry::tea_hash_filename(casefolded);
+                    let expected_hash = fscrypt::direntry::casefold_tea_hash_filename_bytes(name);
                     if *hash_code != expected_hash {
                         self.fsck.error(FsckError::BadCasefoldHash(
                             self.store_id,
@@ -1776,6 +1794,7 @@ pub(super) async fn scan_store(
         store.is_root(),
         store.is_encrypted(),
         store.root_directory_object_id(),
+        store.graveyard_directory_object_id(),
     );
 
     let mut highest_object_id = INVALID_OBJECT_ID;
@@ -1807,12 +1826,18 @@ pub(super) async fn scan_store(
                 }
             }
             if item.key.object_id != last_object_id {
-                if item.key.object_id == next_object_id {
-                    fsck.error(FsckError::NextObjectIdInUse(store_id, next_object_id))?;
+                if next_object_id.is_some_and(|id| id.get() == item.key.object_id) {
+                    fsck.error(FsckError::NextObjectIdInUse(store_id, item.key.object_id))?;
                 }
-                if let Some(id) = store.to_unencrypted_object_id(item.key.object_id)
-                    && id > highest_object_id
-                {
+                // For encrypted stores, `to_unencrypted_object_id` returns `None` when the upper
+                // 32 bits differ from the current cipher epoch. Falling back to the upper 32 bits
+                // gives a lower bound on the unencrypted ID: older epochs stay strictly below
+                // `last_object_id`, while any epoch higher than `last_object_id` is still strictly
+                // greater and will trigger `BadLastObjectId`.
+                let id = store
+                    .to_unencrypted_object_id(item.key.object_id)
+                    .unwrap_or(item.key.object_id & OBJECT_ID_HI_MASK);
+                if id > highest_object_id {
                     highest_object_id = id;
                 }
                 last_object_id = item.key.object_id;
@@ -2084,8 +2109,9 @@ pub(super) async fn scan_store(
     if num_objects != store.object_count() {
         fsck.error(FsckError::ObjectCountMismatch(store_id, num_objects, store.object_count()))?;
     }
-    let last_object_id = store.last_object_id();
-    if last_object_id != INVALID_OBJECT_ID && last_object_id < highest_object_id {
+    if let Some(last_object_id) = store.last_object_id()
+        && last_object_id < highest_object_id
+    {
         fsck.error(FsckError::BadLastObjectId(highest_object_id, last_object_id))?;
     }
     fsck.verbose(format!(
@@ -2127,6 +2153,13 @@ mod tests {
         );
         assert_eq!(
             dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk64Dir {
+                key_identifier: id,
+                nonce,
+            })),
+            Some(id),
+        );
+        assert_eq!(
+            dir_wrapping_key_id(&WrappedKey::from(EncryptionKey::FscryptInoLblk64Hctr2Dir {
                 key_identifier: id,
                 nonce,
             })),

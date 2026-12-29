@@ -5,13 +5,12 @@
 // https://opensource.org/licenses/MIT
 
 use crate::ksync_kernel::TrackedCriticalMutex;
-use core::ffi::c_void;
 use fbl::Canary;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_PROFILE_RIGHTS, ZX_OBJ_TYPE_PROFILE, ZX_PRIORITY_DEFAULT, ZX_PRIORITY_HIGH,
+    ZX_DEFAULT_PROFILE_RIGHTS, ZX_PRIORITY_DEFAULT, ZX_PRIORITY_HIGH,
     ZX_PROFILE_INFO_FLAG_CPU_MASK, ZX_PROFILE_INFO_FLAG_CRITICAL, ZX_PROFILE_INFO_FLAG_DEADLINE,
     ZX_PROFILE_INFO_FLAG_FIFO_TIER, ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY,
     ZX_PROFILE_INFO_FLAG_NO_INHERIT, ZX_PROFILE_INFO_FLAG_PRIORITY, zx_cpu_set_t,
@@ -19,7 +18,7 @@ use zx_types::{
 };
 
 use super::KernelHandle;
-use super::profile_dispatcher_ffi::cpp_profile_dispatcher_create;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::thread_dispatcher::ThreadDispatcher;
 use super::vm_address_region_dispatcher::{MemoryPriority, VmAddressRegionDispatcher};
 use crate::counters;
@@ -29,14 +28,6 @@ use crate::kernel::scheduler_state::{
 };
 use crate::kernel::types::cpu_mask_t;
 use crate::platform_rs::timer::DurationMono;
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    ProfileDispatcherState,
-    object_constants::kProfileDispatcherStateSize,
-    object_constants::kProfileDispatcherStateAlign,
-);
 
 counters::define_kcounter!(DISPATCHER_PROFILE_CREATE_COUNT, "dispatcher.profile.create", Sum);
 counters::define_kcounter!(DISPATCHER_PROFILE_DESTROY_COUNT, "dispatcher.profile.destroy", Sum);
@@ -199,7 +190,6 @@ fn parse_profile_info(info: &zx_profile_info_t) -> Result<ParsedProfileInfo, Sta
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ProfileDispatcherState {
     canary: Canary<{ fbl::magic(b"PROF") }>,
 
@@ -212,21 +202,10 @@ pub struct ProfileDispatcherState {
 }
 
 impl ProfileDispatcherState {
-    /// Initializes a `ProfileDispatcherState` from a pointer to `Option<ParsedProfileInfo>`.
-    ///
-    /// # Safety
-    ///
-    /// `parsed_info` must point to a valid `Some(ParsedProfileInfo)`.
-    pub(super) unsafe fn init(
-        _dispatcher: *const ProfileDispatcher,
-        parsed_info: *mut c_void,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
-        // SAFETY: `parsed_info` points to `Some(ParsedProfileInfo)` on
-        // `ProfileDispatcher::create`'s stack and is consumed at most once.
-        let ParsedProfileInfo { profile, cpu_mask, memory_priority } =
-            unsafe { (*parsed_info.cast::<Option<ParsedProfileInfo>>()).take() }
-                .expect("pre-parsed profile info");
-
+    /// Initializes a `ProfileDispatcherState` from parsed profile parameters.
+    #[inline]
+    fn init(parsed: ParsedProfileInfo) -> impl PinInit<Self, core::convert::Infallible> {
+        let ParsedProfileInfo { profile, cpu_mask, memory_priority } = parsed;
         DISPATCHER_PROFILE_CREATE_COUNT.add(1);
 
         pin_init!(Self {
@@ -246,41 +225,30 @@ impl PinnedDrop for ProfileDispatcherState {
     }
 }
 
-super::dispatcher::impl_dispatcher_facade_with_state!(
-    pub struct ProfileDispatcher,
-    ProfileDispatcherState,
-    ZX_OBJ_TYPE_PROFILE,
-    object_constants::kProfileDispatcherStateOffset
-);
+pub type ProfileDispatcher = TypedDispatcher<ProfileDispatcherState>;
 
-impl ProfileDispatcher {
+// SAFETY: `ProfileDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PROFILE` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for ProfileDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Profile;
     // Profiles are not waitable, so the default `user_signal_self` fails with
     // `Status::NOT_SUPPORTED` whatever the masks are.
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_PROFILE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
-
-impl crate::object::DispatcherImpl for ProfileDispatcher {
-    #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
+    const IS_WAITABLE: bool = (ZX_DEFAULT_PROFILE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = ProfileDispatcherStateLockClass;
 
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 
 impl ProfileDispatcher {
     pub fn create(info: &zx_profile_info_t) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        let mut parsed = Some(parse_profile_info(info)?);
-        let parsed_ptr = (&raw mut parsed).cast::<c_void>();
-        // SAFETY: `cpp_profile_dispatcher_create` forwards `parsed_ptr` to
-        // `ProfileDispatcherState::init` and initializes `handle` on success.
-        let handle =
-            unsafe { KernelHandle::create(|out| cpp_profile_dispatcher_create(parsed_ptr, out)) }?;
-        Ok((handle, ZX_DEFAULT_PROFILE_RIGHTS))
+        let parsed = parse_profile_info(info)?;
+        let disp = Self::alloc_with_state(0, |_, _| ProfileDispatcherState::init(parsed))?;
+        Ok((KernelHandle::new(disp), ZX_DEFAULT_PROFILE_RIGHTS))
     }
 
     pub fn apply_profile_to_thread(&self, thread: &ThreadDispatcher) -> Result<(), Status> {

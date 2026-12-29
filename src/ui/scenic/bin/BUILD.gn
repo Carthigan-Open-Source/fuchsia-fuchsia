@@ -25,6 +25,24 @@ source_set("health_inspector") {
   assert_no_deps = [ "//src/graphics/display/lib/api-types/*" ]
 }
 
+source_set("multi_display_coordinator") {
+  sources = [
+    "multi_display_coordinator.cc",
+    "multi_display_coordinator.h",
+  ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+    "//sdk/lib/fit",
+    "//src/ui/scenic/lib/display",
+    "//src/ui/scenic/lib/scheduling:frame_scheduler",
+    "//zircon/system/ulib/zx",
+  ]
+  deps = [ "//sdk/lib/syslog/cpp" ]
+
+  # TODO(https://fxbug.dev/446717362): Scenic also has a display:: namespace.
+  assert_no_deps = [ "//src/graphics/display/lib/api-types/*" ]
+}
+
 _scenic_bin = {
   sources = [
     "app.cc",
@@ -34,6 +52,7 @@ _scenic_bin = {
   deps = [
     ":base_deps",
     ":health_inspector",
+    ":multi_display_coordinator",
     "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
     "//sdk/fidl/fuchsia.ui.input.accessibility:fuchsia.ui.input.accessibility_cpp",
     "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_cpp",
@@ -46,6 +65,7 @@ _scenic_bin = {
     "//src/graphics/display/lib/coordinator-getter:client",
     "//src/ui/scenic:scenic_structured_config",
     "//src/ui/scenic/lib/display",
+    "//src/ui/scenic/lib/display:display_registry_service",
     "//src/ui/scenic/lib/display:singleton_display_service",
     "//src/ui/scenic/lib/flatland/engine",
     "//src/ui/scenic/lib/flatland/image_import:impl",

@@ -21,6 +21,7 @@ if (is_host) {
     sources = [
       "wlan_test_utils/__init__.py",
       "wlan_test_utils/odpm_utils.py",
+      "wlan_test_utils/rvr_utils.py",
       "wlan_test_utils/throughput_utils.py",
     ]
     library_deps = [
@@ -41,6 +42,11 @@ if (is_host) {
     data_sources = [ "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_scan_while_connected.txt" ]
   }
 
+  python_host_test("rvr_utils_test") {
+    main_source = "rvr_utils_test.py"
+    libraries = [ ":wlan_test_utils" ]
+  }
+
   python_host_test("throughput_utils_test") {
     main_source = "throughput_utils_test.py"
     libraries = [ ":wlan_test_utils" ]
@@ -51,6 +57,7 @@ group("tests_host") {
   testonly = true
   public_deps = [
     ":odpm_utils_test($host_toolchain)",
+    ":rvr_utils_test($host_toolchain)",
     ":throughput_utils_test($host_toolchain)",
   ]
 }

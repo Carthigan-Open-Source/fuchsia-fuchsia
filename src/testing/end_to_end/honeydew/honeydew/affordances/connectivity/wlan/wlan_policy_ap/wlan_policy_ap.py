@@ -18,7 +18,7 @@ from honeydew.affordances.affordance import (
     AsyncLazyReady,
     ensure_ready,
 )
-from honeydew.affordances.connectivity.wlan.utils import errors as wlan_errors
+from honeydew.affordances.connectivity.wlan import errors as wlan_errors
 from honeydew.affordances.connectivity.wlan.utils.types import (
     credential_from_password,
 )
@@ -136,7 +136,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
                 for phy_id in phy_list
             ]
         except (AssertionError, ZxStatus, FcTransportStatus) as e:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 "DeviceMonitor.GetSupportedMacRoles() error"
             ) from e
         if not any(
@@ -145,7 +145,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
                 for roles in phy_supported_roles
             ]
         ):
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 "Device does not support an access point interface."
             )
 
@@ -189,7 +189,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
         See fuchsia.wlan.policy/AccessPointProvider.GetController().
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
         """
         if self._access_point_controller:
             await self._close()
@@ -227,7 +227,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
                     updates=updates_client.take(),
                 )
             except FcTransportStatus as status:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     f"AccessPointProvider.GetController() error {status}"
                 ) from status
 
@@ -266,8 +266,8 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
             band: The operating band to use
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack
-            HoneydewWlanRequestRejectedError: WLAN rejected the request
+            WlanError: Error from WLAN stack
+            WlanRequestRejectedError: WLAN rejected the request
         """
         assert (
             self._access_point_controller is not None
@@ -286,13 +286,13 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
                 band=band,
             )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"AccessPointController.StartAccessPoint() error {status}"
             ) from status
 
         request_status = f_wlan_policy.RequestStatus(resp.status)
         if request_status is not f_wlan_policy.RequestStatus.ACKNOWLEDGED:
-            raise wlan_errors.HoneydewWlanRequestRejectedError(
+            raise wlan_errors.WlanRequestRejectedError(
                 "AccessPointController.StartAccessPoint()",
                 request_status,
             )
@@ -313,8 +313,8 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
                 equivalent to no password.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack
-            HoneydewWlanRequestRejectedError: WLAN rejected the request
+            WlanError: Error from WLAN stack
+            WlanRequestRejectedError: WLAN rejected the request
         """
         assert (
             self._access_point_controller is not None
@@ -331,13 +331,13 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
                 ),
             )
         except FcTransportStatus as status:
-            raise wlan_errors.HoneydewWlanError(
+            raise wlan_errors.WlanError(
                 f"AccessPointController.StopAccessPoint() error {status}"
             ) from status
 
         request_status = f_wlan_policy.RequestStatus(resp.status)
         if request_status is not f_wlan_policy.RequestStatus.ACKNOWLEDGED:
-            raise wlan_errors.HoneydewWlanRequestRejectedError(
+            raise wlan_errors.WlanRequestRejectedError(
                 "AccessPointController.StopAccessPoint()",
                 request_status,
             )
@@ -347,7 +347,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
         """Stop all active access points.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack
+            WlanError: Error from WLAN stack
         """
         if self._access_point_controller:
             self._access_point_controller.proxy.stop_all_access_points()
@@ -361,7 +361,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
         tests.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
         """
         # Replace the existing AccessPointStateUpdates server without giving up our
         # handle to AccessPointController. This is necessary since the AccessPointProvider
@@ -398,7 +398,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
                     updates=updates_client.take(),
                 )
             except FcTransportStatus as status:
-                raise wlan_errors.HoneydewWlanError(
+                raise wlan_errors.WlanError(
                     f"AccessPointListener.GetListener() error {status}"
                 ) from status
 
@@ -438,7 +438,7 @@ class WlanPolicyAp(Affordance, AsyncLazyReady):
             A list of AP state updates.
 
         Raises:
-            HoneydewWlanError: Error from WLAN stack.
+            WlanError: Error from WLAN stack.
             TimeoutError: Reached timeout without any updates.
         """
         assert (

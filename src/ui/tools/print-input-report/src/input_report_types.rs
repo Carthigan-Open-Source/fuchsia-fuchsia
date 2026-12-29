@@ -376,8 +376,7 @@ mod tests {
             consumer_control: Some(fidl_input_report::ConsumerControlInputReport {
                 pressed_buttons: Some(vec![fidl_input_report::ConsumerControlButton::VolumeUp]),
             }),
-            trace_id: None,
-            wake_lease: None,
+            ..Default::default()
         };
 
         let report = InputReport::from(fidl_report);

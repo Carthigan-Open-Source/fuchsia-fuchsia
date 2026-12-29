@@ -7,6 +7,16 @@ load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 
 package(default_applicable_licenses = ["//:license"])
 
+alias(
+    name = "fs_management",
+    actual = "//src/storage/lib/fs_management/cpp:fs-management",
+    visibility = [
+        "//src/devices/block/drivers/ramdisk/test:__pkg__",
+        "//src/storage:__subpackages__",
+        "//src/zircon/bin/hwstress:__pkg__",
+    ],
+)
+
 exports_files(
     ["client.shard.cml"],
     visibility = [

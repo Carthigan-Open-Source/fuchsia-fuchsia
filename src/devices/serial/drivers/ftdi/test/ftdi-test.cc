@@ -21,6 +21,7 @@
 #include <zircon/syscalls.h>
 
 #include <ctime>
+#include <vector>
 
 #include <fbl/string.h>
 #include <usb/usb.h>
@@ -104,34 +105,31 @@ class FtdiTest : public zxtest::Test {
     devpath = fbl::String::Concat({fbl::String("class/serial/"), devpath});
   }
 
+  void ConnectSerial(fidl::ClientEnd<fuchsia_hardware_serial::Device>* out_client) {
+    zx::result result = component::ConnectAt<fuchsia_hardware_serial::DeviceProxy>(
+        fdio_cpp::UnownedFdioCaller(bus_->GetRootFd()).directory(), devpath_.c_str());
+    ASSERT_OK(result.status_value());
+    auto [client_end, server] = fidl::Endpoints<fuchsia_hardware_serial::Device>::Create();
+    ASSERT_OK(fidl::WireCall(result.value())->GetChannel(std::move(server)));
+    *out_client = std::move(client_end);
+  }
+
   std::optional<BusLauncher> bus_;
   fbl::String devpath_;
 };
 
-// TODO(https://fxbug.dev/434354165): Disabled due to flakes.
-TEST_F(FtdiTest, DISABLED_ReadAndWriteTest) {
-  zx::result result = component::ConnectAt<fuchsia_hardware_serial::DeviceProxy>(
-      fdio_cpp::UnownedFdioCaller(bus_->GetRootFd()).directory(), devpath_.c_str());
-  ASSERT_OK(result.status_value());
-  auto [client_end, server] = fidl::Endpoints<fuchsia_hardware_serial::Device>::Create();
-  ASSERT_OK(fidl::WireCall(result.value())->GetChannel(std::move(server)));
+TEST_F(FtdiTest, ReadAndWriteTest) {
+  fidl::ClientEnd<fuchsia_hardware_serial::Device> client_end;
+  ASSERT_NO_FATAL_FAILURE(ConnectSerial(&client_end));
 
-  auto assert_read_with_timeout = [&client_end = client_end](cpp20::span<uint8_t> write_data) {
-    for (zx::time deadline = zx::deadline_after(zx::sec(5));
-         zx::clock::get_monotonic() < deadline;) {
-      const fidl::WireResult result = fidl::WireCall(client_end)->Read();
-      ASSERT_OK(result.status());
-      const fit::result response = result.value();
-      ASSERT_TRUE(response.is_ok(), "%s", zx_status_get_string(response.error_value()));
-      cpp20::span data = response.value()->data.get();
-      if (data.empty()) {
-        continue;
-      }
-      ASSERT_EQ(data.size_bytes(), write_data.size_bytes());
-      ASSERT_BYTES_EQ(data.data(), write_data.data(), write_data.size_bytes());
-      return;
-    }
-    FAIL("timed out");
+  auto assert_read = [&client_end = client_end](cpp20::span<uint8_t> write_data) {
+    const fidl::WireResult result = fidl::WireCall(client_end)->Read();
+    ASSERT_OK(result.status());
+    const fit::result response = result.value();
+    ASSERT_TRUE(response.is_ok(), "%s", zx_status_get_string(response.error_value()));
+    cpp20::span data = response.value()->data.get();
+    ASSERT_EQ(data.size_bytes(), write_data.size_bytes());
+    ASSERT_BYTES_EQ(data.data(), write_data.data(), write_data.size_bytes());
   };
 
   {
@@ -141,7 +139,7 @@ TEST_F(FtdiTest, DISABLED_ReadAndWriteTest) {
     ASSERT_OK(result.status());
     const fit::result response = result.value();
     ASSERT_TRUE(response.is_ok(), "%s", zx_status_get_string(response.error_value()));
-    ASSERT_NO_FATAL_FAILURE(assert_read_with_timeout(cpp20::span(write_data)));
+    ASSERT_NO_FATAL_FAILURE(assert_read(cpp20::span(write_data)));
   }
 
   {
@@ -151,8 +149,41 @@ TEST_F(FtdiTest, DISABLED_ReadAndWriteTest) {
     ASSERT_OK(result.status());
     const fit::result response = result.value();
     ASSERT_TRUE(response.is_ok(), "%s", zx_status_get_string(response.error_value()));
-    ASSERT_NO_FATAL_FAILURE(assert_read_with_timeout(cpp20::span(write_data)));
+    ASSERT_NO_FATAL_FAILURE(assert_read(cpp20::span(write_data)));
   }
+}
+
+TEST_F(FtdiTest, ChunkedReadAndWriteTest) {
+  fidl::ClientEnd<fuchsia_hardware_serial::Device> client_end;
+  ASSERT_NO_FATAL_FAILURE(ConnectSerial(&client_end));
+
+  // Write more than two 509-byte IN chunks and multiple 512-byte OUT packets to exercise
+  // short-packet chunking and deferred draining in FakeFtdiFunction::DrainPendingIn().
+  std::vector<uint8_t> write_data(1600);
+  for (size_t i = 0; i < write_data.size(); ++i) {
+    write_data[i] = static_cast<uint8_t>((i * 31 + 7) & 0xff);
+  }
+
+  const fidl::WireResult write_result =
+      fidl::WireCall(client_end)->Write(fidl::VectorView<uint8_t>::FromExternal(write_data));
+  ASSERT_OK(write_result.status());
+  const fit::result write_response = write_result.value();
+  ASSERT_TRUE(write_response.is_ok(), "%s", zx_status_get_string(write_response.error_value()));
+
+  std::vector<uint8_t> read_data;
+  read_data.reserve(write_data.size());
+  while (read_data.size() < write_data.size()) {
+    const fidl::WireResult read_result = fidl::WireCall(client_end)->Read();
+    ASSERT_OK(read_result.status());
+    const fit::result read_response = read_result.value();
+    ASSERT_TRUE(read_response.is_ok(), "%s", zx_status_get_string(read_response.error_value()));
+    cpp20::span data = read_response.value()->data.get();
+    ASSERT_FALSE(data.empty());
+    read_data.insert(read_data.end(), data.begin(), data.end());
+  }
+
+  ASSERT_EQ(read_data.size(), write_data.size());
+  ASSERT_BYTES_EQ(read_data.data(), write_data.data(), write_data.size());
 }
 
 }  // namespace

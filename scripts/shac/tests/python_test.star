@@ -96,7 +96,7 @@ def _run_ruff(files, diagnostics, **kwargs):
     )
 
 def test_ruff_lint_safe_fix():
-    """A safe fix that spans exactly the finding is offered as a replacement."""
+    """A safe fix that spans the finding is offered via edits."""
     res = _run_ruff(
         {"foo.py": 'print(f"hello")\n'},
         [_diag(
@@ -118,10 +118,15 @@ def test_ruff_lint_safe_fix():
         f.message,
         "F541: f-string without any placeholders\n\nSee https://docs.astral.sh/ruff/rules/test-rule",
     )
+    asserts.eq(f.replacements, ())
+    asserts.eq(
+        f.edits,
+        (shac.edit('"hello"', line = 1, col = 7, end_line = 1, end_col = 15),),
+    )
     asserts.eq(res.files["foo.py"], 'print("hello")\n')
 
-def test_ruff_lint_no_replacement():
-    """No replacement is offered for findings without a single safe edit."""
+def test_ruff_lint_no_edits():
+    """No edits are offered for findings without a non-empty safe fix."""
     res = _run_ruff(
         {"foo.py": "x = 1\nprint(undefined_name)\n"},
         [
@@ -136,25 +141,39 @@ def test_ruff_lint_no_replacement():
                 (1, 2),
                 fix = _fix([("", (1, 1), (2, 1))], applicability = "unsafe"),
             ),
-            # A safe fix with multiple edits.
+            # A display-only fix.
+            _diag(
+                "foo.py",
+                "F998",
+                "Display-only fix",
+                (1, 1),
+                (1, 2),
+                fix = _fix([("y", (1, 1), (1, 2))], applicability = "displayonly"),
+            ),
+            # A safe fix with no edits.
             _diag(
                 "foo.py",
                 "F999",
-                "Multiple edits",
+                "Empty fix",
                 (1, 1),
                 (1, 2),
-                fix = _fix([("y", (1, 1), (1, 2)), ("y", (2, 7), (2, 21))]),
+                fix = _fix([]),
             ),
         ],
     )
     asserts.eq(
-        [(f.line, f.col, f.replacements) for f in res.findings],
-        [(2, 7, ()), (1, 1, ()), (1, 1, ())],
+        [(f.line, f.col, f.replacements, f.edits) for f in res.findings],
+        [
+            (2, 7, (), ()),
+            (1, 1, (), ()),
+            (1, 1, (), ()),
+            (1, 1, (), ()),
+        ],
     )
     asserts.eq(res.files["foo.py"], "x = 1\nprint(undefined_name)\n")
 
-def test_ruff_lint_fix_at_edit_span():
-    """A safe fix for a different span than the diagnostic is emitted at the edit's span."""
+def test_ruff_lint_displaced_edit():
+    """A safe fix with a different span keeps the finding on the diagnostic's span."""
     res = _run_ruff(
         {"foo.py": "import os\nimport sys\n\nprint(sys.argv)\n"},
         [_diag(
@@ -169,27 +188,152 @@ def test_ruff_lint_fix_at_edit_span():
     )
     asserts.eq(len(res.findings), 1)
     f = res.findings[0]
-    asserts.eq((f.line, f.col, f.end_line, f.end_col), (1, 1, 2, 1))
+    asserts.eq((f.line, f.col, f.end_line, f.end_col), (1, 8, 1, 10))
+    asserts.eq(f.replacements, ())
+    asserts.eq(
+        f.edits,
+        (shac.edit("", line = 1, col = 1, end_line = 2, end_col = 1),),
+    )
     asserts.eq(res.files["foo.py"], "import sys\n\nprint(sys.argv)\n")
 
-def test_ruff_lint_multibyte_columns():
-    """ruff's character columns are converted to shac's byte columns."""
+def test_ruff_lint_multi_edit_safe_fix():
+    """Multi-edit safe fixes emit all edits on one finding and apply atomically."""
     res = _run_ruff(
-        {"foo.py": 'x = "\u00e9"; print(f"hello")\n'},
+        {
+            "foo.py": "from datetime import datetime, timezone\ndatetime.now(timezone.utc)\n",
+        },
         [_diag(
             "foo.py",
-            "F541",
-            "f-string without any placeholders",
-            (1, 16),
-            (1, 24),
-            fix = _fix([('"hello"', (1, 16), (1, 24))]),
+            "UP017",
+            "Use `datetime.UTC` alias",
+            (2, 14),
+            (2, 26),
+            fix = _fix([
+                ("from datetime import datetime, timezone, UTC", (1, 1), (1, 40)),
+                ("UTC", (2, 14), (2, 26)),
+            ]),
         )],
     )
     asserts.eq(len(res.findings), 1)
+    f = res.findings[0]
+    asserts.eq((f.line, f.col, f.end_line, f.end_col), (2, 14, 2, 26))
+    asserts.eq(f.replacements, ())
+    asserts.eq(
+        f.edits,
+        (
+            shac.edit(
+                "from datetime import datetime, timezone, UTC",
+                line = 1,
+                col = 1,
+                end_line = 1,
+                end_col = 40,
+            ),
+            shac.edit("UTC", line = 2, col = 14, end_line = 2, end_col = 26),
+        ),
+    )
+    asserts.eq(
+        res.files["foo.py"],
+        "from datetime import datetime, timezone, UTC\ndatetime.now(UTC)\n",
+    )
+
+def test_ruff_lint_multi_edit_insertion():
+    """Multi-edit safe fixes with pure zero-length insertions apply cleanly."""
+    res = _run_ruff(
+        {
+            "foo.py": "from typing import Deque\n\ndef f(x: Deque[int]) -> None:\n    pass\n",
+        },
+        [_diag(
+            "foo.py",
+            "UP006",
+            "Use `collections.deque` instead of `Deque` for type annotation",
+            (3, 10),
+            (3, 15),
+            fix = _fix([
+                ("from collections import deque\n", (2, 1), (2, 1)),
+                ("deque", (3, 10), (3, 15)),
+            ]),
+        )],
+    )
+    asserts.eq(len(res.findings), 1)
+    f = res.findings[0]
+    asserts.eq((f.line, f.col, f.end_line, f.end_col), (3, 10, 3, 15))
+    asserts.eq(
+        f.edits,
+        (
+            shac.edit(
+                "from collections import deque\n",
+                line = 2,
+                col = 1,
+                end_line = 2,
+                end_col = 1,
+            ),
+            shac.edit("deque", line = 3, col = 10, end_line = 3, end_col = 15),
+        ),
+    )
+    asserts.eq(
+        res.files["foo.py"],
+        "from typing import Deque\nfrom collections import deque\n\ndef f(x: deque[int]) -> None:\n    pass\n",
+    )
+
+def test_ruff_lint_multibyte_columns():
+    """ruff's character columns are converted to shac's byte columns for diagnostics and edits."""
+    res = _run_ruff(
+        {
+            "foo.py": 'x = "\u00e9"; print(f"hello")\n',
+            "bar.py": 'from datetime import datetime, timezone\nmsg = "h\u00e9llo"; datetime.now(timezone.utc)\n',
+        },
+        [
+            _diag(
+                "foo.py",
+                "F541",
+                "f-string without any placeholders",
+                (1, 16),
+                (1, 24),
+                fix = _fix([('"hello"', (1, 16), (1, 24))]),
+            ),
+            _diag(
+                "bar.py",
+                "UP017",
+                "Use `datetime.UTC` alias",
+                (2, 29),
+                (2, 41),
+                fix = _fix([
+                    ("from datetime import datetime, timezone, UTC", (1, 1), (1, 40)),
+                    ("UTC", (2, 29), (2, 41)),
+                ]),
+            ),
+        ],
+    )
+    asserts.eq(len(res.findings), 2)
 
     # "\u00e9" is two bytes in UTF-8.
-    asserts.eq((res.findings[0].col, res.findings[0].end_col), (17, 25))
+    f0 = res.findings[0]
+    asserts.eq((f0.col, f0.end_col), (17, 25))
+    asserts.eq(
+        f0.edits,
+        (shac.edit('"hello"', line = 1, col = 17, end_line = 1, end_col = 25),),
+    )
     asserts.eq(res.files["foo.py"], 'x = "\u00e9"; print("hello")\n')
+
+    f1 = res.findings[1]
+    asserts.eq((f1.line, f1.col, f1.end_line, f1.end_col), (2, 30, 2, 42))
+    asserts.eq(
+        f1.edits,
+        (
+            shac.edit(
+                "from datetime import datetime, timezone, UTC",
+                line = 1,
+                col = 1,
+                end_line = 1,
+                end_col = 40,
+            ),
+            shac.edit("UTC", line = 2, col = 30, end_line = 2, end_col = 42),
+        ),
+    )
+    asserts.eq(
+        res.files["bar.py"],
+        'from datetime import datetime, timezone, UTC\nmsg = "h\u00e9llo"; datetime.now(UTC)\n',
+    )
 
 def test_ruff_lint_syntax_error():
     """Syntax errors have no URL, and may be reported at the end of the file."""

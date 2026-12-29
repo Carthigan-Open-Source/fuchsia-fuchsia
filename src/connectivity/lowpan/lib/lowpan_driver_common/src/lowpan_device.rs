@@ -176,6 +176,63 @@ pub trait Driver: Send + Sync {
     /// Returns a snapshot of the current neighbor table.
     async fn get_neighbor_table(&self) -> ZxResult<Vec<NeighborInfo>>;
 
+    /// Enables or disables the SRP server.
+    async fn set_srp_server_enabled(&self, enabled: bool) -> ZxResult<()>;
+
+    /// Sets the SRP server lease and key-lease bounds.
+    async fn set_srp_server_lease_config(
+        &self,
+        config: DeviceTestSetSrpServerLeaseConfigRequest,
+    ) -> ZxResult<()>;
+
+    /// Enables or disables SRP client auto-start mode.
+    async fn set_srp_client_auto_start_mode(&self, enabled: bool) -> ZxResult<()>;
+
+    /// Stops the SRP client without clearing configured host or services.
+    async fn stop_srp_client(&self) -> ZxResult<()>;
+
+    /// Updates the SRP client's default lease and/or key-lease intervals.
+    async fn set_srp_client_lease_config(
+        &self,
+        config: DeviceTestSetSrpClientLeaseConfigRequest,
+    ) -> ZxResult<()>;
+
+    /// Sets the SRP client host name and IPv6 addresses.
+    async fn set_srp_client_host(
+        &self,
+        name: String,
+        addresses: Vec<fidl_fuchsia_net::Ipv6Address>,
+    ) -> ZxResult<()>;
+
+    /// Adds a service to the SRP client.
+    async fn add_srp_client_service(
+        &self,
+        service: DeviceTestAddSrpClientServiceRequest,
+    ) -> ZxResult<()>;
+
+    /// Unregisters a service with the SRP server.
+    async fn remove_srp_client_service(
+        &self,
+        instance_name: String,
+        service_name: String,
+    ) -> ZxResult<()>;
+
+    /// Locally drops a service from the SRP client without notifying the server.
+    async fn clear_srp_client_service(
+        &self,
+        instance_name: String,
+        service_name: String,
+    ) -> ZxResult<()>;
+
+    /// Unregisters the SRP client host and all its services with the server.
+    async fn remove_srp_client_host_and_services(&self, remove_key_lease: bool) -> ZxResult<()>;
+
+    /// Locally drops the SRP client host and all its services without notifying the server.
+    async fn clear_srp_client_host_and_services(&self) -> ZxResult<()>;
+
+    /// Returns a snapshot of the SRP client's current state.
+    async fn get_srp_client_state(&self) -> ZxResult<SrpClientState>;
+
     /// Returns a snapshot of the counters without resetting the counters.
     async fn get_counters(&self) -> ZxResult<AllCounters>;
 
@@ -995,6 +1052,128 @@ impl<T: Driver> ServeTo<DeviceTestRequestStream> for T {
                         .and_then(|x| ready(responder.unwrap().send(&x).map_err(Error::from)))
                         .await
                         .context("error in get_neighbor_table_snapshot request")?;
+                }
+                DeviceTestRequest::SetSrpServerEnabled { enabled, responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.set_srp_server_enabled(enabled)
+                        .err_into::<Error>()
+                        .and_then(|()| ready(responder.unwrap().send().map_err(Error::from)))
+                        .await
+                        .context("error in set_srp_server_enabled request")?;
+                }
+                DeviceTestRequest::SetSrpServerLeaseConfig {
+                    min_lease_secs,
+                    max_lease_secs,
+                    min_key_lease_secs,
+                    max_key_lease_secs,
+                    responder,
+                } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    let result = self
+                        .set_srp_server_lease_config(DeviceTestSetSrpServerLeaseConfigRequest {
+                            min_lease_secs,
+                            max_lease_secs,
+                            min_key_lease_secs,
+                            max_key_lease_secs,
+                        })
+                        .await;
+                    responder
+                        .unwrap()
+                        .send(result.map_err(ZxStatus::into_raw))
+                        .context("error in set_srp_server_lease_config request")?;
+                }
+                DeviceTestRequest::SetSrpClientAutoStartMode { enabled, responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.set_srp_client_auto_start_mode(enabled)
+                        .err_into::<Error>()
+                        .and_then(|()| ready(responder.unwrap().send().map_err(Error::from)))
+                        .await
+                        .context("error in set_srp_client_auto_start_mode request")?;
+                }
+                DeviceTestRequest::StopSrpClient { responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.stop_srp_client()
+                        .err_into::<Error>()
+                        .and_then(|()| ready(responder.unwrap().send().map_err(Error::from)))
+                        .await
+                        .context("error in stop_srp_client request")?;
+                }
+                DeviceTestRequest::SetSrpClientLeaseConfig { payload, responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.set_srp_client_lease_config(payload)
+                        .err_into::<Error>()
+                        .and_then(|()| ready(responder.unwrap().send().map_err(Error::from)))
+                        .await
+                        .context("error in set_srp_client_lease_config request")?;
+                }
+                DeviceTestRequest::SetSrpClientHost { name, addresses, responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    let result = self.set_srp_client_host(name, addresses).await;
+                    responder
+                        .unwrap()
+                        .send(result.map_err(ZxStatus::into_raw))
+                        .context("error in set_srp_client_host request")?;
+                }
+                DeviceTestRequest::AddSrpClientService { payload, responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    let result = self.add_srp_client_service(payload).await;
+                    responder
+                        .unwrap()
+                        .send(result.map_err(ZxStatus::into_raw))
+                        .context("error in add_srp_client_service request")?;
+                }
+                DeviceTestRequest::RemoveSrpClientService {
+                    instance_name,
+                    service_name,
+                    responder,
+                } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    let result = self.remove_srp_client_service(instance_name, service_name).await;
+                    responder
+                        .unwrap()
+                        .send(result.map_err(ZxStatus::into_raw))
+                        .context("error in remove_srp_client_service request")?;
+                }
+                DeviceTestRequest::ClearSrpClientService {
+                    instance_name,
+                    service_name,
+                    responder,
+                } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    let result = self.clear_srp_client_service(instance_name, service_name).await;
+                    responder
+                        .unwrap()
+                        .send(result.map_err(ZxStatus::into_raw))
+                        .context("error in clear_srp_client_service request")?;
+                }
+                DeviceTestRequest::RemoveSrpClientHostAndServices {
+                    remove_key_lease,
+                    responder,
+                } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    let result = self.remove_srp_client_host_and_services(remove_key_lease).await;
+                    responder
+                        .unwrap()
+                        .send(result.map_err(ZxStatus::into_raw))
+                        .context("error in remove_srp_client_host_and_services request")?;
+                }
+                DeviceTestRequest::ClearSrpClientHostAndServices { responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.clear_srp_client_host_and_services()
+                        .err_into::<Error>()
+                        .and_then(|()| ready(responder.unwrap().send().map_err(Error::from)))
+                        .await
+                        .context("error in clear_srp_client_host_and_services request")?;
+                }
+                DeviceTestRequest::GetSrpClientState { responder } => {
+                    let responder = ResponderNoShutdown::wrap(responder);
+                    self.get_srp_client_state()
+                        .err_into::<Error>()
+                        .and_then(|state| {
+                            ready(responder.unwrap().send(&state).map_err(Error::from))
+                        })
+                        .await
+                        .context("error in get_srp_client_state request")?;
                 }
             }
             Result::<(), Error>::Ok(())

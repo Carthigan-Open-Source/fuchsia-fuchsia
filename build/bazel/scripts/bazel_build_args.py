@@ -633,7 +633,7 @@ def expand_args_from_disk(
 
             if os.path.isfile(abs_path):
                 try:
-                    with open(abs_path, "r") as f:
+                    with open(abs_path) as f:
                         envs = [line.strip() for line in f if line.strip()]
                         env_list.extend(envs)
                 except Exception as e:
@@ -665,7 +665,7 @@ def expand_args_from_disk(
                     is_multiline = _is_multiline_response_file(
                         normalized_path, is_rust_action
                     )
-                    with open(abs_path, "r") as f:
+                    with open(abs_path) as f:
                         nested_args = []
                         for raw_line in f:
                             if is_multiline:

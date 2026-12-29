@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Demonstrates direct FIDL protocol communication via Fuchsia Controller
+# (fuchsia.buildinfo.Provider) on any standard target or emulator.
+python_mobly_test(
+    name = "fidl_hello_world_test",
+    environments = [
+        # Only enable for AEMU-x64 as host-tests aren't supported on QEMU-arm64.
+        "//build/testing/environments:aemu_env",
+    ],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "fidl_hello_world_test.py",
+)

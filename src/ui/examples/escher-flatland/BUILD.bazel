@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//src/lib/vulkan/build:vulkan_targets.bzl", "vulkan_executable")
+
+package(default_applicable_licenses = ["//:license"])
+
+vulkan_executable(
+    name = "escher-flatland-bin",
+    srcs = ["main.cc"],
+    # TODO(https://fxbug.dev/570694755): In GN, -Wno-extra-semi is inherited
+    # via transitive public_configs from //src/ui/lib/escher:vk_mem_alloc
+    # (needed when including escher_flatland.h).
+    copts = ["-Wno-extra-semi"],
+    # Uses unguarded Fuchsia/Zircon headers and Fuchsia-only
+    # //src/ui/lib/escher/escher_flatland.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/ui/lib/escher",
+        "//src/ui/lib/escher/escher_flatland",
+        "//zircon/system/ulib/trace-provider",
+    ],
+)
+
+fx_packaged_binary(
+    name = "escher-flatland-bin_packaged",
+    binary = ":escher-flatland-bin",
+    binary_name = "escher_flatland",
+)
+
+fx_component_manifest(
+    name = "escher-flatland_manifest",
+    component_name = "escher-flatland",
+    includes = [
+        "//src/ui/lib/escher/escher_flatland:meta/escher_flatland.shard",
+    ],
+    manifest = "meta/escher-flatland.cml",
+)
+
+fx_component(
+    name = "escher-flatland_component",
+    compiled_manifest = ":escher-flatland_manifest",
+    deps = [":escher-flatland-bin_packaged"],
+)
+
+fx_package(
+    name = "escher-flatland",
+    components = [":escher-flatland_component"],
+)

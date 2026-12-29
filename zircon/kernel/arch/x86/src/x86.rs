@@ -310,7 +310,7 @@ pub fn mds_buff_overwrite() {
     ffi::mds_buff_overwrite();
 }
 
-/// Returns the user `fs_base` of `thread` (`thread->arch().fs_base`).
+/// Returns the user `fs_base` of `thread` (`ArchThread::fs_base`).
 ///
 /// # Safety
 ///
@@ -325,7 +325,7 @@ pub unsafe fn x86_thread_fs_base(thread: *const Thread) -> usize {
 }
 
 /// Returns the buffer that holds the saved extended register state of `thread`
-/// (`thread->arch().extended_register_buffer`).
+/// (`ArchThread::extended_register_buffer`).
 ///
 /// # Safety
 ///
@@ -666,9 +666,9 @@ pub unsafe fn x86_write_gs_offset64<const OFFSET: usize>(val: u64) {
 pub unsafe fn x86_read_gs_offset32<const OFFSET: usize>() -> u32 {
     let ret: u32;
     // SAFETY: Caller guarantees `%gs:[OFFSET]` is a valid 32-bit per-CPU field. The load only
-    // reads memory (`pure, readonly`), matching C++ `x86.h` so it is ordered against memory
-    // writes (`x86_write_gs_offset*`, `wrmsr`, context switches) without acting as a write
-    // barrier or inhibiting CSE across read-only stretches.
+    // reads memory (`pure, readonly`), so it is ordered against memory writes
+    // (`x86_write_gs_offset*`, `wrmsr`, context switches) without acting as a write barrier or
+    // inhibiting CSE across read-only stretches.
     unsafe {
         core::arch::asm!(
             "mov {:e}, gs:[{offset}]",

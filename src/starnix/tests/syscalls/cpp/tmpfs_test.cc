@@ -11,6 +11,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <fbl/unique_fd.h>
@@ -64,6 +65,20 @@ TEST(TmpfsTest, CasefoldDisabledByDefault) {
   ASSERT_THAT(mkdir(dir_path.c_str(), 0777), SyscallSucceeds());
 
   EXPECT_THAT(test_helper::SetCasefold(dir_path, true), SyscallResultIsErrno(EOPNOTSUPP));
+}
+
+// tmpfs rejects invalid `casefold=` values with EINVAL on both Linux and Starnix (whereas upstream
+// Linux tmpfs accepts encoding values such as `casefold=utf8-12.1.0`).
+TEST(TmpfsTest, CasefoldRejectsInvalidValue) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin())
+      << "need CAP_SYS_ADMIN to mount tmpfs with casefold";
+
+  test_helper::ScopedTempDir temp_dir;
+  for (const char* opt : {"casefold=0", "casefold=1", "casefold=invalid"}) {
+    EXPECT_THAT(test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, opt),
+                SyscallResultIsErrno(EINVAL))
+        << "option: " << opt;
+  }
 }
 
 TEST(TmpfsTest, DefaultUidAndGidUseCallerFsCred) {
@@ -250,6 +265,39 @@ TEST(TmpfsTest, SizeMountOptionValidation) {
   }
 }
 
+// Linux tmpfs `uid=` and `gid=` mount options accept a single leading `'+'` and reject double
+// `'+'` or negative values with EINVAL.
+TEST(TmpfsTest, UidAndGidAcceptLeadingPlus) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin()) << "need CAP_SYS_ADMIN to mount tmpfs";
+
+  test_helper::ScopedTempDir temp_dir;
+
+  struct ValidCase {
+    const char* options;
+    uid_t expected_uid;
+    gid_t expected_gid;
+  };
+  constexpr ValidCase kValidCases[] = {
+      {.options = "uid=+0,gid=+0", .expected_uid = 0, .expected_gid = 0},
+      {.options = "uid=+1082,gid=+1083", .expected_uid = 1082, .expected_gid = 1083},
+  };
+  for (const auto& test_case : kValidCases) {
+    auto mount_result =
+        test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, test_case.options);
+    ASSERT_THAT(mount_result, SyscallResultIsOk()) << "options: " << test_case.options;
+    struct stat stat_buf = {};
+    ASSERT_THAT(stat(temp_dir.path().c_str(), &stat_buf), SyscallSucceeds());
+    EXPECT_EQ(stat_buf.st_uid, test_case.expected_uid) << "options: " << test_case.options;
+    EXPECT_EQ(stat_buf.st_gid, test_case.expected_gid) << "options: " << test_case.options;
+  }
+
+  for (const char* invalid : {"uid=++0", "gid=++0", "uid=-1", "gid=-1"}) {
+    EXPECT_THAT(test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, invalid),
+                SyscallResultIsErrno(EINVAL))
+        << "option: " << invalid;
+  }
+}
+
 TEST(TmpfsTest, OpenTmpfileInRemovedDirSucceedsAndLinksIntoLiveDir) {
   if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
     GTEST_SKIP() << "need CAP_SYS_ADMIN to mount tmpfs";
@@ -278,6 +326,87 @@ TEST(TmpfsTest, OpenTmpfileInRemovedDirSucceedsAndLinksIntoLiveDir) {
   const std::string proc_fd_path = fxl::StringPrintf("/proc/self/fd/%d", tmpfile_fd.get());
   EXPECT_THAT(linkat(AT_FDCWD, proc_fd_path.c_str(), live_fd.get(), "live_link", AT_SYMLINK_FOLLOW),
               SyscallSucceeds());
+}
+
+void ExpectFdLinkCount(int fd, uint32_t expected) {
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, expected);
+
+  struct statx stx = {};
+  ASSERT_THAT(syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_NLINK, &stx), SyscallSucceeds());
+  EXPECT_NE(stx.stx_mask & STATX_NLINK, 0u);
+  EXPECT_EQ(stx.stx_nlink, expected);
+}
+
+TEST(TmpfsTest, TmpfileLinkCount) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin()) << "need CAP_SYS_ADMIN to mount tmpfs";
+
+  test_helper::ScopedTempDir temp_dir;
+  auto mount_result = test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, nullptr);
+  ASSERT_THAT(mount_result, SyscallResultIsOk());
+
+  fbl::unique_fd tmpfile_fd(open(temp_dir.path().c_str(), O_TMPFILE | O_RDWR, 0600));
+  ASSERT_THAT(tmpfile_fd.get(), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 0u));
+
+  const std::string proc_fd_path = fxl::StringPrintf("/proc/self/fd/%d", tmpfile_fd.get());
+  const std::string link1 = temp_dir.path() + "/link1";
+  const std::string link2 = temp_dir.path() + "/link2";
+
+  ASSERT_THAT(linkat(AT_FDCWD, proc_fd_path.c_str(), AT_FDCWD, link1.c_str(), AT_SYMLINK_FOLLOW),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 1u));
+
+  ASSERT_THAT(linkat(AT_FDCWD, proc_fd_path.c_str(), AT_FDCWD, link2.c_str(), AT_SYMLINK_FOLLOW),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 2u));
+
+  ASSERT_THAT(unlink(link1.c_str()), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 1u));
+
+  ASSERT_THAT(unlink(link2.c_str()), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 0u));
+}
+
+TEST(TmpfsTest, TmpfileLinkCountWithEmptyPath) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_SYS_ADMIN, CAP_DAC_READ_SEARCH}))
+      << "need CAP_SYS_ADMIN and CAP_DAC_READ_SEARCH";
+
+  test_helper::ScopedTempDir temp_dir;
+  auto mount_result = test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, nullptr);
+  ASSERT_THAT(mount_result, SyscallResultIsOk());
+
+  fbl::unique_fd tmpfile_fd(open(temp_dir.path().c_str(), O_TMPFILE | O_RDWR, 0600));
+  ASSERT_THAT(tmpfile_fd.get(), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 0u));
+
+  const std::string link_path = temp_dir.path() + "/empty_path_link";
+  ASSERT_THAT(linkat(tmpfile_fd.get(), "", AT_FDCWD, link_path.c_str(), AT_EMPTY_PATH),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 1u));
+
+  ASSERT_THAT(unlink(link_path.c_str()), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 0u));
+}
+
+TEST(TmpfsTest, TmpfileExclLinkCount) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin()) << "need CAP_SYS_ADMIN to mount tmpfs";
+
+  test_helper::ScopedTempDir temp_dir;
+  auto mount_result = test_helper::ScopedMount::Mount("none", temp_dir.path(), "tmpfs", 0, nullptr);
+  ASSERT_THAT(mount_result, SyscallResultIsOk());
+
+  fbl::unique_fd tmpfile_fd(open(temp_dir.path().c_str(), O_TMPFILE | O_EXCL | O_RDWR, 0600));
+  ASSERT_THAT(tmpfile_fd.get(), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 0u));
+
+  const std::string proc_fd_path = fxl::StringPrintf("/proc/self/fd/%d", tmpfile_fd.get());
+  const std::string link_path = temp_dir.path() + "/cannot_link";
+  EXPECT_THAT(
+      linkat(AT_FDCWD, proc_fd_path.c_str(), AT_FDCWD, link_path.c_str(), AT_SYMLINK_FOLLOW),
+      SyscallFailsWithErrno(ENOENT));
+  ASSERT_NO_FATAL_FAILURE(ExpectFdLinkCount(tmpfile_fd.get(), 0u));
 }
 
 }  // namespace

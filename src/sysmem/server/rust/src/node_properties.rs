@@ -10,13 +10,15 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use fidl_fuchsia_sysmem2 as fsysmem2;
 
 use crate::arena::{Arena, ArenaId};
 use crate::koid_util::get_handle_koids;
 use crate::node::NodeState;
+use crate::node::orphaned::OrphanedNode;
+use crate::oplock::{MAX_SPECULATIVE_OPLOCKS_PER_NODE, WeakOplockState};
 
 /// Maximum number of `AttachNodeTracking` lifetime server-end eventpairs permitted per node.
 pub const MAX_LIFETIME_SERVER_ENDS: usize = 256;
@@ -114,6 +116,33 @@ pub enum AllocationResult {
     Err(fsysmem2::Error),
 }
 
+/// Lazily allocated per-node oplock tracking state so non-oplock nodes do not pay inline storage
+/// inside `NodeTree`'s arena, using fixed-capacity arrays (bounded by
+/// [`MAX_SPECULATIVE_OPLOCKS_PER_NODE`]) to keep everything in a single `Box` allocation.
+struct NodeOplockState {
+    /// Speculative constraints oplocks attached to this node or an ancestor token. Propagated to
+    /// children created via `NodeTree::new_child`. Unused trailing slots hold dangling `Weak::new`.
+    speculative_oplocks: [WeakOplockState; MAX_SPECULATIVE_OPLOCKS_PER_NODE],
+    /// Oplock IDs for which `opt_in_to_constraints_oplock()` succeeded (an active speculative
+    /// oplock accepted this node's revocation eventpair handle).
+    oplock_opted_in_ids: [u64; MAX_SPECULATIVE_OPLOCKS_PER_NODE],
+    speculative_len: u8,
+    opted_in_len: u8,
+}
+
+const _: () = assert!(MAX_SPECULATIVE_OPLOCKS_PER_NODE <= u8::MAX as usize);
+
+impl Default for NodeOplockState {
+    fn default() -> Self {
+        Self {
+            speculative_oplocks: std::array::from_fn(|_| Weak::new()),
+            oplock_opted_in_ids: [0; MAX_SPECULATIVE_OPLOCKS_PER_NODE],
+            speculative_len: 0,
+            opted_in_len: 0,
+        }
+    }
+}
+
 /// Properties that outlive individual protocol-serving `NodeState`s as a node transmutes from
 /// `Token` -> `Collection` -> `Orphaned`.
 pub struct NodeProperties {
@@ -146,7 +175,7 @@ pub struct NodeProperties {
     is_weak_ok_from_parent: bool,
 
     /// Constraints stored in V2 representation (whether supplied via V1 or V2 `SetConstraints`).
-    buffer_collection_constraints: Option<fsysmem2::BufferCollectionConstraints>,
+    buffer_collection_constraints: Option<Rc<fsysmem2::BufferCollectionConstraints>>,
     /// Settings copied from the collection owning `SetConstraintsRequest.must_match_vmo` at
     /// `SetConstraints` time (the VMO handle itself is dropped immediately).
     must_match_settings: Option<fsysmem2::SingleBufferSettings>,
@@ -172,6 +201,9 @@ pub struct NodeProperties {
     /// lazily on first `GetNodeRef` to avoid allocating a kernel event and koid syscall for nodes
     /// that never vend a reference.
     node_ref: Option<(zx::Event, zx::Koid)>,
+
+    /// Lazily allocated speculative oplock attachments and opt-in IDs for this node.
+    oplock_state: Option<Box<NodeOplockState>>,
 
     /// INVARIANT: Declared LAST so Rust (which drops struct fields in forward declaration order)
     /// drops `lifetime_server_ends` LAST - after `node_state` and all other fields - signaling
@@ -200,7 +232,64 @@ impl NodeProperties {
             logical_node_type: LogicalNodeType::Invalid,
             which_child: None,
             node_ref: None,
+            oplock_state: None,
             lifetime_server_ends: Vec::new(),
+        }
+    }
+
+    pub fn children(&self) -> &[NodeId] {
+        &self.children
+    }
+
+    pub fn add_speculative_oplock(&mut self, oplock: WeakOplockState) {
+        let state = self.oplock_state.get_or_insert_default();
+        let len = state.speculative_len as usize;
+        assert!(len < MAX_SPECULATIVE_OPLOCKS_PER_NODE);
+        state.speculative_oplocks[len] = oplock;
+        state.speculative_len += 1;
+    }
+
+    pub fn clear_speculative_oplocks(&mut self) {
+        if let Some(state) = self.oplock_state.as_mut() {
+            if state.opted_in_len == 0 {
+                self.oplock_state = None;
+            } else {
+                for slot in &mut state.speculative_oplocks[..state.speculative_len as usize] {
+                    *slot = Weak::new();
+                }
+                state.speculative_len = 0;
+            }
+        }
+    }
+
+    pub fn speculative_oplocks(&self) -> &[WeakOplockState] {
+        self.oplock_state
+            .as_deref()
+            .map_or(&[], |s| &s.speculative_oplocks[..s.speculative_len as usize])
+    }
+
+    pub fn oplock_opted_in_for(&self, oplock_id: u64) -> bool {
+        self.oplock_state
+            .as_deref()
+            .is_some_and(|s| s.oplock_opted_in_ids[..s.opted_in_len as usize].contains(&oplock_id))
+    }
+
+    pub fn has_any_oplock_opt_in(&self) -> bool {
+        self.oplock_state.as_deref().is_some_and(|s| s.opted_in_len != 0)
+    }
+
+    pub fn add_oplock_opt_in_ids(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let state = self.oplock_state.get_or_insert_default();
+        for &id in ids {
+            let len = state.opted_in_len as usize;
+            if !state.oplock_opted_in_ids[..len].contains(&id) {
+                assert!(len < MAX_SPECULATIVE_OPLOCKS_PER_NODE);
+                state.oplock_opted_in_ids[len] = id;
+                state.opted_in_len += 1;
+            }
         }
     }
 
@@ -238,6 +327,12 @@ impl NodeProperties {
     }
 
     pub fn buffer_collection_constraints(&self) -> Option<&fsysmem2::BufferCollectionConstraints> {
+        self.buffer_collection_constraints.as_deref()
+    }
+
+    pub fn buffer_collection_constraints_rc(
+        &self,
+    ) -> Option<&Rc<fsysmem2::BufferCollectionConstraints>> {
         self.buffer_collection_constraints.as_ref()
     }
 
@@ -246,7 +341,7 @@ impl NodeProperties {
         constraints: fsysmem2::BufferCollectionConstraints,
     ) {
         debug_assert!(self.buffer_collection_constraints.is_none());
-        self.buffer_collection_constraints = Some(constraints);
+        self.buffer_collection_constraints = Some(Rc::new(constraints));
     }
 
     pub fn must_match_settings(&self) -> Option<&fsysmem2::SingleBufferSettings> {
@@ -405,21 +500,33 @@ impl NodeTree {
     }
 
     /// Creates a new child [`NodeProperties`] linked under `parent_id`, inheriting debug info,
-    /// rights attenuation mask, weak status, and `is_weak_ok_for_child_nodes_also`.
+    /// rights attenuation mask, weak status, `is_weak_ok_for_child_nodes_also`, and
+    /// `speculative_oplocks`.
     pub fn new_child(&mut self, parent_id: NodeId) -> NodeId {
-        let (debug_info, rights_mask, is_weak, weak_ok_for_children, weak_ok) = {
+        let (debug_info, rights_mask, is_weak, weak_ok_for_children, weak_ok, child_oplock_state) = {
             let parent = self.arena.get(parent_id).expect("parent_id must exist");
+            let inherited = parent.speculative_oplocks();
+            let child_oplock_state = (!inherited.is_empty()).then(|| {
+                let mut state = NodeOplockState::default();
+                for (dst, src) in state.speculative_oplocks.iter_mut().zip(inherited) {
+                    *dst = src.clone();
+                }
+                state.speculative_len = inherited.len() as u8;
+                Box::new(state)
+            });
             (
                 parent.client_debug_info.clone(),
                 parent.rights_attenuation_mask,
                 parent.is_weak,
                 parent.is_weak_ok_for_child_nodes_also,
                 parent.is_weak_ok,
+                child_oplock_state,
             )
         };
 
         let mut child = NodeProperties::new(debug_info);
         child.parent = Some(parent_id);
+        child.oplock_state = child_oplock_state;
         // Start from the parent's accumulated mask; callers further attenuate via `&= mask`
         // unless `mask == zx::Rights::SAME_RIGHTS.bits()` (`0x8000_0000`, a sentinel bit that
         // must not be ANDed into the mask or it would clear all real rights).
@@ -441,6 +548,28 @@ impl NodeTree {
             child.is_weak_ok_from_parent = true;
         }
 
+        let child_id = self.arena.insert(child);
+        self.arena.get_mut(parent_id).expect("parent_id must exist").children.push(child_id);
+        child_id
+    }
+
+    /// Inserts an already-weak, `Orphaned`, properly typed child under `parent_id` in one step
+    /// (used when splicing a cached constraints subtree), avoiding needless clones of the parent's
+    /// `client_debug_info` and `speculative_oplocks`.
+    pub fn new_weak_orphaned_child(
+        &mut self,
+        parent_id: NodeId,
+        logical_node_type: LogicalNodeType,
+        debug_info: ClientDebugInfo,
+        constraints: Option<Rc<fsysmem2::BufferCollectionConstraints>>,
+    ) -> NodeId {
+        let mut child = NodeProperties::new(debug_info);
+        child.parent = Some(parent_id);
+        child.error_propagation_mode = ErrorPropagationMode::Propagate;
+        child.is_weak = true;
+        child.logical_node_type = logical_node_type;
+        child.node_state = NodeState::Orphaned(OrphanedNode);
+        child.buffer_collection_constraints = constraints;
         let child_id = self.arena.insert(child);
         self.arena.get_mut(parent_id).expect("parent_id must exist").children.push(child_id);
         child_id

@@ -362,13 +362,15 @@ pub(crate) fn rcu_call(callback: impl FnOnce() + Send + Sync + 'static) {
     }
 
     // Synchronization point [G] (see design.md)
+    // Uses `SeqCst` ordering via `AtomicStack::push_front` so it participates in the `SeqCst`
+    // total order with the `advancer_thread_state` swap below and `rcu_advancer_wait_for_work`.
     RCU_CONTROL_BLOCK.callback_chain.push_front(RcuCallback::new(callback));
 
     // Wake the rcu advancer thread if it is sleeping on the futex.
     let thread_state = &RCU_CONTROL_BLOCK.advancer_thread_state;
 
-    // This write is required to be SeqCst to ensure total ordering with additions to the
-    // callback_chain. See the comment in rcu_advancer_wait_for_work for details.
+    // This swap is `SeqCst` so it participates in the `SeqCst` total order with `push_front`
+    // above and `rcu_advancer_wait_for_work`. See `rcu_advancer_wait_for_work` for details.
     if thread_state.swap(ADVANCER_THREAD_ACTIVE, Ordering::SeqCst) == ADVANCER_THREAD_SLEEPING {
         thread_state.wake(1);
     }
@@ -498,6 +500,11 @@ pub fn rcu_synchronize() {
 
 /// Check if there is any work waiting to be processed by the RCU advancer.
 fn has_pending_work() -> bool {
+    // Check `callback_chain` (SeqCst) before locking `waiting_callbacks`: callbacks only move
+    // from `callback_chain` to `waiting_callbacks` while holding `waiting_callbacks`'s mutex, so
+    // a callback drained by a concurrent `rcu_run_callbacks()` between the two checks will either
+    // still be in `waiting_callbacks` once we acquire the mutex or have already been invoked
+    // before the mutex was released.
     !RCU_CONTROL_BLOCK.callback_chain.is_empty()
         || !RCU_CONTROL_BLOCK.waiting_callbacks.lock().is_empty()
 }
@@ -506,14 +513,23 @@ fn has_pending_work() -> bool {
 pub fn rcu_advancer_wait_for_work() {
     let thread_state = &RCU_CONTROL_BLOCK.advancer_thread_state;
     while !has_pending_work() {
-        // This needs to be SeqCst to make the has_pending_work() call synchronize properly, as
-        // with the write in rcu_call. Without a SeqCst, it's possible that a waker sees our write,
-        // and thus doesn't wake us, and simultaneously, we don't see the pending work, and thus go
-        // to sleep, causing a lost wakeup.
+        // This store, `callback_chain.is_empty()` in `has_pending_work()`, and both
+        // `callback_chain.push_front()` and `thread_state.swap()` in `rcu_call()` all use
+        // `SeqCst` ordering to prevent a store-buffering lost wakeup. Without a shared `SeqCst`
+        // total order across both variables, a concurrent `rcu_call()` could fail to observe
+        // `ADVANCER_THREAD_SLEEPING` (observing `ADVANCER_THREAD_ACTIVE` and skipping `wake(1)`),
+        // while we simultaneously fail to observe the pushed callback and go to sleep.
         //
-        // With the SeqCst total ordering, we're guaranteed that either a thread scheduling
-        // callbacks doesn't observe our write, and thus tries to wake us, or that we observe the
-        // added callback, and thus don't sleep.
+        // With `SeqCst` on all four operations, either:
+        // - `rcu_call()`'s swap is ordered after this store, so `rcu_call()` (or an intervening
+        //   waker) observes `ADVANCER_THREAD_SLEEPING`, transitions `thread_state` to
+        //   `ADVANCER_THREAD_ACTIVE`, and wakes the futex (or causes `wait()` below to return
+        //   immediately with `ZX_ERR_BAD_STATE`); or
+        // - `has_pending_work()` below is ordered after `push_front()`, so either we observe the
+        //   queued callback (in `callback_chain`, or in `waiting_callbacks` if a concurrent
+        //   `rcu_run_callbacks()` drained it and left it waiting) and break out without sleeping,
+        //   or that concurrent `rcu_run_callbacks()` already invoked it before releasing the
+        //   `waiting_callbacks` mutex.
         thread_state.store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
 
         // Double-check after storing SLEEPING to prevent race with rcu_call, rcu_synchronize, or
@@ -854,31 +870,31 @@ mod tests {
         RCU_CONTROL_BLOCK.advancer_thread_state.store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
     }
 
+    struct AdvancerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for AdvancerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            rcu_advancer_wake();
+            RCU_CONTROL_BLOCK.advancer_thread_state.wake(1);
+            if let Some(handle) = self.handle.take() {
+                let result = handle.join();
+                if !std::thread::panicking() {
+                    result.unwrap();
+                }
+            }
+            while rcu_run_callbacks() {}
+            RCU_CONTROL_BLOCK
+                .advancer_thread_state
+                .store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn test_rcu_run_callbacks_preserves_sleeping_advancer_state() {
-        struct AdvancerGuard {
-            stop: Arc<AtomicBool>,
-            handle: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl Drop for AdvancerGuard {
-            fn drop(&mut self) {
-                self.stop.store(true, Ordering::Release);
-                rcu_advancer_wake();
-                RCU_CONTROL_BLOCK.advancer_thread_state.wake(1);
-                if let Some(handle) = self.handle.take() {
-                    let result = handle.join();
-                    if !std::thread::panicking() {
-                        result.unwrap();
-                    }
-                }
-                while rcu_run_callbacks() {}
-                RCU_CONTROL_BLOCK
-                    .advancer_thread_state
-                    .store(ADVANCER_THREAD_SLEEPING, Ordering::SeqCst);
-            }
-        }
-
         let _lock = TEST_MUTEX.lock().unwrap();
         while rcu_run_callbacks() {}
 
@@ -920,6 +936,57 @@ mod tests {
 
         // `rcu_synchronize()` must still wake the sleeping advancer and complete cleanly.
         rcu_synchronize();
+
+        drop(advancer_guard);
+    }
+
+    #[test]
+    fn test_rcu_advancer_repeated_sleep_wake_handshake() {
+        let _lock = TEST_MUTEX.lock().unwrap();
+        while rcu_run_callbacks() {}
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+
+        RCU_CONTROL_BLOCK.advancer_thread_state.store(ADVANCER_THREAD_ACTIVE, Ordering::SeqCst);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Acquire) {
+                rcu_advancer_wait_for_work();
+                while rcu_run_callbacks() {}
+            }
+            while rcu_run_callbacks() {}
+        });
+        let advancer_guard = AdvancerGuard { stop, handle: Some(handle) };
+
+        // Repeatedly exercise both waking a sleeping advancer (even iterations) and racing
+        // `rcu_call()` against the advancer transitioning from ACTIVE to SLEEPING (odd
+        // iterations).
+        const ITERATIONS: usize = 200;
+        for iteration in 0..ITERATIONS {
+            if iteration % 2 == 0 {
+                let start = std::time::Instant::now();
+                while RCU_CONTROL_BLOCK.advancer_thread_state.load(Ordering::SeqCst)
+                    != ADVANCER_THREAD_SLEEPING
+                {
+                    assert!(
+                        start.elapsed() < std::time::Duration::from_secs(5),
+                        "Timed out waiting for advancer thread to enter sleeping state on iteration {iteration}"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+
+            let done = Arc::new(fuchsia_sync::Completion::new());
+            let done_clone = Arc::clone(&done);
+            rcu_call(move || {
+                done_clone.signal();
+            });
+            assert!(
+                done.wait_for(std::time::Duration::from_secs(5)),
+                "Timed out waiting for RCU callback on iteration {iteration}; possible lost wakeup"
+            );
+        }
 
         drop(advancer_guard);
     }

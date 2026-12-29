@@ -54,7 +54,6 @@ fx_component_manifest(
 rustc_library(
     name = "fastrpc",
     srcs = [
-        "dma_heap.rs",
         "fastrpc.rs",
         "lib.rs",
     ],
@@ -69,6 +68,7 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-component",
         "//src/starnix/kernel/core",
+        "//src/starnix/kernel/dma_heap",
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",
@@ -93,6 +93,8 @@ rustc_test(
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
     ],
 )
 

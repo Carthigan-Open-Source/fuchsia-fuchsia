@@ -143,13 +143,6 @@ class PageRoundedSize {
 
   explicit constexpr PageRoundedSize(size_t rounded_size) : rounded_size_(rounded_size) {}
 
-  // TODO(https://fxbug.dev/510381428): math_extras.h in libc doesn't provide a mul_overflow.
-  // We should replace this once llvm-libc provides it.
-  template <typename T>
-  static constexpr bool mul_overflow(T a, T b, T& res) {
-    return __builtin_mul_overflow(a, b, &res);
-  }
-
   size_t rounded_size_ = 0;
 };
 

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::format_err;
-use bt_avctp::Error as AvctpError;
+use bt_avctp::{AvcCommandType, Error as AvctpError};
 use fidl_fuchsia_bluetooth_avrcp as fidl_avrcp;
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 
 use crate::packets::{Error as PacketError, *};
-use crate::peer::{AVCTPConnectionType, BrowsablePlayer, RemotePeerHandle};
+use crate::peer::{AVCTPConnectionType, BackoffBehavior, BrowsablePlayer, RemotePeerHandle};
 use crate::types::PeerError as Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,10 +170,15 @@ impl From<Error> for fidl_avrcp::BrowseControllerError {
         match e {
             Error::PacketError(_) => fidl_avrcp::BrowseControllerError::PacketEncoding,
             Error::AvctpError(AvctpError::Timeout) => fidl_avrcp::BrowseControllerError::TimedOut,
+            Error::AvctpError(
+                AvctpError::PeerDisconnected | AvctpError::PeerWrite(zx::Status::PEER_CLOSED),
+            ) => fidl_avrcp::BrowseControllerError::RemoteNotConnected,
             Error::AvctpError(_) => fidl_avrcp::BrowseControllerError::ProtocolError,
             Error::RemoteNotFound => fidl_avrcp::BrowseControllerError::RemoteNotConnected,
             Error::CommandNotSupported => fidl_avrcp::BrowseControllerError::CommandNotImplemented,
+            Error::CommandFailed => fidl_avrcp::BrowseControllerError::CommandRejected,
             Error::ConnectionFailure(_) => fidl_avrcp::BrowseControllerError::ConnectionError,
+            Error::UnexpectedResponse => fidl_avrcp::BrowseControllerError::CommandUnexpected,
             _ => fidl_avrcp::BrowseControllerError::UnknownFailure,
         }
     }
@@ -445,13 +450,15 @@ impl Controller {
     }
 
     /// Sends a raw vendor dependent AVC command on the control channel. Returns the response
-    /// from from the peer or an error. Used by the test controller and intended only for debugging.
+    /// from the peer or an error. Used by the test controller and intended only for debugging.
     pub async fn send_raw_vendor_command<'a>(
         &'a self,
+        command_type: AvcCommandType,
         pdu_id: u8,
         payload: &'a [u8],
     ) -> Result<Vec<u8>, Error> {
-        let command = RawVendorDependentPacket::new(PduId::try_from(pdu_id)?, payload);
+        let command =
+            RawVendorDependentPacket::new(command_type, PduId::try_from(pdu_id)?, payload);
         self.peer.send_vendor_dependent_command(&command).await
     }
 
@@ -498,14 +505,15 @@ impl Controller {
         lock.browsable_player.clone().ok_or(fidl_avrcp::BrowseControllerError::NoAvailablePlayers)
     }
 
-    /// Returns the currently set browsed player, or schedules a browse connection attempt and
-    /// returns `RemoteNotConnected` if the browse channel is disconnected.
+    /// Returns the currently set browsed player, or schedules a browse connection attempt
+    /// (respecting any active control reconnect back-off) and returns `RemoteNotConnected` if
+    /// the browse channel is disconnected.
     fn get_browsed_player_or_connect(
         &self,
     ) -> Result<BrowsablePlayer, fidl_avrcp::BrowseControllerError> {
         self.get_browsed_player().inspect_err(|e| {
             if *e == fidl_avrcp::BrowseControllerError::RemoteNotConnected {
-                self.peer.request_browse_connection();
+                self.peer.schedule_browse_connection(BackoffBehavior::Wait);
             }
         })
     }
@@ -715,9 +723,10 @@ pub mod tests {
 
     use assert_matches::assert_matches;
     use async_utils::PollExt;
-    use bt_avctp::{AvcPeer, AvctpCommandStream, AvctpPeer};
+    use bt_avctp::{AvcPacketType, AvcPeer, AvcResponseType, AvctpCommandStream, AvctpPeer};
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
+    use fidl_fuchsia_bluetooth::ErrorCode;
     use fidl_fuchsia_bluetooth_avrcp::AttributeRequestOption;
     use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
     use fuchsia_async as fasync;
@@ -1115,9 +1124,13 @@ pub mod tests {
         playing_time.extend(std::iter::repeat_n(0xE9, 32_768));
         push_attr(&mut payload, MediaAttributeId::PlayingTime, CharsetId::Iso8859_1, &playing_time);
 
-        let fragments = RawVendorDependentPacket::new(PduId::GetElementAttributes, &payload)
-            .encode_packets()
-            .expect("fragmentation should succeed");
+        let fragments = RawVendorDependentPacket::new(
+            AvcCommandType::Status,
+            PduId::GetElementAttributes,
+            &payload,
+        )
+        .encode_packets()
+        .expect("fragmentation should succeed");
         for (i, fragment) in fragments.iter().enumerate() {
             command
                 .send_response(bt_avctp::AvcResponseType::ImplementedStable, fragment)
@@ -1357,6 +1370,271 @@ pub mod tests {
                 .accept_with_transport(transport);
             let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
             assert!(peer.is_browse_connected());
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn browse_commands_respect_control_backoff_when_disconnected(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        #[derive(Copy, Clone)]
+        enum BrowseCmd {
+            GetFileSystemItems,
+            GetNowPlayingItems,
+            ChangeDirectory,
+            PlayItem,
+        }
+
+        async fn send_browse_cmd(
+            controller: &Controller,
+            cmd: BrowseCmd,
+        ) -> Result<(), fidl_avrcp::BrowseControllerError> {
+            match cmd {
+                BrowseCmd::GetFileSystemItems => controller
+                    .get_file_system_items(0, 5, AttributeRequestOption::GetAll(false))
+                    .await
+                    .map(|_| ()),
+                BrowseCmd::GetNowPlayingItems => controller
+                    .get_now_playing_items(0, 5, AttributeRequestOption::GetAll(true))
+                    .await
+                    .map(|_| ()),
+                BrowseCmd::ChangeDirectory => {
+                    controller.change_directory(Some(2)).await.map(|_| ())
+                }
+                BrowseCmd::PlayItem => {
+                    controller.play_item(1, Scope::MediaPlayerVirtualFilesystem).await
+                }
+            }
+        }
+
+        for cmd in [
+            BrowseCmd::GetFileSystemItems,
+            BrowseCmd::GetNowPlayingItems,
+            BrowseCmd::ChangeDirectory,
+            BrowseCmd::PlayItem,
+        ] {
+            let (profile_proxy, mut profile_server) = TestProfileServer::create_endpoints();
+            let peer = RemotePeerHandle::spawn_peer(
+                PeerId(0x2),
+                Arc::new(TargetDelegate::new()),
+                profile_proxy,
+            );
+            peer.set_target_descriptor(AvrcpService::Target {
+                features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+                psm: Psm::AVCTP,
+                protocol_version: AvrcpProtocolVersion(1, 6),
+            });
+
+            let controller = Controller::new(peer.clone());
+
+            // Fail one outbound control connect to enter the [0.5 s, 1 s] back-off window.
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(controller.get_play_status())),
+                Poll::Ready(Err(Error::RemoteNotFound))
+            );
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            {
+                let mut connect_fut = pin!(profile_server.expect_connect_request());
+                exec.run_until_stalled(&mut connect_fut)
+                    .expect("expected outgoing control connect request")
+                    .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+                    .reject(ErrorCode::Failed);
+            }
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            let failure_time = exec.now();
+
+            // Calling a browse command inside the minimum cooldown (499 ms < 500 ms) must not
+            // reset back-off, schedule an outbound control connect, or queue a browse attempt.
+            exec.set_fake_time(failure_time + zx::MonotonicDuration::from_millis(499));
+            let _ = exec.wake_expired_timers();
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(send_browse_cmd(&controller, cmd))),
+                Poll::Ready(Err(fidl_avrcp::BrowseControllerError::RemoteNotConnected))
+            );
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            {
+                let lock = peer.peer.read();
+                assert_eq!(lock.control_connect_backoff.consecutive_failures, 1);
+                assert!(lock.control_connect_backoff.remaining(exec.now()).is_some());
+                assert!(!lock.attempt_control_connection);
+                assert!(!lock.attempt_browse_connection);
+            }
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            {
+                let mut next_request_fut = pin!(profile_server.next());
+                exec.run_until_stalled(&mut next_request_fut)
+                    .expect_pending("browse command must stay suppressed during control back-off");
+            }
+
+            // Once the full 1 s back-off expires, the same browse command may schedule control
+            // followed by browse reconnection.
+            let after_cooldown = failure_time + zx::MonotonicDuration::from_seconds(1);
+            if exec.now() < after_cooldown {
+                exec.set_fake_time(after_cooldown);
+                let _ = exec.wake_expired_timers();
+            }
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(send_browse_cmd(&controller, cmd))),
+                Poll::Ready(Err(fidl_avrcp::BrowseControllerError::RemoteNotConnected))
+            );
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            let _control_remote = {
+                let mut connect_fut = pin!(profile_server.expect_connect_request());
+                exec.run_until_stalled(&mut connect_fut)
+                    .expect("expected outgoing control connect request after back-off")
+                    .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+                    .accept_with_transport(transport)
+            };
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(peer.is_control_connected());
+
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            let _browse_remote = {
+                let mut connect_fut = pin!(profile_server.expect_connect_request());
+                exec.run_until_stalled(&mut connect_fut)
+                    .expect("expected outgoing browse connect request after control connect")
+                    .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+                    .accept_with_transport(transport)
+            };
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(peer.is_browse_connected());
+        }
+    }
+
+    #[fuchsia::test]
+    fn peer_error_to_browse_controller_error() {
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::PacketError(
+                PacketError::InvalidMessage
+            )),
+            fidl_avrcp::BrowseControllerError::PacketEncoding
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(bt_avctp::Error::Timeout)),
+            fidl_avrcp::BrowseControllerError::TimedOut
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(
+                bt_avctp::Error::PeerDisconnected
+            )),
+            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(bt_avctp::Error::PeerWrite(
+                zx::Status::PEER_CLOSED
+            ))),
+            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(bt_avctp::Error::PeerWrite(
+                zx::Status::SHOULD_WAIT
+            ))),
+            fidl_avrcp::BrowseControllerError::ProtocolError
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::AvctpError(
+                bt_avctp::Error::InvalidHeader
+            )),
+            fidl_avrcp::BrowseControllerError::ProtocolError
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::RemoteNotFound),
+            fidl_avrcp::BrowseControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::CommandNotSupported),
+            fidl_avrcp::BrowseControllerError::CommandNotImplemented
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::CommandFailed),
+            fidl_avrcp::BrowseControllerError::CommandRejected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::ConnectionFailure(format_err!(
+                "connect failed"
+            ))),
+            fidl_avrcp::BrowseControllerError::ConnectionError
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::UnexpectedResponse),
+            fidl_avrcp::BrowseControllerError::CommandUnexpected
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::TargetBound),
+            fidl_avrcp::BrowseControllerError::UnknownFailure
+        );
+        assert_eq!(
+            fidl_avrcp::BrowseControllerError::from(Error::GenericError(format_err!("other"))),
+            fidl_avrcp::BrowseControllerError::UnknownFailure
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn test_send_raw_vendor_command(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let cases = [
+            (
+                AvcCommandType::Control,
+                AvcResponseType::Accepted,
+                PduId::SetAbsoluteVolume,
+                &[0x42u8][..],
+                &[0x42u8][..],
+            ),
+            (
+                AvcCommandType::Status,
+                AvcResponseType::ImplementedStable,
+                PduId::GetPlayStatus,
+                &[][..],
+                &[0x00, 0x01, 0x02, 0x03][..],
+            ),
+            (
+                AvcCommandType::Notify,
+                AvcResponseType::Interim,
+                PduId::RegisterNotification,
+                &[0x01, 0x00, 0x00, 0x00, 0x00][..],
+                &[0x01, 0x02][..],
+            ),
+        ];
+
+        for (command_type, response_type, pdu_id, payload, expected_response) in cases {
+            let raw_fut =
+                controller.send_raw_vendor_command(command_type, u8::from(&pdu_id), payload);
+            let mut raw_fut = pin!(raw_fut);
+            exec.run_until_stalled(&mut raw_fut).expect_pending("awaiting response");
+
+            let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert!(command.is_vendor_dependent());
+            assert_eq!(command.avc_header().packet_type(), AvcPacketType::Command(command_type));
+            let (received_pdu_id, received_body) =
+                decode_avc_vendor_command(&command).expect("valid vendor command");
+            assert_eq!(received_pdu_id, pdu_id);
+            assert_eq!(received_body, payload);
+
+            let resp_packet =
+                RawVendorDependentPacket::new(command_type, pdu_id, expected_response)
+                    .encode_packet()
+                    .expect("encode response");
+            command.send_response(response_type, &resp_packet[..]).expect("send response");
+
+            let result = exec.run_until_stalled(&mut raw_fut).expect("should be ready");
+            assert_matches!(result, Ok(response) if response == expected_response);
         }
     }
 }

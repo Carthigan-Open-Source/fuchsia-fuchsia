@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use ffx_component_tool_lib::ComponentSuiteTool;
+use ffx_component_tool_lib::ComponentCommand;
 
 #[fuchsia_async::run_singlethreaded]
 async fn main() {
-    fho::execute_tool!(ComponentSuiteTool).await
+    fho::execute_suite!(ComponentCommand).await
 }

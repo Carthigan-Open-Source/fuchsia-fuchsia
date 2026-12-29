@@ -13,8 +13,8 @@ vx_rust_library(
     crate_name = "vx_fidl_wire",
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = [
@@ -30,8 +30,8 @@ vx_rust_library(
     crate_root = "src/persist.rs",
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = ["//sdk/vx/vx_zx"],
@@ -52,8 +52,8 @@ vx_rust_library(
     crate_root = "src/walk/mod.rs",
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
+        "//build/vx:__subpackages__",
+        "//sdk/vx:clients",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = [

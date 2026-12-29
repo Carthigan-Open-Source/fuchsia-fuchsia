@@ -147,9 +147,12 @@ class DecoratorsTest(unittest.TestCase):
             def __repr__(self) -> str:
                 raise ValueError("repr failed")
 
+        def fn(_x: object):
+            pass
+
         obj = BrokenRepr()
         result = decorators._format_operation(
-            func=lambda x: None,
+            func=fn,
             args=(obj,),
             kwargs={},
         )

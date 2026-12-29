@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -28,9 +29,12 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/build"
 	"go.fuchsia.dev/fuchsia/tools/integration/testsharder"
 	"go.fuchsia.dev/fuchsia/tools/lib/clock"
+	"go.fuchsia.dev/fuchsia/tools/lib/color"
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
+	"go.fuchsia.dev/fuchsia/tools/lib/logger"
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
 	"go.fuchsia.dev/fuchsia/tools/lib/streams"
+	"go.fuchsia.dev/fuchsia/tools/lib/subprocess"
 	"go.fuchsia.dev/fuchsia/tools/testing/runtests"
 	"go.fuchsia.dev/fuchsia/tools/testing/tap"
 	"go.fuchsia.dev/fuchsia/tools/testing/testrunner/constants"
@@ -2019,4 +2023,333 @@ func TestRunTestOnceBareHostTestLifecycle(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunHealthCheckRunsUSBDiagBeforePowerCycle(t *testing.T) {
+	t.Setenv(botanistconstants.NodenameEnvKey, "device-nodename")
+	t.Setenv(constants.DMCPathEnvKey, "/path/to/dmc")
+
+	for _, tc := range []struct {
+		name           string
+		usbDiagErr     error
+		usbDiagTimeout time.Duration
+		hangUSBDiag    bool
+		wantLogSubstrs []string
+	}{
+		{
+			name: "logs stdout and stderr before set-power-state",
+			wantLogSubstrs: []string{
+				"dmc usb-diag stdout:\nusb diag stdout",
+				"dmc usb-diag stderr:\nusb diag stderr",
+			},
+		},
+		{
+			name:       "usb-diag error does not block set-power-state",
+			usbDiagErr: errors.New("usb-diag failed"),
+			wantLogSubstrs: []string{
+				"dmc usb-diag failed: usb-diag failed",
+			},
+		},
+		{
+			name:           "usb-diag timeout does not block set-power-state",
+			usbDiagTimeout: time.Millisecond,
+			hangUSBDiag:    true,
+			wantLogSubstrs: []string{
+				"dmc usb-diag failed:",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.usbDiagTimeout > 0 {
+				oldTimeout := dmcUsbDiagTimeout
+				dmcUsbDiagTimeout = tc.usbDiagTimeout
+				t.Cleanup(func() {
+					dmcUsbDiagTimeout = oldTimeout
+				})
+			}
+
+			runner := &fakeCmdRunner{
+				runErrs: []error{tc.usbDiagErr, nil},
+			}
+			runner.onRunCmd = func(ctx context.Context, cmd []string, opts subprocess.RunOptions) {
+				if len(cmd) > 1 && cmd[1] == "usb-diag" {
+					if opts.Stdout != nil {
+						_, _ = opts.Stdout.Write([]byte("usb diag stdout\n"))
+					}
+					if opts.Stderr != nil {
+						_, _ = opts.Stderr.Write([]byte("usb diag stderr\n"))
+					}
+					if tc.hangUSBDiag {
+						<-ctx.Done()
+					}
+				}
+			}
+			oldNewRunner := newRunner
+			t.Cleanup(func() {
+				newRunner = oldNewRunner
+			})
+			newRunner = func(string, []string) cmdRunner {
+				return runner
+			}
+
+			reconnectCalls := 0
+			tester := &fakeTester{
+				reconnect: func(context.Context, testsharder.Test) error {
+					reconnectCalls++
+					if reconnectCalls == 1 {
+						return errors.New("reconnect failed")
+					}
+					return nil
+				},
+			}
+
+			var logBuf bytes.Buffer
+			logCtx := logger.WithLogger(
+				context.Background(),
+				logger.NewLogger(logger.InfoLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, ""),
+			)
+			if err := runHealthCheck(logCtx, tester); err != nil {
+				t.Fatalf("runHealthCheck() = %v, want nil", err)
+			}
+			wantCmds := [][]string{
+				{"/path/to/dmc", "usb-diag", "-nodename", "device-nodename", "-timeout", "5"},
+				{"/path/to/dmc", "set-power-state", "--nodename", "device-nodename", "--state", "cycle"},
+			}
+			if diff := cmp.Diff(wantCmds, runner.cmds); diff != "" {
+				t.Errorf("Unexpected commands (-want +got):\n%s", diff)
+			}
+			for _, substr := range tc.wantLogSubstrs {
+				if !strings.Contains(logBuf.String(), substr) {
+					t.Errorf("expected log to contain %q, got:\n%s", substr, logBuf.String())
+				}
+			}
+		})
+	}
+}
+
+func TestRunAndOutputTestsFinalFailureUSBDiag(t *testing.T) {
+	usbDiagCmd := []string{"/path/to/dmc", "usb-diag", "-nodename", "device-nodename", "-timeout", "5"}
+	powerCycleCmd := []string{"/path/to/dmc", "set-power-state", "--nodename", "device-nodename", "--state", "cycle"}
+
+	tests := []struct {
+		name        string
+		nodename    string
+		dmcPath     string
+		cancelCtx   bool
+		numTests    int
+		runTest     func(context.Context, testsharder.Test, io.Writer, io.Writer, string) (*runtests.TestDetails, error)
+		reconnect   func(context.Context, testsharder.Test) error
+		passFuchsia bool
+		wantErr     bool
+		wantCmds    [][]string
+	}{
+		{
+			name:     "runs_usb_diag_on_last_test_failure",
+			nodename: "device-nodename",
+			dmcPath:  "/path/to/dmc",
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				return testResult(test, runtests.TestFailure), nil
+			},
+			wantCmds: [][]string{usbDiagCmd},
+		},
+		{
+			name:     "runs_usb_diag_on_fatal_post_test_error",
+			nodename: "device-nodename",
+			dmcPath:  "/path/to/dmc",
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				return testResult(test, runtests.TestFailure), errors.New("fatal error")
+			},
+			wantErr:  true,
+			wantCmds: [][]string{usbDiagCmd},
+		},
+		{
+			name:     "skips_usb_diag_when_dmc_path_unset",
+			nodename: "device-nodename",
+			dmcPath:  "",
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				return testResult(test, runtests.TestFailure), nil
+			},
+		},
+		{
+			name:     "skips_usb_diag_for_emulator_nodename",
+			nodename: targets.DefaultEmulatorNodename,
+			dmcPath:  "/path/to/dmc",
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				return testResult(test, runtests.TestFailure), nil
+			},
+		},
+		{
+			name:     "skips_usb_diag_for_empty_nodename",
+			nodename: "",
+			dmcPath:  "/path/to/dmc",
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				return testResult(test, runtests.TestFailure), nil
+			},
+		},
+		{
+			name:        "resets_lastTestFailed_after_recovery_and_passing_test",
+			nodename:    "device-nodename",
+			dmcPath:     "/path/to/dmc",
+			numTests:    2,
+			passFuchsia: true,
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				if test.Name == "foo" {
+					return testResult(test, runtests.TestFailure), nil
+				}
+				return testResult(test, runtests.TestSuccess), nil
+			},
+			reconnect: func(context.Context, testsharder.Test) error {
+				return nil
+			},
+		},
+		{
+			name:      "skips_usb_diag_when_context_canceled",
+			nodename:  "device-nodename",
+			dmcPath:   "/path/to/dmc",
+			cancelCtx: true,
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				return testResult(test, runtests.TestFailure), nil
+			},
+			wantErr: true,
+		},
+		{
+			name:        "does_not_duplicate_usb_diag_when_runHealthCheck_fails",
+			nodename:    "device-nodename",
+			dmcPath:     "/path/to/dmc",
+			numTests:    2,
+			passFuchsia: true,
+			runTest: func(_ context.Context, test testsharder.Test, _, _ io.Writer, _ string) (*runtests.TestDetails, error) {
+				return testResult(test, runtests.TestFailure), nil
+			},
+			reconnect: func(context.Context, testsharder.Test) error {
+				return errors.New("reconnect failed")
+			},
+			wantErr:  true,
+			wantCmds: [][]string{usbDiagCmd, powerCycleCmd},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(botanistconstants.NodenameEnvKey, tc.nodename)
+			t.Setenv(constants.DMCPathEnvKey, tc.dmcPath)
+
+			runner := &fakeCmdRunner{}
+			oldNewRunner := newRunner
+			t.Cleanup(func() { newRunner = oldNewRunner })
+			newRunner = func(string, []string) cmdRunner { return runner }
+
+			resultsDir := mkdtemp(t, "results")
+			outputs, err := CreateTestOutputs(tap.NewProducer(io.Discard), resultsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ft := &fakeTester{
+				runTest:   tc.runTest,
+				reconnect: tc.reconnect,
+			}
+			var fuchsiaTester Tester
+			if tc.passFuchsia || tc.reconnect != nil {
+				fuchsiaTester = ft
+			}
+
+			testList := []testsharder.Test{
+				{
+					Test:         build.Test{Name: "foo", OS: "fuchsia", PackageURL: "fuchsia-pkg://foo/foo.cm"},
+					RunAlgorithm: testsharder.StopOnFailure,
+					Runs:         1,
+				},
+			}
+			if tc.numTests == 2 {
+				testList = append(testList, testsharder.Test{
+					Test:         build.Test{Name: "bar", OS: "fuchsia", PackageURL: "fuchsia-pkg://foo/bar.cm"},
+					RunAlgorithm: testsharder.StopOnFailure,
+					Runs:         1,
+				})
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			if tc.cancelCtx {
+				cancel()
+			} else {
+				defer cancel()
+			}
+
+			cleanup, err := runAndOutputTests(
+				ctx,
+				testList,
+				func(testsharder.Test) (Tester, *[]runtests.DataSinkMap, error) {
+					return ft, &[]runtests.DataSinkMap{}, nil
+				},
+				outputs,
+				resultsDir,
+				fuchsiaTester,
+				nil,
+				nil,
+				botanist.Experiments{},
+			)
+			cleanup()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("runAndOutputTests() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if diff := cmp.Diff(tc.wantCmds, runner.cmds); diff != "" {
+				t.Errorf("Unexpected commands (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("does_not_duplicate_usb_diag_when_last_test_triggers_exit_code_40", func(t *testing.T) {
+		t.Setenv(botanistconstants.NodenameEnvKey, "device-nodename")
+		t.Setenv(constants.DMCPathEnvKey, "/path/to/dmc")
+
+		exit40Err := exec.Command("sh", "-c", "exit 40").Run()
+		runner := &fakeCmdRunner{
+			runErrs: []error{exit40Err, nil, nil},
+		}
+		oldNewRunner := newRunner
+		t.Cleanup(func() { newRunner = oldNewRunner })
+		newRunner = func(string, []string) cmdRunner { return runner }
+
+		resultsDir := mkdtemp(t, "results")
+		outputs, err := CreateTestOutputs(tap.NewProducer(io.Discard), resultsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := &SubprocessTester{
+			localOutputDir: resultsDir,
+			testRuns:       make(map[string]subprocessTestRun),
+		}
+		tests := []testsharder.Test{
+			{
+				Test:         build.Test{Name: "foo", OS: "linux", Path: "path/to/foo"},
+				RunAlgorithm: testsharder.StopOnFailure,
+				Runs:         1,
+			},
+		}
+		cleanup, err := runAndOutputTests(
+			context.Background(),
+			tests,
+			func(testsharder.Test) (Tester, *[]runtests.DataSinkMap, error) {
+				return st, &[]runtests.DataSinkMap{}, nil
+			},
+			outputs,
+			resultsDir,
+			nil,
+			nil,
+			nil,
+			botanist.Experiments{},
+		)
+		cleanup()
+		if err != nil {
+			t.Fatalf("runAndOutputTests() = %v, want nil", err)
+		}
+		wantCmds := [][]string{
+			{"./path/to/foo"},
+			usbDiagCmd,
+			powerCycleCmd,
+		}
+		if diff := cmp.Diff(wantCmds, runner.cmds); diff != "" {
+			t.Errorf("Unexpected commands (-want +got):\n%s", diff)
+		}
+	})
 }

@@ -10,6 +10,7 @@ import tools.fidl.fidlgen_curry.schema.Lower
 import tools.fidl.fidlgen_curry.schema.Schema
 import tools.fidl.fidlgen_curry.schema.Decoders
 import tools.fidl.fidlgen_curry.schema.IrConformance
+import tools.fidl.fidlgen_curry.schema.IrConformanceHelpers
 
 /-!
 # Runtime Unit & Fail-Closed Emitter Tests for `tools/fidl/fidlgen_curry/schema`
@@ -772,6 +773,45 @@ def checkRealGoldens (echoPath examplesPath ioPath unknownPath conformancePath :
   checkGoldenLib "fuchsia.io" ioLib
   let conformanceLib ← parseGoldenFile "conformance_fidl" conformancePath
   checkGoldenLib "conformance_fidl" conformanceLib (expectCyclicDecoders := true)
+  -- Verify fast proof path activation, small-library preservation, and unsorted fallback.
+  let (echoProtos, echoTypes) ← match lowerIrToSchema echoLib with
+    | .ok r => pure r
+    | .error e => throw (IO.userError s!"FAIL [fast echo]: {e}")
+  let echoDefault ← match emitIrConformanceModule "Test.Echo" "test.EchoSchema" echoLib echoProtos echoTypes with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL [fast echo default]: {e}")
+  assertTrue "fast.echo.default_is_rfl" (!containsSubstr echoDefault fastProofHelpersDelimiter)
+  let echoFast ← match emitIrConformanceModuleWithThreshold 0 "Test.Echo" "test.EchoSchema" echoLib echoProtos echoTypes with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL [fast echo thr0]: {e}")
+  assertTrue "fast.echo.thr0_uses_helpers" (containsSubstr echoFast fastProofHelpersDelimiter)
+  assertTrue "fast.echo.thr0_has_lib_thm" (containsSubstr echoFast "theorem library_matches_ir :")
+  assertTrue "fast.echo.thr0_has_ok" (containsSubstr echoFast "theorem ir_conformance_ok :")
+  let (exProtos, exTypes) ← match lowerIrToSchema examplesLib with
+    | .ok r => pure r
+    | .error e => throw (IO.userError s!"FAIL [fast examples]: {e}")
+  let exFast ← match emitIrConformanceModuleWithThreshold 0 "Test.Ex" "test.ExSchema" examplesLib exProtos exTypes with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL [fast examples thr0]: {e}")
+  assertTrue "fast.examples.thr0_uses_helpers" (containsSubstr exFast fastProofHelpersDelimiter)
+  assertTrue "fast.examples.has_multiple_structs" (examplesLib.structs.length ≥ 2)
+  let unsortedEx := { examplesLib with structs := examplesLib.structs.reverse }
+  let (uProtos, uTypes) ← match lowerIrToSchema unsortedEx with
+    | .ok r => pure r
+    | .error e => throw (IO.userError s!"FAIL [fast unsorted]: {e}")
+  let unsortedCode ← match emitIrConformanceModuleWithThreshold 0 "Test.Unsorted" "test.UnsortedSchema" unsortedEx uProtos uTypes with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL [fast unsorted emit]: {e}")
+  assertTrue "fast.unsorted.falls_back_to_rfl" (!containsSubstr unsortedCode fastProofHelpersDelimiter)
+  assertTrue "fast.unsorted.has_lib_thm" (containsSubstr unsortedCode "theorem library_matches_ir :")
+  let (confProtos, confTypes) ← match lowerIrToSchema conformanceLib with
+    | .ok r => pure r
+    | .error e => throw (IO.userError s!"FAIL [fast conf]: {e}")
+  let confFast ← match emitIrConformanceModule "Test.Conf" "test.ConfSchema" conformanceLib confProtos confTypes with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL [fast conf emit]: {e}")
+  assertTrue "fast.conf.uses_helpers" (containsSubstr confFast fastProofHelpersDelimiter)
+  assertTrue "fast.conf.has_type_env_aux" (containsSubstr confFast "private theorem _irc_te_aux_0")
   IO.println "OK: SchemaTest validated and lowered all 5 real in-tree fidlc JSON goldens"
 
 def emitGoldenDecodersFixtures (echoPath examplesPath unknownPath outDir : String) : IO Unit := do
@@ -783,12 +823,27 @@ def emitGoldenDecodersFixtures (echoPath examplesPath unknownPath outDir : Strin
   emitGoldenDecodersPair outDir "Unknown" nsPfx modPfx (← parseGoldenFile "fuchsia.unknown" unknownPath)
   emitGoldenDecodersPair outDir "BinderShadow" nsPfx modPfx binderShadowAndHandleLib
 
+def emitFastIrConformanceFixture (irPath ns schemaMod outPath : String) : IO Unit := do
+  let lib ← parseGoldenFile "fast-ir" irPath
+  let (protos, types) ← match lowerIrToSchema lib with
+    | .ok r => pure r
+    | .error e => throw (IO.userError s!"FAIL [emit fast-ir]: lowerIrToSchema failed: {e}")
+  let code ← match emitIrConformanceModuleWithThreshold 0 ns schemaMod lib protos types with
+    | .ok c => pure c
+    | .error e => throw (IO.userError s!"FAIL [emit fast-ir]: emit failed: {e}")
+  assertTrue "emit_fast_ir.uses_helpers" (containsSubstr code fastProofHelpersDelimiter)
+  if let some parent := (System.FilePath.mk outPath).parent then
+    IO.FS.createDirAll parent
+  IO.FS.writeFile (System.FilePath.mk outPath) code
+
 end FidlgenCurry.SchemaTest
 
 def main (args : List String) : IO Unit := do
   match args with
   | ["--emit-golden-decoders", echoPath, examplesPath, unknownPath, outDir] =>
     FidlgenCurry.SchemaTest.emitGoldenDecodersFixtures echoPath examplesPath unknownPath outDir
+  | ["--emit-fast-ir-conformance", irPath, ns, schemaMod, outPath] =>
+    FidlgenCurry.SchemaTest.emitFastIrConformanceFixture irPath ns schemaMod outPath
   | [echoPath, examplesPath, ioPath, unknownPath, conformancePath] =>
     FidlgenCurry.SchemaTest.runTests
     FidlgenCurry.SchemaTest.checkRealGoldens

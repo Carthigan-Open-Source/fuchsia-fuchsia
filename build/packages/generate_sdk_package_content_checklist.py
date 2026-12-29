@@ -137,7 +137,7 @@ def main() -> int:
 
     depfile_collection: dict[str, list[str]] = {args.output: []}
     manifest = {}
-    with open(args.manifest, "r") as manifest_file:
+    with open(args.manifest) as manifest_file:
         manifest = json.load(manifest_file)
 
     paths_and_merkles = [
@@ -253,7 +253,7 @@ def main() -> int:
                 file=sys.stderr,
             )
         else:
-            with open(args.reference, "r") as manifest_file:
+            with open(args.reference) as manifest_file:
                 golden = json.load(manifest_file)
 
             if args.is_coverage:

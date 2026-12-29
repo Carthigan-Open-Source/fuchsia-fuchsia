@@ -228,10 +228,6 @@ template("sdk_atom") {
         type == "loadable_module" &&
         target_label != string_replace(target_label, "devicetree", "", 1)
 
-    # TODO(https://fxbug.dev/376105715): Remove once devicetree is in "partner".
-    is_devicetree = type == "cc_prebuilt_library" &&
-                    target_label == "//sdk/lib/devicetree:devicetree_sdk"
-
     # TODO(https://fxbug.dev/42070500): Remove once shard is in "partner".
     is_realm_builder_shard =
         type == "data" &&
@@ -247,8 +243,8 @@ template("sdk_atom") {
         type == "cc_source_library" ||
             # Handle individual exceptions for types with only one "internal"
             # instance.
-            is_devicetree_visitor_loadable_module || is_devicetree ||
-            is_realm_builder_shard || is_firmware_docs,
+            is_devicetree_visitor_loadable_module || is_realm_builder_shard ||
+            is_firmware_docs,
         "`${target_label}` of type `${type}` is not allowed to use the \"internal\" SDK category. No new uses are allowed.")
     not_needed([
                  "is_devicetree_visitor_loadable_module",
@@ -302,8 +298,7 @@ template("sdk_atom") {
 
   # Handle types that are not in _types_not_requiring_compatibility. Their
   # templates do not support specifying `meta.stable`, so override it here.
-  if (category == "internal" &&
-      (is_devicetree || is_realm_builder_shard || is_firmware_docs)) {
+  if (category == "internal" && (is_realm_builder_shard || is_firmware_docs)) {
     assert(is_stable)
     is_stable = false
   }

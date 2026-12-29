@@ -522,9 +522,10 @@ struct RenderedCmd {
     display_width: usize,
 }
 
-/// Renders `cmd_buf` for terminal display with control characters escaped via
-/// `char::escape_default` (matching `safe_string::TermSafe::from_str_escaped`), keeping `cmd_buf`
-/// itself raw for execution and subsequent completion.
+/// Renders `cmd_buf` for terminal display with terminal-unsafe characters (control and Unicode
+/// `Bidi_Control` characters) escaped via `char::escape_default` (matching
+/// `safe_string::TermSafe::from_str_escaped`), keeping `cmd_buf` itself raw for execution and
+/// subsequent completion.
 ///
 /// `cursor_col` and `display_width` are measured in terminal display columns via
 /// [`unicode_width::UnicodeWidthChar::width`]. Escaped sequences from `char::escape_default` are
@@ -540,7 +541,7 @@ fn render_cmd_buf(cmd_buf: &[char], cursor_pos: usize) -> RenderedCmd {
         if idx == cursor_pos {
             cursor_col = display_width;
         }
-        if safe_string::is_control_character(ch) {
+        if safe_string::is_term_unsafe_character(ch) {
             for esc in ch.escape_default() {
                 text.push(esc);
                 display_width += 1;
@@ -566,20 +567,14 @@ fn format_completion_candidates<'a>(candidates: impl IntoIterator<Item = &'a str
             out.push_str("  ");
         }
         let trimmed = text.strip_suffix(' ').unwrap_or(text);
-        for ch in trimmed.chars() {
-            if safe_string::is_control_character(ch) {
-                let _ = write!(out, "{}", ch.escape_default());
-            } else {
-                out.push(ch);
-            }
-        }
+        let _ = write!(out, "{}", safe_string::TermSafe::display_escaped(trimmed));
     }
     out
 }
 
 /// Splices a raw `completion` into `cmd_buf` over the `char` index range `start..cursor_pos`
 /// (preserving the raw buffer for execution and repeat completion; [`render_cmd_buf`] escapes
-/// control characters during terminal repaint).
+/// terminal-unsafe control and BiDi characters during terminal repaint).
 ///
 /// Panics if `start > cursor_pos` or `cursor_pos > cmd_buf.len()`. Returns the new cursor `char`
 /// index immediately after the inserted completion.
@@ -645,12 +640,16 @@ mod test {
         assert_eq!(rendered.cursor_col, 30);
         assert_eq!(rendered.display_width, 36);
 
-        // Cursor stepping before, onto, and immediately after an escaped control character.
-        let step_buf: Vec<char> = "a\x1bb".chars().collect();
+        // Cursor stepping before, onto, and immediately after escaped control and BiDi characters.
+        let step_buf: Vec<char> = "a\x1b\u{202e}b".chars().collect();
         assert_eq!(render_cmd_buf(&step_buf, 0).cursor_col, 0);
         assert_eq!(render_cmd_buf(&step_buf, 1).cursor_col, 1);
         assert_eq!(render_cmd_buf(&step_buf, 2).cursor_col, 7);
-        assert_eq!(render_cmd_buf(&step_buf, 3).cursor_col, 8);
+        assert_eq!(render_cmd_buf(&step_buf, 3).cursor_col, 15);
+        assert_eq!(render_cmd_buf(&step_buf, 4).cursor_col, 16);
+        let step_rendered = render_cmd_buf(&step_buf, 3);
+        assert_eq!(step_rendered.text, "a\\u{1b}\\u{202e}b");
+        assert!(!safe_string::contains_term_unsafe_characters(&step_rendered.text));
 
         // Wide CJK and zero-width combining accent column accounting.
         let clean_buf: Vec<char> = "ls 日本語e\u{0301}".chars().collect();
@@ -692,11 +691,20 @@ mod test {
     #[fuchsia::test]
     fn format_completion_candidates_preserves_trailing_control_whitespace() {
         assert_eq!(format_completion_candidates(std::iter::empty()), "");
-        let candidates =
-            ["foo\n ", "bar\r ", "baz\x1b[31m日本語 ", "dir/", "two  ", "\tlead ", "trail\t"];
+        let candidates = [
+            "foo\n ",
+            "bar\r ",
+            "baz\x1b[31m\u{202e}日本語 ",
+            "dir/",
+            "two  ",
+            "\tlead ",
+            "trail\t",
+        ];
+        let rendered = format_completion_candidates(candidates);
+        assert!(!safe_string::contains_term_unsafe_characters(&rendered));
         assert_eq!(
-            format_completion_candidates(candidates),
-            "foo\\n  bar\\r  baz\\u{1b}[31m日本語  dir/  two   \\tlead  trail\\t"
+            rendered,
+            "foo\\n  bar\\r  baz\\u{1b}[31m\\u{202e}日本語  dir/  two   \\tlead  trail\\t"
         );
     }
 }

@@ -290,6 +290,22 @@ TEST(ViewNodeComparisonTest, Comprehensive) {
     };
     EXPECT_NE(view_node_1, view_node_2);
   }
+  // Equality operator should distinguish `is_multi_display_forest_root`.
+  {
+    ViewNode view_node_1 = {
+        .parent = 1,
+        .is_focusable = true,
+        .is_multi_display_forest_root = true,
+        .view_ref = view_ref_1,
+    };
+    ViewNode view_node_2 = {
+        .parent = 1,
+        .is_focusable = true,
+        .is_multi_display_forest_root = false,
+        .view_ref = view_ref_2,
+    };
+    EXPECT_NE(view_node_1, view_node_2);
+  }
 }
 
 TEST(SnapshotHolderTest, MonotonicSequenceNumber) {

@@ -9,7 +9,11 @@ Canonical kernel-reducible RFC-3629 UTF-8 validation and encode/decode specifica
 (`role = "trusted"`, definitions only -- zero theorems, zero tactics).
 Lives below FIDL and Zircon so both share one UTF-8 TCB without an inverted dependency.
 -/
+module
+
 namespace Sdk.Vx.Tcb.Unicode
+
+@[expose] public section
 
 abbrev Byte := BitVec 8
 
@@ -150,5 +154,7 @@ def decodeUtf8Bytes (bs : List Byte) : Option String :=
 def decodeOptUtf8Bytes : Option (List Byte) → Option (Option String)
   | none => some none
   | some bs => (decodeUtf8Bytes bs).map some
+
+end
 
 end Sdk.Vx.Tcb.Unicode

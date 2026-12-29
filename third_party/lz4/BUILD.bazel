@@ -23,10 +23,12 @@ fx_cc_library_headers(
     hdrs = [
         "include/lz4/lz4.h",
         "include/lz4/lz4frame.h",
+        "include/lz4/lz4hc.h",
 
         # The include/lz4 headers above include these by relative path.
         "src/lib/lz4.h",
         "src/lib/lz4frame.h",
+        "src/lib/lz4hc.h",
     ],
     visibility = ["//visibility:private"],
 )
@@ -61,7 +63,6 @@ fx_cc_library(
         "src/lib/lz4.c",
         "src/lib/lz4frame.c",
         "src/lib/lz4hc.c",
-        "src/lib/lz4hc.h",
         "src/lib/xxhash.c",
         "src/lib/xxhash.h",
     ],

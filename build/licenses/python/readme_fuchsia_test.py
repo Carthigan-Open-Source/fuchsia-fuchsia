@@ -139,6 +139,73 @@ Generated Notice File: NOTICE3.fuchsia
             readme.license_files[0].url_str, "https://example.com/LICENSE"
         )
 
+    def test_readme_from_text_comma_separated_and_multiline(self) -> None:
+        lbl, url = GnLabel.from_str, "https://example.com/LICENSE-C"
+        text = (
+            "Name: Real Pkg\nFirst Party: yes\nDescription:\n"
+            "  Name: Fake\n  License File: fake1.txt\n"
+            "Notes: legacy key stays in multiline\n  License File: fake2.txt\n"
+            "Local Modifications:\n  License File: fake3.txt\n"
+            "Deprecated:\n  Name: Deprecated Fake\n"
+            "License File: LICENSE-A, LICENSE-B\nLicense File: LICENSE-C\n"
+            f"License File URL: {url}\n"
+        )
+        readme = Readme.from_text(
+            lbl("//third_party/pkg/README.fuchsia"),
+            lbl("//third_party/pkg"),
+            text,
+        )
+        self.assertEqual(
+            (readme.package_name, readme.first_party), ("Real Pkg", True)
+        )
+        self.assertEqual(
+            readme.license_files,
+            (
+                lbl("//third_party/pkg/LICENSE-A"),
+                lbl("//third_party/pkg/LICENSE-B"),
+                lbl("//third_party/pkg/LICENSE-C", url=url),
+            ),
+        )
+        self.assertEqual(readme.license_files[2].url_str, url)
+
+    def test_readme_from_text_dependency_divider_and_location(self) -> None:
+        lbl = GnLabel.from_str
+        base = "tools/check-licenses/assets/readmes/third_party/pkg"
+        text = (
+            "Name: Primary Pkg\nLicense File: LICENSE\n"
+            "-------------------- DEPENDENCY DIVIDER --------------------\n"
+            "Name: Sub A\nLocation: sub_a\nLicense File: LIC-A1, LIC-A2\n"
+            "Generated Notice File: NOTICE.fuchsia\n"
+            "-------------------- DEPENDENCY DIVIDER --------------------\n"
+            "Name: Sub B\nLicense File: LIC-B\nLocation: sub_b/\n"
+        )
+        v_readme = lbl(f"//{base}/README.fuchsia")
+        readme = Readme.from_text(v_readme, lbl("//third_party/pkg"), text)
+        self.assertEqual(
+            (readme.package_name, readme.first_party), ("Primary Pkg", False)
+        )
+        self.assertEqual(
+            readme.license_files,
+            (
+                lbl("//third_party/pkg/LICENSE"),
+                lbl("//third_party/pkg/sub_a/LIC-A1"),
+                lbl("//third_party/pkg/sub_a/LIC-A2"),
+                lbl(f"//{base}/sub_a/NOTICE.fuchsia"),
+                lbl("//third_party/pkg/sub_b/LIC-B"),
+            ),
+        )
+        # Virtual README without mirrored sub_a dir falls back to README's dir.
+        fa = MockFileAccess(
+            fuchsia_source_path_str="",
+            readme_content_by_path={
+                v_readme.path_str: text,
+                f"{base}/NOTICE.fuchsia": "",
+            },
+        )
+        found = ReadmesDB(fa).find_readme_for_label(lbl("//third_party/pkg"))
+        assert found is not None
+        self.assertIn(lbl(f"//{base}/NOTICE.fuchsia"), found.license_files)
+
 
 @dataclasses.dataclass
 class MockFileAccess(FileAccess):
@@ -153,6 +220,22 @@ class MockFileAccess(FileAccess):
         return (
             self.readme_content_by_path is not None
             and label.path_str in self.readme_content_by_path
+        )
+
+    def directory_exists(self, label: GnLabel) -> bool:
+        prefix = f"{label.path_str}/" if label.path_str else ""
+        return any(
+            p.startswith(prefix) for p in (self.readme_content_by_path or {})
+        )
+
+    def list_subdirectories(self, label: GnLabel) -> list[str]:
+        prefix = f"{label.path_str}/" if label.path_str else ""
+        return sorted(
+            {
+                p[len(prefix) :].split("/", 1)[0]
+                for p in (self.readme_content_by_path or {})
+                if p.startswith(prefix) and "/" in p[len(prefix) :]
+            }
         )
 
 
@@ -235,16 +318,23 @@ class ReadmesDBTest(unittest.TestCase):
             [
                 "foo/README.fuchsia",
                 "tools/check-licenses/assets/readmes/foo/README.fuchsia",
-                "vendor/google/tools/check-licenses/assets/readmes/foo/README.fuchsia",
+                "vendor/beta/tools/check-licenses/assets/readmes/foo/README.fuchsia",
+                "vendor/acme/tools/check-licenses/assets/readmes/foo/README.fuchsia",
                 "bar/README.fuchsia",
                 "tools/check-licenses/assets/readmes/bar/README.fuchsia",
+                "baz/README.fuchsia",
+                "vendor/beta/tools/check-licenses/assets/readmes/baz/README.fuchsia",
             ]
         )
 
-        # vendor/google/tools/check-licenses/assets takes precedence
+        # Sorted vendor/* overlays take precedence over public assets.
         self._assert_found_readme(
             "//foo",
-            "vendor/google/tools/check-licenses/assets/readmes/foo/README.fuchsia",
+            "vendor/acme/tools/check-licenses/assets/readmes/foo/README.fuchsia",
+        )
+        self._assert_found_readme(
+            "//baz",
+            "vendor/beta/tools/check-licenses/assets/readmes/baz/README.fuchsia",
         )
 
         # otherwise tools/check-licenses/assets takes precedence

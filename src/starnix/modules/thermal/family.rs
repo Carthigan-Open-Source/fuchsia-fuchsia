@@ -18,8 +18,8 @@ use netlink_packet_core::{
 };
 use netlink_packet_generic::GenlMessage;
 use netlink_packet_utils::traits::Emitable;
-use starnix_core::vfs::socket::{GenericMessage, GenericNetlinkFamily};
 use starnix_logging::{log_debug, log_error, track_stub};
+use starnix_modules_generic_netlink::{GenericMessage, GenericNetlinkFamily};
 use starnix_uapi::EOPNOTSUPP;
 use std::collections::HashMap;
 use std::num::NonZero;

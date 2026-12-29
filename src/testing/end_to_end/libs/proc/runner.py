@@ -3,8 +3,9 @@
 # found in the LICENSE file.
 
 import subprocess
+from collections.abc import Sequence
 from os import PathLike
-from typing import IO, Protocol, Sequence, TypeAlias
+from typing import IO, Protocol, TypeAlias
 
 from libs import errors
 

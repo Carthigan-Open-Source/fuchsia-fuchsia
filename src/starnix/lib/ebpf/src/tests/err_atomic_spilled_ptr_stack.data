@@ -6,4 +6,4 @@ lock fetch add [%r10-8], %r2
 mov %r0, 0
 exit
 -- error
-reading non scalar value from the stack
+at PC 2: reading non scalar value from the stack

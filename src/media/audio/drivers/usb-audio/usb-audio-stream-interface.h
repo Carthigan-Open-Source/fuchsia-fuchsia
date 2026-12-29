@@ -121,7 +121,7 @@ class UsbAudioStreamInterface
   class Format : public fbl::DoublyLinkedListable<std::unique_ptr<Format>> {
    public:
     Format(const UsbAudioStreamInterface* parent, fbl::RefPtr<DescriptorListMemory> desc_list,
-           const usb_interface_descriptor_t* interface_hdr,
+           const usb_interface_info_descriptor_t* interface_hdr,
            const usb_audio_as_header_desc* class_hdr)
         : parent_(parent),
           desc_list_(std::move(desc_list)),
@@ -178,12 +178,12 @@ class UsbAudioStreamInterface
     // Determined at construction time
     const UsbAudioStreamInterface* parent_;
     const fbl::RefPtr<DescriptorListMemory> desc_list_;
-    const usb_interface_descriptor_t* const interface_hdr_;
+    const usb_interface_info_descriptor_t* const interface_hdr_;
     const usb_audio_as_header_desc* const class_hdr_;
 
     // Determined at initialization time
     const usb_audio_as_format_type_i_desc* fmt_desc_ = nullptr;
-    const usb_endpoint_descriptor_t* ep_desc_ = nullptr;
+    const usb_endpoint_info_descriptor_t* ep_desc_ = nullptr;
     const usb_audio_as_isoch_ep_desc* class_ep_desc_ = nullptr;
   };
 
@@ -215,7 +215,7 @@ class UsbAudioStreamInterface
   // many seem to.  In theory, this allows a stream interface to save
   // isochronos bandwidth by selecting an alternate interface which requires
   // no isoch bandwidth allocation when the device is idle.
-  const usb_interface_descriptor_t* idle_hdr_ = nullptr;
+  const usb_interface_info_descriptor_t* idle_hdr_ = nullptr;
 
   // The terminal link ID which is shared by all of the valid formats we have
   // discovered.

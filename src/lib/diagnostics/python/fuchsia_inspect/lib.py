@@ -158,7 +158,7 @@ class InspectDataCollection:
 
 
 def _extract_or_throw(
-    data: typing.Dict[typing.Any, typing.Any], *path: str
+    data: dict[typing.Any, typing.Any], *path: str
 ) -> typing.Any:
     if len(path) == 0:
         raise ValueError("BUG: Path cannot be empty")

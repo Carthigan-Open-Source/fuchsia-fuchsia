@@ -38,7 +38,7 @@ def create_pyright_base_config(build_dir: Path, fuchsia_dir: Path) -> set[Path]:
 
     paths: set[str] = set()
 
-    with open(extra_python_paths_file, "r") as input_file:
+    with open(extra_python_paths_file) as input_file:
         input_data: object = json.load(input_file)
         if not isinstance(input_data, list):
             raise TypeError(
@@ -52,7 +52,7 @@ def create_pyright_base_config(build_dir: Path, fuchsia_dir: Path) -> set[Path]:
             ],
         )
 
-    with open(source_paths_file, "r") as input_file:
+    with open(source_paths_file) as input_file:
         # Strip comments and trailing commas in containers. Pyright handles them fine,
         # but standard Python json does not like them.
         lines = [

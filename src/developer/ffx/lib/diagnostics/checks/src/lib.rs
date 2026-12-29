@@ -90,6 +90,20 @@ where
     Ok(())
 }
 
+/// Runs host diagnostics against the default target and appends the formatted output to `error`.
+pub async fn format_error_with_diagnostics(
+    env: &EnvironmentContext,
+    product_timeout: Duration,
+    error: impl std::fmt::Display,
+) -> String {
+    let mut notifier = ffx_diagnostics::StringNotifier::new();
+    if let Err(e) = Box::pin(run_diagnostics(env, &mut notifier, product_timeout)).await {
+        notifier.on_error(format!("{e}")).expect("StringNotifier::on_error is infallible");
+    }
+    let diagnostics: String = notifier.into();
+    format!("{error}\nDiagnostics:{diagnostics}")
+}
+
 /// Helper function so that both `run_diagnostics_with_handle` and `run_diagnostics`, as top level
 /// functions, can invoke `ffx_diagnostics_analytics` exactly once.
 async fn run_diagnostics_with_handle_inner<N>(
@@ -824,5 +838,25 @@ mod test {
             "Got: {output}"
         );
         assert!(output.contains("All checks passed."), "Got: {output}");
+    }
+
+    #[fuchsia::test]
+    async fn test_format_error_with_diagnostics_escapes_control_characters() {
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::TARGET_DEFAULT_KEY, "target\x1b[31m_malicious\r\0")
+            .build()
+            .unwrap();
+        let diag_str = format_error_with_diagnostics(
+            &env.context,
+            Duration::from_secs(1),
+            fho::bug!("wait failed"),
+        )
+        .await;
+        assert!(diag_str.contains("wait failed"));
+        assert!(diag_str.contains("Diagnostics:"));
+        assert!(!diag_str.contains('\x1b'));
+        assert!(!diag_str.contains('\0'));
+        assert!(!diag_str.contains('\r'));
+        assert!(diag_str.contains("target\\u{1b}[31m_malicious\\r\\u{0}"));
     }
 }

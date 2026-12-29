@@ -22,6 +22,7 @@ use ffx_fastboot::unlock::unlock;
 use ffx_fastboot::util::{Event, UnlockEvent};
 use ffx_fastboot_connection_factory::{RetryLimit, get_fastboot_interface, rediscovery_query};
 use ffx_fastboot_interface::fastboot_interface::{FastbootInterface, UploadProgress, Variable};
+use ffx_flash_manifest::{BootParams, Command, ManifestParams, UnlockParams};
 use ffx_writer::VerifiedMachineWriter;
 use fho::{FfxContext, FfxMain, FfxTool, deferred, return_bug, return_user_error};
 use fidl::Error;
@@ -91,7 +92,7 @@ impl FfxMain for BootloaderTool {
     async fn main(self, mut writer: Self::Writer) -> fho::Result<()> {
         let handle = ffx_target::discover_single_default_target(&self.ctx)
             .await
-            .map_err(anyhow::Error::from)?;
+            .map_err(ffx_target::FfxTargetCrateError::into_command_error)?;
         let handle = match &handle.state {
             TargetState::Fastboot { .. } => {
                 // Nothing to do
@@ -112,7 +113,7 @@ Reboot the Target to the bootloader and re-run this command."
                 writer.flush().user_message("Error flushing writer buffer")?;
 
                 // Should probably get the serial number of the target just in case
-                let device = self.device_proxy.await.bug_context("Initializing device proxy")?;
+                let device = self.device_proxy.await?;
                 let info = device.get_info().await.bug_context("Getting target device info")?;
 
                 // Tell the target to reboot to the bootloader
@@ -466,12 +467,30 @@ pub async fn bootloader_impl(
     }
 
     let (client, server) = mpsc::channel(1);
+    let params = command_to_manifest_params(cmd);
     try_join!(
-        Box::pin(from_manifest(ctx, client, cmd, &mut fastboot_proxy)).map_err(anyhow::Error::from),
+        Box::pin(from_manifest(ctx, client, params, &mut fastboot_proxy))
+            .map_err(anyhow::Error::from),
         handle_events(writer, server)
     )
     .map_err(fho::Error::from)?;
     return Ok(());
+}
+
+fn command_to_manifest_params(cmd: BootloaderCommand) -> ManifestParams {
+    let op = match cmd.subcommand {
+        Boot(BootCommand { zbi, vbmeta, slot }) => Command::Boot(BootParams { zbi, vbmeta, slot }),
+        Unlock(UnlockCommand { cred, force }) => Command::Unlock(UnlockParams { cred, force }),
+        Info(_) | Lock(_) => unreachable!("Info and Lock are handled before manifest dispatch"),
+    };
+    ManifestParams {
+        manifest: cmd.manifest,
+        product: cmd.product,
+        product_bundle: cmd.product_bundle,
+        skip_verify: cmd.skip_verify,
+        op,
+        ..Default::default()
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -484,7 +503,7 @@ mod test {
     use ffx_config::environment::test_init;
     use ffx_fastboot::common::vars::LOCKED_VAR;
     use ffx_fastboot_interface::test::setup;
-    use ffx_writer::Format;
+    use ffx_writer::{Format, TestBuffers};
     use tempfile::NamedTempFile;
 
     #[fuchsia::test]
@@ -627,5 +646,36 @@ mod test {
         );
 
         assert!(handle_fidl_connection_err(Error::InvalidHeader).is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_agent_ownership_denial_is_user_error() {
+        let mut builder = ffx_config::test_env();
+        let lock_dir = builder.isolate_root().join("agent-locks");
+        let env = builder
+            .runtime_config(ffx_config::keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(ffx_config::keys::AGENT_LOCK_DIR, lock_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::TARGET_DEFAULT_KEY, "id:UNCLAIMED")
+            .env_var("ANTIGRAVITY_AGENT", "1")
+            .env_var("ANTIGRAVITY_CONVERSATION_ID", "session-a")
+            .build()
+            .unwrap();
+        let tool = BootloaderTool {
+            cmd: BootloaderCommand {
+                manifest: None,
+                product: "Fuchsia".to_string(),
+                product_bundle: None,
+                skip_verify: false,
+                subcommand: Lock(LockCommand {}),
+            },
+            ctx: env.context.clone(),
+            power_proxy: fho::Deferred::from_output(Err(fho::bug!("unused"))),
+            device_proxy: fho::Deferred::from_output(Err(fho::bug!("unused"))),
+        };
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+        let err = tool.main(writer).await.unwrap_err();
+        assert!(matches!(err, fho::Error::User(_)), "expected Error::User, got {err:?}");
+        assert!(err.to_string().contains("ffx agent claim id:UNCLAIMED"), "{err}");
     }
 }

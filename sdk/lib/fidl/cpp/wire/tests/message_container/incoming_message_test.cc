@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fidl/cpp/wire/coding_errors.h>
 #include <lib/fidl/cpp/wire/internal/transport_channel.h>
 #include <lib/fidl/cpp/wire/message.h>
 #include <zircon/assert.h>
@@ -10,6 +11,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -132,6 +134,71 @@ TEST(IncomingHeaderAndMessage, ValidateTransactionalMessageHeader) {
     EXPECT_EQ(ZX_ERR_PROTOCOL_NOT_SUPPORTED, incoming.status());
     EXPECT_FALSE(incoming.ok());
   }
+}
+
+TEST(IncomingHeaderAndMessage, ValidEpitaph) {
+  fidl_epitaph_t epitaph = {};
+  fidl::InitTxnHeader(&epitaph.hdr, /* txid */ 0, /* ordinal */ kFidlOrdinalEpitaph,
+                      fidl::MessageDynamicFlags::kStrictMethod);
+  epitaph.error = ZX_ERR_BAD_STATE;
+
+  auto incoming = fidl::IncomingHeaderAndMessage::Create<fidl::internal::ChannelTransport>(
+      reinterpret_cast<uint8_t*>(&epitaph), sizeof(epitaph), nullptr, nullptr, 0);
+  ASSERT_TRUE(incoming.ok()) << incoming.FormatDescription();
+  fidl_epitaph_t* parsed = incoming.maybe_epitaph();
+  ASSERT_NE(nullptr, parsed);
+  EXPECT_EQ(ZX_ERR_BAD_STATE, parsed->error);
+}
+
+TEST(IncomingHeaderAndMessage, TruncatedEpitaph) {
+  for (uint32_t size : {static_cast<uint32_t>(sizeof(fidl_message_header_t)),
+                        static_cast<uint32_t>(sizeof(fidl_message_header_t) + 4),
+                        static_cast<uint32_t>(sizeof(fidl_epitaph_t) - 1)}) {
+    SCOPED_TRACE(size);
+    std::vector<uint8_t> bytes(size, 0);
+    fidl::InitTxnHeader(reinterpret_cast<fidl_message_header_t*>(bytes.data()), /* txid */ 0,
+                        /* ordinal */ kFidlOrdinalEpitaph,
+                        fidl::MessageDynamicFlags::kStrictMethod);
+
+    auto incoming = fidl::IncomingHeaderAndMessage::Create<fidl::internal::ChannelTransport>(
+        bytes.data(), size, nullptr, nullptr, 0);
+    EXPECT_FALSE(incoming.ok());
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS, incoming.status());
+    EXPECT_EQ(fidl::Reason::kDecodeError, incoming.reason());
+    EXPECT_EQ(fidl::internal::kCodingErrorDataTooShort, incoming.lossy_description());
+  }
+}
+
+TEST(IncomingHeaderAndMessage, OversizedEpitaph) {
+  for (uint32_t size : {static_cast<uint32_t>(sizeof(fidl_epitaph_t) + 1),
+                        static_cast<uint32_t>(sizeof(fidl_epitaph_t) + FIDL_ALIGNMENT)}) {
+    SCOPED_TRACE(size);
+    std::vector<uint8_t> bytes(size, 0);
+    fidl::InitTxnHeader(reinterpret_cast<fidl_message_header_t*>(bytes.data()), /* txid */ 0,
+                        /* ordinal */ kFidlOrdinalEpitaph,
+                        fidl::MessageDynamicFlags::kStrictMethod);
+
+    auto incoming = fidl::IncomingHeaderAndMessage::Create<fidl::internal::ChannelTransport>(
+        bytes.data(), size, nullptr, nullptr, 0);
+    EXPECT_FALSE(incoming.ok());
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS, incoming.status());
+    EXPECT_EQ(fidl::Reason::kDecodeError, incoming.reason());
+    EXPECT_EQ(fidl::internal::kCodingErrorNotAllBytesConsumed, incoming.lossy_description());
+  }
+}
+
+TEST_F(IncomingMessageWithHandlesTest, EpitaphWithHandles) {
+  fidl_epitaph_t epitaph = {};
+  fidl::InitTxnHeader(&epitaph.hdr, /* txid */ 0, /* ordinal */ kFidlOrdinalEpitaph,
+                      fidl::MessageDynamicFlags::kStrictMethod);
+
+  auto incoming = fidl::IncomingHeaderAndMessage::Create(
+      reinterpret_cast<uint8_t*>(&epitaph), sizeof(epitaph), handles_, handle_metadata_,
+      static_cast<uint32_t>(std::size(handles_)));
+  EXPECT_FALSE(incoming.ok());
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, incoming.status());
+  EXPECT_EQ(fidl::Reason::kDecodeError, incoming.reason());
+  EXPECT_EQ(fidl::internal::kCodingErrorNotAllHandlesConsumed, incoming.lossy_description());
 }
 
 class IncomingMessageChannelReadEtcTest : public ::testing::Test {

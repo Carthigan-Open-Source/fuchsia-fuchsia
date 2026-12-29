@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
+#include <zircon/rights.h>
 
 #include <array>
 #include <atomic>
@@ -878,6 +880,422 @@ TEST_F(RequestProcessorTest, PreparePrdtPanicsOnInsufficientPhysicalAddresses) {
       "Insufficient physical addresses");
 
   ASSERT_OK(ClearSlot(slot.value()));
+}
+
+TEST_F(RequestProcessorTest, CommandUpiuGetDataDirection) {
+  CommandUpiu default_cmd;
+  EXPECT_EQ(default_cmd.GetDataDirection(), DataDirection::kNone);
+
+  CommandUpiu none_cmd(UpiuCommandSetType::kScsi, DataDirection::kNone);
+  EXPECT_EQ(none_cmd.GetDataDirection(), DataDirection::kNone);
+
+  CommandUpiu read_cmd(UpiuCommandSetType::kScsi, DataDirection::kDeviceToHost);
+  EXPECT_EQ(read_cmd.GetDataDirection(), DataDirection::kDeviceToHost);
+
+  CommandUpiu write_cmd(UpiuCommandSetType::kScsi, DataDirection::kHostToDevice);
+  EXPECT_EQ(write_cmd.GetDataDirection(), DataDirection::kHostToDevice);
+
+  // Verify copy-from-raw-data constructor and virtual dispatch through AbstractRequestUpiu.
+  CommandUpiu copied_read(*read_cmd.GetData<CommandUpiuData>());
+  const AbstractRequestUpiu<CommandUpiuData, ResponseUpiuData> &read_base = copied_read;
+  EXPECT_EQ(read_base.GetDataDirection(), DataDirection::kDeviceToHost);
+
+  CommandUpiu copied_write(*write_cmd.GetData<CommandUpiuData>());
+  const AbstractRequestUpiu<CommandUpiuData, ResponseUpiuData> &write_base = copied_write;
+  EXPECT_EQ(write_base.GetDataDirection(), DataDirection::kHostToDevice);
+
+  CommandUpiu copied_none(*none_cmd.GetData<CommandUpiuData>());
+  const AbstractRequestUpiu<CommandUpiuData, ResponseUpiuData> &none_base = copied_none;
+  EXPECT_EQ(none_base.GetDataDirection(), DataDirection::kNone);
+
+  // Verify ScsiCommandUpiu inherits CommandUpiu::GetDataDirection().
+  scsi::Read10CDB read_cdb = {};
+  read_cdb.opcode = scsi::Opcode::READ_10;
+  ScsiCommandUpiu scsi_read(reinterpret_cast<const uint8_t *>(&read_cdb), sizeof(read_cdb),
+                            DataDirection::kDeviceToHost, kMockBlockSize);
+  EXPECT_EQ(scsi_read.GetDataDirection(), DataDirection::kDeviceToHost);
+
+  scsi::Write10CDB write_cdb = {};
+  write_cdb.opcode = scsi::Opcode::WRITE_10;
+  ScsiCommandUpiu scsi_write(reinterpret_cast<const uint8_t *>(&write_cdb), sizeof(write_cdb),
+                             DataDirection::kHostToDevice, kMockBlockSize);
+  EXPECT_EQ(scsi_write.GetDataDirection(), DataDirection::kHostToDevice);
+
+  scsi::TestUnitReadyCDB tur_cdb = {};
+  tur_cdb.opcode = scsi::Opcode::TEST_UNIT_READY;
+  ScsiCommandUpiu scsi_none(reinterpret_cast<const uint8_t *>(&tur_cdb), sizeof(tur_cdb),
+                            DataDirection::kNone);
+  EXPECT_EQ(scsi_none.GetDataDirection(), DataDirection::kNone);
+
+  // Non-command request UPIUs have no PRDT data phase and must remain kNone.
+  ReadAttributeUpiu query_upiu(Attributes::bBootLunEn);
+  EXPECT_EQ(query_upiu.GetDataDirection(), DataDirection::kNone);
+
+  NopOutUpiu nop_upiu;
+  EXPECT_EQ(nop_upiu.GetDataDirection(), DataDirection::kNone);
+}
+
+TEST_F(RequestProcessorTest, SendIoScsiCmdSetsDirectionSlotUtrdAndPostDmaInvalidation) {
+  constexpr uint8_t kTestLun = 0;
+
+  struct WaitState {
+    libsync::Completion done;
+    zx_status_t status = ZX_ERR_INTERNAL;
+  };
+
+  InterruptEnableReg::Get()
+      .ReadFrom(mock_device_.GetRegisters())
+      .set_utp_transfer_request_completion_enable(false)
+      .WriteTo(mock_device_.GetRegisters());
+  auto cleanup = fit::defer([this] {
+    dut_->GetTransferRequestProcessor().EnableCompletion();
+    InterruptEnableReg::Get()
+        .ReadFrom(mock_device_.GetRegisters())
+        .set_utp_transfer_request_completion_enable(true)
+        .WriteTo(mock_device_.GetRegisters());
+  });
+
+  zx::vmo data_vmo;
+  ASSERT_OK(zx::vmo::create(kMockBlockSize, 0, &data_vmo));
+  // ZX_VMO_OP_CACHE_CLEAN_INVALIDATE requires ZX_RIGHT_READ; swapping this VMO into the slot
+  // before RequestCompletion() lets us verify whether post-DMA cache invalidation actually runs.
+  zx::vmo no_read_vmo;
+  ASSERT_OK(data_vmo.duplicate(ZX_DEFAULT_VMO_RIGHTS & ~ZX_RIGHT_READ, &no_read_vmo));
+
+  // 1. SCSI READ(10): is_read == true, UTRD DD == kDeviceToHost, post-DMA cache invalidation runs
+  // in RequestCompletion().
+  {
+    dut_->GetTransferRequestProcessor().DisableCompletion();
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::Read10CDB cdb = {};
+    cdb.opcode = scsi::Opcode::READ_10;
+    cdb.transfer_length = htobe16(1);
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kDeviceToHost, kMockBlockSize);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kTestLun, slot.value(),
+                                                      data_vmo.borrow(), 0, kMockBlockSize,
+                                                      [wait_state](zx_status_t status) {
+                                                        wait_state->status = status;
+                                                        wait_state->done.Signal();
+                                                      });
+
+    {
+      std::scoped_lock lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+      RequestSlot &request_slot =
+          dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot.value());
+      ASSERT_EQ(request_slot.state, SlotState::kScheduled);
+      EXPECT_TRUE(request_slot.is_read);
+      auto *descriptor = dut_->GetTransferRequestProcessor()
+                             .GetRequestListLocked()
+                             .GetRequestDescriptor<TransferRequestDescriptor>(slot.value());
+      EXPECT_EQ(descriptor->data_direction(), DataDirection::kDeviceToHost);
+      request_slot.data_vmo = no_read_vmo.borrow();
+    }
+
+    dut_->GetTransferRequestProcessor().EnableCompletion();
+    ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+    wait_state->done.Wait();
+    EXPECT_EQ(wait_state->status, ZX_ERR_ACCESS_DENIED);
+  }
+
+  // 2. SCSI WRITE(10): is_read == false, UTRD DD == kHostToDevice, post-DMA cache invalidation is
+  // skipped in RequestCompletion().
+  {
+    dut_->GetTransferRequestProcessor().DisableCompletion();
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::Write10CDB cdb = {};
+    cdb.opcode = scsi::Opcode::WRITE_10;
+    cdb.transfer_length = htobe16(1);
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kHostToDevice, kMockBlockSize);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kTestLun, slot.value(),
+                                                      data_vmo.borrow(), 0, kMockBlockSize,
+                                                      [wait_state](zx_status_t status) {
+                                                        wait_state->status = status;
+                                                        wait_state->done.Signal();
+                                                      });
+
+    {
+      std::scoped_lock lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+      RequestSlot &request_slot =
+          dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot.value());
+      ASSERT_EQ(request_slot.state, SlotState::kScheduled);
+      EXPECT_FALSE(request_slot.is_read);
+      auto *descriptor = dut_->GetTransferRequestProcessor()
+                             .GetRequestListLocked()
+                             .GetRequestDescriptor<TransferRequestDescriptor>(slot.value());
+      EXPECT_EQ(descriptor->data_direction(), DataDirection::kHostToDevice);
+      request_slot.data_vmo = no_read_vmo.borrow();
+    }
+
+    dut_->GetTransferRequestProcessor().EnableCompletion();
+    ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+    wait_state->done.Wait();
+    EXPECT_OK(wait_state->status);
+  }
+
+  // 3. No-data SCSI command (TEST UNIT READY): is_read == false, UTRD DD == kNone.
+  {
+    dut_->GetTransferRequestProcessor().DisableCompletion();
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::TestUnitReadyCDB cdb = {};
+    cdb.opcode = scsi::Opcode::TEST_UNIT_READY;
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kNone);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(
+        upiu, kTestLun, slot.value(), zx::unowned_vmo(), 0, 0, [wait_state](zx_status_t status) {
+          wait_state->status = status;
+          wait_state->done.Signal();
+        });
+
+    {
+      std::scoped_lock lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+      RequestSlot &request_slot =
+          dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot.value());
+      ASSERT_EQ(request_slot.state, SlotState::kScheduled);
+      EXPECT_FALSE(request_slot.is_read);
+      auto *descriptor = dut_->GetTransferRequestProcessor()
+                             .GetRequestListLocked()
+                             .GetRequestDescriptor<TransferRequestDescriptor>(slot.value());
+      EXPECT_EQ(descriptor->data_direction(), DataDirection::kNone);
+    }
+
+    dut_->GetTransferRequestProcessor().EnableCompletion();
+    ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+    wait_state->done.Wait();
+    EXPECT_OK(wait_state->status);
+  }
+}
+
+TEST_F(RequestProcessorTest, SendIoScsiCmdEnforcesBtiPinPermissionsByDirection) {
+  constexpr uint8_t kTestLun = 0;
+
+  struct WaitState {
+    libsync::Completion done;
+    zx_status_t status = ZX_ERR_INTERNAL;
+  };
+
+  std::atomic<uint32_t> read_calls{0};
+  std::atomic<uint32_t> write_calls{0};
+  mock_device_.GetScsiCommandProcessor().SetHook(
+      scsi::Opcode::READ_10,
+      [&](UfsMockDevice &mock_device, CommandUpiuData &command_upiu,
+          ResponseUpiuData &response_upiu,
+          cpp20::span<PhysicalRegionDescriptionTableEntry> &prdt_upius)
+          -> zx::result<std::vector<uint8_t>> {
+        read_calls.fetch_add(1);
+        return zx::ok(std::vector<uint8_t>(kMockBlockSize, 0));
+      });
+  mock_device_.GetScsiCommandProcessor().SetHook(
+      scsi::Opcode::WRITE_10,
+      [&](UfsMockDevice &mock_device, CommandUpiuData &command_upiu,
+          ResponseUpiuData &response_upiu,
+          cpp20::span<PhysicalRegionDescriptionTableEntry> &prdt_upius)
+          -> zx::result<std::vector<uint8_t>> {
+        write_calls.fetch_add(1);
+        return zx::ok(std::vector<uint8_t>{});
+      });
+  auto cleanup = fit::defer([this] { mock_device_.GetScsiCommandProcessor().Reset(); });
+
+  zx::vmo base_vmo;
+  ASSERT_OK(zx::vmo::create(kMockBlockSize, 0, &base_vmo));
+  zx::vmo ro_vmo;
+  ASSERT_OK(base_vmo.duplicate(ZX_DEFAULT_VMO_RIGHTS & ~ZX_RIGHT_WRITE, &ro_vmo));
+  zx::vmo wo_vmo;
+  ASSERT_OK(base_vmo.duplicate(ZX_DEFAULT_VMO_RIGHTS & ~ZX_RIGHT_READ, &wo_vmo));
+
+  // READ pins with ZX_BTI_PERM_WRITE, so a read-only VMO must fail at BTI pin before DMA/doorbell.
+  {
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::Read10CDB cdb = {};
+    cdb.opcode = scsi::Opcode::READ_10;
+    cdb.transfer_length = htobe16(1);
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kDeviceToHost, kMockBlockSize);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kTestLun, slot.value(), ro_vmo.borrow(),
+                                                      0, kMockBlockSize,
+                                                      [wait_state](zx_status_t status) {
+                                                        wait_state->status = status;
+                                                        wait_state->done.Signal();
+                                                      });
+    wait_state->done.Wait();
+    EXPECT_EQ(wait_state->status, ZX_ERR_ACCESS_DENIED);
+    EXPECT_EQ(read_calls.load(), 0u);
+  }
+
+  // WRITE pins with ZX_BTI_PERM_READ, so a write-only VMO must fail at BTI pin before DMA/doorbell.
+  {
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::Write10CDB cdb = {};
+    cdb.opcode = scsi::Opcode::WRITE_10;
+    cdb.transfer_length = htobe16(1);
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kHostToDevice, kMockBlockSize);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kTestLun, slot.value(), wo_vmo.borrow(),
+                                                      0, kMockBlockSize,
+                                                      [wait_state](zx_status_t status) {
+                                                        wait_state->status = status;
+                                                        wait_state->done.Signal();
+                                                      });
+    wait_state->done.Wait();
+    EXPECT_EQ(wait_state->status, ZX_ERR_ACCESS_DENIED);
+    EXPECT_EQ(write_calls.load(), 0u);
+  }
+
+  // WRITE pins with ZX_BTI_PERM_READ (not ZX_BTI_PERM_WRITE), so a read-only VMO succeeds.
+  {
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::Write10CDB cdb = {};
+    cdb.opcode = scsi::Opcode::WRITE_10;
+    cdb.transfer_length = htobe16(1);
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kHostToDevice, kMockBlockSize);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kTestLun, slot.value(), ro_vmo.borrow(),
+                                                      0, kMockBlockSize,
+                                                      [wait_state](zx_status_t status) {
+                                                        wait_state->status = status;
+                                                        wait_state->done.Signal();
+                                                      });
+    wait_state->done.Wait();
+    EXPECT_OK(wait_state->status);
+    EXPECT_EQ(write_calls.load(), 1u);
+  }
+}
+
+TEST_F(RequestProcessorTest, RpmbCommandsSetUtrdDataDirection) {
+  constexpr uint8_t kRpmbLun = std::to_underlying(WellKnownLuns::kRpmb);
+  constexpr uint32_t kFrameSize = 512;
+  constexpr uint32_t kUtrdReservedBit27 = 1u << 27u;
+
+  struct WaitState {
+    libsync::Completion done;
+    zx_status_t status = ZX_ERR_INTERNAL;
+  };
+
+  InterruptEnableReg::Get()
+      .ReadFrom(mock_device_.GetRegisters())
+      .set_utp_transfer_request_completion_enable(false)
+      .WriteTo(mock_device_.GetRegisters());
+  auto cleanup = fit::defer([this] {
+    dut_->GetTransferRequestProcessor().EnableCompletion();
+    InterruptEnableReg::Get()
+        .ReadFrom(mock_device_.GetRegisters())
+        .set_utp_transfer_request_completion_enable(true)
+        .WriteTo(mock_device_.GetRegisters());
+  });
+
+  zx::vmo data_vmo;
+  ASSERT_OK(zx::vmo::create(kMockBlockSize, 0, &data_vmo));
+
+  // SECURITY PROTOCOL OUT (HostToDevice) to RPMB LUN sets UTRD DD = kHostToDevice and leaves
+  // reserved bit 27 cleared (UFSHCI 3.0/4.0 section 6.1.1).
+  {
+    dut_->GetTransferRequestProcessor().DisableCompletion();
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::SecurityProtocolOutCDB cdb = {};
+    cdb.opcode = scsi::Opcode::SECURITY_PROTOCOL_OUT;
+    cdb.security_protocol = 0xEC;
+    cdb.security_protocol_specific = htobe16(0x0001);
+    cdb.set_inc_512(false);
+    cdb.transfer_length = htobe32(kFrameSize);
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kHostToDevice, kFrameSize);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kRpmbLun, slot.value(),
+                                                      data_vmo.borrow(), 0, kMockBlockSize,
+                                                      [wait_state](zx_status_t status) {
+                                                        wait_state->status = status;
+                                                        wait_state->done.Signal();
+                                                      });
+
+    {
+      std::scoped_lock lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+      const RequestSlot &request_slot =
+          dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot.value());
+      ASSERT_EQ(request_slot.state, SlotState::kScheduled);
+      EXPECT_FALSE(request_slot.is_read);
+      auto *descriptor = dut_->GetTransferRequestProcessor()
+                             .GetRequestListLocked()
+                             .GetRequestDescriptor<TransferRequestDescriptor>(slot.value());
+      EXPECT_EQ(descriptor->data_direction(), DataDirection::kHostToDevice);
+      EXPECT_EQ(descriptor->dwords[0] & kUtrdReservedBit27, 0u);
+    }
+
+    dut_->GetTransferRequestProcessor().EnableCompletion();
+    ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+    wait_state->done.Wait();
+    EXPECT_OK(wait_state->status);
+  }
+
+  // SECURITY PROTOCOL IN (DeviceToHost) to RPMB LUN sets UTRD DD = kDeviceToHost and leaves
+  // reserved bit 27 cleared.
+  {
+    dut_->GetTransferRequestProcessor().DisableCompletion();
+    zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+    ASSERT_OK(slot);
+
+    scsi::SecurityProtocolInCDB cdb = {};
+    cdb.opcode = scsi::Opcode::SECURITY_PROTOCOL_IN;
+    cdb.security_protocol = 0xEC;
+    cdb.security_protocol_specific = htobe16(0x0001);
+    cdb.set_inc_512(false);
+    cdb.allocation_length = htobe32(kFrameSize);
+    ScsiCommandUpiu upiu(reinterpret_cast<const uint8_t *>(&cdb), sizeof(cdb),
+                         DataDirection::kDeviceToHost, kFrameSize);
+
+    auto wait_state = std::make_shared<WaitState>();
+    dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kRpmbLun, slot.value(),
+                                                      data_vmo.borrow(), 0, kMockBlockSize,
+                                                      [wait_state](zx_status_t status) {
+                                                        wait_state->status = status;
+                                                        wait_state->done.Signal();
+                                                      });
+
+    {
+      std::scoped_lock lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+      const RequestSlot &request_slot =
+          dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot.value());
+      ASSERT_EQ(request_slot.state, SlotState::kScheduled);
+      EXPECT_TRUE(request_slot.is_read);
+      auto *descriptor = dut_->GetTransferRequestProcessor()
+                             .GetRequestListLocked()
+                             .GetRequestDescriptor<TransferRequestDescriptor>(slot.value());
+      EXPECT_EQ(descriptor->data_direction(), DataDirection::kDeviceToHost);
+      EXPECT_EQ(descriptor->dwords[0] & kUtrdReservedBit27, 0u);
+    }
+
+    dut_->GetTransferRequestProcessor().EnableCompletion();
+    ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+    wait_state->done.Wait();
+    EXPECT_OK(wait_state->status);
+  }
 }
 
 }  // namespace ufs

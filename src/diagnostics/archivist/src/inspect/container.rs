@@ -68,6 +68,14 @@ impl InspectHandle {
         }
     }
 
+    pub fn tree_name(&self) -> &str {
+        match self {
+            Self::Tree { name, .. } | Self::Escrow { name, .. } => {
+                name.as_deref().unwrap_or(finspect::DEFAULT_TREE_NAME)
+            }
+        }
+    }
+
     pub fn tree<T: Into<FlyStr>>(proxy: finspect::TreeProxy, name: Option<T>) -> Self {
         InspectHandle::Tree { proxy, name: name.map(|n| n.into()) }
     }
@@ -179,10 +187,11 @@ impl InspectArtifactsContainer {
             .inspect_handles
             .values()
             .filter(|s| {
-                Self::name_filters_satisfied(
-                    s.handle.as_ref(),
-                    selectors_matching_moniker.as_ref().map(|m| m.iter().copied()),
-                )
+                !matches!(allowlist.matcher(s.handle.tree_name()), PrivacyExplicitOption::NotFound)
+                    && Self::name_filters_satisfied(
+                        s.handle.as_ref(),
+                        selectors_matching_moniker.as_ref().map(|m| m.iter().copied()),
+                    )
             })
             .map(|s| Arc::downgrade(&s.handle))
             .collect::<Vec<_>>();
@@ -219,14 +228,8 @@ impl InspectArtifactsContainer {
         let Some(ref mut selectors) = dynamic_selectors else {
             return true;
         };
-        let (InspectHandle::Tree { name, .. } | InspectHandle::Escrow { name, .. }) = handle;
-        selectors.any(|s| {
-            let name = match name.as_ref() {
-                Some(fly) => fly.as_str(),
-                None => finspect::DEFAULT_TREE_NAME,
-            };
-            selectors::match_tree_name_against_selector(name, s)
-        })
+        let name = handle.tree_name();
+        selectors.any(|s| selectors::match_tree_name_against_selector(name, s))
     }
 }
 
@@ -298,10 +301,9 @@ impl SnapshotData {
                     unpopulated.component_allowlist.matcher(handle_name),
                     unpopulated.dynamic_matcher.as_deref(),
                 ) {
-                    // TODO(https://fxbug.dev/596007086): Skip statically `NotFound` handles in
-                    // `InspectArtifactsContainer::create_unpopulated` alongside dynamic name
-                    // filtering so we avoid snapshotting the root VMO and lazy subtrees before
-                    // `reader::filter_single_components_snapshot` discards them.
+                    // `InspectArtifactsContainer::create_unpopulated` already skips statically
+                    // `NotFound` handles; keep `DenyAll` here as defense in depth if a container is
+                    // constructed directly.
                     (PrivacyExplicitOption::NotFound, _) => BlobFilter::DenyAll,
                     (PrivacyExplicitOption::FilteringDisabled, None) => BlobFilter::AllowAll,
                     (PrivacyExplicitOption::Found(static_m), Some(dynamic_m)) => {
@@ -528,19 +530,50 @@ impl UnpopulatedInspectDataContainer {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::pipeline::StaticHierarchyAllowlist;
     use std::sync::LazyLock;
 
     static O_K_IDENTITY: LazyLock<Arc<ComponentIdentity>> =
         LazyLock::new(|| Arc::new(ComponentIdentity::from(vec!["o", "k"])));
+
+    fn push_tree(container: &mut InspectArtifactsContainer, name: Option<&str>) {
+        let (proxy, _) = fidl::endpoints::create_proxy::<finspect::TreeMarker>();
+        let _on_closed = container.push_handle(InspectHandle::tree(proxy, name), |_| {});
+    }
+
+    fn push_escrow(container: &mut InspectArtifactsContainer, name: Option<&str>) {
+        let vmo = zx::Vmo::create(4096).unwrap();
+        let (_ep0, ep1) = zx::EventPair::create();
+        let token = finspect::EscrowToken { token: ep1 };
+        let _on_closed = container.push_handle(InspectHandle::escrow(vmo, token, name), |_| {});
+    }
+
+    fn allowlist_for_o_k(selectors: &[&str]) -> ComponentAllowlist {
+        let parsed = selectors
+            .iter()
+            .map(|s| selectors::parse_selector::<selectors::VerboseError>(s).unwrap())
+            .collect();
+        let mut static_allowlist = StaticHierarchyAllowlist::new(Some(parsed));
+        static_allowlist.add_component(O_K_IDENTITY.moniker.clone()).unwrap();
+        static_allowlist.get(&O_K_IDENTITY.moniker)
+    }
+
+    fn retained_tree_names(container: &UnpopulatedInspectDataContainer) -> Vec<String> {
+        let mut names = container
+            .inspect_handles
+            .iter()
+            .map(|h| h.upgrade().unwrap().tree_name().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
 
     fn inspect_artifacts_container_with_n_trees<'a>(
         tree_names: impl IntoIterator<Item = &'a str>,
     ) -> InspectArtifactsContainer {
         let mut container = InspectArtifactsContainer::default();
         for name in tree_names {
-            let (proxy, _) = fidl::endpoints::create_proxy::<finspect::TreeMarker>();
-            let handle = InspectHandle::tree(proxy, Some(name));
-            let _on_closed = container.push_handle(handle, |_| {});
+            push_tree(&mut container, Some(name));
         }
         container
     }
@@ -730,5 +763,152 @@ mod test {
         let matcher = container.dynamic_matcher.expect("dynamic matcher populated");
         assert!(matcher.matches_property(&["root", "child"], "wanted"));
         assert!(!matcher.matches_property(&["root", "child"], "unwanted"));
+    }
+
+    #[fuchsia::test]
+    fn static_allowlist_drops_excluded_tree_and_escrow_handles() {
+        let _executor = fuchsia_async::LocalExecutor::default();
+
+        let mut iac = InspectArtifactsContainer::default();
+        push_tree(&mut iac, Some("allowed_tree"));
+        push_tree(&mut iac, Some("excluded_tree"));
+        push_escrow(&mut iac, Some("allowed_escrow"));
+        push_escrow(&mut iac, Some("excluded_escrow"));
+
+        let allowlist = allowlist_for_o_k(&[
+            "o/k:[name=allowed_tree]root:a",
+            "o/k:[name=allowed_escrow]root:b",
+        ]);
+        let container = iac
+            .create_unpopulated(&O_K_IDENTITY, allowlist, &None::<&[fdiagnostics::Selector]>)
+            .unwrap();
+        assert!(container.dynamic_matcher.is_none());
+        assert_eq!(retained_tree_names(&container), vec!["allowed_escrow", "allowed_tree"]);
+
+        let mut saw_tree = false;
+        let mut saw_escrow = false;
+        for handle in &container.inspect_handles {
+            match handle.upgrade().unwrap().as_ref() {
+                InspectHandle::Tree { name: Some(n), .. } if n.as_str() == "allowed_tree" => {
+                    saw_tree = true;
+                }
+                InspectHandle::Escrow { name: Some(n), .. } if n.as_str() == "allowed_escrow" => {
+                    saw_escrow = true;
+                }
+                other => panic!("unexpected retained handle: {other:?}"),
+            }
+        }
+        assert!(saw_tree && saw_escrow);
+
+        // When the static allowlist matches the moniker only on a different tree name, all handles
+        // are skipped while preserving an empty `UnpopulatedInspectDataContainer`.
+        let disjoint_allowlist = allowlist_for_o_k(&["o/k:[name=other]root:a"]);
+        assert!(!disjoint_allowlist.all_filtered_out());
+        let empty_container = iac
+            .create_unpopulated(
+                &O_K_IDENTITY,
+                disjoint_allowlist,
+                &None::<&[fdiagnostics::Selector]>,
+            )
+            .unwrap();
+        assert!(empty_container.inspect_handles.is_empty());
+        assert!(empty_container.dynamic_matcher.is_none());
+    }
+
+    #[fuchsia::test]
+    fn static_allowlist_default_tree_name_filtering() {
+        let _executor = fuchsia_async::LocalExecutor::default();
+
+        let mut iac = InspectArtifactsContainer::default();
+        push_tree(&mut iac, None);
+        push_escrow(&mut iac, None);
+        push_tree(&mut iac, Some("other"));
+
+        // Unnamed handles resolve to `DEFAULT_TREE_NAME` and are retained when the static allowlist
+        // permits the default tree.
+        let default_allowlist = allowlist_for_o_k(&["o/k:root:a"]);
+        let container = iac
+            .create_unpopulated(
+                &O_K_IDENTITY,
+                default_allowlist,
+                &None::<&[fdiagnostics::Selector]>,
+            )
+            .unwrap();
+        assert_eq!(container.inspect_handles.len(), 2);
+        let mut saw_tree = false;
+        let mut saw_escrow = false;
+        for handle in &container.inspect_handles {
+            let handle = handle.upgrade().unwrap();
+            assert_eq!(handle.tree_name(), finspect::DEFAULT_TREE_NAME);
+            match handle.as_ref() {
+                InspectHandle::Tree { name: None, .. } => saw_tree = true,
+                InspectHandle::Escrow { name: None, .. } => saw_escrow = true,
+                other => panic!("unexpected retained handle: {other:?}"),
+            }
+        }
+        assert!(saw_tree && saw_escrow);
+
+        // Unnamed handles are dropped when only other named trees are statically allowed.
+        let other_only_allowlist = allowlist_for_o_k(&["o/k:[name=other]root:a"]);
+        let container = iac
+            .create_unpopulated(
+                &O_K_IDENTITY,
+                other_only_allowlist,
+                &None::<&[fdiagnostics::Selector]>,
+            )
+            .unwrap();
+        assert_eq!(retained_tree_names(&container), vec!["other"]);
+    }
+
+    #[fuchsia::test]
+    fn static_allowlist_with_all_fallback_retains_unlisted_trees() {
+        let _executor = fuchsia_async::LocalExecutor::default();
+
+        let mut iac = InspectArtifactsContainer::default();
+        push_tree(&mut iac, Some("a"));
+        push_tree(&mut iac, Some("unlisted"));
+        push_tree(&mut iac, None);
+        push_escrow(&mut iac, Some("unlisted_escrow"));
+
+        let allowlist = allowlist_for_o_k(&["o/k:[name=a]root:x", "o/k:[...]root:y"]);
+        let container = iac
+            .create_unpopulated(&O_K_IDENTITY, allowlist, &None::<&[fdiagnostics::Selector]>)
+            .unwrap();
+        assert_eq!(
+            retained_tree_names(&container),
+            vec!["a", finspect::DEFAULT_TREE_NAME, "unlisted", "unlisted_escrow"]
+        );
+    }
+
+    #[fuchsia::test]
+    fn static_allowlist_combined_with_dynamic_selectors() {
+        let _executor = fuchsia_async::LocalExecutor::default();
+
+        let mut iac = InspectArtifactsContainer::default();
+        push_tree(&mut iac, Some("a"));
+        push_tree(&mut iac, Some("b"));
+        push_tree(&mut iac, Some("c"));
+        push_tree(&mut iac, None);
+
+        let allowlist = allowlist_for_o_k(&["o/k:[name=a]root:x", "o/k:[name=b]root:y"]);
+        let dynamic_selectors = Some(vec![
+            selectors::parse_selector::<selectors::VerboseError>("o/k:[name=b, name=c]root:z")
+                .unwrap(),
+        ]);
+        let container =
+            iac.create_unpopulated(&O_K_IDENTITY, allowlist, &dynamic_selectors).unwrap();
+        assert_eq!(retained_tree_names(&container), vec!["b"]);
+        assert!(container.dynamic_matcher.is_some());
+
+        // When static allowlist and dynamic selectors permit disjoint tree names, all handles are
+        // dropped and `dynamic_matcher` is skipped.
+        let disjoint_allowlist = allowlist_for_o_k(&["o/k:[name=a]root:x"]);
+        let disjoint_dynamic = Some(vec![
+            selectors::parse_selector::<selectors::VerboseError>("o/k:[name=c]root:z").unwrap(),
+        ]);
+        let empty_container =
+            iac.create_unpopulated(&O_K_IDENTITY, disjoint_allowlist, &disjoint_dynamic).unwrap();
+        assert!(empty_container.inspect_handles.is_empty());
+        assert!(empty_container.dynamic_matcher.is_none());
     }
 }

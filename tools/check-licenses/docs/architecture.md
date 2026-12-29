@@ -129,10 +129,12 @@ order (all stages must be non-nil):
 order (silently skipping missing optional overlays), skipping `patterns/` subdirs
 (loaded by `stages/classify`), collecting license categories from
 `allowed_licenses/<Category>/<SPDXID>/...`, recording `OutOfTreeReadmes` (later
-overlays override earlier ones), and recursively parsing `.json` files (except
-`template.json` and `config.json`). Finally, it scans any un-included
-`vendor/*/tools/check-licenses/assets` directories to fill in missing virtual
-READMEs and license categories without parsing their JSON configs.
+overlays override earlier ones), and strictly decoding `.json` files under
+`configs/` (except `template.json` and `config.json`, rejecting unknown JSON
+fields and trailing tokens, and ignoring `.json` files outside `configs/`).
+Finally, it scans any un-included `vendor/*/tools/check-licenses/assets`
+directories to fill in missing virtual READMEs and license categories without
+parsing their JSON configs.
 
 ### 3.3 SHAC Presubmit Integration
 

@@ -27,7 +27,6 @@ group("tests") {
     "fake_legacy_stream:tests",
     "fake_stream:tests",
     "formatting:tests",
-    "hanging_get_helper:tests",
     "image_utils:tests",
     "numerics:tests",
     "raw_formats:tests",

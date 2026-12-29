@@ -182,6 +182,7 @@ mod tests {
             device_publisher,
             scope.clone(),
             shutdown_tx.clone(),
+            vec![],
         );
         let mut manager = Manager::new(&config, Arc::new(Mutex::new(env)), vec![]);
         let handler_task = fasync::Task::spawn(async move {

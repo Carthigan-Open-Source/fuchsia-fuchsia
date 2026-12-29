@@ -11,7 +11,14 @@ import logging
 import sys
 import typing
 import weakref
-from collections.abc import Collection, Mapping, MutableSequence, Sequence
+from collections.abc import (
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableSequence,
+    Sequence,
+)
 from typing import (
     NotRequired,
     ReadOnly,
@@ -25,11 +32,14 @@ from trace_processing import trace_metrics, trace_model, trace_time, trace_utils
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 _CPU_USAGE_EVENT_NAME = "cpu_usage"
+_CPU_MASK_EVENT_NAME = "CpuMask"
 _RATE_EVENT_NAME = "Rate"
 # The kernel reports processing rates where 1000 represents 100% capacity.
 # This constant is used as a default value when rate events are missing.
 _DEFAULT_PROCESSING_RATE = 1000.0
 _DEFAULT_PERCENT_CUTOFF = 0.0
+# The trace importers give the idle thread TID 0.
+_IDLE_TID = 0
 _ONE_S_IN_NS = 1_000_000_000
 _NS_PER_MS = 1_000_000.0
 
@@ -206,13 +216,36 @@ class CpuMetricsProcessor(trace_metrics.MetricsProcessor):
     CPU load metrics are reported as a percentage of the total load across all cores, with 100%
     mapping to full utilization of every core simultaneously. Some tools will report a process using
     both cores on a dual core system as taking up 200% of CPU; that is not the case here. Depending
-    on configuration, this module will report a time series of average utiliztion samples taken
+    on configuration, this module will report a time series of average utilization samples taken
     periodically for the duration of the test, or aggregate measurements-- such as min, max,
     average, and percentiles -- calculated over that data.
 
+    Normalized CPU metrics weight CPU time by the processing rate of the core it ran on, so they
+    measure work rather than time. Rates come from the kernel's `Rate` counters (`kernel:power`
+    category), where 1000 is the top rate of the fastest core: 2 ms of running at rate 500 counts
+    as 1 ms of normalized work. Slower cores top out below 1000. A core without `Rate` events
+    counts as running at rate 1000. The rate is the one the kernel requested, not a measured
+    frequency, so it can overstate work while the hardware is still changing operating points.
+
+    CpuNormalizedLoad and the CpuNormalized* aggregates are only reported when the trace has both
+    `Rate` events and context switches (`kernel:sched` category). Each `cpu_usage` sample covers the
+    period that ends at its timestamp. For that window, the normalized load is the normalized work
+    of non-idle threads on all cores, as a percentage of the CPU time that context switches cover in
+    the window. Only the rate while a thread runs counts, so an idle core's rate doesn't change the
+    result. 100% means every covered core ran a thread at rate 1000 for the whole window. A core
+    with no context switches is counted as idle from the first to the last context switch on any
+    core, a core whose first context switch is from the idle thread was idle since the first switch
+    on any core, and a core whose last context switch is to the idle thread stays idle until the
+    last switch on any core. Windows with no covered time are dropped, so CpuNormalizedLoad can have
+    fewer values than CpuLoad. CpuNormalizedAverage weights each window by its covered CPU time, so
+    it equals total normalized work over total covered CPU time.
+
     Freeform CPU load metrics report per-core average load for every thread in every process on the
     system. These data are not suited for automated changepoint detection, and so are instead
-    piped to a dashboard.
+    piped to a dashboard. Each entry's `normalized_duration` is the thread's normalized work on
+    that core in ms, and `normalized_percent` is that work as a percentage of the wall-clock time
+    from the core's first to its last context switch. Without `Rate` events, `normalized_duration`
+    equals the wall-clock duration.
     """
 
     FREEFORM_METRICS_FILENAME = "cpu_breakdown"
@@ -249,22 +282,27 @@ class CpuMetricsProcessor(trace_metrics.MetricsProcessor):
     @property
     @typing.override
     def event_patterns(self) -> set[str]:
-        return {_CPU_USAGE_EVENT_NAME, f"{_RATE_EVENT_NAME}.*"}
+        return {
+            _CPU_USAGE_EVENT_NAME,
+            f"{_CPU_MASK_EVENT_NAME}(?::.*)?",
+            f"{_RATE_EVENT_NAME}.*",
+        }
 
     @typing.override
     def process_metrics(
         self, model: trace_model.Model
     ) -> MutableSequence[metrics.TestCaseResult]:
-        cpu_starts: list[float] = []
+        cpu_ends: list[float] = []
         cpu_percentages: list[float] = []
 
-        # Parse the start time and percentage for each `Event`.
+        # Parse the end time and percentage for each `Event`. Each sample
+        # reports the load over the period that ends at its timestamp.
         for event in trace_utils.filter_events(
             model.all_events(),
             name=_CPU_USAGE_EVENT_NAME,
             type=trace_model.CounterEvent,
         ):
-            cpu_starts.append(event.start.to_epoch_nanoseconds())
+            cpu_ends.append(event.start.to_epoch_nanoseconds())
             cpu_percentages.append(
                 event.args.get("average_cpu_percentage") or 0
             )
@@ -272,7 +310,7 @@ class CpuMetricsProcessor(trace_metrics.MetricsProcessor):
         # The suspend times calculated from https://source.corp.google.com/h/turquoise-internal/turquoise/+/main:src/cobalt/bin/system-metrics/cpu_stats_fetcher_impl.cc
         # are offset by 1 event. Add that event in. It's approximately 1 s.
         cpu_durations: list[float] = [_ONE_S_IN_NS] + [
-            curr - prev for prev, curr in itertools.pairwise(cpu_starts)
+            curr - prev for prev, curr in itertools.pairwise(cpu_ends)
         ]
 
         if len(cpu_percentages) == 0:
@@ -306,24 +344,31 @@ class CpuMetricsProcessor(trace_metrics.MetricsProcessor):
                 )
             )
 
-        # Calculate normalized metrics if Processing Rate events are present
+        # Calculate normalized metrics if Processing Rate events and
+        # context switches are both present.
         cpu_timelines = self._get_cached_cpu_rates(model)
         if cpu_timelines:
-            total_cpu_count = max(1, len(model.scheduling_records))
-            norm_percentages = _calculate_normalized_percentages(
-                cpu_starts=cpu_starts,
-                cpu_durations=cpu_durations,
-                cpu_percentages=cpu_percentages,
+            normalized = _calculate_normalized_percentages(
+                window_ends_ns=cpu_ends,
+                window_durations_ns=cpu_durations,
+                scheduling_records=model.scheduling_records,
                 cpu_timelines=cpu_timelines,
-                total_cpu_count=total_cpu_count,
             )
+            if not normalized:
+                _LOGGER.info(
+                    "No context switch records cover the cpu usage windows; "
+                    "skipping normalized cpu metrics"
+                )
+                return results
+            norm_percentages = [value for value, _ in normalized]
+            norm_weights = [covered for _, covered in normalized]
             if self.aggregates_only:
                 results.extend(
                     trace_utils.standard_metrics_set(
                         values=norm_percentages,
                         label_prefix="CpuNormalized",
                         unit=metrics.Unit.percent,
-                        durations=cpu_durations,
+                        durations=norm_weights,
                     )
                 )
             else:
@@ -420,12 +465,18 @@ def _process_metrics_and_get_total_time(
                     else 0.0
                 )
 
+                # Normalized work as a percentage of what this CPU could do
+                # running at its top rate (1000) for the whole wall-clock
+                # window. The denominator is wall-clock time, not the rate
+                # integrated over the window: that integral includes idle
+                # time, so it would grow whenever an idle CPU holds a higher
+                # operating point even though the work is unchanged.
                 normalized_duration = stats.normalized_duration
                 normalized_percent = (
                     normalized_duration
-                    / durations.cpu_to_total_normalized_duration[cpu]
+                    / durations.cpu_to_total_duration[cpu]
                     * 100
-                    if durations.cpu_to_total_normalized_duration[cpu] > 0
+                    if durations.cpu_to_total_duration[cpu] > 0
                     else 0.0
                 )
 
@@ -498,87 +549,184 @@ def _get_cpu_rates(
     Returns:
         A dictionary keyed by cpu_index, containing CpuProcessingRateTimeline objects.
     """
-    rates_by_cpu: collections.defaultdict[
-        int, list[ProcessingRateSample]
-    ] = collections.defaultdict(list)
-    for process in model.processes:
-        for thread in process.threads:
-            for event in thread.events:
-                if isinstance(
-                    event, trace_model.CounterEvent
-                ) and event.name.startswith(_RATE_EVENT_NAME):
-                    cpu_idx = trace_utils.cpu_counter_index(event)
-                    rate = event.args.get("CPU", _DEFAULT_PROCESSING_RATE)
-                    rates_by_cpu[cpu_idx].append(
-                        ProcessingRateSample(
-                            timestamp_ms=float(
-                                event.start.to_epoch_nanoseconds()
-                            )
-                            / _NS_PER_MS,
-                            rate=rate,
-                        )
-                    )
-
+    rates_by_cpu = trace_utils.extract_cpu_processing_rates(model)
     return {
-        cpu_idx: CpuProcessingRateTimeline(rates)
-        for cpu_idx, rates in rates_by_cpu.items()
+        cpu_idx: CpuProcessingRateTimeline(
+            [
+                ProcessingRateSample(
+                    timestamp_ms=float(ts.to_epoch_nanoseconds()) / _NS_PER_MS,
+                    rate=rate,
+                )
+                for ts, rate in samples
+            ]
+        )
+        for cpu_idx, samples in rates_by_cpu.items()
     }
+
+
+def _timestamp_ms(record: trace_model.SchedulingRecord) -> float:
+    return record.start.to_epoch_nanoseconds() / _NS_PER_MS
+
+
+def _covered_segments(
+    context_switches: Sequence[trace_model.ContextSwitch],
+    rate_timeline: CpuProcessingRateTimeline | None,
+    span_start: float,
+    span_end: float,
+) -> Iterator[tuple[float, float, float]]:
+    """Yields the time one CPU's context switches cover, in time order.
+
+    Each segment is (start ms, end ms, weight), where the weight is the
+    normalized work per ms of wall time: the processing rate (as a fraction of
+    the top rate) while a non-idle thread runs, and 0 while the idle thread
+    runs. Time between context switches that don't chain (missing records) is
+    not covered. The importer emits no switch for the start of a CPU's first
+    idle period or the end of its last one. So a CPU whose first switch is from
+    the idle thread was idle since `span_start`, and a CPU whose last switch is
+    to the idle thread stays idle until `span_end`.
+
+    Args:
+        context_switches: The CPU's context switches, sorted by time.
+        rate_timeline: The CPU's processing rates, or None for the top rate.
+        span_start: Start (ms) of the time any CPU's context switches cover.
+        span_end: End (ms) of the time any CPU's context switches cover.
+    """
+    first = context_switches[0]
+    if (
+        first.outgoing_tid == _IDLE_TID
+        or first.outgoing_prio == trace_model.INT32_MIN
+    ) and span_start < _timestamp_ms(first):
+        yield span_start, _timestamp_ms(first), 0.0
+    timestamps = rate_timeline._timestamps if rate_timeline is not None else []
+    rate_values = (
+        rate_timeline._rate_values if rate_timeline is not None else []
+    )
+    rate_idx = 0
+    for prev, curr in itertools.pairwise(context_switches):
+        start, stop = _timestamp_ms(prev), _timestamp_ms(curr)
+        if stop <= start or prev.tid != curr.outgoing_tid:
+            continue
+        if prev.is_idle():
+            yield start, stop, 0.0
+            continue
+        # Context switches are sorted, so the rate cursor only moves forward.
+        while rate_idx < len(timestamps) and timestamps[rate_idx] <= start:
+            rate_idx += 1
+        rate = (
+            _DEFAULT_PROCESSING_RATE
+            if rate_idx == 0
+            else rate_values[rate_idx - 1]
+        )
+        seg_start = start
+        while rate_idx < len(timestamps) and timestamps[rate_idx] < stop:
+            seg_end = timestamps[rate_idx]
+            yield seg_start, seg_end, rate / _DEFAULT_PROCESSING_RATE
+            seg_start, rate = seg_end, rate_values[rate_idx]
+            rate_idx += 1
+        yield seg_start, stop, rate / _DEFAULT_PROCESSING_RATE
+    last = context_switches[-1]
+    if last.is_idle() and _timestamp_ms(last) < span_end:
+        yield _timestamp_ms(last), span_end, 0.0
 
 
 def _calculate_normalized_percentages(
     *,
-    cpu_starts: Sequence[float],
-    cpu_durations: Sequence[float],
-    cpu_percentages: Sequence[float],
+    window_ends_ns: Sequence[float],
+    window_durations_ns: Sequence[float],
+    scheduling_records: Mapping[int, Sequence[trace_model.SchedulingRecord]],
     cpu_timelines: Mapping[int, CpuProcessingRateTimeline],
-    total_cpu_count: int,
-) -> list[float]:
-    """Computes the normalized CPU percentages for periodic aggregate windows.
+) -> Sequence[tuple[float, float]]:
+    """Computes the normalized CPU percentage of each cpu_usage window.
 
-    For each reporting window (e.g., 1-second buckets), this calculates the exact
-    normalized CPU utilization by comparing the DVFS-weighted CPU time against
-    the total wall-clock time of the window.
+    Each `cpu_usage` sample reports the load over the period that ends at its
+    timestamp, so window i is [end_i - duration_i, end_i]. Its normalized load
+    is the work of non-idle context switch slices in the window, each weighted
+    by the CPU's processing rate at that time, as a percentage of the CPU time
+    the context switches cover in the window. Only the rate while threads run
+    counts, so the rate an idle CPU sits at doesn't change the result.
+
+    The span is the time from the first to the last context switch on any
+    CPU. The importer emits no context switches for a CPU that stays idle for
+    the whole trace, so a CPU with Rate events or scheduling records but no
+    context switches is counted as idle over the whole span. A CPU whose first
+    context switch is from the idle thread was idle since the start of the
+    span, and a CPU whose last context switch is to the idle thread is idle
+    until the end of the span.
 
     Args:
-        cpu_starts: Start timestamps (in ns) of the reporting windows.
-        cpu_durations: Durations (in ns) of the reporting windows.
-        cpu_percentages: The raw (unnormalized) CPU percentages for the windows.
+        window_ends_ns: End timestamps (in ns) of the reporting windows.
+        window_durations_ns: Durations (in ns) of the reporting windows.
+        scheduling_records: Scheduling records for each CPU.
         cpu_timelines: The processing rate timelines for each CPU.
-        total_cpu_count: The total number of CPUs in the system.
 
     Returns:
-        A list of normalized CPU percentages corresponding to each window.
+        (normalized percentage, covered CPU time in ms) for each window that
+        context switches cover, in window order. Windows with no covered time
+        are left out, so the result can be shorter than the windows. The
+        covered time is the weight that makes the duration-weighted average
+        equal total normalized work over total covered CPU time.
     """
-    norm_percentages = []
-    cpu_count = max(1, total_cpu_count)
-    missing_cpus = max(0, cpu_count - len(cpu_timelines))
+    switches_by_cpu = {
+        cpu: sorted(
+            (r for r in records if isinstance(r, trace_model.ContextSwitch)),
+            key=lambda r: r.start.to_epoch_nanoseconds(),
+        )
+        for cpu, records in scheduling_records.items()
+    }
+    switches_by_cpu = {cpu: cs for cpu, cs in switches_by_cpu.items() if cs}
+    if not switches_by_cpu:
+        return ()
+    span_start = min(_timestamp_ms(cs[0]) for cs in switches_by_cpu.values())
+    span_end = max(_timestamp_ms(cs[-1]) for cs in switches_by_cpu.values())
 
-    for start_ns, dur_ns, pct in zip(
-        cpu_starts, cpu_durations, cpu_percentages
-    ):
-        start_ms = start_ns / _NS_PER_MS
-        end_ms = (start_ns + dur_ns) / _NS_PER_MS
-        total_dur = dur_ns / _NS_PER_MS
+    windows = tuple(
+        (end_ns / _NS_PER_MS - dur_ns / _NS_PER_MS, end_ns / _NS_PER_MS)
+        for end_ns, dur_ns in zip(
+            window_ends_ns, window_durations_ns, strict=True
+        )
+    )
+    # Accumulate work and covered time per interval between consecutive
+    # window edges. Each CPU's segments are sorted, so one forward pass over
+    # the intervals is enough.
+    edges = sorted({edge for window in windows for edge in window})
+    interval_work = [0.0] * (len(edges) - 1)
+    interval_covered = [0.0] * (len(edges) - 1)
 
-        total_norm_dur = 0.0
+    def add(segments: Iterable[tuple[float, float, float]]) -> None:
+        i = 0
+        for start, end, weight in segments:
+            while i + 1 < len(edges) and edges[i + 1] <= start:
+                i += 1
+            j = i
+            while j + 1 < len(edges) and edges[j] < end:
+                overlap = min(end, edges[j + 1]) - max(start, edges[j])
+                if overlap > 0:
+                    interval_work[j] += overlap * weight
+                    interval_covered[j] += overlap
+                j += 1
 
-        if total_dur > 0 and cpu_timelines:
-            for timeline in cpu_timelines.values():
-                virtual_slices = timeline.get_virtual_slices(start_ms, end_ms)
-                total_norm_dur += sum(
-                    s.duration * (s.rate / _DEFAULT_PROCESSING_RATE)
-                    for s in virtual_slices
+    for cpu in cpu_timelines.keys() | scheduling_records.keys():
+        if context_switches := switches_by_cpu.get(cpu):
+            add(
+                _covered_segments(
+                    context_switches,
+                    cpu_timelines.get(cpu),
+                    span_start,
+                    span_end,
                 )
-            # Add full capacity duration for CPUs without rate events
-            total_norm_dur += missing_cpus * total_dur
-
-            avg_norm_dur = total_norm_dur / cpu_count
-            avg_rate_ratio = avg_norm_dur / total_dur
+            )
         else:
-            avg_rate_ratio = 1.0
+            add([(span_start, span_end, 0.0)])
 
-        norm_percentages.append(pct * avg_rate_ratio)
-    return norm_percentages
+    normalized_windows: list[tuple[float, float]] = []
+    for start, end in windows:
+        first = bisect.bisect_left(edges, start)
+        last = bisect.bisect_left(edges, end)
+        work = sum(interval_work[first:last])
+        covered = sum(interval_covered[first:last])
+        if covered > 0:
+            normalized_windows.append((work / covered * 100, covered))
+    return normalized_windows
 
 
 class DurationsBreakdown:
@@ -591,8 +739,6 @@ class DurationsBreakdown:
         )
         # Map of CPU to total duration used (ms).
         self.cpu_to_total_duration: dict[int, float] = {}
-        # Map of CPU to total normalized duration used (ms).
-        self.cpu_to_total_normalized_duration: dict[int, float] = {}
         self.cpu_to_skipped_duration: dict[int, float] = {}
         self.min_timestamp: float = sys.float_info.max
         self.max_timestamp: float = 0
@@ -621,21 +767,11 @@ class DurationsBreakdown:
         self.cpu_to_total_duration[cpu] = total_duration
 
         if rate_timeline:
-            virtual_slices = rate_timeline.get_virtual_slices(
-                smallest_timestamp, largest_timestamp
-            )
-            self.cpu_to_total_normalized_duration[cpu] = sum(
-                s.duration * (s.rate / _DEFAULT_PROCESSING_RATE)
-                for s in virtual_slices
-            )
             timestamps = rate_timeline._timestamps
             rate_values = rate_timeline._rate_values
             rate_strs = rate_timeline._rate_strs
             n_rates = len(timestamps)
         else:
-            self.cpu_to_total_normalized_duration[cpu] = (
-                largest_timestamp - smallest_timestamp
-            )
             timestamps = []
             rate_values = []
             rate_strs = []

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 library fuchsia.hardware.power.statecontrol;
 
+// See //src/developer/forensics/.agents/skills/add-shutdown-reason/SKILL.md when adding a value.
 /// Why the system is shutting down.
 // Contact OWNERS before adding a new value.
 @available(added=29)

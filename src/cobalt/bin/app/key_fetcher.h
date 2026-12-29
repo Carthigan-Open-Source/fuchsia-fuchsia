@@ -17,7 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
+#include <vector>
 
 #include "src/lib/backoff/exponential_backoff.h"
 #include "third_party/cobalt/src/lib/util/dynamic_encrypted_message_maker.h"
@@ -138,10 +138,12 @@ class KeyFetcher {
   // scheduled boot-time deadline has elapsed.
   void OnNetworkReconnect();
 
-  // Sets the optional observer invoked after each scheduled network fetch
-  // attempt, replacing any previous observer. Earlier attempts are not
-  // replayed. Captured pointers must outlive this KeyFetcher.
-  void SetStatusObserver(StatusObserver observer) { status_observer_ = std::move(observer); }
+  // Registers an observer to run after each scheduled network fetch attempt.
+  // Observers run in registration order. Earlier attempts are not replayed.
+  // |observer| must be non-null, captured pointers must outlive this
+  // KeyFetcher, and observers must not re-enter or destroy this KeyFetcher
+  // while running.
+  void AddStatusObserver(StatusObserver observer);
 
   [[nodiscard]] uint32_t consecutive_fetch_failures() const { return consecutive_fetch_failures_; }
   [[nodiscard]] KeyFetchStatus last_fetch_status() const { return last_fetch_status_; }
@@ -184,7 +186,7 @@ class KeyFetcher {
   uint32_t consecutive_fetch_failures_ = 0;
   KeyFetchStatus last_fetch_status_ = KeyFetchStatus::kUninitialized;
   int64_t last_fetch_attempt_time_secs_ = 0;
-  StatusObserver status_observer_;
+  std::vector<StatusObserver> status_observers_;
   std::optional<zx::time_boot> last_fetch_boot_time_;
   // Jittered urgent polling delay drawn after the last successful fetch, so
   // every poll wakeup clamps against the same deadline.

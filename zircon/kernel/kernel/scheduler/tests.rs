@@ -10,7 +10,8 @@ mod tests {
     use super::super::bandwidth_reservation::BandwidthReservationCache;
     use super::super::pi::{
         PiNodeState, PiTargetContext, join_deadline_pi_nodes, join_node_to_pi_graph_impl,
-        split_node_from_pi_graph_impl, update_base_profile_changed_dynamic_params,
+        split_node_from_pi_graph_impl, thread_base_profile_changed,
+        update_base_profile_changed_dynamic_params,
     };
     use super::super::placement::{
         CandidateLoad, CandidatePlacement, INTER_CLUSTER_THRESHOLD, INTRA_CLUSTER_THRESHOLD,
@@ -20,37 +21,67 @@ mod tests {
         lookup_cpu_idle_placement_info, needs_migration_for_cpu, projected_fair_share,
         queue_time_from_load, should_steal_fair, target_cpu_mask_avoiding_deep_suspend,
     };
-    use super::super::power::PowerLevelControlState;
+    use super::super::power::{
+        PowerLevelControlState, apply_active_power_level_update, on_power_domain_set_updated_in,
+        update_processing_rate_in,
+    };
     use super::super::profile::{
-        BaseProfile, EffectiveProfile, K_MAX_DEADLINE_WEIGHT, NO_RESERVATION_CPU,
-        SchedDeadlineParams, SchedulerState,
+        AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, K_MAX_DEADLINE_WEIGHT,
+        NO_RESERVATION_CPU, RunQueueKind, SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
-        Affine, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
-        K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, MAX_BANDWIDTH_RESERVATIONS,
-        MAX_OPP_DOWN_HYSTERESIS_US, PerCpu, QueueLockGuard, RustSchedulerState, SchedDuration,
+        Affine, CpuIdlePowerCache, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD,
+        K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
+        MAX_BANDWIDTH_RESERVATIONS, MAX_OPP_DOWN_HYSTERESIS_US, PerCpu, QueueLockGuard,
+        QueueLockIrqSaveGuard, RustSchedulerState, SCHEDULER_QUEUE_LOCK_STRING_REG, SchedDuration,
         SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler,
-        ScopedCpuDeepSuspend, ScopedCpuIdleState, Slope, UnblockType, ZX_TIME_INFINITE,
-        clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask, peek_cpu_idle_state,
-        peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us,
-        set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states, thread_get_lock,
+        SchedulerQueueLockClass, ScopedCpuDeepSuspend, ScopedCpuIdleState, Slope, UnblockType,
+        ZX_TIME_INFINITE, clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask,
+        peek_cpu_idle_state, peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms,
+        sched_ns, sched_us, set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states,
+        thread_blocking_wait_queue, thread_get_lock, unblock_list_raw, unblock_raw,
+        unblock_synchronous_raw,
     };
+    use crate::arch_rs::ops::num_spinlocks_held;
     use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
-    use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard};
-    use crate::kernel::mp;
-    use crate::kernel::thread::{DEFAULT_PRIORITY, ThreadPtr, create_etc};
-    use crate::kernel::types::{
-        BOOT_CPU_ID, CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_num_t as CpuNum, cpu_num_to_mask,
+    use crate::kconcurrent::{
+        ChainLockGuard, ChainLockTransaction, ChainLockTransactionToken,
+        EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION,
+        PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, TransactionResult, clt_tag, single_chain_lock_guard,
+        single_chain_lock_guard_owned,
     };
+    use crate::kernel::brwlock::{BrwLock, BrwLockEnablePi, enable_pi};
+    use crate::kernel::mp;
+    use crate::kernel::scheduler_state::{
+        HIGHEST_PRIORITY, LOWEST_PRIORITY, SchedulerStateBaseProfile, ThreadStateKind,
+    };
+    use crate::kernel::spin_tracing::{
+        IdStringRef, LOCK_TYPE_SPINLOCK, LockNameStorage, LockNameStorageOps,
+    };
+    use crate::kernel::thread::{
+        AutoPreemptDisabler, DEFAULT_PRIORITY, Thread, ThreadPtr, UnblockList, create_etc,
+        eager_resched_disable_count, preempt_disable_count, preempts_pending, sleep_relative,
+        r#yield as thread_yield,
+    };
+    use crate::kernel::types::{
+        BOOT_CPU_ID, CPU_MASK_ALL, INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t as CpuMask,
+        cpu_num_t as CpuNum, cpu_num_to_mask,
+    };
+    use crate::kernel::wait_queue::WaitQueueBase;
     use crate::platform_rs::power::{platform_is_idle_state_supported, platform_supports_cpu_idle};
-    use crate::platform_rs::timer::InstantMono;
+    use crate::platform_rs::timer::{
+        DurationBoot, DurationMono, InstantMono, current_boot_time, current_mono_time,
+    };
     use crate::power_management::{
         ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
         IdlePowerStateConfig, IdleStateFlags, IdleWakeupPredictor, PowerDomain, PowerDomainConfig,
         PowerDomainSet, PowerState, TimerStopSupport,
     };
     use boot_options::FairPlacementAffinity::{Cluster, Headroom, Idle, QueueTime};
-    use core::sync::atomic::Ordering;
+    use core::cell::Cell;
+    use core::mem::DropGuard;
+    use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
     use zx_status::Status;
     use zx_types::ZX_KOID_INVALID;
 
@@ -164,7 +195,7 @@ mod tests {
         unittest::expect_le!(standard_deviation, error_limit * 341 / 1000); // 1 sigma = 34.1%.
     }
 
-    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params_raw` packing logic.
+    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params` packing logic.
     #[test]
     fn test_effective_profile_packing_logic() {
         let make_deadline_ep = |capacity_ns: SchedDuration, deadline_ns: SchedDuration| {
@@ -179,12 +210,7 @@ mod tests {
             );
             ep
         };
-        let pack = |ep: &EffectiveProfile| -> i32 {
-            // SAFETY: `ep` is stack-local and valid for the duration of the read.
-            unsafe {
-                EffectiveProfile::get_weight_or_packed_deadline_params_raw(core::ptr::from_ref(ep))
-            }
-        };
+        let pack = |ep: &EffectiveProfile| -> i32 { ep.get_weight_or_packed_deadline_params() };
 
         // Test case 1: Nominal deadline values (multiple of 10us)
         // Capacity 1ms (100 in 10us units), Deadline 10ms (1000 in 10us units)
@@ -242,6 +268,112 @@ mod tests {
             unittest::expect_eq!(pack(&ep), -2_000_500);
             unittest::expect_eq!(ep.weight.raw_value(), K_MAX_DEADLINE_WEIGHT.raw_value());
         }
+    }
+
+    /// Verifies `ThreadProfile` atomic updates and `RunQueueKind` mapping.
+    #[test]
+    fn test_thread_profile_atomic_updates_and_run_queue_kind() {
+        let mut state = SchedulerState::new(BaseProfile::new_fair(16));
+        let base_weight = state.base_profile().fair_weight();
+        unittest::expect_true!(state.effective_profile().is_fair());
+        unittest::expect_false!(state.effective_profile().critical);
+        unittest::expect_eq!(state.effective_profile().weight.raw_value(), base_weight.raw_value());
+        unittest::expect_eq!(state.effective_profile().run_queue_kind(), RunQueueKind::Fair);
+
+        // Inheriting a critical deadline promotes effective_profile to CriticalDeadline atomically.
+        let dl = SchedDeadlineParams::new(sched_ms(2), sched_ms(10));
+        let critical_ipv = InheritedProfileValues {
+            total_weight: SchedWeight::from_raw(0),
+            uncapped_utilization: dl.utilization,
+            min_deadline: dl.deadline_ns,
+            critical_count: 1,
+        };
+        let (old_ep, new_ep) = state.set_inherited_profile_values_for_test(critical_ipv);
+        unittest::expect_true!(old_ep.is_fair());
+        unittest::expect_true!(new_ep.is_deadline());
+        unittest::expect_true!(new_ep.critical);
+        unittest::expect_eq!(new_ep.run_queue_kind(), RunQueueKind::CriticalDeadline);
+        unittest::expect_true!(
+            *state.effective_profile()
+                == EffectiveProfile::compute(
+                    state.base_profile(),
+                    state.inherited_profile_values()
+                )
+        );
+
+        // Losing criticality while keeping deadline pressure moves to normal Deadline.
+        let non_critical_ipv = InheritedProfileValues { critical_count: 0, ..critical_ipv };
+        let (old_ep, new_ep) = state.set_inherited_profile_values_for_test(non_critical_ipv);
+        unittest::expect_true!(old_ep.critical);
+        unittest::expect_true!(new_ep.is_deadline());
+        unittest::expect_false!(new_ep.critical);
+        unittest::expect_eq!(new_ep.run_queue_kind(), RunQueueKind::Deadline);
+
+        // Clearing inherited deadline pressure reverts to canonical Fair with `critical == false`
+        // and zeroed deadline fields.
+        let (_, fair_ep) =
+            state.set_inherited_profile_values_for_test(InheritedProfileValues::default());
+        unittest::expect_true!(fair_ep.is_fair());
+        unittest::expect_false!(fair_ep.critical);
+        unittest::expect_eq!(fair_ep.capacity_ns.raw_value(), 0);
+        unittest::expect_eq!(fair_ep.deadline_ns.raw_value(), 0);
+        unittest::expect_eq!(fair_ep.utilization.raw_value(), 0);
+        unittest::expect_eq!(fair_ep.weight.raw_value(), base_weight.raw_value());
+        unittest::expect_eq!(fair_ep.run_queue_kind(), RunQueueKind::Fair);
+
+        // Replacing base_profile with a critical deadline updates effective_profile immediately.
+        let (_, base_dl_ep) = state.set_base_profile_for_test(BaseProfile::new_deadline(dl, true));
+        unittest::expect_true!(base_dl_ep.is_deadline());
+        unittest::expect_true!(base_dl_ep.critical);
+        unittest::expect_eq!(base_dl_ep.run_queue_kind(), RunQueueKind::CriticalDeadline);
+        unittest::expect_true!(
+            *state.effective_profile()
+                == EffectiveProfile::compute(
+                    state.base_profile(),
+                    state.inherited_profile_values()
+                )
+        );
+
+        // Calling `EffectiveProfile::set_fair` directly on a critical deadline profile clears its
+        // deadline fields and `critical` in place.
+        let mut ep = base_dl_ep;
+        unittest::expect_true!(ep.capacity_ns.raw_value() > 0);
+        unittest::expect_true!(ep.deadline_ns.raw_value() > 0);
+        unittest::expect_true!(ep.utilization.raw_value() > 0);
+        ep.set_fair(base_weight);
+        unittest::expect_true!(ep.is_fair());
+        unittest::expect_false!(ep.critical);
+        unittest::expect_eq!(ep.capacity_ns.raw_value(), 0);
+        unittest::expect_eq!(ep.deadline_ns.raw_value(), 0);
+        unittest::expect_eq!(ep.utilization.raw_value(), 0);
+        unittest::expect_eq!(ep.weight.raw_value(), base_weight.raw_value());
+        unittest::expect_eq!(ep.run_queue_kind(), RunQueueKind::Fair);
+
+        // Verify `InheritedProfileValues::is_consistent` accepts valid values and rejects
+        // inconsistent `critical_count` or `min_deadline` / `uncapped_utilization` pairs.
+        unittest::expect_true!(InheritedProfileValues::default().is_consistent());
+        unittest::expect_true!(critical_ipv.is_consistent());
+        unittest::expect_false!(
+            InheritedProfileValues { critical_count: -1, ..critical_ipv }.is_consistent()
+        );
+        unittest::expect_false!(
+            InheritedProfileValues { critical_count: 1, ..InheritedProfileValues::default() }
+                .is_consistent()
+        );
+        unittest::expect_false!(
+            InheritedProfileValues {
+                min_deadline: SchedDuration::from_raw(i64::MAX),
+                ..critical_ipv
+            }
+            .is_consistent()
+        );
+        unittest::expect_false!(
+            InheritedProfileValues {
+                min_deadline: dl.deadline_ns,
+                ..InheritedProfileValues::default()
+            }
+            .is_consistent()
+        );
     }
 
     /// Verifies `BandwidthReservationCache::add` insertion, eviction, and update behavior.
@@ -492,14 +624,10 @@ mod tests {
 
         // If promoted to deadline before `update_thread_timeline` runs, its monotonic
         // deadline parameters must not be overwritten with stale fair times.
-        state.effective_profile.set_deadline(
-            SchedDeadlineParams {
-                capacity_ns: sched_ms(1),
-                deadline_ns: sched_ms(10),
-                utilization: SchedUtilization::from_raw(0),
-            },
+        state.set_base_profile_for_test(BaseProfile::new_deadline(
+            SchedDeadlineParams::new(sched_ms(1), sched_ms(10)),
             false,
-        );
+        ));
         state.start_time = SchedTime::from_raw(5_000);
         state.finish_time = SchedTime::from_raw(15_000);
         // SAFETY: `state` is an unshared local `SchedulerState` with no live references.
@@ -539,18 +667,15 @@ mod tests {
         waiter: &super::super::SchedulerState,
     ) -> (super::super::SchedulerState, EffectiveProfile, EffectiveProfile) {
         let mut target = super::super::SchedulerState::new(BaseProfile::new_fair(16));
-        let params = waiter.effective_profile.deadline();
-        target.inherited_profile_values.uncapped_utilization = params.utilization;
-        target.inherited_profile_values.min_deadline = params.deadline_ns;
-        target.effective_profile =
-            EffectiveProfile::compute(&target.base_profile, &target.inherited_profile_values);
-        let old_ep = target.effective_profile;
+        let params = waiter.effective_profile().deadline();
+        let (_, old_ep) = target.set_inherited_profile_values_for_test(InheritedProfileValues {
+            uncapped_utilization: params.utilization,
+            min_deadline: params.deadline_ns,
+            ..InheritedProfileValues::default()
+        });
         assert!(old_ep.is_deadline());
-        target.inherited_profile_values.uncapped_utilization = SchedUtilization::from_raw(0);
-        target.inherited_profile_values.min_deadline = SchedDuration::from_raw(i64::MAX);
-        target.effective_profile =
-            EffectiveProfile::compute(&target.base_profile, &target.inherited_profile_values);
-        let new_ep = target.effective_profile;
+        let (_, new_ep) =
+            target.set_inherited_profile_values_for_test(InheritedProfileValues::default());
         assert!(new_ep.is_fair());
         (target, old_ep, new_ep)
     }
@@ -2909,6 +3034,7 @@ mod tests {
     const TEST_ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 1] = [ActivePowerLevelConfig {
         options: 0,
         processing_rate: 1_000,
+        frequency_khz: 0,
         active_power_nw: 1_000_000,
         static_power_nw: 100_000,
         control_interface: ControlInterface::CpuDriver,
@@ -2944,7 +3070,7 @@ mod tests {
         let big_model = EnergyModel::create_from_config(&big_cfg, 1_000)?;
         let mid_domain = PowerDomain::create_for_test(0, mid_mask, mid_model)?;
         let big_domain = PowerDomain::create_for_test(1, big_mask, big_model)?;
-        PowerDomainSet::create(&[Some(mid_domain), Some(big_domain)])
+        PowerDomainSet::create(&mut [Some(mid_domain), Some(big_domain)])
     }
 
     /// Builds a two-domain (`mid_cpu` + `big_cpu`) `PowerDomainSet` backed by a test
@@ -3008,7 +3134,7 @@ mod tests {
         };
         let model = EnergyModel::create_from_config(&cfg, 1_000)?;
         let domain = PowerDomain::create_for_test(0, cpu_mask, model)?;
-        Ok(PowerDomainSet::create_for_test(Some(&domain)))
+        PowerDomainSet::create_for_test(domain)
     }
 
     /// Verifies `CpuIdleState` raw `u16` encoding round-trips and saturates above `256`.
@@ -4083,6 +4209,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 500,
+                frequency_khz: 0,
                 active_power_nw: 250_000,
                 static_power_nw: 50_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -4092,6 +4219,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1_000,
+                frequency_khz: 0,
                 active_power_nw: 1_000_000,
                 static_power_nw: 100_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -4143,9 +4271,9 @@ mod tests {
             unittest::unwrap_ok!(PowerDomain::create_for_test(0, mid_mask as u64, mid_model));
         let big_dom =
             unittest::unwrap_ok!(PowerDomain::create_for_test(1, big_mask as u64, big_model));
-        let single_set = PowerDomainSet::create_for_test(Some(&smp_dom));
+        let single_set = unittest::unwrap_ok!(PowerDomainSet::create_for_test(smp_dom));
         let multi_set =
-            unittest::unwrap_ok!(PowerDomainSet::create(&[Some(mid_dom), Some(big_dom)]));
+            unittest::unwrap_ok!(PowerDomainSet::create(&mut [Some(mid_dom), Some(big_dom)]));
 
         let demand = fair_demand(ONE / 4, true);
         let load_half_rate = CandidateLoad {
@@ -4183,8 +4311,7 @@ mod tests {
         // `1_000_000`, with `domain_utilization = 0.5` registered via `PowerState`):
         // `(0.5 + 0.25) * 1_000_000 - 0.5 * 500_000 == 750_000 - 250_000 == 500_000 nW`.
         let mut ps = PowerState::new();
-        let mut set_for_ps = multi_set.clone();
-        ps.update_power_domain_set(&mut set_for_ps, big_cpu);
+        ps.init_domain(unittest::unwrap_some!(multi_set.find_by_cpu_num(big_cpu)));
         ps.update_utilization(SchedUtilization::from_raw(ONE / 2));
         // `ps` shares `big_dom` with `multi_set`; this is the `domain_utilization` used below.
         unittest::expect_eq!(
@@ -4528,8 +4655,9 @@ mod tests {
             interface == ControlInterface::ArmPsci && u32::try_from(control_argument).is_ok()
         };
 
-        // Pin to a fixed active CPU so all four fake `PowerDomainSet`s are constructed once
-        // outside the IRQ-disabled section.
+        // Pin to a fixed active CPU so local idle accounting tests run cleanly on `local_cpu`
+        // while all idle-state selection tests use purely local `PowerDomain`s and `AtomicU8`
+        // flags without mutating live scheduler power domains.
         // SAFETY: Called from normal thread context with no spinlocks held.
         let previous_affinity =
             unsafe { crate::kernel::thread::ThreadPtr::current().get_cpu_affinity() };
@@ -4600,37 +4728,248 @@ mod tests {
                 IdlePowerStateConfig { power_model: IdlePowerModel::ClockGated, ..c4_state },
             ],
         ));
-        let empty_set = PowerDomainSet::default();
+        let wfi_domain = wfi_only_set.find_by_cpu_num(local_cpu);
+        let deep_domain = deep_set.find_by_cpu_num(local_cpu);
+        let timer_stops_domain = timer_stops_set.find_by_cpu_num(local_cpu);
 
-        // Holds displaced `PowerDomainSet`s until after `_irqd` drops (re-enabling interrupts) and
-        // runs a cross-CPU `sync_exec` barrier before freeing them on every exit path, including
-        // early returns from `unwrap_some!`.
-        struct RetiredDomainSets {
-            sets: [Option<PowerDomainSet>; 5],
-            len: usize,
-        }
-        impl RetiredDomainSets {
-            const fn new() -> Self {
-                Self { sets: [const { None }; 5], len: 0 }
-            }
-            fn push(&mut self, set: PowerDomainSet) {
-                self.sets[self.len] = Some(set);
-                self.len += 1;
-            }
-        }
-        impl Drop for RetiredDomainSets {
-            fn drop(&mut self) {
-                if self.len > 0 {
-                    // SAFETY: Declared before `_irqd`, so interrupts are re-enabled before `Drop`
-                    // runs; synchronize across all CPUs before freeing retired `PowerDomainSet`s.
-                    unsafe {
-                        crate::kernel::mp::sync_exec(crate::kernel::mp::MpIpiTarget::All, 0, || {});
-                    }
-                }
-            }
-        }
-        let retired = core::cell::RefCell::new(RetiredDomainSets::new());
+        let cache = CpuIdlePowerCache::new();
+        let predictor = IdleWakeupPredictor::new();
 
+        // 1. Empty domain: no selectable deep idle state under either timer-stop mode.
+        cache.refresh_selectable_deep_idle(local_cpu, None, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    None,
+                    TimerStopSupport::Unsupported,
+                    20_000_000,
+                    &predictor,
+                    test_is_supported,
+                )
+                .is_none()
+        );
+
+        // 2. WFI-only domain: still no selectable deep idle state.
+        cache.refresh_selectable_deep_idle(local_cpu, wfi_domain, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    wfi_domain,
+                    TimerStopSupport::Unsupported,
+                    20_000_000,
+                    &predictor,
+                    test_is_supported,
+                )
+                .is_none()
+        );
+
+        // 3. Deep idle domain: `platform_is_idle_state_supported` matches
+        //    `platform_supports_cpu_idle()`, and with an injected support predicate selects [C2]
+        //    for 3 ms, [C3, C2] for 20 ms, and [C4, C3, C2] for 50 ms, latching each candidate's
+        //    steady-state idle power at selection time.
+        cache.refresh_selectable_deep_idle(
+            local_cpu,
+            deep_domain,
+            platform_is_idle_state_supported,
+        );
+        unittest::expect_eq!(
+            cache.has_selectable_deep_idle(TimerStopSupport::Unsupported),
+            platform_supports_cpu_idle()
+        );
+        unittest::expect_eq!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer),
+            platform_supports_cpu_idle()
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, deep_domain, test_is_supported);
+        unittest::expect_true!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        let c2_only = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            3_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c2_only.states.as_slice().len(), 1);
+        unittest::expect_eq!(c2_only.states.primary().state_index(), 1);
+        unittest::expect_true!(c2_only.power_nw_for_state(1) == Some(500_000));
+        unittest::expect_true!(c2_only.power_nw_for_state(0).is_none());
+        unittest::expect_true!(c2_only.power_nw_for_state(2).is_none());
+
+        let c3_chain = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            20_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c3_chain.states.as_slice().len(), 2);
+        unittest::expect_eq!(c3_chain.states.as_slice()[0].state_index(), 2);
+        unittest::expect_eq!(c3_chain.states.as_slice()[1].state_index(), 1);
+        unittest::expect_true!(c3_chain.power_nw_for_state(2) == Some(100_000));
+        unittest::expect_true!(c3_chain.power_nw_for_state(1) == Some(500_000));
+        unittest::expect_true!(c3_chain.power_nw_for_state(3).is_none());
+
+        // Under `Unsupported`, `LOCAL_TIMER_STOPS` C4 is excluded, leaving [C3, C2];
+        // `AlwaysOnWakeupTimer` forwards into the governor and includes C4.
+        let c4_excluded = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c4_excluded.states.as_slice().len(), 2);
+        unittest::expect_eq!(c4_excluded.states.as_slice()[0].state_index(), 2);
+        unittest::expect_eq!(c4_excluded.states.as_slice()[1].state_index(), 1);
+
+        let c4_chain = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c4_chain.states.as_slice().len(), 3);
+        unittest::expect_eq!(c4_chain.states.as_slice()[0].state_index(), 3);
+        unittest::expect_eq!(c4_chain.states.as_slice()[1].state_index(), 2);
+        unittest::expect_eq!(c4_chain.states.as_slice()[2].state_index(), 1);
+        unittest::expect_true!(c4_chain.power_nw_for_state(3) == Some(20_000));
+
+        // 4. Platform-disabled state filtering and self-healing `cache` refresh: disabling C2
+        //    skips C2 while keeping the fast-path flags set (even on a short 100 us horizon where
+        //    C3 is still supported); disabling both `Unsupported` states (C2 and C3) clears
+        //    `SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT` while keeping `AlwaysOnWakeupTimer` (`C4`)
+        //    set; disabling all states clears both bits; refreshing restores both bits.
+        let skip_c2 = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            20_000_000,
+            &predictor,
+            |_, arg| arg != TEST_C2_ARG,
+        ));
+        unittest::expect_eq!(skip_c2.states.as_slice().len(), 1);
+        unittest::expect_eq!(skip_c2.states.as_slice()[0].state_index(), 2);
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    deep_domain,
+                    TimerStopSupport::Unsupported,
+                    100_000,
+                    &predictor,
+                    |_, arg| arg != TEST_C2_ARG,
+                )
+                .is_none()
+        );
+        unittest::expect_true!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    deep_domain,
+                    TimerStopSupport::Unsupported,
+                    100_000,
+                    &predictor,
+                    |_, arg| arg != TEST_C2_ARG && arg != TEST_C3_ARG,
+                )
+                .is_none()
+        );
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    deep_domain,
+                    TimerStopSupport::AlwaysOnWakeupTimer,
+                    50_000_000,
+                    &predictor,
+                    |_, _| false,
+                )
+                .is_none()
+        );
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, deep_domain, test_is_supported);
+        unittest::expect_true!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+
+        // 5. `LOCAL_TIMER_STOPS`-only `ClockGated` domain: cached flags distinguish `Unsupported`
+        //    (`false`) from `AlwaysOnWakeupTimer` (`true`), selection latches the active OPP's
+        //    `static_power_nw` (`0` when active level is `None`, then `100_000 nW` at level 0),
+        //    and refreshing with `None` clears `AlwaysOnWakeupTimer` back to `false`.
+        cache.refresh_selectable_deep_idle(
+            local_cpu,
+            timer_stops_domain,
+            platform_is_idle_state_supported,
+        );
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_eq!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer),
+            platform_supports_cpu_idle()
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, timer_stops_domain, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        cache.set_active_power_level(None);
+        let before_active_level = cache.select_idle_power_state(
+            local_cpu,
+            timer_stops_domain,
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        );
+        unittest::expect_true!(
+            before_active_level.and_then(|selected| selected.power_nw_for_state(1)) == Some(0)
+        );
+        cache.set_active_power_level(Some(0));
+        let latched_clock_gated = cache.select_idle_power_state(
+            local_cpu,
+            timer_stops_domain,
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        );
+        unittest::expect_true!(
+            latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1))
+                == Some(TEST_ACTIVE_LEVELS[0].static_power_nw)
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, None, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+
+        // 6. Lock-free `complete_deep_idle`, consumer accounting swap, and
+        //    `reset_processor_idle_time` on `local_cpu` with interrupts disabled (preserving
+        //    pre-existing idle accounting and leaving power domains untouched).
         let mut acquired_irqd = None;
         for _ in 0..100 {
             let irqd = InterruptDisableGuard::new();
@@ -4652,7 +4991,6 @@ mod tests {
             // SAFETY: `local_cpu` is initialized and `_q` holds `queue_lock_`.
             unsafe { (*cpu_stats_get(local_cpu)).idle_energy_consumption_nj }
         };
-        let orig_active_level = sched.get_active_power_level();
         let (orig_idle_ns, orig_deep_ns, orig_deep_energy_nj, orig_idle_energy_nj) = {
             // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
             let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
@@ -4667,374 +5005,1645 @@ mod tests {
                 )
             }
         };
+        let _restore_state = zr::defer(|| {
+            // SAFETY: Interrupts remain disabled on `local_cpu` (`_irqd` outlives this defer)
+            // and `queue_lock_` is not held.
+            unsafe {
+                let _q = QueueLockGuard::acquire((&raw const *sched).cast_mut());
+                (*sched.state.get()).processor_idle_time_ns.store(orig_idle_ns);
+                let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
+                accounting.time_ns.store(orig_deep_ns);
+                accounting.energy_nj.store(orig_deep_energy_nj);
+                (*cpu_stats_get(local_cpu)).idle_energy_consumption_nj = orig_idle_energy_nj;
+            }
+        });
 
-        let orig_domain_set = sched.exchange_power_domain_set(empty_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
+        macro_rules! expect_deep_accounting {
+            ($expected_time_ns:expr, $expected_energy_nj:expr) => {{
+                let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
+                unittest::expect_eq!(accounting.time_ns.load(), $expected_time_ns);
+                unittest::expect_eq!(accounting.energy_nj.load(), $expected_energy_nj);
+            }};
+        }
+
+        sched.reset_processor_idle_time();
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+        let energy_before = read_idle_energy_nj();
+
+        // Non-positive duration is a no-op.
+        sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(0));
+        sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(-100));
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+
+        // Shallow (`None`) adds `processor_idle_time_ns` without deep accounting.
+        sched.complete_deep_idle(None, SchedDuration::from_raw(250_000_000));
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 250_000_000);
+        expect_deep_accounting!(0, 0);
+        unittest::expect_eq!(read_idle_energy_nj(), energy_before);
+
+        // Deep (`Some(500_000)` for 0.5 s = 250_000 nJ, `Some(100_000)` for 0.5 s = 50_000 nJ,
+        // and `Some(0)` for 0.25 s = 0 nJ) accumulate lock-free (even while `queue_lock_` is
+        // held) without mutating `CpuStats` directly until `take_processor_idle_accounting`.
         {
-            let _restore_state = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired.borrow_mut().push(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
-                // SAFETY: Interrupts remain disabled on `local_cpu` (`_irqd` outlives this block)
-                // and `queue_lock_` is not held.
-                unsafe {
-                    let _q = QueueLockGuard::acquire((&raw const *sched).cast_mut());
-                    (*sched.state.get()).processor_idle_time_ns.store(orig_idle_ns);
-                    let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
-                    accounting.time_ns.store(orig_deep_ns);
-                    accounting.energy_nj.store(orig_deep_energy_nj);
-                    (*cpu_stats_get(local_cpu)).idle_energy_consumption_nj = orig_idle_energy_nj;
-                }
-            });
-
-            let predictor = IdleWakeupPredictor::new();
-            macro_rules! expect_deep_accounting {
-                ($expected_time_ns:expr, $expected_energy_nj:expr) => {{
-                    let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
-                    unittest::expect_eq!(accounting.time_ns.load(), $expected_time_ns);
-                    unittest::expect_eq!(accounting.energy_nj.load(), $expected_energy_nj);
-                }};
-            }
-            // 1. Empty domain set: no selectable deep idle state under either timer-stop mode,
-            //    and `complete_deep_idle` accumulates lock-free without touching `CpuStats`
-            //    (drained and discarded by `update_estimated_energy_consumption` while power
-            //    control is disabled).
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        20_000_000,
-                        &predictor,
-                        test_is_supported,
-                    )
-                    .is_none()
-            });
-            sched.reset_processor_idle_time();
-            let empty_energy_before = read_idle_energy_nj();
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(500_000_000));
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 500_000_000);
-            expect_deep_accounting!(500_000_000, 250_000);
-            unittest::expect_eq!(read_idle_energy_nj(), empty_energy_before);
-            sched.reset_processor_idle_time();
-            expect_deep_accounting!(0, 0);
-
-            // 2. WFI-only domain set: still no selectable deep idle state.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(wfi_only_set));
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        20_000_000,
-                        &predictor,
-                        test_is_supported,
-                    )
-                    .is_none()
-            });
-
-            // 3. Deep idle domain set: live `exchange_power_domain_set` populates
-            //    `SELECTABLE_DEEP_IDLE_FLAGS` according to `platform_supports_cpu_idle()`, and
-            //    with an injected support predicate selects [C2] for 3 ms, [C3, C2] for 20 ms,
-            //    and [C4, C3, C2] for 50 ms, latching each candidate's steady-state idle power
-            //    at selection time.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(deep_set));
-            unittest::expect_eq!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported),
-                platform_supports_cpu_idle()
-            );
-            unittest::expect_eq!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer),
-                platform_supports_cpu_idle()
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unsafe { sched.refresh_selectable_deep_idle_flags_with(test_is_supported) };
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c2_only = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    3_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c2_only.states.as_slice().len(), 1);
-            unittest::expect_eq!(c2_only.states.primary().state_index(), 1);
-            unittest::expect_true!(c2_only.power_nw_for_state(1) == Some(500_000));
-            unittest::expect_true!(c2_only.power_nw_for_state(0).is_none());
-            unittest::expect_true!(c2_only.power_nw_for_state(2).is_none());
-
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c3_chain = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    20_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c3_chain.states.as_slice().len(), 2);
-            unittest::expect_eq!(c3_chain.states.as_slice()[0].state_index(), 2);
-            unittest::expect_eq!(c3_chain.states.as_slice()[1].state_index(), 1);
-            unittest::expect_true!(c3_chain.power_nw_for_state(2) == Some(100_000));
-            unittest::expect_true!(c3_chain.power_nw_for_state(1) == Some(500_000));
-            unittest::expect_true!(c3_chain.power_nw_for_state(3).is_none());
-
-            // Under `Unsupported`, `LOCAL_TIMER_STOPS` C4 is excluded, leaving [C3, C2];
-            // `AlwaysOnWakeupTimer` forwards into the governor and includes C4.
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c4_excluded = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c4_excluded.states.as_slice().len(), 2);
-            unittest::expect_eq!(c4_excluded.states.as_slice()[0].state_index(), 2);
-            unittest::expect_eq!(c4_excluded.states.as_slice()[1].state_index(), 1);
-
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c4_chain = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::AlwaysOnWakeupTimer,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c4_chain.states.as_slice().len(), 3);
-            unittest::expect_eq!(c4_chain.states.as_slice()[0].state_index(), 3);
-            unittest::expect_eq!(c4_chain.states.as_slice()[1].state_index(), 2);
-            unittest::expect_eq!(c4_chain.states.as_slice()[2].state_index(), 1);
-            unittest::expect_true!(c4_chain.power_nw_for_state(3) == Some(20_000));
-
-            // 4. Lock-free `complete_deep_idle`, consumer accounting swap, and
-            //    `reset_processor_idle_time`:
-            sched.reset_processor_idle_time();
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-            let energy_before = read_idle_energy_nj();
-
-            // Non-positive duration is a no-op.
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(0));
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(-100));
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-
-            // Shallow (`None`) adds `processor_idle_time_ns` without deep accounting.
-            sched.complete_deep_idle(None, SchedDuration::from_raw(250_000_000));
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 250_000_000);
-            expect_deep_accounting!(0, 0);
-            unittest::expect_eq!(read_idle_energy_nj(), energy_before);
-
-            // Deep (`Some(500_000)` for 0.5 s = 250_000 nJ, `Some(100_000)` for 0.5 s = 50_000 nJ,
-            // and `Some(0)` for 0.25 s = 0 nJ) accumulate lock-free (even while `queue_lock_` is
-            // held) without mutating `CpuStats` directly until `take_processor_idle_accounting`.
-            {
-                // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
-                let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
-                sched.complete_deep_idle(
-                    c3_chain.power_nw_for_state(1),
-                    SchedDuration::from_raw(500_000_000),
-                );
-            }
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 750_000_000);
-            expect_deep_accounting!(500_000_000, 250_000);
-            unittest::expect_eq!(read_idle_energy_nj(), energy_before);
+            // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
+            let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
             sched.complete_deep_idle(
-                c3_chain.power_nw_for_state(2),
+                c3_chain.power_nw_for_state(1),
                 SchedDuration::from_raw(500_000_000),
-            );
-            expect_deep_accounting!(1_000_000_000, 300_000);
-            // A 0 nW deep state still increments deep idle time so it is not billed as WFI.
-            sched.complete_deep_idle(Some(0), SchedDuration::from_raw(250_000_000));
-            expect_deep_accounting!(1_250_000_000, 300_000);
-
-            // Consumer accounting swaps total time, deep time, and deep energy to 0 so the shallow
-            // remainder (0.25 s at 1_000_000 nW = 250_000 nJ) combines cleanly with deep energy
-            // (300_000 nJ) without double-counting or leaking into the next window.
-            let (taken_idle, taken_deep, taken_deep_energy) = {
-                // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
-                let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
-                // SAFETY: `_q` holds `queue_lock_` exclusively.
-                unsafe { sched.take_processor_idle_accounting() }
-            };
-            unittest::expect_eq!(taken_idle.raw_value(), 1_500_000_000);
-            unittest::expect_eq!(taken_deep, 1_250_000_000);
-            unittest::expect_eq!(taken_deep_energy, 300_000);
-            unittest::expect_eq!(
-                shallow_idle_energy_nj(taken_idle.raw_value(), taken_deep, 1_000_000),
-                250_000
-            );
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-
-            // `reset_processor_idle_time` also clears total idle time, deep time, and deep energy.
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(4_000_000));
-            sched.reset_processor_idle_time();
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-
-            // 5. Platform-disabled state filtering and self-healing `SELECTABLE_DEEP_IDLE_FLAGS`
-            //    refresh: disabling C2 skips C2 while keeping the fast-path flags set (even on a
-            //    short 100 us horizon where C3 is still supported); disabling both `Unsupported`
-            //    states (C2 and C3) clears `SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT` while keeping
-            //    `AlwaysOnWakeupTimer` (`C4`) set; disabling all states clears both bits;
-            //    `refresh_selectable_deep_idle_flags_with` re-evaluates and restores both bits.
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let skip_c2 = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    20_000_000,
-                    &predictor,
-                    |_, arg| arg != TEST_C2_ARG,
-                )
-            });
-            unittest::expect_eq!(skip_c2.states.as_slice().len(), 1);
-            unittest::expect_eq!(skip_c2.states.as_slice()[0].state_index(), 2);
-            // Short horizon with C2 disabled and C3 still supported leaves `Unsupported` bit set.
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        100_000,
-                        &predictor,
-                        |_, arg| arg != TEST_C2_ARG,
-                    )
-                    .is_none()
-            });
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        100_000,
-                        &predictor,
-                        |_, arg| arg != TEST_C2_ARG && arg != TEST_C3_ARG,
-                    )
-                    .is_none()
-            });
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::AlwaysOnWakeupTimer,
-                        50_000_000,
-                        &predictor,
-                        |_, _| false,
-                    )
-                    .is_none()
-            });
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unsafe { sched.refresh_selectable_deep_idle_flags_with(test_is_supported) };
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-
-            // 6. `LOCAL_TIMER_STOPS`-only `ClockGated` domain set: cached flags distinguish
-            //    `Unsupported` (`false`) from `AlwaysOnWakeupTimer` (`true`), selection latches
-            //    the active OPP's `static_power_nw` (`0` before `update_active_power_level`, then
-            //    `100_000 nW` at level 0), and swapping back to an empty domain set clears
-            //    `AlwaysOnWakeupTimer` back to `false`.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(timer_stops_set));
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_eq!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer),
-                platform_supports_cpu_idle()
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unsafe { sched.refresh_selectable_deep_idle_flags_with(test_is_supported) };
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let before_active_level = unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::AlwaysOnWakeupTimer,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            };
-            unittest::expect_true!(
-                before_active_level.and_then(|selected| selected.power_nw_for_state(1)) == Some(0)
-            );
-            unittest::expect_true!(sched.update_active_power_level(0).is_ok());
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let latched_clock_gated = unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::AlwaysOnWakeupTimer,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            };
-            unittest::expect_true!(
-                latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1))
-                    == Some(TEST_ACTIVE_LEVELS[0].static_power_nw)
-            );
-            sched.complete_deep_idle(
-                latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1)),
-                SchedDuration::from_raw(500_000_000),
-            );
-            expect_deep_accounting!(500_000_000, 50_000);
-            sched.reset_processor_idle_time();
-
-            // Clearing back to an empty domain set transitions `AlwaysOnWakeupTimer` from `true`
-            // back to `false`.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(PowerDomainSet::default()));
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
             );
         }
-        // `_restore_state` already restored the original domain set and accounting, `_irqd` drops
-        // next (re-enabling interrupts), and `retired` then runs `mp::sync_exec` before freeing.
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 750_000_000);
+        expect_deep_accounting!(500_000_000, 250_000);
+        unittest::expect_eq!(read_idle_energy_nj(), energy_before);
+        sched.complete_deep_idle(
+            c3_chain.power_nw_for_state(2),
+            SchedDuration::from_raw(500_000_000),
+        );
+        expect_deep_accounting!(1_000_000_000, 300_000);
+        // A 0 nW deep state still increments deep idle time so it is not billed as WFI.
+        sched.complete_deep_idle(Some(0), SchedDuration::from_raw(250_000_000));
+        expect_deep_accounting!(1_250_000_000, 300_000);
+
+        // Consumer accounting swaps total time, deep time, and deep energy to 0 so the shallow
+        // remainder (0.25 s at 1_000_000 nW = 250_000 nJ) combines cleanly with deep energy
+        // (300_000 nJ) without double-counting or leaking into the next window.
+        let (taken_idle, taken_deep, taken_deep_energy) = {
+            // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
+            let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
+            // SAFETY: `_q` holds `queue_lock_` exclusively.
+            unsafe { sched.take_processor_idle_accounting() }
+        };
+        unittest::expect_eq!(taken_idle.raw_value(), 1_500_000_000);
+        unittest::expect_eq!(taken_deep, 1_250_000_000);
+        unittest::expect_eq!(taken_deep_energy, 300_000);
+        unittest::expect_eq!(
+            shallow_idle_energy_nj(taken_idle.raw_value(), taken_deep, 1_000_000),
+            250_000
+        );
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+
+        // ClockGated deep state energy accumulation (100_000 nW * 0.5 s = 50_000 nJ).
+        sched.complete_deep_idle(
+            latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1)),
+            SchedDuration::from_raw(500_000_000),
+        );
+        expect_deep_accounting!(500_000_000, 50_000);
+
+        // `reset_processor_idle_time` also clears total idle time, deep time, and deep energy.
+        sched.reset_processor_idle_time();
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+    }
+
+    /// Verifies domain-init idle-cache refresh, OPP cache publication, and rate/coeff latching.
+    #[test]
+    fn test_power_domain_init_and_rate_latch_wiring() {
+        use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
+        use crate::power_management::{
+            ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
+            IdlePowerStateConfig, IdleStateFlags, IdleWakeupPredictor, PowerDomain,
+            PowerDomainConfig, PowerState, TimerStopSupport,
+        };
+
+        const TEST_C2_ARG: u64 = 0x101;
+        const ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 2] = [
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 500,
+                frequency_khz: 500_000,
+                active_power_nw: 250_000,
+                static_power_nw: 80_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "low",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 1000,
+                frequency_khz: 1_000_000,
+                active_power_nw: 1_200_000,
+                static_power_nw: 300_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: "high",
+            },
+        ];
+        const IDLE_STATES: [IdlePowerStateConfig<'static>; 2] = [
+            IdlePowerStateConfig { diagnostic_name: "WFI", ..IdlePowerStateConfig::ARM_WFI },
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                entry_latency_ns: 20_000,
+                exit_latency_ns: 20_000,
+                min_residency_ns: 200_000,
+                scope_cpu_mask: 0,
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: TEST_C2_ARG,
+                diagnostic_name: "C2",
+            },
+        ];
+
+        let cpu = 0u32;
+        let cfg = PowerDomainConfig {
+            domain_id: 1,
+            cpu_mask: 1u64 << cpu,
+            active_levels: &ACTIVE_LEVELS,
+            idle_states: &IDLE_STATES,
+            active_transitions: &[],
+        };
+        let model = unittest::unwrap_ok!(EnergyModel::create_from_config(&cfg, 1000));
+        let domain = unittest::unwrap_ok!(PowerDomain::create_for_test(1, cfg.cpu_mask, model));
+        let mut power_state = PowerState::new();
+        power_state.init_domain(&domain);
+        let mut plc = PowerLevelControlState::new();
+        let exported_rate = RelaxedAtomicI64::new(0);
+        let exported_max_rate = RelaxedAtomicI64::new(0);
+        let cache = CpuIdlePowerCache::new();
+        let predictor = IdleWakeupPredictor::new();
+
+        // 1. `on_power_domain_set_updated_in` initializes `plc`, notifies `on_idle_states_updated`,
+        //    and populates `CpuIdlePowerCache`'s selectable deep-idle flags.
+        let mut notified_cpu = u32::MAX;
+        let mut notified_len = 0usize;
+        on_power_domain_set_updated_in(
+            cpu,
+            &power_state,
+            &mut plc,
+            (&exported_rate, &exported_max_rate),
+            Some(&cache),
+            |c, states| {
+                notified_cpu = c;
+                notified_len = states.len();
+            },
+            |_, arg| arg == TEST_C2_ARG,
+        );
+        unittest::expect_eq!(notified_cpu, cpu);
+        unittest::expect_eq!(notified_len, IDLE_STATES.len());
+        unittest::expect_eq!(
+            plc.max_processing_rate.raw_value(),
+            power_state.max_processing_rate().raw_value()
+        );
+        unittest::expect_eq!(
+            exported_max_rate.load(),
+            plc.clamped_max_processing_rate().raw_value()
+        );
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+
+        // 2. `apply_active_power_level_update` publishes the new active level into `cache` so
+        //    `ClockGated` deep-idle selection immediately observes the OPP's `static_power_nw`.
+        let (outcome0, _) = unittest::unwrap_ok!(apply_active_power_level_update(
+            &mut power_state,
+            &mut plc,
+            &exported_rate,
+            Some(&cache),
+            0,
+            true,
+        ));
+        unittest::expect_true!(outcome0.level_changed);
+        unittest::expect_true!(outcome0.needs_reschedule);
+        let sel0 = cache.select_idle_power_state(
+            cpu,
+            Some(&domain),
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            |_, arg| arg == TEST_C2_ARG,
+        );
+        unittest::expect_true!(
+            sel0.and_then(|s| s.power_nw_for_state(1)) == Some(ACTIVE_LEVELS[0].static_power_nw)
+        );
+
+        // 3. `update_processing_rate_in` with `power_state.is_enabled() == true` latches the
+        //    active and idle power coefficients and rate without overwriting `max_processing_rate`.
+        let orig_max = plc.max_processing_rate;
+        let updated0 = update_processing_rate_in(
+            cpu,
+            &power_state,
+            &mut plc,
+            &exported_rate,
+            &exported_max_rate,
+        );
+        unittest::expect_true!(updated0);
+        unittest::expect_false!(plc.has_pending_power_coefficient_update);
+        unittest::expect_eq!(
+            plc.active_power_coefficient_nw,
+            power_state.active_power_coefficient_nw()
+        );
+        unittest::expect_eq!(plc.idle_power_nw, ACTIVE_LEVELS[0].static_power_nw);
+        unittest::expect_eq!(plc.max_processing_rate.raw_value(), orig_max.raw_value());
+
+        // Transition to OPP 1 and verify both cache static power and latched coefficients update.
+        let (outcome1, _) = unittest::unwrap_ok!(apply_active_power_level_update(
+            &mut power_state,
+            &mut plc,
+            &exported_rate,
+            Some(&cache),
+            1,
+            true,
+        ));
+        unittest::expect_true!(outcome1.level_changed);
+        let sel1 = cache.select_idle_power_state(
+            cpu,
+            Some(&domain),
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            |_, arg| arg == TEST_C2_ARG,
+        );
+        unittest::expect_true!(
+            sel1.and_then(|s| s.power_nw_for_state(1)) == Some(ACTIVE_LEVELS[1].static_power_nw)
+        );
+        let updated1 = update_processing_rate_in(
+            cpu,
+            &power_state,
+            &mut plc,
+            &exported_rate,
+            &exported_max_rate,
+        );
+        unittest::expect_true!(updated1);
+        unittest::expect_eq!(
+            plc.active_power_coefficient_nw,
+            power_state.active_power_coefficient_nw()
+        );
+        unittest::expect_eq!(plc.idle_power_nw, ACTIVE_LEVELS[1].static_power_nw);
+        unittest::expect_eq!(plc.max_processing_rate.raw_value(), orig_max.raw_value());
+    }
+
+    /// Verifies PI base-profile updates drop `queue_lock_` before rescheduling.
+    #[test]
+    fn test_pi_thread_base_profile_changed_drops_queue_lock_before_reschedule() {
+        // Exercises the local `Running` thread under both disable options.
+        // Drop-before-reschedule ordering is enforced by the
+        // `#[cfg(debug_assertions)]` (`LK_DEBUGLEVEL >= 2`) check inside
+        // `Scheduler::reschedule_mask`; without `debug_assertions`, the checks
+        // below only inspect post-return state.
+        for use_eager_resched_disable in [false, true] {
+            let mut body = |token: &ChainLockTransactionToken| {
+                // SAFETY: Kernel unit tests run after multi-threading and
+                // `PerCpu::initialize_boot` are initialized.
+                let current = unsafe { ThreadPtr::current() };
+                let current_ptr = current.as_raw();
+                // SAFETY: `thread_get_lock` returns `current`'s `ChainLock`
+                // pointer, which is non-null, aligned, live for the full
+                // transaction (past `drop(guard)` below, while `current` is
+                // executing), and interior-mutable with no `&mut ChainLock`.
+                let lock = unsafe { &*thread_get_lock(current_ptr) };
+                let guard = ChainLockGuard::new(lock, token);
+                ChainLockTransaction::finalize(token);
+                // SAFETY: `current_ptr` is a running `Thread` whose
+                // `SchedulerState` is initialized and whose `ChainLock` is held
+                // exclusively by `guard` with no conflicting borrow; the shared
+                // borrow ends immediately when `BaseProfile` is copied.
+                let base_profile = unsafe {
+                    *SchedulerState::profile_ref(Thread::scheduler_state_raw(current_ptr))
+                        .base_profile()
+                };
+                let local_mask = cpu_num_to_mask(curr_cpu_num());
+                // SAFETY: `current` is the running thread (non-null, aligned
+                // per `ThreadPtr`, live for the call, and not queued), and
+                // interrupts are disabled with `current`'s `ChainLock` held by
+                // `guard`, excluding concurrent `&mut` subfield borrows.
+                let current_ref = unsafe { current.as_ref() };
+                // SAFETY: `PerCpu::initialize_boot` has completed and `current`
+                // is the live running thread with an initialized preemption
+                // state (and not blocked in any wait queue, so `guard` locks
+                // the entire PI chain). The enclosing `until_done` option
+                // (`PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION` or
+                // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION`) disables
+                // interrupts and sets a non-zero disable count. Normal
+                // unit-test thread context holds no scheduler `queue_lock_`,
+                // and no conflicting proof or borrow is live across the call.
+                unsafe {
+                    thread_base_profile_changed(current_ref, &base_profile, token);
+                }
+                let queue_lock_held =
+                    PerCpu::get_current().scheduler.queue_lock().raw_mutex().is_held();
+                let spinlocks_held = num_spinlocks_held();
+                let pending = preempts_pending();
+                let preempt_count = preempt_disable_count();
+                let eager_count = eager_resched_disable_count();
+                drop(guard);
+                TransactionResult::Value((
+                    queue_lock_held,
+                    spinlocks_held,
+                    local_mask,
+                    pending,
+                    preempt_count,
+                    eager_count,
+                ))
+            };
+            let (queue_lock_held, spinlocks_held, local_mask, pending, preempt_count, eager_count) =
+                if use_eager_resched_disable {
+                    ChainLockTransaction::until_done(
+                        EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION,
+                        clt_tag!("test_pi_reschedule_eager_disable"),
+                        &mut body,
+                    )
+                } else {
+                    ChainLockTransaction::until_done(
+                        PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION,
+                        clt_tag!("test_pi_reschedule_preempt_disable"),
+                        &mut body,
+                    )
+                };
+            unittest::expect_false!(queue_lock_held);
+            unittest::expect_eq!(spinlocks_held, 0);
+            unittest::expect_true!((pending & local_mask) != 0);
+            if use_eager_resched_disable {
+                unittest::expect_eq!(preempt_count, 0);
+                unittest::expect_true!(eager_count > 0);
+            } else {
+                unittest::expect_true!(preempt_count > 0);
+                unittest::expect_eq!(eager_count, 0);
+            }
+        }
+    }
+
+    /// Verifies unblock paths sample monotonic time under the target queue lock.
+    #[test]
+    fn test_unblock_samples_time_under_queue_lock() {
+        // Holds the target CPU's `queue_lock_` while a peer CPU calls `unblock_raw`,
+        // `unblock_synchronous_raw`, and `unblock_list_raw`, confirming a stalled unblock cannot
+        // move `fair_affine_transform.monotonic_reference_time` backward.
+        const MAX_ATTEMPTS: usize = 16;
+        const READY_TIMEOUT: DurationBoot = DurationBoot(5_000_000_000);
+        const WAKER_READY_SLICE: DurationBoot = DurationBoot(20_000_000);
+        const CALLING_TIMEOUT: DurationBoot = DurationBoot(100_000_000);
+        const HOLD_MONO: DurationMono = DurationMono::from_millis(5);
+        const HOLD_BOOT_TIMEOUT: DurationBoot = DurationBoot(50_000_000);
+        const DONE_TIMEOUT: DurationBoot = DurationBoot(2_000_000_000);
+        const RETRY_BACKOFF: DurationMono = DurationMono::from_millis(1);
+
+        // `WakerArgs::state` transitions:
+        // - `waker`: `STATE_IDLE -> STATE_READY` (after disabling IRQs) and `STATE_READY ->
+        //   STATE_IDLE` (before re-enabling IRQs if `main` did not claim `STATE_GO` in the slice).
+        // - `main`: `STATE_READY -> STATE_GO` (under `queue_lock_` with `fair_run_queue` empty) or
+        //   `* -> STATE_ABORT` on early exit/retry.
+        const STATE_IDLE: u8 = 0;
+        const STATE_READY: u8 = 1;
+        const STATE_GO: u8 = 2;
+        const STATE_ABORT: u8 = 3;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum UnblockKind {
+            Normal,
+            Synchronous,
+            List,
+        }
+
+        /// Handshake state shared between the test thread and `waker`. `Acquire`/`Release`/`AcqRel`
+        /// suffice because each atomic pairs one-way flags or state steps with no store-buffering
+        /// dependency across fields.
+        struct WakerArgs {
+            kind: UnblockKind,
+            wakee: NonNull<Thread>,
+            state: AtomicU8,
+            /// Set immediately before calling `unblock_*_raw`; once true, `waker` unconditionally
+            /// unblocks `wakee`, so `main` reads it both to confirm contention under `queue_lock_`
+            /// and (after `join_waker`) to skip a redundant `wakee.resume()`.
+            calling: AtomicBool,
+            done: AtomicBool,
+            exited: AtomicBool,
+        }
+
+        struct ContendedSample {
+            pivot_before: SchedTime,
+            slope_before: Slope,
+            count_before: i32,
+            weight_before: SchedWeight,
+        }
+
+        unsafe extern "C" fn noop_entry(_arg: *mut core::ffi::c_void) -> i32 {
+            0
+        }
+
+        /// Joins `waker` unconditionally, panicking on `Err` (which aborts under kernel
+        /// `panic = "abort"` instead of unwinding) so the caller never drops stack-local
+        /// `WakerArgs` while `waker` might still be running, since `ThreadPtr::join`'s `# Safety`
+        /// contract does not document infallibility for `InstantMono::INFINITE`.
+        ///
+        /// # Safety
+        ///
+        /// Same as `ThreadPtr::join(InstantMono::INFINITE)`: `waker` must be a valid, resumed,
+        /// non-detached, non-forgotten thread distinct from the current thread, not previously
+        /// joined, and with no concurrent join, detach, or forget; called in normal thread context
+        /// where blocking is permitted with no locks, `Thread::get_list_lock()`, or
+        /// `ChainLockTransaction` held and no live `&Thread` to it. On return, `waker` has been
+        /// joined and the handle is invalidated (must not be used again).
+        unsafe fn join_waker(waker: ThreadPtr) -> i32 {
+            // SAFETY: Forwarded from this helper's `# Safety` contract.
+            match unsafe { waker.join(InstantMono::INFINITE) } {
+                Ok(code) => code,
+                Err(status) => panic!("failed to join waker thread: {status:?}"),
+            }
+        }
+
+        /// # Safety
+        ///
+        /// - `void_arg` must be non-null, properly aligned, and point to a live, initialized
+        ///   `WakerArgs` with no conflicting `&mut` aliases until after this thread is joined.
+        /// - `WakerArgs::wakee` must point to a valid, initialized, non-idle `Thread` in
+        ///   `ThreadState::Initial` that is not in any `RunQueue`, `SaveStateList`, wait queue, or
+        ///   `UnblockList` (`unblock_list_node` unlinked), has no live Rust references to it or
+        ///   its `SchedulerState`/`SchedulerQueueState` before `unblock_*_raw`, is not resumed,
+        ///   unblocked, enqueued, detached, forgotten, or joined by any other thread before this
+        ///   thread is joined, and remains alive until after this thread is joined.
+        /// - The caller starts this thread after `PerCpu::initialize_boot` in normal kernel thread
+        ///   context with a valid current `Thread` (with an initialized preemption state),
+        ///   initialized per-CPU `Scheduler`s, no active `ChainLockTransaction`, and no held
+        ///   `queue_lock_`.
+        unsafe extern "C" fn waker_entry(void_arg: *mut core::ffi::c_void) -> i32 {
+            // SAFETY: Caller guarantees `void_arg` is non-null, aligned, and points to a live,
+            // initialized `WakerArgs` with no `&mut` aliases until this thread is joined; its
+            // non-atomic fields (`kind`, `wakee`) are immutable after creation.
+            let arg = unsafe { &*void_arg.cast::<WakerArgs>() };
+            let _mark_exited = DropGuard::new((), |()| {
+                arg.exited.store(true, Ordering::Release);
+            });
+            // Keep preemption disabled so peer threads on this CPU do not preempt the worker
+            // during the handshake and `reschedule_mask` cannot reschedule locally if
+            // `cpus_to_reschedule` includes this CPU.
+            let _preempt = AutoPreemptDisabler::new();
+
+            let overall_start = current_boot_time();
+            let irqd = loop {
+                // Disable interrupts across each bounded `STATE_READY` slice so an IRQ on this
+                // CPU cannot acquire the target CPU's `queue_lock_` after `main` commits
+                // `STATE_GO` under that lock (which would stall both CPUs until timeout).
+                let irqd = InterruptDisableGuard::new();
+                if arg
+                    .state
+                    .compare_exchange(STATE_IDLE, STATE_READY, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return 1;
+                }
+
+                let slice_start = current_boot_time();
+                let mut committed = false;
+                while current_boot_time() - slice_start < WAKER_READY_SLICE {
+                    match arg.state.load(Ordering::Acquire) {
+                        STATE_GO => {
+                            committed = true;
+                            break;
+                        }
+                        STATE_ABORT => return 1,
+                        _ => libarch::r#yield(),
+                    }
+                }
+                if committed {
+                    break irqd;
+                }
+                match arg.state.compare_exchange(
+                    STATE_READY,
+                    STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {}
+                    Err(STATE_GO) => break irqd,
+                    Err(_) => return 1,
+                }
+                drop(irqd);
+                if current_boot_time() - overall_start >= READY_TIMEOUT {
+                    return 1;
+                }
+                libarch::r#yield();
+            };
+
+            let wakee_ptr = arg.wakee.as_ptr();
+            ChainLockTransaction::until_done(
+                NO_IRQ_SAVE_OPTION,
+                clt_tag!("test_unblock_samples_time_under_queue_lock"),
+                |token| -> TransactionResult<()> {
+                    // SAFETY: `wakee_ptr` points to a valid `Thread` (caller contract), its lock
+                    // is the first lock acquired in `token`, and the temporary `&ChainLock` ends
+                    // at the semicolon before `unblock_*_raw` releases the lock.
+                    unsafe { (*thread_get_lock(wakee_ptr)).acquire_first_in_chain(token) };
+                    ChainLockTransaction::finalize(token);
+                    arg.calling.store(true, Ordering::Release);
+                    match arg.kind {
+                        UnblockKind::Normal => {
+                            // SAFETY: Caller contract guarantees `PerCpu::initialize_boot` has
+                            // completed, per-CPU `Scheduler`s are initialized, the current CPU has
+                            // a valid current `Thread` with an initialized preemption state,
+                            // `TA_EXCL(queue_lock_)`, and `wakee_ptr` is a valid, initialized,
+                            // non-idle `Thread` not in any `RunQueue` or `SaveStateList` with no
+                            // live Rust references to it or its
+                            // `SchedulerState`/`SchedulerQueueState`. Its lock is the sole lock
+                            // held in the active, finalized transaction with no live proof or
+                            // guard, interrupts are disabled by `irqd`, and preemption is disabled
+                            // by `_preempt`.
+                            unsafe { unblock_raw(wakee_ptr) };
+                        }
+                        UnblockKind::Synchronous => {
+                            // SAFETY: Same as `UnblockKind::Normal` above.
+                            unsafe { unblock_synchronous_raw(wakee_ptr) };
+                        }
+                        UnblockKind::List => {
+                            pin_init::stack_pin_init!(let list = UnblockList::new());
+                            // SAFETY: `arg.wakee` is a valid, live `Thread` whose
+                            // `unblock_list_node` is unlinked (caller contract), it remains alive
+                            // beyond list membership, and `unblock_list_raw`'s `# Safety`
+                            // postcondition guarantees `list` is drained solely via `pop_back`
+                            // without calling mutable element accessors.
+                            unsafe { list.as_mut().push_back_raw(arg.wakee) };
+                            // SAFETY: Same `unblock_*_raw` preconditions as `UnblockKind::Normal`
+                            // above for the sole element `arg.wakee`; `list` is drained empty and
+                            // `arg.wakee`'s lock is released before return.
+                            unsafe { unblock_list_raw(list) };
+                        }
+                    }
+                    TransactionResult::Value(())
+                },
+            );
+            arg.done.store(true, Ordering::Release);
+            drop(irqd);
+            0
+        }
+
+        // SAFETY: Kernel unit tests run after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        let this_cpu = BOOT_CPU_ID;
+        let this_mask = cpu_num_to_mask(this_cpu);
+        let others = peek_active_mask() & mp::get_online_mask() & !this_mask;
+        if others == 0 {
+            kprint::kprintln!("no second CPU, skipping test");
+            return true;
+        }
+        let other_cpu = others.trailing_zeros() as CpuNum;
+        let other_mask = cpu_num_to_mask(other_cpu);
+        let wakee_weight = SchedulerState::convert_priority_to_weight(HIGHEST_PRIORITY);
+
+        // SAFETY: `current` is the live executing thread; normal thread context with no spinlocks,
+        // thread lock, queue lock, or `ChainLockTransaction` held.
+        let previous_affinity = unsafe { current.set_cpu_affinity(this_mask) };
+        let _restore_affinity = DropGuard::new((), |()| {
+            // SAFETY: Runs after all inner `preempt` and queue-lock guards drop, back in normal
+            // thread context on the live `current` thread with no locks or transaction held.
+            let _ = unsafe { current.set_cpu_affinity(previous_affinity) };
+        });
+
+        // SAFETY: `current` is the live executing thread in normal thread context with no
+        // spinlocks, thread lock, or `ChainLockTransaction` held; no `ThreadPtr` wrapper exists
+        // for `Thread::snapshot_base_profile`, and the borrow ends at this call.
+        let orig_profile = unsafe { current.as_ref() }.snapshot_base_profile();
+        // Run at `LOWEST_PRIORITY` (weight 53/1024) while waking a `HIGHEST_PRIORITY` (1024/1024)
+        // thread: `insert` invokes `update_fair_bandwidth_period` before calling `queue_thread`,
+        // so `get_min_weight()` reads `active_thread_weight` (`53`) against the updated
+        // `weight_total` (`1077`), satisfying `min_weight < weight_total * K_MIN_FAIR_UTILIZATION`
+        // (0.10) and invoking `Affine::change_slope_at_monotonic_time`.
+        let low_profile = SchedulerStateBaseProfile::fair(LOWEST_PRIORITY, true);
+        // SAFETY: `current` is the live executing thread in normal thread context with no
+        // spinlocks, `current`'s lock, or `ChainLockTransaction` held.
+        unsafe { current.set_base_profile(&low_profile) };
+        let _restore_profile = DropGuard::new((), |()| {
+            // SAFETY: Runs after all inner `preempt` and queue-lock guards drop, back in normal
+            // thread context on the live `current` thread with no locks or transaction held.
+            // `ThreadPtr::set_base_profile` accepts `&SchedulerStateBaseProfile` (whose inner
+            // `BaseProfile` field is private), so restoring `orig_profile` calls
+            // `Thread::set_base_profile` directly.
+            unsafe { current.as_ref() }.set_base_profile(&orig_profile);
+        });
+
+        for kind in [UnblockKind::Normal, UnblockKind::Synchronous, UnblockKind::List] {
+            let mut completed = false;
+            for attempt in 0..MAX_ATTEMPTS {
+                // SAFETY: Null `t` allocates a new `Thread`, `noop_entry` ignores its argument,
+                // `alt_trampoline` is `None`, blocking is permitted, and no `ChainLockTransaction`
+                // is active. `init_wakee_guard` / `wakee_guard` below join `wakee` on every path.
+                let wakee = unittest::unwrap_ok!(unsafe {
+                    create_etc(
+                        core::ptr::null_mut(),
+                        b"unblock-now-wakee",
+                        Some(noop_entry),
+                        core::ptr::null_mut(),
+                        &BaseProfile::new_fair(HIGHEST_PRIORITY),
+                        None,
+                    )
+                });
+                // SAFETY: `wakee` is a valid, unstarted `Thread`; normal thread context with no
+                // locks or `ChainLockTransaction` held.
+                let _ = unsafe { wakee.set_cpu_affinity(this_mask) };
+
+                let init_wakee_guard = DropGuard::new(wakee, |wakee| {
+                    // SAFETY: `wakee` is a valid, non-idle, unstarted, non-detached `Thread` not
+                    // yet shared with any worker; `num_spinlocks_held() == 0` with no locks or
+                    // `ChainLockTransaction` held, and it is joined once below.
+                    unsafe { wakee.resume() };
+                    // SAFETY: `wakee` was just resumed, is distinct from `current`, non-detached,
+                    // non-forgotten, not previously joined, has no concurrent join/detach/forget,
+                    // and blocking is permitted with no locks, `Thread::get_list_lock()`,
+                    // `ChainLockTransaction`, or live `&Thread` held.
+                    let res = unsafe { wakee.join(InstantMono::INFINITE) };
+                    assert!(res.is_ok(), "failed to join unstarted wakee thread: {res:?}");
+                });
+                let wakee_nn = unittest::unwrap_some!(
+                    NonNull::new(init_wakee_guard.as_raw()),
+                    "ThreadPtr is non-null"
+                );
+                let args = WakerArgs {
+                    kind,
+                    wakee: wakee_nn,
+                    state: AtomicU8::new(STATE_IDLE),
+                    calling: AtomicBool::new(false),
+                    done: AtomicBool::new(false),
+                    exited: AtomicBool::new(false),
+                };
+                let wakee = DropGuard::dismiss(init_wakee_guard);
+                let wakee_guard = DropGuard::new(wakee, |wakee| {
+                    // `waker_guard` (declared below) drops first and joins `waker`, so `waker` can
+                    // no longer unblock `wakee` or write `args.calling` (`wakee` itself may still
+                    // be running if already unblocked, until `wakee.join` returns).
+                    if !args.calling.load(Ordering::Acquire) {
+                        // SAFETY: `wakee` is a valid, non-idle, unstarted, non-detached `Thread`
+                        // with `num_spinlocks_held() == 0` and no locks or `ChainLockTransaction`
+                        // held.
+                        unsafe { wakee.resume() };
+                    }
+                    // SAFETY: `wakee` was resumed or unblocked, is distinct from `current`,
+                    // non-detached, non-forgotten, not previously joined, has no concurrent
+                    // join/detach/forget, and is not used after `Ok`; blocking is permitted with
+                    // no locks, `Thread::get_list_lock()`, `ChainLockTransaction`, or live
+                    // `&Thread` held.
+                    let res = unsafe { wakee.join(InstantMono::INFINITE) };
+                    assert!(res.is_ok(), "failed to join wakee thread: {res:?}");
+                });
+
+                // SAFETY: Null `t` allocates a new `Thread`, `alt_trampoline` is `None`, blocking
+                // is permitted, and no `ChainLockTransaction` is active. `args` is non-null,
+                // aligned, and outlives `waker` (joined via `waker_guard` before `args` drops)
+                // with no `&mut` aliases. `args.wakee` is a freshly created unstarted non-idle
+                // `Thread` not linked in any queue, has no live Rust references, is not resumed,
+                // unblocked, enqueued, detached, forgotten, or joined by any other thread until
+                // after `waker` is joined, and stays alive until `wakee_guard` joins it.
+                // `create_etc` starts `waker_entry` after `PerCpu::initialize_boot` in normal
+                // kernel thread context with a valid current `Thread` (with an initialized
+                // preemption state), initialized per-CPU `Scheduler`s, no active
+                // `ChainLockTransaction`, and no held `queue_lock_`.
+                let waker = unittest::unwrap_ok!(unsafe {
+                    create_etc(
+                        core::ptr::null_mut(),
+                        b"unblock-now-waker",
+                        Some(waker_entry),
+                        core::ptr::from_ref(&args).cast_mut().cast(),
+                        &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                        None,
+                    )
+                });
+                // SAFETY: `waker` is a valid, unstarted `Thread`; normal thread context with no
+                // locks or `ChainLockTransaction` held.
+                let _ = unsafe { waker.set_cpu_affinity(other_mask) };
+                // SAFETY: `waker` is a valid, non-idle, unstarted, non-detached `Thread` with
+                // `num_spinlocks_held() == 0` and no thread lock, `queue_lock_`, or
+                // `ChainLockTransaction` held; `waker_guard` below joins it once.
+                unsafe { waker.resume() };
+                let waker_guard = DropGuard::new(waker, |waker| {
+                    args.state.store(STATE_ABORT, Ordering::Release);
+                    // SAFETY: `waker` was resumed above, is distinct from `current`, non-detached,
+                    // non-forgotten, not previously joined, has no concurrent join/detach/forget,
+                    // and is not used after return; `preempt` (declared below) drops first,
+                    // leaving normal thread context with no locks, `Thread::get_list_lock()`,
+                    // `ChainLockTransaction`, or live `&Thread` held.
+                    let _ = unsafe { join_waker(waker) };
+                });
+
+                // Disable preemption (not interrupts) across the attempt so `this_cpu` cannot
+                // switch to `wakee` before reading post-insert state, while heartbeats and
+                // cross-CPU `mp::sync_exec` remain responsive outside the two short queue-lock
+                // critical sections. `set_cpu_affinity` above migrated `current` to the
+                // non-unpluggable `this_cpu` synchronously before returning.
+                let preempt = AutoPreemptDisabler::new();
+                unittest::assert_eq!(curr_cpu_num(), this_cpu);
+
+                // Callers only mutate interior-mutable fields of `Scheduler`, matching
+                // `scheduler_get`.
+                let sched_ptr = core::ptr::from_ref(&PerCpu::get_current().scheduler).cast_mut();
+                let ready_start = current_boot_time();
+                let mut sample: Option<ContendedSample> = None;
+                while current_boot_time() - ready_start < READY_TIMEOUT {
+                    if args.exited.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if args.state.load(Ordering::Acquire) != STATE_READY {
+                        libarch::r#yield();
+                        continue;
+                    }
+
+                    // SAFETY: `sched_ptr` points to `this_cpu`'s initialized `'static` `Scheduler`
+                    // and `queue_lock_` is not currently held.
+                    let _q = unsafe { QueueLockIrqSaveGuard::acquire(sched_ptr) };
+                    // Require an empty `fair_run_queue` before committing so no already-queued
+                    // unpinned fair thread can be stolen (via out-of-scope `steal_work`) once `_q`
+                    // drops before the second lock acquisition.
+                    // SAFETY: `sched_ptr` is non-null, aligned, and points to `this_cpu`'s
+                    // initialized `'static` `Scheduler`. `_q` holds its `queue_lock_`, so
+                    // `fair_run_queue()` points to an initialized `RunQueue` with no concurrent
+                    // `&mut RunQueue` and no `&mut RustSchedulerState`, and the temporary
+                    // `&RunQueue` borrow ends at the semicolon before `_q` drops.
+                    let queue_empty = unsafe { (*(*sched_ptr).fair_run_queue()).is_empty() };
+                    if !queue_empty {
+                        args.state.store(STATE_ABORT, Ordering::Release);
+                        break;
+                    }
+                    if args
+                        .state
+                        .compare_exchange(
+                            STATE_READY,
+                            STATE_GO,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+
+                    let calling_start = current_boot_time();
+                    while !args.calling.load(Ordering::Acquire)
+                        && !args.exited.load(Ordering::Acquire)
+                        && current_boot_time() - calling_start < CALLING_TIMEOUT
+                    {
+                        libarch::r#yield();
+                    }
+                    if !args.calling.load(Ordering::Acquire) {
+                        args.state.store(STATE_ABORT, Ordering::Release);
+                        break;
+                    }
+
+                    let hold_mono_end = current_mono_time() + HOLD_MONO;
+                    let hold_boot_start = current_boot_time();
+                    while current_mono_time() < hold_mono_end
+                        && current_boot_time() - hold_boot_start < HOLD_BOOT_TIMEOUT
+                    {
+                        libarch::r#yield();
+                    }
+                    let pivot_before = SchedTime::from_raw(current_mono_time().into_nanos());
+                    // SAFETY: `sched_ptr` is valid and `_q` holds its `queue_lock_`, guarding
+                    // `fair_affine_transform`, `runnable_task_count`, and `weight_total`. Using a
+                    // raw field projection preserves `Scheduler::state`'s no-`&mut` invariant, and
+                    // the temporary `&Affine`/`&mut Affine` borrows end before `_q` drops.
+                    let (slope_before, count_before, weight_before) = unsafe {
+                        let affine = &raw mut (*(*sched_ptr).state.get()).fair_affine_transform;
+                        let slope = (*affine).slope;
+                        let var_before = (*affine).monotonic_to_variable(pivot_before);
+                        (*affine).snap(pivot_before, var_before);
+                        (slope, (*sched_ptr).runnable_task_count(), (*sched_ptr).weight_total())
+                    };
+                    sample = Some(ContendedSample {
+                        pivot_before,
+                        slope_before,
+                        count_before,
+                        weight_before,
+                    });
+                    break;
+                }
+
+                let mut post_state = None;
+                if sample.is_some() {
+                    let done_start = current_boot_time();
+                    while !args.done.load(Ordering::Acquire)
+                        && !args.exited.load(Ordering::Acquire)
+                        && current_boot_time() - done_start < DONE_TIMEOUT
+                    {
+                        libarch::r#yield();
+                    }
+                    let observed_done = args.done.load(Ordering::Acquire);
+
+                    // SAFETY: `sched_ptr` points to `this_cpu`'s initialized `'static` `Scheduler`
+                    // (pinned by `preempt`) and `queue_lock_` is not currently held.
+                    let _q = unsafe { QueueLockIrqSaveGuard::acquire(sched_ptr) };
+                    // SAFETY: `sched_ptr` is valid and `_q` holds its `queue_lock_`, guarding
+                    // `fair_affine_transform`, `runnable_task_count`, and `weight_total`. The
+                    // shared borrow of `fair_affine_transform` avoids forming `&mut
+                    // RustSchedulerState` and ends before `_q` drops.
+                    let (pivot_after, slope_after, count_after, weight_after) = unsafe {
+                        let affine = &(*(*sched_ptr).state.get()).fair_affine_transform;
+                        (
+                            affine.monotonic_reference_time,
+                            affine.slope,
+                            (*sched_ptr).runnable_task_count(),
+                            (*sched_ptr).weight_total(),
+                        )
+                    };
+                    post_state =
+                        Some((observed_done, pivot_after, slope_after, count_after, weight_after));
+                }
+                args.state.store(STATE_ABORT, Ordering::Release);
+                drop(preempt);
+
+                let waker = DropGuard::dismiss(waker_guard);
+                // SAFETY: `waker` was resumed above, is distinct from `current`, non-detached,
+                // non-forgotten, not previously joined, has no concurrent join/detach/forget, and
+                // is not used after return; `preempt` and all queue-lock guards have been dropped,
+                // leaving normal thread context with no locks, `Thread::get_list_lock()`,
+                // `ChainLockTransaction`, or live `&Thread` held.
+                let waker_ret = unsafe { join_waker(waker) };
+
+                let wakee = DropGuard::dismiss(wakee_guard);
+                if !args.calling.load(Ordering::Acquire) {
+                    // SAFETY: `waker` was joined above; `wakee` is a valid, non-idle, unstarted,
+                    // non-detached `Thread` with `num_spinlocks_held() == 0` and no locks or
+                    // `ChainLockTransaction` held.
+                    unsafe { wakee.resume() };
+                }
+                // SAFETY: `waker` was joined above and `wakee` was resumed or unblocked; it is
+                // distinct from `current`, non-detached, non-forgotten, not previously joined, has
+                // no concurrent join/detach/forget, and is not used after `Ok`. Blocking is
+                // permitted with no locks, `Thread::get_list_lock()`, `ChainLockTransaction`, or
+                // live `&Thread` held.
+                let wakee_ret = unsafe { wakee.join(InstantMono::INFINITE) };
+                unittest::expect_true!(wakee_ret == Ok(0));
+
+                if let (
+                    Some(sample),
+                    Some((observed_done, pivot_after, slope_after, count_after, weight_after)),
+                ) = (sample, post_state)
+                    && observed_done
+                    && count_after == sample.count_before + 1
+                    && weight_after == sample.weight_before + wakee_weight
+                {
+                    unittest::expect_eq!(waker_ret, 0);
+                    unittest::expect_ne!(
+                        slope_after.raw_value(),
+                        sample.slope_before.raw_value(),
+                        "expected fair slope change when inserting highest-priority thread"
+                    );
+                    unittest::expect_ge!(
+                        pivot_after.raw_value(),
+                        sample.pivot_before.raw_value(),
+                        "unblock moved fair_affine_transform.monotonic_reference_time backward"
+                    );
+                    completed = true;
+                    break;
+                }
+
+                if attempt + 1 < MAX_ATTEMPTS {
+                    unittest::expect_ok!(
+                        sleep_relative(RETRY_BACKOFF),
+                        "retry backoff sleep failed"
+                    );
+                }
+            }
+            unittest::expect_true!(
+                completed,
+                "failed to capture an unperturbed contended unblock sample"
+            );
+        }
+    }
+
+    /// Verifies reschedule migration samples monotonic time under the target queue lock.
+    #[test]
+    fn test_reschedule_migration_samples_time_under_queue_lock() {
+        // Holds the target CPU's `queue_lock_` while a peer CPU migrates its running thread onto
+        // this CPU via `set_cpu_affinity` -> `reschedule_common` (`current_is_migrating`),
+        // confirming a stalled migration cannot move
+        // `fair_affine_transform.monotonic_reference_time` backward.
+        const MAX_ATTEMPTS: usize = 16;
+        const READY_TIMEOUT: DurationBoot = DurationBoot(5_000_000_000);
+        const MIGRATOR_READY_SLICE: DurationBoot = DurationBoot(20_000_000);
+        const CALLING_TIMEOUT: DurationBoot = DurationBoot(100_000_000);
+        const HOLD_MONO: DurationMono = DurationMono::from_millis(5);
+        const HOLD_BOOT_TIMEOUT: DurationBoot = DurationBoot(50_000_000);
+        const INSERT_TIMEOUT: DurationBoot = DurationBoot(2_000_000_000);
+        const POLL_INTERVAL: DurationBoot = DurationBoot(100_000);
+        const RETRY_BACKOFF: DurationMono = DurationMono::from_millis(1);
+
+        const STATE_IDLE: u8 = 0;
+        const STATE_READY: u8 = 1;
+        const STATE_GO: u8 = 2;
+        const STATE_ABORT: u8 = 3;
+
+        /// Handshake state shared between the test thread and `migrator`. `Acquire`/`Release`/
+        /// `AcqRel` suffice because each atomic pairs one-way flags or state steps with no
+        /// store-buffering dependency across fields.
+        struct MigratorArgs {
+            target_mask: CpuMask,
+            state: AtomicU8,
+            calling: AtomicBool,
+            exited: AtomicBool,
+            migrated_cpu: AtomicU32,
+        }
+
+        struct ContendedSample {
+            pivot_before: SchedTime,
+            slope_before: Slope,
+            count_before: i32,
+            weight_before: SchedWeight,
+        }
+
+        /// Joins `migrator` unconditionally, panicking on `Err` (which aborts under kernel
+        /// `panic = "abort"` instead of unwinding) so the caller never drops stack-local
+        /// `MigratorArgs` while `migrator` might still be running.
+        ///
+        /// # Safety
+        ///
+        /// Same as `ThreadPtr::join(InstantMono::INFINITE)`: `migrator` must be a valid, resumed,
+        /// non-detached, non-forgotten thread distinct from the current thread, not previously
+        /// joined, and with no concurrent join, detach, or forget; called in normal thread context
+        /// where blocking is permitted with no locks, `Thread::get_list_lock()`, or
+        /// `ChainLockTransaction` held and no live `&Thread` to it. On return, `migrator` has been
+        /// joined and the handle is invalidated (must not be used again).
+        unsafe fn join_migrator(migrator: ThreadPtr) -> i32 {
+            // SAFETY: Forwarded from this helper's `# Safety` contract.
+            match unsafe { migrator.join(InstantMono::INFINITE) } {
+                Ok(code) => code,
+                Err(status) => panic!("failed to join migrator thread: {status:?}"),
+            }
+        }
+
+        /// # Safety
+        ///
+        /// - `void_arg` must be non-null, properly aligned, and point to a live, initialized
+        ///   `MigratorArgs` with no conflicting `&mut` aliases until after this thread is joined.
+        /// - `MigratorArgs::target_mask` must overlap at least one active CPU.
+        /// - The caller starts this thread after `PerCpu::initialize_boot` in normal kernel thread
+        ///   context with a valid current `Thread` (with an initialized preemption state),
+        ///   interrupts and preemption enabled, no active `ChainLockTransaction`, and no held
+        ///   thread lock or `queue_lock_`.
+        unsafe extern "C" fn migrator_entry(void_arg: *mut core::ffi::c_void) -> i32 {
+            // SAFETY: Caller guarantees `void_arg` is non-null, aligned, and points to a live,
+            // initialized `MigratorArgs` with no `&mut` aliases until this thread is joined; its
+            // non-atomic field (`target_mask`) is immutable after creation.
+            let arg = unsafe { &*void_arg.cast::<MigratorArgs>() };
+            let _mark_exited = DropGuard::new((), |()| {
+                arg.exited.store(true, Ordering::Release);
+            });
+
+            let overall_start = current_boot_time();
+            let irqd = loop {
+                // Disable interrupts across each bounded `STATE_READY` slice so an IRQ on this
+                // CPU cannot acquire the target CPU's `queue_lock_` after `main` commits
+                // `STATE_GO` under that lock.
+                let irqd = InterruptDisableGuard::new();
+                if arg
+                    .state
+                    .compare_exchange(STATE_IDLE, STATE_READY, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return 1;
+                }
+
+                let slice_start = current_boot_time();
+                let mut committed = false;
+                while current_boot_time() - slice_start < MIGRATOR_READY_SLICE {
+                    match arg.state.load(Ordering::Acquire) {
+                        STATE_GO => {
+                            committed = true;
+                            break;
+                        }
+                        STATE_ABORT => return 1,
+                        _ => libarch::r#yield(),
+                    }
+                }
+                if committed {
+                    break irqd;
+                }
+                match arg.state.compare_exchange(
+                    STATE_READY,
+                    STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {}
+                    Err(STATE_GO) => break irqd,
+                    Err(_) => return 1,
+                }
+                drop(irqd);
+                if current_boot_time() - overall_start >= READY_TIMEOUT {
+                    return 1;
+                }
+                libarch::r#yield();
+            };
+
+            arg.calling.store(true, Ordering::Release);
+            // Re-enable interrupts before migrating so `set_cpu_affinity` runs in normal thread
+            // context and triggers `reschedule_common` synchronously on this CPU.
+            drop(irqd);
+
+            // SAFETY: Kernel unit tests run after `LK_INIT_LEVEL_THREADING` and
+            // `PerCpu::initialize_boot`.
+            let current = unsafe { ThreadPtr::current() };
+            // SAFETY: `current` is the live executing thread in normal kernel thread context
+            // (after `PerCpu::initialize_boot`, `irqd` dropped so interrupts and preemption are
+            // enabled, no spinlocks, thread lock, `queue_lock_`, or `ChainLockTransaction` held),
+            // and `arg.target_mask` overlaps an active CPU per caller contract.
+            let _ = unsafe { current.set_cpu_affinity(arg.target_mask) };
+            arg.migrated_cpu.store(curr_cpu_num(), Ordering::Release);
+            0
+        }
+
+        // SAFETY: Kernel unit tests run after `LK_INIT_LEVEL_THREADING`.
+        let current = unsafe { ThreadPtr::current() };
+        let this_cpu = BOOT_CPU_ID;
+        let this_mask = cpu_num_to_mask(this_cpu);
+        let others = peek_active_mask() & mp::get_online_mask() & !this_mask;
+        if others == 0 {
+            kprint::kprintln!("no second CPU, skipping test");
+            return true;
+        }
+        let other_cpu = others.trailing_zeros() as CpuNum;
+        let other_mask = cpu_num_to_mask(other_cpu);
+        let migrator_weight = SchedulerState::convert_priority_to_weight(HIGHEST_PRIORITY);
+
+        // SAFETY: `current` is the live executing thread; normal thread context with no spinlocks,
+        // thread lock, queue lock, or `ChainLockTransaction` held.
+        let previous_affinity = unsafe { current.set_cpu_affinity(this_mask) };
+        let _restore_affinity = DropGuard::new((), |()| {
+            // SAFETY: Runs after all inner `preempt` and queue-lock guards drop, back in normal
+            // thread context on the live `current` thread with no locks or transaction held.
+            let _ = unsafe { current.set_cpu_affinity(previous_affinity) };
+        });
+
+        // SAFETY: `current` is the live executing thread in normal thread context with no
+        // spinlocks, thread lock, or `ChainLockTransaction` held; no `ThreadPtr` wrapper exists
+        // for `Thread::snapshot_base_profile`, and the borrow ends at this call.
+        let orig_profile = unsafe { current.as_ref() }.snapshot_base_profile();
+        // Run at `LOWEST_PRIORITY` (weight 53/1024) while migrating a `HIGHEST_PRIORITY`
+        // (1024/1024) thread onto `this_cpu`, ensuring `insert` invokes
+        // `Affine::change_slope_at_monotonic_time`.
+        let low_profile = SchedulerStateBaseProfile::fair(LOWEST_PRIORITY, true);
+        // SAFETY: `current` is the live executing thread in normal thread context with no
+        // spinlocks, `current`'s lock, or `ChainLockTransaction` held.
+        unsafe { current.set_base_profile(&low_profile) };
+        let _restore_profile = DropGuard::new((), |()| {
+            // SAFETY: Runs after all inner `preempt` and queue-lock guards drop, back in normal
+            // thread context on the live `current` thread with no locks or transaction held.
+            unsafe { current.as_ref() }.set_base_profile(&orig_profile);
+        });
+
+        let mut completed = false;
+        for attempt in 0..MAX_ATTEMPTS {
+            let args = MigratorArgs {
+                target_mask: this_mask,
+                state: AtomicU8::new(STATE_IDLE),
+                calling: AtomicBool::new(false),
+                exited: AtomicBool::new(false),
+                migrated_cpu: AtomicU32::new(INVALID_CPU),
+            };
+            // SAFETY: Null `t` allocates a new `Thread`, `alt_trampoline` is `None`, blocking is
+            // permitted, and no `ChainLockTransaction` is active. `args` is non-null, aligned, and
+            // outlives `migrator` (joined via `migrator_guard` before `args` drops) with no `&mut`
+            // aliases. `this_mask` targets the active, non-unpluggable `BOOT_CPU_ID`. `create_etc`
+            // starts `migrator_entry` after `PerCpu::initialize_boot` in normal kernel thread
+            // context with a valid current `Thread` (with an initialized preemption state),
+            // interrupts and preemption enabled, no active `ChainLockTransaction`, and no held
+            // thread lock or `queue_lock_`.
+            let migrator = unittest::unwrap_ok!(unsafe {
+                create_etc(
+                    core::ptr::null_mut(),
+                    b"resched-mig-now",
+                    Some(migrator_entry),
+                    core::ptr::from_ref(&args).cast_mut().cast(),
+                    &BaseProfile::new_fair(HIGHEST_PRIORITY),
+                    None,
+                )
+            });
+            // SAFETY: `migrator` is a valid, unstarted `Thread`; normal thread context with no
+            // locks or `ChainLockTransaction` held.
+            let _ = unsafe { migrator.set_cpu_affinity(other_mask) };
+            // SAFETY: `migrator` is a valid, non-idle, unstarted, non-detached `Thread` with
+            // `num_spinlocks_held() == 0` and no thread lock, `queue_lock_`, or
+            // `ChainLockTransaction` held; `migrator_guard` below joins it once.
+            unsafe { migrator.resume() };
+            let migrator_guard = DropGuard::new(migrator, |migrator| {
+                args.state.store(STATE_ABORT, Ordering::Release);
+                // SAFETY: `migrator` was resumed above, is distinct from `current`, non-detached,
+                // non-forgotten, not previously joined, has no concurrent join/detach/forget, and
+                // is not used after return; `preempt` (declared below) drops first, leaving normal
+                // thread context with no locks, `Thread::get_list_lock()`, `ChainLockTransaction`,
+                // or live `&Thread` held.
+                let _ = unsafe { join_migrator(migrator) };
+            });
+
+            // Disable preemption (not interrupts) across the attempt so `this_cpu` cannot switch
+            // to `migrator` before reading post-insert state.
+            let preempt = AutoPreemptDisabler::new();
+            unittest::assert_eq!(curr_cpu_num(), this_cpu);
+
+            let sched_ptr = core::ptr::from_ref(&PerCpu::get_current().scheduler).cast_mut();
+            let ready_start = current_boot_time();
+            let mut sample: Option<ContendedSample> = None;
+            while current_boot_time() - ready_start < READY_TIMEOUT {
+                if args.exited.load(Ordering::Acquire) {
+                    break;
+                }
+                if args.state.load(Ordering::Acquire) != STATE_READY {
+                    libarch::r#yield();
+                    continue;
+                }
+
+                // SAFETY: `sched_ptr` points to `this_cpu`'s initialized `'static` `Scheduler` and
+                // `queue_lock_` is not currently held.
+                let _q = unsafe { QueueLockIrqSaveGuard::acquire(sched_ptr) };
+                // SAFETY: `sched_ptr` is non-null, aligned, and points to `this_cpu`'s initialized
+                // `'static` `Scheduler`. `_q` holds its `queue_lock_`, so `fair_run_queue()`
+                // points to an initialized `RunQueue` with no concurrent `&mut RunQueue` and no
+                // `&mut RustSchedulerState`, and the temporary borrow ends at the semicolon before
+                // `_q` drops.
+                let queue_empty = unsafe { (*(*sched_ptr).fair_run_queue()).is_empty() };
+                if !queue_empty {
+                    args.state.store(STATE_ABORT, Ordering::Release);
+                    break;
+                }
+                if args
+                    .state
+                    .compare_exchange(STATE_READY, STATE_GO, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+
+                let calling_start = current_boot_time();
+                while !args.calling.load(Ordering::Acquire)
+                    && !args.exited.load(Ordering::Acquire)
+                    && current_boot_time() - calling_start < CALLING_TIMEOUT
+                {
+                    libarch::r#yield();
+                }
+                if !args.calling.load(Ordering::Acquire) {
+                    args.state.store(STATE_ABORT, Ordering::Release);
+                    break;
+                }
+
+                let hold_mono_end = current_mono_time() + HOLD_MONO;
+                let hold_boot_start = current_boot_time();
+                while current_mono_time() < hold_mono_end
+                    && current_boot_time() - hold_boot_start < HOLD_BOOT_TIMEOUT
+                {
+                    libarch::r#yield();
+                }
+                let pivot_before = SchedTime::from_raw(current_mono_time().into_nanos());
+                // SAFETY: `sched_ptr` is valid and `_q` holds its `queue_lock_`, guarding
+                // `fair_affine_transform`, `runnable_task_count`, and `weight_total`. Using a raw
+                // field projection preserves `Scheduler::state`'s no-`&mut` invariant, and the
+                // temporary `&Affine`/`&mut Affine` borrows end before `_q` drops.
+                let (slope_before, count_before, weight_before) = unsafe {
+                    let affine = &raw mut (*(*sched_ptr).state.get()).fair_affine_transform;
+                    let slope = (*affine).slope;
+                    let var_before = (*affine).monotonic_to_variable(pivot_before);
+                    (*affine).snap(pivot_before, var_before);
+                    (slope, (*sched_ptr).runnable_task_count(), (*sched_ptr).weight_total())
+                };
+                sample = Some(ContendedSample {
+                    pivot_before,
+                    slope_before,
+                    count_before,
+                    weight_before,
+                });
+                break;
+            }
+
+            let mut post_state = None;
+            if let Some(ref sample) = sample {
+                let insert_start = current_boot_time();
+                while !args.exited.load(Ordering::Acquire)
+                    && current_boot_time() - insert_start < INSERT_TIMEOUT
+                {
+                    // Yield without `queue_lock_` held so `migrator` on `other_cpu` can acquire
+                    // `this_cpu`'s `queue_lock_` and finish `target.insert(...)` uncontended.
+                    let poll_start = current_boot_time();
+                    while current_boot_time() - poll_start < POLL_INTERVAL {
+                        libarch::r#yield();
+                    }
+
+                    // SAFETY: `sched_ptr` points to `this_cpu`'s initialized `'static` `Scheduler`
+                    // (pinned by `preempt`) and `queue_lock_` is not currently held.
+                    let _q = unsafe { QueueLockIrqSaveGuard::acquire(sched_ptr) };
+                    // SAFETY: `sched_ptr` is valid and `_q` holds its `queue_lock_`, guarding
+                    // `fair_affine_transform`, `runnable_task_count`, and `weight_total`. The
+                    // shared borrow of `fair_affine_transform` avoids forming `&mut
+                    // RustSchedulerState` and ends before `_q` drops.
+                    let (pivot_after, slope_after, count_after, weight_after) = unsafe {
+                        let affine = &(*(*sched_ptr).state.get()).fair_affine_transform;
+                        (
+                            affine.monotonic_reference_time,
+                            affine.slope,
+                            (*sched_ptr).runnable_task_count(),
+                            (*sched_ptr).weight_total(),
+                        )
+                    };
+                    if count_after > sample.count_before {
+                        post_state = Some((pivot_after, slope_after, count_after, weight_after));
+                        break;
+                    }
+                }
+            }
+            args.state.store(STATE_ABORT, Ordering::Release);
+            drop(preempt);
+
+            let migrator = DropGuard::dismiss(migrator_guard);
+            // SAFETY: `migrator` was resumed above, is distinct from `current`, non-detached,
+            // non-forgotten, not previously joined, has no concurrent join/detach/forget, and is
+            // not used after return; `preempt` and all queue-lock guards have been dropped,
+            // leaving normal thread context with no locks, `Thread::get_list_lock()`,
+            // `ChainLockTransaction`, or live `&Thread` held.
+            let migrator_ret = unsafe { join_migrator(migrator) };
+
+            if let (Some(sample), Some((pivot_after, slope_after, count_after, weight_after))) =
+                (sample, post_state)
+                && migrator_ret == 0
+                && args.migrated_cpu.load(Ordering::Acquire) == this_cpu
+                && count_after == sample.count_before + 1
+                && weight_after == sample.weight_before + migrator_weight
+            {
+                unittest::expect_ne!(
+                    slope_after.raw_value(),
+                    sample.slope_before.raw_value(),
+                    "expected fair slope change when migrating highest-priority thread"
+                );
+                unittest::expect_ge!(
+                    pivot_after.raw_value(),
+                    sample.pivot_before.raw_value(),
+                    "reschedule migration moved fair_affine_transform.monotonic_reference_time \
+                     backward"
+                );
+                completed = true;
+                break;
+            }
+
+            if attempt + 1 < MAX_ATTEMPTS {
+                unittest::expect_ok!(sleep_relative(RETRY_BACKOFF), "retry backoff sleep failed");
+            }
+        }
+        unittest::expect_true!(
+            completed,
+            "failed to capture an unperturbed contended reschedule migration sample"
+        );
+    }
+
+    /// Helper for `test_set_cpu_affinity_blocked_read_lock` covering a single `BrwLock` PI policy.
+    fn run_set_cpu_affinity_blocked_read_lock<P: BrwLockEnablePi>() -> bool {
+        (unittest::subtest!(|| {
+            const WAIT_TIMEOUT: DurationMono = DurationMono::from_millis(5000);
+            const POLL_INTERVAL: DurationMono = DurationMono::from_millis(1);
+            const CONTEND_TIMEOUT: DurationMono = DurationMono::from_millis(100);
+            const MAX_ROUNDS: u32 = 10;
+            const GO_ABORT: u32 = u32::MAX;
+
+            struct ReaderCtx<'a, P: BrwLockEnablePi> {
+                lock: &'a BrwLock<P>,
+                acquired_cpu: AtomicU32,
+            }
+
+            /// # Safety
+            /// `arg` must point to a valid, live `ReaderCtx<'_, P>` until this thread is joined.
+            unsafe extern "C" fn reader_entry<P: BrwLockEnablePi>(
+                arg: *mut core::ffi::c_void,
+            ) -> i32 {
+                // SAFETY: Per caller contract, `arg` points to a live `ReaderCtx<'_, P>`.
+                let ctx = unsafe { &*arg.cast::<ReaderCtx<'_, P>>() };
+                // SAFETY: Running in kernel thread context; released on this same thread below.
+                unsafe { ctx.lock.read_acquire() };
+                ctx.acquired_cpu.store(curr_cpu_num(), Ordering::Release);
+                // SAFETY: This thread holds `ctx.lock` for read, and `ctx.lock` remains live until
+                // this thread is joined.
+                unsafe { ctx.lock.read_release() };
+                0
+            }
+
+            struct SetterCtx {
+                reader: ThreadPtr,
+                affinity_type: AffinityType,
+                target_mask: CpuMask,
+                ready: AtomicBool,
+                go_round: AtomicU32,
+                done_round: AtomicU32,
+                previous: AtomicU32,
+            }
+
+            /// # Safety
+            /// `arg` must point to a valid, live `SetterCtx` whose `reader` stays live until this
+            /// thread is joined.
+            unsafe extern "C" fn setter_entry(arg: *mut core::ffi::c_void) -> i32 {
+                // SAFETY: Per caller contract, `arg` points to a live `SetterCtx`.
+                let ctx = unsafe { &*arg.cast::<SetterCtx>() };
+                ctx.ready.store(true, Ordering::Release);
+                let mut next_round = 1u32;
+                loop {
+                    let command = ctx.go_round.load(Ordering::Acquire);
+                    if command == GO_ABORT {
+                        return 0;
+                    }
+                    if command < next_round {
+                        libarch::r#yield();
+                        continue;
+                    }
+                    // SAFETY: `ctx.reader` is live per caller contract, and no
+                    // `ChainLockTransaction` or lock is held here.
+                    let prev = unsafe {
+                        Scheduler::set_cpu_affinity(
+                            ctx.reader.as_raw(),
+                            ctx.target_mask,
+                            ctx.affinity_type,
+                        )
+                    };
+                    ctx.previous.store(prev, Ordering::Release);
+                    ctx.done_round.store(next_round, Ordering::Release);
+                    next_round += 1;
+                }
+            }
+
+            // Stay on the boot CPU so `other_cpu` is distinct from the wait-queue lock holder.
+            // SAFETY: Kernel unit tests run in normal thread context with no thread lock, scheduler
+            // queue lock, or `ChainLockTransaction` held.
+            let previous_affinity =
+                unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+            let _restore_affinity = zr::defer(move || {
+                // SAFETY: As above.
+                let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+            });
+            let this_mask = cpu_num_to_mask(BOOT_CPU_ID);
+            unittest::assert_eq!(BOOT_CPU_ID, curr_cpu_num());
+
+            // Declare `lock`, `reader_ctx`, and `join_reader` before `release_write` so early
+            // returns release the write lock first, then join `reader`, then drop `lock`.
+            pin_init::stack_pin_init!(let lock = BrwLock::<P>::init());
+            let lock: &BrwLock<P> = lock.into_ref().get_ref();
+            let reader_ctx = ReaderCtx { lock, acquired_cpu: AtomicU32::new(INVALID_CPU) };
+            let reader_slot: Cell<Option<ThreadPtr>> = Cell::new(None);
+            let mut join_reader = zr::defer(|| {
+                if let Some(reader) = reader_slot.get() {
+                    // SAFETY: `reader` is a non-detached thread resumed below and not yet joined;
+                    // `release_write` already dropped, unblocking it so `join` can return.
+                    let _ = unsafe { reader.join(InstantMono::INFINITE) };
+                }
+            });
+
+            // SAFETY: Kernel unit test runs in normal thread context; released on this same thread
+            // by `release_write` or explicitly below.
+            unsafe { lock.write_acquire() };
+            let mut release_write = zr::defer(|| {
+                // SAFETY: This thread holds `lock` for write until this guard runs or is cancelled.
+                unsafe { lock.write_release() };
+            });
+
+            // SAFETY: A null `t` allocates the `Thread`, `reader_ctx` outlives `reader`, blocking
+            // is permitted, and no `ChainLockTransaction` is active.
+            let reader = unittest::unwrap_ok!(unsafe {
+                create_etc(
+                    core::ptr::null_mut(),
+                    b"affinity-blocked-reader",
+                    Some(reader_entry::<P>),
+                    core::ptr::from_ref(&reader_ctx).cast_mut().cast(),
+                    &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                    None,
+                )
+            });
+            // SAFETY: `reader` was just created and not yet resumed or joined, and no lock or
+            // `ChainLockTransaction` is held.
+            unsafe { reader.resume() };
+            reader_slot.set(Some(reader));
+
+            // Wait for `reader` to block on `lock` and leave its scheduler.
+            let block_deadline = current_mono_time() + WAIT_TIMEOUT;
+            let mut wq_ptr: *mut WaitQueueBase = core::ptr::null_mut();
+            while current_mono_time() < block_deadline {
+                {
+                    // SAFETY: `reader` stays live until joined below.
+                    let reader_lock = unsafe { &*thread_get_lock(reader.as_raw()) };
+                    single_chain_lock_guard!(
+                        _guard,
+                        IRQ_SAVE_OPTION,
+                        reader_lock,
+                        clt_tag!("test_set_cpu_affinity_blocked_read_lock_poll")
+                    );
+                    // SAFETY: `reader` is live and `reader_lock` is held exclusively.
+                    let state_ptr = unsafe { Thread::scheduler_state_raw(reader.as_raw()) };
+                    // SAFETY: `reader_lock` is held exclusively.
+                    let (state, curr_cpu) = unsafe { ((*state_ptr).state, (*state_ptr).curr_cpu) };
+                    if state == ThreadStateKind::BlockedReadLock && curr_cpu == INVALID_CPU {
+                        // SAFETY: `reader` is live, `reader_lock` is held via the raw guard only,
+                        // and no `ChainLockProof` or `OwnerGuard` for `reader` is live.
+                        wq_ptr = unsafe { thread_blocking_wait_queue(reader.as_raw()) };
+                        break;
+                    }
+                }
+                unittest::expect_ok!(sleep_relative(POLL_INTERVAL));
+            }
+            unittest::assert_true!(
+                !wq_ptr.is_null(),
+                "reader did not enter BlockedReadLock in a wait queue"
+            );
+
+            let others = peek_active_mask() & mp::get_online_mask() & !this_mask;
+            let expected_wake_cpu = if others == 0 {
+                kprint::kprintln!("no second CPU, skipping wait-queue lock contention check");
+                // SAFETY: `reader` is live and no lock or `ChainLockTransaction` is held.
+                let (prev_hard, prev_soft, cur_hard, cur_soft) = unsafe {
+                    (
+                        Scheduler::set_cpu_affinity(reader.as_raw(), this_mask, AffinityType::Hard),
+                        Scheduler::set_cpu_affinity(reader.as_raw(), this_mask, AffinityType::Soft),
+                        reader.get_cpu_affinity(),
+                        reader.get_soft_cpu_affinity(),
+                    )
+                };
+                unittest::expect_eq!(prev_hard, CPU_MASK_ALL);
+                unittest::expect_eq!(prev_soft, CPU_MASK_ALL);
+                unittest::expect_eq!(cur_hard, this_mask);
+                unittest::expect_eq!(cur_soft, this_mask);
+                BOOT_CPU_ID
+            } else {
+                let other_cpu = others.trailing_zeros() as CpuNum;
+                let other_mask = cpu_num_to_mask(other_cpu);
+
+                for (affinity_type, final_mask) in
+                    [(AffinityType::Hard, other_mask), (AffinityType::Soft, this_mask)]
+                {
+                    let setter_ctx = SetterCtx {
+                        reader,
+                        affinity_type,
+                        target_mask: final_mask,
+                        ready: AtomicBool::new(false),
+                        go_round: AtomicU32::new(0),
+                        done_round: AtomicU32::new(0),
+                        previous: AtomicU32::new(0),
+                    };
+                    // SAFETY: A null `t` allocates the `Thread`, `setter_ctx` and `reader` outlive
+                    // `setter`, blocking is permitted, and no `ChainLockTransaction` is active.
+                    let setter = unittest::unwrap_ok!(unsafe {
+                        create_etc(
+                            core::ptr::null_mut(),
+                            b"affinity-blocked-setter",
+                            Some(setter_entry),
+                            core::ptr::from_ref(&setter_ctx).cast_mut().cast(),
+                            &BaseProfile::new_fair(DEFAULT_PRIORITY),
+                            None,
+                        )
+                    });
+                    // SAFETY: `setter` is newly created and not yet resumed or joined, `other_cpu`
+                    // is active and online, and no lock or `ChainLockTransaction` is held.
+                    unsafe {
+                        let _ = setter.set_cpu_affinity(other_mask);
+                        setter.resume();
+                    }
+                    let mut join_setter = zr::defer(|| {
+                        setter_ctx.go_round.store(GO_ABORT, Ordering::Release);
+                        // SAFETY: `setter` was resumed above and is joined once before `setter_ctx`
+                        // and `reader` are destroyed.
+                        let _ = unsafe { setter.join(InstantMono::INFINITE) };
+                    });
+
+                    let ready_deadline = current_mono_time() + WAIT_TIMEOUT;
+                    while !setter_ctx.ready.load(Ordering::Acquire) {
+                        unittest::assert_true!(current_mono_time() < ready_deadline);
+                        thread_yield();
+                    }
+
+                    let mut expected_prev = CPU_MASK_ALL;
+                    let mut observed_contender = false;
+                    let mut completed_while_held = false;
+                    for round in 1..=MAX_ROUNDS {
+                        // Acquire `wq_ref`'s lock before releasing `setter` for this round so
+                        // `setter` receives a younger `ChainLockTransaction` token and must record
+                        // `other_cpu` as a backed-off contender if it acquires `wq_ref`'s lock.
+                        let (had_before, contended, done_early) = {
+                            // SAFETY: `wq_ptr` points to `lock`'s wait queue, which stays live
+                            // while `reader` is blocked in it (until `lock.write_release()` below),
+                            // and `WaitQueueBase` contains no `Freeze` bytes.
+                            let wq_ref: &WaitQueueBase = unsafe { &*wq_ptr };
+                            single_chain_lock_guard_owned!(
+                                _wq_guard,
+                                wq_ref,
+                                IRQ_SAVE_OPTION,
+                                clt_tag!("test_set_cpu_affinity_blocked_read_lock_wq")
+                            );
+                            let had_before = wq_ref.get_lock().has_contender(other_cpu);
+                            setter_ctx.go_round.store(round, Ordering::Release);
+                            let spin_deadline = current_mono_time() + CONTEND_TIMEOUT;
+                            while current_mono_time() < spin_deadline {
+                                if wq_ref.get_lock().has_contender(other_cpu)
+                                    || setter_ctx.done_round.load(Ordering::Acquire) == round
+                                {
+                                    break;
+                                }
+                                libarch::r#yield();
+                            }
+                            (
+                                had_before,
+                                wq_ref.get_lock().has_contender(other_cpu),
+                                setter_ctx.done_round.load(Ordering::Acquire) == round,
+                            )
+                        };
+
+                        let done_deadline = current_mono_time() + WAIT_TIMEOUT;
+                        while setter_ctx.done_round.load(Ordering::Acquire) != round {
+                            unittest::assert_true!(current_mono_time() < done_deadline);
+                            unittest::expect_ok!(sleep_relative(POLL_INTERVAL));
+                        }
+                        unittest::expect_false!(had_before);
+                        unittest::expect_eq!(
+                            setter_ctx.previous.load(Ordering::Acquire),
+                            expected_prev
+                        );
+                        expected_prev = final_mask;
+                        completed_while_held = done_early;
+                        observed_contender = !had_before && contended;
+                        if completed_while_held || observed_contender {
+                            break;
+                        }
+                    }
+
+                    setter_ctx.go_round.store(GO_ABORT, Ordering::Release);
+                    join_setter.cancel();
+                    // SAFETY: `setter` was resumed above, `join_setter` was cancelled so this is
+                    // the sole `join`, and no lock or `ChainLockTransaction` is held.
+                    let setter_ret =
+                        unittest::unwrap_ok!(unsafe { setter.join(InstantMono::INFINITE) });
+                    unittest::expect_eq!(setter_ret, 0);
+                    unittest::expect_false!(
+                        completed_while_held,
+                        "set_cpu_affinity completed while blocking wait queue lock was held"
+                    );
+                    unittest::expect_true!(
+                        observed_contender,
+                        "set_cpu_affinity did not contend on blocking wait queue lock"
+                    );
+                }
+
+                // SAFETY: `reader` is live and no lock or `ChainLockTransaction` is held.
+                let (cur_hard, cur_soft) =
+                    unsafe { (reader.get_cpu_affinity(), reader.get_soft_cpu_affinity()) };
+                unittest::expect_eq!(cur_hard, other_mask);
+                unittest::expect_eq!(cur_soft, this_mask);
+                other_cpu
+            };
+
+            release_write.cancel();
+            // SAFETY: This thread holds `lock` for write and `release_write` was just cancelled.
+            unsafe { lock.write_release() };
+            join_reader.cancel();
+            // SAFETY: `reader` was resumed above, `join_reader` was cancelled so this is the sole
+            // `join`, and `lock` was just released so `reader` can wake and exit.
+            let reader_ret = unittest::unwrap_ok!(unsafe { reader.join(InstantMono::INFINITE) });
+            unittest::expect_eq!(reader_ret, 0);
+            unittest::expect_eq!(
+                reader_ctx.acquired_cpu.load(Ordering::Acquire),
+                expected_wake_cpu
+            );
+        }))()
+    }
+
+    /// Verifies `set_cpu_affinity` locks the wait queue when `BlockedReadLock`.
+    #[test]
+    fn test_set_cpu_affinity_blocked_read_lock() {
+        unittest::expect_true!(run_set_cpu_affinity_blocked_read_lock::<enable_pi::No>());
+        #[cfg(target_has_atomic = "128")]
+        unittest::expect_true!(run_set_cpu_affinity_blocked_read_lock::<enable_pi::Yes>());
+    }
+
+    /// Verifies CPU 0's `Scheduler::queue_lock` spin-tracing class name.
+    #[test]
+    fn test_boot_cpu_queue_lock_spin_tracing_name() {
+        // SAFETY: `BOOT_CPU_ID` is the boot CPU (`< PerCpu::processor_count()`).
+        let boot_lock = unsafe { PerCpu::get(BOOT_CPU_ID) }.scheduler.queue_lock().raw_mutex();
+        if cfg!(scheduler_lock_spin_tracing_enabled) {
+            unittest::expect_eq!(
+                boot_lock.class_name_ref().id(),
+                SCHEDULER_QUEUE_LOCK_STRING_REG.id()
+            );
+        } else {
+            unittest::expect_eq!(boot_lock.class_name_ref().id(), IdStringRef::disabled().id());
+        }
+    }
+
+    /// Verifies unregistered `LockClassRegistration` pre-populates offset-0 name storage.
+    #[test]
+    fn test_unregistered_lock_class_registration_name() {
+        // Intentionally not placed in `rust_lock_classes`, so `RustLockClassRegistrar` never
+        // placement-constructs a C++ `LockClassState` in `state_storage`.
+        static UNREGISTERED_NEW: ksync::LockClassRegistration =
+            ksync::LockClassRegistration::new(SCHEDULER_QUEUE_LOCK_STRING_REG);
+        static UNREGISTERED_WITH_FLAGS: ksync::LockClassRegistration =
+            ksync::LockClassRegistration::with_flags(
+                SCHEDULER_QUEUE_LOCK_STRING_REG,
+                <SchedulerQueueLockClass as ksync::LockClass>::FLAGS,
+            );
+
+        for reg in [&UNREGISTERED_NEW, &UNREGISTERED_WITH_FLAGS] {
+            let mut storage = LockNameStorage::<LOCK_TYPE_SPINLOCK, true>::new();
+            // SAFETY: When `cfg!(with_lock_dep)` is enabled, `reg.get()` returns a properly
+            // aligned pointer to `reg`'s `'static` `LockClassStateStorage` whose offset 0 is
+            // pre-populated with `SCHEDULER_QUEUE_LOCK_STRING_REG` (a `'static InternedString`
+            // in `__fxt_interned_string_table`) and never mutated; otherwise `reg.get()` is null,
+            // which `set_lock_class_id` treats as a no-op.
+            unsafe { storage.set_lock_class_id(reg.get()) };
+            if cfg!(with_lock_dep) {
+                unittest::expect_false!(reg.get().is_null());
+                unittest::expect_eq!(
+                    storage.class_name_ref().id(),
+                    SCHEDULER_QUEUE_LOCK_STRING_REG.id()
+                );
+            } else {
+                unittest::expect_true!(reg.get().is_null());
+                unittest::expect_eq!(storage.class_name_ref().id(), IdStringRef::invalid().id());
+            }
+        }
     }
 }

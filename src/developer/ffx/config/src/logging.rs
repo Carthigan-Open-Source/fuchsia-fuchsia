@@ -434,7 +434,7 @@ pub fn init(
         log::debug!("Could not initialize global log file: {e}");
     }
 
-    log::info!("ffx logging initialized. ffx version info: {:?}", ffx_build_version::build_info());
+    log::info!("ffx logging initialized. ffx version info: {:?}", ctx.build_info());
     log::info!("ffx config: {}", ctx.sanitized_config());
 
     Ok(())

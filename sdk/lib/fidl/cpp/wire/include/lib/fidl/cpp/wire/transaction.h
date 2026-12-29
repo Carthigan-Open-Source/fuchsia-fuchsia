@@ -94,14 +94,19 @@ class Transaction {
                             fidl::WriteOptions write_options = {}) = 0;
 
   // Should send an epitaph and then close the underlying transport e.g. channel.
+  // If |EnableNextDispatch| was called on a synchronous transaction, teardown does not complete
+  // until that message handler returns.
   virtual void Close(zx_status_t epitaph) = 0;
 
   // Implementations which support a user-specified unbound hook should propagate `error` to that
   // hook. Otherwise, by default, InternalError() just closes the connection to the client.
+  // If |EnableNextDispatch| was called on a synchronous transaction, teardown does not complete
+  // until that message handler returns.
   virtual void InternalError(UnbindInfo error, ErrorOrigin origin) { Close(ZX_ERR_PEER_CLOSED); }
 
   // Resumes the asynchronous wait on the underlying channel. This allows at least one more
-  // dispatcher thread to enter the message handler for this binding in parallel.
+  // dispatcher thread to enter the message handler for this binding in parallel. Teardown initiated
+  // while the message handler is running does not complete until the handler returns.
   virtual void EnableNextDispatch() {
     ZX_ASSERT_MSG(false, "Transaction does not support explicitly resuming dispatch.");
   }
@@ -139,6 +144,11 @@ class CompleterBase {
 
   // Instructs the transaction to send an epitaph and then close the underlying transport.
   // |status| may be an error status, or |ZX_OK|, which indicates normal (expected) closure.
+  //
+  // If |EnableNextDispatch| was called during a synchronous handler, teardown initiated by
+  // |Close| does not complete (and |on_unbound| does not run) until the handler returns, so the
+  // handler must not block waiting on |on_unbound|. On a multi-threaded dispatcher, the teardown
+  // task also holds one dispatcher thread until the handler returns.
   //
   // It is an error to close a completer twice.
   void Close(zx_status_t status);
@@ -190,6 +200,11 @@ class CompleterBase {
   // Resumes the asynchronous wait on the underlying channel, enabling another dispatcher thread to
   // enter the message handler for this binding. This must only be called from the scope of the
   // message handler.
+  //
+  // While the handler is still running, teardown initiated by |Close|, a failed |Reply|, or other
+  // internal error handling does not complete (and |on_unbound| does not run) until the handler
+  // returns, so the handler must not block waiting on |on_unbound|. On a multi-threaded
+  // dispatcher, a pending teardown task also holds one dispatcher thread until the handler returns.
   void EnableNextDispatch();
 
  private:

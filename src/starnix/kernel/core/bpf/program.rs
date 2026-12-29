@@ -53,6 +53,8 @@ bitflags::bitflags! {
         const LEVEL2 = 1 << 1;
         /// `BPF_LOG_STATS`: log verifier statistics.
         const STATS = 1 << 2;
+        /// `BPF_LOG_FIXED`: retain the start of the log instead of rotating when full.
+        const FIXED = 1 << 3;
     }
 }
 

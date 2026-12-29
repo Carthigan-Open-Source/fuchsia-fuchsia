@@ -13,8 +13,6 @@ vx_rust_library(
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
         "//build/vx:__subpackages__",
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/vx:__subpackages__",
+        "//sdk/vx:clients",
     ],
 )

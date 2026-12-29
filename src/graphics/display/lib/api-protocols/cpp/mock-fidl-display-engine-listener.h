@@ -34,6 +34,12 @@ class MockFidlDisplayEngineListener
   using OnDisplayVsyncChecker = fit::function<void(
       fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsyncRequest* request,
       fdf::Arena& arena, OnDisplayVsyncCompleter::Sync& completer)>;
+  using OnDisplayVsync2Checker = fit::function<void(
+      fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request* request,
+      fdf::Arena& arena, OnDisplayVsync2Completer::Sync& completer)>;
+  using OnDisplayConfigLatchedChecker = fit::function<void(
+      fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest* request,
+      fdf::Arena& arena, OnDisplayConfigLatchedCompleter::Sync& completer)>;
   using OnCaptureCompleteChecker =
       fit::function<void(fdf::Arena& arena, OnCaptureCompleteCompleter::Sync& completer)>;
 
@@ -46,6 +52,8 @@ class MockFidlDisplayEngineListener
   void ExpectOnDisplayAdded(OnDisplayAddedChecker checker);
   void ExpectOnDisplayRemoved(OnDisplayRemovedChecker checker);
   void ExpectOnDisplayVsync(OnDisplayVsyncChecker checker);
+  void ExpectOnDisplayVsync2(OnDisplayVsync2Checker checker);
+  void ExpectOnDisplayConfigLatched(OnDisplayConfigLatchedChecker checker);
   void ExpectOnCaptureComplete(OnCaptureCompleteChecker checker);
 
   // Must be called at least once during an instance's lifetime.
@@ -67,6 +75,12 @@ class MockFidlDisplayEngineListener
   void OnDisplayVsync(
       fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsyncRequest* request,
       fdf::Arena& arena, OnDisplayVsyncCompleter::Sync& completer) override;
+  void OnDisplayVsync2(
+      fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request* request,
+      fdf::Arena& arena, OnDisplayVsync2Completer::Sync& completer) override;
+  void OnDisplayConfigLatched(
+      fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest* request,
+      fdf::Arena& arena, OnDisplayConfigLatchedCompleter::Sync& completer) override;
   void OnCaptureComplete(fdf::Arena& arena, OnCaptureCompleteCompleter::Sync& completer) override;
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_display_engine::EngineListener> metadata,

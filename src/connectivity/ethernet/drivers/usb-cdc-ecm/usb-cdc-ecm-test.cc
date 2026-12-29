@@ -49,7 +49,7 @@ using usb_virtual::BusLauncher;
 constexpr const char kManufacturer[] = "Google";
 constexpr const char kProduct[] = "CDC Ethernet";
 constexpr const char kSerial[] = "ebfd5ad49d2a";
-constexpr size_t kEthernetMtu = 1500;
+constexpr size_t kEthernetMtu = 1514;
 
 class NetworkDeviceInterface {
  public:
@@ -96,18 +96,23 @@ class NetworkDeviceInterface {
     rx_depth_ = device_info.rx_depth;
 
     {
-      bool checked_mtu = false;
+      ASSERT_TRUE(port_id_.has_value());
+      bool online = false;
       zx::result<std::unique_ptr<network::client::NetworkDeviceClient::StatusWatchHandle>> result =
           client.WatchStatus(
-              port_id_.value(),
-              [this, &checked_mtu](fuchsia_hardware_network::wire::PortStatus status) {
+              port_id_.value(), [this, &online](fuchsia_hardware_network::wire::PortStatus status) {
                 if (status.has_mtu()) {
                   mtu_ = status.mtu();
                 }
-                checked_mtu = true;
+                if (status.has_flags() &&
+                    (status.flags() & fuchsia_hardware_network::wire::StatusFlags::kOnline)) {
+                  online = true;
+                }
               });
-      RunLoopUntil([&checked_mtu] { return checked_mtu; });
-      ASSERT_TRUE(mtu_.has_value());
+      ASSERT_OK(result.status_value());
+      // Waiting for kOnline guarantees NetdeviceMigration has received initial RX space and
+      // called UsbCdcEcm::EthernetImplStart() before the peer starts transmitting frames.
+      RunLoopUntil([this, &online] { return online && mtu_.has_value(); });
     }
   }
 
@@ -381,8 +386,6 @@ zx_status_t WaitForTopologicalNode(int dir_fd, std::string_view path) {
 }
 
 // Binds the driver over the virtual bus, then unbinds it with the interrupt transfer queued.
-// Uses a single USB configuration (without loading network-device) so at most one instance of each
-// DriverBase2 DSO runs in driver-host-root during teardown (see https://fxbug.dev/317149053).
 TEST(UsbCdcEcmBindTest, BindThenUnbind) {
   zx::result bus = BusLauncher::Create();
   ASSERT_OK(bus.status_value());
@@ -425,8 +428,7 @@ TEST(UsbCdcEcmBindTest, BindThenUnbind) {
   ASSERT_OK(bus->Disable());
 }
 
-// TODO(b/316176095): Re-enable test after ensuring it works with DFv2.
-TEST_F(UsbCdcEcmTest, DISABLED_TransmitReceive) {
+TEST_F(UsbCdcEcmTest, TransmitReceive) {
   NetworkDeviceInterface peripheral;
   ASSERT_NO_FATAL_FAILURE(
       peripheral.Init(std::move(peripheral_device_), "usb-cdc-function-peripheral"));

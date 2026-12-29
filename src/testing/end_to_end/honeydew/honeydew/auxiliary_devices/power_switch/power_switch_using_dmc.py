@@ -9,7 +9,12 @@ import os
 import platform
 
 from honeydew import errors
-from honeydew.auxiliary_devices.power_switch import power_switch
+from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
+from honeydew.auxiliary_devices.power_switch import (
+    power_switch,
+)
 from honeydew.utils import host_shell
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -111,4 +116,4 @@ class PowerSwitchUsingDmc(power_switch.PowerSwitch):
         try:
             host_shell.run(cmd=command)
         except errors.HostCmdError as err:
-            raise power_switch.PowerSwitchError(err) from err
+            raise power_switch_errors.PowerSwitchError(err) from err

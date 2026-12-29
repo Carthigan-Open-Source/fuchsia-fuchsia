@@ -228,6 +228,14 @@ unsafe extern "C" {
         new_requeue_owner: zx_handle_t,
     ) -> zx_status_t;
 
+    pub fn zx_futex_swap(
+        wake_ptr: *const zx_futex_t,
+        wait_ptr: *const zx_futex_t,
+        current_value: i32,
+        new_futex_owner: zx_handle_t,
+        deadline: zx_instant_mono_t,
+    ) -> zx_status_t;
+
     pub fn zx_futex_wait(
         value_ptr: *const zx_futex_t,
         current_value: i32,
@@ -524,8 +532,6 @@ unsafe extern "C" {
     ) -> zx_status_t;
 
     pub fn zx_pmt_unpin(handle: zx_handle_t) -> zx_status_t;
-
-    pub fn zx_port_cancel(handle: zx_handle_t, source: zx_handle_t, key: u64) -> zx_status_t;
 
     pub fn zx_port_cancel_key(handle: zx_handle_t, options: u32, key: u64) -> zx_status_t;
 

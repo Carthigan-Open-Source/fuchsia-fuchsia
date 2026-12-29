@@ -4,7 +4,6 @@
 
 mod buffers;
 mod device;
-mod mapping;
 mod zxcrypt;
 
 use crate::zxcrypt::Key;
@@ -37,14 +36,15 @@ use fuchsia_runtime::HandleType;
 use fuchsia_sync::Mutex;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, TryStreamExt as _};
+use fvm_lib::mapping::{Mapping, MappingExt};
+use fvm_lib::metadata::{
+    BLOCK_SIZE, DEFAULT_SLICE_SIZE, HeaderRaw, MAGIC, MAJOR_VERSION, MAX_PARTITIONS,
+    MAX_SLICE_COUNT, MINOR_VERSION, Metadata, MetadataHashVerifier, PartitionEntry, SliceEntry,
+};
 use log::{debug, error, info, warn};
-use mapping::{Mapping, MappingExt as _};
-use sha2::{Digest, Sha256};
-use static_assertions::const_assert;
 use std::alloc;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt::Formatter;
+use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZero;
@@ -54,112 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 use vfs::directory::helper::DirectlyMutable;
 use vfs::execution_scope::ExecutionScope;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
-
-// See //src/storage/fvm/format.h for a detailed description of the FVM format.
-
-static MAGIC: u64 = 0x54524150204d5646;
-static MAJOR_VERSION: u64 = 1;
-static MINOR_VERSION: u64 = 1;
-
-// Whilst this is the block size that FVM uses to round up certain structures, FVM still supports
-// I/O at a smaller size than this (it will pass along the block size from the underlying device).
-const BLOCK_SIZE: u64 = 8192;
-
-// This is the maximum slice count which means the maximum slice offset is one less than this. Even
-// though the format seems like it would support more than this, the legacy driver had this as the
-// max so we will continue to as well.
-const MAX_SLICE_COUNT: u64 = 1u64 << 31;
-
-const MAX_PARTITIONS: u64 = 1024;
-
-const DEFAULT_SLICE_SIZE: u64 = 32768;
-
-/// A raw unverified struct for the Header.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, KnownLayout, FromBytes, IntoBytes, Immutable)]
-struct HeaderRaw {
-    magic: u64,
-    major_version: u64,
-    pslice_count: u64,
-    slice_size: u64,
-    fvm_partition_size: u64,
-    vpartition_table_size: u64,
-    allocation_table_size: u64,
-    generation: u64,
-    hash: [u8; 32],
-    oldest_minor_version: u64,
-}
-
-impl HeaderRaw {
-    /// Returns the offset of the second copy of the metadata.
-    fn offset_for_slot(&self, slot: u8) -> Result<u64, Error> {
-        match slot {
-            0 => Ok(0),
-            1 => BLOCK_SIZE
-                .checked_add(self.vpartition_table_size)
-                .and_then(|n| n.checked_add(self.allocation_table_size))
-                .ok_or_else(|| anyhow!("Overflow in offset_for_slot")),
-            _ => unreachable!(),
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, KnownLayout, FromBytes, IntoBytes, Immutable)]
-struct PartitionEntry {
-    type_guid: [u8; 16],
-    guid: [u8; 16],
-    slices: u32,
-    flags: u32,
-    name: [u8; 24],
-}
-
-impl std::fmt::Debug for PartitionEntry {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
-        f.debug_struct("PartitionEntry")
-            .field("type_guid", &Uuid::from_slice(&self.type_guid).unwrap())
-            .field("guid", &Uuid::from_slice(&self.guid).unwrap())
-            .field("slices", &self.slices)
-            .field("flags", &self.flags)
-            .field("name", &self.name())
-            .finish()
-    }
-}
-
-impl PartitionEntry {
-    fn is_allocated(&self) -> bool {
-        self.slices > 0
-    }
-
-    fn name(&self) -> Cow<'_, str> {
-        // Find the first NULL character.
-        let end = self.name.iter().position(|c| *c == 0).unwrap_or(24);
-        // TODO(https://fxbug.dev/357467643): Make sure names are unique and not empty.
-        match std::str::from_utf8(&self.name[..end]) {
-            Ok(name) => Cow::Borrowed(name),
-            Err(_) => Cow::Owned(format!("{}", Uuid::from_slice(&self.guid).unwrap())),
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, KnownLayout, FromBytes, IntoBytes, Immutable)]
-struct SliceEntry(u64);
-
-impl SliceEntry {
-    fn partition_index(&self) -> u16 {
-        self.0 as u16
-    }
-
-    fn logical_slice(&self) -> u64 {
-        self.0 >> 16
-    }
-
-    fn set(&mut self, partition_index: u16, logical_slice: u64) {
-        self.0 = partition_index as u64 | logical_slice << 16;
-    }
-}
+use zerocopy::FromBytes;
 
 struct Fvm {
     device: Arc<Device>,
@@ -198,7 +93,7 @@ impl Inner {
 
         let new_slot = 1 - self.slot;
         let offset = new_metadata.offset_for_slot(new_slot);
-        new_metadata.write(device, offset).await?;
+        write_metadata(&new_metadata, device, offset).await?;
 
         self.slot = new_slot;
         self.metadata = new_metadata;
@@ -240,241 +135,74 @@ struct PartitionState {
     partition_inspect: PartitionInspect,
 }
 
-#[derive(Clone)]
-struct Metadata {
-    /// The header is only placed inside this struct once the values inside have been verified to
-    /// be sensible. The `hash` field of the header is not necessarily up to date and must be
-    /// recomputed before writing.
-    header: HeaderRaw,
+const MAX_UNVERIFIED_METADATA_BYTES: usize = 1024 * 1024;
 
-    partitions: BTreeMap<u16, PartitionEntry>,
-    allocations: Vec<SliceEntry>,
+async fn read_metadata(
+    header_block: &[u8],
+    device: &RemoteBlockClient,
+    offset: u64,
+) -> Result<Metadata, Error> {
+    let (header, tables_len) = Metadata::validate_header(header_block)?;
+    let device_size = device
+        .block_count()
+        .checked_mul(device.block_size() as u64)
+        .ok_or_else(|| anyhow!("Device size overflow"))?;
+    let data_start = header.data_start()?;
+    ensure!(data_start <= device_size, "Metadata area exceeds device size");
+    let tables_offset =
+        offset.checked_add(BLOCK_SIZE).ok_or_else(|| anyhow!("Metadata offset overflow"))?;
+    let tables_end = tables_offset
+        .checked_add(tables_len as u64)
+        .ok_or_else(|| anyhow!("Metadata offset overflow"))?;
+    ensure!(tables_end <= device_size, "Metadata tables exceed device size");
+
+    // Stream-verify the SHA-256 digest in bounded chunks before allocating a large table buffer so
+    // an unverified corrupt header on a large disk cannot OOM-abort before `Fvm::open` falls back
+    // to the other metadata slot.
+    if tables_len > MAX_UNVERIFIED_METADATA_BYTES {
+        let mut verifier = MetadataHashVerifier::new(header, header_block)?;
+        let mut chunk = vec![0u8; MAX_UNVERIFIED_METADATA_BYTES];
+        let mut remaining = tables_len;
+        let mut read_offset = tables_offset;
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            device.read_at(MutableBufferSlice::Memory(&mut chunk[..to_read]), read_offset).await?;
+            verifier.update(&chunk[..to_read]);
+            read_offset += to_read as u64;
+            remaining -= to_read;
+        }
+        verifier.finish()?;
+    }
+
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(tables_len)
+        .map_err(|_| anyhow!("Failed to allocate {tables_len} bytes for FVM metadata"))?;
+    buffer.resize(tables_len, 0);
+    device.read_at(MutableBufferSlice::Memory(&mut buffer), tables_offset).await?;
+    Metadata::from_bytes(header_block, &buffer)
 }
 
-impl Metadata {
-    async fn read(
-        header_block: &[u8],
-        device: &RemoteBlockClient,
-        offset: u64,
-    ) -> Result<Self, Error> {
-        let (header, _) = HeaderRaw::ref_from_prefix(header_block)
-            .map_err(|_| anyhow!("Block size too small"))?;
-        ensure!(header.magic == MAGIC, "Magic mismatch");
-        ensure!(
-            header.slice_size > 0 && header.slice_size % BLOCK_SIZE == 0,
-            format!("Slice size ({}) not a non-zero multiple of {BLOCK_SIZE}", header.slice_size)
-        );
+async fn write_metadata(
+    metadata: &Metadata,
+    device: &RemoteBlockClient,
+    offset: u64,
+) -> Result<(), Error> {
+    let mut buffer = vec![0; metadata.serialized_len()];
+    metadata.serialize_into(&mut buffer)?;
 
-        // Read the vpartition and allocation table.
-        let expected_partition_table_size =
-            MAX_PARTITIONS * std::mem::size_of::<PartitionEntry>() as u64;
-        ensure!(
-            header.vpartition_table_size == expected_partition_table_size,
-            "Bad vpartition table size"
-        );
+    // Hold an active guard so cancelling the scope does not drop an in-flight metadata write or
+    // flush on `RemoteBlockClient`.
+    let Some(_guard) = fasync::Scope::current().active_guard() else {
+        bail!(zx::Status::CANCELED);
+    };
 
-        let max_allocation_table_size = MAX_SLICE_COUNT * std::mem::size_of::<SliceEntry>() as u64;
-        ensure!(
-            header.allocation_table_size > 0
-                && header.allocation_table_size <= max_allocation_table_size
-                && header.allocation_table_size % BLOCK_SIZE == 0,
-            "Bad allocation table size"
-        );
+    device.write_at(BufferSlice::Memory(&buffer), offset).await?;
 
-        ensure!(header.pslice_count <= MAX_SLICE_COUNT, "pslice_count exceeds maximum");
+    // Always flush after writing metadata.
+    device.flush().await?;
 
-        let allocation_size = (header.pslice_count + 1)
-            .checked_mul(std::mem::size_of::<SliceEntry>() as u64)
-            .and_then(|n| n.checked_next_multiple_of(BLOCK_SIZE))
-            .ok_or_else(|| anyhow!("Bad pslice_count"))
-            .map(|n| n as usize)?;
-        ensure!(
-            header.allocation_table_size >= allocation_size as u64,
-            "Allocation table size too small"
-        );
-
-        // Verify that all the calculations required will stay in-bounds.
-        let data_size_needed = header
-            .pslice_count
-            .checked_mul(header.slice_size)
-            .ok_or_else(|| anyhow!("Calculated data area size too large"))?;
-        header
-            .vpartition_table_size
-            .checked_add(header.allocation_table_size)
-            .and_then(|n| n.checked_add(BLOCK_SIZE))
-            .and_then(|n| n.checked_mul(2))
-            .and_then(|n| n.checked_add(data_size_needed))
-            .ok_or_else(|| anyhow!("Required device size overflowed"))?;
-
-        let part_table_size = header.vpartition_table_size as usize;
-        let mut buffer = vec![0; part_table_size + allocation_size];
-        device.read_at(MutableBufferSlice::Memory(&mut buffer), offset + BLOCK_SIZE).await?;
-
-        // Check the hash.
-        let mut hasher = Sha256::new();
-        let mut header_copy = *header;
-        header_copy.hash = [0; 32];
-        hasher.update(header_copy.as_bytes());
-        hasher.update(&header_block[std::mem::size_of::<HeaderRaw>()..]);
-        hasher.update(&buffer);
-
-        if hasher.finalize().as_slice() != header.hash {
-            return Err(zx::Status::IO_DATA_INTEGRITY).context("Hash mismatch");
-        }
-
-        let partitions = buffer[..part_table_size]
-            .chunks_exact(std::mem::size_of::<PartitionEntry>())
-            .enumerate()
-            .skip(1) // The first partition is unused.
-            .filter_map(|(index, e)| {
-                let partition = PartitionEntry::read_from_bytes(e).unwrap();
-                partition.is_allocated().then_some((index as u16, partition))
-            })
-            .collect();
-        let allocations = buffer[part_table_size..part_table_size + allocation_size]
-            .chunks_exact(std::mem::size_of::<SliceEntry>())
-            .skip(1) // The first slice entry is unused.
-            .take(header.pslice_count as usize)
-            .map(|e| SliceEntry::read_from_bytes(e).unwrap())
-            .collect();
-
-        Ok(Self { header: header_copy, partitions, allocations })
-    }
-
-    fn used_allocation_table_size(&self) -> usize {
-        // These values are validated at construction time.
-        ((self.header.pslice_count + 1) * std::mem::size_of::<SliceEntry>() as u64)
-            .next_multiple_of(BLOCK_SIZE) as usize
-    }
-
-    /// Returns the offset where the data starts.
-    fn data_start(&self) -> u64 {
-        // These value validated at construction time.
-        (BLOCK_SIZE + self.header.vpartition_table_size + self.header.allocation_table_size) * 2
-    }
-
-    fn max_allocation_table_entries(&self) -> u64 {
-        // The 0 indexed slice in the allocation table is unused, but is included in the table size
-        // because it is still written to disk as an empty slice entry. When calculating the number
-        // of available table entries we don't count it, hence subtracting 1.
-        (self.header.allocation_table_size / std::mem::size_of::<SliceEntry>() as u64)
-            .saturating_sub(1)
-    }
-
-    fn offset_for_slot(&self, slot: u8) -> u64 {
-        // Unwrap because the values used should already be validated.
-        self.header.offset_for_slot(slot).unwrap()
-    }
-
-    async fn write(&self, device: &RemoteBlockClient, offset: u64) -> Result<(), Error> {
-        // We align the memory to that required by `Header`, but the memory needs to be aligned for
-        // `PartitionEntry` and `SliceEntry` too.
-        const_assert!(std::mem::align_of::<HeaderRaw>() >= std::mem::align_of::<PartitionEntry>());
-        const_assert!(std::mem::align_of::<HeaderRaw>() >= std::mem::align_of::<SliceEntry>());
-
-        let mut buffer = AlignedMem::<HeaderRaw>::new(
-            (BLOCK_SIZE + self.header.vpartition_table_size) as usize
-                + self.used_allocation_table_size(),
-        );
-        let (header, _) = HeaderRaw::mut_from_prefix(&mut buffer).unwrap();
-        *header = self.header;
-        header.hash.fill(0);
-
-        // Write out the partitions:
-        for (&index, partition) in &self.partitions {
-            let (entry, _) = PartitionEntry::mut_from_prefix(
-                &mut buffer[BLOCK_SIZE as usize
-                    + std::mem::size_of::<PartitionEntry>() * index as usize..],
-            )
-            .unwrap();
-            *entry = *partition;
-        }
-
-        // Write out the allocation table.  The first slice entry is unused.
-        <[SliceEntry]>::mut_from_bytes(
-            &mut buffer[(BLOCK_SIZE + self.header.vpartition_table_size) as usize..],
-        )
-        .unwrap()[1..1 + self.allocations.len()]
-            .copy_from_slice(&self.allocations);
-
-        // Compute the hash.
-        let mut hasher = Sha256::new();
-        hasher.update(&*buffer);
-        let (header, _) = HeaderRaw::mut_from_prefix(&mut buffer).unwrap();
-        header.hash.copy_from_slice(hasher.finalize().as_slice());
-
-        // Hold an active guard so cancelling the scope does not drop an in-flight metadata write or
-        // flush on `RemoteBlockClient`.
-        let Some(_guard) = fasync::Scope::current().active_guard() else {
-            bail!(zx::Status::CANCELED);
-        };
-
-        device.write_at(BufferSlice::Memory(&buffer), offset).await?;
-
-        // Always flush after writing metadata.
-        device.flush().await?;
-
-        Ok(())
-    }
-
-    /// Allocates slices.  NOTE: This will leave the metadata in an inconsistent state if this
-    /// fails.
-    fn allocate_slices(
-        &mut self,
-        partition_index: u16,
-        mut logical_slice: u64,
-        mut count: u64,
-    ) -> Result<Vec<Mapping>, zx::Status> {
-        let max_slice = self.header.pslice_count;
-        let partition = self.partitions.get_mut(&partition_index).unwrap();
-        partition.slices = partition
-            .slices
-            .checked_add(count.try_into().map_err(|_| zx::Status::NO_SPACE)?)
-            .ok_or(zx::Status::NO_SPACE)?;
-        let mut mappings = Vec::<Mapping>::new();
-        for (physical_slice, allocation) in self.allocations.iter_mut().enumerate() {
-            if physical_slice as u64 == max_slice {
-                break;
-            }
-
-            if allocation.partition_index() == 0 {
-                allocation.set(partition_index, logical_slice);
-                let add_new_mapping = match mappings.last_mut() {
-                    Some(mapping) if mapping.to + mapping.len() == physical_slice as u64 => {
-                        mapping.from.end += 1;
-                        false
-                    }
-                    _ => true,
-                };
-                if add_new_mapping {
-                    mappings.push(Mapping {
-                        from: logical_slice..logical_slice + 1,
-                        to: physical_slice as u64,
-                    });
-                }
-                logical_slice += 1;
-                count -= 1;
-                if count == 0 {
-                    return Ok(mappings);
-                }
-            }
-        }
-        Err(zx::Status::NO_SPACE)
-    }
-
-    fn set_pslice_count(&mut self, pslice_count: u64) -> Result<(), Error> {
-        ensure!(pslice_count <= MAX_SLICE_COUNT, "pslice_count exceeds maximum");
-        self.header.pslice_count = pslice_count;
-        let data_start = self.data_start();
-        let slice_data_size = pslice_count
-            .checked_mul(self.header.slice_size)
-            .ok_or_else(|| anyhow!("Overflow in slice data size"))?;
-        self.header.fvm_partition_size = data_start
-            .checked_add(slice_data_size)
-            .ok_or_else(|| anyhow!("Overflow in fvm_partition_size"))?;
-        self.allocations.resize(pslice_count as usize, SliceEntry(0));
-        Ok(())
-    }
+    Ok(())
 }
 
 impl Fvm {
@@ -486,20 +214,19 @@ impl Fvm {
             let mut header_block = AlignedMem::<HeaderRaw>::new(BLOCK_SIZE as usize);
             client.read_at(MutableBufferSlice::Memory(&mut header_block), 0).await?;
 
-            let metadata_a = Metadata::read(&header_block, &client, 0).await;
+            let metadata_a = read_metadata(&header_block, &client, 0).await;
 
             let (header, _) = HeaderRaw::ref_from_prefix(&header_block)
                 .map_err(|_| anyhow!("Block size too small"))?;
             let secondary_offset = header.offset_for_slot(1)?;
             client.read_at(MutableBufferSlice::Memory(&mut header_block), secondary_offset).await?;
 
-            let metadata_b = Metadata::read(&header_block, &client, secondary_offset).await;
+            let metadata_b = read_metadata(&header_block, &client, secondary_offset).await;
 
-            let (slot, metadata) =
-                Self::pick_metadata(metadata_a, metadata_b).ok_or_else(|| {
-                    warn!("No valid metadata");
-                    anyhow!("No valid metadata")
-                })?;
+            let (slot, metadata) = Metadata::pick(metadata_a, metadata_b).ok_or_else(|| {
+                warn!("No valid metadata");
+                anyhow!("No valid metadata")
+            })?;
             Inner {
                 slot: slot as u8,
                 metadata,
@@ -537,12 +264,16 @@ impl Fvm {
         let per_partition_inspect = fvm_inspect.create_child("partitions");
 
         // Build the mappings.
+        let (mut partition_mappings, assigned_slice_count) =
+            inner.metadata.build_partition_mappings(max_data_slices)?;
+        inner.assigned_slice_count = assigned_slice_count;
         let metadata = &mut inner.metadata;
         for (idx, partition) in metadata.partitions.iter() {
+            let mappings = partition_mappings.remove(idx).unwrap_or_default();
             inner.partition_state.insert(
                 *idx,
                 PartitionState {
-                    mappings: Vec::new(),
+                    mappings,
                     slice_limit: 0,
                     partition_inspect: PartitionInspect::new(
                         &per_partition_inspect,
@@ -551,61 +282,6 @@ impl Fvm {
                     ),
                 },
             );
-        }
-        for (physical_slice, allocation) in metadata.allocations.iter().enumerate() {
-            let partition_index = allocation.partition_index();
-            let slice = allocation.logical_slice();
-            if partition_index == 0 {
-                // Entry is free.
-                continue;
-            }
-            if !metadata.partitions.contains_key(&partition_index) {
-                warn!("Slice entry points to free partition: 0x{:x?}", allocation.0);
-                continue;
-            }
-            if physical_slice as u64 >= max_data_slices {
-                return Err(zx::Status::IO_DATA_INTEGRITY).context(
-                    "Volume has allocated slice {physical_slice} beyond end of disk \
-                              ({max_data_slices})",
-                );
-            }
-            inner.assigned_slice_count += 1;
-            // unwrap safety: map is made from metadata.partitions right before this and we make
-            // sure the key exists in that map.
-            let mappings = &mut inner.partition_state.get_mut(&partition_index).unwrap().mappings;
-            let mut bad_mapping = false;
-            match mappings.binary_search_by(|m: &Mapping| m.from.start.cmp(&slice)) {
-                Ok(_) => bad_mapping = true,
-                Err(index) => {
-                    let insert = if index > 0 {
-                        // See if this can be merged with the previous entry.
-                        let prev_mapping = &mut mappings[index - 1];
-                        let end = prev_mapping.from.end;
-                        if end == slice
-                            && prev_mapping.to + prev_mapping.len() == physical_slice as u64
-                        {
-                            prev_mapping.from.end += 1;
-                            false
-                        } else if end <= slice {
-                            true
-                        } else {
-                            bad_mapping = true;
-                            false
-                        }
-                    } else {
-                        true
-                    };
-                    if insert {
-                        mappings.insert(
-                            index,
-                            Mapping { from: slice..slice + 1, to: physical_slice as u64 },
-                        );
-                    }
-                }
-            };
-            if bad_mapping {
-                warn!("Duplicate slice entry: 0x{:x?}", allocation.0);
-            }
         }
 
         if metadata.header.pslice_count > max_data_slices {
@@ -663,34 +339,6 @@ impl Fvm {
 
     fn block_size(&self) -> u32 {
         self.device.block_size()
-    }
-
-    fn pick_metadata(
-        metadata_a: Result<Metadata, Error>,
-        metadata_b: Result<Metadata, Error>,
-    ) -> Option<(usize, Metadata)> {
-        match (metadata_a, metadata_b) {
-            (Ok(metadata_a), Ok(metadata_b)) => {
-                if metadata_a.header.generation >= metadata_b.header.generation {
-                    Some((0, metadata_a))
-                } else {
-                    Some((1, metadata_b))
-                }
-            }
-            (Ok(metadata_a), Err(error)) => {
-                warn!(error:?; "Bad metadata in slot 1, using slot 0");
-                Some((0, metadata_a))
-            }
-            (Err(error), Ok(metadata_b)) => {
-                warn!(error:?; "Bad metadata in slot 0, using slot 1");
-                Some((1, metadata_b))
-            }
-            (Err(error_a), Err(error_b)) => {
-                warn!(error_a:?; "Bad metadata in slot 0");
-                warn!(error_b:?; "Bad metadata in slot 1");
-                None
-            }
-        }
     }
 
     async fn do_io(
@@ -1285,8 +933,8 @@ impl Component {
         let block_client = block_client::RemoteBlockClient::new(block_proxy).await?;
 
         // Write both primary and secondary copies of the metadata.
-        metadata.write(&block_client, metadata.offset_for_slot(0)).await?;
-        metadata.write(&block_client, metadata.offset_for_slot(1)).await?;
+        write_metadata(&metadata, &block_client, metadata.offset_for_slot(0)).await?;
+        write_metadata(&metadata, &block_client, metadata.offset_for_slot(1)).await?;
 
         Ok(())
     }
@@ -2334,7 +1982,7 @@ impl<T> DerefMut for AlignedMem<T> {
 mod tests {
     use super::{
         Component, Fvm, HeaderRaw, MAGIC, MAJOR_VERSION, MAX_PARTITIONS, MAX_SLICE_COUNT,
-        MINOR_VERSION, Metadata, PartitionEntry, SliceEntry,
+        MINOR_VERSION, Metadata, PartitionEntry, SliceEntry, read_metadata,
     };
     use assert_matches::assert_matches;
     use block_client::{
@@ -2365,6 +2013,7 @@ mod tests {
     use test_vmo_backed_block_server::{
         InitialContents, Observer, VmoBackedServer, VmoBackedServerOptions, WriteAction, WriteCache,
     };
+    use zerocopy::IntoBytes;
 
     struct Fixture {
         component: Arc<Component>,
@@ -4384,9 +4033,25 @@ mod tests {
         client.detach_vmo(vmo_id).await.unwrap();
     }
 
+    async fn read_metadata_for_header(header: &HeaderRaw) -> Result<Metadata, anyhow::Error> {
+        let block_count = (128 * 1024) / BLOCK_SIZE as u64;
+        let fake_server = Arc::new(
+            VmoBackedServer::new(block_count, BLOCK_SIZE, header.as_bytes())
+                .expect("Failed to create VmoBackedServer"),
+        );
+        let (client_end, server_end) = fidl::endpoints::create_endpoints::<BlockMarker>();
+        let _task = fasync::Task::spawn(async move {
+            let _ = fake_server.serve(server_end.into_stream()).await;
+        });
+        let block_client = RemoteBlockClient::new(client_end.into_proxy()).await.unwrap();
+
+        let mut header_block = vec![0; super::BLOCK_SIZE as usize];
+        block_client.read_at(MutableBufferSlice::Memory(&mut header_block), 0).await.unwrap();
+        read_metadata(&header_block, &block_client, 0).await
+    }
+
     #[fuchsia::test]
     async fn test_invalid_allocation_table_size() {
-        use zerocopy::IntoBytes as _;
         let header = HeaderRaw {
             magic: MAGIC,
             major_version: MAJOR_VERSION,
@@ -4399,33 +4064,39 @@ mod tests {
             hash: [0; 32],
             oldest_minor_version: MINOR_VERSION,
         };
-        let header_bytes = header.as_bytes();
 
-        let block_size = 512;
-        let vmo_size = 128 * 1024;
-        let vmo = zx::Vmo::create(vmo_size).unwrap();
-        vmo.write(header_bytes, 0).unwrap();
-
-        let (client_end, server_end) = fidl::endpoints::create_endpoints::<BlockMarker>();
-        let fake_server = Arc::new(
-            VmoBackedServer::from_vmo(block_size, vmo).expect("Failed to create VmoBackedServer"),
-        );
-        let _task = fasync::Task::spawn(async move {
-            let _ = fake_server.serve(server_end.into_stream()).await;
-        });
-        let block_proxy = client_end.into_proxy();
-        let block_client = RemoteBlockClient::new(block_proxy).await.unwrap();
-
-        let mut header_block = vec![0; BLOCK_SIZE as usize];
-        block_client.read_at(MutableBufferSlice::Memory(&mut header_block), 0).await.unwrap();
-
-        let result = Metadata::read(&header_block, &block_client, 0).await;
-        assert!(result.is_err());
-        let err_msg = format!("{:?}", result.err().unwrap());
+        let err = read_metadata_for_header(&header).await.unwrap_err();
+        let err_msg = format!("{err:?}");
         assert!(
             err_msg.contains("Bad allocation table size"),
-            "Expected 'Bad allocation table size', got '{}'",
-            err_msg
+            "Expected 'Bad allocation table size', got '{err_msg}'"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_oversized_metadata_tables_rejected_before_allocating() {
+        let pslice_count = 1u64 << 30;
+        let fvm_block_size = super::BLOCK_SIZE;
+        let allocation_table_size = ((pslice_count + 1) * std::mem::size_of::<SliceEntry>() as u64)
+            .next_multiple_of(fvm_block_size);
+        let header = HeaderRaw {
+            magic: MAGIC,
+            major_version: MAJOR_VERSION,
+            pslice_count,
+            slice_size: fvm_block_size,
+            fvm_partition_size: 10 * fvm_block_size,
+            vpartition_table_size: MAX_PARTITIONS * std::mem::size_of::<PartitionEntry>() as u64,
+            allocation_table_size,
+            generation: 0,
+            hash: [0; 32],
+            oldest_minor_version: MINOR_VERSION,
+        };
+
+        let err = read_metadata_for_header(&header).await.unwrap_err();
+        let err_msg = format!("{err:?}");
+        assert!(
+            err_msg.contains("Metadata area exceeds device size"),
+            "Expected 'Metadata area exceeds device size', got '{err_msg}'"
         );
     }
 

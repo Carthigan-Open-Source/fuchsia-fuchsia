@@ -3,8 +3,6 @@
 // found in the LICENSE file.
 
 #include <lib/abr/abr.h>
-#include <lib/zircon_boot/zircon_boot.h>
-#include <zircon_boot_ops.h>
 
 #include <cstdint>
 #include <optional>
@@ -13,6 +11,7 @@
 #include <gbl/uefi/gbl_protocol_utils.h>
 #include <gbl/uefi/protocols/gbl_efi_boot_control_protocol.h>
 
+#include "abr_ops.h"
 #include "efi/types.h"
 #include "utils.h"
 
@@ -95,8 +94,7 @@ EfiStatus GetSlotInfo(struct GblEfiBootControlProtocol* self, uint8_t index, Gbl
     return EFI_INVALID_PARAMETER;
   }
 
-  ZirconBootOps zb_ops = gigaboot::GetZirconBootOps();
-  AbrOps abr_ops = GetAbrOpsFromZirconBootOps(&zb_ops);
+  AbrOps abr_ops = gigaboot::GetAbrOps();
   const auto abr_index = int_to_abr_index(index);
   if (!abr_index.has_value()) {
     return EFI_INVALID_PARAMETER;
@@ -127,8 +125,7 @@ EfiStatus GetCurrentSlot(struct GblEfiBootControlProtocol* self, GblEfiSlotInfo*
     return EFI_INVALID_PARAMETER;
   }
 
-  ZirconBootOps zb_ops = gigaboot::GetZirconBootOps();
-  AbrOps abr_ops = GetAbrOpsFromZirconBootOps(&zb_ops);
+  AbrOps abr_ops = gigaboot::GetAbrOps();
   AbrSlotIndex abr_index = AbrGetBootSlot(&abr_ops, false, nullptr);
   const auto idx = abr_index_to_int(abr_index);
   if (!idx.has_value()) {
@@ -144,8 +141,7 @@ EfiStatus SetActiveSlot(struct GblEfiBootControlProtocol* self, uint8_t index) {
     return EFI_INVALID_PARAMETER;
   }
 
-  ZirconBootOps zb_ops = gigaboot::GetZirconBootOps();
-  AbrOps abr_ops = GetAbrOpsFromZirconBootOps(&zb_ops);
+  AbrOps abr_ops = gigaboot::GetAbrOps();
   AbrResult res = AbrMarkSlotActive(&abr_ops, abr_index.value());
   return (res == kAbrResultOk) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }

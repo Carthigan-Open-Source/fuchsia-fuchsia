@@ -31,7 +31,7 @@ def files_from_package_set(
     for manifest_path in package_set:
         manifest = str(manifest_path)
         paths.add(manifest)
-        with open(manifest, "r") as file:
+        with open(manifest) as file:
             package_manifest = json_load(PackageManifest, file)
             blob_sources = []
             for blob in package_manifest.blobs:
@@ -77,7 +77,7 @@ def main() -> int:
     deps: set[FilePath] = set()
     inputs: set[FilePath] = set()
 
-    with open(args.image_assembly_config, "r") as f:
+    with open(args.image_assembly_config) as f:
         config = json_load(ImageAssemblyConfig, f)
 
         # Collect the list of files that are read in this script.
@@ -110,7 +110,7 @@ def main() -> int:
             )
             deps.add(path)
             inputs.add(path)
-            with open(path, "r") as f:
+            with open(path) as f:
                 partitions_config = json.load(f)
                 partitions = partitions_config.get("bootstrap_partitions", [])
                 for part in partitions:
@@ -127,7 +127,7 @@ def main() -> int:
                     inputs.add(os.path.join(config.partitions_config, cred))
 
     # Add the files from the images config.
-    with open(args.image_assembly_config, "r") as f:
+    with open(args.image_assembly_config) as f:
         image_assembly_config = json.load(f)
         images_config = image_assembly_config["images_config"]
         for image in images_config["images"]:

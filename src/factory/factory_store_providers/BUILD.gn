@@ -8,11 +8,7 @@ import("//build/dist/resource.gni")
 import("//build/rust/rustc_test.gni")
 import("//build/zbi/zbi.gni")
 
-# `factory_store_providers_test` and `factory_store_providers_tests` stay in GN
-# because the test depends on GN driver groups
-# (`//src/devices/bus/drivers/platform` and
-# `//src/storage/testing:storage_drivers`) and a Ninja-generated ZBI resource
-# (`zbi("items")`).
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing:storage_drivers migrate
 rustc_test("factory_store_providers_test") {
   edition = "2024"
   source_root = "tests/factory_store_providers_test.rs"
@@ -30,33 +26,6 @@ rustc_test("factory_store_providers_test") {
   ]
 
   sources = [ "tests/factory_store_providers_test.rs" ]
-}
-
-# `factory_store_providers_corruption_test` and
-# `factory_store_providers_corruption_tests` stay in GN because the test uses
-# RealmBuilder (`//src/lib/fuchsia-component-test/realm_builder_server` has no
-# Bazel build yet) and depends on the `//src/devices/bus/drivers/platform` GN
-# driver group.
-rustc_test("factory_store_providers_corruption_test") {
-  edition = "2024"
-  source_root = "tests/factory_store_providers_corruption_test.rs"
-
-  deps = [
-    "//sdk/fidl/fuchsia.factory:fuchsia.factory_rust",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-    "//src/devices/bus/drivers/platform",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-component-test",
-    "//src/lib/fuchsia-fs",
-    "//src/storage/lib/vfs/rust:vfs",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:futures",
-  ]
-
-  sources = [ "tests/factory_store_providers_corruption_test.rs" ]
 }
 
 # Bridged from Bazel via `bazel_fuchsia_package` because `//src/factory:factory`
@@ -127,32 +96,14 @@ resource("fake_factory_items_json") {
   outputs = "data/fake_factory_items.json"
 }
 
-resource("fake_factory_items_empty_json") {
-  testonly = true
-  sources = [ "testdata/fake_factory_items_empty.json" ]
-  outputs = "data/fake_factory_items.json"
-}
-
-resource("empty_file") {
-  testonly = true
-  sources = [ "testdata/empty" ]
-  outputs = "data/empty"
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing:storage_drivers migrate
 fuchsia_test_component("factory_store_providers_test_comp") {
   component_name = "factory_store_providers_test"
   manifest = "meta/factory_store_providers_test.cml"
   deps = [ ":factory_store_providers_test" ]
 }
 
-fuchsia_test_component("factory_store_providers_corruption_test_comp") {
-  component_name = "factory_store_providers_corruption_test"
-  manifest = "meta/factory_store_providers_corruption_test.cml"
-  deps = [ ":factory_store_providers_corruption_test" ]
-}
-
-# `factory_store_providers_tests` stays in GN because it depends on a
-# Ninja-generated ZBI resource (`zbi("items")`).
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing:storage_drivers migrate
 fuchsia_test_package("factory_store_providers_tests") {
   test_components = [ ":factory_store_providers_test_comp" ]
   deps = [
@@ -168,38 +119,6 @@ fuchsia_test_package("factory_store_providers_tests") {
       max_severity = "ERROR"
     }
   }
-}
-
-# `factory_store_providers_corruption_tests` stays in GN because the test uses
-# RealmBuilder and `//src/lib/fuchsia-component-test/realm_builder_server` has
-# no Bazel build yet.
-fuchsia_test_package("factory_store_providers_corruption_tests") {
-  test_components = [ ":factory_store_providers_corruption_test_comp" ]
-  deps = [
-    ":empty_file",
-    ":factory_store_providers_comp",
-    ":factory_store_providers_tests_config",
-    ":fake_factory_items_empty_json",
-    "../fake_factory_items:fake_factory_items_comp",
-  ]
-
-  test_specs = {
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
-}
-
-resource("factory_store_providers_tests_config") {
-  sources = [
-    "testdata/fuchsia.factory.AlphaFactoryStoreProvider.config",
-    "testdata/fuchsia.factory.CastCredentialsFactoryStoreProvider.config",
-    "testdata/fuchsia.factory.MiscFactoryStoreProvider.config",
-    "testdata/fuchsia.factory.PlayReadyFactoryStoreProvider.config",
-    "testdata/fuchsia.factory.WeaveFactoryStoreProvider.config",
-    "testdata/fuchsia.factory.WidevineFactoryStoreProvider.config",
-  ]
-  outputs = [ "data/{{source_file_part}}" ]
 }
 
 group("tests") {
@@ -325,4 +244,78 @@ fuchsia_unittest_component("factory_store_providers_bin_test_comp") {
 fuchsia_test_package("factory_store_providers_tests_no_errors_package") {
   package_name = "factory_store_providers_tests_no_errors-gn"
   test_components = [ ":factory_store_providers_bin_test_comp" ]
+}
+if (is_fuchsia) {
+  rustc_test("factory_store_providers_corruption_test") {
+    sources = [ "tests/factory_store_providers_corruption_test.rs" ]
+    source_root = "tests/factory_store_providers_corruption_test.rs"
+    edition = "2024"
+    deps = [
+      "//sdk/fidl/fuchsia.factory:fuchsia.factory_rust",
+      "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-component",
+      "//src/lib/fuchsia-component-test",
+      "//src/lib/fuchsia-fs",
+      "//src/storage/lib/vfs/rust:vfs",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:futures",
+    ]
+  }
+}
+
+resource("fake_factory_items_empty_json") {
+  testonly = true
+  sources = [ "testdata/fake_factory_items_empty.json" ]
+  outputs = [ "data/fake_factory_items.json" ]
+}
+
+resource("empty_file") {
+  testonly = true
+  sources = [ "testdata/empty" ]
+  outputs = [ "data/empty" ]
+}
+
+resource("factory_store_providers_tests_config") {
+  sources = [
+    "testdata/fuchsia.factory.AlphaFactoryStoreProvider.config",
+    "testdata/fuchsia.factory.CastCredentialsFactoryStoreProvider.config",
+    "testdata/fuchsia.factory.MiscFactoryStoreProvider.config",
+    "testdata/fuchsia.factory.PlayReadyFactoryStoreProvider.config",
+    "testdata/fuchsia.factory.WeaveFactoryStoreProvider.config",
+    "testdata/fuchsia.factory.WidevineFactoryStoreProvider.config",
+  ]
+  outputs = [ "data/{{source_file_part}}" ]
+}
+
+fuchsia_component_manifest("factory_store_providers_corruption_test_manifest") {
+  testonly = true
+  component_name = "factory_store_providers_corruption_test"
+  manifest = "meta/factory_store_providers_corruption_test.cml"
+}
+
+fuchsia_test_component("factory_store_providers_corruption_test_comp") {
+  cm_label = ":factory_store_providers_corruption_test_manifest"
+  deps = [ ":factory_store_providers_corruption_test" ]
+}
+
+fuchsia_test_package("factory_store_providers_corruption_tests") {
+  package_name = "factory_store_providers_corruption_tests-gn"
+  test_components = [ ":factory_store_providers_corruption_test_comp" ]
+  deps = [
+    ":empty_file",
+    ":factory_store_providers_comp",
+    ":factory_store_providers_tests_config",
+    ":fake_factory_items_empty_json",
+    "//src/devices/bus/drivers/platform",
+    "//src/factory/fake_factory_items:fake_factory_items_comp",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

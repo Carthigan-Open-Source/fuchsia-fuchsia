@@ -45,7 +45,7 @@ class TargetMetadataTest(unittest.TestCase):
         self.assertTrue(os.path.exists(metadata_path))
 
         data: dict[str, typing.Any]
-        with open(metadata_path, "r", encoding="utf-8") as f:
+        with open(metadata_path, encoding="utf-8") as f:
             data = json.load(f)
         self.assertIsInstance(data, dict, "Expected a top-level dict")
         self.assertEqual(

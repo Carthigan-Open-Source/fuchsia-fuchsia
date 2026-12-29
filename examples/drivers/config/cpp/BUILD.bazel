@@ -2,66 +2,62 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load(
-    "@rules_fuchsia//fuchsia:defs.bzl",
-    "fuchsia_cc_driver",
-    "fuchsia_driver_bind_bytecode",
-    "fuchsia_driver_component",
-    "fuchsia_package",
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
 )
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+# [START manifest_declaration]
 dml_outputs(
-    name = "example-config-dml",
+    name = "config_driver-dml",
+    component_name = "example_config_driver",
     dml = "meta/config_driver.dml",
     driver_name = "config_driver",
 )
 
-fuchsia_driver_bind_bytecode(
-    name = "example-config-bind-bytecode",
-    output = "example_config_driver.bindbc",
-    rules = ":example-config-dml.bind",
-    deps = [
-        "//examples/drivers/bind/bindlib:gizmo.example",
-    ],
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "example_config_driver.bindbc",
+    dml = ":config_driver-dml",
+    deps = ["//examples/drivers/bind/bindlib:gizmo.example"],
 )
 
-cc_library(
-    name = "common",
-    srcs = [
-        "config_driver.cc",
-    ],
-    hdrs = [
-        "config_driver.h",
-    ],
-    deps = [
-        "@fuchsia_sdk//pkg/driver_component_cpp",
-        "@fuchsia_sdk//pkg/driver_logging_cpp",
-        "@fuchsia_sdk//pkg/zx",
-    ],
+fuchsia_structured_config_cpp_elf_lib(
+    name = "example-config-driver-config",
+    cm_label = ":config_driver-dml_manifest",
 )
 
-fuchsia_cc_driver(
-    name = "example-config-driver",
-    output_name = "example_config_driver",
-    deps = [":common"],
-)
-
-fuchsia_driver_component(
+driver_component(
     name = "component",
-    bind_bytecode = ":example-config-bind-bytecode",
-    driver_lib = ":example-config-driver",
-    manifest = ":example-config-dml.cml",
+    dml = ":config_driver-dml",
+    deps = [
+        ":bind",
+        ":driver",
+    ],
 )
 
-fuchsia_package(
+cc_driver(
+    name = "driver",
+    srcs = ["config_driver.cc"],
+    output_name = "example_config_driver",
+    deps = [
+        ":example-config-driver-config",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+# [END manifest_declaration]
+
+fx_package(
     name = "pkg",
     package_name = "example_config_driver",
     components = [":component"],
-    fuchsia_api_level = "HEAD",
-    package_repository_name = "fuchsia.com",
-    visibility = ["//visibility:public"],
 )

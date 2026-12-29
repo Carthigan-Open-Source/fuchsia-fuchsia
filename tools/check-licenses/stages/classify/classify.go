@@ -107,20 +107,23 @@ func (c *Classifier) Run(ctx context.Context, in <-chan pipeline.FilteredProject
 						}
 
 						// If TargetExtensions is configured, skip files that don't match.
-						// However, ALWAYS classify files that look like dedicated license files
-						// (e.g., LICENSE, NOTICE, COPYING) regardless of their extension.
-						isLicense := fileInfo.IsLicenseFile || IsLicenseFilename(path)
-						if len(c.TargetExtensions) > 0 && !isLicense {
-							if !c.TargetExtensions[ext] {
-								metrics.FilesProcessed.Inc(ext, "skipped_extension")
-								// Emit an unclassified file
-								select {
-								case <-ctx.Done():
-									return
-								case out <- pipeline.ClassifiedFile{Path: path, ProjectRoot: proj.RootPath, IsLicenseFile: isLicense, ReadmePath: readmePath, IsFirstParty: isFirstParty}:
-								}
-								continue
+						// Always classify explicitly declared license files (fileInfo.IsLicenseFile)
+						// and files whose filename looks like a dedicated license file (e.g.,
+						// LICENSE, NOTICE, COPYING). Skip the filename heuristic for files whose
+						// extension is in TargetExtensions so source/script files are classified
+						// normally for copyright/license headers without being forced into
+						// IsLicenseFile = true (AllLicenseTextsMustBeRecognized).
+						isTargetExt := ext != "" && (c.TargetExtensions[ext] || c.TargetExtensions[strings.ToLower(ext)])
+						isLicense := fileInfo.IsLicenseFile || (!isTargetExt && IsLicenseFilename(path))
+						if len(c.TargetExtensions) > 0 && !isLicense && !isTargetExt {
+							metrics.FilesProcessed.Inc(ext, "skipped_extension")
+							// Emit an unclassified file
+							select {
+							case <-ctx.Done():
+								return
+							case out <- pipeline.ClassifiedFile{Path: path, ProjectRoot: proj.RootPath, IsLicenseFile: isLicense, ReadmePath: readmePath, IsFirstParty: isFirstParty}:
 							}
+							continue
 						}
 
 						classified, err := c.ClassifyFile(path, proj.RootPath, isLicense, fileInfo.LicenseParser)
@@ -184,10 +187,110 @@ func extractLines(data []byte, startLine, endLine int) []byte {
 	return data[startByte:endByte]
 }
 
+// nonLicenseExtensions lists lowercase file extensions that never represent
+// standalone dedicated license text files (except SPDX JSON license files
+// ending in ".spdx.json"). Files explicitly declared via "License File:" in
+// README.fuchsia bypass IsLicenseFilename through fileInfo.IsLicenseFile.
+var nonLicenseExtensions = map[string]bool{
+	// Structured data, configuration, IDL, and build files.
+	".aidl":  true,
+	".bazel": true,
+	".bzl":   true,
+	".cfg":   true,
+	".cmake": true,
+	".conf":  true,
+	".csv":   true,
+	".gn":    true,
+	".gni":   true,
+	".ini":   true,
+	".json":  true,
+	".json5": true,
+	".lock":  true,
+	".proto": true,
+	".star":  true,
+	".sum":   true,
+	".toml":  true,
+	".tsv":   true,
+	".xml":   true,
+	".yaml":  true,
+	".yml":   true,
+
+	// Source code and scripts.
+	".bat":   true,
+	".c":     true,
+	".cc":    true,
+	".cjs":   true,
+	".cml":   true,
+	".cpp":   true,
+	".cs":    true,
+	".css":   true,
+	".dart":  true,
+	".fidl":  true,
+	".go":    true,
+	".h":     true,
+	".hh":    true,
+	".hpp":   true,
+	".inc":   true,
+	".java":  true,
+	".js":    true,
+	".jsx":   true,
+	".kt":    true,
+	".mjs":   true,
+	".php":   true,
+	".pl":    true,
+	".py":    true,
+	".rb":    true,
+	".rs":    true,
+	".scss":  true,
+	".sh":    true,
+	".sql":   true,
+	".swift": true,
+	".ts":    true,
+	".tsx":   true,
+
+	// Binaries, archives, media, and compiled documents.
+	".a":         true,
+	".bin":       true,
+	".dll":       true,
+	".dylib":     true,
+	".exe":       true,
+	".far":       true,
+	".gif":       true,
+	".gz":        true,
+	".ico":       true,
+	".jar":       true,
+	".jpeg":      true,
+	".jpg":       true,
+	".o":         true,
+	".pb":        true,
+	".pdf":       true,
+	".png":       true,
+	".pyc":       true,
+	".so":        true,
+	".svg":       true,
+	".tar":       true,
+	".textproto": true,
+	".tgz":       true,
+	".wasm":      true,
+	".whl":       true,
+	".zip":       true,
+}
+
 // IsLicenseFilename returns true if the file name looks like a dedicated license file.
 func IsLicenseFilename(path string) bool {
 	base := filepath.Base(path)
+	ext := strings.ToLower(filepath.Ext(base))
+	if nonLicenseExtensions[ext] && !strings.HasSuffix(path, ".spdx.json") {
+		return false
+	}
 	upper := strings.ToUpper(base)
+	// Android Soong/Make build directories use empty marker files named
+	// MODULE_LICENSE_<LICENSE> (e.g., MODULE_LICENSE_APACHE2,
+	// MODULE_LICENSE_BSD, MODULE_LICENSE_MIT) to declare a module's license
+	// type without containing any license text.
+	if strings.HasPrefix(upper, "MODULE_LICENSE_") {
+		return false
+	}
 	return strings.Contains(upper, "LICENSE") || strings.Contains(upper, "NOTICE") || strings.Contains(upper, "COPYING")
 }
 

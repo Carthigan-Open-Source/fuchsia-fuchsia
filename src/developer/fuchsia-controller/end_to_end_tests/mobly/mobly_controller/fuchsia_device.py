@@ -9,7 +9,7 @@ import os
 import os.path
 import subprocess
 import time
-from typing import Any, Tuple
+from typing import Any
 
 from fuchsia_controller_py import (
     Channel,
@@ -112,7 +112,7 @@ class FuchsiaDevice(object):
         except Exception as e:
             logging.warning(f"Failed to notify intentional disconnect: {e}")
 
-    def channel_create(self) -> Tuple[Channel, Channel]:
+    def channel_create(self) -> tuple[Channel, Channel]:
         assert self.ctx is not None
         left, right = self.ctx.channel_create()
         return (left, right)

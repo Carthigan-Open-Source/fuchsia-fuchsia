@@ -33,15 +33,6 @@ fuchsia_driver_dml("target_1-dml") {
   driver_name = "target_1"
 }
 
-driver_bind_rules("bind") {
-  bind_output = "target_1.bindbc"
-  dml_label = ":target_1-dml"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
-  ]
-}
-
 fuchsia_cc_driver("driver") {
   testonly = true
   sources = [ "target_1_driver.cc" ]
@@ -62,7 +53,7 @@ fuchsia_driver_component("component") {
     "//src/devices/tests/v2/replace-driver:*",
   ]
   deps = [
-    ":bind",
     ":driver",
+    "//src/devices/tests/v2/reload-driver/target-1:bind",
   ]
 }

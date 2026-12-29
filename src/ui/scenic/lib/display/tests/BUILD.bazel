@@ -33,11 +33,14 @@ fx_cc_library(
 
 fx_cc_test_binary(
     name = "death_unittests",
+    srcs = ["display_death_unittest.cc"],
     gn_output_name = "display_death_unittests",
     visibility = ["//src/ui/scenic:__pkg__"],
     deps = [
         "//src/lib/fxl/test:gtest_main",
+        "//src/ui/scenic/lib/display",
         "//src/ui/scenic/lib/display/coordinator_proxy/tests:death_unittests",
+        "@com_google_googletest//:gtest",
     ],
 )
 
@@ -49,8 +52,10 @@ fx_cc_test_binary(
         "display_coordinator_listener_unittest.cc",
         "display_manager_unittest.cc",
         "display_power_manager_unittest.cc",
+        "display_registry_service_unittest.cc",
         "singleton_display_service_unittest.cc",
         "util_unittest.cc",
+        "vsync_interval_estimator_unittest.cc",
         "vsync_source_unittest.cc",
     ],
     # TODO(https://fxbug.dev/379153784): In GN, -Wno-unused-variable is
@@ -75,6 +80,7 @@ fx_cc_test_binary(
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
         "//src/ui/scenic/lib/display",
+        "//src/ui/scenic/lib/display:display_registry_service",
         "//src/ui/scenic/lib/display:singleton_display_service",
         "//src/ui/scenic/lib/display/coordinator_proxy/tests:unittests",
         "//zircon/system/ulib/inspect",

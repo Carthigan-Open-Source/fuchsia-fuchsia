@@ -134,7 +134,7 @@ class Checkout:
     def __init__(
         self,
         workdir: str,
-        build_dir: T.Optional[str] = None,
+        build_dir: str | None = None,
         package_arch: str = "",
     ):
         self.workdir = os.path.abspath(workdir)
@@ -145,7 +145,7 @@ class Checkout:
             build_dir = os.path.join(self.workdir, rel) if rel else ""
         self.build_dir = os.path.abspath(build_dir) if build_dir else ""
         self.fx = os.path.join(self.workdir, "scripts", "fx")
-        self._lock: T.Optional[T.IO[str]] = None
+        self._lock: T.IO[str] | None = None
         # Bazel package manifests name blobs relative to the execroot.
         self.execroot = ""
         self.build_cpu = "x64"
@@ -365,7 +365,7 @@ def _path_state(path: str) -> str:
     return "absent"
 
 
-def _written_state(content: T.Optional[bytes], mode: str) -> str:
+def _written_state(content: bytes | None, mode: str) -> str:
     """The _path_state() that writing git `content` with `mode` leaves."""
     if content is None:
         return "absent"
@@ -432,7 +432,7 @@ class BaseSwap:
         self.state_dir = os.path.join(gdir, SWAP_STATE_DIRNAME)
         self.journal = os.path.join(self.state_dir, "restore.json")
         self.backup_dir = os.path.join(self.state_dir, "backup")
-        self._lock: T.Optional[int] = None
+        self._lock: int | None = None
         self._entries: list[dict[str, T.Any]] = []
         self._old_handlers: dict[int, T.Any] = {}
 
@@ -576,7 +576,7 @@ class BaseSwap:
                 + ", ".join(conflicts[:5])
             )
         self._probe([self.state_dir, self.workdir])
-        writes: dict[str, tuple[T.Optional[bytes], str]] = {}
+        writes: dict[str, tuple[bytes | None, str]] = {}
         for p in paths:
             mode, blob = base.get(p, ("", ""))
             content = self._blob(blob) if blob else None
@@ -737,7 +737,7 @@ def swap_toolchain_cpu(label: str, from_cpu: str, to_cpu: str) -> str:
 
 
 def bazel_binaries(
-    workdir: str, bazel_label: str, rev: T.Optional[str] = None
+    workdir: str, bazel_label: str, rev: str | None = None
 ) -> dict[str, dict[str, T.Any]]:
     """Maps blob basenames to the Bazel binaries in a package's BUILD.bazel."""
 
@@ -763,7 +763,7 @@ def bazel_binaries(
 
     def _find_local_cc_lib(
         target_dir: str, deps: list[str]
-    ) -> tuple[T.Optional[str], T.Optional[str]]:
+    ) -> tuple[str | None, str | None]:
         """Finds a 1-hop same-package C++ library dep with `.cc`/`.cpp` srcs."""
         dir_targets = targets(target_dir)
         for dep in deps:
@@ -1170,9 +1170,9 @@ def capture(
     bazel_label: str,
     build: bool,
     tier: str,
-    hint_rev: T.Optional[str] = None,
-    binaries: T.Optional[dict[str, dict[str, T.Any]]] = None,
-) -> tuple[T.Optional[dict[str, T.Any]], list[dict[str, T.Any]]]:
+    hint_rev: str | None = None,
+    binaries: dict[str, dict[str, T.Any]] | None = None,
+) -> tuple[dict[str, T.Any] | None, list[dict[str, T.Any]]]:
     """Builds one side and returns (facts, info findings).
 
     `binaries` (from bazel_binaries()) replaces reading the Bazel package's
@@ -1273,7 +1273,7 @@ def compare(
     normalizations: list[dict[str, T.Any]],
     file: str,
     package_name: str,
-    anchor: T.Optional[T.Callable[[cu.Diff], cu.Anchor]] = None,
+    anchor: T.Callable[[cu.Diff], cu.Anchor] | None = None,
 ) -> tuple[list[dict[str, T.Any]], dict[str, int], dict[str, T.Any]]:
     """Returns (findings, normalizations applied, {comparison: count or reason})."""
     diffs = cu.compare_facts(gn, bazel)
@@ -1297,7 +1297,7 @@ def compare(
 
 
 def make_locator(
-    workdir: str, rev: T.Optional[str] = None
+    workdir: str, rev: str | None = None
 ) -> T.Callable[[str], cu.Anchor]:
     """Returns a function mapping a label to (BUILD.bazel, line or 0, label)."""
     cache: dict[str, dict[str, dict[str, T.Any]]] = {}
@@ -1322,7 +1322,7 @@ def make_locator(
 
 
 def make_anchor(
-    workdir: str, c: cu.Cutover, rev: T.Optional[str] = None
+    workdir: str, c: cu.Cutover, rev: str | None = None
 ) -> T.Callable[[cu.Diff], cu.Anchor]:
     """Maps a difference to the BUILD.bazel target it is about.
 
@@ -1384,7 +1384,7 @@ def make_anchor(
     return anchor
 
 
-def has_elf(facts: T.Optional[dict[str, T.Any]]) -> bool:
+def has_elf(facts: dict[str, T.Any] | None) -> bool:
     """Whether a package ships ELF files, so the build command comparison applies."""
     return bool(facts) and any(
         "elf" in e for e in (facts or {}).get("blobs", {}).values()
@@ -1418,7 +1418,7 @@ def _uncovered_binaries(
 
 
 def command_coverage_gaps(
-    gn: T.Optional[dict[str, T.Any]], bazel: T.Optional[dict[str, T.Any]]
+    gn: dict[str, T.Any] | None, bazel: dict[str, T.Any] | None
 ) -> list[str]:
     """Describes what the build command comparison did not cover."""
     if gn is None or bazel is None:
@@ -1907,8 +1907,8 @@ def _run_cutover(
     record = find_record(c, checkout.workdir, rpath)
 
     def siblings(
-        primary: T.Optional[dict[str, T.Any]],
-        bazel: T.Optional[dict[str, T.Any]],
+        primary: dict[str, T.Any] | None,
+        bazel: dict[str, T.Any] | None,
     ) -> None:
         # Siblings built at this base before are kept in the record, so a
         # final phase that runs again does not revert and build again.
@@ -2159,7 +2159,7 @@ class BaseCapture(T.NamedTuple):
     """What capture_gn_at_base() built."""
 
     # {label: facts, or None when it did not build at the base}.
-    facts: dict[str, T.Optional[dict[str, T.Any]]]
+    facts: dict[str, dict[str, T.Any] | None]
     # Info findings from the captures (not their not-compared notes).
     infos: list[dict[str, T.Any]]
     # Why the working tree could not be reverted, or "".
@@ -2186,7 +2186,7 @@ def capture_gn_at_base(
     """
     binaries = bazel_binaries(checkout.workdir, bazel_label)
     checkout.lock()
-    out: dict[str, T.Optional[dict[str, T.Any]]] = {}
+    out: dict[str, dict[str, T.Any] | None] = {}
     infos: list[dict[str, T.Any]] = []
     failures: dict[str, str] = {}
     # The other CPU's analysis-only out dir must regenerate for the
@@ -2251,8 +2251,8 @@ def _final_from_base(
     findings += infos
 
     def siblings(
-        primary: T.Optional[dict[str, T.Any]],
-        captured: dict[str, T.Optional[dict[str, T.Any]]],
+        primary: dict[str, T.Any] | None,
+        captured: dict[str, dict[str, T.Any] | None],
     ) -> None:
         _compare_siblings(
             c,
@@ -2382,11 +2382,11 @@ def sibling_key(c: cu.Cutover, sibling: str) -> str:
 
 
 # {sibling GN label: facts at the change base, or None if it did not build}.
-SiblingFacts = dict[str, T.Optional[dict[str, T.Any]]]
+SiblingFacts = dict[str, dict[str, T.Any] | None]
 
 
 def _cached_siblings(
-    record: T.Optional[dict[str, T.Any]], base_sha: str, build_cpu: str
+    record: dict[str, T.Any] | None, base_sha: str, build_cpu: str
 ) -> SiblingFacts:
     """The sibling facts a record keeps for `base_sha`, rekeyed for
     `build_cpu` as the recorded primary GN facts are."""
@@ -2453,8 +2453,8 @@ def _compare_siblings(
     base: str,
     changed: T.Sequence[str],
     build: bool,
-    primary: T.Optional[dict[str, T.Any]],
-    bazel: T.Optional[dict[str, T.Any]],
+    primary: dict[str, T.Any] | None,
+    bazel: dict[str, T.Any] | None,
     captured: SiblingFacts,
     normalizations: list[dict[str, T.Any]],
     findings: list[dict[str, T.Any]],
@@ -2822,7 +2822,7 @@ def guard_finding(
 
 
 def record_matches(
-    record: T.Optional[dict[str, T.Any]],
+    record: dict[str, T.Any] | None,
     c: cu.Cutover,
     workdir: str,
     check_workdir: bool,
@@ -2866,7 +2866,7 @@ def record_candidates(
 
 def find_record(
     c: cu.Cutover, workdir: str, rpath: str
-) -> T.Optional[dict[str, T.Any]]:
+) -> dict[str, T.Any] | None:
     """Returns the phase-1 record for a cutover, or None.
 
     Planter always sets `$PLANTER_CUTOVER_RECORD_DIR`, to an empty directory

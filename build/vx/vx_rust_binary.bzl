@@ -25,9 +25,10 @@ load(
 
 visibility([
     "//build/vx/...",
-    "//examples/components/routing/vx/...",
-    "//sdk/vx/...",
-    "//src/vx/...",
+    "//examples/...",
+    "//sdk/...",
+    "//src/...",
+    "//vendor/...",
 ])
 
 # Link flags producing a standalone `PT_INTERP`-free static-PIE Fuchsia ELF

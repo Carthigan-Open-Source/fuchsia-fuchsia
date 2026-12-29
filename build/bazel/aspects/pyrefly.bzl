@@ -4,6 +4,7 @@
 
 """Bazel aspect running Pyrefly static type checking across Python targets."""
 
+load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("@rules_python//python:py_info.bzl", "PyInfo")
 load(
@@ -114,6 +115,21 @@ def _pyrefly_aspect_impl(target, ctx):
     transitive_srcs = py_info.transitive_sources
     transitive_pyi_files = getattr(py_info, "transitive_pyi_files", depset())
     raw_imports = py_info.imports.to_list()
+
+    # List this target's own import roots first. When a dependency also puts a
+    # parent directory on the path (e.g. `imports = [".."]` one level up),
+    # Pyrefly would otherwise name this target's sources by the longer module
+    # path and treat its classes as different from the ones its own code
+    # imports.
+    own_imports = [
+        paths.normalize(paths.join("_main", label.package, imp))
+        for imp in getattr(ctx.rule.attr, "imports", [])
+    ]
+    raw_imports = [imp for imp in own_imports if imp in raw_imports] + [
+        imp
+        for imp in raw_imports
+        if imp not in own_imports
+    ]
     is_executable = ctx.rule.kind in ("py_binary", "py_test")
 
     bin_dir_path = ctx.bin_dir.path

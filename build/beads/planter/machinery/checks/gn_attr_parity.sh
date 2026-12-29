@@ -206,9 +206,12 @@ def targets(text):
     return out
 
 
-# Tokenize GN `if (...)`, target/template headers, `assert(...)`, string literals, and braces.
+# Tokenize GN `if (...)`, `else if (...)`, `else`, target/template headers, `assert(...)`,
+# string literals, and braces.
 GN_TOKEN_RE = re.compile(
-    r'\b(if)\s*\(((?:[^(){}"]|"(?:\\.|[^"\\])*"|\([^()"{}]*\))+)\)\s*\{'
+    r'\}\s*else\s+if\s*\(((?:[^(){}"]|"(?:\\.|[^"\\])*"|\([^()"{}]*\))+)\)\s*\{'
+    r'|\}\s*(else)\s*\{'
+    r'|\b(if)\s*\(((?:[^(){}"]|"(?:\\.|[^"\\])*"|\([^()"{}]*\))+)\)\s*\{'
     r'|\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{'
     r'|\b(assert)\s*\(((?:[^,(){}"]|"(?:\\.|[^"\\])*"|\([^()"{}]*\))+)\s*(?:\)|,)'
     r'|"(?:\\.|[^"\\])*"'
@@ -247,6 +250,7 @@ def _normalize_platform_cond(raw_cond):
         "is_host",
         "!is_fuchsia",
         "current_toolchain==host_toolchain",
+        "host_toolchain==current_toolchain",
         'current_os!="fuchsia"',
         "is_linux||is_mac",
         "is_mac||is_linux",
@@ -266,11 +270,45 @@ def _normalize_platform_cond(raw_cond):
         "is_fuchsia",
         "!is_host",
         "current_toolchain!=host_toolchain",
+        "host_toolchain!=current_toolchain",
         "current_toolchain==default_toolchain",
+        "default_toolchain==current_toolchain",
         'current_os=="fuchsia"',
     ):
         return "is_fuchsia"
     return (raw_cond or "").strip()
+
+
+# Negate a GN `if (...)` condition expression for its corresponding `else` branch.
+def _negate_gn_cond(raw_cond):
+    c = _strip_outer_parens(re.sub(r"\s+", " ", (raw_cond or "").strip())).strip()
+    if not c:
+        return ""
+    if re.fullmatch(r"!\s*[A-Za-z_]\w*", c):
+        negated = c[1:].strip()
+    elif c.startswith("!(") and _strip_outer_parens(c[1:]) != c[1:]:
+        negated = _strip_outer_parens(c[1:]).strip()
+    elif re.fullmatch(r"[A-Za-z_]\w*", c):
+        negated = f"!{c}"
+    else:
+        cmp_m = re.fullmatch(r'([A-Za-z0-9_."]+)\s*(==|!=)\s*([A-Za-z0-9_."]+)', c)
+        if cmp_m:
+            op = "!=" if cmp_m.group(2) == "==" else "=="
+            negated = f"{cmp_m.group(1)} {op} {cmp_m.group(3)}"
+        else:
+            negated = f"!({c})"
+    if re.sub(r"\s+", "", negated) in (
+        "current_toolchain!=default_toolchain",
+        "default_toolchain!=current_toolchain",
+    ):
+        return negated
+    norm_orig = _normalize_platform_cond(c)
+    norm_neg = _normalize_platform_cond(negated)
+    if norm_orig == "is_fuchsia" and norm_neg != "is_host":
+        return "!is_fuchsia"
+    if norm_orig == "is_host" and norm_neg != "is_fuchsia":
+        return "is_fuchsia"
+    return negated
 
 
 # Expand raw `(cond, line)` pairs into a set containing both raw and normalized platform tokens.
@@ -282,8 +320,19 @@ def _expand_platform_conds(cond_pairs):
     return expanded
 
 
-# Parse enclosing and inner `if (...)` / `assert(...)` conditions for each GN target in `text`,
-# propagating conditions from file-level `assert(...)` and file-local `template(...)` definitions.
+# Return the expanded condition set for `new_tmpl` in `old_info`, preferring per-template
+# conditions when the same target name had distinct templates in mutually exclusive branches.
+def _old_target_conds(old_info, new_tmpl):
+    by_tmpl = old_info.get("by_tmpl", {})
+    if new_tmpl in by_tmpl:
+        t_info = by_tmpl[new_tmpl]
+        return _expand_platform_conds(t_info["enclosing"] + t_info["inner"])
+    return _expand_platform_conds(old_info["enclosing"] + old_info["inner"])
+
+
+# Parse enclosing and inner `if (...)` / `else if (...)` / `else` / `assert(...)` conditions for
+# each GN target in `text`, propagating conditions from file-level `assert(...)` and file-local
+# `template(...)` definitions.
 def parse_gn_target_conditions(text):
     out = {}
     if not text:
@@ -297,30 +346,79 @@ def parse_gn_target_conditions(text):
     tmpl_inner = {}
     tmpl_enclosing = {}
     file_asserts = []
+
+    def _record_inner_cond(cond, cond_line, body_start):
+        tnames = []
+        for kind, tname, _, tmeta in stack:
+            if kind == "target" and tname in out:
+                out[tname]["inner"].append((cond, cond_line))
+                if tmeta and tmeta in out[tname]["by_tmpl"]:
+                    out[tname]["by_tmpl"][tmeta]["inner"].append((cond, cond_line))
+                tnames.append(tname)
+            elif kind == "template" and tname:
+                tmpl_inner.setdefault(tname, []).append((cond, cond_line))
+        if tnames:
+            if_starts[len(stack)] = (tnames, cond, cond_line, body_start)
+
+    def _close_top_frame(close_idx):
+        if not stack:
+            return None
+        popped_depth = len(stack)
+        popped = stack.pop()
+        if popped_depth in if_starts:
+            tnames, icond, iline, istart = if_starts.pop(popped_depth)
+            ibody = cleaned[istart:close_idx]
+            for tn in tnames:
+                out[tn].setdefault("inner_bodies", {})[(icond, iline)] = ibody
+        return popped
+
     for m in GN_TOKEN_RE.finditer(cleaned):
         tok = m.group(0)
         line = cleaned.count("\n", 0, m.start()) + 1
-        if m.group(1) == "if":
-            cond = re.sub(r"\s+", " ", m.group(2).strip())
-            tnames = []
-            for kind, tname, _ in stack:
-                if kind == "target" and tname in out:
-                    out[tname]["inner"].append((cond, line))
-                    tnames.append(tname)
-                elif kind == "template" and tname:
-                    tmpl_inner.setdefault(tname, []).append((cond, line))
-            stack.append(("if", cond, line))
-            if tnames:
-                if_starts[len(stack)] = (tnames, cond, line, m.end())
-        elif m.group(3):
-            tmpl, tname = m.group(3), m.group(4)
+        if m.group(1) is not None:
+            popped = _close_top_frame(m.start())
+            prev_chain = popped[3] if (popped and popped[0] == "if") else []
+            cond = re.sub(r"\s+", " ", m.group(1).strip())
+            else_pos = cleaned.find("else", m.start())
+            else_line = (
+                cleaned.count("\n", 0, else_pos) + 1 if else_pos >= 0 else line
+            )
+            stack.append(("if", cond, else_line, prev_chain + [cond]))
+            _record_inner_cond(cond, else_line, m.end())
+        elif m.group(2) is not None:
+            popped = _close_top_frame(m.start())
+            prev_chain = popped[3] if (popped and popped[0] == "if") else []
+            else_pos = cleaned.find("else", m.start())
+            else_line = (
+                cleaned.count("\n", 0, else_pos) + 1 if else_pos >= 0 else line
+            )
+            if prev_chain:
+                if len(prev_chain) == 1:
+                    cond = _negate_gn_cond(prev_chain[0])
+                else:
+                    cond = " && ".join(
+                        neg for neg in (_negate_gn_cond(c) for c in prev_chain) if neg
+                    )
+            else:
+                cond = ""
+            if cond:
+                stack.append(("if", cond, else_line, []))
+                _record_inner_cond(cond, else_line, m.end())
+            else:
+                stack.append(("other", "", else_line, []))
+        elif m.group(3) == "if":
+            cond = re.sub(r"\s+", " ", m.group(4).strip())
+            stack.append(("if", cond, line, [cond]))
+            _record_inner_cond(cond, line, m.end())
+        elif m.group(5):
+            tmpl, tname = m.group(5), m.group(6)
             if tmpl == "template":
-                stack.append(("template", tname, line))
+                stack.append(("template", tname, line, None))
                 continue
             if tmpl in NOT_TARGETS:
-                stack.append(("other", "", line))
+                stack.append(("other", "", line, None))
                 continue
-            enclosing = [(c, l) for k, c, l in stack if k == "if"]
+            enclosing = [(c, l) for k, c, l, _ in stack if k == "if"]
             info = out.setdefault(
                 tname,
                 {
@@ -330,42 +428,48 @@ def parse_gn_target_conditions(text):
                     "direct_if_enclosing": [],
                     "inner": [],
                     "inner_bodies": {},
+                    "by_tmpl": {},
                 },
             )
             info["enclosing"].extend(enclosing)
             info["direct_if_enclosing"].extend(enclosing)
-            stack.append(("target", tname, line))
-        elif m.group(5) == "assert":
-            acond = _normalize_platform_cond(m.group(6))
+            t_info = info["by_tmpl"].setdefault(tmpl, {"enclosing": [], "inner": []})
+            t_info["enclosing"].extend(enclosing)
+            stack.append(("target", tname, line, tmpl))
+        elif m.group(7) == "assert":
+            acond = _normalize_platform_cond(m.group(8))
             if acond not in ("is_host", "is_fuchsia"):
                 continue
             in_target_or_tmpl = False
-            for kind, tname, _ in stack:
+            for kind, tname, _, tmeta in stack:
                 if kind == "target" and tname in out:
                     out[tname]["enclosing"].append((acond, line))
+                    if tmeta and tmeta in out[tname]["by_tmpl"]:
+                        out[tname]["by_tmpl"][tmeta]["enclosing"].append((acond, line))
                     in_target_or_tmpl = True
                 elif kind == "template" and tname:
                     tmpl_enclosing.setdefault(tname, []).append((acond, line))
                     in_target_or_tmpl = True
-            if not in_target_or_tmpl and not any(k == "if" for k, _, _ in stack):
+            if not in_target_or_tmpl and not any(k == "if" for k, _, _, _ in stack):
                 file_asserts.append((acond, line))
         elif tok == "{":
-            stack.append(("other", "", line))
-        elif tok == "}" and stack:
-            popped_depth = len(stack)
-            stack.pop()
-            if popped_depth in if_starts:
-                tnames, icond, iline, istart = if_starts.pop(popped_depth)
-                ibody = cleaned[istart : m.start()]
-                for tn in tnames:
-                    out[tn].setdefault("inner_bodies", {})[(icond, iline)] = ibody
+            stack.append(("other", "", line, None))
+        elif tok == "}":
+            _close_top_frame(m.start())
     for tname, info in out.items():
         if file_asserts:
             info["enclosing"] = list(file_asserts) + info["enclosing"]
+            for t_info in info["by_tmpl"].values():
+                t_info["enclosing"] = list(file_asserts) + t_info["enclosing"]
         if info["tmpl"] in tmpl_enclosing:
             info["enclosing"].extend(tmpl_enclosing[info["tmpl"]])
         if info["tmpl"] in tmpl_inner:
             info["inner"].extend(tmpl_inner[info["tmpl"]])
+        for t_key, t_info in info["by_tmpl"].items():
+            if t_key in tmpl_enclosing:
+                t_info["enclosing"].extend(tmpl_enclosing[t_key])
+            if t_key in tmpl_inner:
+                t_info["inner"].extend(tmpl_inner[t_key])
     return out
 
 
@@ -383,7 +487,7 @@ def is_bazel_test_suite_inner_guard(pkg, new_info, cond, cond_line, above_after)
         body = re.sub(r'"(?:\\.|[^"\\])*"', '""', ibody)
         return bool(
             re.fullmatch(
-                r'\s*(?:(?:exclude_tests|tests)\s*[+-]?=\s*\[(?:\s|,|"")*\]\s*)+',
+                r'\s*(?:(?:exclude_tests|test_kinds|tests)\s*[+-]?=\s*\[(?:\s|,|"")*\]\s*)+',
                 body,
             )
         )
@@ -462,7 +566,9 @@ def _is_dep_restricted_to_platform(dep_pkg, dep_name, cond):
                 return True
             dep_conds = parse_gn_target_conditions(dep_gn)
             if dep_name in dep_conds:
-                if cond in _expand_platform_conds(dep_conds[dep_name]["enclosing"]):
+                dep_enc = _expand_platform_conds(dep_conds[dep_name]["enclosing"])
+                opposite = "is_host" if cond == "is_fuchsia" else "is_fuchsia"
+                if cond in dep_enc and opposite not in dep_enc:
                     return True
                 if cond == "is_host" and dep_conds[dep_name].get("tmpl") in (
                     "bazel_ffx_tool",
@@ -599,10 +705,676 @@ def _target_has_platform_restricted_dep(bz_txt, cur_pkg, target_name, cond):
     return False
 
 
+# Zircon C++ headers that zircon/system/ulib/zx/BUILD.gn only exposes under
+# `if (is_fuchsia && !is_kernel)` (unlike `lib/zx/result.h`, which is cross-platform).
+_FUCHSIA_ONLY_ZX_HEADERS = frozenset(
+    {
+        "lib/zx/bti.h",
+        "lib/zx/channel.h",
+        "lib/zx/clock.h",
+        "lib/zx/counter.h",
+        "lib/zx/debuglog.h",
+        "lib/zx/event.h",
+        "lib/zx/eventpair.h",
+        "lib/zx/exception.h",
+        "lib/zx/fifo.h",
+        "lib/zx/guest.h",
+        "lib/zx/handle.h",
+        "lib/zx/interrupt.h",
+        "lib/zx/iob.h",
+        "lib/zx/iommu.h",
+        "lib/zx/job.h",
+        "lib/zx/msi.h",
+        "lib/zx/object.h",
+        "lib/zx/object_traits.h",
+        "lib/zx/pager.h",
+        "lib/zx/pmt.h",
+        "lib/zx/port.h",
+        "lib/zx/process.h",
+        "lib/zx/profile.h",
+        "lib/zx/resource.h",
+        "lib/zx/socket.h",
+        "lib/zx/stream.h",
+        "lib/zx/suspend_token.h",
+        "lib/zx/task.h",
+        "lib/zx/thread.h",
+        "lib/zx/time.h",
+        "lib/zx/timer.h",
+        "lib/zx/vcpu.h",
+        "lib/zx/vmar.h",
+        "lib/zx/vmo.h",
+    }
+)
+
+_GN_IF_OR_STR_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r'|\b(?:if\s*\((?:[^(){}"]|"(?:\\.|[^"\\])*"|\([^()"{}]*\))*\)'
+    r'|else\s+if\s*\((?:[^(){}"]|"(?:\\.|[^"\\])*"|\([^()"{}]*\))*\)'
+    r'|else)\s*\{'
+)
+
+
+# Strip GN `#` line comments while preserving `#` inside double-quoted strings.
+def _plat_strip_gn_comments(text):
+    if not text:
+        return ""
+    return "\n".join(
+        re.sub(r'("(?:\\.|[^"\\])*")|#.*$', lambda m: m.group(1) or "", ln)
+        for ln in text.splitlines()
+    )
+
+
+# Remove `if (...) { ... }` / `else if (...) { ... }` / `else { ... }` blocks from a
+# GN target body so only unconditional statements remain.
+def _plat_strip_gn_if_blocks(body):
+    cleaned = _plat_strip_gn_comments(body)
+    out = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        m = _GN_IF_OR_STR_RE.search(cleaned, i)
+        if not m:
+            out.append(cleaned[i:])
+            break
+        if m.group(0).startswith('"'):
+            out.append(cleaned[i : m.end()])
+            i = m.end()
+            continue
+        out.append(cleaned[i : m.start()])
+        depth = 1
+        j = m.end()
+        in_str = False
+        esc = False
+        while j < n and depth > 0:
+            ch = cleaned[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+            j += 1
+        i = j
+    return "".join(out)
+
+
+# Extract quoted string items from GN list assignments (`attr = [...]` / `attr += [...]`).
+def _plat_extract_gn_list_attr(body, attr_names):
+    vals = []
+    if not body:
+        return vals
+    names_pat = "|".join(re.escape(a) for a in attr_names)
+    pat = re.compile(
+        r"(?<![\w.])(?:"
+        + names_pat
+        + r")\s*\+?=\s*((?:\[[^\]]*\](?:\s*\+\s*\[[^\]]*\])*))",
+        re.S,
+    )
+    for m in pat.finditer(body):
+        vals.extend(re.findall(r'"([^"]+)"', m.group(1)))
+    return vals
+
+
+# Resolve a GN label string relative to `cur_pkg`, returning `(dep_pkg, dep_name)`.
+def _plat_resolve_gn_label(raw_lbl, cur_pkg):
+    lbl = (raw_lbl or "").split("(", 1)[0].strip()
+    if not lbl:
+        return None, None
+    if lbl.startswith("//"):
+        body = lbl[2:]
+        if ":" in body:
+            d_pkg, d_name = body.split(":", 1)
+        else:
+            d_pkg = body.strip("/")
+            d_name = d_pkg.rsplit("/", 1)[-1]
+        return d_pkg.strip("/"), d_name
+    if lbl.startswith(":"):
+        return cur_pkg, lbl[1:]
+    if ":" in lbl:
+        rel_dir, d_name = lbl.split(":", 1)
+    else:
+        rel_dir = lbl.strip("/")
+        d_name = rel_dir.rsplit("/", 1)[-1]
+    joined = (
+        os.path.normpath(os.path.join(cur_pkg, rel_dir))
+        if cur_pkg
+        else os.path.normpath(rel_dir)
+    )
+    if joined == ".":
+        joined = ""
+    return joined.strip("/"), d_name
+
+
+# Collect `#include` targets from a C/C++ file that are NOT guarded by a
+# `__Fuchsia__` preprocessor conditional matching `cond`.
+def _plat_unguarded_cc_includes(src_path, cond):
+    try:
+        with open(src_path, encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except OSError:
+        return [], []
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    quoted = []
+    angled = []
+    # Stack entries are `(is_platform_frame, guards_cond)`.
+    stack = []
+    for raw_ln in text.splitlines():
+        ln = re.sub(r"//.*$", "", raw_ln).strip()
+        if not ln.startswith("#"):
+            continue
+        m_if = re.match(r"#\s*(ifdef|ifndef|if)\b(.*)", ln)
+        if m_if:
+            kind, expr = m_if.group(1), m_if.group(2).strip()
+            if cond == "is_fuchsia":
+                if kind == "ifdef" and re.match(r"__Fuchsia__\b", expr):
+                    stack.append((True, True))
+                elif kind == "ifndef" and re.match(r"__Fuchsia__\b", expr):
+                    stack.append((True, False))
+                elif kind == "if" and "__Fuchsia__" in expr:
+                    negated = bool(
+                        re.search(
+                            r"!\s*(?:defined\s*\(\s*__Fuchsia__\s*\)|__Fuchsia__\b)",
+                            expr,
+                        )
+                    )
+                    stack.append((True, not negated))
+                else:
+                    stack.append((False, False))
+            else:
+                if kind == "ifndef" and re.match(r"__Fuchsia__\b", expr):
+                    stack.append((True, True))
+                elif kind == "ifdef" and re.match(r"__Fuchsia__\b", expr):
+                    stack.append((True, False))
+                elif kind == "if" and "__Fuchsia__" in expr:
+                    negated = bool(
+                        re.search(
+                            r"!\s*(?:defined\s*\(\s*__Fuchsia__\s*\)|__Fuchsia__\b)",
+                            expr,
+                        )
+                    )
+                    stack.append((True, negated))
+                else:
+                    stack.append((False, False))
+            continue
+        m_elif = re.match(r"#\s*elif\b(.*)", ln)
+        if m_elif:
+            if stack:
+                expr = m_elif.group(1).strip()
+                if "__Fuchsia__" in expr:
+                    negated = bool(
+                        re.search(
+                            r"!\s*(?:defined\s*\(\s*__Fuchsia__\s*\)|__Fuchsia__\b)",
+                            expr,
+                        )
+                    )
+                    guards = (not negated) if cond == "is_fuchsia" else negated
+                    stack[-1] = (True, guards)
+                else:
+                    stack[-1] = (False, False)
+            continue
+        if re.match(r"#\s*else\b", ln):
+            if stack:
+                is_plat, guards = stack[-1]
+                stack[-1] = (is_plat, (not guards) if is_plat else False)
+            continue
+        if re.match(r"#\s*endif\b", ln):
+            if stack:
+                stack.pop()
+            continue
+        if any(g for _, g in stack):
+            continue
+        m_inc = re.match(r'#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', ln)
+        if m_inc:
+            if m_inc.group(1):
+                quoted.append(m_inc.group(1))
+            elif m_inc.group(2):
+                angled.append(m_inc.group(2))
+    return quoted, angled
+
+
+# Return whether a GN inner `if (...)` condition matches `cond` (including compound
+# Fuchsia guards like `is_fuchsia && !is_kernel`).
+def _plat_cond_matches(icond, cond):
+    nc = _normalize_platform_cond(icond)
+    if nc == cond:
+        return True
+    compact = re.sub(r"\s+", "", icond or "")
+    if cond == "is_fuchsia":
+        return "is_fuchsia" in compact and "!is_fuchsia" not in compact
+    if cond == "is_host":
+        return "is_host" in compact and "!is_host" not in compact
+    return False
+
+
+# Check whether a quoted repo-relative header `<dep_pkg>/<subpath>` is only exposed
+# under `cond` in its owning package's base BUILD.gn (or BUILD.bazel for Case 1 deps).
+def _plat_is_header_restricted(header_rel_path, cur_pkg, cond, pkg_cache):
+    parts = (header_rel_path or "").strip("/").split("/")
+    if len(parts) < 2:
+        return False
+    hdr_pkg = None
+    hdr_subpath = None
+    for idx in range(len(parts) - 1, 0, -1):
+        cand_pkg = "/".join(parts[:idx])
+        cand_dir = os.path.join(workdir, cand_pkg)
+        if os.path.isfile(os.path.join(cand_dir, "BUILD.gn")) or os.path.isfile(
+            os.path.join(cand_dir, "BUILD.bazel")
+        ):
+            hdr_pkg = cand_pkg
+            hdr_subpath = "/".join(parts[idx:])
+            break
+    if not hdr_pkg or hdr_pkg == cur_pkg:
+        return False
+    subpaths = {hdr_subpath}
+    if hdr_subpath.startswith("include/"):
+        subpaths.add(hdr_subpath[len("include/") :])
+
+    if hdr_pkg not in pkg_cache:
+        dep_gn = git_show(change_base, f"{hdr_pkg}/BUILD.gn")
+        if dep_gn is None:
+            gn_disk = os.path.join(workdir, hdr_pkg, "BUILD.gn")
+            if os.path.isfile(gn_disk):
+                try:
+                    with open(gn_disk, encoding="utf-8") as gf:
+                        dep_gn = gf.read()
+                except OSError:
+                    dep_gn = None
+        dep_bz = None
+        if not dep_gn:
+            bz_disk = os.path.join(workdir, hdr_pkg, "BUILD.bazel")
+            if os.path.isfile(bz_disk):
+                try:
+                    with open(bz_disk, encoding="utf-8") as bf:
+                        dep_bz = bf.read()
+                except OSError:
+                    dep_bz = None
+        pkg_cache[hdr_pkg] = (
+            dep_gn,
+            targets(dep_gn) if dep_gn else {},
+            parse_gn_target_conditions(dep_gn) if dep_gn else {},
+            dep_bz,
+        )
+
+    dep_gn, dep_targets, dep_conds, dep_bz = pkg_cache[hdr_pkg]
+    if dep_gn:
+        dep_clean = _plat_strip_gn_comments(dep_gn)
+        if cond == "is_fuchsia" and re.search(
+            r"(?m)^\s*assert\(\s*(?:is_fuchsia|!\s*is_host)\b", dep_clean
+        ):
+            return True
+        if cond == "is_host" and re.search(
+            r"(?m)^\s*assert\(\s*(?:is_host|!\s*is_fuchsia)\b", dep_clean
+        ):
+            return True
+        found_any = False
+        found_uncond = False
+        for dtname, (_, _, dtbody) in dep_targets.items():
+            all_files = set(
+                _plat_extract_gn_list_attr(
+                    _plat_strip_gn_comments(dtbody),
+                    ("public", "sources", "sdk_headers"),
+                )
+            )
+            if not (all_files & subpaths):
+                continue
+            found_any = True
+            dt_enc = _expand_platform_conds(
+                dep_conds.get(dtname, {}).get("enclosing", [])
+            )
+            if cond in dt_enc:
+                continue
+            uncond_files = set(
+                _plat_extract_gn_list_attr(
+                    _plat_strip_gn_if_blocks(dtbody),
+                    ("public", "sources", "sdk_headers"),
+                )
+            )
+            if uncond_files & subpaths:
+                found_uncond = True
+                break
+            matched_cond_inner = False
+            non_cond_inner = False
+            for (icond, _), ibody in (
+                dep_conds.get(dtname, {}).get("inner_bodies", {}).items()
+            ):
+                ifiles = set(
+                    _plat_extract_gn_list_attr(
+                        ibody, ("public", "sources", "sdk_headers")
+                    )
+                )
+                if not (ifiles & subpaths):
+                    continue
+                if _plat_cond_matches(icond, cond):
+                    matched_cond_inner = True
+                else:
+                    non_cond_inner = True
+            if not matched_cond_inner or non_cond_inner:
+                found_uncond = True
+                break
+        return found_any and not found_uncond
+
+    if dep_bz:
+        try:
+            dep_tree = ast.parse(dep_bz)
+        except SyntaxError:
+            return False
+        top_vars = {}
+        for stmt in dep_tree.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                top_vars[stmt.targets[0].id] = _collect_unconditional_bazel_labels(
+                    stmt.value, top_vars
+                )
+        found_any = False
+        found_uncond = False
+        for stmt in dep_tree.body:
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            call = stmt.value
+            kws = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+            all_strs = set()
+            for attr in ("hdrs", "srcs"):
+                node = kws.get(attr)
+                if node is not None:
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            all_strs.add(sub.value)
+            if not (all_strs & subpaths):
+                continue
+            found_any = True
+            tcw = kws.get("target_compatible_with")
+            if tcw is not None:
+                tcw_seg = ast.get_source_segment(dep_bz, tcw) or ""
+                if "select(" not in tcw_seg:
+                    if cond == "is_fuchsia" and "@platforms//os:fuchsia" in tcw_seg:
+                        continue
+                    if cond == "is_host" and (
+                        "HOST_OS_CONSTRAINTS" in tcw_seg
+                        or "HOST_CONSTRAINTS" in tcw_seg
+                    ):
+                        continue
+            uncond_lbls = set(
+                _collect_unconditional_bazel_labels(kws.get("hdrs"), top_vars)
+                + _collect_unconditional_bazel_labels(kws.get("srcs"), top_vars)
+            )
+            if uncond_lbls & subpaths:
+                found_uncond = True
+                break
+            matched_sel = False
+            other_sel = False
+            for attr in ("hdrs", "srcs"):
+                node = kws.get(attr)
+                if node is None:
+                    continue
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == "select"
+                        and sub.args
+                        and isinstance(sub.args[0], ast.Dict)
+                    ):
+                        for k_node, v_node in zip(sub.args[0].keys, sub.args[0].values):
+                            v_strs = {
+                                x.value
+                                for x in ast.walk(v_node)
+                                if isinstance(x, ast.Constant)
+                                and isinstance(x.value, str)
+                            }
+                            if not (v_strs & subpaths):
+                                continue
+                            k_str = (
+                                k_node.value
+                                if isinstance(k_node, ast.Constant)
+                                and isinstance(k_node.value, str)
+                                else ""
+                            )
+                            if cond == "is_fuchsia" and (
+                                "@platforms//os:fuchsia" in k_str
+                                or "is_fuchsia" in k_str
+                            ):
+                                matched_sel = True
+                            elif cond == "is_host" and (
+                                "@platforms//os:linux" in k_str
+                                or "@platforms//os:macos" in k_str
+                                or "is_host" in k_str
+                            ):
+                                matched_sel = True
+                            else:
+                                other_sel = True
+            if not matched_sel or other_sel:
+                found_uncond = True
+                break
+        return found_any and not found_uncond
+    return False
+
+
+# Check from the base GN target definition (`before_gn`, unspoofable by edits to
+# BUILD.bazel) whether `tname`'s unconditional deps or unconditional C/C++ sources
+# already require `cond` (`is_fuchsia` or `is_host`), even if `tname` carried a
+# stale inner `if (is_fuchsia)` / `if (is_host)` block at the change base.
+def _base_gn_target_requires_platform(before_gn, cur_pkg, tname, cond):
+    if not before_gn or cond not in ("is_fuchsia", "is_host"):
+        return False
+    base_targets = targets(before_gn)
+    if tname not in base_targets:
+        return False
+    base_body = base_targets[tname][2]
+    uncond_body = _plat_strip_gn_if_blocks(base_body)
+
+    # 1. Unconditional base GN deps already restricted to `cond`.
+    uncond_deps = _plat_extract_gn_list_attr(uncond_body, ("deps", "public_deps"))
+    for raw_lbl in uncond_deps:
+        d_pkg, d_name = _plat_resolve_gn_label(raw_lbl, cur_pkg)
+        if not d_name or (d_pkg == cur_pkg and d_name == tname):
+            continue
+        if (d_pkg or "").startswith("third_party/rust_crates"):
+            continue
+        if _is_dep_restricted_to_platform(d_pkg, d_name, cond):
+            return True
+
+    # 2. Unconditional base GN C/C++ sources/headers unguardedly `#include` headers
+    #    that only exist under `is_fuchsia` (or come solely from inner `if (is_fuchsia)`
+    #    FIDL deps of this target).
+    if cond == "is_fuchsia":
+        uncond_srcs = _plat_extract_gn_list_attr(uncond_body, ("sources", "public"))
+        uncond_fidl_libs = set()
+        for raw_lbl in uncond_deps:
+            fm = re.search(r"/fidl/([A-Za-z0-9._-]+)(?:[:/\"(]|$)", raw_lbl)
+            if fm:
+                uncond_fidl_libs.add(fm.group(1))
+        base_conds = parse_gn_target_conditions(before_gn)
+        cond_only_fidl_libs = set()
+        for (icond, _), ibody in (
+            base_conds.get(tname, {}).get("inner_bodies", {}).items()
+        ):
+            if _plat_cond_matches(icond, cond):
+                for raw_lbl in _plat_extract_gn_list_attr(
+                    ibody, ("deps", "public_deps")
+                ):
+                    fm = re.search(r"/fidl/([A-Za-z0-9._-]+)(?:[:/\"(]|$)", raw_lbl)
+                    if fm and fm.group(1) not in uncond_fidl_libs:
+                        cond_only_fidl_libs.add(fm.group(1))
+        cc_exts = {".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx"}
+        pkg_cache = {}
+        for rel_src in uncond_srcs:
+            _, ext = os.path.splitext(rel_src)
+            if ext not in cc_exts:
+                continue
+            full_src = (
+                os.path.join(workdir, cur_pkg, rel_src)
+                if cur_pkg
+                else os.path.join(workdir, rel_src)
+            )
+            if not os.path.isfile(full_src):
+                continue
+            quoted_incs, angled_incs = _plat_unguarded_cc_includes(full_src, cond)
+            for q_inc in quoted_incs:
+                if _plat_is_header_restricted(q_inc, cur_pkg, cond, pkg_cache):
+                    return True
+            for a_inc in angled_incs:
+                if (
+                    a_inc in _FUCHSIA_ONLY_ZX_HEADERS
+                    or a_inc == "zircon/syscalls.h"
+                    or a_inc.startswith("zircon/syscalls/")
+                ):
+                    return True
+                if a_inc.startswith("fidl/"):
+                    fidl_parts = a_inc.split("/", 2)
+                    if len(fidl_parts) >= 2 and fidl_parts[1] in cond_only_fidl_libs:
+                        return True
+    return False
+
+
+BAZEL_PACKAGE_GN_TEMPLATES = {
+    "bazel_fuchsia_package",
+    "bazel_driver_package",
+    "bazel_fuchsia_test_package",
+}
+DEFAULT_TOOLCHAIN_EQ_CONDS = {
+    "current_toolchain==default_toolchain",
+    "default_toolchain==current_toolchain",
+    "current_toolchain==target_toolchain",
+    "target_toolchain==current_toolchain",
+}
+DEFAULT_TOOLCHAIN_NE_CONDS = {
+    "current_toolchain!=default_toolchain",
+    "default_toolchain!=current_toolchain",
+    "current_toolchain!=target_toolchain",
+    "target_toolchain!=current_toolchain",
+}
+GN_IF_HEADER_RE = re.compile(
+    r'\bif\s*\(((?:[^(){}"]|"(?:\\.|[^"\\])*"|\([^()"{}]*\))+)\)\s*\{'
+)
+GN_BRACE_OR_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\{|\}')
+
+
+# Scan from an opening `{` in comment-stripped GN source to its matching `}`,
+# skipping string literals, and return `(body, close_brace_idx)` or `(None, -1)`.
+def _extract_gn_brace_block(cleaned, open_brace_idx):
+    depth = 1
+    for m in GN_BRACE_OR_STR_RE.finditer(cleaned, open_brace_idx + 1):
+        tok = m.group(0)
+        if tok == "{":
+            depth += 1
+        elif tok == "}":
+            depth -= 1
+            if depth == 0:
+                return cleaned[open_brace_idx + 1 : m.start()], m.start()
+    return None, -1
+
+
+# Extract `(matching_body, opposite_body)` for the `if (...) { ... } else { ... }` block
+# whose `if` or `else` starts on `cond_line` (1-based) of `text`. `opposite_body` is None
+# if no `else` branch exists.
+def _extract_gn_if_else_branches(text, cond_line):
+    if not text or cond_line <= 0:
+        return None, None
+    cleaned = "\n".join(
+        re.sub(r'("(?:\\.|[^"\\])*")|#.*$', lambda m: m.group(1) or "", ln)
+        for ln in text.splitlines()
+    )
+    for m in GN_IF_HEADER_RE.finditer(cleaned):
+        if_line = cleaned.count("\n", 0, m.start()) + 1
+        then_body, close_idx = _extract_gn_brace_block(cleaned, m.end() - 1)
+        if then_body is None:
+            continue
+        else_m = re.match(r"\s*else\s*\{", cleaned[close_idx + 1 :])
+        if not else_m:
+            if if_line == cond_line:
+                return then_body, None
+            continue
+        else_pos = cleaned.find("else", close_idx + 1)
+        else_line = cleaned.count("\n", 0, else_pos) + 1 if else_pos >= 0 else -1
+        else_open_idx = close_idx + 1 + else_m.end() - 1
+        else_body, _ = _extract_gn_brace_block(cleaned, else_open_idx)
+        if if_line == cond_line:
+            return then_body, else_body
+        if else_line == cond_line:
+            return else_body, then_body
+    return None, None
+
+
+# Check whether a newly added enclosing `if (current_toolchain == default_toolchain)`
+# (or `target_toolchain` / negated `!=`) guard wraps a `bazel_fuchsia_package`,
+# `bazel_driver_package`, or `bazel_fuchsia_test_package` target paired with an
+# unconditional `group("<tname>")` fallback in the opposite branch. Unlike
+# `fuchsia_package()` and `fuchsia_driver_package()`, which internally gate on
+# `target_toolchain`/`default_toolchain` and emit an empty fallback `group(target_name)`
+# outside it, `bazel_action()` emits no target at all outside `default_toolchain`; gating
+# the Bazel package bridge with a fallback `group` preserves change-base availability
+# across non-default variant toolchains.
+def is_bazel_package_default_toolchain_guard(
+    tname, new_info, cond, cond_line, above_after
+):
+    if (cond, cond_line) not in new_info.get("enclosing", []):
+        return False
+    norm = _strip_outer_parens(re.sub(r"\s+", "", cond or ""))
+    if norm in DEFAULT_TOOLCHAIN_EQ_CONDS:
+        pkg_is_then = True
+    elif norm in DEFAULT_TOOLCHAIN_NE_CONDS:
+        pkg_is_then = False
+    else:
+        return False
+    then_body, else_body = _extract_gn_if_else_branches(above_after, cond_line)
+    if then_body is None or else_body is None:
+        return False
+    pkg_branch = then_body if pkg_is_then else else_body
+    fallback_branch = else_body if pkg_is_then else then_body
+    pkg_info = parse_gn_target_conditions(pkg_branch).get(tname)
+    fallback_info = parse_gn_target_conditions(fallback_branch).get(tname)
+    if not pkg_info or not fallback_info:
+        return False
+    if pkg_info.get("tmpl") not in BAZEL_PACKAGE_GN_TEMPLATES:
+        return False
+    if fallback_info.get("tmpl") != "group":
+        return False
+    if fallback_info.get("enclosing"):
+        return False
+    return True
+
+
+def _format_unrequested_gn_condition_remediation(
+    cond, cond_line, gn_rel, joined, target_descs
+):
+    remediation = (
+        f"Remove the newly added `if ({cond})` wrapper on line {cond_line} "
+        f"of {gn_rel} so {joined} keeps its original unconditional "
+        "definition from the change base."
+    )
+    has_bazel_pkg = any(
+        d.startswith(f"`{tmpl}(")
+        for d in target_descs
+        for tmpl in BAZEL_PACKAGE_GN_TEMPLATES
+    )
+    if has_bazel_pkg:
+        remediation += (
+            " If an unmigrated GN caller expands this package in a non-default "
+            "toolchain (e.g. `$host_toolchain` or a variant toolchain, where "
+            "`bazel_action()` defines no target), guard it with "
+            "`if (current_toolchain == default_toolchain)` and an unconditional "
+            '`else` branch defining an empty `group("<name>")` (matching '
+            "`fuchsia_package()` no-op behavior, with a "
+            "`# Intentionally empty: ...` comment)."
+        )
+    return remediation
+
+
 # Check that retained hand-written GN targets above BAZEL2GN SENTINEL and bazel2gn-synced
 # library/binary targets below BAZEL2GN SENTINEL do not silently gain new `if (...)`
 # platform/toolchain constraints that were absent at $PLANTER_CHANGE_BASE.
-def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
+def check_unrequested_gn_conditions(gn_rel, pkg, before, after, before_bz=None):
     if not before or not after:
         return []
     parts = after.split("## BAZEL2GN SENTINEL", 1)
@@ -614,19 +1386,26 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
         old_info = old_cond_map.get(tname)
         if not old_info:
             continue
-        old_conds = _expand_platform_conds(
-            old_info["enclosing"] + old_info["inner"]
-        )
-        for cond, cond_line in new_info["enclosing"] + new_info["inner"]:
-            if cond in old_conds or _normalize_platform_cond(cond) in old_conds:
-                continue
-            if is_bazel_test_suite_inner_guard(
-                pkg, new_info, cond, cond_line, above_after
-            ):
-                continue
-            grouped.setdefault((cond, cond_line), []).append(
-                f'`{new_info["tmpl"]}("{tname}")`'
-            )
+        for new_tmpl, t_info in (
+            new_info["by_tmpl"].items()
+            if new_info.get("by_tmpl")
+            else [(new_info["tmpl"], new_info)]
+        ):
+            old_conds = _old_target_conds(old_info, new_tmpl)
+            for cond, cond_line in t_info["enclosing"] + t_info["inner"]:
+                if cond in old_conds or _normalize_platform_cond(cond) in old_conds:
+                    continue
+                if is_bazel_test_suite_inner_guard(
+                    pkg, new_info, cond, cond_line, above_after
+                ):
+                    continue
+                if is_bazel_package_default_toolchain_guard(
+                    tname, new_info, cond, cond_line, above_after
+                ):
+                    continue
+                grouped.setdefault((cond, cond_line), []).append(
+                    f'`{new_tmpl}("{tname}")`'
+                )
     out_findings = []
     for (cond, cond_line), target_descs in sorted(
         grouped.items(), key=lambda x: x[0][1]
@@ -645,10 +1424,8 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 "toolchain conditions to retained GN targets or `group(\"tests\")` "
                 "alters GN target availability across toolchains."
             ),
-            (
-                f"Remove the newly added `if ({cond})` wrapper on line {cond_line} "
-                f"of {gn_rel} so {joined} keeps its original unconditional "
-                "definition from the change base."
+            _format_unrequested_gn_condition_remediation(
+                cond, cond_line, gn_rel, joined, target_descs
             ),
         )
 
@@ -657,7 +1434,6 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
     # targets, and reject redundant `TODO: Verify whether ... should use target_compatible_with`
     # comments when `if (is_fuchsia)` / `if (is_host)` wrapping is expected.
     if len(parts) > 1:
-        full_cond_map = parse_gn_target_conditions(after)
         bz_rel = f"{pkg}/BUILD.bazel" if pkg else "BUILD.bazel"
         bz_txt = ""
         try:
@@ -665,6 +1441,23 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 bz_txt = bf.read()
         except OSError:
             pass
+        # Skip below-sentinel parity checks when neither BUILD.gn nor BUILD.bazel
+        # changed relative to the change base (e.g. an unmodified already-migrated
+        # package in a multi-directory task).
+        if before == after and before_bz is not None and before_bz == bz_txt:
+            return out_findings
+        # Targets already below BAZEL2GN SENTINEL at the change base had their
+        # enclosing `if (is_fuchsia)` / `if (is_host)` generated from
+        # `target_compatible_with` by an earlier migration, not from original
+        # hand-written GN.
+        before_parts = before.split("## BAZEL2GN SENTINEL", 1)
+        before_below_targets = set()
+        if len(before_parts) > 1:
+            before_below = (
+                before_parts[1].split("\n", 1)[1] if "\n" in before_parts[1] else ""
+            )
+            before_below_targets = set(parse_gn_target_conditions(before_below).keys())
+        full_cond_map = parse_gn_target_conditions(after)
         head_sha = (git(["rev-parse", "HEAD"]) or "").strip()
         base_sha = (git(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or "").strip()
         pair_specs = to_repo_pathspecs([bz_rel, gn_rel])
@@ -787,6 +1580,9 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
             bz_line, bz_note_line, has_bz_note, has_false_not_gated_note = (
                 _bz_target_line_and_note(bz_txt, tname)
             )
+            had_base_false_not_gated_note = (
+                bool(before_bz) and _bz_target_line_and_note(before_bz, tname)[3]
+            )
             rep_ln = bz_line or 1
             has_msg_note = (not has_task_commit) or bool(
                 re.search(
@@ -803,7 +1599,11 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 # preserve 1:1 platform parity without needing extra `# Note:` or `# TODO:`
                 # boilerplate claiming the target was unguarded in GN.
                 if cond in old_enc:
-                    if has_false_not_gated_note:
+                    if (
+                        has_false_not_gated_note
+                        and not had_base_false_not_gated_note
+                        and tname not in before_below_targets
+                    ):
                         guard_desc = (
                             "an enclosing `if (...)` platform guard"
                             if cond in old_direct_if_enc
@@ -822,9 +1622,9 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                                 f"to `{cond}` via {guard_desc}."
                             ),
                             (
-                                f"Remove the `# TODO: Verify whether {tname} should use "
-                                f"target_compatible_with ...` comment on `{tname}` in "
-                                f"`{bz_rel}` while keeping `target_compatible_with` synced "
+                                f"Remove the `# Note:` / `# TODO:` comment questioning "
+                                f"`target_compatible_with` on `{tname}` in `{bz_rel}` "
+                                "while keeping `target_compatible_with` synced "
                                 "(do not add `# @bazel2gn:skip`)."
                             ),
                         )
@@ -835,7 +1635,7 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                 # `if (is_host)` in `BUILD.gn`) even when `python_library` or
                 # `python_binary` was not wrapped in `if (is_host)` at the change base.
                 if cond == "is_host" and new_info["tmpl"].startswith("python_"):
-                    if has_false_not_gated_note:
+                    if has_false_not_gated_note and not had_base_false_not_gated_note:
                         _emit(
                             out_findings,
                             "redundant_target_compatible_with_todo",
@@ -851,39 +1651,65 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                                 f"in `{gn_rel}`."
                             ),
                             (
-                                f"Remove the `# TODO: Verify whether {tname} should use "
-                                f"target_compatible_with ...` comment on `{tname}` in "
-                                f"`{bz_rel}` while keeping `target_compatible_with = "
+                                f"Remove the `# Note:` / `# TODO:` comment questioning "
+                                f"`target_compatible_with` on `{tname}` in `{bz_rel}` "
+                                "while keeping `target_compatible_with = "
                                 "HOST_OS_CONSTRAINTS` synced (do not add `# @bazel2gn:skip`)."
                             ),
                         )
                         break
                     continue
                 if had_multiplatform_inner:
-                    _emit(
-                        out_findings,
-                        "unrequested_gn_condition",
-                        "error",
-                        bz_rel,
-                        rep_ln,
-                        (
-                            f"Target `{tname}` in `{bz_rel}` adds `target_compatible_with` "
-                            f"(generating `if ({cond})` in `{gn_rel}`), narrowing `{tname}` "
-                            "to a single platform even though the base GN target supported "
-                            "multiple platforms via conditional dependencies "
-                            f"(`if ({old_inner[0]})`)."
-                        ),
-                        (
-                            f"Remove `target_compatible_with` from `{tname}` in `{bz_rel}`, "
-                            'use `select({"@platforms//os:fuchsia": [...], '
-                            '"//conditions:default": []})` on platform-specific '
-                            "`deps`/`srcs`, and re-run `fx bazel2gn`."
-                        ),
-                    )
+                    if not _base_gn_target_requires_platform(
+                        before, pkg, tname, cond
+                    ):
+                        _emit(
+                            out_findings,
+                            "unrequested_gn_condition",
+                            "error",
+                            bz_rel,
+                            rep_ln,
+                            (
+                                f"Target `{tname}` in `{bz_rel}` adds `target_compatible_with` "
+                                f"(generating `if ({cond})` in `{gn_rel}`), narrowing `{tname}` "
+                                "to a single platform even though the base GN target supported "
+                                "multiple platforms via conditional dependencies "
+                                f"(`if ({old_inner[0]})`)."
+                            ),
+                            (
+                                f"Remove `target_compatible_with` from `{tname}` in `{bz_rel}`, "
+                                'use `select({"@platforms//os:fuchsia": [...], '
+                                '"//conditions:default": []})` on platform-specific '
+                                "`deps`/`srcs`, and re-run `fx bazel2gn`."
+                            ),
+                        )
+                        continue
+                    if has_false_not_gated_note and not had_base_false_not_gated_note:
+                        _emit(
+                            out_findings,
+                            "redundant_target_compatible_with_todo",
+                            "error",
+                            bz_rel,
+                            bz_note_line or rep_ln,
+                            (
+                                f"Target `{tname}` in `{bz_rel}` has a redundant `# TODO` "
+                                f"questioning `target_compatible_with`, even though `{tname}`'s "
+                                f"unconditional base deps/sources require `{cond}`."
+                            ),
+                            (
+                                f"Remove the `# Note:` / `# TODO:` comment questioning "
+                                f"`target_compatible_with` on `{tname}` in `{bz_rel}` "
+                                "while keeping `target_compatible_with` synced "
+                                "(do not add `# @bazel2gn:skip`)."
+                            ),
+                        )
+                        break
                     continue
                 has_explicit_doc = has_bz_note or (has_task_commit and has_msg_note)
-                if _target_has_platform_restricted_dep(bz_txt, pkg, tname, cond):
-                    if has_false_not_gated_note:
+                if _target_has_platform_restricted_dep(
+                    bz_txt, pkg, tname, cond
+                ) or _base_gn_target_requires_platform(before, pkg, tname, cond):
+                    if has_false_not_gated_note and not had_base_false_not_gated_note:
                         _emit(
                             out_findings,
                             "redundant_target_compatible_with_todo",
@@ -897,9 +1723,9 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                                 "therefore requires `target_compatible_with`."
                             ),
                             (
-                                f"Remove the `# TODO: Verify whether {tname} should use "
-                                f"target_compatible_with ...` comment on `{tname}` in "
-                                f"`{bz_rel}` while keeping `target_compatible_with` synced "
+                                f"Remove the `# Note:` / `# TODO:` comment questioning "
+                                f"`target_compatible_with` on `{tname}` in `{bz_rel}` "
+                                "while keeping `target_compatible_with` synced "
                                 "(do not add `# @bazel2gn:skip`)."
                             ),
                         )
@@ -924,9 +1750,10 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
                             f"`target_compatible_with` from `{tname}` in `{bz_rel}` (keeping "
                             "`target_compatible_with` only on the platform-specific test "
                             f"target) and re-run `fx bazel2gn`. If `{tname}` genuinely cannot "
-                            "compile on other platforms, add `# TODO: Verify whether "
+                            "compile on other platforms, add `# Note: Verify whether "
                             f"{tname} should use target_compatible_with (was not gated by "
-                            f"if ({cond}) in GN).` directly above `{tname}` in `{bz_rel}`, "
+                            f"if ({cond}) in GN).` (or `# TODO(https://fxbug.dev/<id>): ...` "
+                            f"with a tracking bug) directly above `{tname}` in `{bz_rel}`, "
                             f"re-run `fx bazel2gn -d {pkg}`, and note the added "
                             "`target_compatible_with` restriction in the commit message body."
                         ),
@@ -1004,6 +1831,8 @@ def eval_starlark(node, top_vars):
         return out
     if isinstance(node, ast.BinOp):
         return eval_starlark(node.left, top_vars) + eval_starlark(node.right, top_vars)
+    if isinstance(node, ast.IfExp):
+        return eval_starlark(node.body, top_vars) + eval_starlark(node.orelse, top_vars)
     if isinstance(node, ast.Call):
         out = []
         for arg in node.args:
@@ -1015,6 +1844,113 @@ def eval_starlark(node, top_vars):
             out.extend(eval_starlark(val, top_vars))
         return out
     return []
+
+
+_GN_STR_LIT_RE_SRC = r'"(?:\\.|[^"\\])*"'
+_GN_STR_CAPTURE_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+_GN_REBASE_CALL_RE = re.compile(r"rebase_path\s*\(")
+_GN_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+_GN_DYNAMIC_CONCAT_RE = re.compile(
+    rf"(?:{_GN_STR_LIT_RE_SRC}\s*\+\s*)*\x00(?:\s*\+\s*(?:{_GN_STR_LIT_RE_SRC}|\x00))*|({_GN_STR_LIT_RE_SRC})"
+)
+_GN_INTERP_RE = re.compile(r"(?<!\\)(?:\\\\)*\$(?:\{[^}]+\}|[A-Za-z_]\w*)")
+_GN_UNESCAPE_RE = re.compile(r'\\([\\"$])')
+
+
+def _gn_string_end(text, start):
+    """Return index just past the closing quote of a GN string at `start`."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            return i + 1
+        i += 1
+    return n
+
+
+def _gn_delim_delta(text):
+    delta = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i = _gn_string_end(text, i)
+            continue
+        if ch in "[(":
+            delta += 1
+        elif ch in "])":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _strip_gn_dynamic_exprs(rhs, top_list_vars=None):
+    """Strip dynamic GN path/interpolation expressions and `+`-joined affixes.
+
+    Replaces `rebase_path(...)` calls, quoted strings containing unescaped GN
+    `${...}` / `$var` interpolations, and unquoted identifiers absent from
+    `top_list_vars` (such as variables whose values were stripped) with a NUL
+    sentinel, then removes any string literals directly `+`-concatenated to a
+    sentinel so fragments like `"--input="` do not leak as standalone args.
+    """
+    out = []
+    i = 0
+    n = len(rhs)
+    has_sentinel = False
+    while i < n:
+        ch = rhs[i]
+        if ch == '"':
+            end = _gn_string_end(rhs, i)
+            lit = rhs[i:end]
+            inner = lit[1:-1] if len(lit) >= 2 and lit.endswith('"') else lit[1:]
+            if _GN_INTERP_RE.search(inner):
+                out.append(" \x00 ")
+                has_sentinel = True
+            else:
+                out.append(lit)
+            i = end
+            continue
+        if ch.isalpha() or ch == "_":
+            if ch == "r":
+                m_rebase = _GN_REBASE_CALL_RE.match(rhs, i)
+                if m_rebase:
+                    depth = 1
+                    i = m_rebase.end()
+                    while i < n and depth > 0:
+                        c = rhs[i]
+                        if c == '"':
+                            i = _gn_string_end(rhs, i)
+                            continue
+                        if c == "(":
+                            depth += 1
+                        elif c == ")":
+                            depth -= 1
+                        i += 1
+                    out.append(" \x00 ")
+                    has_sentinel = True
+                    continue
+            m_ident = _GN_IDENT_RE.match(rhs, i)
+            ident = m_ident.group(0)
+            i = m_ident.end()
+            if top_list_vars and ident in top_list_vars:
+                out.append(ident)
+            else:
+                out.append(" \x00 ")
+                has_sentinel = True
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    if has_sentinel:
+        cleaned = _GN_DYNAMIC_CONCAT_RE.sub(
+            lambda m: m.group(1) if m.group(1) is not None else " ",
+            cleaned,
+        )
+    return cleaned
 
 
 def parse_gn_top_attrs(body, top_list_vars=None):
@@ -1032,19 +1968,27 @@ def parse_gn_top_attrs(body, top_list_vars=None):
             i += 1
             continue
         attr_name, op, rhs = m.group(1), m.group(2), m.group(3).strip()
-        balance = rhs.count("[") - rhs.count("]")
+        balance = _gn_delim_delta(rhs)
         while (balance > 0 or rhs.rstrip().endswith("+")) and i + 1 < len(lines):
             i += 1
             nxt = re.sub(r"#.*$", "", lines[i]).strip()
             rhs += " " + nxt
-            balance += nxt.count("[") - nxt.count("]")
+            balance += _gn_delim_delta(nxt)
+        # Ignore `rebase_path(...)` calls, GN `${...}` / `$var` interpolations,
+        # and unresolved identifiers (plus directly `+`-concatenated string
+        # affixes such as `"--flag=" + rebase_path(...)` or `"--out=" +
+        # "${target_gen_dir}/out"`) so dynamic GN paths (e.g. legacy `host_test`
+        # wrapper scripts) are not treated as static literal values.
+        clean_rhs = _strip_gn_dynamic_exprs(rhs, top_list_vars)
         vals = []
         if top_list_vars:
-            unquoted_rhs = re.sub(r'"[^"]*"', " ", rhs)
-            for ident in re.findall(r"\b([A-Za-z_]\w*)\b", unquoted_rhs):
+            unquoted_rhs = re.sub(_GN_STR_LIT_RE_SRC, " ", clean_rhs)
+            for ident in _GN_IDENT_RE.findall(unquoted_rhs):
                 if ident in top_list_vars:
                     vals.extend(top_list_vars[ident])
-        vals.extend(re.findall(r'"([^"]+)"', rhs))
+        for raw_v in _GN_STR_CAPTURE_RE.findall(clean_rhs):
+            if raw_v:
+                vals.append(_GN_UNESCAPE_RE.sub(r"\1", raw_v))
         # Preserve unquoted GN config variable references such as `_concurrent_jobs.configs`.
         if not vals and attr_name == "configs":
             tok = rhs.strip()
@@ -1385,7 +2329,18 @@ def check_testonly_breaks_non_testonly_bazel_rdeps(
 # $PLANTER_CHANGE_BASE is preserved on the generated GN target (via `crate_name` on
 # `rustc_test` or `binary_name` on `rustc_binary` in BUILD.bazel).
 def check_custom_output_or_crate_name_dropped(
-    pkg, gn_rel, bazel_rel, name, tmpl, bt_rule, bt_line, gn_top, cur, cur_top, bt_name=None
+    pkg,
+    gn_rel,
+    bazel_rel,
+    name,
+    tmpl,
+    bt_rule,
+    bt_line,
+    gn_top,
+    cur,
+    cur_top,
+    bt_name=None,
+    cur_name=None,
 ):
     if not cur or cur_top is None:
         return None
@@ -1412,6 +2367,20 @@ def check_custom_output_or_crate_name_dropped(
             + cur_top.get("crate_name", [])
         )
         if any(v.replace("-", "_") == expected.replace("-", "_") for v in cur_vals):
+            return None
+        # When a Rust test or binary is renamed in Bazel/GN to match its prior output_name,
+        # the migrated GN target name already supplies that output_name by default.
+        if (
+            not cur_vals
+            and cur_name
+            and (
+                (
+                    tmpl == "rustc_test"
+                    and cur_name.replace("-", "_") == expected.replace("-", "_")
+                )
+                or (tmpl == "rustc_binary" and cur_name == expected)
+            )
+        ):
             return None
         exp_crate = expected.replace("-", "_")
         # rules_rust names a binary's executable from binary_name, not crate_name, so crate_name
@@ -1448,6 +2417,10 @@ def check_custom_output_or_crate_name_dropped(
             return None
         cur_vals = cur_top.get("crate_name", []) + cur_top.get("name", [])
         if any(v.replace("-", "_") == expected for v in cur_vals):
+            return None
+        # When a GN library like `rustc_library("lib") { crate_name = "foo" }` is folded
+        # into `rustc_library(name = "foo")`, the migrated GN target name supplies `foo`.
+        if not cur_vals and cur_name and cur_name.replace("-", "_") == expected:
             return None
         return {
             "source": "gn_attr_parity",
@@ -2019,6 +2992,368 @@ def collect_dep_exported_headers(b_pkg, kws, top_vars, src_prefixes):
     return exported_hdrs, has_dep_glob
 
 
+# Collect unconditional string literals from a Starlark AST node (ignoring select()).
+def _collect_unconditional_cc_strings(node, top_vars, _seen=None):
+    if node is None:
+        return []
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out = []
+        for elem in node.elts:
+            out.extend(_collect_unconditional_cc_strings(elem, top_vars, _seen))
+        return out
+    if isinstance(node, (list, tuple)):
+        out = []
+        for elem in node:
+            out.extend(_collect_unconditional_cc_strings(elem, top_vars, _seen))
+        return out
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _collect_unconditional_cc_strings(
+            node.left, top_vars, _seen
+        ) + _collect_unconditional_cc_strings(node.right, top_vars, _seen)
+    if (
+        isinstance(node, ast.Name)
+        and isinstance(top_vars, dict)
+        and node.id in top_vars
+    ):
+        seen = set() if _seen is None else set(_seen)
+        if node.id in seen:
+            return []
+        seen.add(node.id)
+        return _collect_unconditional_cc_strings(top_vars[node.id], top_vars, seen)
+    return []
+
+
+# Parse a C/C++ macro definition entry ("NAME" or "NAME=VALUE") into (name, int_or_None).
+def _parse_cc_macro_def(raw_entry):
+    s = (raw_entry or "").strip()
+    if s.startswith("-D"):
+        s = s[2:].strip()
+    m = re.match(r"^([A-Za-z_]\w*)(?:=(.*))?$", s)
+    if not m:
+        return None, None
+    name = m.group(1)
+    raw_val = m.group(2)
+    if raw_val is None:
+        return name, 1
+    v_str = raw_val.strip()
+    if re.fullmatch(r"[+-]?(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*", v_str):
+        num_str = re.sub(r"[uUlL]+$", "", v_str)
+        try:
+            return name, int(num_str, 0)
+        except ValueError:
+            return name, None
+    return name, None
+
+
+# Extract macros unconditionally defined by a C/C++ target (`defines`, `local_defines`,
+# and `-D` entries in `copts`), excluding any macro undef'd via `-U` in `copts`.
+def _extract_unconditional_cc_defines(kws, top_vars):
+    defined = {}
+    for attr in ("defines", "local_defines"):
+        for entry in _collect_unconditional_cc_strings(kws.get(attr), top_vars):
+            mname, mval = _parse_cc_macro_def(entry)
+            if mname:
+                defined[mname] = mval
+    copt_strs = _collect_unconditional_cc_strings(kws.get("copts"), top_vars)
+    i = 0
+    while i < len(copt_strs):
+        flag = copt_strs[i].strip()
+        if flag == "-D" and i + 1 < len(copt_strs):
+            mname, mval = _parse_cc_macro_def(copt_strs[i + 1])
+            if mname:
+                defined[mname] = mval
+            i += 2
+            continue
+        if flag.startswith("-D") and len(flag) > 2:
+            mname, mval = _parse_cc_macro_def(flag[2:])
+            if mname:
+                defined[mname] = mval
+        i += 1
+    # Drop any macro that appears in `-U<MACRO>` anywhere inside `copts`.
+    copts_node = kws.get("copts")
+    if isinstance(copts_node, ast.AST):
+        all_copt_strs = [
+            n.value
+            for n in ast.walk(copts_node)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+    elif isinstance(copts_node, (list, tuple)):
+        all_copt_strs = [x for x in copts_node if isinstance(x, str)]
+    else:
+        all_copt_strs = []
+    for idx, flag in enumerate(all_copt_strs):
+        f_s = flag.strip()
+        if f_s == "-U" and idx + 1 < len(all_copt_strs):
+            defined.pop(all_copt_strs[idx + 1].strip(), None)
+        elif f_s.startswith("-U") and len(f_s) > 2:
+            defined.pop(f_s[2:].strip(), None)
+    return defined
+
+
+_CC_COMMENT_OR_STR_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*[\s\S]*?\*/|//[^\n]*'
+)
+_PP_TOKEN_RE = re.compile(
+    r"\s*(?:(\|\||&&|==|!=|<=|>=|[!()<>+-])|"
+    r"(0[xX][0-9a-fA-F]+[uUlL]*|\d+[uUlL]*)|"
+    r"([A-Za-z_]\w*)|(\S))"
+)
+
+
+# Strip C/C++ comments while preserving quoted literals and line structure.
+def _strip_cc_comments(text):
+    def _repl(m):
+        s = m.group(0)
+        if s[0] in ("'", '"'):
+            return s
+        if s.startswith("/*"):
+            return ("\n" * s.count("\n")) + " "
+        return ""
+
+    return _CC_COMMENT_OR_STR_RE.sub(_repl, text)
+
+
+# Evaluate a C preprocessor `#if`/`#elif` expression using three-valued logic
+# (`True`, `False`, or `None` when unknown). Macros absent from `active_defines`
+# evaluate to `None` so compiler/CPU/dep guards stay live and checked.
+def _eval_pp_expr(expr, active_defines):
+    tokens = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        m = _PP_TOKEN_RE.match(expr, pos)
+        if not m:
+            break
+        pos = m.end()
+        if m.group(4):
+            return None
+        if m.group(1):
+            tokens.append(("op", m.group(1)))
+        elif m.group(2):
+            tokens.append(("int", int(re.sub(r"[uUlL]+$", "", m.group(2)), 0)))
+        elif m.group(3):
+            tokens.append(("id", m.group(3)))
+    if not tokens:
+        return None
+    idx = [0]
+
+    def _peek():
+        return tokens[idx[0]] if idx[0] < len(tokens) else (None, None)
+
+    def _consume():
+        tok = tokens[idx[0]]
+        idx[0] += 1
+        return tok
+
+    def _to_bool(val):
+        return None if val is None else bool(val)
+
+    def _parse_unary():
+        kind, val = _peek()
+        if kind == "op" and val == "!":
+            _consume()
+            sub = _parse_unary()
+            return None if sub is None else (not bool(sub))
+        if kind == "op" and val in ("+", "-"):
+            _consume()
+            sub = _parse_unary()
+            if sub is None:
+                return None
+            iv = int(sub)
+            return iv if val == "+" else -iv
+        if kind == "id" and val == "defined":
+            _consume()
+            nk, nv = _peek()
+            if nk == "op" and nv == "(":
+                _consume()
+                ik, iv = _peek()
+                if ik != "id":
+                    return None
+                _consume()
+                ck, cv = _peek()
+                if ck != "op" or cv != ")":
+                    return None
+                _consume()
+                return True if iv in active_defines else None
+            if nk == "id":
+                _consume()
+                return True if nv in active_defines else None
+            return None
+        if kind == "op" and val == "(":
+            _consume()
+            inner = _parse_or()
+            ck, cv = _peek()
+            if ck != "op" or cv != ")":
+                return None
+            _consume()
+            return inner
+        if kind == "int":
+            _consume()
+            return val
+        if kind == "id":
+            _consume()
+            return active_defines.get(val, None)
+        return None
+
+    def _parse_cmp():
+        left = _parse_unary()
+        kind, op = _peek()
+        if kind == "op" and op in ("==", "!=", "<", "<=", ">", ">="):
+            _consume()
+            right = _parse_unary()
+            if left is None or right is None:
+                return None
+            lv, rv = int(left), int(right)
+            if op == "==":
+                return lv == rv
+            if op == "!=":
+                return lv != rv
+            if op == "<":
+                return lv < rv
+            if op == "<=":
+                return lv <= rv
+            if op == ">":
+                return lv > rv
+            return lv >= rv
+        return left
+
+    def _parse_and():
+        vals = [_parse_cmp()]
+        while _peek() == ("op", "&&"):
+            _consume()
+            vals.append(_parse_cmp())
+        if len(vals) == 1:
+            return vals[0]
+        bvals = [_to_bool(v) for v in vals]
+        if any(v is False for v in bvals):
+            return False
+        if all(v is True for v in bvals):
+            return True
+        return None
+
+    def _parse_or():
+        vals = [_parse_and()]
+        while _peek() == ("op", "||"):
+            _consume()
+            vals.append(_parse_and())
+        if len(vals) == 1:
+            return vals[0]
+        bvals = [_to_bool(v) for v in vals]
+        if any(v is True for v in bvals):
+            return True
+        if all(v is False for v in bvals):
+            return False
+        return None
+
+    res = _parse_or()
+    if idx[0] != len(tokens):
+        return None
+    return _to_bool(res)
+
+
+# Return the subset of `content` outside preprocessor branches provably false
+# under `target_defines` (e.g. `#if !defined(FOO)` when `defines = ["FOO=1"]`).
+def _extract_live_cc_lines(content, target_defines):
+    stripped = _strip_cc_comments(content)
+    logical_lines = []
+    buf = ""
+    for raw_line in stripped.splitlines():
+        if raw_line.endswith("\\"):
+            buf += raw_line[:-1]
+        else:
+            logical_lines.append(buf + raw_line)
+            buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    active_defines = dict(target_defines)
+    # Stack frames: [parent_dead, any_taken, any_unknown, cur_state]
+    stack = []
+    live_lines = []
+    dir_re = re.compile(
+        r"^\s*#\s*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif|undef|define)\b(.*)$"
+    )
+    ident_re = re.compile(r"^\s*([A-Za-z_]\w*)")
+
+    for line in logical_lines:
+        is_dead = bool(stack) and stack[-1][3] is False
+        dm = dir_re.match(line)
+        if dm:
+            directive, rest = dm.group(1), dm.group(2)
+            if directive in ("if", "ifdef", "ifndef"):
+                if is_dead:
+                    stack.append([True, True, False, False])
+                else:
+                    if directive == "if":
+                        val = _eval_pp_expr(rest, active_defines)
+                    else:
+                        im = ident_re.match(rest)
+                        mname = im.group(1) if im else ""
+                        if not mname:
+                            val = None
+                        elif directive == "ifdef":
+                            val = True if mname in active_defines else None
+                        else:
+                            val = False if mname in active_defines else None
+                    stack.append([False, val is True, val is None, val])
+                continue
+            if directive in ("elif", "elifdef", "elifndef"):
+                if stack:
+                    p_dead, any_taken, any_unknown, _ = stack[-1]
+                    if p_dead or any_taken:
+                        stack[-1] = [p_dead, True, any_unknown, False]
+                    else:
+                        if directive == "elif":
+                            val = _eval_pp_expr(rest, active_defines)
+                        else:
+                            im = ident_re.match(rest)
+                            mname = im.group(1) if im else ""
+                            if not mname:
+                                val = None
+                            elif directive == "elifdef":
+                                val = True if mname in active_defines else None
+                            else:
+                                val = False if mname in active_defines else None
+                        if val is False:
+                            stack[-1] = [False, False, any_unknown, False]
+                        elif val is True:
+                            stack[-1] = [
+                                False,
+                                True,
+                                any_unknown,
+                                None if any_unknown else True,
+                            ]
+                        else:
+                            stack[-1] = [False, False, True, None]
+                continue
+            if directive == "else":
+                if stack:
+                    p_dead, any_taken, any_unknown, _ = stack[-1]
+                    if p_dead or any_taken:
+                        stack[-1] = [p_dead, True, any_unknown, False]
+                    elif not any_unknown:
+                        stack[-1] = [False, True, False, True]
+                    else:
+                        stack[-1] = [False, False, True, None]
+                continue
+            if directive == "endif":
+                if stack:
+                    stack.pop()
+                continue
+            if directive in ("undef", "define") and not is_dead:
+                im = ident_re.match(rest)
+                if im:
+                    active_defines.pop(im.group(1), None)
+                continue
+        if not is_dead:
+            live_lines.append(line)
+    return "\n".join(live_lines)
+
+
 def check_undeclared_cc_local_headers(pkg):
     out = []
     candidate_pkgs = [pkg]
@@ -2075,6 +3410,7 @@ def check_undeclared_cc_local_headers(pkg):
             )
             if has_dep_glob:
                 continue
+            target_defines = _extract_unconditional_cc_defines(kws, top_vars)
             reported = set()
             for f_rel, src_prefix in sorted(declared.items()):
                 if not f_rel.endswith(CC_SRC_EXTS):
@@ -2086,8 +3422,9 @@ def check_undeclared_cc_local_headers(pkg):
                     content = open(f_abs, encoding="utf-8", errors="replace").read()
                 except OSError:
                     continue
+                live_content = _extract_live_cc_lines(content, target_defines)
                 f_dir = os.path.dirname(f_rel)
-                for inc_m in QUOTED_INCLUDE_RE.finditer(content):
+                for inc_m in QUOTED_INCLUDE_RE.finditer(live_content):
                     inc = inc_m.group(1).strip()
                     cand_rel = os.path.normpath(os.path.join(f_dir, inc)).strip("/")
                     if os.path.dirname(cand_rel) != f_dir:
@@ -2199,24 +3536,31 @@ def ast_str_list(node):
 
 
 BAZEL_TEST_RULES = (
-    "rustc_test",
-    "rust_test",
-    "host_rustc_test",
-    "wrap_host_rust_test",
-    "fx_bootfs_test",
-    "fx_test",
-    "fx_unittest_package",
-    "fx_unittest_component",
-    "fx_test_component",
-    "cc_test",
-    "fx_cc_test_binary",
-    "host_cc_test",
-    "host_py_test",
-    "host_go_test",
-    "host_test",
-    "driver_bind_bytecode_test",
-    "go_test",
-    "golden_test",
+    tuple(sorted(pcl.BAZEL_TEST_RULES - {"host_test_data_files"}))
+    if pcl is not None
+    else (
+        "rustc_test",
+        "rust_test",
+        "host_rustc_test",
+        "wrap_host_rust_test",
+        "fx_bootfs_test",
+        "fx_test",
+        "fx_unittest_package",
+        "fx_unittest_component",
+        "fx_test_component",
+        "cc_test",
+        "fx_cc_test_binary",
+        "host_cc_test",
+        "host_py_test",
+        "host_go_test",
+        "host_test",
+        "driver_bind_bytecode_test",
+        "emulator_go_test",
+        "ffx_e2e_test",
+        "go_test",
+        "golden_test",
+        "python_mobly_test",
+    )
 )
 
 
@@ -2353,10 +3697,18 @@ def check_test_args_parity(
         has_skip = _bazel_call_has_skip(bt_val, bazel_lines)
         if brule == "rustc_test":
             bazel_rustc_test_skips[bname] = has_skip
-        b_args = (
-            eval_starlark(bkws.get("test_args"), top_vars)
-            + eval_starlark(bkws.get("args"), top_vars)
-        )
+        # `host_test` runs `ctx.expand_make_variables` on `test_args`
+        # (//build/bazel/rules/host_tests/host_test_impl.bzl), and Bazel's
+        # built-in `args` attribute also expands Make variables, so literal `$`
+        # must be written as `$$` in BUILD.bazel. Normalize `$$` -> `$` before
+        # comparing against GN `args` (which already unescapes `\$`).
+        b_args = [
+            a.replace("$$", "$")
+            for a in (
+                eval_starlark(bkws.get("test_args"), top_vars)
+                + eval_starlark(bkws.get("args"), top_vars)
+            )
+        ]
         wrapped_bins = [
             s.split(":")[-1].strip()
             for s in (
@@ -2556,7 +3908,7 @@ def parse_bazel_package_targets(bazel_path, bazel_rel):
 # allowing `if (is_host)` / `else` toolchain guards required by `bazel_host_tool()` or
 # `bazel_ffx_tool()` (whose underlying `bazel_host_tool` template in
 # //build/bazel/bazel_host_tool.gni asserts `is_host`) and companion forwarding groups.
-def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
+def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after, before_bz=None):
     if not before or not after:
         return []
     above_after = after.split("## BAZEL2GN SENTINEL", 1)[0]
@@ -2565,7 +3917,9 @@ def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
     bht_pat = r'\b(?:bazel_host_tool|bazel_py_host_tool|bazel_ffx_tool)\(\s*"([^"$]+)"\s*\)'
     bht_names_after = set(re.findall(bht_pat, above_code))
     if not bht_names_after:
-        return check_unrequested_gn_conditions(gn_rel, pkg, before, after)
+        return check_unrequested_gn_conditions(
+            gn_rel, pkg, before, after, before_bz=before_bz
+        )
     bht_names_before = set(re.findall(bht_pat, before_code))
     new_bht_names = bht_names_after - bht_names_before
     after_above_targets = targets(above_after)
@@ -2597,21 +3951,28 @@ def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
                 and old_info["tmpl"] in HOST_BIN_GN_TEMPLATES
             )
         )
-        old_conds = _expand_platform_conds(
-            old_info["enclosing"] + old_info["inner"]
-        )
-        for cond, cond_line in new_info["enclosing"] + new_info["inner"]:
-            if cond in old_conds or _normalize_platform_cond(cond) in old_conds:
-                continue
-            if is_bazel_test_suite_inner_guard(
-                pkg, new_info, cond, cond_line, above_after
-            ):
-                continue
-            if is_migrated_host_tool and cond in HOST_TOOLCHAIN_GN_CONDS:
-                continue
-            grouped.setdefault((cond, cond_line), []).append(
-                f'`{new_info["tmpl"]}("{tname}")`'
-            )
+        for new_tmpl, t_info in (
+            new_info["by_tmpl"].items()
+            if new_info.get("by_tmpl")
+            else [(new_info["tmpl"], new_info)]
+        ):
+            old_conds = _old_target_conds(old_info, new_tmpl)
+            for cond, cond_line in t_info["enclosing"] + t_info["inner"]:
+                if cond in old_conds or _normalize_platform_cond(cond) in old_conds:
+                    continue
+                if is_bazel_test_suite_inner_guard(
+                    pkg, new_info, cond, cond_line, above_after
+                ):
+                    continue
+                if is_bazel_package_default_toolchain_guard(
+                    tname, new_info, cond, cond_line, above_after
+                ):
+                    continue
+                if is_migrated_host_tool and cond in HOST_TOOLCHAIN_GN_CONDS:
+                    continue
+                grouped.setdefault((cond, cond_line), []).append(
+                    f'`{new_tmpl}("{tname}")`'
+                )
     out_findings = []
     for (cond, cond_line), target_descs in sorted(
         grouped.items(), key=lambda x: x[0][1]
@@ -2630,10 +3991,8 @@ def check_gn_conditions_with_host_tools(gn_rel, pkg, before, after):
                 "toolchain conditions to retained GN targets or `group(\"tests\")` "
                 "alters GN target availability across toolchains."
             ),
-            (
-                f"Remove the newly added `if ({cond})` wrapper on line {cond_line} "
-                f"of {gn_rel} so {joined} keeps its original unconditional "
-                "definition from the change base."
+            _format_unrequested_gn_condition_remediation(
+                cond, cond_line, gn_rel, joined, target_descs
             ),
         )
     return out_findings
@@ -2834,15 +4193,15 @@ def _resolve_linux_resource_src_target(body, pkg):
     return None
 
 
-# Resolve a same-package inner binary target wrapped by `linux_resource(src = ...)`
-# or `fx_packaged_binary(binary = ...)`.
+# Resolve a same-package inner binary target wrapped by `linux_resource(src = ...)`,
+# `fx_packaged_binary(binary = ...)`, or `host_test(binary = ...)`.
 def _resolve_bazel_wrapped_target(bt, pkg, bazel_targets, top_vars):
     if not bt or not bazel_targets:
         return None, None
     bt_rule, _, _, bt_kws = bt
     if bt_rule == "linux_resource":
         ref_attr = "src"
-    elif bt_rule == "fx_packaged_binary":
+    elif bt_rule in ("fx_packaged_binary", "host_test"):
         ref_attr = "binary"
     else:
         return None, None
@@ -2945,6 +4304,7 @@ findings = []
 for pkg in sorted(d for d in dirs if d):
     findings.extend(check_undeclared_cc_local_headers(pkg))
     gn_rel = f"{pkg}/BUILD.gn"
+    pkg_base = change_base
     before = git_show(change_base, gn_rel)
     now_path = os.path.join(workdir, gn_rel)
     after = open(now_path, encoding="utf-8").read() if os.path.isfile(now_path) else None
@@ -2959,6 +4319,7 @@ for pkg in sorted(d for d in dirs if d):
             )
         ):
             before = prev_gn
+            pkg_base = "HEAD~1"
     if not before:
         continue
     new_targets = targets(after)
@@ -2966,10 +4327,28 @@ for pkg in sorted(d for d in dirs if d):
     before_top_lists = parse_gn_top_list_vars(before)
     bazel_rel = f"{pkg}/BUILD.bazel"
     bazel_path = os.path.join(workdir, bazel_rel)
+    before_bazel_src = git(["show", f"{pkg_base}:{bazel_rel}"])
+    if (
+        before_bazel_src is not None
+        and os.path.isfile(bazel_path)
+        and head_subj.startswith(MIGRATION_SUBJECT_PREFIXES)
+    ):
+        try:
+            cur_bz_src = open(bazel_path, encoding="utf-8").read()
+        except OSError:
+            cur_bz_src = None
+        if before_bazel_src == cur_bz_src:
+            prev_bz = git(["show", f"HEAD~1:{bazel_rel}"])
+            if prev_bz is not None and prev_bz != cur_bz_src:
+                before_bazel_src = prev_bz
     bazel_tree, bazel_lines, top_vars, bazel_targets, has_bazel_test_rule = (
         parse_bazel_package_targets(bazel_path, bazel_rel)
     )
-    findings.extend(check_gn_conditions_with_host_tools(gn_rel, pkg, before, after))
+    findings.extend(
+        check_gn_conditions_with_host_tools(
+            gn_rel, pkg, before, after, before_bz=before_bazel_src
+        )
+    )
     findings.extend(check_redundant_gn_host_tool_testonly_false(gn_rel, before, after))
     for name, (tmpl, line, body) in sorted(before_targets.items()):
         if tmpl == "config":
@@ -3197,8 +4576,10 @@ for pkg in sorted(d for d in dirs if d):
                     not cur_by_name or (cur_by_name[0] != tmpl and cur_by_bt[0] == tmpl)
                 ):
                     cur = cur_by_bt
+                    cur_name = bt_name
                 else:
                     cur = cur_by_name or cur_by_bt
+                    cur_name = name if cur_by_name else bt_name
                 cur_top = parse_gn_top_attrs(cur[2], after_top_lists) if cur else None
                 dropped_name = check_custom_output_or_crate_name_dropped(
                     pkg,
@@ -3212,6 +4593,7 @@ for pkg in sorted(d for d in dirs if d):
                     cur,
                     cur_top,
                     bt_name=bt_name,
+                    cur_name=cur_name,
                 )
                 if dropped_name:
                     findings.append(dropped_name)

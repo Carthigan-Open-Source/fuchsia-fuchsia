@@ -6,8 +6,8 @@
 
 use super::current::current_get;
 use super::{
-    ContextSwitchFn, MigrateFn, OwnedWaitQueueList, THREAD_SIGNAL_KILL, Thread,
-    ThreadListLockClass, get_arch, migrate_list, scheduler_state,
+    ContextSwitchFn, MigrateFn, OwnedWaitQueueList, THREAD_FLAG_HAS_MIGRATE_FN, THREAD_SIGNAL_KILL,
+    Thread, ThreadListLockClass, migrate_list, scheduler_state,
 };
 use crate::kconcurrent::{
     CallsiteInfo as CltTag, ChainLock, ChainLockProof, IrqSave, SingleChainLockGuard,
@@ -20,7 +20,6 @@ use crate::kernel::wait_queue::ThreadState;
 use crate::ksync_kernel::NoIrqSavePolicy;
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use crate::vm::vm_aspace::VmAspace;
-use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
@@ -45,7 +44,7 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// under the thread's lock.
     #[inline]
     fn scheduler_state_ptr(&self) -> *mut scheduler::SchedulerState {
-        self.owner().scheduler_state.get().cast::<scheduler::SchedulerState>()
+        self.owner().scheduler_state.get()
     }
 
     /// Raw place of the `state` member of this thread's [`scheduler::SchedulerState`].
@@ -87,8 +86,8 @@ impl<'p> ChainLockProof<'p, Thread> {
         // `Relaxed` is enough: other threads read `aspace` only while holding the thread lock,
         // which `self` proves is held, and this thread reads it only after it starts running, which
         // takes that lock again.
-        let old_aspace = self.owner().aspace.load(Ordering::Relaxed).cast::<VmAspace>();
-        self.owner().aspace.store(aspace.as_ptr().cast::<c_void>(), Ordering::Relaxed);
+        let old_aspace = self.owner().aspace.load(Ordering::Relaxed);
+        self.owner().aspace.store(aspace.as_ptr(), Ordering::Relaxed);
         NonNull::new(old_aspace)
     }
 
@@ -133,29 +132,24 @@ impl<'p> ChainLockProof<'p, Thread> {
     #[inline]
     pub(crate) fn base_profile(&self) -> &scheduler::BaseProfile {
         let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held, which guards `base_profile`, and
-        // `&(*p).base_profile` projects only the field place without forming a reference to the
-        // whole `scheduler::SchedulerState`.
-        unsafe { &(*p).base_profile }
+        // SAFETY: `self` proves `self.owner().lock()` is held, excluding writers of `profile`.
+        unsafe { scheduler::SchedulerState::profile_ref(p) }.base_profile()
     }
 
     /// Returns this thread's inherited profile values.
     #[inline]
     pub(crate) fn inherited_profile_values(&self) -> &scheduler::InheritedProfileValues {
         let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held, which guards
-        // `inherited_profile_values`, and `&(*p).inherited_profile_values` projects only that
-        // field.
-        unsafe { &(*p).inherited_profile_values }
+        // SAFETY: As in `base_profile`.
+        unsafe { scheduler::SchedulerState::profile_ref(p) }.inherited_profile_values()
     }
 
     /// Returns this thread's effective profile.
     #[inline]
     pub(crate) fn effective_profile(&self) -> &scheduler::EffectiveProfile {
         let p = self.scheduler_state_ptr();
-        // SAFETY: `self` proves `self.owner().lock()` is held, which guards `effective_profile`,
-        // and `&(*p).effective_profile` projects only that field.
-        unsafe { &(*p).effective_profile }
+        // SAFETY: As in `base_profile`.
+        unsafe { scheduler::SchedulerState::profile_ref(p) }.effective_profile()
     }
 
     /// Returns this thread's dynamic scheduling parameters, as
@@ -283,7 +277,7 @@ impl<'p> ChainLockProof<'p, Thread> {
         // `Acquire` pairs with the `Release` store in `switch_aspace_raw`, which is made without
         // the thread lock; the store made under the lock (`Self::switch_aspace`) is ordered by
         // the lock.
-        let cur_aspace = self.owner().aspace.load(Ordering::Acquire).cast::<VmAspace>();
+        let cur_aspace = self.owner().aspace.load(Ordering::Acquire);
         if cur_aspace.is_null() || self.state() == ThreadStateKind::Death {
             return None;
         }
@@ -418,10 +412,10 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// - Interrupts must be disabled (`ints_disabled()`).
     /// - `current` must equal `self.owner()` and point to the currently executing user thread
     ///   (`current_get()`, `!user_thread().is_null()`) with initialized architectural user-state
-    ///   storage, original mutable provenance for `arch_restore_user_state`, and
-    ///   `self.user_state_saved() == true` from a prior [`Self::save_user_state_locked`] call.
+    ///   storage and `self.user_state_saved() == true` from a prior
+    ///   [`Self::save_user_state_locked`] call.
     #[inline]
-    pub(super) unsafe fn restore_user_state_locked(&mut self, current: *mut Thread) {
+    pub(super) unsafe fn restore_user_state_locked(&mut self, current: *const Thread) {
         debug_assert!(core::ptr::eq(self.owner(), current));
         debug_assert!(core::ptr::eq(current, current_get()));
         debug_assert!(!self.owner().user_thread().is_null());
@@ -467,8 +461,7 @@ impl<'p> ChainLockProof<'p, Thread> {
     /// Returns whether this thread has a migration callback registered (`Thread::has_migrate_fn`).
     #[inline]
     pub fn has_migrate_fn(&self) -> bool {
-        // SAFETY: `self` proves `owner().lock()` is held, and that lock guards `migrate_fn`.
-        unsafe { self.owner().migrate_fn.get(self.token()) }.as_option().is_some()
+        (self.owner().flags.load() & THREAD_FLAG_HAS_MIGRATE_FN) != 0
     }
 
     /// Returns the migration callback registered for this thread mutably.
@@ -477,7 +470,7 @@ impl<'p> ChainLockProof<'p, Thread> {
         let (thread, token) = self.split_mut();
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards `migrate_fn`; the
         // unique borrow of `self` ensures no other reference is live.
-        unsafe { thread.migrate_fn.get_mut(token) }.as_option_mut()
+        unsafe { thread.migrate_fn.get_mut(token) }
     }
 
     /// Returns the context-switch callback registered for this thread mutably.
@@ -486,7 +479,7 @@ impl<'p> ChainLockProof<'p, Thread> {
         let (thread, token) = self.split_mut();
         // SAFETY: `self` proves `owner().lock()` is held, and that lock guards
         // `context_switch_fn`; the unique borrow of `self` ensures no other reference is live.
-        unsafe { thread.context_switch_fn.get_mut(token) }.as_option_mut()
+        unsafe { thread.context_switch_fn.get_mut(token) }
     }
 
     /// Sets or clears the migration callback for this thread while holding
@@ -536,6 +529,12 @@ impl<'p> ChainLockProof<'p, Thread> {
         }
 
         let old = core::mem::replace(self.migrate_fn_mut(), migrate_fn);
+        debug_assert_eq!(old.is_some(), had_migrate_fn);
+        if has_new_migrate_fn {
+            self.owner().flags.fetch_or(THREAD_FLAG_HAS_MIGRATE_FN);
+        } else {
+            self.owner().flags.fetch_and(!THREAD_FLAG_HAS_MIGRATE_FN);
+        }
 
         // Clear stale state when (un) setting the migrate fn.
         //
@@ -581,8 +580,8 @@ pub struct ThreadLockTarget {
     tag: CltTag,
 }
 
-/// A thread's lock, held with interrupts disabled until the guard is dropped: the
-/// `SingleChainLockGuard{IrqSaveOption, thread->get_lock(), tag}` that a C++ scope would hold.
+/// A thread's lock, held with interrupts disabled until the guard is dropped, backed by a
+/// `SingleChainLockGuard` using [`IrqSave`].
 ///
 /// Acquire via [`thread_lock_guard!`], which declares the hidden stack slot and guard together in
 /// the caller's lexical scope so the slot cannot be overwritten or outlived and the guard cannot
@@ -655,13 +654,6 @@ impl<'slot> ThreadLockGuard<'slot> {
     #[inline]
     pub fn thread(&self) -> *mut Thread {
         self.thread.as_ptr()
-    }
-
-    /// Returns a pointer to the architecture-specific state (`arch_thread`) of the locked thread.
-    #[inline]
-    pub fn arch(&self) -> *mut c_void {
-        // SAFETY: `ThreadLockGuard::target`'s caller guarantees the thread is a live `Thread`.
-        unsafe { get_arch(self.thread()) }
     }
 
     /// Checks whether user state is saved for the locked thread, like C++

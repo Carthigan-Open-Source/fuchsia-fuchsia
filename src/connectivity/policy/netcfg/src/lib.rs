@@ -832,7 +832,14 @@ fn start_dhcpv6_client(
              preferred_lifetime_info: _,
              assignment_state,
          }| {
-            assert_eq!(assignment_state, fnet_interfaces::AddressAssignmentState::Assigned);
+            assert!(
+                matches!(
+                    assignment_state,
+                    fnet_interfaces::AddressAssignmentState::Assigned
+                        | fnet_interfaces::AddressAssignmentState::Optimistic
+                ),
+                "unexpected assignment state: {assignment_state:?}"
+            );
             match addr {
                 fnet::IpAddress::Ipv6(address) => {
                     if address.is_unicast_link_local() {
@@ -1015,13 +1022,19 @@ impl<'a> NetCfg<'a> {
     async fn new(
         interface_metrics: InterfaceMetrics,
         enable_dhcpv6: bool,
-        forwarded_device_classes: ForwardedDeviceClasses,
+        mut forwarded_device_classes: ForwardedDeviceClasses,
         allowed_upstream_device_classes: &'a HashSet<DeviceClass>,
         interface_naming_policy: Vec<interface::NamingRule>,
         interface_provisioning_policy: Vec<interface::ProvisioningRule>,
         enable_socket_proxy: bool,
         inspector: fuchsia_inspect::Inspector,
     ) -> Result<NetCfg<'a>, anyhow::Error> {
+        if forwarded_device_classes.ipv6.remove(&DeviceClass::WlanAp) {
+            error!(
+                "ignoring wlan_ap in forwarded_device_classes.ipv6 because IPv6 is disabled on WLAN AP interfaces"
+            );
+        }
+
         let svc_dir = clone_namespace_svc().context("error cloning svc directory handle")?;
         let lookup_admin = svc_connect::<fnet_name::LookupAdminMarker>(&svc_dir)
             .await
@@ -2341,9 +2354,13 @@ impl<'a> NetCfg<'a> {
                                      preferred_lifetime_info: _,
                                      assignment_state,
                                  }| {
-                                    assert_eq!(
-                                        assignment_state,
-                                        fnet_interfaces::AddressAssignmentState::Assigned
+                                    assert!(
+                                        matches!(
+                                            assignment_state,
+                                            fnet_interfaces::AddressAssignmentState::Assigned
+                                                | fnet_interfaces::AddressAssignmentState::Optimistic
+                                        ),
+                                        "unexpected assignment state: {assignment_state:?}"
                                     );
                                     addr == fnet::IpAddress::Ipv6(address)
                                 },
@@ -2888,6 +2905,9 @@ impl<'a> NetCfg<'a> {
                 ipv6: Some(fnet_interfaces_admin::Ipv6Configuration {
                     unicast_forwarding: Some(ipv6_forwarding),
                     multicast_forwarding: Some(ipv6_forwarding),
+                    // Disable IPv6 on WLAN AP interfaces; SoftAP (currently)
+                    // only serves IPv4.
+                    enabled: device_info.is_wlan_ap().then_some(false),
                     ..Default::default()
                 }),
                 ipv4: Some(fnet_interfaces_admin::Ipv4Configuration {

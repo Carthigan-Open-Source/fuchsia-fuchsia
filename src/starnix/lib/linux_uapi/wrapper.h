@@ -25,6 +25,7 @@
 #include <linux/auxvec.h>
 #include <linux/bpf.h>
 #include <linux/bpf_perf_event.h>
+#include <linux/btf.h>
 #include <linux/capability.h>
 #include <linux/close_range.h>
 #include <linux/dm-ioctl.h>
@@ -79,6 +80,7 @@
 #include <linux/posix_acl_xattr.h>
 #include <linux/prctl.h>
 #include <linux/ptrace.h>
+#include <linux/quota.h>
 #include <linux/random.h>
 #include <linux/reboot.h>
 #include <linux/resource.h>

@@ -458,7 +458,7 @@ func (c *stringInLogCheck) checkBytesForBotanistPhaseString(toCheck []byte, star
 			offset = idx + len(prefixBytes)
 			continue
 		}
-		// LINT.ThenChange(/tools/botanist/phase.go:canonical_phases)
+		// LINT.ThenChange(/tools/botanist/phase.go:canonical_phases, /tools/testing/tefmocheck/check-configs.yaml:canonical_phases)
 		// Advance past "[phase=<phaseName>] " to the start of the error message.
 		afterStart := idx + len(prefixBytes) + closeIdx + len(suffixBytes)
 		if !bytes.HasPrefix(toCheckBlock[afterStart:], afterBytes) {

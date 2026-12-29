@@ -9,7 +9,6 @@ from honeydew import errors
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.utils import common
-from mobly import signals
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -50,7 +49,7 @@ async def assert_devfs_presence(
         timeout: Timeout in seconds to wait for expected state.
 
     Raises:
-        TestFailure: If node fails to achieve expected state.
+        AssertionError: If node fails to achieve expected state.
     """
     _LOGGER.info("Asserting devfs node '%s' presence is %s...", path, expected)
     try:
@@ -66,6 +65,6 @@ async def assert_devfs_presence(
             expected,
         )
     except errors.HoneydewTimeoutError as err:
-        raise signals.TestFailure(
+        raise AssertionError(
             f"Devfs node '{path}' failed to reach expected presence state: {expected}"
         ) from err

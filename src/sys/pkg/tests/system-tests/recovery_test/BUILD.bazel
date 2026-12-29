@@ -45,6 +45,7 @@ go_test(
     visibility = ["//src/sys/pkg/tests/system-tests:__pkg__"],
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "system_tests_recovery.test_data",
     testonly = True,

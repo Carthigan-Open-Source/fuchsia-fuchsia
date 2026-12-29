@@ -12,9 +12,8 @@ import time
 import typing
 import unittest
 import unittest.mock as mock
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Callable
 
 import build_dir
 import package_server

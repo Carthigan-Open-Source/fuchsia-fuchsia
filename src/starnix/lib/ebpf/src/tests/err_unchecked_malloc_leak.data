@@ -6,4 +6,4 @@ call 103
 mov %r0, 0
 exit
 -- error
-some resources have not been released at exit time
+at PC 3: some resources have not been released at exit time

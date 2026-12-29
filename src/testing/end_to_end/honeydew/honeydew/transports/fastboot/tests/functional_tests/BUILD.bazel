@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+python_mobly_test(
+    name = "fastboot_test",
+    environments = [
+        # Note - Infra does not support putting the NUCs into Fastboot mode
+        "//build/testing/environments:vim3_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+    ],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_fastboot.py",
+    params = {
+        "expected_values": {},
+    },
+    # TODO(https://fxbug.dev/486840780): Delays caused by hardware errors in fastboot
+    # can cause this test to run for much longer than expected.
+    timeout_secs = 900,
+)
+
+python_mobly_test(
+    name = "fastboot_using_serial_test",
+    environments = [
+        # Note - Infra does not support putting the NUCs into Fastboot mode
+        "//build/testing/environments:vim3_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+    ],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_fastboot_using_serial.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (unbound-name on serial and power_switch) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    # TODO(https://fxbug.dev/486840780): Delays caused by hardware errors in fastboot
+    # can cause this test to run for much longer than expected.
+    timeout_secs = 600,
+)

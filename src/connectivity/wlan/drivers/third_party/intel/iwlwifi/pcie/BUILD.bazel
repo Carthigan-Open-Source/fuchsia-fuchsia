@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:license_intel"])
 
-cc_library(
+fx_cc_library(
     name = "pcie",
     srcs = [
         "ctxt-info.c",

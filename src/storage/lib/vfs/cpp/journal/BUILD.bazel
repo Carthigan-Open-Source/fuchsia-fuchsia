@@ -3,6 +3,21 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/fuzzing:cc_fuzzer.bzl", "cc_fuzzer")
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -67,7 +82,6 @@ fx_cc_library(
     ],
 )
 
-# TODO(https://fxbug.dev/570694755): Verify whether fuzz-utils should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "fuzz-utils",
     srcs = ["fuzzer_utils.cc"],
@@ -83,4 +97,127 @@ fx_cc_library(
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "journal-unit",
+    srcs = [
+        "background_executor_test.cc",
+        "data_streamer_test.cc",
+        "entry_view_test.cc",
+        "header_view_test.cc",
+        "journal_test.cc",
+        "replay_test.cc",
+        "replay_tree_test.cc",
+        "superblock_test.cc",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":journal",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/lib/block_client/cpp:fake_device",
+        "//src/storage/lib/block_client/cpp:interface",
+        "//src/storage/lib/block_protocol:block_fifo",
+        "//src/storage/lib/buffer",
+        "//src/storage/lib/operation",
+        "//src/storage/lib/vfs/cpp/transaction",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/cksum",
+        "//zircon/third_party/ulib/safemath",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "journal-unit_packaged",
+    testonly = True,
+    binary = ":journal-unit",
+    binary_name = "journal-unit",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "journal-unit-tests-manifest",
+    testonly = True,
+    component_name = "journal-unit-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/journal-unit-tests.cml",
+)
+
+fx_test_component(
+    name = "journal-unit-tests-component",
+    compiled_manifest = ":journal-unit-tests-manifest",
+    deps = [":journal-unit_packaged"],
+)
+
+fx_package(
+    name = "journal-unit-tests-pkg",
+    package_name = "journal-unit-tests",
+    testonly = True,
+    test_components = [":journal-unit-tests-component"],
+)
+
+fx_test(
+    name = "journal-unit-tests",
+    max_log_severity = "ERROR",
+    package = ":journal-unit-tests-pkg",
+)
+
+cc_fuzzer(
+    name = "journal-fuzzer",
+    srcs = ["journal_fuzztest.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":fuzz-utils"],
+)
+
+cc_fuzzer(
+    name = "journal-entry-fuzzer",
+    srcs = ["entry_parse_fuzztest.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":fuzz-utils"],
+)
+
+cc_fuzzer(
+    name = "journal-replay-fuzzer",
+    srcs = ["replay_fuzztest.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":fuzz-utils"],
+)
+
+fuzzer_component(
+    name = "journal-fuzzer-component",
+    manifest = "meta/journal-fuzzer.cml",
+    deps = [":journal-fuzzer"],
+)
+
+fuzzer_component(
+    name = "journal-entry-fuzzer-component",
+    manifest = "meta/journal-entry-fuzzer.cml",
+    deps = [":journal-entry-fuzzer"],
+)
+
+fuzzer_component(
+    name = "journal-replay-fuzzer-component",
+    manifest = "meta/journal-replay-fuzzer.cml",
+    deps = [":journal-replay-fuzzer"],
+)
+
+fuzzer_package(
+    name = "journal-fuzzers",
+    cpp_fuzzer_components = [
+        ":journal-fuzzer-component",
+        ":journal-entry-fuzzer-component",
+        ":journal-replay-fuzzer-component",
+    ],
 )

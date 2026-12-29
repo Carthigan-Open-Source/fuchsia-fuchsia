@@ -5,7 +5,7 @@
 use argh::{ArgsInfo, FromArgs};
 use ffx_config::EnvironmentContext;
 use ffx_core::ffx_command;
-use ffx_flash_manifest::{Command, ManifestParams, OemFile};
+use ffx_fastboot_plan::OemFile;
 use std::default::Default;
 use std::path::PathBuf;
 
@@ -171,37 +171,6 @@ impl FlashCommand {
             Err(err) => Err(err),
         }
     }
-
-    pub fn to_manifest(self, context: &EnvironmentContext) -> ManifestParams {
-        let stream_max_chunk_bytes = Self::stream_max_chunk_bytes(context).ok().flatten();
-        self.to_manifest_with_stream_max_chunk_bytes(context, stream_max_chunk_bytes)
-    }
-
-    pub fn to_manifest_with_stream_max_chunk_bytes(
-        self,
-        context: &EnvironmentContext,
-        stream_max_chunk_bytes: Option<u64>,
-    ) -> ManifestParams {
-        let flash_min_timeout_seconds = self.min_timeout_secs(context).ok().unwrap();
-        let flash_timeout_rate_mb_per_second = self.timeout_rate(context).ok().unwrap();
-        let manifest = self.manifest.or(self.manifest_path);
-        ManifestParams {
-            manifest,
-            product: self.product.clone(),
-            product_bundle: self.product_bundle,
-            oem_stage: self.oem_stage,
-            skip_verify: self.skip_verify,
-            no_bootloader_reboot: self.no_bootloader_reboot,
-            op: Command::Flash,
-            flash_min_timeout_seconds,
-            flash_timeout_rate_mb_per_second,
-            ssh_key: self.authorized_keys,
-            streaming_flash: self.streaming_flash,
-            stream_max_chunk_bytes,
-            skip_partitions: self.skip_partition,
-            no_wipe: self.no_wipe,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -245,39 +214,6 @@ mod test {
     }
 
     #[fuchsia::test]
-    fn test_oem_staged_files_are_in_manifest_params() {
-        let env = ffx_config::test_env().build().expect("test env");
-        let test_oem_cmd = "test-oem-cmd";
-        let tmp_file = NamedTempFile::new().expect("tmp access failed");
-        let tmp_file_name = tmp_file.path().to_string_lossy().to_string();
-        let test_staged_file = format!("{},{}", test_oem_cmd, tmp_file_name)
-            .parse::<OemFile>()
-            .expect("parse OemFile");
-        let cmd = FlashCommand {
-            manifest_path: None,
-            manifest: None,
-            product: "fuchsia".to_string(),
-            product_bundle: None,
-            authorized_keys: None,
-            no_bootloader_reboot: false,
-            skip_verify: false,
-            oem_stage: vec![test_staged_file],
-            min_timeout_secs: Some(100),
-            timeout_rate: Some(1.0),
-            skip_authorized_keys: false,
-            streaming_flash: true,
-            skip_partition: vec!["modem".to_string()],
-            no_wipe: false,
-        };
-
-        let params: ManifestParams = cmd.to_manifest(&env.context);
-        assert_eq!(params.oem_stage[0].file(), tmp_file_name);
-        assert_eq!(params.oem_stage[0].command(), test_oem_cmd);
-        assert!(params.streaming_flash);
-        assert_eq!(params.skip_partitions, vec!["modem".to_string()]);
-    }
-
-    #[fuchsia::test]
     fn test_flash_config_defaults() {
         let env = ffx_config::test_env().build().expect("test env");
 
@@ -304,10 +240,6 @@ mod test {
         let cmd = FlashCommand::default();
         assert_eq!(cmd.min_timeout_secs(&env.context).expect("min_timeout_secs"), 60);
         assert_eq!(cmd.timeout_rate(&env.context).expect("timeout_rate"), 2.0);
-
-        let params = cmd.to_manifest(&env.context);
-        assert_eq!(params.flash_min_timeout_seconds, 60);
-        assert_eq!(params.flash_timeout_rate_mb_per_second, 2.0);
     }
 
     #[fuchsia::test]
@@ -321,10 +253,6 @@ mod test {
         let cmd = FlashCommand::default();
         assert_eq!(cmd.min_timeout_secs(&env.context).expect("min_timeout_secs"), 600);
         assert_eq!(cmd.timeout_rate(&env.context).expect("timeout_rate"), 4.5);
-
-        let params = cmd.to_manifest(&env.context);
-        assert_eq!(params.flash_min_timeout_seconds, 600);
-        assert_eq!(params.flash_timeout_rate_mb_per_second, 4.5);
     }
 
     #[fuchsia::test]
@@ -340,10 +268,6 @@ mod test {
         let cmd = FlashCommand::default();
         assert_eq!(cmd.min_timeout_secs(&env.context).expect("min_timeout_secs"), 600);
         assert_eq!(cmd.timeout_rate(&env.context).expect("timeout_rate"), 1.0);
-
-        let params = cmd.to_manifest(&env.context);
-        assert_eq!(params.flash_min_timeout_seconds, 600);
-        assert_eq!(params.flash_timeout_rate_mb_per_second, 1.0);
     }
 
     #[fuchsia::test]
@@ -361,29 +285,20 @@ mod test {
         };
         assert_eq!(cmd.min_timeout_secs(&env.context).expect("min_timeout_secs"), 120);
         assert_eq!(cmd.timeout_rate(&env.context).expect("timeout_rate"), 8.0);
-
-        let params = cmd.to_manifest(&env.context);
-        assert_eq!(params.flash_min_timeout_seconds, 120);
-        assert_eq!(params.flash_timeout_rate_mb_per_second, 8.0);
     }
 
     #[fuchsia::test]
     fn test_flash_stream_max_chunk_bytes_config() {
         assert_eq!(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "fastboot.flash.stream_max_chunk_bytes");
-        let manifest_cap = |ctx: &EnvironmentContext| {
-            FlashCommand::default().to_manifest(ctx).stream_max_chunk_bytes
-        };
 
         let env_unset = ffx_config::test_env().build().expect("test env");
         assert_eq!(FlashCommand::stream_max_chunk_bytes(&env_unset.context).expect("unset"), None);
-        assert_eq!(manifest_cap(&env_unset.context), None);
 
         let env_zero = ffx_config::test_env()
             .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, 0)
             .build()
             .expect("test env");
         assert_eq!(FlashCommand::stream_max_chunk_bytes(&env_zero.context).expect("zero"), Some(0));
-        assert_eq!(manifest_cap(&env_zero.context), Some(0));
 
         let env_str = ffx_config::test_env()
             .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "16777216")
@@ -393,7 +308,6 @@ mod test {
             FlashCommand::stream_max_chunk_bytes(&env_str.context).expect("string u64"),
             Some(16_777_216)
         );
-        assert_eq!(manifest_cap(&env_str.context), Some(16_777_216));
 
         let strict_ctx = EnvironmentContext::strict(
             ffx_config::environment::ExecutableKind::Test,
@@ -401,34 +315,17 @@ mod test {
         )
         .expect("strict context");
         assert_eq!(FlashCommand::stream_max_chunk_bytes(&strict_ctx).expect("strict unset"), None);
-        assert_eq!(manifest_cap(&strict_ctx), None);
 
         let env_invalid = ffx_config::test_env()
             .runtime_config(FLASH_STREAM_MAX_CHUNK_BYTES_KEY, "16M")
             .build()
             .expect("test env");
         assert!(FlashCommand::stream_max_chunk_bytes(&env_invalid.context).is_err());
-        assert_eq!(manifest_cap(&env_invalid.context), None);
-        assert_eq!(
-            FlashCommand::default()
-                .to_manifest_with_stream_max_chunk_bytes(&env_invalid.context, Some(8_388_608))
-                .stream_max_chunk_bytes,
-            Some(8_388_608)
-        );
-        assert_eq!(
-            FlashCommand::default()
-                .to_manifest_with_stream_max_chunk_bytes(&env_str.context, None)
-                .stream_max_chunk_bytes,
-            None
-        );
     }
 
     #[fuchsia::test]
-    fn test_no_wipe_flag_reaches_manifest_params() {
-        let env = ffx_config::test_env().build().expect("test env");
+    fn test_no_wipe_flag_parsed() {
         let cmd = FlashCommand::from_args(&["flash"], &["--no-wipe"]).expect("parse --no-wipe");
         assert!(cmd.no_wipe);
-        let params = cmd.to_manifest(&env.context);
-        assert!(params.no_wipe);
     }
 }

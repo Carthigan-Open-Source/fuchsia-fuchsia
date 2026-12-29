@@ -40,12 +40,21 @@ set -euo pipefail
 #      forwarding `group` in a `BUILD.gn` that defines a `bazel_host_tool`), a
 #      GN `fuchsia_package` or `fuchsia_package_with_single_component` migrated
 #      to `fx_package` in `BUILD.bazel` may become a `bazel_fuchsia_package` of
-#      the same name for remaining GN dependents, and a
+#      the same name for remaining GN dependents, a GN `fuchsia_test_package`
+#      or `fuchsia_unittest_package` cut over to a Bazel test package
+#      (`fx_package` + `fx_test`, `fx_unittest_package`, or
+#      `fuchsia_test_package`/`fuchsia_unittest_package`) may become a
+#      `bazel_fuchsia_package` (non-sentinel cutover only, for remaining GN
+#      `subpackages`/`package_deps` consumers) or `bazel_fuchsia_test_package`
+#      bridge of the same name, and a
 #      `bazel_input_file` or `bazel_input_directory` whose generator moved to
 #      Bazel may become an empty `group` for soft transitions, or stay above
 #      `## BAZEL2GN SENTINEL` when its generator still syncs below the sentinel
-#      as a native GN target (while keeping `bazel_input_file` for a
-#      `bazel_host_tool` or non-dual-built generator, or leaving unbacked
+#      as a native GN target or stays above the sentinel as an unmigrated native
+#      GN target (for example, a GN package/placeholder imported by a Bazel
+#      `fuchsia_prebuilt_*` or `@gn_targets` consumer rule; keeping
+#      `bazel_input_file` for a `bazel_host_tool` or Bazel-migrated generator
+#      without a native GN generator, or leaving unbacked
 #      `@gn_targets//.../<pkg>` references under `build/bazel/`, is an error).
 #      A pure single-target forwarding `group("<outer>")` whose sole
 #      same-package convertible target `:<inner>` has no external callers may
@@ -63,13 +72,17 @@ set -euo pipefail
 #      `fuchsia_test_component` via `fx_test_component`), because
 #      `//build/components/fuchsia_test_component.gni` only adds
 #      `testonly = true` and `test_type` metadata to `fuchsia_component`.
+#      A GN `fuchsia_library_fuzzer` may become `cpp_fuzzer` emitted by
+#      `bazel2gn` for `cc_fuzzer`, because `//build/cpp/cpp_fuzzer.gni`
+#      forwards directly to `fuchsia_library_fuzzer` when `is_fuchsia` is true
+#      with identical `default_executable_configs` defaults.
 #      A C++ umbrella `group()` (forwarding deps/configs with no metadata) may
-#      likewise become a sourceless `source_set()` or `static_library()`
-#      generated below `## BAZEL2GN SENTINEL` from a sourceless `cc_library` or
-#      `fx_cc_library` in `BUILD.bazel`, because `bazel2gn` has no C++ rule
-#      emitting a multi-dep `group()` with `public_configs` and a sourceless
-#      `source_set()`/`static_library()` compiles zero files and forwards deps
-#      and configs identically.
+#      likewise become a sourceless or header-only `source_set()` or
+#      `static_library()` generated below `## BAZEL2GN SENTINEL` from a
+#      `cc_library` or `fx_cc_library` with no compiled sources in `BUILD.bazel`
+#      (headers in `hdrs`/`srcs` matching `HEADER_EXTS` compile zero files),
+#      because `bazel2gn` has no C++ rule emitting a multi-dep `group()` with
+#      `public_configs` and Bazel requires shared headers to be declared.
 #      A GN C++ `test` may become the `cc_test_executable` that bazel2gn emits
 #      for `fx_cc_test_binary` (INFO test_became_cc_test_executable: it installs
 #      to `bin/` and no longer registers a host test by itself; ERROR
@@ -91,6 +104,13 @@ set -euo pipefail
 #      `loadable_module` / `rustc_binary`), provided `starnix_linux_executable`
 #      preserves `exclude_toolchain_tags = [ "instrumented" ]` via
 #      `disable_instrumentation = True`.
+#      A pre-migration conditional `if (is_fuchsia) { fuchsia_fuzzer_package(...) }
+#      else { group(...) }` target may become an unconditional bazel2gn-generated
+#      `fuchsia_fuzzer_package()` below `## BAZEL2GN SENTINEL` (since
+#      `//build/fuzzing/fuchsia_fuzzer_package.gni` already expands to a forwarding
+#      `group()` on non-default toolchains), unless GN at `change_base` referenced
+#      `:<name>($host_toolchain)` without preserving the underlying host fuzzer
+#      deps (`host_fuzzer_group_lost`).
 # - If the GN target is gone (BUILD.gn deleted in a full removal, or the target
 #   removed) and BUILD.bazel defines a cc_library or fx_cc_library of the same
 #   name, its `alwayslink` must match the GN type:
@@ -111,6 +131,7 @@ TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 - "$WORKDIR" "$TARGET_DIR" "$SCRIPT_DIR" <<'PYEOF'
+import ast
 import json
 import os
 import re
@@ -190,7 +211,10 @@ GN_TEST_TEMPLATES = {
     "fuchsia_unittest_component",
     "fuchsia_test_component",
     "fuchsia_test",
+    "bootfs_test",
     "python_host_test",
+    "python_mobly_test",
+    "python_perf_test",
     "host_test",
     "rustc_test",
     "go_test",
@@ -217,6 +241,14 @@ GN_PACKAGE_TEMPLATES = {
     "fuchsia_package",
     "fuchsia_package_with_single_component",
     "fuchsia_driver_package",
+}
+GN_TEST_PACKAGE_TEMPLATES = {
+    "fuchsia_test_package",
+    "fuchsia_unittest_package",
+}
+BAZEL_TEST_PACKAGE_BRIDGE_TEMPLATES = {
+    "bazel_fuchsia_package",
+    "bazel_fuchsia_test_package",
 }
 GN_CONVERTIBLE_SYMMETRY_TEMPLATES = {
     "static_library",
@@ -366,6 +398,12 @@ BAZEL_HOST_WRAPPER_TEMPLATES = {
     "bazel_py_host_tool",
     "bazel_ffx_tool",
 }
+BAZEL_WRAPPER_TEMPLATES = BAZEL_HOST_WRAPPER_TEMPLATES | {
+    "bazel_fuchsia_package",
+    "bazel_driver_package",
+    "bazel_fuchsia_test_package",
+}
+PREBUILT_RULE_RE = re.compile(r"(?<![\w.])fuchsia_prebuilt_\w+\s*\(")
 
 
 # Resolve a same-package GN label (`:foo`, `//<pkg>:foo`, or `//<pkg>`) to its target name.
@@ -380,24 +418,126 @@ def resolve_same_pkg_gn_target(label_str, pkg):
     return None
 
 
-# Collect `(valid_input_names, exported_gn_targets)` for `bazel_input_*` targets kept above
-# `## BAZEL2GN SENTINEL` whose same-package generator still syncs below the sentinel as a
-# native GN target during a staged `bazel2gn` dual-build migration.
-def active_dual_build_bazel_inputs(gn_text, pkg, has_bazel_host_tool):
+# Map each same-package GN generator referenced by `bazel_input_file` /
+# `bazel_input_directory` in `gn_text` to the `@gn_targets` target name(s) it
+# exports (`gn_targets_name` if specified, otherwise the generator's name).
+def _bazel_input_exports_by_generator(gn_text, pkg):
+    exports = {}
+    if not gn_text:
+        return exports
+    code = blank_comments(gn_text)
+    input_pat = re.compile(
+        r'\b(?:bazel_input_file|bazel_input_directory)\(\s*"([^"$]+)"\s*\)\s*\{'
+    )
+    for m in input_pat.finditer(code):
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        gm = re.search(r'\bgenerator\s*=\s*"([^"]+)"', body)
+        if not gm:
+            continue
+        gname = resolve_same_pkg_gn_target(gm.group(1), pkg)
+        if not gname:
+            continue
+        nm = re.search(r'\bgn_targets_name\s*=\s*"([^"]+)"', body)
+        exports.setdefault(gname, set()).add(nm.group(1) if nm else gname)
+    return exports
+
+
+# Collect Bazel target names in `bazel_text` that wrap or import GN outputs
+# (e.g. `fuchsia_prebuilt_*` rules, or any rule call referencing
+# `@gn_targets//.../<pkg>:<exported>` for its own name or that generator's
+# `gn_targets_name`) rather than building a migrated Bazel replacement.
+def bazel_gn_targets_wrapper_names(bazel_text, pkg, input_exports_by_gen=None):
+    if not bazel_text:
+        return set()
+    gn_ref_re = re.compile(
+        r"^@gn_targets//(?:[^\s\"':]+/)?"
+        + re.escape(pkg)
+        + r"(?::([^\s\"',)\]]+))?$"
+    )
+    pkg_default = os.path.basename(pkg)
+    wrappers = set()
+    try:
+        tree = ast.parse(bazel_text)
+    except SyntaxError:
+        code = blank_comments(bazel_text)
+        for m in PREBUILT_RULE_RE.finditer(code):
+            body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+            nm = BAZEL_NAME.search(body)
+            if nm:
+                wrappers.add(nm.group(1))
+        return wrappers
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        rule_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        tname = None
+        for kw in node.keywords:
+            if (
+                kw.arg == "name"
+                and isinstance(kw.value, ast.Constant)
+                and isinstance(kw.value.value, str)
+            ):
+                tname = kw.value.value
+                break
+        if not tname:
+            continue
+        if rule_name.startswith("fuchsia_prebuilt_"):
+            wrappers.add(tname)
+            continue
+        expected_refs = {tname} | set((input_exports_by_gen or {}).get(tname, ()))
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                rm = gn_ref_re.match(sub.value.strip())
+                if rm and (rm.group(1) or pkg_default) in expected_refs:
+                    wrappers.add(tname)
+                    break
+    return wrappers
+
+
+# Collect `(valid_input_names, exported_gn_targets)` for `bazel_input_*` targets
+# kept above `## BAZEL2GN SENTINEL` (or in a sentinel-free `BUILD.gn`) whose
+# same-package generator either still syncs below the sentinel as a native GN
+# target during a staged `bazel2gn` dual-build migration, or stays above the
+# sentinel as an unmigrated native GN target (not wrapped by a Bazel wrapper
+# template and not replaced by a non-wrapper target in `BUILD.bazel`).
+def active_dual_build_bazel_inputs(
+    gn_text, pkg, has_bazel_host_tool, migrated_bazel_names=None
+):
     if not gn_text or has_bazel_host_tool:
         return set(), set()
     m_sent = BAZEL2GN_SENTINEL_RE.search(gn_text)
-    if not m_sent:
-        return set(), set()
-    below_raw = "#" + gn_text[m_sent.end() :]
-    post_native = {
+    if m_sent:
+        above_raw = gn_text[: m_sent.start()]
+        below_raw = "#" + gn_text[m_sent.end() :]
+        below_types = gn_types(below_raw)
+    else:
+        above_raw = gn_text
+        below_raw = ""
+        below_types = {}
+    above_types = gn_types(above_raw)
+    migrated = migrated_bazel_names if migrated_bazel_names is not None else set()
+    below_native = {
         tname
-        for tname, (ttypes, _) in gn_types(below_raw).items()
-        if ttypes and not (ttypes & BAZEL_HOST_WRAPPER_TEMPLATES)
+        for tname, (ttypes, _) in below_types.items()
+        if ttypes and not (ttypes & BAZEL_WRAPPER_TEMPLATES)
     }
-    if not post_native:
+    above_gn_only_native = {
+        tname
+        for tname, (ttypes, _) in above_types.items()
+        if ttypes
+        and not (ttypes & BAZEL_WRAPPER_TEMPLATES)
+        and tname not in below_types
+        and tname not in migrated
+    }
+    valid_generators = below_native | above_gn_only_native
+    if not valid_generators:
         return set(), set()
-    above_code = blank_comments(gn_text[: m_sent.start()])
+    above_code = blank_comments(above_raw)
     below_code = blank_comments(below_raw)
     input_pat = re.compile(
         r'\b(?:bazel_input_file|bazel_input_directory)\(\s*"([^"$]+)"\s*\)\s*\{'
@@ -416,7 +556,7 @@ def active_dual_build_bazel_inputs(gn_text, pkg, has_bazel_host_tool):
             per_name_valid[iname] = False
             continue
         gname = resolve_same_pkg_gn_target(gm.group(1), pkg)
-        if not gname or gname not in post_native:
+        if not gname or gname not in valid_generators:
             per_name_valid[iname] = False
             continue
         per_name_valid.setdefault(iname, True)
@@ -429,10 +569,11 @@ def active_dual_build_bazel_inputs(gn_text, pkg, has_bazel_host_tool):
     return valid_names, exported_targets
 
 
-# Check whether `bazel_input_*("<name>")` wraps a generator that moved to Bazel without an
-# active native GN generator synced below `## BAZEL2GN SENTINEL`.
+# Check whether `bazel_input_*("<name>")` wraps a generator that moved to Bazel
+# (a non-wrapper target in `BUILD.bazel` or a GN Bazel wrapper template) without
+# an active native GN generator kept above or synced below `## BAZEL2GN SENTINEL`.
 def bazel_input_generator_migrated(
-    gn_text, name, pkg, bazel_names, new_map, valid_dual_inputs
+    gn_text, name, pkg, migrated_bazel_names, new_map, valid_dual_inputs
 ):
     if not gn_text or name in valid_dual_inputs:
         return False
@@ -451,7 +592,7 @@ def bazel_input_generator_migrated(
         if not gname:
             continue
         gtypes = new_map.get(gname, (set(), 0))[0]
-        if gname in bazel_names or bool(gtypes & BAZEL_HOST_WRAPPER_TEMPLATES):
+        if gname in migrated_bazel_names or bool(gtypes & BAZEL_WRAPPER_TEMPLATES):
             return True
     return False
 
@@ -618,7 +759,7 @@ def equivalent_test_component_templates(before_gn, after_gn, orig_name, name, ol
 
 
 def gn_types(text):
-    """Maps each GN target name to the set of templates defining it (resolving file-local single-target templates)."""
+    """Maps each GN target name to the set of templates defining it (resolving file-local templates)."""
     code = blank_comments(text)
     local_templates = {}
     tmpl_spans = []
@@ -626,17 +767,23 @@ def gn_types(text):
         end = call_end(code, m.end() - 1)
         tmpl_spans.append((m.start(), end))
         body = code[m.end() : end - 1]
+        # Resolve the primary rule/template invoked with `target_name` even when the
+        # template also creates internal helper side-targets (e.g. generated_file or
+        # config components).
+        nested_tmpl_spans = [
+            (nm.start(), call_end(body, nm.end() - 1))
+            for nm in GN_TEMPLATE.finditer(body)
+        ]
         target_name_tmpls = set()
-        has_non_test_side_target = False
         for im in GN_INNER_TARGET.finditer(body):
+            if any(s <= im.start() < e for s, e in nested_tmpl_spans):
+                continue
             inner_tmpl, arg = im.group(1), im.group(2).strip()
             if inner_tmpl in NOT_TARGETS:
                 continue
             if arg in TARGET_NAME_ARGS:
                 target_name_tmpls.add(inner_tmpl)
-            elif inner_tmpl not in GN_TEST_TEMPLATES:
-                has_non_test_side_target = True
-        if target_name_tmpls and not has_non_test_side_target:
+        if target_name_tmpls:
             local_templates[m.group(1)] = target_name_tmpls
     for _ in range(len(local_templates)):
         for k, vals in list(local_templates.items()):
@@ -749,10 +896,37 @@ UMBRELLA_GROUP_FORWARD_ATTRS = {
 }
 
 
+# Check that every assignment to `attr_names` in `body` is either an empty list
+# or a literal string list containing exclusively header files (`HEADER_EXTS`).
+def _attrs_contain_only_headers(body, attr_names):
+    names_re = "|".join(attr_names)
+    pat = re.compile(rf"(?<![\w.])(?:{names_re})\s*[+-]?=\s*")
+    quoted_str_re = r'"[^"$\\]*"' + "|" + r"'[^'$\\]*'"
+    quoted_val_re = r'"([^"$\\]*)"' + "|" + r"'([^'$\\]*)'"
+    for m in pat.finditer(body):
+        pos = m.end()
+        if pos >= len(body) or body[pos] != "[":
+            return False
+        end = call_end(body, pos)
+        if end <= pos + 1 or body[end - 1] != "]":
+            return False
+        if re.match(r"\s*[+-]", body[end:]):
+            return False
+        list_inner = body[pos + 1 : end - 1]
+        # Reject non-literal expressions (`select()`, variables, interpolations).
+        stripped = re.sub(quoted_str_re, "", list_inner)
+        if re.search(r"[^\s,]", stripped):
+            return False
+        items = [a if a else b for a, b in re.findall(quoted_val_re, list_inner)]
+        if any(not it.endswith(HEADER_EXTS) for it in items):
+            return False
+    return True
+
+
 # Check whether a pre-migration C++ umbrella GN `group()` (forwarding deps
-# and/or configs without metadata) became a sourceless `source_set()` or
-# `static_library()` generated below `## BAZEL2GN SENTINEL` from a sourceless
-# `cc_library` or `fx_cc_library` in `BUILD.bazel`.
+# and/or configs without metadata) became a sourceless or header-only
+# `source_set()` or `static_library()` generated below `## BAZEL2GN SENTINEL`
+# from a `cc_library` or `fx_cc_library` with no compiled sources.
 def is_sourceless_umbrella_cc_group(
     before_gn, after_gn, orig_name, name, old_types, new_types, bazel_text, cc_libs
 ):
@@ -777,8 +951,9 @@ def is_sourceless_umbrella_cc_group(
     if name in above_types:
         return False
 
-    # Verify the Bazel `cc_library`/`fx_cc_library` declares no `srcs`/`hdrs`
-    # and forwards at least one dependency or include/config attribute.
+    # Verify the Bazel `cc_library`/`fx_cc_library` declares only empty lists or
+    # literal header files in `srcs`/`hdrs` (no compiled sources) and forwards
+    # at least one dependency or include/config attribute.
     bcode = blank_comments(bazel_text)
     bazel_body = None
     for m in CC_RULE.finditer(bcode):
@@ -789,7 +964,7 @@ def is_sourceless_umbrella_cc_group(
             break
     if not bazel_body:
         return False
-    if re.search(r"(?<![\w.])(?:srcs|hdrs)\s*=\s*(?!\[\s*\](?:\s*[,)]))", bazel_body):
+    if not _attrs_contain_only_headers(bazel_body, ("srcs", "hdrs")):
         return False
     if not re.search(
         r"(?<![\w.])(?:deps|implementation_deps|public_configs|includes)\s*=",
@@ -820,7 +995,7 @@ def is_sourceless_umbrella_cc_group(
     if not old_bodies:
         return False
 
-    # Verify every bazel2gn-generated target below the sentinel has no
+    # Verify every bazel2gn-generated target below the sentinel has no compiled
     # `sources`/`public` entries, forwards deps/configs, and keeps `testonly`.
     new_tmpl = next(iter(new_types))
     below_code = blank_comments(below_raw)
@@ -831,10 +1006,7 @@ def is_sourceless_umbrella_cc_group(
     for m in new_pat.finditer(below_code):
         full_body = below_code[m.end() - 1 : call_end(below_code, m.end() - 1)]
         inner = full_body[1:-1]
-        if re.search(
-            r"(?<![\w.])(?:sources|public)\s*[+-]?=\s*(?!\[\s*\](?:\s*(?:\n|\}|$)))",
-            inner,
-        ):
+        if not _attrs_contain_only_headers(inner, ("sources", "public")):
             return False
         attrs = set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*[+-]?=", inner))
         if not (attrs & UMBRELLA_GROUP_FORWARD_ATTRS):
@@ -846,6 +1018,84 @@ def is_sourceless_umbrella_cc_group(
     old_testonly = any(is_gn_component_testonly(before_gn, b) for b in old_bodies)
     new_testonly = any(is_gn_component_testonly(after_gn, b) for b in new_bodies)
     return old_testonly == new_testonly
+
+
+# Check whether a pre-migration GN `action_foreach()` was unrolled into
+# per-input `action()` targets (from Bazel `genrule()`, since bazel2gn has no
+# `action_foreach` mapping) grouped under a wrapper `source_set()`,
+# `static_library()`, or `group()` via `public_deps` covering every original
+# input source.
+def is_unrolled_action_foreach_wrapper(
+    before_gn, after_gn, orig_name, name, old_types, new_types
+):
+    if (
+        not before_gn
+        or not after_gn
+        or not orig_name
+        or not name
+        or old_types != {"action_foreach"}
+        or not new_types
+        or not new_types <= {"source_set", "static_library", "group"}
+    ):
+        return False
+    before_code = blank_comments(before_gn)
+    orig_pat = re.compile(
+        r'\baction_foreach\(\s*"' + re.escape(orig_name) + r'"\s*\)\s*\{'
+    )
+    orig_sources = []
+    for gm in orig_pat.finditer(before_code):
+        gbody = before_code[gm.end() - 1 : call_end(before_code, gm.end() - 1)]
+        for sm in re.finditer(r"(?<![\w.])sources\s*\+?=\s*\[([^\]]*)\]", gbody):
+            orig_sources.extend(re.findall(r'"([^"]+)"', sm.group(1)))
+    if not orig_sources:
+        return False
+    after_code = blank_comments(after_gn)
+    wrap_pat = re.compile(
+        r'\b(?:source_set|static_library|group)\(\s*"'
+        + re.escape(name)
+        + r'"\s*\)\s*\{'
+    )
+    wrap_match = wrap_pat.search(after_code)
+    if not wrap_match:
+        return False
+    wrap_body = after_code[
+        wrap_match.end() - 1 : call_end(after_code, wrap_match.end() - 1)
+    ]
+    for sm in re.finditer(r"(?<![\w.])sources\s*\+?=\s*\[([^\]]*)\]", wrap_body):
+        if re.findall(r'"([^"]+)"', sm.group(1)):
+            return False
+    pub_deps = []
+    for pm in re.finditer(
+        r"(?<![\w.])public_deps\s*\+?=\s*\[([^\]]*)\]", wrap_body
+    ):
+        pub_deps.extend(re.findall(r'"([^"]+)"', pm.group(1)))
+    if not pub_deps or any(not d.startswith(":") for d in pub_deps):
+        return False
+    covered_sources = set()
+    for dep in pub_deps:
+        dep_name = dep[1:]
+        act_pat = re.compile(
+            r'\baction\(\s*"' + re.escape(dep_name) + r'"\s*\)\s*\{'
+        )
+        act_match = act_pat.search(after_code)
+        if not act_match:
+            return False
+        act_body = after_code[
+            act_match.end() - 1 : call_end(after_code, act_match.end() - 1)
+        ]
+        has_outputs = any(
+            re.findall(r'"([^"]+)"', om.group(1))
+            for om in re.finditer(
+                r"(?<![\w.])outputs\s*\+?=\s*\[([^\]]*)\]", act_body
+            )
+        )
+        if not has_outputs:
+            return False
+        for sm in re.finditer(
+            r"(?<![\w.])sources\s*\+?=\s*\[([^\]]*)\]", act_body
+        ):
+            covered_sources.update(re.findall(r'"([^"]+)"', sm.group(1)))
+    return covered_sources == set(orig_sources)
 
 
 def type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types):
@@ -888,6 +1138,32 @@ def type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types):
                 f"Replace the `{name}` `fx_cc_binary(testonly = True)` in {pkg}/BUILD.bazel with `fx_cc_test_binary` (load "
                 "`//build/bazel/rules/cc:fx_cc_test_binary.bzl`, drop `testonly`) so bazel2gn generates "
                 f"`cc_test_executable()`, and run `fx bazel2gn -d {pkg}`. Do not dispute this finding."
+            ),
+        )
+    elif (
+        bool(old_types)
+        and old_types <= GN_TEST_PACKAGE_TEMPLATES
+        and new_types == {"bazel_fuchsia_package"}
+    ):
+        f.update(
+            category="gn_target_type_changed",
+            message=(
+                f"`{label}` changed GN type from `{was}` to "
+                "`bazel_fuchsia_package`, which sets `test_components_barrier` "
+                "and exports the package archive to GN without registering GN "
+                "`test_spec` metadata, and its `bazel_target` does not resolve "
+                "to a Bazel test package (`fx_package` wrapped by `fx_test`, "
+                "`fx_unittest_package`, or `fuchsia_test_package`)."
+            ),
+            remediation=(
+                f'Point `bazel_target` on `bazel_fuchsia_package("{name}")` '
+                f"in `{gn_rel}` at a Bazel test package in "
+                f"`{pkg}/BUILD.bazel` (`fx_package` wrapped by `fx_test`, "
+                "or `:<name>.package` from `fx_unittest_package`) when cutting "
+                "over for remaining GN `subpackages`/`package_deps` consumers, "
+                "delete the GN test package when an area `bazel_test_suite` "
+                "covers it, or keep a Case 2 dual-build "
+                f'`{was}("{name}")` with `package_name = "<pkg>-gn"`.'
             ),
         )
     else:
@@ -1104,17 +1380,14 @@ def append_lost_lto_config_error(
     )
 
 
-# GN `test()` registers a host test when built on host; the `cc_test_executable()` that bazel2gn
-# generates for a Bazel `fx_cc_test_binary` doesn't. Returns True when a GN file at the change
-# base listed `//<pkg>:<name>($host_toolchain)` (in any spelling) and the current BUILD.gn has no
-# hand-written `host_test()` that depends on `:<name>` (or its backing `cc_test_executable`).
-def host_test_lost(pkg, name, after, extra_bin_names=()):
+# Check whether any GN file at `change_base` listed `//<pkg>:<name>($host_toolchain)`
+# (in either absolute or relative spelling).
+def has_base_host_toolchain_ref(pkg, name):
     grep_args = ["grep", "-n", "-F", f":{name}($host_toolchain)", change_base, "--", "*.gn", "*.gni"]
     lines = [(l, repo_prefix) for l in git_lines(grep_args)]
     if repo_prefix and pcl is not None:
         outer_args = ["grep", "-n", "-F", f":{name}($host_toolchain)", "HEAD", "--", "*.gn", "*.gni"]
         lines.extend((l, "") for l in pcl.git_lines(workdir, outer_args))
-    host_ref = False
     for l, pref in lines:
         parts = l.split(":", 3)  # <rev>:<path>:<line>:<text>
         if len(parts) < 4:
@@ -1126,14 +1399,22 @@ def host_test_lost(pkg, name, after, extra_bin_names=()):
         )
         ref_dir = os.path.dirname(ref_rel)
         for m in re.finditer(r'"((?://)?[^":]*):' + re.escape(name) + r'\(\$host_toolchain\)"', parts[3]):
-            target_dir = m.group(1)
-            if target_dir.startswith("//"):
-                target_dir = target_dir[2:]
+            t_dir = m.group(1)
+            if t_dir.startswith("//"):
+                t_dir = t_dir[2:]
             else:
-                target_dir = os.path.normpath(os.path.join(ref_dir, target_dir)) if target_dir else ref_dir
-            if target_dir == pkg:
-                host_ref = True
-    if not host_ref:
+                t_dir = os.path.normpath(os.path.join(ref_dir, t_dir)) if t_dir else ref_dir
+            if t_dir == pkg:
+                return True
+    return False
+
+
+# GN `test()` registers a host test when built on host; the `cc_test_executable()` that bazel2gn
+# generates for a Bazel `fx_cc_test_binary` doesn't. Returns True when a GN file at the change
+# base listed `//<pkg>:<name>($host_toolchain)` (in any spelling) and the current BUILD.gn has no
+# hand-written `host_test()` that depends on `:<name>` (or its backing `cc_test_executable`).
+def host_test_lost(pkg, name, after, extra_bin_names=()):
+    if not has_base_host_toolchain_ref(pkg, name):
         return False
     code = blank_comments(after or "")
     cand_names = {name} | set(extra_bin_names or ())
@@ -1752,6 +2033,190 @@ def check_starnix_linux_resource_conversion(
     return "ok", src_bin
 
 
+BAZEL_PACKAGE_RULE_RE = re.compile(
+    r"(?<![\w.])(fx_package|fuchsia_package|fx_unittest_package|"
+    r"fuchsia_test_package|fuchsia_unittest_package)\s*\("
+)
+FX_TEST_RULE_RE = re.compile(r"(?<![\w.])fx_test\s*\(")
+BAZEL_PACKAGE_ATTR_RE = re.compile(r'\bpackage\s*=\s*"([^"]+)"')
+GN_BAZEL_TARGET_ATTR_RE = re.compile(r'\bbazel_target\s*=\s*"([^"]+)"')
+
+
+# Resolve a GN or Bazel target label relative to `current_pkg` into `(pkg, target_name)`.
+def _resolve_label_pkg_and_name(label_str, current_pkg):
+    lbl = label_str.split("(", 1)[0].strip()
+    if lbl.startswith("@//"):
+        lbl = lbl[1:]
+    if not lbl or lbl.startswith("@"):
+        return None, None
+    if lbl.startswith(":"):
+        return current_pkg, lbl[1:]
+    if lbl.startswith("//"):
+        rest = lbl[2:]
+        if ":" in rest:
+            r_pkg, r_name = rest.split(":", 1)
+            return r_pkg.strip("/"), r_name
+        r_pkg = rest.strip("/")
+        return r_pkg, os.path.basename(r_pkg)
+    if ":" not in lbl and "/" not in lbl:
+        return current_pkg, lbl
+    return None, None
+
+
+# Check whether `target_bazel_text` (in `target_pkg`) defines the package target
+# `target_name` and, when `require_bazel_test` is True, wires it into a Bazel test
+# target (`fx_test`, `fx_unittest_package`, `fuchsia_test_package`, or
+# `fuchsia_unittest_package`).
+def _bazel_defines_bridged_test_package(
+    target_bazel_text, target_pkg, target_name, require_bazel_test
+):
+    if not target_bazel_text or not target_name:
+        return False
+    code = blank_comments(target_bazel_text)
+    has_package_rule = False
+    has_self_test_rule = False
+    for m in BAZEL_PACKAGE_RULE_RE.finditer(code):
+        rule = m.group(1)
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        nm = BAZEL_NAME.search(body)
+        if not nm:
+            continue
+        rname = nm.group(1)
+        if rule == "fx_unittest_package":
+            if target_name in (f"{rname}.package", rname):
+                has_package_rule = True
+                has_self_test_rule = True
+        elif rule in ("fuchsia_test_package", "fuchsia_unittest_package"):
+            if target_name == rname:
+                has_package_rule = True
+                has_self_test_rule = True
+        elif rule in ("fx_package", "fuchsia_package"):
+            if target_name == rname:
+                has_package_rule = True
+    if not has_package_rule:
+        return False
+    if not require_bazel_test or has_self_test_rule:
+        return True
+    for m in FX_TEST_RULE_RE.finditer(code):
+        body = code[m.end() - 1 : call_end(code, m.end() - 1)]
+        pm = BAZEL_PACKAGE_ATTR_RE.search(body)
+        if not pm:
+            continue
+        ref_pkg, ref_name = _resolve_label_pkg_and_name(pm.group(1), target_pkg)
+        if ref_pkg == target_pkg and ref_name == target_name:
+            return True
+    return False
+
+
+# Check whether a pre-migration GN `fuchsia_test_package` or `fuchsia_unittest_package`
+# was cut over to a Bazel test package while retaining a `bazel_fuchsia_package` (non-sentinel
+# cutover only, for remaining GN `subpackages`/`package_deps` consumers) or
+# `bazel_fuchsia_test_package` bridge of the same name.
+def is_bridged_test_package_conversion(
+    after_gn, pkg, name, old_types, new_types, bazel_text
+):
+    if (
+        not after_gn
+        or not old_types
+        or not (old_types <= GN_TEST_PACKAGE_TEMPLATES)
+        or len(new_types) != 1
+        or not (new_types <= BAZEL_TEST_PACKAGE_BRIDGE_TEMPLATES)
+    ):
+        return False
+    bridge_tmpl = next(iter(new_types))
+    if bridge_tmpl == "bazel_fuchsia_package" and BAZEL2GN_SENTINEL_RE.search(after_gn):
+        return False
+    body = gn_target_body(after_gn, bridge_tmpl, name)
+    if body is None:
+        return False
+    tm = GN_BAZEL_TARGET_ATTR_RE.search(body)
+    if tm:
+        raw_target = (
+            tm.group(1)
+            .replace("${target_name}", name)
+            .replace("$target_name", name)
+        )
+    else:
+        raw_target = f":{name}"
+    target_pkg, target_name = _resolve_label_pkg_and_name(raw_target, pkg)
+    if target_pkg is None or not target_name:
+        return False
+    target_bazel_rel = f"{target_pkg}/BUILD.bazel" if target_pkg else "BUILD.bazel"
+    target_bazel_text = (
+        bazel_text if target_pkg == pkg else new_text(target_bazel_rel)
+    )
+    return _bazel_defines_bridged_test_package(
+        target_bazel_text,
+        target_pkg,
+        target_name,
+        require_bazel_test=(bridge_tmpl == "bazel_fuchsia_package"),
+    )
+
+
+# Check whether a pre-migration conditional `if (is_fuchsia) { fuchsia_fuzzer_package(...) }
+# else { group(...) }` target collapsed to an unconditional bazel2gn-generated
+# `fuchsia_fuzzer_package()` below `## BAZEL2GN SENTINEL`.
+#
+# `fuchsia_fuzzer_package()` (//build/fuzzing/fuchsia_fuzzer_package.gni) already expands to
+# a forwarding `group()` on non-default toolchains. Collapsing the `else` `group()` is
+# semantically equivalent unless base GN referenced `:<orig_name>($host_toolchain)` without
+# preserving direct `($host_toolchain)` wiring to the underlying fuzzer deps.
+def check_fuzzer_package_group_collapse(
+    before_gn, after_gn, pkg, orig_name, name, old_types, new_types, bazel_names
+):
+    if (
+        not before_gn
+        or not after_gn
+        or old_types != {"fuchsia_fuzzer_package", "group"}
+        or new_types != {"fuchsia_fuzzer_package"}
+        or name not in bazel_names
+    ):
+        return None, []
+    m_sent = BAZEL2GN_SENTINEL_RE.search(after_gn)
+    if not m_sent:
+        return None, []
+    below_types = gn_types("#" + after_gn[m_sent.end() :])
+    if below_types.get(name, (set(), 0))[0] != {"fuchsia_fuzzer_package"}:
+        return None, []
+    above_types = gn_types(after_gn[: m_sent.start()])
+    if name in above_types:
+        return None, []
+    old_group_body = gn_target_body(before_gn, "group", orig_name)
+    if not old_group_body:
+        return None, []
+    allowed_group_attrs = {"deps", "public_deps", "data_deps", "testonly", "visibility"}
+    inner = old_group_body[1:-1]
+    attrs = set(re.findall(r"(?m)^\s*([A-Za-z_]\w*)\s*[+-]?=", inner))
+    if not attrs or not (attrs <= allowed_group_attrs):
+        return None, []
+    if not has_base_host_toolchain_ref(pkg, orig_name):
+        return "ok", []
+    old_deps = []
+    for dm in re.finditer(r"(?<![\w.])(?:public_deps|deps)\s*\+?=\s*\[([^\]]*)\]", inner):
+        old_deps.extend(re.findall(r'"([^"]+)"', dm.group(1)))
+    after_code = blank_comments(after_gn)
+    still_refs_old_host = bool(
+        re.search(
+            r'"(?://' + re.escape(pkg) + r')?:' + re.escape(orig_name) + r'\(\$host_toolchain\)"',
+            after_code,
+        )
+    )
+    missing_deps = []
+    for dep in old_deps:
+        dep_t = resolve_same_pkg_gn_target(dep, pkg)
+        if not dep_t:
+            missing_deps.append(dep)
+            continue
+        if not re.search(
+            r'"(?://' + re.escape(pkg) + r')?:' + re.escape(dep_t) + r'\(\$host_toolchain\)"',
+            after_code,
+        ):
+            missing_deps.append(f":{dep_t}")
+    if old_deps and not missing_deps and not still_refs_old_host:
+        return "ok", []
+    return "host_fuzzer_lost", missing_deps
+
+
 findings = []
 for pkg in sorted(candidate_dirs):
     gn_rel, bazel_rel = f"{pkg}/BUILD.gn", f"{pkg}/BUILD.bazel"
@@ -1764,6 +2229,10 @@ for pkg in sorted(candidate_dirs):
     bazel_text = new_text(bazel_rel)
     old_bazel_text = old_text(bazel_rel)
     bazel_names = set(BAZEL_NAME.findall(blank_comments(bazel_text))) if bazel_text else set()
+    gn_targets_wrapper_names = bazel_gn_targets_wrapper_names(
+        bazel_text, pkg, _bazel_input_exports_by_generator(after, pkg)
+    )
+    migrated_bazel_names = bazel_names - gn_targets_wrapper_names
     prebuilt_names = bazel_prebuilt_package_names(bazel_text)
     bazel_norm_names = {bn.replace("-", "_") for bn in bazel_names}
     cc_libs = bazel_cc_libraries(bazel_text) if bazel_text else {}
@@ -1774,7 +2243,7 @@ for pkg in sorted(candidate_dirs):
     )
     had_bazel_input = any(t & GN_BAZEL_INPUT_TEMPLATES for t, _ in old.values())
     valid_dual_inputs, active_gn_target_names = active_dual_build_bazel_inputs(
-        after, pkg, has_bazel_host_tool
+        after, pkg, has_bazel_host_tool, migrated_bazel_names
     )
     folded_from_group, folded_into_group = find_folded_forwarding_groups(
         before, old, new, bazel_names, pkg
@@ -1823,11 +2292,11 @@ for pkg in sorted(candidate_dirs):
         if name in new:
             new_types, line = new[name]
             # Flag `bazel_input_*` targets whose generator moved to Bazel without remaining
-            # synced below `## BAZEL2GN SENTINEL` as a native GN target.
+            # kept above or synced below `## BAZEL2GN SENTINEL` as a native GN target.
             if new_types & GN_BAZEL_INPUT_TEMPLATES and (
                 has_bazel_host_tool
                 or bazel_input_generator_migrated(
-                    after, name, pkg, bazel_names, new, valid_dual_inputs
+                    after, name, pkg, migrated_bazel_names, new, valid_dual_inputs
                 )
             ):
                 _emit(
@@ -1881,6 +2350,45 @@ for pkg in sorted(candidate_dirs):
                     for t, _ in new.values()
                 )
             )
+            # In a Case 2 dual-build (`## BAZEL2GN SENTINEL` present), reject
+            # replacing a GN test package (`fuchsia_unittest_package` or
+            # `fuchsia_test_package`) with `bazel_fuchsia_package`, which sets
+            # `test_components_barrier` and emits no `test_spec` metadata.
+            if (
+                bool(old_types)
+                and old_types <= GN_TEST_PACKAGE_TEMPLATES
+                and new_types == {"bazel_fuchsia_package"}
+                and bool(after and BAZEL2GN_SENTINEL_RE.search(after))
+            ):
+                was_tmpl = "/".join(sorted(old_types))
+                rem = (
+                    f'Do not replace `{was_tmpl}("{name}")` with '
+                    "`bazel_fuchsia_package`: it sets `test_components_barrier` "
+                    "and emits no `test_spec` metadata, dropping the GN test "
+                    "from callers and `<build dir>/tests.json`. In a Case 2 "
+                    "dual-build (`## BAZEL2GN SENTINEL` present), do not cut "
+                    "over the test package to `bazel_fuchsia_package`; either "
+                    f'keep `{was_tmpl}("{name}")` above the sentinel with '
+                    f'`package_name = "<pkg>-gn"` (e.g. `"{name}-gn"`) wrapping '
+                    "the bazel2gn-generated test binary (using `renamed_binary` "
+                    "if its `.cml` expects `test/<bin>`) when `# @bazel2gn:skip` "
+                    "is needed for untranslatable attributes, or remove "
+                    "`# @bazel2gn:skip` so bazel2gn generates the `-gn` copy "
+                    "below the sentinel."
+                )
+                _emit(
+                    findings,
+                    "gn_target_type_changed",
+                    "error",
+                    gn_rel,
+                    line,
+                    f"`{label}` changed GN type from `{was_tmpl}` to "
+                    "`bazel_fuchsia_package`. `bazel_fuchsia_package` is for "
+                    "non-test packages only and drops GN test wiring "
+                    "(`test_spec` metadata).",
+                    rem,
+                )
+                continue
             # Check whether a rustc_library_with_features template expanded into explicit
             # rustc_library targets for the base target and all feature_sets variants.
             is_feature_set_expansion = False
@@ -2085,6 +2593,14 @@ for pkg in sorted(candidate_dirs):
             is_sourceless_umbrella_group = is_sourceless_umbrella_cc_group(
                 before, after, orig_name, name, old_types, new_types, bazel_text, cc_libs
             )
+            # `bazel2gn` converts `cc_fuzzer()` to `cpp_fuzzer()`, which forwards
+            # directly to `fuchsia_library_fuzzer()` (with identical
+            # `default_executable_configs` defaults) when `is_fuchsia` is true.
+            is_fuzzer_template_equivalent = (
+                old_types == {"fuchsia_library_fuzzer"}
+                and new_types == {"cpp_fuzzer"}
+                and name in bazel_names
+            )
             # A pre-migration component target colliding with a pre-existing
             # `fuchsia_prebuilt_package` in `BUILD.bazel` may stay above the sentinel
             # as a pure forwarding `group` pointing to the bazel2gn-generated component
@@ -2115,6 +2631,64 @@ for pkg in sorted(candidate_dirs):
                     f'Add `disable_instrumentation = True` to `{starnix_src_bin}` in\n'
                     f"`{bazel_rel}` and run `fx bazel2gn -d {pkg}`.",
                 )
+            # A GN `fuchsia_test_package` or `fuchsia_unittest_package` cut over to a
+            # Bazel test package may keep a `bazel_fuchsia_package` (non-sentinel
+            # cutover only, for remaining GN `subpackages`/`package_deps` consumers) or
+            # `bazel_fuchsia_test_package` bridge of the same name.
+            is_bridged_test_package = is_bridged_test_package_conversion(
+                after, pkg, name, old_types, new_types, bazel_text
+            )
+            # Bazel and bazel2gn have no `action_foreach()` equivalent (`genrule` maps
+            # only to single-invocation `action()`), so accept an `action_foreach()`
+            # unrolled into per-input `action()` targets grouped via `public_deps` on a
+            # wrapper `source_set()`, `static_library()`, or `group()`.
+            is_unrolled_action_foreach = is_unrolled_action_foreach_wrapper(
+                before, after, orig_name, name, old_types, new_types
+            )
+            if is_unrolled_action_foreach:
+                now_tmpl = "/".join(sorted(new_types))
+                _emit(
+                    findings,
+                    "action_foreach_unrolled",
+                    "INFO",
+                    gn_rel,
+                    line,
+                    f"`{label}` was GN `action_foreach` and is now a wrapper "
+                    f"`{now_tmpl}` with `public_deps` on per-input `action()` "
+                    "targets covering all original `sources` (`bazel2gn` has no "
+                    "`action_foreach` mapping).",
+                    "None needed; do not dispute or work around this INFO.",
+                )
+            # Accept a pre-migration `if (is_fuchsia) { fuchsia_fuzzer_package(...) } else {
+            # group(...) }` target collapsed to an unconditional bazel2gn-generated
+            # `fuchsia_fuzzer_package()` below the sentinel, unless GN referenced
+            # `:<name>($host_toolchain)` without preserving the underlying host fuzzer deps.
+            fuzzer_collapse_status, missing_host_fuzzers = (
+                check_fuzzer_package_group_collapse(
+                    before, after, pkg, orig_name, name, old_types, new_types, bazel_names
+                )
+            )
+            is_fuzzer_package_group_collapse = fuzzer_collapse_status is not None
+            if fuzzer_collapse_status == "host_fuzzer_lost":
+                deps_hint = (
+                    ", ".join(f"`{d}($host_toolchain)`" for d in missing_host_fuzzers)
+                    if missing_host_fuzzers
+                    else "the underlying fuzzer target(s) with `($host_toolchain)`"
+                )
+                _emit(
+                    findings,
+                    "host_fuzzer_group_lost",
+                    "ERROR",
+                    gn_rel,
+                    line,
+                    f"`{label}` previously defined a non-Fuchsia `else` `group()` that was\n"
+                    "referenced with `($host_toolchain)` in base GN, whereas unconditional\n"
+                    "`fuchsia_fuzzer_package()` forwards non-default toolchains to\n"
+                    "`$default_toolchain` instead of building the host fuzzer target(s).",
+                    f"Replace `:{orig_name}($host_toolchain)` in `{gn_rel}` with direct\n"
+                    f"references to {deps_hint} so GN still builds and runs the host fuzzer\n"
+                    "target(s).",
+                )
             if new_types != old_types and not (
                 is_cc_test_executable_conversion
                 or is_test_to_cc_test_executable
@@ -2124,14 +2698,18 @@ for pkg in sorted(candidate_dirs):
                 or is_host_tool_conversion
                 or is_bazel_input_transition
                 or is_fuchsia_package_conversion
+                or is_bridged_test_package
                 or is_feature_set_expansion
                 or is_unittest_package_unwrap
                 or is_unittest_component_unwrap
                 or equiv_test_comp
                 or is_header_only_source_set
                 or is_sourceless_umbrella_group
+                or is_fuzzer_template_equivalent
                 or is_prebuilt_collision_forwarding
                 or is_starnix_linux_resource_conversion
+                or is_unrolled_action_foreach
+                or is_fuzzer_package_group_collapse
             ):
                 findings.append(
                     type_change_finding(label, name, pkg, gn_rel, line, old_types, new_types)

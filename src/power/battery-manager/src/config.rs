@@ -6,6 +6,11 @@ use anyhow::Error;
 use fuchsia_inspect as inspect;
 use log::{error, info};
 
+pub(crate) use governor::{
+    DEFAULT_FULL_SOC_THRESHOLD_PERCENT, MAX_FULL_SOC_THRESHOLD_PERCENT,
+    MIN_FULL_SOC_THRESHOLD_PERCENT,
+};
+
 /// Step configuration defining charging duration per 1% SOC up to a given threshold.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PercentChargeDurationStep {
@@ -107,9 +112,21 @@ pub(crate) struct BatteryManagerConfig {
     /// `fuchsia.thermal.ClientStateConnector`.
     #[serde(default)]
     pub thermal_charge_limits: Option<ThermalChargeLimitsConfig>,
+
+    /// Battery State of Charge threshold (`16..=100`%, default `95`).
+    ///
+    /// Gates raw battery SOC for treating `ChargePhase::Done` as `ChargeStatus::Full`, and sets
+    /// the `shutdown_offset_percent`-scaled discharge-curve threshold for full-SOC UI spoofing.
+    /// Shared at the top level of `/config/config.json` with charge governors (e.g. `recharge`).
+    #[serde(default)]
+    pub full_soc_threshold_percent: Option<u8>,
 }
 
 impl BatteryManagerConfig {
+    pub(crate) fn full_soc_threshold_percent(&self) -> u8 {
+        self.full_soc_threshold_percent.unwrap_or(DEFAULT_FULL_SOC_THRESHOLD_PERCENT)
+    }
+
     pub(crate) fn record_inspect(&self, node: &inspect::Node) {
         if let Ok(json) = serde_json5::to_string(self) {
             node.record_string("config", json);
@@ -142,6 +159,7 @@ impl BatteryManagerConfig {
             // Governors are opt-in per product configuration.
             governor_urls: Vec::new(),
             thermal_charge_limits: None,
+            full_soc_threshold_percent: Some(DEFAULT_FULL_SOC_THRESHOLD_PERCENT),
         }
     }
 }
@@ -221,6 +239,18 @@ fn parse_battery_manager_config(contents: &str, path: &str) -> Result<BatteryMan
             let err = anyhow::format_err!(
                 "Invalid battery manager config at '{path}': rl_max_time_s ({max_time}) \
                 must be positive.",
+            );
+            error!("{err}");
+            return Err(err);
+        }
+    }
+
+    if let Some(threshold) = config.full_soc_threshold_percent {
+        if !(MIN_FULL_SOC_THRESHOLD_PERCENT..=MAX_FULL_SOC_THRESHOLD_PERCENT).contains(&threshold) {
+            let err = anyhow::format_err!(
+                "Invalid battery manager config at '{path}': full_soc_threshold_percent \
+                ({threshold}) must be in range \
+                [{MIN_FULL_SOC_THRESHOLD_PERCENT}, {MAX_FULL_SOC_THRESHOLD_PERCENT}].",
             );
             error!("{err}");
             return Err(err);
@@ -832,5 +862,43 @@ mod tests {
             r#"{ thermal_charge_limits: { states: [{ state: 1, charge_current_limit_ua: 0 }] } }"#,
             "must set either passthrough",
         );
+    }
+
+    /// Verifies that `full_soc_threshold_percent` defaults to 95 and accepts boundary values
+    /// within `[16, 100]`.
+    #[fuchsia::test]
+    fn test_parse_battery_manager_config_full_soc_threshold_valid() {
+        let omitted = parse_battery_manager_config("{}", TEST_PATH).unwrap();
+        assert_eq!(omitted.full_soc_threshold_percent, None);
+        assert_eq!(omitted.full_soc_threshold_percent(), DEFAULT_FULL_SOC_THRESHOLD_PERCENT);
+
+        for threshold in [MIN_FULL_SOC_THRESHOLD_PERCENT, 90, MAX_FULL_SOC_THRESHOLD_PERCENT] {
+            let json = format!(r#"{{"full_soc_threshold_percent": {threshold}}}"#);
+            let parsed = parse_battery_manager_config(&json, TEST_PATH).unwrap();
+            assert_eq!(parsed.full_soc_threshold_percent(), threshold);
+        }
+    }
+
+    /// Verifies that `full_soc_threshold_percent` rejects out-of-range values and non-numeric types.
+    #[fuchsia::test(logging = false)]
+    fn test_parse_battery_manager_config_full_soc_threshold_invalid() {
+        // `serde_json5` saturates negative numbers to 0 and >255 positives to `u8::MAX`, so both
+        // are caught by the `16..=100` bounds check.
+        for out_of_range in [
+            -1i16,
+            0,
+            i16::from(MIN_FULL_SOC_THRESHOLD_PERCENT) - 1,
+            i16::from(MAX_FULL_SOC_THRESHOLD_PERCENT) + 1,
+            300,
+        ] {
+            let json = format!(r#"{{"full_soc_threshold_percent": {out_of_range}}}"#);
+            assert_rejected(&json, "full_soc_threshold_percent");
+        }
+
+        for non_numeric in
+            [r#"{"full_soc_threshold_percent": "95"}"#, r#"{"full_soc_threshold_percent": true}"#]
+        {
+            assert_rejected(non_numeric, "Failed to parse battery manager config");
+        }
     }
 }

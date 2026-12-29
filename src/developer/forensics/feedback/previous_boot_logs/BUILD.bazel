@@ -9,7 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 ###############################################################################
 # SOURCES
 ###############################################################################
-# TODO(https://fxbug.dev/592360908): Verify whether boot_info should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_library(
     name = "boot_info",
     srcs = ["boot_info.cc"],
@@ -19,5 +18,73 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/developer/forensics:__subpackages__"],
     deps = ["//zircon/system/ulib/zx"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "previous_boot_logs",
+    srcs = [
+        "multi_previous_boot_logs.cc",
+        "previous_boot_logs_factory.cc",
+        "single_previous_boot_logs.cc",
+    ],
+    hdrs = [
+        "multi_previous_boot_logs.h",
+        "previous_boot_logs_factory.h",
+        "single_previous_boot_logs.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback:constants",
+        "//src/developer/forensics/feedback:namespace_init",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
+        "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+        "//src/lib/files",
+        "@rapidjson",
+    ],
+    # Public deps include //zircon/system/ulib/zx and Fuchsia-only feedback headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":boot_info",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/feedback:config",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback/attachments:file_backed_provider",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/fxl",
+        "//src/lib/timekeeper",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "startup",
+    srcs = ["startup.cc"],
+    hdrs = ["startup.h"],
+    implementation_deps = [
+        ":boot_info",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback:constants",
+        "//src/developer/forensics/feedback:namespace_init",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
+        "//src/lib/files",
+    ],
+    # Public deps include //zircon/system/ulib/zx and Fuchsia-only feedback headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/developer/forensics/utils/cobalt",
+        "//zircon/system/ulib/zx",
+    ],
     alwayslink = True,
 )

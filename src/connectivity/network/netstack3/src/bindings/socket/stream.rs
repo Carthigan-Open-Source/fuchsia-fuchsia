@@ -17,7 +17,7 @@ use fidl_fuchsia_posix as fposix;
 use fidl_fuchsia_posix_socket as fposix_socket;
 use fuchsia_async as fasync;
 use futures::channel::oneshot;
-use log::{debug, error};
+use log::{error, trace};
 use net_types::ip::{GenericOverIp, Ip, IpAddress, IpVersion, Ipv4, Ipv6};
 use net_types::{NonMappedAddr, SpecifiedAddr, ZonedAddr};
 use netstack3_core::IpExt;
@@ -173,8 +173,9 @@ struct TaskControl {
 }
 
 impl TaskControl {
-    /// Shuts down the send task if it's still running, which flushes all the
-    /// pending bytes from the zircon socket into the core send buffer.
+    /// Shuts down the send task if it's still running, which disables peer
+    /// writes on the zircon socket and flushes all pending bytes into the core
+    /// send buffer.
     ///
     /// Only returns when all the pending bytes are available to core.
     ///
@@ -246,7 +247,7 @@ where
         if let Some(group) = wake_group
             && data_notifier.is_some()
         {
-            debug!("attaching socket {id:?} to wake group {group:?}");
+            trace!("attaching socket {id:?} to wake group {group:?}");
         }
 
         Self {
@@ -608,6 +609,7 @@ impl<I: IpSockAddrExt + IpExt> RequestHandler<'_, I> {
             let _: Option<()> =
                 ctx.api().tcp().with_receive_buffer(&accepted, |buffer: &mut CoreReceiveBuffer| {
                     buffer.set_notifier(notifier.clone());
+                    trace!("socket {accepted:?} inherited wake group notifier from {id:?}");
                 });
         }
 
@@ -668,11 +670,14 @@ impl<I: IpSockAddrExt + IpExt> RequestHandler<'_, I> {
             .tcp()
             .shutdown(id, shutdown_type)
             .map_err(|e @ NoConnection| e.into_errno_error())?;
-        if is_conn {
-            let peer_disposition = shutdown_send.then_some(zx::SocketWriteDisposition::Disabled);
-            let my_disposition = shutdown_recv.then_some(zx::SocketWriteDisposition::Disabled);
-            peer.set_disposition(peer_disposition, my_disposition)
-                .expect("failed to set socket disposition");
+        if is_conn && shutdown_recv {
+            // Peer writes for `shutdown_send` are already disabled by
+            // `task_control.shutdown_send` above.
+            peer.set_disposition(
+                /* disposition */ None,
+                /* disposition_peer */ Some(zx::SocketWriteDisposition::Disabled),
+            )
+            .expect("failed to set socket disposition");
         }
         Ok(())
     }
@@ -712,6 +717,38 @@ impl<I: IpSockAddrExt + IpExt> RequestHandler<'_, I> {
             .transpose()?;
 
         ctx.api().tcp().set_device(id, device).map_err(IntoErrno::into_errno_error)
+    }
+
+    fn get_bound_device_id(self) -> Result<Option<DeviceId<BindingsCtx>>, ErrnoError> {
+        // NB: Ensure that we do not return a device that was removed from the
+        // stack. This matches Linux behavior.
+        let Self {
+            data: BindingData { id, peer: _, task_data: _, task_control: _, data_notifier: _ },
+            ctx,
+        } = self;
+        let device = match ctx.api().tcp().get_info(id) {
+            SocketInfo::Unbound(UnboundInfo { device })
+            | SocketInfo::Bound(BoundInfo { addr: _, port: _, device })
+            | SocketInfo::Connection(ConnectionInfo { local_addr: _, remote_addr: _, device }) => {
+                device
+            }
+        };
+        let device = match device {
+            None => return Ok(None),
+            Some(d) => d,
+        };
+        device
+            .upgrade()
+            .ok_or_else(|| ErrnoError::new(fposix::Errno::Enodev, "bound device was removed"))
+            .map(Some)
+    }
+
+    fn get_bound_device_name(self) -> Result<Option<String>, ErrnoError> {
+        Ok(self.get_bound_device_id()?.map(|core_id| core_id.bindings_id().name.clone()))
+    }
+
+    fn get_bound_device_index(self) -> Result<Option<NonZeroU64>, ErrnoError> {
+        Ok(self.get_bound_device_id()?.map(|core_id| core_id.bindings_id().id))
     }
 
     fn set_send_buffer_size(self, new_size: u64) {
@@ -1063,10 +1100,25 @@ impl<I: IpSockAddrExt + IpExt> RequestHandler<'_, I> {
                 respond_not_supported!("stream::GetAcceptConn", responder);
             }
             fposix_socket::StreamSocketRequest::GetBindToDevice { responder } => {
-                respond_not_supported!("stream::GetBindToDevice", responder);
+                let result =
+                    self.get_bound_device_name().log_errno_error("stream::GetBindToDevice");
+                responder
+                    .send(match result {
+                        Ok(ref d) => Ok(d.as_deref().unwrap_or("")),
+                        Err(e) => Err(e),
+                    })
+                    .unwrap_or_log("failed to respond");
             }
             fposix_socket::StreamSocketRequest::GetBindToInterfaceIndex { responder } => {
-                respond_not_supported!("stream::GetBindToInterfaceIndex", responder);
+                let result = self
+                    .get_bound_device_index()
+                    .log_errno_error("stream::GetBindToInterfaceIndex");
+                responder
+                    .send(match result {
+                        Ok(d) => Ok(d.map(|d| d.get()).unwrap_or(0)),
+                        Err(e) => Err(e),
+                    })
+                    .unwrap_or_log("failed to respond");
             }
             fposix_socket::StreamSocketRequest::SetTimestamp { value: _, responder } => {
                 respond_not_supported!("stream::SetTimestamp", responder);
@@ -1572,5 +1624,45 @@ where
     ) -> Result<<A::Version as IpSockAddrExt>::SocketAddress, Self::Error> {
         let Self { ip, port } = self;
         Ok((ip, port).try_into_fidl_with_ctx(ctx)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::bindings::integration_tests::{
+        StackSetupBuilder, TestSetup, TestSetupBuilder, test_ep_name,
+    };
+
+    #[fixture::teardown(TestSetup::shutdown)]
+    #[test_case::test_matrix([fposix_socket::Domain::Ipv4, fposix_socket::Domain::Ipv6])]
+    #[fuchsia::test(logging = false)]
+    async fn get_bind_to_device_removed_interface(domain: fposix_socket::Domain) {
+        let t = TestSetupBuilder::new()
+            .add_endpoint()
+            .add_stack(StackSetupBuilder::new().add_named_endpoint(test_ep_name(1), None))
+            .build()
+            .await;
+        let stack = t.get(0);
+        let provider = stack.connect_socket_provider();
+        let sock = provider
+            .stream_socket(domain, fposix_socket::StreamSocketProtocol::Tcp)
+            .await
+            .expect("stream_socket call succeeds")
+            .expect("stream_socket succeeds")
+            .into_proxy();
+
+        let ep_id = stack.get_named_endpoint_id(test_ep_name(1));
+        assert_eq!(sock.set_bind_to_interface_index(ep_id.get()).await.unwrap(), Ok(()));
+        let bound_name = sock.get_bind_to_device().await.unwrap().expect("get_bind_to_device");
+        assert!(!bound_name.is_empty());
+        assert_eq!(sock.get_bind_to_interface_index().await.unwrap(), Ok(ep_id.get()));
+
+        stack.remove_interface(ep_id.get()).await;
+        assert_eq!(sock.get_bind_to_device().await.unwrap(), Err(fposix::Errno::Enodev));
+        assert_eq!(sock.get_bind_to_interface_index().await.unwrap(), Err(fposix::Errno::Enodev));
+
+        t
     }
 }

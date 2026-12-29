@@ -4,10 +4,9 @@
 
 use errors;
 use ffx_config::EnvironmentContext;
-use ffx_diagnostics::Notifier;
 use ffx_wait_args::{TargetStateOption, WaitOptions};
 use ffx_writer::VerifiedMachineWriter;
-use fho::{Error, FfxMain, FfxTool};
+use fho::{FfxMain, FfxTool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -96,25 +95,6 @@ pub struct WaitOperation<T: DeviceWaiter + fho::TryFromEnv> {
 
 fho::embedded_plugin!(WaitOperation<DeviceWaiterImpl>, WaitError);
 
-async fn get_diagnostics_string(env: &EnvironmentContext, timeout: u64, e: Error) -> String {
-    let message = e.to_string();
-    let timeout = if timeout > 0 {
-        Duration::from_secs(timeout)
-    } else {
-        Duration::from_secs_f64(DEFAULT_DIAGNOSTICS_TIMEOUT_SECS)
-    };
-    let err = run_diagnostics(&env, timeout).await;
-    format!("{message}\nDiagnostics:{err}")
-}
-
-async fn run_diagnostics(env: &EnvironmentContext, timeout: Duration) -> String {
-    let mut notifier = ffx_diagnostics::StringNotifier::new();
-    if let Err(e) = ffx_diagnostics_checks::run_diagnostics(&env, &mut notifier, timeout).await {
-        notifier.on_error(format!("{e}")).unwrap();
-    }
-    notifier.into()
-}
-
 impl<T: DeviceWaiter + fho::TryFromEnv> FfxMain for WaitOperation<T> {
     type Writer = VerifiedMachineWriter<CommandStatus>;
     type Error = WaitError;
@@ -137,7 +117,15 @@ impl<T: DeviceWaiter + fho::TryFromEnv> FfxMain for WaitOperation<T> {
                     Err(WaitError::WaitFailed(e.to_string()))
                 }
                 TargetStateOption::Up | TargetStateOption::Product => {
-                    let message = get_diagnostics_string(&self.env, self.cmd.timeout, e).await;
+                    let timeout = if self.cmd.timeout > 0 {
+                        Duration::from_secs(self.cmd.timeout)
+                    } else {
+                        Duration::from_secs_f64(DEFAULT_DIAGNOSTICS_TIMEOUT_SECS)
+                    };
+                    let message = ffx_diagnostics_checks::format_error_with_diagnostics(
+                        &self.env, timeout, e,
+                    )
+                    .await;
                     Err(WaitError::WaitFailed(message))
                 }
             },
@@ -669,20 +657,5 @@ mod test {
                 .expect("parse options with -d");
             assert!(options_short.get_target_state().is_err());
         }
-    }
-
-    #[fuchsia::test]
-    async fn test_get_diagnostics_string_escapes_control_characters() {
-        let env = ffx_config::test_env()
-            .runtime_config(ffx_config::keys::TARGET_DEFAULT_KEY, "target\x1b[31m_malicious\r\0")
-            .build()
-            .unwrap();
-        let diag_str = get_diagnostics_string(&env.context, 1, fho::bug!("wait failed")).await;
-        assert!(diag_str.contains("wait failed"));
-        assert!(diag_str.contains("Diagnostics:"));
-        assert!(!diag_str.contains('\x1b'));
-        assert!(!diag_str.contains('\0'));
-        assert!(!diag_str.contains('\r'));
-        assert!(diag_str.contains("target\\u{1b}[31m_malicious\\r\\u{0}"));
     }
 }

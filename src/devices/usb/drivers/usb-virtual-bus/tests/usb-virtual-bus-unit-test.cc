@@ -4,7 +4,6 @@
 
 #include <fidl/fuchsia.hardware.usb.dci/cpp/test_base.h>
 #include <fidl/fuchsia.hardware.usb.hci/cpp/test_base.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/pager.h>
@@ -55,6 +54,7 @@ class FakeUsbBus : public fidl::testing::TestBase<fhci::UsbHciInterface> {
   }
 
   void AddDevice(AddDeviceRequest& request, AddDeviceCompleter::Sync& completer) override {
+    ++add_device_count_;
     if (stall_add_device_) {
       saved_add_device_completer_ = completer.ToAsync();
       return;
@@ -62,6 +62,7 @@ class FakeUsbBus : public fidl::testing::TestBase<fhci::UsbHciInterface> {
     completer.Reply(zx::make_result(add_device_status_));
   }
   void RemoveDevice(RemoveDeviceRequest& request, RemoveDeviceCompleter::Sync& completer) override {
+    ++remove_device_count_;
     if (stall_remove_device_) {
       saved_remove_device_completer_ = completer.ToAsync();
       return;
@@ -80,6 +81,8 @@ class FakeUsbBus : public fidl::testing::TestBase<fhci::UsbHciInterface> {
   bool has_saved_remove_device_completer() const {
     return saved_remove_device_completer_.has_value();
   }
+  size_t add_device_count() const { return add_device_count_; }
+  size_t remove_device_count() const { return remove_device_count_; }
 
   void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) override {}
 
@@ -91,6 +94,8 @@ class FakeUsbBus : public fidl::testing::TestBase<fhci::UsbHciInterface> {
   std::optional<AddDeviceCompleter::Async> saved_add_device_completer_;
   bool stall_remove_device_ = false;
   std::optional<RemoveDeviceCompleter::Async> saved_remove_device_completer_;
+  size_t add_device_count_ = 0;
+  size_t remove_device_count_ = 0;
 };
 
 class EndpointHandler : public fidl::SyncEventHandler<fendpoint::Endpoint> {
@@ -157,6 +162,17 @@ class FakeDci : public fidl::testing::TestBase<fdci::UsbDciInterface> {
   }
 
   void set_set_connected_status(zx_status_t status) { set_connected_status_ = status; }
+  void set_stall_set_connected(bool stall) { stall_set_connected_ = stall; }
+  bool has_saved_set_connected_completer() const { return set_connected_completer_.has_value(); }
+  void signal_set_connected() {
+    if (set_connected_completer_) {
+      if (set_connected_status_ == ZX_OK) {
+        connected_ = pending_connected_value_;
+      }
+      set_connected_completer_->Reply(zx::make_result(set_connected_status_));
+      set_connected_completer_.reset();
+    }
+  }
 
   void Control(ControlRequest& request, ControlCompleter::Sync& completer) override {
     if (!expected_control_) {
@@ -179,8 +195,19 @@ class FakeDci : public fidl::testing::TestBase<fdci::UsbDciInterface> {
   }
   void SetConnected(SetConnectedRequest& request, SetConnectedCompleter::Sync& completer) override {
     store_completer_.reset();
+    set_connected_history_.push_back(request.is_connected());
+    if (stall_set_connected_) {
+      pending_connected_value_ = request.is_connected();
+      set_connected_completer_ = completer.ToAsync();
+      return;
+    }
+    if (set_connected_status_ == ZX_OK) {
+      connected_ = request.is_connected();
+    }
     completer.Reply(zx::make_result(set_connected_status_));
   }
+  bool connected() const { return connected_; }
+  const std::vector<bool>& set_connected_history() const { return set_connected_history_; }
   void handle_unknown_method(fidl::UnknownMethodMetadata<fdci::UsbDciInterface> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {
     ASSERT_FALSE(true);
@@ -193,6 +220,11 @@ class FakeDci : public fidl::testing::TestBase<fdci::UsbDciInterface> {
   std::optional<ControlCompleter::Async> store_completer_;
   libsync::Completion wait_for_control_;
   zx_status_t set_connected_status_ = ZX_OK;
+  bool connected_ = false;
+  bool stall_set_connected_ = false;
+  bool pending_connected_value_ = false;
+  std::optional<SetConnectedCompleter::Async> set_connected_completer_;
+  std::vector<bool> set_connected_history_;
   std::vector<uint8_t> last_control_write_;
 };
 
@@ -438,9 +470,10 @@ TEST_F(UsbVirtualBusTest, ReconnectTest) {
   ASSERT_EQ(disconnect_result->status, ZX_OK);
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
 
-  // ManualOnStartDci is a DCI-side event (peripheral driver starting).
-  // In the current model, this triggers the initial connection sequence (ConnectInternal).
+  // Re-asserting DCI pull-up while the cable is unplugged leaves the link disconnected until
+  // Bus.Connect() plugs the cable back in.
   EXPECT_EQ(ManualOnStartDci(), ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
 
   auto connect_result_fidl = virtual_bus().sync()->Connect();
   ASSERT_TRUE(connect_result_fidl.ok());
@@ -450,6 +483,8 @@ TEST_F(UsbVirtualBusTest, ReconnectTest) {
 
 TEST_F(UsbVirtualBusTest, ConcurrentConnectOverlapTest) {
   Enable();
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
 
   // 1. Stall AddDevice in the fake bus.
   driver_test().RunInEnvironmentTypeContext(
@@ -463,7 +498,7 @@ TEST_F(UsbVirtualBusTest, ConcurrentConnectOverlapTest) {
         connect_done = true;
       });
 
-  // Busy wait until the driver context has processed the ConnectInternal call.
+  // Wait until the driver context enters kConnecting.
   // We use RunUntil with a simple check to advance the dispatcher.
   driver_test().runtime().RunUntil(
       [&]() { return GetState() == UsbVirtualBus::ConnectedState::kConnecting; });
@@ -487,7 +522,7 @@ TEST_F(UsbVirtualBusTest, ConcurrentConnectOverlapTest) {
         connect_2_done = true;
       });
 
-  // Wait for the staged ConnectInternal to reach the fake bus.
+  // Wait for the in-flight connect to reach the fake bus.
   driver_test().runtime().RunUntil([&]() {
     return driver_test().RunInEnvironmentTypeContext<bool>(
         [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
@@ -537,7 +572,7 @@ TEST_F(UsbVirtualBusTest, ConcurrentDisconnectOverlapTest) {
         disconnect_2_done = true;
       });
 
-  // Wait for the staged DisconnectInternal to reach the fake bus.
+  // Wait for the in-flight disconnect to reach the fake bus.
   driver_test().runtime().RunUntil([&]() {
     return driver_test().RunInEnvironmentTypeContext<bool>(
         [](TestEnvironment& env) { return env.usb_bus_.has_saved_remove_device_completer(); });
@@ -558,36 +593,49 @@ TEST_F(UsbVirtualBusTest, DciInitiatedConnectOverlapTest) {
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.usb_bus_.set_stall_add_device(true); });
 
-  // 2. Peripheral driver starts dci.
+  // 2. Plug in the cable before DCI starts: Connect() records cable_connected_ and returns ZX_OK
+  // without enumerating while the peripheral pull-up is still off.
+  auto initial_connect = virtual_bus().sync()->Connect();
+  ASSERT_TRUE(initial_connect.ok());
+  ASSERT_EQ(initial_connect->status, ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+
+  // 3. Peripheral driver starts DCI. Because the cable is already connected, the link starts
+  // connecting and stalls in AddDevice.
   ASSERT_EQ(ManualOnStartDci(), ZX_OK);
   driver_test().runtime().RunUntil(
-      [&]() { return GetState() == UsbVirtualBus::ConnectedState::kConnecting; });
+      [&] { return GetState() == UsbVirtualBus::ConnectedState::kConnecting; });
 
-  // 3. User also calls Connect via FIDL.
+  // 4. Another FIDL Connect() while the DCI-initiated connect is in flight coalesces onto it.
   bool fidl_connect_done = false;
   virtual_bus()->Connect().Then(
       [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
-        ASSERT_TRUE(result.ok());
-        ASSERT_EQ(result->status, ZX_OK);
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          EXPECT_EQ(result->status, ZX_OK);
+        }
         fidl_connect_done = true;
       });
 
-  // 4. Verify both are pending.
-  driver_test().runtime().RunUntil(
-      [&]() { return GetState() == UsbVirtualBus::ConnectedState::kConnecting; });
-  ASSERT_FALSE(fidl_connect_done);
-
-  // 5. Unstall and verify both finish successfully.
-  // Wait for the staged ConnectInternal to reach the fake bus.
-  driver_test().runtime().RunUntil([&]() {
+  driver_test().runtime().RunUntil([&] {
     return driver_test().RunInEnvironmentTypeContext<bool>(
         [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
   });
+  auto enable_result = virtual_bus().sync()->Enable();
+  EXPECT_TRUE(enable_result.ok());
+  if (enable_result.ok()) {
+    EXPECT_EQ(enable_result->status, ZX_OK);
+  }
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(fidl_connect_done);
 
-  driver_test().RunInEnvironmentTypeContext(
-      [](TestEnvironment& env) { env.usb_bus_.signal_add_device(); });
+  // 5. Unstall and verify the coalesced Connect() completes once connected.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_add_device(false);
+    env.usb_bus_.signal_add_device();
+  });
 
-  driver_test().runtime().RunUntil([&]() { return fidl_connect_done; });
+  driver_test().runtime().RunUntil([&] { return fidl_connect_done; });
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
 }
 
@@ -598,70 +646,81 @@ TEST_F(UsbVirtualBusTest, DciInitiatedConnectWhileDisconnectingTest) {
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.usb_bus_.set_stall_remove_device(true); });
 
-  // 2. Start disconnect asynchronously. It will stall in RemoveDevice.
+  // 2. Unplug the cable asynchronously. It will stall in RemoveDevice.
   bool disconnect_done = false;
   virtual_bus()->Disconnect().Then(
       [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Disconnect>& result) {
-        ASSERT_TRUE(result.ok());
-        ASSERT_EQ(result->status, ZX_OK);
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          EXPECT_EQ(result->status, ZX_OK);
+        }
         disconnect_done = true;
       });
 
-  driver_test().runtime().RunUntil([&]() {
+  driver_test().runtime().RunUntil([&] {
     return driver_test().RunInEnvironmentTypeContext<bool>(
         [](TestEnvironment& env) { return env.usb_bus_.has_saved_remove_device_completer(); });
   });
-  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnecting);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnecting);
 
-  // 3. Peripheral driver starts DCI while disconnection is in flight.
-  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
-  ASSERT_FALSE(disconnect_done);
+  // 3. Peripheral driver starts DCI while the cable disconnect is in flight. Because the cable is
+  // unplugged, this must not reconnect the link once RemoveDevice finishes.
+  EXPECT_EQ(ManualOnStartDci(), ZX_OK);
+  EXPECT_FALSE(disconnect_done);
 
-  // 4. Unblock RemoveDevice and verify the bus disconnects and then automatically reconnects.
+  // 4. Unblock RemoveDevice and verify the bus stays disconnected until the cable is replugged.
   driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
     env.usb_bus_.set_stall_remove_device(false);
     env.usb_bus_.signal_remove_device();
   });
 
-  driver_test().runtime().RunUntil(
-      [&]() { return disconnect_done && GetState() == UsbVirtualBus::ConnectedState::kConnected; });
+  driver_test().runtime().RunUntil([&] { return disconnect_done; });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+
+  auto reconnect = virtual_bus().sync()->Connect();
+  ASSERT_TRUE(reconnect.ok());
+  ASSERT_EQ(reconnect->status, ZX_OK);
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
 }
 
 TEST_F(UsbVirtualBusTest, ThreeStepConnectDisconnectConnectOverlapTest) {
   Enable();
 
-  // 1. Stall AddDevice in the fake bus.
+  // 1. Stall AddDevice in the fake bus and plug in the cable before DCI starts.
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.usb_bus_.set_stall_add_device(true); });
+  ASSERT_EQ(virtual_bus().sync()->Connect()->status, ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
 
   // 2. Peripheral driver starts DCI (Connect #1 enters kConnecting and stalls in AddDevice).
   ASSERT_EQ(ManualOnStartDci(), ZX_OK);
-  driver_test().runtime().RunUntil([&]() {
+  driver_test().runtime().RunUntil([&] {
     return driver_test().RunInEnvironmentTypeContext<bool>(
         [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
   });
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnecting);
 
-  // 3. While Connect #1 is still in kConnecting, simulate adbd restart:
+  // 3. While Connect #1 is still in kConnecting, simulate peripheral bounce:
   // StopController (OnStopDci) immediately followed by StartController (OnStartDci).
   ASSERT_EQ(ManualOnStopDci(), ZX_OK);
   ASSERT_EQ(ManualOnStartDci(), ZX_OK);
 
-  // 4. Unblock AddDevice for Connect #1, and allow the queued Disconnect and Connect #2 to run.
+  // 4. Unblock AddDevice for Connect #1 and verify the bus runs a full disconnect and reconnect.
   driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
     env.usb_bus_.set_stall_add_device(false);
     env.usb_bus_.signal_add_device();
   });
 
-  // Wait for the Disconnect -> Reconnect sequence to settle. Because OnStartDci was called last,
-  // the bus must end up in kConnected.
-  driver_test().runtime().RunUntil([&]() {
-    auto state = GetState();
-    return state == UsbVirtualBus::ConnectedState::kConnected ||
-           state == UsbVirtualBus::ConnectedState::kDisconnected;
+  driver_test().runtime().RunUntil([&] {
+    return GetState() == UsbVirtualBus::ConnectedState::kConnected &&
+           driver_test().RunInEnvironmentTypeContext<bool>(
+               [](TestEnvironment& env) { return env.usb_bus_.add_device_count() == 2; });
   });
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 2UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 1UL);
+  });
 }
 
 TEST_F(UsbVirtualBusTest, ThreeStepDisconnectConnectDisconnectOverlapTest) {
@@ -674,7 +733,7 @@ TEST_F(UsbVirtualBusTest, ThreeStepDisconnectConnectDisconnectOverlapTest) {
   // 2. Peripheral driver stops DCI (Disconnect #1 enters kDisconnecting and stalls in
   // RemoveDevice).
   ASSERT_EQ(ManualOnStopDci(), ZX_OK);
-  driver_test().runtime().RunUntil([&]() {
+  driver_test().runtime().RunUntil([&] {
     return driver_test().RunInEnvironmentTypeContext<bool>(
         [](TestEnvironment& env) { return env.usb_bus_.has_saved_remove_device_completer(); });
   });
@@ -685,25 +744,635 @@ TEST_F(UsbVirtualBusTest, ThreeStepDisconnectConnectDisconnectOverlapTest) {
   ASSERT_EQ(ManualOnStartDci(), ZX_OK);
   ASSERT_EQ(ManualOnStopDci(), ZX_OK);
 
-  // 4. Unblock RemoveDevice for Disconnect #1, and allow the queued Connect and Disconnect #2 to
-  // run.
+  // 4. Unblock RemoveDevice for Disconnect #1 and verify the bus remains disconnected.
   driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
     env.usb_bus_.set_stall_remove_device(false);
     env.usb_bus_.signal_remove_device();
   });
 
-  driver_test().runtime().RunUntil([&]() {
-    auto state = GetState();
-    return state == UsbVirtualBus::ConnectedState::kConnected ||
-           state == UsbVirtualBus::ConnectedState::kDisconnected;
-  });
+  driver_test().runtime().RunUntil(
+      [&] { return GetState() == UsbVirtualBus::ConnectedState::kDisconnected; });
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 1UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 1UL);
+  });
+}
+
+TEST_F(UsbVirtualBusTest, NoPrematureConnectBeforeCableOrDciTest) {
+  Enable();
+
+  // Starting DCI alone does not enumerate until Bus.Connect() plugs in the cable.
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 0UL);
+    EXPECT_FALSE(env.dci_.connected());
+  });
+
+  // Stopping DCI and plugging in the cable alone also stays disconnected until DCI starts.
+  ASSERT_EQ(ManualOnStopDci(), ZX_OK);
+  auto connect_res = virtual_bus().sync()->Connect();
+  ASSERT_TRUE(connect_res.ok());
+  ASSERT_EQ(connect_res->status, ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 0UL);
+    EXPECT_FALSE(env.dci_.connected());
+  });
+
+  // Starting DCI now brings the link up automatically.
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  driver_test().runtime().RunUntil(
+      [&] { return GetState() == UsbVirtualBus::ConnectedState::kConnected; });
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 1UL);
+    EXPECT_TRUE(env.dci_.connected());
+  });
+}
+
+TEST_F(UsbVirtualBusTest, FidlConnectDuringDciBounceTest) {
+  EnableAndConnect();
+
+  // 1. Stall RemoveDevice so the DCI-initiated disconnect stays in flight.
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.usb_bus_.set_stall_remove_device(true); });
+
+  ASSERT_EQ(ManualOnStopDci(), ZX_OK);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_remove_device_completer(); });
+  });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnecting);
+
+  // 2. Window 1: Bus.Connect() while DCI is stopped (dci_started_ == false) succeeds immediately
+  // without failing ZX_ERR_BAD_STATE.
+  auto window1_connect = virtual_bus().sync()->Connect();
+  ASSERT_TRUE(window1_connect.ok());
+  ASSERT_EQ(window1_connect->status, ZX_OK);
+
+  // 3. Window 2: Peripheral restarts DCI while RemoveDevice is still stalled. A subsequent
+  // Bus.Connect() waits for the disconnect and automatic reconnect to finish before returning OK.
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  bool connect_done = false;
+  zx_status_t connect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Connect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          connect_status = result->status;
+        }
+        connect_done = true;
+      });
+
+  auto enable_result = virtual_bus().sync()->Enable();
+  EXPECT_TRUE(enable_result.ok());
+  if (enable_result.ok()) {
+    EXPECT_EQ(enable_result->status, ZX_OK);
+  }
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(connect_done);
+
+  // 4. Unblock RemoveDevice and verify Connect() completes with ZX_OK once the reconnect finishes.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_remove_device(false);
+    env.usb_bus_.signal_remove_device();
+  });
+
+  driver_test().runtime().RunUntil(
+      [&] { return connect_done && GetState() == UsbVirtualBus::ConnectedState::kConnected; });
+  ASSERT_EQ(connect_status, ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 2UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 1UL);
+  });
+}
+
+TEST_F(UsbVirtualBusTest, FidlDisconnectDuringDciBounceTest) {
+  EnableAndConnect();
+
+  // 1. Stall RemoveDevice and bounce DCI (Stop -> Start) while cable_connected_ is true.
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.usb_bus_.set_stall_remove_device(true); });
+  ASSERT_EQ(ManualOnStopDci(), ZX_OK);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_remove_device_completer(); });
+  });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnecting);
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+
+  // 2. Unplugging the cable via FIDL Disconnect() while no FIDL Connect() is in flight clears
+  // cable_connected_, waits for the disconnect to finish, and prevents the DCI reconnect.
+  bool disconnect_done = false;
+  zx_status_t disconnect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Disconnect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Disconnect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          disconnect_status = result->status;
+        }
+        disconnect_done = true;
+      });
+
+  auto enable_result = virtual_bus().sync()->Enable();
+  EXPECT_TRUE(enable_result.ok());
+  if (enable_result.ok()) {
+    EXPECT_EQ(enable_result->status, ZX_OK);
+  }
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(disconnect_done);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_remove_device(false);
+    env.usb_bus_.signal_remove_device();
+  });
+
+  driver_test().runtime().RunUntil([&] { return disconnect_done; });
+  EXPECT_EQ(disconnect_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 1UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 1UL);
+  });
+}
+
+TEST_F(UsbVirtualBusTest, FidlDisconnectDuringDciInitiatedConnectTest) {
+  Enable();
+  ASSERT_EQ(virtual_bus().sync()->Connect()->status, ZX_OK);
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.usb_bus_.set_stall_add_device(true); });
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
+  });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnecting);
+
+  // Unplugging the cable while a DCI-initiated connect is in flight waits for teardown and ends in
+  // kDisconnected.
+  bool disconnect_done = false;
+  zx_status_t disconnect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Disconnect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Disconnect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          disconnect_status = result->status;
+        }
+        disconnect_done = true;
+      });
+
+  auto enable_result = virtual_bus().sync()->Enable();
+  EXPECT_TRUE(enable_result.ok());
+  if (enable_result.ok()) {
+    EXPECT_EQ(enable_result->status, ZX_OK);
+  }
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(disconnect_done);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_add_device(false);
+    env.usb_bus_.signal_add_device();
+  });
+
+  driver_test().runtime().RunUntil([&] { return disconnect_done; });
+  EXPECT_EQ(disconnect_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 1UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 1UL);
+  });
+}
+
+TEST_F(UsbVirtualBusTest, FidlConnectDuringDciBounceCanceledByDisableTest) {
+  EnableAndConnect();
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.usb_bus_.set_stall_remove_device(true); });
+
+  ASSERT_EQ(ManualOnStopDci(), ZX_OK);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_remove_device_completer(); });
+  });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnecting);
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+
+  bool connect_done = false;
+  zx_status_t connect_status = ZX_OK;
+  virtual_bus()->Connect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          connect_status = result->status;
+        }
+        connect_done = true;
+      });
+
+  auto enable_result = virtual_bus().sync()->Enable();
+  EXPECT_TRUE(enable_result.ok());
+  if (enable_result.ok()) {
+    EXPECT_EQ(enable_result->status, ZX_OK);
+  }
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(connect_done);
+
+  bool disable_done = false;
+  zx_status_t disable_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Disable().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Disable>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          disable_status = result->status;
+        }
+        disable_done = true;
+      });
+
+  // Disable() cancels the pending Connect() callback synchronously while RemoveDevice is still
+  // stalled; wait for that cancellation before unblocking RemoveDevice.
+  driver_test().runtime().RunUntil([&] { return connect_done; });
+  EXPECT_EQ(connect_status, ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(disable_done);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_remove_device(false);
+    env.usb_bus_.signal_remove_device();
+  });
+
+  driver_test().runtime().RunUntil([&] { return disable_done; });
+  EXPECT_EQ(disable_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+}
+
+TEST_F(UsbVirtualBusTest, DciDropsWhileFidlConnectQueuedTest) {
+  EnableAndConnect();
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.usb_bus_.set_stall_remove_device(true); });
+
+  ASSERT_EQ(ManualOnStopDci(), ZX_OK);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_remove_device_completer(); });
+  });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnecting);
+
+  // Peripheral restarts DCI while RemoveDevice is stalled, so Bus.Connect() queues waiting for
+  // the reconnect.
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  bool connect_done = false;
+  zx_status_t connect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Connect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          connect_status = result->status;
+        }
+        connect_done = true;
+      });
+
+  auto enable_result = virtual_bus().sync()->Enable();
+  EXPECT_TRUE(enable_result.ok());
+  if (enable_result.ok()) {
+    EXPECT_EQ(enable_result->status, ZX_OK);
+  }
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(connect_done);
+
+  // Peripheral drops DCI again before RemoveDevice finishes. Once RemoveDevice completes, the
+  // queued Connect() must complete with ZX_OK instead of hanging, while the link stays down.
+  EXPECT_EQ(ManualOnStopDci(), ZX_OK);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_remove_device(false);
+    env.usb_bus_.signal_remove_device();
+  });
+
+  driver_test().runtime().RunUntil([&] { return connect_done; });
+  EXPECT_EQ(connect_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 1UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 1UL);
+  });
+}
+
+TEST_F(UsbVirtualBusTest, DciBounceDuringInFlightDciSetConnectedTest) {
+  Enable();
+  ASSERT_EQ(virtual_bus().sync()->Connect()->status, ZX_OK);
+
+  // Stall DCI SetConnected(true) so the link stays in kConnecting before HCI AddDevice runs.
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.dci_.set_stall_set_connected(true); });
+
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.dci_.has_saved_set_connected_completer(); });
+  });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnecting);
+
+  // Bounce DCI while SetConnected(true) is still in flight.
+  ASSERT_EQ(ManualOnStopDci(), ZX_OK);
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+
+  // Unblock SetConnected. OnDciConnectCompleted must abort into disconnect before enumerating
+  // HCI once on the clean reconnect.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.set_stall_set_connected(false);
+    env.dci_.signal_set_connected();
+  });
+
+  driver_test().runtime().RunUntil(
+      [&] { return GetState() == UsbVirtualBus::ConnectedState::kConnected; });
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 1UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 0UL);
+    EXPECT_TRUE(env.dci_.connected());
+    EXPECT_EQ(env.dci_.set_connected_history(), (std::vector<bool>{true, false, true}));
+  });
+}
+
+TEST_F(UsbVirtualBusTest, DisconnectDuringFailingDciInitiatedConnectTest) {
+  Enable();
+  ASSERT_EQ(virtual_bus().sync()->Connect()->status, ZX_OK);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_add_device_status(ZX_ERR_INTERNAL);
+    env.usb_bus_.set_stall_add_device(true);
+  });
+
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
+  });
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnecting);
+
+  // Unplug the cable while the DCI-initiated connect is stalled in AddDevice.
+  bool disconnect_done = false;
+  zx_status_t disconnect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Disconnect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Disconnect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          disconnect_status = result->status;
+        }
+        disconnect_done = true;
+      });
+
+  auto enable_result = virtual_bus().sync()->Enable();
+  EXPECT_TRUE(enable_result.ok());
+  if (enable_result.ok()) {
+    EXPECT_EQ(enable_result->status, ZX_OK);
+  }
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(disconnect_done);
+
+  // Fail AddDevice. RollbackDciOnConnectFailure must clear DCI connected state and complete the
+  // waiting Disconnect() with ZX_OK.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_add_device(false);
+    env.usb_bus_.signal_add_device();
+  });
+
+  driver_test().runtime().RunUntil([&] { return disconnect_done; });
+  EXPECT_EQ(disconnect_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { EXPECT_FALSE(env.dci_.connected()); });
+}
+
+TEST_F(UsbVirtualBusTest, DisableDuringFailedConnectRollbackTest) {
+  Enable();
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_add_device_status(ZX_ERR_INTERNAL);
+    env.usb_bus_.set_stall_add_device(true);
+  });
+
+  bool connect_done = false;
+  zx_status_t connect_status = ZX_OK;
+  virtual_bus()->Connect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          connect_status = result->status;
+        }
+        connect_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
+  });
+
+  // Stall DCI SetConnected(false) rollback and configure it to fail so we also exercise rollback
+  // error handling while Disable() is waiting.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.set_stall_set_connected(true);
+    env.dci_.set_set_connected_status(ZX_ERR_INTERNAL);
+    env.usb_bus_.set_stall_add_device(false);
+    env.usb_bus_.signal_add_device();
+  });
+
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.dci_.has_saved_set_connected_completer(); });
+  });
+  EXPECT_FALSE(connect_done);
+
+  bool disable_done = false;
+  zx_status_t disable_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Disable().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Disable>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          disable_status = result->status;
+        }
+        disable_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return connect_done; });
+  EXPECT_EQ(connect_status, ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(disable_done);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.set_stall_set_connected(false);
+    env.dci_.signal_set_connected();
+  });
+
+  driver_test().runtime().RunUntil([&] { return disable_done; });
+  EXPECT_EQ(disable_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+}
+
+TEST_F(UsbVirtualBusTest, DciBounceDuringFailingConnectRetriesTest) {
+  Enable();
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_add_device_status(ZX_ERR_INTERNAL);
+    env.usb_bus_.set_stall_add_device(true);
+  });
+
+  bool connect_done = false;
+  zx_status_t connect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Connect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          connect_status = result->status;
+        }
+        connect_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
+  });
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnecting);
+
+  // Peripheral bounces DCI while the old AddDevice is in flight.
+  EXPECT_EQ(ManualOnStopDci(), ZX_OK);
+  EXPECT_EQ(ManualOnStartDci(), ZX_OK);
+  EXPECT_FALSE(connect_done);
+
+  // Fail the first AddDevice while allowing the retry to succeed.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_add_device(false);
+    env.usb_bus_.signal_add_device();
+    env.usb_bus_.set_add_device_status(ZX_OK);
+  });
+
+  driver_test().runtime().RunUntil(
+      [&] { return connect_done && GetState() == UsbVirtualBus::ConnectedState::kConnected; });
+  EXPECT_EQ(connect_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 2UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 0UL);
+    EXPECT_TRUE(env.dci_.connected());
+    EXPECT_EQ(env.dci_.set_connected_history(), (std::vector<bool>{true, false, true}));
+  });
+}
+
+TEST_F(UsbVirtualBusTest, DciStopDuringFailingConnectCompletesConnectOkTest) {
+  Enable();
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_add_device_status(ZX_ERR_INTERNAL);
+    env.usb_bus_.set_stall_add_device(true);
+  });
+
+  bool connect_done = false;
+  zx_status_t connect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Connect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          connect_status = result->status;
+        }
+        connect_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
+  });
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnecting);
+
+  // Peripheral stops DCI and leaves it stopped while the old AddDevice is in flight.
+  EXPECT_EQ(ManualOnStopDci(), ZX_OK);
+  EXPECT_FALSE(connect_done);
+
+  // Fail AddDevice. Because DCI stopped during the connect while the cable remains attached,
+  // waiting Connect() completes with ZX_OK and the bus settles in kDisconnected.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_stall_add_device(false);
+    env.usb_bus_.signal_add_device();
+  });
+
+  driver_test().runtime().RunUntil([&] { return connect_done; });
+  EXPECT_EQ(connect_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 1UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 0UL);
+    EXPECT_FALSE(env.dci_.connected());
+    EXPECT_EQ(env.dci_.set_connected_history(), (std::vector<bool>{true, false}));
+  });
+}
+
+TEST_F(UsbVirtualBusTest, DciBounceDuringRollbackRetriesTest) {
+  Enable();
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.usb_bus_.set_add_device_status(ZX_ERR_INTERNAL);
+    env.usb_bus_.set_stall_add_device(true);
+  });
+
+  bool connect_done = false;
+  zx_status_t connect_status = ZX_ERR_INTERNAL;
+  virtual_bus()->Connect().Then(
+      [&](fidl::WireUnownedResult<fuchsia_hardware_usb_virtual_bus::Bus::Connect>& result) {
+        EXPECT_TRUE(result.ok());
+        if (result.ok()) {
+          connect_status = result->status;
+        }
+        connect_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.usb_bus_.has_saved_add_device_completer(); });
+  });
+
+  // Fail AddDevice and stall DCI SetConnected(false) rollback.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.set_stall_set_connected(true);
+    env.usb_bus_.set_stall_add_device(false);
+    env.usb_bus_.signal_add_device();
+    env.usb_bus_.set_add_device_status(ZX_OK);
+  });
+
+  driver_test().runtime().RunUntil([&] {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.dci_.has_saved_set_connected_completer(); });
+  });
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnecting);
+  EXPECT_FALSE(connect_done);
+
+  // Bounce DCI while rollback is in flight, then unblock rollback and verify Connect() retries
+  // and completes with ZX_OK.
+  EXPECT_EQ(ManualOnStopDci(), ZX_OK);
+  EXPECT_EQ(ManualOnStartDci(), ZX_OK);
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.set_stall_set_connected(false);
+    env.dci_.signal_set_connected();
+  });
+
+  driver_test().runtime().RunUntil(
+      [&] { return connect_done && GetState() == UsbVirtualBus::ConnectedState::kConnected; });
+  EXPECT_EQ(connect_status, ZX_OK);
+  EXPECT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.usb_bus_.add_device_count(), 2UL);
+    EXPECT_EQ(env.usb_bus_.remove_device_count(), 0UL);
+    EXPECT_TRUE(env.dci_.connected());
+    EXPECT_EQ(env.dci_.set_connected_history(), (std::vector<bool>{true, false, true}));
+  });
 }
 
 TEST_F(UsbVirtualBusTest, ConnectWhileDisablingRejectedTest) {
   EnableAndConnect();
 
-  // 1. Stall RemoveDevice so Disable()'s DisconnectInternal stays in flight.
+  // 1. Stall RemoveDevice so Disable()'s disconnect stays in flight.
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.usb_bus_.set_stall_remove_device(true); });
 
@@ -736,39 +1405,33 @@ TEST_F(UsbVirtualBusTest, ConnectWhileDisablingRejectedTest) {
 
 TEST_F(UsbVirtualBusTest, ConnectHciErrorTeardownTest) {
   Enable();
+  ASSERT_EQ(ManualOnStartDci(), ZX_OK);
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
 
   // 1. Simulate an error in HCI AddDevice.
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.usb_bus_.set_add_device_status(ZX_ERR_INTERNAL); });
 
-  // 2. Trigger connect.
+  // 2. Trigger connect. Connect should fail with the HCI error and roll back DCI SetConnected.
   auto connect_result_fidl = virtual_bus().sync()->Connect();
-  // Connect should fail with the error status.
   ASSERT_TRUE(connect_result_fidl.ok());
   ASSERT_EQ(connect_result_fidl->status, ZX_ERR_INTERNAL);
 
-  // Verify rollback.
+  // Verify rollback of both bus state and DCI connected state.
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { EXPECT_FALSE(env.dci_.connected()); });
 
-  // 3. Mark DCI as ready.
-  // ManualOnStartDci (OnStartDci) returns OK immediately because it starts the sequence in
-  // background.
-  EXPECT_EQ(ManualOnStartDci(), ZX_OK);
-
-  // We wait for the background connection to fail by calling Connect().
-  auto third_connect = virtual_bus().sync()->Connect();
-  ASSERT_TRUE(third_connect.ok());
-  ASSERT_EQ(third_connect->status, ZX_ERR_INTERNAL);
-  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
-
-  // Subsequent connect should work if we fix the environment status.
+  // 3. Subsequent connect should work once the HCI error clears.
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.usb_bus_.set_add_device_status(ZX_OK); });
 
   auto second_connect = virtual_bus().sync()->Connect();
   ASSERT_TRUE(second_connect.ok());
   ASSERT_EQ(second_connect->status, ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { EXPECT_TRUE(env.dci_.connected()); });
 }
 
 TEST_F(UsbVirtualBusTest, UninitializedErrorTest) {
@@ -808,20 +1471,23 @@ TEST_F(UsbVirtualBusTest, DciSetConnectedErrorTest) {
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.dci_.set_set_connected_status(ZX_ERR_NOT_SUPPORTED); });
 
-  // 2. Trigger OnStartDci. It returns OK immediately.
+  // 2. Start DCI, then connect the cable to trigger DciSetConnected() and verify rollback.
   EXPECT_EQ(ManualOnStartDci(), ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
 
-  // Use Connect() to wait for the background sequence to fail.
   auto connect_result = virtual_bus().sync()->Connect();
   ASSERT_TRUE(connect_result.ok());
   ASSERT_EQ(connect_result->status, ZX_ERR_INTERNAL);
   ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kDisconnected);
 
-  // 3. Subsequent OnStartDci should work if we fix the status.
+  // 3. Subsequent connect should work once DCI SetConnected succeeds.
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.dci_.set_set_connected_status(ZX_OK); });
 
-  EXPECT_EQ(ManualOnStartDci(), ZX_OK);
+  auto retry_result = virtual_bus().sync()->Connect();
+  ASSERT_TRUE(retry_result.ok());
+  ASSERT_EQ(retry_result->status, ZX_OK);
+  ASSERT_EQ(GetState(), UsbVirtualBus::ConnectedState::kConnected);
 }
 
 TEST_F(UsbVirtualBusTest, DisconnectErrorPropagationTest) {
@@ -2701,6 +3367,401 @@ TEST_F(UsbVirtualBusTest, CancelAllAndDisableEndpointStatusContractTest) {
     EXPECT_EQ(dev_ep2.client_end().channel().wait_one(ZX_CHANNEL_READABLE,
                                                       zx::time::infinite_past(), &observed),
               ZX_ERR_TIMED_OUT);
+  }
+}
+
+TEST_F(UsbVirtualBusTest, UsbHciControlInOutAndValidationTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::SyncClient<fhci::UsbHci> hci_client(std::move(*hci_client_end));
+
+  // IN control transfer succeeds and returns FakeDci's payload.
+  {
+    constexpr uint16_t kInLen = 8;
+    driver_test().RunInEnvironmentTypeContext(
+        [](TestEnvironment& env) { env.dci_.ExpectControl(); });
+    auto res = hci_client->Control({{
+        .device_id = 0,
+        .setup = fdescriptor::UsbSetup()
+                     .bm_request_type(kStandardDeviceIn)
+                     .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                     .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                     .w_index(0)
+                     .w_length(kInLen),
+        .write = {},
+    }});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+    ASSERT_EQ(res->read().size(), kInLen);
+    for (uint8_t i = 0; i < kInLen; ++i) {
+      EXPECT_EQ(res->read()[i], i);
+    }
+  }
+
+  // OUT control transfer forwards payload to FakeDci and returns empty read data.
+  {
+    const std::vector<uint8_t> kOutData = {0x10, 0x20, 0x30, 0x40};
+    driver_test().RunInEnvironmentTypeContext(
+        [](TestEnvironment& env) { env.dci_.ExpectControl(); });
+    auto res = hci_client->Control({{
+        .device_id = 0,
+        .setup = fdescriptor::UsbSetup()
+                     .bm_request_type(kStandardDeviceOut)
+                     .b_request(0xFF)
+                     .w_value(1)
+                     .w_index(0)
+                     .w_length(static_cast<uint16_t>(kOutData.size())),
+        .write = kOutData,
+    }});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+    EXPECT_TRUE(res->read().empty());
+    driver_test().RunInEnvironmentTypeContext(
+        [&](TestEnvironment& env) { EXPECT_EQ(env.dci_.last_control_write(), kOutData); });
+  }
+
+  // Validation errors: invalid device_id, IN with write data, OUT with mismatched write size.
+  {
+    auto res = hci_client->Control({{
+        .device_id = 1,
+        .setup = fdescriptor::UsbSetup().bm_request_type(kStandardDeviceIn).w_length(0),
+        .write = {},
+    }});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+  {
+    auto res = hci_client->Control({{
+        .device_id = 0,
+        .setup = fdescriptor::UsbSetup().bm_request_type(kStandardDeviceIn).w_length(4),
+        .write = {1, 2, 3, 4},
+    }});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+  {
+    auto res = hci_client->Control({{
+        .device_id = 0,
+        .setup = fdescriptor::UsbSetup().bm_request_type(kStandardDeviceOut).w_length(4),
+        .write = {1, 2},
+    }});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Disconnected bus rejects Control with ZX_ERR_IO_NOT_PRESENT.
+  {
+    auto disc_res = virtual_bus().sync()->Disconnect();
+    ASSERT_TRUE(disc_res.ok());
+    ASSERT_EQ(disc_res->status, ZX_OK);
+
+    auto res = hci_client->Control({{
+        .device_id = 0,
+        .setup = fdescriptor::UsbSetup().bm_request_type(kStandardDeviceIn).w_length(0),
+        .write = {},
+    }});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error());
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }
+}
+
+TEST_F(UsbVirtualBusTest, UsbHciControlCanceledByUsbHciCancelAllTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::Client<fhci::UsbHci> hci_client(std::move(*hci_client_end),
+                                        fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  constexpr uint16_t kInLen = 8;
+  bool control_done = false;
+  zx_status_t control_status = ZX_OK;
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(kInLen),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        if (result.is_error() && result.error_value().is_domain_error()) {
+          control_status = result.error_value().domain_error();
+        } else if (result.is_error()) {
+          ADD_FAILURE() << result.error_value().FormatDescription();
+          control_status = result.error_value().framework_error().status();
+        } else {
+          ADD_FAILURE() << "Expected Control to fail with ZX_ERR_CANCELED";
+        }
+        control_done = true;
+      });
+
+  // Wait for FakeDci to receive and park the Control call.
+  libsync::Completion* wait = nullptr;
+  driver_test().RunInEnvironmentTypeContext(
+      [&wait](TestEnvironment& env) { wait = &env.dci_.wait_for_control(); });
+  wait->Wait();
+
+  // Cancelling a non-EP0 endpoint must not cancel the in-flight EP0 control transfer.
+  driver_test().RunInDriverContext([](UsbVirtualBus& driver) {
+    ASSERT_NE(driver.host(), nullptr);
+    EXPECT_EQ(driver.host()->UsbHciCancelAll(0, 1), ZX_OK);
+  });
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(control_done);
+
+  // Cancelling EP0 must reply to the in-flight Control completer with ZX_ERR_CANCELED.
+  driver_test().RunInDriverContext([](UsbVirtualBus& driver) {
+    ASSERT_NE(driver.host(), nullptr);
+    EXPECT_EQ(driver.host()->UsbHciCancelAll(0, 0), ZX_OK);
+  });
+  driver_test().runtime().RunUntil([&] { return control_done; });
+  EXPECT_EQ(control_status, ZX_ERR_CANCELED);
+
+  // A late reply from FakeDci for the cancelled transfer must be safely ignored.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.ReplyStoredControl(std::vector<uint8_t>(kInLen, 0x5A));
+  });
+
+  // A subsequent control transfer must still succeed.
+  bool second_done = false;
+  std::vector<uint8_t> second_read;
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) { env.dci_.ExpectControl(); });
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(kInLen),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        if (result.is_ok()) {
+          second_read = std::move(result->read());
+        }
+        second_done = true;
+      });
+  driver_test().runtime().RunUntil([&] { return second_done; });
+  ASSERT_EQ(second_read.size(), kInLen);
+  for (uint8_t i = 0; i < kInLen; ++i) {
+    EXPECT_EQ(second_read[i], i);
+  }
+}
+
+TEST_F(UsbVirtualBusTest, UsbHciControlCanceledOnDisconnectTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::Client<fhci::UsbHci> hci_client(std::move(*hci_client_end),
+                                        fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  bool control_done = false;
+  zx_status_t control_status = ZX_OK;
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup().bm_request_type(kStandardDeviceIn).w_length(8),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        if (result.is_error() && result.error_value().is_domain_error()) {
+          control_status = result.error_value().domain_error();
+        } else if (result.is_error()) {
+          ADD_FAILURE() << result.error_value().FormatDescription();
+          control_status = result.error_value().framework_error().status();
+        } else {
+          ADD_FAILURE() << "Expected Control to fail with ZX_ERR_IO_NOT_PRESENT";
+        }
+        control_done = true;
+      });
+
+  libsync::Completion* wait = nullptr;
+  driver_test().RunInEnvironmentTypeContext(
+      [&wait](TestEnvironment& env) { wait = &env.dci_.wait_for_control(); });
+  wait->Wait();
+
+  auto disc_res = virtual_bus().sync()->Disconnect();
+  ASSERT_TRUE(disc_res.ok());
+  ASSERT_EQ(disc_res->status, ZX_OK);
+
+  driver_test().runtime().RunUntil([&] { return control_done; });
+  EXPECT_EQ(control_status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(UsbVirtualBusTest, UsbHciControlCanceledOnDisableTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::Client<fhci::UsbHci> hci_client(std::move(*hci_client_end),
+                                        fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  bool control_done = false;
+  zx_status_t control_status = ZX_OK;
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup().bm_request_type(kStandardDeviceIn).w_length(8),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        if (result.is_error() && result.error_value().is_domain_error()) {
+          control_status = result.error_value().domain_error();
+        } else if (result.is_error()) {
+          ADD_FAILURE() << result.error_value().FormatDescription();
+          control_status = result.error_value().framework_error().status();
+        } else {
+          ADD_FAILURE() << "Expected Control to fail with ZX_ERR_IO_NOT_PRESENT";
+        }
+        control_done = true;
+      });
+
+  libsync::Completion* wait = nullptr;
+  driver_test().RunInEnvironmentTypeContext(
+      [&wait](TestEnvironment& env) { wait = &env.dci_.wait_for_control(); });
+  wait->Wait();
+
+  auto disable_res = virtual_bus().sync()->Disable();
+  ASSERT_TRUE(disable_res.ok());
+  ASSERT_EQ(disable_res->status, ZX_OK);
+
+  driver_test().runtime().RunUntil([&] { return control_done; });
+  EXPECT_EQ(control_status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(UsbVirtualBusTest, UsbHciCancelControlValidationAndIdleTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::SyncClient<fhci::UsbHci> hci_client(std::move(*hci_client_end));
+
+  // Invalid device_id is rejected with ZX_ERR_INVALID_ARGS.
+  {
+    auto res = hci_client->CancelControl({{.device_id = 1}});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Calling CancelControl when no control transfers are pending is a no-op returning ZX_OK.
+  {
+    auto res = hci_client->CancelControl({{.device_id = 0}});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+  }
+
+  // Disconnected bus rejects CancelControl with ZX_ERR_IO_NOT_PRESENT.
+  {
+    auto disc_res = virtual_bus().sync()->Disconnect();
+    ASSERT_TRUE(disc_res.ok());
+    ASSERT_EQ(disc_res->status, ZX_OK);
+
+    auto res = hci_client->CancelControl({{.device_id = 0}});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }
+}
+
+TEST_F(UsbVirtualBusTest, UsbHciCancelControlCancelsPendingControlBeforeReplyingTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::Client<fhci::UsbHci> hci_client(std::move(*hci_client_end),
+                                        fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  constexpr uint16_t kInLen = 8;
+  bool control_done = false;
+  bool cancel_done = false;
+  bool control_completed_before_cancel = false;
+  zx_status_t control_status = ZX_OK;
+
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(kInLen),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        if (result.is_error() && result.error_value().is_domain_error()) {
+          control_status = result.error_value().domain_error();
+        } else if (result.is_error()) {
+          ADD_FAILURE() << result.error_value().FormatDescription();
+          control_status = result.error_value().framework_error().status();
+        } else {
+          ADD_FAILURE() << "Expected Control to fail with ZX_ERR_CANCELED";
+        }
+        control_done = true;
+      });
+
+  // Wait for FakeDci to receive and park the Control call.
+  libsync::Completion* wait = nullptr;
+  driver_test().RunInEnvironmentTypeContext(
+      [&wait](TestEnvironment& env) { wait = &env.dci_.wait_for_control(); });
+  wait->Wait();
+
+  // CancelControl over FIDL must reply ZX_ERR_CANCELED to the pending Control call strictly
+  // before replying ZX_OK to CancelControl.
+  hci_client->CancelControl({{.device_id = 0}})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::CancelControl>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        control_completed_before_cancel = control_done;
+        cancel_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return control_done && cancel_done; });
+  EXPECT_EQ(control_status, ZX_ERR_CANCELED);
+  EXPECT_TRUE(control_completed_before_cancel);
+
+  // A late reply from FakeDci for the cancelled transfer must be safely ignored.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.ReplyStoredControl(std::vector<uint8_t>(kInLen, 0x5A));
+  });
+
+  // A subsequent control transfer must still succeed.
+  bool second_done = false;
+  std::vector<uint8_t> second_read;
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) { env.dci_.ExpectControl(); });
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(kInLen),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        if (result.is_ok()) {
+          second_read = std::move(result->read());
+        }
+        second_done = true;
+      });
+  driver_test().runtime().RunUntil([&] { return second_done; });
+  ASSERT_EQ(second_read.size(), kInLen);
+  for (uint8_t i = 0; i < kInLen; ++i) {
+    EXPECT_EQ(second_read[i], i);
   }
 }
 

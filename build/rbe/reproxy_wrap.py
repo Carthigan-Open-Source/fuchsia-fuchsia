@@ -11,6 +11,7 @@ import datetime
 import enum
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import uuid
@@ -20,7 +21,7 @@ from typing import Literal
 
 from build.auth import auth_env
 from build.rbe import rbe_profile
-from build.scripts import python_subprocess, signal_utils
+from build.scripts import managed_process, python_subprocess, signal_utils
 
 _SCRIPT_PATH = Path(__file__)
 _SCRIPT_NAME = _SCRIPT_PATH.name
@@ -38,6 +39,9 @@ LOGS_SUBDIR: str = "reproxy_logs"
 TMPDIRS_SUBDIR: str = ".reproxy_tmpdirs"
 METRICS_TXT_NAME: str = "rbe_metrics.txt"
 RRPL_NAME: str = "reproxy.rrpl"
+# Slightly exceeds bootstrap's 60 s default -shutdown_seconds so normal
+# shutdown finishes first (assumes callers do not configure a longer timeout).
+_BOOTSTRAP_SHUTDOWN_TIMEOUT_SECONDS: float = 65.0
 
 # Environment variables defined by upstream reclient (reproxy and rewrapper).
 # These control daemon lifecycle, IPC socket paths, and authentication.
@@ -477,73 +481,96 @@ def _bootstrap_start(
     reproxy_bin: Path,
     cfg_path: Path,
     bootstrap_env: Mapping[str, str],
+    log_dir: Path,
     extra_options: Sequence[str] = (),
-    log_dir: Path | None = None,
     verbose: bool = False,
-) -> int:
-    """Invokes reproxy bootstrap to start the reproxy daemon."""
+) -> tuple[int, managed_process.ManagedProcess | None]:
+    """Invokes reproxy bootstrap to start the reproxy daemon.
+
+    Returns:
+        (return_code, managed_proc) where managed_proc tracks bootstrap's
+        session group (inherited by reproxy and scandeps_server).
+    """
     cmd = [
         str(bootstrap_bin),
         f"--re_proxy={reproxy_bin}",
         f"--cfg={cfg_path}",
         *extra_options,
     ]
-    stdout_file = log_dir / "bootstrap.stdout" if log_dir else None
-    if stdout_file:
-        with open(stdout_file, "w") as out_f:
-            res = subprocess.run(
+    bootstrap_proc: managed_process.ManagedProcess | None = None
+
+    def _capture_proc(proc: managed_process.ManagedProcess) -> None:
+        nonlocal bootstrap_proc
+        bootstrap_proc = proc
+
+    with open(log_dir / "bootstrap.stdout", "w") as out_f:
+        try:
+            rc = signal_utils.SignalManagedProcess(
                 cmd,
+                start_new_session=True,
+                forward_signal=signal.SIGTERM,
+                post_spawn_callback=_capture_proc,
+                verbose=verbose,
                 env=dict(bootstrap_env),
                 stdout=out_f,
                 stderr=subprocess.STDOUT,
-                check=False,
-            )
-            return res.returncode
-    res = subprocess.run(
-        cmd,
-        env=dict(bootstrap_env),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    return res.returncode
+            ).run()
+        except signal_utils.BuildInterruptedError as err:
+            # Re-signal the session group in case reproxy was spawned right
+            # before bootstrap exited.
+            if bootstrap_proc is not None:
+                bootstrap_proc.send_signal(
+                    signal.SIGTERM, managed_process.ProcessTarget.GROUP
+                )
+            return 128 + err.signum, bootstrap_proc
+    return rc, bootstrap_proc
 
 
 def _bootstrap_shutdown(
     bootstrap_bin: Path,
     cfg_path: Path,
     bootstrap_env: Mapping[str, str],
+    log_dir: Path,
     extra_options: Sequence[str] = (),
-    log_dir: Path | None = None,
     verbose: bool = False,
+    reproxy_proc: managed_process.ManagedProcess | None = None,
 ) -> int:
     """Invokes reproxy bootstrap to cleanly stop the reproxy daemon."""
     cmd = [
         str(bootstrap_bin),
         "--shutdown",
+        # Flush *.rrpl/*.rpi and write rbe_metrics.{txt,pb} synchronously on
+        # Shutdown RPC even when --async_reproxy_termination is also passed.
         "--fast_log_collection",
         f"--cfg={cfg_path}",
         *extra_options,
     ]
-    stdout_file = log_dir / "shutdown.stdout" if log_dir else None
-    if stdout_file:
-        with open(stdout_file, "w") as out_f:
-            res = subprocess.run(
-                cmd,
-                env=dict(bootstrap_env),
-                stdout=out_f,
-                stderr=subprocess.STDOUT,
-                check=False,
+    with open(log_dir / "shutdown.stdout", "w") as out_f:
+        shutdown_proc = managed_process.ManagedProcess.spawn(
+            cmd,
+            start_new_session=True,
+            env=dict(bootstrap_env),
+            stdout=out_f,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            return shutdown_proc.wait(
+                timeout=_BOOTSTRAP_SHUTDOWN_TIMEOUT_SECONDS
             )
-            return res.returncode
-    res = subprocess.run(
-        cmd,
-        env=dict(bootstrap_env),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    return res.returncode
+        except subprocess.TimeoutExpired:
+            shutdown_proc.send_signal(
+                signal.SIGKILL, managed_process.ProcessTarget.GROUP
+            )
+            shutdown_proc.wait()
+            if reproxy_proc is not None:
+                reproxy_proc.send_signal(
+                    signal.SIGTERM, managed_process.ProcessTarget.GROUP
+                )
+            sys.stderr.write(
+                f"[{_SCRIPT_NAME}] Warning: bootstrap --shutdown timed out after "
+                f"{_BOOTSTRAP_SHUTDOWN_TIMEOUT_SECONDS:g}s.\n"
+            )
+            return 124
 
 
 def _link_deterministic_rrpl(log_dir: Path) -> None:
@@ -757,72 +784,87 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         cli_flags=cli_flags,
     )
 
-    boot_status = _bootstrap_start(
-        bootstrap_bin=bootstrap_bin,
-        reproxy_bin=reproxy_bin,
-        cfg_path=bootstrap_cfg,
-        bootstrap_env=boot_env,
-        extra_options=extra_bootstrap_opts,
-        log_dir=log_dir,
-        verbose=args.verbose,
-    )
-    if boot_status != 0:
-        stdout_file = log_dir / "bootstrap.stdout"
-        if stdout_file.exists():
-            sys.stderr.write(stdout_file.read_text())
-        return boot_status
-
     build_uuid = env.get("FX_BUILD_UUID") or str(uuid.uuid4())
-    rewrapper_env = _generate_rewrapper_env(
-        server_address=server_address,
-        log_dir=log_dir,
-        build_uuid=build_uuid,
-        casfs_virtualize=casfs_virtualize,
-        base_env=env,
-    )
-
-    separate_pgrp = args.signal_policy in ("relay", "relay-group")
     exit_code = 1
-    try:
-        exit_code = signal_utils.run_command(
-            wrapped_command,
-            env=rewrapper_env,
-            separate_pgrp=separate_pgrp,
-            verbose=args.verbose,
-        )
-    except signal_utils.BuildInterruptedError as err:
-        exit_code = err.return_code
-    finally:
-        # Forward extra_options (e.g. --async_reproxy_termination) to shutdown as well.
-        _bootstrap_shutdown(
+    # Defer termination signals across start -> handoff -> teardown so signals
+    # arriving between phases cannot kill reproxy_wrap and orphan the
+    # session-isolated reproxy daemon. SignalManagedProcess temporarily
+    # overrides these handlers while running bootstrap and the wrapped command.
+    with signal_utils.defer_signals() as deferred_signals:
+        if deferred_signals.last:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return 128 + deferred_signals.last
+
+        boot_status, reproxy_proc = _bootstrap_start(
             bootstrap_bin=bootstrap_bin,
+            reproxy_bin=reproxy_bin,
             cfg_path=bootstrap_cfg,
             bootstrap_env=boot_env,
             extra_options=extra_bootstrap_opts,
             log_dir=log_dir,
             verbose=args.verbose,
         )
-        _link_deterministic_rrpl(log_dir)
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if boot_status != 0:
+            stdout_file = log_dir / "bootstrap.stdout"
+            if stdout_file.exists():
+                sys.stderr.write(stdout_file.read_text())
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return boot_status
 
-        if env.get("FX_BUILD_RBE_STATS") == "1":
-            try:
-                from build.rbe import build_summary
+        try:
+            rewrapper_env = _generate_rewrapper_env(
+                server_address=server_address,
+                log_dir=log_dir,
+                build_uuid=build_uuid,
+                casfs_virtualize=casfs_virtualize,
+                base_env=env,
+            )
+            separate_pgrp = args.signal_policy in ("relay", "relay-group")
+            if deferred_signals.last:
+                exit_code = 128 + deferred_signals.last
+            else:
+                exit_code = signal_utils.run_command(
+                    wrapped_command,
+                    env=rewrapper_env,
+                    separate_pgrp=separate_pgrp,
+                    verbose=args.verbose,
+                )
+        except signal_utils.BuildInterruptedError as err:
+            exit_code = err.return_code
+        except KeyboardInterrupt:
+            exit_code = 130
+        finally:
+            # Forward extra_options (e.g. --async_reproxy_termination) to shutdown as well.
+            _bootstrap_shutdown(
+                bootstrap_bin=bootstrap_bin,
+                cfg_path=bootstrap_cfg,
+                bootstrap_env=boot_env,
+                log_dir=log_dir,
+                extra_options=extra_bootstrap_opts,
+                verbose=args.verbose,
+                reproxy_proc=reproxy_proc,
+            )
+            _link_deterministic_rrpl(log_dir)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-                build_summary.print_build_summary(log_dir)
-            except Exception as err:
-                if args.verbose:
-                    sys.stderr.write(
-                        f"[{_SCRIPT_NAME}] Warning: Failed to generate build summary: {err}\n"
-                    )
+    if env.get("FX_BUILD_RBE_STATS") == "1":
+        try:
+            from build.rbe import build_summary
 
-        _maybe_upload_reproxy_logs(
-            log_dir=log_dir,
-            bindir=bindir,
-            build_uuid=build_uuid,
-            env=env,
-            fuchsia_dir=fuchsia_dir,
-        )
+            build_summary.print_build_summary(log_dir)
+        except Exception as err:
+            if args.verbose:
+                sys.stderr.write(
+                    f"[{_SCRIPT_NAME}] Warning: Failed to generate build summary: {err}\n"
+                )
+
+    _maybe_upload_reproxy_logs(
+        log_dir=log_dir,
+        bindir=bindir,
+        build_uuid=build_uuid,
+        env=env,
+        fuchsia_dir=fuchsia_dir,
+    )
 
     return exit_code
 

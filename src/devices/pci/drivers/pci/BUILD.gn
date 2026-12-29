@@ -2,20 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/drivers.gni")
-
 group("pci") {
   deps = [ ":bus-pci" ]
-}
-
-# Partial migration: kept in GN until
-# //src/devices/pci/drivers/pciroot-banjo-adapter migrates from GN to Bazel.
-fuchsia_driver_package("bus-pci-package") {
-  package_name = "bus-pci"
-  driver_components = [
-    ":bus-pci",
-    "//src/devices/pci/drivers/pciroot-banjo-adapter:pciroot-banjo-adapter-component",
-  ]
 }
 
 group("tests") {

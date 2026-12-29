@@ -130,7 +130,9 @@ zx_status_t VnodeCache::Add(VnodeF2fs* vnode) {
   if ((*vnode).fbl::WAVLTreeContainable<VnodeF2fs*>::InContainer()) {
     return ZX_ERR_ALREADY_EXISTS;
   }
-  vnode_table_.insert(vnode);
+  if (!vnode_table_.insert_or_find(vnode)) {
+    return ZX_ERR_ALREADY_EXISTS;
+  }
   return ZX_OK;
 }
 

@@ -1,0 +1,196 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "test.structuredconfig.receiver.shim",
+    testonly = True,
+    srcs = ["shim.test.fidl"],
+    deps = ["//src/sys/component_manager/tests/structured_config/fidl:test.structuredconfig.receiver"],
+)
+
+driver_bind_bytecode(
+    name = "receiver_bind",
+    bind_output = "receiver.bindbc",
+    disable_autobind = True,
+)
+
+dml_outputs(
+    name = "receiver-dml",
+    testonly = True,
+    component_name = "cpp_driver_receiver",
+    disable_autobind = True,
+    dml = "meta/receiver.dml",
+    driver_name = "receiver",
+    includes = [
+        "//src/sys/component_manager/tests/structured_config:all_config_types.shard.cml",
+    ],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "receiver_config",
+    testonly = True,
+    cm_label = ":receiver-dml_manifest",
+)
+
+cc_driver(
+    name = "receiver_driver",
+    testonly = True,
+    srcs = ["receiver.cc"],
+    output_name = "structured_config_receiver",
+    deps = [
+        ":receiver_config",
+        ":test.structuredconfig.receiver.shim_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/sys/component_manager/tests/structured_config/fidl:test.structuredconfig.receiver_cpp",
+    ],
+)
+
+driver_component(
+    name = "receiver_component",
+    testonly = True,
+    dml = ":receiver-dml",
+    visibility = ["//bundles/drivers:__pkg__"],
+    deps = [
+        ":receiver_bind",
+        ":receiver_driver",
+    ],
+)
+
+rustc_binary(
+    name = "shim_bin",
+    testonly = True,
+    srcs = ["shim.rs"],
+    crate_name = "structured_config_cpp_driver_shim",
+    crate_root = "shim.rs",
+    edition = "2024",
+    deps = [
+        ":test.structuredconfig.receiver.shim_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/component_manager/tests/structured_config/fidl:test.structuredconfig.receiver_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "shim_packaged_bin",
+    testonly = True,
+    binary = ":shim_bin",
+    binary_name = "structured_config_cpp_driver_shim",
+)
+
+fx_component_manifest(
+    name = "shim_component_manifest",
+    testonly = True,
+    component_name = "cpp_driver_shim",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/shim.cml",
+)
+
+fx_component(
+    name = "shim_component",
+    testonly = True,
+    compiled_manifest = ":shim_component_manifest",
+    deps = [":shim_packaged_bin"],
+)
+
+rustc_test(
+    name = "cpp_driver_sc_client_test_bin",
+    srcs = ["test.rs"],
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/sys/component_manager/tests/structured_config/client_integration:sc_client_integration_support",
+    ],
+)
+
+fx_packaged_binary(
+    name = "cpp_driver_sc_client_test_packaged_bin",
+    testonly = True,
+    binary = ":cpp_driver_sc_client_test_bin",
+    binary_name = "cpp_driver_sc_client_test_bin",
+)
+
+fx_component_manifest(
+    name = "test_component_manifest",
+    testonly = True,
+    component_name = "test_component",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "test_component",
+    compiled_manifest = ":test_component_manifest",
+    deps = [":cpp_driver_sc_client_test_packaged_bin"],
+)
+
+fx_package(
+    name = "cpp_driver",
+    package_name = "sc_cpp_driver_client_integration_test",
+    components = [
+        ":receiver_component",
+        ":shim_component",
+        # https://fxbug.dev/42052321: Dep included for affected tests presubmit
+        "//src/sys/component_manager:component-manager-realm-builder-cmp",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":test_component"],
+)
+
+fx_test(
+    name = "sc_cpp_driver_client_integration_test",
+    package = ":cpp_driver",
+)

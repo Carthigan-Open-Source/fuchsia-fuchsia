@@ -30,6 +30,7 @@ const ENGINE_INFO: fidl_display_engine::EngineInfo = fidl_display_engine::Engine
     max_layer_count: 1,
     max_connected_display_count: 1,
     is_capture_supported: false,
+    is_split_vsync_supported: false,
 };
 
 /// The rate at which the driver transfers images to the virtio-gpu device.
@@ -633,6 +634,15 @@ impl<T: fidl_next::Transport + 'static> fidl_display_engine::EngineLocalServerHa
     ) {
         // The virtio-gpu device scans out at a fixed emulated rate.
         log::debug!("Engine.NotifyExpectedPresent() ignored");
+    }
+
+    async fn set_vsync_enabled(
+        &mut self,
+        _request: Request<fidl_display_engine::engine::SetVsyncEnabled, T>,
+    ) {
+        // The driver reports that it does not support split VSync in
+        // [`ENGINE_INFO`], so the Coordinator must not issue this call.
+        log::error!("Ignoring Engine.SetVsyncEnabled(); split vsync is not supported");
     }
 }
 

@@ -135,3 +135,34 @@ open protocol FlexibleMethodTester {
 };
 
 alias AliasOfArray = array<int16, 3>;
+
+@discoverable
+closed protocol Echo {
+    strict EchoString(struct {
+        value string:255;
+    }) -> (struct {
+        response string:255;
+    });
+};
+
+type ItemInfo = table {
+    1: name string:64;
+};
+
+type ItemQuery = table {
+    1: string_matcher string:255;
+};
+
+closed protocol ItemCollectionReader {
+    strict Next(struct {
+        entry vector<ItemInfo>:MAX;
+    }) -> ();
+};
+
+@discoverable
+closed protocol ItemCollection {
+    strict ListItems(resource struct {
+        query ItemQuery;
+        reader client_end:ItemCollectionReader;
+    });
+};

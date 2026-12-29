@@ -247,9 +247,19 @@ TEST(MagmaSystemConnection, BadSemaphoreImport) {
   ASSERT_NE(msd_connection, nullptr);
   MagmaSystemConnection connection(dev.get(), std::move(msd_connection));
 
-  constexpr uint32_t kBogusHandle = 0xabcd1234;
-  EXPECT_FALSE(connection.ImportObject(zx::handle(kBogusHandle), /*flags=*/0,
+  // Invalid client ID (0).
+  EXPECT_FALSE(connection.ImportObject(zx::handle(), /*flags=*/0,
                                        fuchsia_gpu_magma::wire::ObjectType::kSemaphore, 0));
+
+  // Invalid handle (ZX_HANDLE_INVALID).
+  EXPECT_FALSE(connection.ImportObject(zx::handle(), /*flags=*/0,
+                                       fuchsia_gpu_magma::wire::ObjectType::kSemaphore, 1));
+
+  // Valid handle of wrong type (VMO instead of event/counter).
+  zx::vmo vmo;
+  ASSERT_EQ(ZX_OK, zx::vmo::create(4096, 0, &vmo));
+  EXPECT_FALSE(connection.ImportObject(std::move(vmo), /*flags=*/0,
+                                       fuchsia_gpu_magma::wire::ObjectType::kSemaphore, 1));
 }
 
 TEST(MagmaSystemConnection, BufferSharing) {
@@ -305,9 +315,8 @@ TEST(MagmaSystemConnection, BadBufferImport) {
   ASSERT_NE(msd_connection, nullptr);
   MagmaSystemConnection connection(dev.get(), std::move(msd_connection));
 
-  constexpr uint32_t kBogusHandle = 0xabcd1234;
   uint64_t id = 1;
-  EXPECT_FALSE(connection.ImportBuffer(zx::handle(kBogusHandle), id));
+  EXPECT_FALSE(connection.ImportBuffer(zx::handle(), id));
 
   auto semaphore = magma::PlatformSemaphore::Create();
   ASSERT_TRUE(semaphore);

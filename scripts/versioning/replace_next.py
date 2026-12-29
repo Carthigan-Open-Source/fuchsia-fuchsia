@@ -21,7 +21,7 @@ import dataclasses
 import pathlib
 import re
 import subprocess
-from typing import Generator
+from collections.abc import Generator
 
 IGNORED_RELATIVE_PATHS: set[pathlib.Path] = {
     pathlib.Path("tools/fidl/fidlc/testdata/versions.test.fidl"),

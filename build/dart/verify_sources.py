@@ -8,7 +8,7 @@ import argparse
 import os
 import pathlib
 import sys
-from typing import Iterable
+from collections.abc import Iterable
 
 
 def main() -> int:

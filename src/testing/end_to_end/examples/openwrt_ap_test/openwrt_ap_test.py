@@ -8,7 +8,7 @@ import logging
 import fidl_fuchsia_wlan_sme as f_wlan_sme
 import fuchsia_base_test
 import openwrt_access_point
-from honeydew.affordances.connectivity.wlan.utils import errors as wlan_errors
+from honeydew.affordances.connectivity.wlan import errors as wlan_errors
 from mobly import asserts, signals, test_runner
 from openwrt_access_point import OpenWrtAP
 from openwrt_access_point.lib.access_point_config import (
@@ -79,7 +79,7 @@ class OpenWrtAPScanConnectTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
                 success = True
                 break
-            except wlan_errors.HoneydewWlanError as e:
+            except wlan_errors.WlanError as e:
                 self.log.info(
                     f"SSID {bss_settings.ssid} failed scan and connect on attempt {attempt + 1}: {e}, retrying..."
                 )

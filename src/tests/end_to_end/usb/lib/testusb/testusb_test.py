@@ -1359,7 +1359,7 @@ class TestCLI(unittest.TestCase):
                 exit_code = main(["-t", "0", "--json-file", tmp_path])
             self.assertEqual(exit_code, 0)
 
-            with open(tmp_path, "r", encoding="utf-8") as f:
+            with open(tmp_path, encoding="utf-8") as f:
                 data = json.load(f)
             self.assertEqual(data["summary"]["passed"], 1)
             self.assertEqual(data["results"][0]["test_id"], 0)

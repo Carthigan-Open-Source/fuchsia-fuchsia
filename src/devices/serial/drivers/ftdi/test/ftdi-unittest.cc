@@ -15,9 +15,6 @@
 #include <fidl/fuchsia.hardware.usb.request/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <lib/driver/compat/cpp/banjo_server.h>
-#include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/metadata/cpp/metadata.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fit/defer.h>
@@ -98,8 +95,8 @@ std::vector<uint8_t> MakeDescriptors(uint8_t interface_number, bool include_bulk
     bytes.insert(bytes.end(), ptr, ptr + sizeof(desc));
   };
 
-  usb_interface_descriptor_t interface = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t interface = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_number,
       .b_alternate_setting = 0,
@@ -113,8 +110,8 @@ std::vector<uint8_t> MakeDescriptors(uint8_t interface_number, bool include_bulk
   append(interface);
 
   if (include_bulk_in) {
-    usb_endpoint_descriptor_t bulk_in = {
-        .b_length = sizeof(usb_endpoint_descriptor_t),
+    usb_endpoint_info_descriptor_t bulk_in = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = kBulkInAddr,
         .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -125,8 +122,8 @@ std::vector<uint8_t> MakeDescriptors(uint8_t interface_number, bool include_bulk
   }
 
   if (include_bulk_out) {
-    usb_endpoint_descriptor_t bulk_out = {
-        .b_length = sizeof(usb_endpoint_descriptor_t),
+    usb_endpoint_info_descriptor_t bulk_out = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = kBulkOutAddr,
         .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -139,7 +136,8 @@ std::vector<uint8_t> MakeDescriptors(uint8_t interface_number, bool include_bulk
   return bytes;
 }
 
-// Thread-safe shared state for Banjo FakeUsb (descriptors and EP0 control transfers only).
+// Thread-safe shared state for CustomUsbFidlProvider (descriptors, EP0 control transfers, and
+// endpoint resets).
 class FakeUsbState {
  public:
   struct ControlOutCall {
@@ -154,6 +152,11 @@ class FakeUsbState {
   void SetDescriptors(std::vector<uint8_t> descriptors) {
     std::scoped_lock lock(mutex_);
     descriptors_ = std::move(descriptors);
+  }
+
+  void SetGetDescriptorsStatus(zx_status_t status) {
+    std::scoped_lock lock(mutex_);
+    get_descriptors_status_ = status;
   }
 
   void SetControlOutStatus(uint8_t request, zx_status_t status) {
@@ -183,6 +186,9 @@ class FakeUsbState {
     reset_endpoint_cv_.wait(lock, [&] { return reset_endpoint_calls_.size() >= count; });
   }
 
+  // Note: |gate| executes synchronously on the test environment dispatcher inside
+  // CustomUsbFidlProvider::ControlTransfer, so callers must not invoke
+  // RunInEnvironmentTypeContext() or endpoint ops while the gate is blocking.
   void SetControlOutGate(uint8_t request, std::function<void()> gate) {
     std::scoped_lock lock(mutex_);
     if (gate) {
@@ -221,33 +227,12 @@ class FakeUsbState {
     return it != control_out_status_.end() ? it->second : ZX_OK;
   }
 
-  size_t GetDescriptorsLength() {
+  zx::result<std::vector<uint8_t>> GetDescriptors() {
     std::scoped_lock lock(mutex_);
-    return descriptors_.size();
-  }
-
-  void GetDescriptors(uint8_t* out_descs_buffer, size_t descs_size, size_t* out_descs_actual) {
-    std::scoped_lock lock(mutex_);
-    *out_descs_actual = std::min(descs_size, descriptors_.size());
-    std::memcpy(out_descs_buffer, descriptors_.data(), *out_descs_actual);
-  }
-
-  void RecordBanjoRequestQueue() {
-    banjo_request_queue_count_.fetch_add(1, std::memory_order_relaxed);
-  }
-  void RecordBanjoCancelAll() { banjo_cancel_all_count_.fetch_add(1, std::memory_order_relaxed); }
-  void RecordBanjoGetRequestSize() {
-    banjo_get_request_size_count_.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  size_t banjo_request_queue_count() const {
-    return banjo_request_queue_count_.load(std::memory_order_relaxed);
-  }
-  size_t banjo_cancel_all_count() const {
-    return banjo_cancel_all_count_.load(std::memory_order_relaxed);
-  }
-  size_t banjo_get_request_size_count() const {
-    return banjo_get_request_size_count_.load(std::memory_order_relaxed);
+    if (get_descriptors_status_ != ZX_OK) {
+      return zx::error(get_descriptors_status_);
+    }
+    return zx::ok(descriptors_);
   }
 
  private:
@@ -255,115 +240,12 @@ class FakeUsbState {
   std::condition_variable control_out_cv_;
   std::condition_variable reset_endpoint_cv_;
   std::vector<uint8_t> descriptors_;
+  zx_status_t get_descriptors_status_ = ZX_OK;
   zx_status_t reset_endpoint_status_ = ZX_OK;
   std::vector<uint8_t> reset_endpoint_calls_;
   std::unordered_map<uint8_t, zx_status_t> control_out_status_;
   std::unordered_map<uint8_t, std::function<void()>> control_out_gates_;
   std::vector<ControlOutCall> control_out_calls_;
-  std::atomic<size_t> banjo_request_queue_count_{0};
-  std::atomic<size_t> banjo_cancel_all_count_{0};
-  std::atomic<size_t> banjo_get_request_size_count_{0};
-};
-
-void AssertZeroBanjoDataPathCalls(const FakeUsbState& state) {
-  EXPECT_EQ(state.banjo_request_queue_count(), 0u);
-  EXPECT_EQ(state.banjo_cancel_all_count(), 0u);
-  EXPECT_EQ(state.banjo_get_request_size_count(), 0u);
-}
-
-// Banjo USB parent fake: serves descriptors and EP0 control transfers only.
-// Legacy Banjo data-path ops (UsbRequestQueue, UsbCancelAll, UsbGetRequestSize) must never be
-// called after the FIDL Endpoint migration.
-class FakeUsb : public ddk::UsbProtocol<FakeUsb> {
- public:
-  std::shared_ptr<FakeUsbState> state() const { return state_; }
-
-  compat::DeviceServer::BanjoConfig GetBanjoConfig() {
-    compat::DeviceServer::BanjoConfig config{.default_proto_id = ZX_PROTOCOL_USB};
-    config.callbacks[ZX_PROTOCOL_USB] = banjo_server_.callback();
-    return config;
-  }
-
-  zx_status_t UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                           int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
-                           size_t* out_read_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                            int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
-    return state_->OnControlOut(request_type, request, value, index);
-  }
-
-  void UsbRequestQueue(usb_request_t* request, const usb_request_complete_callback_t* completion) {
-    state_->RecordBanjoRequestQueue();
-    ADD_FAILURE() << "Legacy Banjo UsbRequestQueue must not be called";
-  }
-
-  usb_speed_t UsbGetSpeed() { return USB_SPEED_HIGH; }
-
-  zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  uint8_t UsbGetConfiguration() { return 0; }
-
-  zx_status_t UsbSetConfiguration(uint8_t configuration) { return ZX_ERR_NOT_SUPPORTED; }
-
-  zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
-                                const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  zx_status_t UsbResetEndpoint(uint8_t ep_address) { return state_->OnResetEndpoint(ep_address); }
-
-  zx_status_t UsbResetDevice() { return ZX_ERR_NOT_SUPPORTED; }
-
-  size_t UsbGetMaxTransferSize(uint8_t ep_address) { return 0; }
-
-  uint32_t UsbGetDeviceId() { return 0; }
-
-  void UsbGetDeviceDescriptor(usb_device_descriptor_t* out_desc) {}
-
-  zx_status_t UsbGetConfigurationDescriptorLength(uint8_t configuration, size_t* out_length) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  zx_status_t UsbGetConfigurationDescriptor(uint8_t configuration, uint8_t* out_desc_buffer,
-                                            size_t desc_size, size_t* out_desc_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  size_t UsbGetDescriptorsLength() { return state_->GetDescriptorsLength(); }
-
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size, size_t* out_descs_actual) {
-    state_->GetDescriptors(out_descs_buffer, descs_size, out_descs_actual);
-  }
-
-  zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
-                                     uint8_t* out_string_buffer, size_t string_size,
-                                     size_t* out_string_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  zx_status_t UsbCancelAll(uint8_t ep_address) {
-    state_->RecordBanjoCancelAll();
-    ADD_FAILURE() << "Legacy Banjo UsbCancelAll must not be called";
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-  uint64_t UsbGetCurrentFrame() { return 0; }
-
-  size_t UsbGetRequestSize() {
-    state_->RecordBanjoGetRequestSize();
-    ADD_FAILURE() << "Legacy Banjo UsbGetRequestSize must not be called";
-    return 0;
-  }
-
- private:
-  compat::BanjoServer banjo_server_{ZX_PROTOCOL_USB, this, &usb_protocol_ops_};
-  std::shared_ptr<FakeUsbState> state_ = std::make_shared<FakeUsbState>();
 };
 
 struct BatchCompletionSpec {
@@ -777,6 +659,53 @@ class CustomUsbFidlProvider
       fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb::Usb, CustomFakeEndpoint>;
   using Base::Base;
 
+  std::shared_ptr<FakeUsbState> state() const { return state_; }
+
+  void GetDescriptors(
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetDescriptors>::Sync& completer)
+      override {
+    zx::result<std::vector<uint8_t>> descriptors = state_->GetDescriptors();
+    if (descriptors.is_error()) {
+      completer.Reply(fit::as_error(descriptors.error_value()));
+      return;
+    }
+    completer.Reply(fit::ok(std::move(*descriptors)));
+  }
+
+  void ControlTransfer(
+      fidl::Request<fuchsia_hardware_usb::Usb::ControlTransfer>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ControlTransfer>::Sync& completer)
+      override {
+    const auto& setup = request.setup();
+    if (usb_request_is_in(setup.bm_request_type())) {
+      completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+      return;
+    }
+    if (request.write_data().size() != setup.w_length()) {
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+    const zx_status_t status = state_->OnControlOut(setup.bm_request_type(), setup.b_request(),
+                                                    setup.w_value(), setup.w_index());
+    if (status != ZX_OK) {
+      completer.Reply(fit::as_error(status));
+      return;
+    }
+    completer.Reply(fit::ok(std::vector<uint8_t>{}));
+  }
+
+  void ResetEndpoint(
+      fidl::Request<fuchsia_hardware_usb::Usb::ResetEndpoint>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ResetEndpoint>::Sync& completer)
+      override {
+    const zx_status_t status = state_->OnResetEndpoint(request.ep_address());
+    if (status != ZX_OK) {
+      completer.Reply(fit::as_error(status));
+      return;
+    }
+    completer.Reply(fit::ok());
+  }
+
   void ConnectToEndpoint(
       fidl::Request<fuchsia_hardware_usb::Usb::ConnectToEndpoint>& request,
       fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ConnectToEndpoint>::Sync&
@@ -802,6 +731,7 @@ class CustomUsbFidlProvider
   }
 
  private:
+  std::shared_ptr<FakeUsbState> state_ = std::make_shared<FakeUsbState>();
   std::mutex custom_lock_;
   std::map<uint8_t, zx_status_t> connect_errors_ __TA_GUARDED(custom_lock_);
 };
@@ -810,16 +740,6 @@ class FtdiTestEnvironment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-    if (serve_usb_protocol_) {
-      device_server_.Initialize(component::kDefaultInstance, std::nullopt,
-                                fake_usb_.GetBanjoConfig());
-    } else {
-      device_server_.Initialize(component::kDefaultInstance);
-    }
-    const zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs);
-    if (status != ZX_OK) {
-      return zx::error(status);
-    }
     if (serve_usb_service_) {
       zx::result<> usb_result = to_driver_vfs.AddService<fuchsia_hardware_usb::UsbService>(
           fuchsia_hardware_usb::UsbService::InstanceHandler({
@@ -833,20 +753,15 @@ class FtdiTestEnvironment : public fdf_testing::Environment {
     return zx::ok();
   }
 
-  void set_serve_usb_protocol(bool serve) { serve_usb_protocol_ = serve; }
   void set_serve_usb_service(bool serve) { serve_usb_service_ = serve; }
-  FakeUsb& fake_usb() { return fake_usb_; }
   CustomUsbFidlProvider& usb_fidl() { return usb_fidl_provider_; }
 
  private:
-  // Declare server implementations before their FIDL bindings and DeviceServer so bindings tear
-  // down first in reverse destruction order.
-  bool serve_usb_protocol_ = true;
+  // Declare server implementations before their FIDL bindings so bindings tear down first in
+  // reverse destruction order.
   bool serve_usb_service_ = true;
-  FakeUsb fake_usb_;
   CustomUsbFidlProvider usb_fidl_provider_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
   fidl::ServerBindingGroup<fuchsia_hardware_usb::Usb> usb_fidl_bindings_;
-  compat::DeviceServer device_server_;
 };
 
 class FixtureConfig final {
@@ -1074,7 +989,7 @@ class FtdiDeviceTest : public ::testing::Test {
   void SetUp() override {
     client_dispatcher_ = driver_test_.runtime().StartBackgroundDispatcher();
     usb_state_ = driver_test_.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-        [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
+        [](FtdiTestEnvironment& env) { return env.usb_fidl().state(); });
     ASSERT_OK(driver_test_.StartDriver().status_value());
     driver_started_ = true;
     read_complete_tracker_ = std::make_shared<CompleteTracker>();
@@ -1091,7 +1006,6 @@ class FtdiDeviceTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    AssertZeroBanjoDataPathCalls(*usb_state_);
     client_ = {};
     if (driver_started_) {
       ASSERT_OK(StopDriver().status_value());
@@ -2550,7 +2464,6 @@ TEST_F(FtdiDeviceTest, CreateI2CRejectsInvalidLayoutsAndHandlesFailures) {
   });
   EXPECT_FALSE(has_i2c_child);
   EXPECT_EQ(bulk_out()->pending_request_count(), 0u);
-  AssertZeroBanjoDataPathCalls(usb_state());
 }
 
 TEST_F(FtdiDeviceTest, StopWhileCreateI2CBlockedInMpsseSync) {
@@ -2831,6 +2744,41 @@ TEST_F(FtdiDeviceTest, BulkInResetEndpointNotSupportedFailsHaltRecovery) {
   ASSERT_NE(serial, nullptr);
   uint8_t buf[1] = {};
   EXPECT_STATUS(serial->Read(buf, sizeof(buf)), ZX_ERR_BAD_STATE);
+}
+
+TEST_F(FtdiDeviceTest, BulkInResetEndpointInvalidArgsStillClearsHalt) {
+  auto async_client = ConnectAsyncSerialClient();
+  usb_state().TakeControlOutCalls();
+  usb_state().TakeResetEndpointCalls();
+  // xHCI returns ZX_ERR_INVALID_ARGS when the host endpoint ring is not marked stalled;
+  // ClearEndpointHalt must still send CLEAR_FEATURE(ENDPOINT_HALT) and re-arm bulk IN.
+  usb_state().SetResetEndpointStatus(ZX_ERR_INVALID_ARGS);
+
+  AsyncSerialClient::PendingRead stalled_read;
+  async_client.StartReadAndSync(stalled_read);
+
+  CompleteRequest(kBulkInAddr, ZX_ERR_IO_REFUSED, size_t{0});
+  stalled_read.done.Wait();
+  EXPECT_STATUS(stalled_read.result.status_value(), ZX_ERR_IO_REFUSED);
+
+  bulk_in()->WaitForTotalQueued(2 * kReadReqCount);
+  bulk_in()->WaitForPendingRequests(kReadReqCount);
+  EXPECT_EQ(usb_state().TakeResetEndpointCalls(), std::vector<uint8_t>{kBulkInAddr});
+
+  std::vector<FakeUsbState::ControlOutCall> calls = usb_state().TakeControlOutCalls();
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].request_type, kStandardEndpointOut);
+  EXPECT_EQ(calls[0].request, fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature));
+  EXPECT_EQ(calls[0].value, fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt));
+  EXPECT_EQ(calls[0].index, kBulkInAddr);
+
+  AsyncSerialClient::PendingRead recovered_read;
+  async_client.StartReadAndSync(recovered_read);
+  const std::vector<uint8_t> payload = {0x55, 0x66};
+  CompleteBulkInWithPayload(payload);
+  recovered_read.done.Wait();
+  ASSERT_OK(recovered_read.result.status_value());
+  EXPECT_EQ(*recovered_read.result, payload);
 }
 
 TEST_F(FtdiDeviceTest, BulkInTerminalStallCancelFailsReadsWithBadState) {
@@ -3605,9 +3553,6 @@ TEST(FtdiDeviceLifecycleTest, StopCancelsAndClosesEndpointsAndAbortsPendingOps) 
     fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test;
     fdf::UnownedSynchronizedDispatcher client_dispatcher =
         driver_test.runtime().StartBackgroundDispatcher();
-    std::shared_ptr<FakeUsbState> usb_state =
-        driver_test.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-            [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
     ASSERT_OK(driver_test.StartDriver().status_value());
 
     CustomFakeEndpoint* bulk_in = GetFakeEndpoint(driver_test, kBulkInAddr);
@@ -3663,7 +3608,6 @@ TEST(FtdiDeviceLifecycleTest, StopCancelsAndClosesEndpointsAndAbortsPendingOps) 
     EXPECT_EQ(bulk_out->pending_request_count(), 0u);
     bulk_in->WaitForUnbind();
     bulk_out->WaitForUnbind();
-    AssertZeroBanjoDataPathCalls(*usb_state);
   }
 
   // Sub-case 2: Stop() while completed reads (including a partially consumed entry) are buffered
@@ -3673,9 +3617,6 @@ TEST(FtdiDeviceLifecycleTest, StopCancelsAndClosesEndpointsAndAbortsPendingOps) 
     fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test;
     fdf::UnownedSynchronizedDispatcher client_dispatcher =
         driver_test.runtime().StartBackgroundDispatcher();
-    std::shared_ptr<FakeUsbState> usb_state =
-        driver_test.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-            [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
     ASSERT_OK(driver_test.StartDriver().status_value());
 
     CustomFakeEndpoint* bulk_in = GetFakeEndpoint(driver_test, kBulkInAddr);
@@ -3737,7 +3678,6 @@ TEST(FtdiDeviceLifecycleTest, StopCancelsAndClosesEndpointsAndAbortsPendingOps) 
     EXPECT_EQ(bulk_out->pending_request_count(), 0u);
     bulk_in->WaitForUnbind();
     bulk_out->WaitForUnbind();
-    AssertZeroBanjoDataPathCalls(*usb_state);
   }
 }
 
@@ -3755,9 +3695,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindFailsPendingOpsAndRejectsS
       fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test;
       fdf::UnownedSynchronizedDispatcher client_dispatcher =
           driver_test.runtime().StartBackgroundDispatcher();
-      std::shared_ptr<FakeUsbState> usb_state =
-          driver_test.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-              [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
       ASSERT_OK(driver_test.StartDriver().status_value());
 
       CustomFakeEndpoint* bulk_in = GetFakeEndpoint(driver_test, kBulkInAddr);
@@ -3805,7 +3742,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindFailsPendingOpsAndRejectsS
       }
 
       ASSERT_OK(driver_test.StopDriver().status_value());
-      AssertZeroBanjoDataPathCalls(*usb_state);
     }
 
     // Sub-case 2: Unbind while Read(), Write(), and deferred CancelAll() are all pending.
@@ -3814,9 +3750,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindFailsPendingOpsAndRejectsS
       fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test;
       fdf::UnownedSynchronizedDispatcher client_dispatcher =
           driver_test.runtime().StartBackgroundDispatcher();
-      std::shared_ptr<FakeUsbState> usb_state =
-          driver_test.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-              [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
       ASSERT_OK(driver_test.StartDriver().status_value());
 
       CustomFakeEndpoint* bulk_in = GetFakeEndpoint(driver_test, kBulkInAddr);
@@ -3854,7 +3787,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindFailsPendingOpsAndRejectsS
       EXPECT_OK(cancel1.status);
 
       ASSERT_OK(driver_test.StopDriver().status_value());
-      AssertZeroBanjoDataPathCalls(*usb_state);
     }
   }
 }
@@ -3871,9 +3803,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindWakesBlockedFtdiSerialRead
     {
       SCOPED_TRACE(std::string(name) + " (FtdiSerial::Read)");
       fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test;
-      std::shared_ptr<FakeUsbState> usb_state =
-          driver_test.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-              [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
       ASSERT_OK(driver_test.StartDriver().status_value());
 
       CustomFakeEndpoint* bulk_in = GetFakeEndpoint(driver_test, kBulkInAddr);
@@ -3916,7 +3845,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindWakesBlockedFtdiSerialRead
       EXPECT_STATUS(read_status, ZX_ERR_IO_NOT_PRESENT);
 
       ASSERT_OK(driver_test.StopDriver().status_value());
-      AssertZeroBanjoDataPathCalls(*usb_state);
     }
 
     // Sub-case 2: CreateI2C / Mpsse::Sync() blocked in FtdiSerial::Read() wakes immediately on
@@ -3924,9 +3852,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindWakesBlockedFtdiSerialRead
     {
       SCOPED_TRACE(std::string(name) + " (CreateI2C Mpsse::Sync)");
       fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test;
-      std::shared_ptr<FakeUsbState> usb_state =
-          driver_test.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-              [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
       ASSERT_OK(driver_test.StartDriver().status_value());
 
       CustomFakeEndpoint* bulk_in = GetFakeEndpoint(driver_test, kBulkInAddr);
@@ -3995,7 +3920,6 @@ TEST(FtdiDeviceLifecycleTest, UnexpectedEndpointUnbindWakesBlockedFtdiSerialRead
       EXPECT_FALSE(has_i2c_child);
 
       ASSERT_OK(driver_test.StopDriver().status_value());
-      AssertZeroBanjoDataPathCalls(*usb_state);
     }
   }
 }
@@ -4004,10 +3928,8 @@ class FtdiDeviceStartFailureTest : public ::testing::Test {
  protected:
   void SetUp() override {
     usb_state_ = driver_test_.RunInEnvironmentTypeContext<std::shared_ptr<FakeUsbState>>(
-        [](FtdiTestEnvironment& env) { return env.fake_usb().state(); });
+        [](FtdiTestEnvironment& env) { return env.usb_fidl().state(); });
   }
-
-  void TearDown() override { AssertZeroBanjoDataPathCalls(*usb_state_); }
 
   fdf_testing::BackgroundDriverTest<FixtureConfig>& driver_test() { return driver_test_; }
   FakeUsbState& usb_state() { return *usb_state_; }
@@ -4017,18 +3939,17 @@ class FtdiDeviceStartFailureTest : public ::testing::Test {
   std::shared_ptr<FakeUsbState> usb_state_;
 };
 
-TEST_F(FtdiDeviceStartFailureTest, StartFailureMissingUsbProtocol) {
-  driver_test().RunInEnvironmentTypeContext(
-      [](FtdiTestEnvironment& env) { env.set_serve_usb_protocol(false); });
-  zx::result<> start = driver_test().StartDriver();
-  EXPECT_STATUS(start.status_value(), ZX_ERR_NOT_FOUND);
-}
-
 TEST_F(FtdiDeviceStartFailureTest, StartFailureMissingUsbService) {
   driver_test().RunInEnvironmentTypeContext(
       [](FtdiTestEnvironment& env) { env.set_serve_usb_service(false); });
   zx::result<> start = driver_test().StartDriver();
   EXPECT_STATUS(start.status_value(), ZX_ERR_PEER_CLOSED);
+}
+
+TEST_F(FtdiDeviceStartFailureTest, StartFailureGetDescriptorsFails) {
+  usb_state().SetGetDescriptorsStatus(ZX_ERR_IO);
+  zx::result<> start = driver_test().StartDriver();
+  EXPECT_STATUS(start.status_value(), ZX_ERR_IO);
 }
 
 TEST_F(FtdiDeviceStartFailureTest, StartFailureMissingEndpoints) {

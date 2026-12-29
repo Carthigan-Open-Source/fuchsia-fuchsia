@@ -14,7 +14,7 @@ import sys
 def main():
     results = []
     for owners_file in sys.argv[1:]:
-        with open(owners_file, "r") as file:
+        with open(owners_file) as file:
             lines = file.readlines()
 
         broken_includes = []

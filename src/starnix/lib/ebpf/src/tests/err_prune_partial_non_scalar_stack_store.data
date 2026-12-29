@@ -11,4 +11,4 @@ stxb [%r10-8], %r2
 mov %r0, 0
 exit
 -- error
-cannot store part of a non scalar value on the stack
+at PC 5: cannot store part of a non scalar value on the stack

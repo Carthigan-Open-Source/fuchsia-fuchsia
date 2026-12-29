@@ -75,6 +75,31 @@ class ManagedProcessTest(unittest.TestCase):
         self.assertFalse(proc.is_group_leader)
         self.assertEqual(proc.wait(), 0)
 
+    def test_spawn_start_new_session(self) -> None:
+        proc = spawn_test_process(start_new_session=True)
+        self.assertGreater(proc.pid, 0)
+        self.assertEqual(proc.pgid, proc.pid)
+        self.assertTrue(proc.is_group_leader)
+        self.assertEqual(proc.wait(), 0)
+
+    def test_spawn_start_new_session_skips_setpgrp_and_sets_pgid(self) -> None:
+        mock_proc = mock.Mock()
+        mock_proc.pid = 777
+        with mock.patch.object(
+            subprocess, "Popen", return_value=mock_proc
+        ) as mock_popen:
+            proc = managed_process.ManagedProcess.spawn(
+                ["echo", "hi"],
+                separate_pgrp=False,
+                start_new_session=True,
+            )
+            self.assertEqual(proc.pid, 777)
+            self.assertEqual(proc.pgid, 777)
+            self.assertTrue(proc.is_group_leader)
+            kwargs = mock_popen.call_args[1]
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertFalse(kwargs["preexec_fn"].keywords["separate_pgrp"])
+
     def test_spawn_passes_custom_kwargs(self) -> None:
         mock_proc = mock.Mock()
         mock_proc.pid = 999

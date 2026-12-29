@@ -66,4 +66,5 @@ fx_package(
     package_name = "filter-setup",
     testonly = True,
     components = [":filter-setup"],
+    visibility = ["//src/connectivity/network/tests/tproxy:__pkg__"],
 )

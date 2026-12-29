@@ -20,4 +20,10 @@
         default_uid: "0",
         default_seclabel: "#kernel",
     },
+    use: [
+        {
+            storage: "data",
+            path: "/fxfs_data",
+        },
+    ],
 }

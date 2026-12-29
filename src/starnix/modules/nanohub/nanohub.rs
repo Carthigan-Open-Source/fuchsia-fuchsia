@@ -12,10 +12,10 @@ use fidl_fuchsia_hardware_google_nanohub as fnanohub;
 use fidl_fuchsia_hardware_serial as fserial;
 use fuchsia_async::TimeoutExt as _;
 use futures::TryStreamExt;
-use starnix_core::device::service_watcher::ServiceWatcher;
 use starnix_core::task::Kernel;
 use starnix_logging::{log_error, log_info};
 use starnix_modules_serial::SerialDevice;
+use starnix_service_watcher::ServiceWatcher;
 use starnix_uapi::auth::FsCred;
 
 use std::sync::Arc;

@@ -4,11 +4,17 @@
 
 #include <fidl/fuchsia.io/cpp/wire_types.h>
 #include <lib/zx/socket.h>
+#include <lib/zxio/bsdsocket.h>
 #include <lib/zxio/cpp/inception.h>
+#include <lib/zxio/cpp/transitional.h>
+#include <lib/zxio/ops.h>
 #include <lib/zxio/zxio.h>
+#include <limits.h>
+#include <sys/socket.h>
 #include <zircon/rights.h>
 
 #include <memory>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
@@ -293,6 +299,111 @@ TEST(Pipe, ShutdownReadWrite) {
 
   EXPECT_STATUS(zxio_write(io, &data, sizeof(data), 0u, &actual), ZX_ERR_BAD_STATE);
   EXPECT_EQ(actual, 0u);
+
+  zxio_destroy(io);
+}
+
+TEST(Pipe, SendRecvMsgEmptyIov) {
+  zxio_ops_t ops = {
+      .destroy = [](zxio_t*) {},
+      .readv = [](zxio_t*, const zx_iovec_t* vector, size_t vector_count, zxio_flags_t,
+                  size_t* out_actual) {
+        EXPECT_NOT_NULL(vector);
+        EXPECT_EQ(vector_count, 0u);
+        *out_actual = 0;
+        return ZX_OK;
+      },
+      .writev = [](zxio_t*, const zx_iovec_t* vector, size_t vector_count, zxio_flags_t,
+                   size_t* out_actual) {
+        EXPECT_NOT_NULL(vector);
+        EXPECT_EQ(vector_count, 0u);
+        *out_actual = 0;
+        return ZX_OK;
+      },
+  };
+  zxio_t io = {};
+  zxio_init(&io, &ops);
+
+  struct msghdr msg = {};
+  size_t actual = 123;
+  EXPECT_OK(zxio_sendmsg_inner(&io, &msg, 0, &actual));
+  EXPECT_EQ(actual, 0u);
+
+  actual = 123;
+  EXPECT_OK(zxio_recvmsg_inner(&io, &msg, 0, &actual));
+  EXPECT_EQ(actual, 0u);
+
+  zxio_destroy(&io);
+}
+
+TEST(Pipe, SendRecvMsgScatterGather) {
+  zx::socket socket0, socket1;
+  ASSERT_OK(zx::socket::create(0u, &socket0, &socket1));
+
+  zxio_storage_t storage0, storage1;
+  ASSERT_OK(zxio_create(socket0.release(), &storage0));
+  ASSERT_OK(zxio_create(socket1.release(), &storage1));
+  zxio_t* io0 = &storage0.io;
+  zxio_t* io1 = &storage1.io;
+
+  // Test both inline (<= 16) and heap-allocated (up to IOV_MAX) iovec counts.
+  for (int count : {2, IOV_MAX}) {
+    std::vector<uint8_t> send_data(static_cast<size_t>(count));
+    std::vector<iovec> send_iov(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      send_data[i] = static_cast<uint8_t>(i & 0xff);
+      send_iov[i] = {.iov_base = &send_data[i], .iov_len = 1};
+    }
+
+    struct msghdr send_msg = {
+        .msg_iov = send_iov.data(),
+        .msg_iovlen = count,
+    };
+    size_t actual = 0;
+    int16_t out_code = -1;
+    ASSERT_OK(zxio_sendmsg(io0, &send_msg, 0, &actual, &out_code));
+    EXPECT_EQ(out_code, 0);
+    EXPECT_EQ(actual, static_cast<size_t>(count));
+
+    std::vector<uint8_t> recv_data(static_cast<size_t>(count), 0);
+    std::vector<iovec> recv_iov(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      recv_iov[i] = {.iov_base = &recv_data[i], .iov_len = 1};
+    }
+
+    struct msghdr recv_msg = {
+        .msg_iov = recv_iov.data(),
+        .msg_iovlen = count,
+    };
+    actual = 0;
+    out_code = -1;
+    ASSERT_OK(zxio_recvmsg(io1, &recv_msg, 0, &actual, &out_code));
+    EXPECT_EQ(out_code, 0);
+    EXPECT_EQ(actual, static_cast<size_t>(count));
+    EXPECT_BYTES_EQ(send_data.data(), recv_data.data(), static_cast<size_t>(count));
+  }
+
+  zxio_destroy(io0);
+  zxio_destroy(io1);
+}
+
+TEST(Pipe, SendRecvMsgInvalidIovLen) {
+  zx::socket socket0, socket1;
+  ASSERT_OK(zx::socket::create(0u, &socket0, &socket1));
+
+  zxio_storage_t storage;
+  ASSERT_OK(zxio_create(socket0.release(), &storage));
+  zxio_t* io = &storage.io;
+
+  for (int bad_len : {-1, IOV_MAX + 1}) {
+    struct msghdr msg = {
+        .msg_iovlen = bad_len,
+    };
+    size_t actual = 0;
+    int16_t out_code = -1;
+    EXPECT_STATUS(zxio_sendmsg(io, &msg, 0, &actual, &out_code), ZX_ERR_INVALID_ARGS);
+    EXPECT_STATUS(zxio_recvmsg(io, &msg, 0, &actual, &out_code), ZX_ERR_INVALID_ARGS);
+  }
 
   zxio_destroy(io);
 }

@@ -24,6 +24,7 @@ use core::pin::Pin;
 use core::slice;
 use core::sync::atomic::{Ordering, compiler_fence};
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::KMutex;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use rand::rngs::SmallRng;
@@ -948,7 +949,7 @@ impl PageCache {
     #[cold]
     #[inline(never)]
     fn should_inject_wait(rng: &mut SmallRng) -> bool {
-        rng.random_ratio(1, 10)
+        rng.random_range(0u32..10) == 0
     }
 
     /// Pops the top `out.len()` cached pages from `state` into `out` and transitions their state

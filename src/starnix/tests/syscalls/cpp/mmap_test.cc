@@ -6,6 +6,7 @@
 #include <inttypes.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/string_view.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/inotify.h>
@@ -14,6 +15,9 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -34,6 +38,7 @@
 #include <linux/capability.h>
 
 #include "src/lib/files/file.h"
+#include "src/lib/files/file_descriptor.h"
 #include "src/lib/fxl/strings/split_string.h"
 #include "src/lib/fxl/strings/string_number_conversions.h"
 #include "src/lib/fxl/strings/string_printf.h"
@@ -917,51 +922,46 @@ TEST_F(MMapProcTest, SmapsRssSplitMappingsStrict) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   const size_t kSize = 5 * page_size;
 
-  int flags = MAP_ANON | MAP_PRIVATE;
-  // Map 5 pages.
-  void* mapped = mmap(nullptr, kSize, PROT_READ | PROT_WRITE, flags, -1, 0);
-  ASSERT_NE(mapped, nullptr) << "errno=" << errno << ", " << strerror(errno);
+  // Verify committing any single sub-mapping (first, middle, or last) attributes RSS only to that
+  // mapping, so proportional whole-page rounding cannot pass by coincidence for just one position.
+  for (size_t committed_page = 1; committed_page <= 3; ++committed_page) {
+    SCOPED_TRACE(committed_page);
+    // Map 5 pages.
+    auto mapped = test_helper::ScopedMMap::MMapAnon(kSize, PROT_READ | PROT_WRITE);
+    ASSERT_THAT(mapped, SyscallResultIsOk());
+    char* base = mapped->as<char>();
 
-  // Mark pages 0 and 4 as non-readable/non-writable. They act as guard pages to avoid coalescing.
-  SAFE_SYSCALL(mprotect(mapped, page_size, PROT_NONE));
-  SAFE_SYSCALL(
-      mprotect(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(mapped) + (4 * page_size)),
-               page_size, PROT_NONE));
+    // Mark pages 0 and 4 as non-readable/non-writable. They act as guard pages to avoid
+    // coalescing.
+    SAFE_SYSCALL(mprotect(base, page_size, PROT_NONE));
+    SAFE_SYSCALL(mprotect(base + (4 * page_size), page_size, PROT_NONE));
 
-  // Add some attribute that is invisible to Zircon. That will make Starnix see 3 separate mappings
-  // where Zircon will only see one.
-  SAFE_SYSCALL(
-      madvise(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(mapped) + (2 * page_size)),
-              page_size, MADV_WIPEONFORK));
+    // Add some attribute that is invisible to Zircon. That will make Starnix see 3 separate
+    // mappings where Zircon will only see one.
+    SAFE_SYSCALL(madvise(base + (2 * page_size), page_size, MADV_WIPEONFORK));
 
-  // Commit the middle page by writing some data.
-  volatile char* data = reinterpret_cast<char*>(mapped) + (2 * page_size);
-  data[0] = 42;
+    // Commit only `committed_page` by writing some data.
+    volatile char* data = base + (committed_page * page_size);
+    data[0] = 42;
 
-  std::string smaps;
-  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
+    std::string smaps;
+    ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &smaps));
 
-  // Check that all the mappings (pages 1-3) are present in smaps, with a non-zero Rss.
-  auto first_mapping =
-      test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(mapped) + page_size, smaps);
-  ASSERT_NE(first_mapping, std::nullopt);
-  EXPECT_EQ(first_mapping->end - first_mapping->start, page_size);
-  // First mapping is uncommitted
-  EXPECT_EQ(first_mapping->rss, 0u);
-  auto middle_mapping = test_helper::find_memory_mapping_ext(
-      reinterpret_cast<uintptr_t>(mapped) + (2 * page_size), smaps);
-  ASSERT_NE(middle_mapping, std::nullopt);
-  EXPECT_EQ(middle_mapping->end - middle_mapping->start, page_size);
-  // Second mapping is committed.
-  EXPECT_GT(middle_mapping->rss, 0u);
-  auto last_mapping = test_helper::find_memory_mapping_ext(
-      reinterpret_cast<uintptr_t>(mapped) + (3 * page_size), smaps);
-  ASSERT_NE(last_mapping, std::nullopt);
-  EXPECT_EQ(last_mapping->end - last_mapping->start, page_size);
-  // Third mapping is uncommitted.
-  EXPECT_EQ(last_mapping->rss, 0u);
-
-  SAFE_SYSCALL(munmap(mapped, kSize));
+    // Check that all the mappings (pages 1-3) are present in smaps and only the committed page
+    // reports non-zero Rss.
+    for (size_t page = 1; page <= 3; ++page) {
+      SCOPED_TRACE(page);
+      auto mapping = test_helper::find_memory_mapping_ext(
+          reinterpret_cast<uintptr_t>(base + (page * page_size)), smaps);
+      ASSERT_TRUE(mapping.has_value());
+      EXPECT_EQ(mapping->end - mapping->start, page_size);
+      if (page == committed_page) {
+        EXPECT_GT(mapping->rss, 0u);
+      } else {
+        EXPECT_EQ(mapping->rss, 0u);
+      }
+    }
+  }
 }
 
 TEST_F(MMapProcTest, UncommittedProtNoneAndAccessibleMappingsOnFork) {
@@ -4706,6 +4706,345 @@ TEST_F(MMapProcTest, DevZeroPrivateMremapDontUnmapAndForkIsolation) {
   });
   EXPECT_TRUE(helper.WaitForChildren());
   EXPECT_EQ(dst[0], 'A');
+}
+
+// Finds the exclusive upper bound of the process's mappable user address space using
+// `MAP_FIXED_NOREPLACE` probes (treating both a successful probe and `EEXIST` as in-range).
+std::optional<uintptr_t> FindUserAspaceCeiling(size_t page_size) {
+  auto anchor = test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE);
+  if (anchor.is_error()) {
+    return std::nullopt;
+  }
+
+  auto is_in_aspace = [page_size](size_t page_idx) -> bool {
+    void* addr = reinterpret_cast<void*>(page_idx * page_size);
+    auto mapping = test_helper::ScopedMMap::MMap(
+        addr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    return mapping.is_ok() || mapping.error_value() == EEXIST;
+  };
+
+  const size_t max_page = std::numeric_limits<uintptr_t>::max() / page_size;
+  size_t low_page = reinterpret_cast<uintptr_t>(anchor->mapping()) / page_size;
+  size_t high_page = low_page;
+  while (high_page < max_page && is_in_aspace(high_page)) {
+    low_page = high_page;
+    high_page = (high_page <= max_page / 2) ? (high_page * 2) : max_page;
+  }
+  if (is_in_aspace(high_page)) {
+    return std::nullopt;
+  }
+
+  while (low_page + 1 < high_page) {
+    const size_t mid_page = low_page + ((high_page - low_page) / 2);
+    if (is_in_aspace(mid_page)) {
+      low_page = mid_page;
+    } else {
+      high_page = mid_page;
+    }
+  }
+  return high_page * page_size;
+}
+
+class UsercopyAspaceBoundaryTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    page_size_ = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    std::optional<uintptr_t> ceiling = FindUserAspaceCeiling(page_size_);
+    ASSERT_TRUE(ceiling.has_value()) << "Failed to locate user address-space ceiling";
+    ASSERT_GT(*ceiling, page_size_);
+
+    auto mapping = test_helper::ScopedMMap::MMap(
+        reinterpret_cast<void*>(*ceiling - page_size_), page_size_, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapping.is_error() && mapping.error_value() == EEXIST) {
+      GTEST_SKIP() << "Top user page is already mapped";
+    }
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    top_page_ = std::move(mapping.value());
+  }
+
+  uint8_t* PtrBelowCeiling(size_t offset) const {
+    return static_cast<uint8_t*>(top_page_.mapping()) + (page_size_ - offset);
+  }
+
+ private:
+  size_t page_size_ = 0;
+  test_helper::ScopedMMap top_page_;
+};
+
+TEST_F(UsercopyAspaceBoundaryTest, ControlValidAccessInsideTopPageSucceeds) {
+  auto* ts = reinterpret_cast<struct timespec*>(PtrBelowCeiling(sizeof(struct timespec)));
+  ASSERT_THAT(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, ts), SyscallSucceeds());
+
+  *ts = {.tv_sec = 0, .tv_nsec = 0};
+  ASSERT_THAT(HANDLE_EINTR(syscall(SYS_nanosleep, ts, nullptr)), SyscallSucceeds());
+
+  constexpr char kDevNull[] = "/dev/null";
+  char* path = reinterpret_cast<char*>(PtrBelowCeiling(sizeof(kDevNull)));
+  memcpy(path, kDevNull, sizeof(kDevNull));
+  fbl::unique_fd fd(openat(AT_FDCWD, path, O_RDONLY));
+  EXPECT_THAT(fd.get(), SyscallSucceeds());
+}
+
+// Byte preservation after EFAULT is intentionally not asserted in the straddling-ceiling
+// write/zero tests below: Linux's copy_to_user/put_user can partially write
+// [ceiling - offset, ceiling) before faulting at the unmapped boundary. Starnix Usercopy's
+// non-partial-mutation invariant is covered by usercopy unit tests.
+TEST_F(UsercopyAspaceBoundaryTest, CopyoutStraddlingCeilingReturnsEfault) {
+  static_assert(sizeof(struct timespec) == 16);
+  constexpr size_t kOffset = 8;
+  uint8_t* buf = PtrBelowCeiling(kOffset);
+
+  EXPECT_THAT(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, buf), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, CopyinStraddlingCeilingReturnsEfault) {
+  static_assert(sizeof(struct timespec) == 16);
+  constexpr size_t kOffset = 8;
+  uint8_t* buf = PtrBelowCeiling(kOffset);
+  memset(buf, 0, kOffset);
+
+  EXPECT_THAT(syscall(SYS_nanosleep, buf, nullptr), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, CopyinUntilNullByteStraddlingCeilingReturnsEfault) {
+  constexpr size_t kOffset = 16;
+  char* path = reinterpret_cast<char*>(PtrBelowCeiling(kOffset));
+  memset(path, 'a', kOffset);
+
+  EXPECT_THAT(openat(AT_FDCWD, path, O_RDONLY), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, UnameCopyoutStraddlingCeilingReturnsEfault) {
+  static_assert(sizeof(struct utsname) > 16);
+  constexpr size_t kOffset = 16;
+  uint8_t* buf = PtrBelowCeiling(kOffset);
+
+  // See CopyoutStraddlingCeilingReturnsEfault regarding byte preservation after EFAULT.
+  EXPECT_THAT(syscall(SYS_uname, buf), SyscallFailsWithErrno(EFAULT));
+}
+
+TEST_F(UsercopyAspaceBoundaryTest, ZeroStraddlingCeilingViaWaitidReturnsEfault) {
+  static_assert(sizeof(siginfo_t) > 8);
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  pid_t child = helper.RunInForkedProcess([] { pause(); });
+  helper.ExpectSignal(SIGKILL);
+
+  auto* valid_siginfo = reinterpret_cast<siginfo_t*>(PtrBelowCeiling(sizeof(siginfo_t)));
+  memset(valid_siginfo, 0x3c, sizeof(siginfo_t));
+  ASSERT_THAT(
+      HANDLE_EINTR(syscall(SYS_waitid, P_PID, child, valid_siginfo, WEXITED | WNOHANG, nullptr)),
+      SyscallSucceeds());
+  EXPECT_EQ(valid_siginfo->si_signo, 0);
+  EXPECT_EQ(valid_siginfo->si_code, 0);
+  EXPECT_EQ(valid_siginfo->si_pid, 0);
+
+  constexpr size_t kOffset = 8;
+  uint8_t* straddling_siginfo = PtrBelowCeiling(kOffset);
+
+  // See CopyoutStraddlingCeilingReturnsEfault regarding byte preservation after EFAULT.
+  EXPECT_THAT(HANDLE_EINTR(syscall(SYS_waitid, P_PID, child, straddling_siginfo, WEXITED | WNOHANG,
+                                   nullptr)),
+              SyscallFailsWithErrno(EFAULT));
+
+  ASSERT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(MmapTest, MremapForkedBlockedGrowsdownRelocates) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  constexpr size_t kGrowsdownSize = size_t{1024} * 1024;
+  constexpr size_t kReservationSize = 2 * kGrowsdownSize;
+
+  auto reservation = test_helper::ScopedMMap::MMap(
+      nullptr, kReservationSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  ASSERT_THAT(reservation, SyscallResultIsOk());
+
+  // Replace the lower half of the reservation with a MAP_GROWSDOWN mapping so the upper half
+  // remains a PROT_NONE blocker preventing in-place growth.
+  void* growsdown = mmap(reservation->mapping(), kGrowsdownSize, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN | MAP_FIXED, -1, 0);
+  ASSERT_EQ(growsdown, reservation->mapping()) << strerror(errno);
+
+  auto* bytes = static_cast<char*>(growsdown);
+  bytes[0] = 'a';
+  bytes[kGrowsdownSize - 1] = 'z';
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([growsdown, page_size] {
+    void* moved = mremap(growsdown, kGrowsdownSize, kReservationSize, MREMAP_MAYMOVE);
+    ASSERT_NE(moved, MAP_FAILED) << strerror(errno);
+    auto cleanup_moved = fit::defer([&] { SAFE_SYSCALL(munmap(moved, kReservationSize)); });
+
+    EXPECT_NE(moved, growsdown);
+    EXPECT_NE(moved, nullptr);
+    EXPECT_THAT(mprotect(moved, page_size, PROT_READ | PROT_GROWSDOWN), SyscallSucceeds());
+
+    const auto* moved_bytes = static_cast<const char*>(moved);
+    EXPECT_EQ(moved_bytes[0], 'a');
+    EXPECT_EQ(moved_bytes[kGrowsdownSize - 1], 'z');
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST(MmapTest, MremapForkedBlockedGrowsdownExhaustedAspaceReturnsEnomem) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  const std::optional<uintptr_t> ceiling = FindUserAspaceCeiling(page_size);
+  ASSERT_TRUE(ceiling.has_value()) << "Failed to locate user address-space ceiling";
+
+  constexpr uintptr_t kAspaceBase = 0x200000;
+  constexpr size_t kGrowsdownSize = size_t{1024} * 1024;
+  constexpr size_t kTargetSize = 2 * kGrowsdownSize;
+  constexpr int kGrandchildTimeoutMs = 5000;
+
+  struct GrandchildOutcome {
+    bool remap_failed;
+    uintptr_t moved_addr;
+    int remap_errno;
+    int mprotect_ret;
+    int mprotect_errno;
+    int clone_errno;
+    bool timed_out;
+    bool read_ok;
+    int grandchild_wstatus;
+  };
+
+  test_helper::ScopedPipe result_pipe;
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.OnlyWaitForForkedChildren();
+
+  // Exhaust the address space inside a helper child so the test runner's address space stays
+  // untouched.
+  helper.RunInForkedProcess([&] {
+    result_pipe.ReadSide().reset();
+    test_helper::ScopedPipe grandchild_pipe;
+
+    // Anchor 0x200000 so no gap >= 2 MiB can exist below it on either Starnix or Linux.
+    void* anchor = mmap(reinterpret_cast<void*>(kAspaceBase),  // NOLINT(performance-no-int-to-ptr)
+                        page_size, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    ASSERT_TRUE(anchor != MAP_FAILED || errno == EEXIST) << strerror(errno);
+
+    // Allocate a 1 MiB MAP_GROWSDOWN mapping immediately followed by a 1 MiB PROT_NONE blocker.
+    void* reservation =
+        mmap(nullptr, kTargetSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    ASSERT_NE(reservation, MAP_FAILED) << strerror(errno);
+    void* growsdown = mmap(reservation, kGrowsdownSize, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN | MAP_FIXED, -1, 0);
+    ASSERT_EQ(growsdown, reservation) << strerror(errno);
+
+    size_t chunk = kTargetSize;
+    while (chunk <= *ceiling / 2) {
+      chunk <<= 1U;
+    }
+
+    const int c2_read_fd = grandchild_pipe.ReadSide().get();
+    const int c2_write_fd = grandchild_pipe.WriteSide().get();
+    const int res_write_fd = result_pipe.WriteSide().get();
+
+    // Exhaust all remaining gaps >= 2 MiB using halving PROT_NONE | MAP_NORESERVE chunks.
+    for (; chunk >= kTargetSize; chunk >>= 1U) {
+      while (mmap(nullptr, chunk, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) !=
+             MAP_FAILED) {
+      }
+    }
+
+    // Fork grandchild via raw SYS_clone so all inherited mappings start Lazy without libc heap
+    // allocations under an exhausted address space.
+    const pid_t c2_pid =
+        static_cast<pid_t>(syscall(SYS_clone, SIGCHLD, nullptr, nullptr, nullptr, 0));
+    if (c2_pid == 0) {
+      close(c2_read_fd);
+      close(res_write_fd);
+
+      GrandchildOutcome out{};
+      void* moved = mremap(growsdown, kGrowsdownSize, kTargetSize, MREMAP_MAYMOVE);
+      if (moved == MAP_FAILED) {
+        out.remap_failed = true;
+        out.remap_errno = errno;
+      } else {
+        out.remap_failed = false;
+        out.moved_addr = reinterpret_cast<uintptr_t>(moved);
+      }
+
+      // Exercise mprotect(0, ..., PROT_GROWSDOWN) both to verify it fails promptly when mremap
+      // fails and to catch an infinite loop if mremap regresses and returns NULL.
+      if (out.remap_failed || out.moved_addr == 0) {
+        out.mprotect_ret = mprotect(nullptr, page_size, PROT_READ | PROT_GROWSDOWN);
+        out.mprotect_errno = (out.mprotect_ret == -1) ? errno : 0;
+      }
+
+      const bool ok =
+          fxl::WriteFileDescriptor(c2_write_fd, reinterpret_cast<const char*>(&out), sizeof(out));
+      close(c2_write_fd);
+      _exit(ok ? 0 : 1);
+    }
+
+    close(c2_write_fd);
+    GrandchildOutcome out{};
+    if (c2_pid < 0) {
+      out.clone_errno = errno;
+    } else {
+      struct pollfd pfd = {
+          .fd = c2_read_fd,
+          .events = POLLIN,
+      };
+      const int poll_ret = HANDLE_EINTR(poll(&pfd, 1, kGrandchildTimeoutMs));
+      if (poll_ret == 0) {
+        out.timed_out = true;
+        kill(c2_pid, SIGKILL);
+        int wstatus = 0;
+        HANDLE_EINTR(waitpid(c2_pid, &wstatus, WNOHANG));
+        out.grandchild_wstatus = wstatus;
+      } else {
+        if (poll_ret > 0) {
+          GrandchildOutcome child_out{};
+          if (fxl::ReadFileDescriptor(c2_read_fd, reinterpret_cast<char*>(&child_out),
+                                      sizeof(child_out)) ==
+              static_cast<ssize_t>(sizeof(child_out))) {
+            out = child_out;
+            out.read_ok = true;
+          }
+        }
+        int wstatus = 0;
+        HANDLE_EINTR(waitpid(c2_pid, &wstatus, 0));
+        out.grandchild_wstatus = wstatus;
+      }
+    }
+    close(c2_read_fd);
+
+    const bool wrote =
+        fxl::WriteFileDescriptor(res_write_fd, reinterpret_cast<const char*>(&out), sizeof(out));
+    close(res_write_fd);
+    _exit(wrote ? 0 : 1);
+  });
+
+  result_pipe.WriteSide().reset();
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  GrandchildOutcome outcome{};
+  ASSERT_EQ(fxl::ReadFileDescriptor(result_pipe.ReadSide().get(), reinterpret_cast<char*>(&outcome),
+                                    sizeof(outcome)),
+            static_cast<ssize_t>(sizeof(outcome)));
+  ASSERT_EQ(outcome.clone_errno, 0) << "SYS_clone failed: " << strerror(outcome.clone_errno);
+  ASSERT_FALSE(outcome.timed_out) << "grandchild hung in mremap/mprotect";
+  ASSERT_TRUE(outcome.read_ok) << "failed to read outcome from grandchild, wstatus="
+                               << outcome.grandchild_wstatus;
+  ASSERT_TRUE(WIFEXITED(outcome.grandchild_wstatus))
+      << "grandchild did not exit normally, wstatus=" << outcome.grandchild_wstatus;
+  EXPECT_EQ(WEXITSTATUS(outcome.grandchild_wstatus), 0);
+
+  EXPECT_TRUE(outcome.remap_failed)
+      << "mremap unexpectedly succeeded with addr=0x" << std::hex << outcome.moved_addr << std::dec;
+  EXPECT_EQ(outcome.remap_errno, ENOMEM) << strerror(outcome.remap_errno);
+  if (outcome.remap_failed) {
+    EXPECT_EQ(outcome.mprotect_ret, -1);
+    EXPECT_THAT(outcome.mprotect_errno, testing::AnyOf(ENOMEM, EINVAL))
+        << strerror(outcome.mprotect_errno);
+  }
 }
 
 }  // namespace

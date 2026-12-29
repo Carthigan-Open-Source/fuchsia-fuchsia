@@ -5,9 +5,11 @@
 use anyhow::{Context, Result};
 use assembly_blobfs::BlobManifest;
 use camino::{Utf8Path, Utf8PathBuf};
+use fuchsia_hash::Hash;
 use fuchsia_pkg::PackageManifest;
 use fxfs_make_blob_image::CompressionAlgorithm;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs::File;
 
 /// Builder for Fxfs images which can be preinstalled with a set of initial packages.
@@ -54,6 +56,11 @@ impl FxfsBuilder {
         let manifest = PackageManifest::try_load_from(package_manifest_path)
             .with_context(|| format!("Adding package: {}", package_manifest_path))?;
         self.add_package(manifest)
+    }
+
+    /// Remove any blobs in `excluded_blobs` from the image.
+    pub fn remove_blobs(&mut self, excluded_blobs: &HashSet<Hash>) {
+        self.manifest.remove_blobs(excluded_blobs);
     }
 
     /// Build fxfs, and write it to `output`, while placing intermediate files in `gendir`.

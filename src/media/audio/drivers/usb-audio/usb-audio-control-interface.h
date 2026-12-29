@@ -69,7 +69,7 @@ class UsbAudioControlInterface {
   // access the descriptor memory using our parent instead of holding our own
   // reference to it.
   fbl::RefPtr<DescriptorListMemory> desc_list_;
-  const usb_interface_descriptor_t* interface_hdr_ = nullptr;
+  const usb_interface_info_descriptor_t* interface_hdr_ = nullptr;
   const usb_audio_ac_header_desc* class_hdr_ = nullptr;
 
   // All unit/terminal IDs for a given Audio Control Interface

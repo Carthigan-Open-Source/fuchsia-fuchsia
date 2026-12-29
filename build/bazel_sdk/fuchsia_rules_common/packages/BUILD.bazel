@@ -3,12 +3,20 @@
 # found in the LICENSE file.
 
 load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
-load("@rules_python//python:defs.bzl", "py_binary")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 
 filegroup(
     name = "bzl_srcs",
     srcs = glob(["*.bzl"]),
     visibility = ["//:__subpackages__"],
+)
+
+py_library(
+    name = "rebase_package_manifest_lib",
+    srcs = ["rebase_package_manifest.py"],
+    imports = [".."],
+    target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(

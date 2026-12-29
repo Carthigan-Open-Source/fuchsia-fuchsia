@@ -13,7 +13,6 @@ group("tests") {
     "gunit:tests",
     "lib_loader_cache:tests",
     "rust:tests",
-    "starnix:tests",
     "stress_test:tests",
   ]
 }

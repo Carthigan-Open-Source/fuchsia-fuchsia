@@ -79,6 +79,7 @@ class VirtualBusTest : public testing::Test {
 
  protected:
   void InitUsbVirtualBus();
+  void VerifyControlRequestQueueTransfer(bool is_in, bool direct, size_t size, uint8_t base_byte);
   void VerifyBulkOutTransfer(uint8_t base_byte = 0);
   fdf_testing::DriverRuntime& runtime() { return runtime_; }
 
@@ -186,6 +187,65 @@ TEST_F(VirtualBusTest, ControlInTransfer) {
 
   runtime().RunUntil([&]() { return expect_completed; });
   runtime().RunUntilIdle();
+}
+
+void VirtualBusTest::VerifyControlRequestQueueTransfer(bool is_in, bool direct, size_t size,
+                                                       uint8_t base_byte) {
+  std::vector<uint8_t> expected_data(size);
+  for (size_t i = 0; i < expected_data.size(); i++) {
+    expected_data[i] = static_cast<uint8_t>(base_byte + i);
+  }
+
+  bool expect_completed = false;
+  auto cancel_expect = fit::defer([this] { expect_bus_test_ = {}; });
+  expect_bus_test_->ExpectControl({is_in, is_in ? expected_data : std::vector<uint8_t>{}})
+      .Then([&](auto& result) {
+        auto done = fit::defer([&] { expect_completed = true; });
+        EXPECT_TRUE(result.is_ok());
+        if (!is_in && result.is_ok()) {
+          ASSERT_EQ(result->out_data().size(), expected_data.size());
+          EXPECT_EQ(result->out_data(), expected_data);
+        }
+      });
+
+  bool sync_completed = false;
+  expect_bus_test_->Sync().Then([&](auto& result) {
+    auto done = fit::defer([&] { sync_completed = true; });
+    EXPECT_TRUE(result.is_ok());
+  });
+  runtime().RunUntil([&] { return sync_completed; });
+
+  auto result = bus_test_->ControlRequestQueue(
+      {is_in, direct, is_in ? std::vector<uint8_t>{} : expected_data});
+  ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+  if (is_in) {
+    ASSERT_EQ(result->in_data().size(), expected_data.size());
+    EXPECT_EQ(result->in_data(), expected_data);
+  }
+
+  runtime().RunUntil([&] { return expect_completed; });
+  cancel_expect.cancel();
+  runtime().RunUntilIdle();
+}
+
+TEST_F(VirtualBusTest, ControlRequestQueueOutTransfer) {
+  VerifyControlRequestQueueTransfer(/*is_in=*/false, /*direct=*/false, /*size=*/19,
+                                    /*base_byte=*/0x00);
+}
+
+TEST_F(VirtualBusTest, ControlRequestQueueInTransfer) {
+  VerifyControlRequestQueueTransfer(/*is_in=*/true, /*direct=*/false, /*size=*/11,
+                                    /*base_byte=*/0x20);
+}
+
+TEST_F(VirtualBusTest, DirectControlRequestQueueOutTransfer) {
+  VerifyControlRequestQueueTransfer(/*is_in=*/false, /*direct=*/true, /*size=*/13,
+                                    /*base_byte=*/0x40);
+}
+
+TEST_F(VirtualBusTest, DirectControlRequestQueueInTransfer) {
+  VerifyControlRequestQueueTransfer(/*is_in=*/true, /*direct=*/true, /*size=*/7,
+                                    /*base_byte=*/0x60);
 }
 
 void VirtualBusTest::VerifyBulkOutTransfer(uint8_t base_byte) {

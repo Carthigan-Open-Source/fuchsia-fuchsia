@@ -516,10 +516,12 @@ impl<'a> EncodedView<'a> {
 }
 
 /// Safe, bounds-checked recursive FIDL v2 decoding cursor (`#[repr(C)]`,
-/// 48 bytes, `8`-byte aligned).
+/// 56 bytes, `8`-byte aligned).
 ///
 /// Tracks the message buffer, remaining unconsumed handles, next out-of-line
-/// byte offset (`ool`), and consumed handle count (`hidx`).
+/// byte offset (`ool`), consumed handle count (`hidx`), and whether unknown
+/// flexible envelopes' handles were already consumed and closed during initial
+/// decoding (`unknown_handles_closed`).
 #[curry::opaque]
 #[repr(C)]
 pub struct DecodeCursor<'a> {
@@ -527,14 +529,16 @@ pub struct DecodeCursor<'a> {
     handles: &'a mut [HandleInfo],
     ool: usize,
     hidx: usize,
+    unknown_handles_closed: bool,
 }
 
-const _: () = assert!(size_of::<DecodeCursor<'_>>() == 48);
+const _: () = assert!(size_of::<DecodeCursor<'_>>() == 56);
 const _: () = assert!(align_of::<DecodeCursor<'_>>() == 8);
 const _: () = assert!(offset_of!(DecodeCursor<'_>, buf) == 0);
 const _: () = assert!(offset_of!(DecodeCursor<'_>, handles) == 16);
 const _: () = assert!(offset_of!(DecodeCursor<'_>, ool) == 32);
 const _: () = assert!(offset_of!(DecodeCursor<'_>, hidx) == 40);
+const _: () = assert!(offset_of!(DecodeCursor<'_>, unknown_handles_closed) == 48);
 
 impl<'a> DecodeCursor<'a> {
     /// Construct a decoding cursor over 8-byte-aligned `buf` with initial
@@ -544,7 +548,23 @@ impl<'a> DecodeCursor<'a> {
         if ((buf.as_ptr() as usize) & 7) != 0 || (inline_end & 7) != 0 || inline_end > buf.len() {
             return None;
         }
-        Some(Self { buf, handles, ool: inline_end, hidx: 0 })
+        Some(Self { buf, handles, ool: inline_end, hidx: 0, unknown_handles_closed: false })
+    }
+
+    /// Construct a decoding cursor for lazily re-traversing an already-decoded
+    /// handle-free wire view over 8-byte-aligned `buf` starting at `inline_end`
+    /// (must be 8-byte aligned and `<= buf.len()`).
+    ///
+    /// Unlike [`Self::new`] with an empty handle slice, [`Self::skip_unknown_env`]
+    /// and [`Self::close_env_handles`] treat unknown envelopes' handle counts as
+    /// already consumed and closed during initial decoding; known handle reads
+    /// still fail on the empty handle slice.
+    #[curry::verified]
+    pub fn new_decoded_value(buf: &'a [u8], inline_end: usize) -> Option<Self> {
+        if ((buf.as_ptr() as usize) & 7) != 0 || (inline_end & 7) != 0 || inline_end > buf.len() {
+            return None;
+        }
+        Some(Self { buf, handles: &mut [], ool: inline_end, hidx: 0, unknown_handles_closed: true })
     }
 
     /// Borrow the full message byte slice.
@@ -781,6 +801,39 @@ impl<'a> DecodeCursor<'a> {
         self.take_handle_slice(env.num_handles as usize)
     }
 
+    /// Consume and close the handles declared by a validated envelope at
+    /// `env_off` (used for handle-free compound vector or opaque value
+    /// envelopes whose contents may carry unknown flexible handles).
+    ///
+    /// When `self` was created via [`Self::new_decoded_value`], unknown handles
+    /// were already consumed and closed during initial decoding, so this only
+    /// validates the envelope header.
+    #[curry::verified]
+    pub fn close_env_handles(&mut self, env_off: usize) -> bool {
+        let Some(env) = table_envelope(self.buf, env_off) else {
+            return false;
+        };
+        if !self.unknown_handles_closed {
+            let Some(skipped) = self.take_handle_slice(env.num_handles as usize) else {
+                return false;
+            };
+            close_skipped_handles(skipped);
+        }
+        true
+    }
+
+    /// Advance `self.ool` monotonically to 8-byte-aligned `next_ool`
+    /// (`self.ool <= next_ool <= self.buf.len()`), preserving remaining handles,
+    /// consumed handle count, and unknown-handle mode.
+    #[curry::verified]
+    pub fn advance_ool_to(&mut self, next_ool: usize) -> bool {
+        if (next_ool & 7) != 0 || next_ool < self.ool || next_ool > self.buf.len() {
+            return false;
+        }
+        self.ool = next_ool;
+        true
+    }
+
     /// Advance `self.ool` monotonically to `val_off + num_bytes` for an
     /// out-of-line envelope whose payload starts at 8-byte-aligned `val_off`
     /// (used for lazy envelope-vector views such as `StringVec`).
@@ -841,6 +894,10 @@ impl<'a> DecodeCursor<'a> {
     /// Skip an unknown flexible envelope at `env_off`, advancing `ool` (if
     /// out-of-line) and consuming + immediately closing its `num_handles`
     /// handle slots atomically (leaving both unchanged on failure).
+    ///
+    /// When `self` was created via [`Self::new_decoded_value`], unknown handles
+    /// were already consumed and closed during initial decoding, so only the
+    /// envelope header and out-of-line byte span are validated and advanced.
     #[curry::verified]
     pub fn skip_unknown_env(&mut self, env_off: usize) -> bool {
         let Some(env) = table_envelope(self.buf, env_off) else {
@@ -860,10 +917,12 @@ impl<'a> DecodeCursor<'a> {
         } else {
             self.ool
         };
-        let Some(skipped) = self.take_handle_slice(env.num_handles as usize) else {
-            return false;
-        };
-        close_skipped_handles(skipped);
+        if !self.unknown_handles_closed {
+            let Some(skipped) = self.take_handle_slice(env.num_handles as usize) else {
+                return false;
+            };
+            close_skipped_handles(skipped);
+        }
         self.ool = next_ool;
         true
     }

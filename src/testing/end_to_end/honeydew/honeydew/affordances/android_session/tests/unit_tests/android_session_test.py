@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Unit tests for android_session.py."""
 
+import itertools
 import unittest
 from typing import Any
 from unittest import mock
@@ -218,21 +219,15 @@ class AndroidSessionTests(unittest.TestCase):
         )
         self.mock_sleep.assert_called_once_with(1.0)
 
-    @mock.patch(
-        "honeydew.utils.common.time.time",
-        autospec=True,
-    )
-    @mock.patch(
-        "honeydew.affordances.android_session.android_session."
-        "time.monotonic",
-        autospec=True,
-    )
-    def test_fetch_current_times_out(
-        self, mock_monotonic: mock.Mock, mock_time: mock.Mock
-    ) -> None:
+    @mock.patch("time.monotonic", autospec=True)
+    def test_fetch_current_times_out(self, mock_monotonic: mock.Mock) -> None:
         """Verifies fetch_current() raises after the timeout."""
-        mock_monotonic.return_value = 0.0
-        mock_time.side_effect = [0.0, 0.0, 61.0]
+        # fetch_current() and common.wait_for_state_sync() share the clock:
+        # fetch_current()'s deadline, the polling start, one poll (check and
+        # remaining time), then the time limit has passed.
+        mock_monotonic.side_effect = itertools.chain(
+            [0.0, 0.0, 0.0, 0.0], itertools.repeat(61.0)
+        )
         self.mock_adb.run.return_value = ""
         with self.assertRaisesRegex(
             errors.AndroidSessionError, "did not start"

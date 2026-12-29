@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "wake_lease_cpp",
+    srcs = ["wake_lease.cc"],
+    hdrs = ["wake_lease.h"],
+    visibility = ["//examples/power/wake_lease:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+    ],
+)
+
+fx_cc_binary(
+    name = "wake_lease_cpp_integration_test",
+    testonly = True,
+    srcs = ["wake_lease_integration_test.cc"],
+    deps = [
+        ":wake_lease_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/async",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/power/cpp/testing",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_cc_binary(
+    name = "wake_lease_cpp_unittest",
+    testonly = True,
+    srcs = ["wake_lease_unittest.cc"],
+    deps = [
+        ":wake_lease_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/driver/power/cpp/testing",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+    ],
+)

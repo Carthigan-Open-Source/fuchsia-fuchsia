@@ -37,8 +37,6 @@ ffx config env get
     | `agent.target_ownership`                | Enforce session-bound target       |
     |                                         | ownership when invoked by an AI    |
     |                                         | agent. Defaults to `false`.        |
-    | `connectivity.direct`                   | Support direct target connections. |
-    |                                         | Defaults to `true`.                |
     | `connectivity.enable_network`           | Enable using MDNS to discover      |
     |                                         | targets and SSH to connect to      |
     |                                         | them. Defaults to `true`.          |

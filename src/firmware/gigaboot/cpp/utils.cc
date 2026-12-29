@@ -332,14 +332,13 @@ std::optional<RebootMode> GetOneShotRebootMode(AbrDataOneShotFlags one_shot_flag
   return ParseByteToRebootMode(bootbyte);
 }
 
-RebootMode LoadRebootMode(ZirconBootOps zb_ops, bool allow_cmdline_disk_fallback) {
+RebootMode LoadRebootMode(AbrOps abr_ops, bool allow_cmdline_disk_fallback) {
   if (auto reboot_mode = GetCommandlineRebootMode(allow_cmdline_disk_fallback);
       reboot_mode.has_value()) {
     return reboot_mode.value();
   }
 
   AbrDataOneShotFlags one_shot_flags = kAbrDataOneShotFlagNone;
-  AbrOps abr_ops = GetAbrOpsFromZirconBootOps(&zb_ops);
   if (AbrGetAndClearOneShotFlags(&abr_ops, &one_shot_flags) != kAbrResultOk) {
     printf("Warning: failed to get one shot flags from ABR; checking legacy bootbyte\n");
     one_shot_flags = kAbrDataOneShotFlagNone;

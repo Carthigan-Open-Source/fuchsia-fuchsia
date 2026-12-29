@@ -76,10 +76,12 @@ async fn main() {
                 std::process::exit(INVALID_ARGS_CONFIG_EXIT_CODE);
             }
 
-            println!(
-                "Valid args received: {}",
-                serde_json::to_string_pretty(&test_config).unwrap()
-            );
+            if env.contains_debug_arg() {
+                eprintln!(
+                    "Valid args received: {}",
+                    serde_json::to_string_pretty(&test_config).unwrap()
+                );
+            }
 
             // TODO(b/294567715): Map error to output format.
             match run_tests::run_test(&test_config, &outdir, &env).await {

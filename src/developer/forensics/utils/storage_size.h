@@ -55,8 +55,15 @@ class StorageSize final {
     return StorageSize(bytes);
   }
 
-  constexpr uint64_t operator/(StorageSize other) const { return bytes_ / other.bytes_; }
-  constexpr StorageSize operator/(uint64_t scalar) const { return StorageSize(bytes_ / scalar); }
+  constexpr uint64_t operator/(StorageSize other) const {
+    FX_CHECK(other.bytes_ != 0);
+    return bytes_ / other.bytes_;
+  }
+
+  constexpr StorageSize operator/(uint64_t scalar) const {
+    FX_CHECK(scalar != 0);
+    return StorageSize(bytes_ / scalar);
+  }
 
   constexpr StorageSize& operator+=(StorageSize other) {
     FX_CHECK(!add_overflow(bytes_, other.bytes_, &bytes_));
@@ -74,6 +81,7 @@ class StorageSize final {
   }
 
   constexpr StorageSize& operator/=(uint64_t scalar) {
+    FX_CHECK(scalar != 0);
     bytes_ /= scalar;
     return *this;
   }

@@ -10,10 +10,14 @@ from pydap.dap_types import DapBaseModel, Thread
 from pydap.models import Response, StackTraceArguments
 from zxdb_dap.models import (
     UnwinderType,
+    ZxdbAspaceArguments,
+    ZxdbAspaceResponse,
     ZxdbAsyncBacktraceArguments,
     ZxdbAsyncBacktraceResponse,
     ZxdbConsoleCommandArguments,
     ZxdbConsoleCommandResponse,
+    ZxdbHandlesArguments,
+    ZxdbHandlesResponse,
     ZxdbPauseArguments,
     ZxdbSetTracepointsArguments,
     ZxdbSetTracepointsResponse,
@@ -150,6 +154,21 @@ class ZxdbDapMixin:
         resp = await self._send_request("pause", args)
         return Response.model_validate(resp)
 
+    async def zxdb_aspace(
+        self: SupportsSendRequest,
+        args: ZxdbAspaceArguments,
+    ) -> ZxdbAspaceResponse:
+        """Sends a custom zxdb.Aspace request.
+
+        Args:
+            args: Arguments containing process_id and optional address.
+
+        Returns:
+            ZxdbAspaceResponse: Response containing address space regions.
+        """
+        resp = await self._send_request("zxdb.Aspace", args)
+        return ZxdbAspaceResponse.model_validate(resp)
+
     async def zxdb_async_backtrace(
         self: SupportsSendRequest,
         args: ZxdbAsyncBacktraceArguments,
@@ -196,3 +215,20 @@ class ZxdbDapMixin:
             args = ZxdbSetTracepointsArguments(tracepoints=list(args))
         resp = await self._send_request("zxdb.SetTracepoints", args)
         return ZxdbSetTracepointsResponse.model_validate(resp)
+
+    async def zxdb_handles(
+        self: SupportsSendRequest,
+        args: ZxdbHandlesArguments,
+    ) -> ZxdbHandlesResponse:
+        """Sends a custom zxdb.Handles request.
+
+        Args:
+            args: Arguments containing process_id and an optional, mutually
+                exclusive handle_value or koid filter.
+
+        Returns:
+            ZxdbHandlesResponse: Response containing structured handle
+                information.
+        """
+        resp = await self._send_request("zxdb.Handles", args)
+        return ZxdbHandlesResponse.model_validate(resp)

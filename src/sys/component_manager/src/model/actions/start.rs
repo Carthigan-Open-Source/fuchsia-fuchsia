@@ -246,6 +246,17 @@ async fn do_start(
         "start_reason" => start_reason_str.as_ref()
     );
 
+    // Check if the component is already started, shut down, or destroyed before
+    // doing any resolution or opening a channel to the runner. ComponentInstance::start
+    // checks this before registering StartAction, but another StartAction can complete
+    // between that check and registration.
+    {
+        let state = component.lock_state().await;
+        if let Some(r) = should_return_early(&state, &component.moniker) {
+            return r;
+        }
+    }
+
     if is_root_reachable_static_eager(component) {
         component.policy_checker().eager_startup_allowed(&component.moniker).map_err(|err| {
             StartActionError::EagerStartupForbidden { moniker: component.moniker.clone(), err }
@@ -1382,6 +1393,42 @@ mod tests {
         .await
         .expect("failed to start child");
         assert_eq!(started_receiver.try_recv(), Err(oneshot::Canceled));
+    }
+
+    #[fuchsia::test]
+    async fn start_action_when_already_started_does_not_open_runner() {
+        let (test_harness, child) = build_tree_with_single_child(TEST_CHILD_NAME).await;
+
+        ActionsManager::register(
+            child.clone(),
+            StartAction::new(StartReason::Debug, None, IncomingCapabilities::default()),
+        )
+        .await
+        .expect("failed to start child");
+        assert_eq!(test_harness.runner.connect_count(), 1);
+
+        // Register a second StartAction directly while the child is already started, simulating a
+        // concurrent caller whose pre-registration state check raced with the first start.
+        ActionsManager::register(
+            child.clone(),
+            StartAction::new(StartReason::Debug, None, IncomingCapabilities::default()),
+        )
+        .await
+        .expect("failed to start already-started child");
+        assert_eq!(test_harness.runner.connect_count(), 1);
+
+        // Stop and start again to confirm a real restart still opens a new connection.
+        ActionsManager::register(child.clone(), StopAction::new(false))
+            .await
+            .expect("failed to stop child");
+        ActionsManager::register(
+            child.clone(),
+            StartAction::new(StartReason::Debug, None, IncomingCapabilities::default()),
+        )
+        .await
+        .expect("failed to restart child");
+
+        assert_eq!(test_harness.runner.connect_count(), 2);
     }
 
     #[fuchsia::test]

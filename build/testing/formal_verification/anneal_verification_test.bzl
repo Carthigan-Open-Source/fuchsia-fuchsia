@@ -11,6 +11,7 @@ visibility([
     "//build/...",
     "//sdk/...",
     "//src/...",
+    "//vendor/...",
     "//zircon/...",
 ])
 

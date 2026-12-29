@@ -1,0 +1,64 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+alias(
+    name = "testing",
+    testonly = True,
+    actual = ":userboot-testing",
+    visibility = [
+        "//src/bringup/bin/userboot:__pkg__",
+        "//src/bringup/lib/userboot:__pkg__",
+    ],
+)
+
+fx_cc_library_headers(
+    name = "headers",
+    testonly = True,
+    hdrs = [
+        "include/lib/userboot/testing/fixture.h",
+        "include/lib/userboot/testing/launcher.h",
+    ],
+    deps = [
+        "//src/lib/elfldltl/testing",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_library(
+    name = "userboot-testing",
+    testonly = True,
+    srcs = [
+        "fixture.cc",
+        "get-executable.cc",
+        "launcher.cc",
+        "wait-for-termination.cc",
+    ],
+    # The library doesn't really use death tests, but the gtest:death_test target
+    # provides the same automatic manifest generation needed to launch processes
+    # (as death tests do).
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
+    build_flags = ["//build/config:c++23"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/ld:processargs",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = [
+        "//src/bringup/bin/userboot:__pkg__",
+        "//src/bringup/lib/userboot:__pkg__",
+    ],
+    deps = [":headers"],
+)

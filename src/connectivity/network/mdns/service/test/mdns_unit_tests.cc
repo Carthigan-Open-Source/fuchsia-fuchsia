@@ -2,9 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <iostream>
+#include <optional>
 
 #include "src/connectivity/network/mdns/service/common/formatters.h"
+#include "src/connectivity/network/mdns/service/common/mdns_addresses.h"
 #include "src/connectivity/network/mdns/service/common/type_converters.h"
 #include "src/connectivity/network/mdns/service/encoding/dns_formatting.h"
 #include "src/connectivity/network/mdns/service/mdns.h"
@@ -70,13 +73,14 @@ class MdnsUnitTests : public gtest::RealLoopFixture, public Mdns::Transceiver {
       return;
     }
     send_message_called_ = true;
+    send_message_message_ = DnsMessage();
     messages.begin()->second.Build(send_message_message_);
     send_message_reply_address_ = messages.begin()->first;
   }
 
   void LogTraffic() override {}
 
-  std::vector<HostAddress> LocalHostAddresses() override { return std::vector<HostAddress>(); }
+  std::vector<HostAddress> LocalHostAddresses() override { return local_host_addresses_; }
 
  protected:
   // The |Mdns| instance under test.
@@ -85,11 +89,19 @@ class MdnsUnitTests : public gtest::RealLoopFixture, public Mdns::Transceiver {
   // Sets the value returned by |Mdns::Transceiver::HasInterfaces|.
   void SetHasInterfaces(bool has_interfaces) { has_interfaces_ = has_interfaces; }
 
+  // Sets the value returned by |Mdns::Transceiver::LocalHostAddresses|.
+  void SetLocalHostAddresses(std::vector<HostAddress> addresses) {
+    local_host_addresses_ = std::move(addresses);
+  }
+
   // Whether |Mdns::Transceiver::Start| has been called.
   bool start_called() const { return start_called_; }
 
   // Whether |Mdns::Transceiver::Stop| has been called.
   bool stop_called() const { return stop_called_; }
+
+  // Whether |Mdns::Transceiver::SendMessage| has been called.
+  bool send_message_called() const { return send_message_called_; }
 
   // Whether |Mdns::Transceiver::SendMessage| has been called and resets the flag.
   bool get_and_clear_send_message_called() {
@@ -322,6 +334,7 @@ class MdnsUnitTests : public gtest::RealLoopFixture, public Mdns::Transceiver {
 
   Mdns under_test_;
   bool has_interfaces_ = false;
+  std::vector<HostAddress> local_host_addresses_;
   bool start_called_ = false;
   bool stop_called_ = false;
   bool send_message_called_ = false;
@@ -952,6 +965,456 @@ TEST_F(MdnsUnitTests, PublishProxyHostAlreadyPublishedLocally) {
   RunLoopUntil([&callback1_called]() { return callback1_called; });
 
   publisher1_ptr = nullptr;
+  RunLoopUntilIdle();
+
+  under_test().Stop();
+  RunLoopUntilIdle();
+}
+
+// Tests that |ProxyHostPublisher.PublishProxyHost| rejects disallowed IP address scopes by closing
+// the channel with |ZX_ERR_INVALID_ARGS| without registering or probing the host.
+TEST_F(MdnsUnitTests, PublishProxyHostRejectsInvalidAddresses) {
+  SetHasInterfaces(true);
+  Start(false);
+  RunLoopUntilIdle();
+  ExpectSendMessageNotCalled();
+
+  EXPECT_FALSE(MdnsAddresses::IsValidProxyHostAddress(inet::IpAddress::kInvalid));
+
+  const std::vector<inet::IpAddress> kValidAddresses{
+      inet::IpAddress(10, 0, 0, 1),
+      inet::IpAddress(172, 16, 0, 1),
+      inet::IpAddress(192, 168, 1, 200),
+      inet::IpAddress(1, 2, 3, 4),
+      inet::IpAddress(223, 255, 255, 254),
+      inet::IpAddress(0xfc00, 1),
+      inet::IpAddress(0xfd00, 1),
+      inet::IpAddress(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+      inet::IpAddress(0x2600, 1),
+      inet::IpAddress(0x910b, 0x1234, 0, 0, 0, 0, 0, 1),
+      inet::IpAddress(0x0100, 0, 0, 1, 0, 0, 0, 1),
+      inet::IpAddress(0, 0, 0, 0, 0, 1, 0, 1),
+  };
+  for (const auto& address : kValidAddresses) {
+    EXPECT_TRUE(MdnsAddresses::IsValidProxyHostAddress(address)) << address;
+  }
+
+  const std::vector<inet::IpAddress> kInvalidAddresses{
+      // IPv4 unspecified / "this network" (0.0.0.0/8).
+      inet::IpAddress(0, 0, 0, 0),
+      inet::IpAddress(0, 1, 2, 3),
+      // IPv4 loopback (127.0.0.0/8).
+      inet::IpAddress(127, 0, 0, 1),
+      inet::IpAddress(127, 0, 0, 2),
+      inet::IpAddress(127, 255, 255, 255),
+      // IPv4 link-local (169.254.0.0/16).
+      inet::IpAddress(169, 254, 0, 1),
+      inet::IpAddress(169, 254, 169, 254),
+      // IPv4 multicast (224.0.0.0/4).
+      inet::IpAddress(224, 0, 0, 1),
+      inet::IpAddress(224, 0, 0, 251),
+      inet::IpAddress(239, 255, 255, 255),
+      // IPv4 reserved (240.0.0.0/4) and limited broadcast (255.255.255.255).
+      inet::IpAddress(240, 0, 0, 1),
+      inet::IpAddress(255, 255, 255, 255),
+      // IPv6 unspecified and loopback.
+      inet::IpAddress(0, 0, 0, 0, 0, 0, 0, 0),
+      inet::IpAddress(0, 0, 0, 0, 0, 0, 0, 1),
+      // IPv6 link-local (fe80::/10) and deprecated site-local (fec0::/10).
+      inet::IpAddress(0xfe80, 1),
+      inet::IpAddress(0xfebf, 1),
+      inet::IpAddress(0xfec0, 1),
+      inet::IpAddress(0xfeff, 1),
+      // IPv6 multicast (ff00::/8).
+      inet::IpAddress(0xff02, 0xfb),
+      inet::IpAddress(0xff0e, 1),
+      // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), and IPv4-translated
+      // (::ffff:0:0:0/96).
+      inet::IpAddress(127, 0, 0, 1).mapped_as_v6(),
+      inet::IpAddress(192, 168, 1, 1).mapped_as_v6(),
+      inet::IpAddress(0, 0, 0, 0, 0, 0, 0x7f00, 1),
+      inet::IpAddress(0, 0, 0, 0, 0xffff, 0, 0x7f00, 1),
+      // IPv6 discard-only (100::/64).
+      inet::IpAddress(0x0100, 1),
+  };
+
+  auto expect_rejected = [this](const std::vector<inet::IpAddress>& addresses) {
+    fuchsia::net::mdns::ProxyHostPublisherPtr service_ptr;
+    bool deleter_called = false;
+    std::optional<zx_status_t> error_status;
+    service_ptr.set_error_handler([&error_status](zx_status_t status) { error_status = status; });
+    ProxyHostPublisherServiceImpl service_impl(under_test(), service_ptr.NewRequest(),
+                                               [&deleter_called] { deleter_called = true; });
+
+    fuchsia::net::mdns::ProxyHostPublicationOptions options;
+    options.set_perform_probe(false);
+    fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+    bool callback_called = false;
+    service_ptr->PublishProxyHost(
+        kProxyHostName.to_string(), fidl::To<std::vector<fuchsia::net::IpAddress>>(addresses),
+        std::move(options), publisher_ptr.NewRequest(),
+        [&callback_called](fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result) {
+          callback_called = true;
+        });
+    RunLoopUntilIdle();
+
+    EXPECT_TRUE(deleter_called);
+    ASSERT_TRUE(error_status.has_value());
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS, *error_status);
+    EXPECT_FALSE(callback_called);
+    ExpectSendMessageNotCalled();
+  };
+
+  for (const auto& address : kInvalidAddresses) {
+    SCOPED_TRACE(address.ToString());
+    EXPECT_FALSE(MdnsAddresses::IsValidProxyHostAddress(address));
+    expect_rejected({address});
+  }
+
+  // A request mixing a valid and a disallowed address must be rejected as a whole.
+  {
+    SCOPED_TRACE("mixed valid and loopback");
+    expect_rejected({inet::IpAddress(192, 168, 1, 200), inet::IpAddress(127, 0, 0, 1)});
+  }
+
+  // An in-process call with an invalid FIDL union tag must also be rejected cleanly.
+  {
+    fuchsia::net::mdns::ProxyHostPublisherPtr service_ptr;
+    bool deleter_called = false;
+    std::optional<zx_status_t> error_status;
+    service_ptr.set_error_handler([&error_status](zx_status_t status) { error_status = status; });
+    ProxyHostPublisherServiceImpl service_impl(under_test(), service_ptr.NewRequest(),
+                                               [&deleter_called] { deleter_called = true; });
+
+    std::vector<fuchsia::net::IpAddress> invalid_tag_addresses(1);
+    fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+    bool callback_called = false;
+    service_impl.PublishProxyHost(
+        kProxyHostName.to_string(), std::move(invalid_tag_addresses), {},
+        publisher_ptr.NewRequest(),
+        [&callback_called](fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result) {
+          callback_called = true;
+        });
+    RunLoopUntilIdle();
+
+    EXPECT_TRUE(deleter_called);
+    ASSERT_TRUE(error_status.has_value());
+    EXPECT_EQ(ZX_ERR_INVALID_ARGS, *error_status);
+    EXPECT_FALSE(callback_called);
+    ExpectSendMessageNotCalled();
+  }
+
+  // None of the rejected calls reserved the host name; publishing valid ULA/GUA addresses succeeds.
+  const std::vector<inet::IpAddress> kProxyAddresses{
+      inet::IpAddress(0xfd00, 1),
+      inet::IpAddress(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+  };
+  fuchsia::net::mdns::ProxyHostPublisherPtr service_ptr;
+  ProxyHostPublisherServiceImpl service_impl(under_test(), service_ptr.NewRequest(), [] {});
+  fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+  std::optional<fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result> publish_result;
+  service_ptr->PublishProxyHost(
+      kProxyHostName.to_string(), fidl::To<std::vector<fuchsia::net::IpAddress>>(kProxyAddresses),
+      {}, publisher_ptr.NewRequest(),
+      [&publish_result](fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result result) {
+        publish_result = std::move(result);
+      });
+  RunLoopUntil([&publish_result] { return publish_result.has_value(); });
+  ASSERT_TRUE(publish_result.has_value());
+  ASSERT_TRUE(publish_result->is_response());
+
+  // Once probing succeeds, a new resolver receives the published proxy host addresses.
+  fuchsia::net::mdns::HostNameResolverPtr resolver_ptr;
+  HostNameResolverServiceImpl resolver_impl(under_test(), resolver_ptr.NewRequest(), [] {});
+  std::optional<std::vector<fuchsia::net::mdns::HostAddress>> resolve_result;
+  resolver_ptr->ResolveHostName(
+      kProxyHostName.to_string(), zx::sec(5).get(), {},
+      [&resolve_result](std::vector<fuchsia::net::mdns::HostAddress> addresses) {
+        resolve_result = std::move(addresses);
+      });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(resolve_result.has_value());
+  EXPECT_EQ(kProxyAddresses.size(), resolve_result->size());
+  for (const auto& expected : kProxyAddresses) {
+    EXPECT_NE(
+        std::ranges::find_if(*resolve_result,
+                             [&expected](const fuchsia::net::mdns::HostAddress& host_address) {
+                               return host_address.interface == 0u &&
+                                      inet::IpAddress(host_address.address) == expected;
+                             }),
+        resolve_result->end())
+        << expected;
+  }
+
+  publisher_ptr = nullptr;
+  RunLoopUntilIdle();
+
+  under_test().Stop();
+  RunLoopUntilIdle();
+}
+
+// Tests that |ProxyHostPublisher.PublishProxyHost| ignores |perform_probe=false|, does not replay
+// an unprobed proxy host to newly added resolvers, rejects a conflicting host name on the subnet,
+// and does not clear an existing subscriber's wire-derived addresses when the probe fails.
+TEST_F(MdnsUnitTests, PublishProxyHostAlwaysProbesAndDoesNotReplayWhileProbing) {
+  SetHasInterfaces(true);
+  Start(false);
+  RunLoopUntilIdle();
+  ExpectSendMessageNotCalled();
+
+  class TestHostNameSubscriber : public Mdns::HostNameSubscriber {
+   public:
+    void AddressesChanged(std::vector<HostAddress> addresses) override {
+      ++call_count_;
+      addresses_ = std::move(addresses);
+    }
+
+    size_t call_count() const { return call_count_; }
+    const std::vector<HostAddress>& addresses() const { return addresses_; }
+
+   private:
+    size_t call_count_ = 0;
+    std::vector<HostAddress> addresses_;
+  };
+
+  const inet::IpAddress kWireAddress(192, 168, 1, 55);
+  const inet::IpAddress kSpoofedAddress(192, 168, 1, 200);
+
+  auto send_wire_response = [this, &kWireAddress] {
+    auto response = std::make_unique<DnsMessage>();
+    response->header_.SetResponse(true);
+    response->header_.SetAuthoritativeAnswer(true);
+    auto resource = MakeAddressResource(kProxyHostFullName, kWireAddress);
+    resource->time_to_live_ = DnsResource::kShortTimeToLive;
+    response->answers_.push_back(std::move(resource));
+    response->UpdateCounts();
+    ReceiveMessage(std::move(response), kReplyAddress);
+  };
+
+  // Seed an active subscriber with the genuine wire-derived address.
+  TestHostNameSubscriber subscriber;
+  under_test().SubscribeToHostName(kProxyHostName, Media::kBoth, IpVersions::kBoth,
+                                   /*include_local=*/true, /*include_local_proxies=*/true,
+                                   &subscriber);
+  RunLoopUntilIdle();
+  get_and_clear_send_message_called();
+
+  send_wire_response();
+  RunLoopUntilIdle();
+  ASSERT_EQ(1u, subscriber.call_count());
+  ASSERT_EQ(1u, subscriber.addresses().size());
+  EXPECT_EQ(kWireAddress, subscriber.addresses()[0].address());
+  get_and_clear_send_message_called();
+
+  // Attempt to publish a proxy host for the same name with |perform_probe=false|.
+  fuchsia::net::mdns::ProxyHostPublisherPtr service_ptr;
+  ProxyHostPublisherServiceImpl service_impl(under_test(), service_ptr.NewRequest(), [] {});
+  fuchsia::net::mdns::ProxyHostPublicationOptions options;
+  options.set_perform_probe(false);
+  fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+  std::optional<fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result> publish_result;
+  service_ptr->PublishProxyHost(
+      kProxyHostName.to_string(),
+      fidl::To<std::vector<fuchsia::net::IpAddress>>(std::vector<inet::IpAddress>{kSpoofedAddress}),
+      std::move(options), publisher_ptr.NewRequest(),
+      [&publish_result](fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result result) {
+        publish_result = std::move(result);
+      });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(publish_result.has_value());
+
+  // Wait for the first probe message and verify it probes with an ANY question.
+  RunLoopUntil([this] { return send_message_called(); });
+  DnsMessage probe =
+      ExpectSendMessageCalled(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  EXPECT_FALSE(probe.header_.response());
+  ASSERT_EQ(1u, probe.questions_.size());
+  EXPECT_EQ(kProxyHostFullName, probe.questions_[0]->name_);
+  EXPECT_EQ(DnsType::kAny, probe.questions_[0]->type_);
+  EXPECT_TRUE(probe.questions_[0]->unicast_response_);
+  EXPECT_TRUE(probe.answers_.empty());
+  EXPECT_TRUE(probe.additionals_.empty());
+  ExpectAddresses(probe, MdnsResourceSection::kAuthority, kProxyHostFullName, {kSpoofedAddress});
+  EXPECT_FALSE(publish_result.has_value());
+
+  // Start a resolver while the probe is still in progress; it must not receive the unprobed proxy.
+  fuchsia::net::mdns::HostNameResolverPtr resolver_ptr;
+  HostNameResolverServiceImpl resolver_impl(under_test(), resolver_ptr.NewRequest(), [] {});
+  std::optional<std::vector<fuchsia::net::mdns::HostAddress>> resolve_result;
+  resolver_ptr->ResolveHostName(
+      kProxyHostName.to_string(), zx::sec(5).get(), {},
+      [&resolve_result](std::vector<fuchsia::net::mdns::HostAddress> addresses) {
+        resolve_result = std::move(addresses);
+      });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(resolve_result.has_value());
+  EXPECT_FALSE(publish_result.has_value());
+
+  // Simulate the genuine host replying on the subnet.
+  send_wire_response();
+  RunLoopUntil([&publish_result, &resolve_result] {
+    return publish_result.has_value() && resolve_result.has_value();
+  });
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(publish_result.has_value());
+  ASSERT_TRUE(publish_result->is_err());
+  EXPECT_EQ(fuchsia::net::mdns::PublishProxyHostError::ALREADY_PUBLISHED_ON_SUBNET,
+            publish_result->err());
+
+  ASSERT_TRUE(resolve_result.has_value());
+  ASSERT_EQ(1u, resolve_result->size());
+  EXPECT_EQ(kWireAddress, inet::IpAddress((*resolve_result)[0].address));
+  EXPECT_EQ(kReplyAddress.interface_id(), (*resolve_result)[0].interface);
+
+  // The failed probe must not have modified or cleared the subscriber's wire-derived address.
+  EXPECT_EQ(1u, subscriber.call_count());
+  ASSERT_EQ(1u, subscriber.addresses().size());
+  EXPECT_EQ(kWireAddress, subscriber.addresses()[0].address());
+
+  // The rejected proxy host must not answer subsequent queries.
+  get_and_clear_send_message_called();
+  ReceiveQuery(kProxyHostFullName, DnsType::kA, kReplyAddress);
+  RunLoopUntilIdle();
+  ExpectSendMessageNotCalled();
+
+  subscriber.Unsubscribe();
+  RunLoopUntilIdle();
+
+  under_test().Stop();
+  RunLoopUntilIdle();
+}
+
+// Tests that |ProxyHostPublisher.PublishProxyHost| still accepts an empty address list when
+// probing is enforced, and that publishing a service instance on the resulting proxy host neither
+// crashes nor advertises/reports local host addresses.
+TEST_F(MdnsUnitTests, PublishProxyHostEmptyAddressesProbesAndSucceeds) {
+  SetHasInterfaces(true);
+  SetLocalHostAddresses(
+      {HostAddress(inet::IpAddress(192, 168, 1, 10), 1, zx::sec(DnsResource::kShortTimeToLive))});
+  Start(false);
+  RunLoopUntilIdle();
+  ExpectSendMessageNotCalled();
+
+  fuchsia::net::mdns::ProxyHostPublisherPtr service_ptr;
+  ProxyHostPublisherServiceImpl service_impl(under_test(), service_ptr.NewRequest(), [] {});
+  fuchsia::net::mdns::ProxyHostPublicationOptions options;
+  options.set_perform_probe(false);
+  fuchsia::net::mdns::ServiceInstancePublisherPtr publisher_ptr;
+  std::optional<fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result> publish_result;
+  service_ptr->PublishProxyHost(
+      kProxyHostName.to_string(), {}, std::move(options), publisher_ptr.NewRequest(),
+      [&publish_result](fuchsia::net::mdns::ProxyHostPublisher_PublishProxyHost_Result result) {
+        publish_result = std::move(result);
+      });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(publish_result.has_value());
+
+  RunLoopUntil([this] { return send_message_called(); });
+  DnsMessage probe =
+      ExpectSendMessageCalled(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  EXPECT_FALSE(probe.header_.response());
+  ASSERT_EQ(1u, probe.questions_.size());
+  EXPECT_EQ(kProxyHostFullName, probe.questions_[0]->name_);
+  EXPECT_EQ(DnsType::kAny, probe.questions_[0]->type_);
+  EXPECT_TRUE(probe.authorities_.empty());
+
+  RunLoopUntil([&publish_result] { return publish_result.has_value(); });
+  ASSERT_TRUE(publish_result.has_value());
+  ASSERT_TRUE(publish_result->is_response());
+
+  class TestPublicationResponder : public fuchsia::net::mdns::ServiceInstancePublicationResponder {
+   public:
+    void OnPublication(fuchsia::net::mdns::ServiceInstancePublicationCause publication_cause,
+                       fidl::StringPtr subtype,
+                       std::vector<fuchsia::net::IpAddress> source_addresses,
+                       OnPublicationCallback callback) override {
+      pending_callback_ = std::move(callback);
+    }
+
+    bool has_pending_callback() const { return static_cast<bool>(pending_callback_); }
+
+    void ReplyWithPort(uint16_t port) {
+      fuchsia::net::mdns::ServiceInstancePublication publication;
+      publication.set_port(port);
+      auto callback = std::move(pending_callback_);
+      callback(fpromise::ok(std::move(publication)));
+    }
+
+   private:
+    OnPublicationCallback pending_callback_;
+  };
+
+  TestPublicationResponder responder;
+  fuchsia::net::mdns::ServiceInstancePublicationResponderHandle responder_handle;
+  fidl::Binding<fuchsia::net::mdns::ServiceInstancePublicationResponder> responder_binding(
+      &responder, responder_handle.NewRequest());
+
+  std::optional<fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result>
+      instance_publish_result;
+  publisher_ptr->PublishServiceInstance(
+      kServiceName.to_string(), kInstanceName, {}, std::move(responder_handle),
+      [&instance_publish_result](
+          fuchsia::net::mdns::ServiceInstancePublisher_PublishServiceInstance_Result result) {
+        instance_publish_result = std::move(result);
+      });
+
+  RunLoopUntil([&instance_publish_result, &responder] {
+    return instance_publish_result.has_value() && responder.has_pending_callback();
+  });
+  ASSERT_TRUE(instance_publish_result.has_value());
+  ASSERT_TRUE(instance_publish_result->is_response());
+
+  // Clear probe traffic before replying so the captured message is the initial announcement.
+  get_and_clear_send_message_called();
+  responder.ReplyWithPort(kPort.as_uint16_t());
+  RunLoopUntil([this] { return send_message_called(); });
+
+  DnsMessage announcement =
+      ExpectSendMessageCalled(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  auto ptr =
+      ExpectResource(announcement, MdnsResourceSection::kAnswer, kServiceFullName, DnsType::kPtr);
+  ASSERT_NE(nullptr, ptr);
+  EXPECT_EQ(kInstanceFullName, ptr->ptr_.pointer_domain_name_);
+  auto srv = ExpectResource(announcement, MdnsResourceSection::kAdditional, kInstanceFullName,
+                            DnsType::kSrv);
+  ASSERT_NE(nullptr, srv);
+  EXPECT_EQ(kPort, srv->srv_.port_);
+  EXPECT_EQ(kProxyHostFullName, srv->srv_.target_);
+  auto txt = ExpectResource(announcement, MdnsResourceSection::kAdditional, kInstanceFullName,
+                            DnsType::kTxt);
+  ASSERT_NE(nullptr, txt);
+  EXPECT_TRUE(txt->txt_.strings_.empty());
+  ExpectNoOtherQuestionOrResource(announcement);
+
+  // Local replay must treat the instance as coming from a proxy and must not include local host
+  // addresses.
+  auto excluded_resolved = std::make_shared<bool>(false);
+  under_test().ResolveServiceInstance(
+      kServiceName, kInstanceName, zx::clock::get_monotonic() + zx::sec(5), Media::kBoth,
+      IpVersions::kBoth, /*include_local=*/true, /*include_local_proxies=*/false,
+      [excluded_resolved](fuchsia::net::mdns::ServiceInstance) { *excluded_resolved = true; });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(*excluded_resolved);
+
+  std::optional<fuchsia::net::mdns::ServiceInstance> proxy_resolved;
+  under_test().ResolveServiceInstance(
+      kServiceName, kInstanceName, zx::clock::get_monotonic() + zx::sec(5), Media::kBoth,
+      IpVersions::kBoth, /*include_local=*/false, /*include_local_proxies=*/true,
+      [&proxy_resolved](fuchsia::net::mdns::ServiceInstance instance) {
+        proxy_resolved = std::move(instance);
+      });
+  RunLoopUntilIdle();
+  ASSERT_TRUE(proxy_resolved.has_value());
+  ASSERT_TRUE(proxy_resolved->has_target());
+  EXPECT_EQ(kProxyHostName.to_string(), proxy_resolved->target());
+  EXPECT_FALSE(proxy_resolved->has_ipv4_endpoint());
+  EXPECT_FALSE(proxy_resolved->has_ipv6_endpoint());
+  ASSERT_TRUE(proxy_resolved->has_addresses());
+  EXPECT_TRUE(proxy_resolved->addresses().empty());
+
+  responder_binding.Close(ZX_ERR_PEER_CLOSED);
+  publisher_ptr = nullptr;
   RunLoopUntilIdle();
 
   under_test().Stop();

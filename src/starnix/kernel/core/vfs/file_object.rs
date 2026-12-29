@@ -20,8 +20,8 @@ pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
     AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode, FdTableId,
     FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef, FsNodeAttrFlags,
-    FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode, RecordLockCommand,
-    RecordLockOwner,
+    FsNodeHandle, FsString, FscryptFilenamesMode, FscryptPolicyFlags, MountWriteGuard,
+    NamespaceNode, RecordLockCommand, RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -33,7 +33,7 @@ use fidl::endpoints::ProtocolMarker as _;
 use fuchsia_rcu::rcu_drop;
 use linux_uapi::{
     __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, FSCRYPT_MAX_KEY_SIZE,
-    FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_XTS,
+    FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_AES_256_XTS,
 };
 use smallvec::SmallVec;
 use starnix_logging::{CATEGORY_STARNIX_MM, log_error, track_stub};
@@ -511,6 +511,9 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     fn is_seekable(&self) -> bool;
 
     /// Returns true if `write()` operations on the file will update the seek offset.
+    ///
+    /// Returning `false` has the side-effect of VFS not needing to hold the `FileObjectOffset` or
+    /// `FsNodeAppend` locks during `write()`, reading the current file offset lock-free instead.
     fn writes_update_seek_offset(&self) -> bool {
         self.has_persistent_offsets()
     }
@@ -899,9 +902,14 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         error!(EOPNOTSUPP)
     }
 
-    /// Return a handle that allows access to this file descritor through the zxio protocols.
+    /// Return a handle that allows access to this file descriptor through the zxio protocols.
     ///
-    /// If None is returned, the file will act as if it was a fd to `/dev/null`.
+    /// If `None` is returned, the file will act as if it were an fd to `/dev/null`.
+    ///
+    /// The default implementation serves the file via [`serve_file`] with rights derived directly
+    /// from `file.flags()`. Exported directory file descriptors never receive write rights:
+    /// readable directories receive read-only (`R_STAR_DIR`) rights, while non-readable
+    /// directories (`O_PATH`, `O_WRONLY`, `O_ACCMODE`) receive neither read nor write rights.
     fn to_handle(
         &self,
         file: &FileObject,
@@ -951,8 +959,12 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         error!(EINVAL)
     }
 
-    /// Extra information that is included in the /proc/<pid>/fdfino/<fd> entry.
-    fn extra_fdinfo(&self, _file: &FileHandle, _current_task: &CurrentTask) -> Option<FsString> {
+    /// Extra information that is included in the `/proc/<pid>/fdinfo/<fd>` entry.
+    ///
+    /// The caller holds a [`FileHandle`] for the duration of the call, so
+    /// `file.weak_handle().strong_count()` counts that reference in addition to the file's
+    /// descriptors and mappings.
+    fn extra_fdinfo(&self, _file: &FileObject, _current_task: &CurrentTask) -> Option<FsString> {
         None
     }
 
@@ -1234,7 +1246,7 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         self.deref().readahead(file, current_task, offset, length)
     }
 
-    fn extra_fdinfo(&self, file: &FileHandle, current_task: &CurrentTask) -> Option<FsString> {
+    fn extra_fdinfo(&self, file: &FileObject, current_task: &CurrentTask) -> Option<FsString> {
         self.deref().extra_fdinfo(file, current_task)
     }
 
@@ -1711,8 +1723,16 @@ pub fn default_vfs_ioctl(
 ) -> Result<Option<SyscallResult>, Errno> {
     match request {
         FIGETBSZ if file.node().is_reg() || file.node().is_dir() => {
-            let blocksize = file.node().stat(current_task)?.st_blksize;
-            current_task.write_object(arg.into(), &blocksize)?;
+            // `FIGETBSZ` writes a 4-byte `int`. Convert `blksize` (`usize`) directly rather than
+            // going through `stat()` so overflow returns `EINVAL` uniformly on all architectures
+            // without repeating the `getattr` check.
+            let blocksize: uapi::c_int = file
+                .node()
+                .fetch_and_refresh_info(current_task)?
+                .blksize
+                .try_into()
+                .map_err(|_| errno!(EINVAL))?;
+            current_task.write_object(UserRef::<uapi::c_int>::from(arg), &blocksize)?;
             Ok(Some(SUCCESS))
         }
         FIONBIO => {
@@ -1807,13 +1827,6 @@ pub fn default_vfs_ioctl(
                     policy.contents_encryption_mode
                 );
             }
-            if policy.filenames_encryption_mode as u32 != FSCRYPT_MODE_AES_256_CTS {
-                track_stub!(
-                    TODO("https://fxbug.dev/375684057"),
-                    "fscrypt encryption modes",
-                    policy.filenames_encryption_mode
-                );
-            }
             // Like Linux, reject flags that aren't defined rather than silently ignoring them.
             let flags =
                 FscryptPolicyFlags::from_bits(policy.flags).ok_or_else(|| errno!(EINVAL))?;
@@ -1834,6 +1847,24 @@ pub fn default_vfs_ioctl(
             {
                 return error!(EINVAL);
             }
+            let filenames_mode = match policy.filenames_encryption_mode as u32 {
+                FSCRYPT_MODE_AES_256_CTS => FscryptFilenamesMode::Aes256Cts,
+                FSCRYPT_MODE_AES_256_HCTR2
+                    if flags.contains(FscryptPolicyFlags::IV_INO_LBLK_64) =>
+                {
+                    FscryptFilenamesMode::Aes256Hctr2
+                }
+                // Preserve the existing CTS fallback for non-IV_INO_LBLK_64 HCTR2 and unknown
+                // modes (exercised by `set_encryption_policy_hctr2`) until wired up.
+                _ => {
+                    track_stub!(
+                        TODO("https://fxbug.dev/375684057"),
+                        "fscrypt encryption modes",
+                        policy.filenames_encryption_mode
+                    );
+                    FscryptFilenamesMode::Aes256Cts
+                }
+            };
 
             let user_id = current_task.current_creds().uid;
             if user_id != file.node().info().uid {
@@ -1859,21 +1890,12 @@ pub fn default_vfs_ioctl(
             let new_policy = crate::vfs::FscryptNodePolicy {
                 key_identifier: policy.master_key_identifier,
                 flags,
+                filenames_mode,
             };
 
             let attributes = file.node().fetch_and_refresh_info(current_task)?;
             if let Some(existing_policy) = &attributes.encryption_policy {
-                // TODO(https://fxbug.dev/567619442): Legacy directories formatted before fxfs
-                // persisted policy flags in `DirType` only report `PAD_16`, even on legacy eMMC
-                // devices that used `PAD_16 | IV_INO_LBLK_32`. Allow `PAD_16 | IV_INO_LBLK_32` to
-                // match an existing `PAD_16` policy until support for those legacy devices is
-                // dropped.
-                let is_legacy_lblk32_fallback = existing_policy.flags == FscryptPolicyFlags::PAD_16
-                    && new_policy.flags
-                        == (FscryptPolicyFlags::PAD_16 | FscryptPolicyFlags::IV_INO_LBLK_32);
-                if existing_policy.key_identifier != new_policy.key_identifier
-                    || (existing_policy.flags != new_policy.flags && !is_legacy_lblk32_fallback)
-                {
+                if *existing_policy != new_policy {
                     return error!(EEXIST);
                 }
             } else {
@@ -1909,13 +1931,10 @@ pub fn default_vfs_ioctl(
                 return error!(EOVERFLOW);
             }
 
-            // Starnix/Fxfs only supports v2 policies with AES-256-XTS for contents and
-            // AES-256-CTS for filenames (see https://fxbug.dev/375684057), so only `key_identifier`
-            // and `flags` are persisted on the node.
             let policy = uapi::fscrypt_policy_v2 {
                 version: FSCRYPT_POLICY_V2 as u8,
                 contents_encryption_mode: FSCRYPT_MODE_AES_256_XTS as u8,
-                filenames_encryption_mode: FSCRYPT_MODE_AES_256_CTS as u8,
+                filenames_encryption_mode: node_policy.filenames_mode.as_uapi_mode(),
                 flags: node_policy.flags.bits(),
                 log2_data_unit_size: 0,
                 __reserved: [0; 3],
@@ -3068,10 +3087,12 @@ impl FileObject {
     ///
     /// Runs `write` with `&mut data` and the resolved byte offset, holding `append_lock` (and
     /// `FileObjectOffset` when using the file's persistent offset) when `has_persistent_offsets()`
-    /// is true. After `append_lock` is released, if `bytes_written > 0`, passes `data` and
-    /// `bytes_written` to `after_write` before syncing (when `sync` is true) and before committing
-    /// the updated file offset. When `sync` is true and bytes were written, emits
-    /// `InotifyMask::MODIFY` after releasing the offset lock.
+    /// and `writes_update_seek_offset()` are both true. When `!writes_update_seek_offset()`, reads
+    /// the current offset lock-free without holding `FileObjectOffset` or `FsNodeAppend`. After
+    /// `append_lock` is released, if `bytes_written > 0`, passes `data` and `bytes_written` to
+    /// `after_write` before syncing (when `sync` is true) and before committing the updated file
+    /// offset. When `sync` is true and bytes were written, emits `InotifyMask::MODIFY` after
+    /// releasing the offset lock.
     fn write_op<Data, WriteFn, AfterWriteFn>(
         &self,
         current_task: &CurrentTask,
@@ -3115,6 +3136,14 @@ impl FileObject {
         let bytes_written = if !self.ops().has_persistent_offsets() {
             let bytes_written = write_common(&mut data, offset.unwrap_or(0))?;
             finish_write(data, bytes_written)?
+        } else if !self.ops().writes_update_seek_offset() {
+            // Writes do not update the seek offset, so read the current offset lock-free and avoid
+            // holding `FileObjectOffset` or `FsNodeAppend` across `FileOps::write` (allowing
+            // pseudo-files like `/proc/<pid>/attr/*` to acquire higher-level locks such as
+            // `TaskCredsLock`).
+            let offset = offset.unwrap_or_else(|| self.offset.read() as usize);
+            let bytes_written = write_common(&mut data, offset)?;
+            finish_write(data, bytes_written)?
         } else if let Some(mut offset) = offset {
             let bytes_written = if self.flags().contains(OpenFlags::APPEND) {
                 let _guard = self.node().append_lock.write(current_task)?;
@@ -3143,9 +3172,7 @@ impl FileObject {
                 write_common(&mut data, new_offset as usize)
             }?;
             finish_write(data, bytes_written)?;
-            if self.ops().writes_update_seek_offset() {
-                new_offset += bytes_written as off_t;
-            }
+            new_offset += bytes_written as off_t;
             *offset = new_offset;
             offset.update();
             bytes_written
@@ -3784,8 +3811,7 @@ impl FileObject {
     }
 
     pub fn extra_fdinfo(&self, current_task: &CurrentTask) -> Option<FsString> {
-        let file = self.weak_handle().upgrade()?;
-        self.ops().extra_fdinfo(&file, current_task)
+        self.ops().extra_fdinfo(self, current_task)
     }
 
     /// Register the fd number of an `EpollFileObject` that listens to events from this
@@ -3952,7 +3978,8 @@ mod tests {
     use super::{
         AES256_KEY_SIZE, AsyncIoCanceler, AsyncReadCompleter, AsyncWriteCompleter, CloseFreeSafe,
         FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE, FileObject, FileOps,
-        MAX_LFS_FILESIZE, ProxyFileOps, SeekTarget, default_mmap, enforce_and_strip_memory_rights,
+        MAX_LFS_FILESIZE, ProxyFileOps, SeekTarget, default_mmap, default_vfs_ioctl,
+        enforce_and_strip_memory_rights,
     };
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
@@ -3976,7 +4003,7 @@ mod tests {
         Anon, CacheMode, DirEntry, EpollFileObject, FdFlags, FdNumber, FileHandle, FileMapping,
         FileSystem, FileSystemOps, FileSystemOptions, FileWriteGuardMode, FsNodeHandle, FsNodeInfo,
         FsStr, Mount, MountInfo, NamespaceNode, OpenAccessCheck, TimestampPolicy, WdNumber,
-        WeakFileHandle, WhatToMount, XattrOp, new_memfd,
+        WeakFileHandle, XattrOp, new_memfd,
     };
     use fidl_fuchsia_hardware_inlineencryption::{
         DeviceMarker as InlineEncryptionDeviceMarker,
@@ -4012,8 +4039,8 @@ mod tests {
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::vfs::ResolveFlags;
     use starnix_uapi::{
-        MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, errno, error,
-        from_status_like_fdio, off_t, statfs,
+        FIGETBSZ, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, errno,
+        error, from_status_like_fdio, off_t, statfs, uapi,
     };
     use std::ffi::CString;
     use std::sync::Arc;
@@ -5549,53 +5576,83 @@ mod tests {
         .await;
     }
 
-    #[::fuchsia::test]
-    async fn test_seekless_write_and_write_at_do_not_hold_append_lock() {
-        const _: () = assert!(TaskCredsLock::LOCK_ID < FileObjectOffset::LOCK_ID);
-        const _: () = assert!(FileObjectOffset::LOCK_ID < FsNodeAppend::LOCK_ID);
+    struct LockCheckFile {
+        persistent_offsets: bool,
+        lower_level_lock: LockDepMutex<(), TaskCredsLock>,
+        last_offset: Arc<Mutex<Option<usize>>>,
+    }
 
-        struct SeeklessLockCheckFile {
-            lower_level_lock: LockDepMutex<(), TaskCredsLock>,
-            last_offset: Arc<Mutex<Option<usize>>>,
+    impl LockCheckFile {
+        fn new(persistent_offsets: bool, last_offset: Arc<Mutex<Option<usize>>>) -> Self {
+            const _: () = assert!(TaskCredsLock::LOCK_ID < FileObjectOffset::LOCK_ID);
+            const _: () = assert!(FileObjectOffset::LOCK_ID < FsNodeAppend::LOCK_ID);
+            Self { persistent_offsets, lower_level_lock: LockDepMutex::new(()), last_offset }
+        }
+    }
+
+    impl FileOps for LockCheckFile {
+        fileops_impl_noop_sync!();
+
+        fn is_seekable(&self) -> bool {
+            true
         }
 
-        impl FileOps for SeeklessLockCheckFile {
-            fileops_impl_seekless!();
-            fileops_impl_noop_sync!();
+        fn has_persistent_offsets(&self) -> bool {
+            self.persistent_offsets
+        }
 
-            fn read(
-                &self,
-                _file: &FileObject,
-                _current_task: &CurrentTask,
-                _offset: usize,
-                _data: &mut dyn OutputBuffer,
-            ) -> Result<usize, Errno> {
+        fn writes_update_seek_offset(&self) -> bool {
+            false
+        }
+
+        fn seek(
+            &self,
+            file: &FileObject,
+            current_task: &CurrentTask,
+            current_offset: off_t,
+            target: SeekTarget,
+        ) -> Result<off_t, Errno> {
+            if self.persistent_offsets {
+                crate::vfs::default_seek(current_offset, target, || {
+                    crate::vfs::default_eof_offset(file, current_task)
+                })
+            } else {
                 Ok(0)
             }
-
-            fn write(
-                &self,
-                _file: &FileObject,
-                _current_task: &CurrentTask,
-                offset: usize,
-                data: &mut dyn InputBuffer,
-            ) -> Result<usize, Errno> {
-                // `TaskCredsLock` is ordered strictly before `FileObjectOffset` (and transitively
-                // `FsNodeAppend`), so acquiring it panics under LockDep if either lock is held.
-                let _guard = self.lower_level_lock.lock();
-                *self.last_offset.lock() = Some(offset);
-                Ok(data.drain())
-            }
         }
 
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            // `TaskCredsLock` is ordered strictly before `FileObjectOffset` (and transitively
+            // `FsNodeAppend`), so acquiring it panics under LockDep if either lock is held.
+            let _guard = self.lower_level_lock.lock();
+            *self.last_offset.lock() = Some(offset);
+            Ok(data.drain())
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_seekless_write_and_write_at_do_not_hold_append_lock() {
         spawn_kernel_and_run(async |current_task| {
             let last_offset = Arc::new(Mutex::new(None));
             let file = Anon::new_private_file(
                 &current_task,
-                Box::new(SeeklessLockCheckFile {
-                    lower_level_lock: LockDepMutex::new(()),
-                    last_offset: Arc::clone(&last_offset),
-                }),
+                Box::new(LockCheckFile::new(false, Arc::clone(&last_offset))),
                 OpenFlags::WRONLY,
                 "[seekless-test]",
             );
@@ -5620,10 +5677,7 @@ mod tests {
             let append_last_offset = Arc::new(Mutex::new(None));
             let append_file = Anon::new_private_file(
                 &current_task,
-                Box::new(SeeklessLockCheckFile {
-                    lower_level_lock: LockDepMutex::new(()),
-                    last_offset: Arc::clone(&append_last_offset),
-                }),
+                Box::new(LockCheckFile::new(false, Arc::clone(&append_last_offset))),
                 OpenFlags::WRONLY | OpenFlags::APPEND,
                 "[seekless-append-test]",
             );
@@ -5637,6 +5691,56 @@ mod tests {
                 Ok(1)
             );
             assert_eq!(*append_last_offset.lock(), Some(3));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_non_offset_updating_write_and_write_at_do_not_hold_offset_or_append_lock() {
+        spawn_kernel_and_run(async |current_task| {
+            let last_offset = Arc::new(Mutex::new(None));
+            let file = Anon::new_private_file(
+                &current_task,
+                Box::new(LockCheckFile::new(true, Arc::clone(&last_offset))),
+                OpenFlags::WRONLY,
+                "[non-offset-updating-test]",
+            );
+
+            assert_eq!(file.write(&current_task, &mut VecInputBuffer::from(b"a".to_vec())), Ok(1));
+            assert_eq!(*last_offset.lock(), Some(0));
+            assert_eq!(file.seek(&current_task, SeekTarget::Cur(0)), Ok(0));
+
+            assert_eq!(file.seek(&current_task, SeekTarget::Set(5)), Ok(5));
+            assert_eq!(file.write(&current_task, &mut VecInputBuffer::from(b"b".to_vec())), Ok(1));
+            assert_eq!(*last_offset.lock(), Some(5));
+            assert_eq!(file.seek(&current_task, SeekTarget::Cur(0)), Ok(5));
+
+            assert_eq!(
+                file.write_at(&current_task, 9, &mut VecInputBuffer::from(b"c".to_vec())),
+                Ok(1)
+            );
+            assert_eq!(*last_offset.lock(), Some(9));
+            assert_eq!(file.seek(&current_task, SeekTarget::Cur(0)), Ok(5));
+
+            let append_last_offset = Arc::new(Mutex::new(None));
+            let append_file = Anon::new_private_file(
+                &current_task,
+                Box::new(LockCheckFile::new(true, Arc::clone(&append_last_offset))),
+                OpenFlags::WRONLY | OpenFlags::APPEND,
+                "[non-offset-updating-append-test]",
+            );
+            assert_eq!(append_file.seek(&current_task, SeekTarget::Set(4)), Ok(4));
+            assert_eq!(
+                append_file.write(&current_task, &mut VecInputBuffer::from(b"d".to_vec())),
+                Ok(1)
+            );
+            assert_eq!(*append_last_offset.lock(), Some(4));
+            assert_eq!(append_file.seek(&current_task, SeekTarget::Cur(0)), Ok(4));
+            assert_eq!(
+                append_file.write_at(&current_task, 2, &mut VecInputBuffer::from(b"e".to_vec())),
+                Ok(1)
+            );
+            assert_eq!(*append_last_offset.lock(), Some(2));
         })
         .await;
     }
@@ -5749,10 +5853,7 @@ mod tests {
         flags: MountpointFlags,
     ) -> (Arc<Mount>, NamespaceNode) {
         let fs = TmpFs::new_fs(current_task.kernel());
-        let mount = {
-            let mounts = current_task.kernel().mounts_lock();
-            Mount::new(&mounts, WhatToMount::Fs(fs.clone()), flags).expect("mount tmpfs")
-        };
+        let mount = Mount::new(fs.clone(), flags);
         let node = NamespaceNode::new(mount.clone(), fs.root().clone())
             .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
             .expect("create tmpfs node");
@@ -7823,15 +7924,8 @@ mod tests {
             // make `CurrentTask::open_file_for_exec()` return `EACCES` rather than `ETXTBSY` even
             // while an `O_RDWR` backing file is open.
             let outer_remount_fs = TmpFs::new_fs(current_task.kernel());
-            let outer_remount_mount = {
-                let mounts = current_task.kernel().mounts_lock();
-                Mount::new(
-                    &mounts,
-                    WhatToMount::Fs(outer_remount_fs.clone()),
-                    MountpointFlags::empty(),
-                )
-                .expect("mount outer remount tmpfs")
-            };
+            let outer_remount_mount =
+                Mount::new(outer_remount_fs.clone(), MountpointFlags::empty());
             let backing_weak = Arc::downgrade(&exec_rw_backing);
             let mount_for_open = outer_remount_mount.clone();
             let remount_on_open_node = outer_remount_fs.create_node_and_allocate_node_id(
@@ -9214,6 +9308,34 @@ mod tests {
                     }
                 }
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_figetbsz_overflow_and_non_file_dispatch() {
+        spawn_kernel_and_run(async |current_task| {
+            let buf_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let file = current_task
+                .open_file_at(
+                    FdNumber::AT_FDCWD,
+                    "figetbsz_test".into(),
+                    OpenFlags::RDWR | OpenFlags::CREAT,
+                    FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    ResolveFlags::empty(),
+                )
+                .expect("open regular file");
+
+            // Block sizes exceeding `c_int::MAX` return `EINVAL`.
+            file.node().update_info(|info| info.blksize = uapi::c_int::MAX as usize + 1);
+            assert_eq!(file.ioctl(&current_task, FIGETBSZ, buf_addr.into()), error!(EINVAL));
+
+            // Non-regular, non-directory files are not handled by `default_vfs_ioctl`'s `FIGETBSZ`.
+            let epoll_file = EpollFileObject::new_file(&current_task);
+            assert_eq!(
+                default_vfs_ioctl(&epoll_file, &current_task, FIGETBSZ, buf_addr.into()),
+                Ok(None)
+            );
         })
         .await;
     }

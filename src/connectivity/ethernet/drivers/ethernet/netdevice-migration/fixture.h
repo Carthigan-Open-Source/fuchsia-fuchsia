@@ -138,6 +138,9 @@ class FakeNetworkDeviceIfc : public fdf::WireServer<netdev::NetworkDeviceIfc> {
                             UpdateRxBufferParamsCompleter::Sync& completer) override;
   void RequestRxSpace(netdev::wire::NetworkDeviceIfcRequestRxSpaceRequest* request,
                       fdf::Arena& arena, RequestRxSpaceCompleter::Sync& completer) override;
+  void AttachInterfaceManagementConnector(
+      netdev::wire::NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+      fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) override;
 
   void SetAddPortHandler(AddPortHandler handler);
   void SetPortStatusChangedHandler(PortStatusChangedHandler handler);

@@ -4,5 +4,8 @@
 
 group("tests") {
   testonly = true
-  deps = [ "ratchet:tests($host_toolchain)" ]
+  deps = [
+    "prebuilt_metrics:tests($host_toolchain)",
+    "ratchet:tests($host_toolchain)",
+  ]
 }

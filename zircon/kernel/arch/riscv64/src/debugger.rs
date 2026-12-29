@@ -7,17 +7,17 @@
 //! Architectural debugger register accessors and control for RISC-V 64.
 
 use super::arch::RISCV64_CSR_VTYPE_VILL;
-use super::feature;
 use super::restricted::Iframe;
-use super::thread::{GeneralRegsSource, locked_thread_arch, locked_thread_arch_mut};
+use super::thread::{locked_thread_arch, locked_thread_arch_mut};
 use super::vector::riscv64_vlmax;
 use super::vm::is_valid_user_pc;
+use super::{GeneralRegsSource, feature};
 use crate::clt_tag;
 use crate::kernel::thread::{ThreadLockGuard, thread_lock_guard};
 use core::ffi::c_void;
 use debug::ltracef;
 use libarch::riscv64::VectorType;
-use riscv64_thread_bindings::{
+use riscv64_types_bindings::{
     zx_riscv64_thread_state_fp_regs_t, zx_riscv64_thread_state_vector_regs_t,
 };
 use zx_status::Status;

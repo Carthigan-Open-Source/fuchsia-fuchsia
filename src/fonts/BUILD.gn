@@ -2,9 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/bazel/bazel_test_suite.gni")
-import("//build/bazel/export_fuchsia_package_to_bazel.gni")
-import("//build/components.gni")
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/fonts/..." ]
@@ -33,26 +32,15 @@ group("downstream_test_deps") {
 
 # A hermetic fonts provider which includes the fonts resources useful for
 # testing. Retained in GN for //src/chromium/base_deps.gni.
-fuchsia_package("fonts_hermetic_for_test") {
-  deps = [ ":font_provider_hermetic_for_test" ]
-}
-
-export_fuchsia_package_to_bazel("fonts_hermetic_for_test.bazel_input") {
-  package = ":fonts_hermetic_for_test"
+bazel_fuchsia_package("fonts_hermetic_for_test") {
+  bazel_config = "fuchsia_platform"
 }
 
 # A font server without any bundled fonts, intended for testing only.
 # The user must route the fonts in via `config-data`.
 # Retained in GN for //src/chromium/base_deps.gni.
-fuchsia_package("fonts_configurable_for_test") {
-  deps = [
-    ":font_provider_cm",
-    ":fonts_configurable_for_test_component",
-  ]
-}
-
-export_fuchsia_package_to_bazel("fonts_configurable_for_test.bazel_input") {
-  package = ":fonts_configurable_for_test"
+bazel_fuchsia_package("fonts_configurable_for_test") {
+  bazel_config = "fuchsia_platform"
 }
 
 # Deprecated.

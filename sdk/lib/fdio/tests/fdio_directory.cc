@@ -3,9 +3,17 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.io/cpp/wire.h>
+#include <fidl/fuchsia.io/cpp/wire_test_base.h>
 #include <fidl/fuchsia.process/cpp/wire.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/fdio/directory.h>
+#include <lib/fdio/fd.h>
+#include <lib/fit/defer.h>
 #include <lib/zx/channel.h>
+#include <sys/stat.h>
+
+#include <atomic>
 
 #include <fbl/unique_fd.h>
 #include <zxtest/zxtest.h>
@@ -202,6 +210,218 @@ TEST_F(DirectoryTest, Open3AtConsumesHandleOnFailure) {
   zx_signals_t pending;
   ASSERT_OK(h4.wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &pending));
   ASSERT_TRUE((pending & ZX_CHANNEL_PEER_CLOSED) != 0);
+}
+
+TEST_F(DirectoryTest, FstatatRequestsAttributesInOpen) {
+  namespace fio = fuchsia_io;
+
+  class NodeServer final : public fidl::testing::WireTestBase<fio::Node> {
+   public:
+    void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) final {
+      ADD_FAILURE("%s should not be called on Node during fstatat", name.c_str());
+      completer.Close(ZX_ERR_NOT_SUPPORTED);
+    }
+
+    void Close(CloseCompleter::Sync& completer) final {
+      completer.ReplySuccess();
+      completer.Close(ZX_OK);
+    }
+  };
+
+  class DirServer final : public fidl::testing::WireTestBase<fio::Directory> {
+   public:
+    explicit DirServer(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+
+    void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) final {
+      ADD_FAILURE("%s should not be called", name.c_str());
+      completer.Close(ZX_ERR_NOT_SUPPORTED);
+    }
+
+    void Query(QueryCompleter::Sync& completer) final {
+      const std::string_view kProtocol = fidl::DiscoverableProtocolName<fio::Directory>;
+      uint8_t* data = reinterpret_cast<uint8_t*>(const_cast<char*>(kProtocol.data()));
+      completer.Reply(fidl::VectorView<uint8_t>::FromExternal(data, kProtocol.size()));
+    }
+
+    void Close(CloseCompleter::Sync& completer) final {
+      completer.ReplySuccess();
+      completer.Close(ZX_OK);
+    }
+
+    void Open(OpenRequestView request, OpenCompleter::Sync& completer) final {
+      open_called_.store(true, std::memory_order_release);
+      EXPECT_EQ(request->path.get(), "file");
+      EXPECT_TRUE(request->flags & fio::Flags::kProtocolNode);
+      EXPECT_TRUE(request->flags & fio::Flags::kPermGetAttributes);
+      EXPECT_TRUE(request->flags & fio::Flags::kFlagSendRepresentation);
+      ASSERT_TRUE(request->options.has_attributes());
+      constexpr fio::NodeAttributesQuery kExpectedQuery =
+          fio::NodeAttributesQuery::kProtocols | fio::NodeAttributesQuery::kAbilities |
+          fio::NodeAttributesQuery::kId | fio::NodeAttributesQuery::kContentSize |
+          fio::NodeAttributesQuery::kStorageSize | fio::NodeAttributesQuery::kLinkCount |
+          fio::NodeAttributesQuery::kModificationTime | fio::NodeAttributesQuery::kChangeTime |
+          fio::NodeAttributesQuery::kMode;
+      EXPECT_EQ(request->options.attributes(), kExpectedQuery);
+
+      fidl::Arena arena;
+      auto mutable_attrs = fio::wire::MutableNodeAttributes::Builder(arena)
+                               .modification_time(ZX_SEC(123) + 456)
+                               .mode(S_IFREG | 0644)
+                               .Build();
+      auto immutable_attrs = fio::wire::ImmutableNodeAttributes::Builder(arena)
+                                 .protocols(fio::NodeProtocolKinds::kFile)
+                                 .id(42)
+                                 .content_size(1234)
+                                 .storage_size(4096)
+                                 .link_count(2)
+                                 .change_time(ZX_SEC(789) + 101)
+                                 .Build();
+      fio::wire::NodeAttributes2 attrs{
+          .mutable_attributes = mutable_attrs,
+          .immutable_attributes = immutable_attrs,
+      };
+      auto node_info = fio::wire::NodeInfo::Builder(arena).attributes(attrs).Build();
+      auto representation = fio::wire::Representation::WithNode(arena, node_info);
+
+      fidl::ServerEnd<fio::Node> node_server_end(std::move(request->object));
+      auto binding = fidl::BindServer(dispatcher_, std::move(node_server_end), &node_server_);
+      ASSERT_OK(fidl::WireSendEvent(binding)->OnRepresentation(std::move(representation)).status());
+    }
+
+    bool open_called() const { return open_called_.load(std::memory_order_acquire); }
+
+   private:
+    async_dispatcher_t* dispatcher_;
+    NodeServer node_server_;
+    std::atomic<bool> open_called_ = false;
+  };
+
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_OK(loop.StartThread("fstatat-open-attrs-test"));
+
+  DirServer dir_server(loop.dispatcher());
+  auto shutdown_loop = fit::defer([&loop] { loop.Shutdown(); });
+  auto [client, server] = fidl::Endpoints<fio::Directory>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(server), &dir_server);
+
+  fbl::unique_fd dir_fd;
+  ASSERT_OK(fdio_fd_create(client.TakeChannel().release(), dir_fd.reset_and_get_address()));
+
+  struct stat s = {};
+  ASSERT_EQ(fstatat(dir_fd.get(), "file", &s, 0), 0, "%s", strerror(errno));
+  EXPECT_TRUE(dir_server.open_called());
+  EXPECT_EQ(s.st_ino, 42u);
+  EXPECT_EQ(s.st_size, 1234);
+  EXPECT_EQ(s.st_blocks, 4096 / 512);
+  EXPECT_EQ(s.st_nlink, 2u);
+  EXPECT_EQ(s.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+  EXPECT_EQ(s.st_mtim.tv_sec, 123);
+  EXPECT_EQ(s.st_mtim.tv_nsec, 456);
+  EXPECT_EQ(s.st_ctim.tv_sec, 789);
+  EXPECT_EQ(s.st_ctim.tv_nsec, 101);
+}
+
+TEST_F(DirectoryTest, FstatatFallsBackToGetAttributesWhenOpenOmitsAttributes) {
+  namespace fio = fuchsia_io;
+
+  class NodeServer final : public fidl::testing::WireTestBase<fio::Node> {
+   public:
+    void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) final {
+      ADD_FAILURE("%s should not be called on Node", name.c_str());
+      completer.Close(ZX_ERR_NOT_SUPPORTED);
+    }
+
+    void GetAttributes(GetAttributesRequestView request,
+                       GetAttributesCompleter::Sync& completer) final {
+      get_attributes_called_.store(true, std::memory_order_release);
+      fidl::Arena arena;
+      auto mutable_attrs =
+          fio::wire::MutableNodeAttributes::Builder(arena).mode(S_IFREG | 0644).Build();
+      auto immutable_attrs = fio::wire::ImmutableNodeAttributes::Builder(arena)
+                                 .protocols(fio::NodeProtocolKinds::kFile)
+                                 .id(42)
+                                 .content_size(1234)
+                                 .Build();
+      completer.ReplySuccess(mutable_attrs, immutable_attrs);
+    }
+
+    void Close(CloseCompleter::Sync& completer) final {
+      completer.ReplySuccess();
+      completer.Close(ZX_OK);
+    }
+
+    bool get_attributes_called() const {
+      return get_attributes_called_.load(std::memory_order_acquire);
+    }
+
+   private:
+    std::atomic<bool> get_attributes_called_ = false;
+  };
+
+  class DirServer final : public fidl::testing::WireTestBase<fio::Directory> {
+   public:
+    explicit DirServer(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+
+    void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) final {
+      ADD_FAILURE("%s should not be called", name.c_str());
+      completer.Close(ZX_ERR_NOT_SUPPORTED);
+    }
+
+    void Query(QueryCompleter::Sync& completer) final {
+      const std::string_view kProtocol = fidl::DiscoverableProtocolName<fio::Directory>;
+      uint8_t* data = reinterpret_cast<uint8_t*>(const_cast<char*>(kProtocol.data()));
+      completer.Reply(fidl::VectorView<uint8_t>::FromExternal(data, kProtocol.size()));
+    }
+
+    void Close(CloseCompleter::Sync& completer) final {
+      completer.ReplySuccess();
+      completer.Close(ZX_OK);
+    }
+
+    void Open(OpenRequestView request, OpenCompleter::Sync& completer) final {
+      const int call = open_count_.fetch_add(1, std::memory_order_acq_rel);
+      if (call == 0) {
+        EXPECT_TRUE(request->options.has_attributes());
+      } else {
+        EXPECT_FALSE(request->options.has_attributes());
+      }
+
+      fidl::Arena arena;
+      auto node_info = fio::wire::NodeInfo::Builder(arena).Build();
+      auto representation = fio::wire::Representation::WithNode(arena, node_info);
+
+      fidl::ServerEnd<fio::Node> node_server_end(std::move(request->object));
+      auto binding = fidl::BindServer(dispatcher_, std::move(node_server_end), &node_server_);
+      ASSERT_OK(fidl::WireSendEvent(binding)->OnRepresentation(std::move(representation)).status());
+    }
+
+    int open_count() const { return open_count_.load(std::memory_order_acquire); }
+    const NodeServer& node_server() const { return node_server_; }
+
+   private:
+    async_dispatcher_t* dispatcher_;
+    NodeServer node_server_;
+    std::atomic<int> open_count_ = 0;
+  };
+
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_OK(loop.StartThread("fstatat-fallback-test"));
+
+  DirServer dir_server(loop.dispatcher());
+  auto shutdown_loop = fit::defer([&loop] { loop.Shutdown(); });
+  auto [client, server] = fidl::Endpoints<fio::Directory>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(server), &dir_server);
+
+  fbl::unique_fd dir_fd;
+  ASSERT_OK(fdio_fd_create(client.TakeChannel().release(), dir_fd.reset_and_get_address()));
+
+  struct stat s = {};
+  ASSERT_EQ(fstatat(dir_fd.get(), "file", &s, 0), 0, "%s", strerror(errno));
+  EXPECT_EQ(dir_server.open_count(), 2);
+  EXPECT_TRUE(dir_server.node_server().get_attributes_called());
+  EXPECT_EQ(s.st_ino, 42u);
+  EXPECT_EQ(s.st_size, 1234);
+  EXPECT_EQ(s.st_mode, static_cast<mode_t>(S_IFREG | 0644));
 }
 
 }  // namespace

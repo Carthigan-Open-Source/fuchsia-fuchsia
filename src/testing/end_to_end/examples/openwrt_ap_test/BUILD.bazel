@@ -1,0 +1,22 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Demonstrates controlling an OpenWrt Access Point auxiliary device in a
+# Lacewing testbed. Requires an OpenWrt AP device and a custom Mobly config
+# YAML.
+python_mobly_test(
+    name = "openwrt_ap_test",
+    environments = ["//build/testing/environments:sorrel_env"],
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point",
+    ],
+    main = "openwrt_ap_test.py",
+)

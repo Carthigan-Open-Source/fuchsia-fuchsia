@@ -23,27 +23,51 @@ use starnix_uapi::{TRACEFS_MAGIC, errno, error, statfs};
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
+/// Stub tracepoint event exposed under `/sys/kernel/tracing/events/<group>/<event>/id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StubTracepointEvent {
+    group: &'static str,
+    event: &'static str,
+    id: u64,
+}
+
+/// Tracepoint ID for `ftrace/function`.
+const FTRACE_FUNCTION_TRACEPOINT_ID: u64 = 1;
+
+/// Tracepoint ID for `ftrace/print` (advertised in `events/ftrace/print/format`, not openable
+/// via `perf_event_open`).
+const FTRACE_PRINT_TRACEPOINT_ID: u64 = 5;
+
 // Stub tracepoint IDs exposed under `/sys/kernel/tracing/events/<group>/<event>/id` for
 // `perf_event_open(PERF_TYPE_TRACEPOINT)` and eBPF tracepoint attachment (`bpf_attach_tracepoint()`).
 //
 // Note: These tracepoint IDs are only stubs for `perf_event_open` and eBPF attachment; Starnix
 // does not emit kernel trace events for them.
-const STUB_TRACEPOINT_EVENTS: &[(&str, &str, &[u8])] = &[
+const STUB_TRACEPOINT_EVENTS: &[StubTracepointEvent] = &[
     // Probed by the SELinux `perf_event` testsuite.
-    ("ftrace", "function", b"1\n"),
+    StubTracepointEvent { group: "ftrace", event: "function", id: FTRACE_FUNCTION_TRACEPOINT_ID },
     // Standard Linux mm/oom tracepoints used by Android `libmemevents` and `lmkd`.
-    ("vmscan", "mm_vmscan_direct_reclaim_begin", b"10\n"),
-    ("vmscan", "mm_vmscan_direct_reclaim_end", b"11\n"),
-    ("vmscan", "mm_vmscan_kswapd_wake", b"12\n"),
-    ("vmscan", "mm_vmscan_kswapd_sleep", b"13\n"),
-    ("oom", "mark_victim", b"16\n"),
+    StubTracepointEvent { group: "vmscan", event: "mm_vmscan_direct_reclaim_begin", id: 10 },
+    StubTracepointEvent { group: "vmscan", event: "mm_vmscan_direct_reclaim_end", id: 11 },
+    StubTracepointEvent { group: "vmscan", event: "mm_vmscan_kswapd_wake", id: 12 },
+    StubTracepointEvent { group: "vmscan", event: "mm_vmscan_kswapd_sleep", id: 13 },
+    StubTracepointEvent { group: "oom", event: "mark_victim", id: 16 },
     // Android GKI vendor hook and Android Common Kernel tracepoints used by `libmemevents`
     // and `lmkd`.
-    ("android_vendor_lmk", "android_trigger_vendor_lmk_kill", b"14\n"),
-    ("kmem", "mm_calculate_totalreserve_pages", b"15\n"),
+    StubTracepointEvent {
+        group: "android_vendor_lmk",
+        event: "android_trigger_vendor_lmk_kill",
+        id: 14,
+    },
+    StubTracepointEvent { group: "kmem", event: "mm_calculate_totalreserve_pages", id: 15 },
     // Probed by SELinux `perf_event` userspace tests.
-    ("sched", "sched_switch", b"17\n"),
+    StubTracepointEvent { group: "sched", event: "sched_switch", id: 17 },
 ];
+
+/// Returns whether `id` is a known tracepoint event ID exposed by Starnix's tracefs.
+pub fn is_known_tracepoint_id(id: u64) -> bool {
+    STUB_TRACEPOINT_EVENTS.iter().any(|event| event.id == id)
+}
 
 pub struct TraceFs;
 
@@ -98,12 +122,12 @@ impl TraceFs {
                 });
                 // Populate stub `<group>/<event>/id` files for `perf_event_open` and eBPF
                 // attachment. Starnix does not emit kernel trace events for these tracepoints.
-                for &(group, event, id_bytes) in STUB_TRACEPOINT_EVENTS {
-                    dir.subdir(group, 0o755, |dir| {
-                        dir.subdir(event, 0o755, |dir| {
+                for event in STUB_TRACEPOINT_EVENTS {
+                    dir.subdir(event.group, 0o755, |dir| {
+                        dir.subdir(event.event, 0o755, |dir| {
                             dir.entry(
                                 "id",
-                                BytesFile::new_node(id_bytes.to_vec()),
+                                BytesFile::new_node(format!("{}\n", event.id).into_bytes()),
                                 mode!(IFREG, 0o444),
                             );
                         });
@@ -295,8 +319,9 @@ struct FtracePrintFormatFile;
 impl FtracePrintFormatFile {
     fn new_node() -> impl FsNodeOps {
         ConstFile::new_node(
-            "name: print\n\
-        ID: 5\n\
+            format!(
+                "name: print\n\
+        ID: {FTRACE_PRINT_TRACEPOINT_ID}\n\
         format:\n\
         \tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;\n\
         \tfield:unsigned char common_flags;\toffset:2;\tsize:1;\tsigned:0;\n\
@@ -307,7 +332,8 @@ impl FtracePrintFormatFile {
         \tfield:char buf[];\toffset:16;\tsize:0;\tsigned:0;\n\
         \n\
         print fmt: \"%ps: %s\", (void *)REC->ip, REC- >buf\n"
-                .into(),
+            )
+            .into_bytes(),
         )
     }
 }
@@ -352,9 +378,14 @@ mod tests {
             );
 
             // Seed with ID 5, which is used by `events/ftrace/print/format` (`FtracePrintFormatFile`).
-            let mut seen_ids = HashSet::from([5]);
-            for &(group, event, expected_id_bytes) in STUB_TRACEPOINT_EVENTS {
-                let relative_path = format!("events/{group}/{event}/id");
+            let mut seen_ids = HashSet::from([FTRACE_PRINT_TRACEPOINT_ID]);
+            assert!(!is_known_tracepoint_id(FTRACE_PRINT_TRACEPOINT_ID));
+            assert!(!is_known_tracepoint_id(0));
+            assert!(!is_known_tracepoint_id(0x7FFF_FFFF));
+            assert!(!is_known_tracepoint_id(u64::MAX));
+            for event in STUB_TRACEPOINT_EVENTS {
+                let relative_path = format!("events/{}/{}/id", event.group, event.event);
+                let expected_id_string = format!("{}\n", event.id);
                 let node = root_dir
                     .lookup(relative_path.as_str().into())
                     .unwrap_or_else(|| panic!("missing tracefs stub node {relative_path}"));
@@ -368,7 +399,11 @@ mod tests {
                 let bytes_read =
                     file.read(current_task, &mut buffer).expect("read tracepoint id node");
                 let actual_bytes = &buffer.data()[..bytes_read];
-                assert_eq!(actual_bytes, expected_id_bytes, "mismatch for {relative_path}");
+                assert_eq!(
+                    actual_bytes,
+                    expected_id_string.as_bytes(),
+                    "mismatch for {relative_path}"
+                );
 
                 let id_str =
                     std::str::from_utf8(actual_bytes).expect("tracepoint id is valid utf8");
@@ -378,6 +413,10 @@ mod tests {
                     .parse()
                     .expect("tracepoint id is a positive integer");
                 assert!(parsed_id > 0, "tracepoint id must be positive for {relative_path}");
+                assert!(
+                    is_known_tracepoint_id(parsed_id),
+                    "expected {parsed_id} to be recognized as a known tracepoint id"
+                );
                 assert!(
                     seen_ids.insert(parsed_id),
                     "duplicate tracepoint id {parsed_id} for {relative_path}"

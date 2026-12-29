@@ -71,6 +71,10 @@ devicetree("simple") {
 resource("simple-dtb") {
   sources = [ "$target_out_dir/simple.dtb" ]
   outputs = [ "test-data/{{source_file_part}}" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/driver/devicetree/manager:*",
+  ]
   deps = [ ":simple" ]
 }
 
@@ -83,6 +87,10 @@ devicetree("basic-properties") {
 resource("basic-properties-dtb") {
   sources = [ "$target_out_dir/basic-properties.dtb" ]
   outputs = [ "test-data/{{source_file_part}}" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/driver/devicetree/manager:*",
+  ]
   deps = [ ":basic-properties" ]
 }
 
@@ -93,5 +101,21 @@ dtb("status-disabled") {
 resource("status-disabled-dtb") {
   sources = [ "$target_out_dir/status-disabled.dtb" ]
   outputs = [ "test-data/{{source_file_part}}" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/driver/devicetree/manager:*",
+  ]
   deps = [ ":status-disabled" ]
+}
+
+source_set("headers") {
+  testonly = true
+  public = [
+    "basic-properties.h",
+    "simple.h",
+  ]
+  visibility = [
+    ":*",
+    "//sdk/lib/driver/devicetree/manager:*",
+  ]
 }

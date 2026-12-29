@@ -28,12 +28,14 @@ std::pair<vk::Format, vk::Filter> SelectSupportedFormatAndFilter(Escher* escher)
 
   // For formats, we prefer YUV formats if any of them are supported; otherwise
   // we just choose a normal RGB format.
-  const vk::Format kYuvFormats[] = {vk::Format::eG8B8G8R8422Unorm,
-                                    vk::Format::eG8B8R82Plane420Unorm,
-                                    vk::Format::eG8B8R83Plane420Unorm};
-  for (const auto yuv_format : kYuvFormats) {
-    if (impl::IsYuvConversionSupported(escher->vk_physical_device(), yuv_format)) {
-      return {yuv_format, kFilter};
+  if (escher->allow_ycbcr()) {
+    const vk::Format kYuvFormats[] = {vk::Format::eG8B8G8R8422Unorm,
+                                      vk::Format::eG8B8R82Plane420Unorm,
+                                      vk::Format::eG8B8R83Plane420Unorm};
+    for (const auto yuv_format : kYuvFormats) {
+      if (impl::IsYuvConversionSupported(escher->vk_physical_device(), yuv_format)) {
+        return {yuv_format, kFilter};
+      }
     }
   }
   return {vk::Format::eR8G8B8Srgb, kFilter};
@@ -63,7 +65,8 @@ VK_TEST(DescriptorSetAllocatorCache, LazyCaching) {
 
   auto [format, filter] = SelectSupportedFormatAndFilter(escher);
   auto sampler = fxl::MakeRefCounted<Sampler>(escher->resource_recycler(), format, filter,
-                                              GetDefaultColorSpace(format), true);
+                                              GetDefaultColorSpace(format),
+                                              /*use_unnormalized_coordinates=*/false);
   auto a4 = cache.ObtainDescriptorSetAllocator(layout1, sampler);
   auto a5 = cache.ObtainDescriptorSetAllocator(layout1, sampler);
   EXPECT_NE(a1, a4);

@@ -14,12 +14,12 @@
 #![recursion_limit = "256"]
 
 use fidl_fuchsia_hardware_power_stats as fpowerstats;
-use starnix_core::device::service_watcher::ServiceBindingScope;
 use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
 use starnix_logging::log_warn;
 use starnix_power_stats::PowerStatsProvider;
+use starnix_service_watcher::ServiceBindingScope;
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
@@ -547,8 +547,8 @@ mod tests {
     use futures::future::select;
     use futures::{FutureExt as _, StreamExt};
     use starnix_core::device::kobject::{Device, UEventAction};
-    use starnix_core::device::service_watcher::ServiceWatcher;
     use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_and_run_sync};
+    use starnix_service_watcher::ServiceWatcher;
     use std::pin::pin;
     use vfs::directory::helper::DirectlyMutable as _;
     use vfs::directory::immutable::Simple;

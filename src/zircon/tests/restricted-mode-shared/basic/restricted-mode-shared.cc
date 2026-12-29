@@ -94,18 +94,19 @@ void RunRestrictedMode(zx_vaddr_t cs_addr, zx_vaddr_t stack_addr, bool write_sta
   }
 }
 
-#ifdef __x86_64__
-// Invokes a runtime-mapped x86-64 code blob with no arguments.
+#if defined(__x86_64__) || defined(__aarch64__)
+// Invokes a runtime-mapped code blob with no arguments.
 // Disables UBSan function-signature and CFI indirect-call checks because the runtime blob sits at
 // a page boundary with no compiler-emitted prologue signature and is not a compiled CFI target.
 [[gnu::noinline, clang::no_sanitize("function", "cfi")]]
 void CallRestrictedCode(zx_vaddr_t target) {
   using RestrictedFn = void (*)();
   reinterpret_cast<RestrictedFn>(target)();
-  // Prevent tail-call optimization so `call` always pushes a return address onto RSP.
+  // Prevent tail-call optimization so the call always records a return address (`call` pushes onto
+  // RSP on x86-64; `blr` sets LR on AArch64).
   asm volatile("" ::: "memory");
 }
-#endif  // __x86_64__
+#endif  // defined(__x86_64__) || defined(__aarch64__)
 
 }  // namespace
 
@@ -201,14 +202,15 @@ TEST(RestrictedModeUnified, TestRestrictedAccessToSharedRegion) {
   ASSERT_OK(result);
 }
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 // Assembled code blob copied into the restricted VMAR by
 // `NormalModeCannotExecuteRestrictedRegion`:
-//   - `kRestrictedNxBlobStart`: `syscall` (executed in restricted mode to fault the page in and
-//     populate restricted mode's TLB with an executable translation).
-//   - `kRestrictedNxBlobNop`: `nop; nop; ud2` (called from normal mode before and after restricted
-//     execution; if NX fails, execution reaches `ud2` and traps with
-//     `ZX_EXCP_UNDEFINED_INSTRUCTION` instead of faulting at the first `nop`).
+//   - `kRestrictedNxBlobStart`: `syscall` / `svc #0` (executed in restricted mode to fault the
+//     page in and populate restricted mode's TLB with an executable translation).
+//   - `kRestrictedNxBlobNop`: `nop; nop; ud2` / `nop; nop; udf #0` (called from normal mode before
+//     and after restricted execution; if NX/UXNTable fails, execution reaches the undefined
+//     instruction and traps with `ZX_EXCP_UNDEFINED_INSTRUCTION` instead of faulting at the first
+//     `nop`).
 extern "C" const std::byte kRestrictedNxBlobStart[];
 extern "C" const std::byte kRestrictedNxBlobNop[];
 extern "C" const std::byte kRestrictedNxBlobEnd[];
@@ -216,12 +218,23 @@ __asm__(
     ".pushsection .rodata.restricted_nx_blob,\"a\",@progbits\n"
     ".globl kRestrictedNxBlobStart, kRestrictedNxBlobNop, kRestrictedNxBlobEnd\n"
     ".hidden kRestrictedNxBlobStart, kRestrictedNxBlobNop, kRestrictedNxBlobEnd\n"
+#ifdef __aarch64__
+    ".balign 4\n"
+#endif
     "kRestrictedNxBlobStart:\n"
+#ifdef __x86_64__
     "  syscall\n"
     "kRestrictedNxBlobNop:\n"
     "  nop\n"
     "  nop\n"
     "  ud2\n"
+#elifdef __aarch64__
+    "  svc #0\n"
+    "kRestrictedNxBlobNop:\n"
+    "  nop\n"
+    "  nop\n"
+    "  udf #0\n"
+#endif
     "kRestrictedNxBlobEnd:\n"
     ".popsection\n");
 
@@ -255,16 +268,15 @@ TEST(RestrictedModeUnified, NormalModeCannotExecuteRestrictedRegion) {
     // 1. Attempt to execute the untouched restricted code page from normal mode.
     CallRestrictedCode(fn_addr);
 
-    // 2. Bind restricted state and execute `syscall` at `code_addr` in restricted mode so the
-    //    page is mapped and cached as executable in restricted mode's TLB.
-    thread_result = [&] {
-      zx::vmo restricted_state;
-      if (zx_status_t st =
-              zx_restricted_bind_state(0, restricted_state.reset_and_get_address(), nullptr);
-          st != ZX_OK) {
-        return st;
-      }
+    // 2. Bind restricted state and execute `syscall` / `svc #0` at `code_addr` in restricted mode
+    //    so the page is mapped and cached as executable in restricted mode's TLB.
+    zx::vmo restricted_state;
+    auto run_restricted = [&] {
+#ifdef __x86_64__
       zx_restricted_state_t state{.ip = code_addr};
+#elifdef __aarch64__
+      zx_restricted_state_t state{.pc = code_addr};
+#endif
       if (zx_status_t st = restricted_state.write(&state, 0, sizeof(state)); st != ZX_OK) {
         return st;
       }
@@ -273,7 +285,13 @@ TEST(RestrictedModeUnified, NormalModeCannotExecuteRestrictedRegion) {
         return st;
       }
       return exit_reason == ZX_RESTRICTED_REASON_SYSCALL ? ZX_OK : ZX_ERR_INTERNAL;
-    }();
+    };
+
+    thread_result = zx_restricted_bind_state(0, restricted_state.reset_and_get_address(), nullptr);
+    if (thread_result != ZX_OK) {
+      return;
+    }
+    thread_result = run_restricted();
     if (thread_result != ZX_OK) {
       return;
     }
@@ -282,8 +300,12 @@ TEST(RestrictedModeUnified, NormalModeCannotExecuteRestrictedRegion) {
     read_opcode = *reinterpret_cast<const volatile uint8_t*>(fn_addr);
 
     // 4. Attempting to execute the already-mapped restricted code page from normal mode must fault
-    //    due to NX on the unified PML4 entry rather than executing or livelocking.
+    //    due to NX / UXNTable on the unified top-level entry rather than executing or livelocking.
     CallRestrictedCode(fn_addr);
+
+    // 5. Re-enter restricted mode after the normal-mode fault to verify that any non-executable
+    //    translation cached under the unified ASID/PCID is not reused in restricted mode.
+    thread_result = run_restricted();
   });
   thrd_set_zx_process(prev_proc);
 
@@ -297,7 +319,7 @@ TEST(RestrictedModeUnified, NormalModeCannotExecuteRestrictedRegion) {
   });
 
   // Waits for one normal-mode instruction-fetch page fault at `fn_addr`, validates its report, and
-  // simulates `ret` (popping the pushed return address from RSP) so `test_thread` unwinds cleanly.
+  // simulates `ret` so `test_thread` unwinds cleanly.
   auto expect_nx_fault = [&](bool expect_present) {
     zx_signals_t pending = 0;
     ASSERT_OK(exception_channel.wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
@@ -314,13 +336,18 @@ TEST(RestrictedModeUnified, NormalModeCannotExecuteRestrictedRegion) {
 
     zx_thread_state_general_regs_t regs{};
     ASSERT_OK(faulting_thread.read_state(ZX_THREAD_STATE_GENERAL_REGS, &regs, sizeof(regs)));
+#ifdef __x86_64__
     EXPECT_EQ(fn_addr, regs.rip);
+#elifdef __aarch64__
+    EXPECT_EQ(fn_addr, regs.pc);
+#endif
     ASSERT_EQ(ZX_EXCP_FATAL_PAGE_FAULT, info.type);
 
     zx_exception_report_t report{};
     ASSERT_OK(faulting_thread.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT, &report, sizeof(report),
                                        nullptr, nullptr));
     EXPECT_EQ(ZX_ERR_ACCESS_DENIED, static_cast<zx_status_t>(report.context.synth_code));
+#ifdef __x86_64__
     EXPECT_EQ(fn_addr, report.context.arch.u.x86_64.cr2);
 
     constexpr uint64_t kPfexPresent = 0x1;
@@ -338,16 +365,36 @@ TEST(RestrictedModeUnified, NormalModeCannotExecuteRestrictedRegion) {
 
     regs.rip = return_rip;
     regs.rsp += sizeof(return_rip);
+#elifdef __aarch64__
+    EXPECT_EQ(fn_addr, report.context.arch.u.arm_64.far);
+
+    // Instruction Abort from a lower Exception level (EC == 0x20), with Translation fault
+    // (IFSC == 0b0001xx) when unmapped or Permission fault (IFSC == 0b0011xx, UXNTable) when
+    // mapped.
+    constexpr uint32_t kEsrEcInstructionAbortLowerEl = 0x20;
+    constexpr uint32_t kEsrIfscTypeMask = 0x3c;
+    constexpr uint32_t kEsrIfscTranslation = 0x04;
+    constexpr uint32_t kEsrIfscPermission = 0x0c;
+    const uint32_t esr = report.context.arch.u.arm_64.esr;
+    EXPECT_EQ(kEsrEcInstructionAbortLowerEl, (esr >> 26) & 0x3fu);
+    EXPECT_EQ(expect_present ? kEsrIfscPermission : kEsrIfscTranslation, esr & kEsrIfscTypeMask);
+
+    // Simulate `ret` and clear `CPSR.BTYPE` (bits 11:10) left set by `blr` so resuming at the
+    // return address in `CallRestrictedCode` will not trigger a BTI fault when BTI is enabled.
+    constexpr uint64_t kCpsrBtypeMask = 0x3ull << 10;
+    regs.pc = regs.lr;
+    regs.cpsr &= ~kCpsrBtypeMask;
+#endif
     ASSERT_OK(faulting_thread.write_state(ZX_THREAD_STATE_GENERAL_REGS, &regs, sizeof(regs)));
 
     uint32_t handled = ZX_EXCEPTION_STATE_HANDLED;
     ASSERT_OK(exception.set_property(ZX_PROP_EXCEPTION_STATE, &handled, sizeof(handled)));
   };
 
-  // Fault 0: untouched restricted code page called from normal mode (P=0, U=1, I=1).
+  // Fault 0: untouched restricted code page called from normal mode.
   ASSERT_NO_FATAL_FAILURE(expect_nx_fault(/*expect_present=*/false));
   // Fault 1: mapped & previously restricted-executed code page called from normal mode
-  // (hardware PML4 NX violation: P=1, U=1, I=1).
+  // (hardware top-level NX / UXNTable violation).
   ASSERT_NO_FATAL_FAILURE(expect_nx_fault(/*expect_present=*/true));
 
   cleanup_thread.cancel();
@@ -356,4 +403,4 @@ TEST(RestrictedModeUnified, NormalModeCannotExecuteRestrictedRegion) {
   ASSERT_OK(thread_result);
   EXPECT_EQ(std::to_integer<uint8_t>(*kRestrictedNxBlobNop), read_opcode);
 }
-#endif  // __x86_64__
+#endif  // defined(__x86_64__) || defined(__aarch64__)

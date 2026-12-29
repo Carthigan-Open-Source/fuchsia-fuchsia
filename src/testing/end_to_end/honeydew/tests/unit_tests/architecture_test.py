@@ -16,7 +16,7 @@ import unittest
 import zipfile
 import zipimport
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import honeydew
@@ -28,9 +28,11 @@ from honeydew import (
     transports,
 )
 from honeydew.affordances import affordance as affordance_module
+from honeydew.auxiliary_devices.power_switch import power_switch
+from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.fuchsia_device import fuchsia_device
 from honeydew.transports import transport as transport_module
-from honeydew.utils import properties
+from honeydew.utils import control_flows, properties
 
 # Domain ABCs that have only 1 concrete implementation in honeydew because
 # additional concrete implementations live in vendor/google (ghoneydew).
@@ -50,28 +52,64 @@ from honeydew.utils import properties
 #      `_CROSS_REPO_ABCS` below.
 _CROSS_REPO_ABCS: set[type[abc.ABC]] = set()
 
-# Honeydew library modules mapped to the exact `mobly.*` targets they may
-# import. Honeydew library code must remain test-framework agnostic:
-# - Prefer native Python `assert`, standard Python exceptions, or Honeydew
-#   errors instead of `mobly.asserts` or `mobly.signals`.
-# - Never import or pass Mobly testbed configs, controller objects, or
-#   `user_params` into Honeydew library code (keep those in `mobly_controller`
-#   or test cases).
-# - Reserve `_MOBLY_IMPORT_ALLOWLIST` strictly for unavoidable integration
-#   points (such as propagating `mobly.signals.TestSignal` in core retry
-#   helpers so test aborts/timeouts are not swallowed, or adapting a
-#   Mobly-coupled third-party snippet client like `snippet_uiautomator`).
-_MOBLY_IMPORT_ALLOWLIST = types.MappingProxyType(
+# Public transport and auxiliary device methods must take a `timeout` argument
+# (b/597669269), except these host-only methods that never wait on a device.
+_NO_TIMEOUT_METHODS = frozenset(
     {
-        "honeydew.affordances.ui_navigation.ui_navigation": frozenset(
-            {
-                "mobly.controllers.android_device",
-                "mobly.controllers.android_device_lib.adb",
-                "mobly.utils",
-            }
-        ),
-        "honeydew.utils.common": frozenset({"mobly.signals"}),
-        "honeydew.utils.control_flows": frozenset({"mobly.signals"}),
+        "channel_create",
+        "close",
+        "create_context",
+        "generate_ffx_cmd",
+        "popen",
+        "set_available",
+        "socket_create",
+    }
+)
+
+# Transport and auxiliary device methods that should take `timeout` but don't
+# yet (b/597669269). Remove an entry when its method gets `timeout`; don't add
+# new entries.
+_MISSING_TIMEOUT_ALLOWLIST = frozenset(
+    {
+        "Adb.verify_supported",
+        "Fastboot.boot_to_fuchsia_mode",
+        "Fastboot.verify_supported",
+        "FfxImpl.verify_supported",
+        "FuchsiaController.connect_device_proxy",
+        "FuchsiaController.verify_supported",
+        "PowerSwitch.power_off",
+        "PowerSwitch.power_on",
+        "PowerSwitchUsingDmc.power_off",
+        "PowerSwitchUsingDmc.power_on",
+        "PowerSwitchUsingPdu.power_off",
+        "PowerSwitchUsingPdu.power_on",
+        "PowerSwitchUsingSynaccess.power_off",
+        "PowerSwitchUsingSynaccess.power_on",
+        "Serial.send_and_recv",
+        "Serial.verify_supported",
+        "Transport.verify_supported",
+        "UsbPowerHub.power_off",
+        "UsbPowerHub.power_off_for",
+        "UsbPowerHub.power_off_on",
+        "UsbPowerHub.power_on",
+        "UsbPowerHub.set_usb_role",
+        "UsbPowerHubUsingCableBreaker.power_off",
+        "UsbPowerHubUsingCableBreaker.power_off_for",
+        "UsbPowerHubUsingCableBreaker.power_on",
+        "UsbPowerHubUsingDmc.power_off",
+        "UsbPowerHubUsingDmc.power_on",
+        "UsbPowerHubUsingDmc.set_usb_role",
+    }
+)
+
+# Number of bare `raise HoneydewTimeoutError(...)` statements left per module
+# (b/597669269). Transports, affordances and auxiliary devices raise their own
+# `<Name>TimeoutError` instead. Lower a count when you migrate a raise site;
+# don't add new entries.
+_BARE_TIMEOUT_RAISE_ALLOWLIST = types.MappingProxyType(
+    {
+        "honeydew.transports.fastboot.fastboot": 4,
+        "honeydew.transports.serial.serial": 4,
     }
 )
 
@@ -118,24 +156,53 @@ def _load_honeydew_module_sources() -> Mapping[str, str]:
     }
 
 
-def _iter_mobly_imports(source: str) -> Iterator[tuple[int, str]]:
+def _count_bare_timeout_raises(source: str) -> int:
+    count = 0
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "mobly" or alias.name.startswith("mobly."):
-                    yield (node.lineno, alias.name)
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.level == 0
-            and node.module is not None
-            and (node.module == "mobly" or node.module.startswith("mobly."))
+        if not isinstance(node, ast.Raise) or node.exc is None:
+            continue
+        exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+        if (
+            isinstance(exc, ast.Attribute)
+            and exc.attr == "HoneydewTimeoutError"
+        ) or (isinstance(exc, ast.Name) and exc.id == "HoneydewTimeoutError"):
+            count += 1
+    return count
+
+
+def _find_step_timeouts_without_domain_error(source: str) -> Sequence[int]:
+    """Returns lines of `step_timeout()` calls that may raise a bare timeout.
+
+    That is, calls without an `exception_type` keyword, or with
+    `exception_type=HoneydewTimeoutError`.
+    """
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else None
+        if isinstance(func, ast.Name):
+            name = func.id
+        if name != "step_timeout":
+            continue
+        exception_type = next(
+            (kw.value for kw in node.keywords if kw.arg == "exception_type"),
+            None,
+        )
+        if (
+            exception_type is None
+            or (
+                isinstance(exception_type, ast.Attribute)
+                and exception_type.attr == "HoneydewTimeoutError"
+            )
+            or (
+                isinstance(exception_type, ast.Name)
+                and exception_type.id == "HoneydewTimeoutError"
+            )
         ):
-            for alias in node.names:
-                yield (node.lineno, f"{node.module}.{alias.name}")
-
-
-def _find_mobly_imports(source: str) -> Sequence[tuple[int, str]]:
-    return tuple(sorted(_iter_mobly_imports(source)))
+            lines.append(node.lineno)
+    return sorted(lines)
 
 
 class ArchitectureTests(unittest.TestCase):
@@ -574,10 +641,35 @@ class ArchitectureTests(unittest.TestCase):
             f"{missing_from_walk}.",
         )
 
-    def test_timeout_errors_are_honeydew_timeout_errors(self) -> None:
-        """Verifies Honeydew exceptions don't inherit OSError and timeout errors inherit HoneydewTimeoutError."""
+    def test_honeydew_exception_base_invariants(self) -> None:
+        """Verifies global Honeydew exception hierarchy and forbidden bases."""
+        # Shared category and cross-cutting bases in honeydew/errors.py.
+        self.assertTrue(issubclass(errors.TransportError, errors.HoneydewError))
+        self.assertTrue(
+            issubclass(errors.TransportConnectionError, errors.TransportError)
+        )
+        self.assertTrue(
+            issubclass(errors.AffordanceError, errors.HoneydewError)
+        )
+        self.assertTrue(
+            issubclass(errors.AuxiliaryDeviceError, errors.HoneydewError)
+        )
+        self.assertTrue(
+            issubclass(errors.HoneydewTimeoutError, errors.HoneydewError)
+        )
+
+        # Internal control-flow markers are the only public Honeydew exceptions
+        # permitted outside HoneydewError.
+        control_flow_markers = frozenset(
+            {
+                control_flows.RetriableError,
+                control_flows.RetryAbortingError,
+            }
+        )
+
         # Check every exception class, not only HoneydewError subclasses, so a
-        # new error that inherits the built-in TimeoutError directly is caught.
+        # new error that inherits Exception or built-in TimeoutError directly
+        # is caught.
         error_classes: set[type[BaseException]] = set()
         for _, module_name, _ in pkgutil.walk_packages(
             honeydew.__path__, "honeydew."
@@ -596,148 +688,370 @@ class ArchitectureTests(unittest.TestCase):
         for cls in sorted(error_classes, key=lambda c: c.__qualname__):
             name = f"{cls.__module__}.{cls.__qualname__}"
             with self.subTest(error=name):
-                # The built-in `TimeoutError` (and `ConnectionError`) are
-                # `OSError` subclasses, so an `except OSError:` block around a
-                # Honeydew call would catch and could swallow these errors.
+                # Built-in `TimeoutError` and `ConnectionError` are `OSError`
+                # subclasses, so an `except OSError:` block around a Honeydew
+                # call would catch and could swallow these errors.
                 self.assertFalse(
                     issubclass(cls, OSError),
                     f"'{name}' must not inherit from OSError (e.g. via the "
-                    "built-in TimeoutError).",
+                    "built-in TimeoutError or ConnectionError).",
                 )
+                # `HostCmdError` is reserved for `host_shell.run()` and must be
+                # translated into a domain error rather than subclassed.
+                if cls is not errors.HostCmdError:
+                    self.assertFalse(
+                        issubclass(cls, errors.HostCmdError),
+                        f"'{name}' must not inherit from HostCmdError; catch "
+                        "HostCmdError from host_shell.run() and raise a domain "
+                        "error with `from err` instead.",
+                    )
                 if cls.__name__.endswith("TimeoutError"):
                     self.assertTrue(
                         issubclass(cls, errors.HoneydewTimeoutError),
                         f"'{name}' must inherit from HoneydewTimeoutError.",
                     )
-
-    def test_transport_errors_inherit_transport_base(self) -> None:
-        """Verifies each transport's exceptions inherit one per-transport TransportError base."""
-        errors_by_transport: dict[str, set[type[BaseException]]] = defaultdict(
-            set
-        )
-        for _, module_name, _ in pkgutil.walk_packages(
-            transports.__path__, "honeydew.transports."
-        ):
-            parts = module_name.split(".")
-            if len(parts) < 4 or "tests" in parts or "fidl_servers" in parts:
-                continue
-            module = importlib.import_module(module_name)
-            for _, obj in inspect.getmembers(module, inspect.isclass):
-                if obj.__module__ == module_name and issubclass(
-                    obj, BaseException
+                if (
+                    not cls.__name__.startswith("_")
+                    and cls not in control_flow_markers
                 ):
-                    errors_by_transport[parts[2]].add(obj)
-        self.assertIn("adb", errors_by_transport)
-
-        for transport_name, error_classes in sorted(
-            errors_by_transport.items()
-        ):
-            with self.subTest(transport=transport_name):
-                # The base is the transport's only error with no other error of
-                # the same transport among its ancestors.
-                bases = [
-                    cls
-                    for cls in error_classes
-                    if not any(
-                        other is not cls and issubclass(cls, other)
-                        for other in error_classes
+                    self.assertTrue(
+                        issubclass(cls, errors.HoneydewError),
+                        f"'{name}' must inherit from HoneydewError.",
                     )
-                ]
-                names = sorted(cls.__qualname__ for cls in bases)
-                self.assertEqual(
-                    len(bases),
-                    1,
-                    f"Transport '{transport_name}' must define exactly one base "
-                    f"error that all its errors inherit; found roots {names}.",
-                )
-                self.assertTrue(
-                    issubclass(bases[0], errors.TransportError),
-                    f"'{bases[0].__qualname__}' (base error of transport "
-                    f"'{transport_name}') must inherit from TransportError.",
-                )
 
-    def test_no_mobly_imports(self) -> None:
-        """Verifies Honeydew library modules do not import mobly directly."""
-        module_sources = _load_honeydew_module_sources()
-        self.assertTrue(module_sources, "No Honeydew module sources found.")
-        imports_by_module = {
-            module_name: _find_mobly_imports(source)
-            for module_name, source in sorted(module_sources.items())
-        }
-        violations = tuple(
-            (module_name, lineno, target)
-            for module_name, imports in imports_by_module.items()
-            for lineno, target in imports
-            if target
-            not in _MOBLY_IMPORT_ALLOWLIST.get(module_name, frozenset())
-        )
-        self.assertSequenceEqual(
-            violations,
-            (),
-            "Honeydew library modules must not depend on mobly: "
-            f"{violations}. Use native Python `assert`, standard Python "
-            "exceptions, or Honeydew errors instead. If a mobly import is "
-            "genuinely unavoidable (see the criteria on "
-            "`_MOBLY_IMPORT_ALLOWLIST`), add the `(module, target)` entry to "
-            "`_MOBLY_IMPORT_ALLOWLIST` in "
-            "src/testing/end_to_end/honeydew/tests/unit_tests/architecture_test.py.",
-        )
-
-        stale_allowlist = tuple(
-            sorted(
-                (module_name, target)
-                for module_name, allowed_targets in _MOBLY_IMPORT_ALLOWLIST.items()
-                for target in (
-                    allowed_targets
-                    - {
-                        imported_target
-                        for _, imported_target in imports_by_module.get(
-                            module_name, ()
-                        )
-                    }
-                )
-            )
-        )
-        self.assertSequenceEqual(
-            stale_allowlist,
-            (),
-            "Entries in _MOBLY_IMPORT_ALLOWLIST are no longer imported and "
-            f"should be removed: {stale_allowlist}.",
-        )
-
-    def test_find_mobly_imports(self) -> None:
-        """Verifies _find_mobly_imports extracts mobly targets and ignores literals."""
-        sample = textwrap.dedent(
-            '''\
-            r"""
-            import mobly
-            """
-            # from mobly import signals
-            EXAMPLE = """
-            from mobly import signals
-            """
-            import mobly_utils
-            from . import mobly
-            from .mobly import signals
-            import mobly
-            import os, mobly.utils as mobly_utils
-            from mobly.controllers import android_device as mobly_android_device
-
-
-            def connect() -> None:
-                from mobly import signals, asserts
-            '''
-        )
-        self.assertSequenceEqual(
-            _find_mobly_imports(sample),
+    def test_domain_exceptions_follow_guidelines(self) -> None:
+        """Verifies transport, affordance, and auxiliary device exception layout and hierarchy."""
+        categories = (
             (
-                (11, "mobly"),
-                (12, "mobly.utils"),
-                (13, "mobly.controllers.android_device"),
-                (17, "mobly.asserts"),
-                (17, "mobly.signals"),
+                "transport",
+                transports,
+                "honeydew.transports.",
+                errors.TransportError,
+            ),
+            (
+                "affordance",
+                affordances,
+                "honeydew.affordances.",
+                errors.AffordanceError,
+            ),
+            (
+                "auxiliary device",
+                auxiliary_devices,
+                "honeydew.auxiliary_devices.",
+                errors.AuxiliaryDeviceError,
             ),
         )
+        for category_label, pkg, prefix, category_base in categories:
+            errors_by_domain: dict[str, set[type[BaseException]]] = defaultdict(
+                set
+            )
+            impl_suffixes_by_domain: dict[str, set[str]] = defaultdict(set)
+            transport_has_check_connection: dict[str, bool] = defaultdict(bool)
+
+            for _, module_name, _ in pkgutil.walk_packages(
+                pkg.__path__, prefix
+            ):
+                parts = module_name.split(".")
+                if "tests" in parts or "fidl_servers" in parts:
+                    continue
+                module = importlib.import_module(module_name)
+                for _, obj in inspect.getmembers(module, inspect.isclass):
+                    if obj.__module__ != module_name:
+                        continue
+                    if (
+                        category_label == "transport"
+                        and len(parts) >= 4
+                        and issubclass(obj, transport_module.Transport)
+                        and obj is not transport_module.Transport
+                        and hasattr(obj, "check_connection")
+                    ):
+                        transport_has_check_connection[
+                            f"honeydew.transports.{parts[2]}"
+                        ] = True
+                    if not issubclass(obj, BaseException):
+                        if (
+                            not inspect.isabstract(obj)
+                            and not obj.__name__.startswith("_")
+                            and "Using" in obj.__name__
+                        ):
+                            impl_suffix = obj.__name__.split("Using", 1)[1]
+                            if impl_suffix:
+                                impl_suffixes_by_domain[
+                                    module_name.rsplit(".", 1)[0]
+                                ].add(impl_suffix)
+                        continue
+                    if obj.__name__.startswith("_"):
+                        # Private internal helper exceptions belong in their
+                        # implementation module (never in public `errors.py`)
+                        # and must still inherit `HoneydewError` or an internal
+                        # control-flow marker.
+                        self.assertFalse(
+                            module_name.endswith(".errors"),
+                            f"Private internal {category_label} exception "
+                            f"'{module_name}.{obj.__qualname__}' must be "
+                            "defined in its implementation module, not in "
+                            "public 'errors.py'.",
+                        )
+                        self.assertTrue(
+                            issubclass(
+                                obj,
+                                (
+                                    errors.HoneydewError,
+                                    control_flows.RetriableError,
+                                    control_flows.RetryAbortingError,
+                                ),
+                            ),
+                            f"Private internal {category_label} exception "
+                            f"'{module_name}.{obj.__qualname__}' must inherit "
+                            "from HoneydewError (or RetriableError / "
+                            "RetryAbortingError).",
+                        )
+                        continue
+
+                    # Public domain exceptions must live in `<domain>/errors.py`
+                    # (never inside implementation/config files or `utils/errors.py`).
+                    self.assertTrue(
+                        module_name.endswith(".errors")
+                        and not module_name.endswith(".utils.errors"),
+                        f"Public {category_label} exception "
+                        f"'{module_name}.{obj.__qualname__}' must be defined in "
+                        "'<domain>/errors.py' (not inside implementation, config, "
+                        "or 'utils/errors.py' modules).",
+                    )
+                    domain_pkg = module_name.rsplit(".", 1)[0]
+                    errors_by_domain[domain_pkg].add(obj)
+
+            self.assertTrue(
+                errors_by_domain,
+                f"Expected at least one {category_label} errors.py module.",
+            )
+
+            for domain_pkg, error_classes in sorted(errors_by_domain.items()):
+                with self.subTest(category=category_label, domain=domain_pkg):
+                    # The base is the domain's only error with no other error of
+                    # the same domain among its ancestors.
+                    bases = [
+                        cls
+                        for cls in error_classes
+                        if not any(
+                            other is not cls and issubclass(cls, other)
+                            for other in error_classes
+                        )
+                    ]
+                    names = sorted(cls.__qualname__ for cls in bases)
+                    self.assertEqual(
+                        len(bases),
+                        1,
+                        f"{category_label.capitalize()} '{domain_pkg}' must "
+                        "define exactly one base error that all its errors "
+                        f"inherit; found roots {names}.",
+                    )
+                    base_cls = bases[0]
+                    self.assertEqual(
+                        base_cls.__bases__,
+                        (category_base,),
+                        f"Base error '{base_cls.__qualname__}' of "
+                        f"{category_label} '{domain_pkg}' must inherit only "
+                        f"from {category_base.__qualname__}; got "
+                        f"{[b.__qualname__ for b in base_cls.__bases__]}.",
+                    )
+                    self.assertTrue(
+                        base_cls.__name__.endswith("Error")
+                        and not base_cls.__name__.startswith("Honeydew")
+                        and not base_cls.__name__.endswith("AffordanceError"),
+                        f"Base error '{base_cls.__qualname__}' of "
+                        f"{category_label} '{domain_pkg}' must be named "
+                        "'<Name>Error' without 'Honeydew' or 'Affordance' "
+                        "affixes.",
+                    )
+
+                    base_prefix = base_cls.__name__.removesuffix("Error")
+                    forbidden_impl_names = {
+                        f"{base_prefix}{suffix}Error"
+                        for suffix in impl_suffixes_by_domain[domain_pkg]
+                    }
+                    for cls in error_classes:
+                        self.assertNotIn(
+                            cls.__name__,
+                            forbidden_impl_names,
+                            f"'{cls.__module__}.{cls.__qualname__}' is a "
+                            "per-implementation exception class; raise "
+                            f"'{base_cls.__name__}' directly (with backend "
+                            "details in the message) instead of defining "
+                            "per-implementation subclasses.",
+                        )
+
+                    if category_label == "transport":
+                        conn_errors = [
+                            cls
+                            for cls in error_classes
+                            if cls.__name__.endswith("ConnectionError")
+                        ]
+                        for conn_cls in conn_errors:
+                            self.assertTrue(
+                                issubclass(
+                                    conn_cls, errors.TransportConnectionError
+                                ),
+                                f"'{conn_cls.__qualname__}' must inherit from "
+                                "TransportConnectionError.",
+                            )
+                        has_check_conn = transport_has_check_connection[
+                            domain_pkg
+                        ]
+                        if has_check_conn:
+                            self.assertTrue(
+                                conn_errors,
+                                f"Transport '{domain_pkg}' implements "
+                                "check_connection() and must define a "
+                                "<Transport>ConnectionError inheriting from "
+                                f"(TransportConnectionError, {base_cls.__name__}).",
+                            )
+                        else:
+                            self.assertFalse(
+                                conn_errors,
+                                f"Transport '{domain_pkg}' does not implement "
+                                "check_connection() and must not define unused "
+                                f"connection error(s): {[c.__name__ for c in conn_errors]}.",
+                            )
+
+    def test_host_target_methods_take_timeout(self) -> None:
+        """Verifies public transport and auxiliary device methods take a `timeout` argument."""
+        scoped_bases = (
+            transport_module.Transport,
+            power_switch.PowerSwitch,
+            usb_power_hub.UsbPowerHub,
+        )
+        methods: set[str] = set()
+        missing: set[str] = set()
+        for pkg, prefix in (
+            (auxiliary_devices, "honeydew.auxiliary_devices."),
+            (transports, "honeydew.transports."),
+        ):
+            for _, module_name, _ in pkgutil.walk_packages(
+                pkg.__path__, prefix
+            ):
+                parts = module_name.split(".")
+                if "tests" in parts or "fidl_servers" in parts:
+                    continue
+                module = importlib.import_module(module_name)
+                for _, cls in inspect.getmembers(module, inspect.isclass):
+                    if cls.__module__ != module_name or not issubclass(
+                        cls, scoped_bases
+                    ):
+                        continue
+                    for name, attr in vars(cls).items():
+                        # Properties and static/class methods aren't plain
+                        # functions in the class dict, so they're skipped.
+                        if (
+                            name.startswith("_")
+                            or name in _NO_TIMEOUT_METHODS
+                            or not inspect.isfunction(attr)
+                        ):
+                            continue
+                        qualname = f"{cls.__qualname__}.{name}"
+                        methods.add(qualname)
+                        if "timeout" not in inspect.signature(attr).parameters:
+                            missing.add(qualname)
+        self.assertIn("Adb.run", methods)
+
+        violations = sorted(missing - _MISSING_TIMEOUT_ALLOWLIST)
+        self.assertSequenceEqual(
+            violations,
+            [],
+            "Public transport and auxiliary device methods must take a "
+            f"`timeout` argument (b/597669269): {violations}. Host-only "
+            "methods that never wait on a device go in _NO_TIMEOUT_METHODS.",
+        )
+        stale_allowlist = sorted(_MISSING_TIMEOUT_ALLOWLIST - missing)
+        self.assertSequenceEqual(
+            stale_allowlist,
+            [],
+            f"These methods take `timeout` now (or were removed): "
+            f"{stale_allowlist}. Remove them from _MISSING_TIMEOUT_ALLOWLIST.",
+        )
+
+    def test_no_bare_honeydew_timeout_error(self) -> None:
+        """Verifies transports, affordances and auxiliary devices raise their own timeout errors."""
+        module_sources = _load_honeydew_module_sources()
+        counts = {
+            module_name: count
+            for module_name, source in module_sources.items()
+            if module_name.startswith(
+                (
+                    "honeydew.affordances.",
+                    "honeydew.auxiliary_devices.",
+                    "honeydew.transports.",
+                )
+            )
+            and (count := _count_bare_timeout_raises(source))
+        }
+        self.assertDictEqual(
+            counts,
+            dict(_BARE_TIMEOUT_RAISE_ALLOWLIST),
+            "Transports, affordances and auxiliary devices must raise their "
+            "own `<Name>TimeoutError` (a HoneydewTimeoutError subclass), not "
+            "a bare HoneydewTimeoutError (b/597669269). If you removed raise "
+            "sites, lower the count in _BARE_TIMEOUT_RAISE_ALLOWLIST.",
+        )
+
+    def test_step_timeout_passes_domain_error(self) -> None:
+        """Verifies transports, affordances and auxiliary devices pass their own timeout error to step_timeout()."""
+        module_sources = _load_honeydew_module_sources()
+        violations = {
+            module_name: lines
+            for module_name, source in sorted(module_sources.items())
+            if module_name.startswith(
+                (
+                    "honeydew.affordances.",
+                    "honeydew.auxiliary_devices.",
+                    "honeydew.transports.",
+                )
+            )
+            and (lines := _find_step_timeouts_without_domain_error(source))
+        }
+        self.assertDictEqual(
+            violations,
+            {},
+            "Transports, affordances and auxiliary devices must pass their "
+            "own `<Name>TimeoutError` (or `<Transport>ConnectionError` inside "
+            "`check_connection()`) as `step_timeout(..., exception_type=...)` "
+            "so a bare HoneydewTimeoutError never escapes them "
+            f"(b/597669269). Calls by module and line: {violations}.",
+        )
+
+    def test_find_step_timeouts_without_domain_error(self) -> None:
+        """Verifies _find_step_timeouts_without_domain_error flags only bare step_timeout() calls."""
+        sample = textwrap.dedent(
+            """\
+            step_timeout(deadline)
+            deadline_lib.step_timeout(deadline, 5)
+            step_timeout(deadline, exception_type=errors.HoneydewTimeoutError)
+            step_timeout(deadline, exception_type=HoneydewTimeoutError)
+            step_timeout(deadline, exception_type=adb_errors.AdbTimeoutError)
+            step_timeout(deadline, 5, exception_type=FfxTimeoutError)
+            other_timeout(deadline)
+            """
+        )
+        self.assertSequenceEqual(
+            _find_step_timeouts_without_domain_error(sample), [1, 2, 3, 4]
+        )
+
+    def test_count_bare_timeout_raises(self) -> None:
+        """Verifies _count_bare_timeout_raises finds bare raises only."""
+        sample = textwrap.dedent(
+            """\
+            try:
+                pass
+            except errors.HoneydewTimeoutError:
+                raise
+            raise errors.HoneydewTimeoutError("a")
+            raise HoneydewTimeoutError("b") from err
+            raise errors.HoneydewTimeoutError
+            raise fastboot_errors.FastbootTimeoutError("c")
+            error_type = errors.HoneydewTimeoutError
+            """
+        )
+        self.assertEqual(_count_bare_timeout_raises(sample), 3)
 
 
 if __name__ == "__main__":

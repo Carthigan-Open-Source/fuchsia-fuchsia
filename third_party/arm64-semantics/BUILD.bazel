@@ -330,8 +330,7 @@ filegroup(
 )
 
 # Linux-free trusted AArch64 ISA and byte-codec Lean 4 module subset consumed
-# by `//sdk/vx/tcb`. Tagged manual while `//build/prebuilt/third_party/lean` is gated
-# behind the optional `formal_verification` Jiri attribute.
+# by `//sdk/vx/tcb`.
 
 lean_library(
     name = "arm64_trusted_pure_bytes",
@@ -339,7 +338,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//build/vx/tests:__pkg__",
@@ -353,7 +351,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -363,7 +360,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":arm64_trusted_isa_syntax"],
 )
@@ -374,7 +370,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":arm64_trusted_isa_syntax"],
 )
@@ -385,7 +380,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":arm64_trusted_isa_memory",
@@ -399,7 +393,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":arm64_trusted_isa_state"],
 )
@@ -410,7 +403,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":arm64_trusted_isa_float",
@@ -426,7 +418,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":arm64_trusted_isa_decode",
@@ -443,9 +434,9 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//sdk/vx/tcb:__subpackages__"],
+    # Keep arch-neutral TCB packages from depending on AArch64 ISA/DSL types.
+    visibility = ["//sdk/vx/tcb/machine/arm64:__pkg__"],
     deps = [
         ":arm64_trusted_isa_decode",
         ":arm64_trusted_isa_eval",
@@ -463,7 +454,6 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":arm64_trusted_isa_memory",
@@ -478,9 +468,9 @@ lean_library(
     is_module = True,
     role = "trusted",
     strip_import_prefix = "src",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//sdk/vx/tcb:__subpackages__"],
+    # Keep arch-neutral TCB packages from depending on AArch64 ISA/DSL types.
+    visibility = ["//sdk/vx/tcb/machine/arm64:__pkg__"],
     deps = [
         ":arm64_trusted_isa",
         ":specs_dsl_seplogic",

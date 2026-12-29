@@ -98,19 +98,18 @@ impl ConnectRequest {
 /// libraries.
 ///
 /// `TestProfileServer` wraps the server-side [`bredr::ProfileRequestStream`] along with the
-/// client-side proxies (`SearchResultsProxy`, `ConnectionReceiver2Proxy`) and responder
-/// (`ProfileAdvertiseResponder`) registered by the component under test. Use it in unit tests for
-/// components that interact with `bredr.Profile` (directly via [`bredr::ProfileProxy`] or through
-/// [`ProfileClient`]) to drive service discovery, incoming connections, and outbound connection
-/// requests without manual FIDL request stream matching.
+/// client-side proxies (`SearchResultsProxy`, `ConnectionReceiver2Proxy`) registered by the
+/// component under test. Use it in unit tests for components that interact with `bredr.Profile`
+/// (directly via [`bredr::ProfileProxy`] or through [`ProfileClient`]) to drive service
+/// discovery, incoming connections, and outbound connection requests without manual FIDL request
+/// stream matching.
 ///
 /// For components that require custom multi-peer or stateful `bredr.Profile` routing beyond single
 /// request/response assertions, use a dedicated mock server or inspect the underlying stream
 /// directly via `TestProfileServer`'s [`Stream`] implementation.
 ///
 /// Keep the `TestProfileServer` instance alive for as long as the profile connection or
-/// advertisement should remain active; dropping it completes any pending `Advertise` responder and
-/// closes the request stream.
+/// advertisement should remain active; dropping it closes the proxies and request stream.
 ///
 /// # Examples
 ///
@@ -139,22 +138,15 @@ impl ConnectRequest {
 /// // Drop `server` to terminate the advertisement and close `Profile`.
 /// drop(server);
 /// ```
-// TODO(b/333456020): Clean up `advertise_responder`
 pub struct TestProfileServer {
     profile_request_stream: bredr::ProfileRequestStream,
     search_results_proxy: Option<bredr::SearchResultsProxy>,
     connection_receiver_proxy: Option<bredr::ConnectionReceiver2Proxy>,
-    advertise_responder: Option<bredr::ProfileAdvertiseResponder>,
 }
 
 impl From<bredr::ProfileRequestStream> for TestProfileServer {
     fn from(profile_request_stream: bredr::ProfileRequestStream) -> Self {
-        Self {
-            profile_request_stream,
-            search_results_proxy: None,
-            connection_receiver_proxy: None,
-            advertise_responder: None,
-        }
+        Self { profile_request_stream, search_results_proxy: None, connection_receiver_proxy: None }
     }
 }
 
@@ -261,9 +253,10 @@ impl TestProfileServer {
             Some(Ok(bredr::ProfileRequest::Advertise { payload, responder, .. })) => {
                 self.connection_receiver_proxy =
                     Some(payload.connection_receiver.unwrap().into_proxy());
-                if let Some(_old_responder) = self.advertise_responder.replace(responder) {
-                    panic!("Got new advertise request before old request is complete.");
-                }
+                let _ = responder.send(Ok(&bredr::ProfileAdvertiseResponse {
+                    services: payload.services.clone(),
+                    ..Default::default()
+                }));
             }
             _ => panic!(
                 "unexpected result on profile request stream while waiting for advertisement: {request:?}"
@@ -362,16 +355,5 @@ impl Stream for TestProfileServer {
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let pinned_stream = Pin::new(&mut self.profile_request_stream);
         pinned_stream.poll_next(context)
-    }
-}
-
-impl Drop for TestProfileServer {
-    fn drop(&mut self) {
-        // TODO(b/333456020): Clean-up to not store responder.
-        if let Some(responder) = self.advertise_responder.take() {
-            responder
-                .send(Ok(&bredr::ProfileAdvertiseResponse::default()))
-                .expect("Drop responder");
-        }
     }
 }

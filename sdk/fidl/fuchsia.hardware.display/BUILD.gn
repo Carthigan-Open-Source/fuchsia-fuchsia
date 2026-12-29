@@ -35,6 +35,7 @@ fidl("fuchsia.hardware.display") {
     "coordinator.fidl",
     "display.fidl",
     "event.fidl",
+    "fence.fidl",
     "image.fidl",
     "layer.fidl",
     "overview.fidl",

@@ -145,6 +145,9 @@ void RemoteFileConnection::WriteAt(WriteAtRequestView request, WriteAtCompleter:
 zx_status_t RemoteFileConnection::SeekInternal(fuchsia_io::wire::SeekOrigin origin,
                                                int64_t requested_offset) {
   FS_PRETTY_TRACE_DEBUG("[FileSeek] rights: ", rights());
+  if (!(rights() & (fuchsia_io::Rights::kReadBytes | fuchsia_io::Rights::kWriteBytes))) {
+    return ZX_ERR_BAD_HANDLE;
+  }
   zx::result attr = vnode()->GetAttributes();
   if (!attr.is_ok()) {
     return ZX_ERR_STOP;

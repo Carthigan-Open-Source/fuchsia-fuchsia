@@ -7,11 +7,11 @@ import fidl_fuchsia_hardware_power_battery as f_battery
 from honeydew import errors
 
 
-class HoneydewBatteryError(errors.HoneydewError):
+class BatteryError(errors.AffordanceError):
     """Base error raised by Battery affordance."""
 
 
-class BatteryRequestError(HoneydewBatteryError):
+class BatteryRequestError(BatteryError):
     """Raised when the battery service or driver returns an error code."""
 
     def __init__(self, method: str, error: f_battery.Error | int) -> None:
@@ -27,17 +27,17 @@ class BatteryRequestError(HoneydewBatteryError):
         self.error = resolved_error
 
 
-class BatteryDeviceNotFoundError(HoneydewBatteryError):
+class BatteryDeviceNotFoundError(BatteryError):
     """Raised when the battery hardware node is not found on the device."""
 
 
-class BatteryDrainError(HoneydewBatteryError):
+class BatteryDrainError(BatteryError):
     """Raised when draining the battery fails."""
 
 
-class BatteryChargeError(HoneydewBatteryError):
+class BatteryChargeError(BatteryError):
     """Raised when charging the battery fails."""
 
 
-class BatteryTemperatureError(HoneydewBatteryError):
+class BatteryTemperatureError(BatteryError):
     """Raised when waiting for battery temperature fails."""

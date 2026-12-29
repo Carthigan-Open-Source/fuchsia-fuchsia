@@ -42,6 +42,7 @@
         },
         {
             protocol: [
+                "fuchsia.debugger.internal.ZxdumpCollector",
                 "fuchsia.diagnostics.persistence.PreviousBootDataProvider",
                 "fuchsia.feedback.DeviceIdProvider",
                 "fuchsia.intl.PropertyProvider",

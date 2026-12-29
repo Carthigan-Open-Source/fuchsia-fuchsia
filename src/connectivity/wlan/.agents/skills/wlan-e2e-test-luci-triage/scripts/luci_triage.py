@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List
+from typing import Any
 
 FAILED_STATUSES = ("FAIL", "CRASH", "ABORT")
 
@@ -32,7 +32,7 @@ def check_prerequisites() -> None:
         sys.exit(1)
 
 
-def run_cmd(cmd: List[str], input_data: str = None) -> str:
+def run_cmd(cmd: list[str], input_data: str = None) -> str:
     try:
         res = subprocess.run(
             cmd, input=input_data, capture_output=True, text=True, check=True
@@ -43,7 +43,7 @@ def run_cmd(cmd: List[str], input_data: str = None) -> str:
         return ""
 
 
-def fetch_builds(builder: str, bucket: str, cutoff_date: str) -> List[str]:
+def fetch_builds(builder: str, bucket: str, cutoff_date: str) -> list[str]:
     """Fetches relevant build IDs for a specific builder since the cutoff date, including SUCCESS to catch flaky runs."""
     print(f"Fetching builds for {builder} in {bucket} since {cutoff_date}...")
     relevant_builds = []
@@ -92,8 +92,8 @@ def fetch_builds(builder: str, bucket: str, cutoff_date: str) -> List[str]:
 
 
 def fetch_results_with_bot_ids(
-    build_ids: List[str], test_pattern: str
-) -> List[Dict[str, Any]]:
+    build_ids: list[str], test_pattern: str
+) -> list[dict[str, Any]]:
     """Queries ResultDB to fetch specific test results along with their swarming bot IDs."""
     print(
         f"Querying ResultDB for {test_pattern} results in {len(build_ids)} builds..."
@@ -138,7 +138,7 @@ def fetch_results_with_bot_ids(
     return all_results
 
 
-def filter_leaf_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def filter_leaf_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drops skipped runs and suite wrappers that have sub-test results."""
     # ResultDB `name` has the form:
     #   "invocations/u-swarming-.../tests/<encoded_test_id>/results/<id>"

@@ -19,8 +19,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Convert shared source file paths for GN targets.
-# @bazel2gn:transformer=file_paths
 _LIB_SRCS = [
     "src/artifact.rs",
     "src/constants.rs",
@@ -35,8 +33,6 @@ _LIB_SRCS = [
     "src/writer.rs",
 ]
 
-# Translate shared Bazel dependency labels to GN labels.
-# @bazel2gn:transformer=deps
 _LIB_DEPS = [
     "//sdk/rust/zx-status",
     "//src/lib/diagnostics/data",
@@ -153,8 +149,6 @@ rustc_test(
     ],
 )
 
-# Shard includes are only used by Bazel's sandboxed cmc action.
-# @bazel2gn:skip
 _UNITTEST_INCLUDES = [
     "//sdk/lib/inspect:client.shard",
     "//sdk/lib/syslog:client.shard",

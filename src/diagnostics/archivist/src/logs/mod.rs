@@ -6,6 +6,7 @@ pub mod container;
 pub mod debuglog;
 pub mod error;
 pub mod listener;
+pub mod persist;
 pub mod repository;
 pub mod serial;
 pub mod servers;

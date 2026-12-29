@@ -282,7 +282,7 @@ impl Drop for ScopedThreadExceptionContext {
 ///
 /// * `current_get()` must point to a valid, initialized running user [`Thread`]
 ///   (`!user_thread().is_null()`).
-/// * `context` must be a valid, initialized `arch_exception_context_t` for the current thread.
+/// * `context` must be a valid, initialized `ArchExceptionContext` for the current thread.
 /// * If `context.frame` is non-null, it must point to a valid, initialized, writable `iframe_t`
 ///   that outlives this call with no conflicting Rust references while installed.
 /// * Neither the current thread's lock nor an active `ChainLockTransaction` may be held on the
@@ -560,9 +560,9 @@ pub fn sleep_interruptible(deadline: InstantMono) -> Result<(), Status> {
 }
 
 /// Handles a virtual memory fault in the address space that contains `va`. If there is no aspace
-/// that contains `va`, or we don't have access to it, `Status::NOT_FOUND` is returned. On x86-64,
-/// a normal-mode `fault::flag::INSTRUCTION` fault targeting the process's restricted address space
-/// returns `Status::ACCESS_DENIED`.
+/// that contains `va`, or we don't have access to it, `Status::NOT_FOUND` is returned. On x86-64
+/// and AArch64, a normal-mode `fault::flag::INSTRUCTION` fault (without `fault::flag::ACCESS`)
+/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
@@ -574,7 +574,7 @@ pub fn sleep_interruptible(deadline: InstantMono) -> Result<(), Status> {
 #[inline]
 unsafe fn current_fault(
     va: usize,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] flags: u32,
+    flags: u32,
     resolve_fault: impl FnOnce(&VmAspace) -> Result<(), Status>,
 ) -> Result<(), Status> {
     if crate::arch_rs::vm::is_kernel_address(va) {
@@ -603,7 +603,7 @@ unsafe fn current_fault(
     // SAFETY: `t` is the running current thread on this CPU, and only the current thread mutates
     // its own `restricted_state` and `in_restricted` flag.
     let containing_aspace: &VmAspace = if user_thread.is_null() || unsafe { in_restricted(t) } {
-        let aspace = t_ref.aspace.load(Ordering::Relaxed).cast::<VmAspace>().cast_const();
+        let aspace = t_ref.aspace.load(Ordering::Relaxed).cast_const();
         debug_assert!(!aspace.is_null(), "fault on pure kernel thread with no aspace");
         // SAFETY: By caller's `# Safety` contract (and rules #1 and #3 on
         // `Thread::get_aspace_ref`), `aspace` is non-null and kept alive by the thread's process
@@ -616,12 +616,17 @@ unsafe fn current_fault(
         let user_thread = unsafe { &*user_thread };
         let proc = user_thread.process();
         let aspace = proc.aspace_at(va);
-        // On x86-64, unified page tables mark mirrored restricted-half PML4 entries NX so normal
-        // mode cannot execute code in restricted memory. Reject normal-mode instruction fetches
-        // targeting the restricted aspace here so they fail with `Status::ACCESS_DENIED` instead
-        // of being resolved against an executable restricted mapping and livelocking in `#PF`.
-        #[cfg(target_arch = "x86_64")]
-        if (flags & crate::vm::fault::flag::INSTRUCTION) != 0
+        // On x86-64 and AArch64, unified page tables mark mirrored restricted-region top-level
+        // entries non-executable (`NX` on x86-64 PML4Es, `UXNTable` on AArch64 L0 descriptors) so
+        // normal mode cannot execute code in restricted memory. Reject normal-mode instruction
+        // fetches targeting the restricted aspace here so they fail with `Status::ACCESS_DENIED`
+        // instead of being resolved against an executable restricted mapping and livelocking.
+        // Access-flag faults (`ACCESS`) are excluded so AArch64 can first restore the leaf AF bit
+        // (which hardware checks before `UXNTable`) and re-trap with a permission fault instead
+        // of leaking an internal access-flag fault code to userspace.
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            && (flags & (crate::vm::fault::flag::INSTRUCTION | crate::vm::fault::flag::ACCESS))
+                == crate::vm::fault::flag::INSTRUCTION
             && proc.restricted_aspace().is_some_and(|r| core::ptr::eq(r, aspace))
         {
             core::hint::cold_path();
@@ -637,8 +642,9 @@ unsafe fn current_fault(
 /// Handles a page fault on the address space containing `va` for the current thread.
 ///
 /// If there is no address space that contains `va`, or we don't have access to it,
-/// `Status::NOT_FOUND` is returned. On x86-64, a normal-mode `fault::flag::INSTRUCTION` fault
-/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
+/// `Status::NOT_FOUND` is returned. On x86-64 and AArch64, a normal-mode `fault::flag::INSTRUCTION`
+/// fault (without `fault::flag::ACCESS`) targeting the process's restricted address space returns
+/// `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
@@ -680,8 +686,9 @@ pub unsafe fn page_fault(va: usize, flags: u32) -> Result<(), Status> {
 /// Handles a soft fault on the address space containing `va` for the current thread.
 ///
 /// If there is no address space that contains `va`, or the thread does not have access to it,
-/// `Status::NOT_FOUND` is returned. On x86-64, a normal-mode `fault::flag::INSTRUCTION` fault
-/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
+/// `Status::NOT_FOUND` is returned. On x86-64 and AArch64, a normal-mode `fault::flag::INSTRUCTION`
+/// fault (without `fault::flag::ACCESS`) targeting the process's restricted address space returns
+/// `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
@@ -722,8 +729,9 @@ pub unsafe fn soft_fault(va: usize, flags: u32) -> Result<(), Status> {
 /// thread.
 ///
 /// If there is no address space that contains `va`, or we don't have access to it,
-/// `Status::NOT_FOUND` is returned. On x86-64, a normal-mode `fault::flag::INSTRUCTION` fault
-/// targeting the process's restricted address space returns `Status::ACCESS_DENIED`.
+/// `Status::NOT_FOUND` is returned. On x86-64 and AArch64, a normal-mode `fault::flag::INSTRUCTION`
+/// fault (without `fault::flag::ACCESS`) targeting the process's restricted address space returns
+/// `Status::ACCESS_DENIED`.
 ///
 /// # Safety
 ///
@@ -856,7 +864,7 @@ pub unsafe fn current_restricted_state() -> *mut RestrictedState {
     debug_assert!(!t.is_null());
     // SAFETY: Caller guarantees `t` is the running current thread on this CPU, and
     // `restricted_state` is only mutated by the current thread itself.
-    unsafe { (*(*t).restricted_state.get()).cast::<RestrictedState>() }
+    unsafe { *(*t).restricted_state.get() }
 }
 
 /// Returns the currently active address space, which is the address space currently hosting page
@@ -986,8 +994,8 @@ pub(super) unsafe fn switch_aspace_raw(
     // SAFETY: Caller guarantees `thread` is the live current `Thread`; raw field projection avoids
     // forming `&Thread`.
     unsafe {
-        let old = (*thread).aspace.load(Ordering::Relaxed).cast::<VmAspace>();
-        (*thread).aspace.store(aspace.cast::<c_void>(), Ordering::Release);
+        let old = (*thread).aspace.load(Ordering::Relaxed);
+        (*thread).aspace.store(aspace, Ordering::Release);
         old
     }
 }
@@ -1007,10 +1015,7 @@ pub unsafe fn current_set_restricted_state(raw_rs: *mut RestrictedState) {
     // SAFETY: Caller guarantees `t` is the running current thread on this CPU, and
     // `restricted_state` is only mutated by the current thread itself. Replacing the pointer before
     // dropping `old` matches `ktl::unique_ptr::reset`.
-    let old = unsafe {
-        core::ptr::replace((*t).restricted_state.get(), raw_rs.cast::<c_void>())
-            .cast::<RestrictedState>()
-    };
+    let old = unsafe { core::ptr::replace((*t).restricted_state.get(), raw_rs) };
     if !old.is_null() {
         // SAFETY: `old` was previously installed via `current_set_restricted_state` from a
         // `Box<RestrictedState>` and is no longer referenced.

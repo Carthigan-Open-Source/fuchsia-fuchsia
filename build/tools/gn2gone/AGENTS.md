@@ -21,7 +21,22 @@ the tool.
     exemptions (`visibility`, `assert_no_deps`), multi-config
     `gn gen` checks, and automatic commits. The design history is in the
     `gn2gone` concept brief (Revision 4) linked from the change that added
-    this tool.
+    this tool. Later additions and the data behind them (2026-12-20 tip, 59
+    READY before them, 72 after): cycle units (9
+    directories in 4 cycles READY; `--waves` can't break a cycle), trailing
+    literals and same-file substitution (35 `//third_party` directories lost
+    a false blocker from `crashpad_buildconfig.gni`, 3 became READY, and
+    `test_spec.gni`'s 2 `//vendor/` strings are no longer unattributed),
+    `-tests` groups (see Pitfalls), and `unsync --dry-run` / `-o` (trying waves
+    needed a scratch tree, and `fx bazel run` output broke JSON parsing).
+    The read-only `scan --follow` / `--rank` came from a prototype that
+    predicted 25 unsyncable directories behind dead GN code, all READY after
+    removing it; at the tip `--follow` finds 34 (8 high, all stale bootfs
+    glue, and 26 medium), `--rank` puts `//src/developer/ffx/tools`
+    first (sole root of 73 directories), and 19 directories are blocked only
+    by glue that BUILD.bazel already defines. `unsync --delete-dead` (also
+    deleting the dead code) is not built: deleting hand-written code needs a
+    human check of infra and `--with` uses.
 
 ## 2. Pipeline
 
@@ -31,23 +46,40 @@ the tool.
     file in a batch can't be read or parsed, gn fails the whole batch with no
     output, so the batch is retried one file at a time.
 3.  `IndexFile` ([`index.go`](./index.go)) records targets and string
-    literals. A target is a call with a block, at any depth of `if`/`else`,
-    outside another target. A scope literal (`foo = { ... }`) is not a target.
+    literals, then runs `analyzeBareDirLists` ([`baredir.go`](./baredir.go))
+    to resolve simple same-file bare-directory list variables. A target is a
+    call with a block, at any depth of `if`/`else`, outside another target. A
+    scope literal (`foo = { ... }`) is not a target.
 4.  `Resolver.Resolve` ([`resolve.go`](./resolve.go)) handles toolchain
     suffixes, absolute / relative / `:local` labels, `//.gn` variable
     substitution, and dynamic prefixes (matched by plain string prefix, so a
-    dynamic part may continue a path component). Relative and `:local` labels
+    dynamic part may continue a path component). A `+` chain is read from
+    `Literal.Expr` (the whole chain rendered on its leftmost literal), and the
+    static text after the last dynamic part narrows the directories
+    (`tailMatches`). Relative dynamic strings substitute same-file variables
+    (`FileIndex.VarAssigns` / `DefAssignLine` / `NoSubst`,
+    `expandString`). Relative and `:local` labels
     in a `.gni` are resolved against the `.gni`'s own directory: GN really
     evaluates them in the importer's directory, but that is almost always the
     same one, and the approximation can only add blockers.
-5.  `Index.Scan` ([`scan.go`](./scan.go)) classifies each reference as an
+5.  `Index.ScanAll` ([`scan.go`](./scan.go)) runs `Index.scan` per directory,
+    which classifies each reference as an
     exemption, cleanup, or blocker, checks test wiring
-    ([`testwiring.go`](./testwiring.go)), and picks the unsync `Mode`.
+    ([`testwiring.go`](./testwiring.go)), and picks the unsync `Mode`. Then
+    `cycleUnits` finds cycles of synced directories, and each is rescanned
+    with the whole unit as "own synced section" (the `unit` set threaded
+    through the dual-test helpers).
     `Index.EmptyGroups` ([`emptygroups.go`](./emptygroups.go)) separately finds
     hand-written empty `IsTestGroup` targets outside `RegionBelow` and their
     static/dynamic callers.
 6.  `PlanUnsync` / `Apply` / `UnsyncWaves` ([`unsync.go`](./unsync.go)) edit
     `BUILD.gn` and `BUILD.bazel` files.
+7.  `Index.Follow` ([`liveness.go`](./liveness.go)), for `scan --follow` /
+    `--rank` only, resolves every literal again over all BUILD.gn
+    directories (`newResolver(files, true)`), computes the least fixpoint of
+    liveness over hand-written targets, file scopes, and synced directories
+    (edges into synced directories are the scan's blockers, through
+    `Reference.lit`), and reads the result back into the reports.
 
 ## 3. Pitfalls
 
@@ -73,9 +105,22 @@ the tool.
     Fuchsia BUILD.gn files, which produced false blockers. Revisit if a CIPD
     package's BUILD.gn starts depending on synced targets.
 -   **Bare directory labels** (`"//dir"`, `"dir"`) mean the default target
-    only directly in `deps` / `public_deps` / `data_deps`. Elsewhere (lists of
-    directories iterated into `"$dir:bin"`, `"${lib}:tests"`) they block every
-    synced target in the directory (`bareDirName`).
+    only directly in `deps` / `public_deps` / `data_deps`. Elsewhere they
+    block every synced target in the directory (`bareDirName`), except when
+    the literal is an entry of a simple, single-assignment, file-scope
+    literal-list variable in a `BUILD.gn` (`FileIndex.bareDirTargets` /
+    `Resolver.resolveBareDir`, populated by `analyzeBareDirLists` in
+    [`baredir.go`](./baredir.go) reusing `VarAssigns`, `DefAssignLine`,
+    `NoSubst`, `FileScopeForward`, and `ImportLines`) whose every use is a `+`
+    list expression assigned/appended to a target's `deps` / `public_deps` /
+    `data_deps` or `foreach(item, var)` appending the item or static `:target`
+    suffixes (with optional trailing `(toolchain)`) to those attributes.
+    `.gni` files, target-local variables (including `group(...)`), subtraction
+    (`-`/`-=`), files with `forward_variables_from` (including in templates),
+    mutations (`+=`/`-=`), `ACCESSOR` assignments, conditional or repeated
+    assignments, `import()` between assignment and use of a non-`_` variable,
+    and any unhandled use (including indexing and `"$var"` interpolation) fall
+    back to `TierDir`.
 -   **Test groups with opaque entries** (`deps = [ ... ] + some_list`) force
     `STRIP_BELOW_SENTINEL`: deleting BUILD.gn could drop tests we can't see.
 -   **Dual-run decision.** `BLOCKED_DUAL_TESTED` (`gnBuiltUnderTest`) keeps
@@ -84,7 +129,10 @@ the tool.
     "Under test" covers a hand-written library above the sentinel in the same
     directory, plus synced or hand-written targets (including behind an
     above-sentinel forwarding `group` or file-scope dependency variable) in an
-    ancestor, sibling, or `zircon/system/ulib/<name>` directory, skipped for
+    ancestor, sibling, or `zircon/system/ulib/<name>` directory, plus non-test
+    synced targets reached across descendant directories' synced sections from
+    the referenced target (matched per target, not per directory, because
+    descendants often hold test helpers), skipped for
     directories with their own synced (non-private) library; widen it only with
     data.
 -   **Suffix strings** (`Literal.Suffix`): a string appended to an existing
@@ -95,10 +143,32 @@ the tool.
     bazel2gn generated from a Bazel `test_suite` may be the only path from GN
     to hand-written GN test groups (or to the GN group holding a directory's
     `bazel_test_suite()`s). Those leaves block like unwired tests.
+-   **Liveness is advisory.** `BLOCKED_BY_DEAD_GN` never makes `unsync` act:
+    references outside GN (infra, `fx build //x`) are invisible, which is
+    why `testonly` groups are only `medium`. Keep `deadKind` narrow; widen it
+    only with data.
 -   **Test groups are matched strictly** (`IsTestGroup`): a `testonly` group
-    named `tests` or `*_tests` setting only `deps`, `public_deps`,
+    named `tests`, `*_tests`, or `*-tests` setting only `deps`, `public_deps`,
     `visibility`. A looser match let `group("all")` through in the prototype
-    and produced a false READY.
+    and produced a false READY. `-tests` was added for groups like
+    `hermetic-tests` (11 directories lost a blocker at the 2026-12-20 tip).
+    `collectedGroups` (`ctf-tests`, `bootfs-tests`, `kernel-tests`,
+    `phys-tests`) stay out: CTF archive manifests, bootfs images, and the
+    kernel collect their entries, which Bazel test wiring doesn't replace.
+-   **Cycle units are all or nothing.** A unit member's synced targets leave
+    GN with the unit, so the dual-test helpers treat them as not GN-built,
+    and `PlanUnsync` refuses a partial unit: unsyncing part of one leaves the
+    rest referencing deleted targets.
+-   **`Literal.Value` stays as written.** Reports, `removeEntry`, and
+    `empty-groups` read it; only the `Resolver` reads `Literal.Expr`.
+-   **Same-file substitution must see every value.** A variable is only
+    substituted when definitely assigned on every file-scope path before the
+    use (`DefAssignLine`). Any assignment GN could make outside `VarAssigns`
+    (`+=`, a target, template, `declare_args()`, `set_defaults()`, or
+    `foreach` body, a `foreach` variable, `forward_variables_from` anywhere
+    outside templates, or an `import()` after a non-`_` variable's
+    assignment) turns it off, and it never runs inside templates, where
+    `invoker` values can arrive.
 
 ## 4. Verification
 

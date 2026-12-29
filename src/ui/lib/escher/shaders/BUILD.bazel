@@ -12,6 +12,16 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "flatland/flat_color_correction.frag",
+        "flatland/flat_color_correction.vert",
+        "flatland/flat_main.frag",
+        "flatland/flat_main.vert",
+    ],
+    visibility = ["//src/ui/examples/escher:__pkg__"],
+)
+
 # Copies shaders needed for escher linux tests to a specific test data
 # directory near the test binary. bazel2gn does not translate
 # host_test_data_map(), so the GN copy stays above the sentinel in BUILD.gn.

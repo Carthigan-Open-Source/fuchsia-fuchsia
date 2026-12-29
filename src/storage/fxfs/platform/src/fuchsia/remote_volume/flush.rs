@@ -12,7 +12,7 @@ use fxfs::errors::FxfsError;
 use fxfs::filesystem::FlushReason;
 use fxfs::log::error;
 use fxfs::lsm_tree::LockedLayer;
-use fxfs::object_store::object_record::{ObjectKey, ObjectValue};
+use fxfs::object_store::object_record::{AttributeId, ObjectKey, ObjectValue};
 use fxfs::object_store::transaction::{LockKey, Options, Transaction, lock_keys};
 use fxfs::object_store::{ObjectStore, RemoteStoreHooks};
 use std::pin::pin;
@@ -338,6 +338,21 @@ impl RemoteStoreHooks for FxRemoteVolume {
             }
         }
         Ok(())
+    }
+
+    async fn did_tombstone_object(&self, object_id: u64) {
+        self.node_cache.on_tombstone_complete(object_id);
+        // Object tombstoning runs asynchronously in the graveyard after the FIFO drain completes;
+        // top up FIFO credits now so a client blocked on `NoSpace` observes the freed space.
+        self.try_replenish_credits().await;
+    }
+
+    async fn did_tombstone_attribute(&self, object_id: u64, attribute_id: AttributeId) {
+        self.node_cache.on_attribute_tombstone_complete(object_id, attribute_id);
+        // Attribute tombstoning runs asynchronously in the graveyard after the FIFO drain
+        // completes; top up FIFO credits now so a client blocked on `NoSpace` observes the freed
+        // space.
+        self.try_replenish_credits().await;
     }
 
     fn has_pending_transactions(&self) -> bool {

@@ -6,6 +6,8 @@
 #include <fidl/fuchsia.exception/cpp/fidl.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/process.h>
+#include <lib/zx/thread.h>
 
 #include <optional>
 #include <string>
@@ -131,10 +133,14 @@ ProcessException GetFakeException(zx_koid_t process_koid = 1, zx_koid_t thread_k
 
   ProcessException exception;
   exception.info(info);
-  exception.process(
-      zx::process(static_cast<zx_handle_t>(process_koid)));  // Invalid handle. Never rely on it.
-  exception.thread(
-      zx::thread(static_cast<zx_handle_t>(thread_koid)));  // Invalid handle. Never rely on it.
+
+  zx::process process;
+  FX_CHECK(zx::process::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &process) == ZX_OK);
+  exception.process(std::move(process));
+
+  zx::thread thread;
+  FX_CHECK(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &thread) == ZX_OK);
+  exception.thread(std::move(thread));
 
   return exception;
 }
@@ -440,7 +446,19 @@ TEST_F(ProcessLimboManagerTest, ExceptionsWithoutHandlesAreNotListed) {
   ProcessException exception;
   exception.info(info);
   limbo_manager.AddToLimbo(std::move(exception));
-  ASSERT_EQ(limbo_manager.limbo().size(), 1u);
+
+  // Also ensure explicitly populated invalid handles are skipped by both listing paths.
+  ExceptionInfo invalid_info;
+  invalid_info.process_koid(2);
+  invalid_info.thread_koid(2);
+  invalid_info.type(ExceptionType::kFatalPageFault);
+
+  ProcessException invalid_exception;
+  invalid_exception.info(invalid_info);
+  invalid_exception.process(zx::process());
+  invalid_exception.thread(zx::thread());
+  limbo_manager.AddToLimbo(std::move(invalid_exception));
+  ASSERT_EQ(limbo_manager.limbo().size(), 2u);
 
   {
     std::optional<WatchProcessesResult> result;

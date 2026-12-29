@@ -87,21 +87,9 @@ export_kernel_to_bazel("zircon_userdebug_kernel") {
 
 group("embeddable") {
   deps = [
-    ":embeddable.bootfs_files_package.bazel_input",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/critical-services:package",
     "//bundles/assembly/bazel_inputs/src/devices/bus/drivers/platform:package",
   ]
-}
-
-fuchsia_package("embeddable.bootfs_files_package") {
-  deps = [
-    "//build/info/bootfs",
-    "//src/bringup:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel("embeddable.bootfs_files_package.bazel_input") {
-  package = ":embeddable.bootfs_files_package"
 }
 
 group("component_manager") {
@@ -123,7 +111,6 @@ group("kernel_args_forwarder") {
 group("bootstrap") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
-    "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
   ]
 }
@@ -155,7 +142,7 @@ group("power_driver") {
 }
 
 group("registers_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/registers/drivers/registers:package" ]
+  deps = []
 }
 
 group("usb_cdc_function_boot") {
@@ -167,7 +154,7 @@ group("usb_cdc_function_base") {
 }
 
 group("usb_zero_function_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-zero-function:package" ]
+  deps = []
 }
 
 group("usb_policy") {
@@ -222,36 +209,11 @@ group("component_tool") {
 }
 
 group("psutils") {
-  deps = [ ":psutils.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("psutils.bootfs_files_package") {
-  deps = [ "//src/sys/bin/psutils:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("psutils.bootfs_files_package.bazel_input") {
-  package = ":psutils.bootfs_files_package"
+  deps = []
 }
 
 group("bootstrap_userdebug") {
-  deps = [ ":bootstrap_userdebug.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("bootstrap_userdebug.bootfs_files_package") {
-  deps = [
-    "//src/connectivity/network/bin/ping:bootfs",
-    "//src/devices/block/bin/fvm-check:bootfs",
-    "//src/storage/bin/dd:bootfs",
-    "//src/storage/bin/df:bootfs",
-    "//src/zircon/bin/kstress:bootfs",
-    "//src/zircon/bin/ktrace:bootfs",
-    "//src/zircon/bin/loadgen:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "bootstrap_userdebug.bootfs_files_package.bazel_input") {
-  package = ":bootstrap_userdebug.bootfs_files_package"
+  deps = []
 }
 
 group("embeddable_eng") {
@@ -260,11 +222,11 @@ group("embeddable_eng") {
 }
 
 group("bt_transport_uart_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/hci/transport/uart/cpp:uart" ]
+  deps = []
 }
 
 group("bus_pci_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/pci/drivers/pci:bus-pci-package" ]
+  deps = []
 }
 
 group("realtek_8211f_driver") {
@@ -284,7 +246,7 @@ group("fake_battery_driver") {
 }
 
 group("fake_power_sensor") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/testing/fake-powersensor:fake_power_sensor_package" ]
+  deps = []
 }
 
 group("fake_display_stack_host") {
@@ -307,15 +269,15 @@ group("cqhci_driver") {
 }
 
 group("ufs_pci_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pci-package" ]
+  deps = []
 }
 
 group("ufs_pdev_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pdev-package" ]
+  deps = []
 }
 
 group("interconnect_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/interconnect/drivers/interconnect:package" ]
+  deps = []
 }
 
 group("vulkan_loader") {
@@ -335,46 +297,11 @@ group("trusted_execution_environment") {
 }
 
 group("bootstrap_eng") {
-  testonly = true
-  deps = [ ":bootstrap_eng.bootfs_files_package.bazel_input" ]
+  deps = []
 }
 
 group("hrtimer-ctl") {
   deps = []
-}
-
-fuchsia_package("bootstrap_eng.bootfs_files_package") {
-  testonly = true
-  deps = [
-    "//src/devices/acpi/bin/acpidump:bootfs",
-    "//src/devices/block/bin/blktest:bootfs",
-    "//src/devices/block/bin/sdio:bootfs",
-    "//src/devices/cpu/bin/cpuctl:bootfs",
-    "//src/devices/gpio/bin/gpioutil:bootfs",
-    "//src/devices/i2c/bin:bootfs",
-    "//src/devices/power/bin/lspwr:bootfs",
-    "//src/devices/ram/bin/ram-info:bootfs",
-    "//src/devices/registers/bin/register-util:bootfs",
-    "//src/devices/serial/bin/serialutil:bootfs",
-    "//src/devices/spi/bin/spiutil:bootfs",
-    "//src/devices/suspend/bin/suspendctl:bootfs",
-    "//src/devices/tee/bin:bootfs",
-    "//src/devices/thermal/bin/temperature-cli:bootfs",
-    "//src/devices/thermal/bin/thermal-cli:bootfs",
-    "//src/devices/usb/bin/lsusb:bootfs",
-    "//src/devices/usb/bin/usb-cli:bootfs",
-    "//src/security/bin/syscall-check:bootfs",
-    "//src/ui/backlight/bin/backlight:bootfs",
-    "//src/ui/input/bin/hid:bootfs",
-    "//src/ui/tools/print-input-report:bootfs",
-    "//src/zircon/tests/evil:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "bootstrap_eng.bootfs_files_package.bazel_input") {
-  testonly = true
-  package = ":bootstrap_eng.bootfs_files_package"
 }
 
 group("package_tool") {
@@ -382,40 +309,15 @@ group("package_tool") {
 }
 
 group("lspci") {
-  deps = [ ":lspci.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("lspci.bootfs_files_package") {
-  deps = [ "//src/devices/pci/bin:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("lspci.bootfs_files_package.bazel_input") {
-  package = ":lspci.bootfs_files_package"
+  deps = []
 }
 
 group("spmi-ctl") {
-  deps = [ ":spmi-ctl.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("spmi-ctl.bootfs_files_package") {
-  deps = [ "//src/devices/spmi/bin/spmi-ctl:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel("spmi-ctl.bootfs_files_package.bazel_input") {
-  package = ":spmi-ctl.bootfs_files_package"
+  deps = []
 }
 
 group("batteryutil") {
-  deps = [ ":batteryutil.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("batteryutil.bootfs_files_package") {
-  deps = [ "//src/devices/power/bin/batteryutil:bootfs" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "batteryutil.bootfs_files_package.bazel_input") {
-  package = ":batteryutil.bootfs_files_package"
+  deps = []
 }
 
 group("kernel_debug_broker_userdebug") {
@@ -455,7 +357,7 @@ group("ptysvc") {
 }
 
 group("virtcon") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/virtcon:package" ]
+  deps = []
 }
 
 group("devscreen") {
@@ -467,7 +369,7 @@ group("gce_netboot_fetcher") {
 }
 
 group("netsvc") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/netsvc:package" ]
+  deps = []
 }
 
 group("kernel_args_eng") {
@@ -499,25 +401,19 @@ group("clock_development_tools") {
 }
 
 group("partitioning_tools") {
-  deps = [ ":partitioning_tools.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package("partitioning_tools.bootfs_files_package") {
-  deps = [
-    "//src/storage/bin/disk-pave:bootfs",
-    "//src/storage/bin/mount:bootfs",
-    "//src/storage/bin/umount:bootfs",
-    "//src/storage/tools/logs/run-with-logs:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "partitioning_tools.bootfs_files_package.bazel_input") {
-  package = ":partitioning_tools.bootfs_files_package"
+  deps = []
 }
 
 group("core_realm") {
   deps = [ "//bundles/assembly/bazel_inputs/src/developer/forensics:pkg" ]
+}
+
+group("build_info") {
+  deps = []
+}
+
+group("build_info_vx") {
+  deps = []
 }
 
 group("heapdump_global_collector") {
@@ -597,23 +493,9 @@ group("bootstrap_realm_development_access") {
 
 group("bootstrap_realm_vsock_development_access") {
   deps = [
-    ":bootstrap_realm_vsock_development_access.bootfs_files_package.bazel_input",
     "//bundles/assembly/bazel_inputs/src/developer/remote-control:remote-control-package",
     "//bundles/assembly/bazel_inputs/src/developer/vsock-sshd-host",
   ]
-}
-
-fuchsia_package(
-    "bootstrap_realm_vsock_development_access.bootfs_files_package") {
-  deps = [
-    "//src/developer/remote-control/runner:bootfs",
-    "//src/developer/vsock-sshd-host:bootfs",
-  ]
-}
-
-export_fuchsia_package_to_bazel(
-    "bootstrap_realm_vsock_development_access.bootfs_files_package.bazel_input") {
-  package = ":bootstrap_realm_vsock_development_access.bootfs_files_package"
 }
 
 group("mdns") {
@@ -680,10 +562,7 @@ group("common_standard") {
     ":global_metrics_registry_pb",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
-    "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
-    "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
     "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
-    "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
   ]
 }
 
@@ -703,8 +582,7 @@ group("standard_eng") {
 }
 
 group("standard_userdebug_and_eng") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect" ]
+  deps = []
 }
 
 group("memory_monitor") {
@@ -724,6 +602,10 @@ group("memory_monitor2") {
 }
 
 group("memory_monitor_page_refaults") {
+  deps = []
+}
+
+group("archivist_log_storage") {
   deps = []
 }
 
@@ -780,7 +662,7 @@ group("bluetooth_snoop_eager") {
 }
 
 group("bluetooth_affordances") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server" ]
+  deps = []
 }
 
 group("bluetooth_pandora") {
@@ -865,7 +747,6 @@ group("hvdcp_opti_support") {
 group("testing_support_bootstrap") {
   testonly = true
   deps = [
-    "//bundles/assembly/bazel_inputs/src/sys/run_test_suite:package",
     "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg_for_bootstrap",
   ]
 }
@@ -917,7 +798,7 @@ group("fshost_storage") {
 }
 
 group("fshost_storage_host_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_storage_host_gpt_fvm_minfs") {
@@ -933,7 +814,7 @@ group("fshost_storage_host_fvm_minfs") {
 }
 
 group("fshost_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_gpt_fvm_minfs") {
@@ -949,7 +830,7 @@ group("fshost_fvm") {
 }
 
 group("fshost_fvm_fxfs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_provision_fxfs") {
@@ -961,7 +842,7 @@ group("fshost_fvm_minfs") {
 }
 
 group("fshost_fvm_minfs_migration") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/fxfs:package" ]
+  deps = []
 }
 
 group("fshost_fvm_f2fs") {
@@ -1015,11 +896,11 @@ group("virtualization_support") {
 }
 
 group("vsock_service") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service" ]
+  deps = []
 }
 
 group("vsock_service_bootstrap") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service" ]
+  deps = []
 }
 
 group("socket-proxy-enabled") {
@@ -1059,9 +940,7 @@ group("wlan_fullmac_support") {
 }
 
 group("wlan_softmac_support") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlansoftmac",
-  ]
+  deps = []
 }
 
 group("wlan_virtio_hwsim_driver") {
@@ -1081,7 +960,7 @@ group("intel_hda") {
 }
 
 group("audio_development_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/media/audio/services/ffxdaemon:audio_ffx_daemon" ]
+  deps = []
 }
 
 group("virtual_audio_driver") {
@@ -1153,14 +1032,11 @@ group("media_codecs") {
 
 group("video_development_support") {
   testonly = true
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/media/codec/examples:encode-file" ]
+  deps = []
 }
 
 group("display_driver_development_tools") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/graphics/display/bin/display-tool",
-  ]
+  deps = []
 }
 
 group("media_sessions") {
@@ -1236,7 +1112,7 @@ group("fan") {
 }
 
 group("battery_manager") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/battery-manager" ]
+  deps = []
 }
 
 group("topology_test_daemon") {
@@ -1257,7 +1133,7 @@ group("sensors_framework_eng") {
 }
 
 group("brightness_manager") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/ui/bin/brightness_manager:brightness_manager_pkg" ]
+  deps = []
 }
 
 group("legacy_power_framework") {
@@ -1284,7 +1160,6 @@ group("power_framework_testing_sag") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-use-suspender",
     "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-wait-for-token",
-    "//bundles/assembly/bazel_inputs/src/power/system-activity-governor/fake:package",
     "//bundles/assembly/bazel_inputs/src/power/testing/fake-shutdown-shim:package",
   ]
 }
@@ -1294,7 +1169,7 @@ group("power_test_platform_drivers") {
 }
 
 group("power_framework_development_support") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/tools/cli:package" ]
+  deps = []
 }
 
 group("example_assembly_bundle") {
@@ -1454,7 +1329,12 @@ group("gnss") {
 }
 
 group("resources") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/diagnostics/sampler:default-config",
-  ]
+  deps = [ ":sampler_default_config" ]
+}
+
+bazel_input_file("sampler_default_config") {
+  generator = "//src/diagnostics/config/sampler:default-config"
+  outputs =
+      [ get_label_info("//src/diagnostics/config/sampler:default-config",
+                       "target_gen_dir") + "/default_sampler_config.json5" ]
 }

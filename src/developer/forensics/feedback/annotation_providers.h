@@ -59,9 +59,6 @@ class AnnotationProviders {
       const std::shared_ptr<sys::ServiceDirectory>& services,
       const std::set<std::string>& allowlist);
 
-  UIStateProvider* GetOrConstructUIStateProvider(
-      const std::shared_ptr<sys::ServiceDirectory>& services);
-
   async_dispatcher_t* dispatcher_;
 
   DataRegister data_register_;

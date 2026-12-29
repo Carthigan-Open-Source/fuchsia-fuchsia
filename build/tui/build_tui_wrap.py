@@ -15,13 +15,15 @@ Buildminder operates in two primary modes:
   * Interactive TUI (--tui): Renders a live terminal dashboard of active
     build actions, resource usage, and logs.
   * Headless (--headless, e.g. under --summarize-failures): Monitors build
-    progress in the background without terminal UI rendering, writing out
-    structured failure reports (unsuccessful_actions.json) and formatted
-    summaries (failure_summary.txt) upon completion.
+    progress in the background without terminal UI rendering, writing out a
+    structured failure snapshot (unsuccessful_actions.json) upon completion.
+    Post-build human-readable summaries (failure_summary.txt) are rendered from
+    that snapshot using the companion `buildsnapshot summary` tool.
 
 This module is dual-use:
-  * Importable: Provides generate_buildminder_prefix() and buildminder_env()
-    for direct integration into top_build_wrap.py without subshell hops.
+  * Importable: Provides generate_buildminder_prefix(),
+    generate_buildsnapshot_summary_command(), and buildminder_env() for direct
+    integration into top_build_wrap.py without subshell hops.
   * Executable: Acts as a standalone CLI wrapper around any arbitrary build
     command.
 
@@ -101,6 +103,40 @@ def generate_buildminder_prefix(
         yield from buildminder_options
 
     yield "--"
+
+
+# Default formatting parameters for post-build failure_summary.txt rendering
+# via `buildsnapshot summary`.
+#
+# Buildbucket's summary_markdown limit is 4000 bytes; Fuchsia recipes
+# (buildbucket_util.summary_message) reserve ~900 bytes for parent-build
+# prefixes, autocorrelator notes, and truncation footers, and wrap the summary
+# in a 4-backtick code fence. Using the compact plain-text format with ANSI
+# stripping and a 3000-byte progressive budget avoids nested Markdown fences,
+# wide ASCII dividers, and blunt mid-line truncation.
+#
+# Note: This cap also applies to Milo's "failure summary" step log until
+# recipes upload or render unsuccessful_actions.json directly; the unbudgeted
+# summary remains available in build stdout via buildminder --print_failed_actions.
+DEFAULT_FAILURE_SUMMARY_FORMAT = "compact"
+DEFAULT_FAILURE_SUMMARY_MAX_BYTES = 3000
+
+
+def generate_buildsnapshot_summary_command(
+    fuchsia_dir: Path,
+    snapshot_path: Path,
+) -> Iterable[str]:
+    """Yields command tokens to render a failure summary with `buildsnapshot summary`."""
+    bin_dir = _rsclient_bin_dir(fuchsia_dir)
+    buildsnapshot = bin_dir / rsclient.BUILDSNAPSHOT_BIN
+
+    yield str(buildsnapshot)
+    yield "summary"
+    yield f"--format={DEFAULT_FAILURE_SUMMARY_FORMAT}"
+    yield "--color=never"
+    yield "--strip_ansi"
+    yield f"--max_bytes={DEFAULT_FAILURE_SUMMARY_MAX_BYTES}"
+    yield str(snapshot_path)
 
 
 def _compose_buildminder_command(

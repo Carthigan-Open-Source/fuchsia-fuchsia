@@ -139,6 +139,7 @@ class IntelI2cController : public IntelI2cControllerType,
  public:
   explicit IntelI2cController(zx_device_t* parent)
       : IntelI2cControllerType(parent), outgoing_(fdf::Dispatcher::GetCurrent()->get()) {}
+  ~IntelI2cController() override;
 
   static zx_status_t Create(void* ctx, zx_device_t* parent);
 
@@ -180,12 +181,16 @@ class IntelI2cController : public IntelI2cControllerType,
   void DdkUnbind(ddk::UnbindTxn txn);
   void DdkRelease();
 
- private:
+ protected:
   zx_status_t Init();
+  virtual zx_status_t AddDevice(const ddk::DeviceAddArgs& args) { return DdkAdd(args); }
+
+ private:
+  void StopIrqThread();
   fdf::Pci pci_;
   fidl::WireSyncClient<fuchsia_hardware_acpi::Device> acpi_;
 
-  thrd_t irq_thread_;
+  std::optional<thrd_t> irq_thread_;
   zx::interrupt irq_handle_;
   zx::event event_handle_;
   int IrqThread();
@@ -250,6 +255,7 @@ class IntelI2cController : public IntelI2cControllerType,
   fdf::OutgoingDirectory outgoing_;
 
   ddk::MetadataServer<fuchsia_hardware_i2c_businfo::I2CBusMetadata> metadata_server_;
+  bool has_metadata_ = false;
 };
 
 }  // namespace intel_i2c

@@ -173,26 +173,24 @@ encode_success("Float32QuietNaN") {
 
 // No decode_success because NaN != NaN.
 encode_success("Float32SignallingNaN") {
-    // Dart and Python only represent 64 bit floats (no 32 bit floats).
-    // When converting a 32 bit NaN to a 64 bit NaN and back, there is a small
-    // section of data that isn't correctly converted. There are two kinds of
-    // NaN values: quiet and signalling (hence the quiet/signalling tests).
+    // Dart and Python only represent 64-bit floats (no 32-bit floats).
+    // Converting a 32-bit signalling NaN (sNaN) to a 64-bit float and back
+    // ordinarily quiets the NaN by setting its quiet bit (0x7fa00000 ->
+    // 0x7fe00000), which happens in Dart and in older CPython releases (e.g.
+    // 3.12).
     //
-    // When in Dart/Python, converting from a 32-bit float to a 64-bit float
-    // default sets the value from signalling to a default quiet value.
+    // Static Python bindings (`python`) use `struct.unpack`/`struct.pack`
+    // under Fuchsia's vendored CPython 3.14 (`PyFloat_Unpack4` and
+    // `PyFloat_Pack4`), which explicitly clear the quiet bit on round-trip
+    // when the remaining NaN payload is non-zero (preserving 0x7fa00000 on
+    // Linux x64 and arm64 under default IEEE-754 NaN propagation).
     //
-    // See the following Python example:
-    //
-    // >>> import struct
-    // >>> f = struct.unpack('>f', b'\x7f\xa0\x00\x00')[0]) # Signalling float.
-    // >>> struct.pack('>f', f)
-    // b'\x7f\xe0\x00\x00'  # Quiet float.
-    //
-    // TODO(https://fxbug.dev/394421154): For the static Python bindings, we should
-    // consider the tradeoffs associated with this problem. It would seem using
-    // a float32 with Python FIDL bindings would likely result in unexpected
-    // behavior.
-    bindings_denylist = [dart, fuchsia_controller, python],
+    // TODO(https://fxbug.dev/394421154): Note that standalone
+    // `fuchsia-controller` wheels still declare `requires-python = ">=3.11"`
+    // and older interpreters (e.g. CPython 3.12) quiet `float32` sNaNs, as
+    // do float operations outside `struct` or `float64` sNaNs whose payload
+    // truncates to zero in `float32`.
+    bindings_denylist = [dart, fuchsia_controller],
     value = MyFloat32{
         value: raw_float(0b0_11111111_01000000000000000000000),
     },

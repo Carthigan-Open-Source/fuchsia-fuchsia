@@ -12,6 +12,9 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <fbl/mutex.h>
+#include <fbl/no_destructor.h>
+
 #include "device_interface.h"
 #include "fbl/auto_lock.h"
 #include "lib/fit/defer.h"
@@ -149,36 +152,52 @@ zx::result<std::unique_ptr<TxQueue>> TxQueue::Create(DeviceInterface* parent) {
     return zx::error(status);
   }
 
-  // Make sure the driver framework allows for the creation of the necessary threads. Keep track of
-  // the number of TX queue instances globally.
-  uint32_t instances = ++num_instances_;
-  auto undo_instance = fit::defer([] { --num_instances_; });
-  if (zx_status_t status =
-          fdf_env_set_thread_limit(kTxSchedulerRole, strlen(kTxSchedulerRole), instances);
-      status != ZX_OK && status != ZX_ERR_OUT_OF_RANGE) {
-    // ZX_ERR_OUT_OF_RANGE indicates that the value is less than the current value. This can happen
-    // if a number of threads have recently shut down or two TX queues are being created at the same
-    // time and the loading of the atomic and setting of the limit are interleaved. It's safe to
-    // ignore that in this context, the important part is that there are enough threads.
-    LOGF_ERROR("failed to update thread limit: %s", zx_status_get_string(status));
-    return zx::error(status);
-  }
+  // Make sure the thread pool for the scheduler role allows a dispatcher that allows synchronous
+  // calls for every TX queue in this driver host. Network devices in one driver host can be created
+  // concurrently, so only ever raise the limit: a smaller value written by a racing creation would
+  // make this queue's dispatcher creation fail with ZX_ERR_NO_RESOURCES. Serialize queue counting,
+  // limit raising, and dispatcher creation under thread_limit_lock so concurrent creations cannot
+  // interleave limit updates or observe an uncounted failure. JoinThread does not take this lock:
+  // if the last existing queue tears down concurrently, DestroyThreadPool only runs once
+  // num_dispatchers() reaches 0 and resets the role pool to the default limit (20), which still
+  // accommodates this serialized creation.
+  // JoinThread counts a queue out only once it has a dispatcher, so count it out here if it never
+  // gets one.
+  zx::result<fdf::SynchronizedDispatcher> dispatcher = zx::error(ZX_ERR_INTERNAL);
+  {
+    static fbl::NoDestructor<fbl::Mutex> thread_limit_lock;
+    fbl::AutoLock thread_limit_guard(thread_limit_lock.get());
+    const uint32_t instances = ++num_instances_;
+    auto undo_instance = fit::defer([] { --num_instances_; });
+    if (fdf_env_get_thread_limit(kTxSchedulerRole, strlen(kTxSchedulerRole)) < instances) {
+      if (zx_status_t status =
+              fdf_env_set_thread_limit(kTxSchedulerRole, strlen(kTxSchedulerRole), instances);
+          status != ZX_OK) {
+        LOGF_ERROR("failed to update thread limit: %s", zx_status_get_string(status));
+        return zx::error(status);
+      }
+    }
 
-  // In order to ensure that the async::PostTask below works this has to be a synchronized
-  // dispatcher that allows synchronous calls. Any other combination of dispatcher and options could
-  // lead to the async::PostTask call being inlined, meaning the task would run on the calling
-  // thread, blocking it indefinitely. Use a unique owner to ensure inlining of calls from inside
-  // the task. Calls to a dispatcher with the same owner might not be inlined.
-  // TODO(579528349): Figure out if this is still necessary and/or fix it so it's done in a way
-  // that fits the driver runtime API.
-  fdf_env_add_allowed_scheduler_role_for_driver(queue.get(), kTxSchedulerRole,
-                                                strlen(kTxSchedulerRole));
-  auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
-      queue.get(), fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "netdevice:tx_watch",
-      [](fdf_dispatcher_t*) {}, kTxSchedulerRole);
+    // In order to ensure that the async::PostTask below works this has to be a synchronized
+    // dispatcher that allows synchronous calls. Any other combination of dispatcher and options
+    // could lead to the async::PostTask call being inlined, meaning the task would run on the
+    // calling thread, blocking it indefinitely. Use a unique owner to ensure inlining of calls from
+    // inside the task. Calls to a dispatcher with the same owner might not be inlined.
+    // TODO(579528349): Figure out if this is still necessary and/or fix it so it's done in a way
+    // that fits the driver runtime API.
+    fdf_env_add_allowed_scheduler_role_for_driver(queue.get(), kTxSchedulerRole,
+                                                  strlen(kTxSchedulerRole));
+    dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+        queue.get(), fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "netdevice:tx_watch",
+        [](fdf_dispatcher_t*) {}, kTxSchedulerRole);
+    if (dispatcher.is_ok()) {
+      undo_instance.cancel();
+    }
+  }
   if (dispatcher.is_error()) {
     LOGF_ERROR("Failed to create tx dispatcher: %s", dispatcher.status_string());
     // Notify the runtime to clear per-driver state registered for this synthetic queue owner.
+    // Run outside thread_limit_lock because DriverShutdown waits on the default thread pool.
     libsync::Completion driver_shutdown;
     fdf_env::DriverShutdown shutdown;
     if (shutdown.Begin(queue.get(),
@@ -194,7 +213,6 @@ zx::result<std::unique_ptr<TxQueue>> TxQueue::Create(DeviceInterface* parent) {
                    buffer_parts = std::move(buffer_parts),
                    capacity]() { queue->Thread(cpp20::span(&tx_buffers[0], capacity)); });
   queue->running_ = true;
-  undo_instance.cancel();
 
   return zx::ok(std::move(queue));
 }
@@ -237,7 +255,7 @@ void TxQueue::Thread(cpp20::span<fuchsia_hardware_network_driver::wire::TxBuffer
 
 zx_status_t TxQueue::UpdateFifoWatches() {
   fbl::AutoLock lock(&parent_->tx_lock());
-  if (!session_.has_value()) {
+  if (!session_.has_value() || session_->stopped) {
     return ZX_OK;
   }
 
@@ -279,8 +297,8 @@ zx_status_t TxQueue::UpdateFifoWatches() {
 zx_status_t TxQueue::HandleFifoSignal(
     cpp20::span<fuchsia_hardware_network_driver::wire::TxBuffer> buffers, zx_signals_t signals) {
   fbl::AutoLock lock(&parent_->tx_lock());
-  // Session already removed from Tx queue, packet was lingering in the port.
-  if (!session_.has_value()) {
+  // Session already removed or stopped from Tx queue, packet was lingering in the port.
+  if (!session_.has_value() || session_->stopped) {
     return ZX_OK;
   }
 
@@ -360,6 +378,7 @@ bool TxQueue::ReturnBuffers() {
   // record if the queue was full, meaning that the session may have halted fetching tx frames due
   // to overruns:
   bool was_full = in_flight_->available() == 0;
+  ZX_ASSERT(return_queue_->count() == 0 || session_.has_value());
   while (return_queue_->count()) {
     auto& buff = in_flight_->Get(return_queue_->Peek());
     session_->session->MarkTxReturnResult(buff.descriptor_index, buff.result);
@@ -394,11 +413,27 @@ void TxQueue::SetSession(Session* session) {
     session_.reset();
   } else {
     ZX_ASSERT_MSG(!session_.has_value(), "Session already installed");
-    session_ = SessionWaiter{.session = session, .wait_installed = false};
+    session_ = SessionWaiter{.session = session, .wait_installed = false, .stopped = false};
     if (zx_status_t status = EnqueueUserPacket(kResumeKey); status != ZX_OK) {
       LOGF_ERROR("failed to notify of new session %s: %s", session->name(),
                  zx_status_get_string(status));
     }
+  }
+}
+
+void TxQueue::StopSession() {
+  if (!session_.has_value()) {
+    return;
+  }
+  SessionWaiter& waiter = *session_;
+  waiter.stopped = true;
+  if (waiter.wait_installed) {
+    zx_status_t status = port_.cancel_key(0u, 0u);
+    if (status != ZX_OK && status != ZX_ERR_NOT_FOUND) {
+      LOGF_ERROR("failed to cancel FIFO wait for session %s: %s", waiter.session->name(),
+                 zx_status_get_string(status));
+    }
+    waiter.wait_installed = false;
   }
 }
 

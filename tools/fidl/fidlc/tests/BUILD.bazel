@@ -10,6 +10,7 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files"
 package(default_applicable_licenses = ["//:license"])
 
 # LINT.IfChange(errcat_fidl_bad)
+# @bazel2gn:skip
 host_test_data_files(
     name = "errcat_fidl_bad",
     testonly = True,
@@ -230,6 +231,7 @@ host_test_data_files(
 # LINT.ThenChange(fidl/bad/files.txt)
 
 # LINT.IfChange(errcat_fidl_good)
+# @bazel2gn:skip
 host_test_data_files(
     name = "errcat_fidl_good",
     testonly = True,
@@ -486,6 +488,7 @@ host_test_data_files(
 )
 # LINT.ThenChange(fidl/good/files.txt)
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "errcat_md",
     testonly = True,
@@ -494,6 +497,7 @@ host_test_data_files(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "errcat_other",
     testonly = True,

@@ -282,7 +282,7 @@ void ComputeGlobalResolvedLayersImpl(VectorType& output,
     // Helper lambda to append to `output` a `ResolvedLayer` corresponding to an image layer,
     // or to skip it e.g. if completely clipped.
     auto process_image_layer = [&entry, &output, flatland_version = uber_struct->flatland_version](
-                                   const UberStructLayer& layer) {
+                                   LayerHandle layer_handle, const UberStructLayer& layer) {
       const auto& image = std::get<UberStructLayer::ImageModeProperties>(layer.content);
       if (image.image_id == allocation::kInvalidImageId ||
           (image.image && image.image->released())) {
@@ -310,14 +310,18 @@ void ComputeGlobalResolvedLayersImpl(VectorType& output,
               .width = image.image_width,
               .height = image.image_height,
               .image = image.image.get(),
+              .content_serial = image.content_serial,
+              .hint_damage_rects = image.hint_damage_rects,
           },
           .topology_index = entry.topology_index,
+          .layer_handle = layer_handle,
       });
     };
 
     // Helper lambda to append to `output` a `ResolvedLayer` corresponding to a solid color layer,
     // or to skip it e.g. if completely clipped.
-    auto process_solid_color_layer = [&entry, &output](const UberStructLayer& layer) {
+    auto process_solid_color_layer = [&entry, &output](LayerHandle layer_handle,
+                                                       const UberStructLayer& layer) {
       // A solid-color layer has no orientation, so its leaf transform is the identity regardless
       // of the hosting node's rotation.
       auto clipped_geometry = ComputeClippedLayerGeometry(
@@ -360,6 +364,7 @@ void ComputeGlobalResolvedLayersImpl(VectorType& output,
               .color = content_color,
           },
           .topology_index = entry.topology_index,
+          .layer_handle = layer_handle,
       });
     };
 
@@ -377,9 +382,9 @@ void ComputeGlobalResolvedLayersImpl(VectorType& output,
       }
 
       if (std::holds_alternative<UberStructLayer::ImageModeProperties>(layer.content)) {
-        process_image_layer(layer);
+        process_image_layer(layer_handle, layer);
       } else if (std::holds_alternative<UberStructLayer::SolidColorModeProperties>(layer.content)) {
-        process_solid_color_layer(layer);
+        process_solid_color_layer(layer_handle, layer);
       }
       static_assert(3 == std::variant_size_v<decltype(UberStructLayer::content)>,
                     "Must handle all UberStructLayer content types");

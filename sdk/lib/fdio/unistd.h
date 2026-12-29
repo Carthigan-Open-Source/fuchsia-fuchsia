@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.io/cpp/wire.h>
 #include <lib/zx/result.h>
+#include <lib/zxio/types.h>
 
 #include <fbl/ref_ptr.h>
 
@@ -22,6 +23,9 @@ struct OpenAtOptions {
   // Permit absolute path as input. If the provided path is absolute, instead
   // generates a ZX_ERR_INVALID_ARGS error.
   bool allow_absolute_path;
+
+  // Optional node attributes to request as part of the open representation.
+  zxio_node_attributes_t* inout_attr = nullptr;
 };
 
 // Translates deprecated `fuchsia.io/OpenFlags` to an equivalent set of `fuchsia.io/Flags`.

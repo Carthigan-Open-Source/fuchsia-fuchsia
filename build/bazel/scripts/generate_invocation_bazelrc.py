@@ -92,10 +92,12 @@ def _resultstore_config_bazelrc(env: Mapping[str, str]) -> Iterable[str]:
     """Generates bazelrc lines for ResultStore config mode (e.g. build --config=resultstore).
 
     Note: 'build --config=...' applies to build-like commands (build, test, run)
-    and excludes query commands (query, cquery, aquery), which do not evaluate
-    build configurations. The 'bazel vendor' maintenance command is also
-    intentionally excluded because dependency vendoring is an offline developer
-    workflow that does not emit build events or require build service integration.
+    and excludes 'query', which does not evaluate build configurations. The
+    'bazel vendor' maintenance command is also intentionally excluded because
+    dependency vendoring is an offline developer workflow that does not emit
+    build events or require build service integration. Bazel's 'cquery' and
+    'aquery' inherit 'build' options, so '--bes_backend' is cleared for them in
+    template.remote_services.bazelrc.
     """
     rs_bazel = env.get(bazel_inv.ENV_RESULTSTORE_BAZEL, "")
     if not rs_bazel or rs_bazel == "0":

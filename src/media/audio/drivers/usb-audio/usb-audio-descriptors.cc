@@ -5,6 +5,7 @@
 #include "usb-audio-descriptors.h"
 
 #include <lib/fit/defer.h>
+#include <zircon/status.h>
 
 #include <utility>
 
@@ -16,37 +17,38 @@
 namespace audio {
 namespace usb {
 
-DescriptorListMemory::~DescriptorListMemory() {
-  // According to docs in the header, data allocated using
-  // usb_get_descriptor_list should be free'ed using a standard C "free"
-  if (data_ != nullptr) {
-    free(data_);
-  }
-}
-
-fbl::RefPtr<DescriptorListMemory> DescriptorListMemory::Create(usb_protocol_t* proto) {
-  ZX_DEBUG_ASSERT(proto != nullptr);
+zx::result<fbl::RefPtr<DescriptorListMemory>> DescriptorListMemory::Create(
+    fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb) {
+  ZX_DEBUG_ASSERT(usb.is_valid());
 
   fbl::AllocChecker ac;
   auto ret = fbl::AdoptRef(new (&ac) DescriptorListMemory());
   if (!ac.check()) {
     GLOBAL_LOG(ERROR, "Failed to allocate descriptor list memory!");
-    return nullptr;
+    return zx::error(ZX_ERR_NO_MEMORY);
   }
 
-  size_t desc_length = usb_get_descriptors_length(proto);
-  ret->data_ = malloc(desc_length);
-  if (!ret->data_) {
-    return nullptr;
+  const fidl::WireResult result = fidl::WireCall(usb)->GetDescriptors();
+  if (!result.ok()) {
+    GLOBAL_LOG(ERROR, "GetDescriptors FIDL call failed: %s", result.FormatDescription().c_str());
+    return zx::error(result.status());
   }
-  usb_get_descriptors(proto, reinterpret_cast<uint8_t*>(ret->data_), desc_length, &ret->size_);
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    const zx_status_t status = err == ZX_OK ? ZX_ERR_INTERNAL : err;
+    GLOBAL_LOG(ERROR, "GetDescriptors returned error: %s", zx_status_get_string(status));
+    return zx::error(status);
+  }
+
+  const fidl::VectorView<uint8_t>& descriptors = result->value()->descriptors;
+  ret->data_.assign(descriptors.begin(), descriptors.end());
 
   if (zxlog_level_enabled(TRACE)) {
-    GLOBAL_LOG(TRACE, "Descriptor List is %zu bytes long", ret->size_);
-    hexdump8_ex(ret->data_, ret->size_, 0u);
+    GLOBAL_LOG(TRACE, "Descriptor List is %zu bytes long", ret->size());
+    hexdump8_ex(ret->data(), ret->size(), 0u);
   }
 
-  return ret;
+  return zx::ok(std::move(ret));
 }
 
 DescriptorListMemory::Iterator::Iterator(fbl::RefPtr<DescriptorListMemory> mem)

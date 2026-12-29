@@ -95,6 +95,8 @@ pub struct Instance {
     pub labels: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduling: Option<Scheduling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced_machine_features: Option<AdvancedMachineFeatures>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +124,14 @@ pub struct DurationSpec {
     pub seconds: String,
 }
 
+/// GCE instance advanced machine features (e.g. `enableNestedVirtualization`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvancedMachineFeatures {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_nested_virtualization: Option<bool>,
+}
+
 impl Instance {
     /// Extracts the internal primary IPv4 address, if assigned.
     pub fn internal_ip(&self) -> Option<&str> {
@@ -134,6 +144,18 @@ impl Instance {
             .first()
             .and_then(|nic| nic.access_configs.first())
             .and_then(|cfg| cfg.nat_ip.as_deref())
+    }
+
+    /// Returns whether nested virtualization is enabled on this instance, if reported by GCE.
+    pub fn enable_nested_virtualization(&self) -> Option<bool> {
+        self.advanced_machine_features
+            .as_ref()
+            .and_then(|features| features.enable_nested_virtualization)
+    }
+
+    /// Returns `true` if nested virtualization is explicitly enabled on this instance.
+    pub fn is_nested_virtualization_enabled(&self) -> bool {
+        self.enable_nested_virtualization() == Some(true)
     }
 }
 
@@ -284,6 +306,8 @@ pub struct StartResult {
     pub external_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_nested_virtualization: Option<bool>,
 }
 
 /// Result returned by `ffx gce stop` in machine-readable output format.
@@ -436,13 +460,47 @@ mod tests {
             internal_ip: Some("10.128.0.2".to_string()),
             external_ip: Some("34.120.10.20".to_string()),
             ssh_port: Some(12345),
+            enable_nested_virtualization: None,
         };
 
         let json = serde_json::to_string(&result).expect("serialize start result");
         assert!(json.contains("\"internalIp\":\"10.128.0.2\""));
         assert!(json.contains("\"sshPort\":12345"));
+        assert!(!json.contains("enableNestedVirtualization"), "{json}");
         let parsed: StartResult = serde_json::from_str(&json).expect("deserialize start result");
         assert_eq!(parsed, result);
+    }
+
+    #[fuchsia::test]
+    fn test_start_result_nested_virtualization_roundtrip_and_compat() {
+        let legacy_json = r#"{
+            "name": "legacy-vm",
+            "project": "test-proj",
+            "zone": "us-central1-a",
+            "status": "RUNNING",
+            "sshPort": 12345
+        }"#;
+        let legacy: StartResult =
+            serde_json::from_str(legacy_json).expect("deserialize legacy start result");
+        assert_eq!(legacy.enable_nested_virtualization, None);
+
+        for enabled in [true, false] {
+            let result = StartResult {
+                name: "nested-vm".to_string(),
+                project: "test-proj".to_string(),
+                zone: "us-central1-a".to_string(),
+                status: "RUNNING".to_string(),
+                internal_ip: None,
+                external_ip: None,
+                ssh_port: Some(12345),
+                enable_nested_virtualization: Some(enabled),
+            };
+            let json = serde_json::to_string(&result).expect("serialize start result");
+            assert!(json.contains(&format!("\"enableNestedVirtualization\":{enabled}")), "{json}");
+            let parsed: StartResult =
+                serde_json::from_str(&json).expect("deserialize start result");
+            assert_eq!(parsed, result);
+        }
     }
 
     #[fuchsia::test]
@@ -508,7 +566,69 @@ mod tests {
         let json = serde_json::to_string(&instance).expect("serialize plain instance");
         assert!(!json.contains("\"labels\""), "{json}");
         assert!(!json.contains("\"scheduling\""), "{json}");
+        assert!(!json.contains("\"advancedMachineFeatures\""), "{json}");
         assert!(!json.contains("\"subnetwork\""), "{json}");
+        assert_eq!(instance.enable_nested_virtualization(), None);
+        assert!(!instance.is_nested_virtualization_enabled());
+    }
+
+    #[fuchsia::test]
+    fn test_instance_advanced_machine_features_roundtrip() {
+        let instance = Instance {
+            name: Some("nested-vm".to_string()),
+            advanced_machine_features: Some(AdvancedMachineFeatures {
+                enable_nested_virtualization: Some(true),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&instance).expect("serialize nested instance");
+        assert!(
+            json.contains("\"advancedMachineFeatures\":{\"enableNestedVirtualization\":true}"),
+            "{json}"
+        );
+        let parsed: Instance = serde_json::from_str(&json).expect("deserialize nested instance");
+        assert_eq!(parsed, instance);
+        assert_eq!(parsed.enable_nested_virtualization(), Some(true));
+        assert!(parsed.is_nested_virtualization_enabled());
+
+        // GCE responses with extra advancedMachineFeatures fields or explicit false deserialize
+        // cleanly.
+        let gce_with_extra: Instance = serde_json::from_str(
+            r#"{
+                "name": "nested-vm",
+                "advancedMachineFeatures": {
+                    "enableNestedVirtualization": true,
+                    "threadsPerCore": 2
+                }
+            }"#,
+        )
+        .expect("deserialize GCE response with extra features");
+        assert_eq!(gce_with_extra.enable_nested_virtualization(), Some(true));
+        assert!(gce_with_extra.is_nested_virtualization_enabled());
+
+        let gce_disabled: Instance = serde_json::from_str(
+            r#"{
+                "name": "plain-vm",
+                "advancedMachineFeatures": {
+                    "enableNestedVirtualization": false
+                }
+            }"#,
+        )
+        .expect("deserialize GCE response with nested virt disabled");
+        assert_eq!(gce_disabled.enable_nested_virtualization(), Some(false));
+        assert!(!gce_disabled.is_nested_virtualization_enabled());
+
+        let gce_other_only: Instance = serde_json::from_str(
+            r#"{
+                "name": "other-features-vm",
+                "advancedMachineFeatures": {
+                    "threadsPerCore": 1
+                }
+            }"#,
+        )
+        .expect("deserialize GCE response without nested virt key");
+        assert_eq!(gce_other_only.enable_nested_virtualization(), None);
+        assert!(!gce_other_only.is_nested_virtualization_enabled());
     }
 
     #[fuchsia::test]

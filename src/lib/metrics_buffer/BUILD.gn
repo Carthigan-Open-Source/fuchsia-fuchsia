@@ -43,6 +43,7 @@ if (is_fuchsia) {
       "metrics_buffer.h",
       "metrics_impl.h",
     ]
+    deps = [ "//zircon/system/ulib/sync" ]
     visibility = [
       ":*",
       "//src/media/drivers/amlogic_decoder:*",
@@ -51,10 +52,13 @@ if (is_fuchsia) {
     public_deps = [
       "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
+      "//sdk/lib/async",
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/driver/logging/cpp",
+      "//zircon/system/ulib/zx",
     ]
   }
 }
@@ -68,11 +72,16 @@ if (is_fuchsia) {
       ":metrics_buffer",
       "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
+      "//sdk/lib/async",
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
+      "//sdk/lib/async-testing",
       "//sdk/lib/component/outgoing/cpp",
       "//src/lib/fxl/test:gtest_main",
       "//third_party/googletest:gtest",
+      "//zircon/system/ulib/sync",
+      "//zircon/system/ulib/zx",
     ]
     testonly = true
     emit_tool_path = false

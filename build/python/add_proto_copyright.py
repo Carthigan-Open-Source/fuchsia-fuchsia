@@ -26,7 +26,7 @@ def main(argv: list[str]) -> None:
     header = ""
 
     if os.path.exists(proto_path):
-        with open(proto_path, "r") as f:
+        with open(proto_path) as f:
             for line in f:
                 if line.startswith("//"):
                     header += "#" + line[2:]
@@ -52,7 +52,7 @@ def main(argv: list[str]) -> None:
         # strict type checking.
         header = header.rstrip() + "\n\n# type: ignore\n\n"
 
-    with open(output_path, "w") as out_f, open(candidate_path, "r") as in_f:
+    with open(output_path, "w") as out_f, open(candidate_path) as in_f:
         out_f.write(header)
         out_f.write(in_f.read())
 

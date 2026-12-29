@@ -328,6 +328,7 @@ host_test_data_map(
     files_map = {
         "docs_contract_test_data/AGENTS.md": "AGENTS.md",
         "docs_contract_test_data/README.md": "README.md",
+        "docs_contract_test_data/assets/README.md": "assets/README.md",
         "docs_contract_test_data/build/README.md": "build/README.md",
         "docs_contract_test_data/cmd/README.md": "//tools/check-licenses/cmd:README.md",
         "docs_contract_test_data/config/README.md": "config/README.md",

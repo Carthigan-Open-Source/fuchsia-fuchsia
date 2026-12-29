@@ -55,10 +55,10 @@ TEST(PipeTest, BlockingSmallWrites) {
   SAFE_SYSCALL(pipe2(pipefd, O_NONBLOCK));
   SAFE_SYSCALL(fcntl(pipefd[1], F_SETPIPE_SZ, getpagesize()));
   const int kWriteSize = getpagesize() - 128;
-  char buf[kWriteSize];
-  ASSERT_EQ(write(pipefd[1], buf, kWriteSize), kWriteSize);
+  std::vector<char> buf(kWriteSize);
+  ASSERT_EQ(write(pipefd[1], buf.data(), kWriteSize), kWriteSize);
   // Trying to write 256 bytes must returns EAGAIN
-  ASSERT_EQ(write(pipefd[1], buf, 256), -1);
+  ASSERT_EQ(write(pipefd[1], buf.data(), 256), -1);
   ASSERT_EQ(errno, EAGAIN);
 }
 
@@ -456,71 +456,73 @@ TEST(PipeTest, PartialEfaultRollbackAndShortCounts) {
   }
 }
 
-TEST(PipeTest, SubPipeBufReadAndPartialSpliceWakeBlockedWriter) {
+// Checks that reading less than `PIPE_BUF` bytes from a full pipe wakes a blocked small writer. The
+// bytes that are read were added to the pipe with `vmsplice()`, from `offset` bytes into a page.
+//
+// Before fixing sub-PIPE_BUF writer wakeups, Starnix only notified writers when free capacity
+// reached >= PIPE_BUF (4096 bytes), so freeing 100 bytes left the blocked writer hung.
+void CheckSubPipeBufReadWakesBlockedWriter(size_t offset) {
+  constexpr size_t kReadSize = 100;
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  test_helper::ScopedPipe pipe;
+  SAFE_SYSCALL(fcntl(pipe.WriteSide().get(), F_SETPIPE_SZ, 2 * page_size));
+
+  auto pages = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+  ASSERT_THAT(pages, SyscallResultIsOk());
+  iovec iov = {.iov_base = pages->as<char>() + offset, .iov_len = kReadSize};
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(kReadSize));
+
+  // Fill the rest of the pipe. This must not block, as there is no reader yet. Nothing fits if the
+  // bytes above already take up both page slots of the pipe, as they can on Linux.
+  SAFE_SYSCALL(fcntl(pipe.WriteSide().get(), F_SETFL, O_NONBLOCK));
+  const std::vector<char> fill(2 * page_size, 'A');
+  if (write(pipe.WriteSide().get(), fill.data(), fill.size()) == -1) {
+    ASSERT_EQ(errno, EAGAIN);
+  }
+  const char payload[] = "ABCD";
+  ASSERT_THAT(write(pipe.WriteSide().get(), payload, 4), SyscallFailsWithErrno(EAGAIN));
+  SAFE_SYSCALL(fcntl(pipe.WriteSide().get(), F_SETFL, 0));
+
+  std::thread reader([&pipe] {
+    usleep(20000);
+    char buf[kReadSize];
+    EXPECT_THAT(read(pipe.ReadSide().get(), buf, sizeof(buf)), SyscallSucceedsWithValue(kReadSize));
+  });
+
+  EXPECT_THAT(write(pipe.WriteSide().get(), payload, 4), SyscallSucceedsWithValue(4));
+  reader.join();
+}
+
+TEST(PipeTest, SubPipeBufReadFromOnePageWakesBlockedWriter) {
+  CheckSubPipeBufReadWakesBlockedWriter(0);
+}
+
+TEST(PipeTest, SubPipeBufReadAcrossPagesWakesBlockedWriter) {
+  CheckSubPipeBufReadWakesBlockedWriter(SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE)) - 50);
+}
+
+// Splicing a single page out of a full 2-page pipe (leaving the source pipe non-empty) must also
+// wake a writer blocked on the source pipe.
+TEST(PipeTest, PartialSpliceWakesBlockedWriter) {
   const size_t page_size = sysconf(_SC_PAGE_SIZE);
+  test_helper::ScopedPipe pipe_a;
+  test_helper::ScopedPipe pipe_b;
 
-  // 1. Reading < PIPE_BUF (100 bytes) from a full pipe must wake a blocked small writer.
-  // Before fixing sub-PIPE_BUF writer wakeups, Starnix only notified writers when free capacity
-  // reached >= PIPE_BUF (4096 bytes), so freeing 100 bytes left the blocked writer hung.
-  {
-    test_helper::ScopedPipe pipe;
-    SAFE_SYSCALL(fcntl(pipe.WriteSide().get(), F_SETPIPE_SZ, 2 * page_size));
+  SAFE_SYSCALL(fcntl(pipe_a.WriteSide().get(), F_SETPIPE_SZ, 2 * page_size));
+  std::vector<char> fill(2 * page_size, 'A');
+  ASSERT_EQ(write(pipe_a.WriteSide().get(), fill.data(), fill.size()),
+            static_cast<ssize_t>(2 * page_size));
 
-    // Enqueue a 100-byte vmsplice segment at the head of the pipe so Slot 0 on Linux is a
-    // non-mergeable 100-byte buffer, then fill the remaining capacity of the 2-page pipe.
-    std::vector<char> head_buf(100, 'H');
-    iovec head_iov = {.iov_base = head_buf.data(), .iov_len = head_buf.size()};
-    ASSERT_EQ(vmsplice(pipe.WriteSide().get(), &head_iov, 1, 0), 100);
+  std::thread splicer([&pipe_a, &pipe_b, page_size] {
+    usleep(20000);
+    EXPECT_EQ(
+        splice(pipe_a.ReadSide().get(), nullptr, pipe_b.WriteSide().get(), nullptr, page_size, 0),
+        static_cast<ssize_t>(page_size));
+  });
 
-    std::vector<char> page_buf(page_size, 'A');
-    ASSERT_EQ(write(pipe.WriteSide().get(), page_buf.data(), page_size),
-              static_cast<ssize_t>(page_size));
-
-    // On Starnix, pipe capacity is tracked in bytes (2 * page_size), so fill the remaining
-    // `page_size - 100` bytes; on Linux, both pipe_buffer slots are already occupied so a
-    // non-blocking write returns EAGAIN.
-    SAFE_SYSCALL(fcntl(pipe.WriteSide().get(), F_SETFL, O_NONBLOCK));
-    ssize_t rem = write(pipe.WriteSide().get(), page_buf.data(), page_size - 100);
-    if (rem == -1) {
-      ASSERT_EQ(errno, EAGAIN);
-    } else {
-      ASSERT_EQ(rem, static_cast<ssize_t>(page_size - 100));
-    }
-    SAFE_SYSCALL(fcntl(pipe.WriteSide().get(), F_SETFL, 0));
-
-    std::thread reader([&pipe]() {
-      usleep(20000);
-      char small_buf[100];
-      EXPECT_EQ(read(pipe.ReadSide().get(), small_buf, sizeof(small_buf)), 100);
-    });
-
-    const char payload[] = "ABCD";
-    EXPECT_THAT(write(pipe.WriteSide().get(), payload, 4), SyscallSucceedsWithValue(4));
-    reader.join();
-  }
-
-  // 2. Splicing a single page out of a full 2-page pipe (leaving the source pipe non-empty) must
-  // also wake a writer blocked on the source pipe.
-  {
-    test_helper::ScopedPipe pipe_a;
-    test_helper::ScopedPipe pipe_b;
-
-    SAFE_SYSCALL(fcntl(pipe_a.WriteSide().get(), F_SETPIPE_SZ, 2 * page_size));
-    std::vector<char> fill(2 * page_size, 'A');
-    ASSERT_EQ(write(pipe_a.WriteSide().get(), fill.data(), fill.size()),
-              static_cast<ssize_t>(2 * page_size));
-
-    std::thread splicer([&pipe_a, &pipe_b, page_size]() {
-      usleep(20000);
-      EXPECT_EQ(
-          splice(pipe_a.ReadSide().get(), nullptr, pipe_b.WriteSide().get(), nullptr, page_size, 0),
-          static_cast<ssize_t>(page_size));
-    });
-
-    const char payload[] = "EFGH";
-    EXPECT_THAT(write(pipe_a.WriteSide().get(), payload, 4), SyscallSucceedsWithValue(4));
-    splicer.join();
-  }
+  const char payload[] = "EFGH";
+  EXPECT_THAT(write(pipe_a.WriteSide().get(), payload, 4), SyscallSucceedsWithValue(4));
+  splicer.join();
 }
 
 TEST(PipeTest, SetPipeSizeRoundingAndWakeBlockedWriter) {

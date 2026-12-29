@@ -62,7 +62,7 @@ class UsedBytesGrowthTest(unittest.TestCase):
 
     def test_needs_two_cycles(self) -> None:
         for samples in (
-            [],
+            list[tuple[int, KernelMemorySnapshot]](),
             [(5, _memory(1000, 600))],
             [(5, _memory(1000, 600)), (5, _memory(1000, 500))],
         ):

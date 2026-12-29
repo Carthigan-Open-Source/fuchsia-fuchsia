@@ -37,11 +37,6 @@ fuchsia_component("kernel_client") {
   deps = [ ":kernel_client_bin" ]
 }
 
-fuchsia_component("cpufreq_container") {
-  testonly = true
-  manifest = "meta/cpufreq_container.cml"
-}
-
 fuchsia_package("cpufreq_container_pkg") {
   testonly = true
   deps = [
@@ -137,4 +132,15 @@ linux_resource("kernel_client_bin") {
   testonly = true
   src = ":kernel_client_bin_bin"
   dest = "data/tests/kernel_client_bin"
+}
+
+fuchsia_component_manifest("cpufreq_container_manifest") {
+  testonly = true
+  component_name = "cpufreq_container"
+  manifest = "meta/cpufreq_container.cml"
+}
+
+fuchsia_component("cpufreq_container") {
+  testonly = true
+  cm_label = ":cpufreq_container_manifest"
 }

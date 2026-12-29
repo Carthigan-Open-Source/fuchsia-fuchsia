@@ -6,9 +6,9 @@
 from honeydew import errors
 
 
-class HoneydewFakeBatteryError(errors.HoneydewError):
+class FakeBatteryError(errors.AffordanceError):
     """Base error raised by FakeBattery affordance."""
 
 
-class FakeBatteryCommandError(HoneydewFakeBatteryError):
+class FakeBatteryCommandError(FakeBatteryError):
     """Raised when fake-battery-cli command execution fails."""

@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,41 @@ def _scan_worktree(repo: pathlib.Path) -> dict[str, str]:
             rel = full.relative_to(repo).as_posix()
             out[rel] = full.read_text(encoding="utf-8", errors="replace")
     return out
+
+
+def _load_gitignore_patterns(repo: pathlib.Path) -> list[str]:
+    gi = repo / ".gitignore"
+    if not gi.is_file():
+        return []
+    pats: list[str] = []
+    for raw in gi.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        pats.append(line)
+    return pats
+
+
+def _is_ignored(rel: str, patterns: list[str]) -> bool:
+    parts = rel.split("/")
+    for pat in patterns:
+        dir_only = pat.endswith("/")
+        anchored = pat.startswith("/")
+        core = pat.strip("/")
+        if not core:
+            continue
+        if dir_only:
+            if anchored or "/" in core:
+                if rel.startswith(core + "/"):
+                    return True
+            elif any(fnmatch.fnmatch(p, core) for p in parts[:-1]):
+                return True
+        elif anchored or "/" in core:
+            if fnmatch.fnmatch(rel, core) or rel.startswith(core + "/"):
+                return True
+        elif any(fnmatch.fnmatch(p, core) for p in parts):
+            return True
+    return False
 
 
 def _git_dir_path(repo: pathlib.Path) -> pathlib.Path:
@@ -186,22 +222,33 @@ def main() -> int:
 
     if cmd == "add":
         wt = _scan_worktree(repo)
+        ignore_pats = _load_gitignore_patterns(repo)
+        force = "-f" in sub or "--force" in sub
         raw_paths = [
             a
             for a in sub
             if a not in ("-A", "--all", "-u", "--") and not a.startswith("-")
         ]
+        prev_index = state["index"]
         if not raw_paths or "." in raw_paths or "-A" in sub or "--all" in sub:
-            state["index"] = wt
+            state["index"] = {
+                k: v
+                for k, v in wt.items()
+                if force or k in prev_index or not _is_ignored(k, ignore_pats)
+            }
         else:
-            index = dict(state["index"])
+            index = dict(prev_index)
             for p in raw_paths:
                 norm = p.strip().lstrip("./").strip("/")
                 for k in list(index):
                     if not norm or k == norm or k.startswith(norm + "/"):
                         del index[k]
                 for k, v in wt.items():
-                    if not norm or k == norm or k.startswith(norm + "/"):
+                    if (not norm or k == norm or k.startswith(norm + "/")) and (
+                        force
+                        or k in prev_index
+                        or not _is_ignored(k, ignore_pats)
+                    ):
                         index[k] = v
             state["index"] = index
         _save_state(repo, state)
@@ -286,8 +333,10 @@ def main() -> int:
             if x != " " or y != " ":
                 print(f"{x}{y} {k}")
         if show_untracked:
+            ignore_pats = _load_gitignore_patterns(repo)
             for k in sorted(set(wt) - set(index) - set(head_tree)):
-                print(f"?? {k}")
+                if not _is_ignored(k, ignore_pats):
+                    print(f"?? {k}")
         return 0
 
     if cmd == "ls-files":
@@ -309,8 +358,17 @@ def main() -> int:
             return 0
         end = "\\0" if "-z" in flags else "\\n"
         if "--others" in flags:
+            ignore_pats = (
+                _load_gitignore_patterns(repo)
+                if "--exclude-standard" in flags
+                else []
+            )
             for k in sorted(wt):
-                if k not in index and _matches_filters(k, paths):
+                if (
+                    k not in index
+                    and not _is_ignored(k, ignore_pats)
+                    and _matches_filters(k, paths)
+                ):
                     sys.stdout.write(k + end)
             return 0
         for k in sorted(index):
@@ -2865,6 +2923,15 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             subprocess.run(
                 [git_exe, "init", "-q"], cwd=ws, env=hermetic_env, check=True
             )
+            (ws / ".gitignore").write_text(
+                "/vendor/\n/out/\nfoo/bar/\n", encoding="utf-8"
+            )
+            (ws / "foo" / "bar").mkdir(parents=True)
+            (ws / "foo" / "bar" / "x").write_text("ignored\n", encoding="utf-8")
+            (ws / "sub" / "foo" / "bar").mkdir(parents=True)
+            (ws / "sub" / "foo" / "bar" / "x").write_text(
+                "tracked\n", encoding="utf-8"
+            )
             (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
             (ws / "out" / "default").mkdir(parents=True)
             (ws / "out" / "default" / "args.gn").write_text(
@@ -2875,6 +2942,25 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             subprocess.run(
                 [git_exe, "add", "."], cwd=ws, env=hermetic_env, check=True
             )
+            self.assertEqual(
+                subprocess.check_output(
+                    [git_exe, "ls-files", "out/"],
+                    cwd=ws,
+                    env=hermetic_env,
+                    text=True,
+                ).strip(),
+                "",
+            )
+            tracked_ws = set(
+                subprocess.check_output(
+                    [git_exe, "ls-files"],
+                    cwd=ws,
+                    env=hermetic_env,
+                    text=True,
+                ).splitlines()
+            )
+            self.assertNotIn("foo/bar/x", tracked_ws)
+            self.assertIn("sub/foo/bar/x", tracked_ws)
             subprocess.run(
                 [git_exe, "commit", "-q", "-m", "root base"],
                 cwd=ws,
@@ -3603,6 +3689,860 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
                 if line.strip()
             ]
             self.assertTrue(all(not c["has_sl"] for c in calls_err), calls_err)
+
+    def test_27_tests_json_parity_sh_jiri_skew_fails_closed_with_remediation(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "tests_json_parity.sh"
+        base_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp) / "ws"
+            ws.mkdir()
+            self._init_git_repo(ws)
+            (ws / ".gitignore").write_text(
+                "/third_party/\n/out/\n", encoding="utf-8"
+            )
+            (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
+            (ws / "out" / "default").mkdir(parents=True)
+            (ws / "out" / "default" / "args.gn").write_text(
+                'target_labels = [ "//bundles/buildbot/core" ]\n'
+                'host_labels = [ "//bundles/buildbot/host" ]\n',
+                encoding="utf-8",
+            )
+            (ws / "bundles" / "buildbot" / "core").mkdir(parents=True)
+            (ws / "bundles" / "buildbot" / "core" / "BUILD.gn").write_text(
+                'group("core") {}\n', encoding="utf-8"
+            )
+            (ws / "bundles" / "buildbot" / "host").mkdir(parents=True)
+            (ws / "bundles" / "buildbot" / "host" / "BUILD.gn").write_text(
+                'group("host") {}\n', encoding="utf-8"
+            )
+            (ws / "build" / "skew").mkdir(parents=True)
+            (ws / "build" / "skew" / "BUILD.gn").write_text(
+                'import("//third_party/skew/src/foo.gn")\n', encoding="utf-8"
+            )
+            (ws / "src" / "pkg").mkdir(parents=True)
+            (ws / "src" / "pkg" / "BUILD.gn").write_text(
+                'source_set("pkg") {}\n', encoding="utf-8"
+            )
+
+            sub = ws / "third_party" / "skew" / "src"
+            sub.mkdir(parents=True)
+            self._init_git_repo(sub)
+            (sub / "foo.gn").write_text("# v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "v1"], cwd=sub, check=True
+            )
+            exp_rev = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=sub, text=True
+            ).strip()
+            (sub / "foo.gn").write_text("# v2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "v2"], cwd=sub, check=True
+            )
+
+            (ws / "manifests").mkdir()
+            (ws / "manifests" / "all").write_text(
+                f'<manifest><projects><project name="skew" path="third_party/skew/src" revision="{exp_rev}"/></projects></manifest>\n',
+                encoding="utf-8",
+            )
+
+            # Keep the fake `fx` control file outside the test git repo so
+            # baseline reversion can never reset it.
+            mode_file = pathlib.Path(tmp) / "gen_mode.txt"
+            mode_file.write_text("baseline_skew", encoding="utf-8")
+            fx_py = ws / "scripts" / "_fake_skew_fx.py"
+            fx_py.parent.mkdir(parents=True, exist_ok=True)
+            fx_py.write_text(
+                "import json, pathlib, sys\n"
+                f"ws = pathlib.Path({str(ws)!r})\n"
+                f"mode_file = pathlib.Path({str(mode_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] != ['gen']:\n"
+                "    sys.exit(0)\n"
+                "mode = mode_file.read_text(encoding='utf-8').strip()\n"
+                "has_bazel = (ws / 'src' / 'pkg' / 'BUILD.bazel').is_file()\n"
+                "if (mode == 'baseline_skew' and not has_bazel) or (mode == 'after_fail' and has_bazel):\n"
+                "    sys.stderr.write(\n"
+                "        'ERROR at //build/skew/BUILD.gn:1:1: Unable to load.\\n'\n"
+                "        'Unable to load \"//third_party/skew/src/foo.gn\".\\n'\n"
+                "    )\n"
+                "    sys.exit(1)\n"
+                "(ws / 'out' / 'default' / 'tests.json').write_text('[]', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fx_sh = ws / "scripts" / "fx"
+            fx_sh.write_text(
+                f'#!/bin/sh\nexec "{os.path.abspath(sys.executable)}" -B "{fx_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            fx_sh.chmod(0o755)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "base"], cwd=ws, check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+
+            (ws / "src" / "pkg" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "pkg")\n', encoding="utf-8"
+            )
+            run_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR="src/pkg",
+                PLANTER_CHANGE_BASE=base_sha,
+                PLANTER_BUILD_NO_REUSE="1",
+            )
+
+            # 1. Baseline skew stays fail-closed (ERROR) with jiri-sync remediation.
+            out_base = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            errs_base = [f for f in out_base if f["severity"] == "ERROR"]
+            self.assertEqual(len(errs_base), 1, out_base)
+            self.assertEqual(
+                errs_base[0]["category"], "tests_json_parity_fx_gen_failed"
+            )
+            self.assertIn("third_party/skew/src", errs_base[0]["remediation"])
+            self.assertIn("jiri worktree sync", errs_base[0]["remediation"])
+
+            # 2. When baseline passed and post-change `after` fails, standard
+            #    remediation is emitted without blaming jiri skew.
+            mode_file.write_text("after_fail", encoding="utf-8")
+            out_after = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            errs_after = [f for f in out_after if f["severity"] == "ERROR"]
+            self.assertEqual(len(errs_after), 1, out_after)
+            self.assertEqual(
+                errs_after[0]["category"], "tests_json_parity_fx_gen_failed"
+            )
+            self.assertIn(
+                "`fx gen` after the change failed", errs_after[0]["message"]
+            )
+            self.assertNotIn("jiri worktree sync", errs_after[0]["remediation"])
+
+    def test_28_visibility_only_dual_build_and_foreach_kept_gn_tests(
+        self,
+    ) -> None:
+        # 1. Pre-existing dual-build package whose BUILD.bazel only widens
+        #    visibility on a helper library (synced into BUILD.gn below the
+        #    sentinel) must not flag pre-existing GN-only foreach-generated
+        #    tests, while still catching dropped `-gn` copies or dropped tests.
+        foreach_gn_before = (
+            "foreach(case, cases) {\n"
+            '  pkg_name = "demo_${case}_no_err_logs"\n'
+            "  fuchsia_test_with_expectations_package(pkg_name) {}\n"
+            "}\n"
+            'group("tests") { deps = [ ":demo_a_no_err_logs", ":dual_tests" ] }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'source_set("util") {\n'
+            '  visibility = [ ":*", "//src/other:*" ]\n'
+            "}\n"
+            'fuchsia_unittest_package("dual_tests") {\n'
+            '  package_name = "dual_tests-gn"\n'
+            "}\n"
+        )
+        foreach_gn_after = foreach_gn_before.replace(
+            'visibility = [ ":*", "//src/other:*" ]',
+            'visibility = [ ":*", "//src/other:*", "//src/downstream:*" ]',
+        )
+        bazel_before = (
+            'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+            "fx_cc_library(\n"
+            '    name = "util",\n'
+            '    srcs = ["util.cc"],\n'
+            '    visibility = ["//src/other:__pkg__"],\n'
+            ")\n"
+            'fx_unittest_package(name = "dual_tests")\n'
+        )
+        bazel_vis_after = (
+            'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+            "fx_cc_library(\n"
+            '    name = "util",\n'
+            '    srcs = ["util.cc"],\n'
+            "    visibility = [\n"
+            '        "//src/downstream:__pkg__",\n'
+            '        "//src/other:__pkg__",\n'
+            "    ],\n"
+            ")\n"
+            'fx_unittest_package(name = "dual_tests")\n'
+        )
+        foreach_entry = _device_entry(
+            "demo_a_no_err_logs",
+            comp="demo_a_test",
+            label="//src/demo:demo_a_no_err_logs(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:demo_a_no_err_logs",
+        )
+        dual_bz = _device_entry(
+            "dual_tests",
+            comp="dual_test",
+            label="@@//src/demo:dual_tests",
+            source_label="//src/demo:dual_tests",
+        )
+        dual_gn = _device_entry(
+            "dual_tests-gn",
+            comp="dual_test",
+            label="//src/demo:dual_tests(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo:dual_tests",
+        )
+        vis_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=foreach_gn_before,
+                after_gn=foreach_gn_after,
+                before_bazel=bazel_before,
+                after_bazel=bazel_vis_after,
+            )
+        }
+        self.assertTrue(
+            vtp._bazel_unchanged_ignoring_visibility(
+                bazel_before, bazel_vis_after
+            )
+        )
+        self.assertEqual(
+            vtp.verify_parity(
+                [foreach_entry, dual_bz, dual_gn],
+                [foreach_entry, dual_bz, dual_gn],
+                vis_states,
+            ),
+            [],
+        )
+        # Dropping `-gn` of an already dual-built test still fails even on a
+        # visibility-only BUILD.bazel edit.
+        dropped_dual = vtp.verify_parity(
+            [foreach_entry, dual_bz, dual_gn],
+            [foreach_entry, dual_bz],
+            vis_states,
+        )
+        self.assertEqual(len(dropped_dual), 1, dropped_dual)
+        self.assertEqual(
+            dropped_dual[0]["category"], "dual_build_gn_variant_dropped"
+        )
+        # Dropping a foreach test completely still fails.
+        dropped_foreach = vtp.verify_parity(
+            [foreach_entry, dual_bz, dual_gn],
+            [dual_bz, dual_gn],
+            vis_states,
+        )
+        self.assertEqual(
+            [f["category"] for f in dropped_foreach],
+            ["test_dropped_from_tests_json"],
+        )
+        # Editing `# @bazel2gn:skip` is semantic, not visibility-only.
+        self.assertFalse(
+            vtp._bazel_unchanged_ignoring_visibility(
+                bazel_before,
+                "# @bazel2gn:skip\n" + bazel_before,
+            )
+        )
+        # Sentinel-less GN package with visibility-only BUILD.bazel edit stays gn_only.
+        self.assertEqual(
+            vtp.detect_package_mode(
+                'group("tests") {}\n',
+                'group("tests") {}\n',
+                bazel_vis_after,
+                before_bazel=bazel_before,
+            ),
+            "gn_only",
+        )
+
+        # 2. Even on a brand-new or semantically-changed Case 2 dual-build
+        #    migration, unmigrated foreach-generated GN tests kept above the
+        #    sentinel pass when absent from post-sentinel GN and BUILD.bazel.
+        new_partial_gn = (
+            "foreach(case, cases) {\n"
+            '  pkg_name = "demo_${case}_no_err_logs"\n'
+            "  fuchsia_test_with_expectations_package(pkg_name) {}\n"
+            "}\n"
+            'group("tests") { deps = [ ":demo_a_no_err_logs" ] }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'source_set("util") { sources = [ "util.cc" ] }\n'
+            'cc_test_executable("demo_a") { sources = [ "a_test.cc" ] }\n'
+        )
+        new_partial_bazel = (
+            'fx_cc_library(name = "util", srcs = ["util.cc"])\n'
+            'fx_cc_test_binary(name = "demo_a", srcs = ["a_test.cc"])\n'
+            'host_test(name = "demo_a_host_test", binary = ":demo_a")\n'
+        )
+        partial_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=new_partial_gn.split("## BAZEL2GN SENTINEL")[0],
+                after_gn=new_partial_gn,
+                before_bazel=None,
+                after_bazel=new_partial_bazel,
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity([foreach_entry], [foreach_entry], partial_states),
+            [],
+        )
+        # A migrated host_test in BUILD.bazel that lacks its Bazel variant in
+        # tests.json MUST still fail even when foreach GN tests exist above.
+        host_gn = _host_entry(
+            "host_x64/demo_a_host_test",
+            "//src/demo:demo_a_host_test(//build/toolchain:host_x64)",
+            "//src/demo:demo_a_host_test",
+        )
+        missing_host_bz = vtp.verify_parity(
+            [foreach_entry, host_gn],
+            [foreach_entry, host_gn],
+            partial_states,
+        )
+        self.assertEqual(
+            [f["category"] for f in missing_host_bz],
+            ["dual_build_bazel_variant_missing"],
+        )
+        # A device test migrated into BUILD.bazel via `package_name = "..."`
+        # with `@bazel2gn:skip` (not exported in tests.json) MUST still fail.
+        migrated_pkg_bazel = (
+            new_partial_bazel
+            + 'fx_package(name = "a_pkg", package_name = "demo_a_no_err_logs")\n'
+            + 'fx_test(name = "a_test", package = ":a_pkg")\n'
+        )
+        migrated_pkg_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=new_partial_gn.split("## BAZEL2GN SENTINEL")[0],
+                after_gn=new_partial_gn,
+                before_bazel=None,
+                after_bazel=migrated_pkg_bazel,
+            )
+        }
+        migrated_pkg_findings = vtp.verify_parity(
+            [foreach_entry], [foreach_entry], migrated_pkg_states
+        )
+        self.assertEqual(
+            {f["category"] for f in migrated_pkg_findings},
+            {
+                "dual_build_bazel_variant_missing",
+                "dual_build_gn_variant_dropped",
+            },
+        )
+        # Dynamic Starlark `for`-loop test generation in BUILD.bazel fails
+        # closed (does not exempt unverified GN-only tests).
+        dyn_bazel_states = {
+            "//src/demo": vtp.PackageState(
+                pkg_dir="src/demo",
+                before_gn=new_partial_gn.split("## BAZEL2GN SENTINEL")[0],
+                after_gn=new_partial_gn,
+                before_bazel=None,
+                after_bazel=(
+                    'for c in ["a"]:\n'
+                    '    fx_unittest_package(name = "demo_" + c + "_no_err_logs")\n'
+                ),
+            )
+        }
+        dyn_findings = vtp.verify_parity(
+            [foreach_entry], [foreach_entry], dyn_bazel_states
+        )
+        self.assertEqual(
+            {f["category"] for f in dyn_findings},
+            {
+                "dual_build_bazel_variant_missing",
+                "dual_build_gn_variant_dropped",
+            },
+        )
+
+    def test_29_case2_bootfs_test_parity(self) -> None:
+        # BootFS tests use `/boot/test/<name>` (never `fuchsia-pkg://...` with
+        # `-gn`), and `fx_bootfs_test` is `noGNEquivalent` in bazel2gn.
+        def _bootfs_entry(
+            test_name: str,
+            label: str,
+            source_label: str,
+        ) -> dict[str, Any]:
+            path = f"/boot/test/{test_name}"
+            return {
+                "test": {
+                    "build_rule": "bootfs_test",
+                    "name": path,
+                    "path": path,
+                    "label": label,
+                    "source_label": source_label,
+                    "os": "fuchsia",
+                    "cpu": "x64",
+                    "log_settings": {"max_severity": "WARN"},
+                },
+                "environments": [{"dimensions": {"device_type": "QEMU"}}],
+            }
+
+        gn_entry = _bootfs_entry(
+            "sample-bootfs-test",
+            label="//src/demo/bootfs_pkg:sample-bootfs-test(//build/toolchain/fuchsia:x64)",
+            source_label="//src/demo/bootfs_pkg:sample-bootfs-test",
+        )
+        bz_entry = _bootfs_entry(
+            "sample-bootfs-test",
+            label="@@//src/demo/bootfs_pkg:sample-bootfs-test",
+            source_label="//src/demo/bootfs_pkg:sample-bootfs-test",
+        )
+
+        # 1. Dual-build package keeping GN `bootfs_test()` above the sentinel
+        #    while adding same-named `fx_bootfs_test()` in BUILD.bazel
+        #    (excluded from core/minimal area `bazel_test_suite`) -> 0 findings.
+        kept_above_states = {
+            "//src/demo/bootfs_pkg": vtp.PackageState(
+                pkg_dir="src/demo/bootfs_pkg",
+                before_gn=(
+                    'bootfs_test("sample-bootfs-test") {\n'
+                    '  name = "sample-bootfs-test"\n'
+                    '  deps = [ ":sample_bin" ]\n'
+                    "}\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("sample_bin") {}\n'
+                ),
+                after_gn=(
+                    'bootfs_test("sample-bootfs-test") {\n'
+                    '  name = "sample-bootfs-test"\n'
+                    '  deps = [ ":sample_bin" ]\n'
+                    "}\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("sample_bin") {}\n'
+                ),
+                before_bazel='fx_cc_test_binary(name = "sample_bin")\n',
+                after_bazel=(
+                    'fx_cc_test_binary(name = "sample_bin")\n'
+                    "fx_bootfs_test(\n"
+                    '    name = "sample-bootfs-test",\n'
+                    '    binary = ":sample_bin",\n'
+                    ")\n"
+                ),
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity([gn_entry], [gn_entry], kept_above_states),
+            [],
+        )
+
+        # 2. Both GN `bootfs_test` (variant `gn`, not `gn_dual`) and Bazel
+        #    `fx_bootfs_test` present in `tests.json` -> 0 findings.
+        self.assertEqual(
+            vtp.verify_parity(
+                [gn_entry], [gn_entry, bz_entry], kept_above_states
+            ),
+            [],
+        )
+
+        # 3. Cut-over `fx_bootfs_test` (GN `bootfs_test` removed while sentinel
+        #    remains for other targets, Bazel variant exported) -> 0 findings.
+        cutover_states = {
+            "//src/demo/bootfs_pkg": vtp.PackageState(
+                pkg_dir="src/demo/bootfs_pkg",
+                before_gn=kept_above_states["//src/demo/bootfs_pkg"].before_gn,
+                after_gn=(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("sample_bin") {}\n'
+                ),
+                before_bazel='fx_cc_test_binary(name = "sample_bin")\n',
+                after_bazel=kept_above_states[
+                    "//src/demo/bootfs_pkg"
+                ].after_bazel,
+            )
+        }
+        self.assertEqual(
+            vtp.verify_parity([gn_entry], [bz_entry], cutover_states),
+            [],
+        )
+
+        # 4. Dropping the BootFS test completely still fails closed.
+        dropped = vtp.verify_parity([gn_entry], [], cutover_states)
+        self.assertEqual(len(dropped), 1, dropped)
+        self.assertEqual(dropped[0]["category"], "test_dropped_from_tests_json")
+
+    def test_30_case2_attention_skip_pre_upload_and_committed_footer(
+        self,
+    ) -> None:
+        # 1. Pre-upload uncommitted working tree (`commit_msg=""`): an explicit
+        #    `# Needs reviewer attention (bazel2gn skip):` + `# @bazel2gn:skip`
+        #    on `fx_package`/`fx_test` with the Bazel variant passing parity
+        #    emits INFO instead of blocking with `dual_build_gn_variant_dropped`.
+        before = [
+            _device_entry(
+                "foo_test_pkg",
+                comp="foo_test",
+                label="//src/foo:foo-test(//build/toolchain/fuchsia:x64)",
+                source_label="//src/foo:foo-test",
+            )
+        ]
+        bazel_after = [
+            _device_entry(
+                "foo_test_pkg",
+                comp="foo_test",
+                label="@@//src/foo:foo-test",
+                source_label="//src/foo:foo-test",
+            )
+        ]
+        attn_bazel = (
+            "# Needs reviewer attention (bazel2gn skip): test hardcodes\n"
+            "# fuchsia-pkg://fuchsia.com/foo_test_pkg#meta/foo.cm so\n"
+            "# foo_test_pkg-gn fails at runtime.\n"
+            "# @bazel2gn:skip\n"
+            "fx_package(\n"
+            '    name = "foo-test-pkg",\n'
+            '    package_name = "foo_test_pkg",\n'
+            '    test_components = [":foo-test-comp"],\n'
+            ")\n\n"
+            "# Needs reviewer attention (bazel2gn skip): test hardcodes\n"
+            "# fuchsia-pkg://fuchsia.com/foo_test_pkg#meta/foo.cm.\n"
+            "# @bazel2gn:skip\n"
+            "fx_test(\n"
+            '    name = "foo-test",\n'
+            '    package = ":foo-test-pkg",\n'
+            ")\n"
+        )
+        after_gn = (
+            'group("tests") { testonly = true }\n'
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+            'executable("bin") {}\n'
+        )
+        attn_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn='fuchsia_test_package("foo-test") {}\n',
+                after_gn=after_gn,
+                after_bazel=attn_bazel,
+            )
+        }
+        pre_upload_findings = vtp.verify_parity(
+            before, bazel_after, attn_states, commit_msg=""
+        )
+        self.assertEqual(len(pre_upload_findings), 1, pre_upload_findings)
+        self.assertEqual(pre_upload_findings[0]["severity"], "INFO")
+        self.assertEqual(
+            pre_upload_findings[0]["category"],
+            "dual_build_gn_variant_skipped_pre_upload",
+        )
+
+        # 2. Bare `# @bazel2gn:skip` without `# Needs reviewer attention` still
+        #    blocks pre-upload with `dual_build_gn_variant_dropped`.
+        bare_skip_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn='fuchsia_test_package("foo-test") {}\n',
+                after_gn=after_gn,
+                after_bazel=(
+                    "# @bazel2gn:skip\n"
+                    'fx_test(name = "foo-test", package = ":foo-test-pkg")\n'
+                ),
+            )
+        }
+        bare_findings = vtp.verify_parity(
+            before, bazel_after, bare_skip_states, commit_msg=""
+        )
+        self.assertEqual(len(bare_findings), 1, bare_findings)
+        self.assertEqual(bare_findings[0]["severity"], "ERROR")
+        self.assertEqual(
+            bare_findings[0]["category"], "dual_build_gn_variant_dropped"
+        )
+
+        # 3. Once committed (`commit_msg` non-empty), `Skipped-Dual-Tests:` is
+        #    still required in the commit footers, with amend remediation.
+        committed_missing = vtp.verify_parity(
+            before,
+            bazel_after,
+            attn_states,
+            commit_msg="[bazel_migration] //src/foo\n\nMigrated.\n",
+        )
+        self.assertEqual(len(committed_missing), 1, committed_missing)
+        self.assertEqual(committed_missing[0]["severity"], "ERROR")
+        self.assertEqual(
+            committed_missing[0]["category"], "dual_build_gn_variant_dropped"
+        )
+        self.assertIn("git commit --amend", committed_missing[0]["remediation"])
+        self.assertIn(
+            "Skipped-Dual-Tests: //src/foo:foo-test",
+            committed_missing[0]["remediation"],
+        )
+
+        # 4. Committed CL with `Skipped-Dual-Tests:` passes cleanly.
+        committed_ok = vtp.verify_parity(
+            before,
+            bazel_after,
+            attn_states,
+            commit_msg=(
+                "[bazel_migration] //src/foo\n\n"
+                "Skipped-Dual-Tests: //src/foo:foo-test\n"
+                "Bug: 12345\n"
+            ),
+        )
+        self.assertEqual(committed_ok, [])
+
+        # 5. Host unit test (`with_unit_tests = True`) skipped with attention
+        #    marker pre-upload emits INFO while keeping Bazel parity enforced.
+        before_host = [
+            _host_entry(
+                "host_x64/bar_lib_test",
+                "//src/foo:bar_test(//build/toolchain:host_x64)",
+                "//src/foo:bar_test",
+            )
+        ]
+        after_host = [
+            _host_entry(
+                "@@//src/foo:bar_test",
+                "@@//src/foo:bar_test",
+                "//src/foo:bar_test",
+            )
+        ]
+        host_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn='rustc_library("bar") { with_unit_tests = true }\n',
+                after_gn=(
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'rustc_library("bar") {}\n'
+                ),
+                after_bazel=(
+                    "rustc_library(\n"
+                    '    name = "bar",\n'
+                    "    # Needs reviewer attention (bazel2gn skip): expensive.\n"
+                    "    # @bazel2gn:skip\n"
+                    "    with_unit_tests = True,\n"
+                    ")\n"
+                ),
+            )
+        }
+        host_pre_upload = vtp.verify_parity(
+            before_host, after_host, host_states, commit_msg=""
+        )
+        self.assertEqual(len(host_pre_upload), 1, host_pre_upload)
+        self.assertEqual(host_pre_upload[0]["severity"], "INFO")
+        self.assertEqual(
+            host_pre_upload[0]["category"],
+            "dual_build_gn_variant_skipped_pre_upload",
+        )
+
+    def test_31_kept_gn_variable_and_dynamic_target_names(self) -> None:
+        # Partial migration with a package-only BUILD.bazel (no sentinel) that
+        # keeps GN tests instantiated via local variables, interpolation, and
+        # foreach loops must not falsely report test_dropped_from_tests_json.
+        after_gn = (
+            'bazel_fuchsia_package("example-pkg") {\n'
+            '  bazel_config = "fuchsia_platform"\n'
+            "}\n"
+            'package_name = "var-conformance-test"\n'
+            "custom_conformance_test(package_name) {\n"
+            "}\n"
+            'prefix = "interp"\n'
+            'custom_conformance_test("${prefix}-test") {\n'
+            "}\n"
+            'template("wrapper") {\n'
+            "  custom_conformance_test(target_name) {}\n"
+            "}\n"
+        )
+        after_bazel = 'fx_package(name = "example-pkg")\n'
+        kept, has_dyn, _, _ = vtp._analyze_kept_gn_targets_above_sentinel(
+            after_gn, after_bazel
+        )
+        self.assertIn("var-conformance-test", kept)
+        self.assertIn("interp-test", kept)
+        self.assertNotIn("example-pkg", kept)
+        # Calls inside `template(...)` definitions must not set `has_dynamic`.
+        self.assertFalse(has_dyn)
+
+        before = [
+            _device_entry(
+                "var-conformance-test",
+                source_label="//src/foo:var-conformance-test",
+            ),
+            _device_entry(
+                "interp-test",
+                source_label="//src/foo:interp-test",
+            ),
+        ]
+        states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn=after_gn,
+                after_gn=after_gn,
+                after_bazel=after_bazel,
+            )
+        }
+        self.assertEqual(vtp.verify_parity(before, before, states), [])
+
+        # Dynamic foreach target invocation also preserves unmigrated GN tests,
+        # while a target already declared in BUILD.bazel still fails if its
+        # Bazel variant is missing from tests.json.
+        foreach_gn = (
+            "foreach(case, cases) {\n"
+            '  name = "dyn-" + case\n'
+            "  custom_conformance_test(name) {}\n"
+            "}\n"
+        )
+        foreach_bazel = 'fx_unittest_package(name = "migrated-test")\n'
+        foreach_states = {
+            "//src/foo": vtp.PackageState(
+                pkg_dir="src/foo",
+                before_gn=foreach_gn,
+                after_gn=foreach_gn,
+                after_bazel=foreach_bazel,
+            )
+        }
+        dyn_entry = [
+            _device_entry("dyn-a", source_label="//src/foo:dyn-a"),
+        ]
+        self.assertEqual(
+            vtp.verify_parity(dyn_entry, dyn_entry, foreach_states), []
+        )
+        migrated_only_gn = [
+            _device_entry(
+                "migrated-test", source_label="//src/foo:migrated-test"
+            ),
+        ]
+        mig_findings = vtp.verify_parity(
+            migrated_only_gn, migrated_only_gn, foreach_states
+        )
+        self.assertEqual(len(mig_findings), 1, mig_findings)
+        self.assertEqual(
+            mig_findings[0]["category"], "test_dropped_from_tests_json"
+        )
+
+    def test_32_wrapped_partial_migration_todo_recognized(self) -> None:
+        wrapped_gn = (
+            "# TODO(https://fxbug.dev/123456): partial migration: kept in GN\n"
+            "# until //src/very/long/blocker:target migrates.\n"
+            'fuchsia_test_package("kept-pkg") {\n'
+            '  package_name = "kept-custom"\n'
+            '  test_components = [ ":c" ]\n'
+            "}\n"
+            "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+        )
+        kept = vtp._partial_migration_kept_test_packages(wrapped_gn)
+        self.assertEqual(kept, {"kept-pkg", "kept-custom"})
+
+    def test_33_python_mobly_test_discovered_as_host_gn_test(self) -> None:
+        gn_txt = (
+            'python_mobly_test("foo_e2e_test") {\n'
+            '  main_source = "foo.py"\n'
+            "}\n"
+        )
+        targets = vtp.extract_gn_test_targets(
+            gn_txt, "src/testing/end_to_end/foo"
+        )
+        self.assertEqual(
+            targets,
+            [
+                {
+                    "label": "//src/testing/end_to_end/foo:foo_e2e_test",
+                    "name": "foo_e2e_test",
+                    "template": "python_mobly_test",
+                    "is_host": True,
+                }
+            ],
+        )
+        self.assertIn("python_mobly_test", vtp.GN_DIRECT_TEST_TEMPLATES)
+        self.assertIn("python_mobly_test", vtp.GN_HOST_ONLY_TEST_TEMPLATES)
+
+    def test_34_tests_json_parity_ancestor_wiring_allows_test_kinds(
+        self,
+    ) -> None:
+        sh_txt = (_CHECKS_DIR / "tests_json_parity.sh").read_text(
+            encoding="utf-8"
+        )
+        m = re.search(
+            r"def _is_ancestor_test_wiring_dir\(.*?\n(?=\n\n# Check whether)",
+            sh_txt,
+            re.S,
+        )
+        assert m is not None
+
+        diff_by_file: dict[str, str] = {}
+        seen_calls: list[list[str]] = []
+
+        def mock_git(args: list[str]) -> str:
+            seen_calls.append(args)
+            if (
+                len(args) == 5
+                and args[:4] == ["diff", "-U0", "BASE", "--"]
+                and args[4] in diff_by_file
+            ):
+                return diff_by_file[args[4]]
+            raise AssertionError(f"unexpected git args: {args!r}")
+
+        ns: dict[str, Any] = {
+            "os": os,
+            "re": re,
+            "subprocess": subprocess,
+            "paths": [
+                "src/area/BUILD.gn",
+                "src/area/sub/BUILD.bazel",
+            ],
+            "target_dirs": ["src/area/sub"],
+            "change_base": "BASE",
+            "git": mock_git,
+        }
+        exec(m.group(0), ns)
+        is_ancestor_wiring = ns["_is_ancestor_test_wiring_dir"]
+        paths_set = {"src/area/BUILD.gn", "src/area/sub/BUILD.bazel"}
+
+        diff_by_file["src/area/BUILD.gn"] = (
+            "--- a/src/area/BUILD.gn\n"
+            "+++ b/src/area/BUILD.gn\n"
+            "@@ -1,3 +1,13 @@\n"
+            '+import("//build/bazel/bazel_test_suite.gni")\n'
+            ' group("tests") {\n'
+            "   testonly = true\n"
+            "-  deps = []\n"
+            '+  deps = [ ":e2e_tests" ]\n'
+            " }\n"
+            '+bazel_test_suite("e2e_tests") {\n'
+            "+  testonly = true\n"
+            '+  tests = [ "//src/area/sub:my_e2e_test" ]\n'
+            "+  test_kinds = [\n"
+            '+    "e2e",\n'
+            "+  ]\n"
+            "+  exclude_tests = [\n"
+            '-    "//src/area/sub:old_test",\n'
+            "+  ]\n"
+            "+}\n"
+        )
+        self.assertTrue(is_ancestor_wiring("src/area", paths_set))
+        self.assertEqual(
+            seen_calls,
+            [["diff", "-U0", "BASE", "--", "src/area/BUILD.gn"]],
+        )
+
+        diff_by_file["src/area/BUILD.gn"] = (
+            "--- a/src/area/BUILD.gn\n"
+            "+++ b/src/area/BUILD.gn\n"
+            "@@ -1,2 +1,10 @@\n"
+            '+group("e2e_tests") {\n'
+            "+  testonly = true\n"
+            "+  deps = [\n"
+            '+    ":bazel_e2e_tests",\n'
+            "+  ]\n"
+            "+}\n"
+            '+group("bootfs-tests") {\n'
+            "+  testonly = true\n"
+            "+  deps = [\n"
+            '+    ":bazel_bootfs_tests",\n'
+            "+  ]\n"
+            "+}\n"
+        )
+        self.assertTrue(is_ancestor_wiring("src/area", paths_set))
+
+        diff_by_file["src/area/BUILD.gn"] = (
+            "--- a/src/area/BUILD.gn\n"
+            "+++ b/src/area/BUILD.gn\n"
+            "@@ -1,3 +1,6 @@\n"
+            '+executable("helper_bin") {\n'
+            '+  sources = [ "helper.cc" ]\n'
+            "+}\n"
+        )
+        self.assertFalse(is_ancestor_wiring("src/area", paths_set))
 
 
 def main() -> None:

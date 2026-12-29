@@ -4,6 +4,7 @@
 
 import("//build/components.gni")
 import("//build/rust/rustc_binary.gni")
+import("//sdk/lib/c/experimental.gni")
 import("//src/lib/android/aidl/aidl.gni")
 
 group("tests") {
@@ -50,6 +51,7 @@ rustc_binary("bin") {
     "//third_party/rust_crates:libc",
     "//third_party/rust_crates:log",
   ]
+  deps += experimental_libc_deps
   test_deps = [ "//third_party/rust_crates:test-case" ]
 }
 
@@ -110,9 +112,11 @@ fuchsia_structured_config_rust_lib("binder_proxy_config") {
 }
 
 fuchsia_package("binder-proxy") {
+  forward_variables_from(experimental_libc_package_args, "*")
   deps = [ ":component" ]
 }
 
 fuchsia_unittest_package("binder-proxy-tests") {
+  forward_variables_from(experimental_libc_package_args, "*")
   deps = [ ":bin_test" ]
 }

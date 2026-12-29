@@ -10,15 +10,12 @@ use crate::kernel::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU32};
 use crate::kernel::types::cpu_mask_t;
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use core::marker::PhantomData;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
-use thread_layout_bindings as layout;
-use zr::static_assert;
 use zx_types::zx_instant_mono_t;
 
 /// Per-thread preemption state.
-#[repr(C)]
 pub struct PreemptionState {
     /// `state` contains three fields:
     ///
@@ -141,6 +138,18 @@ impl PreemptionState {
         Self::eager_resched_disable_count_of(self.state.load())
     }
 
+    /// Returns `true` if local preemption is unconditionally disabled by a non-zero preempt-disable
+    /// or eager-resched-disable count (ignoring expiring timeslice extensions).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If this returns `true`, either `self.preempt_disable_count() != 0` or
+    /// `self.eager_resched_disable_count() != 0` (and therefore `!self.preempt_is_enabled()`).
+    #[inline]
+    pub(super) fn preempt_is_hard_disabled(&self) -> bool {
+        (self.state.load() & (Self::PREEMPT_DISABLE_MASK | Self::EAGER_RESCHED_DISABLE_MASK)) != 0
+    }
+
     /// Returns the thread's pending preemptions mask.
     #[inline]
     pub fn preempts_pending(&self) -> cpu_mask_t {
@@ -159,8 +168,6 @@ impl PreemptionState {
         self.preempts_pending.fetch_or(mask);
     }
 
-    // `<kernel/thread.h>` duplicates these inline fast paths for C++ callers; keep them in sync.
-    // LINT.IfChange(PreemptionStateFastPaths)
     /// PreemptDisable() increments the preempt disable counter for the current
     /// thread. While preempt disable is non-zero, preemption of the thread is
     /// disabled, including preemption from interrupt handlers. During this time,
@@ -195,7 +202,7 @@ impl PreemptionState {
     ///   current thread, and `&self` survives that only because the current thread outlives its
     ///   own run.
     /// - The call must pair with a prior, still unmatched [`Self::preempt_disable`] on the
-    ///   current thread, and it must not drop preemption back to enabled while any
+    ///   current thread, and it must not drop both disable counts to zero while any
     ///   [`PreemptDisabledToken`] is live.
     #[inline]
     pub unsafe fn preempt_reenable(&self) {
@@ -211,18 +218,21 @@ impl PreemptionState {
             }
             return;
         }
-        // Are either of the counters non-zero?  Only take the early return when the preempt
-        // disable count was at least one: the underflow case (count already zero) must fall
-        // through to the slow path, which asserts on it.
+        // Return early when preemption remains disabled: either one of the counters stays
+        // non-zero, or (since `old_state != 1` above) an inactive timeslice extension (for
+        // example, while holding a `CriticalMutex`) is present without `TIMESLICE_EXTENSION_ACTIVE`
+        // set. Only take the early return when the preempt disable count was at least one so the
+        // underflow case falls through to the slow path, which asserts on it.
         if Self::preempt_disable_count_of(old_state) != 0
-            && (old_state & (Self::PREEMPT_DISABLE_MASK | Self::EAGER_RESCHED_DISABLE_MASK)) > 1
+            && (!Self::has_active_timeslice_extension(old_state)
+                || (old_state & (Self::PREEMPT_DISABLE_MASK | Self::EAGER_RESCHED_DISABLE_MASK))
+                    > 1)
         {
-            // We've got a non-zero count in one of the counters.
             return;
         }
         // SAFETY: The `self`, pairing, and token obligations are forwarded from the caller, and
-        // `old_state` was produced by the `fetch_sub(1)` above with the non-zero counter cases
-        // already returned early.
+        // `old_state` was produced by the `fetch_sub(1)` above with the non-zero counter and
+        // inactive-extension cases already returned early.
         unsafe { self.preempt_reenable_slow(old_state) }
     }
 
@@ -299,8 +309,8 @@ impl PreemptionState {
     /// - `self` must be the *current* thread's preemption state, with interrupts disabled and
     ///   blocking disallowed.
     /// - The call must pair with a prior, still unmatched [`Self::preempt_disable`] on the current
-    ///   thread, and it must not drop preemption back to enabled while any [`PreemptDisabledToken`]
-    ///   is live.
+    ///   thread, and it must not drop both disable counts to zero while any
+    ///   [`PreemptDisabledToken`] is live.
     #[must_use]
     #[inline]
     pub unsafe fn preempt_reenable_delay_flush(&self) -> bool {
@@ -396,7 +406,7 @@ impl PreemptionState {
     ///
     /// - `self` must be the *current* thread's preemption state (see [`Self::preempt_reenable`]).
     /// - The call must pair with a prior, still unmatched [`Self::eager_resched_disable`] on the
-    ///   current thread, and it must not drop preemption back to enabled while any
+    ///   current thread, and it must not drop both disable counts to zero while any
     ///   [`PreemptDisabledToken`] is live.
     #[inline]
     pub unsafe fn eager_resched_reenable(&self) {
@@ -481,7 +491,6 @@ impl PreemptionState {
         // SAFETY: Forwarded from the caller.
         unsafe { self.flush_pending(Flush::REMOTE) };
     }
-    // LINT.ThenChange(//zircon/kernel/include/kernel/thread.h:PreemptionStateFastPaths)
 
     /// Sets a timeslice extension if one is not already set.
     ///
@@ -581,6 +590,11 @@ impl PreemptionState {
     /// expiring it as necessary.
     ///
     /// Returns whether preemption is enabled.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Always returns `false` whenever `self.preempt_disable_count() > 0 ||
+    /// self.eager_resched_disable_count() > 0` (regardless of any timeslice extension state).
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
@@ -800,53 +814,8 @@ impl PreemptionState {
     }
 }
 
-// Compile-time layout and constant assertions against <kernel/thread_layout.h>.
-static_assert!(size_of::<PreemptionState>() == size_of::<layout::PreemptionStateStorage>());
-static_assert!(align_of::<PreemptionState>() == align_of::<layout::PreemptionStateStorage>());
-static_assert!(offset_of!(PreemptionState, state) == layout::PreemptionStateLayout_kStateOffset);
-static_assert!(
-    offset_of!(PreemptionState, preempts_pending)
-        == layout::PreemptionStateLayout_kPreemptsPendingOffset
-);
-static_assert!(
-    offset_of!(PreemptionState, timeslice_extension)
-        == layout::PreemptionStateLayout_kTimesliceExtensionOffset
-);
-static_assert!(
-    offset_of!(PreemptionState, timeslice_extension_deadline)
-        == layout::PreemptionStateLayout_kTimesliceExtensionDeadlineOffset
-);
-static_assert!(PreemptionState::MAX_COUNT_VALUE == layout::PreemptionStateLayout_kMaxCountValue);
-static_assert!(
-    PreemptionState::PREEMPT_DISABLE_MASK == layout::PreemptionStateLayout_kPreemptDisableMask
-);
-static_assert!(
-    PreemptionState::EAGER_RESCHED_DISABLE_SHIFT
-        == layout::PreemptionStateLayout_kEagerReschedDisableShift
-);
-static_assert!(
-    PreemptionState::EAGER_RESCHED_DISABLE_MASK
-        == layout::PreemptionStateLayout_kEagerReschedDisableMask
-);
-static_assert!(
-    PreemptionState::TIMESLICE_EXTENSION_FLAGS_SHIFT
-        == layout::PreemptionStateLayout_kTimesliceExtensionFlagsShift
-);
-static_assert!(
-    PreemptionState::TIMESLICE_EXTENSION_FLAGS_MASK
-        == layout::PreemptionStateLayout_kTimesliceExtensionFlagsMask
-);
-static_assert!(
-    PreemptionState::TIMESLICE_EXTENSION_PRESENT
-        == layout::PreemptionStateLayout_kTimesliceExtensionPresent
-);
-static_assert!(
-    PreemptionState::TIMESLICE_EXTENSION_ACTIVE
-        == layout::PreemptionStateLayout_kTimesliceExtensionActive
-);
-
-/// The current thread's [`PreemptionState`] (`Thread::Current::preemption_state()`), as a pointer
-/// to the field alone so that no `&Thread` is formed.
+/// The current thread's [`PreemptionState`], as a pointer to the field alone so that no `&Thread`
+/// is formed.
 ///
 /// The returned pointer remains valid for dereferencing as long as the calling thread continues
 /// executing (for example, while preemption is disabled on the calling CPU).
@@ -880,8 +849,8 @@ pub unsafe fn current_preemption_state() -> *const PreemptionState {
 #[inline]
 pub fn preempt_disable() {
     // SAFETY: The current thread is alive for as long as code runs on it, and `PreemptionState`
-    // is all relaxed atomics, so a shared reference to the field is sound while C++ and interrupt
-    // handlers mutate it.
+    // is all relaxed atomics, so a shared reference to the field is sound while other code on
+    // this thread and interrupt handlers mutate it.
     unsafe { (*current_preemption_state()).preempt_disable() }
 }
 
@@ -893,7 +862,7 @@ pub fn preempt_disable() {
 /// # Safety
 ///
 /// The call must pair with a prior, still unmatched [`preempt_disable`] on the current thread,
-/// and it must not drop preemption back to enabled while any [`PreemptDisabledToken`] is live.
+/// and it must not drop both disable counts to zero while any [`PreemptDisabledToken`] is live.
 #[inline]
 pub unsafe fn preempt_reenable() {
     // SAFETY: As in `preempt_disable`, `current_preemption_state()` is by construction the
@@ -970,7 +939,7 @@ pub fn eager_resched_disable() {
 /// # Safety
 ///
 /// The call must pair with a prior, still unmatched [`eager_resched_disable`] on the current
-/// thread, and it must not drop preemption back to enabled while any [`PreemptDisabledToken`] is
+/// thread, and it must not drop both disable counts to zero while any [`PreemptDisabledToken`] is
 /// live.
 #[inline]
 pub unsafe fn eager_resched_reenable() {
@@ -992,6 +961,21 @@ pub fn preempt_disable_count() -> u32 {
 pub fn eager_resched_disable_count() -> u32 {
     // SAFETY: As in `preempt_disable`.
     unsafe { (*current_preemption_state()).eager_resched_disable_count() }
+}
+
+/// Returns `true` if local preemption is unconditionally disabled on the current thread by an
+/// explicit preempt-disable or eager-resched-disable count (ignoring expiring timeslice extensions
+/// that can expire and trigger a local reschedule inside scheduler calls).
+///
+/// # Safety-usable invariant
+///
+/// If this returns `true`, either `preempt_disable_count() != 0` or
+/// `eager_resched_disable_count() != 0` on the current thread (and therefore
+/// `!preempt_is_enabled()`).
+#[inline]
+pub(super) fn preempt_hard_disabled() -> bool {
+    // SAFETY: As in `preempt_disable`.
+    unsafe { (*current_preemption_state()).preempt_is_hard_disabled() }
 }
 
 /// Marks a pending preemption for the current CPU on the current thread's preemption state.
@@ -1029,14 +1013,15 @@ pub fn preempt_is_enabled() -> bool {
     unsafe { (*current_preemption_state()).preempt_is_enabled() }
 }
 
-/// Zero-sized capability token proving that preemption is disabled on the current thread.
+/// Zero-sized capability token proving that preemption is disabled on the current thread via a
+/// disable count (not merely a timeslice extension).
 ///
-/// Corresponds to C++ `preempt_disabled_token`. This token is `!Send` and `!Sync` because
-/// preemption state is CPU- and thread-local.
+/// This token is `!Send` and `!Sync` because preemption state is CPU- and thread-local.
 #[derive(Debug)]
 pub struct PreemptDisabledToken {
-    // Safety invariant: Preemption is disabled on the current thread (`!preempt_is_enabled()`) for
-    // the lifetime of this token, and it is `!Send` and `!Sync`.
+    // Safety invariant: Preemption is disabled on the current thread via a disable count
+    // (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`) for the lifetime of
+    // this token, and it is `!Send` and `!Sync`.
     _private: PhantomData<*mut ()>,
 }
 
@@ -1044,21 +1029,24 @@ zr::static_assert!(size_of::<PreemptDisabledToken>() == 0);
 zr::static_assert!(align_of::<PreemptDisabledToken>() == 1);
 
 impl PreemptDisabledToken {
-    /// Creates a new capability token proving that preemption is disabled on the current thread.
+    /// Creates a new capability token proving that preemption is disabled on the current thread
+    /// via a disable count.
     ///
     /// # Safety
     ///
-    /// The caller must guarantee that preemption is currently disabled on the current thread
-    /// (`!preempt_is_enabled()`) and remains disabled for the lifetime of the returned token.
+    /// The caller must guarantee that `preempt_disable_count() > 0 ||
+    /// eager_resched_disable_count() > 0` on the current thread and that at least one disable
+    /// count remains non-zero for the lifetime of the returned token.
     #[inline]
     pub const unsafe fn new() -> Self {
         Self { _private: PhantomData }
     }
 
-    /// Asserts in debug builds that preemption is currently disabled on the current thread.
+    /// Asserts in debug builds that preemption is currently disabled on the current thread via a
+    /// disable count.
     #[inline]
     pub fn assert_held(&self) {
-        debug_assert!(!preempt_is_enabled());
+        debug_assert!(preempt_disable_count() > 0 || eager_resched_disable_count() > 0);
     }
 }
 
@@ -1096,48 +1084,4 @@ pub fn preempt_clear_timeslice_extension() {
             .as_ref()
             .clear_timeslice_extension()
     }
-}
-
-/// Slow path for C++ `PreemptionState::PreemptReenable`.
-///
-/// # Safety
-/// `preemption_state` is the current thread's `PreemptionState` on a running thread
-/// (`ThreadState::Running`) in a context where blocking is allowed (`!blocking_disallowed()`), the
-/// call pairs with a prior unmatched `PreemptDisable` on the current thread, the caller has
-/// already decremented the preempt disable count once (observing `old_state` with
-/// `PreemptionState::eager_resched_disable_count_of(old_state) == 0 &&
-/// PreemptionState::preempt_disable_count_of(old_state) == 1`, or an underflow with
-/// `PreemptionState::preempt_disable_count_of(old_state) == 0`), and the call does not drop
-/// preemption back to enabled while any `PreemptDisabledToken` is live.
-#[cold]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_preemption_state_preempt_reenable_slow(
-    preemption_state: &PreemptionState,
-    old_state: u32,
-) {
-    // SAFETY: The caller guarantees this is the current thread's state and the slow-path
-    // preconditions of `preempt_reenable_slow`.
-    unsafe { preemption_state.preempt_reenable_slow(old_state) };
-}
-
-/// Slow path for C++ `PreemptionState::EagerReschedReenable`.
-///
-/// # Safety
-/// `preemption_state` is the current thread's `PreemptionState`, when
-/// `PreemptionState::preempt_disable_count_of(old_state) == 0` the current thread is in
-/// `ThreadState::Running` in a context where blocking is allowed (`!blocking_disallowed()`), the
-/// call pairs with a prior unmatched `EagerReschedDisable` on the current thread, the caller has
-/// already decremented the eager resched disable count once (observing `old_state` with
-/// `PreemptionState::eager_resched_disable_count_of(old_state) == 1`, or an underflow with
-/// `PreemptionState::eager_resched_disable_count_of(old_state) == 0`), and the call does not drop
-/// preemption back to enabled while any `PreemptDisabledToken` is live.
-#[cold]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_preemption_state_eager_resched_reenable_slow(
-    preemption_state: &PreemptionState,
-    old_state: u32,
-) {
-    // SAFETY: The caller guarantees this is the current thread's state and the slow-path
-    // preconditions of `eager_resched_reenable_slow`.
-    unsafe { preemption_state.eager_resched_reenable_slow(old_state) };
 }

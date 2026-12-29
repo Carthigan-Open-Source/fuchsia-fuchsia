@@ -104,6 +104,6 @@ rustc_library("rust_no_driver_manager") {
     "//third_party/rust_crates:flyweights",
     "//third_party/rust_crates:futures",
   ]
-  deps += [ "//sdk/lib/driver_test_realm/realm_builder:client_includes" ]
+  deps += [ "//sdk/lib/driver_test_realm/realm_builder:client_includes_no_driver_manager" ]
   deps += [ "//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager" ]
 }

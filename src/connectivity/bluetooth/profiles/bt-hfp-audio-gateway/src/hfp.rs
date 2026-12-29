@@ -190,15 +190,21 @@ impl Hfp {
         info!("Handling test request: {:?}", request);
         use hfp_test::HfpTestRequest::*;
         match request {
-            BatteryIndicator { level, .. } => {
+            BatteryIndicator { level, responder } => {
                 self.report_battery_level(level).await;
+                if let Err(e) = responder.send() {
+                    info!("Failed to reply to BatteryIndicator test request: {e:?}");
+                }
             }
-            SetConnectionBehavior { behavior, .. } => {
+            SetConnectionBehavior { behavior, responder } => {
                 let behavior = behavior.into();
                 for peer in self.peers.inner().values_mut() {
                     peer.set_connection_behavior(behavior).await;
                 }
                 self.connection_behavior = behavior;
+                if let Err(e) = responder.send() {
+                    info!("Failed to reply to SetConnectionBehavior test request: {e:?}");
+                }
             }
         }
     }
@@ -754,13 +760,12 @@ mod tests {
 
         // Make a new fidl request by creating a channel and sending the request over the channel.
         let (proxy, mut stream) = create_proxy_and_stream::<hfp_test::HfpTestMarker>();
-        let fidl_request = {
-            proxy.battery_indicator(1).unwrap();
-            stream.next().await.unwrap().unwrap()
-        };
+        let battery_fut = proxy.battery_indicator(1);
+        let fidl_request = stream.next().await.unwrap().unwrap();
 
-        // Send the battery level request to `hfp`.
+        // Send the battery level request to `hfp` and await the reply.
         test_tx.send(fidl_request).await.expect("Hfp received the battery request");
+        battery_fut.await.expect("BatteryIndicator reply");
 
         // Check that the expected request was passed into the peer via `hfp`.
         let peer_request =
@@ -849,15 +854,14 @@ mod tests {
 
         // Make a new fidl request by creating a channel and sending the request over the channel.
         let (proxy, mut stream) = create_proxy_and_stream::<hfp_test::HfpTestMarker>();
-        let fidl_request = {
-            let behavior =
-                hfp_test::ConnectionBehavior { autoconnect: Some(false), ..Default::default() };
-            proxy.set_connection_behavior(&behavior).unwrap();
-            stream.next().await.unwrap().unwrap()
-        };
+        let behavior =
+            hfp_test::ConnectionBehavior { autoconnect: Some(false), ..Default::default() };
+        let behavior_fut = proxy.set_connection_behavior(&behavior);
+        let fidl_request = stream.next().await.unwrap().unwrap();
 
-        // Send the behavior request to `hfp`.
+        // Send the behavior request to `hfp` and await the reply.
         test_tx.send(fidl_request).await.expect("Hfp received the behavior request");
+        behavior_fut.await.expect("SetConnectionBehavior reply");
 
         // Check that the expected request was passed into the peer via `hfp`.
         let peer_request = peer_receiver

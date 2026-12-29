@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Unit tests for Mobly driver's api_mobly.py."""
 
+import copy
 import json
 import os
 import tempfile
@@ -655,7 +656,7 @@ class ApiMoblyTest(unittest.TestCase):
                 },
             ),
             (
-                "success_existing_value_is_overriden",
+                "success_top_level_honeydew_keys_folded_and_merged",
                 {
                     keys.Config.key_testbed.value: [
                         {
@@ -664,7 +665,93 @@ class ApiMoblyTest(unittest.TestCase):
                                 "FuchsiaDevice": [
                                     {
                                         "nodename": "fuchsia_abcd",
-                                        "honeydew_config": _HONEYDEW_CONFIG,
+                                        "ssh_key": "/path/to/key",
+                                        "auxiliary_devices": {
+                                            "power_switch": {
+                                                "hardware": {"outlet": 2}
+                                            }
+                                        },
+                                        "affordances": {
+                                            "bluetooth": {
+                                                "implementation": "fuchsia-controller"
+                                            }
+                                        },
+                                        "transports": {
+                                            "ffx": {
+                                                "logs_level": "debug",
+                                            },
+                                            "adb": {
+                                                "serial": "127.0.0.1:5555",
+                                                "attempts": 5,
+                                            },
+                                        },
+                                        "screen_size": {
+                                            "width": 1080,
+                                            "height": 2400,
+                                        },
+                                        "configure_on_boot": False,
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+                {
+                    keys.Config.key_testbed.value: [
+                        {
+                            keys.Config.key_testbed_name.value: "testbed",
+                            keys.Config.key_testbed_controllers.value: {
+                                "FuchsiaDevice": [
+                                    {
+                                        "nodename": "fuchsia_abcd",
+                                        "ssh_key": "/path/to/key",
+                                        "honeydew_config": {
+                                            "auxiliary_devices": {
+                                                "power_switch": {
+                                                    "hardware": {"outlet": 2}
+                                                }
+                                            },
+                                            "affordances": {
+                                                "bluetooth": {
+                                                    "implementation": "fuchsia-controller"
+                                                }
+                                            },
+                                            "transports": {
+                                                "ffx": {
+                                                    "path": "/ffx/path",
+                                                    "subtools_search_path": "subtools/search/path",
+                                                    "logs_level": "debug",
+                                                },
+                                                "adb": {
+                                                    "serial": "127.0.0.1:5555",
+                                                    "attempts": 5,
+                                                },
+                                            },
+                                            "screen_size": {
+                                                "width": 1080,
+                                                "height": 2400,
+                                            },
+                                            "configure_on_boot": False,
+                                        },
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+            ),
+            (
+                "success_none_top_level_sections_dropped",
+                {
+                    keys.Config.key_testbed.value: [
+                        {
+                            keys.Config.key_testbed_name.value: "testbed",
+                            keys.Config.key_testbed_controllers.value: {
+                                "FuchsiaDevice": [
+                                    {
+                                        "nodename": "fuchsia_abcd",
+                                        "auxiliary_devices": None,
+                                        "transports": None,
                                     }
                                 ]
                             },
@@ -761,9 +848,167 @@ class ApiMoblyTest(unittest.TestCase):
         transformed_config_obj: dict[str, Any],
     ) -> None:
         """Test case for mutating honeydew_config in FuchsiaDevice config"""
-        new_config_obj = config_obj.copy()
+        new_config_obj = copy.deepcopy(config_obj)
         api_mobly.set_honeydew_config(new_config_obj, _HONEYDEW_CONFIG)
         self.assertDictEqual(new_config_obj, transformed_config_obj)
+
+    def test_set_honeydew_config_rejects_yaml_honeydew_config(self) -> None:
+        """Verifies ApiException is raised when local YAML includes honeydew_config."""
+        mobly_config: dict[str, Any] = {
+            keys.Config.key_testbed.value: [
+                {
+                    keys.Config.key_testbed_name.value: "testbed",
+                    keys.Config.key_testbed_controllers.value: {
+                        "FuchsiaDevice": [
+                            {
+                                "name": "fuchsia_1",
+                                "honeydew_config": {
+                                    "transports": {
+                                        "adb": {"serial": "127.0.0.1:5555"}
+                                    }
+                                },
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+
+        with self.assertRaisesRegex(
+            api_mobly.ApiException,
+            "directly under 'FuchsiaDevice'",
+        ):
+            api_mobly.set_honeydew_config(mobly_config, _HONEYDEW_CONFIG)
+
+    def test_set_honeydew_config_yaml_overrides_conflict_with_warning(
+        self,
+    ) -> None:
+        """Verifies per-device local YAML overrides conflicting key and logs a warning."""
+        passed_honeydew_config: dict[str, Any] = {
+            "affordances": {"bluetooth": {"implementation": "fc"}},
+            "transports": {
+                "ffx": {"path": "/ffx/path"},
+                "adb": {"attempts": 1},
+            },
+        }
+        mobly_config: dict[str, Any] = {
+            keys.Config.key_testbed.value: [
+                {
+                    keys.Config.key_testbed_name.value: "testbed",
+                    keys.Config.key_testbed_controllers.value: {
+                        "FuchsiaDevice": [
+                            {
+                                "name": "fuchsia_1",
+                                "transports": {
+                                    "adb": {
+                                        "serial": "127.0.0.1:5555",
+                                        "attempts": 5,
+                                    }
+                                },
+                            },
+                            {
+                                "name": "fuchsia_2",
+                                "transports": {
+                                    "adb": {"serial": "127.0.0.1:5557"}
+                                },
+                            },
+                        ]
+                    },
+                }
+            ]
+        }
+
+        with self.assertLogs(api_mobly._LOGGER, level="WARNING") as log_ctx:
+            api_mobly.set_honeydew_config(mobly_config, passed_honeydew_config)
+
+        self.assertEqual(len(log_ctx.output), 1)
+        self.assertIn("fuchsia_1", log_ctx.output[0])
+        self.assertIn("transports.adb.attempts", log_ctx.output[0])
+        self.assertIn(
+            "python_mobly_test honeydew_config (1)", log_ctx.output[0]
+        )
+        self.assertIn("local testbed YAML (5)", log_ctx.output[0])
+        self.assertIn("Using local testbed YAML value (5)", log_ctx.output[0])
+
+        devices = mobly_config[keys.Config.key_testbed.value][0][
+            keys.Config.key_testbed_controllers.value
+        ]["FuchsiaDevice"]
+        self.assertEqual(
+            devices[0],
+            {
+                "name": "fuchsia_1",
+                "honeydew_config": {
+                    "affordances": {"bluetooth": {"implementation": "fc"}},
+                    "transports": {
+                        "ffx": {"path": "/ffx/path"},
+                        "adb": {
+                            "serial": "127.0.0.1:5555",
+                            "attempts": 5,
+                        },
+                    },
+                },
+            },
+        )
+        self.assertEqual(
+            devices[1],
+            {
+                "name": "fuchsia_2",
+                "honeydew_config": {
+                    "affordances": {"bluetooth": {"implementation": "fc"}},
+                    "transports": {
+                        "ffx": {"path": "/ffx/path"},
+                        "adb": {
+                            "serial": "127.0.0.1:5557",
+                            "attempts": 1,
+                        },
+                    },
+                },
+            },
+        )
+        # Verify devices do not share nested dictionary references.
+        devices[0]["honeydew_config"]["transports"]["ffx"]["path"] = "/mutated"
+        self.assertEqual(
+            devices[1]["honeydew_config"]["transports"]["ffx"]["path"],
+            "/ffx/path",
+        )
+        self.assertEqual(
+            passed_honeydew_config["transports"]["ffx"]["path"],
+            "/ffx/path",
+        )
+
+    def test_set_honeydew_config_same_value_no_warning(self) -> None:
+        """Verifies matching values in both sources do not emit a conflict warning."""
+        passed_honeydew_config: dict[str, Any] = {
+            "transports": {
+                "ffx": {"path": "/ffx/path"},
+                "adb": {"attempts": 1},
+            },
+        }
+        mobly_config: dict[str, Any] = {
+            keys.Config.key_testbed.value: [
+                {
+                    keys.Config.key_testbed_name.value: "testbed",
+                    keys.Config.key_testbed_controllers.value: {
+                        "FuchsiaDevice": [
+                            {
+                                "name": "fuchsia_1",
+                                "transports": {"adb": {"attempts": 1}},
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+
+        with self.assertNoLogs(api_mobly._LOGGER, level="WARNING"):
+            api_mobly.set_honeydew_config(mobly_config, passed_honeydew_config)
+
+        device = mobly_config[keys.Config.key_testbed.value][0][
+            keys.Config.key_testbed_controllers.value
+        ]["FuchsiaDevice"][0]
+        self.assertEqual(
+            device["honeydew_config"]["transports"]["adb"]["attempts"], 1
+        )
 
     @parameterized.expand(
         [

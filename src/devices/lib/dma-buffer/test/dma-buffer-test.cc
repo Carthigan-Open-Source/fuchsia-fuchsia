@@ -17,7 +17,7 @@
 
 namespace {
 
-const zx::bti kFakeBti(42);
+constexpr zx_handle_t kFakeBtiHandle = 42;
 
 struct VmoMetadata {
   size_t size = 0;
@@ -33,6 +33,9 @@ bool unpinned = false;
 uint32_t last_cache_flush_options = 0;
 size_t last_cache_flush_len = 0;
 int cache_flush_call_count = 0;
+int vmo_create_contiguous_call_count = 0;
+int vmo_create_call_count = 0;
+int bti_pin_call_count = 0;
 
 class VmoWrapper : public fake_object::Object {
  public:
@@ -48,6 +51,7 @@ class VmoWrapper : public fake_object::Object {
 extern "C" {
 zx_status_t zx_vmo_create_contiguous(zx_handle_t bti_handle, size_t size, uint32_t alignment_log2,
                                      zx_handle_t* out) {
+  vmo_create_contiguous_call_count++;
   zx::vmo vmo = {};
   zx_status_t status = _zx_vmo_create(size, 0, vmo.reset_and_get_address());
   if (status != ZX_OK) {
@@ -66,6 +70,7 @@ zx_status_t zx_vmo_create_contiguous(zx_handle_t bti_handle, size_t size, uint32
 }
 
 zx_status_t zx_vmo_create(uint64_t size, uint32_t options, zx_handle_t* out) {
+  vmo_create_call_count++;
   zx::vmo vmo = {};
   zx_status_t status = _zx_vmo_create(size, options, vmo.reset_and_get_address());
   if (status != ZX_OK) {
@@ -114,7 +119,8 @@ zx_status_t zx_bti_pin(zx_handle_t bti_handle, uint32_t options, zx_handle_t vmo
   static uint64_t current_phys = 0;
   static std::mutex phys_lock;
 
-  if (bti_handle != kFakeBti.get()) {
+  bti_pin_call_count++;
+  if (bti_handle != kFakeBtiHandle) {
     return ZX_ERR_BAD_HANDLE;
   }
 
@@ -163,6 +169,8 @@ zx_status_t zx_cache_flush(const void* addr, size_t len, uint32_t options) {
 }  // namespace
 
 namespace dma_buffer {
+namespace {
+
 TEST(DmaBufferTests, InitWithCacheEnabled) {
   unpinned = false;
   {
@@ -170,12 +178,12 @@ TEST(DmaBufferTests, InitWithCacheEnabled) {
     const size_t size = zx_system_get_page_size() * 4;
     const size_t alignment = 2;
     auto factory = CreateBufferFactory();
-    ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, size, alignment, CacheOptions::kEnabled,
-                                               &buffer));
+    ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle), size, alignment,
+                                               CacheOptions::kEnabled, &buffer));
     auto test_f = [&buffer, size](fake_object::Object* obj) -> bool {
       auto vmo = static_cast<VmoWrapper*>(obj);
       ZX_ASSERT(vmo->metadata().alignment_log2 == alignment);
-      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBti.get());
+      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBtiHandle);
       ZX_ASSERT(vmo->metadata().cache_policy == 0);
       ZX_ASSERT(vmo->metadata().size == size);
       ZX_ASSERT(buffer->virt() == vmo->metadata().virt);
@@ -195,12 +203,12 @@ TEST(DmaBufferTests, InitContiguousWithCacheDisabled) {
     const size_t size = zx_system_get_page_size() * 4;
     const size_t alignment = 2;
     auto factory = CreateBufferFactory();
-    ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, size, alignment, CacheOptions::kDisabled,
-                                               &buffer));
+    ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle), size, alignment,
+                                               CacheOptions::kDisabled, &buffer));
     auto test_f = [&buffer, size](fake_object::Object* obj) -> bool {
       auto vmo = static_cast<VmoWrapper*>(obj);
       ZX_ASSERT(vmo->metadata().alignment_log2 == alignment);
-      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBti.get());
+      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBtiHandle);
       ZX_ASSERT(vmo->metadata().cache_policy == ZX_CACHE_POLICY_UNCACHED_DEVICE);
       ZX_ASSERT(vmo->metadata().size == size);
       ZX_ASSERT(buffer->virt() == vmo->metadata().virt);
@@ -218,8 +226,9 @@ TEST(DmaBufferTests, InitWithCacheDisabled) {
   {
     std::unique_ptr<PagedBuffer> buffer;
     auto factory = CreateBufferFactory();
-    ASSERT_EQ(ZX_OK, factory->CreatePaged(kFakeBti, zx_system_get_page_size(),
-                                          CacheOptions::kDisabled, &buffer));
+    ASSERT_EQ(ZX_OK,
+              factory->CreatePaged(*zx::unowned_bti(kFakeBtiHandle), zx_system_get_page_size(),
+                                   CacheOptions::kDisabled, &buffer));
     auto test_f = [&buffer](fake_object::Object* object) -> bool {
       auto vmo = static_cast<VmoWrapper*>(object);
       ZX_ASSERT(vmo->metadata().alignment_log2 == 0);
@@ -240,13 +249,14 @@ TEST(DmaBufferTests, InitCachedMultiPageBuffer) {
   {
     std::unique_ptr<ContiguousBuffer> buffer;
     auto factory = CreateBufferFactory();
-    ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, zx_system_get_page_size() * 4, 0,
-                                               CacheOptions::kEnabled, &buffer));
+    ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle),
+                                               static_cast<size_t>(zx_system_get_page_size()) * 4,
+                                               0, CacheOptions::kEnabled, &buffer));
     auto test_f = [&buffer](fake_object::Object* object) -> bool {
       auto vmo = static_cast<VmoWrapper*>(object);
       ZX_ASSERT(vmo->metadata().alignment_log2 == 0);
       ZX_ASSERT(vmo->metadata().cache_policy == 0);
-      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBti.get());
+      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBtiHandle);
       ZX_ASSERT(vmo->metadata().size == zx_system_get_page_size() * 4);
       ZX_ASSERT(buffer->virt() == vmo->metadata().virt);
       ZX_ASSERT(buffer->size() == vmo->metadata().size);
@@ -263,13 +273,14 @@ TEST(DmaBufferTests, InitUncachedMultiPageBuffer) {
   {
     std::unique_ptr<ContiguousBuffer> buffer;
     auto factory = CreateBufferFactory();
-    ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, zx_system_get_page_size() * 4, 0,
-                                               CacheOptions::kDisabled, &buffer));
+    ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle),
+                                               static_cast<size_t>(zx_system_get_page_size()) * 4,
+                                               0, CacheOptions::kDisabled, &buffer));
     auto test_f = [&buffer](fake_object::Object* object) -> bool {
       auto vmo = static_cast<VmoWrapper*>(object);
       ZX_ASSERT(vmo->metadata().alignment_log2 == 0);
       ZX_ASSERT(vmo->metadata().cache_policy == ZX_CACHE_POLICY_UNCACHED_DEVICE);
-      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBti.get());
+      ZX_ASSERT(vmo->metadata().bti_handle == kFakeBtiHandle);
       ZX_ASSERT(vmo->metadata().size == zx_system_get_page_size() * 4);
       ZX_ASSERT(buffer->virt() == vmo->metadata().virt);
       ZX_ASSERT(buffer->size() == vmo->metadata().size);
@@ -699,7 +710,8 @@ TEST(DmaBufferTests, ReadWriteAndCacheOperations) {
   std::unique_ptr<ContiguousBuffer> buffer;
   const size_t size = zx_system_get_page_size();
   auto factory = CreateBufferFactory();
-  ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, size, 0, CacheOptions::kEnabled, &buffer));
+  ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle), size, 0,
+                                             CacheOptions::kEnabled, &buffer));
 
   // Reset cache flush counter.
   cache_flush_call_count = 0;
@@ -759,8 +771,8 @@ TEST(DmaBufferTests, ReadWriteAndCacheOperations) {
 
   // Test that cache flush operations are NOT called when enable_cache is false.
   std::unique_ptr<ContiguousBuffer> uncached_buffer;
-  ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, size, 0, CacheOptions::kDisabled,
-                                             &uncached_buffer));
+  ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle), size, 0,
+                                             CacheOptions::kDisabled, &uncached_buffer));
   EXPECT_FALSE(uncached_buffer->enable_cache());
 
   cache_flush_call_count = 0;
@@ -775,7 +787,8 @@ TEST(DmaBufferTests, UncachedMemoryHelperAllCases) {
   std::unique_ptr<ContiguousBuffer> buffer;
   const size_t size = zx_system_get_page_size();
   auto factory = CreateBufferFactory();
-  ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, size, 0, CacheOptions::kDisabled, &buffer));
+  ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle), size, 0,
+                                             CacheOptions::kDisabled, &buffer));
   EXPECT_FALSE(buffer->enable_cache());
 
   // 1. Zero length transfer.
@@ -846,7 +859,8 @@ TEST(DmaBufferTests, ExecuteOpsLambdaTests) {
   std::unique_ptr<ContiguousBuffer> buffer;
   const size_t size = zx_system_get_page_size();
   auto factory = CreateBufferFactory();
-  ASSERT_EQ(ZX_OK, factory->CreateContiguous(kFakeBti, size, 0, CacheOptions::kEnabled, &buffer));
+  ASSERT_EQ(ZX_OK, factory->CreateContiguous(*zx::unowned_bti(kFakeBtiHandle), size, 0,
+                                             CacheOptions::kEnabled, &buffer));
 
   struct TestStruct {
     uint32_t a;
@@ -880,4 +894,24 @@ TEST(DmaBufferTests, ExecuteOpsLambdaTests) {
             buffer->ExecuteReadOps(size - 10, 20, [](const void*) {}).status_value());
 }
 
+TEST(DmaBufferTests, InvalidBtiReturnsBadHandle) {
+  auto factory = CreateBufferFactory();
+  vmo_create_contiguous_call_count = 0;
+  bti_pin_call_count = 0;
+  std::unique_ptr<ContiguousBuffer> contiguous;
+  EXPECT_EQ(ZX_ERR_BAD_HANDLE, factory->CreateContiguous(zx::bti(), zx_system_get_page_size(), 0,
+                                                         CacheOptions::kEnabled, &contiguous));
+  EXPECT_EQ(0, vmo_create_contiguous_call_count);
+  EXPECT_EQ(0, bti_pin_call_count);
+
+  vmo_create_call_count = 0;
+  bti_pin_call_count = 0;
+  std::unique_ptr<PagedBuffer> paged;
+  EXPECT_EQ(ZX_ERR_BAD_HANDLE, factory->CreatePaged(zx::bti(), zx_system_get_page_size(),
+                                                    CacheOptions::kEnabled, &paged));
+  EXPECT_EQ(0, vmo_create_call_count);
+  EXPECT_EQ(0, bti_pin_call_count);
+}
+
+}  // namespace
 }  // namespace dma_buffer

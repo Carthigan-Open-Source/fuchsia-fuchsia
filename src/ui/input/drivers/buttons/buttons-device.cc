@@ -76,6 +76,10 @@ void ButtonsDevice::ButtonsInputReport::ToFidlInputReport(
           cam_mute = true;
         }
         break;
+      case fuchsia_buttons::GpioButtonId::kLid:
+        buttons_rpt[count] = fuchsia_input::ConsumerControlButton::kLid;
+        count++;
+        break;
       default:
         fdf::error("Invalid Button ID encountered {}", static_cast<uint32_t>(id));
     }
@@ -285,13 +289,20 @@ void ButtonsDevice::GetDescriptor(GetDescriptorCompleter::Sync& completer) {
   device_info.product_id(
       static_cast<uint32_t>(fuchsia_input_report::VendorGoogleProductId::kHidButtons));
 
-  const std::vector<fuchsia_input::ConsumerControlButton> buttons = {
+  std::vector<fuchsia_input::ConsumerControlButton> buttons = {
       fuchsia_input::ConsumerControlButton::kVolumeUp,
       fuchsia_input::ConsumerControlButton::kVolumeDown,
       fuchsia_input::ConsumerControlButton::kFactoryReset,
       fuchsia_input::ConsumerControlButton::kCameraDisable,
       fuchsia_input::ConsumerControlButton::kMicMute,
       fuchsia_input::ConsumerControlButton::kPower};
+  // Only advertise the lid switch when one is configured, so that clients (e.g. Starnix, which maps
+  // it to a Linux SW_LID switch) do not see a lid on devices without one.
+  if (std::ranges::any_of(buttons_, [](const fuchsia_buttons::GpioButtonConfig& button) {
+        return button.id() == fuchsia_buttons::GpioButtonId::kLid;
+      })) {
+    buttons.push_back(fuchsia_input::ConsumerControlButton::kLid);
+  }
 
   const auto input = fuchsia_input_report::wire::ConsumerControlInputDescriptor::Builder(arena)
                          .buttons(buttons)

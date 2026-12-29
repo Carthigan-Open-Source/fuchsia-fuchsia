@@ -36,18 +36,11 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
-        "//sdk/lib/async-loop:async-loop-cpp",
-        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
         "//sdk/lib/driver/component/cpp",
-        "//sdk/lib/driver/devfs/cpp",
         "//src/devices/usb/lib/usb:descriptors",
-        "//src/devices/usb/lib/usb:peripheral",
-        "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
         "//src/devices/usb/lib/usb-inspect",
         "//zircon/system/ulib/inspect",
-        "//zircon/system/ulib/sync",
-        "//zircon/system/ulib/sync:sync-cpp",
-        "//zircon/system/ulib/trace",
     ],
     alwayslink = True,
 )
@@ -55,7 +48,10 @@ fx_cc_library(
 cc_driver(
     name = "usb-adb-function-driver",
     output_name = "usb-adb-function",
-    deps = [":usb-adb-common"],
+    deps = [
+        ":usb-adb-common",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
 )
 
 driver_component(
@@ -91,6 +87,7 @@ fx_cc_test_binary(
     deps = [
         ":usb-adb-common",
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_cpp",
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-default",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
@@ -99,6 +96,7 @@ fx_cc_test_binary(
         "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
         "//src/lib/fxl/test:gtest_main",
         "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
     ],
 )
 

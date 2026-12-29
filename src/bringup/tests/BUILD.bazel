@@ -11,13 +11,18 @@ package(default_applicable_licenses = ["//:license"])
 _BOOTFS_TESTS = [
     "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
+    "//src/bringup/bin/sysinfo:sysinfo-bootfs-test",
     "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
     "//src/devices/board/lib/smbios:smbios-bootfs-test",
     "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
     "//src/devices/usb/tests/usb:usb-bootfs-test",
+    "//src/lib/elf-search/test:elf-search-bootfs-test",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v1",
+    "//src/sysmem/tests/sysmem:sysmem-bootfs-test-v2",
     "//src/zircon/tests/entropy:entropy-bootfs-test",
     "//src/zircon/tests/exception:exception-bootfs-test",
     "//src/zircon/tests/futex-ownership:futex-ownership-bootfs-test",
+    "//src/zircon/tests/kcounter:kcounter-bootfs-test",
     "//src/zircon/tests/thread-state:thread-state-bootfs-test",
     "//src/zircon/tests/time:time-bootfs-test",
     "//src/zircon/tests/vdso:vdso-base-bootfs-test",
@@ -27,7 +32,9 @@ _BOOTFS_TESTS = [
     "//zircon/system/ulib/trace-reader/test:trace-reader-test-bootfs-test",
     "//zircon/system/ulib/zx/test:zx-bootfs-test",
     "//zircon/system/ulib/zxtest/test:zxtest-bootfs-test",
+    "//zircon/system/utest/channel-fatal:channel-fatal-bootfs-test",
     "//zircon/system/utest/debugger:debugger-bootfs-test",
+    "//zircon/system/utest/device-enumeration:device-enumeration-bootfs-test",
     "//zircon/system/utest/namespace:namespace-bootfs-test",
     "//zircon/system/utest/paver:paver-bootfs-test",
     "//zircon/system/utest/psutils:ps-bootfs-test",
@@ -42,15 +49,32 @@ _X64_BOOTFS_TESTS = [
     "//src/devices/lib/iommu:iommu-bootfs-test",
 ]
 
+_BOOTFS_RESOURCES = [
+    "//src/lib/elf-search/test:elf-search-test-helper_packaged",
+]
+
 # The BootFS files of the migrated tests. Merged with the GN-built
 # `//products/bringup:bootfs_test_files_package` into the ZBI of the bringup
 # `*_with_tests` products (see //products/bringup/BUILD.bazel).
 fx_bootfs_files_package(
     name = "bootfs_tests_package",
     testonly = True,
-    resources = _BOOTFS_TESTS + select({
+    resources = _BOOTFS_TESTS + _BOOTFS_RESOURCES + select({
         "@platforms//cpu:x86_64": _X64_BOOTFS_TESTS,
         "//conditions:default": [],
     }),
+    visibility = ["//products/bringup:__pkg__"],
+)
+
+# Only include tests that intentionally violate ELF validation requirements.
+# Document the reason for each exception next to its label.
+fx_bootfs_files_package(
+    name = "bootfs_tests_no_elf_validation_package",
+    testonly = True,
+    resources = [
+        # test-dso-no-note deliberately omits .note.gnu.build-id via -Wl,--build-id=none.
+        "//zircon/system/utest/dlfcn:dlfcn-bootfs-test",
+    ],
+    validate_elf_binaries = False,
     visibility = ["//products/bringup:__pkg__"],
 )

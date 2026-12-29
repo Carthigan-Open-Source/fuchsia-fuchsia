@@ -35,6 +35,7 @@ _SHARED_RUST_DEPS = [
 lean_library(
     name = "plan",
     src = "Plan.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -48,6 +49,7 @@ lean_library(
 lean_library(
     name = "async_client",
     src = "AsyncClient.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],

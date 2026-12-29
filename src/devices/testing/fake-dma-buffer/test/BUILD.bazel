@@ -26,7 +26,29 @@ fx_cc_test_binary(
     ],
 )
 
+fx_cc_test_binary(
+    name = "fake-dma-buffer-device-alignment-test-bin",
+    srcs = ["fake-dma-buffer-device-alignment-test.cc"],
+    deps = [
+        "//src/devices/lib/dma-buffer",
+        "//src/devices/testing/fake-dma-buffer",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
 fx_unittest_package(
     name = "fake-dma-buffer-test",
     unit_tests = [":fake-dma-buffer-test-bin"],
+)
+
+# NOTE(https://issues.fuchsia.dev/issues/596993667): Runs exclusively on
+# bare-metal arm64 hardware (vim3_env). As of 2026-12, the default arm64
+# emu_env runs as a virtualized KVM guest on GCP C4A (c4a_env) with
+# FEAT_S2FWB, where unaligned accesses to Stage-1 Device-nGnRE mappings are
+# observed not to fault.
+fx_unittest_package(
+    name = "fake-dma-buffer-device-alignment-test",
+    environments = ["//build/testing/environments:vim3_env"],
+    unit_tests = [":fake-dma-buffer-device-alignment-test-bin"],
 )

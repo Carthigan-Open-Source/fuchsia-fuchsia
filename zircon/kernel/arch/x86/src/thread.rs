@@ -33,7 +33,6 @@ use crate::kernel::thread::{
     ARCH_OFFSET, Thread, active_aspace, get_stack_top, in_restricted, is_running,
     is_user_state_saved_locked,
 };
-use x86_registers_bindings::arch_thread;
 
 /// Bit 63 of `page_fault_resume` indicates whether a data fault should first handle the fault, or
 /// immediately return the resume location. The 63rd bit is selected as this bit is invariant over
@@ -63,20 +62,81 @@ zr::static_assert!(align_of::<X86ContextSwitchFrame>() == 8);
 zr::static_assert!(offset_of!(X86ContextSwitchFrame, rbp) == 32);
 zr::static_assert!(offset_of!(X86ContextSwitchFrame, rip) == 48);
 
-/// Architecture-specific thread state for x86-64 (`struct arch_thread`).
-pub(super) type ArchThread = arch_thread;
+/// Pointer to a thread's saved userspace general registers, tagged by `general_regs_source`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) union SuspendedGeneralRegs {
+    pub gregs: *mut c_void,
+    pub syscall: *mut super::SyscallRegs,
+    pub iframe: *mut super::Iframe,
+}
 
-zr::static_assert!(size_of::<ArchThread>() == 1152);
-zr::static_assert!(align_of::<ArchThread>() == 64);
-zr::static_assert!(offset_of!(ArchThread, extended_register_buffer).is_multiple_of(64));
-// Verify that bindgen's `__has_feature(safe_stack)` matches Rust's `cfg(sanitize = "safestack")`
-// (whether `unsafe_sp` is present at offset 8 before `fs_base`).
-#[cfg(sanitize = "safestack")]
-zr::static_assert!(offset_of!(ArchThread, fs_base) == 16);
-#[cfg(not(sanitize = "safestack"))]
-zr::static_assert!(offset_of!(ArchThread, fs_base) == 8);
+/// 64-byte-aligned buffer for saving FPU and extended register (e.g., PT) state.
+#[repr(C, align(64))]
+pub(super) struct ExtendedRegisterBuffer(pub [u8; registers::X86_MAX_EXTENDED_REGISTER_SIZE]);
 
-/// Returns a raw pointer to the x86-64 architectural state (`arch_thread`) embedded in `thread`.
+/// Architecture-specific thread state for x86-64.
+#[repr(C)]
+pub struct ArchThread {
+    pub(super) sp: usize,
+    #[cfg(sanitize = "safestack")]
+    pub(super) unsafe_sp: usize,
+    pub(super) fs_base: usize,
+    pub(super) gs_base: usize,
+
+    /// Which entry of `suspended_general_regs` to use.
+    pub(super) general_regs_source: GeneralRegsSource,
+
+    /// Debugger access to userspace general regs while suspended or stopped in an exception.
+    ///
+    /// The regs are saved on the stack and then a pointer is stored here. Null if not suspended
+    /// or not stopped in an exception.
+    // TODO(https://fxbug.dev/42105394): Also null for synthetic exceptions that don't provide
+    // them yet.
+    pub(super) suspended_general_regs: SuspendedGeneralRegs,
+
+    /// Buffer to save FPU and extended register (e.g., PT) state.
+    /// `xsaves` requires the target buffer to be 64-byte aligned.
+    pub(super) extended_register_buffer: ExtendedRegisterBuffer,
+
+    /// If non-zero, address to return to on page fault. Additionally
+    /// [`X86_PFR_RUN_FAULT_HANDLER_BIT`] controls whether the fault handler is invoked. If not
+    /// invoked, resume is called with `rdx` = fault address and `rcx` = page fault flags.
+    pub(super) page_fault_resume: u64,
+
+    /// Whether the kernel should keep track of the whole debug state for this thread. Normally
+    /// set explicitly by a user that wants to make use of HW breakpoints or watchpoints.
+    /// `debug_state` still tracks exception status (`DR6`), as HW exceptions can trigger without
+    /// explicit debug state setting (e.g., single step).
+    ///
+    /// Userspace can still read the complete `debug_state` even when false. As normally the CPU
+    /// only changes `DR6`, `debug_state` is up to date anyway.
+    pub(super) track_debug_state: bool,
+    pub(super) debug_state: registers::X86DebugState,
+}
+
+// SAFETY: Every field of `ArchThread` is an integer, `bool`, `#[repr(C)]` struct of integers or
+// bytes (`ExtendedRegisterBuffer`, `X86DebugState`), union of raw pointers
+// (`SuspendedGeneralRegs`), or `GeneralRegsSource` (which implements `pin_init::Zeroable`), for
+// which all-zero bytes are a valid initialized representation.
+unsafe impl pin_init::Zeroable for ArchThread {}
+
+zr::static_assert!(
+    size_of::<ExtendedRegisterBuffer>() == registers::X86_MAX_EXTENDED_REGISTER_SIZE
+);
+zr::static_assert!(align_of::<ExtendedRegisterBuffer>() == 64);
+const _: () = {
+    const fn assert_zeroable<T: pin_init::Zeroable>() {}
+    assert_zeroable::<GeneralRegsSource>();
+};
+zr::static_assert!(offset_of!(ArchThread, extended_register_buffer) == 64);
+// Ensure Clang/ASM's `__has_feature(safe_stack)` (which controls `x86_64_context_switch` and
+// `x86_uspace_entry` ABI arity) agrees with Rust's `cfg(sanitize = "safestack")`.
+zr::static_assert!(
+    (x86_asm_bindings::ARCH_THREAD_HAS_UNSAFE_SP != 0) == cfg!(sanitize = "safestack")
+);
+
+/// Returns a raw pointer to the x86-64 architectural state ([`ArchThread`]) embedded in `thread`.
 ///
 /// Performs in-bounds byte-offset arithmetic (`ARCH_OFFSET`) without dereferencing `thread`.
 ///
@@ -90,7 +150,7 @@ pub(super) unsafe fn thread_arch(thread: *mut Thread) -> *mut ArchThread {
     unsafe { thread.byte_add(ARCH_OFFSET).cast::<ArchThread>() }
 }
 
-/// Returns a const raw pointer to the x86-64 architectural state (`arch_thread`) embedded in
+/// Returns a const raw pointer to the x86-64 architectural state ([`ArchThread`]) embedded in
 /// `thread`.
 ///
 /// # Safety
@@ -185,7 +245,6 @@ pub unsafe fn thread_initialize(t: *mut Thread, entry_point: usize) {
     }
 }
 
-// LINT.IfChange(x86_current_thread)
 /// Returns the current compiler thread pointer (the calling CPU's `X86Percpu` pointer via
 /// `%gs:[PERCPU_DIRECT_OFFSET]`).
 ///
@@ -249,7 +308,7 @@ pub unsafe fn arch_get_current_thread() -> *mut Thread {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `%gs.base` is initialized to the calling CPU's `x86_percpu`,
+/// The caller must ensure that `%gs.base` is initialized to the calling CPU's `X86Percpu`,
 /// interrupts are disabled on the calling CPU, and `t` is non-null, properly aligned to
 /// `align_of::<Thread>()`, and points to a live (not freed), valid `Thread` dedicated to the
 /// calling CPU (not concurrently running on another CPU) that remains live and valid for as long
@@ -261,20 +320,19 @@ pub unsafe fn arch_get_current_thread() -> *mut Thread {
 unsafe fn arch_set_current_thread(t: *mut Thread) {
     // See `arch_get_current_thread` for why this is a direct gs write.
     // Set GS:current_thread pointer to this one to establish the new context.
-    // SAFETY: Caller guarantees `%gs.base` is initialized to the calling CPU's `x86_percpu`,
+    // SAFETY: Caller guarantees `%gs.base` is initialized to the calling CPU's `X86Percpu`,
     // interrupts are disabled, and `t` is a non-null, properly aligned, valid `Thread` dedicated
     // to this CPU that remains live while installed as the current thread.
     // `PERCPU_CURRENT_THREAD_OFFSET` is the 8-byte aligned offset of `X86Percpu::current_thread`
     // (statically asserted in `mp.rs`).
     unsafe { x86_write_gs_offset64::<PERCPU_CURRENT_THREAD_OFFSET>(t.expose_provenance() as u64) };
 }
-// LINT.ThenChange(//zircon/kernel/arch/x86/include/arch/current_thread.h:x86_current_thread)
 
 /// Establishes `t` as the current thread on the calling CPU (`arch_thread_construct_first`).
 ///
 /// # Safety
 ///
-/// The caller must ensure that `%gs.base` is initialized to the calling CPU's `x86_percpu`,
+/// The caller must ensure that `%gs.base` is initialized to the calling CPU's `X86Percpu`,
 /// interrupts are disabled on the calling CPU, and `t` is non-null, properly aligned to
 /// `align_of::<Thread>()`, and points to a live (not freed), valid `Thread` dedicated to the
 /// calling CPU (not concurrently running on another CPU) that remains live and valid for as long

@@ -30,7 +30,7 @@ class UsbPhyBase {
     return stream.str();
   }
 
-  fuchsia_hardware_usb_phy::Mode phy_mode() { return phy_mode_; }
+  fuchsia_hardware_usb_phy::Mode phy_mode() const { return phy_mode_; }
   void SetMode(fuchsia_hardware_usb_phy::Mode mode, fdf::MmioBuffer& usbctrl_mmio) {
     SetModeInternal(mode, usbctrl_mmio);
     phy_mode_ = mode;

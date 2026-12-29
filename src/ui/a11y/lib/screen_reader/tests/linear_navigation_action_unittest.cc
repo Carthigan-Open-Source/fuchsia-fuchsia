@@ -61,7 +61,7 @@ TEST_F(LinearNavigationActionTest, NoTreeInFocus) {
   EXPECT_FALSE(mock_a11y_focus_manager()->IsSetA11yFocusCalled());
   EXPECT_TRUE(mock_speaker()->ReceivedSpeak());
   ASSERT_EQ(mock_speaker()->message_ids().size(), 1u);
-  EXPECT_EQ(mock_speaker()->message_ids()[0], fuchsia::intl::l10n::MessageIds::NO_FOCUS_ALERT);
+  EXPECT_EQ(mock_speaker()->message_ids()[0], fuchsia_intl_l10n::MessageIds::kNoFocusAlert);
 }
 
 // When next node is not found, the Linear Navigation Action should do nothing.
@@ -84,7 +84,7 @@ TEST_F(LinearNavigationActionTest, NextNodeNotFound) {
 
   EXPECT_TRUE(mock_speaker()->ReceivedSpeak());
   ASSERT_EQ(mock_speaker()->message_ids().size(), 1u);
-  EXPECT_EQ(mock_speaker()->message_ids()[0], fuchsia::intl::l10n::MessageIds::LAST_ELEMENT);
+  EXPECT_EQ(mock_speaker()->message_ids()[0], fuchsia_intl_l10n::MessageIds::kLastElement);
 }
 
 // When Previous node is not found, the Linear Navigation Action should do nothing.
@@ -107,7 +107,7 @@ TEST_F(LinearNavigationActionTest, PreviousNodeNotFound) {
 
   EXPECT_TRUE(mock_speaker()->ReceivedSpeak());
   ASSERT_EQ(mock_speaker()->message_ids().size(), 1u);
-  EXPECT_EQ(mock_speaker()->message_ids()[0], fuchsia::intl::l10n::MessageIds::FIRST_ELEMENT);
+  EXPECT_EQ(mock_speaker()->message_ids()[0], fuchsia_intl_l10n::MessageIds::kFirstElement);
 }
 
 // When SetA11yFocus fails then LinearNavigationAction should not call TTS to speak.

@@ -98,6 +98,11 @@ class AioWriteTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    // Drain any still-blocked pipe write on Starnix before `io_destroy(ctx_)` if a test aborts
+    // early (for example on an `ASSERT_*` failure) before calling `UnblockFirstWrite()`.
+    if (test_helper::IsStarnix() && block_pipe_read_fd_.is_valid()) {
+      UnblockFirstWrite();
+    }
     if (ctx_ != 0) {
       EXPECT_THAT(io_destroy(ctx_), SyscallSucceeds());
     }
@@ -207,6 +212,56 @@ TEST_F(AioWriteTest, PWriteVSnapshotsVectoredBuffersAtSubmitTime) {
         std::fill(part2.begin(), part2.end(), 'Y');
       },
       "aio-pwritev-header:vectored-payload-body");
+}
+
+// Validates that an `IOCB_CMD_PWRITE` to a broken pipe (which raises `SIGPIPE` on the Starnix
+// background AIO worker) does not poison the worker and cause a subsequent blocking write on the
+// same AIO context to fail with `-EINTR`.
+TEST_F(AioWriteTest, BrokenPipeWriteDoesNotInterruptSubsequentWrite) {
+  struct sigaction ign = {};
+  ign.sa_handler = SIG_IGN;
+  sigemptyset(&ign.sa_mask);
+  struct sigaction prev_sigaction = {};
+  ASSERT_THAT(sigaction(SIGPIPE, &ign, &prev_sigaction), SyscallSucceeds());
+  auto restore_sigpipe = fit::defer(
+      [&] { EXPECT_THAT(sigaction(SIGPIPE, &prev_sigaction, nullptr), SyscallSucceeds()); });
+
+  test_helper::ScopedPipe broken_pipe;
+  broken_pipe.ReadSide().reset();
+
+  char payload = 'P';
+  struct iocb broken_cb = {};
+  broken_cb.aio_fildes = static_cast<uint32_t>(broken_pipe.WriteSide().get());
+  broken_cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+  broken_cb.aio_buf = ToAioBuf(&payload);
+  broken_cb.aio_nbytes = 1;
+  broken_cb.aio_data = 0x1003;
+  struct iocb* broken_ptrs[1] = {&broken_cb};
+
+  ASSERT_THAT(io_submit(ctx_, 1, broken_ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event broken_ev = {};
+  ASSERT_THAT(io_getevents(ctx_, 1, 1, &broken_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(broken_ev.data, 0x1003u);
+  EXPECT_EQ(broken_ev.res, -EPIPE);
+
+  char block_byte = 'B';
+  struct iocb block_cb = MakeBlockedWriteIocb(&block_byte);
+  struct iocb* block_ptrs[1] = {&block_cb};
+  ASSERT_THAT(io_submit(ctx_, 1, block_ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event block_ev = {};
+  if (test_helper::IsStarnix()) {
+    // `block_pipe_write_fd_` is full, so the AIO worker must remain blocked rather than failing
+    // immediately with `-EINTR` from stale `SIGPIPE` state left by the broken-pipe write.
+    struct timespec short_timeout = {.tv_sec = 0, .tv_nsec = 50L * 1000L * 1000L};
+    ASSERT_THAT(io_getevents(ctx_, 1, 1, &block_ev, &short_timeout), SyscallSucceedsWithValue(0));
+    UnblockFirstWrite();
+  }
+
+  ASSERT_THAT(io_getevents(ctx_, 1, 1, &block_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(block_ev.data, kBlockOpData);
+  EXPECT_EQ(block_ev.res, 1);
 }
 
 struct ChildSubmitArgs {
@@ -715,17 +770,31 @@ TEST(AioTest, IoCancelAndIoDestroy) {
     cb1.aio_nbytes = sizeof(read1);
     cb1.aio_data = 0x5002;
 
+    fbl::unique_fd event_fd(eventfd(0, EFD_NONBLOCK));
+    ASSERT_TRUE(event_fd.is_valid()) << strerror(errno);
+
     struct iocb cb2 = {};
     cb2.aio_fildes = static_cast<uint32_t>(pipe_fds.ReadSide().get());
     cb2.aio_lio_opcode = IOCB_CMD_PREAD;
     cb2.aio_buf = ToAioBuf(read2);
     cb2.aio_nbytes = sizeof(read2);
     cb2.aio_data = 0x5003;
+    cb2.aio_flags = IOCB_FLAG_RESFD;
+    cb2.aio_resfd = static_cast<uint32_t>(event_fd.get());
 
     struct iocb* pipe_ptrs[2] = {&cb1, &cb2};
     ASSERT_THAT(io_submit(ctx, 2, pipe_ptrs), SyscallSucceedsWithValue(2));
-    EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallSucceeds());
+    EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallFailsWithErrno(EINPROGRESS));
     EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallFailsWithErrno(EINVAL));
+    struct io_event canceled_ev = {};
+    ASSERT_THAT(io_getevents(ctx, 1, 1, &canceled_ev, nullptr), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(canceled_ev.data, uint64_t{0x5003});
+    EXPECT_EQ(canceled_ev.obj, ToAioBuf(&cb2));
+    EXPECT_EQ(canceled_ev.res, static_cast<int64_t>(-ECANCELED));
+    uint64_t eventfd_value = 0;
+    ASSERT_THAT(read(event_fd.get(), &eventfd_value, sizeof(eventfd_value)),
+                SyscallSucceedsWithValue(sizeof(eventfd_value)));
+    EXPECT_EQ(eventfd_value, uint64_t{1});
   }
 
   EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());

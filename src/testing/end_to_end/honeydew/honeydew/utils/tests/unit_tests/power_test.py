@@ -3,9 +3,8 @@
 # found in the LICENSE file.
 """Unit tests for honeydew.utils.power.py."""
 
-import datetime
 import unittest
-from datetime import timedelta, timezone
+from datetime import timedelta
 from typing import Any
 from unittest import mock
 
@@ -155,18 +154,18 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
         ):
             await power.get_sag_suspend_stats(self.mock_device)
 
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime.datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     @mock.patch.object(control_flows, "sleep_until_deadline")
     @mock.patch.object(power, "get_sag_suspend_stats")
     async def test_suspend_resume_exception_during_suspend(
         self,
         mock_get_stats: mock.MagicMock,
         mock_sleep: mock.MagicMock,
-        mock_datetime: mock.MagicMock,
+        mock_time: mock.MagicMock,
     ) -> None:
         """Test case for suspend_resume() when suspend fails."""
-        t0 = datetime.datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        mock_datetime.now.return_value = t0
+        t0 = 0.0
+        mock_time.monotonic.return_value = t0
         deadline = Deadline.from_timeout(timedelta(seconds=5))
 
         stats_before = power.SagSuspendStats(
@@ -188,18 +187,18 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
             ["session", "drop-power-lease", "--allow-missing"],
         )
 
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime.datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     @mock.patch.object(control_flows, "sleep_until_deadline")
     @mock.patch.object(power, "get_sag_suspend_stats")
     async def test_suspend_resume_success(
         self,
         mock_get_stats: mock.MagicMock,
         mock_sleep: mock.MagicMock,
-        mock_datetime: mock.MagicMock,
+        mock_time: mock.MagicMock,
     ) -> None:
         """Test case for suspend_resume() success."""
-        t0 = datetime.datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        mock_datetime.now.return_value = t0
+        t0 = 0.0
+        mock_time.monotonic.return_value = t0
         deadline = Deadline.from_timeout(timedelta(minutes=5))
 
         stats_before = power.SagSuspendStats(
@@ -214,10 +213,10 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
         )
         mock_get_stats.side_effect = [stats_before, stats_after]
 
-        t_after_suspend = t0 + timedelta(seconds=10)
+        t_after_suspend = t0 + 10
 
         async def mock_suspend() -> None:
-            mock_datetime.now.return_value = t_after_suspend
+            mock_time.monotonic.return_value = t_after_suspend
 
         self.mock_device.suspend.side_effect = mock_suspend
 
@@ -228,23 +227,26 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.mock_device.suspend.assert_called_once()
         mock_sleep.assert_called_once_with(
-            Deadline(t_after_suspend + power.SUSPEND_RESUME_BASE_IDLE_DURATION)
+            Deadline(
+                t_after_suspend
+                + power.SUSPEND_RESUME_BASE_IDLE_DURATION.total_seconds()
+            )
         )
         self.mock_device.resume.assert_called_once()
         self.assertEqual(mock_get_stats.call_count, 2)
 
-    @mock.patch("honeydew.utils.deadline.datetime")
+    @mock.patch("honeydew.utils.deadline.time")
     @mock.patch.object(control_flows, "sleep_until_deadline")
     @mock.patch.object(power, "get_sag_suspend_stats")
     async def test_suspend_resume_retry_success(
         self,
         mock_get_stats: mock.MagicMock,
         mock_sleep: mock.MagicMock,
-        mock_datetime: mock.MagicMock,
+        mock_time: mock.MagicMock,
     ) -> None:
         """Test case for suspend_resume() with a retry."""
-        t0 = datetime.datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        mock_datetime.now.return_value = t0
+        t0 = 0.0
+        mock_time.monotonic.return_value = t0
         deadline = Deadline.from_timeout(timedelta(minutes=5))
 
         stats_before_1 = power.SagSuspendStats(
@@ -285,18 +287,18 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mock_device.resume.call_count, 2)
         self.assertEqual(mock_get_stats.call_count, 4)
 
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime.datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     @mock.patch.object(control_flows, "sleep_until_deadline")
     @mock.patch.object(power, "get_sag_suspend_stats")
     async def test_suspend_resume_max_idle_duration(
         self,
         mock_get_stats: mock.MagicMock,
         mock_sleep: mock.MagicMock,
-        mock_datetime: mock.MagicMock,
+        mock_time: mock.MagicMock,
     ) -> None:
         """Test case verifying per-attempt idle duration is capped by max_idle_duration."""
-        t0 = datetime.datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        mock_datetime.now.return_value = t0
+        t0 = 0.0
+        mock_time.monotonic.return_value = t0
         deadline = Deadline.from_timeout(timedelta(minutes=5))
 
         stats_no_suspend = power.SagSuspendStats(
@@ -330,33 +332,31 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             mock_sleep.call_args_list,
             [
-                mock.call(Deadline(t0 + timedelta(seconds=20))),
-                mock.call(Deadline(t0 + timedelta(seconds=30))),
-                mock.call(Deadline(t0 + timedelta(seconds=30))),
+                mock.call(Deadline(t0 + 20)),
+                mock.call(Deadline(t0 + 30)),
+                mock.call(Deadline(t0 + 30)),
             ],
         )
 
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime.datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     @mock.patch.object(control_flows, "sleep_until_deadline")
     @mock.patch.object(power, "get_sag_suspend_stats")
     async def test_suspend_resume_timeout(
         self,
         mock_get_stats: mock.MagicMock,
         mock_sleep: mock.MagicMock,
-        mock_datetime: mock.MagicMock,
+        mock_time: mock.MagicMock,
     ) -> None:
         """Test case for suspend_resume() timeout."""
-        t0 = datetime.datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        t_due = t0 + timedelta(minutes=10)
+        t0 = 0.0
+        t_due = t0 + 600
 
-        def mock_now(
-            unused_tz: datetime.timezone | None = None,
-        ) -> datetime.datetime:
+        def mock_now() -> float:
             if mock_sleep.call_count > 0:
                 return t_due
             return t0
 
-        mock_datetime.now.side_effect = mock_now
+        mock_time.monotonic.side_effect = mock_now
         deadline = Deadline.from_timeout(timedelta(minutes=5))
 
         stats_before = power.SagSuspendStats(
@@ -384,19 +384,19 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
         self.mock_device.resume.assert_called_once()
         self.assertEqual(mock_get_stats.call_count, 2)
 
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime.datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     @mock.patch.object(control_flows, "sleep_until_deadline")
     @mock.patch.object(power, "get_sag_suspend_stats")
     async def test_suspend_resume_ffx_error_raises(
         self,
         unused_mock_get_stats: mock.MagicMock,
         unused_mock_sleep: mock.MagicMock,
-        mock_datetime: mock.MagicMock,
+        mock_time: mock.MagicMock,
     ) -> None:
         """Test case for suspend_resume() when ffx session drop-power-lease fails."""
         self.mock_device.ffx.run.side_effect = RuntimeError("ffx failed")
-        t0 = datetime.datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        mock_datetime.now.return_value = t0
+        t0 = 0.0
+        mock_time.monotonic.return_value = t0
         deadline = Deadline.from_timeout(timedelta(minutes=5))
 
         with self.assertRaisesRegex(RuntimeError, "ffx failed"):
@@ -406,18 +406,18 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
             ["session", "drop-power-lease", "--allow-missing"],
         )
 
-    @mock.patch("honeydew.utils.deadline.datetime", wraps=datetime.datetime)
+    @mock.patch("honeydew.utils.deadline.time")
     @mock.patch.object(control_flows, "sleep_until_deadline")
     @mock.patch.object(power, "get_sag_suspend_stats")
     async def test_suspend_resume_no_deadline(
         self,
         mock_get_stats: mock.MagicMock,
         unused_mock_sleep: mock.MagicMock,
-        mock_datetime: mock.MagicMock,
+        mock_time: mock.MagicMock,
     ) -> None:
         """Test case for suspend_resume() without a deadline."""
-        t0 = datetime.datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-        mock_datetime.now.return_value = t0
+        t0 = 0.0
+        mock_time.monotonic.return_value = t0
 
         stats_before = power.SagSuspendStats(
             success_count=10,

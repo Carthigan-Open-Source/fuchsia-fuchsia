@@ -69,12 +69,13 @@ structure ServerConfig where
 inductive ServerType where
   | prim (p : FidlPrimType)
   | enumTy (rsName : String) (p : FidlPrimType) (strict : Bool)
-  | bitsTy (rsName : String) (p : FidlPrimType)
+  | bitsTy (rsName : String) (p : FidlPrimType) (strict : Bool) (mask : Nat)
   | handle (kind : RustHandleKind) (nullable : Bool) (objType : Nat := 0) (rights : Nat := 0x80000000)
   | string (maxLen : Option Nat) (nullable : Bool)
   | bytes (maxLen : Option Nat) (nullable : Bool)
   | boolVec (maxLen : Option Nat) (nullable : Bool)
   | scalarVec (elemTy : RustTy) (elemSize : Nat) (maxLen : Option Nat) (nullable : Bool)
+      (strictBits? : Option (FidlPrimType × Nat) := none)
   | stringVec (elemMax : Option Nat) (elemNullable : Bool) (maxLen : Option Nat) (nullable : Bool)
   | handleVec (kind : RustHandleKind) (elemNullable : Bool)
       (objType : Nat := 0) (rights : Nat := 0x80000000)
@@ -167,8 +168,10 @@ def classifyServerTypeWith (lib : IrLibrary) (cyclicDecls wrappers : List String
             (primOfSubtype e.subtype).inlineSize maxLen nullable
         | some (.bits b) =>
           if en then .raw sh.inlineSize true (sh.maxHandles > 0)
-          else .scalarVec (RustTy.named (RustPath.plain (typeIdent n)))
-            (primOfSubtype b.subtype).inlineSize maxLen nullable
+          else
+            let pk := primOfSubtype b.subtype
+            .scalarVec (RustTy.named (RustPath.plain (typeIdent n)))
+              pk.inlineSize maxLen nullable (if b.strict then some (pk, b.mask) else none)
         | some (.protocol _) =>
           .handleVec (RustHandleKind.classifyEndpoint lib useTyped "client" n) en
             zxEndpointObjType zxEndpointRights maxLen nullable
@@ -204,7 +207,7 @@ def classifyServerTypeWith (lib : IrLibrary) (cyclicDecls wrappers : List String
         else .enumTy (typeIdent n) (primOfSubtype en.subtype) en.strict
       | some (.bits b) =>
         if nullable then .raw sh.inlineSize false false
-        else .bitsTy (typeIdent n) (primOfSubtype b.subtype)
+        else .bitsTy (typeIdent n) (primOfSubtype b.subtype) b.strict b.mask
       | some (.protocol _) =>
         .handle (RustHandleKind.classifyEndpoint lib useTyped "client" n) nullable zxEndpointObjType zxEndpointRights
       | some (.struct s) =>
@@ -241,7 +244,7 @@ def classifyServerType (lib : IrLibrary) (wrappers : List String) (useTyped : Bo
 namespace ServerType
 
 def borrows : ServerType → Bool
-  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ | .handle _ _ _ _ => false
+  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ _ _ | .handle _ _ _ _ => false
   | .byteArray _ b => b
   | .array e _ _ => e.borrows
   | .structTy _ _ b _ _ _ _ _ | .boxTy _ _ b _ _ _ _ | .tableTy _ b _ | .unionTy _ _ _ b _ => b
@@ -256,7 +259,7 @@ def hasHandles : ServerType → Bool
   | _ => false
 
 def hasOol : ServerType → Bool
-  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ | .handle _ _ _ _ | .byteArray _ _ => false
+  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ _ _ | .handle _ _ _ _ | .byteArray _ _ => false
   | .array e _ _ => e.hasOol
   | .structTy _ _ _ ool _ _ _ _ => ool
   | .raw _ ool _ => ool
@@ -267,7 +270,7 @@ def consumesOol : ServerType → Bool
   | t => t.hasOol
 
 def needsCursor : ServerType → Bool
-  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ | .byteArray _ _ => false
+  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ _ _ | .byteArray _ _ => false
   | .array e _ _ => e.needsCursor
   | _ => true
 
@@ -278,9 +281,9 @@ def hasCompoundDecodeFrame : ServerType → Bool
   | _ => false
 
 def inlineSize : ServerType → Nat
-  | .prim p | .enumTy _ p _ | .bitsTy _ p => p.inlineSize
+  | .prim p | .enumTy _ p _ | .bitsTy _ p _ _ => p.inlineSize
   | .handle _ _ _ _ => 4
-  | .string _ _ | .bytes _ _ | .boolVec _ _ | .scalarVec _ _ _ _
+  | .string _ _ | .bytes _ _ | .boolVec _ _ | .scalarVec _ _ _ _ _
   | .stringVec _ _ _ _ | .handleVec _ _ _ _ _ _ _ | .compoundVec _ _ _ _ _ _ _ _ _ => 16
   | .byteArray n _ => n
   | .array _ esz n => esz * n
@@ -290,12 +293,12 @@ def inlineSize : ServerType → Nat
   | .raw sz _ _ => sz
 
 def estDecodeInsts : ServerType → Nat
-  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ => 6
+  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ _ _ => 6
   | .handle _ _ _ _ | .byteArray _ _ | .string _ _ | .bytes _ _ => 12
   | .boolVec _ _ | .structTy _ _ _ _ _ _ _ _ => 16
   | .tableTy _ _ _ | .unionTy _ _ _ _ _ => 20
   | .boxTy _ _ _ _ _ _ _ | .handleVec _ _ _ _ _ _ _ | .compoundVec _ _ _ _ _ _ _ _ _ => 24
-  | .scalarVec _ _ _ _ => 26
+  | .scalarVec _ _ _ _ _ => 26
   | .stringVec _ _ _ _ => 30
   | .array e _ n => n * e.estDecodeInsts
   | .raw _ _ _ => 8
@@ -305,12 +308,12 @@ private def namedLt (name : String) (b : Bool) (lt : Option String) : RustTy :=
 
 def fieldTy (lt : Option String := some "a") : ServerType → RustTy
   | .prim p => primToRustTy p
-  | .enumTy rs _ _ | .bitsTy rs _ => RustTy.named (RustPath.plain rs)
+  | .enumTy rs _ _ | .bitsTy rs _ _ _ => RustTy.named (RustPath.plain rs)
   | .handle hk nullable _ _ => hk.rustTy nullable
   | .string _ nullable => wrapOptTy nullable (RustTy.strRef lt)
   | .bytes _ nullable => wrapOptTy nullable (RustTy.byteSlice lt false)
   | .boolVec _ nullable => wrapOptTy nullable (RustTy.named (vecViewsPath "BoolVec") [.lifetime (lt.getD "_")])
-  | .scalarVec elemTy _ _ nullable =>
+  | .scalarVec elemTy _ _ nullable _ =>
     wrapOptTy nullable (RustTy.named (vecViewsPath "ScalarVec") [.lifetime (lt.getD "_"), .ty elemTy])
   | .stringVec _ elemNull _ nullable =>
     let vn := if elemNull then "OptStringVec" else "StringVec"
@@ -330,12 +333,12 @@ def fieldTy (lt : Option String := some "a") : ServerType → RustTy
 
 def paramTy (lt : Option String := none) : ServerType → RustTy
   | .prim p => primToRustTy p
-  | .enumTy rs _ _ | .bitsTy rs _ => RustTy.named (RustPath.plain rs)
+  | .enumTy rs _ _ | .bitsTy rs _ _ _ => RustTy.named (RustPath.plain rs)
   | .handle hk nullable _ _ => hk.rustTy nullable
   | .string _ nullable => wrapOptTy nullable (RustTy.strRef lt)
   | .bytes _ nullable => wrapOptTy nullable (RustTy.byteSlice lt false)
   | .boolVec _ nullable => wrapOptTy nullable (.ref lt false (.slice RustTy.bool))
-  | .scalarVec elemTy _ _ nullable => wrapOptTy nullable (.ref lt false (.slice elemTy))
+  | .scalarVec elemTy _ _ nullable _ => wrapOptTy nullable (.ref lt false (.slice elemTy))
   | .stringVec _ elemNull _ nullable =>
     wrapOptTy nullable (.ref lt false (.slice (wrapOptTy elemNull (RustTy.strRef lt))))
   | .handleVec hk elemNull _ _ _ nullable arrLen? =>
@@ -364,7 +367,7 @@ def paramTy (lt : Option String := none) : ServerType → RustTy
   | .raw _ _ _ => RustTy.byteSlice lt false
 
 def paramBorrows : ServerType → Bool
-  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ | .handle _ _ _ _ | .byteArray _ false => false
+  | .prim _ | .enumTy _ _ _ | .bitsTy _ _ _ _ | .handle _ _ _ _ | .byteArray _ false => false
   | .structTy _ _ b _ true _ _ _ | .boxTy _ _ b true _ _ _ | .tableTy _ b true | .unionTy _ _ _ b true => b
   | .array e _ _ => if e.hasHandles then e.paramBorrows else true
   | _ => true

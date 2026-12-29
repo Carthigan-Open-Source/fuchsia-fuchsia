@@ -1224,7 +1224,7 @@ impl VmCowPages {
                 // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock,
                 // which `token` witnesses.
                 && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
-                    != ARCH_MMU_FLAG_CACHED
+                    != CachePolicy::Cached
             {
                 core::hint::cold_path();
                 return Err(Status::BAD_STATE);
@@ -1253,7 +1253,7 @@ impl VmCowPages {
                 // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock,
                 // which `token` witnesses.
                 let cache_policy = unsafe { paged.vmo().get_mapping_cache_policy_locked(token) };
-                cache_policy == ARCH_MMU_FLAG_CACHED
+                cache_policy == CachePolicy::Cached
             }));
         }
 
@@ -1402,9 +1402,9 @@ impl VmCowPages {
         ///   be a page-aligned subrange of `range` that satisfies the range clause of
         ///   `VmCowPages::range_change_update_locked` for `cow` with a `deferred`: no unpinned
         ///   subrange of it in `cow` or in a descendant of `cow` may include a page mapped in the
-        ///   kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`. Its slots need
-        ///   not have been empty before they were supplied: `SupplyOptions::TransferData` can
-        ///   overwrite a page or a reference.
+        ///   kernel address space without `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`.
+        ///   Its slots need not have been empty before they were supplied:
+        ///   `SupplyOptions::TransferData` can overwrite a page or a reference.
         #[inline(always)]
         unsafe fn handle_add_page_error(
             cow: &VmCowPages,
@@ -1560,9 +1560,9 @@ impl VmCowPages {
                             // page in `range` at the top of this function. What this call put in
                             // them is not pinned either, and by the pinning invariants on
                             // `VmCowPages` a page mapped in the kernel address space without
-                            // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node
-                            // it is mapped from, so no unpinned subrange of the run in `self` or
-                            // in a descendant includes such a page.
+                            // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned
+                            // through the node it is mapped from, so no unpinned subrange of the
+                            // run in `self` or in a descendant includes such a page.
                             let add_status = unsafe {
                                 handle_add_page_error(
                                     self,
@@ -1744,8 +1744,8 @@ impl VmCowPages {
                                 // or a reference and which found no pinned page in `range`. No
                                 // unpinned subrange of the run in `self` or in a descendant
                                 // includes a page mapped in the kernel address space without
-                                // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`, as such a page is
-                                // pinned through the node it is mapped from.
+                                // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`, as
+                                // such a page is pinned through the node it is mapped from.
                                 return unsafe {
                                     handle_add_page_error(
                                         self,
@@ -2108,24 +2108,14 @@ impl VmCowPages {
                 }
                 // Ensure we're making forward progress.
                 debug_assert!(state.end - state.start >= (::page::SIZE as u64));
-                // SAFETY: `compare_func` above only accepts interval start and interval end
-                // sentinels, so the traversal only reports the non-empty part of one interval of
-                // `self.page_list` that falls in `[next_start_offset, end_offset)`: there is an
-                // interval `[S, E]` with `S <= state.start < state.end <= E + page::SIZE`, where
-                // `state.start` is `S` (or `next_start_offset` inside the interval) and
-                // `state.end` is one page past `E` (or `end_offset` inside the interval).
-                // `VmCowPages` only creates and modifies `self.page_list` through `VmPageList`'s
-                // APIs, which keep every interval well formed (an interval start sentinel at `S`
-                // and its matching interval end sentinel at `E` in the same dirty state, with no
-                // slot strictly between them populated), and it populates or returns every slot
-                // that it allocates, so the list holds no empty `VmPageListNode`. Slot offsets are
-                // multiples of the page size, `next_start_offset` and `end_offset` are
-                // page-aligned because `range` is (per `# Safety`), and nothing has modified the
-                // list since the traversal (`self`'s lock is held).
-                let populate_status = unsafe {
-                    self.page_list_locked_mut(token)
-                        .populate_slots_in_interval(state.start, state.end)
-                };
+                // `compare_func` above only accepts interval start and interval end sentinels, so
+                // the traversal only reports the non-empty part of one interval of
+                // `self.page_list` that falls in `[next_start_offset, end_offset)`: `[state.start,
+                // state.end)` is page-aligned and lies within a single well-formed interval with
+                // no empty nodes in between.
+                let populate_status = self
+                    .page_list_locked_mut(token)
+                    .populate_slots_in_interval(state.start, state.end);
                 if let Err(st) = populate_status {
                     core::hint::cold_path();
                     debug_assert_eq!(st, Status::NO_MEMORY);

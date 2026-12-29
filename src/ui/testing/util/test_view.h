@@ -5,16 +5,16 @@
 #ifndef SRC_UI_TESTING_UTIL_TEST_VIEW_H_
 #define SRC_UI_TESTING_UTIL_TEST_VIEW_H_
 
-#include <fuchsia/ui/app/cpp/fidl.h>
-#include <fuchsia/ui/composition/cpp/fidl.h>
-#include <fuchsia/ui/views/cpp/fidl.h>
-#include <lib/fidl/cpp/binding_set.h>
+#include <fidl/fuchsia.ui.app/cpp/fidl.h>
+#include <fidl/fuchsia.ui.composition/cpp/fidl.h>
+#include <fidl/fuchsia.ui.views/cpp/fidl.h>
+#include <lib/fidl/cpp/client.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/syslog/cpp/macros.h>
-#include <lib/ui/scenic/cpp/view_token_pair.h>
 
 #include <optional>
+#include <string_view>
 
 #include "src/lib/fxl/memory/weak_ptr.h"
 
@@ -22,7 +22,7 @@ namespace ui_testing {
 
 class TestView;
 
-// Used to open up access to TestView internals, since LocalComponentImpl (and thus TestView) is not
+// Used to open up access to TestView internals, since LocalCppComponent (and thus TestView) is not
 // accessible directly to the test fixture.
 class TestViewAccess {
  public:
@@ -46,8 +46,8 @@ class TestViewAccess {
   fxl::WeakPtr<TestView> test_view_{};
 };
 
-class TestView final : public fuchsia::ui::app::ViewProvider,
-                       public component_testing::LocalComponentImpl {
+class TestView final : public fidl::Server<fuchsia_ui_app::ViewProvider>,
+                       public component_testing::LocalCppComponent {
  public:
   enum class ContentType {
     // Draws a green rect in the view.
@@ -79,17 +79,17 @@ class TestView final : public fuchsia::ui::app::ViewProvider,
   }
   ~TestView() override = default;
 
-  // |component_testing::LocalComponentImpl|
+  // |component_testing::LocalCppComponent|
   void OnStart() override;
 
-  const std::optional<fuchsia::ui::views::ViewRef>& view_ref() { return view_ref_; }
+  const std::optional<fuchsia_ui_views::ViewRef>& view_ref() const { return view_ref_; }
   std::optional<zx_koid_t> GetViewRefKoid();
 
-  // |fuchsia.ui.app.ViewProvider|
-  void CreateView2(fuchsia::ui::app::CreateView2Args args) override;
-  void CreateViewWithViewRef(zx::eventpair token,
-                             fuchsia::ui::views::ViewRefControl view_ref_control,
-                             fuchsia::ui::views::ViewRef view_ref) override {
+  // |fidl::Server<fuchsia_ui_app::ViewProvider>|
+  // May only be called once per TestView.
+  void CreateView2(CreateView2Request& request, CreateView2Completer::Sync& completer) override;
+  void CreateViewWithViewRef(CreateViewWithViewRefRequest& request,
+                             CreateViewWithViewRefCompleter::Sync& completer) override {
     ZX_PANIC("Not Implemented");
   }
 
@@ -101,6 +101,33 @@ class TestView final : public fuchsia::ui::app::ViewProvider,
   uint32_t height();
 
  private:
+  template <typename Protocol>
+  class ErrorLogger : public fidl::AsyncEventHandler<Protocol> {
+   public:
+    explicit ErrorLogger(std::string_view name) : name_(name) {}
+
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      FX_LOGS(ERROR) << "Error from " << name_ << ": " << error.FormatDescription();
+    }
+
+   protected:
+    std::string_view name() const { return name_; }
+
+   private:
+    std::string_view name_;
+  };
+
+  class FlatlandErrorLogger final : public ErrorLogger<fuchsia_ui_composition::Flatland> {
+   public:
+    using ErrorLogger::ErrorLogger;
+
+    void handle_unknown_event(
+        fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override {
+      FX_LOGS(WARNING) << "Ignoring unknown event from " << name() << " with ordinal "
+                       << metadata.event_ordinal;
+    }
+  };
+
   // Helper methods to add content to the view.
   void DrawSimpleBackground();
   void DrawCoordinateGrid();
@@ -119,8 +146,8 @@ class TestView final : public fuchsia::ui::app::ViewProvider,
   async_dispatcher_t* dispatcher_ = nullptr;
   std::optional<ContentType> content_type_;
   std::weak_ptr<TestViewAccess> access_;
-  fidl::BindingSet<fuchsia::ui::app::ViewProvider> view_provider_bindings_;
-  std::optional<fuchsia::ui::views::ViewRef> view_ref_;
+  fidl::ServerBindingGroup<fuchsia_ui_app::ViewProvider> view_provider_bindings_;
+  std::optional<fuchsia_ui_views::ViewRef> view_ref_;
 
   // Scene graph:
   // root transform (id=1)
@@ -137,14 +164,19 @@ class TestView final : public fuchsia::ui::app::ViewProvider,
   bool child_view_is_nested = false;
 
   // Scenic session resources.
-  fuchsia::ui::composition::FlatlandFactoryPtr flatland_factory_;
-  fuchsia::ui::composition::FlatlandPtr flatland_;
+  ErrorLogger<fuchsia_ui_composition::FlatlandFactory> flatland_factory_error_handler_{
+      "fuchsia.ui.composition.FlatlandFactory"};
+  fidl::Client<fuchsia_ui_composition::FlatlandFactory> flatland_factory_;
+  FlatlandErrorLogger flatland_error_handler_{"fuchsia.ui.composition.Flatland"};
+  fidl::Client<fuchsia_ui_composition::Flatland> flatland_;
 
   // Used to retrieve a11y view layout info. These should not change over the
   // lifetime of the view.
-  fuchsia::ui::composition::ParentViewportWatcherPtr parent_watcher_;
+  ErrorLogger<fuchsia_ui_composition::ParentViewportWatcher> parent_watcher_error_handler_{
+      "fuchsia.ui.composition.ParentViewportWatcher"};
+  fidl::Client<fuchsia_ui_composition::ParentViewportWatcher> parent_watcher_;
 
-  std::optional<fuchsia::ui::composition::LayoutInfo> layout_info_;
+  std::optional<fuchsia_ui_composition::LayoutInfo> layout_info_;
 
   fxl::WeakPtrFactory<TestView> weak_ptr_factory_;  // Keep last.
 };

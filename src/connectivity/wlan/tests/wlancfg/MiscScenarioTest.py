@@ -8,8 +8,8 @@ import logging
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from honeydew.affordances.connectivity.wlan.utils.types import (
     KNOWN_COUNTRY_CODES,
@@ -131,7 +131,7 @@ class MiscScenarioTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             f_wlan_policy.SecurityType.WPA3,
             target_pwd="wrongpass",
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 wpa3_ssid,
                 f_wlan_policy.SecurityType.WPA3,
@@ -182,7 +182,7 @@ class MiscScenarioTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             f_wlan_policy.SecurityType.WPA2,
             target_pwd=f"wrong_{wpa2_password}",
         )
-        with asserts.assert_raises(HoneydewWlanError):
+        with asserts.assert_raises(WlanError):
             await self.dut.wlan_policy.connect(
                 wpa2_ssid,
                 f_wlan_policy.SecurityType.WPA2,

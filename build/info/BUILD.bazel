@@ -21,6 +21,7 @@ package_group(
         "//build/...",
         "//bundles/assembly/...",
         "//products/...",
+        "//src/developer/ffx/build/...",
         "//src/developer/ffx/lib/version/build/...",
         "//src/security/...",
         "//vendor/...",

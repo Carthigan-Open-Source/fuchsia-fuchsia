@@ -54,7 +54,8 @@ RESTRICTED_FEATURE_ALLOWLISTS = SECURITY_OWNED_RESTRICTED_FEATURE_ALLOWLISTS | {
     "restrict_test_type_in_facets": ["*"],
     # LINT.IfChange(allow_non_hermetic_packages)
     # Vendor allowlist entries from BUILD.gn are omitted because public Fuchsia
-    # Bazel files cannot reference vendor subpaths (`bazel_vendor_paths`).
+    # Bazel files cannot reference vendor subpaths
+    # (`bazel_no_disallowed_vendor_paths`).
     "allow_non_hermetic_packages": [
         "//src/chromium/web_runner_tests:*",
         "//src/connectivity/bluetooth/lib/fuchsia-audio-codec:*",

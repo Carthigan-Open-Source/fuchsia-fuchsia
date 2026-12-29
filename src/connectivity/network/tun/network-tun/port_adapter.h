@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.network.driver/cpp/driver/wire.h>
 #include <lib/zx/event.h>
+#include <lib/zx/eventpair.h>
 
 #include <fbl/mutex.h>
 
@@ -31,7 +32,8 @@ class PortAdapterParent : public MacAdapterParent {
   // Called when the port's status changes.
   //
   // `new_status` must be reported to the device containing the port.
-  virtual void OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status) = 0;
+  virtual void OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status,
+                                   zx::eventpair wake_lease) = 0;
   // Called when the port is destroyed and completely removed from the device.
   // May destroy the `port`.
   virtual void OnPortDestroyed(PortAdapter& port) = 0;
@@ -64,7 +66,7 @@ class PortAdapter : public fdf::WireServer<fuchsia_hardware_network_driver::Netw
   // Sets this port's emulated `online` status.
   //
   // Returns true if the online status changed.
-  bool SetOnline(bool online);
+  bool SetOnline(bool online, zx::eventpair wake_lease = {});
   bool online();
   bool has_sessions();
   uint32_t mtu() const { return config_.mtu; }

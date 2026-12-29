@@ -15,8 +15,9 @@ import sys
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from types import TracebackType
-from typing import Callable, Literal, Self
+from typing import Literal, Self
 
 _SCRIPT_DIR = os.path.dirname(__file__)
 

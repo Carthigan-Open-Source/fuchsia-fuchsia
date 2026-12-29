@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "install-disk-image",
+    srcs = ["disk-pave.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_cpp",
+        "//sdk/fidl/fuchsia.paver:fuchsia.paver_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "install-disk-image_packaged",
+    binary = ":install-disk-image",
+    binary_name = "install-disk-image",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

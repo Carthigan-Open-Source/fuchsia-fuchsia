@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 
 #include <fbl/array.h>
 
@@ -69,11 +70,16 @@ class NdmRamDriver final : public ftl::NdmBaseDriver {
   // Extends the visible volume to the whole size of the storage.
   bool DoubleSize();
 
+  // Returns a detached copy of this driver's flash contents and page flags using |test_options|,
+  // with error-injection counters reset.
+  std::unique_ptr<NdmRamDriver> Clone(const TestOptions& test_options) const;
+
   void save_config_data(bool value) { test_options_.save_config_data = value; }
 
   void set_options(const ftl::VolumeOptions& options) { options_ = options; }
   void set_max_bad_blocks(uint32_t value) { options_.max_bad_blocks = value; }
   uint32_t num_bad_blocks() const { return num_bad_blocks_; }
+  bool power_failure_triggered() const { return power_failure_triggered_; }
 
   void SetPowerFailureDelay(int delay) {
     test_options_.power_failure_delay = delay;
@@ -91,6 +97,7 @@ class NdmRamDriver final : public ftl::NdmBaseDriver {
   bool FailEcc(uint32_t page_num) const;
   bool UnsafeEcc(uint32_t page_num) const;
   bool BadBlock(uint32_t page_num) const;
+  bool UnpersistedBadBlock(uint32_t page_num) const;
   void SetFailEcc(uint32_t page_num, bool value);
   void SetUnsafeEcc(uint32_t page_num, bool value);
   void SetBadBlock(uint32_t page_num, bool value);
@@ -120,6 +127,18 @@ class NdmRamDriver final : public ftl::NdmBaseDriver {
   // Returns true for a freshly minted bad block.
   bool SimulateBadBlock(uint32_t page_num);
 
+  // If |page_num| belongs to a simulated bad block that was interrupted by a power failure before
+  // NDM persisted it, marks it as pending persistence in the current mount and returns true.
+  bool RetryUnpersistedBadBlock(uint32_t page_num);
+
+  // Transitions any bad blocks discovered in the current mount that were not persisted before a
+  // power failure into the unpersisted state so they may be rediscovered once after remount.
+  void PromoteUnpersistedBadBlocksAfterPowerFailure();
+
+  // Marks bad blocks discovered in the current mount as persisted after an NDM control block
+  // commit succeeds.
+  void MarkPendingBadBlocksPersisted();
+
   // Returns true if a power failure should be triggered at this point.
   bool ShouldTriggerPowerFailure();
 
@@ -146,6 +165,10 @@ class NdmRamDriver final : public ftl::NdmBaseDriver {
 
   // Marks that power failure happened.
   bool power_failure_triggered_ = false;
+
+  // Marks that a power failure occurred during the current mount, even after power is restored
+  // via SetPowerFailureDelay() prior to Detach()/Attach().
+  bool power_failure_during_mount_ = false;
 
   // Controls simulation of power failures.
   int power_failure_delay_ = 0;

@@ -15,13 +15,12 @@
 #include <ktl/limits.h>
 #include <phys/boot-options.h>
 #include <phys/output/stdout.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 #include "test-main.h"
 
 void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
-  ArchSetUpCpu();
-
   // For testing purposes, we explicitly initialize the uart from the
   // devicetree before anything. There is no harm in reinitializing the
   // uart later if the test chooses to call InitMemory.
@@ -34,21 +33,21 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   BootOptions& boot_options = BootOptions::GetMut();
 
   if (auto uart_config = chosen.uart_config()) {
-    boot_options.serial = *uart_config;
+    *rust_boot_options_serial_mut(&boot_options) = *uart_config;
   }
 
   EarlyBootZbiBytes early_zbi_bytes{chosen.ramdisk()};
   EarlyBootZbi early_zbi{&early_zbi_bytes};
   SetBootOptions(boot_options, early_zbi, chosen.cmdline().value_or(""));
-  gPhysStdout.set_uart(boot_options.serial);
-  ArchSetUpZbi(early_zbi);
+  gPhysStdout.set_uart(*rust_boot_options_serial(&boot_options));
+  const ArchInitInfo init_info = ArchInitFromZbi(early_zbi);
 
   // Early boot may have filled the screen with logs. Add a newline to
   // terminate any previous line, and another newline to leave a blank.
   printf("\n\n");
 
   // Run the test.
-  int status = TestMain(flat_devicetree_blob, {}, ticks);
+  int status = TestMain(flat_devicetree_blob, {}, ticks, init_info);
   if (status == 0) {
     printf("\n*** Test succeeded ***\n%s\n\n", BOOT_TEST_SUCCESS_STRING);
   } else {

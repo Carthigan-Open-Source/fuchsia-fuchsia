@@ -14,18 +14,16 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 use core::pin::Pin;
 use fbl::{Canary, DoublyLinkedList, DoublyLinkedListContainable, NameArray, RefPtr};
 use ksync::{KMutex, guarded, kcell_init};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_PAGER, ZX_PAGER_OP_DIRTY, ZX_PAGER_OP_FAIL,
-    ZX_PAGER_OP_WRITEBACK_BEGIN, ZX_PAGER_OP_WRITEBACK_END, ZX_PAGER_RESET_VMO_STATS,
-    ZX_RIGHT_ATTACH_VMO, ZX_RIGHT_INSPECT, ZX_RIGHT_MANAGE_VMO, ZX_RIGHT_TRANSFER,
-    ZX_VMO_DIRTY_RANGE_IS_ZERO, ZX_VMO_TRAP_DIRTY, zx_pager_vmo_stats_t, zx_rights_t, zx_status_t,
-    zx_vaddr_t, zx_vmo_dirty_range_t,
+    ZX_MAX_NAME_LEN, ZX_PAGER_OP_DIRTY, ZX_PAGER_OP_FAIL, ZX_PAGER_OP_WRITEBACK_BEGIN,
+    ZX_PAGER_OP_WRITEBACK_END, ZX_PAGER_RESET_VMO_STATS, ZX_RIGHT_ATTACH_VMO, ZX_RIGHT_INSPECT,
+    ZX_RIGHT_MANAGE_VMO, ZX_RIGHT_TRANSFER, ZX_VMO_DIRTY_RANGE_IS_ZERO, ZX_VMO_TRAP_DIRTY,
+    zx_pager_vmo_stats_t, zx_rights_t, zx_status_t, zx_vaddr_t, zx_vmo_dirty_range_t,
 };
 
-use super::pager_dispatcher_ffi::cpp_pager_dispatcher_create;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::pager_proxy::{PagerProxy, PagerProxyMtxTokenGuard};
 use super::port_dispatcher::PortDispatcher;
 use super::{KernelHandle, Name};
@@ -34,19 +32,12 @@ use super::{KernelHandle, Name};
 const DEFAULT_RIGHTS: zx_rights_t =
     ZX_RIGHT_INSPECT | ZX_RIGHT_TRANSFER | ZX_RIGHT_ATTACH_VMO | ZX_RIGHT_MANAGE_VMO;
 
-zr::static_assert_size_and_align!(
-    PagerDispatcherState,
-    object_constants::kPagerDispatcherStateSize,
-    object_constants::kPagerDispatcherStateAlign,
-);
-
 define_kcounter!(DISPATCHER_PAGER_CREATE_COUNT, "dispatcher.pager.create", Sum);
 define_kcounter!(DISPATCHER_PAGER_DESTROY_COUNT, "dispatcher.pager.destroy", Sum);
 
 /// Internal state storage for `PagerDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct PagerDispatcherState {
     canary: Canary<{ fbl::magic(b"PGRD") }>,
 
@@ -79,9 +70,8 @@ unsafe impl Sync for PagerDispatcherState {}
 
 impl PagerDispatcherState {
     /// Initializes the `PagerDispatcherState`.
-    pub fn init(
-        _dispatcher: *const PagerDispatcher,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    #[inline]
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_PAGER_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -105,49 +95,40 @@ impl PinnedDrop for PagerDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-    /// Dispatcher for a userspace pager service.
-    pub struct PagerDispatcher,
-    PagerDispatcherState,
-    ZX_OBJ_TYPE_PAGER,
-    object_constants::kPagerDispatcherStateOffset
-);
+/// Dispatcher for a userspace pager service.
+pub type PagerDispatcher = TypedDispatcher<PagerDispatcherState>;
 
-impl PagerDispatcher {
-    pub(crate) const IS_WAITABLE: bool = false;
-}
+// SAFETY: `PagerDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PAGER` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for PagerDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Pager;
+    const IS_WAITABLE: bool = false;
+    type LockClass = PagerDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for PagerDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &PagerDispatcher) {
+        PagerDispatcher::on_zero_handles(disp);
     }
 }
 
 impl PagerDispatcher {
     /// Creates a new `PagerDispatcher` and returns its kernel handle and default rights.
     pub fn create() -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        // SAFETY: `cpp_pager_dispatcher_create` initializes `out` on `ZX_OK`.
-        let handle = unsafe { KernelHandle::create(|out| cpp_pager_dispatcher_create(out)) }?;
-        Ok((handle, DEFAULT_RIGHTS))
+        let disp = Self::alloc_with_state(0, |_, _| PagerDispatcherState::init())?;
+        Ok((KernelHandle::new(disp), DEFAULT_RIGHTS))
     }
 
     /// Creates a new `PageSource` linked to this pager dispatcher and `port`.
     ///
-    /// Takes `this` as a `RefPtr` rather than `&self` because the new `PagerProxy` keeps a raw
-    /// pointer to the dispatcher that it may later make a `RefPtr` from. That needs the
-    /// provenance of the whole dispatcher allocation, which `RefPtr::as_ptr` has and a
-    /// `&PagerDispatcher`, a reference covering only the 40-byte `Dispatcher` base subobject,
-    /// does not.
+    /// Takes `this` as a `RefPtr` so the new `PagerProxy` stores a raw pointer derived from
+    /// `RefPtr::as_ptr` with full-allocation provenance.
     pub fn create_source(
         this: &RefPtr<Self>,
         port: RefPtr<PortDispatcher>,
@@ -254,7 +235,7 @@ impl PagerDispatcher {
 
     /// Callback invoked when all handles to this dispatcher are closed.
     // Not inlined: acquiring the pager lock and draining proxies would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         ksync::lock!(let mut guard = self.state().lock_lock());

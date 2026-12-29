@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "pressure_signaler",
+    srcs = [
+        "src/lib.rs",
+        "src/pressure_notifier.rs",
+        "src/pressure_observer.rs",
+    ],
+    edition = "2024",
+    visibility = [
+        "//src/memory/attribution/monitor:__pkg__",
+        "//src/memory/pressure_signaler:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+        "//sdk/fidl/fuchsia.memory.debug:fuchsia.memory.debug_rust",
+        "//sdk/fidl/fuchsia.memorypressure:fuchsia.memorypressure_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/trace/rust:trace",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "pressure_signaler_test",
+    crate = ":pressure_signaler",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "memory-pressure-signaler-lib-tests",
+    unit_tests = [":pressure_signaler_test"],
+)

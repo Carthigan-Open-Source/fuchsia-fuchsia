@@ -49,6 +49,8 @@ declare explicit dependencies on CIPD packages instead of hardcoding raw
 -   [Design Docs](docs/designs/README.md): Conceptual design documents
     explaining non-trivial evolutions (*what* and *why*), starting with
     [0001: On-Demand CIPD Prebuilts](docs/designs/0001-on-demand-cipd-prebuilts.md).
+-   [Prebuilt Pin Probe](on_demand_migration/scripts/prebuilt_metrics/README.md):
+    Auditing CIPD pin inputs and probing Bazel and GN cache invalidation.
 -   [Direct-Prebuilt Ratchet](on_demand_migration/scripts/ratchet/README.md):
     Language scanners, allowlist regeneration, and local verification commands.
 -   [SHAC Baseline Allowlist](on_demand_migration/shac/README.md): Allowlist

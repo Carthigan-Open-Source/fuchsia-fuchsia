@@ -13,9 +13,8 @@ use fdomain_fuchsia_usb_policy as usb_policy;
 use ffx_writer::{MachineWriter, ToolIO as _};
 use fho::Result;
 use futures::AsyncReadExt as _;
-use safe_string::TermSafe;
+use safe_string::{EscapedMultiline, TermSafe};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::time::Duration;
 use target_holders::RemoteControlProxyHolder;
@@ -53,28 +52,16 @@ pub struct DiagnosticsOutput {
     pub errors: Vec<String>,
 }
 
-fn escape_term_safe(s: &str) -> Cow<'_, str> {
-    if !safe_string::contains_control_characters(s) {
-        return Cow::Borrowed(s);
+fn record_diagnostics_error(
+    writer: &mut MachineWriter<DiagnosticsOutput>,
+    out: &mut DiagnosticsOutput,
+    err_str: String,
+) -> Result<()> {
+    if !writer.is_machine() {
+        writer.line(EscapedMultiline::new(&err_str))?;
     }
-    Cow::Owned(TermSafe::from_str_escaped(s).into_inner())
-}
-
-/// Escapes terminal control characters other than `'\n'` so multi-line host guidance (such as
-/// `rcs::toolbox` instructions) preserves line breaks while neutralizing ANSI/CR/DEL/C1 sequences.
-fn escape_error_lines(s: &str) -> Cow<'_, str> {
-    if !s.chars().any(|c| safe_string::is_control_character(c) && c != '\n') {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 5);
-    for c in s.chars() {
-        if c != '\n' && safe_string::is_control_character(c) {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
+    out.errors.push(err_str);
+    Ok(())
 }
 
 fn print_dashboard_report(
@@ -82,7 +69,7 @@ fn print_dashboard_report(
     writer: &mut MachineWriter<DiagnosticsOutput>,
 ) -> Result<()> {
     writer.line("")?;
-    for line in usb_diagnostics::format_dashboard_with(report, escape_term_safe).lines() {
+    for line in usb_diagnostics::format_dashboard_with(report, TermSafe::escape_cow).lines() {
         writer.line(line)?;
     }
     Ok(())
@@ -93,7 +80,7 @@ fn print_verbose_report(
     writer: &mut MachineWriter<DiagnosticsOutput>,
 ) -> Result<()> {
     writer.line("")?;
-    for line in usb_diagnostics::format_verbose_with(report, escape_term_safe).lines() {
+    for line in usb_diagnostics::format_verbose_with(report, TermSafe::escape_cow).lines() {
         writer.line(line)?;
     }
     Ok(())
@@ -118,7 +105,7 @@ fn print_inspect_items(
             continue;
         }
         if let Some(section) =
-            usb_diagnostics::format_inspect_json_item_with(item, snapshot_utc, escape_term_safe)
+            usb_diagnostics::format_inspect_json_item_with(item, snapshot_utc, TermSafe::escape_cow)
         {
             writer.line("")?;
             for line in section.lines() {
@@ -184,10 +171,7 @@ impl DiagnosticsTool {
                 }
                 Err(e) => {
                     let err_str = format!("Could not retrieve USB Health Report: {e}");
-                    if !writer.is_machine() {
-                        writer.line(escape_error_lines(&err_str))?;
-                    }
-                    out.errors.push(err_str);
+                    record_diagnostics_error(writer, &mut out, err_str)?;
                 }
             }
         }
@@ -200,10 +184,7 @@ impl DiagnosticsTool {
                 Some(Ok(res)) => res,
                 Some(Err(e)) => {
                     let err_str = format!("Could not retrieve USB Inspect Diagnostics: {e:#}");
-                    if !writer.is_machine() {
-                        writer.line(escape_error_lines(&err_str))?;
-                    }
-                    out.errors.push(err_str);
+                    record_diagnostics_error(writer, &mut out, err_str)?;
                     (Vec::new(), Vec::new())
                 }
                 None => unreachable!("inspect_res is always populated when run_inspect is true"),
@@ -505,13 +486,15 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_terminal_escaping_and_lossless_machine_json() {
-        let untrusted = "usb-\x1b[31mred\r\n\x7f\u{009b}é";
-        let expected_escaped = r"usb-\u{1b}[31mred\r\n\u{7f}\u{9b}é";
+        let untrusted = "usb-\x1b[31mred\r\n\x7f\u{009b}\u{202e}é";
+        let expected_escaped = r"usb-\u{1b}[31mred\r\n\u{7f}\u{9b}\u{202e}é";
+        let bidi_only = "usb-\u{202e}spoof";
+        let expected_bidi_only = r"usb-\u{202e}spoof";
         let report = UsbHealthReport {
             ports: vec![PortHealthReport {
                 id: Some(untrusted.to_string()),
                 cable_status: Some("Connected".to_string()),
-                data_role: Some("Device".to_string()),
+                data_role: Some(bidi_only.to_string()),
                 active_controller_id: Some(untrusted.to_string()),
             }],
             controllers: vec![peripheral_ctrl(
@@ -537,21 +520,17 @@ mod tests {
         let mut dash_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &dash_buffers);
         print_dashboard_report(&report, &mut dash_writer).unwrap();
         let dash = dash_buffers.into_stdout_str();
-        assert!(!dash.contains('\x1b'));
-        assert!(!dash.contains('\r'));
-        assert!(!dash.contains('\x7f'));
-        assert!(!dash.contains('\u{009b}'));
+        assert!(!dash.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)));
         assert!(dash.contains(expected_escaped));
+        assert!(dash.contains(expected_bidi_only));
 
         let verb_buffers = TestBuffers::default();
         let mut verb_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &verb_buffers);
         print_verbose_report(&report, &mut verb_writer).unwrap();
         let verb = verb_buffers.into_stdout_str();
-        assert!(!verb.contains('\x1b'));
-        assert!(!verb.contains('\r'));
-        assert!(!verb.contains('\x7f'));
-        assert!(!verb.contains('\u{009b}'));
+        assert!(!verb.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)));
         assert!(verb.contains(expected_escaped));
+        assert!(verb.contains(expected_bidi_only));
 
         // Exercise generic moniker banner, xHCI moniker banner, node/property-key escaping,
         // and malformed-payload RFC 8259 fallback JSON (DEL + C1).
@@ -585,10 +564,9 @@ mod tests {
         )
         .unwrap();
         let inspect_out = inspect_buffers.into_stdout_str();
-        assert!(!inspect_out.contains('\x1b'));
-        assert!(!inspect_out.contains('\r'));
-        assert!(!inspect_out.contains('\x7f'));
-        assert!(!inspect_out.contains('\u{009b}'));
+        assert!(
+            !inspect_out.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c))
+        );
         assert!(
             inspect_out.contains(&format!("=== Inspect: core/usb-device-{expected_escaped} ==="))
         );
@@ -607,11 +585,38 @@ mod tests {
         let err_buffers = TestBuffers::default();
         let mut err_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &err_buffers);
         let err = tool.run(&mut err_writer).await.unwrap_err().to_string();
-        assert!(!err.contains('\x1b'));
-        assert!(!err.contains('\r'));
-        assert!(!err.contains('\x7f'));
-        assert!(!err.contains('\u{009b}'));
+        assert!(!err.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)));
         assert!(err.contains(expected_escaped));
+
+        // Multiline health/inspect query errors preserve intentional '\n' while escaping other
+        // control and BiDi characters in human mode, and stay raw in machine mode.
+        let multiline_err = "query failed: \x1b[31mboom\r\u{202e}\nTip: run `usb-cli`".to_string();
+        let mut human_out = DiagnosticsOutput::default();
+        let human_err_buf = TestBuffers::default();
+        let mut human_err_writer =
+            MachineWriter::<DiagnosticsOutput>::new_test(None, &human_err_buf);
+        record_diagnostics_error(&mut human_err_writer, &mut human_out, multiline_err.clone())
+            .unwrap();
+        let human_err_str = human_err_buf.into_stdout_str();
+        assert!(
+            !human_err_str.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c))
+        );
+        assert_eq!(
+            human_err_str,
+            "query failed: \\u{1b}[31mboom\\r\\u{202e}\nTip: run `usb-cli`\n"
+        );
+        assert_eq!(human_out.errors, vec![multiline_err.clone()]);
+
+        let mut machine_out = DiagnosticsOutput::default();
+        let machine_err_buf = TestBuffers::default();
+        let mut machine_err_writer = MachineWriter::<DiagnosticsOutput>::new_test(
+            Some(ffx_writer::Format::Json),
+            &machine_err_buf,
+        );
+        record_diagnostics_error(&mut machine_err_writer, &mut machine_out, multiline_err.clone())
+            .unwrap();
+        assert!(machine_err_buf.into_stdout_str().is_empty());
+        assert_eq!(machine_out.errors, vec![multiline_err]);
 
         // Machine JSON output stays raw and lossless.
         let out = DiagnosticsOutput {
@@ -734,14 +739,5 @@ mod tests {
         assert_eq!(errors.len(), 1);
 
         assert!(parse_json_diagnostics_stream(b"{invalid_json}", "Inspect").is_err());
-    }
-
-    #[fuchsia::test]
-    fn test_escape_error_lines_preserves_newlines_and_escapes_controls() {
-        assert!(matches!(escape_error_lines("line1\n\nline2"), Cow::Borrowed(_)));
-        assert_eq!(
-            escape_error_lines("err\x1b[31m\n\nhint\x07\r\u{009b}H").as_ref(),
-            "err\\u{1b}[31m\n\nhint\\u{7}\\r\\u{9b}H"
-        );
     }
 }

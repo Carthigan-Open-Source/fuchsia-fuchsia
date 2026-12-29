@@ -250,3 +250,22 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "lz4-decompress-reader-test",
+    testonly = True,
+    srcs = ["lz4_decompress_reader_test.cc"],
+    build_flags = ["//src/storage/volume_image/adapter:test-image-path"],
+    data = select({
+        "//build/bazel/platforms:is_host_os": ["//src/storage/volume_image/adapter:host-test-images"],
+        "//conditions:default": [],
+    }),
+    implementation_deps = [
+        ":fd-io",
+        ":fd-test-helper",
+        ":lz4-decompress-reader",
+        "//src/storage/volume_image/fvm:fvm-sparse-image",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)

@@ -9,6 +9,9 @@ from datetime import timedelta
 import fuchsia_base_test
 from honeydew import errors
 from honeydew.affordances.power.system_power_state_controller import (
+    errors as system_power_state_controller_errors,
+)
+from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
 from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
@@ -133,7 +136,7 @@ class SuspendResumeTestCases(fuchsia_base_test.FuchsiaTestCases):
                     verify_duration=False,
                 )
             except (
-                system_power_state_controller_interface.SystemPowerStateControllerError
+                system_power_state_controller_errors.SystemPowerStateControllerError
             ) as err:
                 if "Based on SAG inspect data" in str(err):
                     _LOGGER.warning(

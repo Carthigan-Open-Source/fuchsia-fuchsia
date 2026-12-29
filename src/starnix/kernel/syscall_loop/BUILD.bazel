@@ -58,6 +58,7 @@ rustc_library(
         "//src/starnix/modules/iouring",
         "//src/starnix/modules/perf",
         "//src/starnix/modules/signalfd",
+        "//src/starnix/modules/socket_syscalls",
         "//src/starnix/modules/syscalls",
         "//src/starnix/modules/timerfd",
         "//src/starnix/modules/userfaultfd",

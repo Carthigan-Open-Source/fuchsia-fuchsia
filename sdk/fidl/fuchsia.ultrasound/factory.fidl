@@ -19,8 +19,8 @@ closed protocol Factory {
     /// See `fuchsia.media.AudioCore` for more information on the operation of a
     /// `fuchsia.media.AudioCapturer`, with the following differences:
     ///
-    /// - `SetUsage` is disallowed. Ultrasound capturers do not have an associated
-    /// `fuchsia.media.AudioCaptureUsage`.
+    /// - `SetUsage2` is disallowed. Ultrasound capturers do not have an associated
+    /// `fuchsia.media.AudioCaptureUsage2`.
     ///
     /// - `BindGainControl` is disallowed. Ultrasound capturers will always have unity gain.
     ///
@@ -46,7 +46,7 @@ closed protocol Factory {
     /// See `fuchsia.media.AudioCore` for more information on the operation of a
     /// `fuchsia.media.AudioRenderer`, with the following differences:
     ///
-    /// - `SetUsage` is disallowed. Ultrasound renderers do not have an associated
+    /// - `SetUsage2` is disallowed. Ultrasound renderers do not have an associated
     /// `fuchsia.media.AudioRenderUsage2`.
     ///
     /// - `BindGainControl` is disallowed. Ultrasound renderers will always have unity gain.

@@ -222,7 +222,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "netstack3-base-host-test",
     binary_name = "netstack3-base-instrumented_test",

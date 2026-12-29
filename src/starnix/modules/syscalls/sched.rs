@@ -584,30 +584,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_sched_get_priority_min_max() {
-        spawn_kernel_and_run(async |current_task| {
-            let non_rt_min = sys_sched_get_priority_min(&current_task, SCHED_NORMAL).unwrap();
-            assert_eq!(non_rt_min, 0);
-            let non_rt_max = sys_sched_get_priority_max(&current_task, SCHED_NORMAL).unwrap();
-            assert_eq!(non_rt_max, 0);
-
-            let rt_min = sys_sched_get_priority_min(&current_task, SCHED_FIFO).unwrap();
-            assert_eq!(rt_min, 1);
-            let rt_max = sys_sched_get_priority_max(&current_task, SCHED_FIFO).unwrap();
-            assert_eq!(rt_max, 99);
-
-            let min_bad_policy_error =
-                sys_sched_get_priority_min(&current_task, u32::MAX).unwrap_err();
-            assert_eq!(min_bad_policy_error, errno!(EINVAL));
-
-            let max_bad_policy_error =
-                sys_sched_get_priority_max(&current_task, u32::MAX).unwrap_err();
-            assert_eq!(max_bad_policy_error, errno!(EINVAL));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_sched_setscheduler() {
         spawn_kernel_and_run(async |current_task| {
             current_task

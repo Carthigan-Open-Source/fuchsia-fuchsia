@@ -32,8 +32,8 @@ class PcirootBanjoAdapterTestEnvironment : public fdf_testing::Environment {
  public:
   PcirootBanjoAdapterTestEnvironment() = default;
 
-  void InitFake(bool is_extended) {
-    fake_pciroot_ = std::make_unique<FakePciroot>(0, 1, is_extended);
+  void InitFake(bool is_extended, uint8_t bus_start = 0, uint8_t bus_cnt = 1) {
+    fake_pciroot_ = std::make_unique<FakePciroot>(bus_start, bus_cnt, is_extended);
   }
 
   FakePciroot& fake() { return *fake_pciroot_; }
@@ -218,14 +218,20 @@ TEST_F(PcirootBanjoAdapterTest, GetCamEcamPresent) {
   Clients clients = StartDriver();
   auto result = clients.root->GetCam();
   ASSERT_TRUE(result.is_ok());
-  EXPECT_TRUE(result->is_extended());
-  EXPECT_TRUE(result->vmo().is_valid());
+  ASSERT_EQ(result->cams().size(), 1u);
+  EXPECT_TRUE(result->cams()[0].is_extended());
+  EXPECT_TRUE(result->cams()[0].vmo().is_valid());
+  EXPECT_EQ(result->cams()[0].start_bus(), 0);
+  EXPECT_EQ(result->cams()[0].end_bus(), 1);
 
   // Calling GetCam a second time proves the cached handle survives.
   auto result2 = clients.root->GetCam();
   ASSERT_TRUE(result2.is_ok());
-  EXPECT_TRUE(result2->is_extended());
-  EXPECT_TRUE(result2->vmo().is_valid());
+  ASSERT_EQ(result2->cams().size(), 1u);
+  EXPECT_TRUE(result2->cams()[0].is_extended());
+  EXPECT_TRUE(result2->cams()[0].vmo().is_valid());
+  EXPECT_EQ(result2->cams()[0].start_bus(), 0);
+  EXPECT_EQ(result2->cams()[0].end_bus(), 1);
 }
 
 TEST_F(PcirootBanjoAdapterTest, GetCamLegacyCamPresent) {
@@ -234,8 +240,28 @@ TEST_F(PcirootBanjoAdapterTest, GetCamLegacyCamPresent) {
   Clients clients = StartDriver();
   auto result = clients.root->GetCam();
   ASSERT_TRUE(result.is_ok());
-  EXPECT_FALSE(result->is_extended());
-  EXPECT_TRUE(result->vmo().is_valid());
+  ASSERT_EQ(result->cams().size(), 1u);
+  EXPECT_FALSE(result->cams()[0].is_extended());
+  EXPECT_TRUE(result->cams()[0].vmo().is_valid());
+  EXPECT_EQ(result->cams()[0].start_bus(), 0);
+  EXPECT_EQ(result->cams()[0].end_bus(), 1);
+}
+
+TEST_F(PcirootBanjoAdapterTest, GetCamNonZeroStartBus) {
+  uint8_t expected_end_bus = 0;
+  driver_test_.RunInEnvironmentTypeContext([&expected_end_bus](auto& env) {
+    env.InitFake(/*is_extended=*/true, /*bus_start=*/2, /*bus_cnt=*/3);
+    expected_end_bus = env.fake().bus_end();
+  });
+
+  Clients clients = StartDriver();
+  auto result = clients.root->GetCam();
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_EQ(result->cams().size(), 1u);
+  EXPECT_TRUE(result->cams()[0].is_extended());
+  EXPECT_TRUE(result->cams()[0].vmo().is_valid());
+  EXPECT_EQ(result->cams()[0].start_bus(), 2);
+  EXPECT_EQ(result->cams()[0].end_bus(), expected_end_bus);
 }
 
 TEST_F(PcirootBanjoAdapterTest, GetCamAbsent) {

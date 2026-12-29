@@ -302,7 +302,7 @@ def check_fuchsia_main(args):
     excludes = set(args.exclude)
 
     # Read files to check from binaries.json.
-    with open(os.path.join(args.build, "binaries.json"), "r") as f:
+    with open(os.path.join(args.build, "binaries.json")) as f:
         import json
 
         binaries = json.load(f)

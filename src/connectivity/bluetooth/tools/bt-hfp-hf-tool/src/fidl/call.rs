@@ -38,7 +38,7 @@ impl fmt::Debug for Call {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "call {}: [ number: {}, direction: {:?}, state: {:?} ]",
+            "call {}: [ number: {:?}, direction: {:?}, state: {:?} ]",
             self.local_id, self.number, self.direction, self.state,
         )
     }
@@ -105,6 +105,75 @@ impl CallProxyTask {
                 );
                 call.state = new_state;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_LOCAL_CALL_ID: LocalCallId = 1;
+
+    fn call_with_number(number: &str) -> (Call, hfp::CallRequestStream) {
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<hfp::CallMarker>();
+        let call = Call {
+            local_id: TEST_LOCAL_CALL_ID,
+            number: number.to_string(),
+            direction: hfp::CallDirection::MobileTerminated,
+            state: hfp::CallState::IncomingRinging,
+            proxy,
+        };
+        (call, stream)
+    }
+
+    #[fuchsia::test]
+    fn debug_formats_valid_and_empty_numbers() {
+        let _executor = fasync::TestExecutor::new();
+
+        let (call, _stream) = call_with_number("+15551234567");
+        assert_eq!(
+            format!("{call:?}"),
+            "call 1: [ number: \"+15551234567\", direction: MobileTerminated, state: IncomingRinging ]",
+        );
+
+        let (empty_call, _empty_stream) = call_with_number("");
+        assert_eq!(
+            format!("{empty_call:?}"),
+            "call 1: [ number: \"\", direction: MobileTerminated, state: IncomingRinging ]",
+        );
+    }
+
+    #[fuchsia::test]
+    fn debug_escapes_control_and_formatting_characters() {
+        let _executor = fasync::TestExecutor::new();
+        let cases = [
+            ("+1\x1b[2J555", r#"+1\u{1b}[2J555"#),
+            ("+1\0\x07\x08\t\r\n\x7f555", r#"+1\0\u{7}\u{8}\t\r\n\u{7f}555"#),
+            (
+                "+1\u{0080}\u{0090}\u{009b}31m\u{009c}\u{009d}0;title\u{009f}555",
+                r#"+1\u{80}\u{90}\u{9b}31m\u{9c}\u{9d}0;title\u{9f}555"#,
+            ),
+            (
+                "+1\u{202e}555\u{2066}666\u{2069}\u{200f}\u{2028}\u{2029}",
+                r#"+1\u{202e}555\u{2066}666\u{2069}\u{200f}\u{2028}\u{2029}"#,
+            ),
+            ("\"123\"\\456", r#"\"123\"\\456"#),
+        ];
+
+        for (raw_number, escaped_number) in cases {
+            let (call, _stream) = call_with_number(raw_number);
+            let formatted = format!("{call:?}");
+            assert!(
+                !formatted.chars().any(char::is_control),
+                "formatted output still contains control character: {formatted:?}",
+            );
+            assert_eq!(
+                formatted,
+                format!(
+                    "call 1: [ number: \"{escaped_number}\", direction: MobileTerminated, state: IncomingRinging ]",
+                ),
+            );
         }
     }
 }

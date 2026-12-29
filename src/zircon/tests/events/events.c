@@ -242,14 +242,16 @@ TEST(EventTests, wait_many_failures_test) {
 
   zx_handle_t handles[2] = {ZX_HANDLE_INVALID, ZX_HANDLE_INVALID};
   ASSERT_EQ(zx_event_create(0u, &handles[0]), 0, "Error during event creation");
+  ASSERT_EQ(zx_handle_duplicate(handles[0], ZX_RIGHT_NONE, &handles[1]), ZX_OK,
+            "Error during event duplication");
 
   zx_wait_item_t items[2];
   items[0].handle = handles[0];
   items[0].waitfor = ZX_EVENT_SIGNALED;
   items[1].handle = handles[1];
   items[1].waitfor = ZX_EVENT_SIGNALED;
-  ASSERT_EQ(zx_object_wait_many(items, 2, ZX_TIME_INFINITE), ZX_ERR_BAD_HANDLE,
-            "Wait-many should have failed with ZX_ERR_BAD_HANDLE");
+  ASSERT_EQ(zx_object_wait_many(items, 2, ZX_TIME_INFINITE), ZX_ERR_ACCESS_DENIED,
+            "Wait-many should have failed with ZX_ERR_ACCESS_DENIED");
 
   // Signal the event, to check that wait-many cleaned up correctly.
   ASSERT_EQ(zx_object_signal(handles[0], 0u, ZX_EVENT_SIGNALED), ZX_OK,
@@ -259,4 +261,5 @@ TEST(EventTests, wait_many_failures_test) {
   // having a Waiter), 2. a handle having an I/O port bound.
 
   ASSERT_EQ(zx_handle_close(handles[0]), ZX_OK, "Error during handle close");
+  ASSERT_EQ(zx_handle_close(handles[1]), ZX_OK, "Error during handle close");
 }

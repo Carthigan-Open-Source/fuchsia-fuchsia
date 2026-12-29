@@ -8,19 +8,15 @@ use super::Name;
 use super::diagnostics::{
     VmarMapsInfoWriter, VmoInfoWriter, get_process_vmos, get_vm_aspace_maps, get_vm_aspace_vmos,
 };
-use super::dispatcher::DispatcherOps;
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherOps, DispatcherState, TypedDispatcher, free_exposed,
+};
 use super::exceptionate::Exceptionate;
+use super::futex_context::{FutexContext, ProcessType};
 use super::handle::{HandleOwner, HandleValue, KernelHandle};
 use super::handle_table::HandleTable;
 use super::job_dispatcher::{JobDispatcher, JobEnumerator};
 use super::job_policy::JobPolicy;
-use super::process_dispatcher_ffi::{
-    cpp_process_dispatcher_alloc, cpp_shareable_process_state_aspace,
-    cpp_shareable_process_state_create, cpp_shareable_process_state_decrement_share_count,
-    cpp_shareable_process_state_futex_context, cpp_shareable_process_state_handle_table,
-    cpp_shareable_process_state_increment_share_count, cpp_shareable_process_state_initialize,
-    cpp_shareable_process_state_share_count,
-};
 use super::root_job_observer::RootJobObserver;
 use super::singleton::get_root_job_dispatcher;
 use super::thread_dispatcher::ThreadDispatcher;
@@ -36,7 +32,6 @@ use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::kernel::thread::{ThreadPtr, signal_policy_exception, signal_policy_kill};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::current_mono_time;
-use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_USER;
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::pmm::{self, AllocFailure, AllocFailureType};
 use crate::vm::vm_address_region::VmEnumerator;
@@ -44,15 +39,15 @@ use crate::vm::vm_aspace::{ShareOpt, Type as AspaceType, VmAspace};
 use core::cell::UnsafeCell;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use debug::{ltrace_entry_obj, ltracef, ltracef_level};
 use fbl::{
-    Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCountUpgradeable, NameArray, RefPtr,
-    SinglyLinkedListNode,
+    Canary, DoublyLinkedList, DoublyLinkedListNode, HasRefCount, NameArray, Recyclable, RefCounted,
+    RefPtr, SinglyLinkedListNode,
 };
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KMutex, KOnceCell, guarded};
-use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -108,48 +103,6 @@ const POLICY_ID_TO_POLICY_EXCEPTION: [u32; ZX_POL_MAX as usize] = [
 
 define_kcounter!(DISPATCHER_PROCESS_CREATE_COUNT, "dispatcher.process.create", Sum);
 define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy", Sum);
-
-// `ProcessDispatcher` reference counts live in the offset-0 Rust `Dispatcher`, which implements
-// `HasRefCountUpgradeable`, so raw child pointers can be upgraded under the parent job's lock.
-impl HasRefCountUpgradeable for ProcessDispatcher {}
-
-impl ProcessDispatcher {
-    pub(crate) const IS_WAITABLE: bool = true;
-}
-
-impl crate::object::DispatcherImpl for ProcessDispatcher {
-    #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn get_related_koid(&self) -> zx_types::zx_koid_t {
-        Self::get_related_koid(self)
-    }
-
-    #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
-    }
-
-    #[inline]
-    fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name)
-    }
-
-    #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name(self, name)
-    }
-}
 
 /// State of a [`ProcessDispatcher`].
 #[repr(u32)]
@@ -216,40 +169,83 @@ impl JobEnumerator for FindProcessByKoid {
     }
 }
 
-fbl::impl_opaque_ref_counted_facade!(
-    /// Facade for the C++ `ShareableProcessState` class.
+/// `ShareableProcessState` contains all the state that can belong to more than one process: the
+/// handle table, the futex context, and the shareable address space. It is logically private to
+/// `ProcessDispatcher`.
+///
+/// The objects contained in this struct have lifetimes that are decoupled from their lifecycle. A
+/// `ShareableProcessState` is always constructed with a process count of 1, meaning that the
+/// creator should issue a matching `decrement_share_count` before it is destroyed.
+#[derive(Recyclable)]
+#[pin_data(PinnedDrop)]
+struct ShareableProcessState {
+    ref_count: RefCounted,
+
+    #[pin]
+    handle_table: HandleTable,
+
+    /// The number of processes currently sharing this state.
     ///
-    /// `ShareableProcessState` contains all the state that can belong to more than one process:
-    /// the handle table, the futex context and the shareable address space. It is logically
-    /// private to `ProcessDispatcher`.
+    /// Relaxed ordering suffices for all accesses: `aspace` is written once before the state is
+    /// shared, and the final `1 -> 0` cleanup (`handle_table.clean()`, `aspace.destroy()`)
+    /// synchronizes through the internal locks of `handle_table` and `aspace`.
+    process_count: AtomicU64,
+
+    /// This field is logically const and may not be changed after initialization. Writing to this
+    /// field post-initialization is a programming error.
     ///
-    /// A `ShareableProcessState` is always constructed with a process count of 1, meaning that the
-    /// creator should issue a matching `decrement_share_count` before it is destroyed.
-    pub(super) struct ShareableProcessState,
-    super::process_dispatcher_ffi::cpp_shareable_process_state_free,
-    super::process_dispatcher_ffi::cpp_shareable_process_state_get_ref_counted,
-);
+    /// Written at most once by [`Self::initialize`] while the caller has exclusive access before
+    /// the `ShareableProcessState` is published, and read-only thereafter until
+    /// [`PinnedDrop::drop`] runs after the last [`RefPtr`] is released.
+    // Safety invariant: `aspace` is `None` until it is written exactly once by
+    // `ShareableProcessState::initialize`, which happens-before every access to `aspace` from any
+    // other thread (`initialize`'s `# Safety` contract). Thereafter it is only read through shared
+    // references (`aspace`, `aspace_ptr`, `decrement_share_count`) and never mutated again until
+    // `PinnedDrop::drop` runs under exclusive ownership after the last `RefPtr` is released.
+    aspace: UnsafeCell<Option<RefPtr<VmAspace>>>,
+
+    #[pin]
+    futex_context: FutexContext,
+}
+
+impl HasRefCount for ShareableProcessState {
+    #[inline]
+    fn ref_count(&self) -> &RefCounted {
+        &self.ref_count
+    }
+}
+
+// SAFETY: `aspace` is only written in `unsafe fn initialize`, whose `# Safety` contract requires
+// single-shot initialization before publication (happening-before all cross-thread reads), and is
+// immutable thereafter until `Drop`; safe `&self` methods never mutate it, and all other fields
+// are atomic or internally synchronized (`HandleTable`, `FutexContext`).
+unsafe impl Sync for ShareableProcessState {}
+
+#[pinned_drop]
+impl PinnedDrop for ShareableProcessState {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        debug_assert!(this.aspace.get_mut().as_ref().is_none_or(|aspace| aspace.is_destroyed()));
+        debug_assert_eq!(*this.process_count.get_mut(), 0);
+    }
+}
 
 impl ShareableProcessState {
-    /// Returns a `*const ShareableProcessState` pointer suitable for passing to FFI routines.
-    #[inline]
-    fn as_ffi(&self) -> *const Self {
-        core::ptr::from_ref(self)
-    }
-
-    /// Returns a `*mut ShareableProcessState` pointer suitable for passing to FFI routines that
-    /// take a non-const `ShareableProcessState*`.
-    #[inline]
-    fn as_ffi_mut(&self) -> *mut Self {
-        self.as_ffi().cast_mut()
+    /// Returns a pin-initializer for a new `ShareableProcessState` with a process count of 1.
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
+        pin_init!(Self {
+            ref_count: RefCounted::new(),
+            handle_table <- HandleTable::init(),
+            process_count: AtomicU64::new(1),
+            aspace: UnsafeCell::new(None),
+            futex_context <- FutexContext::new(),
+        })
     }
 
     /// Allocates a new `ShareableProcessState` with a process count of 1, or `None` if memory is
     /// exhausted.
     fn create() -> Option<RefPtr<Self>> {
-        // SAFETY: `cpp_shareable_process_state_create` returns null or a pointer exported with
-        // an acquired reference count.
-        unsafe { RefPtr::try_from_raw(cpp_shareable_process_state_create()) }
+        RefPtr::pin_init(Self::init()).ok()
     }
 
     /// Shares this state with a process, effectively incrementing the number of calls to
@@ -258,15 +254,40 @@ impl ShareableProcessState {
     /// Returns whether or not the share count was incremented successfully. Can fail if the
     /// process state has been destroyed.
     fn increment_share_count(&self) -> bool {
-        // SAFETY: `self` is a valid `ShareableProcessState` reference.
-        unsafe { cpp_shareable_process_state_increment_share_count(self.as_ffi_mut()) }
+        let mut prev = self.process_count.load(Ordering::Relaxed);
+        while prev != 0 {
+            match self.process_count.compare_exchange_weak(
+                prev,
+                prev + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+        false
     }
 
     /// Removes this state from a process. If the state is not shared with any other processes,
     /// the shared resources are cleaned.
     fn decrement_share_count(&self) {
-        // SAFETY: `self` is a valid `ShareableProcessState` reference.
-        unsafe { cpp_shareable_process_state_decrement_share_count(self.as_ffi_mut()) }
+        let prev = self.process_count.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev > 0);
+        if prev > 1 {
+            return;
+        }
+
+        self.handle_table.clean();
+        // SAFETY: `self.aspace` is only ever written in `initialize`, whose `# Safety` contract
+        // forbids concurrent calls to `decrement_share_count` and requires `initialize` to
+        // happen-before every access to `self.aspace` from any other thread, so this read cannot
+        // race with that write. Thereafter `self.aspace` is read-only until `PinnedDrop::drop`
+        // runs after the last `RefPtr` is released.
+        if let Some(aspace) = unsafe { (*self.aspace.get()).as_ref() } {
+            let result = aspace.destroy();
+            assert!(result.is_ok(), "{result:?}");
+        }
     }
 
     /// Initializes the shared state.
@@ -276,9 +297,15 @@ impl ShareableProcessState {
     ///
     /// # Safety
     ///
-    /// `self` must be a live (`share_count() > 0`), uninitialized `ShareableProcessState`, and the
-    /// caller must have exclusive access to `self` (no prior or concurrent calls to `initialize`,
-    /// `futex_context`, or `aspace`).
+    /// - `self` must be a freshly created (`share_count() == 1`), uninitialized
+    ///   `ShareableProcessState` on which `initialize` has not previously been called.
+    /// - The caller must have exclusive access to `self` for the duration of the call: no
+    ///   concurrent calls to `initialize`, `increment_share_count`, `decrement_share_count`,
+    ///   `aspace`, or `aspace_ptr`.
+    /// - This call must happen-before every access to `self.aspace` from any other thread. That
+    ///   is, `self` must not be shared with (or published to) other threads until `initialize`
+    ///   has returned, or must only be published through a synchronizing operation (e.g. a lock
+    ///   release or a `Release` store) that is sequenced after `initialize` returns.
     unsafe fn initialize(
         &self,
         aspace_base: zx_vaddr_t,
@@ -286,73 +313,95 @@ impl ShareableProcessState {
         aspace_name: &NameArray<ZX_MAX_NAME_LEN>,
         share_opt: ShareOpt,
     ) -> bool {
-        // SAFETY: The caller guarantees exclusive single-shot initialization of live `self`.
+        // SAFETY: The caller guarantees exclusive single-shot initialization of `self` with no
+        // concurrent accesses to `self.aspace`.
+        debug_assert!(unsafe { (*self.aspace.get()).is_none() });
+        debug_assert_eq!(self.process_count.load(Ordering::Relaxed), 1);
+
+        let Some(aspace) = VmAspace::create_with_opts(
+            aspace_base,
+            aspace_size,
+            AspaceType::User,
+            aspace_name,
+            share_opt,
+        ) else {
+            return false;
+        };
+        // SAFETY: The caller guarantees exclusive single-shot initialization of `self` with no
+        // concurrent accesses to `self.aspace`.
         unsafe {
-            cpp_shareable_process_state_initialize(
-                self.as_ffi_mut(),
-                aspace_base,
-                aspace_size,
-                aspace_name,
-                share_opt,
-            )
+            *self.aspace.get() = Some(aspace);
         }
+
+        let futex_type = match share_opt {
+            ShareOpt::None => ProcessType::Regular,
+            ShareOpt::Shared => ProcessType::Shared,
+            ShareOpt::Restricted => {
+                debug_assert!(false, "unknown share_opt {share_opt:?}");
+                ProcessType::Shared
+            }
+        };
+        self.futex_context.init(futex_type).is_ok()
     }
 
     /// Returns the number of processes currently sharing this state.
+    #[inline]
     fn share_count(&self) -> u64 {
-        // SAFETY: `self` is a valid `ShareableProcessState` reference.
-        unsafe { cpp_shareable_process_state_share_count(self.as_ffi()) }
+        self.process_count.load(Ordering::Relaxed)
     }
 
     /// Returns the handle table shared by the processes using this state.
     #[inline]
     fn handle_table(&self) -> &HandleTable {
-        // SAFETY: `self` is a valid `ShareableProcessState`, which owns the handle table for its
-        // entire lifetime, so the returned reference cannot outlive it.
-        unsafe { &*cpp_shareable_process_state_handle_table(self.as_ffi()) }
+        &self.handle_table
     }
 
     /// Returns the futex context shared by the processes using this state.
-    ///
-    /// # Safety
-    ///
-    /// `self.initialize(...)` must have previously returned `true`.
     #[inline]
-    unsafe fn futex_context(&self) -> &super::futex_context::FutexContext {
-        // SAFETY: `self` is a valid `ShareableProcessState` whose `FutexContext` was initialized
-        // by `initialize` (guaranteed by the caller) and remains valid for the lifetime of `self`.
-        unsafe { &*cpp_shareable_process_state_futex_context(self.as_ffi()).cast() }
+    fn futex_context(&self) -> &FutexContext {
+        &self.futex_context
     }
 
     /// Returns the shareable address space owned by this `ShareableProcessState`.
     ///
     /// # Safety
     ///
-    /// `self.initialize(...)` must have previously returned `true`.
+    /// `self.initialize(...)` must have previously returned `true`, and that call must
+    /// happen-before this one (as `initialize`'s `# Safety` contract requires for every access
+    /// from a thread other than the one that called `initialize`).
     #[inline]
     unsafe fn aspace(&self) -> &VmAspace {
-        // SAFETY: The caller guarantees that `initialize` returned `true`, and `self` holds a
-        // reference to its address space for the lifetime of `self`.
-        unsafe { self.aspace_ptr().as_ref() }
+        // SAFETY: The caller guarantees `initialize` returned `true` and happened-before this
+        // call, so `self.aspace` was populated with `Some` and is never mutated again while `self`
+        // is live.
+        let aspace = unsafe { (*self.aspace.get()).as_deref() };
+        debug_assert!(aspace.is_some());
+        // SAFETY: `initialize` returned `true` (caller's guarantee), so `aspace` is `Some`.
+        unsafe { aspace.unwrap_unchecked() }
     }
 
+    /// Returns a raw pointer to the shareable address space owned by this `ShareableProcessState`.
+    ///
     /// # Safety
     ///
-    /// `self.initialize(...)` must have previously returned `true`.
+    /// `self.initialize(...)` must have previously returned `true`, and that call must
+    /// happen-before this one (as `initialize`'s `# Safety` contract requires for every access
+    /// from a thread other than the one that called `initialize`).
     #[inline]
     unsafe fn aspace_ptr(&self) -> NonNull<VmAspace> {
-        // SAFETY: `self` is a valid `ShareableProcessState` whose `aspace_` was populated by
-        // `initialize` (guaranteed by the caller) and remains non-null for the lifetime of `self`.
-        let aspace = unsafe { cpp_shareable_process_state_aspace(self.as_ffi()) };
-        // SAFETY: `aspace` is non-null, as `initialize` returned `true` (caller's guarantee).
-        unsafe { NonNull::new_unchecked(aspace) }
+        // SAFETY: The caller guarantees `initialize` returned `true` and happened-before this
+        // call, so `self.aspace` was populated with `Some` and is never mutated again while `self`
+        // is live.
+        let aspace = unsafe { (*self.aspace.get()).as_ref() };
+        debug_assert!(aspace.is_some());
+        // SAFETY: `initialize` returned `true` (caller's guarantee), so `aspace` is `Some`.
+        VmAspace::as_non_null(unsafe { aspace.unwrap_unchecked() })
     }
 }
 
 /// Internal state storage for `ProcessDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ProcessDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"PROC") }>,
@@ -378,7 +427,7 @@ pub struct ProcessDispatcherState {
     /// lock-free on hot paths such as `aspace_at()` afterwards.
     restricted_aspace: KOnceCell<RefPtr<VmAspace>, ProcessDispatcherStateLockClass>,
 
-    pub(super) shareable_state: RefPtr<ShareableProcessState>,
+    shareable_state: RefPtr<ShareableProcessState>,
 
     /// The enclosing job.
     job: RefPtr<JobDispatcher>,
@@ -479,19 +528,26 @@ pub struct ProcessDispatcherState {
     lock: KMutex<TrackedCriticalMutex>,
 }
 
-zr::static_assert_size_and_align!(
-    ProcessDispatcherState,
-    object_constants::kProcessDispatcherStateSize,
-    object_constants::kProcessDispatcherStateAlign,
-);
+// SAFETY: `policy` (`UnsafeCell<JobPolicy>`) is only mutated at most once before publication
+// under the parent job's `lock` (in `JobDispatcher::add_child_process`) and is immutable
+// thereafter for lock-free reads; `thread_list` and other `#[guarded_by(lock)]` fields are
+// synchronized by `lock`; `raw_job_list_node` is synchronized by the parent job's `lock`;
+// `job_list_node` is used exclusively by the single `JobDispatcher::kill` transition out of
+// `State::Ready`; and all remaining fields are immutable, write-once (`KOnceCell`), atomic, or
+// internally synchronized.
+unsafe impl Send for ProcessDispatcherState {}
+// SAFETY: See `Send` above; `policy` is immutable after publication for lock-free reads, and all
+// shared accesses to mutable state are synchronized by `lock`, the parent job's `lock`, or
+// internal synchronization primitives.
+unsafe impl Sync for ProcessDispatcherState {}
 
 impl ProcessDispatcherState {
     /// Initializes the `ProcessDispatcherState` in-place.
     ///
-    /// `dispatcher` is the enclosing `ProcessDispatcher`. `flags` is accepted for symmetry with
-    /// `ProcessDispatcher::create()` but is unused.
-    pub(super) fn init(
-        dispatcher: &ProcessDispatcher,
+    /// `disp_ptr` is the enclosing `ProcessDispatcher` address (for trace logging). `flags` is
+    /// accepted for symmetry with `ProcessDispatcher::create()` but is unused.
+    fn init(
+        disp_ptr: *const ProcessDispatcher,
         shareable_state: RefPtr<ShareableProcessState>,
         job: RefPtr<JobDispatcher>,
         proc_name: &[u8],
@@ -527,7 +583,7 @@ impl ProcessDispatcherState {
                 // Creation side effects (trace logging and incrementing the creation counter)
                 // run only when the initializer is applied: a `PinInit` dropped without being
                 // applied would otherwise bump the create counter with no matching destroy.
-                ltrace_entry_obj!(dispatcher);
+                ltracef!("entry obj {:p}\n", disp_ptr);
                 DISPATCHER_PROCESS_CREATE_COUNT.add(1);
             },
         })
@@ -551,12 +607,45 @@ impl PinnedDrop for ProcessDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-    pub struct ProcessDispatcher,
-    ProcessDispatcherState,
-    ZX_OBJ_TYPE_PROCESS,
-    object_constants::kProcessDispatcherStateOffset
-);
+pub type ProcessDispatcher = TypedDispatcher<ProcessDispatcherState>;
+
+// SAFETY: `ProcessDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PROCESS` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for ProcessDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Process;
+    const IS_WAITABLE: bool = true;
+    type LockClass = ProcessDispatcherStateLockClass;
+
+    #[inline]
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
+    }
+
+    #[inline]
+    fn get_related_koid(disp: &ProcessDispatcher) -> zx_koid_t {
+        ProcessDispatcher::get_related_koid(disp)
+    }
+
+    #[inline]
+    fn on_zero_handles(disp: &ProcessDispatcher) {
+        ProcessDispatcher::on_zero_handles(disp);
+    }
+
+    #[inline]
+    fn get_name(
+        disp: &ProcessDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        ProcessDispatcher::get_name(disp, out_name)
+    }
+
+    #[inline]
+    fn set_name(disp: &ProcessDispatcher, name: &[u8]) -> Result<(), Status> {
+        ProcessDispatcher::set_name(disp, name)
+    }
+}
 
 /// A wrapper around a raw pointer to the current [`ProcessDispatcher`].
 ///
@@ -624,8 +713,7 @@ impl ProcessDispatcher {
             .normal_aspace()
             .root_vmar()
             .expect("an initialized aspace has a root VMAR");
-        let (new_vmar_handle, root_vmar_rights) =
-            VmAddressRegionDispatcher::create(root_vmar, ARCH_MMU_FLAG_PERM_USER)?;
+        let (new_vmar_handle, root_vmar_rights) = VmAddressRegionDispatcher::create(root_vmar)?;
 
         // Only now that the process has been fully created and initialized can we register it
         // with its parent job. We don't want anyone to see it in a partially initialized state.
@@ -695,7 +783,7 @@ impl ProcessDispatcher {
             .root_vmar()
             .expect("an initialized aspace has a root VMAR");
         let (new_restricted_vmar_handle, restricted_vmar_rights) =
-            VmAddressRegionDispatcher::create(restricted_vmar, ARCH_MMU_FLAG_PERM_USER)?;
+            VmAddressRegionDispatcher::create(restricted_vmar)?;
 
         // Copy the process properties that aren't inherently shared.
         let _ = new_process.dispatcher().set_dyn_break_on_load(shared_proc.get_dyn_break_on_load());
@@ -719,32 +807,65 @@ impl ProcessDispatcher {
         ))
     }
 
-    /// Allocates and constructs a `ProcessDispatcher` (the C++ constructor), returning the
-    /// `KernelHandle` that owns it.
+    /// Destroys and frees a [`ProcessDispatcher`] from [`Dispatcher::destroy_deferred`].
+    ///
+    /// Removes this process from its parent job's raw child list through a shared `&Self` before
+    /// dropping and freeing storage so concurrent tree walks holding the parent job's lock cannot
+    /// observe an active `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be the offset-0 `Dispatcher` pointer of a uniquely owned (`refcount == 0`),
+    ///   unqueued `ProcessDispatcher` allocated via `allocate_exposed`, and is consumed by this
+    ///   call.
+    /// - The calling CPU's current `Thread` pointer must be initialized (after
+    ///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+    ///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+    ///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+    ///   `ProcessDispatcher` teardown (including the parent job's `lock` and ancestor job locks).
+    /// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+    ///   references (`&` or `&mut`), since unlinking from the parent job and dropping
+    ///   `ProcessDispatcherState` may transitively drop deferred-deletion `RefPtr`s (such as
+    ///   `JobDispatcher`, `ChannelDispatcher`, `VmAspace`, or `VmObject`) and enqueue them via
+    ///   [`fbl::Recyclable::recycle`].
+    #[inline(never)]
+    pub(super) unsafe fn destroy_deferred(ptr: NonNull<Dispatcher>) {
+        let raw = NonNull::<Self>::with_exposed_provenance(ptr.addr());
+        {
+            // SAFETY: `raw` is a live, uniquely owned `ProcessDispatcher` at `ref_count == 0`
+            // whose destruction has not yet formed `&mut Self`.
+            let this = unsafe { raw.as_ref() };
+            ltrace_entry_obj!(this);
+            // Remove ourselves from the parent job's raw ref to us. Note that this might have been
+            // called when transitioning to `ProcessState::Dead`. The `JobDispatcher` can handle
+            // double calls.
+            // SAFETY: `this.job()` is `this`'s parent job (and its `lock` is not held per
+            // `# Safety`), and `remove_child_process` never forms an un-upgraded `RefPtr` from
+            // `this` at `ref_count == 0`.
+            unsafe {
+                this.job().remove_child_process(this);
+            }
+        }
+        // SAFETY: This process has been unlinked from its parent job's `procs` list so no
+        // concurrent tree walks can reach it; `raw` was allocated via `allocate_exposed::<Self>()`
+        // and the caller satisfies the deferred-deletion execution-context, lock, and
+        // unaliased-`DeferredDeleteScope` preconditions required by `free_exposed`.
+        unsafe { free_exposed(raw) };
+        ltracef!("exit obj {:p}\n", raw.as_ptr());
+    }
+
+    /// Allocates and constructs a `ProcessDispatcher`, returning the `KernelHandle` that owns it.
     fn alloc(
         shareable_state: RefPtr<ShareableProcessState>,
         job: RefPtr<JobDispatcher>,
         name: &[u8],
         flags: u32,
     ) -> Option<KernelHandle<Self>> {
-        let shareable_state_raw = RefPtr::into_raw(shareable_state).cast_mut();
-        let job_raw = RefPtr::into_raw(job).cast_mut();
-        // SAFETY: Both raw pointers carry an acquired reference count that the constructor
-        // takes ownership of, `name` is readable for `name.len()` bytes, and
-        // `cpp_process_dispatcher_alloc` initializes `out` on success.
-        unsafe {
-            KernelHandle::create(|out| {
-                cpp_process_dispatcher_alloc(
-                    shareable_state_raw,
-                    job_raw,
-                    name.as_ptr().cast(),
-                    name.len(),
-                    flags,
-                    out,
-                )
-            })
-            .ok()
-        }
+        Self::alloc_with_state(0, |this, _| {
+            ProcessDispatcherState::init(this, shareable_state, job, name, flags)
+        })
+        .ok()
+        .map(KernelHandle::new)
     }
 
     /// Returns a wrapper that dereferences to the current [`ProcessDispatcher`].
@@ -795,7 +916,7 @@ impl ProcessDispatcher {
     /// Dispatcher implementation: runs the shutdown sequence for a process whose last handle was
     /// closed before it ever started.
     // Not inlined: acquiring the process lock and running shutdown would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         // If the process is in the initial state and the last handle is closed
@@ -1008,10 +1129,8 @@ impl ProcessDispatcher {
     /// Returns a reference to the [`FutexContext`](super::futex_context::FutexContext) for this
     /// process.
     #[inline]
-    pub fn futex_context(&self) -> &super::futex_context::FutexContext {
-        // SAFETY: `create` and `create_shared` never publish a `ProcessDispatcher` unless
-        // `shareable_state.initialize(...)` returned `true`.
-        unsafe { self.state().shareable_state.futex_context() }
+    pub fn futex_context(&self) -> &FutexContext {
+        self.state().shareable_state.futex_context()
     }
 
     /// Returns a reference to this process's [`ShareableProcessState`].
@@ -1477,7 +1596,7 @@ impl ProcessDispatcher {
         // consistent, and JobDispatcher::EnumerateChildren's order makes
         // sense. We don't need `lock` when calling remove_child_process
         // here. https://fxbug.dev/42105735
-        // SAFETY: `self.state().job` is `self`'s parent job.
+        // SAFETY: `self.state().job` is `self`'s parent job, and `lock` is not held.
         unsafe { self.state().job.remove_child_process(self) };
 
         // If we are critical to a job, we need to take action. Similar to the above
@@ -1638,7 +1757,7 @@ impl ProcessDispatcher {
         ksync::lock!(let guard = self.state().lock_lock());
         let n = guard.thread_list().iter().count();
         let mut threads =
-            Box::<[zx_koid_t]>::try_new_zeroed_slice(n).map_err(|_| Status::NO_MEMORY)?;
+            Box::<[zx_koid_t]>::try_new_zeroed_init_slice(n).map_err(|_| Status::NO_MEMORY)?;
         let mut i = 0;
         for thread in guard.thread_list().iter() {
             threads[i] = thread.get_koid();
@@ -1934,11 +2053,11 @@ impl ProcessDispatcher {
         rights: zx_rights_t,
     ) -> Result<HandleValue, Status>
     where
-        T: fbl::HasRefCount + fbl::Recyclable + DispatcherOps,
+        T: DispatcherOps,
     {
         let Some(handle) = HandleOwner::make(handle, rights) else {
             // Report handle allocation failure in order to trigger an OOM action. We do this for
-            // two reasons. First, syscalls that create PeeredDispatchers can end up "leaking"
+            // two reasons. First, syscalls that create peered dispatchers can end up "leaking"
             // handles in some cases (see https://fxbug.dev/379936010#comment8). Second, usermode
             // programs are generally not equipped to deal with handle allocation failure. The
             // system is likely hosed if we get here.
@@ -1961,7 +2080,7 @@ impl ProcessDispatcher {
         rights: zx_rights_t,
     ) -> Result<HandleValue, Status>
     where
-        T: fbl::HasRefCount + fbl::Recyclable + DispatcherOps,
+        T: DispatcherOps,
     {
         let Some(handle) = HandleOwner::make_from_ref(dispatcher, rights) else {
             // See comment in `make_and_add_handle` above.
@@ -2142,19 +2261,6 @@ impl ProcessDispatcher {
 
         Ok((actual + actual2 + actual3, available + available2 + available3))
     }
-
-    /// Returns a `*const ProcessDispatcher` pointer suitable for passing to FFI routines.
-    #[inline]
-    pub fn as_ffi(&self) -> *const Self {
-        core::ptr::from_ref(self)
-    }
-
-    /// Returns a `*mut ProcessDispatcher` pointer suitable for passing to FFI routines that
-    /// take a non-const `ProcessDispatcher*`.
-    #[inline]
-    pub fn as_ffi_mut(&self) -> *mut Self {
-        self.as_ffi().cast_mut()
-    }
 }
 
 /// ProcessDispatcher unit tests.
@@ -2163,9 +2269,7 @@ impl ProcessDispatcher {
 mod process_dispatcher_tests {
     use super::{ProcessDispatcher, ProcessState};
     use crate::object::{JobDispatcher, get_root_job_dispatcher};
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-    };
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
@@ -2189,11 +2293,10 @@ mod process_dispatcher_tests {
         let vmo = VmObjectPaged::into_vm_object(vmo_paged);
         unwrap_ok!(vmo.commit_range(0, PAGE_SIZE as u64));
 
-        const ARCH_FLAGS: ArchMmuFlags =
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_USER;
+        let arch_flags = ArchMmuFlags { user: true, read: true, write: true, ..Default::default() };
         let root_vmar = process.dispatcher().normal_aspace().root_vmar().expect("root_vmar");
         let mapping =
-            root_vmar.create_vm_mapping_no_overwrite(0, PAGE_SIZE, 0, 0, vmo, 0, ARCH_FLAGS);
+            root_vmar.create_vm_mapping_no_overwrite(0, PAGE_SIZE, 0, 0, vmo, 0, arch_flags);
         assert_true!(mapping.is_ok());
 
         // While the process is still in ProcessState::Initial, its mapped VMO pages should be
@@ -2216,38 +2319,118 @@ mod process_dispatcher_tests {
 #[cfg(ktest)]
 #[unittest::suite(name = "shareable_process_state")]
 mod shareable_process_state_tests {
-    use super::ShareableProcessState;
+    use super::{
+        SHARED_ASPACE_BASE, SHARED_ASPACE_SIZE, ShareableProcessState, USER_ASPACE_BASE,
+        USER_ASPACE_SIZE,
+    };
     use crate::object::{EventPairDispatcher, HandleOwner};
-    use unittest::{expect_eq, unwrap_ok};
+    use crate::vm::vm_aspace::ShareOpt;
+    use fbl::NameArray;
+    use unittest::{
+        assert_true, expect_eq, expect_false, expect_true, test_helper, unwrap_ok, unwrap_some,
+    };
+    use zx_types::{ZX_MAX_NAME_LEN, zx_vaddr_t};
+
+    /// Decrements the share count of a `ShareableProcessState` to zero when dropped, so that a
+    /// test that returns early (e.g. from a failed `unwrap_*!`) still cleans the shared resources
+    /// instead of tripping the `process_count == 0` assertion in `PinnedDrop::drop`.
+    struct DrainShareCount<'a>(&'a ShareableProcessState);
+
+    impl Drop for DrainShareCount<'_> {
+        fn drop(&mut self) {
+            while self.0.share_count() > 0 {
+                self.0.decrement_share_count();
+            }
+        }
+    }
 
     /// IncrementDecrement
     #[test]
     fn test_increment_decrement() {
         // State's share count is initialized to 1.
-        let state = ShareableProcessState::create().expect("ShareableProcessState::create");
+        let state = unwrap_some!(ShareableProcessState::create());
+        let _drain = DrainShareCount(&state);
+        expect_eq!(state.share_count(), 1);
 
         // Increment the share count to 2.
-        expect_eq!(state.increment_share_count(), true);
+        expect_true!(state.increment_share_count());
+        expect_eq!(state.share_count(), 2);
 
         let (ep0, _ep1, rights) = unwrap_ok!(EventPairDispatcher::create());
 
         let handle_table = state.handle_table();
         expect_eq!(handle_table.handle_count(), 0u32);
 
-        let handle_owner = HandleOwner::make(ep0, rights).expect("HandleOwner::make");
+        let handle_owner = unwrap_some!(HandleOwner::make(ep0, rights));
         handle_table.add_handle(handle_owner);
 
         // The first decrement should not clear the handle table.
         expect_eq!(handle_table.handle_count(), 1u32);
         state.decrement_share_count();
+        expect_eq!(state.share_count(), 1);
         expect_eq!(handle_table.handle_count(), 1u32);
 
-        // The second decrement should clear the handle table.
+        // The second decrement should clear the handle table, even though the state was never
+        // initialized and so has no address space to destroy.
         state.decrement_share_count();
+        expect_eq!(state.share_count(), 0);
         expect_eq!(handle_table.handle_count(), 0u32);
 
         // Incrementing the share count after the shared state has been destroyed fails.
-        expect_eq!(state.increment_share_count(), false);
+        expect_false!(state.increment_share_count());
+        expect_eq!(state.share_count(), 0);
+    }
+
+    /// Checks that `initialize` creates an address space over `[base, base + size)` and
+    /// initializes the futex context, that `aspace` and `aspace_ptr` both return that address
+    /// space, and that it is destroyed only by the final `decrement_share_count`.
+    #[test_helper]
+    fn check_initialize(base: zx_vaddr_t, size: usize, share_opt: ShareOpt) -> bool {
+        let state = unwrap_some!(ShareableProcessState::create());
+        let drain = DrainShareCount(&state);
+        expect_eq!(state.share_count(), 1);
+
+        let name = NameArray::<ZX_MAX_NAME_LEN>::from_fmt(format_args!("k-ut-sps"));
+        // SAFETY: `state` was just created on this thread with a share count of 1, has not been
+        // initialized, and has not been shared with any other thread.
+        assert_true!(unsafe { state.initialize(base, size, &name, share_opt) });
+
+        // SAFETY: `initialize` returned `true` on this thread.
+        let aspace = unsafe { state.aspace() };
+        // SAFETY: `initialize` returned `true` on this thread.
+        let aspace_ptr = unsafe { state.aspace_ptr() };
+        expect_true!(core::ptr::eq(aspace, aspace_ptr.as_ptr()));
+        expect_eq!(aspace.base(), base);
+        expect_eq!(aspace.size(), size);
+        expect_false!(aspace.is_destroyed());
+
+        expect_true!(core::ptr::eq(state.futex_context(), &state.futex_context));
+        expect_true!(core::ptr::eq(state.handle_table(), &state.handle_table));
+
+        // A non-final decrement does not destroy the address space.
+        expect_true!(state.increment_share_count());
+        expect_eq!(state.share_count(), 2);
+        state.decrement_share_count();
+        expect_eq!(state.share_count(), 1);
+        expect_false!(aspace.is_destroyed());
+
+        // The final decrement destroys the address space, which stays referenced by `state`.
+        drop(drain);
+        expect_eq!(state.share_count(), 0);
+        expect_true!(aspace.is_destroyed());
+        expect_false!(state.increment_share_count());
+    }
+
+    /// Initializes a regular (unshared) process state.
+    #[test]
+    fn test_initialize_regular() {
+        assert_true!(check_initialize(USER_ASPACE_BASE, USER_ASPACE_SIZE, ShareOpt::None));
+    }
+
+    /// Initializes a process state for a group of processes sharing an address space.
+    #[test]
+    fn test_initialize_shared() {
+        assert_true!(check_initialize(SHARED_ASPACE_BASE, SHARED_ASPACE_SIZE, ShareOpt::Shared));
     }
 }
 

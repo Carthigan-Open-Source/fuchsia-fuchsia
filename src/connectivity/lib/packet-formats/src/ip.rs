@@ -282,6 +282,9 @@ pub trait IpPacket<B: SplitByteSlice, I: IpExt>:
     /// Copies the full packet into a `Vec`.
     fn to_vec(&self) -> Vec<u8>;
 
+    /// Returns a view of this packet borrowing its underlying bytes.
+    fn as_ref(&self) -> I::Packet<&[u8]>;
+
     /// Constructs a builder with the same contents as this packet's header.
     fn builder<C: IpSerializationContext<I>>(&self) -> Self::Builder<C>;
 }
@@ -336,6 +339,10 @@ impl<B: SplitByteSlice> IpPacket<B, Ipv4> for Ipv4Packet<B> {
         self.to_vec()
     }
 
+    fn as_ref(&self) -> Ipv4Packet<&[u8]> {
+        Ipv4Packet::as_ref(self)
+    }
+
     fn builder<C: IpSerializationContext<Ipv4>>(&self) -> Self::Builder<C> {
         Ipv4Header::builder(self)
     }
@@ -388,6 +395,10 @@ impl<B: SplitByteSlice> IpPacket<B, Ipv6> for Ipv6Packet<B> {
 
     fn to_vec(&self) -> Vec<u8> {
         self.to_vec()
+    }
+
+    fn as_ref(&self) -> Ipv6Packet<&[u8]> {
+        Ipv6Packet::as_ref(self)
     }
 
     fn builder<C: IpSerializationContext<Ipv6>>(&self) -> Self::Builder<C> {

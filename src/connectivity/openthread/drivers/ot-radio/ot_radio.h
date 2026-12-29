@@ -78,7 +78,6 @@ class OtRadioDevice : public DeviceType {
   zx_status_t Bind();
   zx_status_t Start();
   void StartRadioThread();
-  static bool RunUnitTests(void* ctx, zx_device_t* parent, zx_handle_t channel);
   zx_status_t Init();
 
   void DdkRelease();
@@ -90,8 +89,6 @@ class OtRadioDevice : public DeviceType {
   zx_status_t Reset();
   void HandleResetRetry();
   zx_status_t GetNCPVersion();
-  zx_status_t DriverUnitTestGetNCPVersion();
-  zx_status_t DriverUnitTestGetResetEvent();
   uint32_t GetTimeoutMs();
   void BeginResetRetryTimer();
   bool ShouldRetryReset();
@@ -100,15 +97,35 @@ class OtRadioDevice : public DeviceType {
   void SetInboundFrameAvailableForTest(bool available) {
     inbound_frame_available_.store(available);
   }
+  void SetPowerStatusForTest(ot_radio_power_status_e status) { power_status_ = status; }
+  void SetOutboundAllowanceForTest(uint32_t allowance) { outbound_allowance_.store(allowance); }
+  uint32_t GetOutboundAllowanceForTest() const { return outbound_allowance_.load(); }
+  size_t GetTxQueueSizeForTest() {
+    fbl::AutoLock lock(&spi_tx_lock_);
+    return spi_tx_queue_.size();
+  }
+  void InitSpinelFramerForTest() {
+    spinel_framer_ = std::make_unique<ot::SpinelFramer>();
+    spinel_framer_->Init(&spi_);
+  }
+  uint32_t GetInboundAllowanceForTest() {
+    fbl::AutoLock lock(&spi_rx_lock_);
+    return inbound_allowance_;
+  }
+  bool HasInboundAllowanceForTest() const {
+    return spinel_framer_ && spinel_framer_->HasInboundAllowance();
+  }
+  async::Loop& LoopForTest() { return loop_; }
 
   zx::port port_;
   zx::interrupt interrupt_;
   fidl::WireSyncClient<fuchsia_hardware_spi::Device> spi_;
   sync_completion_t spi_rx_complete_;
 
-  // Mutex to protect spi_rx_buffer_ and spi_rx_buffer_len_, as a public member
-  // for being able to use in the test code.
-  fbl::Mutex spi_rx_lock_;
+  // Mutex to protect spi_rx_buffer_, spi_rx_buffer_len_, inbound_allowance_,
+  // and SpinelFramer inbound allowance status (public for
+  // OtRadioDeviceBootloader access).
+  fbl::Mutex spi_rx_lock_ __TA_ACQUIRED_AFTER(fidl_lock_);
   uint8_t spi_rx_buffer_[kMaxFrameSize] __TA_GUARDED(spi_rx_lock_);
 
   std::array<fidl::WireSyncClient<fuchsia_hardware_gpio::Gpio>, OT_RADIO_PIN_COUNT> gpio_;
@@ -126,6 +143,7 @@ class OtRadioDevice : public DeviceType {
   void InspectOutboundFrame(uint8_t* frame_buffer, uint16_t length);
   void InspectInboundFrame(uint8_t* frame_buffer, uint16_t length);
   void ResetFrameInspectData();
+  void ResetInboundState() __TA_EXCLUDES(spi_rx_lock_);
 
 #ifdef INTERNAL_ACCESS
   zx_status_t CheckFWUpdateRequired(bool* update_fw);
@@ -168,7 +186,7 @@ class OtRadioDevice : public DeviceType {
     OtRadioDevice& ot_radio_obj_;
   };
 
-  std::atomic<uint32_t> inbound_allowance_ = 0;
+  uint32_t inbound_allowance_ __TA_GUARDED(spi_rx_lock_) = 0;
   std::atomic<uint32_t> outbound_allowance_ = kOutboundAllowanceInit;
   uint64_t inbound_cnt_ = 0;
   uint64_t outbound_cnt_ = 0;

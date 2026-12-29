@@ -213,8 +213,8 @@ mod tests {
         serialize_fsverity_metadata_with_algorithm,
     };
     use crate::{
-        DeliveryHandler, ENCRYPTION_KEY_SIZE, Extent, File, Files, MappingCommand,
-        RawMappingCommand, process_mapping_command,
+        DeliveryHandler, ENCRYPTION_KEY_SIZE, Extent, File, Files, MappingPayload,
+        RawEncryptionKey, RawMappingCommand, process_mapping_command,
     };
     use fuchsia_sync::Mutex;
     use fxfs_crypto::{FxfsCipher, derive_xts_key};
@@ -232,17 +232,6 @@ mod tests {
         metadata_extents: &Extents,
         encryption_key: Option<&[u8; ENCRYPTION_KEY_SIZE]>,
     ) -> Result<(), Error> {
-        let mut payload_bytes = Vec::new();
-        for w in Extents::encode_extents(data_extents) {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        for w in Extents::encode_extents(metadata_extents) {
-            payload_bytes.extend_from_slice(&w.to_le_bytes());
-        }
-        if let Some(raw_key) = encryption_key {
-            payload_bytes.extend_from_slice(raw_key);
-        }
-
         let vmo = zx::Vmo::create(65536).unwrap();
         let mut sender = SyncSender::<RawMappingCommand>::new(
             vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
@@ -250,18 +239,13 @@ mod tests {
             16,
         )
         .unwrap();
-        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
-        payload_buf.data().copy_from_slice(&payload_bytes);
-        let cmd = MappingCommand::FsverityMappings {
-            key,
-            offset: payload_buf.offset(),
+        let payload = MappingPayload::Fsverity {
+            raw_key: encryption_key.copied().map(RawEncryptionKey::new),
             stored_size,
-            device_offset: 0,
-            metadata_count: metadata_extents.len() as u32,
-            extent_count: data_extents.len() as u32,
-            encrypted: encryption_key.is_some(),
+            data_extents: data_extents.as_ref(),
+            metadata_extents: metadata_extents.as_ref(),
         };
-        payload_buf.commit(cmd.into()).unwrap();
+        payload.send_sync(&mut sender, key).unwrap();
 
         let receiver = Arc::new(Receiver::<RawMappingCommand>::new(vmo, 16).unwrap());
         let msg = receiver.claim().unwrap();
@@ -694,7 +678,8 @@ mod tests {
 
         let key = 96u64;
 
-        // Queue a page request before `FsverityMappings` arrives so it is held in `Loading`.
+        // Queue a page request before `MappingPayload::Fsverity` arrives so it is held in
+        // `Loading`.
         files.handle_page_request(key, 0..4096);
         assert!(files.has_queued_page_requests(key));
 

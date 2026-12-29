@@ -13,4 +13,5 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/bringup/bin/console-launcher/qemu-tests/..." ]
+  test_kinds = [ "e2e" ]
 }

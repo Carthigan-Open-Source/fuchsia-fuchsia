@@ -14,15 +14,12 @@ use super::process_dispatcher::ProcessDispatcher;
 use crate::kernel::thread::AutoExpiringPreemptDisabler;
 use crate::ksync_kernel::TrackedBrwLockPi;
 use core::convert::Infallible;
-use core::ffi::c_void;
 use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
-    RefPtr, is_sentinel_ptr, ref_counted,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr, is_sentinel_ptr,
 };
-use kalloc::AllocError;
 use ksync::{BrwLockPi, guarded, kcell_init};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use return_abi::InRegs;
@@ -221,10 +218,7 @@ impl HandleEntry<'_, '_, '_> {
 
 /// A `HandleTable` stores the handles associated with one or more `ProcessDispatcher` instances.
 #[guarded]
-#[ref_counted]
-#[derive(Recyclable)]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct HandleTable {
     // Protects `handles` and `cursors`.
     // TODO(https://fxbug.dev/42132512): Allow multiple handle table locks to be acquired at once.
@@ -255,17 +249,10 @@ pub struct HandleTable {
     cursors: DoublyLinkedList<NonNull<HandleCursor<'static>>>,
 }
 
-zr::static_assert!(
-    core::mem::size_of::<HandleTable>() == object_constants_rs::kHandleTableStorageSize
-);
-zr::static_assert!(
-    core::mem::align_of::<HandleTable>() == object_constants_rs::kHandleTableStorageAlign
-);
-
 // SAFETY: A `HandleTable` is shared between the threads of every process attached to it. The
 // pointer intrusive lists (`handles`, `cursors`) and `count` are only accessed while holding
 // `lock` (`BrwLockPi`), as enforced by `#[guarded_by(lock)]` and the token guards. The remaining
-// fields (`koid`, `random_value`) are immutable after construction, and `ref_count` is atomic.
+// fields (`koid`, `random_value`) are immutable after construction.
 unsafe impl Send for HandleTable {}
 // SAFETY: See the `Send` impl above; all interior mutability is serialized by `lock`.
 unsafe impl Sync for HandleTable {}
@@ -281,14 +268,12 @@ fn generate_random_handle_mixer() -> u32 {
 
 impl HandleTable {
     /// Returns a pin initializer for a new `HandleTable`.
-    pub fn init() -> impl PinInit<Self, Infallible> {
+    pub(super) fn init() -> impl PinInit<Self, Infallible> {
         // Generate handle XOR mask with top bit and bottom two bits cleared
         let random_value = generate_random_handle_mixer();
         let koid = crate::kernel::koid::generate();
 
         pin_init!(Self {
-            ref_count: fbl::RefCounted::new(),
-            __fbl_ref_counted_guard: (),
             lock <- BrwLockPi::init(),
             koid,
             random_value,
@@ -296,11 +281,6 @@ impl HandleTable {
             handles <- kcell_init(DoublyLinkedList::new()),
             cursors <- kcell_init(DoublyLinkedList::new()),
         })
-    }
-
-    /// Allocates a new reference-counted `HandleTable`.
-    pub fn create() -> Result<RefPtr<Self>, AllocError> {
-        RefPtr::pin_init(Self::init())
     }
 
     /// Maps a `Handle` to an integer handle value visible to userspace.
@@ -499,7 +479,7 @@ impl HandleTable {
         handle_value: HandleValue,
     ) -> Result<RefPtr<T>, Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_with_rights::<T>(caller, handle_value, zx_types::ZX_RIGHT_NONE)
     }
@@ -517,7 +497,7 @@ impl HandleTable {
         handle_value: HandleValue,
     ) -> Result<(RefPtr<T>, zx_rights_t), Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_and_rights_opt::<T>(Some(caller), handle_value.raw_value(), None)
     }
@@ -538,7 +518,7 @@ impl HandleTable {
         rights: zx_rights_t,
     ) -> Result<(RefPtr<T>, zx_rights_t), Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_and_rights_opt::<T>(
             Some(caller),
@@ -563,7 +543,7 @@ impl HandleTable {
         rights: zx_rights_t,
     ) -> Result<RefPtr<T>, Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_with_rights_and_actual::<T>(caller, handle_value, rights)
             .map(|(d, _)| d)
@@ -588,7 +568,7 @@ impl HandleTable {
         rights: zx_rights_t,
     ) -> Result<RefPtr<T>, Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         // A `None` caller means ZX_POL_BAD_HANDLE is not enforced on lookup failure.
         self.get_dispatcher_and_rights_opt::<T>(None, handle_value.raw_value(), Some(rights))
@@ -630,7 +610,7 @@ impl HandleTable {
     // `#[inline(always)]` (here and on the forwarding wrappers above) ensures callers unpack
     // `InRegs` directly instead of calling an outlined `sret` trampoline.
     #[inline(always)]
-    pub fn get_dispatcher_and_rights_opt<T: DispatcherOps + HasRefCount + Recyclable>(
+    pub fn get_dispatcher_and_rights_opt<T: DispatcherOps>(
         &self,
         caller: Option<&ProcessDispatcher>,
         handle_value: zx_handle_t,
@@ -651,12 +631,12 @@ impl HandleTable {
         // yields a valid `RefPtr<Dispatcher>` whose `get_type()` matches `T::TYPE` whenever
         // `T::TYPE` is `Some` (since the `const` assertion above guarantees `T::TYPE` is never
         // `Some(ZX_OBJ_TYPE_NONE)`), so `generic_disp.is::<T>()` holds. By `DispatcherOps`'s
-        // sealed safety contract, `T` is a `#[repr(C, align(8))]` struct with the same size and
-        // alignment as `Dispatcher` starting with `Dispatcher` at offset 0 (`Dispatcher` itself
-        // when `T::TYPE` is `None`, or a concrete facade fronting this dispatcher), sharing the
-        // same `HasRefCount::ref_count` and `Recyclable::recycle`, and preserving `Send + Sync`
-        // thread-safety. `RefPtr<Dispatcher>` retains full-allocation provenance through `InRegs`.
-        let typed_disp = unsafe { generic_disp.cast::<T>() };
+        // sealed safety contract, `T` is a `#[repr(C, align(8))]` concrete dispatcher embedding
+        // `Dispatcher` at offset 0 (or `Dispatcher` itself when `T::TYPE` is `None`), allocated
+        // via `allocate_exposed`, sharing the same `HasRefCount::ref_count` and
+        // `Recyclable::recycle`, and preserving `Send + Sync` thread-safety.
+        // `downcast_ref_ptr_unchecked` recovers exposed full-allocation provenance over `T`.
+        let typed_disp = unsafe { Dispatcher::downcast_ref_ptr_unchecked::<T>(generic_disp) };
         Ok((typed_disp, rights))
     }
 
@@ -769,6 +749,17 @@ impl HandleTable {
     where
         F: FnMut(zx_handle_t, zx_rights_t, &Dispatcher) -> Result<(), Status>,
     {
+        self.for_each_handle_batched_impl(&mut func)
+    }
+
+    // Kept out of line and non-generic so the 1 KiB `Batch` buffer is emitted once and never
+    // hoisted under LTO into callers' prologues (such as `ProcessDispatcher::get_vmos` or
+    // `get_handle_table_info`) across unrelated work or user-copy page faults.
+    #[inline(never)]
+    fn for_each_handle_batched_impl(
+        &self,
+        func: &mut dyn FnMut(zx_handle_t, zx_rights_t, &Dispatcher) -> Result<(), Status>,
+    ) -> Result<(), Status> {
         // The cursor is linked into `cursors` by raw pointer, so pin it to the stack for the
         // duration of the iteration. `Drop` unregisters it if `func` returns early.
         let mut cursor = core::pin::pin!(HandleCursor::new(self));
@@ -831,7 +822,7 @@ impl HandleTable {
     }
 
     /// Cleans up all handles in the handle table when all associated processes terminate.
-    pub fn clean(&self) {
+    pub(super) fn clean(&self) {
         stack_pin_init!(let to_clean = DoublyLinkedList::<NonNull<Handle>>::new());
         {
             let _preempt_disable = AutoExpiringPreemptDisabler::with_default_timeslice_extension();
@@ -903,74 +894,11 @@ impl HandleTableLockWriteGuard<'_> {
     }
 }
 
-// C-compatible FFI exported symbols.
-
-/// Initializes a newly allocated `HandleTable` instance in-place.
-///
-/// # Safety
-/// `table` must point to valid, alloc-aligned memory for `HandleTable`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_table_init(table: *mut HandleTable) {
-    let init = HandleTable::init();
-    // SAFETY: table is a valid pointer in C++.
-    unsafe {
-        let _ = pin_init::PinInit::__pinned_init(init, table);
-    }
-}
-
-/// Cleans up a `HandleTable` before C++ member destructors run.
-///
-/// # Safety
-/// `table` must point to a valid `HandleTable`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_table_destroy(table: *mut HandleTable) {
-    // SAFETY: `table` is a valid, initialized HandleTable pointer that is being destroyed.
-    unsafe {
-        core::ptr::drop_in_place(table);
-    }
-}
-
-/// Cleans and invalidates all handles in `table`.
-///
-/// # Safety
-/// `table` must be a valid reference to an initialized `HandleTable`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_table_clean(table: &HandleTable) -> zx_types::zx_status_t {
-    table.clean();
-    zx_types::ZX_OK
-}
-
-/// Callback function signature invoked for each handle in a `HandleTable`.
-pub type HandleTableForEachCallback = unsafe extern "C" fn(
-    handle: zx_handle_t,
-    rights: zx_rights_t,
-    disp: *const Dispatcher,
-    ctx: *mut c_void,
-) -> zx_types::zx_status_t;
-
-/// Iterates over all handles in `table` holding the read lock and invokes `cb`.
-///
-/// # Safety
-/// `cb` must be a valid function pointer. `ctx` is passed directly to `cb`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_handle_table_for_each_handle(
-    table: &HandleTable,
-    cb: HandleTableForEachCallback,
-    ctx: *mut c_void,
-) -> zx_types::zx_status_t {
-    let res = table.for_each_handle(|handle, rights, disp| {
-        // SAFETY: `cb` is a valid callback function pointer.
-        let s = unsafe { cb(handle, rights, disp as *const Dispatcher, ctx) };
-        Status::ok(s)
-    });
-    Status::result_into_raw(res)
-}
-
 /// Unit tests for HandleTable.
 #[cfg(ktest)]
-#[unittest::suite(name = "handle_table_rust")]
+#[unittest::suite(name = "handle_table")]
 mod tests {
-    use super::{Dispatcher, Handle, HandleTable, map_value_to_handle};
+    use super::{Dispatcher, Handle, HandleTable, map_value_to_handle, stack_pin_init};
     use crate::object::{
         EventDispatcher, EventPairDispatcher, KernelHandle, ProcessDispatcher,
         get_root_job_dispatcher,
@@ -982,7 +910,7 @@ mod tests {
     /// Tests handle table creation and count.
     #[test]
     fn test_handle_table_create_and_count() {
-        let table = HandleTable::create().expect("failed to create handle table");
+        stack_pin_init!(let table = HandleTable::init());
         expect_eq!(table.handle_count(), 0);
         expect_true!(table.get_koid() != 0);
     }
@@ -990,7 +918,7 @@ mod tests {
     /// Tests adding and removing a handle from the table.
     #[test]
     fn test_handle_table_add_remove_handle() {
-        let table = HandleTable::create().expect("failed to create handle table");
+        stack_pin_init!(let table = HandleTable::init());
         let (ep0, ep1, rights) = EventPairDispatcher::create().expect("failed to create eventpair");
         let handle_owner = Handle::make_from_kernel_handle(ep0.cast(), rights).unwrap();
 
@@ -1022,7 +950,7 @@ mod tests {
     /// Tests batched handle iteration with >64 handles.
     #[test]
     fn test_handle_table_for_each_handle_batched() {
-        let table = HandleTable::create().expect("failed to create handle table");
+        stack_pin_init!(let table = HandleTable::init());
         const COUNT: usize = 70;
         let mut peers: [Option<KernelHandle<EventPairDispatcher>>; COUNT] = [const { None }; COUNT];
 
@@ -1052,7 +980,7 @@ mod tests {
     /// Tests process termination cleanup parity.
     #[test]
     fn test_handle_table_shareable_process_state_parity() {
-        let table = HandleTable::create().expect("failed to create handle table");
+        stack_pin_init!(let table = HandleTable::init());
         let (ep0, ep1, rights) = EventPairDispatcher::create().expect("failed to create eventpair");
         expect_eq!(table.handle_count(), 0);
 
@@ -1110,7 +1038,7 @@ mod tests {
     /// Tests retrieving dispatcher and rights with various types and rights checks.
     #[test]
     fn test_handle_table_get_dispatcher_and_rights() {
-        let table = HandleTable::create().expect("failed to create handle table");
+        stack_pin_init!(let table = HandleTable::init());
         let (ep0, ep1, rights) = EventPairDispatcher::create().expect("failed to create eventpair");
         let ho = Handle::make_from_kernel_handle(ep0.cast(), rights).unwrap();
         let val = table.map_handle_to_value_owner(&ho);

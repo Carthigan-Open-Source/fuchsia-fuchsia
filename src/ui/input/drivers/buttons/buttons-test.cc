@@ -16,6 +16,7 @@
 
 #include <set>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/devices/gpio/testing/fake-gpio/fake-gpio.h"
@@ -126,6 +127,25 @@ const std::vector<fuchsia_buttons::GpioConfig> kGpiosDuplicate = {
     {{.type = fuchsia_buttons::GpioType::WithInterrupt({}), .flags = {{}}}},
 };
 
+const std::vector<fuchsia_buttons::GpioButtonConfig> kButtonsLid = {
+    {{
+        .type = fuchsia_buttons::GpioButtonType::WithDirect({}),
+        .gpio_a_index = 0,
+        .id = fuchsia_buttons::GpioButtonId::kVolumeUp,
+    }},
+    {{
+        .type = fuchsia_buttons::GpioButtonType::WithDirect({}),
+        .gpio_a_index = 1,
+        .id = fuchsia_buttons::GpioButtonId::kLid,
+    }},
+};
+
+const std::vector<fuchsia_buttons::GpioConfig> kGpiosLid = {
+    {{.type = fuchsia_buttons::GpioType::WithInterrupt({}), .flags = {{}}}},
+    {{.type = fuchsia_buttons::GpioType::WithPoll({{.period = zx::msec(20).get()}}),
+      .flags = {{}}}},
+};
+
 }  // namespace
 
 namespace buttons {
@@ -138,6 +158,7 @@ enum MetadataVersion : uint8_t {
   kMetadataDuplicate,
   kMetadataMatrix,
   kMetadataPolled,
+  kMetadataLid,
 };
 
 class LocalFakeGpio : public fake_gpio::FakeGpio {
@@ -303,6 +324,11 @@ class ButtonsTestEnvironment : public fdf_testing::Environment {
         buttons_names_ = {"volume-up", "mic-mute", "cam-mute"};
         buttons = kButtonsMultiple;
         gpios_ = std::span(kGpiosMultipleOnePolled);
+      } break;
+      case kMetadataLid: {
+        buttons_names_ = {"volume-up", "lid"};
+        buttons = kButtonsLid;
+        gpios_ = std::span(kGpiosLid);
       } break;
       default:
         ASSERT_TRUE(0);
@@ -1439,6 +1465,48 @@ TEST_P(ParameterizedButtonsTest, HealthCheckPingReportsTerminatedWorkerThread) {
     }
     EXPECT_TRUE(terminated);
   });
+}
+
+TEST_P(ParameterizedButtonsTest, LidDescriptorOnlyWhenConfigured) {
+  ASSERT_OK(Init(kMetadataSingleButtonDirect, /* suspend_enabled */ GetParam()));
+  fidl::ClientEnd<fuchsia_input_report::InputDevice> client = GetClient();
+  fidl::WireResult<fuchsia_input_report::InputDevice::GetDescriptor> desc =
+      fidl::WireCall(client)->GetDescriptor();
+  ASSERT_TRUE(desc.ok());
+  ASSERT_TRUE(desc->descriptor.has_consumer_control());
+  ASSERT_TRUE(desc->descriptor.consumer_control().has_input());
+  ASSERT_TRUE(desc->descriptor.consumer_control().input().has_buttons());
+  EXPECT_THAT(
+      desc->descriptor.consumer_control().input().buttons(),
+      ::testing::Not(::testing::Contains(fuchsia_input::wire::ConsumerControlButton::kLid)));
+}
+
+TEST_P(ParameterizedButtonsTest, LidSwitchAdvertisedAndReported) {
+  ASSERT_OK(Init(kMetadataLid, /* suspend_enabled */ GetParam()));
+  fidl::ClientEnd<fuchsia_input_report::InputDevice> client = GetClient();
+  fidl::WireResult<fuchsia_input_report::InputDevice::GetDescriptor> desc =
+      fidl::WireCall(client)->GetDescriptor();
+  ASSERT_TRUE(desc.ok());
+  ASSERT_TRUE(desc->descriptor.has_consumer_control());
+  ASSERT_TRUE(desc->descriptor.consumer_control().has_input());
+  ASSERT_TRUE(desc->descriptor.consumer_control().input().has_buttons());
+  EXPECT_THAT(desc->descriptor.consumer_control().input().buttons(),
+              ::testing::Contains(fuchsia_input::wire::ConsumerControlButton::kLid));
+
+  fidl::WireSyncClient<fuchsia_input_report::InputReportsReaderV2> reader = GetReader();
+  driver_test().RunInEnvironmentTypeContext(
+      [](ButtonsTestEnvironment& env) { env.SetDefaultGpioReadResponse(1, 1); });
+
+  ASSERT_OK(ReadAndAcknowledgeOneEvent(
+      reader,
+      [&](fidl::WireEvent<fuchsia_input_report::InputReportsReaderV2::OnInputReports>* event) {
+        ASSERT_EQ(event->reports.size(), 1U);
+        ASSERT_TRUE(event->reports[0].has_consumer_control());
+        const auto& cc = event->reports[0].consumer_control();
+        ASSERT_TRUE(cc.has_pressed_buttons());
+        ASSERT_EQ(cc.pressed_buttons().size(), 1U);
+        EXPECT_EQ(cc.pressed_buttons()[0], fuchsia_input::wire::ConsumerControlButton::kLid);
+      }));
 }
 
 }  // namespace

@@ -6,5 +6,5 @@
 from honeydew import errors
 
 
-class HoneydewRtcError(errors.AffordanceError):
+class RtcError(errors.AffordanceError):
     """Raised by RTC affordance."""

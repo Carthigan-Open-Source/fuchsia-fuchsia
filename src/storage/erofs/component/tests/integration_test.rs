@@ -47,15 +47,13 @@ async fn setup_realm() -> (ErofsProxy, fuchsia_component_test::RealmInstance) {
     (erofs_server, realm)
 }
 
-async fn setup_erofs_from_image(
-    filename: &str,
+async fn setup_erofs_from_bytes(
+    erofs_image: &[u8],
 ) -> (fio::DirectoryProxy, fuchsia_component_test::RealmInstance) {
     let (erofs_server, realm) = setup_realm().await;
 
-    let erofs_image =
-        fs::read(format!("/pkg/data/{filename}")).expect("Failed to read erofs image");
     let vmo = zx::Vmo::create(erofs_image.len() as u64).expect("Failed to create VMO");
-    vmo.write(&erofs_image, 0).expect("Failed to write VMO");
+    vmo.write(erofs_image, 0).expect("Failed to write VMO");
 
     let (root_client, root_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
 
@@ -69,6 +67,14 @@ async fn setup_erofs_from_image(
         .expect("Serve returned an error");
 
     (root_client, realm)
+}
+
+async fn setup_erofs_from_image(
+    filename: &str,
+) -> (fio::DirectoryProxy, fuchsia_component_test::RealmInstance) {
+    let erofs_image =
+        fs::read(format!("/pkg/data/{filename}")).expect("Failed to read erofs image");
+    setup_erofs_from_bytes(&erofs_image).await
 }
 
 async fn setup_erofs() -> (fio::DirectoryProxy, fuchsia_component_test::RealmInstance) {
@@ -713,4 +719,205 @@ async fn test_erofs_pager_stats_sink_integration() {
     paged_vmo.read(&mut buf, 0).expect("Failed to read VMO");
     assert_eq!(ro_counter.read_refaults(Ordering::SeqCst), 0);
     assert_eq!(ro_counter.read_faults(Ordering::SeqCst), 2);
+}
+
+#[fuchsia::test]
+async fn test_erofs_special_files() {
+    use erofs::InodeDataLayout;
+    use erofs_serializer::{SerializerNode, SpecialNode, encode_rdev, serialize};
+
+    const S_IFIFO: u16 = 0o010000;
+    const S_IFCHR: u16 = 0o020000;
+    const S_IFBLK: u16 = 0o060000;
+    const S_IFSOCK: u16 = 0o140000;
+
+    let chr_expected_rdev = u64::from(encode_rdev(0x105, 0x12345));
+    let blk_expected_rdev = u64::from(encode_rdev(8, 0x201));
+    let selinux_val = b"u:object_r:null_device:s0";
+
+    let image = serialize(&[
+        // Compact char device with inline xattrs and a non-zero on-disk size (clamped to 0).
+        SerializerNode::Special(
+            SpecialNode::char_dev("chr", 0x105, 0x12345)
+                .permissions(0o660)
+                .uid(100)
+                .gid(200)
+                .size(4096)
+                .xattr(b"user.tag", b"dev")
+                .xattr(b"security.selinux", selinux_val),
+        ),
+        // Extended block device with size = u64::MAX, CompressedFull, and an invalid compression
+        // algorithm byte at offset +6 to ensure CompressionHeader is skipped and no pager VMO
+        // panic occurs.
+        SerializerNode::Special(
+            SpecialNode::block_dev("blk", 8, 0x201)
+                .permissions(0o600)
+                .uid(1000)
+                .gid(2000)
+                .extended()
+                .data_layout(InodeDataLayout::CompressedFull)
+                .size(u64::MAX)
+                .trailing_bytes(vec![0, 0, 0, 0, 0, 0, 0xff]),
+        ),
+        // Compact FIFO with non-zero i_u, CompressedCompact, and size = u32::MAX.
+        SerializerNode::Special(
+            SpecialNode::fifo("fifo")
+                .permissions(0o644)
+                .raw_i_u(0xdead_beef)
+                .data_layout(InodeDataLayout::CompressedCompact)
+                .size(u32::MAX as u64),
+        ),
+        // Extended socket with non-zero i_u and size = u64::MAX.
+        SerializerNode::Special(
+            SpecialNode::socket("sock")
+                .permissions(0o755)
+                .extended()
+                .raw_i_u(0xcafe_babe)
+                .size(u64::MAX),
+        ),
+    ]);
+
+    let (root_client, _realm) = setup_erofs_from_bytes(&image).await;
+
+    let entries = readdir(&root_client).await.expect("Failed to readdir root");
+    assert_eq!(
+        entries,
+        vec![
+            DirEntry { name: "blk".to_string(), kind: DirentKind::Unknown },
+            DirEntry { name: "chr".to_string(), kind: DirentKind::Unknown },
+            DirEntry { name: "fifo".to_string(), kind: DirentKind::Unknown },
+            DirEntry { name: "sock".to_string(), kind: DirentKind::Unknown },
+        ]
+    );
+
+    // Opening a subpath beneath a special file must return NOT_DIR.
+    match fuchsia_fs::directory::open_file(&root_client, "chr/child", fio::PERM_READABLE).await {
+        Err(fuchsia_fs::node::OpenError::OpenError(zx::Status::NOT_DIR)) => {}
+        other => panic!("expected NOT_DIR opening chr/child, got {other:?}"),
+    }
+
+    let expected = [
+        ("chr", S_IFCHR | 0o660, chr_expected_rdev, 100u32, 200u32, Some(selinux_val.as_slice())),
+        ("blk", S_IFBLK | 0o600, blk_expected_rdev, 1000, 2000, None),
+        ("fifo", S_IFIFO | 0o644, 0, 0, 0, None),
+        ("sock", S_IFSOCK | 0o755, 0, 0, 0, None),
+    ];
+
+    for (name, mode, expected_rdev, expected_uid, expected_gid, expected_selinux) in expected {
+        let file = fuchsia_fs::directory::open_file(&root_client, name, fio::PERM_READABLE)
+            .await
+            .unwrap_or_else(|e| panic!("failed to open {name}: {e:?}"));
+
+        let info = file.describe().await.expect("describe failed");
+        assert!(info.stream.is_none(), "{name} should not expose a zx::Stream");
+
+        let (mut_attrs, immut_attrs) = file
+            .get_attributes(fio::NodeAttributesQuery::all())
+            .await
+            .expect("get_attributes FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes returned error");
+        assert_eq!(mut_attrs.mode, Some(u32::from(mode)), "{name} mode");
+        assert_eq!(mut_attrs.uid, Some(expected_uid), "{name} uid");
+        assert_eq!(mut_attrs.gid, Some(expected_gid), "{name} gid");
+        assert_eq!(mut_attrs.rdev, Some(expected_rdev), "{name} rdev");
+        assert_eq!(
+            mut_attrs.selinux_context,
+            expected_selinux.map(|v| fio::SelinuxContext::Data(v.to_vec())),
+            "{name} selinux_context",
+        );
+        assert_eq!(immut_attrs.protocols, Some(fio::NodeProtocolKinds::FILE));
+        assert_eq!(immut_attrs.abilities, Some(fio::Operations::GET_ATTRIBUTES));
+        assert_eq!(immut_attrs.content_size, Some(0), "{name} content_size");
+        assert_eq!(immut_attrs.storage_size, Some(0), "{name} storage_size");
+
+        assert_eq!(
+            file.read(16).await.expect("read FIDL failed").map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_SUPPORTED),
+            "{name} read",
+        );
+        assert_eq!(
+            file.read_at(16, 0)
+                .await
+                .expect("read_at FIDL failed")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_SUPPORTED),
+            "{name} read_at",
+        );
+        assert_eq!(
+            file.get_backing_memory(fio::VmoFlags::READ)
+                .await
+                .expect("get_backing_memory FIDL failed")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_SUPPORTED),
+            "{name} get_backing_memory",
+        );
+        assert_eq!(
+            file.write(b"x").await.expect("write FIDL failed").map_err(zx::Status::err_from_raw),
+            Err(zx::Status::BAD_HANDLE),
+            "{name} write",
+        );
+        assert_eq!(
+            file.write_at(b"x", 0)
+                .await
+                .expect("write_at FIDL failed")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::BAD_HANDLE),
+            "{name} write_at",
+        );
+
+        match fuchsia_fs::directory::open_file(&root_client, name, fio::PERM_WRITABLE).await {
+            Err(fuchsia_fs::node::OpenError::OpenError(zx::Status::ACCESS_DENIED)) => {}
+            other => panic!("expected ACCESS_DENIED opening {name} writable, got {other:?}"),
+        }
+        match fuchsia_fs::directory::open_file(&root_client, name, fio::PERM_EXECUTABLE).await {
+            Err(fuchsia_fs::node::OpenError::OpenError(zx::Status::ACCESS_DENIED)) => {}
+            other => panic!("expected ACCESS_DENIED opening {name} executable, got {other:?}"),
+        }
+
+        let node = fuchsia_fs::directory::open_node(
+            &root_client,
+            name,
+            fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_FILE | fio::Flags::PERM_GET_ATTRIBUTES,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("failed to open {name} with PROTOCOL_NODE: {e:?}"));
+        let (_, node_immut_attrs) = node
+            .get_attributes(fio::NodeAttributesQuery::PROTOCOLS | fio::NodeAttributesQuery::ID)
+            .await
+            .expect("node get_attributes FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("node get_attributes returned error");
+        assert_eq!(node_immut_attrs.protocols, Some(fio::NodeProtocolKinds::FILE));
+        assert!(node_immut_attrs.id.is_some());
+
+        if name == "chr" {
+            let tag = file
+                .get_extended_attribute(b"user.tag")
+                .await
+                .expect("get_extended_attribute FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("get_extended_attribute returned error");
+            assert_eq!(tag, fio::ExtendedAttributeValue::Bytes(b"dev".to_vec()));
+
+            let (iter, server_end) =
+                fidl::endpoints::create_proxy::<fio::ExtendedAttributeIteratorMarker>();
+            file.list_extended_attributes(server_end).expect("list_extended_attributes failed");
+            let mut names = Vec::new();
+            loop {
+                let (chunk, last) = iter
+                    .get_next()
+                    .await
+                    .expect("get_next FIDL failed")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("get_next returned error");
+                names.extend(chunk);
+                if last {
+                    break;
+                }
+            }
+            names.sort();
+            assert_eq!(names, vec![b"security.selinux".to_vec(), b"user.tag".to_vec()]);
+        }
+    }
 }

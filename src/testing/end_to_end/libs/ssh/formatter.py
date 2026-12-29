@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 
-from typing import Iterator
+from collections.abc import Iterator
 
 from libs.ssh.settings import SshSettings
 

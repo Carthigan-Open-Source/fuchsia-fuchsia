@@ -2,35 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//src/developer/ffx/build/ffx_plugin.gni")
 import("//src/developer/ffx/lib/e2e_emu/ffx_e2e_test.gni")
 
 if (is_host) {
-  ffx_plugin("ffx_profile_stacktrack") {
-    sdk_category = "not-yet-specified"
-    version = "0.1.0"
-    edition = "2024"
-
-    args_sources = [ "src/args.rs" ]
-    args_deps = [
-      "//src/developer/ffx/core:lib",
-      "//third_party/rust_crates:argh",
-    ]
-
-    sources = [ "src/lib.rs" ]
-    deps = [
-      "common:ffx_profile_stacktrack_common",
-      "//sdk/fidl/fuchsia.memory.stacktrack.client:fuchsia.memory.stacktrack.client_rust_fdomain",
-      "//src/developer/ffx/config:lib",
-      "//src/developer/ffx/lib/fho:lib",
-      "//src/developer/ffx/lib/target/holders:lib",
-      "//src/developer/ffx/lib/writer:lib",
-      "//src/lib/fdomain/client",
-      "//src/memory/stacktrack/lib/stacktrack_snapshot:stacktrack_snapshot_fdomain",
-      "//third_party/rust_crates:anyhow",
-    ]
-  }
-
+  # ffx_e2e_test depends on //src/developer/ffx/lib/e2e_emu, which is GN-only.
   ffx_e2e_test("verify_ffx_profile_stacktrack") {
     testonly = true
 
@@ -52,10 +27,7 @@ if (is_host) {
 
   group("host_tests") {
     testonly = true
-    deps = [
-      ":verify_ffx_profile_stacktrack",
-      "common:ffx_profile_stacktrack_common_test",
-    ]
+    deps = [ ":verify_ffx_profile_stacktrack" ]
   }
 }
 

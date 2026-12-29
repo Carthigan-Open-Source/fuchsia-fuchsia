@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -776,6 +778,202 @@ TEST(UnixSocket, ConnectLargeSize) {
   ASSERT_GT(client, -1);
   ASSERT_EQ(connect(client, addr, sizeof(struct sockaddr_un) + 1), -1);
   EXPECT_EQ(errno, EINVAL);
+}
+
+TEST(UnixSocket, ConnectFilesystemPathErrors) {
+  test_helper::ScopedTempDir temp_dir;
+
+  auto make_path_addr = [](const std::string& path, struct sockaddr_un& addr, socklen_t& len) {
+    ASSERT_LT(path.size(), sizeof(addr.sun_path));
+    addr = {};
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  };
+
+  auto make_abstract_addr = [](std::string_view name, struct sockaddr_un& addr, socklen_t& len) {
+    ASSERT_LT(name.size(), sizeof(addr.sun_path) - 1);
+    addr = {};
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, name.data(), name.size());
+    len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + name.size());
+  };
+
+  auto connect_to = [](int type, const struct sockaddr_un& addr, socklen_t len) -> int {
+    fbl::unique_fd client(socket(AF_UNIX, type, 0));
+    EXPECT_TRUE(client.is_valid()) << strerror(errno);
+    return connect(client.get(), reinterpret_cast<const struct sockaddr*>(&addr), len);
+  };
+
+  // Writable regular file (0666).
+  std::string reg_rw_path = temp_dir.path() + "/reg_rw";
+  {
+    fbl::unique_fd fd(open(reg_rw_path.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(fchmod(fd.get(), 0666), SyscallSucceeds());
+  }
+
+  // Read-only regular file (0444).
+  std::string reg_ro_path = temp_dir.path() + "/reg_ro";
+  {
+    fbl::unique_fd fd(open(reg_ro_path.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(fchmod(fd.get(), 0444), SyscallSucceeds());
+  }
+
+  // Bound-but-not-listening stream socket (0777).
+  std::string bound_path = temp_dir.path() + "/bound";
+  fbl::unique_fd bound_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(bound_sock.is_valid()) << strerror(errno);
+  {
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(bound_path, addr, len));
+    ASSERT_THAT(bind(bound_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(chmod(bound_path.c_str(), 0777), SyscallSucceeds());
+  }
+
+  // Bound-then-closed stream socket (0777).
+  std::string closed_path = temp_dir.path() + "/closed";
+  {
+    fbl::unique_fd closed_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_TRUE(closed_sock.is_valid()) << strerror(errno);
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(closed_path, addr, len));
+    ASSERT_THAT(bind(closed_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(chmod(closed_path.c_str(), 0777), SyscallSucceeds());
+  }
+
+  // Listening stream socket (0777) and read-only listening stream socket (0444).
+  std::string listen_path = temp_dir.path() + "/listen";
+  fbl::unique_fd listen_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(listen_sock.is_valid()) << strerror(errno);
+  {
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_path, addr, len));
+    ASSERT_THAT(bind(listen_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listen_sock.get(), 1), SyscallSucceeds());
+    ASSERT_THAT(chmod(listen_path.c_str(), 0777), SyscallSucceeds());
+  }
+
+  std::string listen_ro_path = temp_dir.path() + "/listen_ro";
+  fbl::unique_fd listen_ro_sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(listen_ro_sock.is_valid()) << strerror(errno);
+  {
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_ro_path, addr, len));
+    ASSERT_THAT(bind(listen_ro_sock.get(), reinterpret_cast<const struct sockaddr*>(&addr), len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listen_ro_sock.get(), 1), SyscallSucceeds());
+    ASSERT_THAT(chmod(listen_ro_path.c_str(), 0444), SyscallSucceeds());
+  }
+
+  // Symlink loop.
+  std::string loop_a = temp_dir.path() + "/la";
+  std::string loop_b = temp_dir.path() + "/lb";
+  ASSERT_THAT(symlink(loop_b.c_str(), loop_a.c_str()), SyscallSucceeds());
+  ASSERT_THAT(symlink(loop_a.c_str(), loop_b.c_str()), SyscallSucceeds());
+
+  // Missing filesystem path and missing parent return ENOENT for both blocking and O_NONBLOCK.
+  constexpr int kFilesystemSocketTypes[] = {
+      SOCK_STREAM,
+      SOCK_STREAM | SOCK_NONBLOCK,
+      SOCK_SEQPACKET,
+      SOCK_DGRAM,
+  };
+  for (int sock_type : kFilesystemSocketTypes) {
+    SCOPED_TRACE(sock_type);
+    struct sockaddr_un addr;
+    socklen_t len;
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(temp_dir.path() + "/missing", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(temp_dir.path() + "/no_dir/sock", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(reg_rw_path + "/child", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOTDIR));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_path + "/", addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ENOTDIR));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(loop_a, addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ELOOP));
+  }
+
+  // Missing abstract namespace socket returns ECONNREFUSED (blocking and O_NONBLOCK).
+  std::string missing_abstract = fxl::StringPrintf("starnix_missing_abstract_%d", getpid());
+  constexpr int kAbstractSocketTypes[] = {
+      SOCK_STREAM,
+      SOCK_STREAM | SOCK_NONBLOCK,
+      SOCK_DGRAM,
+  };
+  for (int sock_type : kAbstractSocketTypes) {
+    SCOPED_TRACE(sock_type);
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_abstract_addr(missing_abstract, addr, len));
+    EXPECT_THAT(connect_to(sock_type, addr, len), SyscallFailsWithErrno(ECONNREFUSED));
+  }
+
+  // Existing writable non-socket file, non-listening socket, and closed socket return ECONNREFUSED.
+  for (const std::string& path : {reg_rw_path, bound_path, closed_path}) {
+    SCOPED_TRACE(path);
+    struct sockaddr_un addr;
+    socklen_t len;
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(path, addr, len));
+    EXPECT_THAT(connect_to(SOCK_STREAM, addr, len), SyscallFailsWithErrno(ECONNREFUSED));
+    EXPECT_THAT(connect_to(SOCK_STREAM | SOCK_NONBLOCK, addr, len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+  }
+
+  // Unconnected SOCK_DGRAM sendto() mirrors the same path error mapping.
+  {
+    fbl::unique_fd dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_TRUE(dgram.is_valid()) << strerror(errno);
+    const char payload = 'x';
+    struct sockaddr_un addr;
+    socklen_t len;
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(temp_dir.path() + "/missing", addr, len));
+    EXPECT_THAT(
+        sendto(dgram.get(), &payload, 1, 0, reinterpret_cast<const struct sockaddr*>(&addr), len),
+        SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(reg_rw_path, addr, len));
+    EXPECT_THAT(
+        sendto(dgram.get(), &payload, 1, 0, reinterpret_cast<const struct sockaddr*>(&addr), len),
+        SyscallFailsWithErrno(ECONNREFUSED));
+
+    ASSERT_NO_FATAL_FAILURE(make_abstract_addr(missing_abstract, addr, len));
+    EXPECT_THAT(
+        sendto(dgram.get(), &payload, 1, 0, reinterpret_cast<const struct sockaddr*>(&addr), len),
+        SyscallFailsWithErrno(ECONNREFUSED));
+  }
+
+  // Without CAP_DAC_OVERRIDE, Linux checks write permission before S_ISSOCK, so connecting to a
+  // read-only regular file or read-only listening socket returns EACCES.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::DropAllCapabilities();
+    struct sockaddr_un addr;
+    socklen_t len;
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(reg_ro_path, addr, len));
+    EXPECT_THAT(connect_to(SOCK_STREAM, addr, len), SyscallFailsWithErrno(EACCES));
+
+    ASSERT_NO_FATAL_FAILURE(make_path_addr(listen_ro_path, addr, len));
+    EXPECT_THAT(connect_to(SOCK_STREAM, addr, len), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 TEST(InetSocket, ConnectLargeSize) {
@@ -1579,6 +1777,85 @@ TEST(UnixSocket, WriteBeforeAcceptPreservesCredentials) {
   EXPECT_EQ(cred->pid, getpid());
   EXPECT_EQ(cred->uid, getuid());
   EXPECT_EQ(cred->gid, getgid());
+}
+
+TEST(UnixSocket, SeqPacketPasscredNoCredsOnEof) {
+  auto expect_eof_without_creds = [](int fd, int flags) {
+    char rbuf[16] = {};
+    struct iovec iov = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+    char cmsg_buf[CMSG_SPACE(sizeof(struct ucred))] = {};
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf,
+        .msg_controllen = sizeof(cmsg_buf),
+    };
+    ASSERT_THAT(recvmsg(fd, &msg, flags), SyscallSucceedsWithValue(0));
+    EXPECT_EQ(msg.msg_controllen, 0u);
+    EXPECT_EQ(CMSG_FIRSTHDR(&msg), nullptr);
+  };
+
+  // Case 1: Peer closes immediately with SO_PASSCRED enabled on the receiver.
+  {
+    test_helper::ScopedSocketPair sv(SOCK_SEQPACKET);
+    ASSERT_TRUE(sv);
+    int one = 1;
+    ASSERT_THAT(setsockopt(sv[1].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+                SyscallSucceeds());
+    sv[0].reset();
+
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), MSG_PEEK));
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), 0));
+  }
+
+  // Case 2: Peer sends one message then closes; the data message carries SCM_CREDENTIALS, while
+  // the subsequent EOF read returns 0 with msg_controllen == 0.
+  {
+    test_helper::ScopedSocketPair sv(SOCK_SEQPACKET);
+    ASSERT_TRUE(sv);
+    int one = 1;
+    ASSERT_THAT(setsockopt(sv[1].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+                SyscallSucceeds());
+    ASSERT_THAT(send(sv[0].get(), "x", 1, 0), SyscallSucceedsWithValue(1));
+    sv[0].reset();
+
+    char rbuf[16] = {};
+    struct iovec iov = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+    char cmsg_buf[CMSG_SPACE(sizeof(struct ucred))] = {};
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = cmsg_buf,
+        .msg_controllen = sizeof(cmsg_buf),
+    };
+    ASSERT_THAT(recvmsg(sv[1].get(), &msg, 0), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(rbuf[0], 'x');
+
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    ASSERT_NE(cmsg, nullptr);
+    EXPECT_EQ(cmsg->cmsg_level, SOL_SOCKET);
+    EXPECT_EQ(cmsg->cmsg_type, SCM_CREDENTIALS);
+    ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(struct ucred)));
+    struct ucred cred = {};
+    memcpy(&cred, CMSG_DATA(cmsg), sizeof(cred));
+    EXPECT_EQ(cred.pid, getpid());
+    EXPECT_EQ(cred.uid, getuid());
+    EXPECT_EQ(cred.gid, getgid());
+
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), 0));
+  }
+
+  // Case 3: Peer calls shutdown(SHUT_WR) with SO_PASSCRED enabled on the receiver.
+  {
+    test_helper::ScopedSocketPair sv(SOCK_SEQPACKET);
+    ASSERT_TRUE(sv);
+    int one = 1;
+    ASSERT_THAT(setsockopt(sv[1].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+                SyscallSucceeds());
+    ASSERT_THAT(shutdown(sv[0].get(), SHUT_WR), SyscallSucceeds());
+
+    ASSERT_NO_FATAL_FAILURE(expect_eof_without_creds(sv[1].get(), 0));
+  }
 }
 
 TEST(UnixSocket, StreamWaitAllPasscred) {
@@ -3703,23 +3980,498 @@ TEST_F(IcmpPingSocket, SetInvalid) {
 }
 
 TEST(InetSocket, BindToDevice) {
-  if (!test_helper::HasCapability(CAP_NET_RAW)) {
-    GTEST_SKIP() << "Need CAP_NET_RAW to access SO_BINDTODEVICE";
+  const int lo_index = static_cast<int>(if_nametoindex("lo"));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([lo_index] {
+    test_helper::DropAllCapabilities();
+
+    constexpr char kLoopback[] = "lo";
+    constexpr char kMissing[] = "no_such_dev";
+    constexpr char kEmpty[] = "";
+    const int kZeroIndex = 0;
+
+    for (int domain : {AF_INET, AF_INET6}) {
+      for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+        SCOPED_TRACE(fxl::StringPrintf("domain=%d type=%d", domain, type));
+
+        fbl::unique_fd sock(socket(domain, type, 0));
+        ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+        // Clearing an unbound socket does not require CAP_NET_RAW.
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, 0),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, sizeof(kEmpty)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, nullptr, 0),
+                    SyscallSucceeds());
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+            SyscallSucceeds());
+
+        // Failed bind on an unbound socket must return ENODEV and leave it unbound.
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kMissing, sizeof(kMissing)),
+                    SyscallFailsWithErrno(ENODEV));
+
+        // Binding an unbound socket with a non-NUL-terminated device name succeeds without
+        // CAP_NET_RAW and marks the socket as bound.
+        fbl::unique_fd sock_unterminated(socket(domain, type, 0));
+        ASSERT_TRUE(sock_unterminated.is_valid()) << strerror(errno);
+        ASSERT_THAT(setsockopt(sock_unterminated.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                               sizeof(kLoopback) - 1),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock_unterminated.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, 0),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock_unterminated.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                               sizeof(kLoopback) - 1),
+                    SyscallFailsWithErrno(EPERM));
+
+        // Binding an unbound socket via SO_BINDTODEVICE succeeds without CAP_NET_RAW (Linux 5.7+).
+        ASSERT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+            SyscallSucceeds());
+
+        // Once bound, rebinding (even to the same device) or clearing requires CAP_NET_RAW.
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+            SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, sizeof(kEmpty)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, nullptr, 0),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+            SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+            SyscallFailsWithErrno(EPERM));
+
+        // Argument validation errors (EINVAL/EFAULT) take precedence over EPERM.
+        uint16_t short_idx = 0;
+        EXPECT_THAT(
+            setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &short_idx, sizeof(short_idx)),
+            SyscallFailsWithErrno(EINVAL));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, nullptr, 4),
+                    SyscallFailsWithErrno(EFAULT));
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, nullptr, sizeof(int)),
+                    SyscallFailsWithErrno(EFAULT));
+
+        // Binding a fresh unbound socket via SO_BINDTOIFINDEX also succeeds without CAP_NET_RAW,
+        // and subsequently requires CAP_NET_RAW to rebind or clear.
+        fbl::unique_fd sock_by_index(socket(domain, type, 0));
+        ASSERT_TRUE(sock_by_index.is_valid()) << strerror(errno);
+        ASSERT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index,
+                               sizeof(lo_index)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index,
+                               sizeof(lo_index)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex,
+                               sizeof(kZeroIndex)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback,
+                               sizeof(kLoopback)),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(
+            setsockopt(sock_by_index.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, sizeof(kEmpty)),
+            SyscallFailsWithErrno(EPERM));
+      }
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+void StartLoopbackTcpListenerAndConnect(const char* bind_device, bool reuse_addr,
+                                        fbl::unique_fd& listener, fbl::unique_fd& client) {
+  listener.reset(socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(listener.is_valid()) << strerror(errno);
+
+  if (reuse_addr) {
+    int one = 1;
+    ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)),
+                SyscallSucceeds());
   }
-  if (!test_helper::IsStarnix()) {
-    GTEST_SKIP() << "This test verifies behavior specific to Starnix";
+
+  if (bind_device != nullptr) {
+    ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, bind_device,
+                           static_cast<socklen_t>(strlen(bind_device) + 1)),
+                SyscallSucceeds());
   }
 
-  test_helper::UnsetCapabilityEffective(CAP_NET_RAW);
+  sockaddr_in addr = {
+      .sin_family = AF_INET,
+      .sin_port = 0,
+      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+  };
+  ASSERT_THAT(bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_THAT(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
 
-  fbl::unique_fd sock;
-  ASSERT_TRUE(sock = fbl::unique_fd(socket(AF_INET, SOCK_STREAM, 0))) << strerror(errno);
+  client.reset(socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(client.is_valid()) << strerror(errno);
+  ASSERT_THAT(HANDLE_EINTR(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), addr_len)),
+              SyscallSucceeds());
 
-  char iface[] = "lo";
-  EXPECT_EQ(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, iface, sizeof(iface)), -1);
-  EXPECT_EQ(errno, EPERM);
+  pollfd pfd = {.fd = listener.get(), .events = POLLIN, .revents = 0};
+  ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 5000)), SyscallSucceedsWithValue(1));
+  ASSERT_NE(static_cast<unsigned int>(pfd.revents) & static_cast<unsigned int>(POLLIN), 0u);
+}
 
-  test_helper::SetCapabilityEffective(CAP_NET_RAW);
+void CreateAcceptedLoopbackTcpSocket(const char* bind_device, fbl::unique_fd& listener,
+                                     fbl::unique_fd& client, fbl::unique_fd& accepted) {
+  ASSERT_NO_FATAL_FAILURE(
+      StartLoopbackTcpListenerAndConnect(bind_device, /*reuse_addr=*/false, listener, client));
+  accepted.reset(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+  ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+}
+
+TEST(InetSocket, BindToDeviceLengthCappedAtIfnamsiz) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+
+    // Non-NUL-terminated buffer of length >= IFNAMSIZ (e.g. a struct ifreq without a NUL byte in
+    // the first IFNAMSIZ bytes) must be truncated to IFNAMSIZ - 1 and fail with ENODEV rather
+    // than EINVAL.
+    char non_nul[IFNAMSIZ + 4];
+    memset(non_nul, 'a', sizeof(non_nul));
+    for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+      SCOPED_TRACE(type);
+      fbl::unique_fd sock(socket(AF_INET, type, 0));
+      ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+      EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, non_nul, IFNAMSIZ),
+                  SyscallFailsWithErrno(ENODEV));
+      EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, non_nul, sizeof(non_nul)),
+                  SyscallFailsWithErrno(ENODEV));
+    }
+
+    // optlen > IFNAMSIZ with "lo\0" placed exactly IFNAMSIZ - 1 readable bytes before a PROT_NONE
+    // guard page must clamp the read to IFNAMSIZ - 1 and succeed without EFAULT.
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto mapping_res = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+    ASSERT_TRUE(mapping_res.is_ok()) << strerror(mapping_res.error_value());
+    test_helper::ScopedMMap mapping = std::move(mapping_res.value());
+    ASSERT_THAT(mprotect(static_cast<char*>(mapping.mapping()) + page_size, page_size, PROT_NONE),
+                SyscallSucceeds());
+
+    char* near_end = static_cast<char*>(mapping.mapping()) + page_size - (IFNAMSIZ - 1);
+    memset(near_end, 0, IFNAMSIZ - 1);
+    memcpy(near_end, "lo", 3);
+
+    for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+      SCOPED_TRACE(type);
+      fbl::unique_fd sock(socket(AF_INET, type, 0));
+      ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+      ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, near_end, IFNAMSIZ + 16),
+                  SyscallSucceeds());
+      EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                  SyscallFailsWithErrno(EPERM));
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(InetSocket, BindToDeviceAcceptedSocketInheritsBinding) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+
+    constexpr char kLoopback[] = "lo";
+    fbl::unique_fd listener;
+    fbl::unique_fd client;
+    fbl::unique_fd accepted;
+    ASSERT_NO_FATAL_FAILURE(CreateAcceptedLoopbackTcpSocket(kLoopback, listener, client, accepted));
+
+    // Accepted sockets inherit the listener's device binding, so modifying or clearing it requires
+    // CAP_NET_RAW.
+    const int kZeroIndex = 0;
+    EXPECT_THAT(setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(
+        setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+        SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(
+        setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+        SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(InetSocket, BindToDeviceQueuedAcceptPreservesSynTimeBinding) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+
+  constexpr char kLoopback[] = "lo";
+
+  // 1. Listener bound to "lo", connection queued, then listener cleared before accept(): accepted
+  //    socket remains bound to "lo", so an unprivileged caller cannot clear or rebind it.
+  //    Enable SO_REUSEADDR so Netstack3 permits updating the listener's bound device while a
+  //    queued connection shares the same (addr, port).
+  {
+    fbl::unique_fd listener;
+    fbl::unique_fd client;
+    ASSERT_NO_FATAL_FAILURE(
+        StartLoopbackTcpListenerAndConnect(kLoopback, /*reuse_addr=*/true, listener, client));
+    ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+
+    fbl::unique_fd accepted(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+    ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([fd = accepted.get(), kLoopback] {
+      test_helper::DropAllCapabilities();
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  // 2. Listener unbound, connection queued, then listener bound to "lo" before accept(): accepted
+  //    socket remains unbound, so an unprivileged caller can bind it once.
+  {
+    fbl::unique_fd listener;
+    fbl::unique_fd client;
+    ASSERT_NO_FATAL_FAILURE(
+        StartLoopbackTcpListenerAndConnect(nullptr, /*reuse_addr=*/true, listener, client));
+    ASSERT_THAT(
+        setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+        SyscallSucceeds());
+
+    fbl::unique_fd accepted(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+    ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([fd = accepted.get(), kLoopback] {
+      test_helper::DropAllCapabilities();
+      ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallSucceeds());
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+TEST(InetSocket, BindToDeviceWithCapNetRawCanRebindAndClear) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+
+  const int lo_index = static_cast<int>(if_nametoindex("lo"));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  constexpr char kLoopback[] = "lo";
+  constexpr char kMissing[] = "no_such_dev";
+  const int kZeroIndex = 0;
+
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    SCOPED_TRACE(type);
+
+    fbl::unique_fd sock(socket(AF_INET, type, 0));
+    ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+    // Bind, rebind, and fail to rebind to a missing device with CAP_NET_RAW.
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                SyscallSucceeds());
+    EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                SyscallSucceeds());
+    EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+                SyscallSucceeds());
+    EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kMissing, sizeof(kMissing)),
+                SyscallFailsWithErrno(ENODEV));
+
+    // After a failed privileged bind, the socket remains bound so an unprivileged child still gets
+    // EPERM when attempting to clear it.
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get()] {
+        test_helper::DropAllCapabilities();
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+
+    // Clear via SO_BINDTODEVICE with CAP_NET_RAW; an unprivileged child can now bind it again.
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get(), kLoopback] {
+        test_helper::DropAllCapabilities();
+        ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+
+    // Clear via SO_BINDTOIFINDEX(0) with CAP_NET_RAW; an unprivileged child can bind by index.
+    ASSERT_THAT(
+        setsockopt(sock.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &kZeroIndex, sizeof(kZeroIndex)),
+        SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get(), lo_index] {
+        test_helper::DropAllCapabilities();
+        ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+  }
+
+  // With CAP_NET_RAW, clearing an inherited device binding on an accepted TCP socket succeeds and
+  // allows a subsequent unprivileged bind.
+  fbl::unique_fd listener;
+  fbl::unique_fd client;
+  fbl::unique_fd accepted;
+  ASSERT_NO_FATAL_FAILURE(CreateAcceptedLoopbackTcpSocket(kLoopback, listener, client, accepted));
+
+  ASSERT_THAT(setsockopt(accepted.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+  {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([fd = accepted.get(), kLoopback] {
+      test_helper::DropAllCapabilities();
+      ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallSucceeds());
+      EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+TEST(InetSocket, BindToDeviceConcurrentUnprivilegedBind) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+
+    constexpr char kLoopback[] = "lo";
+    for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+      SCOPED_TRACE(type);
+      for (int iter = 0; iter < 20; ++iter) {
+        fbl::unique_fd sock(socket(AF_INET, type, 0));
+        ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        int res[2] = {-1, -1};
+        int err[2] = {0, 0};
+
+        auto worker = [&](int idx) {
+          ready.fetch_add(1, std::memory_order_acq_rel);
+          while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+          }
+          res[idx] =
+              setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback));
+          err[idx] = res[idx] == 0 ? 0 : errno;
+        };
+
+        std::thread t0(worker, 0);
+        std::thread t1(worker, 1);
+        auto cleanup_threads = fit::defer([&] {
+          start.store(true, std::memory_order_release);
+          if (t0.joinable()) {
+            t0.join();
+          }
+          if (t1.joinable()) {
+            t1.join();
+          }
+        });
+        while (ready.load(std::memory_order_acquire) < 2) {
+          std::this_thread::yield();
+        }
+        cleanup_threads.call();
+
+        int successes = (res[0] == 0 ? 1 : 0) + (res[1] == 0 ? 1 : 0);
+        int eperms = ((res[0] == -1 && err[0] == EPERM) ? 1 : 0) +
+                     ((res[1] == -1 && err[1] == EPERM) ? 1 : 0);
+        EXPECT_EQ(successes, 1) << "res=[" << res[0] << "," << res[1] << "] err=[" << err[0] << ","
+                                << err[1] << "]";
+        EXPECT_EQ(eperms, 1) << "res=[" << res[0] << "," << res[1] << "] err=[" << err[0] << ","
+                             << err[1] << "]";
+        EXPECT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      }
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST(InetSocket, BindToDeviceConcurrentPrivilegedAndUnprivileged) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+
+  constexpr char kLoopback[] = "lo";
+  for (int type : {SOCK_DGRAM, SOCK_STREAM}) {
+    SCOPED_TRACE(type);
+    fbl::unique_fd sock(socket(AF_INET, type, 0));
+    ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+
+    test_helper::Rendezvous unpriv_ready = test_helper::MakeRendezvous();
+    std::atomic<bool> stop{false};
+    std::atomic<int> unexpected_errno{0};
+
+    std::thread unpriv_thread([fd = sock.get(), kLoopback, poker = std::move(unpriv_ready.poker),
+                               &stop, &unexpected_errno] mutable {
+      test_helper::DropAllCapabilities();
+      poker.poke();
+      int i = 0;
+      while (!stop.load(std::memory_order_acquire)) {
+        int rc = (i++ % 2 == 0)
+                     ? setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0)
+                     : setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback));
+        if (rc != 0 && errno != EPERM) {
+          unexpected_errno.store(errno, std::memory_order_release);
+          break;
+        }
+      }
+    });
+    auto cleanup_unpriv = fit::defer([&] {
+      stop.store(true, std::memory_order_release);
+      if (unpriv_thread.joinable()) {
+        unpriv_thread.join();
+      }
+    });
+
+    unpriv_ready.holder.hold();
+    for (int i = 0; i < 50; ++i) {
+      ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                  SyscallSucceeds());
+      ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+    }
+    cleanup_unpriv.call();
+    ASSERT_EQ(unexpected_errno.load(std::memory_order_acquire), 0);
+
+    // Verify tracked state remains consistent with the socket after concurrent bind/clear traffic.
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get()] {
+        test_helper::DropAllCapabilities();
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+
+    ASSERT_THAT(setsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, "", 0), SyscallSucceeds());
+    {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([fd = sock.get(), kLoopback] {
+        test_helper::DropAllCapabilities();
+        ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+                    SyscallSucceeds());
+        EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 0),
+                    SyscallFailsWithErrno(EPERM));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    }
+  }
 }
 
 class ReusePortSharingTest : public testing::Test {
@@ -3773,6 +4525,128 @@ TEST_F(ReusePortSharingTest, ReusePortSharing) {
 
   // Restore original uid.
   EXPECT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+}
+
+TEST(InetSocket, UdpLocalBroadcast) {
+  auto set_int_sockopt = [](int fd, int level, int optname, int val) {
+    ASSERT_THAT(setsockopt(fd, level, optname, &val, sizeof(val)), SyscallSucceeds());
+  };
+  auto set_recv_timeout = [](int fd) {
+    timeval tv = {.tv_sec = 5, .tv_usec = 0};
+    ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)), SyscallSucceeds());
+  };
+
+  // Bind two UDP sockets to 0.0.0.0:<port> with SO_REUSEADDR and SO_BROADCAST.
+  fbl::unique_fd receiver1(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(receiver1.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver1.get(), SOL_SOCKET, SO_REUSEADDR, 1));
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver1.get(), SOL_SOCKET, SO_BROADCAST, 1));
+  ASSERT_NO_FATAL_FAILURE(set_recv_timeout(receiver1.get()));
+
+  sockaddr_in bind_addr = {
+      .sin_family = AF_INET,
+      .sin_port = 0,
+      .sin_addr = {.s_addr = htonl(INADDR_ANY)},
+  };
+  ASSERT_THAT(
+      bind(receiver1.get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
+      SyscallSucceeds());
+  socklen_t bind_addr_len = sizeof(bind_addr);
+  ASSERT_THAT(getsockname(receiver1.get(), reinterpret_cast<sockaddr*>(&bind_addr), &bind_addr_len),
+              SyscallSucceeds());
+  ASSERT_EQ(bind_addr_len, sizeof(bind_addr));
+  ASSERT_NE(bind_addr.sin_port, 0);
+
+  fbl::unique_fd receiver2(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(receiver2.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver2.get(), SOL_SOCKET, SO_REUSEADDR, 1));
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(receiver2.get(), SOL_SOCKET, SO_BROADCAST, 1));
+  ASSERT_NO_FATAL_FAILURE(set_recv_timeout(receiver2.get()));
+  ASSERT_THAT(
+      bind(receiver2.get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
+      SyscallSucceeds());
+
+  sockaddr_in bcast_addr = {
+      .sin_family = AF_INET,
+      .sin_port = bind_addr.sin_port,
+  };
+  ASSERT_EQ(inet_pton(AF_INET, "127.255.255.255", &bcast_addr.sin_addr), 1);
+
+  sockaddr_in6 bcast_addr6 = {
+      .sin6_family = AF_INET6,
+      .sin6_port = bind_addr.sin_port,
+  };
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:127.255.255.255", &bcast_addr6.sin6_addr), 1);
+
+  auto expect_received_by_both = [&](std::string_view expected_payload) {
+    for (int fd : {receiver1.get(), receiver2.get()}) {
+      char buf[64] = {};
+      sockaddr_in src_addr = {};
+      socklen_t src_addr_len = sizeof(src_addr);
+      ssize_t n =
+          recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&src_addr), &src_addr_len);
+      ASSERT_EQ(n, static_cast<ssize_t>(expected_payload.size())) << strerror(errno);
+      EXPECT_EQ(std::string_view(buf, static_cast<size_t>(n)), expected_payload);
+      EXPECT_EQ(src_addr_len, sizeof(src_addr));
+      EXPECT_EQ(src_addr.sin_family, AF_INET);
+      EXPECT_EQ(src_addr.sin_addr.s_addr, htonl(INADDR_LOOPBACK));
+    }
+  };
+
+  fbl::unique_fd sender(socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_TRUE(sender.is_valid()) << strerror(errno);
+
+  // Sending or connecting to the loopback subnet broadcast address without
+  // SO_BROADCAST must fail with EACCES.
+  constexpr std::string_view kSendtoPayload = "local-broadcast-sendto";
+  EXPECT_THAT(sendto(sender.get(), kSendtoPayload.data(), kSendtoPayload.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(
+      connect(sender.get(), reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+      SyscallFailsWithErrno(EACCES));
+
+  // Enable SO_BROADCAST and verify both receivers get datagrams sent via
+  // unconnected sendto() as well as connect() + send().
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(sender.get(), SOL_SOCKET, SO_BROADCAST, 1));
+
+  ASSERT_THAT(sendto(sender.get(), kSendtoPayload.data(), kSendtoPayload.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kSendtoPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kSendtoPayload));
+
+  ASSERT_THAT(
+      connect(sender.get(), reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+      SyscallSucceeds());
+  constexpr std::string_view kConnectPayload = "local-broadcast-connect";
+  ASSERT_THAT(send(sender.get(), kConnectPayload.data(), kConnectPayload.size(), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kConnectPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kConnectPayload));
+
+  // Self-broadcast from one of the 0.0.0.0:<port> receivers must be delivered
+  // to both itself and the peer socket.
+  constexpr std::string_view kSelfPayload = "local-broadcast-self";
+  ASSERT_THAT(sendto(receiver1.get(), kSelfPayload.data(), kSelfPayload.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&bcast_addr), sizeof(bcast_addr)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kSelfPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kSelfPayload));
+
+  // Dual-stack IPv6 sockets also enforce SO_BROADCAST on connect() to an
+  // IPv4-mapped broadcast address and deliver to both IPv4 receivers once enabled.
+  fbl::unique_fd sender6(socket(AF_INET6, SOCK_DGRAM, 0));
+  ASSERT_TRUE(sender6.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(sender6.get(), IPPROTO_IPV6, IPV6_V6ONLY, 0));
+  EXPECT_THAT(
+      connect(sender6.get(), reinterpret_cast<const sockaddr*>(&bcast_addr6), sizeof(bcast_addr6)),
+      SyscallFailsWithErrno(EACCES));
+  ASSERT_NO_FATAL_FAILURE(set_int_sockopt(sender6.get(), SOL_SOCKET, SO_BROADCAST, 1));
+  ASSERT_THAT(
+      connect(sender6.get(), reinterpret_cast<const sockaddr*>(&bcast_addr6), sizeof(bcast_addr6)),
+      SyscallSucceeds());
+  constexpr std::string_view kDualStackPayload = "local-broadcast-v6ds";
+  ASSERT_THAT(send(sender6.get(), kDualStackPayload.data(), kDualStackPayload.size(), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kDualStackPayload.size())));
+  ASSERT_NO_FATAL_FAILURE(expect_received_by_both(kDualStackPayload));
 }
 
 TEST(Socket, GetSockOptZeroSize) {
@@ -3871,6 +4745,101 @@ TEST(GetsockoptTruncationTest, RcvTimeo) {
   struct timeval tv = {.tv_sec = 42, .tv_usec = 123456};
   ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)), 0) << strerror(errno);
   VerifyGetsockoptTruncation(fd.get(), SOL_SOCKET, SO_RCVTIMEO, sizeof(struct timeval));
+}
+
+void VerifyDefaultPeerCred(int fd) {
+  struct ucred cred = {.pid = 123, .uid = 456, .gid = 789};
+  socklen_t cred_len = sizeof(cred);
+  ASSERT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len), SyscallSucceeds());
+  EXPECT_EQ(cred_len, sizeof(cred));
+  EXPECT_EQ(cred.pid, 0);
+  EXPECT_EQ(cred.uid, std::numeric_limits<uid_t>::max());
+  EXPECT_EQ(cred.gid, std::numeric_limits<gid_t>::max());
+
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyGetsockoptTruncation(fd, SOL_SOCKET, SO_PEERCRED, sizeof(struct ucred)));
+
+  socklen_t neg_len = static_cast<socklen_t>(-1);
+  EXPECT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &neg_len),
+              SyscallFailsWithErrno(EINVAL));
+
+  socklen_t zero_len = 0;
+  EXPECT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, nullptr, &zero_len), SyscallSucceeds());
+  EXPECT_EQ(zero_len, 0u);
+
+  socklen_t null_len = sizeof(cred);
+  EXPECT_THAT(getsockopt(fd, SOL_SOCKET, SO_PEERCRED, nullptr, &null_len),
+              SyscallFailsWithErrno(EFAULT));
+
+  EXPECT_THAT(setsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, sizeof(cred)),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+}
+
+TEST(InetSocket, GetPeerCred) {
+  for (int domain : {AF_INET, AF_INET6}) {
+    struct sockaddr_storage loopback = {};
+    socklen_t loopback_len = 0;
+    if (domain == AF_INET) {
+      auto* addr = reinterpret_cast<struct sockaddr_in*>(&loopback);
+      addr->sin_family = AF_INET;
+      addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      loopback_len = sizeof(*addr);
+    } else {
+      auto* addr = reinterpret_cast<struct sockaddr_in6*>(&loopback);
+      addr->sin6_family = AF_INET6;
+      addr->sin6_addr = in6addr_loopback;
+      loopback_len = sizeof(*addr);
+    }
+
+    for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+      SCOPED_TRACE(testing::Message()
+                   << "domain=" << (domain == AF_INET ? "AF_INET" : "AF_INET6")
+                   << " type=" << (type == SOCK_STREAM ? "SOCK_STREAM" : "SOCK_DGRAM"));
+
+      // Unconnected socket.
+      fbl::unique_fd server(socket(domain, type, 0));
+      ASSERT_TRUE(server.is_valid()) << strerror(errno);
+      ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(server.get()));
+
+      // Bound and connected loopback pair (plus accepted peer for TCP).
+      struct sockaddr_storage addr = loopback;
+      socklen_t addr_len = loopback_len;
+      ASSERT_THAT(bind(server.get(), reinterpret_cast<const struct sockaddr*>(&addr), addr_len),
+                  SyscallSucceeds());
+      ASSERT_THAT(getsockname(server.get(), reinterpret_cast<struct sockaddr*>(&addr), &addr_len),
+                  SyscallSucceeds());
+      if (type == SOCK_STREAM) {
+        ASSERT_THAT(listen(server.get(), 1), SyscallSucceeds());
+      }
+
+      fbl::unique_fd client(socket(domain, type, 0));
+      ASSERT_TRUE(client.is_valid()) << strerror(errno);
+      ASSERT_THAT(connect(client.get(), reinterpret_cast<const struct sockaddr*>(&addr), addr_len),
+                  SyscallSucceeds());
+
+      ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(server.get()));
+      ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(client.get()));
+
+      if (type == SOCK_STREAM) {
+        fbl::unique_fd accepted(accept(server.get(), nullptr, nullptr));
+        ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+        ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(accepted.get()));
+      }
+    }
+  }
+}
+
+TEST(PacketSocket, GetPeerCred) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_NET_RAW}));
+  fbl::unique_fd packet(socket(AF_PACKET, SOCK_RAW, 0));
+  ASSERT_TRUE(packet.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(packet.get()));
+}
+
+TEST(NetlinkSocket, GetPeerCred) {
+  fbl::unique_fd netlink(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE));
+  ASSERT_TRUE(netlink.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(VerifyDefaultPeerCred(netlink.get()));
 }
 
 class ScmCredentialsTest : public testing::Test {
@@ -4433,6 +5402,550 @@ TEST(SocketTest, UdpPayloadTooLargeRejectsBeforeFault) {
 
     CheckDatagramPayloadTooLarge(c.domain, IPPROTO_UDP, c.addr, c.addr_len, fault_buf,
                                  c.max_payload + 1);
+  }
+}
+
+void BindLoopback(int domain, int type, fbl::unique_fd& fd, sockaddr_storage& bound_addr,
+                  socklen_t& bound_len) {
+  fd.reset(socket(domain, type, 0));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  sockaddr_storage bind_addr = {};
+  socklen_t bind_len = 0;
+  if (domain == AF_INET) {
+    auto* in = reinterpret_cast<sockaddr_in*>(&bind_addr);
+    in->sin_family = AF_INET;
+    in->sin_port = 0;
+    in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_len = sizeof(*in);
+  } else {
+    auto* in6 = reinterpret_cast<sockaddr_in6*>(&bind_addr);
+    in6->sin6_family = AF_INET6;
+    in6->sin6_port = 0;
+    in6->sin6_addr = IN6ADDR_LOOPBACK_INIT;
+    bind_len = sizeof(*in6);
+  }
+
+  ASSERT_THAT(bind(fd.get(), reinterpret_cast<sockaddr*>(&bind_addr), bind_len), SyscallSucceeds());
+  bound_len = sizeof(bound_addr);
+  ASSERT_THAT(getsockname(fd.get(), reinterpret_cast<sockaddr*>(&bound_addr), &bound_len),
+              SyscallSucceeds());
+}
+
+void CreateUdpLoopbackPair(int domain, bool connect_receiver, fbl::unique_fd& sender,
+                           fbl::unique_fd& receiver) {
+  sockaddr_storage receiver_addr = {};
+  socklen_t receiver_len = 0;
+  ASSERT_NO_FATAL_FAILURE(BindLoopback(domain, SOCK_DGRAM, receiver, receiver_addr, receiver_len));
+
+  sockaddr_storage sender_addr = {};
+  socklen_t sender_len = 0;
+  ASSERT_NO_FATAL_FAILURE(BindLoopback(domain, SOCK_DGRAM, sender, sender_addr, sender_len));
+
+  ASSERT_THAT(connect(sender.get(), reinterpret_cast<sockaddr*>(&receiver_addr), receiver_len),
+              SyscallSucceeds());
+  if (connect_receiver) {
+    ASSERT_THAT(connect(receiver.get(), reinterpret_cast<sockaddr*>(&sender_addr), sender_len),
+                SyscallSucceeds());
+  }
+}
+
+void CreateTcpLoopbackPair(int domain, fbl::unique_fd& sender, fbl::unique_fd& receiver) {
+  fbl::unique_fd listener;
+  sockaddr_storage listen_addr = {};
+  socklen_t listen_len = 0;
+  ASSERT_NO_FATAL_FAILURE(BindLoopback(domain, SOCK_STREAM, listener, listen_addr, listen_len));
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+
+  sender.reset(socket(domain, SOCK_STREAM, 0));
+  ASSERT_TRUE(sender.is_valid()) << strerror(errno);
+  ASSERT_THAT(
+      HANDLE_EINTR(connect(sender.get(), reinterpret_cast<sockaddr*>(&listen_addr), listen_len)),
+      SyscallSucceeds());
+
+  receiver.reset(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+  ASSERT_TRUE(receiver.is_valid()) << strerror(errno);
+
+  int one = 1;
+  ASSERT_THAT(setsockopt(sender.get(), SOL_TCP, TCP_NODELAY, &one, sizeof(one)), SyscallSucceeds());
+}
+
+void SendAll(int fd, std::string_view data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    ssize_t n = HANDLE_EINTR(send(fd, data.data() + sent, data.size() - sent, 0));
+    ASSERT_THAT(n, SyscallSucceeds());
+    ASSERT_GT(n, 0);
+    sent += static_cast<size_t>(n);
+  }
+}
+
+void WaitForReadableBytes(int fd, int expected) {
+  constexpr int kMaxAttempts = 5000;
+  for (int i = 0; i < kMaxAttempts; ++i) {
+    pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 1000)), SyscallSucceedsWithValue(1));
+    int queued = 0;
+    ASSERT_THAT(ioctl(fd, FIONREAD, &queued), SyscallSucceeds());
+    if (queued >= expected) {
+      return;
+    }
+    ASSERT_THAT(HANDLE_EINTR(poll(nullptr, 0, 1)), SyscallSucceeds());
+  }
+  FAIL() << "Timed out waiting for " << expected << " readable bytes on TCP socket";
+}
+
+TEST(SocketTest, UdpRecvmsgTruncation) {
+  constexpr std::string_view kPayload = "0123456789";
+
+  for (int domain : {AF_INET, AF_INET6}) {
+    SCOPED_TRACE(domain);
+    fbl::unique_fd sender;
+    fbl::unique_fd receiver;
+    ASSERT_NO_FATAL_FAILURE(
+        CreateUdpLoopbackPair(domain, /*connect_receiver=*/false, sender, receiver));
+
+    // 1. Truncated recvmsg without MSG_TRUNC input flag sets MSG_TRUNC in msg_flags and returns
+    //    the truncated byte count.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kPayload.data(), kPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+    {
+      char buf[4] = {};
+      iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, 0)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(buf))));
+      EXPECT_EQ(std::string_view(buf, sizeof(buf)), kPayload.substr(0, sizeof(buf)));
+      EXPECT_EQ(msg.msg_flags, MSG_TRUNC);
+
+      // The remainder of the truncated datagram must have been discarded.
+      char drain = 0;
+      EXPECT_THAT(recv(receiver.get(), &drain, sizeof(drain), MSG_DONTWAIT),
+                  SyscallFailsWithErrno(EAGAIN));
+    }
+
+    // 2. Truncated recvmsg with MSG_TRUNC input flag sets MSG_TRUNC in msg_flags and returns the
+    //    full original datagram length.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kPayload.data(), kPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+    {
+      char buf[4] = {};
+      iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+      EXPECT_EQ(std::string_view(buf, sizeof(buf)), kPayload.substr(0, sizeof(buf)));
+      EXPECT_EQ(msg.msg_flags, MSG_TRUNC);
+    }
+
+    // 3. MSG_PEEK (with and without MSG_TRUNC) reports truncation without consuming the datagram.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kPayload.data(), kPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+    {
+      char small_buf[4] = {};
+      iovec small_iov = {.iov_base = small_buf, .iov_len = sizeof(small_buf)};
+      msghdr msg = {};
+      msg.msg_iov = &small_iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_PEEK)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(small_buf))));
+      EXPECT_EQ(std::string_view(small_buf, sizeof(small_buf)),
+                kPayload.substr(0, sizeof(small_buf)));
+      EXPECT_EQ(msg.msg_flags, MSG_TRUNC);
+
+      memset(small_buf, 0, sizeof(small_buf));
+      msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_PEEK | MSG_TRUNC)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+      EXPECT_EQ(std::string_view(small_buf, sizeof(small_buf)),
+                kPayload.substr(0, sizeof(small_buf)));
+      EXPECT_EQ(msg.msg_flags, MSG_TRUNC);
+
+      // 4. Exact-size buffer reads the peeked datagram without setting MSG_TRUNC.
+      char exact_buf[10] = {};
+      static_assert(sizeof(exact_buf) == kPayload.size());
+      iovec exact_iov = {.iov_base = exact_buf, .iov_len = sizeof(exact_buf)};
+      msg.msg_iov = &exact_iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, 0)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+      EXPECT_EQ(std::string_view(exact_buf, sizeof(exact_buf)), kPayload);
+      EXPECT_EQ(msg.msg_flags, 0);
+    }
+
+    // 5. Zero-byte user buffer on a non-empty datagram sets MSG_TRUNC.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kPayload.data(), kPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+    {
+      char scratch = 0;
+      iovec zero_iov = {.iov_base = &scratch, .iov_len = 0};
+      msghdr msg = {};
+      msg.msg_iov = &zero_iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_PEEK)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(msg.msg_flags, MSG_TRUNC);
+
+      msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_PEEK | MSG_TRUNC)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+      EXPECT_EQ(msg.msg_flags, MSG_TRUNC);
+
+      // Empty msg_iov (msg_iovlen == 0) must also set MSG_TRUNC and consume the datagram.
+      msghdr empty_msg = {};
+      empty_msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &empty_msg, 0)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(empty_msg.msg_flags, MSG_TRUNC);
+
+      char drain = 0;
+      EXPECT_THAT(recv(receiver.get(), &drain, sizeof(drain), MSG_DONTWAIT),
+                  SyscallFailsWithErrno(EAGAIN));
+    }
+
+    // 6. Exact-size buffer with MSG_TRUNC input flag does not set MSG_TRUNC in msg_flags.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kPayload.data(), kPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+    {
+      char exact_buf[10] = {};
+      iovec exact_iov = {.iov_base = exact_buf, .iov_len = sizeof(exact_buf)};
+      msghdr msg = {};
+      msg.msg_iov = &exact_iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+      EXPECT_EQ(std::string_view(exact_buf, sizeof(exact_buf)), kPayload);
+      EXPECT_EQ(msg.msg_flags, 0);
+    }
+
+    // 7. Zero-byte datagram does not set MSG_TRUNC (with non-empty or zero-byte buffers).
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), "", 0, 0)), SyscallSucceedsWithValue(0));
+    {
+      char buf[4] = {};
+      iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, 0)), SyscallSucceedsWithValue(0));
+      EXPECT_EQ(msg.msg_flags, 0);
+    }
+
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), "", 0, 0)), SyscallSucceedsWithValue(0));
+    {
+      msghdr empty_msg = {};
+      empty_msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &empty_msg, 0)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(empty_msg.msg_flags, 0);
+    }
+  }
+}
+
+TEST(SocketTest, UdpRecvmmsgTruncation) {
+  constexpr std::string_view kLongPayload = "0123456789";
+  constexpr std::string_view kExactPayload = "abcd";
+  constexpr std::string_view kShortPayload = "xy";
+
+  for (int domain : {AF_INET, AF_INET6}) {
+    SCOPED_TRACE(domain);
+    fbl::unique_fd sender;
+    fbl::unique_fd receiver;
+    ASSERT_NO_FATAL_FAILURE(
+        CreateUdpLoopbackPair(domain, /*connect_receiver=*/false, sender, receiver));
+
+    // 1. recvmmsg without MSG_TRUNC input flag sets MSG_TRUNC only on truncated messages and
+    //    records truncated msg_len.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kLongPayload.data(), kLongPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kLongPayload.size())));
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kExactPayload.data(), kExactPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kExactPayload.size())));
+
+    char buf0[4] = {};
+    char buf1[4] = {};
+    iovec iov0 = {.iov_base = buf0, .iov_len = sizeof(buf0)};
+    iovec iov1 = {.iov_base = buf1, .iov_len = sizeof(buf1)};
+    mmsghdr msgs[2] = {};
+    msgs[0].msg_hdr.msg_iov = &iov0;
+    msgs[0].msg_hdr.msg_iovlen = 1;
+    msgs[0].msg_hdr.msg_flags = -1;
+    msgs[1].msg_hdr.msg_iov = &iov1;
+    msgs[1].msg_hdr.msg_iovlen = 1;
+    msgs[1].msg_hdr.msg_flags = -1;
+
+    ASSERT_THAT(HANDLE_EINTR(recvmmsg(receiver.get(), msgs, 2, 0, nullptr)),
+                SyscallSucceedsWithValue(2));
+    EXPECT_EQ(msgs[0].msg_len, sizeof(buf0));
+    EXPECT_EQ(std::string_view(buf0, sizeof(buf0)), kLongPayload.substr(0, sizeof(buf0)));
+    EXPECT_EQ(msgs[0].msg_hdr.msg_flags, MSG_TRUNC);
+    EXPECT_EQ(msgs[1].msg_len, kExactPayload.size());
+    EXPECT_EQ(std::string_view(buf1, kExactPayload.size()), kExactPayload);
+    EXPECT_EQ(msgs[1].msg_hdr.msg_flags, 0);
+
+    // 2. recvmmsg with MSG_TRUNC input flag records full original msg_len for truncated messages.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kLongPayload.data(), kLongPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kLongPayload.size())));
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kShortPayload.data(), kShortPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kShortPayload.size())));
+
+    memset(buf0, 0, sizeof(buf0));
+    memset(buf1, 0, sizeof(buf1));
+    msgs[0].msg_hdr.msg_flags = -1;
+    msgs[0].msg_len = 0;
+    msgs[1].msg_hdr.msg_flags = -1;
+    msgs[1].msg_len = 0;
+
+    ASSERT_THAT(HANDLE_EINTR(recvmmsg(receiver.get(), msgs, 2, MSG_TRUNC, nullptr)),
+                SyscallSucceedsWithValue(2));
+    EXPECT_EQ(msgs[0].msg_len, kLongPayload.size());
+    EXPECT_EQ(std::string_view(buf0, sizeof(buf0)), kLongPayload.substr(0, sizeof(buf0)));
+    EXPECT_EQ(msgs[0].msg_hdr.msg_flags, MSG_TRUNC);
+    EXPECT_EQ(msgs[1].msg_len, kShortPayload.size());
+    EXPECT_EQ(std::string_view(buf1, kShortPayload.size()), kShortPayload);
+    EXPECT_EQ(msgs[1].msg_hdr.msg_flags, 0);
+  }
+}
+
+TEST(SocketTest, UdpConnectedReadTruncation) {
+  constexpr std::string_view kLongPayload = "0123456789";
+  constexpr std::string_view kNextPayload = "wxyz";
+
+  for (int domain : {AF_INET, AF_INET6}) {
+    SCOPED_TRACE(domain);
+    fbl::unique_fd sender;
+    fbl::unique_fd receiver;
+    ASSERT_NO_FATAL_FAILURE(
+        CreateUdpLoopbackPair(domain, /*connect_receiver=*/true, sender, receiver));
+
+    // Connected UDP read() with an undersized buffer must return the truncated byte count
+    // (not the full datagram length) and discard the unread tail of the datagram.
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kLongPayload.data(), kLongPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kLongPayload.size())));
+    char small_buf[4] = {};
+    ASSERT_THAT(HANDLE_EINTR(read(receiver.get(), small_buf, sizeof(small_buf))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(small_buf))));
+    EXPECT_EQ(std::string_view(small_buf, sizeof(small_buf)),
+              kLongPayload.substr(0, sizeof(small_buf)));
+
+    ASSERT_THAT(HANDLE_EINTR(send(sender.get(), kNextPayload.data(), kNextPayload.size(), 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kNextPayload.size())));
+    char next_buf[16] = {};
+    ASSERT_THAT(HANDLE_EINTR(read(receiver.get(), next_buf, sizeof(next_buf))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kNextPayload.size())));
+    EXPECT_EQ(std::string_view(next_buf, kNextPayload.size()), kNextPayload);
+  }
+}
+
+TEST(SocketTest, TcpMsgTrunc) {
+  constexpr std::string_view kPayload = "0123456789";
+
+  for (int domain : {AF_INET, AF_INET6}) {
+    SCOPED_TRACE(domain);
+    fbl::unique_fd sender;
+    fbl::unique_fd receiver;
+    ASSERT_NO_FATAL_FAILURE(CreateTcpLoopbackPair(domain, sender, receiver));
+
+    // 1. Short recvmsg(..., 0) and read() with undersized buffers return only the bytes read,
+    //    do not set MSG_TRUNC, and preserve remaining bytes in the stream.
+    ASSERT_NO_FATAL_FAILURE(SendAll(sender.get(), kPayload));
+    ASSERT_NO_FATAL_FAILURE(
+        WaitForReadableBytes(receiver.get(), static_cast<int>(kPayload.size())));
+    {
+      char buf[4] = {};
+      iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, 0)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(buf))));
+      EXPECT_EQ(std::string_view(buf, sizeof(buf)), "0123");
+      EXPECT_EQ(msg.msg_flags, 0);
+
+      char read_buf[3] = {};
+      ASSERT_THAT(HANDLE_EINTR(read(receiver.get(), read_buf, sizeof(read_buf))),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(read_buf))));
+      EXPECT_EQ(std::string_view(read_buf, sizeof(read_buf)), "456");
+
+      char rest_buf[16] = {};
+      iovec rest_iov = {.iov_base = rest_buf, .iov_len = sizeof(rest_buf)};
+      msg.msg_iov = &rest_iov;
+      msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, 0)), SyscallSucceedsWithValue(3));
+      EXPECT_EQ(std::string_view(rest_buf, 3), "789");
+      EXPECT_EQ(msg.msg_flags, 0);
+
+      char drain = 0;
+      EXPECT_THAT(recv(receiver.get(), &drain, sizeof(drain), MSG_DONTWAIT),
+                  SyscallFailsWithErrno(EAGAIN));
+    }
+
+    // 2. Input MSG_TRUNC and MSG_TRUNC | MSG_PEEK on TCP with undersized buffers return
+    //    min(buf_len, available) (not full queued length) and leave msg_flags == 0.
+    //    On Linux, MSG_TRUNC on SOCK_STREAM discards bytes without copying into the user buffer;
+    //    zxio currently ignores MSG_TRUNC on stream sockets (https://fxbug.dev/42146893).
+    ASSERT_NO_FATAL_FAILURE(SendAll(sender.get(), kPayload));
+    ASSERT_NO_FATAL_FAILURE(
+        WaitForReadableBytes(receiver.get(), static_cast<int>(kPayload.size())));
+    {
+      // recvmsg with MSG_TRUNC | MSG_PEEK does not consume bytes.
+      char buf[4];
+      memset(buf, 'X', sizeof(buf));
+      iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC | MSG_PEEK)),
+                  SyscallSucceedsWithValue(4));
+      EXPECT_EQ(msg.msg_flags, 0);
+      if (!test_helper::IsStarnix()) {
+        // TODO(https://fxbug.dev/42146893): Assert unchanged buffer on Starnix once zxio supports
+        // MSG_TRUNC discard-without-copy on stream sockets.
+        EXPECT_EQ(std::string_view(buf, sizeof(buf)), "XXXX");
+      }
+
+      char peek_buf[16] = {};
+      ASSERT_THAT(HANDLE_EINTR(recv(receiver.get(), peek_buf, sizeof(peek_buf), MSG_PEEK)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+      EXPECT_EQ(std::string_view(peek_buf, kPayload.size()), kPayload);
+
+      // recvmsg with MSG_TRUNC consumes only buf_len bytes.
+      memset(buf, 'X', sizeof(buf));
+      msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC)),
+                  SyscallSucceedsWithValue(4));
+      EXPECT_EQ(msg.msg_flags, 0);
+      if (!test_helper::IsStarnix()) {
+        EXPECT_EQ(std::string_view(buf, sizeof(buf)), "XXXX");
+      }
+
+      // recvfrom with MSG_TRUNC | MSG_PEEK and MSG_TRUNC (remaining: "456789").
+      char small[2];
+      memset(small, 'X', sizeof(small));
+      ASSERT_THAT(HANDLE_EINTR(recvfrom(receiver.get(), small, sizeof(small), MSG_TRUNC | MSG_PEEK,
+                                        nullptr, nullptr)),
+                  SyscallSucceedsWithValue(2));
+      if (!test_helper::IsStarnix()) {
+        EXPECT_EQ(std::string_view(small, sizeof(small)), "XX");
+      }
+      memset(small, 'X', sizeof(small));
+      ASSERT_THAT(
+          HANDLE_EINTR(recvfrom(receiver.get(), small, sizeof(small), MSG_TRUNC, nullptr, nullptr)),
+          SyscallSucceedsWithValue(2));
+      if (!test_helper::IsStarnix()) {
+        EXPECT_EQ(std::string_view(small, sizeof(small)), "XX");
+      }
+
+      // recv with MSG_TRUNC | MSG_PEEK and MSG_TRUNC (remaining: "6789").
+      memset(small, 'X', sizeof(small));
+      ASSERT_THAT(HANDLE_EINTR(recv(receiver.get(), small, sizeof(small), MSG_TRUNC | MSG_PEEK)),
+                  SyscallSucceedsWithValue(2));
+      if (!test_helper::IsStarnix()) {
+        EXPECT_EQ(std::string_view(small, sizeof(small)), "XX");
+      }
+      memset(small, 'X', sizeof(small));
+      ASSERT_THAT(HANDLE_EINTR(recv(receiver.get(), small, sizeof(small), MSG_TRUNC)),
+                  SyscallSucceedsWithValue(2));
+      if (!test_helper::IsStarnix()) {
+        EXPECT_EQ(std::string_view(small, sizeof(small)), "XX");
+      }
+
+      // Verify remaining bytes are "89".
+      memset(peek_buf, 0, sizeof(peek_buf));
+      ASSERT_THAT(HANDLE_EINTR(recv(receiver.get(), peek_buf, sizeof(peek_buf), MSG_PEEK)),
+                  SyscallSucceedsWithValue(2));
+      EXPECT_EQ(std::string_view(peek_buf, 2), "89");
+    }
+
+    // 3. Empty buffers (iov_len == 0 and msg_iovlen == 0) with MSG_TRUNC return 0, leave
+    //    msg_flags == 0, and do not consume the remaining "89".
+    {
+      char scratch = 'X';
+      iovec zero_iov = {.iov_base = &scratch, .iov_len = 0};
+      msghdr msg = {};
+      msg.msg_iov = &zero_iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(msg.msg_flags, 0);
+
+      msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC | MSG_PEEK)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(msg.msg_flags, 0);
+
+      msghdr empty_msg = {};
+      empty_msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &empty_msg, MSG_TRUNC)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(empty_msg.msg_flags, 0);
+
+      empty_msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &empty_msg, 0)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(empty_msg.msg_flags, 0);
+
+      ASSERT_THAT(HANDLE_EINTR(recv(receiver.get(), &scratch, 0, MSG_TRUNC)),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(scratch, 'X');
+    }
+
+    // 4. Oversized buffers with MSG_TRUNC and MSG_TRUNC | MSG_PEEK return only the available
+    //    bytes (2) and leave msg_flags == 0.
+    {
+      constexpr std::string_view kBigFill = "XXXXXXXXXXXXXXXX";
+      char big[16];
+      static_assert(kBigFill.size() == sizeof(big));
+      memset(big, 'X', sizeof(big));
+      iovec iov = {.iov_base = big, .iov_len = sizeof(big)};
+      msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_flags = -1;
+
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC | MSG_PEEK)),
+                  SyscallSucceedsWithValue(2));
+      EXPECT_EQ(msg.msg_flags, 0);
+      if (!test_helper::IsStarnix()) {
+        EXPECT_EQ(std::string_view(big, sizeof(big)), kBigFill);
+      }
+
+      memset(big, 'X', sizeof(big));
+      msg.msg_flags = -1;
+      ASSERT_THAT(HANDLE_EINTR(recvmsg(receiver.get(), &msg, MSG_TRUNC)),
+                  SyscallSucceedsWithValue(2));
+      EXPECT_EQ(msg.msg_flags, 0);
+      if (!test_helper::IsStarnix()) {
+        EXPECT_EQ(std::string_view(big, sizeof(big)), kBigFill);
+      }
+
+      char drain = 0;
+      EXPECT_THAT(recv(receiver.get(), &drain, sizeof(drain), MSG_DONTWAIT),
+                  SyscallFailsWithErrno(EAGAIN));
+    }
   }
 }
 
@@ -5135,6 +6648,155 @@ TEST(UnixSocket, StreamZeroLengthSendValidatesErrors) {
   sockets[1].reset();
   EXPECT_THAT(SendFdMsgRaw(sockets[0].get(), pipe.WriteSide().get(), nullptr, 0, MSG_NOSIGNAL),
               SyscallFailsWithErrno(EPIPE));
+}
+
+TEST(UnixSocket, DatagramConnectTypeMismatchUsesPeerAddress) {
+  test_helper::ScopedTempDir temp_dir;
+  auto make_path_addr = [](const std::string& path, struct sockaddr_un* addr) -> socklen_t {
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    EXPECT_LT(path.size(), sizeof(addr->sun_path));
+    size_t copy_len = std::min(path.size(), sizeof(addr->sun_path) - 1);
+    memcpy(addr->sun_path, path.data(), copy_len);
+    return static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + copy_len + 1);
+  };
+
+  for (bool listen_server : {false, true}) {
+    SCOPED_TRACE(listen_server ? "listening_server" : "bound_server");
+
+    fbl::unique_fd abstract_stream(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(abstract_stream.get(), SyscallSucceeds());
+    struct sockaddr_un abstract_srv_addr = {};
+    socklen_t abstract_srv_len = MakeAbstractUnixAddr(
+        fxl::StringPrintf("starnix_dgram_mismatch_srv_%d_%d", getpid(), listen_server ? 1 : 0),
+        &abstract_srv_addr);
+    ASSERT_THAT(bind(abstract_stream.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                     abstract_srv_len),
+                SyscallSucceeds());
+
+    fbl::unique_fd path_stream(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_THAT(path_stream.get(), SyscallSucceeds());
+    struct sockaddr_un path_srv_addr = {};
+    std::string srv_path =
+        fxl::StringPrintf("%s/stream_%d", temp_dir.path().c_str(), listen_server ? 1 : 0);
+    socklen_t path_srv_len = make_path_addr(srv_path, &path_srv_addr);
+    ASSERT_THAT(
+        bind(path_stream.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr), path_srv_len),
+        SyscallSucceeds());
+
+    if (listen_server) {
+      ASSERT_THAT(listen(abstract_stream.get(), 1), SyscallSucceeds());
+      ASSERT_THAT(listen(path_stream.get(), 1), SyscallSucceeds());
+    }
+
+    // Unbound datagram client: abstract stream peer -> ECONNREFUSED, path stream peer ->
+    // EPROTOTYPE.
+    fbl::unique_fd unbound_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(unbound_dgram.get(), SyscallSucceeds());
+    EXPECT_THAT(connect(unbound_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                        abstract_srv_len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+    EXPECT_THAT(connect(unbound_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr),
+                        path_srv_len),
+                SyscallFailsWithErrno(EPROTOTYPE));
+
+    // Abstract-bound datagram client connecting to a path-bound stream peer must still return
+    // EPROTOTYPE (determined by the peer's address, not the client's).
+    fbl::unique_fd abstract_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(abstract_dgram.get(), SyscallSucceeds());
+    struct sockaddr_un abstract_cli_addr = {};
+    socklen_t abstract_cli_len = MakeAbstractUnixAddr(
+        fxl::StringPrintf("starnix_dgram_mismatch_cli_%d_%d", getpid(), listen_server ? 1 : 0),
+        &abstract_cli_addr);
+    ASSERT_THAT(bind(abstract_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_cli_addr),
+                     abstract_cli_len),
+                SyscallSucceeds());
+    EXPECT_THAT(connect(abstract_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_srv_addr),
+                        path_srv_len),
+                SyscallFailsWithErrno(EPROTOTYPE));
+
+    // Path-bound datagram client connecting to an abstract stream peer must still return
+    // ECONNREFUSED (determined by the peer's address, not the client's).
+    fbl::unique_fd path_dgram(socket(AF_UNIX, SOCK_DGRAM, 0));
+    ASSERT_THAT(path_dgram.get(), SyscallSucceeds());
+    struct sockaddr_un path_cli_addr = {};
+    std::string cli_path =
+        fxl::StringPrintf("%s/dgram_%d", temp_dir.path().c_str(), listen_server ? 1 : 0);
+    socklen_t path_cli_len = make_path_addr(cli_path, &path_cli_addr);
+    ASSERT_THAT(
+        bind(path_dgram.get(), reinterpret_cast<struct sockaddr*>(&path_cli_addr), path_cli_len),
+        SyscallSucceeds());
+    EXPECT_THAT(connect(path_dgram.get(), reinterpret_cast<struct sockaddr*>(&abstract_srv_addr),
+                        abstract_srv_len),
+                SyscallFailsWithErrno(ECONNREFUSED));
+  }
+}
+
+TEST(UnixSocket, RebindAlreadyBoundSocketDoesNotCreateNode) {
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+
+  const std::string initial_path = temp_dir.path() + "/initial_sock";
+  const std::string empty_dir = temp_dir.path() + "/empty_dir";
+  ASSERT_THAT(mkdir(empty_dir.c_str(), 0755), SyscallSucceeds());
+  const std::string second_path = empty_dir + "/second_sock";
+
+  auto make_unix_addr = [](const std::string& path, struct sockaddr_un* addr, socklen_t* addr_len) {
+    ASSERT_LT(path.size(), sizeof(addr->sun_path));
+    memset(addr, 0, sizeof(*addr));
+    addr->sun_family = AF_UNIX;
+    memcpy(addr->sun_path, path.c_str(), path.size() + 1);
+    *addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  };
+
+  struct sockaddr_un initial_addr = {};
+  socklen_t initial_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(initial_path, &initial_addr, &initial_len));
+
+  struct sockaddr_un second_addr = {};
+  socklen_t second_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(second_path, &second_addr, &second_len));
+
+  fbl::unique_fd sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+  ASSERT_THAT(
+      bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&initial_addr), initial_len),
+      SyscallSucceeds());
+
+  // Rebinding an already-bound socket to a new path fails with EINVAL without creating a node or
+  // preventing rmdir() on the enclosing directory.
+  EXPECT_THAT(bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&second_addr), second_len),
+              SyscallFailsWithErrno(EINVAL));
+  struct stat st = {};
+  EXPECT_THAT(stat(second_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(rmdir(empty_dir.c_str()), SyscallSucceeds());
+
+  // Rebinding an already-bound socket into a non-writable directory without CAP_DAC_OVERRIDE
+  // fails with EACCES rather than EINVAL (after directory permission checks).
+  const std::string ro_dir = temp_dir.path() + "/ro_dir";
+  ASSERT_THAT(mkdir(ro_dir.c_str(), 0555), SyscallSucceeds());
+  ASSERT_THAT(chmod(ro_dir.c_str(), 0555), SyscallSucceeds());
+  const std::string ro_path = ro_dir + "/ro_sock";
+  struct sockaddr_un ro_addr = {};
+  socklen_t ro_len = 0;
+  ASSERT_NO_FATAL_FAILURE(make_unix_addr(ro_path, &ro_addr, &ro_len));
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&] {
+    if (test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE)) {
+      test_helper::DropAllCapabilities();
+    }
+    EXPECT_THAT(bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&ro_addr), ro_len),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(stat(ro_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+  EXPECT_THAT(rmdir(ro_dir.c_str()), SyscallSucceeds());
+
+  // Targeting an existing path with an already-bound socket still fails with EADDRINUSE.
+  EXPECT_THAT(
+      bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&initial_addr), initial_len),
+      SyscallFailsWithErrno(EADDRINUSE));
 }
 
 }  // namespace

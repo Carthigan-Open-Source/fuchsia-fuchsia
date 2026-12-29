@@ -73,15 +73,14 @@ impl<'a, T: ?Sized> __AssertCaptureRef<'a> for __AssertArg<'a, T> {
 
 /// Out-of-line cold entry point for formatted assertion failures.
 ///
-/// The closure `f` has return type `()` (via a trailing `;` after `core::panic!`) rather than `!`
-/// so `rustc` does not mark the closure itself `cold`, allowing LLVM to inline `f` directly into
-/// this single `#[cold]` `#[inline(never)]` instantiation without an extra trampoline frame.
+/// Callers pass a `#[inline(always)]` closure so LLVM inlines the formatting body directly into
+/// this `#[cold]` `#[inline(never)]` instantiation instead of emitting a separate cold closure
+/// behind a trampoline frame.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub fn __assert_failed<F: FnOnce()>(f: F) -> ! {
-    f();
-    core::unreachable!()
+pub fn __assert_failed<F: FnOnce() -> !>(f: F) -> ! {
+    f()
 }
 
 /// Non-generic cold panic formatter shared by [`assert_eq!`] and [`assert_ne!`] to avoid
@@ -136,8 +135,8 @@ macro_rules! __assert_outlined {
             let __cond: ::core::primitive::bool = $cond;
             !__cond
         } {
-            $crate::__assert_failed(move || {
-                ::core::panic!($($arg)+);
+            $crate::__assert_failed(#[inline(always)] move || {
+                ::core::panic!($($arg)+)
             });
         }
     };
@@ -218,13 +217,13 @@ macro_rules! assert_eq {
                     use $crate::{__AssertCaptureCopy as _, __AssertCaptureRef as _};
                     let __left = (&$crate::__AssertArg(&*left_val)).__capture();
                     let __right = (&$crate::__AssertArg(&*right_val)).__capture();
-                    $crate::__assert_failed(move || {
+                    $crate::__assert_failed(#[inline(always)] move || {
                         $crate::__assert_eq_failed_inner(
                             $crate::__AssertKind::Eq,
                             &__left,
                             &__right,
                             ::core::option::Option::Some(::core::format_args!($($arg)+)),
-                        );
+                        )
                     });
                 }
             }
@@ -260,13 +259,13 @@ macro_rules! assert_ne {
                     use $crate::{__AssertCaptureCopy as _, __AssertCaptureRef as _};
                     let __left = (&$crate::__AssertArg(&*left_val)).__capture();
                     let __right = (&$crate::__AssertArg(&*right_val)).__capture();
-                    $crate::__assert_failed(move || {
+                    $crate::__assert_failed(#[inline(always)] move || {
                         $crate::__assert_eq_failed_inner(
                             $crate::__AssertKind::Ne,
                             &__left,
                             &__right,
                             ::core::option::Option::Some(::core::format_args!($($arg)+)),
-                        );
+                        )
                     });
                 }
             }

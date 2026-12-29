@@ -16,7 +16,9 @@
 
 #include <array>
 #include <memory>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <fbl/algorithm.h>
 #include <zxtest/zxtest.h>
@@ -94,9 +96,15 @@ TEST_F(FakeObject, ShimWaitAsync) {
 }
 
 TEST_F(FakeObject, HandleValidityCheck) {
+  ASSERT_FALSE(HandleTable::IsValidFakeHandle(ZX_HANDLE_INVALID));
+
   zx::vmo vmo;
   ASSERT_OK(zx::vmo::create(0, 0, &vmo));
   ASSERT_FALSE(HandleTable::IsValidFakeHandle(vmo.get()));
+
+  zx_handle_t closed_vmo = vmo.release();
+  ASSERT_OK(zx_handle_close(closed_vmo));
+  ASSERT_FALSE(HandleTable::IsValidFakeHandle(closed_vmo));
 
   auto result = fake_object_create();
   ASSERT_TRUE(result.is_ok());
@@ -227,19 +235,6 @@ TEST_F(FakeObject, WaitMany) {
   }
 }
 
-constexpr zx_handle_t kPotentialHandle = 1;
-TEST_F(FakeObject, DuplicateInvalidHandle) {
-  zx_handle_t obj = ZX_HANDLE_INVALID;
-  zx_handle_t obj_dup = ZX_HANDLE_INVALID;
-  // Duplicating an invalid handle should return an error but not die.
-  ASSERT_NO_DEATH(([obj, &obj_dup]() { EXPECT_NOT_OK(zx_handle_duplicate(obj, 0, &obj_dup)); }));
-
-  // However, a real handle will just return an error:
-  obj = kPotentialHandle;
-  ASSERT_NO_DEATH(
-      ([obj, &obj_dup]() { EXPECT_NOT_OK(REAL_SYSCALL(zx_handle_duplicate)(obj, 0, &obj_dup)); }));
-}
-
 // Ensure objects are walked in-order when ForEach is called.
 TEST_F(FakeObject, ForEach) {
   std::unordered_map<zx_koid_t, bool> fake_objects;
@@ -282,6 +277,84 @@ TEST_F(FakeObject, Channel) {
   ASSERT_TRUE(HandleTable::IsValidFakeHandle(handle.get()));
 }
 
+// Ensure fake objects can be transmitted over a channel call and that
+// zx_channel_call_etc only inspects actually received handles.
+TEST_F(FakeObject, ChannelCallEtc) {
+  zx::channel in, out;
+  ASSERT_OK(zx::channel::create(0, &in, &out));
+  auto result = fake_object_create_typed(ZX_OBJ_TYPE_BTI);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(HandleTable::IsValidFakeHandle(result.value()));
+
+  std::vector<std::byte> message_bytes(4u);
+  zx_handle_disposition_t wr_handle{
+      .operation = ZX_HANDLE_OP_MOVE,
+      .handle = result.value(),
+      .type = ZX_OBJ_TYPE_BTI,
+      .rights = ZX_RIGHT_SAME_RIGHTS,
+      .result = ZX_OK,
+  };
+  // Pre-fill rd_handles with non-zero invalid handle values while returning 0 handles.
+  std::array<zx_handle_info_t, 2> rd_handles{};
+  rd_handles[0].handle = 0xdeadbeef;
+  rd_handles[1].handle = ZX_HANDLE_INVALID;
+  zx_channel_call_etc_args_t args{
+      .wr_bytes = message_bytes.data(),
+      .wr_handles = &wr_handle,
+      .rd_bytes = message_bytes.data(),
+      .rd_handles = rd_handles.data(),
+      .wr_num_bytes = static_cast<uint32_t>(message_bytes.size()),
+      .wr_num_handles = 1u,
+      .rd_num_bytes = static_cast<uint32_t>(message_bytes.size()),
+      .rd_num_handles = static_cast<uint32_t>(rd_handles.size()),
+  };
+  uint32_t actual_bytes = 0u;
+  uint32_t actual_handles = 0u;
+
+  zx_status_t wait_status = ZX_ERR_INTERNAL;
+  zx_status_t read_status = ZX_ERR_INTERNAL;
+  zx_status_t close_status = ZX_ERR_INTERNAL;
+  zx_status_t write_status = ZX_ERR_INTERNAL;
+  zx_obj_type_t read_handle_type = ZX_OBJ_TYPE_NONE;
+
+  std::thread responder_thread([out = std::move(out), &wait_status, &read_status, &close_status,
+                                &write_status, &read_handle_type]() mutable {
+    std::vector<std::byte> bytes(4u);
+    zx_handle_info_t read_handle{};
+    zx_signals_t observed = 0;
+    wait_status =
+        out.wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed);
+    if (wait_status != ZX_OK || !(observed & ZX_CHANNEL_READABLE)) {
+      return;
+    }
+    // Also exercise zx_channel_read_etc with a null actual_handles pointer.
+    read_status = out.read_etc(0u, bytes.data(), &read_handle, static_cast<uint32_t>(bytes.size()),
+                               1u, nullptr, nullptr);
+    if (read_status != ZX_OK) {
+      return;
+    }
+    read_handle_type = read_handle.type;
+    close_status = zx_handle_close(read_handle.handle);
+    write_status = out.write(0u, bytes.data(), static_cast<uint32_t>(bytes.size()), nullptr, 0u);
+  });
+
+  zx_status_t call_status =
+      in.call_etc(0u, zx::time::infinite(), &args, &actual_bytes, &actual_handles);
+  // Close our endpoint before joining so responder_thread cannot block in wait_one if call_etc
+  // failed before writing, and join unconditionally before any ASSERT_*.
+  in.reset();
+  responder_thread.join();
+
+  ASSERT_OK(wait_status);
+  ASSERT_OK(read_status);
+  EXPECT_EQ(read_handle_type, ZX_OBJ_TYPE_BTI);
+  EXPECT_OK(close_status);
+  ASSERT_OK(write_status);
+  ASSERT_OK(call_status, "actual_bytes %u actual_handles %u", actual_bytes, actual_handles);
+  EXPECT_EQ(actual_bytes, 4u);
+  EXPECT_EQ(actual_handles, 0u);
+}
+
 // Verify that we drop type testing for fake objects which is a requirement for
 // working with FIDL bindings.
 TEST_F(FakeObject, ChannelEtc) {
@@ -307,13 +380,13 @@ TEST_F(FakeObject, ChannelEtc) {
   std::array<zx_handle_disposition_t, 5> wr_handles{
       zx_handle_disposition_t{
           .operation = ZX_HANDLE_OP_DUPLICATE,
-          .handle = vmo.get(),
+          .handle = vmo.release(),
           .type = ZX_OBJ_TYPE_VMO,
           .rights = ZX_RIGHT_SAME_RIGHTS,
       },
       {
           .operation = ZX_HANDLE_OP_DUPLICATE,
-          .handle = event.get(),
+          .handle = event.release(),
           .type = ZX_OBJ_TYPE_EVENT,
           .rights = ZX_RIGHT_SAME_RIGHTS,
       },
@@ -328,13 +401,13 @@ TEST_F(FakeObject, ChannelEtc) {
       // checking still works generally.
       {
           .operation = ZX_HANDLE_OP_DUPLICATE,
-          .handle = ep1.get(),
+          .handle = ep1.release(),
           .type = ZX_OBJ_TYPE_VMO,
           .rights = ZX_RIGHT_SAME_RIGHTS,
       },
       {
           .operation = ZX_HANDLE_OP_DUPLICATE,
-          .handle = ep2.get(),
+          .handle = ep2.release(),
           .type = ZX_OBJ_TYPE_EVENTPAIR,
           .rights = ZX_RIGHT_SAME_RIGHTS,
       }};

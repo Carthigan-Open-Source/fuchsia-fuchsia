@@ -2,21 +2,29 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# NOTE: `bin`, `httpsdate_time_source_integration_test`, and
-# `httpsdate-time-source-integration-tests` remain in BUILD.gn until
-# `//src/diagnostics/archivist:archivist-for-embedding-bundle` and
-# `//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component`
-# are migrated to Bazel.
 rustc_test(
     name = "bin",
     srcs = ["test.rs"],
     crate_name = "httpsdate_time_source_tests",
     crate_root = "test.rs",
     edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
         "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
@@ -36,4 +44,47 @@ rustc_test(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "httpsdate_time_source_tests",
+)
+
+fx_component_manifest(
+    name = "httpsdate_time_source_integration_test_manifest",
+    testonly = True,
+    component_name = "httpsdate_time_source_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/httpsdate_time_source_integration_test.cml",
+)
+
+fx_test_component(
+    name = "httpsdate_time_source_integration_test",
+    compiled_manifest = ":httpsdate_time_source_integration_test_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "httpsdate-time-source-integration-tests-package",
+    package_name = "httpsdate-time-source-integration-tests",
+    testonly = True,
+    components = [
+        "//src/diagnostics/archivist:archivist-for-embedding-bundle",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/sys/time/httpsdate_time_source:service",
+    ],
+    test_components = [":httpsdate_time_source_integration_test"],
+)
+
+fx_test(
+    name = "httpsdate-time-source-integration-tests",
+    package = ":httpsdate-time-source-integration-tests-package",
 )

@@ -7,10 +7,6 @@
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load(":target_compatibility.bzl", "COMPATIBILITY", "define_host_can_build_fuchsia_flag")
 
-package(
-    default_visibility = ["//:__subpackages__"],
-)
-
 filegroup(
     name = "bzl_srcs",
     srcs = glob(["*.bzl"]),
@@ -29,6 +25,7 @@ config_setting(
     flag_values = {
         ":_host_can_build_fuchsia_flag": "yes",
     },
+    visibility = ["//visibility:public"],
 )
 
 # The version of the Fuchsia toolchain. Specific to particular local builds of
@@ -69,16 +66,19 @@ selects.config_setting_group(
 config_setting(
     name = "cpu_arm64_flag",
     values = {"cpu": "aarch64"},
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "cpu_x64_flag",
     values = {"cpu": "x86_64"},
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "cpu_riscv64_flag",
     values = {"cpu": "riscv64"},
+    visibility = ["//visibility:public"],
 )
 
 # Exact target CPU configurations that prioritize --platforms when targeting

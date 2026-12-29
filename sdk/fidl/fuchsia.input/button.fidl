@@ -38,4 +38,9 @@ type ConsumerControlButton = flexible enum : uint32 {
 
     /// This button represents a power button.
     POWER = 9;
+
+    /// This button represents a lid switch, such as a hall-effect sensor that
+    /// detects when a device lid is closed. It is pressed while the lid is closed.
+    @available(added=HEAD)
+    LID = 10;
 };

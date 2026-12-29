@@ -134,17 +134,19 @@ For current GN template parameters and Python module wiring, see
 ### 3.6 Metadata File
 
 -   **Definition**: A `README.fuchsia` file resolved via `ReadmesDB` (checking
-    `vendor/google/tools/check-licenses/assets/readmes/`, then
+    sorted `vendor/*/tools/check-licenses/assets/readmes/` overlays, then
     `tools/check-licenses/assets/readmes/`, then in-place) as a fallback when a
     third-party target has no `applicable_licenses`.
 -   **Conceptual properties**:
     -   Walks upward from the target's directory until reaching a barrier
         directory name (`third_party`, `thirdparty`, `prebuilt`, `prebuilts`)
         or `//`.
-    -   Parsed minimally (`Name`, single-path `License File`, optional
-        `License File URL`, comma-split `Generated Notice File`).
+    -   Parsed minimally across `DEPENDENCY DIVIDER` blocks (`Name`,
+        `First Party`, `Location`, comma-split `License File` and
+        `Generated Notice File`, optional `License File URL`, and multiline
+        block skipping).
 -   **What a Metadata File is NOT**:
-    -   Not a full `//tools/readme_fuchsia` multi-block parse; see
+    -   Not a full `//tools/readme_fuchsia` schema/provenance validator; see
         [`architecture.md`](architecture.md) for exact differences.
 -   **Examples**:
     -   `tools/check-licenses/assets/readmes/prebuilt/<pkg>/README.fuchsia`.

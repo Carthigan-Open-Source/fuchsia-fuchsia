@@ -36,6 +36,9 @@ class AnnotationManager {
 
   // Returns all annotations collected by the manager in a promise that is guaranteed to complete
   // before |timeout| expires.
+  //
+  // Immediately available annotations are captured when GetAll is called rather than after
+  // asynchronous providers finish.
   ::fpromise::promise<Annotations> GetAll(zx::duration timeout);
 
   // Returns the annotations that are immediately available.

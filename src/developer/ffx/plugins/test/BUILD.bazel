@@ -58,6 +58,7 @@ rustc_library(
         "//src/developer/ffx/lib/writer:lib",
         "//src/developer/ffx/plugins/component/common:ffx_component",
         "//src/lib/diagnostics/data/rust",
+        "//src/lib/diagnostics/selectors",
         "//src/lib/fdomain/client",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/testing/test_list",

@@ -21,12 +21,12 @@
 #include <span>
 #include <thread>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <fbl/array.h>
 #include <fbl/intrusive_double_list.h>
 #include <gtest/gtest.h>
+#include <usb/descriptors.h>
 
 #include "src/lib/testing/predicates/status.h"
 #include "src/storage/lib/block_client/cpp/remote_block_device.h"
@@ -45,12 +45,15 @@ constexpr uint8_t kBulkOutAddr =
 
 // Mock device based on code from ums-function.c
 
-using usb_descriptor = std::variant<usb_interface_descriptor_t, usb_endpoint_descriptor_t>;
+struct __attribute__((packed)) UmsDescriptors {
+  usb_interface_info_descriptor_t interface;
+  usb_endpoint_info_descriptor_t bulk_in;
+  usb_endpoint_info_descriptor_t bulk_out;
+};
 
-const usb_descriptor kDescriptors[] = {
-    // Interface descriptor
-    usb_interface_descriptor_t{
-        .b_length = sizeof(usb_descriptor),
+constexpr UmsDescriptors kDescriptors = {
+    .interface = {
+        .b_length = sizeof(usb_interface_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
         .b_interface_number = 0,
         .b_alternate_setting = 0,
@@ -60,18 +63,16 @@ const usb_descriptor kDescriptors[] = {
         .b_interface_protocol = 0x50,
         .i_interface = 0,
     },
-    // IN endpoint
-    usb_endpoint_descriptor_t{
-        .b_length = sizeof(usb_descriptor),
+    .bulk_in = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = kBulkInAddr,
         .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
         .w_max_packet_size = 64,
         .b_interval = 0,
     },
-    // OUT endpoint
-    usb_endpoint_descriptor_t{
-        .b_length = sizeof(usb_descriptor),
+    .bulk_out = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = kBulkOutAddr,
         .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -80,10 +81,9 @@ const usb_descriptor kDescriptors[] = {
     },
 };
 
-const usb_descriptor kDescriptorsInterface1[] = {
-    // Interface descriptor
-    usb_interface_descriptor_t{
-        .b_length = sizeof(usb_descriptor),
+constexpr UmsDescriptors kDescriptorsInterface1 = {
+    .interface = {
+        .b_length = sizeof(usb_interface_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
         .b_interface_number = 1,
         .b_alternate_setting = 0,
@@ -93,18 +93,16 @@ const usb_descriptor kDescriptorsInterface1[] = {
         .b_interface_protocol = 0x50,
         .i_interface = 0,
     },
-    // IN endpoint
-    usb_endpoint_descriptor_t{
-        .b_length = sizeof(usb_descriptor),
+    .bulk_in = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = kBulkInAddr,
         .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
         .w_max_packet_size = 64,
         .b_interval = 0,
     },
-    // OUT endpoint
-    usb_endpoint_descriptor_t{
-        .b_length = sizeof(usb_descriptor),
+    .bulk_out = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = kBulkOutAddr,
         .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -185,22 +183,31 @@ struct Context {
   fbl::DoublyLinkedList<fbl::RefPtr<Packet>> pending_packets;
   size_t pending_in_offset = 0;
   ums_csw_t csw;
-  const usb_descriptor* descs;
-  size_t desc_length;
+  const void* descs = nullptr;
+  size_t desc_length = 0;
+  zx_status_t get_descriptors_status = ZX_OK;
+  zx_status_t get_max_lun_status = ZX_OK;
+  std::optional<std::vector<uint8_t>> get_max_lun_read_data;
+  std::optional<zx_status_t> reset_endpoint_status;
+  std::optional<zx_status_t> get_max_transfer_size_status;
+  uint8_t last_reset_endpoint_addr = 0xff;
+  std::optional<uint16_t> last_reset_device_index;
+  std::vector<uint8_t> cleared_endpoints;
+  std::vector<uint8_t> reset_endpoints;
   uint64_t transfer_offset;
   uint64_t transfer_blocks;
   scsi::Opcode transfer_type;
   uint8_t transfer_lun;
   size_t pending_write;
   size_t pending_write_offset = 0;
-  ErrorInjection failure_mode;
+  ErrorInjection failure_mode = NoFault;
   fbl::RefPtr<Packet> last_transfer;
   uint32_t tag = kInitialTagValue;
   fit::function<void()> on_request_queue;
   fit::function<void(const ums_cbw_t&)> on_cbw;
   std::optional<uint8_t> tur_csw_status;
   uint16_t last_get_max_lun_index = 0;
-  bool stall_next_csw = false;
+  uint32_t stall_next_csw_count = 0;
   std::optional<size_t> truncate_next_csw_size;
   std::optional<size_t> max_next_bulk_in_len;
   uint32_t reset_endpoint_count = 0;
@@ -283,9 +290,15 @@ struct Context {
           }
         };
         auto enqueue_csw = [&](uint8_t status) {
-          if (stall_next_csw) {
-            stall_next_csw = false;
-            pending_packets.push_back(fbl::MakeRefCounted<Packet>());
+          if (stall_next_csw_count > 0) {
+            const uint32_t stalls = stall_next_csw_count;
+            stall_next_csw_count = 0;
+            for (uint32_t i = 0; i < stalls; ++i) {
+              pending_packets.push_back(fbl::MakeRefCounted<Packet>());
+            }
+            if (stalls >= 2) {
+              return;
+            }
           }
           size_t csw_len = sizeof(ums_csw_t);
           if (truncate_next_csw_size.has_value()) {
@@ -523,129 +536,6 @@ struct Context {
         return {.status = ZX_ERR_IO, .actual = 0};
     }
   }
-};
-
-class UsbBanjoServer : public ddk::UsbProtocol<UsbBanjoServer> {
- public:
-  void SetContext(Context* context) { context_ = context; }
-
-  compat::DeviceServer::BanjoConfig GetBanjoConfig() {
-    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
-    config.callbacks[ZX_PROTOCOL_USB] = banjo_server_.callback();
-    return config;
-  }
-
-  size_t UsbGetDescriptorsLength() { return context_->desc_length; }
-
-  void UsbGetDescriptors(uint8_t* buffer, size_t size, size_t* outsize) {
-    *outsize = context_->desc_length > size ? size : context_->desc_length;
-    memcpy(buffer, context_->descs, *outsize);
-  }
-
-  zx_status_t UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                           int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
-                           size_t* out_read_actual) {
-    switch (request) {
-      case fidl::ToUnderlying(fdescriptor::MscRequest::kGetMaxLun): {
-        context_->last_get_max_lun_index = index;
-        if (!read_size) {
-          *out_read_actual = 0;
-          return ZX_OK;
-        }
-        *reinterpret_cast<unsigned char*>(out_read_buffer) = 1;  // Max lun number
-        *out_read_actual = 1;
-        return ZX_OK;
-      }
-      default:
-        return ZX_ERR_IO_REFUSED;
-    }
-  }
-
-  size_t UsbGetMaxTransferSize(uint8_t ep) {
-    switch (ep) {
-      case kBulkOutAddr:
-      case kBulkInAddr:
-        // 10MB transfer size (to test large transfers)
-        // (is this even possible in real hardware?)
-        return size_t{1000} * 1000 * 10;
-      default:
-        return 0;
-    }
-  }
-  size_t UsbGetRequestSize() { return sizeof(usb_request_t); }
-
-  void UsbRequestQueue(usb_request_t* usb_request,
-                       const usb_request_complete_callback_t* complete_cb) {
-    ADD_FAILURE() << "Unexpected Banjo UsbRequestQueue call";
-    usb_request->response.actual = 0;
-    usb_request->response.status = ZX_ERR_NOT_SUPPORTED;
-    complete_cb->callback(complete_cb->ctx, usb_request);
-  }
-
-  zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                            zx_time_t timeout, const uint8_t* write_buffer, size_t write_size) {
-    if (request_type == kClassInterfaceOut &&
-        request == fidl::ToUnderlying(fdescriptor::MscRequest::kReset)) {
-      context_->reset_device_count++;
-      return ZX_OK;
-    }
-    if (request_type == kStandardEndpointOut &&
-        request == fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature) &&
-        value == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt)) {
-      context_->clear_halt_count++;
-      return ZX_OK;
-    }
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  usb_speed_t UsbGetSpeed() {
-    ZX_ASSERT_MSG(0, "Unimplemented.");
-    return 0;
-  }
-  zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  uint8_t UsbGetConfiguration() {
-    ZX_ASSERT_MSG(0, "Unimplemented.");
-    return 0;
-  }
-  zx_status_t UsbSetConfiguration(uint8_t configuration) { return ZX_ERR_NOT_SUPPORTED; }
-  zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
-                                const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t UsbResetEndpoint(uint8_t ep_address) {
-    context_->reset_endpoint_count++;
-    return ZX_OK;
-  }
-  zx_status_t UsbResetDevice() { return ZX_ERR_NOT_SUPPORTED; }
-  uint32_t UsbGetDeviceId() {
-    ZX_ASSERT_MSG(0, "Unimplemented.");
-    return 0;
-  }
-  void UsbGetDeviceDescriptor(usb_device_descriptor_t* out_desc) {
-    ZX_ASSERT_MSG(0, "Unimplemented.");
-  }
-  zx_status_t UsbGetConfigurationDescriptorLength(uint8_t configuration, uint64_t* out_length) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t UsbGetConfigurationDescriptor(uint8_t configuration, uint8_t* out_desc_buffer,
-                                            size_t desc_size, size_t* out_desc_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
-                                     uint8_t* out_string_buffer, size_t string_size,
-                                     size_t* out_string_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t UsbCancelAll(uint8_t ep_address) { return ZX_ERR_NOT_SUPPORTED; }
-  uint64_t UsbGetCurrentFrame() {
-    ZX_ASSERT_MSG(0, "Unimplemented.");
-    return 0;
-  }
-
- private:
-  Context* context_;
-  compat::BanjoServer banjo_server_{ZX_PROTOCOL_USB, this, &usb_protocol_ops_};
 };
 
 class TestUsbMassStorageDevice : public ums::UsbMassStorageDevice {
@@ -918,7 +808,9 @@ class FakeUsbEndpoint : public fidl::Server<fendpoint::Endpoint> {
 class FakeUsbServer : public fidl::Server<fusb::Usb> {
  public:
   explicit FakeUsbServer(Context* context)
-      : bulk_in_ep_(context, /*is_in=*/true), bulk_out_ep_(context, /*is_in=*/false) {}
+      : context_(context),
+        bulk_in_ep_(context, /*is_in=*/true),
+        bulk_out_ep_(context, /*is_in=*/false) {}
 
   fusb::UsbService::InstanceHandler GetInstanceHandler(async_dispatcher_t* dispatcher) {
     dispatcher_ = dispatcher;
@@ -969,7 +861,14 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
   }
   void GetDescriptors(GetDescriptorsCompleter::Sync& completer) override {
-    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+    if (context_->get_descriptors_status != ZX_OK) {
+      completer.Reply(fit::as_error(context_->get_descriptors_status));
+      return;
+    }
+    const auto* bytes = static_cast<const uint8_t*>(context_->descs);
+    std::vector<uint8_t> descriptors(bytes, bytes + context_->desc_length);
+    completer.Reply(
+        fit::ok(fusb::UsbGetDescriptorsResponse{{.descriptors = std::move(descriptors)}}));
   }
   void GetStringDescriptor(GetStringDescriptorRequest& request,
                            GetStringDescriptorCompleter::Sync& completer) override {
@@ -987,6 +886,67 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
   }
   void ControlTransfer(ControlTransferRequest& request,
                        ControlTransferCompleter::Sync& completer) override {
+    const fdescriptor::UsbSetup& setup = request.setup();
+    if (usb_request_is_in(setup.bm_request_type())) {
+      if (!request.write_data().empty()) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+      if (setup.bm_request_type() == kClassInterfaceIn &&
+          setup.b_request() == fidl::ToUnderlying(fdescriptor::MscRequest::kGetMaxLun)) {
+        if (setup.w_value() != 0) {
+          completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+          return;
+        }
+        context_->last_get_max_lun_index = setup.w_index();
+        if (context_->get_max_lun_status != ZX_OK) {
+          completer.Reply(fit::as_error(context_->get_max_lun_status));
+          return;
+        }
+        if (context_->get_max_lun_read_data.has_value()) {
+          completer.Reply(fit::ok(
+              fusb::UsbControlTransferResponse{{.read_data = *context_->get_max_lun_read_data}}));
+          return;
+        }
+        std::vector<uint8_t> read_data;
+        if (setup.w_length() > 0) {
+          read_data.push_back(1);  // Max lun number
+        }
+        completer.Reply(
+            fit::ok(fusb::UsbControlTransferResponse{{.read_data = std::move(read_data)}}));
+        return;
+      }
+      completer.Reply(fit::as_error(ZX_ERR_IO_REFUSED));
+      return;
+    }
+
+    if (request.write_data().size() != setup.w_length()) {
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+    if (setup.bm_request_type() == kClassInterfaceOut &&
+        setup.b_request() == fidl::ToUnderlying(fdescriptor::MscRequest::kReset)) {
+      if (setup.w_value() != 0 || setup.w_length() != 0) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+      context_->reset_device_count++;
+      context_->last_reset_device_index = setup.w_index();
+      completer.Reply(fit::ok(fusb::UsbControlTransferResponse{{.read_data = {}}}));
+      return;
+    }
+    if (setup.bm_request_type() == kStandardEndpointOut &&
+        setup.b_request() == fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature) &&
+        setup.w_value() == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt)) {
+      if (setup.w_length() != 0 || setup.w_index() == 0) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+      context_->clear_halt_count++;
+      context_->cleared_endpoints.push_back(static_cast<uint8_t>(setup.w_index()));
+      completer.Reply(fit::ok(fusb::UsbControlTransferResponse{{.read_data = {}}}));
+      return;
+    }
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
   }
   void EnableEndpoint(EnableEndpointRequest& request,
@@ -995,14 +955,36 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
   }
   void ResetEndpoint(ResetEndpointRequest& request,
                      ResetEndpointCompleter::Sync& completer) override {
-    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+    context_->reset_endpoint_count++;
+    context_->last_reset_endpoint_addr = request.ep_address();
+    context_->reset_endpoints.push_back(request.ep_address());
+    if (context_->reset_endpoint_status.has_value()) {
+      completer.Reply(fit::as_error(*context_->reset_endpoint_status));
+      return;
+    }
+    completer.Reply(fit::ok());
   }
   void GetCurrentFrame(GetCurrentFrameCompleter::Sync& completer) override {
     completer.Close(ZX_ERR_NOT_SUPPORTED);
   }
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override {
-    completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+    if (context_->get_max_transfer_size_status.has_value()) {
+      completer.Reply(fit::as_error(*context_->get_max_transfer_size_status));
+      return;
+    }
+    switch (request.ep_address()) {
+      case kBulkOutAddr:
+      case kBulkInAddr:
+        // 10MB transfer size (to test large transfers)
+        // (is this even possible in real hardware?)
+        completer.Reply(
+            fit::ok(fusb::UsbGetMaxTransferSizeResponse{{.size = uint64_t{1000} * 1000 * 10}}));
+        return;
+      default:
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+    }
   }
   void handle_unknown_method(fidl::UnknownMethodMetadata<fusb::Usb> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {
@@ -1010,6 +992,7 @@ class FakeUsbServer : public fidl::Server<fusb::Usb> {
   }
 
  private:
+  Context* const context_;
   async_dispatcher_t* dispatcher_ = nullptr;
   fidl::ServerBindingGroup<fusb::Usb> bindings_;
   FakeUsbEndpoint bulk_in_ep_;
@@ -1021,13 +1004,6 @@ class Environment : public fdf_testing::Environment {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-    usb_banjo_server_.SetContext(&context_);
-    device_server_.Initialize(component::kDefaultInstance, std::nullopt,
-                              usb_banjo_server_.GetBanjoConfig());
-    zx_status_t status = device_server_.Serve(dispatcher, &to_driver_vfs);
-    if (status != ZX_OK) {
-      return zx::error(status);
-    }
     return to_driver_vfs.AddService<fusb::UsbService>(
         usb_fidl_server_.GetInstanceHandler(dispatcher));
   }
@@ -1037,9 +1013,7 @@ class Environment : public fdf_testing::Environment {
 
  private:
   Context context_;
-  UsbBanjoServer usb_banjo_server_;
   FakeUsbServer usb_fidl_server_{&context_};
-  compat::DeviceServer device_server_;
 };
 
 class TestConfig final {
@@ -1057,14 +1031,24 @@ class UmsTest : public ::testing::Test {
       env.context().pending_in_offset = 0;
       env.context().pending_write = 0;
       env.context().pending_write_offset = 0;
+      env.context().failure_mode = NoFault;
       env.context().csw.dCSWSignature = htole32(CSW_SIGNATURE);
       env.context().csw.bmCSWStatus = CSW_SUCCESS;
-      env.context().descs = kDescriptors;
+      env.context().descs = &kDescriptors;
       env.context().desc_length = sizeof(kDescriptors);
+      env.context().get_descriptors_status = ZX_OK;
+      env.context().get_max_lun_status = ZX_OK;
+      env.context().get_max_lun_read_data = std::nullopt;
+      env.context().reset_endpoint_status = std::nullopt;
+      env.context().get_max_transfer_size_status = std::nullopt;
+      env.context().last_reset_endpoint_addr = 0xff;
+      env.context().last_reset_device_index = std::nullopt;
+      env.context().cleared_endpoints.clear();
+      env.context().reset_endpoints.clear();
       env.context().on_request_queue = nullptr;
       env.context().on_cbw = nullptr;
       env.context().tur_csw_status = std::nullopt;
-      env.context().stall_next_csw = false;
+      env.context().stall_next_csw_count = 0;
       env.context().truncate_next_csw_size = std::nullopt;
       env.context().max_next_bulk_in_len = std::nullopt;
       env.context().reset_endpoint_count = 0;
@@ -1550,12 +1534,79 @@ TEST_F(UmsTest, NewRequestsFailDuringLunShutdown) {
 
 TEST_F(UmsTest, GetMaxLunRoutesToCorrectInterface) {
   driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
-    env.context().descs = kDescriptorsInterface1;
+    env.context().descs = &kDescriptorsInterface1;
     env.context().desc_length = sizeof(kDescriptorsInterface1);
   });
   StartDriver();
   driver_test().RunInEnvironmentTypeContext(
       [&](Environment& env) { EXPECT_EQ(1u, env.context().last_get_max_lun_index); });
+}
+
+TEST_F(UmsTest, GetMaxLunStallFallsBackToSingleLun) {
+  driver_test().RunInEnvironmentTypeContext(
+      [&](Environment& env) { env.context().get_max_lun_status = ZX_ERR_IO_REFUSED; });
+
+  ASSERT_OK(driver_test().StartDriver());
+  size_t num_devs = 0;
+  driver_test().RunInDriverContext([&](TestUsbMassStorageDevice& driver) {
+    driver_ = &driver;
+    num_devs = driver.block_devs().size();
+  });
+  EXPECT_EQ(num_devs, 1u);
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.context().reset_endpoint_count, 1u);
+    EXPECT_EQ(env.context().last_reset_endpoint_addr, 0u);
+  });
+}
+
+TEST_F(UmsTest, GetMaxLunStallToleratesResetEndpointInvalidArgs) {
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    env.context().get_max_lun_status = ZX_ERR_IO_REFUSED;
+    env.context().reset_endpoint_status = ZX_ERR_INVALID_ARGS;
+  });
+
+  ASSERT_OK(driver_test().StartDriver());
+  size_t num_devs = 0;
+  driver_test().RunInDriverContext([&](TestUsbMassStorageDevice& driver) {
+    driver_ = &driver;
+    num_devs = driver.block_devs().size();
+  });
+  EXPECT_EQ(num_devs, 1u);
+}
+
+TEST_F(UmsTest, GetMaxLunStallFailsOnResetEndpointIoError) {
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    env.context().get_max_lun_status = ZX_ERR_IO_REFUSED;
+    env.context().reset_endpoint_status = ZX_ERR_IO_NOT_PRESENT;
+  });
+
+  zx::result<> start_result = driver_test().StartDriver();
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(UmsTest, GetMaxLunWrongReadLengthFailsInit) {
+  driver_test().RunInEnvironmentTypeContext(
+      [&](Environment& env) { env.context().get_max_lun_read_data = std::vector<uint8_t>{}; });
+
+  zx::result<> start_result = driver_test().StartDriver();
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_BAD_STATE);
+}
+
+TEST_F(UmsTest, GetMaxTransferSizeErrorFailsInit) {
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    env.context().get_max_transfer_size_status = ZX_ERR_IO_NOT_PRESENT;
+  });
+
+  zx::result<> start_result = driver_test().StartDriver();
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(UmsTest, GetDescriptorsErrorFailsInit) {
+  driver_test().RunInEnvironmentTypeContext(
+      [&](Environment& env) { env.context().get_descriptors_status = ZX_ERR_BAD_STATE; });
+
+  zx::result<> start_result = driver_test().StartDriver();
+  EXPECT_STATUS(start_result.status_value(), ZX_ERR_BAD_STATE);
 }
 
 TEST_F(UmsTest, PeriodicLunCheckOnlyOnTimeout) {
@@ -1629,7 +1680,7 @@ TEST_F(UmsTest, ReadCswStallRecovery) {
   ASSERT_NO_FATAL_FAILURE(ConnectLun(0, &client));
 
   driver_test().RunInEnvironmentTypeContext(
-      [&](Environment& env) { env.context().stall_next_csw = true; });
+      [&](Environment& env) { env.context().stall_next_csw_count = 1; });
 
   BlockFifoRequest request = {
       .command = {.opcode = BLOCK_OPCODE_FLUSH},
@@ -1643,7 +1694,81 @@ TEST_F(UmsTest, ReadCswStallRecovery) {
 
   driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
     EXPECT_EQ(env.context().reset_endpoint_count, 1u);
+    EXPECT_EQ(env.context().last_reset_endpoint_addr, kBulkInAddr);
     EXPECT_EQ(env.context().clear_halt_count, 1u);
+    EXPECT_EQ(env.context().cleared_endpoints, std::vector<uint8_t>{kBulkInAddr});
+  });
+}
+
+TEST_F(UmsTest, ReadCswDoubleStallResetsBothBulkEndpoints) {
+  StartDriver();
+
+  std::unique_ptr<block_client::RemoteBlockDevice> client;
+  ASSERT_NO_FATAL_FAILURE(ConnectLun(0, &client));
+
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    env.context().stall_next_csw_count = 2;
+    // Mirror xHCI behavior for bulk OUT (which is not stalled).
+    env.context().reset_endpoint_status = ZX_ERR_INVALID_ARGS;
+  });
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_FLUSH},
+      .vmoid = BLOCK_VMOID_INVALID,
+      .length = 0,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+
+  EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_IO_REFUSED);
+
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.context().reset_device_count, 1u);
+    EXPECT_EQ(env.context().cleared_endpoints,
+              (std::vector<uint8_t>{kBulkInAddr, kBulkInAddr, kBulkOutAddr}));
+    EXPECT_EQ(env.context().reset_endpoints,
+              (std::vector<uint8_t>{kBulkInAddr, kBulkInAddr, kBulkOutAddr}));
+    env.context().reset_endpoint_status = std::nullopt;
+  });
+
+  // Subsequent transactions must continue working after Reset() recovery.
+  ASSERT_OK(client->FifoTransaction(&request, 1));
+}
+
+TEST_F(UmsTest, ResetToleratesNotSupportedAndStopsOnIoError) {
+  StartDriver();
+
+  std::unique_ptr<block_client::RemoteBlockDevice> client;
+  ASSERT_NO_FATAL_FAILURE(ConnectLun(0, &client));
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_FLUSH},
+      .vmoid = BLOCK_VMOID_INVALID,
+      .length = 0,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    env.context().truncate_next_csw_size = 5;
+    env.context().reset_endpoint_status = ZX_ERR_NOT_SUPPORTED;
+  });
+  EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_INTERNAL);
+
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.context().cleared_endpoints, (std::vector<uint8_t>{kBulkInAddr, kBulkOutAddr}));
+    EXPECT_EQ(env.context().reset_endpoints, (std::vector<uint8_t>{kBulkInAddr, kBulkOutAddr}));
+    env.context().cleared_endpoints.clear();
+    env.context().reset_endpoints.clear();
+    env.context().truncate_next_csw_size = 5;
+    env.context().reset_endpoint_status = ZX_ERR_IO_NOT_PRESENT;
+  });
+  EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_INTERNAL);
+
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    // Failure on ResetEndpoint(bulk_in_addr_) aborts Reset() before clearing/resetting bulk OUT.
+    EXPECT_EQ(env.context().cleared_endpoints, (std::vector<uint8_t>{kBulkInAddr}));
+    EXPECT_EQ(env.context().reset_endpoints, (std::vector<uint8_t>{kBulkInAddr}));
   });
 }
 
@@ -1706,8 +1831,12 @@ TEST_F(UmsTest, ShortCswReturnsError) {
 
   EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_INTERNAL);
 
-  driver_test().RunInEnvironmentTypeContext(
-      [&](Environment& env) { EXPECT_EQ(env.context().reset_device_count, 1u); });
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    EXPECT_EQ(env.context().reset_device_count, 1u);
+    EXPECT_EQ(env.context().last_reset_device_index, 0u);
+    EXPECT_EQ(env.context().cleared_endpoints, (std::vector<uint8_t>{kBulkInAddr, kBulkOutAddr}));
+    EXPECT_EQ(env.context().reset_endpoints, (std::vector<uint8_t>{kBulkInAddr, kBulkOutAddr}));
+  });
 }
 
 TEST_F(UmsTest, ShortDataChunkReturnsError) {

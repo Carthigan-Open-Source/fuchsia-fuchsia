@@ -15,6 +15,7 @@
 #![allow(internal_features)]
 #![feature(atomic_volatile)]
 #![feature(cfg_sanitize)]
+#![cfg_attr(sancov, feature(core_intrinsics))]
 // TODO(https://fxbug.dev/581987928): Remove once compiler options can control atomic coverage
 // counter updates.
 #![feature(coverage_attribute)]
@@ -190,6 +191,9 @@ pub mod rust_panic;
 
 #[path = "vm/mod.rs"]
 pub mod vm;
+
+#[path = "../third_party/lib/jitterentropy/jitterentropy.rs"]
+pub mod jitterentropy;
 
 // Target/board-specific modules:
 

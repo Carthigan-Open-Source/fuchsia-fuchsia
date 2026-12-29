@@ -3,7 +3,19 @@
 # found in the LICENSE file.
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -37,4 +49,101 @@ rustc_library(
         "//vendor/google:__subpackages__",
     ],
     deps = ["//third_party/rust_crates/vendor:libc"],
+)
+
+# Remove //build/config/rust:cap_lints in GN so cap_lints_allow takes effect,
+# and propagate //build/config/fuchsia:dynamic_cpp_standard_library to GN
+# consumers via :dynamic_cpp_standard_library (Bazel's C++ toolchain links
+# libc++ automatically via -Cdefault-linker-libraries).
+# TODO(https://fxbug.dev/566966051): Switch to disable_build_flags in rustc_library.
+# @bazel2gn:raw_attribute:sources = _binder_rust_sources
+# @bazel2gn:raw_attribute:source_root = _binder_rust_source_root
+# @bazel2gn:raw_attribute:configs += [ "//build/config/rust:cap_lints" ]
+# @bazel2gn:raw_attribute:configs -= [ "//build/config/rust:cap_lints" ]
+# @bazel2gn:raw_attribute:deps += [ ":dynamic_cpp_standard_library" ]
+rustc_library(
+    name = "binder",
+    # GN receives explicit third-party source paths via raw_attribute above.
+    # @bazel2gn:skip
+    srcs = ["//:android_binder_rust_srcs"],
+    build_flags = [
+        "//build/config/rust:cap_lints_allow",
+        "//src/lib/android:android_rust_config",
+    ],
+    # GN receives the explicit third-party source_root via raw_attribute above.
+    # @bazel2gn:skip
+    crate_root = "//:android_binder_rust_crate_root",
+    disable_clippy = True,
+    edition = "2024",
+    link_deps = ["//src/lib/android/binder"],
+    visibility = [
+        "//build/bazel/rules/aidl:__subpackages__",
+        "//src/lib/android:__subpackages__",
+        "//src/microfuchsia:__subpackages__",
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":binder_ndk_sys",
+        "//third_party/rust_crates/vendor:downcast-rs",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+# @bazel2gn:raw_attribute:sources = _binder_rust_sources
+# @bazel2gn:raw_attribute:source_root = _binder_rust_source_root
+# @bazel2gn:raw_attribute:configs += [ "//build/config/rust:cap_lints" ]
+# @bazel2gn:raw_attribute:configs -= [ "//build/config/rust:cap_lints" ]
+# @bazel2gn:raw_attribute:deps += [ ":dynamic_cpp_standard_library" ]
+rustc_test(
+    name = "binder_test",
+    build_flags = [
+        "//build/config/rust:cap_lints_allow",
+        "//src/lib/android:android_rust_config",
+    ],
+    crate = ":binder",
+    # Matches program.binary in meta/binder_rust_tests.cml.
+    crate_name = "binder_lib_test",
+    disable_clippy = True,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "binder_test_packaged_bin",
+    testonly = True,
+    binary = ":binder_test",
+    binary_name = "binder_lib_test",
+)
+
+fx_component_manifest(
+    name = "binder_rust_tests_manifest",
+    testonly = True,
+    component_name = "binder_rust_tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/binder_rust_tests.cml",
+)
+
+fx_test_component(
+    name = "binder_rust_tests_component",
+    compiled_manifest = ":binder_rust_tests_manifest",
+    test_type = "system",
+    deps = [":binder_test_packaged_bin"],
+)
+
+fx_package(
+    name = "binder_rust_tests_package",
+    package_name = "binder_rust_tests",
+    test_components = [":binder_rust_tests_component"],
+)
+
+fx_test(
+    name = "binder_rust_tests",
+    package = ":binder_rust_tests_package",
 )

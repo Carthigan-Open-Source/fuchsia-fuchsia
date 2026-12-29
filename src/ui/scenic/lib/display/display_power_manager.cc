@@ -50,6 +50,20 @@ fuchsia_hardware_display_types::PowerMode ToDisplayPowerMode(const PowerMode& po
   }
 }
 
+PowerMode FromDisplayPowerMode(fuchsia_hardware_display_types::PowerMode mode) {
+  switch (mode) {
+    case fuchsia_hardware_display_types::PowerMode::kOff:
+      return PowerMode::kOff;
+    case fuchsia_hardware_display_types::PowerMode::kDoze:
+      return PowerMode::kDoze;
+    case fuchsia_hardware_display_types::PowerMode::kDozeSuspend:
+      return PowerMode::kDozeSuspend;
+    case fuchsia_hardware_display_types::PowerMode::kOn:
+    default:
+      return PowerMode::kOn;
+  }
+}
+
 }  // namespace
 
 bool PowerModeGeneratesVsyncs(fuchsia_ui_display_singleton::PowerMode mode) {
@@ -96,6 +110,13 @@ void DisplayPowerManager::SetPowerMode(PowerMode power_mode,
 
   AddSetPowerModeInspectValues(power_mode, ZX_OK);
   completer(fit::ok());
+}
+
+void DisplayPowerManager::RecordPowerModeChange(fuchsia_hardware_display_types::PowerMode mode) {
+  const PowerMode power_mode = FromDisplayPowerMode(mode);
+  current_power_mode_ = power_mode;
+  last_power_change_time_ = zx::clock::get_monotonic();
+  AddSetPowerModeInspectValues(power_mode, ZX_OK);
 }
 
 void DisplayPowerManager::AddSetPowerModeInspectValues(PowerMode power_mode, zx_status_t status) {

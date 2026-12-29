@@ -10,10 +10,6 @@ host_py_test(
     name = "battery_test",
     testonly = True,
     srcs = ["battery_test.py"],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing bad-argument-type and
-    # unused-type-ignore Pyrefly errors in battery_test.py and remove
-    # "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_python",

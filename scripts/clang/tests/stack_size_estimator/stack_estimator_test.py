@@ -80,7 +80,7 @@ class TestCallGraph(unittest.TestCase):
     """Tests for call_graph.py."""
 
     def test_parse_stack_sizes(self) -> None:
-        with open(TESTDATA_DIR / "test_stack_sizes.json", "r") as f:
+        with open(TESTDATA_DIR / "test_stack_sizes.json") as f:
             data = call_graph.single_file(json.load(f))
         sizes = call_graph.parse_stack_sizes(data)
         self.assertEqual(sizes, {6032: 16, 6048: 32, 6064: 8, 6080: 64})
@@ -92,16 +92,16 @@ class TestCallGraph(unittest.TestCase):
             call_graph.parse_stack_sizes(data)
 
     def test_extract_type_id_mapping(self) -> None:
-        with open(TESTDATA_DIR / "test_indirect.json", "r") as f:
+        with open(TESTDATA_DIR / "test_indirect.json") as f:
             data = call_graph.single_file(json.load(f))
         mapping = call_graph.extract_type_id_mapping(data)
         self.assertIn(12345, mapping)
         self.assertCountEqual(mapping[12345], [2000, 3000])
 
     def test_build_call_graph(self) -> None:
-        with open(TESTDATA_DIR / "test_call_graph.json", "r") as f:
+        with open(TESTDATA_DIR / "test_call_graph.json") as f:
             cg_data = json.load(f)
-        with open(TESTDATA_DIR / "test_stack_sizes.json", "r") as f:
+        with open(TESTDATA_DIR / "test_stack_sizes.json") as f:
             ss_data = call_graph.single_file(json.load(f))
 
         stack_sizes = call_graph.parse_stack_sizes(ss_data)
@@ -486,7 +486,7 @@ class TestStackEstimator(unittest.TestCase):
         self.assertEqual(results[ab_scc_id]["max_stack_usage"], 60)
 
     def test_indirect_calls(self) -> None:
-        with open(TESTDATA_DIR / "test_indirect.json", "r") as f:
+        with open(TESTDATA_DIR / "test_indirect.json") as f:
             data = call_graph.single_file(json.load(f))
 
         stack_sizes = call_graph.parse_stack_sizes(data)
@@ -506,7 +506,7 @@ class TestStackEstimator(unittest.TestCase):
         self.assertEqual(results[caller_scc_id]["max_stack_usage"], 40)
 
     def test_end_to_end_combined(self) -> None:
-        with open(TESTDATA_DIR / "test_combined.json", "r") as f:
+        with open(TESTDATA_DIR / "test_combined.json") as f:
             data = call_graph.single_file(json.load(f))
 
         stack_sizes = call_graph.parse_stack_sizes(data)
@@ -907,7 +907,7 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
     def test_dynamic_symbols_default(self) -> None:
         # Without configured entry_functions, the exported functions are the
         # entry points, once per address: helper_alias is an alias of helper.
-        with open(TESTDATA_DIR / "test_readelf_output.json", "r") as f:
+        with open(TESTDATA_DIR / "test_readelf_output.json") as f:
             data = call_graph.single_file(json.load(f))
         res = stack_estimator.estimate(None, data)
         by_name = {e["entry_function"]: e for e in res["entry_functions"]}
@@ -973,7 +973,7 @@ class TestStackEstimatorEndToEnd(unittest.TestCase):
     def test_readelf_output(self) -> None:
         # Actual llvm-readelf output for the x86-64 file built from
         # test_readelf_output.c: see the comments there.
-        with open(TESTDATA_DIR / "test_readelf_output.json", "r") as f:
+        with open(TESTDATA_DIR / "test_readelf_output.json") as f:
             data = call_graph.single_file(json.load(f))
         res = stack_estimator.estimate(
             {"entry_functions": ["entry", "helper_alias"]}, data

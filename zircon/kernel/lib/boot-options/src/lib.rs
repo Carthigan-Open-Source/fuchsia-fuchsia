@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), no_std)]
 
 mod arm64;
+mod ffi;
 mod types;
 mod x86;
 
@@ -182,7 +183,7 @@ pub struct BootOptions {
     /// size.
     ///
     /// Valid values are between 1 and 100, inclusive.
-    #[option("kernel.compression.threshold", default = 70)]
+    #[option("kernel.compression.threshold", default = 80)]
     pub compression_threshold: u32,
 
     /// Determines whether HW RNG will be used as an entropy source (used for testing)
@@ -906,9 +907,26 @@ pub struct BootOptions {
     /// idle states from the registered energy model (for example, one registered by a
     /// platform power driver when `kernel.power.rppm` is enabled). Currently only arm64
     /// PSCI CPU_SUSPEND idle states are supported; states that stop the local
-    /// architectural timer are skipped.
+    /// architectural timer are skipped unless an always-on wakeup timer is configured.
     #[option("kernel.power.cpu-idle")]
     pub power_cpu_idle: bool,
+
+    /// Controls whether a deep system suspend (`zx_system_suspend_enter` with
+    /// `ZX_SYSTEM_SUSPEND_OPTION_DEEP`) powers the secondary CPUs off in place with
+    /// their state kept.
+    ///
+    /// When false (the default), deep suspend takes each secondary CPU offline before
+    /// the system suspends, and boots it from scratch on resume.
+    ///
+    /// When true, deep suspend instead powers each secondary CPU off in place, with its
+    /// state kept, and resumes it from where it left off. This only applies when the
+    /// platform supports powering a CPU off this way. Otherwise the option has no
+    /// effect.
+    ///
+    /// This option is temporary. It will be removed, together with the path that
+    /// takes CPUs offline, once powering CPUs off in place has proven itself.
+    #[option("kernel.power.deep-suspend-keep-cpu-state")]
+    pub power_deep_suspend_keep_cpu_state: bool,
 
     /// Minimum duration, in microseconds, that a power domain's clamped demand must remain
     /// below the preceding OPP before RPPM scales the domain down. Upward OPP transitions and
@@ -1356,12 +1374,23 @@ pub struct BootOptions {
     pub arm64_disable_spec_mitigations: bool,
 
     /// This enables kernel use of the Arm Activity Monitors Unit (FEAT_AMUv1) when
-    /// supported by hardware. When disabled, the kernel does not access the AMU
-    /// system registers, and the `k amu` console command reads nothing.
+    /// supported by hardware. When enabled, each CPU that has an AMU clears
+    /// `AMUSERENR_EL0` and checks that its four architected group 0 counters are
+    /// present, 64 bits wide and enabled. A CPU that fails the check is left out.
+    /// The kernel keeps the counter totals of a CPU across CPU power-down and
+    /// suspend.
+    ///
+    /// When disabled, the kernel only reads the ID register that says whether a CPU
+    /// has an AMU. It does not access the AMU system registers: it leaves the EL0 AMU
+    /// access control (`AMUSERENR_EL0`) as firmware configured it, and the `k amu`
+    /// console command reads nothing.
     ///
     /// Disabled by default because a higher exception level can trap accesses to the
     /// AMU system registers: EL3 firmware with `CPTR_EL3.TAM`, or EL2 with `CPTR_EL2.TAM`
-    /// when the kernel runs at EL1.
+    /// when the kernel runs at EL1. With the option set, every CPU accesses AMU
+    /// registers during boot, each time it is turned on, and after a suspend that
+    /// powered it down. On firmware that traps the access a CPU can hang at any of
+    /// those points, not only when `k amu` is run.
     #[cfg(target_arch = "aarch64")]
     #[option("kernel.arm64.enable-amu")]
     pub arm64_enable_amu: bool,
@@ -1370,6 +1399,13 @@ pub struct BootOptions {
     #[cfg(target_arch = "aarch64")]
     #[option("kernel.arm64.enable-asid", default = true)]
     pub arm64_enable_asid: bool,
+
+    /// Enables hardware Access Flag management (`FEAT_HAFDBS`, `TCR_EL1.HA`) for user address
+    /// spaces when supported by the CPU. When disabled or unsupported, the kernel falls back to
+    /// software Access Flag faults.
+    #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.enable-hw-af", default = true)]
+    pub arm64_enable_hw_af: bool,
 
     /// When enabled, each ARM cpu will enable an event stream generator, which per-cpu
     /// sets the hidden event flag at a particular rate. This has the effect of kicking
@@ -1630,30 +1666,6 @@ impl Default for BootOptions {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Returns a pointer to the global `BootOptions` instance: see
-/// `BootOptions::Get()` in <lib/boot-options/boot-options.h>.
-// SAFETY: This matches the declaration in that header, `BootOptions` having
-// the layout of its C++ counterpart (asserted above), and has no other
-// definition.
-#[cfg(any(storage = "extern", storage = "extern-mut"))]
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_boot_options_get() -> *const BootOptions {
-    core::ptr::from_ref(BootOptions::get())
-}
-
-/// Returns a pointer to the same instance for direct mutation: see
-/// `BootOptions::GetMut()` in <lib/boot-options/boot-options.h>.
-// SAFETY: As above.
-#[cfg(storage = "extern-mut")]
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_boot_options_get_mut() -> *mut BootOptions {
-    boot_options_extern_storage_mut()
 }
 
 /// Calls `f` with the name and value of each whitespace-separated word of a

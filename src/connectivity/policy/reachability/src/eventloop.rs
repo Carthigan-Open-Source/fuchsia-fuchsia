@@ -10,7 +10,13 @@
 use reachability_handler::ReachabilityState;
 
 use anyhow::{Context as _, anyhow};
+use fidl_fuchsia_hardware_network as fhardware_network;
+use fidl_fuchsia_net_debug as fnet_debug;
+use fidl_fuchsia_net_interfaces as fnet_interfaces;
 use fidl_fuchsia_net_interfaces_ext::{self as fnet_interfaces_ext, Update as _};
+use fidl_fuchsia_net_neighbor as fnet_neighbor;
+use fidl_fuchsia_net_routes as fnet_routes;
+use fidl_fuchsia_net_routes_ext as fnet_routes_ext;
 use fuchsia_async::{self as fasync};
 use fuchsia_inspect::Inspector;
 use fuchsia_inspect::health::Reporter;
@@ -31,11 +37,6 @@ use reachability_core::{
 use reachability_handler::ReachabilityHandler;
 use std::collections::{HashMap, HashSet};
 use std::pin::pin;
-use {
-    fidl_fuchsia_hardware_network as fhardware_network, fidl_fuchsia_net_debug as fnet_debug,
-    fidl_fuchsia_net_interfaces as fnet_interfaces, fidl_fuchsia_net_neighbor as fnet_neighbor,
-    fidl_fuchsia_net_routes as fnet_routes, fidl_fuchsia_net_routes_ext as fnet_routes_ext,
-};
 
 const REPORT_PERIOD: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(60);
 const PROBE_PERIOD: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(60);
@@ -520,9 +521,13 @@ impl EventLoop {
                                  preferred_lifetime_info: _,
                                  assignment_state,
                              }| {
-                                assert_eq!(
-                                    *assignment_state,
-                                    fnet_interfaces::AddressAssignmentState::Assigned
+                                assert!(
+                                    matches!(
+                                        *assignment_state,
+                                        fnet_interfaces::AddressAssignmentState::Assigned
+                                            | fnet_interfaces::AddressAssignmentState::Optimistic
+                                    ),
+                                    "unexpected assignment state: {assignment_state:?}"
                                 );
                                 addr
                             },

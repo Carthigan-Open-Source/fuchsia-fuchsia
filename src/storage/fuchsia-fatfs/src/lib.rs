@@ -25,7 +25,7 @@ mod util;
 pub use directory::FatDirectory;
 pub use util::fatfs_error_to_status;
 
-#[cfg(fuzz)]
+#[cfg(any(test, fuzz))]
 mod fuzzer;
 #[cfg(fuzz)]
 use fuzz::fuzz;

@@ -32,8 +32,10 @@ atomic_int read_counters[2];
 atomic_uintptr_t callback_chain;
 Callback* waiting_callbacks = nullptr;
 
-// The real implementation uses a futex for waking the advancer and a mutex for waiting_callbacks.
-// This model uses std::mutex and std::condition_variable to simulate that behavior.
+// The real implementation uses a lockless `advancer_thread_state` futex handshake (paired via
+// `SeqCst` with `callback_chain`) for waking the advancer and a mutex for `waiting_callbacks`.
+// This model currently abstracts the futex handshake with `advancer_mtx`, `advancer_cnd`, and
+// `work_pending`, so it does not exercise the store-buffering wake race directly.
 struct State {
   std::mutex waiting_callbacks_mtx;
 
@@ -66,7 +68,7 @@ void rcu_call(Func func, void* arg) {
     uintptr_t old_head = atomic_load_explicit(&callback_chain, memory_order_relaxed);
     store_64(&cb->next, old_head);
     if (atomic_compare_exchange_strong_explicit(&callback_chain, &old_head, (uintptr_t)cb,
-                                                memory_order_release, memory_order_relaxed)) {
+                                                memory_order_seq_cst, memory_order_relaxed)) {
       break;
     }
   }
@@ -78,9 +80,13 @@ void rcu_call(Func func, void* arg) {
   state->advancer_mtx.unlock();
 }
 
+// Matches `AtomicStack::is_empty()`'s `SeqCst` load on `callback_chain`. Unlike the Rust
+// implementation (which checks `callback_chain` locklessly before locking `waiting_callbacks` as
+// part of the futex sleep handshake), the futex handshake here is currently abstracted by
+// `advancer_mtx` in `rcu_wait_for_callbacks()`.
 bool has_pending_work() {
   state->waiting_callbacks_mtx.lock();
-  bool has_work = (atomic_load_explicit(&callback_chain, memory_order_relaxed) != 0) ||
+  bool has_work = (atomic_load_explicit(&callback_chain, memory_order_seq_cst) != 0) ||
                   (waiting_callbacks != nullptr);
   state->waiting_callbacks_mtx.unlock();
   return has_work;

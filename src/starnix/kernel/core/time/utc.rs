@@ -22,15 +22,57 @@
 //!
 //! [ff]: https://fuchsia.dev/fuchsia-src/concepts/kernel/time/utc/behavior#differences_from_other_operating_systems
 
+use fidl_fuchsia_starnix_runner as fstarnixrunner;
 use fidl_fuchsia_time as fftime;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_runtime::{UtcClock as UtcClockHandle, UtcClockTransform, UtcInstant, UtcTimeline};
 use mapped_clock::MappedClock;
 use starnix_logging::{log_info, log_warn};
+use starnix_sync::{LockDepMutex, TimezoneOffsetProxyLock};
 use std::sync::LazyLock;
 use zx::{Rights, Unowned};
 
 type MemoryMappedClock = MappedClock<zx::BootTimeline, fuchsia_runtime::UtcTimeline>;
+
+static RUNNER_MANAGER_PROXY: LockDepMutex<
+    Option<fstarnixrunner::ManagerSynchronousProxy>,
+    TimezoneOffsetProxyLock,
+> = LockDepMutex::new(None);
+
+/// Reports the container's local timezone offset from UTC (positive east of UTC, in nanoseconds)
+/// to the Starnix runner for broadcast over `fuchsia.time.TimezoneOffsetWatcher`.
+///
+/// Reuses a single `fuchsia.starnix.runner.Manager` channel under a mutex so sequential and
+/// concurrent `settimeofday` updates arrive in FIFO order at `starnix_runner`, reconnecting once
+/// if the channel has closed.
+pub fn report_timezone_offset(utc_offset_nanos: i64) {
+    let request = fstarnixrunner::ManagerReportTimezoneOffsetRequest {
+        utc_offset: Some(utc_offset_nanos),
+        ..Default::default()
+    };
+    let mut guard = RUNNER_MANAGER_PROXY.lock();
+    for attempt in 0..2 {
+        let manager = match guard.as_ref() {
+            Some(manager) => manager,
+            None => match connect_to_protocol_sync::<fstarnixrunner::ManagerMarker>() {
+                Ok(manager) => guard.insert(manager),
+                Err(err) => {
+                    log_warn!("failed to connect to fuchsia.starnix.runner.Manager: {err:?}");
+                    return;
+                }
+            },
+        };
+        match manager.report_timezone_offset(&request) {
+            Ok(()) => return,
+            Err(err) => {
+                *guard = None;
+                if attempt == 1 {
+                    log_warn!("failed to report timezone offset: {err:?}");
+                }
+            }
+        }
+    }
+}
 
 /// The basic rights to use when creating or duplicating a UTC clock. Restrict these
 /// on a case-by-case basis only.

@@ -8,8 +8,8 @@
 #include <lib/fpromise/result.h>
 #include <lib/zx/time.h>
 
-#include <deque>
 #include <optional>
+#include <string>
 
 #include "src/developer/forensics/feedback_data/log_source.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/encoder.h"
@@ -23,9 +23,9 @@ namespace system_log_recorder {
 // This class is thread-unsafe. All methods must be invoked on the same dispatcher.
 //
 // Buffer:
-// The store has a buffer with limited capacity that is filled with successive Add() calls. This
-// buffer is cleared when Consume() is called; returning the accumulated buffer as an encoded
-// string.
+// The store has a buffer with limited capacity that accumulates formatted messages across
+// successive Add() calls. Messages stay pending until Consume() or until encoding them is needed
+// to stay within the encoder's chunk limit or verify the remaining encoded buffer budget.
 //
 // Block:
 // When storing messages, the messages are first encoded. Encoded messages are then stored in
@@ -95,14 +95,21 @@ class LogMessageStore : public LogSink {
     StorageSize remaining_;
   };
 
-  // Encodes the string, stores it in the buffer, and reduces the free space remaining for
-  // the buffer and the block.
+  // Queues |str| for encoding, flushing pending messages first if needed to stay within the
+  // encoder's single-call input limit.
   void AddToBuffer(const std::string& str);
+
+  // Encodes any queued |pending_| bytes into |buffer_| and updates buffer and block accounting.
+  void FlushPending();
 
   // Resets variables keeping track of the last pushed message
   void ResetLastPushedMessage();
 
-  std::deque<std::string> buffer_;
+  // Formatted messages accumulated since the last FlushPending() call.
+  std::string pending_;
+
+  // Encoded chunks accumulated since the last Consume() call.
+  std::string buffer_;
 
   ContainerStats buffer_stats_;
   ContainerStats block_stats_;

@@ -72,7 +72,12 @@ impl DiagnosticsResolver for SingleTargetResolver {
             builder = builder.with_timeout_msecs(Some(timeout_msecs));
         }
 
-        if matches!(query, TargetInfoQuery::NodenameOrId(_) | TargetInfoQuery::Id(_)) {
+        if matches!(
+            query,
+            TargetInfoQuery::NodenameOrId(_)
+                | TargetInfoQuery::Nodename(_)
+                | TargetInfoQuery::Id(_)
+        ) {
             let discoverer = builder.with_short_circuit(false).build_with_stream(ctx, stream);
             let event_stream =
                 discoverer.discovery_stream(query.clone()).with_user_message(|| {
@@ -196,7 +201,7 @@ pub(crate) fn build_discovery_stream(
         && let Some(fastboot_devices_file) = paths.fastboot_file_path.clone()
     {
         config.set_fastboot_file_watcher(
-            FastbootWatcher::new(ctx.clone(), fastboot_devices_file, sender.clone()).bug()?,
+            FastbootWatcher::new(ctx.clone(), fastboot_devices_file, sender.clone(), None).bug()?,
         )
     }
 

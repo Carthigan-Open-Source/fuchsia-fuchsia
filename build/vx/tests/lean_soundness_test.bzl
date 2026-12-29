@@ -34,6 +34,13 @@ drivers against adversarial `.lean` fixtures to verify that:
       `unsafe` declarations (including nullary `unsafeIO` pre-`main`
       initializers in `proof` modules), and `--allow-axiom=lcProof` are
       rejected across all roles.
+  12. Two-root merged `LEAN_PATH` builds succeed with symlinked dependency
+      `.olean`s, still reject `skipKernelTC` declarations via `leanchecker`,
+      and fail when two roots supply conflicting `.olean`s for the same module.
+  13. `--require-theorem` accepts `theorem` declarations defined in an audited
+      module and rejects missing names, non-theorems (`def`, axioms like
+      `propext`), stdlib theorems (`Nat.add_comm`), and theorems defined in
+      unaudited local imports.
 """
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
@@ -515,6 +522,90 @@ EOF
 compile_mod "neg/ValidModCtorIdx.lean" "neg.ValidModCtorIdx" "proof" "1" "" \
   -DwarningAsError=true
 run_audit --module=neg.ValidModCtorIdx:proof
+
+# 12. Two-root merged `LEAN_PATH`: symlinked deps, `skipKernelTC`, and conflicts.
+mkdir -p "$work/out_a/neg" "$work/out_b/neg" "$work/out_c/neg"
+cat > "$work/src/neg/RootADep.lean" <<'EOF'
+def rootAVal : Nat := 1
+EOF
+"$compile_driver" "$lean_dir" "$work/src/neg/RootADep.lean" "neg/RootADep.lean" \
+  "neg.RootADep" "trusted" "0" "$work/out_a/neg/RootADep.olean" "$work/out_a" \
+  "" "" -DwarningAsError=true
+
+cat > "$work/src/neg/RootBGood.lean" <<'EOF'
+import neg.RootADep
+theorem rootBOk : rootAVal = 1 := rfl
+EOF
+"$compile_driver" "$lean_dir" "$work/src/neg/RootBGood.lean" "neg/RootBGood.lean" \
+  "neg.RootBGood" "proof" "0" "$work/out_b/neg/RootBGood.olean" "$work/out_b" \
+  "$work/out_a" "$work/out_a/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_a/neg/RootADep.olean" -DwarningAsError=true
+
+cat > "$work/src/neg/RootBForged.lean" <<'EOF'
+import neg.RootADep
+import Lean
+set_option debug.skipKernelTC true
+open Lean in
+run_meta do
+  addDecl (.thmDecl {
+    name := `forgedFalseMerged
+    levelParams := []
+    type := mkConst ``False
+    value := mkConst ``True.intro
+  })
+EOF
+expect_fail "skipKernelTC across merged roots" "declaration type mismatch" \
+  "$compile_driver" "$lean_dir" "$work/src/neg/RootBForged.lean" "neg/RootBForged.lean" \
+  "neg.RootBForged" "proof" "0" "$work/out_b/neg/RootBForged.olean" "$work/out_b" \
+  "$work/out_a" "$work/out_a/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_a/neg/RootADep.olean" -DwarningAsError=true
+
+cat > "$work/src/neg/RootADepConflict.lean" <<'EOF'
+def rootAVal : Nat := 2
+EOF
+"$compile_driver" "$lean_dir" "$work/src/neg/RootADepConflict.lean" "neg/RootADep.lean" \
+  "neg.RootADep" "trusted" "0" "$work/out_c/neg/RootADep.olean" "$work/out_c" \
+  "" "" -DwarningAsError=true
+
+expect_fail "conflicting artifact across merged roots" "conflicting Lean artifact" \
+  "$compile_driver" "$lean_dir" "$work/src/neg/RootBGood.lean" "neg/RootBGood.lean" \
+  "neg.RootBGood" "proof" "0" "$work/out_b/neg/RootBGood.olean" "$work/out_b" \
+  "$work/out_a:$work/out_c" "$work/out_a/neg/RootADep.olean:$work/out_c/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_a/neg/RootADep.olean" \
+  --vx-dep-olean "$work/out_c/neg/RootADep.olean" -DwarningAsError=true
+
+# 13. `--require-theorem` accepts `theorem`s defined in an audited module and
+#     rejects missing names, `def`s, axioms, stdlib theorems, and unaudited imports.
+cat > "$work/src/neg/UnauditedThm.lean" <<'EOF'
+theorem unauditedLocalThm : 2 = 2 := rfl
+EOF
+compile_mod "neg/UnauditedThm.lean" "neg.UnauditedThm" "test" "0" "" -DwarningAsError=true
+
+cat > "$work/src/neg/RequireThm.lean" <<'EOF'
+import neg.UnauditedThm
+def presentDef : Nat := 1
+theorem presentThm : 1 = 1 := rfl
+EOF
+compile_mod "neg/RequireThm.lean" "neg.RequireThm" "test" "0" \
+  "$work/out/neg/UnauditedThm.olean" -DwarningAsError=true
+
+run_audit --require-theorem=presentThm --module=neg.RequireThm:test
+run_audit --require-theorem=unauditedLocalThm --module=neg.UnauditedThm:test --module=neg.RequireThm:test
+
+expect_fail "missing required theorem" 'Required theorem `Neg.doesNotExist` is missing' \
+  run_audit --require-theorem=Neg.doesNotExist --module=neg.RequireThm:test
+
+expect_fail "required theorem is a def" 'Required theorem `presentDef` is not a `theorem` declaration' \
+  run_audit --require-theorem=presentDef --module=neg.RequireThm:test
+
+expect_fail "required theorem is an axiom" 'Required theorem `propext` is not a `theorem` declaration' \
+  run_audit --require-theorem=propext --module=neg.RequireThm:test
+
+expect_fail "required theorem is in stdlib" 'Required theorem `Nat.add_comm` is defined in unaudited module' \
+  run_audit --require-theorem=Nat.add_comm --module=neg.RequireThm:test
+
+expect_fail "required theorem is in unaudited import" 'Required theorem `unauditedLocalThm` is defined in unaudited module `neg.UnauditedThm`' \
+  run_audit --require-theorem=unauditedLocalThm --module=neg.RequireThm:test
 
 echo "ok" > "$stamp"
 """,

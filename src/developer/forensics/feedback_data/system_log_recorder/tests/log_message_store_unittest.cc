@@ -7,7 +7,11 @@
 #include <lib/inspect/cpp/vmo/types.h>
 #include <lib/syslog/cpp/log_level.h>
 
+#include <cstddef>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -763,6 +767,178 @@ TEST_F(LogMessageStoreTest, InsertRawMessageResetsRepeatTracking) {
 RAW
 [15604.000][07559][07687][] INFO: line 0
 )");
+}
+
+class RecordingEncoder : public Encoder {
+ public:
+  RecordingEncoder(std::optional<size_t> max_encode_size, size_t fixed_output_size)
+      : max_encode_size_(max_encode_size), fixed_output_size_(fixed_output_size) {}
+
+  EncodingVersion GetEncodingVersion() const override { return EncodingVersion::kForTesting; }
+  std::optional<size_t> MaxEncodeSize() const override { return max_encode_size_; }
+
+  std::string Encode(const std::string& msg) override {
+    inputs_.push_back(msg);
+    if (fixed_output_size_ > 0) {
+      return std::string(fixed_output_size_, 'x');
+    }
+    return msg;
+  }
+
+  void Reset() override {}
+
+  const std::vector<std::string>& inputs() const { return inputs_; }
+
+ private:
+  std::optional<size_t> max_encode_size_;
+  size_t fixed_output_size_;
+  std::vector<std::string> inputs_;
+};
+
+TEST_F(LogMessageStoreTest, BatchesMessagesIntoSingleEncodeCallOnConsume) {
+  auto encoder = std::make_unique<RecordingEncoder>(std::nullopt, 0);
+  RecordingEncoder* encoder_ptr = encoder.get();
+  LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 10, GetIdentityRedactor(),
+                        std::move(encoder), /*ignore_before_timestamp=*/std::nullopt);
+  store.TurnOnRateLimiting();
+
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")));
+  EXPECT_TRUE(encoder_ptr->inputs().empty());
+
+  const ConsumeResult result = store.Consume();
+  const std::string expected = R"([15604.000][07559][07687][] INFO: line 0
+!!! MESSAGE REPEATED 1 MORE TIME !!!
+[15604.000][07559][07687][] INFO: line 1
+)";
+  EXPECT_EQ(result.log, expected);
+  EXPECT_THAT(encoder_ptr->inputs(), ::testing::ElementsAre(expected));
+}
+
+TEST_F(LogMessageStoreTest, FlushesPendingBeforeExceedingMaxEncodeSize) {
+  const size_t max_encode_size = (kMaxLogLineSize * 2).ToBytes();
+  auto encoder = std::make_unique<RecordingEncoder>(max_encode_size, 0);
+  RecordingEncoder* encoder_ptr = encoder.get();
+  LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize, GetIdentityRedactor(),
+                        std::move(encoder), /*ignore_before_timestamp=*/std::nullopt);
+
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 2")));
+
+  const ConsumeResult result = store.Consume();
+  const std::string first_chunk = R"([15604.000][07559][07687][] INFO: line 0
+[15604.000][07559][07687][] INFO: line 1
+)";
+  const std::string second_chunk = "[15604.000][07559][07687][] INFO: line 2\n";
+  EXPECT_EQ(result.log, first_chunk + second_chunk);
+  EXPECT_THAT(encoder_ptr->inputs(), ::testing::ElementsAre(first_chunk, second_chunk));
+}
+
+TEST_F(LogMessageStoreTest, RateLimitUsesEncodedSizeWhenBatching) {
+  const size_t encoded_chunk_size = 4;
+  auto encoder = std::make_unique<RecordingEncoder>(std::nullopt, encoded_chunk_size);
+  LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 2, GetIdentityRedactor(),
+                        std::move(encoder), /*ignore_before_timestamp=*/std::nullopt);
+  store.TurnOnRateLimiting();
+
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 2")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 3")));
+
+  const ConsumeResult result = store.Consume();
+  // Two lines fit in the initial 2-line buffer; line 2 triggers a flush (leaving 2*line - 4), so
+  // line 3 triggers a second flush, and Consume() flushes line 3 itself.
+  EXPECT_EQ(result.log.size(), encoded_chunk_size * 3);
+}
+
+TEST_F(LogMessageStoreTest, ResetDiscardsPendingMessagesBeforeEncoding) {
+  auto encoder = std::make_unique<RecordingEncoder>(std::nullopt, 0);
+  RecordingEncoder* encoder_ptr = encoder.get();
+  LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 10, GetIdentityRedactor(),
+                        std::move(encoder), /*ignore_before_timestamp=*/std::nullopt);
+
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")));
+  store.Reset();
+
+  const ConsumeResult result = store.Consume();
+  EXPECT_TRUE(result.log.empty());
+  EXPECT_TRUE(encoder_ptr->inputs().empty());
+}
+
+TEST_F(LogMessageStoreTest, EncodesMessagesAtOrAboveMaxEncodeSizeDirectly) {
+  const size_t max_encode_size = (kMaxLogLineSize * 2).ToBytes();
+  auto encoder = std::make_unique<RecordingEncoder>(max_encode_size, 0);
+  RecordingEncoder* encoder_ptr = encoder.get();
+  LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 10, GetIdentityRedactor(),
+                        std::move(encoder), /*ignore_before_timestamp=*/std::nullopt);
+
+  const std::string line_0 = "[15604.000][07559][07687][] INFO: line 0\n";
+  const std::string exact_text(std::string("line X").size() + kMaxLogLineSize.ToBytes(), 'a');
+  const std::string exact_line = Format(BuildLogMessage(FUCHSIA_LOG_INFO, exact_text).value());
+  ASSERT_EQ(exact_line.size(), max_encode_size);
+  const std::string oversized_text(exact_text.size() + 1, 'b');
+  const std::string oversized_line =
+      Format(BuildLogMessage(FUCHSIA_LOG_INFO, oversized_text).value());
+  ASSERT_GT(oversized_line.size(), max_encode_size);
+  const std::string line_1 = "[15604.000][07559][07687][] INFO: line 1\n";
+
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, exact_text)));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, oversized_text)));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")));
+  EXPECT_THAT(encoder_ptr->inputs(), ::testing::ElementsAre(line_0, exact_line, oversized_line));
+
+  const ConsumeResult result = store.Consume();
+  EXPECT_EQ(result.log, line_0 + exact_line + oversized_line + line_1);
+  EXPECT_THAT(encoder_ptr->inputs(),
+              ::testing::ElementsAre(line_0, exact_line, oversized_line, line_1));
+}
+
+TEST_F(LogMessageStoreTest, RateLimitDropsMessageWhenFlushedBatchExpands) {
+  const size_t expanded_chunk_size = (kMaxLogLineSize * 3).ToBytes();
+  auto encoder = std::make_unique<RecordingEncoder>(std::nullopt, expanded_chunk_size);
+  RecordingEncoder* encoder_ptr = encoder.get();
+  LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 2, GetIdentityRedactor(),
+                        std::move(encoder), /*ignore_before_timestamp=*/std::nullopt);
+  store.TurnOnRateLimiting();
+
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")));
+  EXPECT_FALSE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 2")));
+
+  const ConsumeResult result = store.Consume();
+  const std::string first_chunk = R"([15604.000][07559][07687][] INFO: line 0
+[15604.000][07559][07687][] INFO: line 1
+)";
+  EXPECT_EQ(result.log.size(), expanded_chunk_size * 2);
+  EXPECT_THAT(encoder_ptr->inputs(),
+              ::testing::ElementsAre(first_chunk, "!!! DROPPED 1 MESSAGES !!!\n"));
+}
+
+TEST_F(LogMessageStoreTest, BatchesInsertRawMessageAndAppendToEndWithAdjacentLines) {
+  auto encoder = std::make_unique<RecordingEncoder>(std::nullopt, 0);
+  RecordingEncoder* encoder_ptr = encoder.get();
+  LogMessageStore store(kVeryLargeBlockSize, kMaxLogLineSize * 10, GetIdentityRedactor(),
+                        std::move(encoder), /*ignore_before_timestamp=*/std::nullopt);
+
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 0")));
+  store.InsertRawMessage("raw line\n");
+  EXPECT_TRUE(store.Add(BuildLogMessage(FUCHSIA_LOG_INFO, "line 1")));
+  store.AppendToEnd("end line\n");
+  EXPECT_TRUE(encoder_ptr->inputs().empty());
+
+  const ConsumeResult result = store.Consume();
+  const std::string expected = R"([15604.000][07559][07687][] INFO: line 0
+raw line
+[15604.000][07559][07687][] INFO: line 1
+end line
+)";
+  EXPECT_EQ(result.log, expected);
+  EXPECT_THAT(encoder_ptr->inputs(), ::testing::ElementsAre(expected));
 }
 
 }  // namespace

@@ -5,8 +5,7 @@
 // TODO(https://github.com/rust-lang/rust/issues/39371): remove
 #![allow(non_upper_case_globals)]
 
-use crate::bpf::syscalls::BpfTypeFormat;
-use crate::bpf::{BpfMapHandle, ProgramHandle};
+use crate::bpf::{BpfMapHandle, BpfTypeFormatHandle, ProgramHandle};
 use crate::mm::memory::MemoryObject;
 use crate::mm::{DesiredAddress, MappingOptions, ProtectionFlags};
 use crate::security::{self, PermissionFlags};
@@ -45,7 +44,7 @@ pub enum BpfHandle {
     ProgramStub(u32),
 
     Map(BpfMapHandle),
-    BpfTypeFormat(Arc<BpfTypeFormat>),
+    BpfTypeFormat(BpfTypeFormatHandle),
 }
 
 impl BpfHandle {
@@ -73,7 +72,7 @@ impl BpfHandle {
         match self {
             Self::Map(_) => "bpf-map",
             Self::Program(_) | Self::ProgramStub(_) => "bpf-prog",
-            Self::BpfTypeFormat(_) => "bpf-type",
+            Self::BpfTypeFormat(_) => "btf",
         }
     }
 
@@ -110,9 +109,9 @@ impl From<BpfMapHandle> for BpfHandle {
     }
 }
 
-impl From<BpfTypeFormat> for BpfHandle {
-    fn from(format: BpfTypeFormat) -> Self {
-        Self::BpfTypeFormat(Arc::new(format))
+impl From<BpfTypeFormatHandle> for BpfHandle {
+    fn from(format: BpfTypeFormatHandle) -> Self {
+        Self::BpfTypeFormat(format)
     }
 }
 

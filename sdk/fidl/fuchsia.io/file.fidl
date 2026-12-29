@@ -92,7 +92,18 @@ open protocol File {
     /// - response `offset_from_start` the adjusted seek offset, from the start
     ///   of the file.
     ///
-    /// This method does not require any rights.
+    /// The resulting seek offset may extend beyond the end of the file without
+    /// changing the file size. Servers must accept non-negative resulting
+    /// offsets up to at least `INT64_MAX`, and may accept offsets up to
+    /// `UINT64_MAX` (matching `zx_stream_seek`).
+    ///
+    /// Returns `ZX_ERR_INVALID_ARGS` if the resulting offset would be negative
+    /// or exceed the server's maximum allowed offset. On error, the seek offset
+    /// is left unchanged.
+    ///
+    /// This method requires either the [`Rights.READ_BYTES`] or
+    /// [`Rights.WRITE_BYTES`] right. Returns `ZX_ERR_BAD_HANDLE` if neither
+    /// right is held.
     @selector("fuchsia.io/File.Seek")
     strict Seek(struct {
         origin SeekOrigin;
@@ -210,8 +221,20 @@ open protocol File {
     /// rejected. This method can take some time to complete as it depends on the size of the file.
     /// This method can be aborted by closing the connection that this method was issued on.
     ///
+    /// Enabling verification may replace the file's backing VMO. The calling connection switches
+    /// to the new verified VMO and may obtain a new `zx.stream` via `Describe`, though any
+    /// `zx.stream` previously obtained from `Describe` or `OnRepresentation` may remain attached to
+    /// the old detached VMO (causing reads to fail with `ZX_ERR_BAD_STATE` or read already-cached
+    /// unverified pages). Other pre-existing `File` connections to the same file (and their clones)
+    /// may remain bound to the old detached state, causing subsequent reads, `GetBackingMemory`, or
+    /// `LinkInto` calls to fail with `ZX_ERR_BAD_STATE` (or read already-cached unverified pages),
+    /// and should be reopened.
+    ///
     /// This method requires the [`Rights.UPDATE_ATTRIBUTES`] right.
     /// Returns `ZX_ERR_NOT_SUPPORTED` if the filesystem does not support verity.
+    /// Returns `ZX_ERR_UNAVAILABLE` if the file cannot currently transition to verified mode (for
+    /// example, while `GetBackingMemory` VMOs or mappings are active, or while another
+    /// `EnableVerity` call is already in progress).
     /// Returns `ZX_ERR_ALREADY_EXISTS` if the file was already fsverity-enabled.
     /// Also returns any error that might arise from reading the file, or from flushing the file,
     /// such as `ZX_ERR_IO`.

@@ -2,7 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/components.gni")
 import("//build/drivers.gni")
+import("//build/test.gni")
 import("config.gni")
 
 driver_bind_rules("ot_radio_bind") {
@@ -10,9 +12,30 @@ driver_bind_rules("ot_radio_bind") {
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
+test("ot-radio-unittest-bin") {
+  sources = [
+    "ot_radio.cc",
+    "ot_radio_tests.cc",
+  ]
+  deps = ot_radio_common_deps + [
+           "//src/devices/testing/no_ddk",
+           "//src/lib/fxl/test:gtest_main",
+           "//third_party/googletest:gtest",
+         ]
+  include_dirs =
+      [ "//src/connectivity/openthread/third_party/openthread/spinel-framer" ]
+
+  # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+  configs += [ "//build/config:Wno-conversion" ]
+}
+
+fuchsia_unittest_package("ot-radio-unittest") {
+  deps = [ ":ot-radio-unittest-bin" ]
+}
+
 group("tests") {
   testonly = true
-  deps = []
+  deps = [ ":ot-radio-unittest" ]
 }
 
 # Labels for board specific driver

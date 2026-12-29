@@ -23,9 +23,9 @@ from honeydew.affordances.drivers.battery.errors import (
     BatteryChargeError,
     BatteryDeviceNotFoundError,
     BatteryDrainError,
+    BatteryError,
     BatteryRequestError,
     BatteryTemperatureError,
-    HoneydewBatteryError,
 )
 from honeydew.affordances.drivers.battery.types import (
     BatterySpec,
@@ -79,7 +79,7 @@ __all__ = [
     "BatteryStatus",
     "BatteryTemperatureError",
     "HealthStatus",
-    "HoneydewBatteryError",
+    "BatteryError",
     "MAX_CHARGE_SOC_PERCENT",
     "MIN_DRAIN_SOC_PERCENT",
     "PowerSourceSpec",
@@ -256,7 +256,7 @@ async def _hold_charger_override(
     `set_override` runs inside the `try` so cancellation or transport errors on
     the reply still attempt cleanup (skipping cleanup only when
     `NotSupportedError` proves no debug service exists). `clear_overrides` retries
-    transient `HoneydewChargerError` failures, and logs rather than masking an
+    transient `ChargerError` failures, and logs rather than masking an
     already-unwinding exception.
     """
     needs_clear = False
@@ -278,7 +278,7 @@ async def _hold_charger_override(
                 try:
                     await charger.clear_overrides(control)
                     break
-                except charger_errors.HoneydewChargerError as err:
+                except charger_errors.ChargerError as err:
                     if attempt < _CLEAR_OVERRIDE_ATTEMPTS:
                         _LOGGER.warning(
                             "clear_overrides attempt %d/%d failed: %s;"
@@ -420,7 +420,7 @@ class Battery(Affordance, AsyncLazyReady):
 
         Raises:
             BatteryRequestError: If driver returns an error.
-            HoneydewBatteryError: If transport fails.
+            BatteryError: If transport fails.
         """
         assert self._proxy is not None
         try:
@@ -430,9 +430,7 @@ class Battery(Affordance, AsyncLazyReady):
             assert res.response is not None
             return BatterySpec.from_fidl(res.response.spec)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewBatteryError(
-                "Transport error during get_spec"
-            ) from err
+            raise BatteryError("Transport error during get_spec") from err
 
     @ensure_ready
     async def get_status(self) -> BatteryStatus:
@@ -443,7 +441,7 @@ class Battery(Affordance, AsyncLazyReady):
 
         Raises:
             BatteryRequestError: If driver returns an error.
-            HoneydewBatteryError: If transport fails.
+            BatteryError: If transport fails.
         """
         assert self._proxy is not None
         try:
@@ -453,9 +451,7 @@ class Battery(Affordance, AsyncLazyReady):
             assert res.response is not None
             return BatteryStatus.from_fidl(res.response.status)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewBatteryError(
-                "Transport error during get_status"
-            ) from err
+            raise BatteryError("Transport error during get_status") from err
 
     @ensure_ready
     async def configure_watch(
@@ -474,7 +470,7 @@ class Battery(Affordance, AsyncLazyReady):
 
         Raises:
             BatteryRequestError: If driver returns an error.
-            HoneydewBatteryError: If transport fails.
+            BatteryError: If transport fails.
         """
         assert self._proxy is not None
         fidl_options = f_battery.WatchOptions(
@@ -488,7 +484,7 @@ class Battery(Affordance, AsyncLazyReady):
             assert res.response is not None
             return WatchOptions.from_fidl(res.response.effective_options)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewBatteryError(
+            raise BatteryError(
                 "Transport error during configure_watch"
             ) from err
 
@@ -511,7 +507,7 @@ class Battery(Affordance, AsyncLazyReady):
 
         Raises:
             BatteryRequestError: If driver returns an error.
-            HoneydewBatteryError: If transport fails.
+            BatteryError: If transport fails.
         """
         assert self._proxy is not None
         if interest is not None or wake_on is not None:
@@ -523,7 +519,7 @@ class Battery(Affordance, AsyncLazyReady):
             assert res.response is not None
             return BatteryStatus.from_fidl(res.response.status)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewBatteryError("Transport error during watch") from err
+            raise BatteryError("Transport error during watch") from err
 
     async def _poll_soc_until(
         self,

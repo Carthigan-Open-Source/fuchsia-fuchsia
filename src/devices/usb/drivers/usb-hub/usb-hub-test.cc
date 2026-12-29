@@ -10,6 +10,7 @@
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/hub/c/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
@@ -42,6 +43,12 @@
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace {
+
+constexpr usb_speed_t kSpeedFull = fidl::ToUnderlying(fdescriptor::UsbSpeed::kFull);
+constexpr usb_speed_t kSpeedLow = fidl::ToUnderlying(fdescriptor::UsbSpeed::kLow);
+constexpr usb_speed_t kSpeedHigh = fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh);
+constexpr usb_speed_t kSpeedSuper = fidl::ToUnderlying(fdescriptor::UsbSpeed::kSuper);
+
 template <EmulationMode mode>
 class UsbHubEnvironment : public fdf_testing::Environment {
  public:
@@ -50,23 +57,13 @@ class UsbHubEnvironment : public fdf_testing::Environment {
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
 
-    usb_protocol_t usb_proto;
     usb_bus_protocol_t bus_proto;
-    if (zx_status_t status = device_.GetProtocol(ZX_PROTOCOL_USB, &usb_proto); status != ZX_OK) {
-      return zx::error(status);
-    }
     if (zx_status_t status = device_.GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto);
         status != ZX_OK) {
       return zx::error(status);
     }
 
-    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
-    config.callbacks[ZX_PROTOCOL_USB] = [usb_proto]() {
-      return compat::DeviceServer::GenericProtocol{
-          .ops = usb_proto.ops,
-          .ctx = usb_proto.ctx,
-      };
-    };
+    compat::DeviceServer::BanjoConfig config{.default_proto_id = ZX_PROTOCOL_USB_BUS};
     config.callbacks[ZX_PROTOCOL_USB_BUS] = [bus_proto]() {
       return compat::DeviceServer::GenericProtocol{
           .ops = bus_proto.ops,
@@ -202,9 +199,6 @@ class UsbHarness : public zxtest::Test {
     EXPECT_EQ(fake->last_connected_endpoint(), 0x81u);
     EXPECT_EQ(fake->invalid_connect_endpoint_count(), 0u);
     EXPECT_EQ(fake->invalid_interrupt_request_count(), 0u);
-    EXPECT_EQ(fake->banjo_request_queue_count(), 0u);
-    EXPECT_EQ(fake->banjo_cancel_all_count(), 0u);
-    EXPECT_EQ(fake->banjo_get_request_size_count(), 0u);
     EXPECT_EQ(fake->banjo_bus_request_queue_count(), 0u);
     hub_device_ = nullptr;
     // Destroy the hub first so a still-pending interrupt request completes
@@ -240,10 +234,16 @@ class SyntheticHarness : public zxtest::Test {
     device_.emplace(EmulationMode::Smays);
     device_->SetSynthetic(true);
 
-    usb_protocol_t usb_proto;
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB, &usb_proto));
-
-    hub_device_ = std::make_unique<usb_hub::UsbHubDevice>(ddk::UsbProtocolClient(&usb_proto));
+    ASSERT_OK(usb_loop_.StartThread("fake-usb-server"));
+    auto [client, server] = fidl::Endpoints<fusb::Usb>::Create();
+    sync_completion_t bound;
+    ASSERT_OK(async::PostTask(usb_loop_.dispatcher(),
+                              [this, server = std::move(server), &bound]() mutable {
+                                device_->BindUsbServer(usb_loop_.dispatcher(), std::move(server));
+                                sync_completion_signal(&bound);
+                              }));
+    sync_completion_wait(&bound, ZX_TIME_INFINITE);
+    hub_device_ = std::make_unique<usb_hub::UsbHubDevice>(std::move(client));
   }
 
   void SetControlInCallback(FakeDevice::ControlInCallback callback) {
@@ -258,15 +258,14 @@ class SyntheticHarness : public zxtest::Test {
 
   void TearDown() override {
     hub_device_.reset();
-    EXPECT_EQ(device_->banjo_request_queue_count(), 0u);
-    EXPECT_EQ(device_->banjo_cancel_all_count(), 0u);
-    EXPECT_EQ(device_->banjo_get_request_size_count(), 0u);
+    usb_loop_.Shutdown();
     EXPECT_EQ(device_->banjo_bus_request_queue_count(), 0u);
   }
 
  private:
   fdf_testing::ScopedGlobalLogger logger_;
   std::optional<FakeDevice> device_;
+  async::Loop usb_loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::unique_ptr<usb_hub::UsbHubDevice> hub_device_;
 };
 
@@ -279,12 +278,13 @@ class UnbrandedHarness : public UsbHarness<EmulationMode::Unbranded> {
 };
 
 TEST_F(SmaysHarness, Usb2Hub) {
+  EXPECT_FALSE(fake_device()->enabled_ss_companion().has_value());
   auto dispatcher = StartDispatching();
   // Enumeration might not happen in port order.
   // See USB 2.0 specification revision 2.0 section 9.1.2.
   sync_completion_t enum_complete;
   uint8_t port_bitmask = 7;
-  usb_speed_t speeds[] = {USB_SPEED_HIGH, USB_SPEED_LOW, USB_SPEED_FULL};
+  usb_speed_t speeds[] = {kSpeedHigh, kSpeedLow, kSpeedFull};
 
   SetConnectCallback([&enum_complete, &speeds, &port_bitmask](uint32_t port, usb_speed_t speed) {
     ZX_ASSERT((speed - 1) < std::size(speeds));
@@ -302,9 +302,9 @@ TEST_F(SmaysHarness, Usb2Hub) {
     return ZX_OK;
   });
 
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_LOW);
-  ConnectDevice(2, USB_SPEED_FULL);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedLow);
+  ConnectDevice(2, kSpeedFull);
   Interrupt();
   sync_completion_wait(&enum_complete, ZX_TIME_INFINITE);
   sync_completion_t disconnect_complete;
@@ -330,12 +330,18 @@ TEST_F(SmaysHarness, Usb2Hub) {
 }
 
 TEST_F(UnbrandedHarness, Usb3Hub) {
+  std::optional<fdescriptor::UsbSsEpCompDescriptor> ss_comp = fake_device()->enabled_ss_companion();
+  ASSERT_TRUE(ss_comp.has_value());
+  EXPECT_EQ(ss_comp->b_length(), 6u);
+  EXPECT_EQ(ss_comp->b_descriptor_type(),
+            fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion));
+  EXPECT_EQ(ss_comp->w_bytes_per_interval(), 2u);
   auto dispatcher = StartDispatching();
   sync_completion_t enum_complete;
   sync_completion_reset(&enum_complete);
   uint8_t port_bitmask = 7;
   SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
-    if (speed != USB_SPEED_SUPER) {
+    if (speed != kSpeedSuper) {
       return ZX_ERR_INVALID_ARGS;
     }
     if (!(port_bitmask & (1 << (port - 1)))) {
@@ -348,9 +354,9 @@ TEST_F(UnbrandedHarness, Usb3Hub) {
     return ZX_OK;
   });
 
-  ConnectDevice(0, USB_SPEED_SUPER);
-  ConnectDevice(1, USB_SPEED_SUPER);
-  ConnectDevice(2, USB_SPEED_SUPER);
+  ConnectDevice(0, kSpeedSuper);
+  ConnectDevice(1, kSpeedSuper);
+  ConnectDevice(2, kSpeedSuper);
   Interrupt();
   sync_completion_wait(&enum_complete, ZX_TIME_INFINITE);
   sync_completion_t disconnect_complete;
@@ -381,7 +387,7 @@ TEST_F(UnbrandedHarness, Usb3HubReenumerate) {
   sync_completion_reset(&enum_complete);
   uint8_t port_bitmask = 7;
   SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
-    if (speed != USB_SPEED_SUPER) {
+    if (speed != kSpeedSuper) {
       return ZX_ERR_INVALID_ARGS;
     }
     if (!(port_bitmask & (1 << (port - 1)))) {
@@ -394,9 +400,9 @@ TEST_F(UnbrandedHarness, Usb3HubReenumerate) {
     return ZX_OK;
   });
 
-  ConnectDevice(0, USB_SPEED_SUPER);
-  ConnectDevice(1, USB_SPEED_SUPER);
-  ConnectDevice(2, USB_SPEED_SUPER);
+  ConnectDevice(0, kSpeedSuper);
+  ConnectDevice(1, kSpeedSuper);
+  ConnectDevice(2, kSpeedSuper);
   Interrupt();
   sync_completion_wait(&enum_complete, ZX_TIME_INFINITE);
 
@@ -411,10 +417,10 @@ TEST_F(UnbrandedHarness, Usb3HubReenumerate) {
     }
 
     sync_completion_signal(&reenum_complete);
-    return speed == USB_SPEED_SUPER ? ZX_OK : ZX_ERR_INVALID_ARGS;
+    return speed == kSpeedSuper ? ZX_OK : ZX_ERR_INVALID_ARGS;
   });
 
-  ConnectDevice(0, USB_SPEED_SUPER);
+  ConnectDevice(0, kSpeedSuper);
   Interrupt();
   sync_completion_wait(&reenum_complete, ZX_TIME_INFINITE);
 
@@ -446,7 +452,7 @@ TEST_F(UnbrandedHarness, UnbindHubDisconnects) {
   sync_completion_reset(&enum_complete);
   uint8_t port_bitmask = 7;
   SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
-    if (speed != USB_SPEED_SUPER) {
+    if (speed != kSpeedSuper) {
       return ZX_ERR_INVALID_ARGS;
     }
     if (!(port_bitmask & (1 << (port - 1)))) {
@@ -459,9 +465,9 @@ TEST_F(UnbrandedHarness, UnbindHubDisconnects) {
     return ZX_OK;
   });
 
-  ConnectDevice(0, USB_SPEED_SUPER);
-  ConnectDevice(1, USB_SPEED_SUPER);
-  ConnectDevice(2, USB_SPEED_SUPER);
+  ConnectDevice(0, kSpeedSuper);
+  ConnectDevice(1, kSpeedSuper);
+  ConnectDevice(2, kSpeedSuper);
   Interrupt();
   sync_completion_wait(&enum_complete, ZX_TIME_INFINITE);
   sync_completion_t disconnect_complete;
@@ -584,7 +590,7 @@ TEST_F(SyntheticHarness, BadDescriptorTest) {
                           int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
                           size_t* out_read_actual) {
     usb_descriptor_header_t header{};
-    header.b_length = sizeof(usb_device_descriptor_t);
+    header.b_length = sizeof(usb_device_descriptor_info_t);
     memcpy(out_read_buffer, &header, sizeof(header));
     *out_read_actual = sizeof(usb_descriptor_header_t);
     return ZX_OK;
@@ -596,7 +602,7 @@ TEST_F(SyntheticHarness, BadDescriptorTest) {
                           int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
                           size_t* out_read_actual) {
     usb_descriptor_header_t header{};
-    header.b_length = sizeof(usb_device_descriptor_t);
+    header.b_length = sizeof(usb_device_descriptor_info_t);
     memcpy(out_read_buffer, &header, sizeof(header));
     *out_read_actual = sizeof(usb_hub_descriptor_t);
     return ZX_OK;
@@ -707,6 +713,24 @@ TEST_F(SyntheticHarness, ControlOutRejectsInDirection) {
   EXPECT_FALSE(called);
 }
 
+TEST_F(SyntheticHarness, ControlInAndOutRejectInvalidClient) {
+  usb_hub::UsbHubDevice uninitialized_dev{fidl::ClientEnd<fusb::Usb>{}};
+  EXPECT_EQ(uninitialized_dev.GetPortStatus(usb_hub::PortNumber(1)).status_value(),
+            ZX_ERR_BAD_STATE);
+  EXPECT_EQ(uninitialized_dev.SetFeature(kClassPortOut, USB_FEATURE_PORT_POWER, 1),
+            ZX_ERR_BAD_STATE);
+}
+
+TEST_F(SyntheticHarness, ControlInAndOutPropagateTransportErrors) {
+  auto [client, server] = fidl::Endpoints<fusb::Usb>::Create();
+  server.reset();
+  usb_hub::UsbHubDevice disconnected_dev{std::move(client)};
+  EXPECT_EQ(disconnected_dev.GetPortStatus(usb_hub::PortNumber(1)).status_value(),
+            ZX_ERR_PEER_CLOSED);
+  EXPECT_EQ(disconnected_dev.SetFeature(kClassPortOut, USB_FEATURE_PORT_POWER, 1),
+            ZX_ERR_PEER_CLOSED);
+}
+
 class InitErrorHarness : public zxtest::Test {
  public:
   void TearDown() override {
@@ -715,9 +739,6 @@ class InitErrorHarness : public zxtest::Test {
     ASSERT_EQ(fake->cancel_all_count(), expected_cancel_all_count_);
     EXPECT_EQ(fake->invalid_connect_endpoint_count(), 0u);
     EXPECT_EQ(fake->invalid_interrupt_request_count(), 0u);
-    EXPECT_EQ(fake->banjo_request_queue_count(), 0u);
-    EXPECT_EQ(fake->banjo_cancel_all_count(), 0u);
-    EXPECT_EQ(fake->banjo_get_request_size_count(), 0u);
     EXPECT_EQ(fake->banjo_bus_request_queue_count(), 0u);
     fake->Unplug();
   }
@@ -806,9 +827,35 @@ TEST_F(InitErrorHarness, StartFailsWhenUsbServiceMissing) {
 
   zx::result result = StartDriver();
   ASSERT_EQ(result.status_value(), ZX_ERR_PEER_CLOSED);
-  EXPECT_GT(fake_device()->enable_endpoint_seq(), 0u);
-  EXPECT_EQ(fake_device()->disable_endpoint_count(), 1u);
+  EXPECT_EQ(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 0u);
   EXPECT_FALSE(fake_device()->interrupt_endpoint_enabled());
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenGetDescriptorsFails) {
+  fake_device()->SetGetDescriptorsStatus(ZX_ERR_IO);
+
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO);
+  EXPECT_EQ(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 0u);
+  EXPECT_FALSE(fake_device()->interrupt_endpoint_enabled());
+  EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
+  EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
+  EXPECT_EQ(fake_device()->power_on_seq(), 0u);
+}
+
+TEST_F(InitErrorHarness, StartFailsWhenGetDeviceSpeedFails) {
+  fake_device()->SetCloseOnGetDeviceSpeed(true);
+  set_expected_cancel_all_count(1u);
+
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_PEER_CLOSED);
+  EXPECT_GT(fake_device()->enable_endpoint_seq(), 0u);
+  EXPECT_EQ(fake_device()->disable_endpoint_count(), 0u);
   EXPECT_EQ(fake_device()->set_hub_interface_seq(), 0u);
   EXPECT_EQ(fake_device()->configure_hub_seq(), 0u);
   EXPECT_EQ(fake_device()->power_on_seq(), 0u);
@@ -886,23 +933,23 @@ TEST_F(SmaysHarness, FailedDeviceAddedDisablesPortClearsTtBufferAndContinuesEnum
   SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
     attempted_ports |= static_cast<uint8_t>(1u << (port - 1));
     if (port == 1) {
-      ZX_ASSERT(speed == USB_SPEED_LOW);
+      ZX_ASSERT(speed == kSpeedLow);
       return ZX_ERR_IO;
     }
     if (port == 2) {
-      ZX_ASSERT(speed == USB_SPEED_HIGH);
+      ZX_ASSERT(speed == kSpeedHigh);
       return ZX_ERR_IO;
     }
     ZX_ASSERT(port == 3);
-    ZX_ASSERT(speed == USB_SPEED_FULL);
+    ZX_ASSERT(speed == kSpeedFull);
     ZX_ASSERT(attempted_ports == 0b111);
     sync_completion_signal(&enum_complete);
     return ZX_OK;
   });
 
-  ConnectDevice(0, USB_SPEED_LOW);
-  ConnectDevice(1, USB_SPEED_HIGH);
-  ConnectDevice(2, USB_SPEED_FULL);
+  ConnectDevice(0, kSpeedLow);
+  ConnectDevice(1, kSpeedHigh);
+  ConnectDevice(2, kSpeedFull);
   Interrupt();
   ASSERT_OK(sync_completion_wait(&enum_complete, ZX_TIME_INFINITE));
 
@@ -947,7 +994,7 @@ TEST_F(UnbrandedHarness, SuperSpeedFailedDeviceAddedDoesNotClearPortEnable) {
   // Connect Port 1 and Port 2 so that when Port 2's connect callback runs via EnumerateNext(),
   // Port 1's HandleResetComplete error-handling block has already finished.
   SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
-    ZX_ASSERT(speed == USB_SPEED_SUPER);
+    ZX_ASSERT(speed == kSpeedSuper);
     if (port == 1) {
       return ZX_ERR_IO;
     }
@@ -956,8 +1003,8 @@ TEST_F(UnbrandedHarness, SuperSpeedFailedDeviceAddedDoesNotClearPortEnable) {
     return ZX_OK;
   });
 
-  ConnectDevice(0, USB_SPEED_SUPER);
-  ConnectDevice(1, USB_SPEED_SUPER);
+  ConnectDevice(0, kSpeedSuper);
+  ConnectDevice(1, kSpeedSuper);
   Interrupt();
   ASSERT_OK(sync_completion_wait(&enum_complete, ZX_TIME_INFINITE));
 
@@ -1025,7 +1072,7 @@ TEST_F(SmaysHarness, ReconnectedPortTeardownBeforeEnumerationDoesNotRemoveAgain)
 
   // Enumerate and disconnect port 2 once so PortStatus::Reset() runs.
   uint32_t parked = fake_device()->WaitForInterruptParked();
-  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(1, kSpeedHigh);
   parked = InterruptAndWaitUntilParked(parked);
   ASSERT_EQ(port2_added_count.load(), 1u);
 
@@ -1035,8 +1082,8 @@ TEST_F(SmaysHarness, ReconnectedPortTeardownBeforeEnumerationDoesNotRemoveAgain)
 
   // Reconnect port 2 behind port 1; DeviceAdded(1) triggers Shutdown() before
   // port 2 reaches HandleResetComplete().
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
   Interrupt();
   sync_completion_wait(&port1_removed, ZX_TIME_INFINITE);
 
@@ -1093,7 +1140,7 @@ class HubPortTracker {
     // Wait for SetUp()'s request to park; Interrupt() completes it and the
     // next pass parks again once enumeration finishes.
     const uint32_t parked_before = fake->WaitForInterruptParked();
-    harness_->ConnectDevice(static_cast<uint8_t>(port - 1), USB_SPEED_HIGH);
+    harness_->ConnectDevice(static_cast<uint8_t>(port - 1), kSpeedHigh);
     harness_->Interrupt();
     WaitAdded(port);
     return fake->WaitForInterruptParked(parked_before + 1);
@@ -1169,7 +1216,7 @@ TEST_F(SmaysHarness, ShutdownWhileHandlingPortChangeLeavesNoInterruptRequestInFl
     shutdown_status = device()->Shutdown();
   });
 
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(3, kSpeedHigh);
   Interrupt();
   port4.WaitRemoved();
   EXPECT_EQ(in_flight_when_added.load(), 0);
@@ -1385,7 +1432,7 @@ TEST_F(SmaysHarness, EmptyInterruptCompletionBatchKeepsRequestInFlight) {
   EXPECT_EQ(fake_device()->interrupt_queue_count(), queue_before + 1);
 
   fake_device()->SetInterruptActual(1);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(3, kSpeedHigh);
   Interrupt();
   port4.WaitAdded();
   EXPECT_OK(device()->Shutdown());
@@ -1457,7 +1504,7 @@ TEST_F(SmaysHarness, MalformedInterruptCompletionLatchesAcrossBatches) {
   port4.WaitRemoved();
 
   const uint32_t get_port_status_before = fake_device()->get_port_status_count();
-  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
   const uint64_t vmo_id = held_req->data()->at(0).vmo_id().value();
   const std::array<uint8_t, 1> payload = {static_cast<uint8_t>(1u << 1)};
   fake_device()->WriteInterruptVmo(vmo_id, 0, payload);
@@ -1486,8 +1533,8 @@ TEST_F(SmaysHarness, GetPortStatusErrorRemovesDevicesAndLeavesNoInterruptRequest
   const uint32_t get_port_status_before = fake_device()->get_port_status_count();
 
   fake_device()->SetGetPortStatusStatus(ZX_ERR_IO);
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
   Interrupt();
   port4.WaitRemoved();
   EXPECT_EQ(fake_device()->get_port_status_count(), get_port_status_before + 1);
@@ -1523,13 +1570,13 @@ TEST_F(SmaysHarness, GetPortStatusErrorClearsPendingEnumerationList) {
   // Enumerate port 4 so teardown (ports 1..4) reports port 4 removed last,
   // strictly after port 2 is removed from pending_enumeration_list_.
   const uint32_t parked_before = fake_device()->WaitForInterruptParked();
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(3, kSpeedHigh);
   Interrupt();
   sync_completion_wait(&port4_added, ZX_TIME_INFINITE);
   fake_device()->WaitForInterruptParked(parked_before + 1);
 
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
   Interrupt();
 
   sync_completion_wait(&port4_removed, ZX_TIME_INFINITE);
@@ -1576,7 +1623,7 @@ TEST_F(WideInterruptHarness, MaxLengthInterruptDataIsAccepted) {
   fake_device()->WaitForInterruptParked();
 
   fake_device()->SetInterruptActual(5);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(3, kSpeedHigh);
   Interrupt();
   port4.WaitAdded();
   EXPECT_OK(device()->Shutdown());
@@ -1593,7 +1640,7 @@ TEST_F(WideInterruptHarness, NonZeroOffsetWithinBoundsIsAccepted) {
   Port4Tracker port4(this);
   fake_device()->WaitForInterruptParked();
 
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(3, kSpeedHigh);
   std::optional<frequest::Request> req = fake_device()->TakePendingInterruptRequest();
   ASSERT_TRUE(req.has_value());
   const uint64_t vmo_id = req->data()->at(0).vmo_id().value();
@@ -1662,7 +1709,7 @@ TEST_F(SmaysHarness, DisconnectAfterFailedPortResetDoesNotDoubleErase) {
   uint32_t parked = fake_device()->WaitForInterruptParked();
 
   fake_device()->SetNextPortResetStatus(ZX_ERR_IO);
-  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
   parked = InterruptAndWaitUntilParked(parked);
   EXPECT_EQ(fake_device()->port_reset_count(), 1u);
   EXPECT_EQ(port4.unexpected_port_calls(), 0u);
@@ -1683,7 +1730,7 @@ TEST_F(SmaysHarness, DisconnectAfterFailedPortResetDoesNotDoubleErase) {
   // Fail a reset on port 2 with ZX_ERR_IO_NOT_PRESENT and leave it connected so
   // UnbindDevice() exercises hub teardown on a failed-reset port.
   fake_device()->SetNextPortResetStatus(ZX_ERR_IO_NOT_PRESENT);
-  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(1, kSpeedHigh);
   InterruptAndWaitUntilParked(parked);
   EXPECT_EQ(fake_device()->port_reset_count(), 3u);
   UnbindDevice();
@@ -1724,9 +1771,9 @@ void RunQueuedPortResetFailure(SmaysHarness* harness, zx_status_t reset_status,
   auto unbind = fit::defer([&] { harness->UnbindDevice(); });
 
   uint32_t parked = harness->fake_device()->WaitForInterruptParked();
-  harness->ConnectDevice(0, USB_SPEED_HIGH);
-  harness->ConnectDevice(1, USB_SPEED_HIGH);
-  harness->ConnectDevice(3, USB_SPEED_HIGH);
+  harness->ConnectDevice(0, kSpeedHigh);
+  harness->ConnectDevice(1, kSpeedHigh);
+  harness->ConnectDevice(3, kSpeedHigh);
   harness->Interrupt();
   if (expect_port4_enumerates) {
     sync_completion_wait(&port4_added, ZX_TIME_INFINITE);
@@ -1767,7 +1814,7 @@ TEST_F(SmaysHarness, MidResetDisconnectErasesQueuedPort) {
   const uint32_t parked = fake_device()->WaitForInterruptParked();
 
   fake_device()->SetDisconnectOnNextPortReset(true);
-  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
   InterruptAndWaitUntilParked(parked);
   EXPECT_EQ(fake_device()->port_reset_count(), 1u);
   EXPECT_EQ(port4.unexpected_port_calls(), 0u);
@@ -1796,7 +1843,7 @@ TEST_F(SmaysHarness, ReplugWaitsForNewPortResetBeforeAddingDevice) {
 
   // Re-plug port 4 while the new port reset stays in progress.
   fake_device()->SetNextPortResetMode(FakeDevice::PortResetMode::kStayResetting);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(3, kSpeedHigh);
   parked = InterruptAndWaitUntilParked(parked);
   EXPECT_EQ(port4.removed_count(), 1u);
   EXPECT_EQ(fake_device()->port_reset_count(), 2u);
@@ -1831,9 +1878,9 @@ TEST_F(SmaysHarness, DisconnectResettingHeadPortAdvancesQueuedPort) {
   });
 
   const uint32_t parked = fake_device()->WaitForInterruptParked();
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
+  ConnectDevice(3, kSpeedHigh);
   InterruptAndWaitUntilParked(parked);
 
   ASSERT_TRUE(ports.IsAdded(4));
@@ -1855,7 +1902,7 @@ TEST_F(SmaysHarness, ReplugResettingHeadWithEnableSetKeepsHead) {
     if (port == 1) {
       // Latch C_PORT_CONNECTION on port 2 before HandleResetComplete(1) calls
       // ResetPort(2) (which sets PORT_ENABLE on port 2).
-      ConnectDevice(1, USB_SPEED_HIGH);
+      ConnectDevice(1, kSpeedHigh);
     } else if (port == 2) {
       port2_added_before_port4 = !port4_seen.load();
     } else if (port == 4) {
@@ -1864,9 +1911,9 @@ TEST_F(SmaysHarness, ReplugResettingHeadWithEnableSetKeepsHead) {
   });
 
   const uint32_t parked = fake_device()->WaitForInterruptParked();
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
+  ConnectDevice(3, kSpeedHigh);
   InterruptAndWaitUntilParked(parked);
 
   ASSERT_TRUE(ports.IsAdded(2));
@@ -1892,7 +1939,7 @@ TEST_F(SmaysHarness, ReplugResettingHeadWithResetInProgressKeepsHead) {
       // Hold port 2 in PORT_RESET and latch C_PORT_CONNECTION so the next pass
       // handles port 2 while PORT_RESET is still set.
       fake_device()->SetNextPortResetMode(FakeDevice::PortResetMode::kStayResetting);
-      ConnectDevice(1, USB_SPEED_HIGH);
+      ConnectDevice(1, kSpeedHigh);
     } else if (port == 2) {
       port2_added_before_port4 = !port4_seen.load();
     } else if (port == 4) {
@@ -1901,9 +1948,9 @@ TEST_F(SmaysHarness, ReplugResettingHeadWithResetInProgressKeepsHead) {
   });
 
   uint32_t parked = fake_device()->WaitForInterruptParked();
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
+  ConnectDevice(3, kSpeedHigh);
   parked = InterruptAndWaitUntilParked(parked);
   ASSERT_TRUE(ports.IsAdded(1));
   EXPECT_FALSE(ports.IsAdded(2));
@@ -1945,9 +1992,9 @@ TEST_F(SmaysHarness, ReplugResettingHeadAbortedToDisabledAdvancesQueuedPort) {
   });
 
   const uint32_t parked = fake_device()->WaitForInterruptParked();
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
+  ConnectDevice(3, kSpeedHigh);
   InterruptAndWaitUntilParked(parked);
 
   ASSERT_TRUE(ports.IsAdded(4));
@@ -1968,7 +2015,7 @@ TEST_F(SmaysHarness, DisconnectQueuedNonHeadPortDoesNotResetHeadAgain) {
   HubPortTracker ports(this, /*allowed_ports_mask=*/0b1101, [&](uint32_t port) {
     if (port == 1) {
       // Queue port 2 behind port 4 on the pass where port 3 completes reset.
-      ConnectDevice(1, USB_SPEED_HIGH);
+      ConnectDevice(1, kSpeedHigh);
     } else if (port == 3) {
       // Disconnect port 2 so the next pass processes port 2's disconnect (lower
       // port number) before port 4's reset completion while port 4 is the head.
@@ -1977,9 +2024,9 @@ TEST_F(SmaysHarness, DisconnectQueuedNonHeadPortDoesNotResetHeadAgain) {
   });
 
   fake_device()->WaitForInterruptParked();
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(2, USB_SPEED_HIGH);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(2, kSpeedHigh);
+  ConnectDevice(3, kSpeedHigh);
   Interrupt();
 
   ports.WaitAdded(4);
@@ -2005,9 +2052,9 @@ TEST_F(SmaysHarness, HubTeardownDoesNotStartNewPortReset) {
   });
 
   fake_device()->WaitForInterruptParked();
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
+  ConnectDevice(3, kSpeedHigh);
   Interrupt();
 
   ports.WaitRemoved(1);
@@ -2033,8 +2080,8 @@ TEST_F(SmaysHarness, DisconnectEnumeratedPortWhileOtherPortResetsDoesNotResetAga
   // Enumerate port 1 first so it is not in pending_enumeration_list_.
   ports.ConnectAndWaitUntilParked(1);
 
-  ConnectDevice(2, USB_SPEED_HIGH);
-  ConnectDevice(3, USB_SPEED_HIGH);
+  ConnectDevice(2, kSpeedHigh);
+  ConnectDevice(3, kSpeedHigh);
   Interrupt();
 
   ports.WaitRemoved(1);
@@ -2062,9 +2109,9 @@ TEST_F(SmaysHarness, GetPortStatusErrorTeardownDoesNotStartNewPortReset) {
   // have been torn down while shutting_down_ is still false.
   ports.ConnectAndWaitUntilParked(4);
 
-  ConnectDevice(0, USB_SPEED_HIGH);
-  ConnectDevice(1, USB_SPEED_HIGH);
-  ConnectDevice(2, USB_SPEED_HIGH);
+  ConnectDevice(0, kSpeedHigh);
+  ConnectDevice(1, kSpeedHigh);
+  ConnectDevice(2, kSpeedHigh);
   Interrupt();
 
   ports.WaitRemoved(4);

@@ -367,9 +367,10 @@ void {{ .Name }}::Decode(::fidl::Decoder* _decoder, {{ .Name }}* value, size_t o
   }
 
   value->EnsureStorageInitialized(_union->tag);
+{{- if len .Members }}
 
-{{ if len .Members }}
   size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+{{- end }}
 
   switch (value->tag_) {
   {{- range .Members }}
@@ -394,12 +395,12 @@ void {{ .Name }}::Decode(::fidl::Decoder* _decoder, {{ .Name }}* value, size_t o
     {{- else }}
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
     {{- end }}
   {{ end -}}
       break;
     }
   }
-{{ end }}
 }
 
 zx_status_t {{ .Name }}::Clone({{ .Name }}* result) const {

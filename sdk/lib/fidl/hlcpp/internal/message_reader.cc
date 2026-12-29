@@ -42,8 +42,13 @@ MessageReader::~MessageReader() {
 }
 
 zx_status_t MessageReader::Bind(zx::channel channel, async_dispatcher_t* dispatcher) {
-  if (is_bound())
+  while (is_bound()) {
+    Canary canary(&destroyed_);
     Unbind();
+    if (canary.should_stop()) {
+      return ZX_ERR_CANCELED;
+    }
+  }
   if (!channel)
     return ZX_OK;
   channel_ = std::move(channel);
@@ -77,16 +82,66 @@ zx::channel MessageReader::Unbind() {
 }
 
 void MessageReader::Reset() {
-  Unbind();
-  error_handler_ = nullptr;
+  Canary canary(&destroyed_);
+  while (is_bound() || has_error_handler()) {
+    while (is_bound()) {
+      Unbind();
+      if (canary.should_stop()) {
+        return;
+      }
+    }
+    if (has_error_handler()) {
+      // Move the error handler onto the stack before destroying it in case
+      // destroying its captures destroys |this|.
+      {
+        auto error_handler = std::move(error_handler_);
+      }
+      if (canary.should_stop()) {
+        return;
+      }
+    }
+  }
 }
 
 zx_status_t MessageReader::TakeChannelAndErrorHandlerFrom(MessageReader* other) {
-  zx_status_t status = Bind(other->Unbind(), other->dispatcher_);
-  if (status != ZX_OK)
+  if (this == other) {
+    return ZX_OK;
+  }
+  Canary self_canary(&destroyed_);
+  Canary other_canary(&other->destroyed_);
+  // Read |other->dispatcher_| before |other->Unbind()| clears it (and
+  // potentially destroys |other|).
+  async_dispatcher_t* dispatcher = other->dispatcher_;
+  zx::channel channel = other->Unbind();
+  if (self_canary.should_stop() || other_canary.should_stop()) {
+    return ZX_ERR_CANCELED;
+  }
+  // Drain both readers before calling Bind() so that any channel re-entrantly
+  // bound onto |other| or |this| during OnChannelGone() is unbound before
+  // moving |other->error_handler_|, and so that destroying |other| (and its
+  // dispatcher) during this reader's unbind returns before Bind() touches
+  // |dispatcher| or fires OnChannelGone() a second time on rollback.
+  while (is_bound() || other->is_bound()) {
+    if (other->is_bound()) {
+      other->Unbind();
+    } else {
+      Unbind();
+    }
+    if (self_canary.should_stop() || other_canary.should_stop()) {
+      return ZX_ERR_CANCELED;
+    }
+  }
+  zx_status_t status = Bind(std::move(channel), dispatcher);
+  if (status != ZX_OK) {
     return status;
-  error_handler_ = std::move(other->error_handler_);
-  return ZX_OK;
+  }
+  {
+    // Move the existing error handler onto the stack before destroying it in
+    // case destroying its captures destroys |this| or |other|.
+    auto old_error_handler = std::move(error_handler_);
+    error_handler_ = std::move(other->error_handler_);
+  }
+  return (self_canary.should_stop() || other_canary.should_stop()) ? ZX_ERR_CANCELED : ZX_OK;
 }
 
 zx_status_t MessageReader::WaitAndDispatchOneMessageUntil(zx::time deadline) {

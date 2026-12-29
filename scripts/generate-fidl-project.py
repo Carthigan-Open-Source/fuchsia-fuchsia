@@ -75,7 +75,7 @@ def find_files(
                 continue
 
             # Read in FIDL file
-            with open(file, "r") as f:
+            with open(file) as f:
                 # Parse `library` decl
                 result = re.search(library_pattern, f.read())
                 # Check that it matches library name
@@ -93,7 +93,7 @@ def find_deps(library_json: str, *, root_build_dir: Path) -> list[str] | None:
     if not os.path.isfile(library_json_path):
         return None
 
-    with open(library_json_path, "r") as f:
+    with open(library_json_path) as f:
         library = json.load(f)
         deps = library["library_dependencies"]
         deps = [dep["name"] for dep in deps]
@@ -108,7 +108,7 @@ def gen_fidl_project(
     fidl_project_path: Path,
 ) -> None:
     result = []
-    with open(generated_sources_path, "r") as f:
+    with open(generated_sources_path) as f:
         artifacts = json.load(f)
 
     processed = set()

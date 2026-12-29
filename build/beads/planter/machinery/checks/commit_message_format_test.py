@@ -1042,6 +1042,89 @@ Change-Id: I1234567890
             ]
             self.assertEqual(non_build_findings_ok, [], non_build_findings_ok)
 
+    def test_secondary_build_gn_target_in_test_footer_accepted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/secondary/third_party/sec_pkg/BUILD.gn": 'source_set("sec_pkg") {}\n',
+                    "third_party/sec_pkg/src.cc": "// upstream source\n",
+                    "src/foo/BUILD.gn": 'source_set("foo") {}\n',
+                },
+                "base",
+            )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write('fx_cc_library(name = "foo")\n')
+            _git(tmpdir, "add", "src/foo/BUILD.bazel")
+            msg = (
+                "[bazel_migration] //src/foo\n\n"
+                "Migrate //src/foo to Bazel.\n\n"
+                "Test: fx build //third_party/sec_pkg:sec_pkg\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            res = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/foo/BUILD.bazel"],
+                target_dir="src/foo",
+            )
+            unknown = [
+                f
+                for f in res
+                if f["category"] == "test_footer_unknown_gn_build_target"
+            ]
+            self.assertEqual(unknown, [], res)
+
+    def test_emulator_go_test_recognized_as_test_for_fx_test_footer(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "src/foo/BUILD.gn": 'go_test("my_emu_test") {}\n',
+                },
+                "base",
+            )
+            os.remove(os.path.join(tmpdir, "src/foo/BUILD.gn"))
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write(
+                    'load("//build/bazel/rules/host_tests:emulator_go_test.bzl", '
+                    '"emulator_go_test")\n\n'
+                    "emulator_go_test(\n"
+                    '    name = "my_emu_test",\n'
+                    '    product_bundle = ":pb",\n'
+                    ")\n"
+                )
+            _git(tmpdir, "add", "-A")
+            msg = (
+                "[bazel_migration] //src/foo\n\n"
+                "Migrate //src/foo emulator_go_test to Bazel.\n\n"
+                "Test: fx test //src/foo:my_emu_test\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(tmpdir, "commit", "-q", "-m", msg)
+            res = _run_commit_message_format(
+                tmpdir,
+                base,
+                ["src/foo/BUILD.bazel", "src/foo/BUILD.gn"],
+                target_dir="src/foo",
+            )
+            missing_verif = [
+                f
+                for f in res
+                if f["category"] == "missing_bazel_verification_test_footer"
+            ]
+            self.assertEqual(missing_verif, [], res)
+
 
 if __name__ == "__main__":
     unittest.main()

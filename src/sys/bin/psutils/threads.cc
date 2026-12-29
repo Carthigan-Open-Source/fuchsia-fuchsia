@@ -75,9 +75,9 @@ constexpr size_t kMemoryDumpSize = 256;
 
 void dump_memory(zx_handle_t proc, uintptr_t start, size_t len, FILE* out) {
   // Make sure we're not allocating an excessive amount of stack.
-  ZX_DEBUG_ASSERT(len <= kMemoryDumpSize);
+  ZX_ASSERT(len <= kMemoryDumpSize);
 
-  uint8_t buf[len];
+  uint8_t buf[kMemoryDumpSize];
   auto res = zx_process_read_memory(proc, start, buf, len, &len);
   if (res < 0) {
     fprintf(out, "failed reading %p memory; error : %d\n", (void*)start, res);

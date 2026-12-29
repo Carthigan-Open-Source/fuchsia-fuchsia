@@ -398,8 +398,9 @@ TunDevice::Port::~Port() {
 
 void TunDevice::Port::OnHasSessionsChanged(PortAdapter& port) { PostRunStateChange(); }
 
-void TunDevice::Port::OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status) {
-  parent_->device_->OnPortStatusChanged(port.id(), new_status);
+void TunDevice::Port::OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status,
+                                          zx::eventpair wake_lease) {
+  parent_->device_->OnPortStatusChanged(port.id(), new_status, std::move(wake_lease));
 }
 
 void TunDevice::Port::OnPortDestroyed(PortAdapter& port) {
@@ -437,8 +438,14 @@ void TunDevice::Port::SetOnline(SetOnlineRequestView request, SetOnlineCompleter
   completer.Reply();
 }
 
-void TunDevice::Port::SetOnline(bool online) {
-  if (!adapter_->SetOnline(online) || online) {
+void TunDevice::Port::SetOnlineWithLease(SetOnlineWithLeaseRequestView request,
+                                         SetOnlineWithLeaseCompleter::Sync& completer) {
+  SetOnline(request->online, std::move(request->wake_lease));
+  completer.Reply();
+}
+
+void TunDevice::Port::SetOnline(bool online, zx::eventpair wake_lease) {
+  if (!adapter_->SetOnline(online, std::move(wake_lease)) || online) {
     return;
   }
   // If we just went offline, we may need to complete all pending writes.

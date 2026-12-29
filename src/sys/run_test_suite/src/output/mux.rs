@@ -4,7 +4,8 @@
 
 use crate::output::{
     ArtifactType, DirectoryArtifactType, DirectoryWrite, DynArtifact, DynDirectoryArtifact,
-    EntityId, EntityInfo, ReportedOutcome, Reporter, Timestamp,
+    DynLogArtifact, EntityId, EntityInfo, LogRecord, LogWrite, ReportedOutcome, Reporter,
+    Timestamp,
 };
 use std::io::{Error, Write};
 use std::path::Path;
@@ -89,6 +90,12 @@ impl<A: Reporter, B: Reporter> Reporter for MultiplexedReporter<A, B> {
         Ok(Box::new(MultiplexedWriter::new(a, b)))
     }
 
+    fn new_log_artifact(&self, entity: &EntityId) -> Result<Box<DynLogArtifact>, Error> {
+        let a = self.a.new_log_artifact(entity)?;
+        let b = self.b.new_log_artifact(entity)?;
+        Ok(Box::new(MultiplexedLogWriter::new(a, b)))
+    }
+
     fn new_directory_artifact(
         &self,
         entity: &EntityId,
@@ -119,15 +126,34 @@ impl DirectoryWrite for MultiplexedDirectoryWriter {
     }
 }
 
+/// A log artifact writer that forwards structured logs to two contained log writers.
+pub(super) struct MultiplexedLogWriter {
+    a: Box<DynLogArtifact>,
+    b: Box<DynLogArtifact>,
+}
+
+impl MultiplexedLogWriter {
+    pub(super) fn new(a: Box<DynLogArtifact>, b: Box<DynLogArtifact>) -> Self {
+        Self { a, b }
+    }
+}
+
+impl LogWrite for MultiplexedLogWriter {
+    fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), Error> {
+        self.a.write_log(record)?;
+        self.b.write_log(record)
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::output::directory::{DirectoryReporter, SchemaVersion};
     use crate::output::RunReporter;
+    use crate::output::directory::{DirectoryReporter, SchemaVersion};
     use tempfile::tempdir;
     use test_output_directory as directory;
     use test_output_directory::testing::{
-        assert_run_result, ExpectedDirectory, ExpectedSuite, ExpectedTestRun,
+        ExpectedDirectory, ExpectedSuite, ExpectedTestRun, assert_run_result,
     };
 
     #[fuchsia::test]

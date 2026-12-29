@@ -4,7 +4,10 @@
 
 group("tests") {
   testonly = true
-  deps = [ ":attribution-processing-tests" ]
+  deps = [
+    ":attribution-processing-tests",
+    ":processing_host_test($host_toolchain)",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -55,6 +58,7 @@ rustc_library("processing") {
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust_common",
     "//sdk/fidl/fuchsia.memory.attribution.plugin:fuchsia.memory.attribution.plugin_rust_common",
     "//sdk/rust/zx-types",
+    "//src/developer/ffx/lib/safe_string:lib",
     "//src/lib/collections/smallvec-litemap",
     "//src/lib/fidl/rust/fidl",
     "//third_party/rust_crates:anyhow",
@@ -88,6 +92,7 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust_common",
       "//sdk/fidl/fuchsia.memory.attribution.plugin:fuchsia.memory.attribution.plugin_rust_common",
       "//sdk/rust/zx-types",
+      "//src/developer/ffx/lib/safe_string:lib",
       "//src/lib/collections/smallvec-litemap",
       "//src/lib/fidl/rust/fidl",
       "//third_party/rust_crates:anyhow",
@@ -116,4 +121,46 @@ fuchsia_unittest_package("attribution-processing-tests") {
   package_name = "attribution-processing-tests-gn"
   component_name = "attribution-processing-tests"
   deps = [ ":processing_test" ]
+}
+if (is_host) {
+  rustc_test("processing_host_test") {
+    sources = [
+      "src/digest.rs",
+      "src/fkernel_serde.rs",
+      "src/fplugin_serde.rs",
+      "src/lib.rs",
+      "src/macros.rs",
+      "src/matcher.rs",
+      "src/name.rs",
+      "src/summary.rs",
+    ]
+    edition = "2024"
+    deps = []
+    deps += [
+      "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust_common",
+      "//sdk/fidl/fuchsia.memory.attribution.plugin:fuchsia.memory.attribution.plugin_rust_common",
+      "//sdk/rust/zx-types",
+      "//src/developer/ffx/lib/safe_string:lib",
+      "//src/lib/collections/smallvec-litemap",
+      "//src/lib/fidl/rust/fidl",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:bstr",
+      "//third_party/rust_crates:indexmap",
+      "//third_party/rust_crates:rustc-hash",
+      "//third_party/rust_crates:serde",
+      "//third_party/rust_crates:smallvec",
+      "//third_party/rust_crates:zerocopy",
+      "//third_party/rust_crates:zerotrie",
+    ]
+    if (is_fuchsia) {
+      deps += [ "//src/lib/trace/rust:trace" ]
+    }
+    deps += [
+      "//third_party/rust_crates:pretty_assertions",
+      "//third_party/rust_crates:rand",
+      "//third_party/rust_crates:regex-lite",
+      "//third_party/rust_crates:serde_json",
+    ]
+    output_name = "attribution_processing_host_test"
+  }
 }

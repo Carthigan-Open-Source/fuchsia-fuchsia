@@ -4,8 +4,8 @@
 
 use crate::output::noop::NoopDirectoryWriter;
 use crate::output::{
-    ArtifactType, DirectoryArtifactType, DynArtifact, DynDirectoryArtifact, EntityId, EntityInfo,
-    ReportedOutcome, Reporter, Timestamp,
+    ArtifactType, DirectoryArtifactType, DynArtifact, DynDirectoryArtifact, DynLogArtifact,
+    EntityId, EntityInfo, ReportedOutcome, Reporter, TextLogWriter, Timestamp,
 };
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
@@ -372,6 +372,10 @@ impl<W: 'static + Write + Send + Sync> Reporter for ShellReporter<W> {
                 Box::new(ShellWriterHandle::new_handle(log_buffer, None))
             }
         })
+    }
+
+    fn new_log_artifact(&self, entity: &EntityId) -> Result<Box<DynLogArtifact>, Error> {
+        Ok(Box::new(TextLogWriter(self.new_artifact(entity, &ArtifactType::Syslog)?)))
     }
 
     fn new_directory_artifact(

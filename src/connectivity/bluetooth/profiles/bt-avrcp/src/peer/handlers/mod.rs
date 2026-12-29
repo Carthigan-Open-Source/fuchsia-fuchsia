@@ -1069,10 +1069,12 @@ mod test {
     }
 
     /// Creates a simple target handler that responds with error and basic values for most commands.
-    fn create_dummy_target_handler(stall_responses: bool) -> TargetHandlerProxy {
+    fn create_dummy_target_handler(
+        stall_responses: bool,
+    ) -> (TargetHandlerProxy, fasync::Task<()>) {
         let (target_proxy, mut target_stream) = create_proxy_and_stream::<TargetHandlerMarker>();
 
-        fasync::Task::spawn(async move {
+        let task = fasync::Task::spawn(async move {
             while let Some(Ok(event)) = target_stream.next().await {
                 if stall_responses {
                     fasync::Timer::new(fasync::MonotonicInstant::after(
@@ -1134,10 +1136,9 @@ mod test {
                     }
                 };
             }
-        })
-        .detach();
+        });
 
-        target_proxy
+        (target_proxy, task)
     }
 
     fn create_command_handler(
@@ -1161,7 +1162,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_get_element_attribute_cmd() -> Result<(), Error> {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1258,7 +1259,7 @@ mod test {
         let (target_proxy, mut target_stream) = create_proxy_and_stream::<TargetHandlerMarker>();
 
         // spawn a target handler that responds with a large element response
-        fasync::Task::local(async move {
+        let _target_task = fasync::Task::local(async move {
             while let Some(Ok(event)) = target_stream.next().await {
                 let _result = match event {
                     TargetHandlerRequest::GetMediaAttributes { responder } => {
@@ -1323,8 +1324,7 @@ mod test {
                     }
                 };
             }
-        })
-        .detach();
+        });
 
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
@@ -1437,7 +1437,7 @@ mod test {
     /// send get_capabilities
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_send_get_capabilities() -> Result<(), Error> {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // get_capabilities
@@ -1468,7 +1468,7 @@ mod test {
         let mut exec = fasync::TestExecutor::new_with_fake_time();
 
         // stall the responses from the target handler by 10 seconds
-        let target_proxy = create_dummy_target_handler(true);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(true);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // get_capabilities
@@ -1499,7 +1499,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_list_player_application_setting_attributes_cmd() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1531,7 +1531,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_list_player_application_setting_values_cmd() -> Result<(), Error> {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1564,7 +1564,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_get_player_application_settings_cmd() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1599,7 +1599,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_get_player_application_setting_attribute_text_cmd() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1637,7 +1637,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_get_player_application_setting_value_text_cmd() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1681,7 +1681,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_set_player_application_setting_value() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1714,7 +1714,7 @@ mod test {
 
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_set_addressed_player_command() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // generic vendor status command
@@ -1748,7 +1748,7 @@ mod test {
     /// send passthrough is implemented. expect it's accepted
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_send_passthrough() -> Result<(), Error> {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // play key
@@ -1773,7 +1773,7 @@ mod test {
     /// Test correctness of response of a passthrough command that is not implemented.
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_send_passthrough_not_implemented() -> Result<(), Error> {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // play key
@@ -1799,7 +1799,7 @@ mod test {
     fn validate_passthrough_reject_timer_fired() {
         let mut exec = fasync::TestExecutor::new_with_fake_time();
 
-        let target_proxy = create_dummy_target_handler(true);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(true);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         // play key
@@ -1831,7 +1831,7 @@ mod test {
             create_proxy_and_stream::<AbsoluteVolumeHandlerMarker>();
         let cmd_handler = create_command_handler(None, Some(volume_proxy));
 
-        fasync::Task::local(async move {
+        let _volume_task = fasync::Task::local(async move {
             while let Some(Ok(event)) = volume_stream.next().await {
                 match event {
                     AbsoluteVolumeHandlerRequest::GetCurrentVolume { responder } => {
@@ -1843,8 +1843,7 @@ mod test {
                     _ => panic!("unexpected command"),
                 };
             }
-        })
-        .detach();
+        });
 
         let packet_body: Vec<u8> = [
             0x31, // RegisterNotification
@@ -1868,7 +1867,7 @@ mod test {
     /// test notifications on target handler
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_register_notification_target() -> Result<(), Error> {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         let packet_body: Vec<u8> = [
@@ -1893,7 +1892,7 @@ mod test {
     /// Test notifications on target handler for track changed.
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_register_notification_target_track_changed() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let cmd_handler = create_command_handler(Some(target_proxy), None);
 
         let packet_body: Vec<u8> = [
@@ -1931,7 +1930,7 @@ mod test {
     /// Test notifications on target handler for track changed.
     #[fuchsia::test(allow_stalls = false)]
     async fn handle_register_notification_target_track_changed_supports_browsing() {
-        let target_proxy = create_dummy_target_handler(false);
+        let (target_proxy, _handler_task) = create_dummy_target_handler(false);
         let mut cmd_handler = create_command_handler(Some(target_proxy), None);
         // Supports browsing.
         cmd_handler.set_controller_descriptor(AvrcpService::Controller {

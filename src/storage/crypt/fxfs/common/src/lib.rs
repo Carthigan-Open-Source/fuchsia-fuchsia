@@ -135,6 +135,7 @@ impl CryptBase {
             wrapping_key_id,
             object_type,
             fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+            fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
         )
         .await
     }
@@ -180,9 +181,13 @@ impl Crypt for CryptBase {
         wrapping_key_id: WrappingKeyId,
         object_type: ObjectType,
         _flags: fidl_fuchsia_io::FscryptPolicyFlags,
+        filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status> {
         if self.shutdown.load(Ordering::Relaxed) {
             return Err(zx::Status::INTERNAL);
+        }
+        if filenames_mode != fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts {
+            return Err(zx::Status::NOT_SUPPORTED);
         }
 
         match object_type {

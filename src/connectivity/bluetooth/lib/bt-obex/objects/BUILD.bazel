@@ -23,11 +23,7 @@ rustc_library(
     ],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     edition = "2024",
-    visibility = [
-        "//src/connectivity/bluetooth/lib/bt-map:__pkg__",
-        "//src/connectivity/bluetooth/lib/bt-obex:__pkg__",
-        "//src/connectivity/bluetooth/profiles/bt-map-mce:__pkg__",
-    ],
+    visibility = ["//src/connectivity/bluetooth:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor:bitflags",
         "//third_party/rust_crates/vendor:chrono",

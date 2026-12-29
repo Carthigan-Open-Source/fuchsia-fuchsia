@@ -203,6 +203,15 @@ pub enum BuildError {
 
     #[error("archive write")]
     ArchiveWrite(#[from] fuchsia_archive::Error),
+
+    #[error(
+        "blob '{}' ('{}') is {} bytes, exceeding maximum supported size of {} bytes",
+        path,
+        source_path.display(),
+        size,
+        max_size
+    )]
+    BlobTooBig { path: String, source_path: PathBuf, size: u64, max_size: u64 },
 }
 
 impl From<(io::Error, PathBuf)> for BuildError {

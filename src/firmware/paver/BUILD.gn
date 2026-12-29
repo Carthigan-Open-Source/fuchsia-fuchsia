@@ -285,7 +285,6 @@ source_set("paver") {
     ":*",
     "//src/bringup/bin/paver:*",
     "//src/firmware/paver/test:*",
-    "//src/storage/bin/disk-pave:*",
   ]
   public_deps = [
     ":android",

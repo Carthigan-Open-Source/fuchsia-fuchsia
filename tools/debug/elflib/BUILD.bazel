@@ -21,6 +21,7 @@ go_library(
     visibility = ["//tools:__subpackages__"],
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "testdata",
     testonly = True,

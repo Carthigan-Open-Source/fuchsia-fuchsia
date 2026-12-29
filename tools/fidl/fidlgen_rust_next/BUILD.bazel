@@ -87,7 +87,6 @@ fidlgen_rust_next_golden_tests(
     ],
 )
 
-# LINT.IfChange(goldens)
 filegroup(
     name = "goldens",
     testonly = True,
@@ -108,4 +107,3 @@ filegroup(
         "//tools/fidl:__subpackages__",
     ],
 )
-# LINT.ThenChange(BUILD.gn:goldens)

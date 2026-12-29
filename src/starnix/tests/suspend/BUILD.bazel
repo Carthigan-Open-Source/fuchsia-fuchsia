@@ -1,0 +1,41 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//src/starnix/build:starnix_linux_executable.bzl", "starnix_linux_executable")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "suspend_integration_test_bin",
+    srcs = ["src/test_runner.rs"],
+    crate_root = "src/test_runner.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
+        "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
+        "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+starnix_linux_executable(
+    name = "wake_alarm_epoll_puppet_bin",
+    testonly = True,
+    srcs = ["src/wake_alarm_epoll_puppet.cc"],
+    output_name = "wake_alarm_epoll_puppet",
+    deps = ["//src/lib/files"],
+)

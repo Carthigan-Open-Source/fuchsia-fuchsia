@@ -135,6 +135,14 @@ fn handle_domain_controller_stream(
 
                     responder.send(Ok(state.effective_min_opp())).unwrap();
                 }
+                fcpu::DomainControllerRequest::ClearBootMinFrequency { domain_id, responder } => {
+                    let states = domain_states.borrow();
+                    if !states.contains_key(&domain_id) {
+                        let _ = responder.send(Err(fcpu::DomainControllerError::InvalidArguments));
+                        continue;
+                    }
+                    let _ = responder.send(Ok(()));
+                }
                 fcpu::DomainControllerRequest::LeaseMaxFrequency {
                     domain_id,
                     frequency_index,

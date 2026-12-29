@@ -362,7 +362,6 @@ fx_packaged_binary(
     binary_name = "concurrency_test_driver_gtest",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "echo_gtest_client_component_manifest",
     testonly = True,
@@ -382,7 +381,6 @@ fx_component(
     deps = [":echo_gtest_client_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "death_gtest_component_manifest",
     testonly = True,
@@ -403,7 +401,6 @@ fx_component(
     deps = [":death_gtest_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "empty_test_component_manifest",
     testonly = True,
@@ -429,7 +426,6 @@ fx_unittest_component(
     component_name = "gtest_setup_failure",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "gtest_runner_sample_tests_component_manifest",
     testonly = True,
@@ -449,7 +445,6 @@ fx_component(
     deps = [":gtest_runner_sample_tests_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "gtest_runner_test_with_custom_args_component_manifest",
     testonly = True,
@@ -469,7 +464,6 @@ fx_component(
     deps = [":gtest_runner_test_with_custom_args_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "gtest_runner_test_with_environ_component_manifest",
     testonly = True,
@@ -489,7 +483,6 @@ fx_component(
     deps = [":gtest_runner_test_with_environ_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "huge_gtest_component_manifest",
     testonly = True,
@@ -509,7 +502,6 @@ fx_component(
     deps = [":gtest_huge_runner_example_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "concurrency_test_driver_component_manifest",
     testonly = True,
@@ -553,7 +545,6 @@ fx_unittest_component(
     component_name = "zxtest_env_setup_failure",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "echo_test_realm_manifest",
     testonly = True,
@@ -572,7 +563,6 @@ fx_component(
     compiled_manifest = ":echo_test_realm_manifest",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "concurrency_test_component_manifest",
     testonly = True,

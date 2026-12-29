@@ -59,7 +59,7 @@ class TestUpdatePlatformVersionMethods(unittest.TestCase):
             )
         )
 
-        with open(self.fake_version_history_file, "r") as f:
+        with open(self.fake_version_history_file) as f:
             updated = json.load(f)
             self.assertEqual(
                 updated,
@@ -100,7 +100,7 @@ class TestUpdatePlatformVersionMethods(unittest.TestCase):
             )
         )
 
-        with open(self.fake_version_history_file, "r") as f:
+        with open(self.fake_version_history_file) as f:
             updated = json.load(f)
             self.assertEqual(
                 updated,

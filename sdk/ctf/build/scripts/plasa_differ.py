@@ -34,7 +34,7 @@ class PlasaDiffer:
             diff_file.name,
         ]
         p = subprocess.run(args, check=True, capture_output=True, text=True)
-        with open(diff_file.name, "r") as f:
+        with open(diff_file.name) as f:
             output = json.loads(f.read())
         if not output:
             return []

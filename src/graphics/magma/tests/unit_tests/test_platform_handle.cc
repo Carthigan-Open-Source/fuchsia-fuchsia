@@ -46,6 +46,10 @@ class TestPlatformHandle {
     EXPECT_TRUE(handle1 != nullptr);
     auto handle2 = magma::PlatformHandle::Create(raw_handle2);
     EXPECT_TRUE(handle2 != nullptr);
+
+    uint32_t dup_invalid = magma::PlatformHandle::kInvalidHandle;
+    EXPECT_FALSE(magma::PlatformHandle::duplicate_handle(magma::PlatformHandle::kInvalidHandle,
+                                                         &dup_invalid));
   }
 };
 

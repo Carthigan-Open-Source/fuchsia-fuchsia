@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::device::terminal::{ControllingSession, ControllingTerminal, Terminal, TerminalSide};
+use crate::device::terminal::{ControllingSession, ControllingTerminal, Terminal};
 use crate::mutable_state::{state_accessor, state_implementation};
 use crate::ptrace::{
     AtomicStopState, PtraceAllowedPtracers, PtraceEvent, PtraceOptions, StopState, ZombiePtracees,
@@ -345,12 +345,22 @@ pub struct ThreadGroup {
     /// `execve`) against `ptrace_attach`.
     pub(in crate::task) creds_lock: RwQueue<TaskCredsLock>,
 
-    /// Serializes `CurrentTask::mm_access()` against the atomic `mm` and credential publication
-    /// in `CurrentTask::finish_exec()` (matching Linux's `exec_update_lock`).
+    /// Serializes `execve(2)` replacing the memory manager and committing new credentials against
+    /// readers that need a consistent view of a task's credentials and exec-replaced state (`mm`,
+    /// `files`, `fs`, `signal_actions`, `robust_list_head`).
     ///
-    /// Ordered below `TaskCredsLock` and recursive filesystem locks so
-    /// `FsNodeOps::create_file_ops()` (including `overlayfs` copy-up) can call `mm_access()`
-    /// without lock-order inversions or `execve()` re-entrancy hazards.
+    /// Ordered below `TaskCredsLock` and recursive filesystem locks so `FsNodeOps::create_file_ops`
+    /// (including `overlayfs` copy-up) can call [`CurrentTask::mm_access`] or
+    /// [`Task::exec_snapshot`] without lock-order inversions or `execve(2)` re-entrancy hazards.
+    ///
+    /// `execve(2)` holds this lock for writing only across the window in which the new memory
+    /// manager is published and the new credentials are committed. Signal-action and
+    /// file-descriptor table updates before that window (`reset_signal_actions_for_exec`,
+    /// `unshare_files`, close-on-exec, and LSM revocation) replace shared `SignalActions` /
+    /// `FdTable` `Arc`s and only reset caught handlers or close / remap-to-null descriptors from
+    /// the old image rather than exposing state from the new program; state created by the new
+    /// program can only appear after the new credentials are committed. Readers should use
+    /// [`Task::exec_snapshot`] or [`Task::exec_snapshot_with`].
     pub(in crate::task) exec_update_lock: LockDepRwLock<(), TaskExecUpdateLock>,
 
     /// The signals that are currently pending for this thread group.
@@ -1001,10 +1011,7 @@ impl ThreadGroup {
             // holding the ThreadGroup state lock.
             if is_session_leader {
                 if let Some(controlling_terminal) = &controlling_terminal {
-                    controlling_terminal.terminal.disassociate_controlling_session_if(
-                        Some(&sid),
-                        Some(controlling_terminal.side),
-                    );
+                    controlling_terminal.terminal.disassociate_controlling_session_if(Some(&sid));
                 }
             }
             // Explicitly drop the controlling terminal here (for both leaders and non-leaders) so
@@ -1620,18 +1627,31 @@ impl ThreadGroup {
         }
     }
 
+    pub fn get_controlling_session_id(&self, terminal: &Terminal) -> Result<pid_t, Errno> {
+        let state = self.read();
+        let terminal_state = terminal.read();
+
+        if terminal_state.is_main_closed() {
+            return error!(EIO);
+        }
+        Self::check_controlling_session(&state.session, &terminal_state.controlling_session)?;
+        if !state.controlling_terminal.as_ref().is_some_and(|ct| ct.matches(terminal)) {
+            return error!(ENOTTY);
+        }
+        Ok(state.session.id)
+    }
+
     pub fn get_foreground_process_group(&self, terminal: &Terminal) -> Result<pid_t, Errno> {
         let state = self.read();
         let terminal_state = terminal.read();
 
+        if terminal_state.is_main_closed() {
+            return error!(EIO);
+        }
         // "When fd does not refer to the controlling terminal of the calling
         // process, -1 is returned" - tcgetpgrp(3)
         Self::check_controlling_session(&state.session, &terminal_state.controlling_session)?;
-        if !state
-            .controlling_terminal
-            .as_ref()
-            .is_some_and(|ct| std::ptr::eq(terminal, Arc::as_ptr(&ct.terminal)))
-        {
+        if !state.controlling_terminal.as_ref().is_some_and(|ct| ct.matches(terminal)) {
             return error!(ENOTTY);
         }
         let controlling_session =
@@ -1653,11 +1673,7 @@ impl ThreadGroup {
             process_group = self.pgid();
             let mut terminal_state = terminal.write();
             Self::check_controlling_session(&state.session, &terminal_state.controlling_session)?;
-            if !state
-                .controlling_terminal
-                .as_ref()
-                .is_some_and(|ct| std::ptr::eq(terminal, Arc::as_ptr(&ct.terminal)))
-            {
+            if !state.controlling_terminal.as_ref().is_some_and(|ct| ct.matches(terminal)) {
                 return error!(ENOTTY);
             }
 
@@ -1696,16 +1712,19 @@ impl ThreadGroup {
         &self,
         current_task: &CurrentTask,
         terminal: &Terminal,
-        side: TerminalSide,
         steal: bool,
         is_readable: bool,
     ) -> Result<(), Errno> {
         let steal_from_session;
-        let new_controlling_terminal = ControllingTerminal::new(terminal, side);
+        let new_controlling_terminal = ControllingTerminal::new(terminal);
         {
             // Keep locks to ensure atomicity.
             let mut state = self.write();
             let mut terminal_state = terminal.write();
+
+            if terminal_state.is_main_closed() {
+                return error!(EIO);
+            }
 
             // "The calling process must be a session leader and not have a
             // controlling terminal already." - tty_ioctl(4)
@@ -1714,7 +1733,7 @@ impl ThreadGroup {
             }
 
             if let Some(ref current_ct) = state.controlling_terminal {
-                if current_ct.matches(terminal, side) {
+                if current_ct.matches(terminal) {
                     return Ok(());
                 } else {
                     return error!(EPERM);
@@ -1754,7 +1773,7 @@ impl ThreadGroup {
 
         // Steal the TTY away from the previous session's processes. Unlike TIOCNOTTY, don't send signals.
         if let Some(other_sid) = steal_from_session {
-            other_sid.clear_controlling_terminal(Some((terminal, None)));
+            other_sid.clear_controlling_terminal(terminal);
         }
 
         Ok(())
@@ -1764,7 +1783,6 @@ impl ThreadGroup {
         &self,
         _current_task: &CurrentTask,
         terminal: &Terminal,
-        side: TerminalSide,
     ) -> Result<(), Errno> {
         let controlling_session = {
             // Keep locks to ensure atomicity.
@@ -1772,9 +1790,13 @@ impl ThreadGroup {
             let is_session_leader = state.session == self.leader;
             let mut terminal_state = terminal.write();
 
+            if terminal_state.is_main_closed() {
+                return error!(EIO);
+            }
+
             // tty must be the controlling terminal.
             Self::check_controlling_session(&state.session, &terminal_state.controlling_session)?;
-            if !state.controlling_terminal.as_ref().is_some_and(|ct| ct.matches(terminal, side)) {
+            if !state.controlling_terminal.as_ref().is_some_and(|ct| ct.matches(terminal)) {
                 return error!(ENOTTY);
             }
 
@@ -1783,7 +1805,7 @@ impl ThreadGroup {
         };
 
         if let Some(controlling_session) = controlling_session {
-            controlling_session.disassociate(terminal, Some(side));
+            controlling_session.disassociate(terminal);
         }
 
         Ok(())

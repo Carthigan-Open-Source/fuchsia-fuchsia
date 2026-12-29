@@ -15,4 +15,4 @@ call 104
 mov %r0, 0
 exit
 -- error
-Type mismatch for argument 0 of helper free at pc 7
+at PC 7: incorrect type for helper argument 0

@@ -133,7 +133,8 @@ class DeviceAdapter : public fdf::WireServer<fuchsia_hardware_network_driver::Ne
   void CopyTo(DeviceAdapter* other, bool return_failed_buffers);
 
   // Handles status change notifications from port with `port_id`.
-  void OnPortStatusChanged(uint8_t port_id, const PortStatus& new_status);
+  void OnPortStatusChanged(uint8_t port_id, const PortStatus& new_status,
+                           zx::eventpair wake_lease = {});
   // Adds |port| to the device.
   zx_status_t AddPort(PortAdapter& port);
   // Removes port with |port_id|.

@@ -6,11 +6,11 @@
 #define SRC_DEVICES_USB_DRIVERS_USB_BUS_TESTS_COMMON_H_
 
 #include <fidl/fuchsia.hardware.usb.hci/cpp/wire.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/async/dispatcher.h>
 #include <lib/fit/function.h>
 #include <lib/sync/completion.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/zx/time.h>
 
 #include <atomic>
@@ -89,7 +89,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
                 public fidl::Server<fuchsia_hardware_usb_hci::UsbHci> {
  public:
   FakeHci(async_dispatcher_t* dispatcher);
-  virtual ~FakeHci() = default;
+  virtual ~FakeHci();
 
   virtual uint64_t UsbHciGetCurrentFrame() { return kCurrentFrame; }
 
@@ -123,9 +123,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
 
   virtual zx_status_t UsbHciCancelAll(uint32_t device_id, uint8_t ep_address);
 
-  virtual void UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf) {
-    bus_intf_ = ddk::UsbBusInterfaceProtocolClient(bus_intf);
-  }
+  virtual void UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf) {}
 
   virtual size_t UsbHciGetMaxDeviceCount() { return 10; }
 
@@ -161,10 +159,16 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   void ResetDevice(ResetDeviceRequest& request, ResetDeviceCompleter::Sync& completer) override;
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override;
+  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void CancelControl(CancelControlRequest& request,
+                     CancelControlCompleter::Sync& completer) override;
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override;
 
   void SetEmptyState(bool should_return_empty) { should_return_empty_.store(should_return_empty); }
   void SetErrorState(zx_status_t error) { error_state_.store(error); }
   void set_cancel_all_status(zx_status_t status) { cancel_all_status_.store(status); }
+  void set_set_interface_status(zx_status_t status) { set_interface_status_.store(status); }
 
   const usb_hci_protocol_t* proto() { return &proto_; }
   uint8_t configuration() const { return selected_configuration_.load(); }
@@ -187,6 +191,36 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
         return std::nullopt;
       }
     }
+  }
+  bool WaitUntilPendingRequestQueued(zx::duration timeout = zx::duration::infinite()) {
+    const zx::time deadline = zx::deadline_after(timeout);
+    while (true) {
+      sync_completion_reset(&request_queued_completion_);
+      if (!pending_requests_.is_empty()) {
+        return true;
+      }
+      if (sync_completion_wait_deadline(&request_queued_completion_, deadline.get()) ==
+          ZX_ERR_TIMED_OUT) {
+        return false;
+      }
+    }
+  }
+  bool WaitUntilPendingEnqueuedCount(size_t target_count,
+                                     zx::duration timeout = zx::duration::infinite()) {
+    const zx::time deadline = zx::deadline_after(timeout);
+    while (true) {
+      sync_completion_reset(&request_queued_completion_);
+      if (pending_enqueued_count_.load(std::memory_order_acquire) >= target_count) {
+        return true;
+      }
+      if (sync_completion_wait_deadline(&request_queued_completion_, deadline.get()) ==
+          ZX_ERR_TIMED_OUT) {
+        return false;
+      }
+    }
+  }
+  size_t pending_enqueued_count() const {
+    return pending_enqueued_count_.load(std::memory_order_acquire);
   }
   void set_custom_control_handling(bool enabled) { custom_control_.store(enabled); }
   void set_include_endpoints_in_config(bool enabled) {
@@ -236,9 +270,14 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   // Counts all `UsbHciRequestQueue` calls (including errors and control).
   size_t request_queue_count() const { return request_queue_count_.load(); }
   size_t connect_to_endpoint_count() const { return connect_to_endpoint_count_.load(); }
-  ddk::UsbBusInterfaceProtocolClient& bus_intf() { return bus_intf_; }
   fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface>& hci_interface_client() {
     return hci_interface_client_;
+  }
+  std::shared_ptr<libsync::Completion> hci_interface_closed() const {
+    return hci_interface_closed_;
+  }
+  std::shared_ptr<std::atomic<zx_status_t>> hci_interface_close_status() const {
+    return hci_interface_close_status_;
   }
 
   // Arguments of the most recent banjo hub calls, as (device_id, port).
@@ -255,6 +294,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   std::atomic<bool> should_return_empty_ = false;
   std::atomic<zx_status_t> error_state_ = ZX_OK;
   std::atomic<zx_status_t> cancel_all_status_ = ZX_OK;
+  std::atomic<zx_status_t> set_interface_status_ = ZX_OK;
   std::atomic<bool> device_reset_ = false;
   std::atomic<bool> custom_control_ = false;
   std::atomic<bool> include_endpoints_in_config_ = false;
@@ -266,6 +306,7 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   mutable fbl::Mutex cancel_all_lock_;
   std::optional<std::pair<uint32_t, uint8_t>> last_cancel_all_ __TA_GUARDED(cancel_all_lock_);
   std::atomic<size_t> request_queue_count_ = 0;
+  std::atomic<size_t> pending_enqueued_count_ = 0;
   std::atomic<size_t> connect_to_endpoint_count_ = 0;
   ThreadSafeHook<zx_status_t(uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
                              const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable)>
@@ -280,7 +321,8 @@ class FakeHci : public ddk::UsbHciProtocol<FakeHci>,
   std::optional<uint32_t> configured_hub_id_;
   std::optional<std::pair<uint32_t, uint32_t>> hub_device_added_;
   std::optional<std::pair<uint32_t, uint32_t>> hub_device_removed_;
-  ddk::UsbBusInterfaceProtocolClient bus_intf_;
+  std::shared_ptr<libsync::Completion> hci_interface_closed_;
+  std::shared_ptr<std::atomic<zx_status_t>> hci_interface_close_status_;
   fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface> hci_interface_client_;
 };
 

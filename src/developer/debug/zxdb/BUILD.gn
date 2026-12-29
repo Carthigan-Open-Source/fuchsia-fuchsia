@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/host.gni")
+import("//build/bazel/bazel_host_tool.gni")
 import("//build/sdk/sdk_host_tool.gni")
 
 declare_args() {
@@ -17,37 +17,25 @@ import("//build/test.gni")
 
 # ZXDB currently only compiles for the host.
 if (is_host) {
-  executable("zxdb") {
-    sources = [ "main.cc" ]
-    public = []
-    deps = [
-      "//src/developer/debug/ipc",
-      "//src/developer/debug/zxdb/client",
-      "//src/developer/debug/zxdb/console",
-      "//src/developer/debug/zxdb/debug_adapter",
-    ]
-
-    if (is_linux && current_cpu == "x64") {
-      # Support the local built-in debug agent on Linux.
-      sources += [
-        "local_agent.cc",
-        "local_agent.h",
-      ]
-      deps += [ "//src/developer/debug/debug_agent:lib" ]
-    }
+  bazel_host_tool("zxdb") {
+    bazel_target = ":zxdb"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/zxdb"
+    install_host_tool = true
   }
 
+  # TODO(https://fxbug.dev/438572714): Remove once the IDK uses the Bazel atom.
   sdk_host_tool("zxdb_sdk") {
     category = "partner"
     output_name = "zxdb"
     deps = [ ":zxdb" ]
   }
 
-  install_host_tools("zxdb_host_tool") {
-    deps = [ ":zxdb" ]
-    outputs = [ "zxdb" ]
+  group("zxdb_host_tool") {
+    public_deps = [ ":zxdb" ]
   }
 
+  # Kept in GN until //src/developer/debug/zxdb/client:tests (blocked on
+  # //third_party/crashpad/src/snapshot:test_support) is migrated to Bazel.
   test("zxdb_tests") {
     deps = [
       "//src/developer/debug/ipc:tests",

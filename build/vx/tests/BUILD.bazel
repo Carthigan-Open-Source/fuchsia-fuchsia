@@ -7,10 +7,13 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/vx:lean_axiom_test.bzl", "lean_axiom_test")
 load("//build/vx:lean_binary.bzl", "lean_binary", "lean_test")
 load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:zx_curry_library.bzl", "zx_curry_schema")
 load(
     "//build/vx/tests:lean_binary_analysis_test.bzl",
+    "lean_axiom_audit_wiring_test",
     "lean_binary_analysis_failure_test",
     "lean_binary_audit_wiring_test",
 )
@@ -41,6 +44,7 @@ lean_library(
     name = "lean_binary_base",
     testonly = True,
     src = "LeanBinaryBase.lean",
+    is_module = False,
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -48,6 +52,7 @@ lean_library(
     name = "lean_binary_helper",
     testonly = True,
     src = "LeanBinaryHelper.lean",
+    is_module = False,
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":lean_binary_base"],
 )
@@ -56,7 +61,6 @@ lean_library(
     name = "lean_binary_module_helper",
     testonly = True,
     src = "LeanBinaryModuleHelper.lean",
-    is_module = True,
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//third_party/arm64-semantics:arm64_trusted_pure_bytes"],
 )
@@ -220,4 +224,45 @@ host_py_test(
         "$(rootpath :lean_binary_leaf_tool)",
     ],
     test_data = [":lean_binary_leaf_tool"],
+)
+
+zx_curry_schema(
+    name = "zx_schema_smoke",
+    testonly = True,
+    namespace = "Build.Vx.Tests.ZxSchema",
+    syscalls = ["zx_handle_close"],
+)
+
+lean_axiom_test(
+    name = "lean_axiom_smoke_test",
+    size = "small",
+    theorems = [
+        "Build.Vx.Tests.LeanBinaryBase.magicOffset_eq",
+    ],
+    deps = [
+        ":lean_binary_helper",
+        ":zx_schema_smoke",
+    ],
+)
+
+lean_axiom_audit_wiring_test(
+    name = "lean_axiom_audit_wiring_unit_test",
+    size = "small",
+    expected_modules = [
+        "build.vx.tests.LeanBinaryBase:test",
+        "build.vx.tests.LeanBinaryHelper:test",
+        "build.vx.tests.zx_schema_smoke.Schema:test",
+    ],
+    expected_theorems = [
+        "Build.Vx.Tests.LeanBinaryBase.magicOffset_eq",
+    ],
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":lean_axiom_smoke_test",
+)
+
+host_test(
+    name = "lean_axiom_audit_wiring_test",
+    size = "small",
+    binary = ":lean_axiom_audit_wiring_unit_test",
 )

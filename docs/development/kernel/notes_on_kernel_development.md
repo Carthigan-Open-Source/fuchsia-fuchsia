@@ -69,13 +69,9 @@ process the exception, print a backtrace, and then resume the thread.
 
 ### From a kernel thread
 
-```
-#include <kernel/thread.h>
-
-void my_function() {
-  thread_print_backtrace(get_current_thread(), __GET_FRAME(0));
-}
-```
+Capture the current thread's backtrace with `current_get_backtrace()` in
+[`//zircon/kernel/kernel/thread/dump.rs`](/zircon/kernel/kernel/thread/dump.rs)
+and print it.
 
 ## Exporting debug data during boot
 

@@ -40,6 +40,7 @@ fx_cc_library(
         ":fidl_test_base_default",
         "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
         "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
         "//sdk/lib/async:async-cpp",
     ],
     alwayslink = True,

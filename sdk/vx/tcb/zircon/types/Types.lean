@@ -27,10 +27,14 @@ Why `Types.lean` imports `Zx.lean` (rather than the reverse):
    `ObjType.toZxObjType` / `ofZxObjType?`) to reference the generated `Zx*`
    types and `ZX_*` constants directly.
 -/
-import sdk.vx.tcb.zircon.types.Zx
-import sdk.vx.tcb.zircon.types.Bytes
+module
+
+public import sdk.vx.tcb.zircon.types.Zx
+public import sdk.vx.tcb.zircon.types.Bytes
 
 namespace Sdk.Vx.Tcb.Zircon.Types
+
+@[expose] public section
 
 /-! ## Non-FIDL Kernel Constants and Formal-Model Helpers -/
 
@@ -148,5 +152,7 @@ def ObjType.ofZxObjType? (ty : ZxObjType) : Option ObjType :=
   else if ty == ZX_OBJ_TYPE_IOB then some .iob
   else if ty == ZX_OBJ_TYPE_PROFILE then some .profile
   else none
+
+end
 
 end Sdk.Vx.Tcb.Zircon.Types

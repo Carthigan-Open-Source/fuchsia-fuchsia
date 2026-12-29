@@ -15,6 +15,7 @@ rustc_library(
         "//src/diagnostics/archivist:__pkg__",
         "//src/storage/erofs:__subpackages__",
         "//src/storage/lib/delivery_blob:__pkg__",
+        "//src/storage/lib/f2fs_compression:__pkg__",
     ],
     # TODO(https://b/566963647): Use `with_unit_tests = "both"`.
     with_host_unit_tests = True,

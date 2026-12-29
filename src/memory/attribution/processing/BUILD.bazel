@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -33,6 +34,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust_common",
         "//sdk/fidl/fuchsia.memory.attribution.plugin:fuchsia.memory.attribution.plugin_rust_common",
         "//sdk/rust/zx-types",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/lib/collections/smallvec-litemap",
         "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates/vendor:anyhow",
@@ -67,4 +69,17 @@ rustc_test(
 fx_unittest_package(
     name = "attribution-processing-tests",
     unit_tests = [":processing_test"],
+)
+
+host_rustc_test(
+    name = "processing_host_test",
+    crate = ":processing",
+    # Give the generated GN `rustc_test` a unique `output_name`.
+    crate_name = "attribution_processing_host_test",
+    deps = [
+        "//third_party/rust_crates/vendor:pretty_assertions",
+        "//third_party/rust_crates/vendor:rand",
+        "//third_party/rust_crates/vendor:regex-lite",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
 )

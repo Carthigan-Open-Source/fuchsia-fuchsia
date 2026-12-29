@@ -1,0 +1,92 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "remotevol_fuchsia_test_util",
+    testonly = True,
+    srcs = ["lib/fuchsia.rs"],
+    crate_root = "lib/fuchsia.rs",
+    edition = "2024",
+    visibility = [
+        "//src/starnix/tests/remotevol/in_process:__pkg__",
+        "//src/starnix/tests/remotevol/rename:__pkg__",
+        "//src/starnix/tests/remotevol/stat:__pkg__",
+        "//src/starnix/tests/remotevol/symlinks:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_library(
+    name = "remotevol_linux_test_util",
+    testonly = True,
+    srcs = ["lib/linux.rs"],
+    crate_root = "lib/linux.rs",
+    edition = "2024",
+    visibility = [
+        "//src/starnix/tests/remotevol/rename:__pkg__",
+        "//src/starnix/tests/remotevol/stat:__pkg__",
+        "//src/starnix/tests/remotevol/symlinks:__pkg__",
+    ],
+    deps = [
+        "//src/starnix/lib/linux_uapi",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ],
+)
+
+rustc_test(
+    name = "remotevol_shutdown_integration_test_bin",
+    srcs = ["src/shutdown.rs"],
+    crate_root = "src/shutdown.rs",
+    edition = "2024",
+    # Depends on Fuchsia-only FIDL and fuchsia-component-test targets.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":remotevol_fuchsia_test_util",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-fs",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_test(
+    name = "remotevol_key_file_integration_test_bin",
+    srcs = ["src/key_file.rs"],
+    crate_root = "src/key_file.rs",
+    edition = "2024",
+    # Depends on Fuchsia-only FIDL and fuchsia-component-test targets.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":remotevol_fuchsia_test_util",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-fs",
+        "//src/storage/fxfs/test-fxfs/fidl/fuchsia.test.fxfs:fuchsia.test.fxfs_rust",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)

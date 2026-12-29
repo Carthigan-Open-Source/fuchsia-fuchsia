@@ -27,6 +27,7 @@ mod internal {
     pub(super) mod gmp;
     pub(super) mod gso;
     pub(super) mod icmp;
+    pub(super) mod ipsec;
     pub(super) mod ipv6;
     pub(super) mod local_delivery;
     pub(super) mod multicast_forwarding;
@@ -211,6 +212,15 @@ pub mod socket {
     }
 }
 
+/// IPsec.
+pub mod ipsec {
+    pub use crate::internal::ipsec::api::IpsecApi;
+    pub use crate::internal::ipsec::sa::{
+        InboundSa, InboundSaKey, InboundSad, IpsecDeviceMarker, IpsecInboundSadContext, IpsecState,
+        SaAddr,
+    };
+}
+
 /// Multicast Forwarding
 pub mod multicast_forwarding {
     pub use crate::internal::multicast_forwarding::api::{
@@ -265,7 +275,10 @@ pub use internal::base::{
 };
 pub use internal::counters::{IpCounters, Ipv6RxCounters};
 pub use internal::fragmentation::FragmentationCounters;
-pub use internal::gso::{GsoCounters, GsoError, GsoIpExt, GsoSourceCounters};
+pub use internal::gso::{
+    GsoCounters, GsoError, GsoIpExt, GsoPacketSegments, GsoSegments, GsoSourceCounters,
+    segment_packet, segment_packet_with_prefix,
+};
 pub use internal::local_delivery::{
     IpHeaderInfo, LocalDeliveryPacketInfo, ReceiveIpPacketMeta, TransparentLocalDelivery,
 };

@@ -669,7 +669,7 @@ class CdcSshCommandTest(unittest.TestCase):
             )
 
             # Tier 2: FUCHSIA_SSH_KEY env var when in-memory config is empty.
-            dut.ffx.config.ssh_private_keys = []
+            dut.ffx.config.ssh_private_keys = list[str]()
             with mock.patch.dict(os.environ, {"FUCHSIA_SSH_KEY": str(key1)}):
                 self.assertSequenceEqual(
                     cdc_ssh.resolve_ssh_key_paths(dut), (str(key1),)
@@ -838,6 +838,43 @@ class CdcSshCommandTest(unittest.TestCase):
         self.assertIn("IdentityAgent=/tmp/agent.sock", cmd_with_sock)
         self.assertNotIn("IdentityAgent=none", cmd_with_sock)
 
+    @mock.patch.object(cdc_ssh, "shutil", autospec=True)
+    def test_build_cdc_ssh_cmd_prepends_extra_options_before_builtins(
+        self, mock_shutil: mock.Mock
+    ) -> None:
+        mock_shutil.which.return_value = "/usr/bin/ssh"
+        endpoint = cdc_ssh.CdcEndpoint("fe80::1", "eth0", "enx1")
+
+        default_cmd = cdc_ssh.build_cdc_ssh_cmd(endpoint, "echo hi")
+        self.assertEqual(
+            cdc_ssh.build_cdc_ssh_cmd(endpoint, "echo hi", extra_options=()),
+            default_cmd,
+        )
+
+        custom_cmd = cdc_ssh.build_cdc_ssh_cmd(
+            endpoint,
+            "echo hi",
+            extra_options=(
+                "RequestTTY=no",
+                "",
+                "ServerAliveInterval=15",
+            ),
+        )
+        self.assertSequenceEqual(
+            custom_cmd[:9],
+            (
+                "/usr/bin/ssh",
+                "-F",
+                "none",
+                "-o",
+                "RequestTTY=no",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "StrictHostKeyChecking=no",
+            ),
+        )
+
     def test_format_ssh_error_formats_called_process_and_timeout_errors(
         self,
     ) -> None:
@@ -912,6 +949,70 @@ class CdcSshCommandTest(unittest.TestCase):
         self.assertIs(kwargs["stdin"], mock_file)
         self.assertFalse(kwargs["text"])
         self.assertEqual(kwargs["timeout"], 12.0)
+
+
+class CdcSshHostOnlyDiscoveryTest(unittest.IsolatedAsyncioTestCase):
+    """Tests host-only CDC discovery without VSOCK or Netstack."""
+
+    def test_read_host_iface_ipv6s_parses_proc_if_inet6(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_file = pathlib.Path(tmp) / "if_inet6"
+            proc_file.write_text(
+                "fe80000000000000021122fffe334455 04 40 20 80 enx_cdc\n"
+                "fe800000000000000000000000000099 05 40 20 80 eth_other\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cdc_ssh._read_host_iface_ipv6s(
+                    "enx_cdc", proc_if_inet6=proc_file
+                ),
+                frozenset({"fe80::211:22ff:fe33:4455"}),
+            )
+
+    @mock.patch.object(
+        cdc_ssh, "_probe_cdc_ipv6_reachable", autospec=True, return_value=True
+    )
+    @mock.patch.object(
+        cdc_ssh,
+        "_discover_peer_ipv6s_via_host_ndp",
+        autospec=True,
+        return_value=("fe80::abcd",),
+    )
+    async def test_discover_cdc_endpoint_succeeds_without_vsock_or_netstack(
+        self,
+        mock_ndp: mock.Mock,
+        mock_probe: mock.Mock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _create_sysfs_cdc_device(root, "1-6", "SER_CDC_ONLY", "enx_cdc")
+
+            dut = mock.MagicMock()
+            dut.device_name = "fuchsia-dut"
+            dut.fuchsia_controller.is_available = False
+            dut.ffx.is_available = False
+            type(dut.ffx).config = mock.PropertyMock(
+                side_effect=honeydew_errors.NotEnabledError("ffx unavailable")
+            )
+            dut.netstack.list_interfaces = mock.AsyncMock(
+                side_effect=AssertionError("netstack must not be called")
+            )
+
+            endpoint = await cdc_ssh.discover_cdc_endpoint(
+                dut,
+                serial="SER_CDC_ONLY",
+                timeout_sec=2.0,
+                poll_interval_sec=0.01,
+                sysfs_usb_root=root,
+            )
+
+            self.assertEqual(
+                endpoint,
+                cdc_ssh.CdcEndpoint("fe80::abcd", "enx_cdc", "enx_cdc"),
+            )
+            mock_ndp.assert_called_once()
+            mock_probe.assert_called_once()
+            dut.netstack.list_interfaces.assert_not_called()
 
 
 if __name__ == "__main__":

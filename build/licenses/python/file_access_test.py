@@ -139,6 +139,19 @@ class FileAccessTest(unittest.TestCase):
         )
         self._assert_depfile([self.temp_dir_path])
 
+    def test_list_subdirectories_and_depfile(self) -> None:
+        (self.temp_dir_path / "zebra").mkdir()
+        (self.temp_dir_path / "alpha").mkdir()
+        self.assertEqual(
+            self.file_access.list_subdirectories(GnLabel.from_str("//")),
+            ["alpha", "child", "zebra"],
+        )
+        self.assertEqual(
+            self.file_access.list_subdirectories(GnLabel.from_str("//missing")),
+            [],
+        )
+        self._assert_depfile([self.temp_dir_path])
+
 
 if __name__ == "__main__":
     unittest.main()

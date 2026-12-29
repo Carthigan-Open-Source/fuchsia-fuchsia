@@ -1,0 +1,63 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/devicetree:dtb.bzl", "dtb")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "bti",
+    srcs = ["bti.cc"],
+    hdrs = ["bti.h"],
+    implementation_deps = [
+        "//sdk/lib/driver/devicetree/visitors:common-types",
+        "//sdk/lib/driver/logging/cpp",
+    ],
+    includes = ["../../../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = ["//sdk/lib/driver/devicetree:__subpackages__"],
+    deps = [
+        "//sdk/lib/driver/devicetree/manager:headers",
+        "//sdk/lib/driver/devicetree/visitors:property-parser",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "bti-visitor-test-bin",
+    srcs = [
+        "test/bti-test.cc",
+        "test/dts/iommu.h",
+    ],
+    deps = [
+        ":bti",
+        "//sdk/lib/driver/devicetree/testing:visitor-test-helper",
+        "//sdk/lib/driver/devicetree/visitors:registry",
+        "//sdk/lib/driver/devicetree/visitors/default/bind-property",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+dtb(
+    name = "bti-dtb",
+    srcs = ["test/dts/iommu.dts.S"],
+    hdrs = ["test/dts/iommu.h"],
+)
+
+resource(
+    name = "bti-dtb-file",
+    srcs = [":bti-dtb"],
+    outputs = ["test-data/{{source_file_part}}"],
+)
+
+fx_unittest_package(
+    name = "bti-visitor-test",
+    resources = [":bti-dtb-file"],
+    unit_tests = [":bti-visitor-test-bin"],
+)

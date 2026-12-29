@@ -29,8 +29,6 @@ load(
 
 licenses(["notice"])
 
-package(default_visibility = ["//visibility:public"])
-
 # Export all files in the Clang toolchain so cross-package targets such as
 # @fuchsia_sdk//clang:libcxx_resources, @fuchsia_sdk//clang:sanitizer_resources,
 # and host tools remain visible under --incompatible_no_implicit_file_export.
@@ -43,17 +41,33 @@ exports_files(
         exclude = [
             "**/*.html",
             "**/*.pdf",
+            "BUILD.bazel",
             "xcode/**",
         ],
-    ) + [
-        # Referenced from @fuchsia_sdk//clang:BUILD.bazel and
-        # //build/bazel/toolchains/clang:BUILD.bazel.
-        # glob() skips directories by default.
-        "lib/debug/.build-id",
+    ),
+    visibility = ["//visibility:public"],
+)
+
+# Export BUILD.bazel and the .build-id directory (skipped by glob()) separately
+# with visibility restricted to their direct consumers. Use `@@//` because
+# @fuchsia_clang is defined by @rules_fuchsia rather than the root module.
+exports_files(
+    ["BUILD.bazel"],
+    visibility = ["@@//build/bazel/toolchains/clang:__pkg__"],
+)
+
+exports_files(
+    ["lib/debug/.build-id"],
+    visibility = [
+        "@@//build/bazel/toolchains/clang:__pkg__",
+        "@fuchsia_sdk//clang:__pkg__",
     ],
 )
 
-setup_clang_repository(constants = clang_constants)
+setup_clang_repository(
+    constants = clang_constants,
+    visibility = ["//visibility:public"],
+)
 
 # This is the set of CPUs that the Fuchsia SDK provides sysroots for.
 _SDK_SUPPORTED_TARGET_CPUS = sdk_constants.target_cpus
@@ -77,6 +91,7 @@ cc_toolchain_suite(
         },
         _SDK_SUPPORTED_TARGET_CPUS,
     ),
+    visibility = ["//visibility:public"],
 )
 
 _TO_BAZEL_CPU_MAP = {
@@ -103,6 +118,7 @@ _FUCHSIA_API_LEVEL = None
         sysroot_path = FUCHSIA_SYSROOT_PATHS[cpu],
         target_arch = cpu,
         target_os = "fuchsia",
+        visibility = ["//visibility:public"],
     )
     for cpu in TARGET_CPUS
 ]

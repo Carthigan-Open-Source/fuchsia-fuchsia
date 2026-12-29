@@ -12,8 +12,12 @@
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 
+#include <map>
+#include <memory>
+
 #include <bind/fuchsia/cpp/bind.h>
 #include <fbl/macros.h>
+#include <fbl/mutex.h>
 #include <usb/descriptors.h>
 #include <usb/request-fidl.h>
 
@@ -37,6 +41,9 @@ class UsbVirtualHost
   }
 
   explicit UsbVirtualHost(UsbVirtualBus* bus) : bus_(bus) {}
+  ~UsbVirtualHost();
+
+  void CancelPendingControls(zx_status_t status);
 
   // USB host controller protocol implementation.
   void UsbHciRequestQueue(usb_request_t* usb_request,
@@ -77,6 +84,11 @@ class UsbVirtualHost
   void ResetDevice(ResetDeviceRequest& request, ResetDeviceCompleter::Sync& completer) override;
   void GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                           GetMaxTransferSizeCompleter::Sync& completer) override;
+  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void CancelControl(CancelControlRequest& request,
+                     CancelControlCompleter::Sync& completer) override;
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override;
 
   fuchsia_hardware_usb_hci::UsbHciService::InstanceHandler GetInstanceHandler();
   compat::DeviceServer::BanjoConfig GetBanjoConfig() {
@@ -95,7 +107,14 @@ class UsbVirtualHost
   void handle_unknown_event(
       fidl::UnknownEventMetadata<fuchsia_driver_framework::NodeController> metadata) override {}
 
+  struct PendingControlState {
+    fbl::Mutex lock;
+    uint64_t next_id __TA_GUARDED(lock) = 1;
+    std::map<uint64_t, ControlCompleter::Async> pending __TA_GUARDED(lock);
+  };
+
   UsbVirtualBus* bus_;
+  std::shared_ptr<PendingControlState> pending_controls_ = std::make_shared<PendingControlState>();
 
   fidl::WireClient<fuchsia_driver_framework::NodeController> controller_;
   compat::SyncInitializedDeviceServer compat_server_;

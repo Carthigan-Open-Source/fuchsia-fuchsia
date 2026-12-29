@@ -12,7 +12,7 @@ from honeydew.affordances.affordance import Affordance
 from honeydew.affordances.connectivity.wlan.utils.types import (
     CountryCode,
 )
-from honeydew.affordances.location.errors import HoneydewLocationError
+from honeydew.affordances.location.errors import LocationError
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.transports.fuchsia_controller import (
@@ -114,7 +114,7 @@ class Location(Affordance):
             region_code: 2-byte country code
 
         Raises:
-            HoneydewLocationError: Error from location stack
+            LocationError: Error from location stack
             TypeError: Invalid region_code format
         """
         try:
@@ -123,7 +123,7 @@ class Location(Affordance):
             )
         except FcTransportStatus as status:
             _LOGGER.error("set_region error = %s", status)
-            raise HoneydewLocationError(
+            raise LocationError(
                 f"RegulatoryRegionConfigurator.SetRegion() error {status}"
             ) from status
 

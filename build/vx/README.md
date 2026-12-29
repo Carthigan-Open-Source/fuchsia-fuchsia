@@ -6,8 +6,8 @@ system context.
 
 ## Lean 4 Trust Roles and Build-Time Verification
 
-`lean_library`, `lean_binary`, `lean_test`, and `lean_proof_test` enforce a
-4-tier dependency lattice:
+`lean_library`, `lean_binary`, `lean_test`, `lean_proof_test`, and
+`lean_axiom_test` enforce a 4-tier dependency lattice:
 
 ```text
   trusted  <--  spec  <--  proof  <--  test
@@ -41,15 +41,16 @@ any explicit `role` attribute):
 Nested role segments (such as `specs/proofs` or `proofs/tests`) are rejected
 outside `//build/vx/tests/` fixtures.
 
-### Vendored `module` Support (`is_module` and `strip_import_prefix`)
+### Lean 4 `module` and Vendored Package Support (`is_module` and `strip_import_prefix`)
 
-`lean_library` supports two attributes for vendored Lean 4 packages under
-`//third_party/`:
+`lean_library` supports the following attributes for Lean 4 `module`
+compilation and vendored packages under `//third_party/`:
 
-* `is_module = True`: Declares and propagates the additional artifacts emitted
-  by Lean 4 `module` files (`.olean.server`, `.olean.private`, `.ir`, and
-  `.ir.sig`). Compilation verifies that `.olean.private` is emitted if and only
-  if `is_module = True`, catching mismatches even under `--spawn_strategy=local`.
+* `is_module` (default `True`): Declares and propagates the additional artifacts
+  emitted by Lean 4 `module` files (`.olean.server`, `.olean.private`, `.ir`,
+  and `.ir.sig`). Set `is_module = False` for legacy non-`module` files.
+  Compilation verifies that `.olean.private` is emitted if and only if
+  `is_module = True`, catching mismatches even under `--spawn_strategy=local`.
 * `strip_import_prefix`: Strips a normalized package-relative prefix (such as
   `"src"`) when computing the Lean module root. Restricted to `//third_party/`
   packages and blocked from producing module roots that could shadow Lean's
@@ -77,8 +78,9 @@ soundness directly through Lean's parser, kernel replay tool, and compiled
    libraries never elaborate twice and pure proof libraries not linked into a
    binary skip C compilation.
 3. **Runtime `Lean.Environment` audit (`lean --run lean_env_audit.lean`):**
-   `lean_proof_test`, `lean_test`, and `lean_binary` (enabled by default and
-   mandatory for `role = "test"`) run `//build/vx:lean_env_audit.lean`, which
+   `lean_axiom_test`, `lean_proof_test`, `lean_test`, and `lean_binary`
+   (enabled by default and mandatory for `role = "test"`) run
+   `//build/vx:lean_env_audit.lean`, which
    imports only `Lean` at parse time and loads the target and transitive
    repository `.olean`s at runtime via
    `Lean.importModules (importAll := true, loadExts := false)`
@@ -112,12 +114,17 @@ soundness directly through Lean's parser, kernel replay tool, and compiled
      `.olean`-level backstop behind `lean_roles.bzl` and `lean --deps`), and
      `opaque` and `partial` declarations.
 
-### Choosing Between `lean_proof_test` and `lean_test`
+### Choosing Between `lean_axiom_test`, `lean_proof_test`, and `lean_test`
 
-Both test macros enforce `role = "test"`, `leanchecker` replay, and the full
-`lean_env_audit` check over the test source and all transitive `lean_library`
+These test macros enforce `role = "test"`, `leanchecker` replay (for compiled
+sources), and the full `lean_env_audit` check over all transitive `lean_library`
 dependencies:
 
+* **`lean_axiom_test` (`//build/vx:lean_axiom_test.bzl`):** Audits the
+  transitive `.olean` closure of existing `lean_library` `deps` without adding
+  a test `.lean` source file. Accepts `theorems` (also supported on `lean_test`
+  and `lean_binary`) to assert each named `theorem` or `lemma` is defined in one
+  of the audited modules.
 * **`lean_proof_test`:** Preferred for pure kernel-checked theorem and
   specification tests with no `def main` entry point, runtime `IO`, or `data`
   runfiles. Avoids `leanc` C compilation and native linking.

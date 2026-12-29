@@ -875,11 +875,11 @@ mod tests {
     use bt_fidl_mocks::gatt2::{ClientMock, RemoteServiceMock};
     use bt_fidl_mocks::le::{CentralMock, ConnectionMock};
     use bt_gatt::Central;
+    use core::task::Poll;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_gatt2::{self as fidl_gatt2, ClientMarker, ServiceHandle};
     use fuchsia_bluetooth::types::{PeerId, Uuid};
     use futures::future::FutureExt;
-    use futures::task::Poll;
     use futures::{join, select};
     use std::pin::pin;
 

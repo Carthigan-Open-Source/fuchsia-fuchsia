@@ -11,4 +11,4 @@ call 112
 mov %r0, 0
 exit
 -- error
-access to released resource
+at PC 7: access to released resource

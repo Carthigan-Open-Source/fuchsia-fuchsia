@@ -14,6 +14,9 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
@@ -65,6 +68,7 @@ rustc_library(
         "src/inspect/collector.rs",
         "src/inspect/container.rs",
         "src/inspect/mod.rs",
+        "src/inspect/offload.rs",
         "src/inspect/reader.rs",
         "src/inspect/repository.rs",
         "src/inspect/servers/inspect_sink.rs",
@@ -78,6 +82,10 @@ rustc_library(
         "src/logs/listener.rs",
         "src/logs/listener/filter.rs",
         "src/logs/mod.rs",
+        "src/logs/persist/format.rs",
+        "src/logs/persist/mod.rs",
+        "src/logs/persist/timezone.rs",
+        "src/logs/persist/writer.rs",
         "src/logs/repository.rs",
         "src/logs/serial.rs",
         "src/logs/servers/log.rs",
@@ -117,6 +125,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
         "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
         "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
+        "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
         "//sdk/rust/zx",
         "//sdk/rust/zx-status",
         "//src/diagnostics/lib/ring-buffer",
@@ -168,6 +177,7 @@ rustc_binary(
         ":archivist-config",
         ":lib",
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
+        "//sdk/lib/async/rust/scope_dispatcher",
         "//sdk/rust/zx",
         "//src/diagnostics/lib/ring-buffer",
         "//src/lib/diagnostics/inspect/rust",
@@ -244,6 +254,18 @@ fx_component(
         "//src/sys/time/httpsdate_time_source/tests:__pkg__",
     ],
     deps = [":bin_packaged"],
+)
+
+alias(
+    name = "archivist-for-embedding-bundle",
+    actual = ":archivist-for-embedding-component",
+    visibility = [
+        "//src/diagnostics:__subpackages__",
+        "//src/lib/diagnostics:__subpackages__",
+        "//src/sys/component_manager/tests:__subpackages__",
+        "//src/sys/test_manager:__pkg__",
+        "//src/sys/time/httpsdate_time_source/tests:__pkg__",
+    ],
 )
 
 fuchsia_structured_config_rust_lib(
@@ -359,4 +381,29 @@ fx_package(
 fx_test(
     name = "archivist-tests",
     package = ":archivist-tests-package",
+)
+
+rustc_fuzzer(
+    name = "convert_debuglog_to_log_message_fuzzer",
+    srcs = ["src/fuzzer.rs"],
+    crate_root = "src/fuzzer.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    deps = [
+        ":lib",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/data/rust",
+        "//third_party/rust_crates/vendor:arbitrary",
+    ],
+)
+
+fuzzer_component(
+    name = "convert-debuglog-to-log-message-fuzzer-component",
+    manifest = "meta/convert_debuglog_to_log_message_fuzzer.cml",
+    deps = [":convert_debuglog_to_log_message_fuzzer"],
+)
+
+fuzzer_package(
+    name = "archivist-fuzzers",
+    rust_fuzzer_components = [":convert-debuglog-to-log-message-fuzzer-component"],
 )

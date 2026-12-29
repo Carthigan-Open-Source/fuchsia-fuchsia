@@ -159,6 +159,104 @@ class MetricProcessorsTest(unittest.TestCase):
         self.assertEqual(docs["doc"], "TEST")
         self.assertEqual(docs["code_path"], py_inspect.getfile(self.__class__))
 
+    def test_default_event_filter(self) -> None:
+        processor = self.TestMetricsProcessor()
+        self.assertEqual(processor.event_filter, trace_importing.ALL_EVENTS)
+        # TODO(b/587038888): Remove legacy property checks in Phase 3.
+        self.assertEqual(processor.event_patterns, {r".*"})
+        self.assertEqual(processor.category_names, set())
+
+    # TODO(b/587038888): Remove legacy shim tests in Phase 3.
+    def test_legacy_shim_unmigrated_subclasses(self) -> None:
+        class LegacyPatternAndCategoryProcessor(
+            MetricProcessorsTest.TestMetricsProcessor
+        ):
+            @property
+            @typing.override
+            def event_patterns(self) -> set[str]:
+                return {"foo.*"}
+
+            @property
+            @typing.override
+            def category_names(self) -> set[str]:
+                return {"gfx"}
+
+        class LegacyEmptyProcessor(MetricProcessorsTest.TestMetricsProcessor):
+            @property
+            @typing.override
+            def event_patterns(self) -> set[str]:
+                return set()
+
+        class LegacyWildcardProcessor(
+            MetricProcessorsTest.TestMetricsProcessor
+        ):
+            @property
+            @typing.override
+            def event_patterns(self) -> set[str]:
+                return {r".*"}
+
+            @property
+            @typing.override
+            def category_names(self) -> set[str]:
+                return {"gfx"}
+
+        class LegacyCategoryOnlyProcessor(
+            MetricProcessorsTest.TestMetricsProcessor
+        ):
+            @property
+            @typing.override
+            def category_names(self) -> set[str]:
+                return {"gfx"}
+
+        self.assertEqual(
+            LegacyPatternAndCategoryProcessor().event_filter,
+            trace_importing.EventFilter(
+                name_patterns=frozenset({"foo.*"}),
+                categories=frozenset({"gfx"}),
+            ),
+        )
+        self.assertEqual(
+            LegacyEmptyProcessor().event_filter,
+            trace_importing.NO_EVENTS,
+        )
+        self.assertEqual(
+            LegacyWildcardProcessor().event_filter,
+            trace_importing.ALL_EVENTS,
+        )
+        # Inherited default event_patterns={r".*"} subsumes category_names.
+        self.assertEqual(
+            LegacyCategoryOnlyProcessor().event_filter,
+            trace_importing.ALL_EVENTS,
+        )
+
+    # TODO(b/587038888): Remove legacy shim tests once all subclasses migrate.
+    def test_legacy_shim_migrated_leaf_of_legacy_base(self) -> None:
+        class LegacyBaseProcessor(MetricProcessorsTest.TestMetricsProcessor):
+            @property
+            @typing.override
+            def event_patterns(self) -> set[str]:
+                return {r".*_rail"}
+
+        class MigratedLeafProcessor(LegacyBaseProcessor):
+            @property
+            @typing.override
+            def event_filter(self) -> trace_importing.EventFilter:
+                return (
+                    super().event_filter
+                    | trace_importing.EventFilter.from_patterns({"extra_event"})
+                )
+
+        self.assertEqual(
+            LegacyBaseProcessor().event_filter,
+            trace_importing.EventFilter.from_patterns({r".*_rail"}),
+        )
+        self.assertEqual(
+            MigratedLeafProcessor().event_filter,
+            trace_importing.EventFilter.from_patterns(
+                {r".*_rail", "extra_event"}
+            ),
+        )
+
 
 class InputLatencyMetricsProcessorTest(unittest.TestCase):
     """Tests for SQL-based InputLatencyMetricsProcessor."""
@@ -231,6 +329,7 @@ class InputLatencyMetricsProcessorTest(unittest.TestCase):
         processor = input_latency_metrics.InputLatencyMetricsProcessor()
         self.assertEqual(processor.event_patterns, set())
         self.assertEqual(processor.category_names, set())
+        self.assertEqual(processor.event_filter, trace_importing.NO_EVENTS)
         self.assertEqual(
             list(processor.process_metrics(trace_model.Model([], {}))), []
         )

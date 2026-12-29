@@ -35,6 +35,7 @@ if (target_cpu == "x64" || target_cpu == "arm64") {
   bazel_product_bundle("microfuchsia_eng.${board_name}") {
     testonly = true
 
+    generate_size_report = false
     image_has_fxfs_blob = false
     image_has_fvm = false
     product_bundle_name = target_name
@@ -54,6 +55,7 @@ if (target_cpu == "x64" || target_cpu == "arm64") {
   bazel_product_bundle("microfuchsia_eng.pkvm-${board_name}") {
     testonly = true
 
+    generate_size_report = false
     image_has_fxfs_blob = false
     image_has_fvm = false
     image_use_vbmeta = false

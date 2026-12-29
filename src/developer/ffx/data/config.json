@@ -51,6 +51,7 @@
     "gce": {
         "auth_mode": "user",
         "bucket": "",
+        "enable_nested_virtualization": false,
         "iap_gcloud_binary": "gcloud",
         "instance_dir": "$SHARED_DATA/gce_instances",
         "instance_labels": {},

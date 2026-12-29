@@ -9,6 +9,7 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "empty-repo-keys",
     testonly = True,
@@ -28,6 +29,7 @@ host_test_data_files(
     ],
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "empty-repo-metadata",
     testonly = True,
@@ -59,7 +61,6 @@ rustc_library(
         "src/lib.rs",
         "src/repo.rs",
     ],
-    crate_features = ["fdomain"],
     edition = "2024",
     rustc_env = {
         # Bazel stages test_data relative to the test working directory ("."), whereas GN uses $relative_root_out_dir.
@@ -68,14 +69,14 @@ rustc_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//src/developer/ffx:__subpackages__"],
     deps = [
-        "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust_fdomain_flex",
-        "//sdk/fidl/fuchsia.pkg.rewrite:fuchsia.pkg.rewrite_rust_fdomain_flex",
+        "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust_fdomain",
+        "//sdk/fidl/fuchsia.pkg.rewrite:fuchsia.pkg.rewrite_rust_fdomain",
         "//sdk/rust/zx-status",
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/lib/process:lib",
         "//src/developer/ffx/lib/target_net:lib",
         "//src/developer/ffx/lib/timeout:lib",
-        "//src/lib/fdomain/client:flex_fdomain",
+        "//src/lib/fdomain/client",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-hyper",
         "//src/lib/fuchsia-url",
@@ -97,19 +98,11 @@ rustc_library(
     ],
 )
 
-alias(
-    name = "pkg_fdomain",
-    actual = ":pkg",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/developer/ffx:__subpackages__"],
-)
-
 # bazel2gn cannot translate `test_data`, so this test is only run in Bazel.
 # @bazel2gn:skip
 host_rustc_test(
     name = "pkg_test",
     crate = ":pkg",
-    crate_features = ["fdomain"],
     edition = "2024",
     rustc_env = {
         "ROOT_OUT_DIR": ".",

@@ -22,3 +22,10 @@ cml_shard(
     shard = "client.shard.cml",
     visibility = ["//src/power/testing/system-integration:__subpackages__"],
 )
+
+cml_shard(
+    name = "client_wait_for_token.shard",
+    includes = [":client_base.shard"],
+    shard = "client_wait_for_token.shard.cml",
+    visibility = ["//src/power/testing/system-integration:__subpackages__"],
+)

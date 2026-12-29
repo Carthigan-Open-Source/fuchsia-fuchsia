@@ -154,7 +154,9 @@ pub mod route {
     use crate::rules::{RuleRequest, RuleRequestArgs};
     use crate::{SysctlError, SysctlInterfaceSelector, interfaces, neighbors, routes};
 
-    use netlink_packet_core::{NLM_F_ACK, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NetlinkHeader};
+    use netlink_packet_core::{
+        NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL, NLM_F_REPLACE, NetlinkHeader,
+    };
 
     /// An implementation of the Netlink Route protocol family.
     pub(crate) enum NetlinkRoute {}
@@ -532,6 +534,18 @@ pub mod route {
         Ok(interfaces::SetLinkArgs { link, enable })
     }
 
+    /// Returns whether a NewLink request only brings the link up or down.
+    fn is_link_up_or_down(link_msg: &LinkMessage) -> bool {
+        // NOTE: Linux takes an empty change_mask as all flags, or as a no-op
+        // if header.flags is empty too.
+        link_msg.header.change_mask == LinkFlags::Up
+            && link_msg.attributes.iter().all(|attr| match attr {
+                // NOTE: Linux treats a name given with an index as a rename.
+                LinkAttribute::IfName(_) => link_msg.header.index == 0,
+                _ => false,
+            })
+    }
+
     #[derive(Debug)]
     enum ExtractedRouteRequest<I: Ip> {
         // A gateway or direct route.
@@ -798,11 +812,38 @@ pub mod route {
             };
 
             let is_dump = req_header.flags & NLM_F_DUMP == NLM_F_DUMP;
+            let is_create = req_header.flags & NLM_F_CREATE == NLM_F_CREATE;
             let is_replace = req_header.flags & NLM_F_REPLACE == NLM_F_REPLACE;
             let is_excl = req_header.flags & NLM_F_EXCL == NLM_F_EXCL;
             let expects_ack = req_header.flags & NLM_F_ACK == NLM_F_ACK;
 
             use RouteNetlinkMessage::*;
+            // NOTE: RTM_NEWLINK without NLM_F_CREATE changes an existing link, like RTM_SETLINK.
+            let req = match req {
+                NewLink(_) if is_create => req,
+                NewLink(_) if is_excl => {
+                    // NOTE: Unlike Linux, EEXIST and ENOTSUP are sent before the
+                    // link is looked up, so a missing link does not get ENODEV.
+                    client.send_unicast(netlink_packet::new_error(Err(Errno::EEXIST), req_header));
+                    return;
+                }
+                NewLink(ref link_msg) if is_replace || !is_link_up_or_down(link_msg) => {
+                    log_warn!(
+                        "unsupported RTM_NEWLINK from {client} (replace={is_replace}): {link_msg:?}"
+                    );
+                    client.send_unicast(netlink_packet::new_error(Err(Errno::ENOTSUP), req_header));
+                    return;
+                }
+                NewLink(ref link_msg)
+                    if link_msg.header.index == 0 && link_msg.attributes.is_empty() =>
+                {
+                    // NOTE: Linux returns ENODEV for RTM_NEWLINK, EINVAL for RTM_SETLINK.
+                    client.send_unicast(netlink_packet::new_error(Err(Errno::ENODEV), req_header));
+                    return;
+                }
+                NewLink(link_msg) => SetLink(link_msg),
+                req => req,
+            };
             match req {
                 GetLink(link_msg) => {
                     let (completer, waiter) = oneshot::channel();
@@ -2301,26 +2342,107 @@ mod test {
         )
     }
 
-    #[fuchsia::test]
-    async fn test_new_link() {
-        let header = header_with_flags(0);
-        let mut link_message = LinkMessage::default();
-        link_message.header.index = 1;
-        link_message.attributes = vec![
+    #[test_case(
+        NLM_F_CREATE | NLM_F_EXCL,
+        FAKE_INTERFACE_ID,
+        vec![
             LinkAttribute::IfName("interface".to_string()),
             LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Xfrm)]),
-        ];
+        ],
+        LinkFlags::Up,
+        Err(Errno::ENOTSUP); "create_unsupported")]
+    #[test_case(
+        NLM_F_ACK | NLM_F_EXCL | NLM_F_REPLACE,
+        FAKE_INTERFACE_ID,
+        vec![],
+        LinkFlags::Up,
+        Err(Errno::EEXIST); "excl_exists")]
+    #[test_case(
+        NLM_F_ACK | NLM_F_REPLACE,
+        FAKE_INTERFACE_ID,
+        vec![],
+        LinkFlags::Up,
+        Err(Errno::ENOTSUP); "replace_unsupported")]
+    #[test_case(
+        NLM_F_ACK,
+        FAKE_INTERFACE_ID,
+        vec![LinkAttribute::IfName(FAKE_INTERFACE_NAME.to_string())],
+        LinkFlags::Up,
+        Err(Errno::ENOTSUP); "rename_unsupported")]
+    #[test_case(
+        NLM_F_ACK,
+        FAKE_INTERFACE_ID,
+        vec![LinkAttribute::Mtu(1500)],
+        LinkFlags::Up,
+        Err(Errno::ENOTSUP); "other_attr_unsupported")]
+    #[test_case(
+        NLM_F_ACK,
+        FAKE_INTERFACE_ID,
+        vec![],
+        LinkFlags::Up | LinkFlags::Promisc,
+        Err(Errno::ENOTSUP); "other_link_flag_unsupported")]
+    #[test_case(
+        NLM_F_ACK,
+        FAKE_INTERFACE_ID,
+        vec![],
+        LinkFlags::empty(),
+        Err(Errno::ENOTSUP); "empty_change_mask_unsupported")]
+    #[test_case(
+        NLM_F_ACK,
+        0,
+        vec![],
+        LinkFlags::Up,
+        Err(Errno::ENODEV); "interface_not_specified")]
+    #[test_case(
+        NLM_F_ACK,
+        0,
+        vec![LinkAttribute::IfName(FAKE_INTERFACE_NAME.to_string())],
+        LinkFlags::Up,
+        Ok(interfaces::SetLinkArgs {
+            link: interfaces::LinkSpecifier::Name(FAKE_INTERFACE_NAME.to_string()),
+            enable: Some(true),
+        }); "enable_by_name")]
+    #[test_case(
+        NLM_F_ACK,
+        FAKE_INTERFACE_ID,
+        vec![],
+        LinkFlags::Up,
+        Ok(interfaces::SetLinkArgs {
+            link: interfaces::LinkSpecifier::Index(NonZeroU32::new(FAKE_INTERFACE_ID).unwrap()),
+            enable: Some(true),
+        }); "enable_by_id")]
+    #[fuchsia::test]
+    async fn test_new_link(
+        flags: u16,
+        link_id: u32,
+        attributes: Vec<LinkAttribute>,
+        change_mask: LinkFlags,
+        expected: Result<interfaces::SetLinkArgs, Errno>,
+    ) {
+        let header = header_with_flags(flags);
+        let mut link_message = LinkMessage::default();
+        link_message.header.index = link_id;
+        link_message.header.flags = LinkFlags::Up;
+        link_message.header.change_mask = change_mask;
+        link_message.attributes = attributes;
 
+        let expected_response = match &expected {
+            Ok(_) => ExpectedResponse::Ack,
+            Err(e) => ExpectedResponse::Error(*e),
+        };
         pretty_assertions::assert_eq!(
             test_request(
                 NetlinkMessage::new(
                     header,
                     NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link_message)),
                 ),
-                None,
+                expected.ok().map(|a| RequestAndResponse {
+                    request: interfaces::RequestArgs::Link(interfaces::LinkRequestArgs::Set(a)),
+                    response: Ok(()),
+                }),
             )
             .await,
-            expected_sent_messages(Some(ExpectedResponse::Error(Errno::ENOTSUP)), header)
+            expected_sent_messages(Some(expected_response), header),
         );
     }
 

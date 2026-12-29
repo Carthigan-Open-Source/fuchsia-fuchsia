@@ -112,6 +112,7 @@ source_set("lib") {
     "//zircon/system/ulib/zx",
   ]
   deps = [
+    ":internal_metrics_registry_cc",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/fit-promise",
     "//zircon/system/ulib/fbl",
@@ -208,6 +209,15 @@ fuchsia_package("cobalt") {
   forward_variables_from(experimental_libc_package_args, "*")
 }
 
+metrics_registry("internal_metrics_registry") {
+  # This must match the cobalt_internal/metrics project IDs specified in:
+  # third_party/cobalt_config/projects.yaml
+  customer_id = 2147483647
+  project_id = 205836624
+  namespace = "cobalt_internal_registry"
+  generate_cc = true
+}
+
 metrics_registry("testapp_metrics_registry") {
   # This must match the ID of the test_app2 Cobalt project as specified in:
   # third_party/cobalt_config/projects.yaml
@@ -234,6 +244,7 @@ cc_test_executable("cobalt_app_unittests") {
     "utils_test.cc",
   ]
   deps = [
+    ":internal_metrics_registry_cc",
     ":lib",
     ":testapp_metrics_registry_cc",
     "//sdk/fidl/fuchsia.cobalt:fuchsia.cobalt_hlcpp",

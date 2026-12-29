@@ -1,0 +1,139 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "headers",
+    testonly = True,
+    hdrs = [
+        "main.h",
+        "round_trips.h",
+        "test_runner.h",
+    ] + select({
+        "@platforms//os:fuchsia": ["assert.h"],
+        "@platforms//os:linux": [
+            "scoped_mapping.h",
+            "simple_latch.h",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/perftest",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/zircon/lib/zircon"],
+        "//conditions:default": [],
+    }),
+)
+
+# This is an executable that immediately exits when run.  This is used by the
+# process-spawn benchmarks.
+# @bazel2gn:raw_attribute:emit_tool_path = false
+fx_cc_binary(
+    name = "no_op_executable",
+    testonly = True,
+    srcs = ["no_op_executable.cc"],
+)
+
+# "Helper" executable used to implement the context_switch_overhead benchmark.
+fx_cc_binary(
+    name = "context_switch_overhead_helper",
+    testonly = True,
+    srcs = ["context_switch_overhead_helper.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//sdk/lib/scheduler/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# "Helper" executable used to implement the get_info benchmark.
+fx_cc_binary(
+    name = "get_info_helper",
+    testonly = True,
+    srcs = ["get_info_helper.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+# "Helper" executable used to implement the round_trips benchmarks on Fuchsia.
+fx_cc_binary(
+    name = "round_trips_helper",
+    testonly = True,
+    srcs = [
+        "main.cc",
+        "round_trips.cc",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.zircon.benchmarks_hlcpp",
+        ":headers",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fidl/hlcpp",
+        "//sdk/lib/scheduler/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//src/storage/lib/vfs/cpp",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/perftest",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fidl_library(
+    name = "fuchsia.zircon.benchmarks",
+    testonly = True,
+    srcs = [
+        "async_loop.fidl",
+        "round_tripper.fidl",
+    ],
+    enable_hlcpp = True,
+)
+
+# Benchmarks that duplicate coverage already provided by gVisor benchmarks
+# are omitted here.
+fx_cc_binary(
+    name = "starnix_microbenchmarks_bin",
+    testonly = True,
+    srcs = [
+        "clone.cc",
+        "main.cc",
+        "malloc.cc",
+        "memcpy.cc",
+        "null.cc",
+        "prctl.cc",
+        "pthreads.cc",
+        "random_memcpy.cc",
+        "starnix_filesystem.cc",
+        "starnix_mm.cc",
+        "starnix_tracefs.cc",
+        "stdcompat.cc",
+        "unshare.cc",
+    ],
+    gn_output_name = "starnix_microbenchmarks",
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    deps = [
+        ":headers",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/syslog/cpp",
+        "//sdk/lib/zircon-assert",
+        "//src/lib/fxl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/perftest",
+    ],
+)

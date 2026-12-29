@@ -8,13 +8,35 @@ use fidl_fuchsia_net_name::DnsServerWatcherMarker;
 use fuchsia_sync::Mutex;
 use openthread::ot::DnsUpstream;
 use openthread_sys::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use zerocopy::byteorder::network_endian::U16;
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 const MAX_DNS_RESPONSE_SIZE: usize = 2048;
+const DNS_HEADER_FLAG_QR: u16 = 0x8000;
+
+/// Fixed 12-byte DNS message header (RFC 1035 Section 4.1.1).
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[cfg_attr(test, derive(Default, zerocopy::IntoBytes))]
+#[repr(C)]
+struct DnsHeader {
+    id: U16,
+    flags: U16,
+    _qdcount: U16,
+    _ancount: U16,
+    _nscount: U16,
+    _arcount: U16,
+}
+
+impl DnsHeader {
+    fn is_response(&self) -> bool {
+        (self.flags.get() & DNS_HEADER_FLAG_QR) != 0
+    }
+}
 
 struct DnsUpstreamQueryRefWrapper(&'static ot::PlatDnsUpstreamQuery);
 
@@ -61,6 +83,130 @@ struct LocalDnsServerList {
     task: fasync::Task<Result<(), anyhow::Error>>,
     // Receive the DNS server list from the `task` which stores the corresponding sender.
     receiver: fmpsc::UnboundedReceiver<Vec<fidl_fuchsia_net_name::DnsServer_>>,
+}
+
+/// Normalizes a socket address for source-address verification on a dual-stack IPv6 socket.
+///
+/// `queried_servers` stores normalized addresses so incoming `recv_from` peer addresses match
+/// reliably without false rejects or cross-interface spoofing:
+/// - Dual-stack IPv6 sockets report IPv4 peers as IPv4-mapped IPv6 (`::ffff:a.b.c.d`), which would
+///   not match `SocketAddr::V4` entries unless converted back to IPv4.
+/// - `SocketAddrV6`'s `Eq`/`Hash` include `flowinfo`, but replies may carry a different IPv6 flow
+///   label than the query, so `flowinfo` is zeroed.
+/// - `SocketAddrV6`'s `Eq`/`Hash` also include `scope_id`; link-local addresses (`fe80::/10`)
+///   retain `scope_id` to prevent cross-interface spoofing, while non-link-local addresses zero it
+///   so an incidental scope mismatch does not reject a legitimate reply.
+fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) => SocketAddr::V4(v4),
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::V4(SocketAddrV4::new(v4, v6.port()))
+            } else {
+                let scope_id = if v6.ip().is_unicast_link_local() { v6.scope_id() } else { 0 };
+                SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, scope_id))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsResponseDiscard {
+    UnrecognizedSource,
+    InvalidHeader,
+}
+
+fn check_dns_response(
+    payload: &[u8],
+    peer_addr: SocketAddr,
+    queried_servers: &HashSet<SocketAddr>,
+    expected_txid: U16,
+) -> Result<(), DnsResponseDiscard> {
+    if !queried_servers.contains(&normalize_socket_addr(peer_addr)) {
+        return Err(DnsResponseDiscard::UnrecognizedSource);
+    }
+
+    let Ok((header, _)) = DnsHeader::ref_from_prefix(payload) else {
+        return Err(DnsResponseDiscard::InvalidHeader);
+    };
+    if !header.is_response() || header.id != expected_txid {
+        return Err(DnsResponseDiscard::InvalidHeader);
+    }
+
+    Ok(())
+}
+
+#[derive(Default)]
+struct DnsDiscardCounters {
+    unrecognized_source: usize,
+    invalid_header: usize,
+}
+
+impl DnsDiscardCounters {
+    fn record(&mut self, reason: DnsResponseDiscard) {
+        match reason {
+            DnsResponseDiscard::UnrecognizedSource => {
+                self.unrecognized_source = self.unrecognized_source.saturating_add(1);
+            }
+            DnsResponseDiscard::InvalidHeader => {
+                self.invalid_header = self.invalid_header.saturating_add(1);
+            }
+        }
+    }
+}
+
+impl Drop for DnsDiscardCounters {
+    fn drop(&mut self) {
+        if self.unrecognized_source > 0 || self.invalid_header > 0 {
+            warn!(
+                tag = "resolver";
+                "Discarded upstream DNS datagrams (unrecognized_source={}, invalid_header={})",
+                self.unrecognized_source,
+                self.invalid_header,
+            );
+        }
+    }
+}
+
+async fn receive_verified_dns_response(
+    socket: &fuchsia_async::net::UdpSocket,
+    queried_servers: &HashSet<SocketAddr>,
+    expected_txid: U16,
+) -> Option<Vec<u8>> {
+    let mut buffer = [0u8; MAX_DNS_RESPONSE_SIZE];
+    let mut discards = DnsDiscardCounters::default();
+    loop {
+        let (len, peer_addr) = match socket.recv_from(&mut buffer).await {
+            Ok(res) => res,
+            Err(err) => {
+                warn!(
+                    tag = "resolver";
+                    "error receiving from dns upstream socket: {:?}", err
+                );
+                return None;
+            }
+        };
+
+        if let Err(reason) =
+            check_dns_response(&buffer[..len], peer_addr, queried_servers, expected_txid)
+        {
+            discards.record(reason);
+            debug!(
+                tag = "resolver";
+                "Ignoring {} bytes DNS datagram from {} ({:?})",
+                len,
+                peer_addr,
+                reason
+            );
+            // Yield so a burst of queued spoofed datagrams cannot starve the executor or delay
+            // task cancellation.
+            fasync::yield_now().await;
+            continue;
+        }
+
+        info!(tag = "resolver"; "Incoming {} bytes DNS response from {}", len, peer_addr);
+        return Some(buffer[..len].to_vec());
+    }
 }
 
 pub(crate) struct Resolver {
@@ -179,6 +325,19 @@ impl Resolver {
         thread_context: &'static ot::PlatDnsUpstreamQuery,
         dns_query: &ot::Message<'_>,
     ) {
+        let query_bytes = dns_query.to_vec();
+        let Ok((query_header, _)) = DnsHeader::ref_from_prefix(&query_bytes) else {
+            warn!(
+                tag = "resolver";
+                "on_start_dns_upstream_query() received DNS query shorter than {} bytes ({}), \
+                 ignoring",
+                std::mem::size_of::<DnsHeader>(),
+                query_bytes.len()
+            );
+            return;
+        };
+        let expected_txid = query_header.id;
+
         let sockaddr = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0 /* ephemeral port */);
         let socket = match fuchsia_async::net::UdpSocket::bind(&sockaddr) {
             Ok(socket) => socket,
@@ -191,10 +350,9 @@ impl Resolver {
             }
         };
 
-        let query_bytes = dns_query.to_vec();
-
         // Get the DNS server list, and send out the query to all the available DNS servers.
         if let Some(local_dns_record) = self.local_dns_record.borrow().as_ref() {
+            let mut queried_servers = HashSet::new();
             for dns_server in &local_dns_record.dns_server_list {
                 if let Some(address) = dns_server.address {
                     match address {
@@ -209,13 +367,24 @@ impl Resolver {
                                 tag = "resolver";
                                 "sending DNS query to IPv4 server {}", sock_addr
                             );
-                            if let Some(Err(e)) =
-                                socket.send_to(&query_bytes, sock_addr).now_or_never()
-                            {
-                                warn!(
-                                    tag = "resolver";
-                                    "Failed to send DNS query to IPv4 server {}: {}", sock_addr, e
-                                );
+                            match socket.send_to(&query_bytes, sock_addr).now_or_never() {
+                                Some(Ok(_)) => {
+                                    queried_servers.insert(normalize_socket_addr(sock_addr));
+                                }
+                                Some(Err(e)) => {
+                                    warn!(
+                                        tag = "resolver";
+                                        "Failed to send DNS query to IPv4 server {}: {}",
+                                        sock_addr, e
+                                    );
+                                }
+                                None => {
+                                    warn!(
+                                        tag = "resolver";
+                                        "Sending DNS query to IPv4 server {} would block, skipping",
+                                        sock_addr
+                                    );
+                                }
                             }
                         }
                         fidl_fuchsia_net::SocketAddress::Ipv6(ipv6_sock_addr) => {
@@ -249,57 +418,55 @@ impl Resolver {
                                 tag = "resolver";
                                 "sending DNS query to IPv6 server {}", sock_addr
                             );
-                            if let Some(Err(e)) =
-                                socket.send_to(&query_bytes, sock_addr).now_or_never()
-                            {
-                                warn!(
-                                    tag = "resolver";
-                                    "Failed to send DNS query to IPv6 server {}: {}", sock_addr, e
-                                );
+                            match socket.send_to(&query_bytes, sock_addr).now_or_never() {
+                                Some(Ok(_)) => {
+                                    queried_servers.insert(normalize_socket_addr(sock_addr));
+                                }
+                                Some(Err(e)) => {
+                                    warn!(
+                                        tag = "resolver";
+                                        "Failed to send DNS query to IPv6 server {}: {}",
+                                        sock_addr, e
+                                    );
+                                }
+                                None => {
+                                    warn!(
+                                        tag = "resolver";
+                                        "Sending DNS query to IPv6 server {} would block, skipping",
+                                        sock_addr
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
 
+            if queried_servers.is_empty() {
+                warn!(
+                    tag = "resolver";
+                    "on_start_dns_upstream_query() failed to send DNS query to any server, \
+                     ignoring the query"
+                );
+                return;
+            }
+
             let (mut sender, receiver) = fmpsc::unbounded();
 
-            // Create a poll_fn for the socket that can be await on
-            let receive_from_fut = futures::future::poll_fn(move |cx| {
-                let mut buffer = [0u8; MAX_DNS_RESPONSE_SIZE];
-                match socket.async_recv_from(&mut buffer, cx) {
-                    Poll::Ready(Ok((len, sockaddr))) => {
-                        let message = buffer[..len].to_vec();
-                        Poll::Ready(Ok((message, sockaddr)))
-                    }
-                    Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                    Poll::Pending => Poll::Pending,
-                }
-            });
-
-            // Create a future that forward the DNS reply from socket to process_poll
+            // Create a future that verifies the response source address and forwards the DNS reply
+            // from the socket to `process_poll_resolver`.
             let fut = async move {
-                let (message_vec, sockaddr) =
-                    receive_from_fut.await.context("error receiving from dns upstream socket")?;
-
-                let addr_string = sockaddr
-                    .as_socket()
-                    .map(|addr| addr.to_string())
-                    .unwrap_or_else(|| format!("{:?}", sockaddr));
-
-                info!(
-                    tag = "resolver";
-                    "Incoming {} bytes DNS response from {:?}",
-                    message_vec.len(),
-                    addr_string
-                );
-                if let Err(e) =
-                    sender.send((DnsUpstreamQueryRefWrapper(thread_context), message_vec)).await
+                if let Some(message_vec) =
+                    receive_verified_dns_response(&socket, &queried_servers, expected_txid).await
                 {
-                    warn!(
-                        tag = "resolver";
-                        "error when sending out dns upstream reply to process_poll, {:?}", e
-                    );
+                    if let Err(e) =
+                        sender.send((DnsUpstreamQueryRefWrapper(thread_context), message_vec)).await
+                    {
+                        warn!(
+                            tag = "resolver";
+                            "error when sending out dns upstream reply to process_poll, {:?}", e
+                        );
+                    }
                 }
                 Ok(())
             };
@@ -381,4 +548,160 @@ unsafe extern "C" fn otPlatDnsCancelUpstreamQuery(
         // SAFETY: no dereference is happening in fuchsia platform side
         unsafe { ot::PlatDnsUpstreamQuery::mut_from_ot_mut_ptr(a_txn) }.unwrap(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use zerocopy::IntoBytes as _;
+
+    #[test]
+    fn test_normalize_socket_addr() {
+        let ipv4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let ipv4_mapped = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped(),
+            53,
+            123,
+            4,
+        ));
+        assert_eq!(normalize_socket_addr(ipv4), ipv4);
+        assert_eq!(normalize_socket_addr(ipv4_mapped), ipv4);
+
+        // Global IPv6 ignores flowinfo and scope_id.
+        let global_a = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+            53,
+            0,
+            0,
+        ));
+        let global_b = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+            53,
+            99,
+            7,
+        ));
+        assert_eq!(normalize_socket_addr(global_a), normalize_socket_addr(global_b));
+
+        // Link-local IPv6 ignores flowinfo but preserves scope_id.
+        let ll_iface2 =
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 53, 0, 2));
+        let ll_iface2_flow = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            53,
+            42,
+            2,
+        ));
+        let ll_iface3 =
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 53, 0, 3));
+        assert_eq!(normalize_socket_addr(ll_iface2), normalize_socket_addr(ll_iface2_flow));
+        assert_ne!(normalize_socket_addr(ll_iface2), normalize_socket_addr(ll_iface3));
+    }
+
+    fn make_dns_packet(txid: u16, is_response: bool, tail: &[u8]) -> Vec<u8> {
+        let header = DnsHeader {
+            id: U16::new(txid),
+            flags: U16::new(if is_response { DNS_HEADER_FLAG_QR } else { 0 }),
+            ..Default::default()
+        };
+        let mut pkt = header.as_bytes().to_vec();
+        pkt.extend_from_slice(tail);
+        pkt
+    }
+
+    #[test]
+    fn test_check_dns_response_source_and_ipv4_mapped() {
+        let txid = U16::new(0x1234);
+        let valid_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let queried = HashSet::from([normalize_socket_addr(valid_v4)]);
+
+        let wrong_ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53);
+        let wrong_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 5353);
+        let ipv4_mapped_valid =
+            SocketAddr::V6(SocketAddrV6::new(Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped(), 53, 0, 0));
+        let legit = make_dns_packet(0x1234, true, b"legit");
+
+        assert_eq!(
+            check_dns_response(&legit, wrong_ip, &queried, txid),
+            Err(DnsResponseDiscard::UnrecognizedSource)
+        );
+        assert_eq!(
+            check_dns_response(&legit, wrong_port, &queried, txid),
+            Err(DnsResponseDiscard::UnrecognizedSource)
+        );
+        assert_eq!(check_dns_response(&legit, valid_v4, &queried, txid), Ok(()));
+        assert_eq!(check_dns_response(&legit, ipv4_mapped_valid, &queried, txid), Ok(()));
+    }
+
+    #[test]
+    fn test_check_dns_response_invalid_dns_headers() {
+        let txid = U16::new(0xabcd);
+        let valid_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let queried = HashSet::from([normalize_socket_addr(valid_v4)]);
+
+        assert_eq!(
+            check_dns_response(&[], valid_v4, &queried, txid),
+            Err(DnsResponseDiscard::InvalidHeader)
+        );
+        assert_eq!(
+            check_dns_response(&[0xab, 0xcd, 0x80], valid_v4, &queried, txid),
+            Err(DnsResponseDiscard::InvalidHeader)
+        );
+        assert_eq!(
+            check_dns_response(
+                &make_dns_packet(0xabcd, false, b"query-not-response"),
+                valid_v4,
+                &queried,
+                txid,
+            ),
+            Err(DnsResponseDiscard::InvalidHeader)
+        );
+        assert_eq!(
+            check_dns_response(
+                &make_dns_packet(0xdead, true, b"wrong-txid"),
+                valid_v4,
+                &queried,
+                txid,
+            ),
+            Err(DnsResponseDiscard::InvalidHeader)
+        );
+        assert_eq!(
+            check_dns_response(&make_dns_packet(0xabcd, true, b"ok"), valid_v4, &queried, txid),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_check_dns_response_checks_link_local_scope_id() {
+        let txid = U16::new(0x5678);
+        let valid_ll =
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 53, 0, 6));
+        let queried = HashSet::from([normalize_socket_addr(valid_ll)]);
+
+        let wrong_scope =
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 53, 0, 7));
+        let valid_with_flow = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            53,
+            1234,
+            6,
+        ));
+        let legit = make_dns_packet(0x5678, true, b"valid-ll");
+
+        assert_eq!(
+            check_dns_response(&legit, wrong_scope, &queried, txid),
+            Err(DnsResponseDiscard::UnrecognizedSource)
+        );
+        assert_eq!(check_dns_response(&legit, valid_with_flow, &queried, txid), Ok(()));
+    }
+
+    #[test]
+    fn test_dns_discard_counters_record() {
+        let mut counters = DnsDiscardCounters::default();
+        counters.record(DnsResponseDiscard::UnrecognizedSource);
+        counters.record(DnsResponseDiscard::UnrecognizedSource);
+        counters.record(DnsResponseDiscard::InvalidHeader);
+        assert_eq!(counters.unrecognized_source, 2);
+        assert_eq!(counters.invalid_header, 1);
+    }
 }

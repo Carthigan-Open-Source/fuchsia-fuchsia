@@ -11,6 +11,9 @@ from unittest import mock
 
 from honeydew import errors
 from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
+from honeydew.auxiliary_devices.power_switch import (
     power_switch,
     power_switch_using_dmc,
 )
@@ -102,7 +105,7 @@ class PowerSwitchUsingDmcTests(unittest.TestCase):
     )
     def test_run_error(self, mock_host_shell_run: mock.Mock) -> None:
         """Test case for PowerSwitchUsingDmc._run() failure case."""
-        with self.assertRaises(power_switch.PowerSwitchError):
+        with self.assertRaises(power_switch_errors.PowerSwitchError):
             self.power_switch_using_dmc_obj._run(  # pylint: disable=protected-access
                 command=["ls"]
             )
@@ -146,7 +149,7 @@ class PowerSwitchUsingDmcTests(unittest.TestCase):
         self,
     ) -> None:
         """Test PowerSwitch.from_config() raises PowerSwitchError on bad config."""
-        with self.assertRaises(power_switch.PowerSwitchError):
+        with self.assertRaises(power_switch_errors.PowerSwitchError):
             power_switch.PowerSwitch.from_config(
                 device_config={
                     "auxiliary_devices": {

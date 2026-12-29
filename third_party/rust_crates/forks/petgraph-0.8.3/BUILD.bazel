@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -90,6 +89,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "0.8.3",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor/fixedbitset-0.5.9:fixedbitset",
         "//third_party/rust_crates/vendor/hashbrown-0.15.5:hashbrown",

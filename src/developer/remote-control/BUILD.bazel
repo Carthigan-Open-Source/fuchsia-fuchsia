@@ -177,7 +177,6 @@ fx_component(
 # `experimental_libc_opt_in` is set, only the GN packages run (with the new
 # libc): //src/developer:bazel_tests excludes the Bazel ones.
 # Packaged binary helper for Bazel test component; GN uses :lib_test directly.
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "lib_test_packaged_bin",
     testonly = True,
@@ -205,7 +204,6 @@ fx_component(
 )
 
 # bazel2gn does not translate fx_test_component or manifests only referenced by it.
-# @bazel2gn:skip
 fx_component_manifest(
     name = "lib_test-component-manifest",
     testonly = True,
@@ -218,7 +216,6 @@ fx_component_manifest(
 )
 
 # bazel2gn does not translate fx_test_component; GN copy stays above sentinel.
-# @bazel2gn:skip
 fx_test_component(
     name = "lib_test-component",
     compiled_manifest = ":lib_test-component-manifest",

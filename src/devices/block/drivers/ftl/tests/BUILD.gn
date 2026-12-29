@@ -2,49 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/dist/renamed_binary.gni")
-
 group("tests") {
   testonly = true
   deps = [
     ":ftl-integration-package",
     ":ftl-test",
-  ]
-}
-
-renamed_binary("ftl-integration-packaged") {
-  testonly = true
-  source = "$root_out_dir/ftl-integration-test"
-  source_deps = [ ":ftl-integration" ]
-  dest = "test/ftl-integration-test"
-}
-
-fuchsia_test_component("ftl-integration-test-component") {
-  component_name = "ftl-integration-test"
-  manifest = "meta/ftl-integration-test.cml"
-  deps = [ ":ftl-integration-packaged" ]
-}
-
-fuchsia_test_package("ftl-integration-package") {
-  package_name = "ftl-integration-gn"
-  test_specs = {
-    # Raising log severity limit to allow for NDM init errors which are truly
-    # bad in actual devices, but when init'ing a new device, it is fine.
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
-  test_components = [ ":ftl-integration-test-component" ]
-  deps = [
-    "//src/devices/block/bin/blktest",
-    "//src/devices/block/bin/iochk",
-    "//src/devices/block/drivers/ftl",
-    "//src/devices/bus/drivers/platform",
-    "//src/devices/misc/drivers/test",
-    "//src/devices/nand/drivers/nand",
-    "//src/devices/nand/drivers/ram-nand",
-    "//src/devices/tests/sysdev",
   ]
 }
 
@@ -172,4 +134,45 @@ cc_test_executable("ftl-integration") {
   ]
   testonly = true
   emit_tool_path = false
+}
+
+renamed_binary("ftl-integration-packaged") {
+  testonly = true
+  source = "$root_out_dir/ftl-integration-test"
+  source_deps = [ ":ftl-integration" ]
+  dest = "test/ftl-integration-test"
+}
+
+fuchsia_component_manifest("ftl-integration-test-manifest") {
+  testonly = true
+  component_name = "ftl-integration-test"
+  manifest = "meta/ftl-integration-test.cml"
+}
+
+fuchsia_test_component("ftl-integration-test-component") {
+  cm_label = ":ftl-integration-test-manifest"
+  deps = [ ":ftl-integration-packaged" ]
+}
+
+fuchsia_test_package("ftl-integration-package") {
+  package_name = "ftl-integration-gn"
+  test_components = [ ":ftl-integration-test-component" ]
+  deps = [
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/block/bin/blktest",
+    "//src/devices/block/bin/iochk",
+    "//src/devices/block/drivers/ftl:ftl-component",
+    "//src/devices/board/drivers/integration-test",
+    "//src/devices/bus/drivers/platform",
+    "//src/devices/misc/drivers/test",
+    "//src/devices/nand/drivers/nand:nand-component",
+    "//src/devices/nand/drivers/ram-nand",
+    "//src/devices/tests/sysdev",
+    "//src/storage/fshost/testing:test-fshost",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

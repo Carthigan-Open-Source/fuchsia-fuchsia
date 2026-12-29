@@ -175,24 +175,55 @@ These multi-path operations do the following:
 
 ## Filesystem Lifecycle
 
-### Mounting {:#mounting}
+### Running Filesystems as Components {:#mounting}
 
-[`fshost`](/docs/concepts/filesystems/fshost.md) discovers block devices and
-manages Fuchsia's componentized storage stack. Partition managers (`gpt2`),
-multi-volume containers (`fxfs` and `fvm2`), and single-volume filesystems
-(`f2fs`, `memfs`, and legacy `minfs`) run as components controlled via
-[`fuchsia.fs.startup.Startup`](/src/storage/fidl/fuchsia.fs.startup/startup.fidl)
-(and `fuchsia.fs.startup.Volumes` for multi-volume containers). `fshost` exposes
-the mounted filesystem roots to the rest of the system through static capability
-routing.
+Platform filesystems on Fuchsia run as isolated userspace components controlled
+over FIDL. In production builds,
+[`fshost`](/docs/concepts/filesystems/fshost.md) discovers block devices,
+manages the system storage components, and exposes mounted roots through static
+capability routing. Other callers (such as tests and tools) typically use the
+C++ or Rust `fs_management` libraries
+([`/src/storage/lib/fs_management`](/src/storage/lib/fs_management)) to launch
+filesystems as static children or dynamic children in a collection.
 
-### Filesystem Management
+Persistent filesystem components start in an unconfigured state and expose
+[`fuchsia.fs.startup.Startup`][startup-fidl], whose core calls are `Start`
+(attaching a
+[`fuchsia.storage.block.Block`](/sdk/fidl/fuchsia.storage.block/block.fidl)
+handle and options to begin serving), `Format`, and `Check`. Major filesystem
+components publish diagnostic metrics via `fuchsia.inspect.InspectSink`.
 
-There are a collection of filesystem operations that are considered related to
-"administration", including "unmounting the current filesystem".  These
-operations are defined by the fs.Admin interface within
-[admin.fidl](/sdk/fidl/fuchsia.fs/admin.fidl). Filesystems export this service
-alongside access to the root of the filesystem.
+### Single-Volume vs. Multi-Volume Filesystems {:#multi-volume}
+
+Platform filesystem components fall into two models:
+
+* **Single-volume filesystems** (`f2fs`, `fatfs`, legacy `minfs`, and legacy
+  `blobfs`) expose one filesystem tree directly after `Startup.Start`.
+* **Multi-volume containers** ([Fxfs](/docs/concepts/filesystems/fxfs.md) and
+  [`fvm2`](#fvm)) host multiple independently managed volumes inside one block
+  container. Instead of serving a single top-level root, they expose
+  [`fuchsia.fs.startup.Volumes`][startup-fidl] (to create and remove volumes)
+  and a `/volumes` directory whose entries speak
+  [`fuchsia.fs.startup.Volume`][startup-fidl] (to mount, check, or configure
+  individual volumes, with optional
+  [`fuchsia.fxfs.Crypt`](/src/storage/fxfs/fidl/fuchsia.fxfs/fxfs.fidl)
+  encryption).
+
+[Fxfs](/docs/concepts/filesystems/fxfs.md) natively stores and serves its
+volumes (including [Fxblob](/docs/concepts/filesystems/fxblob.md)) in-process,
+whereas [`fvm2`](#fvm) manages virtual block partitions and either launches a
+child filesystem component per volume or exposes a raw block device.
+
+### Filesystem Management and Shutdown
+
+[`fuchsia.fs.Admin`](/sdk/fidl/fuchsia.fs/admin.fidl) defines `Shutdown` to
+cleanly flush and stop a running filesystem instance (or unmount an individual
+volume in a multi-volume container).
+
+For exact exposed and per-volume directory layouts, `fs_management` launching
+examples, and component lifecycle and shutdown details (including `fvm2`
+caveats and `PA_LIFECYCLE`), see
+[Launching Filesystems on Fuchsia](/src/storage/docs/launching.md).
 
 ## Current Filesystems
 
@@ -202,8 +233,9 @@ intending to satisfy a variety of distinct needs.
 
 ### Fxfs {:#fxfs}
 
-[Fxfs](/src/storage/fxfs) is Fuchsia's default persistent, log-structured,
-multi-volume filesystem written in Rust. Managed by
+[Fxfs](/docs/concepts/filesystems/fxfs.md)
+([`/src/storage/fxfs`](/src/storage/fxfs)) is Fuchsia's default persistent,
+log-structured, multi-volume filesystem written in Rust. Managed by
 [`fshost`](/docs/concepts/filesystems/fshost.md), a single Fxfs container hosts
 a content-addressed `blob` volume
 ([Fxblob](/docs/concepts/filesystems/fxblob.md)) for software packages, an
@@ -314,3 +346,4 @@ Integrity of the FVM device/file can be verbosely verified with
 
 [glossary.outgoing-directory]: /docs/glossary/README.md#outgoing-directory
 [capabilities-overview]: /docs/concepts/components/v2/capabilities/README.md
+[startup-fidl]: /src/storage/fidl/fuchsia.fs.startup/startup.fidl

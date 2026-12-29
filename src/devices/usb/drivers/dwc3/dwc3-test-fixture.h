@@ -78,6 +78,7 @@ class Dwc3TestHelper {
   }
   static uint64_t GetEp0SetupGeneration(const Dwc3& drv) { return drv.ep0_.setup_generation; }
   static void StopEvents(Dwc3& drv) { drv.StopEvents(); }
+  static void QuiesceCore(Dwc3& drv) { drv.QuiesceCore(); }
   static void ResetUserEndpoints(Dwc3& drv) { drv.ResetUserEndpoints(); }
   static void StopActiveTransfers(Dwc3& drv) { drv.StopActiveTransfers(); }
   // Parks `callback` behind the user-endpoint idle barrier exactly like HandleResetEvent() /
@@ -115,6 +116,9 @@ class Dwc3TestHelper {
   }
   static void SetConnectionSpeed(Dwc3& drv, fuchsia_hardware_usb_descriptor::UsbSpeed speed) {
     drv.connection_speed_ = speed;
+  }
+  static void SetSupportsClearPendIn(Dwc3& drv, bool supported) {
+    drv.supports_clear_pend_in_ = supported;
   }
   static void SetDriverStopping(Dwc3& drv, bool driver_stopping) {
     // Stubbed out: driver_stopping_ is not in production yet.
@@ -338,6 +342,17 @@ class Dwc3TestHelper {
   }
 
   static size_t EventFifoTotalSlots(const Dwc3& drv) { return drv.event_fifo_.TotalSlots(); }
+  static DmaCacheMode GetEventFifoCacheMode(const Dwc3& drv) {
+    return drv.event_fifo_.cache_mode();
+  }
+  static DmaCacheMode GetEp0FifoCacheMode(const Dwc3& drv) {
+    return drv.ep0_.shared_fifo.cache_mode();
+  }
+  static DmaCacheMode GetUserEpFifoCacheMode(Dwc3& drv, uint8_t ep_num) {
+    auto* uep = drv.get_user_endpoint(ep_num);
+    ZX_ASSERT(uep != nullptr);
+    return uep->fifo.cache_mode();
+  }
 
   static void AdvanceEventFifo(Dwc3& drv, size_t count) {
     for (size_t i = 0; i < count; ++i) {
@@ -713,8 +728,8 @@ class Environment : public fdf_testing::Environment {
   }
 
   void SetDriverMetadata(std::optional<uint32_t> interrupt_moderation_us,
-                         std::optional<uint32_t> fladj = std::nullopt,
-                         bool refclk_lpm_sel = false) {
+                         std::optional<uint32_t> fladj = std::nullopt, bool refclk_lpm_sel = false,
+                         std::optional<bool> io_coherent_dma = std::nullopt) {
     fuchsia_driver_metadata::Dictionary dictionary;
     std::vector<fuchsia_driver_metadata::DictionaryEntry> entries;
     if (interrupt_moderation_us.has_value()) {
@@ -735,8 +750,18 @@ class Environment : public fdf_testing::Environment {
           .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(true),
       }});
     }
+    if (io_coherent_dma.has_value()) {
+      entries.push_back(fuchsia_driver_metadata::DictionaryEntry{{
+          .key = "io_coherent_dma",
+          .value = fuchsia_driver_metadata::DictionaryValue::WithBoolean(*io_coherent_dma),
+      }});
+    }
     dictionary.entries() = std::move(entries);
     AddDictionaryMetadata("fuchsia.hardware.usb.dwc3.Config", std::move(dictionary));
+  }
+
+  void SetIoCoherentDma(bool enabled) {
+    SetDriverMetadata(std::nullopt, std::nullopt, /*refclk_lpm_sel=*/false, enabled);
   }
 
   void AddDictionaryMetadata(std::string id, fuchsia_driver_metadata::Dictionary dictionary) {

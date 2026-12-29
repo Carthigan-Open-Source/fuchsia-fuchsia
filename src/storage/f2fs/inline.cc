@@ -80,7 +80,9 @@ zx::result<DentryInfo> Dir::FindInInlineDir(std::string_view name, fbl::RefPtr<P
   }
   ipage.reset();
   if (nids.size() > 1) {
-    ZX_ASSERT(fs()->GetNodeManager().GetNodePages(nids).is_ok());
+    if (auto pages = fs()->GetNodeManager().GetNodePages(nids); pages.is_error()) {
+      FX_LOGS(WARNING) << "Failed to readahead node pages: " << pages.status_string();
+    }
   }
   return zx::ok(ret);
 }

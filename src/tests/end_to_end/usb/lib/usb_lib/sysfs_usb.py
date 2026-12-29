@@ -14,7 +14,8 @@ import dataclasses
 import logging
 import os
 import time
-from typing import Any, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 from usb_lib.usb_config import GOOGLE_USB_VID, get_dut_serial
 
@@ -208,12 +209,12 @@ def find_host_cdc_interface(
 
 
 def find_usb_device_node(
-    dut: Optional[Any] = None,
-    target_vid: Optional[int] = None,
-    target_pid: Optional[int] = None,
-    target_serial: Optional[str] = None,
-    known_devices: Optional[Sequence[Tuple[int, int]]] = None,
-) -> Optional[str]:
+    dut: Any | None = None,
+    target_vid: int | None = None,
+    target_pid: int | None = None,
+    target_serial: str | None = None,
+    known_devices: Sequence[tuple[int, int]] | None = None,
+) -> str | None:
     """Scan /sys/bus/usb/devices/ to find matching /dev/bus/usb/BBB/DDD character device.
 
     Args:
@@ -302,11 +303,11 @@ def find_usb_device_node(
 
 
 def wait_for_usb_device(
-    dut: Optional[Any] = None,
-    target_vid: Optional[int] = None,
-    target_pid: Optional[int] = None,
-    target_serial: Optional[str] = None,
-    known_devices: Optional[Sequence[Tuple[int, int]]] = None,
+    dut: Any | None = None,
+    target_vid: int | None = None,
+    target_pid: int | None = None,
+    target_serial: str | None = None,
+    known_devices: Sequence[tuple[int, int]] | None = None,
     timeout_sec: float = 15.0,
     poll_interval_sec: float = 0.5,
 ) -> str:
@@ -367,9 +368,9 @@ def wait_for_usb_device(
 
 
 def describe_usb_devices(
-    target_vid: Optional[int] = None,
-    target_pid: Optional[int] = None,
-    known_devices: Optional[Sequence[Tuple[int, int]]] = None,
+    target_vid: int | None = None,
+    target_pid: int | None = None,
+    known_devices: Sequence[tuple[int, int]] | None = None,
 ) -> str:
     """Summarize USB devices in sysfs, for diagnosing failed lookups.
 
@@ -436,7 +437,7 @@ def describe_usb_devices(
     return "<no USB devices found>"
 
 
-def get_usb_device_sysfs_path(busnum: int, devnum: int) -> Optional[str]:
+def get_usb_device_sysfs_path(busnum: int, devnum: int) -> str | None:
     """Find the sysfs path corresponding to a USB bus and device number.
 
     Args:
@@ -470,7 +471,7 @@ def get_usb_device_sysfs_path(busnum: int, devnum: int) -> Optional[str]:
     return None
 
 
-def _resolve_sysfs_path(dev_node_or_sysfs_path: str) -> Optional[str]:
+def _resolve_sysfs_path(dev_node_or_sysfs_path: str) -> str | None:
     """Resolve a device node or sysfs path to its canonical sysfs directory.
 
     Args:
@@ -531,7 +532,7 @@ def get_usb_device_speed(dev_node_or_sysfs_path: str) -> str:
     return "unknown"
 
 
-def get_usb_device_configuration(dev_node_or_sysfs_path: str) -> Optional[int]:
+def get_usb_device_configuration(dev_node_or_sysfs_path: str) -> int | None:
     """Read active bConfigurationValue from sysfs for a USB device.
 
     Args:

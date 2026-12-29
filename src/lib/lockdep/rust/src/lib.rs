@@ -76,16 +76,31 @@ mod enabled {
         }
     }
 
+    const LOCK_CLASS_STATE_REST_SIZE: usize = LOCK_CLASS_STATE_SIZE
+        - core::mem::size_of::<*const kstring::interned_string::InternedString>();
+
     #[repr(C, align(8))]
-    struct LockClassStateStorage(zr::OpaqueBytes<LOCK_CLASS_STATE_SIZE>);
+    struct LockClassStateInner {
+        /// Matches `MetadataLockClassState::name_` (`const fxt::InternedString&`) at offset 0 of
+        /// both `MetadataLockClassState` and `ValidatorLockClassState`.
+        name: *const kstring::interned_string::InternedString,
+        rest: [u8; LOCK_CLASS_STATE_REST_SIZE],
+    }
+
+    #[repr(transparent)]
+    struct LockClassStateStorage(zr::Opaque<LockClassStateInner>);
 
     impl LockClassStateStorage {
-        /// Zero-initializes the backing storage so that any pre-`call_constructors()` lock
-        /// initialization (such as `dlog_init_early`) observes a valid null `*const InternedString`
-        /// at offset 0 rather than uninitialized `MaybeUninit` bytes before
-        /// `RustLockClassRegistrar` placement-constructs the C++ `LockClassState`.
-        const fn zeroed() -> Self {
-            Self(zr::OpaqueBytes::new([0; LOCK_CLASS_STATE_SIZE]))
+        /// Pre-populates offset 0 with `name` and zeroes the remaining bytes so that any
+        /// pre-`call_constructors()` lock initialization (such as CPU 0's `Scheduler::queue_lock`
+        /// in `PerCpu::initialize_boot` or `dlog_init_early`) observes a valid
+        /// `&'static InternedString` at offset 0 (matching C++ `constexpr MetadataLockClassState`)
+        /// before `RustLockClassRegistrar` placement-constructs the C++ `LockClassState`.
+        const fn with_name(name: *const kstring::interned_string::InternedString) -> Self {
+            Self(zr::Opaque::new(LockClassStateInner {
+                name,
+                rest: [0; LOCK_CLASS_STATE_REST_SIZE],
+            }))
         }
     }
 
@@ -105,7 +120,7 @@ mod enabled {
 
     impl LockClassRegistration {
         pub const fn new(name: &'static ::kstring::interned_string::InternedString) -> Self {
-            Self { name, flags: 0, state_storage: LockClassStateStorage::zeroed() }
+            Self { name, flags: 0, state_storage: LockClassStateStorage::with_name(name) }
         }
 
         pub const fn with_flags(
@@ -113,7 +128,7 @@ mod enabled {
             flags: crate::LockFlags,
         ) -> Self {
             crate::validate_lock_flags(flags);
-            Self { name, flags, state_storage: LockClassStateStorage::zeroed() }
+            Self { name, flags, state_storage: LockClassStateStorage::with_name(name) }
         }
 
         #[inline]
@@ -122,6 +137,9 @@ mod enabled {
         }
     }
 
+    zr::static_assert!(core::mem::offset_of!(LockClassStateInner, name) == 0);
+    zr::static_assert!(core::mem::size_of::<LockClassStateStorage>() == LOCK_CLASS_STATE_SIZE);
+    zr::static_assert!(core::mem::align_of::<LockClassStateStorage>() == 8);
     zr::static_assert!(
         core::mem::size_of::<LockClassRegistration>() == LOCK_CLASS_REGISTRATION_SIZE
     );

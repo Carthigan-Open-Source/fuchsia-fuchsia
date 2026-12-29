@@ -123,6 +123,12 @@ pub trait PageRequest: DataBuffer + Sized {
     ///
     /// Defaults to a no-op for implementations that do not report pager failures.
     fn set_failure_status(&mut self, _status: zx::Status) {}
+
+    /// Consumes `self` and disarms any automatic failure reporting on `Drop` when responsibility
+    /// for supplying or failing `self.range()` has been transferred to child page requests.
+    ///
+    /// Defaults to dropping `self` for non-direct-pager implementations.
+    fn disarm(self) {}
 }
 
 /// A no-op [`PageRequest`] for intermediate mapper sessions that do not run a kernel pager thread.

@@ -40,6 +40,7 @@ rustc_library(
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-sync",
         "//src/storage/crypt/fxfs/common:lib",
         "//src/storage/fxfs:lib",
         "//src/storage/fxfs/crypto",

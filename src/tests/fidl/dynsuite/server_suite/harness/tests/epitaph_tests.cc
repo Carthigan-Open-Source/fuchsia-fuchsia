@@ -3,9 +3,11 @@
 // found in the LICENSE file.
 
 #include <fidl/fidl.serversuite/cpp/common_types.h>
+#include <lib/zx/eventpair.h>
 #include <zircon/errors.h>
 
 #include "src/lib/testing/predicates/status.h"
+#include "src/tests/fidl/dynsuite/channel_util/channel.h"
 #include "src/tests/fidl/dynsuite/server_suite/harness/harness.h"
 #include "src/tests/fidl/dynsuite/server_suite/harness/ordinals.h"
 
@@ -134,6 +136,47 @@ OPEN_SERVER_TEST(157, ServerReceivesEpitaphFlexibleTwoWayOpenProtocol) {
   };
   ASSERT_OK(client_end().write(request));
   ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kUnexpectedMessage);
+}
+
+// The server should tear down without crashing when it receives a truncated
+// epitaph (header only). Bindings may either reject the malformed epitaph body
+// as kDecodeFailure or reject the disallowed epitaph ordinal as
+// kUnexpectedMessage.
+CLOSED_SERVER_TEST(193, ServerReceivesTruncatedEpitaph) {
+  Bytes request = Header{.txid = 0, .ordinal = kOrdinalEpitaph};
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN_ANY(fidl_serversuite::TeardownReason::kDecodeFailure |
+                             fidl_serversuite::TeardownReason::kUnexpectedMessage);
+}
+
+// The server should tear down without crashing when it receives an oversized
+// epitaph.
+CLOSED_SERVER_TEST(194, ServerReceivesOversizedEpitaph) {
+  Bytes request = {
+      Header{.txid = 0, .ordinal = kOrdinalEpitaph},
+      {int32(ZX_ERR_BAD_STATE), padding(12)},
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN_ANY(fidl_serversuite::TeardownReason::kDecodeFailure |
+                             fidl_serversuite::TeardownReason::kUnexpectedMessage);
+}
+
+// The server should tear down and close the attached handle when it receives an
+// epitaph carrying a handle.
+CLOSED_SERVER_TEST(195, ServerReceivesEpitaphWithHandle) {
+  zx::eventpair event1, event2;
+  ASSERT_OK(zx::eventpair::create(0, &event1, &event2));
+
+  Message request = {
+      epitaph_message(ZX_ERR_BAD_STATE),
+      Handles{
+          {.handle = event1.release(), .type = ZX_OBJ_TYPE_EVENTPAIR},
+      },
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN_ANY(fidl_serversuite::TeardownReason::kDecodeFailure |
+                             fidl_serversuite::TeardownReason::kUnexpectedMessage);
+  ASSERT_OK(event2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::deadline_after(kWaitTimeout), nullptr));
 }
 
 }  // namespace

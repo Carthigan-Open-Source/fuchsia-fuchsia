@@ -2,27 +2,47 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//src/developer/ffx/build:gn_ffx_test_data.bzl", "gn_ffx_test_data")
+load("//build/bazel/rules/idk:idk_ffx_tool.bzl", "idk_ffx_tool")
+load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
 
-exports_files(
-    ["data/config.json"],
+ffx_plugin(
+    name = "ffx_emulator",
+    args_deps = [
+        "//src/developer/ffx/core:lib",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+    args_srcs = ["src/args.rs"],
+    config_data = ["data/config.json"],
+    edition = "2024",
+    plugin_deps = [
+        "//src/developer/ffx/plugins/emulator/commands/console:ffx_emulator_console",
+        "//src/developer/ffx/plugins/emulator/commands/input:ffx_emulator_input",
+        "//src/developer/ffx/plugins/emulator/commands/list:ffx_emulator_list",
+        "//src/developer/ffx/plugins/emulator/commands/screenshot:ffx_emulator_screenshot",
+        "//src/developer/ffx/plugins/emulator/commands/show:ffx_emulator_show",
+        "//src/developer/ffx/plugins/emulator/commands/snapshot:ffx_emulator_snapshot",
+        "//src/developer/ffx/plugins/emulator/commands/start:ffx_emulator_start",
+        "//src/developer/ffx/plugins/emulator/commands/stop:ffx_emulator_stop",
+    ],
+    sdk_category = "not-yet-specified",
+    version = "0.1.0",
     visibility = ["//src/developer/ffx:__pkg__"],
 )
 
-# Exposes the GN-built ffx-emu subtool and metadata JSON to Bazel host tests
-# until //src/developer/ffx/plugins/emulator is migrated to Bazel.
-# @bazel2gn:skip
-gn_ffx_test_data(
-    name = "ffx_emulator_tool_test_data",
-    expected_files = [
-        "ffx-emu",
-        "ffx-emu.json",
-    ],
-    visibility = [
-        "//build/bazel/rules/host_tests:__pkg__",
-        "//src/developer/ffx:__pkg__",
-        "//src/developer/ffx/build/tests:__pkg__",
+# LINT.IfChange(ffx_emulator_tool)
+idk_ffx_tool(
+    name = "ffx_emulator_tool",
+    srcs = ["src/main.rs"],
+    category = "partner",
+    description = "Start and manage Fuchsia emulators.",
+    edition = "2024",
+    idk_name = "ffx-emu",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":ffx_emulator_suite",
+        "//src/lib/fuchsia-async",
     ],
 )
+# LINT.ThenChange(//src/developer/ffx/plugins/emulator/BUILD.gn:ffx_emulator_tool)

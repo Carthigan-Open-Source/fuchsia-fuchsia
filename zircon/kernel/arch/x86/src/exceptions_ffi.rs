@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::{Iframe, SyscallRegs, exceptions};
+use super::{Iframe, exceptions};
 
 unsafe extern "C" {
     /// Invokes the host external interrupt handler for `vector`
@@ -32,28 +32,6 @@ unsafe extern "C" {
     ///   thread lock, dispatcher locks, lockdep-tracked locks, or active `ChainLockTransaction`
     ///   are held.
     pub fn x86_call_external_interrupt_handler(vector: u64);
-}
-
-/// Wrapper for assembly caller (`x86_syscall_process_pending_signals`).
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `%gs.base` points to the current CPU's `x86_percpu` and `ConstructFirstThread` has completed,
-///   with the current thread in the `THREAD_RUNNING` state.
-/// - Interrupts are disabled on entry.
-/// - `gregs` points to a valid, live, writable [`SyscallRegs`] frame on the current thread's
-///   kernel stack with no conflicting Rust references for the duration of the call.
-/// - Blocking is permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
-///   locks, or active `ChainLockTransaction` are held.
-/// - No `DeferredDeleteScope` is active on the calling thread.
-// SAFETY: The symbol name is unique and matches the assembly call in `syscall.S`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn x86_syscall_process_pending_signals(gregs: *mut SyscallRegs) {
-    // SAFETY: The caller upholds the `exceptions::syscall_process_pending_signals` preconditions:
-    // this function's `# Safety` contract lists the same requirements, including that no
-    // `DeferredDeleteScope` is active on the calling thread.
-    unsafe { exceptions::syscall_process_pending_signals(gregs) }
 }
 
 /// Wrapper for assembly caller (`x86_exception_handler`).
@@ -108,26 +86,4 @@ pub unsafe extern "C" fn x86_nmi_handler(frame: &Iframe) {
     // SAFETY: Discharged by this function's `# Safety` contract, which matches
     // `exceptions::nmi_handler` verbatim.
     unsafe { exceptions::nmi_handler(frame) }
-}
-
-/// Wrapper for C++ caller (`arch_iframe_process_pending_signals`).
-///
-/// # Safety
-///
-/// The caller must ensure that:
-/// - `%gs.base` points to the current CPU's `x86_percpu` and `ConstructFirstThread` has completed,
-///   with the current thread in the `THREAD_RUNNING` state.
-/// - Interrupts are disabled on entry.
-/// - `iframe` points to a valid, live, writable [`Iframe`] on the current thread's kernel stack
-///   with no conflicting Rust references for the duration of the call.
-/// - Blocking is permitted, and no spinlocks, thread lock, dispatcher locks, lockdep-tracked
-///   locks, or active `ChainLockTransaction` are held.
-/// - No `DeferredDeleteScope` is active on the calling thread.
-// SAFETY: The symbol name is unique and matches the C FFI declaration in `<kernel/thread.h>`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: The caller upholds the `exceptions::iframe_process_pending_signals` preconditions:
-    // this function's `# Safety` contract lists the same requirements, including that no
-    // `DeferredDeleteScope` is active on the calling thread.
-    unsafe { exceptions::iframe_process_pending_signals(iframe) }
 }

@@ -5,7 +5,9 @@
 use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions};
 use crate::fsck::errors::{FsckError, FsckFatal, FsckIssue, FsckWarning};
 use crate::fsck::{
-    FsckOptions, FsckResult, fsck_volume_with_options, fsck_with_options, repair_warnings,
+    FRAGMENTATION_COUNT_HISTOGRAM_PARAMS, FRAGMENTATION_SIZE_HISTOGRAM_PARAMS, FragmentationStats,
+    FsckOptions, FsckResult, NUM_FRAGMENTATION_HISTOGRAM_SLOTS, fsck_volume_with_options,
+    fsck_with_options, record_fsck_inspect, repair_warnings,
 };
 use crate::lsm_tree::Query;
 use crate::lsm_tree::persistent_layer::{BloomFilterOptions, PersistentLayerWriter};
@@ -38,6 +40,8 @@ use assert_matches::assert_matches;
 use async_trait::async_trait;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
+use fuchsia_inspect::reader::{ArrayContent, DiagnosticsHierarchy, Property, read as read_inspect};
+use fuchsia_inspect::{HistogramProperty as _, Inspector};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::join;
@@ -307,6 +311,74 @@ async fn test_bad_graveyard_value() {
     assert_matches!(
         test.errors()[..],
         [FsckIssue::Error(FsckError::BadGraveyardValue(_, object_id))] if object_id == 1000
+    );
+}
+
+#[fuchsia::test]
+async fn test_graveyard_entry_on_non_graveyard_object() {
+    let mut test = FsckTest::new().await;
+
+    let store_id = {
+        let fs = test.filesystem();
+        let root_store = fs.root_store();
+        let store_id = root_store.store_object_id();
+        let non_graveyard_id = root_store.root_directory_object_id();
+        assert_ne!(non_graveyard_id, root_store.graveyard_directory_object_id());
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(non_graveyard_id, 1000),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(non_graveyard_id, 1000, AttributeId::TEST_ID),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(non_graveyard_id, 1000),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(non_graveyard_id, 1001),
+                ObjectValue::Attribute { size: 500, has_overwrite_extents: false },
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(non_graveyard_id, 1002),
+                ObjectValue::None,
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        store_id
+    };
+
+    test.remount().await.expect("Remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_matches!(
+        test.errors()[..],
+        [
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s0, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s1, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s2, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s3, _, _)),
+            FsckIssue::Error(FsckError::UnexpectedRecordInObjectStore(s4, _, _)),
+        ] if [s0, s1, s2, s3, s4] == [store_id; 5]
     );
 }
 
@@ -2917,8 +2989,9 @@ async fn test_encrypted_symlink_has_missing_keys() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3019,8 +3092,9 @@ async fn test_encrypted_directory_has_unencrypted_child() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3148,8 +3222,9 @@ async fn test_encrypted_directory_has_legacy_casefold_child() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3355,8 +3430,9 @@ async fn test_parent_and_child_encrypted_with_different_wrapping_keys() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -3490,8 +3566,9 @@ async fn test_encrypted_directory_no_wrapping_key() {
                 transaction,
                 Some(&fio::MutableNodeAttributes {
                     encryption_policy: Some(fio::FscryptPolicy {
-                        key_identifier: WRAPPING_KEY_ID,
-                        flags: crate::object_store::LEGACY_FSCRYPT_FLAGS,
+                        key_identifier: Some(WRAPPING_KEY_ID),
+                        flags: Some(crate::object_store::LEGACY_FSCRYPT_FLAGS),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -5119,7 +5196,7 @@ async fn test_bad_casefold_hash() {
         .expect("create_object failed");
 
         let cipher = dir.get_fscrypt_key().await.expect("get_key").into_cipher().expect("cipher");
-        let name = "bar";
+        let name = b"bar";
         let encrypted_name = encrypt_filename(cipher.as_ref(), dir.object_id(), name).unwrap();
         let correct_hash = cipher.hash_code_casefold(name);
         let bad_hash = correct_hash.wrapping_add(1);
@@ -5153,6 +5230,203 @@ async fn test_bad_casefold_hash() {
         .await
         .expect_err("Fsck should fail");
     assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::BadCasefoldHash(..)), ..]);
+}
+
+async fn create_root_casefold_dir(test: &FsckTest, name: &str) -> Directory<ObjectStore> {
+    let fs = test.filesystem();
+    let store = fs.root_store();
+    let root_directory =
+        Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+    let mut transaction = store
+        .new_transaction(
+            lock_keys![LockKey::object(store.store_object_id(), root_directory.object_id())],
+            Options::default(),
+        )
+        .await
+        .expect("new_transaction failed");
+    let dir = root_directory
+        .create_child_dir(&mut transaction, name)
+        .await
+        .expect("create_child_dir failed");
+    transaction.commit().await.expect("commit failed");
+    dir.set_casefold(true).await.expect("set_casefold failed");
+    dir
+}
+
+#[fuchsia::test]
+async fn test_non_utf8_casefold_hash_fsck() {
+    // Part 1: A valid non-UTF-8 child in an unencrypted casefold directory passes fsck.
+    {
+        let mut test = FsckTest::new().await;
+        {
+            let dir = create_root_casefold_dir(&test, "casefold_non_utf8").await;
+            let store = test.filesystem().root_store();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut transaction, b"Valid_\xff.txt")
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.expect("commit failed");
+        }
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions::default())
+            .await
+            .expect("valid non-UTF-8 casefold entry must pass fsck");
+    }
+
+    // Part 2: A non-UTF-8 CasefoldChild with a corrupted hash fails fsck with BadCasefoldHash.
+    {
+        let mut test = FsckTest::new().await;
+        let (store_id, dir_id, bad_file_id, expected_hash, bad_hash) = {
+            let dir = create_root_casefold_dir(&test, "casefold_non_utf8").await;
+            let store = test.filesystem().root_store();
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let bad_file = ObjectStore::create_object(
+                &store,
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            let bad_name = b"Bad_\xfe.txt";
+            let expected_hash = fscrypt::direntry::casefold_tea_hash_filename_bytes(bad_name);
+            let bad_hash = expected_hash.wrapping_add(1);
+            transaction.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey {
+                        object_id: dir.object_id(),
+                        data: ObjectKeyData::CasefoldChild {
+                            hash_code: bad_hash,
+                            name: bad_name.to_vec(),
+                        },
+                    },
+                    ObjectValue::child(bad_file.object_id(), ObjectDescriptor::File),
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+            (
+                store.store_object_id(),
+                dir.object_id(),
+                bad_file.object_id(),
+                expected_hash,
+                bad_hash,
+            )
+        };
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions::default())
+            .await
+            .expect_err("corrupted non-UTF-8 hash must fail fsck");
+        assert_eq!(
+            test.errors(),
+            &[FsckIssue::Error(FsckError::BadCasefoldHash(
+                store_id,
+                dir_id,
+                bad_file_id,
+                expected_hash,
+                bad_hash,
+            ))]
+        );
+    }
+}
+
+#[fuchsia::test]
+async fn test_non_utf8_encrypted_casefold_hash_fsck() {
+    // Part 1: A valid non-UTF-8 child in an encrypted casefold directory passes fsck.
+    {
+        let mut test = FsckTest::new().await;
+        let store_id = {
+            let (store, root_dir) = create_encrypted_volume(&mut test).await;
+            let fs = test.filesystem();
+            test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+            let dir = create_sorted_encrypted_casefold_dirs(
+                fs.as_ref(),
+                &store,
+                &root_dir,
+                &[WRAPPING_KEY_ID],
+                1,
+            )
+            .await
+            .pop()
+            .unwrap();
+
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut transaction, b"EncValid_\xff.txt")
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.expect("commit failed");
+            store.store_object_id()
+        };
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+            .await
+            .expect("valid non-UTF-8 encrypted casefold entry must pass fsck");
+    }
+
+    // Part 2: A non-UTF-8 EncryptedCasefoldChild with a corrupted hash fails fsck.
+    {
+        let mut test = FsckTest::new().await;
+        let (store_id, dir_id, bad_file_id, expected_hash, bad_hash) = {
+            let (store, root_dir) = create_encrypted_volume(&mut test).await;
+            let fs = test.filesystem();
+            test.get_crypt().add_wrapping_key(WRAPPING_KEY_ID, [0; 32]).unwrap();
+            let dir = create_sorted_encrypted_casefold_dirs(
+                fs.as_ref(),
+                &store,
+                &root_dir,
+                &[WRAPPING_KEY_ID],
+                1,
+            )
+            .await
+            .pop()
+            .unwrap();
+            let (bad_file_id, expected_hash, bad_hash) = insert_bad_casefold_child(
+                fs.as_ref(),
+                &store,
+                &dir,
+                WRAPPING_KEY_ID,
+                b"EncBad_\xfe.txt",
+            )
+            .await;
+            (store.store_object_id(), dir.object_id(), bad_file_id, expected_hash, bad_hash)
+        };
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+            .await
+            .expect_err("corrupted non-UTF-8 encrypted hash must fail fsck");
+        assert_eq!(
+            test.errors(),
+            &[FsckIssue::Error(FsckError::BadCasefoldHash(
+                store_id,
+                dir_id,
+                bad_file_id,
+                expected_hash,
+                bad_hash,
+            ))]
+        );
+    }
 }
 
 /// A `Crypt` wrapper which counts `unwrap_key` calls made per owner object ID, and can optionally
@@ -5201,9 +5475,17 @@ impl Crypt for UnwrapCountingCrypt {
         wrapping_key_id: WrappingKeyId,
         object_type: ObjectType,
         flags: fio::FscryptPolicyFlags,
+        filenames_mode: fio::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status> {
-        Crypt::create_key_with_id(self.inner.as_ref(), owner, wrapping_key_id, object_type, flags)
-            .await
+        Crypt::create_key_with_id(
+            self.inner.as_ref(),
+            owner,
+            wrapping_key_id,
+            object_type,
+            flags,
+            filenames_mode,
+        )
+        .await
     }
 
     async fn unwrap_key(
@@ -5314,8 +5596,9 @@ async fn insert_bad_casefold_child(
     store: &Arc<ObjectStore>,
     dir: &Directory<ObjectStore>,
     wrapping_key_id: WrappingKeyId,
-    bad_name: &str,
+    bad_name: impl AsRef<[u8]>,
 ) -> (u64, u32, u32) {
+    let bad_name = bad_name.as_ref();
     let cipher = dir.get_fscrypt_key().await.expect("get_key").into_cipher().expect("cipher");
     let mut transaction = fs
         .root_store()
@@ -5458,7 +5741,7 @@ async fn test_casefold_cached_cipher_detects_bad_hash() {
         // `(hash_code, name)` `ObjectKey` order and populate `Some((dir_id, Some(cipher)))`.
         let valid_name = (0..)
             .map(|i| format!("valid_file_{i}"))
-            .find(|name| cipher.hash_code_casefold(name) < u32::MAX - 1)
+            .find(|name| cipher.hash_code_casefold(name.as_bytes()) < u32::MAX - 1)
             .unwrap();
         let mut transaction = fs
             .root_store()
@@ -5615,21 +5898,23 @@ async fn test_casefold_non_unavailable_error_not_negative_cached() {
     );
 }
 
+#[test_case(true, 1; "encrypted")]
+#[test_case(false, 1; "unencrypted")]
+#[test_case(true, 0; "encrypted_zero")]
+#[test_case(false, 0; "unencrypted_zero")]
 #[fuchsia::test]
-async fn test_bad_last_object_id() {
+async fn test_bad_last_object_id(encrypted: bool, bad_last_object_id: u64) {
     let mut test = FsckTest::new().await;
 
     let store_id = {
         let fs = test.filesystem();
         let root_volume = root_volume(fs.clone()).await.unwrap();
+        let crypt = encrypted.then(|| test.get_crypt() as Arc<dyn Crypt>);
         let store = root_volume
             .new_volume(
                 "vol",
                 NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(test.get_crypt()),
-                        ..StoreOptions::default()
-                    },
+                    options: StoreOptions { crypt, ..StoreOptions::default() },
                     ..NewChildStoreOptions::default()
                 },
             )
@@ -5653,7 +5938,7 @@ async fn test_bad_last_object_id() {
         }
         transaction.commit().await.expect("commit failed");
 
-        store.test_set_last_object_id(1);
+        store.test_set_last_object_id(bad_last_object_id);
 
         // This ensures the last object ID gets written to StoreInfo.
         fs.journal().force_compact().await.unwrap();
@@ -5666,11 +5951,69 @@ async fn test_bad_last_object_id() {
         .await
         .expect_err("Fsck should fail");
     assert_matches!(
-        test.errors()[..],
+        &test.errors()[..],
         [
-            FsckIssue::Error(FsckError::NextObjectIdInUse(_, _)),
-            FsckIssue::Error(FsckError::BadLastObjectId(_, _)),
-        ]
+            FsckIssue::Error(FsckError::NextObjectIdInUse(sid, _)),
+            FsckIssue::Error(FsckError::BadLastObjectId(_, last_id)),
+        ] if *sid == store_id && *last_id == bad_last_object_id
+    );
+}
+
+#[test_case(0; "zero")]
+#[test_case(1; "nonzero")]
+#[test_case(u32::MAX as u64; "at_roll_boundary")]
+#[fuchsia::test]
+async fn test_bad_last_object_id_encrypted_hi_rollback(bad_last_object_id: u64) {
+    let mut test = FsckTest::new().await;
+
+    let store_id = {
+        let fs = test.filesystem();
+        let root_volume = root_volume(fs.clone()).await.unwrap();
+        let store = root_volume
+            .new_volume(
+                "vol",
+                NewChildStoreOptions {
+                    options: StoreOptions {
+                        crypt: Some(test.get_crypt()),
+                        ..StoreOptions::default()
+                    },
+                    reserve_32bit_object_ids: true,
+                    ..NewChildStoreOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let root_directory =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_directory.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        root_directory
+            .create_child_file(&mut transaction, "child_file")
+            .await
+            .expect("create_child_file failed");
+        transaction.commit().await.expect("commit failed");
+
+        store.test_set_last_object_id(bad_last_object_id);
+
+        // This ensures the last object ID gets written to StoreInfo.
+        fs.journal().force_compact().await.unwrap();
+
+        store.store_object_id()
+    };
+
+    test.remount().await.expect("Remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..TestOptions::default() })
+        .await
+        .expect_err("Fsck should fail");
+    assert_eq!(
+        test.errors(),
+        vec![FsckIssue::Error(FsckError::BadLastObjectId(0x1_0000_0000, bad_last_object_id))]
     );
 }
 
@@ -6644,9 +6987,9 @@ async fn test_blob_metadata_attribute_valid() {
             .expect("create_child_file failed");
         transaction.commit().await.expect("commit failed");
         handle
-            .write_blob_metadata_attr(b"metadata", 16384)
+            .write_new_blob_metadata_attr(b"metadata", 16384)
             .await
-            .expect("write_blob_metadata_attr failed");
+            .expect("write_new_blob_metadata_attr failed");
     }
     test.remount().await.expect("remount failed");
     test.run(TestOptions::default()).await.expect("fsck should succeed");
@@ -7602,4 +7945,194 @@ async fn test_repair_warnings_posix_owner_usage() {
 
     drop(store);
     writable_fs.close().await.expect("close writable_fs failed");
+}
+
+#[fuchsia::test]
+async fn test_fsck_result_record_inspect() {
+    fn get_uint(node: &DiagnosticsHierarchy, name: &str) -> u64 {
+        match node.get_property(name) {
+            Some(Property::Uint(_, val)) => *val,
+            other => panic!("Unexpected property {name}: {other:?}"),
+        }
+    }
+
+    fn assert_exp_histogram(
+        node: &DiagnosticsHierarchy,
+        name: &str,
+        expected_floor: u64,
+        expected_initial_step: u64,
+        expected_step_multiplier: u64,
+        expected_slots: &[u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
+    ) {
+        let Some(Property::UintArray(_, content)) = node.get_property(name) else {
+            panic!("Missing or wrong-type UintArray property {name}");
+        };
+        let ArrayContent::ExponentialHistogram(hist) = content else {
+            panic!("Expected ExponentialHistogram for {name}, got {content:?}");
+        };
+        assert_eq!(hist.floor, expected_floor, "{name} floor");
+        assert_eq!(hist.initial_step, expected_initial_step, "{name} initial_step");
+        assert_eq!(hist.step_multiplier, expected_step_multiplier, "{name} step_multiplier");
+        // 1 underflow + 11 regular buckets + 1 overflow = 13 buckets.
+        assert_eq!(hist.size, NUM_FRAGMENTATION_HISTOGRAM_SLOTS + 1, "{name} size");
+        let raw = content.raw_values();
+        assert_eq!(raw[0], 0, "{name} underflow bucket must be 0");
+        assert_eq!(&raw[1..], expected_slots, "{name} bucket counts");
+    }
+
+    let extent_size = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let extent_count = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let free_space = [0, 3, 0, 5, 0, 7, 0, 9, 0, 11, 0, 13];
+    let result = FsckResult {
+        fragmentation: FragmentationStats {
+            extent_size,
+            extent_count,
+            free_space,
+            max_extent_count: 42,
+            graveyard_objects: 3,
+            graveyard_extents: 9,
+        },
+        warnings: vec![
+            FsckWarning::LimitForNonExistentStore(100, 4096),
+            FsckWarning::LimitForNonExistentStore(101, 8192),
+        ],
+    };
+
+    let inspector = Inspector::default();
+    record_fsck_inspect(inspector.root(), result.warnings.len() as u64, &result.fragmentation);
+    let hierarchy = read_inspect(&inspector).await.expect("read_inspect failed");
+    assert_eq!(get_uint(&hierarchy, "warnings"), 2);
+
+    let frag = hierarchy.get_child("fragmentation").expect("missing fragmentation child");
+    assert_exp_histogram(
+        frag,
+        "extent_size",
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.step_multiplier,
+        &extent_size,
+    );
+    assert_exp_histogram(
+        frag,
+        "extent_count",
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.step_multiplier,
+        &extent_count,
+    );
+    assert_exp_histogram(
+        frag,
+        "free_space",
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.step_multiplier,
+        &free_space,
+    );
+    assert_eq!(get_uint(frag, "max_extent_count"), 42);
+    assert_eq!(get_uint(frag, "graveyard_objects"), 3);
+    assert_eq!(get_uint(frag, "graveyard_extents"), 9);
+
+    // Cross-check boundary values between `FragmentationStats` bucket helpers and direct Inspect
+    // exponential histogram insertion so bucket definitions cannot drift.
+    let mut size_expected = [0u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS];
+    let mut count_expected = [0u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS];
+    let boundary_inspector = Inspector::default();
+    let size_hist = boundary_inspector
+        .root()
+        .create_uint_exponential_histogram("size", FRAGMENTATION_SIZE_HISTOGRAM_PARAMS);
+    let count_hist = boundary_inspector
+        .root()
+        .create_uint_exponential_histogram("count", FRAGMENTATION_COUNT_HISTOGRAM_PARAMS);
+    for size in [0u64, 4096, 8191, 8192, 16383, 16384, 4 * 1024 * 1024, 8 * 1024 * 1024, 1 << 25] {
+        size_expected[FragmentationStats::get_histogram_bucket_for_size(size)] += 1;
+        size_hist.insert(size);
+    }
+    for count in [0u64, 1, 2, 3, 4, 7, 8, 1024, 2047, 2048, 10000] {
+        count_expected[FragmentationStats::get_histogram_bucket_for_count(count)] += 1;
+        count_hist.insert(count);
+    }
+    boundary_inspector.root().record(size_hist);
+    boundary_inspector.root().record(count_hist);
+    let boundary_hierarchy = read_inspect(&boundary_inspector).await.expect("read_inspect failed");
+    assert_exp_histogram(
+        &boundary_hierarchy,
+        "size",
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.step_multiplier,
+        &size_expected,
+    );
+    assert_exp_histogram(
+        &boundary_hierarchy,
+        "count",
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.floor,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.initial_step,
+        FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.step_multiplier,
+        &count_expected,
+    );
+}
+
+#[fuchsia::test]
+async fn test_fsck_before_open_with_callbacks() {
+    let mut test = FsckTest::new().await;
+    let fs = test.filesystem.take().unwrap();
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+    device.reopen(false);
+
+    // Healthy filesystem invokes `on_result` with populated fragmentation stats and 0 warnings.
+    let captured = Arc::new(Mutex::new(None::<(FragmentationStats, usize)>));
+    let captured_clone = captured.clone();
+    let fs = FxFilesystemBuilder::new()
+        .fsck_before_open_with_callbacks(FsckIssue::log, move |result| {
+            *captured_clone.lock() = Some((result.fragmentation.clone(), result.warnings.len()));
+        })
+        .open(device)
+        .await
+        .expect("open should succeed on healthy fs");
+    let (frag, warnings) = captured.lock().take().expect("on_result should have been called");
+    assert_eq!(warnings, 0);
+    assert!(frag.extent_size.iter().sum::<u64>() > 0);
+    assert!(frag.extent_count.iter().sum::<u64>() > 0);
+    assert!(frag.free_space.iter().sum::<u64>() > 0);
+    assert!(frag.max_extent_count > 0);
+
+    // Corrupt the filesystem and verify `on_error` fires while `on_result` does not.
+    {
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let end = fs.block_size().align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT);
+        fs.allocator()
+            .mark_allocated(&mut transaction, 4, end - fs.block_size()..end)
+            .expect("mark_allocated failed");
+        transaction.commit().await.expect("commit failed");
+    }
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+    device.reopen(false);
+
+    let error_count = Arc::new(AtomicUsize::new(0));
+    let error_count_clone = error_count.clone();
+    let result_called = Arc::new(AtomicUsize::new(0));
+    let result_called_clone = result_called.clone();
+    let _ = FxFilesystemBuilder::new()
+        .fsck_before_open_with_callbacks(
+            move |issue| {
+                if issue.is_error() {
+                    error_count_clone.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            move |_| {
+                result_called_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .open(device)
+        .await
+        .map(|_| ())
+        .expect_err("open should fail on corrupt fs");
+    assert_eq!(error_count.load(Ordering::Relaxed), 1);
+    assert_eq!(result_called.load(Ordering::Relaxed), 0);
 }

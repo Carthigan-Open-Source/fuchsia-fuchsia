@@ -129,7 +129,7 @@ loop {
 <!-- Reference links -->
 
 [rfc]: https://fuchsia-review.googlesource.com/c/fuchsia/+/688090
-[shareable-state]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/object/include/object/shareable_process_state.h
+[shareable-state]: /zircon/kernel/object/process_dispatcher.rs
 [starnix-runner]: /docs/concepts/components/v2/starnix.md
 [starnix-readme]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/starnix/kernel/README.md
 [restricted-enter]: /reference/syscalls/restricted_enter.md

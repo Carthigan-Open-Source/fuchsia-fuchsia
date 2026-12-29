@@ -14,19 +14,19 @@
     act: {
         protected_failed_today: {
             type: "Snapshot",
-            trigger: "And(Apply(last_30_minutes, [protected_allocation_failed_timestamp]), protected_allocations_failed > 0)",
+            trigger: "And(Not(Missing(protected_allocation_failed_timestamp)), Not(Missing(protected_allocations_failed)), Apply(last_30_minutes, [protected_allocation_failed_timestamp]), protected_allocations_failed > 0)",
             repeat: "Hours(24)",
             signature: "protected-allocations-failed-today",
         },
         contiguous_failed_today: {
             type: "Snapshot",
-            trigger: "And(Apply(last_30_minutes, [contiguous_allocation_failed_timestamp]), contiguous_allocations_failed > 0)",
+            trigger: "And(Not(Missing(contiguous_allocation_failed_timestamp)), Not(Missing(contiguous_allocations_failed)), Apply(last_30_minutes, [contiguous_allocation_failed_timestamp]), contiguous_allocations_failed > 0)",
             repeat: "Hours(24)",
             signature: "contiguous-allocations-failed-today",
         },
         contiguous_guard_region_check_failed_today: {
             type: "Snapshot",
-            trigger: "And(Apply(last_30_minutes, [contiguous_guard_region_check_failed_timestamp]), contiguous_guard_region_checks_failed > 0)",
+            trigger: "And(Not(Missing(contiguous_guard_region_check_failed_timestamp)), Not(Missing(contiguous_guard_region_checks_failed)), Apply(last_30_minutes, [contiguous_guard_region_check_failed_timestamp]), contiguous_guard_region_checks_failed > 0)",
             repeat: "Hours(24)",
             signature: "contiguous-guard-region-check-failed-today",
         },
@@ -68,6 +68,16 @@
                 // 86401 seconds.
                 contiguous_allocation_failed_timestamp: 86401000000000,
             },
+        },
+        missing_heaps_do_not_trigger: {
+            yes: [],
+            no: [
+                "protected_failed_today",
+                "contiguous_failed_today",
+                "contiguous_guard_region_check_failed_today",
+            ],
+            now: "Minutes(31)",
+            values: {},
         },
     },
 }

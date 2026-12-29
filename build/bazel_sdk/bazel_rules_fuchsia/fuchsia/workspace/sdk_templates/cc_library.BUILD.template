@@ -13,9 +13,6 @@ cc_library(
     hdrs = [
         {{headers}}
     ],
-    copts = [
-        {{copts}}
-    ],
     alwayslink = {{alwayslink}},
     deps = [
         {{deps}}

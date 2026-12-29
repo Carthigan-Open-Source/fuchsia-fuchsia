@@ -65,6 +65,12 @@ pub struct DiagnosticsConfig {
     /// Defaults to 'true'.
     #[serde(skip_serializing_if = "crate::common::is_true")]
     pub storage_stall_watchdog_enabled: bool,
+
+    /// Whether to persist rotated system logs to reclaimable cache storage.
+    /// Only supported on the `standard` feature set level.
+    /// Defaults to 'false'.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
+    pub persist_logs: bool,
 }
 
 impl Default for DiagnosticsConfig {
@@ -80,6 +86,7 @@ impl Default for DiagnosticsConfig {
             component_log_initial_interests: Vec::new(),
             no_console: false,
             storage_stall_watchdog_enabled: true,
+            persist_logs: false,
         }
     }
 }

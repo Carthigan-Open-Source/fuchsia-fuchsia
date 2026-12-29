@@ -11,6 +11,7 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.dwc2/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.policy/cpp/fidl.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/dma-buffer/buffer.h>
 #include <lib/driver/component/cpp/driver_base2.h>
@@ -26,6 +27,8 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <queue>
 #include <utility>
 #include <vector>
@@ -108,6 +111,51 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
 
  private:
   friend class Dwc2Test;
+
+  static constexpr size_t kMaxPolicyWatchers = 16;
+
+  class PolicyWatcherInstance : public fidl::Server<fuchsia_hardware_usb_policy::Controller> {
+   public:
+    PolicyWatcherInstance(async_dispatcher_t* dispatcher,
+                          fidl::ServerEnd<fuchsia_hardware_usb_policy::Controller> server_end,
+                          Dwc2* parent)
+        : parent_(parent),
+          binding_(dispatcher, std::move(server_end), this, PolicyWatcherInstance::OnUnbound) {}
+
+    ~PolicyWatcherInstance() override { CancelPending(); }
+
+    PolicyWatcherInstance(const PolicyWatcherInstance&) = delete;
+    PolicyWatcherInstance& operator=(const PolicyWatcherInstance&) = delete;
+
+    // Must be called only while holding parent_->policy_lock_.
+    bool HasPendingLocked() const { return pending_completer_.has_value(); }
+    std::optional<WatchDeviceStateCompleter::Async> TakePendingForUpdateLocked(
+        fuchsia_hardware_usb_policy::DeviceState state, uint8_t address);
+    std::optional<WatchDeviceStateCompleter::Async> TakePendingLocked();
+
+    // Must be called outside parent_->policy_lock_ after removal from policy_watchers_.
+    void CancelPending();
+
+   private:
+    static void OnUnbound(PolicyWatcherInstance* instance, fidl::UnbindInfo info) {
+      instance->parent_->OnPolicyWatcherClosed(instance);
+    }
+
+    void WatchDeviceState(WatchDeviceStateCompleter::Sync& completer) override;
+
+    void handle_unknown_method(
+        fidl::UnknownMethodMetadata<fuchsia_hardware_usb_policy::Controller> metadata,
+        fidl::UnknownMethodCompleter::Sync& completer) override {
+      fdf::debug("dwc2: ignoring unknown usb.policy.Controller method ordinal {}",
+                 metadata.method_ordinal);
+    }
+
+    Dwc2* const parent_;
+    std::optional<fuchsia_hardware_usb_policy::DeviceState> last_sent_state_;
+    uint8_t last_sent_address_ = 0;
+    std::optional<WatchDeviceStateCompleter::Async> pending_completer_;
+    fidl::ServerBinding<fuchsia_hardware_usb_policy::Controller> binding_;
+  };
 
   static inline const uint32_t kEp0BufferSize = UINT16_MAX + 1;
 
@@ -245,6 +293,27 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
   // Used for debugging.
   void dump_regs();
 
+  // fuchsia.hardware.usb.policy.Service helpers.
+  zx::result<> ServePolicyService();
+  void ConnectPolicyWatcher(fidl::ServerEnd<fuchsia_hardware_usb_policy::Controller> server_end)
+      __TA_EXCLUDES(policy_lock_);
+  void OnPolicyWatcherClosed(const PolicyWatcherInstance* instance) __TA_EXCLUDES(policy_lock_);
+  void UpdateDeviceState(fuchsia_hardware_usb_policy::DeviceState state, uint8_t address)
+      __TA_EXCLUDES(policy_lock_);
+  void UpdateDeviceStateKeepAddress(fuchsia_hardware_usb_policy::DeviceState state)
+      __TA_EXCLUDES(policy_lock_);
+  void UpdateDeviceStateUnconfigured() __TA_EXCLUDES(policy_lock_);
+  void ResetDeviceStateOnStop() __TA_EXCLUDES(policy_lock_);
+  void CollectPendingWatchersLocked(
+      fuchsia_hardware_usb_policy::DeviceState state, uint8_t address,
+      std::vector<
+          fidl::Server<fuchsia_hardware_usb_policy::Controller>::WatchDeviceStateCompleter::Async>&
+          to_reply) __TA_REQUIRES(policy_lock_);
+  static void ReplyToPolicyWatchers(
+      std::vector<fidl::Server<
+          fuchsia_hardware_usb_policy::Controller>::WatchDeviceStateCompleter::Async>& to_reply,
+      fuchsia_hardware_usb_policy::DeviceState state, uint8_t address);
+
   std::optional<Endpoint> endpoints_[DWC_MAX_EPS];
 
   std::unique_ptr<fdf::PDev> pdev_;
@@ -301,6 +370,16 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
 
   dwc2_config::Config config_;
   fidl::SyncClient<fuchsia_driver_framework::NodeController> child_;
+
+  // Leaf lock synchronizing device_state_, assigned_address_, and policy_watchers_.
+  // Must never be held while acquiring Endpoint::lock, Dwc2::lock_, or invoking FIDL completers.
+  std::mutex policy_lock_;
+  fuchsia_hardware_usb_policy::DeviceState device_state_ __TA_GUARDED(policy_lock_) =
+      fuchsia_hardware_usb_policy::DeviceState::kNotAttached;
+  uint8_t assigned_address_ __TA_GUARDED(policy_lock_) = 0;
+  bool policy_controller_stopped_ __TA_GUARDED(policy_lock_) = false;
+  bool policy_watcher_cap_logged_ __TA_GUARDED(policy_lock_) = false;
+  std::vector<std::unique_ptr<PolicyWatcherInstance>> policy_watchers_ __TA_GUARDED(policy_lock_);
 };
 
 }  // namespace dwc2

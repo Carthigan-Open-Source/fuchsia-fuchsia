@@ -4,7 +4,7 @@
 
 """Tests for the checks in //scripts/shac/skills.star."""
 
-load("//scripts/shac/skills.star", "_agent_customizations_lint", "_skill_format")
+load("//scripts/shac/skills.star", "_agent_customizations_lint", "_agents_md_size", "_skill_format")
 
 def test_skill_format_no_skills():
     """Verifies non-skill files produce zero findings."""
@@ -419,3 +419,102 @@ def test_agent_customizations_lint_clean_all_and_deleted_files():
             message = 'Workflow entry script "workflow.py" does not exist.',
         ),
     ))
+
+def test_agents_md_size_thresholds():
+    """Verifies pass, warning, and error byte thresholds for AGENTS.md."""
+    res_pass = testing.run(
+        _agents_md_size,
+        files = {
+            "AGENTS.md": "a" * 20000,
+            "src/foo/AGENTS.md": "b" * 100,
+            # Untouched file in warning band under `--all` (`action = ""`): no noise.
+            "src/untouched/AGENTS.md": testing.file("c" * 21000, action = ""),
+        },
+    )
+    asserts.eq(res_pass.findings, ())
+
+    res_warn = testing.run(
+        _agents_md_size,
+        files = {
+            "src/foo/AGENTS.md": "a" * 20001,
+            "src/bar/AGENTS.md": "b" * 24000,
+        },
+    )
+    asserts.eq(res_warn.findings, (
+        testing.finding(
+            level = "warning",
+            filepath = "src/bar/AGENTS.md",
+            message = (
+                "src/bar/AGENTS.md is 24000 bytes, approaching the 24000-byte limit " +
+                "(0 bytes remaining). Keep AGENTS.md files concise so agent harnesses " +
+                "do not truncate them."
+            ),
+        ),
+        testing.finding(
+            level = "warning",
+            filepath = "src/foo/AGENTS.md",
+            message = (
+                "src/foo/AGENTS.md is 20001 bytes, approaching the 24000-byte limit " +
+                "(3999 bytes remaining). Keep AGENTS.md files concise so agent harnesses " +
+                "do not truncate them."
+            ),
+        ),
+    ))
+
+    res_err = testing.run(
+        _agents_md_size,
+        files = {
+            "AGENTS.md": "a" * 24001,
+            # Untouched oversized files must still fail under `--all`.
+            "src/untouched/AGENTS.md": testing.file("b" * 24001, action = ""),
+            # 12,001 two-byte UTF-8 chars = 24,002 bytes (byte length, not code points).
+            "src/utf8/AGENTS.md": "\u00e9" * 12001,
+        },
+    )
+    asserts.eq(res_err.findings, (
+        testing.finding(
+            level = "error",
+            filepath = "AGENTS.md",
+            message = (
+                "AGENTS.md is 24001 bytes, exceeding the 24000-byte limit. " +
+                "Keep AGENTS.md files under 24000 bytes so agent harnesses do not " +
+                "truncate them; move area-specific guidance into narrower AGENTS.md " +
+                "files, docs, or skills."
+            ),
+        ),
+        testing.finding(
+            level = "error",
+            filepath = "src/untouched/AGENTS.md",
+            message = (
+                "src/untouched/AGENTS.md is 24001 bytes, exceeding the 24000-byte limit. " +
+                "Keep AGENTS.md files under 24000 bytes so agent harnesses do not " +
+                "truncate them; move area-specific guidance into narrower AGENTS.md " +
+                "files, docs, or skills."
+            ),
+        ),
+        testing.finding(
+            level = "error",
+            filepath = "src/utf8/AGENTS.md",
+            message = (
+                "src/utf8/AGENTS.md is 24002 bytes, exceeding the 24000-byte limit. " +
+                "Keep AGENTS.md files under 24000 bytes so agent harnesses do not " +
+                "truncate them; move area-specific guidance into narrower AGENTS.md " +
+                "files, docs, or skills."
+            ),
+        ),
+    ))
+
+def test_agents_md_size_exclusions():
+    """Verifies third_party exclusions and first-party root //third_party/AGENTS.md."""
+    oversized = "a" * 25000
+    res = testing.run(
+        _agents_md_size,
+        files = {
+            "third_party/foo/AGENTS.md": oversized,
+            "src/third_party/AGENTS.md": oversized,
+            "third_party/AGENTS.md": oversized,
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, "third_party/AGENTS.md")
+    asserts.eq(res.findings[0].level, "error")

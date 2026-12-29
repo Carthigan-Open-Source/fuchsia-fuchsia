@@ -572,7 +572,9 @@ fn run_scenario(scenario: Scenario) {
                 );
             }
             Event::Close { side } => match side {
-                Side::Main => ld.main_close(),
+                Side::Main => {
+                    let _ = ld.main_close();
+                }
                 Side::Replica => ld.replica_close(),
             },
         }

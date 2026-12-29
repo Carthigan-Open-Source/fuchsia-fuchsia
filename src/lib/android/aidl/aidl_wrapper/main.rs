@@ -140,13 +140,14 @@ fn run(opt: AidlWrapperArgs) -> Result<(), Error> {
         }
     }
 
-    // Find dependency files, aggregate it and delete the individual dependencies.
+    // Find dependency files in deterministic order, aggregate them, and delete the individual
+    // dependencies.
     let mut aggregated_dependency_file = vec![];
-    for entry in walkdir::WalkDir::new(&opt.dependency_dir).into_iter() {
+    for entry in walkdir::WalkDir::new(&opt.dependency_dir).sort_by_file_name() {
         let entry = entry?;
         let f_name = entry.file_name().to_string_lossy();
 
-        if f_name.ends_with(".d") {
+        if entry.file_type().is_file() && f_name.ends_with(".d") {
             let file = File::open(entry.path())?;
             aggregated_dependency_file
                 .append(&mut BufReader::new(file).lines().collect::<Result<Vec<_>, _>>()?);
@@ -202,5 +203,86 @@ mod tests {
 
         let bases = read_path_bufs(dep_dir.join(BASES_FILE)).unwrap();
         assert_eq!(bases, BTreeSet::from([base, include_base]));
+    }
+
+    #[test]
+    fn deps_file_aggregation_is_deterministic() {
+        let fragments = [
+            ("Alpha.d", "alpha.rs : \\\n  Alpha.aidl\n"),
+            ("Zeta.d", "zeta.rs : \\\n  Zeta.aidl\n"),
+            ("a/Only.d", "a/only.cpp : \\\n  a/Only.aidl\n"),
+            ("a/sub/Deep.d", "a/sub/deep.cpp : \\\n  a/sub/Deep.aidl\n"),
+            ("b/First.d", "b/first.cpp : \\\n  b/First.aidl\n"),
+            ("b/Second.d", "b/second.cpp : \\\n  b/Second.aidl\n"),
+        ];
+
+        let run_with_order = |order: &[usize]| -> String {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().join("aidl");
+            let pkg_dir = base.join("com/example");
+            fs::create_dir_all(&pkg_dir).unwrap();
+
+            let aidl_file = pkg_dir.join("IFoo.aidl");
+            fs::write(&aidl_file, "").unwrap();
+
+            let dep_dir = tmp.path().join("dep");
+            fs::create_dir_all(&dep_dir).unwrap();
+            fs::write(dep_dir.join("keep.rs"), "// non-dep file\n").unwrap();
+
+            for &idx in order {
+                let (rel_path, content) = fragments[idx];
+                let full_path = dep_dir.join(rel_path);
+                if let Some(parent) = full_path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(&full_path, content).unwrap();
+            }
+
+            let inputs_path = tmp.path().join("aidl_sources");
+            fs::write(&inputs_path, format!("{}\n", aidl_file.display())).unwrap();
+
+            run(AidlWrapperArgs {
+                aidl_path: PathBuf::from("true"),
+                base: vec![base],
+                include_base: vec![],
+                dependency_dir: dep_dir.clone(),
+                deps: vec![],
+                args: vec![],
+                inputs_path,
+                version: None,
+            })
+            .unwrap();
+
+            for (rel_path, _) in &fragments {
+                assert!(!dep_dir.join(rel_path).exists(), "{rel_path} should be removed");
+            }
+            assert!(dep_dir.join("keep.rs").exists(), "non-.d files should be preserved");
+
+            fs::read_to_string(dep_dir.join(DEPS_FILE)).unwrap()
+        };
+
+        let expected = [
+            "alpha.rs : \\",
+            "  Alpha.aidl",
+            "zeta.rs : \\",
+            "  Zeta.aidl",
+            "a/only.cpp : \\",
+            "  a/Only.aidl",
+            "a/sub/deep.cpp : \\",
+            "  a/sub/Deep.aidl",
+            "b/first.cpp : \\",
+            "  b/First.aidl",
+            "b/second.cpp : \\",
+            "  b/Second.aidl",
+        ]
+        .join("\n");
+
+        let forward = run_with_order(&[0, 1, 2, 3, 4, 5]);
+        let reverse = run_with_order(&[5, 4, 3, 2, 1, 0]);
+        let interleaved = run_with_order(&[4, 1, 5, 0, 3, 2]);
+
+        assert_eq!(forward, expected);
+        assert_eq!(reverse, expected);
+        assert_eq!(interleaved, expected);
     }
 }

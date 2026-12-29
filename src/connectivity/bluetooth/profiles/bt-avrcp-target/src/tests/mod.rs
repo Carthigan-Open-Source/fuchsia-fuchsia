@@ -219,6 +219,7 @@ async fn handle_reject_control_requests(mut stream: SessionControlRequestStream)
 async fn handle_custom_discovery_requests(
     id: Option<MediaSessionId>,
     mut stream: DiscoveryRequestStream,
+    scope: fasync::ScopeHandle,
 ) {
     while let Some(req) = stream.try_next().await.expect("Failed to serve session control") {
         match req {
@@ -227,9 +228,9 @@ async fn handle_custom_discovery_requests(
                 // For new sessions, spawn a mock listener that acknowledges proxied commands.
                 let request_stream = session_control_request.into_stream();
                 if id == Some(MediaSessionId(session_id)) || id.is_none() {
-                    fasync::Task::spawn(handle_accept_control_requests(request_stream)).detach();
+                    let _ = scope.spawn(handle_accept_control_requests(request_stream));
                 } else {
-                    fasync::Task::spawn(handle_reject_control_requests(request_stream)).detach();
+                    let _ = scope.spawn(handle_reject_control_requests(request_stream));
                 }
             }
         }
@@ -242,8 +243,16 @@ async fn handle_custom_discovery_requests(
 /// The `filter` flag determines if `handle_custom_discovery_requests` should filter incoming requests.
 async fn setup(
     filter: bool,
-) -> (MediaSessionId, MediaSessionId, SessionsWatcherProxy, TargetHandlerProxy, Arc<MediaSessions>)
-{
+) -> (
+    MediaSessionId,
+    MediaSessionId,
+    SessionsWatcherProxy,
+    TargetHandlerProxy,
+    Arc<MediaSessions>,
+    fasync::Scope,
+) {
+    let scope = fasync::Scope::new_with_name("avrcp_target_test");
+
     // AVRCP
     let (target_proxy, target_request_stream) = setup_target_handler();
 
@@ -257,8 +266,11 @@ async fn setup(
 
     // Spawn the mocked MediaSessions server (sends canned responses).
     let filter_id = if filter { Some(session1_id) } else { None };
-    fasync::Task::spawn(handle_custom_discovery_requests(filter_id, discovery_request_stream))
-        .detach();
+    let _ = scope.spawn(handle_custom_discovery_requests(
+        filter_id,
+        discovery_request_stream,
+        scope.to_handle(),
+    ));
 
     // Create local state for testing.
     let media_sessions: Arc<MediaSessions> = Arc::new(MediaSessions::create());
@@ -267,23 +279,21 @@ async fn setup(
     assert_eq!(None, media_sessions.get_active_session_id());
 
     // Spawn the AVRCP request task.
-    fasync::Task::spawn(async move {
+    let _ = scope.spawn(async move {
         let mut avrcp_inspect = AvrcpHandlerInspect::default();
         let _ =
             handle_target_requests(target_request_stream, media_sessions_copy, &mut avrcp_inspect)
                 .await;
-    })
-    .detach();
+    });
 
     // Spawn the Media listener task.
-    fasync::Task::spawn(async move {
+    let _ = scope.spawn(async move {
         let _ = media_sessions_copy2
             .watch_media_sessions(discovery.clone(), watcher_request_stream)
             .await;
-    })
-    .detach();
+    });
 
-    (session1_id, session2_id, watcher_client, target_proxy, media_sessions)
+    (session1_id, session2_id, watcher_client, target_proxy, media_sessions, scope)
 }
 
 #[fuchsia::test]
@@ -294,7 +304,7 @@ fn test_listen_to_media_sessions() -> Result<(), Error> {
     exec.set_fake_time(fasync::MonotonicInstant::from_nanos(555555555));
 
     let test_fut = async {
-        let (session1_id, session2_id, watcher_client, target_proxy, media_sessions) =
+        let (session1_id, session2_id, watcher_client, target_proxy, media_sessions, _scope) =
             setup(true).await;
 
         // Send a MediaSessionUpdate for session1 -> New active session because no
@@ -363,7 +373,7 @@ fn test_media_and_avrcp_listener() -> Result<(), Error> {
     exec.set_fake_time(fasync::MonotonicInstant::from_nanos(555555555));
 
     let test_fut = async {
-        let (session1_id, session2_id, watcher_client, target_proxy, media_sessions) =
+        let (session1_id, session2_id, watcher_client, target_proxy, media_sessions, _scope) =
             setup(false).await;
 
         // Integration tests begin.

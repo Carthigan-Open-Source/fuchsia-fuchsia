@@ -94,8 +94,6 @@ fx_package(
     ],
 )
 
-# TODO(https://fxbug.dev/42085293): bazel2gn does not support resources on fx_unittest_package; the GN copy is kept above the sentinel in BUILD.gn.
-# @bazel2gn:skip
 fx_unittest_package(
     name = "lib_loader_runner_cache_unit_tests",
     resources = [

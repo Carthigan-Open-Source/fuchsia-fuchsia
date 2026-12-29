@@ -1,0 +1,98 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "child-driver.cc",
+        "child-driver.h",
+    ],
+    visibility = ["//examples/drivers/transport/banjo/v2/tests:__pkg__"],
+)
+
+dml_outputs(
+    name = "child-driver-dml",
+    dml = "meta/child-driver.dml",
+    driver_name = "banjo_transport_child",
+)
+
+dml_outputs(
+    name = "parent-driver-dml",
+    dml = "meta/parent-driver.dml",
+    driver_name = "banjo_transport_parent",
+)
+
+driver_bind_bytecode(
+    name = "parent_bind",
+    bind_output = "parent-driver.bindbc",
+    dml = ":parent-driver-dml",
+    deps = [
+        "//examples/drivers/bind/bindlib:gizmo.example",
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+cc_driver(
+    name = "parent_driver",
+    srcs = [
+        "parent-driver.cc",
+        "parent-driver.h",
+    ],
+    output_name = "banjo_transport_parent",
+    deps = [
+        "//examples/drivers/bind/bindlib:gizmo.example_cpp",
+        "//examples/drivers/transport/banjo:fuchsia.examples.gizmo_banjo_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "parent_component",
+    dml = ":parent-driver-dml",
+    visibility = ["//examples/drivers/transport:__pkg__"],
+    deps = [
+        ":parent_bind",
+        ":parent_driver",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "child_bind",
+    bind_output = "child-driver.bindbc",
+    dml = ":child-driver-dml",
+    deps = ["//examples/drivers/bind/bindlib:gizmo.example"],
+)
+
+cc_driver(
+    name = "child_driver",
+    srcs = [
+        "child-driver.cc",
+        "child-driver.h",
+    ],
+    output_name = "banjo_transport_child",
+    deps = [
+        "//examples/drivers/transport/banjo:fuchsia.examples.gizmo_banjo_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "child_component",
+    dml = ":child-driver-dml",
+    visibility = ["//examples/drivers/transport:__pkg__"],
+    deps = [
+        ":child_bind",
+        ":child_driver",
+    ],
+)

@@ -35,24 +35,27 @@ zx_status_t StatusWatcher::Bind(async_dispatcher_t* dispatcher,
                                 fit::callback<void(StatusWatcher*)> closed_callback) {
   fbl::AutoLock lock(&lock_);
   ZX_DEBUG_ASSERT(!binding_.has_value());
+  closed_cb_ = std::move(closed_callback);
   binding_ =
       fidl::BindServer(dispatcher, std::move(channel), this,
                        [](StatusWatcher* closed, fidl::UnbindInfo info,
                           fidl::ServerEnd<fuchsia_hardware_network::StatusWatcher> /*unused*/) {
                          LOGF_TRACE("watcher closed: %s", info.FormatDescription().c_str());
-                         fbl::AutoLock lock(&closed->lock_);
-                         closed->binding_.reset();
-                         closed->queue_ = {};
-                         if (closed->pending_txn_.has_value()) {
-                           closed->pending_txn_->Close(ZX_ERR_CANCELED);
-                           closed->pending_txn_.reset();
+                         fit::callback<void(StatusWatcher*)> closed_cb;
+                         {
+                           fbl::AutoLock lock(&closed->lock_);
+                           closed->binding_.reset();
+                           closed->queue_ = {};
+                           if (closed->pending_txn_.has_value()) {
+                             closed->pending_txn_->Close(ZX_ERR_CANCELED);
+                             closed->pending_txn_.reset();
+                           }
+                           closed_cb = std::move(closed->closed_cb_);
                          }
-                         if (closed->closed_cb_) {
-                           lock.release();
-                           closed->closed_cb_(closed);
+                         if (closed_cb) {
+                           closed_cb(closed);
                          }
                        });
-  closed_cb_ = std::move(closed_callback);
   return ZX_OK;
 }
 

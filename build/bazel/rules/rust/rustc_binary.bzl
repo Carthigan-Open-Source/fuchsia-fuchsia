@@ -32,6 +32,8 @@ load(
 
 def _rustc_binary_impl(
         name,
+        binary_name,
+        crate_name,
         with_host_unit_tests,
         with_unit_tests,
         test_deps,
@@ -64,19 +66,21 @@ def _rustc_binary_impl(
     has_crate_build_flags = bool(build_flags or disable_build_flags)
     is_transitioned = bool(transitive_features or resolved_exclude_tags)
 
+    binary_raw_kwargs = dict(kwargs)
+    effective_crate_name = crate_name or binary_name.replace("-", "_")
     if is_transitioned:
         inner_name = name + ".actual"
         outer_tags = kwargs.get("tags")
-        binary_raw_kwargs = dict(kwargs)
-        binary_raw_kwargs["crate_name"] = binary_raw_kwargs.get("crate_name") or name.replace("-", "_")
+        binary_raw_kwargs["crate_name"] = effective_crate_name or name.replace("-", "_")
         binary_raw_kwargs["tags"] = add_manual_tag(outer_tags)
-        outer_binary_name = binary_raw_kwargs.pop("binary_name", None)
         rust_target_name = inner_name
         rust_target_visibility = ["//visibility:private"]
     else:
-        binary_raw_kwargs = kwargs
+        if binary_name:
+            binary_raw_kwargs["binary_name"] = binary_name
+        if effective_crate_name:
+            binary_raw_kwargs["crate_name"] = effective_crate_name
         outer_tags = None
-        outer_binary_name = None
         rust_target_name = name
         rust_target_visibility = visibility
 
@@ -111,7 +115,7 @@ def _rustc_binary_impl(
             kind = "binary",
             name = name,
             actual = ":" + rust_target_name,
-            output_name = outer_binary_name,
+            output_name = binary_name or None,
             feature_names = transitive_features,
             exclude_toolchain_tags = resolved_exclude_tags,
             kwargs = kwargs,
@@ -128,7 +132,6 @@ def _rustc_binary_impl(
         test_raw_kwargs.pop("output_licenses", None)
         test_raw_kwargs.pop("crate_type", None)
         test_raw_kwargs.pop("linker_script", None)
-        test_raw_kwargs.pop("binary_name", None)
         test_raw_kwargs.pop("out_binary", None)
 
         test_kwargs = wrap_fuchsia_rust_executable_build_flags(
@@ -203,8 +206,13 @@ See details in https://fxbug.dev/407441714.
             default = False,
             configurable = False,
         ),
+        "binary_name": attr.string(
+            doc = "Optional name of the output binary. Also sets the default `crate_name` (with `-` replaced by `_`) when `crate_name` is omitted, matching GN `rustc_binary()`.",
+            default = "",
+            configurable = False,
+        ),
         "crate_name": attr.string(
-            doc = "Optional name of the crate.",
+            doc = "Optional name of the crate. Defaults to `binary_name` (or target `name`) with `-` replaced by `_`.",
             default = "",
             configurable = False,
         ),

@@ -5,6 +5,9 @@
 #ifndef SRC_UI_A11Y_LIB_TTS_TESTS_MOCKS_MOCK_TTS_MANAGER_H_
 #define SRC_UI_A11Y_LIB_TTS_TESTS_MOCKS_MOCK_TTS_MANAGER_H_
 
+#include <fidl/fuchsia.accessibility.tts/cpp/fidl.h>
+#include <lib/fit/result.h>
+
 #include <map>
 #include <optional>
 
@@ -18,15 +21,14 @@ class MockTtsManager : public a11y::TtsManager {
   ~MockTtsManager() override = default;
 
   // |a11y::TtsManager|
-  void OpenEngine(fidl::InterfaceRequest<fuchsia::accessibility::tts::Engine> engine_request,
-                  OpenEngineCallback callback) override;
+  fit::result<fuchsia_accessibility_tts::Error> OpenEngine(
+      fidl::ServerEnd<fuchsia_accessibility_tts::Engine> engine_request) override;
 
   // Sets value of engine_in_use_.
   void SetEngineInUse(bool engine_in_use);
 
-  // |a11y::TtsManager|
-  void RegisterEngine(fidl::InterfaceHandle<fuchsia::accessibility::tts::Engine> engine,
-                      RegisterEngineCallback callback) override;
+  fit::result<fuchsia_accessibility_tts::Error> RegisterEngine(
+      fidl::ClientEnd<fuchsia_accessibility_tts::Engine> engine);
 
   // Sets value of engine_registered_.
   void SetEngineRegisered(bool engine_registered);
@@ -38,6 +40,8 @@ class MockTtsManager : public a11y::TtsManager {
   void UnregisterTTSEngineReadyCallback() override;
 
  private:
+  using fidl::Server<fuchsia_accessibility_tts::EngineRegistry>::RegisterEngine;
+
   // Runs callback if engine and speaker are ready.
   void CheckAndRunCallback();
 

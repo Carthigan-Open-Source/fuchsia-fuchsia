@@ -194,6 +194,7 @@ pub struct FakeMmio {
     hce_disable_writes: AtomicU32,
     utrlclr_writes: AtomicU32,
     uic_error_reads: AtomicU32,
+    read_barriers: AtomicU32,
 }
 
 impl FakeMmio {
@@ -211,6 +212,7 @@ impl FakeMmio {
             hce_disable_writes: AtomicU32::new(0),
             utrlclr_writes: AtomicU32::new(0),
             uic_error_reads: AtomicU32::new(0),
+            read_barriers: AtomicU32::new(0),
         }
     }
 
@@ -259,6 +261,12 @@ impl FakeMmio {
     pub fn uic_error_reads(&self) -> u32 {
         // ORDERING: Standalone test counter tracking read-to-clear UIC register accesses.
         self.uic_error_reads.load(Ordering::Relaxed)
+    }
+
+    /// Number of `Mmio::read_barrier()` calls issued through this MMIO.
+    pub fn read_barriers(&self) -> u32 {
+        // ORDERING: Standalone test counter tracking read barriers.
+        self.read_barriers.load(Ordering::Relaxed)
     }
 }
 
@@ -357,6 +365,8 @@ impl Mmio for FakeMmio {
     }
 
     fn read_barrier(&self) {
+        // ORDERING: Standalone test counter tracking read barriers.
+        self.read_barriers.fetch_add(1, Ordering::Relaxed);
         self.inner.read_barrier()
     }
 }

@@ -2,6 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -48,4 +56,17 @@ rustc_test(
 fx_unittest_package(
     name = "batteryutil-tests",
     unit_tests = [":batteryutil_test"],
+)
+
+fx_packaged_binary(
+    name = "batteryutil_packaged",
+    binary = ":batteryutil",
+    binary_name = "batteryutil",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "batteryutil.bootfs_files_package",
+    resources = [":batteryutil_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

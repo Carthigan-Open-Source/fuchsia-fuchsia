@@ -159,9 +159,19 @@ impl KernelThreads {
         future: impl AsyncFnOnce() -> () + Send + 'static,
         name: &'static str,
     ) {
+        // Trampoline onto the main executor thread before constructing `future()` so the returned
+        // future may be `!Send`, and wrap the spawned local task in `WrappedMainFuture` so every
+        // poll emits trace durations and flushes `DelayedReleaser`.
+        let kernel = self.kernel.clone();
         self.ehandle.spawn_detached(WrappedMainFuture::new(
             self.kernel.clone(),
-            async move { fasync::Task::local(future()).await },
+            async move {
+                fasync::EHandle::local().spawn_local_detached(WrappedMainFuture::new(
+                    kernel,
+                    future(),
+                    name,
+                ));
+            },
             name,
         ));
     }
@@ -295,5 +305,82 @@ fn trigger_delayed_releaser(kernel: Weak<Kernel>) {
         if let Some(system_task) = kernel.kthreads.system_task.get() {
             system_task.system_task.get().trigger_delayed_releaser();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::task::register_delayed_call;
+    use crate::testing::spawn_kernel_and_run;
+    use futures::StreamExt as _;
+    use futures::channel::{mpsc, oneshot};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[::fuchsia::test]
+    async fn test_spawn_future_flushes_delayed_releaser_on_intermediate_polls() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let released = Arc::new(AtomicUsize::new(0));
+            let (step_tx, mut step_rx) = mpsc::unbounded::<()>();
+            let (polled_tx, mut polled_rx) = mpsc::unbounded::<()>();
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+
+            let released_for_future = Arc::clone(&released);
+            kernel.kthreads.spawn_future(
+                async move || {
+                    // Hold a `!Send` value across `.await` points to verify `spawn_future` still
+                    // supports `!Send` futures on the main executor.
+                    let not_send = Rc::new(());
+                    while step_rx.next().await.is_some() {
+                        let released_cb = Arc::clone(&released_for_future);
+                        register_delayed_call(move |_| {
+                            released_cb.fetch_add(1, Ordering::SeqCst);
+                        });
+                        let _ = polled_tx.unbounded_send(());
+                    }
+                    drop(not_send);
+                    let released_cb = Arc::clone(&released_for_future);
+                    register_delayed_call(move |_| {
+                        released_cb.fetch_add(1, Ordering::SeqCst);
+                    });
+                    let _ = done_tx.send(());
+                },
+                "test_spawn_future_delayed_release",
+            );
+
+            // Queue a raw task on `ehandle()` (which bypasses `WrappedMainFuture`) after the
+            // spawned future yields `Poll::Pending` so we know its poll has completed without
+            // triggering an unrelated `WrappedMainFuture` flush.
+            let flush_barrier = || async {
+                let (tx, rx) = oneshot::channel::<()>();
+                kernel.kthreads.ehandle().spawn_detached(async move {
+                    let _ = tx.send(());
+                });
+                rx.await.expect("barrier task should run on main executor");
+            };
+
+            for expected in 1..=2 {
+                step_tx.unbounded_send(()).expect("send step");
+                polled_rx.next().await.expect("wait for poll");
+                flush_barrier().await;
+                assert_eq!(
+                    released.load(Ordering::SeqCst),
+                    expected,
+                    "DelayedReleaser must flush after each intermediate poll of a spawn_future task"
+                );
+            }
+
+            drop(step_tx);
+            done_rx.await.expect("wait for future completion");
+            flush_barrier().await;
+            assert_eq!(
+                released.load(Ordering::SeqCst),
+                3,
+                "DelayedReleaser must flush after final poll of a spawn_future task"
+            );
+        })
+        .await;
     }
 }

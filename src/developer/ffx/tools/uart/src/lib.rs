@@ -4,7 +4,7 @@
 
 //! Host-side tooling and subtool dispatch for `ffx uart`.
 //!
-//! Provides the subtool suite [`UartSuite`] and [`UartSuiteTool`],
+//! Provides the [`fho::SubtoolSuite`] implementation for [`UartCommand`],
 //! command argument parsing, and coordination with background driver daemons.
 
 /// Command-line argument definitions for the `ffx uart` subcommands.
@@ -24,8 +24,7 @@ pub mod sys;
 
 use ffx_config::EnvironmentContext;
 use ffx_writer::ToolIO;
-use fho::subtool_suite::{FfxSubtoolSuite, Subtool, SubtoolBox, SubtoolSuite};
-use fho::{Result, user_error};
+use fho::{Result, Subtool, SubtoolSuite, user_error};
 use sha2 as _;
 
 pub use args::*;
@@ -36,25 +35,18 @@ pub use stream::*;
 pub use subtools::*;
 pub use sys::*;
 
-pub struct UartSuite;
-
-impl SubtoolSuite for UartSuite {
-    type Command = UartCommand;
-
-    fn new_subtool(cmd: UartCommand) -> Box<dyn SubtoolBox> {
-        match cmd.sub_cmd {
-            UartSubCommand::Connect(cmd) => Subtool::<subtools::ConnectTool>::new(cmd),
-            UartSubCommand::Disconnect(cmd) => Subtool::<subtools::DisconnectTool>::new(cmd),
-            UartSubCommand::List(cmd) => Subtool::<subtools::ListTool>::new(cmd),
-            UartSubCommand::Probe(cmd) => Subtool::<subtools::ProbeTool>::new(cmd),
-            UartSubCommand::Status(cmd) => Subtool::<subtools::StatusTool>::new(cmd),
-            UartSubCommand::Doctor(cmd) => Subtool::<subtools::DoctorTool>::new(cmd),
+impl SubtoolSuite for UartCommand {
+    fn into_subtool(self) -> Subtool {
+        match self.sub_cmd {
+            UartSubCommand::Connect(cmd) => Subtool::new::<subtools::ConnectTool>(cmd),
+            UartSubCommand::Disconnect(cmd) => Subtool::new::<subtools::DisconnectTool>(cmd),
+            UartSubCommand::List(cmd) => Subtool::new::<subtools::ListTool>(cmd),
+            UartSubCommand::Probe(cmd) => Subtool::new::<subtools::ProbeTool>(cmd),
+            UartSubCommand::Status(cmd) => Subtool::new::<subtools::StatusTool>(cmd),
+            UartSubCommand::Doctor(cmd) => Subtool::new::<subtools::DoctorTool>(cmd),
         }
     }
 }
-
-pub type UartSuiteTool = FfxSubtoolSuite<UartSuite>;
-pub type UartTool = UartSuiteTool;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedTarget {

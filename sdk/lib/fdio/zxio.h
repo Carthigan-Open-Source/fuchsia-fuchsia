@@ -67,7 +67,8 @@ struct pipe : public zxio {
 struct remote : public zxio {
   static zx::result<fdio_ptr> create(fidl::ClientEnd<fuchsia_io::Node> node);
   static zx::result<fdio_ptr> create(zx::vmo vmo, zx::stream stream);
-  zx::result<fdio_ptr> open(std::string_view path, fuchsia_io::Flags flags) override;
+  zx::result<fdio_ptr> open(std::string_view path, fuchsia_io::Flags flags,
+                            zxio_open_options_t options) override;
   void wait_begin(uint32_t events, zx_handle_t* handle, zx_signals_t* signals) override;
   void wait_end(zx_signals_t signals, uint32_t* events) override;
 

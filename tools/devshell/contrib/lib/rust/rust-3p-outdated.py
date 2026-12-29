@@ -16,7 +16,6 @@ import sys
 import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Tuple
 from urllib import error, request
 
 from rust import HOST_PLATFORM, PREBUILT_THIRD_PARTY_DIR, ROOT_PATH
@@ -41,7 +40,7 @@ request.install_opener(opener)
 
 def parse_semver(
     version_str: str,
-) -> Tuple[int, int, int, bool, Tuple[Tuple[Tuple[int, int | str], ...], ...]]:
+) -> tuple[int, int, int, bool, tuple[tuple[tuple[int, int | str], ...], ...]]:
     # Try to match major.minor.patch optional pre-release/build strings if available
     # This is the conventional semantic version format for almost all crates on crates.io.
     # If no match is found, treat it as a 0.0.0 version.
@@ -75,11 +74,11 @@ def parse_semver(
 
 
 def is_semver_compatible(
-    current_semver: Tuple[
-        int, int, int, bool, Tuple[Tuple[Tuple[int, int | str], ...], ...]
+    current_semver: tuple[
+        int, int, int, bool, tuple[tuple[tuple[int, int | str], ...], ...]
     ],
-    candidate_semver: Tuple[
-        int, int, int, bool, Tuple[Tuple[Tuple[int, int | str], ...], ...]
+    candidate_semver: tuple[
+        int, int, int, bool, tuple[tuple[tuple[int, int | str], ...], ...]
     ],
 ) -> bool:
     c_major, c_minor, c_patch, _, _ = current_semver
@@ -93,7 +92,7 @@ def is_semver_compatible(
 
 def fetch_crate_versions(
     crate: str, min_publish_age: timedelta, now: datetime
-) -> List[Tuple[str, datetime, bool]]:
+) -> list[tuple[str, datetime, bool]]:
     cache_path = cache_dir / crate
     needs_fetch = not cache_path.exists()
     if not needs_fetch:
@@ -134,9 +133,9 @@ def process_crate(
     version: str,
     min_publish_age: timedelta,
     now: datetime,
-    raw_versions: List[Tuple[str, datetime, bool]] | None = None,
+    raw_versions: list[tuple[str, datetime, bool]] | None = None,
     semver_only: bool = False,
-) -> Tuple[timedelta, int, str, str, Tuple[str, datetime]] | None:
+) -> tuple[timedelta, int, str, str, tuple[str, datetime]] | None:
     if raw_versions is None:
         raw_versions = fetch_crate_versions(crate, min_publish_age, now)
     if not raw_versions:
@@ -191,10 +190,10 @@ def process_crate(
 
 def process_crate_versions(
     crate: str,
-    crate_versions: List[Tuple[str, bool]],
+    crate_versions: list[tuple[str, bool]],
     min_publish_age: timedelta,
     now: datetime,
-) -> List[Tuple[timedelta, int, str, str, Tuple[str, datetime]]]:
+) -> list[tuple[timedelta, int, str, str, tuple[str, datetime]]]:
     raw_versions = fetch_crate_versions(crate, min_publish_age, now)
     if not raw_versions:
         return []
@@ -294,7 +293,7 @@ if __name__ == "__main__":
         if node.get("id") == root_id
         for dep in node.get("deps", [])
     }
-    crates: dict[str, List[Tuple[str, bool]]] = {}
+    crates: dict[str, list[tuple[str, bool]]] = {}
     for p in metadata["packages"]:
         crates.setdefault(p["name"], []).append(
             (p["version"], p["id"] in direct_pkg_ids)

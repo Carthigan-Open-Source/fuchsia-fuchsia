@@ -98,7 +98,6 @@ fx_cc_binary(
         "minimal_driver_runtime.cc",
         "minimal_driver_runtime.h",
     ],
-    gn_output_name = "network_tun",
     deps = [
         ":src",
         "//sdk/lib/async-loop:async-loop-cpp",
@@ -140,6 +139,7 @@ fx_package(
         "//src/connectivity/network/testing/netemul:__subpackages__",
         "//src/connectivity/network/tests/benchmarks/socket-tun:__pkg__",
         "//src/connectivity/network/tun/examples:__pkg__",
+        "//src/starnix/tests:starnix_test_subpackages_users",
     ],
 )
 

@@ -9,6 +9,5 @@ group("tests") {
   deps = [
     "dispatcher-power:pkg",
     "example:pkg",
-    "msd-arm-mali:pkg",
   ]
 }

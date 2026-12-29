@@ -213,6 +213,38 @@ impl<K: Eq + Key + OrdLowerBound, V: LayerValue> SkipListLayer<K, V> {
         iter.insert(item);
     }
 
+    /// Seeks to the first item `>= key` (under `OrdUpperBound`) and, if `f` returns
+    /// `Some(replacements)`, atomically replaces that item with `replacements`.  The caller must
+    /// yield `replacements` in strictly ascending order within the ordering interval occupied by
+    /// the replaced item.  Returns `true` if the item was replaced.
+    pub fn replace_first<I>(&self, key: &K, f: impl FnOnce(ItemRef<'_, K, V>) -> Option<I>) -> bool
+    where
+        I: IntoIterator<Item = Item<K, V>>,
+    {
+        let mut iter = SkipListLayerIterMut::new(self, Bound::Included(key));
+        let Some(replacements) = iter.get().and_then(f) else {
+            return false;
+        };
+        iter.erase();
+        #[cfg(debug_assertions)]
+        let mut prev_key: Option<K> = None;
+        for item in replacements {
+            #[cfg(debug_assertions)]
+            {
+                if let Some(prev) = &prev_key {
+                    assert_eq!(
+                        prev.cmp_upper_bound(&item.key),
+                        Ordering::Less,
+                        "replace_first replacements must be strictly ascending"
+                    );
+                }
+                prev_key = Some(item.key.clone());
+            }
+            iter.insert(item);
+        }
+        true
+    }
+
     /// Merges the item into the layer.
     pub fn merge_into(&self, item: Item<K, V>, lower_bound: &K, merge_fn: MergeFn<K, V>)
     where
@@ -1220,5 +1252,66 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_replace_first() {
+        let skip_list = SkipListLayer::new();
+        skip_list.insert(Item::new(TestKey(10), 1)).unwrap();
+        skip_list.insert(Item::new(TestKey(30), 3)).unwrap();
+        skip_list.insert(Item::new(TestKey(50), 5)).unwrap();
+
+        let collect = || {
+            let mut out = Vec::new();
+            let mut iter = SkipListLayerIter::new(&skip_list, Bound::Unbounded);
+            while let Some(item) = iter.get() {
+                out.push((item.key.0, *item.value));
+                iter.advance().now_or_never().unwrap().unwrap();
+            }
+            out
+        };
+
+        // No-match when closure returns `None` or seek is past the end.
+        assert!(!skip_list.replace_first(&TestKey(20), |_| None::<[_; 0]>));
+        assert!(!skip_list.replace_first(&TestKey(60), |_| Some([Item::new(TestKey(60), 6)])));
+        assert_eq!(skip_list.len(), 3);
+        assert_eq!(collect(), vec![(10, 1), (30, 3), (50, 5)]);
+
+        // Prefix + suffix replacement of the middle item (seek hits first key >= 20, i.e. 30)
+        // while an active iterator pins the old epoch.
+        let active_iter = SkipListLayerIter::new(&skip_list, Bound::Included(&TestKey(30)));
+        assert!(skip_list.replace_first(&TestKey(20), |item| {
+            assert_eq!(item.key.0, 30);
+            Some([Item::new(TestKey(20), 2), Item::new(TestKey(40), 4)])
+        }));
+        assert_eq!(skip_list.len(), 4);
+        assert_matches!(active_iter.get(), Some(ItemRef { key: TestKey(30), value: &3, .. }));
+        assert_eq!(skip_list.allocated.load(atomic::Ordering::Relaxed), 5);
+        std::mem::drop(active_iter);
+        assert_eq!(skip_list.allocated.load(atomic::Ordering::Relaxed), 4);
+        assert_eq!(collect(), vec![(10, 1), (20, 2), (40, 4), (50, 5)]);
+
+        // Single-item replacement (prefix-only / suffix-only).
+        assert!(skip_list.replace_first(&TestKey(20), |_| Some([Item::new(TestKey(25), 25)])));
+        assert_eq!(skip_list.len(), 4);
+        assert_eq!(collect(), vec![(10, 1), (25, 25), (40, 4), (50, 5)]);
+
+        // Replace the first item (head splice) and the last item (`end == None`).
+        assert!(skip_list.replace_first(&TestKey(10), |_| Some([
+            Item::new(TestKey(5), 5),
+            Item::new(TestKey(15), 15),
+        ])));
+        assert_eq!(skip_list.len(), 5);
+        assert!(skip_list.replace_first(&TestKey(50), |_| Some([
+            Item::new(TestKey(45), 45),
+            Item::new(TestKey(55), 55),
+        ])));
+        assert_eq!(skip_list.len(), 6);
+        assert_eq!(collect(), vec![(5, 5), (15, 15), (25, 25), (40, 4), (45, 45), (55, 55)]);
+
+        // Exact erase (empty replacements).
+        assert!(skip_list.replace_first(&TestKey(25), |_| Some([])));
+        assert_eq!(skip_list.len(), 5);
+        assert_eq!(collect(), vec![(5, 5), (15, 15), (40, 4), (45, 45), (55, 55)]);
     }
 }

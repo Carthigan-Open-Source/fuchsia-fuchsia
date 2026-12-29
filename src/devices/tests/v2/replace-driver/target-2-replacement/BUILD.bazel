@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
@@ -14,16 +13,6 @@ dml_outputs(
     component_name = "target_2_replacement",
     dml = "meta/target_2.dml",
     driver_name = "target_2",
-)
-
-driver_bind_bytecode(
-    name = "bind",
-    bind_output = "target_2.bindbc",
-    dml = ":target_2-dml",
-    deps = [
-        "//src/devices/bind/fuchsia",
-        "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
-    ],
 )
 
 cc_driver(
@@ -39,13 +28,15 @@ cc_driver(
     ],
 )
 
+# Reuse reload-driver/target-2:bind (byte-identical target_2.bindbc) so
+# fx_package does not see two distinct files installed at meta/bind/target_2.bindbc.
 driver_component(
     name = "component",
     testonly = True,
     dml = ":target_2-dml",
     visibility = ["//src/devices/tests/v2/replace-driver:__pkg__"],
     deps = [
-        ":bind",
         ":driver",
+        "//src/devices/tests/v2/reload-driver/target-2:bind",
     ],
 )

@@ -39,11 +39,7 @@ rustc_library("starnix_crypto") {
   lint_config = "//src/starnix/build:kernel_library_config"
   visibility = [
     ":*",
-    "//src/starnix/kernel/core:*",
-    "//src/starnix/lib:*",
-    "//src/starnix/modules/magma:*",
-    "//src/starnix/modules/syscalls:*",
-    "//src/starnix/modules/tun:*",
+    "//src/starnix/*",
   ]
   deps = [ "//third_party/rust_crates:rand" ]
 }

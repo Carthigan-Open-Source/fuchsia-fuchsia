@@ -21,7 +21,7 @@ def main() -> None:
     parser.add_argument("--exit_on_failure", default=False)
     args = parser.parse_args()
 
-    with open(args.input, "r") as spdx:
+    with open(args.input) as spdx:
         data = json.load(spdx)
 
     found_segment = False

@@ -13,7 +13,6 @@ rustc_binary(
     build_flags = ["//build/config/rust:bootfs"],
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/rust/zx",
         "//src/lib/fdio/rust:fdio",

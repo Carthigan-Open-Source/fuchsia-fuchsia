@@ -213,6 +213,10 @@ platform_aib_names = bringup_platform_aib_names + [
     "bluetooth_snoop_eager",
     "bluetooth_snoop_lazy",
 
+    # Build info
+    "build_info",
+    "build_info_vx",
+
     # Media
     "audio_core",
     "audio_core_routing",
@@ -225,6 +229,7 @@ platform_aib_names = bringup_platform_aib_names + [
     "media_sessions",
 
     # Diagnostics
+    "archivist_log_storage",
     "diagnostics_triage_detect_mali",
     "detect_user",
 

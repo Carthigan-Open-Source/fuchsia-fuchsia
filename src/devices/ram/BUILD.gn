@@ -10,8 +10,5 @@ group("drivers") {
 group("tests") {
   testonly = true
 
-  deps = [
-    "bin:tests",
-    "drivers:tests",
-  ]
+  deps = [ "drivers:tests" ]
 }

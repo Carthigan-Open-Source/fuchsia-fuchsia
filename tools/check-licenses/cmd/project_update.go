@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/google/subcommands"
@@ -84,13 +83,19 @@ func (c *ProjectUpdateCommand) Execute(ctx context.Context, f *flag.FlagSet, _ .
 	hasErrors := false
 
 	for _, inputPath := range inputPaths {
-		projectRoot, err := inputCtx.ResolveProjectRoot(inputPath)
+		normalizedTarget, _, err := inputCtx.NormalizeTargetPath(inputPath, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
 			hasErrors = true
 			continue
 		}
-		projectTargets[projectRoot] = append(projectTargets[projectRoot], inputPath)
+		projectRoot, err := inputCtx.ResolveProjectRoot(normalizedTarget)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "❌ Error: %v\n", err)
+			hasErrors = true
+			continue
+		}
+		projectTargets[projectRoot] = append(projectTargets[projectRoot], normalizedTarget)
 	}
 
 	// Sort project roots to ensure deterministic execution ordering.
@@ -134,9 +139,12 @@ func (c *ProjectUpdateCommand) Execute(ctx context.Context, f *flag.FlagSet, _ .
 		// If the target path points to a subdirectory of the project, widen crawlRoot to the directory
 		// containing the governing README so that the README and its notices can be found and updated.
 		crawlRoot := projectRoot
-		if err == nil && bestReadmePath != "" && strings.HasPrefix(bestReadmePath, inputCtx.FuchsiaDir) {
+		if err == nil && bestReadmePath != "" && isPathWithin(inputCtx.FuchsiaDir, bestReadmePath) {
 			readmeDir := filepath.Dir(bestReadmePath)
-			if strings.HasPrefix(projectRoot, readmeDir) {
+			if logicalDir, isVirtual := boundary.ResolveVirtualReadmeTarget(inputCtx.FuchsiaDir, bestReadmePath); isVirtual {
+				readmeDir = logicalDir
+			}
+			if isPathWithin(readmeDir, projectRoot) {
 				crawlRoot = readmeDir
 			}
 		}

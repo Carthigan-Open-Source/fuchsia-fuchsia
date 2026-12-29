@@ -15,4 +15,4 @@ lock add [%r0+4], %r2
 mov %r0, 0
 exit
 -- error
-misaligned atomic access
+at PC 11: misaligned atomic access

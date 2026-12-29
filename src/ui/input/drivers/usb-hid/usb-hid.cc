@@ -5,12 +5,9 @@
 #include "usb-hid.h"
 
 #include <endian.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <fuchsia/hardware/usb/descriptor/c/banjo.h>
 #include <lib/async/cpp/task.h>
-#include <lib/driver/compat/cpp/compat.h>
-#include <lib/driver/component/cpp/driver_export.h>
+#include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/result.h>
@@ -22,7 +19,6 @@
 #include <zircon/types.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -31,9 +27,9 @@
 
 #include <fbl/auto_lock.h>
 #include <pretty/hexdump.h>
+#include <usb/descriptors.h>
 #include <usb/hid.h>
-#include <usb/usb-request.h>
-#include <usb/usb.h>
+#include <usb/interface-list.h>
 
 namespace usb_hid {
 
@@ -53,31 +49,41 @@ constexpr uint16_t kLanguageEnglishUnitedStates = 0x0409;
 }  // namespace
 
 zx::result<std::optional<std::string>> UsbHidbus::GetUsbStringDescriptor(
-    const ddk::UsbProtocolClient& usb, uint8_t descriptor_id) {
+    fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t descriptor_id) {
   if (descriptor_id == 0) {
     return zx::ok(std::nullopt);
   }
-  std::array<uint8_t, fuchsia_hardware_hidbus::wire::kMaxNameLength> bytes;
-  size_t actual_size = 0;
-  uint16_t actual_language_id = 0;
-  zx_status_t status =
-      usb.GetStringDescriptor(descriptor_id, kLanguageEnglishUnitedStates, &actual_language_id,
-                              bytes.data(), bytes.size(), &actual_size);
-  if (status != ZX_OK) {
-    return zx::error(status);
+  if (!usb.is_valid()) {
+    return zx::error(ZX_ERR_BAD_HANDLE);
   }
-  if (actual_size == 0) {
+  fidl::WireResult result =
+      fidl::WireCall(usb)->GetStringDescriptor(descriptor_id, kLanguageEnglishUnitedStates);
+  if (!result.ok()) {
+    if (fdf::Logger::HasGlobalInstance()) {
+      fdf::error("FIDL error calling GetStringDescriptor: {}", result.error());
+    }
+    return zx::error(result.status());
+  }
+  if (result->is_error()) {
+    if (fdf::Logger::HasGlobalInstance()) {
+      fdf::warn("GetStringDescriptor failed: {}", zx::make_result(result->error_value()));
+    }
+    return zx::error(result->error_value());
+  }
+  const fidl::StringView& descriptor = result->value()->descriptor;
+  if (descriptor.empty()) {
     return zx::error(ZX_ERR_UNAVAILABLE);
   }
-  if (actual_size > bytes.size()) {
-    return zx::error(ZX_ERR_IO);
+  if (descriptor.size() > fuchsia_hardware_hidbus::wire::kMaxNameLength) {
+    return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
   }
-  return zx::ok(std::string(reinterpret_cast<char*>(bytes.data()), actual_size));
+  return zx::ok(std::string(descriptor.get()));
 }
 
 void UsbHidbus::PopulateOptionalStringDescriptors(
-    const ddk::UsbProtocolClient& usb, const usb_device_descriptor_t& device_desc,
-    fidl::AnyArena& arena, fidl::WireTableBuilder<fhidbus::wire::HidInfo>& info_builder,
+    fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb,
+    const fdescriptor::wire::UsbDeviceDescriptor& device_desc, fidl::AnyArena& arena,
+    fidl::WireTableBuilder<fhidbus::wire::HidInfo>& info_builder,
     fit::function<void(std::string_view, zx_status_t)> on_error) {
   auto fetch_optional_string = [&](uint8_t descriptor_id,
                                    std::string_view name) -> std::optional<std::string> {
@@ -123,7 +129,7 @@ void UsbHidbus::HandleInterrupt(fendpoint::Completion completion) {
   ZX_ASSERT(actual.size() == 1);
   ZX_ASSERT(actual[0] == *completion.transfer_size());
   fdf::trace("usb-hid: callback request status {}", *completion.status());
-  if (zxlog_level_enabled(TRACE)) {
+  if (logger().GetSeverity() <= FUCHSIA_LOG_TRACE) {
     hexdump(buffer.data(), *completion.transfer_size());
   }
 
@@ -204,15 +210,71 @@ void UsbHidbus::StopHidbus() {
 zx_status_t UsbHidbus::UsbHidControlIn(uint8_t req_type, uint8_t request, uint16_t value,
                                        uint16_t index, void* data, size_t length,
                                        size_t* out_length) {
-  return usb_.ControlIn(req_type, request, value, index, ZX_TIME_INFINITE,
-                        reinterpret_cast<uint8_t*>(data), length, out_length);
+  if (!usb_request_is_in(req_type) || length > fuchsia_hardware_usb::kMaxControlRequestLen ||
+      (length > 0 && data == nullptr)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = req_type,
+      .b_request = request,
+      .w_value = value,
+      .w_index = index,
+      .w_length = static_cast<uint16_t>(length),
+  };
+  fidl::WireResult result = fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  if (!result.ok()) {
+    fdf::error("FIDL error calling ControlTransfer: {}", result.error());
+    return result.status();
+  }
+  if (result->is_error()) {
+    fdf::warn("ControlTransfer failed: {}", zx::make_result(result->error_value()));
+    return result->error_value();
+  }
+  const fidl::VectorView<uint8_t>& read_data = result->value()->read_data;
+  if (read_data.size() > length || (out_length == nullptr && read_data.size() != length)) {
+    return ZX_ERR_IO;
+  }
+  if (!read_data.empty()) {
+    memcpy(data, read_data.data(), read_data.size());
+  }
+  if (out_length != nullptr) {
+    *out_length = read_data.size();
+  }
+  return ZX_OK;
 }
 
 zx_status_t UsbHidbus::UsbHidControlOut(uint8_t req_type, uint8_t request, uint16_t value,
                                         uint16_t index, const void* data, size_t length,
                                         size_t* out_length) {
-  return usb_.ControlOut(req_type, request, value, index, ZX_TIME_INFINITE,
-                         reinterpret_cast<const uint8_t*>(data), length);
+  if (!usb_request_is_out(req_type) || length > fuchsia_hardware_usb::kMaxControlRequestLen ||
+      (length > 0 && data == nullptr)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = req_type,
+      .b_request = request,
+      .w_value = value,
+      .w_index = index,
+      .w_length = static_cast<uint16_t>(length),
+  };
+  fidl::VectorView<uint8_t> write_data =
+      (length > 0) ? fidl::VectorView<uint8_t>::FromExternal(
+                         const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(data)), length)
+                   : fidl::VectorView<uint8_t>{};
+  fidl::WireResult result =
+      fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, write_data);
+  if (!result.ok()) {
+    fdf::error("FIDL error calling ControlTransfer: {}", result.error());
+    return result.status();
+  }
+  if (result->is_error()) {
+    fdf::warn("ControlTransfer failed: {}", zx::make_result(result->error_value()));
+    return result->error_value();
+  }
+  if (out_length != nullptr) {
+    *out_length = length;
+  }
+  return ZX_OK;
 }
 
 void UsbHidbus::GetDescriptor(fhidbus::wire::HidbusGetDescriptorRequest* request,
@@ -336,7 +398,7 @@ void UsbHidbus::SetReport(fhidbus::wire::HidbusSetReportRequest* request,
 
 void UsbHidbus::GetIdle(fhidbus::wire::HidbusGetIdleRequest* request,
                         GetIdleCompleter::Sync& completer) {
-  uint8_t duration;
+  uint8_t duration = 0;
   auto status =
       UsbHidControlIn(kClassInterfaceIn, fidl::ToUnderlying(fdescriptor::HidRequest::kGetIdle),
                       request->rpt_id, interface_, &duration, sizeof(duration), NULL);
@@ -360,7 +422,7 @@ void UsbHidbus::SetIdle(fhidbus::wire::HidbusSetIdleRequest* request,
 }
 
 void UsbHidbus::GetProtocol(GetProtocolCompleter::Sync& completer) {
-  uint8_t protocol;
+  uint8_t protocol = 0;
   auto status =
       UsbHidControlIn(kClassInterfaceIn, fidl::ToUnderlying(fdescriptor::HidRequest::kGetProtocol),
                       0, interface_, &protocol, sizeof(protocol), NULL);
@@ -385,7 +447,6 @@ void UsbHidbus::SetProtocol(fhidbus::wire::HidbusSetProtocolRequest* request,
 
 void UsbHidbus::Stop(fdf::StopCompleter completer) {
   StopHidbus();
-  usb_desc_iter_release(&desc_iter_);
   if (ep_in_.client().is_valid()) {
     fidl::WireResult result = ep_in_.client().wire_sync()->CancelAll();
     if (!result.ok()) {
@@ -409,9 +470,10 @@ void UsbHidbus::Stop(fdf::StopCompleter completer) {
   completer(zx::ok());
 }
 
-void UsbHidbus::FindDescriptors(usb::Interface interface, const usb_hid_descriptor_t** hid_desc,
-                                const usb_endpoint_descriptor_t** endptin,
-                                const usb_endpoint_descriptor_t** endptout) {
+void UsbHidbus::FindDescriptors(const usb_descriptors::Interface& interface,
+                                const usb_hid_descriptor_t** hid_desc,
+                                const usb_endpoint_info_descriptor_t** endptin,
+                                const usb_endpoint_info_descriptor_t** endptout) {
   for (const auto& descriptor : interface.GetDescriptorList()) {
     if (descriptor.b_descriptor_type == fidl::ToUnderlying(fdescriptor::DescriptorType::kHid)) {
       if (descriptor.b_length < sizeof(usb_hid_descriptor_t)) {
@@ -429,7 +491,11 @@ void UsbHidbus::FindDescriptors(usb::Interface interface, const usb_hid_descript
       *hid_desc = temp_hid_desc;
     } else if (descriptor.b_descriptor_type ==
                fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint)) {
-      auto endpt_desc = reinterpret_cast<const usb_endpoint_descriptor_t*>(&descriptor);
+      if (descriptor.b_length < sizeof(usb_endpoint_info_descriptor_t)) {
+        fdf::error("Endpoint descriptor is too small (b_length = {})", descriptor.b_length);
+        continue;
+      }
+      auto endpt_desc = reinterpret_cast<const usb_endpoint_info_descriptor_t*>(&descriptor);
       if (usb_ep_type(endpt_desc) == fdescriptor::EndpointType::kInterrupt) {
         switch (usb_ep_direction(endpt_desc)) {
           case fdescriptor::EndpointDirection::kIn:
@@ -462,53 +528,51 @@ bool UsbHidbus::IsFidoAllianceReportDescriptor(cpp20::span<const uint8_t> report
 }
 
 zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
-  auto incoming_ptr = std::shared_ptr<fdf::Namespace>(context.take_incoming());
-  zx::result usb_banjo = compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming_ptr);
-  if (usb_banjo.is_error()) {
-    fdf::error("Failed to connect to usb banjo: {}", usb_banjo);
-    return usb_banjo.take_error();
-  }
-  usb_ = usb_banjo.value();
-
-  zx::result usb_fidl = incoming_ptr->Connect<fuchsia_hardware_usb::UsbService::Device>();
+  zx::result usb_fidl = context.incoming().Connect<fuchsia_hardware_usb::UsbService::Device>();
   if (usb_fidl.is_error()) {
-    fdf::error("Failed to connect to usb fidl: {}", usb_fidl.is_error());
+    fdf::error("Failed to connect to usb fidl: {}", usb_fidl);
     return usb_fidl.take_error();
   }
+  usb_ = std::move(usb_fidl).value();
 
-  zx_status_t status;
-
-  usb_device_descriptor_t device_desc;
-  usb_.GetDeviceDescriptor(&device_desc);
+  fidl::WireResult device_desc_result = fidl::WireCall(usb_)->GetDeviceDescriptor();
+  if (!device_desc_result.ok()) {
+    fdf::error("Failed to get USB device descriptor: {}", device_desc_result.FormatDescription());
+    return zx::error(device_desc_result.status());
+  }
+  const fdescriptor::wire::UsbDeviceDescriptor& device_desc = device_desc_result->descriptor;
   auto info_builder = fhidbus::wire::HidInfo::Builder(arena_);
-  info_builder.vendor_id(le16toh(device_desc.id_vendor))
-      .product_id(le16toh(device_desc.id_product))
-      .version(0);
+  info_builder.vendor_id(device_desc.id_vendor).product_id(device_desc.id_product).version(0);
 
   PopulateOptionalStringDescriptors(
-      usb_, device_desc, arena_, info_builder, [](std::string_view name, zx_status_t err) {
+      usb_.borrow(), device_desc, arena_, info_builder, [](std::string_view name, zx_status_t err) {
         fdf::warn("Failed to get {}: {}", name, zx_status_get_string(err));
       });
 
-  parent_req_size_ = usb_.GetRequestSize();
-  status = usb::InterfaceList::Create(usb_, true, &usb_interface_list_);
-  if (status != ZX_OK) {
-    return zx::error(status);
+  zx::result<usb_descriptors::InterfaceList> interface_list =
+      usb_descriptors::InterfaceList::Create(usb_.borrow(), /*skip_alt=*/true);
+  if (interface_list.is_error()) {
+    fdf::error("Failed to get USB interface list: {}", interface_list);
+    return interface_list.take_error();
   }
+  usb_interface_list_.emplace(std::move(*interface_list));
 
-  const usb_hid_descriptor_t* hid_desc = NULL;
-  const usb_endpoint_descriptor_t* endptin = NULL;
-  const usb_endpoint_descriptor_t* endptout = NULL;
-  auto interface = *usb_interface_list_->begin();
+  auto interface_iter = usb_interface_list_->begin();
+  if (interface_iter == usb_interface_list_->end()) {
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+  const usb_descriptors::Interface& interface = *interface_iter;
+
+  const usb_hid_descriptor_t* hid_desc = nullptr;
+  const usb_endpoint_info_descriptor_t* endptin = nullptr;
+  const usb_endpoint_info_descriptor_t* endptout = nullptr;
 
   FindDescriptors(interface, &hid_desc, &endptin, &endptout);
   if (!hid_desc) {
-    status = ZX_ERR_NOT_SUPPORTED;
-    return zx::error(status);
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
   if (!endptin) {
-    status = ZX_ERR_NOT_SUPPORTED;
-    return zx::error(status);
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
   hid_desc_ = hid_desc;
   interface_ = interface.descriptor()->b_interface_number;
@@ -535,13 +599,13 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
       break;
     }
   }
-  status = ep_in_.Init(endptin->b_endpoint_address, usb_fidl.value(), dispatcher());
-  if (status != ZX_OK) {
-    fdf::error("Failed to init IN ep: {}", zx_status_get_string(status));
-    return zx::error(status);
-  }
   // Calculation according to 9.6.6 of USB2.0 Spec for interrupt endpoints
-  switch (auto speed = usb_.GetSpeed(); static_cast<fdescriptor::UsbSpeed>(speed)) {
+  fidl::WireResult speed_result = fidl::WireCall(usb_)->GetDeviceSpeed();
+  if (!speed_result.ok()) {
+    fdf::error("Failed to get USB device speed: {}", speed_result.FormatDescription());
+    return zx::error(speed_result.status());
+  }
+  switch (const fdescriptor::UsbSpeed speed = speed_result->speed) {
     case fdescriptor::UsbSpeed::kLow:
     case fdescriptor::UsbSpeed::kFull:
       if (endptin->b_interval > 255 || endptin->b_interval < 1) {
@@ -561,13 +625,19 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
                                 zx::usec(125).to_usecs());
       break;
     default:
-      fdf::error("Unrecognized USB Speed {}", speed);
+      fdf::error("Unrecognized USB Speed {}", fidl::ToUnderlying(speed));
       return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  zx_status_t status = ep_in_.Init(endptin->b_endpoint_address, usb_, dispatcher());
+  if (status != ZX_OK) {
+    fdf::error("Failed to init IN ep: {}", zx_status_get_string(status));
+    return zx::error(status);
   }
 
   if (endptout) {
     ep_out_.emplace(usb::EndpointType::INTERRUPT, this, std::mem_fn(&UsbHidbus::SetReportComplete));
-    status = ep_out_->Init(endptout->b_endpoint_address, usb_fidl.value(), dispatcher());
+    status = ep_out_->Init(endptout->b_endpoint_address, usb_, dispatcher());
     if (status != ZX_OK) {
       fdf::error("Failed to init IN ep {}", status);
       return zx::error(status);

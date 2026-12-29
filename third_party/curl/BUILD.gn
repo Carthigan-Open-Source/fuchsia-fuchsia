@@ -31,11 +31,11 @@
 # changes manually.
 
 if (is_fuchsia) {
-  import("//build/components.gni")
+  import("//build/bazel/bazel_fuchsia_package.gni")
 
-  fuchsia_package("curl_pkg") {
+  bazel_fuchsia_package("curl_pkg") {
+    bazel_config = "fuchsia_platform"
     package_name = "curl"
-    deps = [ ":curl_bin" ]
   }
 }
 
@@ -149,6 +149,7 @@ target(default_library_type, "libcurl") {
     "src/lib/curl_trc.h",
     "src/lib/curlx/base64.c",
     "src/lib/curlx/base64.h",
+    "src/lib/curlx/basename.h",
     "src/lib/curlx/dynbuf.c",
     "src/lib/curlx/dynbuf.h",
     "src/lib/curlx/inet_ntop.c",
@@ -460,6 +461,7 @@ target(default_library_type, "libcurl") {
 
 # LINT.ThenChange(BUILD.bazel)
 
+# LINT.IfChange(suppress_warnings)
 config("suppress_warnings") {
   visibility = [ ":*" ]
   cflags = [
@@ -469,155 +471,4 @@ config("suppress_warnings") {
     "-Wno-unused-but-set-variable",
   ]
 }
-
-executable("curl_bin") {
-  output_name = "curl"
-  sources = [
-    "src/lib/curl_ctype.h",
-    "src/lib/curl_setup.h",
-    "src/lib/curlx/base64.c",
-    "src/lib/curlx/base64.h",
-    "src/lib/curlx/dynbuf.c",
-    "src/lib/curlx/dynbuf.h",
-    "src/lib/curlx/nonblock.c",
-    "src/lib/curlx/nonblock.h",
-    "src/lib/curlx/strcopy.c",
-    "src/lib/curlx/strcopy.h",
-    "src/lib/curlx/strdup.c",
-    "src/lib/curlx/strdup.h",
-    "src/lib/curlx/strerr.c",
-    "src/lib/curlx/strerr.h",
-    "src/lib/curlx/strparse.c",
-    "src/lib/curlx/strparse.h",
-    "src/lib/curlx/timediff.c",
-    "src/lib/curlx/timediff.h",
-    "src/lib/curlx/timeval.c",
-    "src/lib/curlx/timeval.h",
-    "src/lib/curlx/wait.c",
-    "src/lib/curlx/wait.h",
-    "src/lib/curlx/warnless.c",
-    "src/lib/curlx/warnless.h",
-    "src/lib/curlx/win32-fopen.c",
-    "src/lib/curlx/win32-fopen.h",
-    "src/src/config2setopts.c",
-    "src/src/config2setopts.h",
-    "src/src/slist_wc.c",
-    "src/src/slist_wc.h",
-    "src/src/terminal.c",
-    "src/src/terminal.h",
-    "src/src/tool_cb_dbg.c",
-    "src/src/tool_cb_dbg.h",
-    "src/src/tool_cb_hdr.c",
-    "src/src/tool_cb_hdr.h",
-    "src/src/tool_cb_prg.c",
-    "src/src/tool_cb_prg.h",
-    "src/src/tool_cb_rea.c",
-    "src/src/tool_cb_rea.h",
-    "src/src/tool_cb_see.c",
-    "src/src/tool_cb_see.h",
-    "src/src/tool_cb_soc.c",
-    "src/src/tool_cb_soc.h",
-    "src/src/tool_cb_wrt.c",
-    "src/src/tool_cb_wrt.h",
-    "src/src/tool_cfgable.c",
-    "src/src/tool_cfgable.h",
-    "src/src/tool_dirhie.c",
-    "src/src/tool_dirhie.h",
-    "src/src/tool_doswin.c",
-    "src/src/tool_doswin.h",
-    "src/src/tool_easysrc.c",
-    "src/src/tool_easysrc.h",
-    "src/src/tool_filetime.c",
-    "src/src/tool_filetime.h",
-    "src/src/tool_findfile.c",
-    "src/src/tool_findfile.h",
-    "src/src/tool_formparse.c",
-    "src/src/tool_formparse.h",
-    "src/src/tool_getparam.c",
-    "src/src/tool_getparam.h",
-    "src/src/tool_getpass.c",
-    "src/src/tool_getpass.h",
-    "src/src/tool_help.c",
-    "src/src/tool_help.h",
-    "src/src/tool_helpers.c",
-    "src/src/tool_helpers.h",
-    "src/src/tool_hugehelp.h",
-    "src/src/tool_ipfs.c",
-    "src/src/tool_ipfs.h",
-    "src/src/tool_libinfo.c",
-    "src/src/tool_libinfo.h",
-    "src/src/tool_listhelp.c",
-    "src/src/tool_main.c",
-    "src/src/tool_main.h",
-    "src/src/tool_msgs.c",
-    "src/src/tool_msgs.h",
-    "src/src/tool_operate.c",
-    "src/src/tool_operate.h",
-    "src/src/tool_operhlp.c",
-    "src/src/tool_operhlp.h",
-    "src/src/tool_paramhlp.c",
-    "src/src/tool_paramhlp.h",
-    "src/src/tool_parsecfg.c",
-    "src/src/tool_parsecfg.h",
-    "src/src/tool_progress.c",
-    "src/src/tool_progress.h",
-    "src/src/tool_sdecls.h",
-    "src/src/tool_setopt.c",
-    "src/src/tool_setopt.h",
-    "src/src/tool_setup.h",
-    "src/src/tool_ssls.c",
-    "src/src/tool_ssls.h",
-    "src/src/tool_stderr.c",
-    "src/src/tool_stderr.h",
-    "src/src/tool_urlglob.c",
-    "src/src/tool_urlglob.h",
-    "src/src/tool_util.c",
-    "src/src/tool_util.h",
-    "src/src/tool_version.h",
-    "src/src/tool_vms.c",
-    "src/src/tool_vms.h",
-    "src/src/tool_writeout.c",
-    "src/src/tool_writeout.h",
-    "src/src/tool_writeout_json.c",
-    "src/src/tool_writeout_json.h",
-    "src/src/tool_xattr.c",
-    "src/src/tool_xattr.h",
-    "src/src/toolx/tool_time.c",
-    "src/src/toolx/tool_time.h",
-    "src/src/var.c",
-    "src/src/var.h",
-  ]
-  deps = [
-    ":copy_curl_config",
-    ":libcurl",
-    ":tool_hugehelp",
-    "//third_party/zlib",
-  ]
-  defines = [ "HAVE_CONFIG_H" ]
-  if (is_linux) {
-    defines += [ "_GNU_SOURCE" ]
-  }
-  include_dirs = [ "src/src" ]
-  configs += [ ":suppress_warnings" ]
-
-  # Note that the curl binary explicitly defines CURL_NO_OLDIES in one of its
-  # headers, so to ensure we don't redefine it in that header, make sure we
-  # undefine the define implicitly added via curl_config via libcurl's
-  # public_configs.
-  cflags = [ "-UCURL_NO_OLDIES" ]
-}
-
-# See README.fuchsia for how to generate this file.
-source_set("tool_hugehelp") {
-  sources = [ "tool_hugehelp.c" ]
-
-  # Because we check this in directly to fuchsia.git instead of generating it
-  # during the build, we have to tell it where to find the headers that it
-  # expects to be generated alongside.
-  include_dirs = [ "src/src" ]
-
-  deps = [ ":libcurl" ]
-
-  defines = [ "HAVE_CONFIG_H" ]
-  configs += [ ":suppress_warnings" ]
-}
+# LINT.ThenChange(//third_party/curl/BUILD.bazel:suppress_warnings)

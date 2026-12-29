@@ -22,13 +22,13 @@ using fuchsia_mem::Buffer;
 
 bool Archive(const std::map<std::string, std::string>& files, const std::string& archive_filename,
              zipFile* zf, std::map<std::string, ArchiveFileStats>* file_to_size_stats,
-             const std::set<std::string>& uncompressed_files) {
+             const std::set<std::string>& allowed_uncompressed_files) {
   uint64_t old_zip_size = 0;
   uint64_t new_zip_size = 0;
 
   for (const auto& [filename, content] : files) {
     zip_fileinfo zf_info = {};
-    const bool store_uncompressed = uncompressed_files.contains(filename);
+    const bool store_uncompressed = allowed_uncompressed_files.contains(filename);
     const int method = store_uncompressed ? 0 : Z_DEFLATED;
     const int level = store_uncompressed ? Z_NO_COMPRESSION : Z_DEFAULT_COMPRESSION;
     if (const int status = zipOpenNewFileInZip64(*zf, filename.c_str(), &zf_info, nullptr, 0,
@@ -67,7 +67,7 @@ bool Archive(const std::map<std::string, std::string>& files, const std::string&
 
 bool Archive(const std::map<std::string, std::string>& files, fsl::SizedVmo* archive,
              std::map<std::string, ArchiveFileStats>* file_to_size_stats,
-             const std::set<std::string>& uncompressed_files) {
+             const std::set<std::string>& allowed_uncompressed_files) {
   // We write the archive to a temporary file because in-memory archiving in minizip is complicated.
   files::ScopedTempDir tmp_dir;
   std::string archive_filename;
@@ -80,7 +80,7 @@ bool Archive(const std::map<std::string, std::string>& files, fsl::SizedVmo* arc
   }
 
   const bool success =
-      Archive(files, archive_filename, &zf, file_to_size_stats, uncompressed_files);
+      Archive(files, archive_filename, &zf, file_to_size_stats, allowed_uncompressed_files);
 
   // We always close the archive regardless of the success status.
   if (const int status = zipClose(zf, nullptr); status != ZIP_OK) {

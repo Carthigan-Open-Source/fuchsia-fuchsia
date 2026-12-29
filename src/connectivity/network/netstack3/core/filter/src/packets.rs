@@ -2904,9 +2904,15 @@ impl<'a, I: IpExt> ParsedTransportHeaderMut<'a, I> {
 
     fn update_pseudo_header_address(&mut self, old: I::Addr, new: I::Addr) {
         match self {
-            Self::Tcp(segment) => segment.update_checksum_pseudo_header_address(old, new),
+            Self::Tcp(segment) => {
+                if let Some(mut hdr) = segment.header_prefix_mut() {
+                    hdr.update_checksum_pseudo_header_address(old, new);
+                }
+            }
             Self::Udp(packet) => {
-                packet.update_checksum_pseudo_header_address(old, new);
+                if let Some(mut hdr) = packet.header_mut() {
+                    hdr.update_checksum_pseudo_header_address(old, new);
+                }
             }
             Self::Icmp(packet) => {
                 packet.update_checksum_pseudo_header_address(old, new);
@@ -5523,7 +5529,7 @@ mod tests {
     #[test_case(65_516; "exceeds_ipv4_max")]
     #[test_case(70_000; "large")]
     fn tx_packet_raw_ip_body_partial_serialize_oversized<I: TestIpExt>(body_len: usize) {
-        let body_bytes: Vec<u8> = (0..body_len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let body_bytes = netstack3_base::testutil::test_payload(body_len);
         let mut body = RawIpBody::new(
             IpProto::Udp.into(),
             I::SRC_IP,

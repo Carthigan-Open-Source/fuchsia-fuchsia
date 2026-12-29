@@ -19,7 +19,6 @@ use core::ptr::NonNull;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use fbl::{DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode};
 use page;
-use page_bindings::vm_page_state;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use zr::static_assert;
 use zx_status::Status;
@@ -143,7 +142,7 @@ impl MBuf {
         // ownership of it. `buf_ptr` points to the non-null mapped physical memory of the
         // allocated page and is initialized without dropping.
         unsafe {
-            page.set_state(VmPageState(vm_page_state::IPC));
+            page.set_state(VmPageState::IPC);
             let buf_ptr = physmap::paddr_to_physmap(page.paddr()).0 as *mut Self;
             buf_ptr.write(Self {
                 node: DoublyLinkedListNode::new(),
@@ -328,6 +327,22 @@ pub struct MBufChain {
     read_cursor_off: usize,
     size: usize,
 }
+
+// SAFETY:
+// - `buffers` exclusively owns the PMM-allocated `MBuf` nodes, which contain no thread-local state
+//   and can be accessed or freed from any thread.
+// - `read_cursor_off` and `size` are plain `usize` values (`Send + Sync`).
+// - `PinnedDrop::drop` frees all owned PMM `MBuf` nodes via `free_mbufs` with no thread-local
+//   affinity, so dropping on another thread (including a deferred-deletion thread) is sound.
+unsafe impl Send for MBufChain {}
+// SAFETY: `MBufChain` has no interior mutability; `&MBufChain` only permits shared reads of
+// `read_cursor_off`, `size`, and the owned `MBuf` nodes in `buffers`.
+unsafe impl Sync for MBufChain {}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<MBufChain>;
+};
 
 impl MBufChain {
     /// Although the maximum size of the data in an MBuf is a kernel implementation detail, it is

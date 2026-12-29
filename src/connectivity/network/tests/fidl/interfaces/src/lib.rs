@@ -597,6 +597,7 @@ async fn check_default_routes_in_all_tables<I: Ip + FidlRouteAdminIpExt + FidlRo
             &state,
             fnet_routes_ext::WatcherOptions {
                 table_interest: Some(fnet_routes::TableInterest::All(fnet_routes::All)),
+                wake_group: None,
             },
         )
         .expect("failed to watch the main table")

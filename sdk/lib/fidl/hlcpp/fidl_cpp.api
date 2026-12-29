@@ -8,7 +8,7 @@
   "pkg/fidl_cpp/include/lib/fidl/cpp/internal/header.h": "d4fb84d55d96e3f523d6753ac3398f72",
   "pkg/fidl_cpp/include/lib/fidl/cpp/internal/implementation.h": "ed2073fa0d165d46d664021897c86167",
   "pkg/fidl_cpp/include/lib/fidl/cpp/internal/message_handler.h": "d3b04fc93f939f8216ccb5636a2d9a2a",
-  "pkg/fidl_cpp/include/lib/fidl/cpp/internal/message_reader.h": "a76c64cae5b6ea337cdf27e98ebcd37f",
+  "pkg/fidl_cpp/include/lib/fidl/cpp/internal/message_reader.h": "cdbe707f79f3efacd055c0ee99b0784e",
   "pkg/fidl_cpp/include/lib/fidl/cpp/internal/pending_response.h": "ce9726ca9aea270f67de6949a73e4e03",
   "pkg/fidl_cpp/include/lib/fidl/cpp/internal/proxy.h": "4f9d3ee25e6d438d8a8594561a1cd036",
   "pkg/fidl_cpp/include/lib/fidl/cpp/internal/proxy_controller.h": "be45bffd71b756f8ef71913fadc1b841",

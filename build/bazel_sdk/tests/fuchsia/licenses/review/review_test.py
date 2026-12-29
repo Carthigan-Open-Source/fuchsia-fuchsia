@@ -34,7 +34,7 @@ class TestReview(unittest.TestCase):
                 expected_file_name = os.path.join(goldens_dir, actual_file_name)
 
                 with archive.open(actual_file_name, "r") as actual_file:
-                    with open(expected_file_name, "r") as expected_file:
+                    with open(expected_file_name) as expected_file:
                         actual_text = io.TextIOWrapper(actual_file).readlines()
                         expected_text = expected_file.readlines()
 

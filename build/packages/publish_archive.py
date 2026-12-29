@@ -105,7 +105,7 @@ def main(args: argparse.Namespace) -> None:
         # package-tool writes dependencies against repository/timestamp.json.
         # Rewrite the depfile to point to the actual output archive instead of
         # the temporary timestamp.json.
-        with open(depfile, "r") as f:
+        with open(depfile) as f:
             parsed_depfile = depfile_module.DepFile.read_from(f)
 
         parsed_depfile.outputs = [args.output]

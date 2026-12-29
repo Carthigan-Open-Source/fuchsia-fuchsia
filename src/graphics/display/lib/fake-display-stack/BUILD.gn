@@ -40,7 +40,7 @@ static_library("fake-display-stack") {
   ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/display/drivers/coordinator:shared, //src/sysmem/server/rust/ffi:ffi migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/display/drivers/coordinator:shared migrate
 test("fake-display-unittests-bin") {
   sources = [ "fake-display-test.cc" ]
 
@@ -56,7 +56,7 @@ test("fake-display-unittests-bin") {
   ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/display/drivers/coordinator:shared, //src/sysmem/server/rust/ffi:ffi migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/display/drivers/coordinator:shared migrate
 fuchsia_unittest_package("fake-display-unittests") {
   test_specs = {
     log_settings = {
@@ -64,42 +64,6 @@ fuchsia_unittest_package("fake-display-unittests") {
     }
   }
   deps = [ ":fake-display-unittests-bin" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sysmem/server/rust/ffi:ffi migrate
-source_set("fake-sysmem-device-hierarchy") {
-  testonly = true
-  sources = [
-    "fake-sysmem-device-hierarchy.cc",
-    "fake-sysmem-device-hierarchy.h",
-  ]
-  public_deps = [
-    ":sysmem-service-provider",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//zircon/system/ulib/zx",
-  ]
-  deps = [ "//src/sysmem/server/rust/ffi" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sysmem/server/rust/ffi:ffi migrate
-test("fake-sysmem-device-hierarchy-unittest") {
-  sources = [ "fake-sysmem-device-hierarchy-unittest.cc" ]
-  deps = [
-    ":fake-sysmem-device-hierarchy",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/device-watcher/cpp",
-    "//sdk/lib/fdio",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/lib/testing/predicates",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sysmem/server/rust/ffi:ffi migrate
-fuchsia_unittest_package("fake-sysmem-device-hierarchy-tests") {
-  deps = [ ":fake-sysmem-device-hierarchy-unittest" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -229,4 +193,43 @@ fuchsia_test_component("sysmem-service-forwarder-tests-component") {
 fuchsia_test_package("sysmem-service-forwarder-tests") {
   package_name = "sysmem-service-forwarder-tests-gn"
   test_components = [ ":sysmem-service-forwarder-tests-component" ]
+}
+
+source_set("fake-sysmem-device-hierarchy") {
+  testonly = true
+  sources = [ "fake-sysmem-device-hierarchy.cc" ]
+  public = [ "fake-sysmem-device-hierarchy.h" ]
+  deps = [ "//src/sysmem/server/rust/ffi" ]
+  visibility = [
+    ":*",
+    "//src/graphics/display/drivers/coordinator:*",
+  ]
+  public_deps = [
+    ":sysmem-service-provider",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+cc_test_executable("fake-sysmem-device-hierarchy-unittest") {
+  sources = [ "fake-sysmem-device-hierarchy-unittest.cc" ]
+  deps = [
+    ":fake-sysmem-device-hierarchy",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/device-watcher/cpp",
+    "//sdk/lib/fdio",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//zircon/system/ulib/zx",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+fuchsia_unittest_package("fake-sysmem-device-hierarchy-tests") {
+  package_name = "fake-sysmem-device-hierarchy-tests-gn"
+  component_name = "fake-sysmem-device-hierarchy-tests"
+  deps = [ ":fake-sysmem-device-hierarchy-unittest" ]
 }

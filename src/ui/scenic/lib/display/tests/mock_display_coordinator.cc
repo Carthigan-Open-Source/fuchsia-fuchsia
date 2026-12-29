@@ -174,6 +174,11 @@ void MockDisplayCoordinator::DestroyLayer(
   layer_states_.erase(layer_id);
 }
 
+void MockDisplayCoordinator::RemoveDisplay(WireDisplayId display_id) {
+  draft_display_layers_.erase(display_id.value);
+  applied_display_layers_.erase(display_id.value);
+}
+
 void MockDisplayCoordinator::SetDisplayMode(
     fuchsia_hardware_display::wire::CoordinatorSetDisplayModeRequest* request,
     SetDisplayModeCompleter::Sync& completer) {
@@ -425,6 +430,16 @@ void MockDisplayCoordinator::NotifyExpectedPresent(
   if (notify_expected_present_fn_) {
     notify_expected_present_fn_(request->display_id, request->expected_present_time,
                                 zx::duration(request->frame_interval));
+  }
+}
+
+void MockDisplayCoordinator::SetVsyncEnabled(
+    fuchsia_hardware_display::wire::CoordinatorSetVsyncEnabledRequest* request,
+    SetVsyncEnabledCompleter::Sync& completer) {
+  ++set_vsync_enabled_count_;
+  set_vsync_enabled_calls_.emplace_back(request->display_id.value, request->enabled);
+  if (set_vsync_enabled_fn_) {
+    set_vsync_enabled_fn_(request->display_id, request->enabled);
   }
 }
 

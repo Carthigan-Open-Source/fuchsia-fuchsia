@@ -548,9 +548,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
-    const BINARY_POLICY: &[u8] = include_bytes!(
-        "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-    );
+    const BINARY_POLICY: &[u8] = selinux_test_policies::BOUNDED_TRANSITION_POLICY;
     const NO_EXECMEM_CONTEXT: &[u8] = b"test_u:test_r:bounded_t:s0";
     const UNCONFINED_CONTEXT: &[u8] = b"system_u:unconfined_r:unconfined_t:s0";
 

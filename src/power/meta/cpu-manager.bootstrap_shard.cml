@@ -46,6 +46,13 @@
             source_availability: "unknown",
         },
         {
+            protocol: [ "fuchsia.power.system.ActivityGovernor" ],
+            from: "#system-activity-governor",
+            to: "#cpu_manager",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+        {
             protocol: [
                 "fuchsia.kernel.CpuResource",
                 "fuchsia.kernel.Stats",
@@ -56,6 +63,7 @@
         {
             service: [
                 "fuchsia.hardware.cpu.ctrl.Service",
+                "fuchsia.hardware.power.stats.Service",
                 "fuchsia.hardware.trippoint.Service",
             ],
             from: "#boot-drivers",
@@ -65,6 +73,7 @@
         {
             service: [
                 "fuchsia.hardware.cpu.ctrl.Service",
+                "fuchsia.hardware.power.stats.Service",
                 "fuchsia.hardware.trippoint.Service",
             ],
             from: "#base-drivers",

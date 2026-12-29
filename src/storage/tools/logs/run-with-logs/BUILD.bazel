@@ -2,6 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
@@ -24,4 +28,11 @@ rustc_binary(
         "//third_party/rust_crates/vendor:byteorder",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "run-with-logs_packaged",
+    binary = ":run-with-logs",
+    binary_name = "run-with-logs",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

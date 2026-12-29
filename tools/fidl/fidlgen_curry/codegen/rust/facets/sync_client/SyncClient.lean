@@ -42,7 +42,7 @@ export FidlgenCurry.Codegen.Rust.IrAnalysis (payloadWrapperNames)
 inductive SyncType where
   | prim (p : FidlPrimType)
   | enumTy (declName rsName : String) (p : FidlPrimType) (strict : Bool)
-  | bitsTy (declName rsName : String) (p : FidlPrimType)
+  | bitsTy (declName rsName : String) (p : FidlPrimType) (strict : Bool) (mask : Nat)
   | handle (kind : RustHandleKind) (nullable : Bool) (objType : Nat := 0) (rights : Nat := 0x80000000)
   | string (maxLen : Option Nat) (nullable : Bool)
   | bytes (maxLen : Option Nat) (nullable : Bool)
@@ -151,7 +151,7 @@ def classifyType (lib : IrLibrary) (wrappers : List String) (t : IrType)
     | some (.bits b) =>
       if nullable then .raw
       else match primOfSubtype? b.subtype with
-        | some p => .bitsTy n (typeIdent n) p
+        | some p => .bitsTy n (typeIdent n) p b.strict b.mask
         | none => .raw
     | some (.protocol _) =>
       .handle (.clientEnd n s!"{typeIdent n}Marker") nullable zxEndpointObjType zxEndpointRights
@@ -175,7 +175,7 @@ def classifyType (lib : IrLibrary) (wrappers : List String) (t : IrType)
 
 def SyncType.paramTy : SyncType → RustTy
   | .prim p => primToRustTy p
-  | .enumTy _ rs _ _ | .bitsTy _ rs _ => RustTy.named (RustPath.plain rs)
+  | .enumTy _ rs _ _ | .bitsTy _ rs _ _ _ => RustTy.named (RustPath.plain rs)
   | .handle hk nullable _ _ => hk.rustTy nullable
   | .string _ n => wrapOptTy n (RustTy.strRef none)
   | .bytes _ n => wrapOptTy n (RustTy.byteSlice none false)
@@ -193,7 +193,7 @@ def SyncType.paramTy : SyncType → RustTy
 def SyncType.respTy (fidlName : String) : SyncType → RustTy
   | .prim .int32 => if fidlName == "status" then unitResultTy else RustTy.i32
   | .prim p => primToRustTy p
-  | .enumTy _ rs _ _ | .bitsTy _ rs _ => RustTy.named (RustPath.plain rs)
+  | .enumTy _ rs _ _ | .bitsTy _ rs _ _ _ => RustTy.named (RustPath.plain rs)
   | .handle hk nullable _ _ => hk.rustTy nullable
   | .string _ n => wrapOptTy n (RustTy.strRef (some "a"))
   | .bytes _ n => wrapOptTy n (RustTy.byteSlice (some "a") false)
@@ -509,7 +509,9 @@ def emitEncodeLeafStmts (ty : SyncType) (bufVar : String) (offExpr valExpr : Rus
   match ty with
   | .prim pr => [retErrIfNot (callPath (codecEncPath (primEncFnName pr)) [b, offExpr, valExpr]) "BUFFER_TOO_SMALL"]
   | .enumTy _ _ pr _ => [retErrIfNot (callPath (codecEncPath (primEncFnName pr)) [b, offExpr, .method valExpr "into_raw"]) "BUFFER_TOO_SMALL"]
-  | .bitsTy _ _ pr => [retErrIfNot (callPath (codecEncPath (primEncFnName pr)) [b, offExpr, .field valExpr "0"]) "BUFFER_TOO_SMALL"]
+  | .bitsTy _ _ pr strict mask =>
+    strictBitsCheckStmts strict pr mask (.field valExpr "0") ++
+    [retErrIfNot (callPath (codecEncPath (primEncFnName pr)) [b, offExpr, .field valExpr "0"]) "BUFFER_TOO_SMALL"]
   | .handle .generic true objType rights => [writeH valExpr objType rights]
   | .handle hk nullable objType rights => wrapNullableStmts nullable "h" valExpr (fun v => [writeH (hk.toNullableExpr v) objType rights])
   | .string maxLen nullable =>
@@ -584,7 +586,7 @@ def emitDecodeFlatValueStmts (ty : SyncType) (replyVar : String) (off oolStart :
   | .enumTy _ rs pr false =>
     [ letVar (outVar ++ "_raw") (okOrStatus (callPath (codecViewPath (primViewFnName pr)) [r, offE])),
       letVar outVar (callPath (RustPath.plainAssoc rs ["from_raw_allow_unknown"]) [.var (outVar ++ "_raw")]) ]
-  | .bitsTy _ rs pr =>
+  | .bitsTy _ rs pr _ _ =>
     [ letVar outVar (callLocal rs [okOrStatus (callPath (codecViewPath (primViewFnName pr)) [r, offE])]) ]
   | .string maxLen nullable =>
     let takeE := okOrStatus (callPath (codecViewPath "take_str_present") [r, offE, .unary .refMut (.var oolVar), maxMsgBoundExpr maxLen])
@@ -771,7 +773,7 @@ def emitDecodeCursorValStmts (lib : IrLibrary) (wrappers : List String) :
     | .enumTy _ rs pr false =>
       [ letVar (outVar ++ "_raw") (readPrimResultFromCursor curVar pr offExpr),
         letVar outVar (callPath (RustPath.plainAssoc rs ["from_raw_allow_unknown"]) [.var (outVar ++ "_raw")]) ]
-    | .bitsTy _ rs pr => [letVar outVar (callLocal rs [readPrimResultFromCursor curVar pr offExpr])]
+    | .bitsTy _ rs pr _ _ => [letVar outVar (callLocal rs [readPrimResultFromCursor curVar pr offExpr])]
     | .handle .generic false objType rights =>
       [ letVar (outVar ++ "_nh") (okOrStatus (.method cur "take_handle_present_checked" [zxObjTypeExpr objType, zxRightsExpr rights])),
         letVar outVar (.match_ (callPath (zxPath "Handle" ["try_from"]) [.var (outVar ++ "_nh")])

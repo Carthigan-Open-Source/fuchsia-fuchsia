@@ -85,6 +85,7 @@ cc_test_executable("attachment_providers_unittest_exe") {
     "//sdk/lib/syslog/cpp",
     "//sdk/lib/vfs/cpp",
     "//src/developer/forensics/feedback:attachment_providers",
+    "//src/developer/forensics/feedback:config",
     "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/previous_boot_logs",
@@ -95,6 +96,7 @@ cc_test_executable("attachment_providers_unittest_exe") {
     "//src/developer/forensics/testing:gpretty_printers",
     "//src/developer/forensics/testing:gtest_with_syslog_main",
     "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/testing/stubs:zxdump_collector",
     "//src/developer/forensics/utils:errors",
     "//src/developer/forensics/utils:inspect_node_manager",
     "//src/developer/forensics/utils:storage_size",
@@ -684,6 +686,7 @@ fuchsia_unittest_component("attachment_metrics_unittest") {
 fuchsia_unittest_component("attachment_providers_unittest") {
   deps = [
     ":attachment_providers_unittest_exe",
+    ":prod_snapshot_configs",
     "//src/sys/test_runners:tmp_storage",
   ]
 }

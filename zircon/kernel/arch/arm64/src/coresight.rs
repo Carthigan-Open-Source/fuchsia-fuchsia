@@ -6,7 +6,7 @@
 
 //! The `coresight` console command, which describes the components a CoreSight ROM table names.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 
 use coresight::{
     CIDR1, ClassId, DEVAFF, DEVARCH, DEVTYPE, MINIMUM_COMPONENT_SIZE, RomTable, arm,
@@ -19,10 +19,10 @@ use regio::{MmioBank, MmioPtr, Offset, Ro};
 use super::exceptions::alt_hex_prefix;
 use super::mp::arm64_mpidr_to_cpu_num;
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
-use crate::kernel::types::{INVALID_CPU, PAddr};
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_UNCACHED_DEVICE};
+use crate::kernel::types::{INVALID_CPU, PAddr, VAddr};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm::vaddr_to_paddr;
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::vm_aspace::{Commit, VmAspace};
 
 /// At the time of writing this, all observed ROM tables on the supported ARM
 /// boards fit within an 8MiB address range. Increase as needed.
@@ -39,7 +39,7 @@ unsafe fn dump_component_info(component: *const u32) {
     // SAFETY: The caller's guarantee.
     let mmio =
         unsafe { MmioBank::<u32>::new(component.expose_provenance(), MINIMUM_COMPONENT_SIZE) };
-    let paddr = vaddr_to_paddr(component.cast::<c_void>());
+    let paddr = vaddr_to_paddr(VAddr(component.addr()));
     kprint!("address: {:cs}{:x}\n", alt_hex_prefix(paddr), paddr.0);
 
     // SAFETY: The caller vouched that reads within the component's window never trap.
@@ -262,8 +262,13 @@ unsafe extern "C" fn cmd_coresight(argc: c_int, argv: *const CmdArgs, _flags: u3
                 None,               // Requested virtual address
                 page::SHIFT as u8,  // Alignment log2
                 paddr,              // Physical address
-                0,                  // VMM flags
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_UNCACHED_DEVICE, // MMU flags
+                Commit::No,         // Commit
+                // MMU flags
+                ArchMmuFlags {
+                    cache: CachePolicy::UncachedDevice,
+                    read: true,
+                    ..Default::default()
+                },
             )
         } {
             Ok(base) => base,

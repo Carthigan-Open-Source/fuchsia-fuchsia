@@ -18,15 +18,10 @@ vx_rust_library(
     ],
     crate_name = "vx_syslog",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/developer/build_info/vx:__subpackages__",
-        "//src/vx:__subpackages__",
-    ],
+    visibility = ["//sdk/vx:clients"],
     deps = [
+        "//sdk/fidl/fuchsia.logger:fuchsia_logger_fidl_rs",
         "//sdk/vx/curry:curry_abi",
-        "//sdk/vx/fidl:fuchsia_logger_fidl_rs",
         "//sdk/vx/vx_component_client",
         "//sdk/vx/vx_fidl:vx_fidl_async_client",
         "//sdk/vx/vx_runtime",
@@ -48,7 +43,7 @@ host_rustc_test(
     edition = "2024",
     deps = [
         ":vx_syslog",
-        "//sdk/vx/fidl:fuchsia_logger_fidl_rs",
+        "//sdk/fidl/fuchsia.logger:fuchsia_logger_fidl_rs",
         "//sdk/vx/vx_component_client",
         "//sdk/vx/vx_fidl:vx_fidl_async_client",
         "//sdk/vx/vx_fidl_wire",

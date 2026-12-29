@@ -51,14 +51,12 @@ rustc_library(
 
 # Copy the multi_universal_tool as 'bin/pkgctl' as required
 # by the pkgctl package in BUILD.gn.
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "pkgctl_packaged_bin",
     binary = "//src/sys/pkg/bin/multi-universal-tool",
     binary_name = "pkgctl",
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "pkgctl",
     resources = [":pkgctl_packaged_bin"],

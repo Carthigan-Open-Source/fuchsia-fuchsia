@@ -1063,38 +1063,38 @@ theorem ComputationContext_jump_with_offset_ok_spec
     ctx' = { self with pc := ctx'.pc, path_depth := ctx'.path_depth, jmp_seq := ctx'.jmp_seq } := by
   unfold verifier.ComputationContext.jump_with_offset at hjmp
   simp only [lift, bind_ok] at hjmp
-  have hcast_i16 : (IScalar.cast .Isize offset).val = offset.val := by
-    have hmin := offset.hmin
-    have hmax := offset.hmax
-    have hb : IScalar.min .Isize ≤ offset.val ∧ offset.val ≤ IScalar.max .Isize := by
-      cases System.Platform.numBits_eq with
-      | inl h32 =>
-        simp [IScalar.min, IScalar.max, IScalarTy.Isize_numBits_eq, h32] at hmin hmax ⊢
-        omega
-      | inr h64 =>
-        simp [IScalar.min, IScalar.max, IScalarTy.Isize_numBits_eq, h64] at hmin hmax ⊢
-        omega
-    have hs := IScalar.cast_inBounds_spec .Isize offset hb
-    simp only [lift, spec_ok] at hs
-    exact hs
-  rcases bind_eq_ok hjmp with ⟨o, hchk, hjmp⟩
-  cases o with
-  | none => cases ok_inj hjmp
-  | some step1 =>
-    dsimp only at hjmp
-    obtain ⟨hge0, hstep1_val⟩ := checked_add_signed_usize_ok_spec hchk
-    rw [hcast_i16] at hge0 hstep1_val
-    cases hc1 : Usize.checked_add step1 1#usize with
-    | none => simp [hc1] at hjmp
+  cases hc1 : Usize.checked_add self.pc 1#usize with
+  | none => simp [hc1] at hjmp
+  | some next_pc =>
+    simp only [hc1, lift, bind_ok] at hjmp
+    have hcast_i16 : (IScalar.cast .Isize offset).val = offset.val := by
+      have hmin := offset.hmin
+      have hmax := offset.hmax
+      have hb : IScalar.min .Isize ≤ offset.val ∧ offset.val ≤ IScalar.max .Isize := by
+        cases System.Platform.numBits_eq with
+        | inl h32 =>
+          simp [IScalar.min, IScalar.max, IScalarTy.Isize_numBits_eq, h32] at hmin hmax ⊢
+          omega
+        | inr h64 =>
+          simp [IScalar.min, IScalar.max, IScalarTy.Isize_numBits_eq, h64] at hmin hmax ⊢
+          omega
+      have hs := IScalar.cast_inBounds_spec .Isize offset hb
+      simp only [lift, spec_ok] at hs
+      exact hs
+    rcases bind_eq_ok hjmp with ⟨o, hchk, hjmp⟩
+    cases o with
+    | none => cases ok_inj hjmp
     | some pcOut =>
-      simp only [hc1, clone_registers_spec self.registers, Stack_clone_spec self.stack,
+      simp only [clone_registers_spec self.registers, Stack_clone_spec self.stack,
         BoundsMap_clone_spec self.array_bounds, IdSet_clone_spec self.resources, bind_ok] at hjmp
       rcases bind_eq_ok hjmp with ⟨i1, _, hjmp⟩
       cases ok_inj hjmp
-      have hs1 := Usize.checked_add_bv_spec step1 1#usize
+      have hs1 := Usize.checked_add_bv_spec self.pc 1#usize
       rw [hc1] at hs1
       rw [usize_one_val] at hs1
-      simp only [Int.ofNat_eq_natCast, Nat.cast_add, Nat.cast_one] at hge0 hstep1_val ⊢
+      obtain ⟨hge0, hpc_val⟩ := checked_add_signed_usize_ok_spec hchk
+      rw [hcast_i16] at hge0 hpc_val
+      simp only [Int.ofNat_eq_natCast, Nat.cast_add, Nat.cast_one] at hge0 hpc_val ⊢
       refine ⟨by omega, by omega, trivial⟩
 
 theorem ComputationContext_next_ok_spec

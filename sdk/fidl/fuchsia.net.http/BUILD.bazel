@@ -16,6 +16,7 @@ fidl_library(
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/fidl/fuchsia.mem",
+        "//sdk/fidl/fuchsia.net.resources",
         "//sdk/fidl/fuchsia.url",
         "//zircon/vdso/zx",
     ],

@@ -329,6 +329,18 @@ def _is_target_in(label: str, target_set: Set[str]) -> bool:
     return build_utils.canonicalize_label(label) in target_set
 
 
+def _parse_label_path_entries(
+    execroot: Path, entries: Sequence[str]
+) -> dict[str, Path]:
+    """Parse `"<label>,<relpath>"` aspect output entries into `{canonical_label: Path}`."""
+    result: dict[str, Path] = {}
+    for entry in entries:
+        label, comma, path_str = entry.partition(",")
+        if comma:
+            result[build_utils.canonicalize_label(label)] = execroot / path_str
+    return result
+
+
 def _index_aspect_json_manifests(
     execroot: Path,
     manifest_relpaths: Sequence[str],
@@ -544,6 +556,16 @@ class BazelActionRunner(object):
             "--aspects=//build/bazel/aspects:source_files.bzl%generate_source_files_manifest",
         ]
 
+        if command == "build" and any(
+            pkg.copy_licenses for pkg in outputs.packages
+        ):
+            cmd_args += [
+                # Generate SPDX license documents and collection manifests for
+                # FuchsiaPackageInfo targets whose package_outputs request them.
+                "--output_groups=+fuchsia_package_licenses_spdx,+fuchsia_package_licenses_collection",
+                "--aspects=//build/bazel/aspects:package_licenses_spdx.bzl%generate_package_licenses_spdx",
+            ]
+
         # Add --sandbox_debug if enabled in the build environment.
         if self.global_args.sandbox_debug:
             cmd_args += ["--sandbox_debug"]
@@ -659,6 +681,7 @@ class BazelActionRunner(object):
                 invocation_error = e
 
             # Parse genquery output files
+            time_profile.start("filter_aspect_manifests")
             genquery_output_map = {}
             for entry in aspect_manifest_outputs.genquery_output_files:
                 # Expected entry format <label>,<file_path>, e.g.
@@ -693,6 +716,14 @@ class BazelActionRunner(object):
             ]
             source_files_manifest_paths = list(
                 aspect_manifest_outputs.source_files_manifest_paths
+            )
+            package_licenses_spdx_map = _parse_label_path_entries(
+                self.paths.execroot,
+                aspect_manifest_outputs.package_licenses_spdx_paths,
+            )
+            package_licenses_collection_map = _parse_label_path_entries(
+                self.paths.execroot,
+                aspect_manifest_outputs.package_licenses_collection_paths,
             )
 
             rust_manifests_by_target: dict[str, list[str]] = {}
@@ -852,13 +883,50 @@ class BazelActionRunner(object):
             package_archive_files = self.query_for_package_archives(
                 configured_args, outputs.packages
             )
+
+            def _resolve_package_license_files(
+                pkg: bazel_action_utils.PackageOutput,
+            ) -> list[bazel_action_utils.FileOutput] | None:
+                if not pkg.copy_licenses:
+                    return []
+                canonical_label = build_utils.canonicalize_label(
+                    pkg.package_label
+                )
+                license_files: list[bazel_action_utils.FileOutput] = []
+                for filename, outputs_map in (
+                    (
+                        bazel_action_utils.PACKAGE_LICENSES_SPDX_FILENAME,
+                        package_licenses_spdx_map,
+                    ),
+                    (
+                        bazel_action_utils.PACKAGE_LICENSES_COLLECTION_FILENAME,
+                        package_licenses_collection_map,
+                    ),
+                ):
+                    bazel_path = outputs_map.get(canonical_label)
+                    if bazel_path is None or not bazel_path.is_file():
+                        return None
+                    license_files.append(
+                        bazel_action_utils.FileOutput(
+                            bazel_path=str(bazel_path),
+                            ninja_path=os.path.join(
+                                pkg.package_out_dir, filename
+                            ),
+                        )
+                    )
+                return license_files
+
             if invocation_error is not None:
                 valid_packages: list[bazel_action_utils.PackageOutput] = []
                 valid_archive_files: list[bazel_action_utils.FileOutput] = []
                 for pkg, archive_fo in zip(
                     outputs.packages, package_archive_files
                 ):
-                    if (self.paths.workspace / archive_fo.bazel_path).is_file():
+                    if (
+                        self.paths.workspace / archive_fo.bazel_path
+                    ).is_file() and _resolve_package_license_files(
+                        pkg
+                    ) is not None:
                         valid_packages.append(pkg)
                         valid_archive_files.append(archive_fo)
                     else:
@@ -902,7 +970,18 @@ class BazelActionRunner(object):
                     else:
                         outputs.packages = valid_packages
                 package_archive_files = valid_archive_files
+
+            package_license_files: list[bazel_action_utils.FileOutput] = []
+            for pkg in outputs.packages:
+                pkg_license_fos = _resolve_package_license_files(pkg)
+                if pkg_license_fos is None:
+                    raise BazelActionScriptError(
+                        f"Missing package licenses output for {pkg.package_label} "
+                        f"(package_out_dir={pkg.package_out_dir})"
+                    )
+                package_license_files.extend(pkg_license_fos)
             outputs.files.extend(package_archive_files)
+            outputs.files.extend(package_license_files)
 
         # Now copy all the outputs.  This is a separate function to help break up the run()
         # functionality for better clarity.
@@ -1226,7 +1305,9 @@ class BazelActionRunner(object):
             ]
         )
 
-        time_profile.start("map_source_paths")
+        time_profile.start(
+            f"map_source_paths.read_manifests (n={len(source_files_manifest_paths)})"
+        )
         source_mapper = bazel_source_path_mapper.BazelSourcePathMapper(
             self.paths
         )
@@ -1250,6 +1331,10 @@ class BazelActionRunner(object):
                 if label.startswith("//buildfiles_genquery"):
                     continue
                 input_file_paths[label] = set(sources)
+
+        time_profile.start(
+            f"map_source_paths.resolve_paths (targets={len(input_file_paths)})"
+        )
 
         # The prefix to prepend to all source paths to make them relative to the ninja outdir
         # as expected for the Ninja depfile.
@@ -1538,9 +1623,13 @@ def extract_completed_targets(
 ) -> tuple[set[str], set[str]]:
     """Extract successful and failed target labels from a BEP event stream.
 
-    Aspect completions (events where tc.aspect != "") and internal buildfiles_genquery
-    targets are ignored to ensure that aspects or analysis-only queries completing on
-    unbuilt targets do not falsely report real build targets as successful.
+    Successful aspect completions (`tc.aspect != ""` and `tc.success`) and
+    internal `buildfiles_genquery` targets are ignored so that aspects or
+    analysis-only queries completing on unbuilt targets do not falsely report
+    real build targets as successful. Failed non-aborted aspect completions
+    (`tc.aspect != ""` and `not tc.success`) are recorded in `failed_targets`
+    so targets whose build succeeded but whose aspect action failed are removed
+    from `successful_targets` and properly attributed as failed.
 
     Returns:
         (successful_targets, failed_targets) as disjoint sets of label strings, including
@@ -1551,13 +1640,17 @@ def extract_completed_targets(
     for tc in stream.targets_completed:
         if tc.aborted:
             continue
-        if tc.aspect or tc.label.startswith(
+        if tc.label.startswith(
             (
                 "//buildfiles_genquery",
                 "@//buildfiles_genquery",
                 "@@//buildfiles_genquery",
             )
         ):
+            continue
+        if tc.aspect:
+            if not tc.success:
+                _add_target_label_variants(failed_targets, tc.label)
             continue
         if tc.success:
             _add_target_label_variants(successful_targets, tc.label)
@@ -2055,7 +2148,7 @@ class _PrebuiltPackageExpander(object):
         if pkg_manifest_path.exists():
             self._extra_input_files.add(pkg_manifest_path)
             self.parser.extra_input_files.add(pkg_manifest_path)
-            with open(pkg_manifest_path, "rt") as pf:
+            with open(pkg_manifest_path) as pf:
                 pkg_manifest = json.load(pf)
             sources_relative = pkg_manifest.get("blob_sources_relative")
             if not sources_relative:
@@ -2153,7 +2246,7 @@ class _PrebuiltPackageExpander(object):
             if not pkg_file.exists() or not pkg_file.is_file():
                 return
             try:
-                with open(pkg_file, "rt") as pf:
+                with open(pkg_file) as pf:
                     pkg_manifest = json.load(pf)
             except Exception:
                 return
@@ -2212,7 +2305,7 @@ class _PrebuiltPackageExpander(object):
             self._extra_input_files.add(prod_config_file)
             self.parser.extra_input_files.add(prod_config_file)
             try:
-                with open(prod_config_file, "rt") as f:
+                with open(prod_config_file) as f:
                     prod_config = json.load(f)
                 pkgs_section = prod_config.get("packages", {})
                 for pkg_list in (
@@ -2248,7 +2341,7 @@ class _PrebuiltPackageExpander(object):
             self._extra_input_files.add(image_assembly_file)
             self.parser.extra_input_files.add(image_assembly_file)
             try:
-                with open(image_assembly_file, "rt") as f:
+                with open(image_assembly_file) as f:
                     image_assembly = json.load(f)
                 for pkg_list in (
                     image_assembly.get("base", []),
@@ -2360,7 +2453,7 @@ def merge_debug_symbol_manifests(
         input_manifest_path = os.path.join(bazel_execroot, manifest_path)
         if not os.path.isfile(input_manifest_path):
             continue
-        with open(input_manifest_path, "rt") as f:
+        with open(input_manifest_path) as f:
             input_manifest = json.load(f)
 
         target_src_debugs: list[str] = []

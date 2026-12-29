@@ -159,6 +159,17 @@ CLOSED_SERVER_TEST(127, TwoWayNoPayloadExtraHandle) {
   ASSERT_OK(event2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::deadline_after(kWaitTimeout), nullptr));
 }
 
+// The server should tear down with DECODE_FAILURE when a request for a method
+// expecting a payload contains only the 16-byte transaction header.
+CLOSED_SERVER_TEST(196, HeaderOnlyWithPayloadExpected) {
+  Bytes request = Header{
+      .txid = kTwoWayTxid,
+      .ordinal = kOrdinal_ClosedTarget_TwoWayStructPayload,
+  };
+  ASSERT_OK(client_end().write(request));
+  ASSERT_SERVER_TEARDOWN(fidl_serversuite::TeardownReason::kDecodeFailure);
+}
+
 // The server should tear down when it receives a two-way request with a struct
 // payload and a zero txid.
 CLOSED_SERVER_TEST(128, TwoWayStructPayloadWithZeroTxid) {

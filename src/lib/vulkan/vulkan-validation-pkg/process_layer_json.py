@@ -14,7 +14,7 @@ parser.add_argument("input_file")
 
 args = parser.parse_args()
 
-input_file = json.load(open(args.input_file, "r"))
+input_file = json.load(open(args.input_file))
 old_path = input_file["layer"]["library_path"]
 # json is in data/vulkan/explicit_layer.d and .so is in lib/.
 input_file["layer"]["library_path"] = os.path.join("../../../lib/", old_path)

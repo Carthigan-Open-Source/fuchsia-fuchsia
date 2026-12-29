@@ -11,19 +11,20 @@ use bitflags::bitflags;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, Ordering};
-use page_bindings as bindings;
 
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 
 pub mod object {
-    use page_bindings as bindings;
-
-    pub const PIN_COUNT_BITS: u32 = bindings::VM_PAGE_OBJECT_PIN_COUNT_BITS;
-    pub const MAX_PIN_COUNT: u32 = bindings::VM_PAGE_OBJECT_MAX_PIN_COUNT;
-    pub const DIRTY_STATE_BITS: u32 = bindings::VM_PAGE_OBJECT_DIRTY_STATE_BITS;
-    pub const MAX_DIRTY_STATES: u32 = bindings::VM_PAGE_OBJECT_MAX_DIRTY_STATES;
-    pub const DIRTY_STATES_MASK: u32 = bindings::VM_PAGE_OBJECT_DIRTY_STATES_MASK;
+    pub const PIN_COUNT_BITS: u32 = 5;
+    pub const MAX_PIN_COUNT: u32 = (1 << PIN_COUNT_BITS) - 1;
+    /// Tracks whether a user-pager-backed page is dirty and needs its contents written back to
+    /// the page source, and when it has been cleaned. The three tracked states are `Clean`,
+    /// `Dirty`, and `AwaitingClean` (plus `Untracked`; see `vm_cow_pages::pager::DirtyState`
+    /// for details).
+    pub const DIRTY_STATE_BITS: u32 = 2;
+    pub const MAX_DIRTY_STATES: u32 = 1 << DIRTY_STATE_BITS;
+    pub const DIRTY_STATES_MASK: u32 = MAX_DIRTY_STATES - 1;
 }
 
 bitflags! {
@@ -104,6 +105,16 @@ impl VmPageObjectFlags {
 
 zr::static_assert!(core::mem::size_of::<VmPageObjectFlags>() == 1);
 zr::static_assert!(core::mem::align_of::<VmPageObjectFlags>() == 1);
+zr::static_assert!(VmPageObjectFlags::PIN_COUNT_SHIFT == 0);
+zr::static_assert!(
+    VmPageObjectFlags::PIN_COUNT_SHIFT + object::PIN_COUNT_BITS
+        <= VmPageObjectFlags::ALWAYS_NEED_SHIFT
+);
+zr::static_assert!(VmPageObjectFlags::ALWAYS_NEED_SHIFT < VmPageObjectFlags::DIRTY_STATE_SHIFT);
+zr::static_assert!(VmPageObjectFlags::DIRTY_STATE_SHIFT + object::DIRTY_STATE_BITS <= u8::BITS);
+zr::static_assert!(
+    VmPageObjectFlags::ALWAYS_NEED.bits() == (1u8 << VmPageObjectFlags::ALWAYS_NEED_SHIFT)
+);
 
 /// Metadata stored in `VmPage` when the page is attached to a VM object.
 #[repr(C, packed)]
@@ -192,10 +203,14 @@ pub struct VmPageAllocState {
 #[derive(Clone, Copy, Debug)]
 pub struct VmPageSlabState {
     pub id: u32,
-    pub free_slot: u32,
-    pub peak_allocated: u32,
-    pub allocated: u32,
     pub profile_cookie: u32,
+    /// Packed atomic remote freelist and slab lifecycle state for `PerCpuPageSlabAllocator`.
+    /// Positioned at offset +8 inside `state_union` (overall `VmPage` offset 32) so it is 8-byte
+    /// aligned for `AtomicU64` access.
+    pub remote_state: u64,
+    pub free_slot: u16,
+    pub peak_allocated: u16,
+    pub allocated: u16,
 }
 
 /// Union of all possible state-dependent metadata in `VmPage`.
@@ -245,7 +260,7 @@ impl Default for VmPageUnion {
 ///   are statically allocated at boot time as contiguous arrays of bookkeeping
 ///   memory inside PMM arenas. They remain permanently resident in memory and
 ///   are referenced by physical addresses, arenas, page queues, and raw pointers
-///   across both C++ and Rust. Consequently, having conceptual ownership of a
+///   across the kernel. Consequently, having conceptual ownership of a
 ///   page and the physical allocation it represents does **not** grant full,
 ///   exclusive Rust ownership (`VmPage` value ownership or `&mut VmPage`) over
 ///   the `VmPage` data structure. Multiple subsystems or threads may concurrently
@@ -283,8 +298,11 @@ pub struct VmPage {
     /// granting exclusive Rust ownership of the `VmPage` struct.
     pub state_union: UnsafeCell<VmPageUnion>,
 
-    /// logically private; use |state()| and |set_state()|
-    pub state_priv: AtomicU8,
+    /// Logically private; use `state()` and `set_state()`.
+    ///
+    /// Safety invariant: always stores a valid `VmPageState` discriminant
+    /// (`< VmPageState::COUNT as u8`); zero-initialization corresponds to `VmPageState::FREE` (0).
+    state_priv: AtomicU8,
 
     /// logically private, use loaned getters and setters below.
     /// The loaned state is packed into a single byte here to reduce memory usage, but due to the
@@ -293,16 +311,30 @@ pub struct VmPage {
     pub loaned_state_priv: AtomicU8,
 }
 
-// Compile-time layout assertions matching C++ vm_page_t via bindgen. Also assert that the page
-// structure isn't growing uncontrollably, and that its size and alignment are kept in sync with
-// the arena selection algorithm.
-zr::static_assert!(core::mem::size_of::<VmPage>() == core::mem::size_of::<bindings::vm_page_t>());
-zr::static_assert!(core::mem::align_of::<VmPage>() == core::mem::align_of::<bindings::vm_page_t>());
+// Keep `VmPage` as `#[repr(C)]` with `#[repr(C, packed)]` union variants so `state_union`
+// starts at an 8-byte-aligned offset (24) while omitting tail padding on the 22-byte union,
+// allowing `state_priv` and `loaned_state_priv` to fit in the trailing bytes within 48 bytes.
+// Assert exact offsets, size, and alignment to prevent uncontrolled growth and stay in sync
+// with the arena selection algorithm.
 zr::static_assert!(core::mem::size_of::<VmPage>() == arena::BOOKKEEPING_BYTES_PER_PAGE as usize);
 zr::static_assert!(core::mem::align_of::<VmPage>() == arena::BOOKKEEPING_ALIGNMENT as usize);
 zr::static_assert!(core::mem::offset_of!(VmPage, queue_node) == 0);
 zr::static_assert!(core::mem::offset_of!(VmPage, paddr_priv) == 16);
 zr::static_assert!(core::mem::offset_of!(VmPage, state_union) == 24);
+zr::static_assert!(
+    core::mem::align_of::<VmPage>()
+        .is_multiple_of(core::mem::align_of::<core::sync::atomic::AtomicU64>())
+);
+zr::static_assert!(
+    core::mem::offset_of!(VmPage, state_union)
+        + core::mem::offset_of!(VmPageSlabState, remote_state)
+        == 32
+);
+zr::static_assert!(
+    (core::mem::offset_of!(VmPage, state_union)
+        + core::mem::offset_of!(VmPageSlabState, remote_state))
+    .is_multiple_of(core::mem::align_of::<core::sync::atomic::AtomicU64>())
+);
 zr::static_assert!(core::mem::offset_of!(VmPage, state_priv) == 46);
 zr::static_assert!(core::mem::offset_of!(VmPage, loaned_state_priv) == 47);
 
@@ -315,7 +347,7 @@ impl VmPage {
     /// must be assumed to be racy.
     #[inline]
     pub fn is_free(&self) -> bool {
-        self.state() == VmPageState(bindings::vm_page_state::FREE)
+        self.state() == VmPageState::FREE
     }
 
     /// Returns whether this page is in the FREE_LOANED state. Similar to the FREE state the page is
@@ -323,7 +355,7 @@ impl VmPage {
     /// page is part of the general purpose free list, versus the more narrowly usable set of loaned pages.
     #[inline]
     pub fn is_free_loaned(&self) -> bool {
-        self.state() == VmPageState(bindings::vm_page_state::FREE_LOANED)
+        self.state() == VmPageState::FREE_LOANED
     }
 
     /// If true, this page is "loaned" in the sense of being loaned from a contiguous VMO (via
@@ -396,7 +428,7 @@ impl VmPage {
             self.paddr().0,
             super::page_state::page_state_to_string(page_state)
         );
-        if page_state == VmPageState(bindings::vm_page_state::OBJECT) {
+        if page_state == VmPageState::OBJECT {
             // SAFETY: `object` is the active union variant and the caller guarantees that reading
             // these subfields does not race with concurrent writes.
             let (pin_count, share_count) =
@@ -417,12 +449,9 @@ impl VmPage {
     /// Return the current VmPageState of this page.
     #[inline]
     pub fn state(&self) -> VmPageState {
-        // SAFETY: state_priv is only set to valid vm_page_state values.
-        VmPageState(unsafe {
-            core::mem::transmute::<u8, page_bindings::vm_page_state>(
-                self.state_priv.load(Ordering::Relaxed),
-            )
-        })
+        // SAFETY: By `state_priv`'s safety invariant, it only ever holds a valid `VmPageState`
+        // discriminant (`< VmPageState::COUNT as u8`).
+        unsafe { VmPageState::from_raw_unchecked(self.state_priv.load(Ordering::Relaxed)) }
     }
 
     /// Sets the `VmPageState` of this page. Although the implementation of this method is just
@@ -504,7 +533,7 @@ impl VmPage {
         }
         self.state_priv.store(new_state.as_raw(), Ordering::Relaxed);
 
-        // See comment at `percpu::vm_page_counts`.
+        // See comment at `PerCpu::vm_page_counts`.
         counts.by_state[old_state.index()].fetch_sub(1);
         counts.by_state[new_state.index()].fetch_add(1);
     }
@@ -847,7 +876,7 @@ impl Default for VmPage {
             queue_node: UnsafeCell::new(fbl::DoublyLinkedListNode::new()),
             paddr_priv: 0,
             state_union: UnsafeCell::new(VmPageUnion::default()),
-            state_priv: AtomicU8::new(bindings::vm_page_state::FREE as u8),
+            state_priv: AtomicU8::new(VmPageState::FREE.as_raw()),
             loaned_state_priv: AtomicU8::new(0),
         }
     }
@@ -917,36 +946,6 @@ impl VmPagePtr {
     #[inline]
     pub fn as_raw(self) -> *mut VmPage {
         self.0.as_ptr()
-    }
-
-    /// Temporary helper for interacting with FFI methods that, due to how the bindings are auto
-    /// generated, expect a *vm_page_t and not a *VmPage.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must be either null or a valid pointer to a kernel page.
-    #[inline]
-    pub unsafe fn from_ffi(ptr: *mut bindings::vm_page_t) -> Option<Self> {
-        // SAFETY: ptr is either null or a valid pointer to a kernel page.
-        unsafe { Self::from_raw(ptr.cast()) }
-    }
-
-    /// Temporary helper for interacting with FFI methods that guarantee a non-null `*mut vm_page_t`.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must be non-null and a valid pointer to a kernel page.
-    #[inline]
-    pub unsafe fn from_ffi_unchecked(ptr: *mut bindings::vm_page_t) -> Self {
-        // SAFETY: Caller guarantees `ptr` is non-null and a valid pointer to a kernel page.
-        unsafe { Self::from_raw_unchecked(ptr.cast()) }
-    }
-
-    /// Temporary helper for interacting with FFI methods that, due to how the bindings are auto
-    /// generated, expect a *vm_page_t and not a *VmPage.
-    #[inline]
-    pub fn as_ffi(self) -> *mut bindings::vm_page_t {
-        self.0.as_ptr().cast()
     }
 
     /// Return a reference to the underlying `VmPage`
@@ -1412,7 +1411,7 @@ impl VmPageStateBatch {
         debug_assert!(count != 0 && old_state != new_state);
         assert!(old_state.index() < VmPageState::COUNT);
         assert!(new_state.index() < VmPageState::COUNT);
-        // See comment at `percpu::vm_page_counts`.
+        // See comment at `PerCpu::vm_page_counts`.
         counts.by_state[old_state.index()].fetch_sub(count);
         counts.by_state[new_state.index()].fetch_add(count);
     }
@@ -1433,7 +1432,7 @@ pub fn get_count(state: VmPageState) -> u64 {
     PerCpu::for_each_preempt_disable(|_cpu, p| {
         // Because `get_count` could be called concurrently with `set_state` we're not guaranteed to
         // get a consistent snapshot of the page counts. It's OK if the values are a little off. See
-        // comment at the definition of `vm_page_state`.
+        // comment at `PerCpu::vm_page_counts`.
         result += p.vm_page_counts.by_state[state.index()].load();
     });
     if result >= 0 { result as u64 } else { 0 }

@@ -4,9 +4,26 @@
 
 """Tests for FIDL Rust bindings."""
 
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
+
+# Regression test: a library `foo` depending on `foo.common` must not hit
+# rustc E0464 when its internal common crate shares the `fidl_foo_common` name.
+fidl_library(
+    name = "test.rust.collision.common",
+    testonly = True,
+    srcs = ["collision_common.test.fidl"],
+    excluded_checks = ["disallowed-library-name-component"],
+)
+
+fidl_library(
+    name = "test.rust.collision",
+    testonly = True,
+    srcs = ["collision.test.fidl"],
+    deps = [":test.rust.collision.common"],
+)
 
 rustc_binary(
     name = "test_executable_using_fidl_rust",
@@ -26,6 +43,10 @@ rustc_binary(
         # `*_rust` and `_rust_next_convert` bindings are only supported on
         # Fuchsia (across all API levels, not on host).
         "@platforms//os:fuchsia": [
+            ":test.rust.collision.common_rust",
+            ":test.rust.collision_rust",
+            ":test.rust.collision_rust_next",
+            ":test.rust.collision_rust_next_convert",
             "//examples/fidl/fuchsia.examples:fuchsia.examples_rust",
             "//examples/fidl/fuchsia.examples:fuchsia.examples_rust_next",
             "//examples/fidl/fuchsia.examples:fuchsia.examples_rust_next_convert",

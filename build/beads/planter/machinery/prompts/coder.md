@@ -25,19 +25,18 @@ invariants; this prompt covers workflow, GN-to-Bazel semantics, and report outpu
    expressions). Do NOT read upstream `BUILD.bazel`/`.bzl` files one-by-one up front. When `<dir>`
    already has `## BAZEL2GN SENTINEL` at `$PLANTER_CHANGE_BASE`, migrate all unblocked convertible
    targets flagged by `duplicate_target_above_sentinel` even if blocked/GN-only targets remain above
-   the sentinel. Otherwise never partially migrate `<dir>`: if out-of-scope upstream deps, GN-only
-   templates (e.g. `kernel_rust_mod`), or unsupported host/E2E test `environments`/`package_deps`
-   block ANY non-dead target/test (`target_blocked_by_unmigrated_deps`),
-   if `find_rdeps` shows zero callers across `fuchsia.git` and `vendor/*` (and no parent `BUILD.gn`,
-   `sdk_*`, or subpackage references) for a disconnected zero-rdep package/subpackage (whether dead
-   GN code or relying on a missing GN dependency edge from an undeclared C/C++ `#include` caller), or
-   if an unwired GN target already fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources
-   or weaken `edition`/lints to mask bitrot), stop early (or leave that disconnected subpackage
-   unmigrated per `scoping_changelists.md` Section 3.E instead of creating a dead or orphaned private
-   `BUILD.bazel`), revert any partial edits, leave `<dir>` unmigrated (`modified_files: []`,
-   `disputed_findings: []` even on `empty_migration_diff` retries, `test_footers: ["fx lint"]`),
-   and list the blockers in `summary` (noting any missing GN dependency edge so a precursor CL can
-   wire the GN dep first). Co-migrate an unblocked direct
+   the sentinel. Otherwise never partially migrate `<dir>`: if `migration_sanity` reports
+   `target_blocked_by_unmigrated_deps` (unmigrated external deps, GN-only templates like
+   `kernel_rust_mod`, unsupported test attrs, or a disconnected zero-rdep package lacking
+   parent `BUILD.gn`, `sdk_*`, `fuzzer_packages.gni`, or subpackage refs), or an unwired GN
+   target fails to compile at `$PLANTER_CHANGE_BASE` (never edit sources or weaken lints), stop
+   early (or skip a disconnected subpackage per `scoping_changelists.md` Section 3.E), revert
+   partial edits, leave `<dir>` unmigrated (`modified_files: []`, `disputed_findings: []` even
+   on `empty_migration_diff` retries, `test_footers: ["fx lint"]`), and list blockers in `summary`.
+   A `fuchsia_fuzzer_package` in `//build/fuzzing/fuzzer_packages.gni` (including
+   `excluded_fuzzer_packages`) is not dead code: migrate fuzzers, components, and package via
+   `//build/bazel/rules/fuzzing:*` and `fx bazel2gn` (private visibility) even when `find_rdeps`
+   reports zero GN `deps` callers. Co-migrate an unblocked direct
    child `<dir>/<child>` that `<dir>/BUILD.gn` depends on even if task notes split `<dir>/<child>`
    into a follow-up task (`<dir>` cannot build in Bazel without it).
 2. **Probe writability & edit `BUILD.bazel`/`BUILD.gn` immediately**: Before any write, if
@@ -84,16 +83,17 @@ other `//build/**` (e.g. `//build/config/**`, `//build/bazel/BUILD.gn`,
 `.bzl`/`.gni` macro/rule change, abort, revert all edits (`modified_files: []`), and set
 `"macro_change_needed": true` and
 `"macro_handoff_markdown": "# Macro/Rule Modification Handoff\n..."` in `CoderReport`. Never edit
-`.rs`/`.cc`/`.h` sources except narrow
-`build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`, `clippy_warn_all` test lints,
-unused FIDL `test_base.h` include removals, or `#[cfg(test)]`/test-file `host_test_data` `runtime_dir` path
-updates, explained in commit body); otherwise fix `BUILD.bazel` attrs. Omit unbuilt template
+`.rs`/`.cc`/`.h` sources except `build_only_scope` allowances (`LINT.IfChange`/`LINT.ThenChange`,
+`clippy_warn_all` test lints, unused FIDL `test_base.h` removals,
+`zircon/system/public/zircon/...` or registered-repo `#include` normalization, or test
+`host_test_data` `runtime_dir` paths; explain in commit body); else fix `BUILD.bazel` attrs. Omit unbuilt template
 tests that fail to compile (`# TODO(https://fxbug.dev/<id>)` + commit note; verify the bug is open
 and matches the subsystem, never citing WLAN bug `543568916` outside `//src/connectivity/wlan/**`;
 use `570694755` for general Bazel migration tech debt) and leave dead code unmigrated (note in
 `summary`). Carry target comments into `BUILD.bazel`, dropping or rewriting ones about GN-only
 mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-sync comments with
-`LINT.IfChange`. Never evade a check by rewriting the flagged string (e.g. `"%s/..." % "prebuilt"`).
+`LINT.IfChange`. Never evade a shac or check finding by rewriting the flagged string (e.g.
+`"%s/..." % "prebuilt"`).
 
 ## Target & Language Recipes
 
@@ -103,12 +103,14 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   (`:fx_cc_<kind>_library_zx.bzl` for non-IDK `zx_library`); never use raw `@rules_cc` rules or
   removed `//build/bazel/rules:zx_library.bzl`.
 - Set `alwayslink = True` on `fx_cc_library` iff GN had `source_set()` (including dual-built
-  header-only `source_set()` synced below `## BAZEL2GN SENTINEL` so `bazel2gn` preserves
-  `source_set()`; omit for `static_library()` and Case 1 header-only targets), and
-  `gn_output_name = "<out>"` on `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name`
-  and `BUILD.gn` keeps it (omit in Case 1, where `fx_packaged_binary(binary_name)` names it).
-  `fx_cc_binary` links fdio by default: add `//sdk/lib/fdio` only if its sources include fdio
-  headers.
+  header-only `source_set()` synced below `## BAZEL2GN SENTINEL`; omit for
+  `static_library()` and Case 1 header-only targets), and `gn_output_name = "<out>"` on
+  `fx_cc_binary`/`fx_cc_test_binary` when GN `output_name != name` and `BUILD.gn` keeps it (omit in
+  Case 1, where `fx_packaged_binary(binary_name)` names it). `fx_cc_{binary,test_binary}` and GN
+  `cc_test_executable` apply `//build/config/fuchsia:fdio_config` on Fuchsia by default: add
+  `//sdk/lib/fdio` only if sources include fdio headers, and preserve GN `configs -= fdio_config` via
+  `disable_build_flags = select({"@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+  "//conditions:default": []})` (or unbranched if Fuchsia-only).
 - Declare each header in one target: never add to `srcs` a header that a dep already exports in
   `hdrs`.
 - **GN `shared_library` is never `fx_cc_binary(linkshared = True)`** (it drops `CcInfo` headers):
@@ -137,11 +139,11 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   Guarded `if (is_host)`/`assert(is_host)` targets (including `{go,py}_binary_host_tool`, not
   `ffx_plugin`/`ffx_tool`/`idk_ffx_tool`/`{rustc,cc}_binary_host_tool`) set
   `target_compatible_with = HOST_OS_CONSTRAINTS` (`//build/bazel/platforms:constraints.bzl`).
-  Never add `@rules_cc//cc/compiler:gcc`.
-- **`copts` & `public_configs`**: Keep local `config(...)` above the sentinel, list flags in `copts`,
-  and annotate `],  # @bazel2gn:raw_overwrite:[ "//build/config:optimize_speed", ... ]`.
-  `public_configs` on `fx_cc_*` is `bazel2gn`-only; document any needed `build_flags()`
-  in `summary` (always set `testonly = True` on `build_flags` targets mirroring a test-specific GN config).
+- **`copts` & `public_configs`**: Mirror kept local flag `config("<n>")` with a documented
+  `# @bazel2gn:skip` `build_flags(name = "<n>")` (`@fuchsia_rules_common//build_flags:build_flags.bzl`)
+  and paired `LINT.IfChange(<n>)`/`LINT.ThenChange(...)`, then pass `build_flags = [":<n>"]` instead
+  of `copts` + `raw_attribute:configs +=` (`testonly = True` if test-only). `public_configs` on
+  `fx_cc_*` is `bazel2gn`-only.
 
 ### 2. Rust (`rustc_*`), Go (`go_*`), Python (`py_*`), FIDL & `.gni` Build Args
 - **Rust**: Load `rustc_{library,binary,staticlib,proc_macro,test}` from
@@ -251,6 +253,8 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - **Compiled manifests (`cm()`)**: Migrate GN `cm("<name>")` to `fx_compiled_manifest(...)` from
   `//build/bazel/rules/components:fx_component.bzl` (use `fx_component_manifest` for packaged
   `fx_component`s; update `//tools/cmc/build/restricted_features` for `restricted_features`).
+- **`action()`**: Use `genrule()` (`raw_attribute` `script`/`args`, skipped `cmd`); keep
+  `action_foreach()` above sentinel with per-input `genrule()`s (`LINT.IfChange`).
 
 ### 5. Fuchsia Packages (`fx_package`), Drivers, `ffx_plugin` & `ffx_tool`
 - Rules: `fx_package`, `fx_packaged_binary`, `resource`, `resource_group`, `resource_tree`,
@@ -325,17 +329,15 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   its packaged targets/bridge, and in-scope `testonly` deps (keep `bazel_inputs` only if
   out-of-scope `testonly` deps block it and no reviewer asked to drop `testonly`). Omit
   `## BAZEL2GN SENTINEL` when only GN-only targets remain.
-- **Package cutover (two phases)**: Deleting a GN `fuchsia_package` (or `fuchsia_driver_package`,
-  `fuchsia_test_package`, `fuchsia_package_with_single_component`, `fuchsia_unittest_package`) and
-  adding a Bazel package
-  with the same package name, replacing such a GN package with a `bazel_fuchsia_package` bridge
-  of the same label, unrolling a GN `template()` that defines packages into Bazel packages, or
-  replacing a `//bundles/assembly/bazel_inputs/...` label in `//bundles/assembly/BUILD.bazel`, is
-  a cutover; `cutover_consistency` compares the two packages (give the Bazel package the GN
-  package's target name when several GN packages share a `package_name`). Create the Bazel
-  package and cut over in this same change, but never mix in unrelated edits: only the package
-  and its close deps (its components, binaries used only by it, their manifests;
-  `cutover_scope` flags the rest).
+- **Package cutover (two phases)**: Deleting a GN `fuchsia_package` / `fuchsia_driver_package` /
+  `fuchsia_package_with_single_component` / `fuchsia_test_package` / `fuchsia_unittest_package`
+  for a same-named Bazel package, bridging a non-test GN package with `bazel_fuchsia_package`,
+  unrolling a package `template()`, or replacing a `//bundles/assembly/bazel_inputs/...` label is
+  a cutover (`cutover_consistency` compares both; match the GN target name when several share a
+  `package_name`). Keep the change scoped to the package and its close deps (`cutover_scope`).
+  Dual-built packages--including bazel2gn `<name>-gn` mirrors and hand-written Case 2 `<name>-gn`
+  test packages kept above the sentinel--are NOT cut over; never bridge a GN test package with
+  `bazel_fuchsia_package` (it strips `test_spec` metadata).
   1. **Phase 1 (parallel)**: add the Bazel package next to the GN one, or next to the sources it
      packages when the GN package is in `//bundles/assembly/bazel_inputs/BUILD.gn` (same
      `package_name`, not in assembly, no `bazel_fuchsia_package` bridge, every original GN package
@@ -349,10 +351,9 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
      in the change stay dual-built. Planter runs
      `cutover_consistency`, records both packages, and resumes you for phase 2 with the
      `cutover_diff_*` findings.
-  2. **Phase 2 (final)**: delete the GN package (or the deferred package-defining `template()` and
-     its invocations), point `//bundles/assembly/BUILD.bazel` at
-     `//<dir>:<pkg>`, remove the `bazel_inputs` bridge, and add a
-     `//build/bazel/bazel_fuchsia_package.gni` bridge only if GN still consumes the package. Do
+  2. **Phase 2 (final)**: delete the GN package (or deferred package `template()` and calls),
+     point `//bundles/assembly/BUILD.bazel` at `//<dir>:<pkg>`, remove `bazel_inputs`, and add a
+     `bazel_fuchsia_package` bridge only for non-test GN consumers. Do
      not change the Bazel package's inputs unless you are fixing a reported difference (the
      final run compares the Bazel package with the recorded GN package again and reports every
      difference it finds; new phase-2 differences get a `cutover_diff_guard` for the uploader). Report
@@ -369,9 +370,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
      - `unexplained`: you cannot account for it, e.g. a capability `use` present only in the GN
        `.cm` for no reason you can find. Known but unfixed causes are `expected` (with the reason
        or bug) when benign, or should be fixed; do not use `unexplained` for them.
-     Packages that stay dual-built (a bazel2gn `<name>-gn` mirror, or a migrated test package
-     that the assembly does not use) are not cut over and get no dispositions. The reviewer sees
-     each `cutover_diff_*` item as an inline comment on its `BUILD.bazel` target.
+     Dual-built packages get no dispositions; each `cutover_diff_*` posts on `BUILD.bazel`.
 - **`ffx_plugin`, `ffx_tool` & `idk_ffx_tool`**: Map GN `ffx_plugin` to `ffx_plugin`
   (`//src/developer/ffx/build:ffx_plugin.bzl`, `sources` -> `srcs`, `args_sources` -> `args_srcs`,
   synced via `fx bazel2gn`; never decompose `ffx_plugin` into `rustc_library` targets, and in
@@ -387,7 +386,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `host_test_data("<name>_test_data")`), let the `//src/developer/ffx` `bazel_test_suite()`
   patterns pick up host tests, and when deleting `group("tests")` remove
   `<dir>:tests($host_toolchain)` from `//src/developer/ffx/BUILD.gn`
-  as well as adding `<dir>` to `_bazel_tested_tools` in `//src/developer/ffx/tools/BUILD.gn`. When
+  and `<dir>:tests` from `group("tests")` in `//src/developer/ffx/tools/BUILD.gn`. When
   adding `//<dir>` to `*_visibility` in `third_party/rust_crates/BUILD.bazel`, remove `//<dir>:*`
   from `third_party/rust_crates/visibility.gni` if no GN target in `<dir>/BUILD.gn` still uses that
   crate. Always format modified Starlark/GN files (`fx format-code --include-untracked`; if that
@@ -418,6 +417,17 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `fx_test_component` + `fx_package(test_components = [...])` + `fx_test` (`max_log_severity` /
   `min_log_severity` from `log_settings.max_severity` / `log_settings.min_severity`, `parallel`
   from `test_specs.parallel`).
+- **DriverTestRealm and test-fshost packages**: For a test `fx_package` that runs DriverTestRealm,
+  load `DRIVER_TEST_REALM_COMPONENTS` and `DRIVER_TEST_REALM_RESOURCES` from
+  `//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl` and write
+  `components = [<own components>] + DRIVER_TEST_REALM_COMPONENTS` and
+  `resources = DRIVER_TEST_REALM_RESOURCES`; with the Rust driver manager, list
+  `//sdk/lib/driver_test_realm:driver_manager_test_rust` in `<own components>` (nothing checks it)
+  and use `DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER`. Likewise use `TEST_FSHOST_COMPONENTS` from
+  `//src/storage/fshost/testing:defs.bzl` for test-fshost. Never spell out their labels. `bazel2gn`
+  maps these constants to GN groups, so never `# @bazel2gn:skip` the package for them or define GN
+  `<CONSTANT> = []` stubs above the sentinel. `fx_package` analysis fails when a component that
+  DriverTestRealm requires is missing.
 - **Host tests**: Use `host_rustc_test` (including `ffx_plugin` unit tests via `crate = ":<name>"`
   or `":<name>_args"`), `wrap_host_rust_test`, `host_cc_test` (host-only C++), `host_py_test`,
   or `host_go_test`; map GN `args` to `test_args`. Stage `host_test_data` with
@@ -428,24 +438,47 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
   `host_cc_test` and `host_test`), export as in **Exporting to CQ**, drop unused GN
   `host_test_data`, and update `#[cfg(test)]`/test-file `../../<dir>/...` or `current_exe()` paths
   to one `<dest_dir>/...` path (no `.exists()` fallback).
+- **BootFS tests**: Migrate GN `bootfs_test("<name>")` to `fx_bootfs_test(name = "<name>", binary =
+  ":<bin>", test_name = "<gn_name>")` (`//build/bazel/rules/testing:fx_bootfs_test.bzl`; omit
+  `test_name` when equal to `name`), and migrate its C++ test binary to `fx_cc_test_binary`.
+  `fx_bootfs_test` is `noGNEquivalent` in `bazel2gn`: keep GN `bootfs_test()` above the sentinel
+  (and `distribution_entries` metadata on the binary) while GN callers remain, and ensure any
+  matching area `bazel_test_suite` excludes bringup-only `fx_bootfs_test` targets via
+  `test_kinds = [ "device", "host" ]` (like `//src/bringup:bazel_tests`) or `exclude_tests` when
+  the suite includes `"bootfs"`.
 - **Exporting to CQ**: Keep leaf `*_test` targets package-private (omit `visibility`) and don't add
   package or area `test_suite()` targets for them. GN `bazel_test_suite(tests = [...])` targets find
-  tests through recursive patterns (`"//<area>/..."`) and labels, so a package under an existing
-  area pattern needs no wiring; `fx gen` picks up new tests automatically. If an area
-  `bazel_test_suite()` exists but its patterns don't cover `<dir>`, add a `"//<dir>/..."` pattern or
-  the test label to its `tests`. If no area suite exists, don't create one (see below). Add matched
-  tests that shouldn't run to that suite's `exclude_tests`: GN/Bazel twins that only GN should run
-  for now, and tests a check reports as external-repo blocked (`external_repo_*_bazel_test_export`,
-  `unbuildable_external_dep_device_test`, or a `gn_build` failure in `third_party/` repos). For the
-  latter, still migrate the Bazel test and keep the package dual-built with it synced below the
-  sentinel; such a repository does not block migrating the directory. Delete `BUILD.gn` if no GN
-  consumers remain (Case 1). Never declare a per-package `bazel_test_suite("bazel_tests")` in an
-  individual package's `BUILD.gn`. If no area suite exists or you can't tell which area should own
-  the tests, don't invent an area boundary: report the unresolved finding in
-  `CoderReport.disputed_findings` (`source`, `category`, `file`, and `reason`) and `summary` asking
-  the human reviewer (suggesting asking a member of //build/bazel/BAZEL_OWNERS if they do not know).
-  Never wrap `bazel_test_suite` or `group("tests")` lists in `LINT.IfChange`: Bazel and GN test
-  lists diverge by design as more packages migrate.
+  tests through recursive patterns (`"//<area>/..."`) and labels, filtered by `test_kinds` (default
+  `["bootfs", "device", "host"]`, which skips `"e2e"`), so a non-E2E package under an existing area
+  pattern needs no wiring; `fx gen` picks up new tests automatically. If an area `bazel_test_suite()`
+  exists without covering `<dir>`, add `"//<dir>/..."` or the test label to its `tests`. If no area
+  suite exists, don't create one (see below).
+  - **E2E tests** (`python_mobly_test`, `emulator_go_test`, and `host_test` with device `environments`
+    and `E2E_TAG` / `"fuchsia:e2e"`): area suites with default `test_kinds` already skip `"e2e"`
+    tests, so **never** add E2E tests to the parent area suite's `exclude_tests` (`fx gen` fails on
+    unused exclusions). Instead, add the test or `"//<dir>/..."` to a `bazel_test_suite()` with
+    `test_kinds = [ "e2e" ]` where the GN E2E tests live (for example `:e2e_tests` or a
+    `product_bundle_test_group()`, never under a `no_e2e` group because `"e2e"` adds a GN dep on
+    `//build/bazel:e2e_test_marker` in `e2e_test_libs`). If external/vendor GN callers still
+    reference `//<dir>:<test>` directly, keep a forwarding `bazel_test_suite("<test>")` with
+    `test_kinds = [ "e2e" ]` in `BUILD.gn`.
+  - **BootFS & split-kind suites**: when an area suite already filters kinds with `test_kinds` (such
+    as `test_kinds = [ "device", "host" ]` on `//src/bringup:bazel_tests`), don't add `fx_bootfs_test`
+    targets to its `exclude_tests`; wire them into the `test_kinds = [ "bootfs" ]` suite (and
+    `//src/bringup/tests/BUILD.bazel`).
+  - **Exclusions (`exclude_tests`)**: Put matched tests that shouldn't run yet in the selecting
+    suite's `exclude_tests`: GN/Bazel twins that only GN should run for now, bringup-only
+    `fx_bootfs_test` targets under a suite whose `test_kinds` still includes `"bootfs"`, variant
+    exclusions (`if (is_asan)`), or external-repo-blocked tests in `third_party/` repos
+    (`external_repo_*_bazel_test_export`, `unbuildable_external_dep_device_test`, or `gn_build`
+    failures; still migrate and keep those synced below the sentinel).
+  - Delete `BUILD.gn` if no GN consumers remain (Case 1). Never declare a per-package
+    `bazel_test_suite("bazel_tests")` in an individual package's `BUILD.gn` when an area suite of
+    that kind covers the area. If no area suite exists or ownership is unclear, don't create one:
+    report it in `CoderReport.disputed_findings` (`source`, `category`, `file`, `reason`) and
+    `summary`, suggesting asking a member of `//build/bazel/BAZEL_OWNERS`. Never wrap
+    `bazel_test_suite` or `group("tests")` lists in `LINT.IfChange`: Bazel and GN test lists
+    diverge by design as more packages migrate.
 - **Dual-build test copies & `# @bazel2gn:skip`**: While a library has GN users, `bazel2gn`
   generates GN test copies below the sentinel (`<package_name>-gn` for test packages), listed in
   `group("tests")` (host copies as `":<name>($host_toolchain)"`). Skip a test rule or attribute
@@ -471,7 +504,7 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
 - Keep CLs `<= 5` dirs and `<= ~500` new lines. Co-migrate only direct child helper/test dirs,
   small same-area library helpers (complete dir; never cross-area, `third_party/`, `ffx_tool`/host
   tools with libraries, or multi-hop closures), a GN cycle, or a sole same-area consumer deleting
-  `BUILD.gn`. On already-migrated deps, update `visibility`/`hdrs` + `fx bazel2gn` (or add
+  `BUILD.gn`. On already-migrated deps, update `visibility`/`hdrs`/`exports_files` + `fx bazel2gn` (or add
   documented `# @bazel2gn:skip` `non_fuchsia_deps = ["//zircon/system/public"]` on
   `idk_cc_source_library_zx` targets missing `<zircon/...>` headers on host,
   https://fxbug.dev/429377203);
@@ -498,25 +531,27 @@ mechanics (toolchains/variants, `basic_source_set`, default configs); pair path-
    upload, so undo any non-`TAG: planter` commit via mixed `git reset HEAD~1` (never
    `--hard`/`git restore`/`git clean`/`git stash`).
 3. Run **one** final `run_checks.sh` (no flags; never run `build/beads/` scripts directly) in
-   `$PLANTER_WORKDIR`; do not edit after. Set `disputed_findings: []` if fixable/un-integrated
-   checks fail, `outside_changes` pending, `--skip-build`/`--only` ran, budget expires, or exit 0
-   (drop passing disputes). Never dispute `INFO`/`Waiver:`, `empty_migration_diff`,
-   `premature_pre_upload_git_commit`, `outside_changes`, `task_prompt`, dropped tests, or
-   `build_failure_*` unless rebased on `origin/main`, re-run, and verified to reproduce. Else
-   list **all** `(source, category, file)`: check contradictions, no area `bazel_test_suite()`
-   owner for new tests, intentional `review_diff/visibility_wildcard` confirmations (when
-   `visibility_audit` passed), or blocking `review_diff` false positives (drop stale ones), with
-   human-facing `reason` (no `$PLANTER_PROJECT_DIR`/vendor subpath: say "downstream vendor
-   targets" + builders/shac rule).
-4. **`test_footers` / `Test:`**: `["fx lint"]` if unmigrated or unwritable; else ALWAYS include a
-   passing `fx bazel test --config=host @//<dir>:<test>` or `fx bazel build --config=host|--config=fuchsia_platform @//<dir>[:<target>]`
-   (omit `:<target>` when `<target>` matches `<dir>`'s leaf name) alongside Task Note `Test:` or
-   `fx test //<dir>:<test>` (only when `fx test --dry` succeeds; never pass unpackaged
-   `fx_cc_test_binary`/`cc_test_executable`/`fx_unittest_component` targets to `fx test`) and
-   `"fx lint"` last.
+   `$PLANTER_WORKDIR`; do not edit after. Set `disputed_findings: []` in **every** per-leaf pass
+   (even when this leaf has no `outside_changes` -- any leaf dispute aborts integration before
+   sibling leaves' `outside_changes` are applied; note verified false positives in `summary` for
+   the integration pass), or if fixable/un-integrated checks fail, `outside_changes` pending,
+   `--skip-build`/`--only` ran, budget expires, or exit 0 (drop passing disputes). Never dispute
+   `INFO`/`Waiver:`, `empty_migration_diff`, `premature_pre_upload_git_commit`, `outside_changes`,
+   `task_prompt`, dropped tests, or `build_failure_*` unless rebased on `origin/main`, re-run, and
+   verified to reproduce. Else list **all** `(source, category, file)`: check contradictions, no
+   area `bazel_test_suite()` owner for new tests, intentional `review_diff/visibility_wildcard`
+   confirmations (when `visibility_audit` passed), or blocking `review_diff` false positives (drop
+   stale ones), with human-facing `reason` (no `$PLANTER_PROJECT_DIR`/vendor subpath: say
+   "downstream vendor targets" + builders/shac rule).
+4. **`test_footers` / `Test:`**: `["fx lint"]` if unmigrated or unwritable; else include a passing
+   `fx bazel test --config=host @//<dir>:<test>` or `fx bazel build --config=host|--config=fuchsia_platform @//<dir>[:<target>]`,
+   only Task Note `Test:` / `fx build` / `fx test` commands that exit 0 on the final tree (drop
+   removed or unconfigured GN targets, e.g. after phase-2 cutover, and `fx test` failing `--dry`),
+   and `"fx lint"` last.
 5. Put changed files vs. `$PLANTER_CHANGE_BASE` (or `HEAD~1..HEAD` for `TAG: planter` `HEAD`, never
    `[]` on amend/rebase) in `modified_files`. ASCII (`<= 65` subj, `<= 72` body; no `NO_IFTTT=...`).
 
-Always output a final JSON block matching CoderReport (`cutover_phase` and `cutover_dispositions`
-only for a package cutover, see **Package cutover (two phases)**):
+Output a final `CoderReport` JSON block (`cutover_*` only for a package cutover, see **Package
+cutover (two phases)**; in a per-leaf pass, always keep `disputed_findings: []` and set
+`outside_changes` in JSON for any out-of-dir edit, never only in `summary`):
 {"summary": "...", "modified_files": ["..."], "migration_case": "case1_full_removal|case2_dual_build", "test_footers": ["..."], "disputed_findings": [], "cutover_phase": "", "cutover_dispositions": [], "macro_change_needed": false, "macro_handoff_markdown": ""}

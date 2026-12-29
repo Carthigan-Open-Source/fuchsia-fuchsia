@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//src/developer/ffx/lib/e2e_emu:ffx_e2e_test.bzl", "ffx_e2e_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+ffx_e2e_test(
+    name = "emu_e2e_host_test",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+        "tsan",
+        "ubsan",
+        "sancov",
+        "lsan",
+        "fuzzer",
+        "gcc",
+    ],
+    rustc_env = {"FFX_PATH": "host-tools/ffx"},
+    deps = [
+        "//src/developer/ffx/lib/executor:lib",
+        "//src/developer/ffx/plugins/emulator/commands/stop/command_output",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)

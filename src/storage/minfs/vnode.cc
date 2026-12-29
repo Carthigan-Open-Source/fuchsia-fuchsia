@@ -338,7 +338,7 @@ zx::result<> VnodeMinfs::RemoveUnlinked() {
   return zx::ok();
 }
 
-zx_status_t VnodeMinfs::CloseNode() {
+zx_status_t VnodeMinfs::OnZeroOpenCount() {
   {
     std::scoped_lock lock(mutex_);
     if (open_count() != 0) {

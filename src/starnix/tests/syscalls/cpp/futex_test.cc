@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -777,32 +778,41 @@ TEST_P(GetRobustListTest, DifferentUserRequiresCapSysPtrace) {
   // Start the tracer process.
   tracer_helper.RunInForkedProcess([&]() {
     test_helper::ForkHelper tracee_helper;
+    // Kill the tracee on early ASSERT_* return so ~ForkHelper() does not hang on pause().
+    tracee_helper.KillChildrenOnDestroy();
 
     int pipe_fds[2];
-    SAFE_SYSCALL(pipe(pipe_fds));
+    ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
     fbl::unique_fd wait_fd(pipe_fds[0]);
     fbl::unique_fd signal_fd(pipe_fds[1]);
 
     // Start the tracee process as a child of the tracer.
     pid_t tracee_pid = tracee_helper.RunInForkedProcess([&]() {
+      // Close the unused read end in the tracee.
+      wait_fd.reset();
       if (!params.same_user) {
-        SAFE_SYSCALL(setresuid(kUser1Uid, kUser1Uid, kUser1Uid));
+        ASSERT_THAT(setresuid(kUser1Uid, kUser1Uid, kUser1Uid), SyscallSucceeds());
       }
 
-      struct robust_list_head head;
-      SAFE_SYSCALL(syscall(SYS_set_robust_list, &head, sizeof(head)));
+      struct robust_list_head head = {};
+      ASSERT_THAT(syscall(SYS_set_robust_list, &head, sizeof(head)), SyscallSucceeds());
 
-      // Signal that the tracee has done initializing.
-      char buf = 'a';
-      SAFE_SYSCALL(write(signal_fd.get(), &buf, sizeof(buf)));
+      // Send the tracee's robust list head address and signal that initialization is complete.
+      uintptr_t expected_head = reinterpret_cast<uintptr_t>(&head);
+      ASSERT_THAT(HANDLE_EINTR(write(signal_fd.get(), &expected_head, sizeof(expected_head))),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(expected_head))));
 
       // Wait until the tracer is done.
       pause();
     });
+    // Close the write end in the tracer so read() gets EOF instead of hanging if an ASSERT_THAT in
+    // the tracee returns early.
+    signal_fd.reset();
 
-    // Wait for the tracee to be ready.
-    char buf;
-    SAFE_SYSCALL(read(wait_fd.get(), &buf, sizeof(buf)));
+    // Wait for the tracee to be ready and receive its robust list head address.
+    uintptr_t expected_head = 0;
+    ASSERT_THAT(HANDLE_EINTR(read(wait_fd.get(), &expected_head, sizeof(expected_head))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(expected_head))));
 
     if (!params.has_cap) {
       test_helper::UnsetCapabilityEffective(CAP_SYS_PTRACE);
@@ -814,9 +824,13 @@ TEST_P(GetRobustListTest, DifferentUserRequiresCapSysPtrace) {
     long ret = syscall(SYS_get_robust_list, tracee_pid, &read_head, &read_len);
 
     EXPECT_THAT(ret, SyscallMatchesResult(params.expected_result));
+    if (params.expected_result.is_ok()) {
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(read_head), expected_head);
+      EXPECT_EQ(read_len, sizeof(struct robust_list_head));
+    }
 
     // Teardown the tracee.
-    SAFE_SYSCALL(kill(tracee_pid, SIGKILL));
+    ASSERT_THAT(kill(tracee_pid, SIGKILL), SyscallSucceeds());
     tracee_helper.ExpectSignal(SIGKILL);
 
     EXPECT_TRUE(tracee_helper.WaitForChildren());
@@ -1586,5 +1600,96 @@ INSTANTIATE_TEST_SUITE_P(
         GetRobustListTestCase{.same_user = false, .has_cap = true, .expected_result = fit::ok()},
         GetRobustListTestCase{
             .same_user = false, .has_cap = false, .expected_result = fit::error(EPERM)}));
+
+// `prctl(PR_SET_TIMERSLACK)` takes an `unsigned long` argument, so timer slack values >= 2^63 can
+// only be passed on 64-bit LP64 targets.
+#ifdef __LP64__
+TEST(FutexTest, WaitBitsetWithLargeTimerSlack) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_NICE);
+    pid_t pid = getpid();
+
+    struct Case {
+      int wait_op;
+      int wake_op;
+      clockid_t clock_id;
+    };
+    constexpr Case kCases[] = {
+        {
+            .wait_op = FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME,
+            .wake_op = FUTEX_WAKE_BITSET,
+            .clock_id = CLOCK_REALTIME,
+        },
+        {
+            .wait_op = FUTEX_WAIT_BITSET_PRIVATE | FUTEX_CLOCK_REALTIME,
+            .wake_op = FUTEX_WAKE_BITSET_PRIVATE,
+            .clock_id = CLOCK_REALTIME,
+        },
+        {
+            .wait_op = FUTEX_WAIT_BITSET,
+            .wake_op = FUTEX_WAKE_BITSET,
+            .clock_id = CLOCK_MONOTONIC,
+        },
+    };
+    constexpr uint64_t kSlacks[] = {UINT64_C(1) << 63U, UINT64_MAX};
+
+    for (uint64_t slack : kSlacks) {
+      for (bool via_procfs : {false, true}) {
+        for (const Case &tc : kCases) {
+          std::atomic<uint32_t> futex_word{0};
+          std::atomic<bool> ready{false};
+          std::atomic<bool> done{false};
+
+          // Spawn the waker while the main thread still has its default timer slack so
+          // WaitForTaskState's usleep() polling stays bounded.
+          std::thread waker([&] {
+            while (!ready.load(std::memory_order_acquire) &&
+                   !done.load(std::memory_order_acquire)) {
+              sched_yield();
+            }
+            if (done.load(std::memory_order_acquire)) {
+              return;
+            }
+            EXPECT_TRUE(test_helper::WaitForTaskState(pid, pid, [&](std::string_view state) {
+              return state == "S" || done.load(std::memory_order_acquire);
+            }));
+            futex_word.store(1, std::memory_order_release);
+            SAFE_SYSCALL(syscall(SYS_futex, &futex_word, tc.wake_op, 1, nullptr, nullptr,
+                                 FUTEX_BITSET_MATCH_ANY));
+          });
+          auto cleanup = fit::defer([&] {
+            done.store(true, std::memory_order_release);
+            if (waker.joinable()) {
+              waker.join();
+            }
+            syscall(SYS_prctl, PR_SET_TIMERSLACK, 0, 0, 0, 0);
+          });
+
+          if (!test_helper::SetSelfTimerSlack(slack, via_procfs)) {
+            break;
+          }
+
+          struct timespec deadline = {};
+          ASSERT_THAT(clock_gettime(tc.clock_id, &deadline), SyscallSucceeds());
+          deadline.tv_sec += 60;
+
+          // Mismatched value returns EAGAIN before arming the timer.
+          EXPECT_THAT(syscall(SYS_futex, &futex_word, tc.wait_op, 1, &deadline, nullptr,
+                              FUTEX_BITSET_MATCH_ANY),
+                      SyscallFailsWithErrno(EAGAIN));
+
+          // Matching value with a future deadline arms the timer with the task's timer slack.
+          ready.store(true, std::memory_order_release);
+          EXPECT_THAT(syscall(SYS_futex, &futex_word, tc.wait_op, 0, &deadline, nullptr,
+                              FUTEX_BITSET_MATCH_ANY),
+                      SyscallSucceeds());
+        }
+      }
+    }
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+#endif  // defined(__LP64__)
 
 }  // anonymous namespace

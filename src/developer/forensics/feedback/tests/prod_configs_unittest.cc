@@ -74,6 +74,7 @@ TEST_F(ProdConfigTest, DefaultSnapshot) {
                                            }));
 
   EXPECT_THAT(config->attachment_allowlist, UnorderedElementsAreArray({
+                                                "annotations.previous_boot*.json",
                                                 "build.kernel-boot-options.txt",
                                                 "inspect.json",
                                                 "inspect.previous_boot.json",
@@ -81,6 +82,7 @@ TEST_F(ProdConfigTest, DefaultSnapshot) {
                                                 "log.kernel.txt",
                                                 "log.serial.previous_boot.txt",
                                                 "log.system.previous_boot.txt",
+                                                "log.system.previous_boot_*.txt",
                                                 "log.system.txt",
                                                 "process_tree.txt",
                                             }));

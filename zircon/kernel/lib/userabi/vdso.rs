@@ -42,6 +42,7 @@ use debug::dprintf;
 use debug::ltracef;
 use fbl::{NameArray, RefPtr};
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::LockToken;
 use page::SIZE as PAGE_SIZE;
 use phys_handoff::ElfImage;
@@ -56,11 +57,19 @@ use zx_types::{
 
 const LOCAL_TRACE: u32 = 0;
 
-// TODO(https://fxbug.dev/517301686): `VdsoFeatures`, `VdsoConstants`, `TimeValues` and
-// `TIME_VALUES_VMO_NAME` are hand-written mirrors of `vdso_constants` in
-// lib/userabi/vdso-constants.h and of `fasttime::internal::TimeValues` /
-// `kTimeValuesVmoName` in lib/fasttime/internal/abi.h, kept in sync by the layout assertions
-// below and in userabi_ffi.cc. They should come from bindgen crates owned by those libraries.
+// TODO(https://fxbug.dev/517301686): `ARM64_SYSCALL_SPECULATION_BARRIER_SIZE`, `VdsoFeatures`,
+// `VdsoConstants`, `TimeValues` and `TIME_VALUES_VMO_NAME` are hand-written mirrors of
+// lib/userabi/vdso-arm64.h, `vdso_constants` in lib/userabi/vdso-constants.h, and
+// `fasttime::internal::TimeValues` / `kTimeValuesVmoName` in lib/fasttime/internal/abi.h, kept in
+// sync by the assertions below and in userabi_ffi.cc. They should come from bindgen crates owned
+// by those libraries.
+
+/// Size of the speculation barrier following the `svc` instruction in the arm64 vDSO, which the
+/// return to user mode skips over.
+// LINT.IfChange
+#[cfg(target_arch = "aarch64")]
+pub const ARM64_SYSCALL_SPECULATION_BARRIER_SIZE: u64 = 12;
+// LINT.ThenChange(//zircon/kernel/lib/userabi/include/lib/userabi/vdso-arm64.h, //zircon/kernel/lib/userabi/userabi_ffi.cc)
 
 /// Bit maps indicating features (the `features` member of [`VdsoConstants`]).
 #[repr(C)]
@@ -255,14 +264,21 @@ macro_rules! syscall_category {
 ///     `pub fn <syscall-name>(offset: usize) -> bool`
 /// This tests whether `<start of vDSO code> + offset` is a valid PC
 /// for entering the kernel with `<syscall-name>`'s syscall number.
+///
+/// Also defines `<SYSCALL-NAME>_PC_OFFSET`, the offset of the first such PC (for
+/// nearly every syscall, the only one), for the syscall dispatcher's fast check.
 macro_rules! valid_syscall_pc {
-    ($syscall:ident, [ $($caller:ident),* $(,)? ]) => {
+    ($syscall:ident, [ $first:ident $(, $caller:ident)* $(,)? ]) => {
         paste::paste! {
+            pub const [<$syscall:upper _PC_OFFSET>]: usize =
+                [<VDSO_CODE_SYSRET_zx_ $syscall _VIA_ $first>] - VDSO_CODE_START;
+
             #[inline]
             pub fn $syscall(offset: usize) -> bool {
+                offset == [<$syscall:upper _PC_OFFSET>]
                 $(
-                    offset == [<VDSO_CODE_SYSRET_zx_ $syscall _VIA_ $caller>] - VDSO_CODE_START
-                )||*
+                    || offset == [<VDSO_CODE_SYSRET_zx_ $syscall _VIA_ $caller>] - VDSO_CODE_START
+                )*
             }
         }
     };
@@ -378,8 +394,8 @@ impl<'a> VDsoMutator<'a> {
         assert!(fill_size.is_multiple_of(size_of::<Insn>()));
         fill_size /= size_of::<Insn>();
         if fill_size > self.trap_fill.len() {
-            let mut trap_fill =
-                Box::<[Insn]>::try_new_zeroed_slice(fill_size).expect("trap_fill alloc failed");
+            let mut trap_fill = Box::<[Insn]>::try_new_zeroed_init_slice(fill_size)
+                .expect("trap_fill alloc failed");
             for slot in &mut *trap_fill {
                 *slot = TRAP_FILL;
             }
@@ -774,11 +790,17 @@ impl VDso {
 
         // Map and pin the time values VMO for each variant. We do this after having created all of
         // the variants to avoid any issues with pinning pages in a VMO prior to snapshotting it.
-        let mut variant_time_mappings = [const { KernelMappedVmo::new() }; Self::NUM_VDSO_VARIANTS];
-        let time_values = Variant::ALL.map(|v| {
+        let variant_time_mappings = Variant::ALL.map(|v| {
             let idx = Self::variant_index(v);
-            Self::map_time_values_vmo(&mut variant_time_mappings[idx], variant_vmo[idx].vmo())
+            Self::map_time_values_vmo(variant_vmo[idx].vmo())
                 .expect("vDSO time values mapping failed")
+        });
+        // Store the pointer to the actual TimeValues structure to avoid having to call
+        // base_locking every time. We can do this because the mappings are not changed once
+        // created.
+        let time_values = variant_time_mappings.each_ref().map(|mapping| {
+            NonNull::new(core::ptr::with_exposed_provenance_mut(mapping.base_locking().0))
+                .expect("vDSO time values mapping at address 0")
         });
 
         let vdso = Box::try_new(Self { vmo, variant_vmo, variant_time_mappings, time_values })
@@ -884,23 +906,13 @@ impl VDso {
         time_values_handle
     }
 
-    /// Initializes `time_mapping` with a pinned kernel mapping of the `TimeValues` in `vdso_vmo`
-    /// and returns a pointer to the mapped `TimeValues`.
-    fn map_time_values_vmo(
-        time_mapping: &mut KernelMappedVmo,
-        vdso_vmo: &RefPtr<VmObject>,
-    ) -> Result<NonNull<TimeValues>, Status> {
-        time_mapping.init(
+    /// Creates a pinned kernel mapping of the `TimeValues` in `vdso_vmo`.
+    fn map_time_values_vmo(vdso_vmo: &RefPtr<VmObject>) -> Result<KernelMappedVmo, Status> {
+        KernelMappedVmo::create(
             vdso_vmo.clone(),
             vdso_code::VDSO_DATA_TIME_VALUES,
             vdso_code::VDSO_DATA_TIME_VALUES_SIZE,
-        )?;
-
-        // Store the pointer to the actual TimeValues structure to avoid having to call
-        // base_locking every time. We can do this because the mappings are not changed once
-        // created.
-        Ok(NonNull::new(core::ptr::with_exposed_provenance_mut(time_mapping.base_locking().0))
-            .expect("vDSO time values mapping at address 0"))
+        )
     }
 
     /// Each vDSO variant VMO is made via a COW clone of the next vDSO

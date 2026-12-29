@@ -5,6 +5,7 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
@@ -34,6 +35,13 @@ fx_cc_binary(
     name = "dd",
     srcs = ["main.cc"],
     deps = [":lib"],
+)
+
+fx_packaged_binary(
+    name = "dd_packaged",
+    binary = ":dd",
+    binary_name = "dd",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_cc_test_binary(

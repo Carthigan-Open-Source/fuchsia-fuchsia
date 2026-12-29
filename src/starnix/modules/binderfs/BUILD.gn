@@ -150,15 +150,13 @@ if (is_fuchsia) {
            [
              "//src/lib/fuchsia",
              "//src/starnix/lib/role_overrides",
+             "//src/starnix/lib/selinux/testdata:selinux_test_policies",
              "//src/starnix/lib/starnix_task_command",
              "//third_party/rust_crates:assert_matches",
              "//third_party/rust_crates:memoffset",
              "//third_party/rust_crates:rand",
              "//third_party/rust_crates:static_assertions",
            ]
-    inputs = [
-      "//src/starnix/lib/selinux/testdata/micro_policies/hooks_tests_policy",
-    ]
     output_name = "starnix_modules_binderfs_lib_test"
     exclude_toolchain_tags = [
       "asan",

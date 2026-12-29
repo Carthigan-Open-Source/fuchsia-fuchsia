@@ -12,7 +12,7 @@ use derivative::Derivative;
 use lru::LruCache;
 use net_types::ip::{Ip, IpVersionMarker};
 use netstack3_base::{
-    CoreTimerContext, Inspectable, Inspector, Instant as _, LocalFrameDestination, Marks,
+    CoreTimerContext, GsoInfo, Inspectable, Inspector, Instant as _, LocalFrameDestination, Marks,
     MonotonicTimer, StrongDeviceIdentifier as _, WeakDeviceIdentifier,
 };
 use packet::{Buf, ParseBufferMut};
@@ -105,22 +105,25 @@ impl<I: IpLayerIpExt, D: WeakDeviceIdentifier, BC: MulticastForwardingBindingsCo
         frame_dst: Option<LocalFrameDestination>,
         max_fragment_len: Option<usize>,
         marks: Marks,
+        gso_info: Option<GsoInfo>,
     ) -> QueuePacketOutcome
     where
         B: SplitByteSlice,
     {
         let was_empty = self.table.is_empty();
         let outcome = if let Some(queue) = self.table.get_mut(&key) {
-            match queue
-                .try_push(|| QueuedPacket::new(dev, packet, frame_dst, max_fragment_len, marks))
-            {
+            match queue.try_push(|| {
+                QueuedPacket::new(dev, packet, frame_dst, max_fragment_len, marks, gso_info)
+            }) {
                 Ok(()) => QueuePacketOutcome::QueuedInExistingQueue,
                 Err(PacketQueueFullError) => QueuePacketOutcome::ExistingQueueFull,
             }
         } else {
             let mut queue = PacketQueue::new(bindings_ctx);
             queue
-                .try_push(|| QueuedPacket::new(dev, packet, frame_dst, max_fragment_len, marks))
+                .try_push(|| {
+                    QueuedPacket::new(dev, packet, frame_dst, max_fragment_len, marks, gso_info)
+                })
                 .expect("newly instantiated queue must have capacity");
 
             let prev = self.table.put(key, queue);
@@ -288,6 +291,8 @@ pub struct QueuedPacket<I: Ip, D: WeakDeviceIdentifier> {
     pub(crate) max_fragment_len: Option<usize>,
     /// Marks attached to the packet on ingress.
     pub(crate) marks: Marks,
+    /// GSO metadata attached to the packet on ingress, if any.
+    pub(crate) gso_info: Option<GsoInfo>,
 }
 
 impl<I: IpLayerIpExt, D: WeakDeviceIdentifier> QueuedPacket<I, D> {
@@ -297,6 +302,7 @@ impl<I: IpLayerIpExt, D: WeakDeviceIdentifier> QueuedPacket<I, D> {
         frame_dst: Option<LocalFrameDestination>,
         max_fragment_len: Option<usize>,
         marks: Marks,
+        gso_info: Option<GsoInfo>,
     ) -> Self {
         QueuedPacket {
             device: device.downgrade(),
@@ -304,6 +310,7 @@ impl<I: IpLayerIpExt, D: WeakDeviceIdentifier> QueuedPacket<I, D> {
             frame_dst,
             max_fragment_len,
             marks,
+            gso_info,
         }
     }
 }
@@ -345,13 +352,16 @@ impl<I: IpLayerIpExt> ValidIpPacketBuf<I> {
 mod tests {
     use super::*;
 
+    use core::num::NonZeroU16;
+
     use assert_matches::assert_matches;
     use ip_test_macro::ip_test;
     use netstack3_base::testutil::{
         FakeInstant, FakeTimerCtxExt, FakeWeakDeviceId, MultipleDevicesId,
     };
     use netstack3_base::{
-        CounterContext, InstantContext, MarkDomain, StrongDeviceIdentifier, TimerContext,
+        CounterContext, InstantContext, Ipv4IdMode, MarkDomain, StrongDeviceIdentifier,
+        TimerContext,
     };
     use packet::ParseBuffer;
     use static_assertions::const_assert;
@@ -363,14 +373,27 @@ mod tests {
         FakeBindingsCtx, FakeCoreCtx, TestIpExt,
     };
 
+    const TEST_GSO_INFO: GsoInfo = GsoInfo {
+        gso_size: NonZeroU16::new(1000).unwrap(),
+        gso_segs: NonZeroU16::new(3).unwrap(),
+        ipv4_id_mode: Some(Ipv4IdMode::Fixed),
+    };
+
     #[ip_test(I)]
-    #[test_case(None, None; "no_metadata")]
-    #[test_case(Some(LocalFrameDestination::Multicast), None; "some_frame_dst")]
-    #[test_case(None, Some(1400); "some_max_fragment_len")]
-    #[test_case(Some(LocalFrameDestination::Multicast), Some(1400); "some_all")]
+    #[test_case(None, None, None; "no_metadata")]
+    #[test_case(Some(LocalFrameDestination::Multicast), None, None; "some_frame_dst")]
+    #[test_case(None, Some(1400), None; "some_max_fragment_len")]
+    #[test_case(None, None, Some(TEST_GSO_INFO); "some_gso_info")]
+    #[test_case(
+        Some(LocalFrameDestination::Multicast),
+        Some(1400),
+        Some(TEST_GSO_INFO);
+        "some_all"
+    )]
     fn queue_packet<I: TestIpExt>(
         frame_dst: Option<LocalFrameDestination>,
         max_fragment_len: Option<usize>,
+        gso_info: Option<GsoInfo>,
     ) {
         const DEV: MultipleDevicesId = MultipleDevicesId::A;
         let key1 = MulticastRouteKey::new(I::SRC1, I::DST1).unwrap();
@@ -406,6 +429,7 @@ mod tests {
                 frame_dst,
                 max_fragment_len,
                 marks,
+                gso_info,
             ),
             QueuePacketOutcome::QueuedInNewQueue
         );
@@ -420,6 +444,7 @@ mod tests {
                     frame_dst,
                     max_fragment_len,
                     marks,
+                    gso_info,
                 ),
                 QueuePacketOutcome::QueuedInExistingQueue
             );
@@ -434,6 +459,7 @@ mod tests {
                 frame_dst,
                 max_fragment_len,
                 marks,
+                gso_info,
             ),
             QueuePacketOutcome::ExistingQueueFull
         );
@@ -448,6 +474,7 @@ mod tests {
                 frame_dst,
                 max_fragment_len,
                 marks,
+                gso_info,
             ),
             QueuePacketOutcome::QueuedInNewQueue
         );
@@ -455,7 +482,8 @@ mod tests {
         // Based on the calls above, `key1` should have a full queue, `key2`
         // should have a queue with only 1 packet, and `key3` shouldn't have
         // a queue.
-        let expected_packet = QueuedPacket::new(&DEV, &packet, frame_dst, max_fragment_len, marks);
+        let expected_packet =
+            QueuedPacket::new(&DEV, &packet, frame_dst, max_fragment_len, marks, gso_info);
         let queue =
             pending_table.remove(&key1, &mut bindings_ctx).expect("key1 should have a queue");
         assert_eq!(queue.queue.len(), PACKET_QUEUE_LEN);
@@ -503,6 +531,7 @@ mod tests {
                 frame_dst,
                 max_fragment_len,
                 Marks::default(),
+                None,
             )
         })
     }

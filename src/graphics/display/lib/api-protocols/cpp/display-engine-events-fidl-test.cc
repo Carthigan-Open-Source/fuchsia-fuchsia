@@ -253,6 +253,56 @@ TEST_F(DisplayEngineEventsFidlTest, OnDisplayVsyncWithNoListener) {
   interface_.OnDisplayVsync(kDisplayId, kTimestamp, kConfigStamp);
 }
 
+TEST_F(DisplayEngineEventsFidlTest, OnDisplayVsync2) {
+  static constexpr display::DisplayId kDisplayId(42);
+  static constexpr zx::time_monotonic kTimestamp(42'4242);
+
+  mock_->ExpectOnDisplayVsync2(
+      [&](fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request* request,
+          fdf::Arena& arena,
+          fdf::WireServer<fuchsia_hardware_display_engine::EngineListener>::
+              OnDisplayVsync2Completer::Sync& completer) {
+        EXPECT_EQ(42u, request->display_id.value);
+        EXPECT_EQ(42'4242, request->timestamp.get());
+      });
+  interface_.OnDisplayVsync2(kDisplayId, kTimestamp);
+}
+
+TEST_F(DisplayEngineEventsFidlTest, OnDisplayVsync2WithNoListener) {
+  static constexpr display::DisplayId kDisplayId(42);
+  static constexpr zx::time_monotonic kTimestamp(42'4242);
+
+  fidl_adapter_.SetListener(fdf::ClientEnd<fuchsia_hardware_display_engine::EngineListener>());
+  interface_.OnDisplayVsync2(kDisplayId, kTimestamp);
+}
+
+TEST_F(DisplayEngineEventsFidlTest, OnDisplayConfigLatched) {
+  static constexpr display::DisplayId kDisplayId(42);
+  static constexpr zx::time_monotonic kTimestamp(42'4242);
+  static constexpr display::DriverConfigStamp kConfigStamp(4242'4242);
+
+  mock_->ExpectOnDisplayConfigLatched(
+      [&](fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest*
+              request,
+          fdf::Arena& arena,
+          fdf::WireServer<fuchsia_hardware_display_engine::EngineListener>::
+              OnDisplayConfigLatchedCompleter::Sync& completer) {
+        EXPECT_EQ(42u, request->display_id.value);
+        EXPECT_EQ(42'4242, request->timestamp.get());
+        EXPECT_EQ(4242'4242u, request->config_stamp.value);
+      });
+  interface_.OnDisplayConfigLatched(kDisplayId, kTimestamp, kConfigStamp);
+}
+
+TEST_F(DisplayEngineEventsFidlTest, OnDisplayConfigLatchedWithNoListener) {
+  static constexpr display::DisplayId kDisplayId(42);
+  static constexpr zx::time_monotonic kTimestamp(42'4242);
+  static constexpr display::DriverConfigStamp kConfigStamp(4242'4242);
+
+  fidl_adapter_.SetListener(fdf::ClientEnd<fuchsia_hardware_display_engine::EngineListener>());
+  interface_.OnDisplayConfigLatched(kDisplayId, kTimestamp, kConfigStamp);
+}
+
 TEST_F(DisplayEngineEventsFidlTest, OnCaptureComplete) {
   mock_->ExpectOnCaptureComplete(
       [](fdf::Arena& arena, fdf::WireServer<fuchsia_hardware_display_engine::EngineListener>::

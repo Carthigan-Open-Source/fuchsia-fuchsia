@@ -25,22 +25,13 @@ load(
     "//build/bazel/rules/testing:fx_unittest_component.bzl",
     "fx_unittest_component",
 )
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
 
 package(default_applicable_licenses = ["//:license"])
-
-_DRIVER_TEST_REALM_COMPONENTS = [
-    "//sdk/lib/driver_test_realm:driver_manager_test",
-    "//sdk/lib/driver_test_realm:driver_test_realm_component",
-    "//sdk/lib/driver_test_realm:dtr_support_component",
-    "//sdk/lib/driver_test_realm:fake_resolver",
-    "//sdk/lib/driver_test_realm:manifest_provider",
-    "//src/devices/bin/devfs:component-for-test",
-    "//src/devices/bin/driver-host:component",
-    "//src/devices/bin/driver-host:next_component",
-    "//src/devices/bin/driver-index:component",
-    "//src/devices/bin/driver_manager/devfs:component",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-]
 
 fx_cc_test_binary(
     name = "platform-bus",
@@ -525,10 +516,8 @@ fx_package(
         "//src/devices/gpio/drivers/gpio",
         "//src/devices/power/drivers/power",
         "//src/devices/spi/drivers/spi",
-    ] + _DRIVER_TEST_REALM_COMPONENTS,
-    resources = [
-        "//src/devices/bin/driver_manager:driver_shared_libraries",
-    ],
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
     test_components = [":platform-bus-test_component"],
     visibility = ["//src/devices/bus/drivers/platform:__pkg__"],
 )
@@ -679,10 +668,8 @@ fx_package(
         ":test-bti",
         ":test-bti-board",
         "//src/devices/bus/drivers/platform",
-    ] + _DRIVER_TEST_REALM_COMPONENTS,
-    resources = [
-        "//src/devices/bin/driver_manager:driver_shared_libraries",
-    ],
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
     test_components = [":platform-bus-bti-test_component"],
     visibility = ["//src/devices/bus/drivers/platform:__pkg__"],
 )

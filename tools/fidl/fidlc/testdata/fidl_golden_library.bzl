@@ -16,7 +16,6 @@ _TESTDATA_INFO_BY_TARGET_NAME = {
     for info in fidl_testdata_info
 }
 
-# LINT.IfChange
 def fidl_golden_library(
         *,
         name,
@@ -73,5 +72,3 @@ def fidl_golden_library(
         ],
         **kwargs
     )
-
-# LINT.ThenChange(fidl_golden_library.gni)

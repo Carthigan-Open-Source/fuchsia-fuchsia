@@ -10,10 +10,9 @@
 //! Full details at https://docs.kernel.org/admin-guide/cgroup-v2.html
 
 use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::sync::{Arc, Weak};
 
-use starnix_core::task::{CgroupOps, CgroupRoot, CurrentTask};
+use starnix_core::task::{Cgroup, CgroupOps, CgroupRoot, ControllerType, CurrentTask};
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
@@ -36,6 +35,7 @@ use crate::events::EventsFile;
 use crate::freeze::{FreezeFile, StatLocalFile};
 use crate::fs::CgroupVersion;
 use crate::kill::KillFile;
+use crate::memory::{MemoryCurrentFile, MemoryEventFile, MemoryLimitFile};
 use crate::procs::ControlGroupNode;
 
 const CONTROLLERS_FILE: &str = "cgroup.controllers";
@@ -48,204 +48,51 @@ const TYPE_FILE: &str = "cgroup.type";
 const SUBTREE_CONTROL_FILE: &str = "cgroup.subtree_control";
 const TASKS_FILE: &str = "tasks";
 const CPUS_FILE: &str = "cpus";
+const MEMORY_CURRENT_FILE: &str = "memory.current";
+const MEMORY_MIN_FILE: &str = "memory.min";
+const MEMORY_HIGH_FILE: &str = "memory.high";
+const MEMORY_MAX_FILE: &str = "memory.max";
+const MEMORY_SWAP_MAX_FILE: &str = "memory.swap.max";
+const MEMORY_EVENTS_FILE: &str = "memory.events";
+const MEMORY_EVENTS_LOCAL_FILE: &str = "memory.events.local";
 
+/// Directory backing a cgroup (`CgroupRoot` or `Cgroup`).
 #[derive(Debug)]
 pub struct CgroupDirectory {
     /// The associated cgroup.
     cgroup: Weak<dyn CgroupOps>,
 
-    /// Weak reference to all other directory nodes of the filesystem. Used to fetch subdirectories.
+    /// Weak reference to all non-root directory nodes of the filesystem. Used to fetch
+    /// subdirectories.
     dir_nodes: Weak<DirectoryNodes>,
 
-    /// Interface files of the current cgroup directory. Files can be added or removed when resource
-    /// controllers are enabled and disabled on the cgroup, respectively.
-    interface_files:
-        LockDepMutex<BTreeMap<FsString, FsNodeHandle>, CgroupDirectoryInterfaceFilesLock>,
+    /// Interface files of the current cgroup directory.
+    interface_files: InterfaceFiles,
 }
 
 impl CgroupDirectory {
-    /// 2-step initialization to create a new root directory. `FileSystem` is instantiated with
-    /// the `Directory`, which is then used to create the interface files of the `Directory` using
-    /// `create_root_interface_files()`.
-    pub fn new_root(
+    /// Creates a new root directory, along with its static core interface files.
+    pub(crate) fn new_root(
         cgroup: Weak<CgroupRoot>,
-        dir_nodes: Weak<DirectoryNodes>,
-    ) -> CgroupDirectoryHandle {
-        CgroupDirectoryHandle(Arc::new(Self {
-            cgroup: cgroup as Weak<dyn CgroupOps>,
-            interface_files: Default::default(),
-            dir_nodes,
-        }))
-    }
-
-    /// Can only be called on a newly initialized root directory created by `new_root`, and can only
-    /// be called once. Creates interface files for the root directory, which can only be done after
-    /// the `FileSystem` is initialized.
-    pub fn create_root_interface_files(&self, fs: &FileSystemHandle) {
-        let mut interface_files = self.interface_files.lock();
-        assert!(interface_files.is_empty(), "init is only called once");
-        match self.version().unwrap() {
-            CgroupVersion::V2 => {
-                interface_files.insert(
-                    PROCS_FILE.into(),
-                    fs.create_node_and_allocate_node_id(
-                        ControlGroupNode::new(self.cgroup.clone()),
-                        FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
-                    ),
-                );
-                interface_files.insert(
-                    CONTROLLERS_FILE.into(),
-                    fs.create_node_and_allocate_node_id(
-                        ControllersFile::new_node(self.cgroup.clone()),
-                        FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root()),
-                    ),
-                );
-                interface_files.insert(
-                    SUBTREE_CONTROL_FILE.into(),
-                    fs.create_node_and_allocate_node_id(
-                        SubtreeControlFile::new_node(self.cgroup.clone()),
-                        FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
-                    ),
-                );
-            }
-            CgroupVersion::V1(key) => {
-                // TODO(https://fxbug.dev/401298305): Reading "tasks" should list task IDs (TIDs)
-                // of all threads in the cgroup and track cgroup membership per thread rather than
-                // per process.
-                interface_files.insert(
-                    TASKS_FILE.into(),
-                    fs.create_node_and_allocate_node_id(
-                        ControlGroupNode::new_tasks(self.cgroup.clone()),
-                        FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
-                    ),
-                );
-                interface_files.insert(
-                    PROCS_FILE.into(),
-                    fs.create_node_and_allocate_node_id(
-                        ControlGroupNode::new(self.cgroup.clone()),
-                        FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
-                    ),
-                );
-                if key.controllers.contains(&starnix_core::task::ControllerType::Cpuset) {
-                    interface_files.insert(
-                        CPUS_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            CpusetCpusFile::new_node(self.cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
-                        ),
-                    );
-                }
-            }
-        }
+        fs: &FileSystemHandle,
+        dir_nodes: &Arc<DirectoryNodes>,
+    ) -> Self {
+        let cgroup: Weak<dyn CgroupOps> = cgroup;
+        let interface_files = InterfaceFiles::new_root(cgroup.clone(), fs, &dir_nodes.version);
+        Self { cgroup, dir_nodes: Arc::downgrade(dir_nodes), interface_files }
     }
 
     /// Creates a new non-root directory, along with its core interface files.
     pub(crate) fn new(
-        cgroup: Weak<dyn CgroupOps>,
+        cgroup: Weak<Cgroup>,
         fs: &FileSystemHandle,
         dir_nodes: &Arc<DirectoryNodes>,
         owner: FsCred,
-    ) -> CgroupDirectoryHandle {
-        let version = &dir_nodes.version;
-        let mut interface_files = BTreeMap::new();
-        match version {
-            CgroupVersion::V2 => {
-                interface_files = BTreeMap::from([
-                    (
-                        PROCS_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            ControlGroupNode::new(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
-                        ),
-                    ),
-                    (
-                        CONTROLLERS_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            ControllersFile::new_node(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o444), owner.clone()),
-                        ),
-                    ),
-                    (
-                        FREEZE_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            FreezeFile::new_node(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
-                        ),
-                    ),
-                    (
-                        EVENTS_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            EventsFile::new_node(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o444), owner.clone()),
-                        ),
-                    ),
-                    (
-                        STAT_LOCAL_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            StatLocalFile::new_node(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o444), owner.clone()),
-                        ),
-                    ),
-                    (
-                        KILL_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            KillFile::new_node(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o200), owner.clone()),
-                        ),
-                    ),
-                    (
-                        TYPE_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            StubBytesFile::new_node_with_data(
-                                bug_ref!("https://fxbug.dev/489195565"),
-                                b"domain".to_vec(),
-                            ),
-                            FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
-                        ),
-                    ),
-                    (
-                        SUBTREE_CONTROL_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            SubtreeControlFile::new_node(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
-                        ),
-                    ),
-                ]);
-            }
-            CgroupVersion::V1(key) => {
-                // TODO(https://fxbug.dev/401298305): Reading "tasks" should list task IDs (TIDs)
-                // of all threads in the cgroup and track cgroup membership per thread rather than
-                // per process.
-                interface_files.insert(
-                    TASKS_FILE.into(),
-                    fs.create_node_and_allocate_node_id(
-                        ControlGroupNode::new_tasks(cgroup.clone()),
-                        FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
-                    ),
-                );
-                interface_files.insert(
-                    PROCS_FILE.into(),
-                    fs.create_node_and_allocate_node_id(
-                        ControlGroupNode::new(cgroup.clone()),
-                        FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
-                    ),
-                );
-                if key.controllers.contains(&starnix_core::task::ControllerType::Cpuset) {
-                    interface_files.insert(
-                        CPUS_FILE.into(),
-                        fs.create_node_and_allocate_node_id(
-                            CpusetCpusFile::new_node(cgroup.clone()),
-                            FsNodeInfo::new(mode!(IFREG, 0o644), owner.clone()),
-                        ),
-                    );
-                }
-            }
-        }
-        CgroupDirectoryHandle(Arc::new(Self {
-            cgroup,
-            interface_files: interface_files.into(),
-            dir_nodes: Arc::downgrade(dir_nodes),
-        }))
+    ) -> Self {
+        let cgroup: Weak<dyn CgroupOps> = cgroup;
+        let interface_files =
+            InterfaceFiles::new_child(cgroup.clone(), fs, &dir_nodes.version, owner);
+        Self { cgroup, dir_nodes: Arc::downgrade(dir_nodes), interface_files }
     }
 
     fn cgroup(&self) -> Result<Arc<dyn CgroupOps>, Errno> {
@@ -256,29 +103,13 @@ impl CgroupDirectory {
         self.dir_nodes.upgrade().ok_or_else(|| errno!(ENODEV))
     }
 
-    fn version(&self) -> Result<CgroupVersion, Errno> {
-        Ok(self.dir_nodes()?.version.clone())
-    }
-
     #[cfg(test)]
-    pub fn has_interface_files(&self) -> bool {
-        !self.interface_files.lock().is_empty()
+    pub(crate) fn is_dynamic(&self) -> bool {
+        matches!(self.interface_files, InterfaceFiles::Dynamic { .. })
     }
 }
 
-/// `CgroupDirectoryHandle` is needed to implement a starnix_core trait for an `Arc<CgroupDirectory>`.
-#[derive(Debug, Clone)]
-pub struct CgroupDirectoryHandle(Arc<CgroupDirectory>);
-
-impl Deref for CgroupDirectoryHandle {
-    type Target = CgroupDirectory;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0.deref()
-    }
-}
-
-impl FsNodeOps for CgroupDirectoryHandle {
+impl FsNodeOps for CgroupDirectory {
     fn create_file_ops(
         &self,
         _node: &FsNode,
@@ -289,27 +120,22 @@ impl FsNodeOps for CgroupDirectoryHandle {
         let nodes = self.dir_nodes()?.get_nodes(&children);
         assert_eq!(children.len(), nodes.len());
 
-        let children_entries =
-            children.into_iter().zip(nodes.into_iter()).filter_map(|(cgroup, maybe_node)| {
-                // Ignore cgroups that hasn't been created or has been deleted from the hierarchy.
-                let Some(node) = maybe_node else {
-                    return None;
-                };
+        let mut entries: Vec<VecDirectoryEntry> = children
+            .into_iter()
+            .zip(nodes.into_iter())
+            .filter_map(|(cgroup, maybe_node)| {
+                // Ignore cgroups that haven't been created or have been deleted from the hierarchy.
+                let node = maybe_node?;
                 Some(VecDirectoryEntry {
                     entry_type: DirectoryEntryType::DIR,
                     name: cgroup.name().into(),
                     inode: Some(node.ino),
                 })
-            });
+            })
+            .collect();
 
-        let interface_files = self.interface_files.lock();
-        let interface_entries = interface_files.iter().map(|(name, child)| VecDirectoryEntry {
-            entry_type: DirectoryEntryType::REG,
-            name: name.clone(),
-            inode: Some(child.ino),
-        });
-
-        Ok(VecDirectory::new_file(children_entries.chain(interface_entries).collect()))
+        self.interface_files.extend_entries(&mut entries);
+        Ok(VecDirectory::new_file(entries))
     }
 
     fn mkdir(
@@ -351,7 +177,7 @@ impl FsNodeOps for CgroupDirectoryHandle {
         child: &FsNodeHandle,
     ) -> Result<(), Errno> {
         // Only cgroup directories can be removed. Cgroup interface files cannot be removed.
-        let Some(child_node) = child.downcast_ops::<CgroupDirectoryHandle>() else {
+        let Some(child_node) = child.downcast_ops::<CgroupDirectory>() else {
             return error!(EPERM);
         };
 
@@ -386,12 +212,235 @@ impl FsNodeOps for CgroupDirectoryHandle {
         _current_task: &CurrentTask,
         name: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
-        let interface_files = self.interface_files.lock();
-        if let Some(node) = interface_files.get(name) {
-            Ok(node.clone())
+        if let Some(node) = self.interface_files.get(name) {
+            Ok(node)
         } else {
             let cgroup = self.cgroup()?.get_child(name)?;
             self.dir_nodes()?.get_node(&cgroup)
+        }
+    }
+}
+
+/// Interface files of a [`CgroupDirectory`].
+#[derive(Debug)]
+enum InterfaceFiles {
+    /// Root directories (v1 and v2) and non-root v1 directories: interface files are fixed for
+    /// the lifetime of the directory and require no locking.
+    Static(BTreeMap<FsString, FsNodeHandle>),
+
+    /// Non-root cgroup v2 directories: core interface files are fixed for the lifetime of the
+    /// directory and require no locking, while controller interface files can be added or removed
+    /// when resource controllers are enabled or disabled on the cgroup.
+    Dynamic {
+        core: BTreeMap<FsString, FsNodeHandle>,
+        controllers:
+            LockDepMutex<BTreeMap<FsString, FsNodeHandle>, CgroupDirectoryInterfaceFilesLock>,
+    },
+}
+
+impl InterfaceFiles {
+    /// Creates the static core interface files for a root cgroup directory.
+    fn new_root(
+        cgroup: Weak<dyn CgroupOps>,
+        fs: &FileSystemHandle,
+        version: &CgroupVersion,
+    ) -> Self {
+        Self::Static(Self::create_shared(cgroup, fs, version, FsCred::root()))
+    }
+
+    /// Creates the core interface files for a non-root cgroup directory.
+    fn new_child(
+        cgroup: Weak<dyn CgroupOps>,
+        fs: &FileSystemHandle,
+        version: &CgroupVersion,
+        owner: FsCred,
+    ) -> Self {
+        let mut files = Self::create_shared(cgroup.clone(), fs, version, owner);
+        match version {
+            CgroupVersion::V2 => {
+                files.extend([
+                    (
+                        FREEZE_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            FreezeFile::new_node(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                        ),
+                    ),
+                    (
+                        EVENTS_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            EventsFile::new_node(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
+                    (
+                        STAT_LOCAL_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            StatLocalFile::new_node(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
+                    (
+                        KILL_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            KillFile::new_node(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o200), owner),
+                        ),
+                    ),
+                    (
+                        TYPE_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            StubBytesFile::new_node_with_data(
+                                bug_ref!("https://fxbug.dev/489195565"),
+                                b"domain".to_vec(),
+                            ),
+                            FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                        ),
+                    ),
+                    // TODO(https://fxbug.dev/568892309): Gate memory interface files on
+                    // `cgroup.subtree_control` once dynamic controller activation is implemented.
+                    // Other files such as `memory.reclaim` and `memory.stat` are omitted so
+                    // callers do not treat stubs as functional reclaim or emit all-zero stats.
+                    (
+                        MEMORY_EVENTS_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryEventFile::new_node(
+                                cgroup.clone(),
+                                MEMORY_EVENTS_FILE,
+                                "memory.events wait_async",
+                            ),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
+                    (
+                        MEMORY_EVENTS_LOCAL_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryEventFile::new_node(
+                                cgroup.clone(),
+                                MEMORY_EVENTS_LOCAL_FILE,
+                                "memory.events.local wait_async",
+                            ),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
+                    (
+                        MEMORY_CURRENT_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryCurrentFile::new_node(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                        ),
+                    ),
+                ]);
+                for (name, initial) in [
+                    (MEMORY_MIN_FILE, 0),
+                    (MEMORY_HIGH_FILE, u64::MAX),
+                    (MEMORY_MAX_FILE, u64::MAX),
+                    (MEMORY_SWAP_MAX_FILE, u64::MAX),
+                ] {
+                    files.insert(
+                        name.into(),
+                        fs.create_node_and_allocate_node_id(
+                            MemoryLimitFile::new_node(cgroup.clone(), initial, name),
+                            FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                        ),
+                    );
+                }
+                Self::Dynamic { core: files, controllers: Default::default() }
+            }
+            CgroupVersion::V1(_) => Self::Static(files),
+        }
+    }
+
+    /// Creates the core interface files shared between root and non-root cgroup directories for
+    /// `version`.
+    fn create_shared(
+        cgroup: Weak<dyn CgroupOps>,
+        fs: &FileSystemHandle,
+        version: &CgroupVersion,
+        owner: FsCred,
+    ) -> BTreeMap<FsString, FsNodeHandle> {
+        match version {
+            CgroupVersion::V2 => BTreeMap::from([
+                (
+                    PROCS_FILE.into(),
+                    fs.create_node_and_allocate_node_id(
+                        ControlGroupNode::new(cgroup.clone()),
+                        FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                    ),
+                ),
+                (
+                    CONTROLLERS_FILE.into(),
+                    fs.create_node_and_allocate_node_id(
+                        ControllersFile::new_node(cgroup.clone()),
+                        FsNodeInfo::new(mode!(IFREG, 0o444), owner),
+                    ),
+                ),
+                (
+                    SUBTREE_CONTROL_FILE.into(),
+                    fs.create_node_and_allocate_node_id(
+                        SubtreeControlFile::new_node(cgroup),
+                        FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                    ),
+                ),
+            ]),
+            CgroupVersion::V1(key) => {
+                // TODO(https://fxbug.dev/401298305): Reading "tasks" should list task IDs (TIDs)
+                // of all threads in the cgroup and track cgroup membership per thread rather than
+                // per process.
+                let mut interface_files = BTreeMap::from([
+                    (
+                        TASKS_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            ControlGroupNode::new_tasks(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                        ),
+                    ),
+                    (
+                        PROCS_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            ControlGroupNode::new(cgroup.clone()),
+                            FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                        ),
+                    ),
+                ]);
+                if key.controllers.contains(&ControllerType::Cpuset) {
+                    interface_files.insert(
+                        CPUS_FILE.into(),
+                        fs.create_node_and_allocate_node_id(
+                            CpusetCpusFile::new_node(cgroup),
+                            FsNodeInfo::new(mode!(IFREG, 0o644), owner),
+                        ),
+                    );
+                }
+                interface_files
+            }
+        }
+    }
+
+    fn get(&self, name: &FsStr) -> Option<FsNodeHandle> {
+        match self {
+            Self::Static(files) => files.get(name).cloned(),
+            Self::Dynamic { core, controllers } => {
+                core.get(name).cloned().or_else(|| controllers.lock().get(name).cloned())
+            }
+        }
+    }
+
+    fn extend_entries(&self, out: &mut Vec<VecDirectoryEntry>) {
+        fn extend(out: &mut Vec<VecDirectoryEntry>, files: &BTreeMap<FsString, FsNodeHandle>) {
+            out.reserve(files.len());
+            out.extend(files.iter().map(|(name, child)| VecDirectoryEntry {
+                entry_type: DirectoryEntryType::REG,
+                name: name.clone(),
+                inode: Some(child.ino),
+            }));
+        }
+        match self {
+            Self::Static(files) => extend(out, files),
+            Self::Dynamic { core, controllers } => {
+                extend(out, core);
+                extend(out, &controllers.lock());
+            }
         }
     }
 }

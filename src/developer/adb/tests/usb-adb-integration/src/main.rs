@@ -306,3 +306,35 @@ async fn usb_disconnect_reconnect() -> anyhow::Result<()> {
     harness.destroy().await?;
     Ok(())
 }
+
+/// Exercises calling `Bus.Connect()` immediately after an ADB-initiated USB reset, verifying
+/// end-to-end re-enumeration without failing if `usb-virtual-bus` is still disconnecting the prior
+/// enumeration. Because `SetSystemType` finishes driver teardown and restart before returning,
+/// this test covers the overlap best-effort; `usb-virtual-bus-unit-test` covers it
+/// deterministically.
+#[fuchsia::test]
+async fn bus_connect_during_adb_reset_succeeds() -> anyhow::Result<()> {
+    let harness = AdbE2eHarness::setup().await?;
+    let (_, banner) = harness.connect().await;
+    assert_eq!(usb_adb_testing::system_type(&banner), "recovery");
+
+    for (system_type, expected_banner) in [
+        (fadb::SystemType::Sideload, "sideload"),
+        (fadb::SystemType::Recovery, "recovery"),
+        (fadb::SystemType::Sideload, "sideload"),
+        (fadb::SystemType::Recovery, "recovery"),
+        (fadb::SystemType::Sideload, "sideload"),
+    ] {
+        // `SetSystemType` finishes `usb-adb-function`'s `Deconfigure()` -> `Configure()` stop and
+        // restart before returning; only the virtual-bus link bounce runs asynchronously.
+        harness.set_system_type(system_type).await?;
+        harness.usb_adb.bus().connect().await?;
+
+        let (client, banner) = harness.connect().await;
+        assert_eq!(usb_adb_testing::system_type(&banner), expected_banner);
+        usb_adb_testing::test_shell_commands(&client).await?;
+    }
+
+    harness.destroy().await?;
+    Ok(())
+}

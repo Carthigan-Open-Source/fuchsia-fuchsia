@@ -51,6 +51,5 @@ group("tests") {
     "testing:tests",
     "tests",
     "tools:tests",
-    "tun:tests",
   ]
 }

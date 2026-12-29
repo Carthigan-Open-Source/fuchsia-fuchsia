@@ -96,6 +96,10 @@ The `:image_import` target provides `ImportedImage`, `ImportedCollection`, and
 the two client interfaces, so sessions, the compositor, and renderers depend on
 them without pulling in Escher or the importer's implementation. `:impl`
 provides `ImageImporterImpl`, which only `App` (and tests) name.
+`:oplock_participant` (visible only to `image_import` and `renderer`) provides
+`OplockParticipant`, a main-thread-only owner of a single sysmem
+constraints-oplock revocation eventpair shared by `ImageImporterImpl` and
+`VkRenderer`.
 
 - **`ImportedImage`** (one per client image, shared): owned jointly by the
   importer's registry until main-thread cleanup, the session, every published
@@ -108,9 +112,16 @@ provides `ImageImporterImpl`, which only `App` (and tests) name.
   `UberStruct`'s no-external-resources rule. The engine reads only atomics and
   once-written results through it, and the frame's `UberStruct` snapshot keeps
   the image alive, so resolved layers borrow raw `ImportedImage*` for the
-  frame. Resolved layers that outlive their snapshot, as in screen capture,
-  stay valid only until the caller yields the main loop, because image cleanup
-  runs only in main-loop tasks.
+  frame. When a resolved layer outlives its `UberStruct` snapshot (as in screen
+  capture), its borrowed `ImportedImage*` pointer stays valid only until the
+  caller yields the main loop, because image cleanup runs only in main-loop
+  tasks. By contrast, after adding per-layer damage hints on
+  `ResolvedLayer::ImageContent`, `hint_damage_rects` spans borrow directly from
+  the live `UberStruct` arena (`UberStruct::resource_`) and have a stricter
+  snapshot lifetime: they are invalidated immediately when the snapshot's
+  `UberStruct` is dropped or replaced synchronously by
+  `UberStructSystem::UpdateInstances()`, `ForceUpdateAllSessions()`, or
+  `RemoveSession()`.
 - **`ImportedCollection`** (one per client buffer collection, shared by the
   importer and each live image of it): the renderer's collection slot, the
   sysmem allocation result, and a count of live images.
@@ -138,7 +149,8 @@ and `ImportedImage` hold:
 - **`CreateGpuCollection()`** binds the sysmem token and sets Vulkan
   constraints. Currently main-thread only (matching `Allocator`), though nothing
   fundamental prevents moving collection creation/destruction off the main
-  thread if registration becomes a bottleneck.
+  thread if registration becomes a bottleneck; doing so would also require
+  synchronizing or moving `VkRenderer`'s main-thread-only `OplockParticipant`.
 - **`CreateGpuImage()`** (any thread, so GPU imports can run on workers) must
   not touch single-threaded Escher state (`EscherWeakPtr`,
   `ResourceRecycler`); an implementation copies what it needs from Escher on the
@@ -298,7 +310,8 @@ thread.
   pumping the reply loop inside a frame.
 - **`StopOnMain()`:** requires the reply loop to still be running, because it
   waits for in-flight display imports. It stops new work, joins workers,
-  drains display replies, and cleans up every image and collection, leaving
+  drains display replies, resets `ImageImporterImpl`'s `OplockParticipant`
+  (revokes opted-in oplocks), and cleans up every image and collection, leaving
   nothing that needs the Vulkan device or calls back into the importer.
 - **Off-main-thread GPU image destruction:** cleanup hands unsampled GPU slots
   (`#renderer-contract`) to the GPU workers, which destroy them only when no
@@ -374,13 +387,18 @@ decisions, in order:
   `gpu_run_mutex_` (`#lock-order`) and runs unclaimed jobs itself. The renderer
   omits and counts layers whose GPU import failed, and never samples a released
   image, even one still GPU `kReady`.
-- **Report every frame and vsync.** `DisplayCompositor` calls `BeginFrame()`
-  at the start of each frame to reset per-frame wait accumulators, and reports
-  every committed frame's outcome and images to `OnFrameCommitted()`, which
-  drives priority and prediction. `App` calls `OnCpuWorkDone()` after every
-  rendered or skipped frame to clear deferral on skips and schedule eligible
-  background imports. Every vsync is forwarded to `OnVsync()`, even one
-  repeating the last config stamp, so idle detection sees steady-scene vsyncs.
+- **Report every frame and config latch.** `DisplayCompositor` calls
+  `BeginFrame()` at the start of each frame to reset per-frame wait
+  accumulators, and reports every committed frame's outcome and images to
+  `OnFrameCommitted()`, which drives priority and prediction. `App` calls
+  `OnCpuWorkDone()` after every rendered or skipped frame to clear deferral on
+  skips and schedule eligible background imports. Every config latch is
+  forwarded to `OnDisplayConfigLatched()`, even a repeated stamp, so
+  undisplayed-frame deferrals and frame-blocked counters end. VSync ticks are
+  not forwarded; since the switch to split `OnVsync2` / `OnConfigLatched`
+  events, a steady scene delivers no events to the importer, so a lazily armed
+  one-shot timer is the sole idle detector (`idle_after` after the last
+  committed frame).
 
 ## Priority {#priority}
 
@@ -474,10 +492,11 @@ Ties break by creation order.
   and calls the engine's `ImportImage()` synchronously, so each display
   `ImportImage()` call stalls the whole coordinator while the engine imports
   (about 1 ms in traces). After each committed frame, the main thread therefore
-  defers idle-window `ImportImage()` calls until `OnVsync()` reports that
-  frame's config stamp as displayed. Before then, an import can delay a
-  GPU-composited frame's `SubmitConfig()`, which waits for the render fence, or
-  the `OnVsync()` in which Scenic signals clients' release fences. The deferral
+  defers idle-window `ImportImage()` calls until `OnDisplayConfigLatched()`
+  reports that frame's config stamp as displayed. Before then, an import can
+  delay a GPU-composited frame's `SubmitConfig()`, which waits for the render
+  fence, or the config latch in which Scenic signals clients' release fences.
+  The deferral
   also ends at the frame's target presentation time plus one vsync interval, so
   a dark display cannot defer calls forever, and at once when a frame is
   skipped. A frame's own `ImportImage()` calls are never deferred: it waits for
@@ -525,8 +544,8 @@ formatter tests (`ui.rs`) use the same policy strings, kept in sync with
 - Every Vulkan and FIDL call on the import, wrap, and release paths has its
   own `TRACE_DURATION`, so per-driver costs can be read directly from traces.
 - A counter that marks a per-frame cost (`ImageImporter::FrameBlockedUs`) is
-  zeroed at the next vsync, so each nonzero sample marks only the frame it
-  delayed.
+  zeroed at the next config latch, so each nonzero sample marks only the frame
+  it delayed.
 - New functionality that adds a frame-path wait or scheduling decision adds a
   trace signal; a new queue or resource lifetime adds an Inspect count; a new
   policy knob adds a metric that shows whether its setting helps.

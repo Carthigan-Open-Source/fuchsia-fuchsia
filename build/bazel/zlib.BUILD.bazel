@@ -1,0 +1,148 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""BUILD file for the @zlib external repository."""
+
+load("@@//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("@@//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("@rules_license//rules:license.bzl", "license")
+
+package(
+    default_applicable_licenses = [":license"],
+)
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:Zlib"],
+    license_text = "README",
+)
+
+_ZLIB_SRCS = [
+    "adler32.c",
+    "compress.c",
+    "crc32.c",
+    "deflate.c",
+    "gzclose.c",
+    "gzlib.c",
+    "gzread.c",
+    "gzwrite.c",
+    "infback.c",
+    "inffast.c",
+    "inflate.c",
+    "inftrees.c",
+    "trees.c",
+    "uncompr.c",
+    "zutil.c",
+]
+
+_ZLIB_HEADERS = [
+    "crc32.h",
+    "deflate.h",
+    "gzguts.h",
+    "inffast.h",
+    "inffixed.h",
+    "inflate.h",
+    "inftrees.h",
+    "trees.h",
+    "zconf.h",
+    "zlib.h",
+    "zutil.h",
+]
+
+_ZLIB_COPTS = [
+    "-Wno-deprecated-non-prototype",
+    "-Wno-unused-variable",
+    "-Wno-implicit-function-declaration",
+    "-Wno-strict-prototypes",
+    "-Wno-conversion",
+    "-Wno-implicit-fallthrough",
+    "-Wno-call-graph-section-no-prototype",
+] + select({
+    "@platforms//os:macos": ["-fno-define-target-os-macros"],
+    "//conditions:default": [],
+})
+
+# Matches shared_library("zlib") { output_name = "z" } in //third_party/zlib/BUILD.gn.
+fx_cc_shared_library(
+    name = "z_shared",
+    srcs = _ZLIB_SRCS,
+    hdrs = _ZLIB_HEADERS,
+    copts = _ZLIB_COPTS,
+    disable_build_flags = ["@@//build/config:symbol_visibility_hidden"],
+    includes = ["."],
+    shared_lib_name = "libz.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_library(
+    name = "z_static",
+    srcs = _ZLIB_SRCS,
+    hdrs = _ZLIB_HEADERS,
+    copts = _ZLIB_COPTS,
+    includes = ["."],
+)
+
+alias(
+    name = "z",
+    actual = select({
+        "@platforms//os:fuchsia": ":z_shared",
+        "//conditions:default": ":z_static",
+    }),
+    visibility = ["//visibility:public"],
+)
+
+alias(
+    name = "zlib",
+    actual = ":z",
+    visibility = ["//visibility:public"],
+)
+
+# Static minizip library depending on `:z`. Clients include headers as
+# `<contrib/minizip/zip.h>` and `<contrib/minizip/unzip.h>`.
+fx_cc_library(
+    name = "minizip",
+    srcs = [
+        # crypt.h has no include guard and defines static functions; it is
+        # included directly by zip.c and unzip.c only.
+        "contrib/minizip/crypt.h",
+        "contrib/minizip/ioapi.c",
+        "contrib/minizip/unzip.c",
+        "contrib/minizip/zip.c",
+    ],
+    hdrs = [
+        "contrib/minizip/ioapi.h",
+        "contrib/minizip/unzip.h",
+        "contrib/minizip/zip.h",
+    ],
+    copts = [
+        "-Wno-implicit-function-declaration",
+        # minizip uses `if ((a == b))` for some reason.
+        "-Wno-parentheses-equality",
+        "-Wno-unknown-warning-option",
+        "-Wno-misleading-indentation",
+        "-Wno-conversion",
+        "-Wno-unused-but-set-variable",
+        "-Wno-strict-prototypes",
+        "-Wno-call-graph-section-no-prototype",
+    ],
+    includes = ["."],
+    visibility = ["@@//:__subpackages__"],
+    deps = [":z"],
+)
+
+# Matches the `zfstream` target in //third_party/zlib/BUILD.gn: a C++ iostream
+# interface to the zlib gz* functions. Clients include
+# `<contrib/iostream3/zfstream.h>`.
+fx_cc_library(
+    name = "zfstream",
+    srcs = ["contrib/iostream3/zfstream.cc"],
+    hdrs = ["contrib/iostream3/zfstream.h"],
+    copts = [
+        "-Wno-conversion",
+        "-Wno-implicit-fallthrough",
+    ],
+    includes = ["."],
+    visibility = ["@@//:__subpackages__"],
+    deps = [":z"],
+)

@@ -2,9 +2,220 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
 package(default_applicable_licenses = ["//:license"])
 
-exports_files(
-    ["meta/battery_manager.core_shard.cml"],
+# Bazel-only slash-free alias for `//bundles/assembly:battery_manager`.
+# @bazel2gn:skip
+filegroup(
+    name = "battery_manager_core_shard",
+    srcs = ["meta/battery_manager.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+_BATTERY_MANAGER_SOURCES = [
+    "src/arbiter.rs",
+    "src/battery_info_recorders.rs",
+    "src/battery_manager.rs",
+    "src/battery_simulator.rs",
+    "src/cache.rs",
+    "src/config.rs",
+    "src/governor_supervisor.rs",
+    "src/main.rs",
+    "src/polisher.rs",
+    "src/thermal_limiter.rs",
+]
+
+# @bazel2gn:transformer=deps
+_BATTERY_MANAGER_PROC_MACRO_DEPS = [
+    "//third_party/rust_crates/vendor:strum_macros",
+]
+
+# @bazel2gn:transformer=deps
+_BATTERY_MANAGER_DEPS = [
+    ":battery-manager-config",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+    "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_rust",
+    "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
+    "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+    "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_rust",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+    "//sdk/fidl/fuchsia.thermal:fuchsia.thermal_rust",
+    "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
+    "//sdk/lib/power/state_recorder/rust",
+    "//sdk/rust/zx",
+    "//src/lib/diagnostics/inspect/runtime/rust",
+    "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-component",
+    "//src/power/lib/election",
+    "//src/power/lib/governor",
+    "//third_party/rust_crates/vendor:anyhow",
+    "//third_party/rust_crates/vendor:futures",
+    "//third_party/rust_crates/vendor:log",
+    "//third_party/rust_crates/vendor:serde",
+    "//third_party/rust_crates/vendor:serde_json5",
+    "//third_party/rust_crates/vendor:strum",
+]
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "battery_manager",
+    includes = [
+        "meta/governors.shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/battery_manager.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "battery-manager-config",
+    cm_label = ":manifest",
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = _BATTERY_MANAGER_SOURCES,
+    binary_name = "battery_manager",
+    edition = "2024",
+    proc_macro_deps = _BATTERY_MANAGER_PROC_MACRO_DEPS,
+    deps = _BATTERY_MANAGER_DEPS,
+)
+
+# Unit tests for `bin`, built by bazel2gn as the GN target `bin_test`.
+rustc_test(
+    name = "bin_test",
+    crate = ":bin",
+    # Sets GN output_name via bazel2gn to match the original with_unit_tests binary name.
+    crate_name = "battery_manager_bin_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/async-utils",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)
+
+rustc_binary(
+    name = "bin_with_fake_time",
+    testonly = True,
+    srcs = _BATTERY_MANAGER_SOURCES,
+    binary_name = "battery_manager_fake_time",
+    edition = "2024",
+    link_deps = ["//src/lib/fake-clock/lib:lib_with_utc"],
+    proc_macro_deps = _BATTERY_MANAGER_PROC_MACRO_DEPS,
+    deps = _BATTERY_MANAGER_DEPS,
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "battery_manager",
+)
+
+fx_packaged_binary(
+    name = "bin_with_fake_time_packaged",
+    testonly = True,
+    binary = ":bin_with_fake_time",
+    binary_name = "battery_manager_fake_time",
+)
+
+fx_packaged_binary(
+    name = "bin_test_packaged",
+    testonly = True,
+    binary = ":bin_test",
+    binary_name = "battery_manager_bin_test",
+)
+
+fx_component(
+    name = "battery_manager",
+    compiled_manifest = ":manifest",
+    visibility = [
+        "//src/power/battery-manager/battery-cli:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "battery-manager",
+    components = [":battery_manager"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_component_manifest(
+    name = "manifest_fake_time",
+    testonly = True,
+    component_name = "battery_manager_fake_time",
+    includes = [
+        "meta/governors.shard.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/lib/fake-clock/lib:client.shard",
+    ],
+    manifest = "meta/battery_manager_fake_time.cml",
+)
+
+fx_component(
+    name = "battery_manager_fake_time",
+    testonly = True,
+    compiled_manifest = ":manifest_fake_time",
+    visibility = [
+        "//src/power/battery-manager/tests:__pkg__",
+    ],
+    deps = [":bin_with_fake_time_packaged"],
+)
+
+fx_component_manifest(
+    name = "battery_manager_bin_test_manifest",
+    testonly = True,
+    component_name = "battery_manager_bin_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/battery_manager_bin_test.cml",
+)
+
+fx_test_component(
+    name = "battery_manager_bin_test",
+    compiled_manifest = ":battery_manager_bin_test_manifest",
+    deps = [":bin_test_packaged"],
+)
+
+fx_package(
+    name = "battery-manager-tests",
+    test_components = [":battery_manager_bin_test"],
+)
+
+fx_test(
+    name = "battery-manager-tests_test",
+    max_log_severity = "ERROR",
+    package = ":battery-manager-tests",
 )

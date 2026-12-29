@@ -26,15 +26,50 @@ mod format;
 /// Pre-computed CRC-32 ISO HDLC lookup table.
 pub(crate) const CRC_32: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
 
+/// Maximum supported uncompressed blob size (2 GiB).
+///
+/// The driver-verifier delivery queue reserves a single contiguous allocation for a blob's Merkle
+/// tree leaf hashes (8 KiB blocks, 32-byte SHA-256 leaves), so capping blobs at 2 GiB bounds the
+/// leaf table to 8 MiB.
+pub const MAX_BLOB_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Returns the number of Merkle tree leaf hashes stored in blob metadata for a blob of
+/// `uncompressed_size` bytes. Single-block blobs (`<= fuchsia_merkle::BLOCK_SIZE`) omit the single
+/// leaf hash since it equals the root hash.
+pub const fn expected_merkle_leaf_count(uncompressed_size: u64) -> u64 {
+    let block_size = fuchsia_merkle::BLOCK_SIZE as u64;
+    if uncompressed_size <= block_size { 0 } else { uncompressed_size.div_ceil(block_size) }
+}
+
+/// Returns the byte length of the Merkle tree leaf hashes stored in blob metadata for a blob of
+/// `uncompressed_size` bytes.
+pub const fn expected_merkle_leaf_bytes(uncompressed_size: u64) -> u64 {
+    expected_merkle_leaf_count(uncompressed_size) * fuchsia_merkle::HASH_SIZE as u64
+}
+
 // This library assumes usize is large enough to hold a u64.
 assert_eq_size!(usize, u64);
 
+fn validate_blob_size(len: u64) -> Result<(), std::io::Error> {
+    if len > MAX_BLOB_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("blob size {len} exceeds maximum supported size of {MAX_BLOB_SIZE} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 /// Generate a delivery blob of the specified `delivery_type` for `data` using default parameters.
+///
+/// Panics if `data.len()` exceeds [`MAX_BLOB_SIZE`].
 pub fn generate(delivery_type: DeliveryBlobType, data: &[u8]) -> Vec<u8> {
     generate_with_mode(delivery_type, data, CompressionMode::Attempt)
 }
 
 /// Generate a delivery blob of the specified `delivery_type` for `data` using the specified `mode`.
+///
+/// Panics if `data.len()` exceeds [`MAX_BLOB_SIZE`].
 pub fn generate_with_mode(
     delivery_type: DeliveryBlobType,
     data: &[u8],
@@ -49,6 +84,9 @@ pub fn generate_with_mode(
 
 /// Generate a delivery blob of the specified `delivery_type` for `data` using default parameters
 /// and write the generated blob to `writer`.
+///
+/// Returns an error with [`std::io::ErrorKind::FileTooLarge`] if `data.len()` exceeds
+/// [`MAX_BLOB_SIZE`].
 pub fn generate_to(
     delivery_type: DeliveryBlobType,
     data: &[u8],
@@ -442,6 +480,8 @@ impl Type1Blob {
     }
 
     /// Generate a Type 1 delivery blob for `data` using the specified `mode`.
+    ///
+    /// Panics if `data.len()` exceeds [`MAX_BLOB_SIZE`].
     pub fn generate(data: &[u8], mode: CompressionMode) -> Vec<u8> {
         let mut delivery_blob: Vec<u8> = vec![];
         Self::generate_to(data, mode, &mut delivery_blob).unwrap();
@@ -450,6 +490,9 @@ impl Type1Blob {
 
     /// Generate a Type 1 delivery blob for `data` using the specified `mode`. Writes delivery blob
     /// directly into `writer`.
+    ///
+    /// Returns an error with [`std::io::ErrorKind::FileTooLarge`] if `data.len()` exceeds
+    /// [`MAX_BLOB_SIZE`].
     pub fn generate_to(
         data: &[u8],
         mode: CompressionMode,
@@ -516,6 +559,8 @@ impl Type2Blob {
     };
 
     /// Generate a Type 2 delivery blob for `data` using the specified `mode`.
+    ///
+    /// Panics if `data.len()` exceeds [`MAX_BLOB_SIZE`].
     pub fn generate(data: &[u8], mode: CompressionMode) -> Vec<u8> {
         let mut delivery_blob: Vec<u8> = vec![];
         Self::generate_to(data, mode, &mut delivery_blob).unwrap();
@@ -524,6 +569,9 @@ impl Type2Blob {
 
     /// Generate a Type 2 delivery blob for `data` using the specified `mode`. Writes delivery blob
     /// directly into `writer`.
+    ///
+    /// Returns an error with [`std::io::ErrorKind::FileTooLarge`] if `data.len()` exceeds
+    /// [`MAX_BLOB_SIZE`].
     pub fn generate_to(
         data: &[u8],
         mode: CompressionMode,
@@ -589,6 +637,8 @@ impl Type3Blob {
         ChunkedArchiveOptions::V3 { compression_algorithm: compression::CompressionAlgorithm::Lz4 };
 
     /// Generate a Type 3 delivery blob for `data` using the specified `mode`.
+    ///
+    /// Panics if `data.len()` exceeds [`MAX_BLOB_SIZE`].
     pub fn generate(data: &[u8], mode: CompressionMode) -> Vec<u8> {
         let mut delivery_blob: Vec<u8> = vec![];
         Self::generate_to(data, mode, &mut delivery_blob).unwrap();
@@ -597,11 +647,15 @@ impl Type3Blob {
 
     /// Generate a Type 3 delivery blob for `data` using the specified `mode`. Writes delivery blob
     /// directly into `writer`.
+    ///
+    /// Returns an error with [`std::io::ErrorKind::FileTooLarge`] if `data.len()` exceeds
+    /// [`MAX_BLOB_SIZE`].
     pub fn generate_to(
         data: &[u8],
         mode: CompressionMode,
         mut writer: impl std::io::Write,
     ) -> Result<(), std::io::Error> {
+        validate_blob_size(data.len() as u64)?;
         let compressed = match mode {
             CompressionMode::Attempt | CompressionMode::Always => {
                 let compressed = ChunkedArchive::new(data, Self::CHUNKED_ARCHIVE_OPTIONS)
@@ -648,6 +702,7 @@ fn generate_blob_to(
     mode: CompressionMode,
     mut writer: impl std::io::Write,
 ) -> Result<(), std::io::Error> {
+    validate_blob_size(data.len() as u64)?;
     let compressed = match mode {
         CompressionMode::Attempt | CompressionMode::Always => {
             let compressed = ChunkedArchive::new(data, options).expect("failed to compress data");
@@ -932,5 +987,26 @@ mod tests {
             DeliveryBlobType::probe_order(DeliveryBlobType::Type3),
             &[DeliveryBlobType::Type3, DeliveryBlobType::Type2, DeliveryBlobType::Type1]
         );
+    }
+
+    #[test]
+    fn validate_blob_size_enforces_max_blob_size() {
+        assert!(validate_blob_size(0).is_ok());
+        assert!(validate_blob_size(MAX_BLOB_SIZE).is_ok());
+        let err = validate_blob_size(MAX_BLOB_SIZE + 1).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn expected_merkle_leaf_counts_and_bytes() {
+        let block_size = fuchsia_merkle::BLOCK_SIZE as u64;
+        let hash_size = fuchsia_merkle::HASH_SIZE as u64;
+        assert_eq!(expected_merkle_leaf_count(0), 0);
+        assert_eq!(expected_merkle_leaf_count(1), 0);
+        assert_eq!(expected_merkle_leaf_count(block_size), 0);
+        assert_eq!(expected_merkle_leaf_count(block_size + 1), 2);
+        assert_eq!(expected_merkle_leaf_bytes(block_size + 1), 2 * hash_size);
+        assert_eq!(expected_merkle_leaf_bytes(MAX_BLOB_SIZE), 8 * 1024 * 1024);
+        assert_eq!(expected_merkle_leaf_bytes(MAX_BLOB_SIZE + 1), 8 * 1024 * 1024 + hash_size);
     }
 }

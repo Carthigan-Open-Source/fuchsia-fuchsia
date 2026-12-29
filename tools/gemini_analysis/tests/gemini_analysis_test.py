@@ -228,7 +228,7 @@ class GeminiAnalysisTest(unittest.TestCase):
             self.assertIn("Error: API call failed", captured_error.getvalue())
 
             # check logs to ensure it logged the start but not the successful finish
-            with open(log_file, "r") as f:
+            with open(log_file) as f:
                 log_output = f.read()
             self.assertIn("Starting Gemini analysis", log_output)
             self.assertIn("Error log from stdin", log_output)
@@ -292,7 +292,7 @@ class GeminiAnalysisTest(unittest.TestCase):
                 gemini_analysis.main()
 
             # check log content
-            with open(log_file, "r") as f:
+            with open(log_file) as f:
                 content = f.read()
             self.assertIn("first call", content)
 
@@ -307,7 +307,7 @@ class GeminiAnalysisTest(unittest.TestCase):
                 gemini_analysis.main()
 
             # check log content again
-            with open(log_file, "r") as f:
+            with open(log_file) as f:
                 content = f.read()
             self.assertIn("second call", content)
             self.assertNotIn("first call", content)
@@ -344,7 +344,7 @@ class GeminiAnalysisTest(unittest.TestCase):
 
             # read the log file and check for expected content
             self.assertTrue(os.path.exists(log_file))
-            with open(log_file, "r") as f:
+            with open(log_file) as f:
                 content = f.read()
 
             self.assertIn("Starting Gemini analysis", content)

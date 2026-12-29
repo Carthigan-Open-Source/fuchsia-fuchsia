@@ -17,10 +17,9 @@ import subprocess
 import sys
 import time
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from importlib import resources
-from typing import Generator, Sequence
 
 from power import data  # type: ignore[attr-defined]
 from power import sampler
@@ -345,7 +344,7 @@ def _read_fuchsia_trace_cpu_usage(
 def read_power_samples(power_trace_path: str) -> list[sampler.Sample]:
     """Return a tuple of the current and power samples from the power csv"""
     samples: list[sampler.Sample] = []
-    with open(power_trace_path, "r") as power_csv:
+    with open(power_trace_path) as power_csv:
         reader = csv.reader(power_csv)
         header = next(reader)
         sample_count = 0

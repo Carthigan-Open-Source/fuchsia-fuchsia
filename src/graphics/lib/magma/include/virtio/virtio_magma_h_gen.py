@@ -341,7 +341,7 @@ def main():
     elif sys.argv[1] != "fuchsia":
         usage()
         return 2
-    with open(sys.argv[2], "r") as file:
+    with open(sys.argv[2]) as file:
         with open(sys.argv[3], "w") as dest:
             magma = json.load(file)["magma-interface"]
             header = license() + "\n"

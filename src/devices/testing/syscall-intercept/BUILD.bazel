@@ -32,7 +32,7 @@ fx_cc_library(
         "//sdk/lib/async",
         "//sdk/lib/driver/outgoing/cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
-        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//src/zircon/lib/zircon:headers",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,

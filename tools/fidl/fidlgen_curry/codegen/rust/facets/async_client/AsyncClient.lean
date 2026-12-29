@@ -63,7 +63,7 @@ private def handleArrStmt (varName constName : String) (elemTy : RustTy) (n : Na
 
 def AsyncTy.paramRustTy : AsyncTy → RustTy
   | .prim p => primToRustTy p
-  | .enumTy _ rs _ _ | .bitsTy _ rs _ => RustTy.named (RustPath.plain rs)
+  | .enumTy _ rs _ _ | .bitsTy _ rs _ _ _ => RustTy.named (RustPath.plain rs)
   | .handle hk nullable _ _ => hk.rustTy nullable
   | .string _ n => wrapOptTy n (RustTy.strRef none)
   | .bytes _ n => wrapOptTy n (RustTy.byteSlice none false)
@@ -82,7 +82,7 @@ def AsyncTy.paramRustTy : AsyncTy → RustTy
 def AsyncTy.respRustTy (fieldName : String) : AsyncTy → RustTy
   | .prim .int32 => if fieldName == "status" then unitResultTy else RustTy.i32
   | .prim p => primToRustTy p
-  | .enumTy _ rs _ _ | .bitsTy _ rs _ => RustTy.named (RustPath.plain rs)
+  | .enumTy _ rs _ _ | .bitsTy _ rs _ _ _ => RustTy.named (RustPath.plain rs)
   | .handle hk nullable _ _ => hk.rustTy nullable
   | .string _ n => wrapOptTy n (RustTy.strRef (some "a"))
   | .bytes _ n => wrapOptTy n (RustTy.byteSlice (some "a") false)
@@ -140,7 +140,8 @@ private def emitEncodeFieldStmts (f : AsyncField) : List RustStmt :=
   match f.ty with
   | .prim p => [writePrimStmt p off val]
   | .enumTy _ _ p _ => [writePrimStmt p off (.method val "into_raw")]
-  | .bitsTy _ _ p => [writePrimStmt p off (.field val "0")]
+  | .bitsTy _ _ p strict mask =>
+    strictBitsCheckStmts strict p mask (.field val "0") ++ [writePrimStmt p off (.field val "0")]
   | .handle .generic true _ _ => [tryStmt (.method (.var "cur") "write_handle" [off, val])]
   | .handle hk nullable _ _ =>
     optCurTry nullable "h" "write_handle" (fun v => [off, hk.toNullableExpr v])
@@ -167,7 +168,8 @@ private def emitRawEncLeafStmts (bufVar handlesExpr : RustExpr) (ty : AsyncTy)
   | .prim p => [retErrIfNot (callPath (codecEncPath (primEncFnName p)) [bufVar, offExpr, valExpr]) "BUFFER_TOO_SMALL"]
   | .enumTy _ _ p _ =>
     [retErrIfNot (callPath (codecEncPath (primEncFnName p)) [bufVar, offExpr, .method valExpr "into_raw"]) "BUFFER_TOO_SMALL"]
-  | .bitsTy _ _ p =>
+  | .bitsTy _ _ p strict mask =>
+    strictBitsCheckStmts strict p mask (.field valExpr "0") ++
     [retErrIfNot (callPath (codecEncPath (primEncFnName p)) [bufVar, offExpr, .field valExpr "0"]) "BUFFER_TOO_SMALL"]
   | .handle .generic true objType rights =>
     [tryStmt (callPath (codecEncPath "write_handle_disposition")
@@ -234,7 +236,7 @@ private def emitDecodeValStmts (varName fidlName : String) (ty : AsyncTy) (offEx
     let conv := if strict then "from_raw" else "from_raw_allow_unknown"
     let call := callPath (RustPath.plainAssoc rs [conv]) [readPrimResultFromCursor "cur" p offExpr]
     bind (if strict then okOrStatus call "INVALID_ARGS" else call)
-  | .bitsTy _ rs p =>
+  | .bitsTy _ rs p _ _ =>
     bind (callPath (RustPath.plainAssoc rs ["from_bits_retain"]) [readPrimResultFromCursor "cur" p offExpr])
   | .handle hk false objType rights =>
     let rawH := okOrStatus (okOrStatus (.method (.var "cur") "take_handle_checked"

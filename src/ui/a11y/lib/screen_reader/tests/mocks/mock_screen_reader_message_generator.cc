@@ -13,7 +13,7 @@ void MockScreenReaderMessageGenerator::set_description(
   description_ = std::move(description);
 }
 
-void MockScreenReaderMessageGenerator::set_message(fuchsia::intl::l10n::MessageIds id,
+void MockScreenReaderMessageGenerator::set_message(fuchsia_intl_l10n::MessageIds id,
                                                    UtteranceAndContext message) {
   messages_[id] = std::move(message);
 }
@@ -37,7 +37,7 @@ MockScreenReaderMessageGenerator::DescribeNode(const fuchsia::accessibility::sem
 
 a11y::ScreenReaderMessageGenerator::UtteranceAndContext
 MockScreenReaderMessageGenerator::GenerateUtteranceByMessageId(
-    fuchsia::intl::l10n::MessageIds message_id, zx::duration delay,
+    fuchsia_intl_l10n::MessageIds message_id, zx::duration delay,
     const std::vector<std::string>& arg_names,
     const std::vector<a11y::i18n::MessageFormatter::ArgValue>& arg_values) {
   UtteranceAndContext utterance;

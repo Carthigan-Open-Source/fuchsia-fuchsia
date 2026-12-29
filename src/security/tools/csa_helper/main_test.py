@@ -96,7 +96,7 @@ class RunCsaHelperTest(unittest.TestCase):
             self.assertEqual(0, main.main(args))
 
             # Check that the output compdb contains the files that were modified
-            with open(output_file, "r") as out_file:
+            with open(output_file) as out_file:
                 self.assertEqual(
                     json.dumps(expected_changed_compdb, indent=2),
                     out_file.read(),

@@ -524,6 +524,10 @@ impl ProcessedAttributionData {
     }
 }
 
+fn is_cow_clone(vmo: &fplugin::Vmo) -> bool {
+    vmo.flags.is_some_and(|flags| (flags & zx_types::ZX_INFO_VMO_IS_COW_CLONE) != 0)
+}
+
 /// Process data from a [AttributionData] to resolve attribution claims.
 pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttributionData {
     #[cfg(target_os = "fuchsia")]
@@ -685,13 +689,14 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
             ancestors_buf.clear();
             ancestors_buf.push(resource_koid);
 
-            // VMOs created by reference don't behave like COW-clones; their byte count is always
-            // zero, and all pages are attributed to their parent. This is not what we want here,
-            // as we prefer to acknowledge that the pages are shared between the parent and its
-            // children. We currently don't have a way to formally distinguish between VMOs created
-            // by reference and the other VMOs, so we use the heuristic of checking that they
-            // report they are always empty.
-            if vmo.total_populated_bytes.unwrap_or_default() == 0 {
+            // VMOs created by reference (and slices) don't behave like COW-clones: their own
+            // byte count is zero, and all pages are attributed to their parent. Propagate claims
+            // to their parent so those pages are acknowledged as shared between the parent and
+            // its children. Exclude COW clones explicitly via `ZX_INFO_VMO_IS_COW_CLONE` so an
+            // empty COW clone (for example, pager-evicted, zeroed, or over an uncommitted range)
+            // does not claim its parent's pages. When `flags` is absent (older snapshots), fall
+            // back to the empty-VMO heuristic.
+            if vmo.total_populated_bytes.unwrap_or_default() == 0 && !is_cow_clone(vmo) {
                 let mut current_parent = vmo.parent;
                 child_claims_buf.clear();
                 for c in resources[res_idx].claims.keys() {
@@ -704,30 +709,33 @@ pub fn attribute_vmos(attribution_data: AttributionData) -> ProcessedAttribution
                         (),
                     ));
                 }
-                // Add the parents of a VMO as "Child" claims. This is done so that slices of VMOs,
-                // with possibly no memory of their own, get attributed the resources of their
-                // parent.
+                // Add the parents of a VMO as "Child" claims. This is done so that slices and
+                // references, with no memory attributed directly to them, get attributed the
+                // resources of their parent.
                 while let Some(parent_koid) = current_parent {
                     if parent_koid == 0 {
                         panic!("Parent is not None but 0.");
                     }
-                    // Some VMOs' ancestry is self referential: their parent's koid is set to their
-                    // own koid. We want to detect this case and break early to avoid getting
-                    // stuck in an infinite loop.
-                    if parent_koid == resource_koid {
+                    // Some VMOs' ancestry can contain cycles (for example, IOBuffers report
+                    // themselves as their own parent). Stop whenever an already-visited KOID is
+                    // encountered to avoid infinite loops.
+                    if ancestors_buf.contains(&parent_koid) {
                         break;
                     }
-                    ancestors_buf.push(parent_koid);
                     let Some(parent_idx) = resources.get_index_of(&parent_koid) else {
                         break;
                     };
+                    ancestors_buf.push(parent_koid);
                     resources[parent_idx].claims.extend(child_claims_buf.iter().copied());
-                    current_parent = match &resources[parent_idx].resource.resource_type {
-                        fplugin::ResourceType::Job(_) => panic!("This should not happen"),
-                        fplugin::ResourceType::Process(_) => panic!("This should not happen"),
-                        fplugin::ResourceType::Vmo(current_vmo) => current_vmo.parent,
-                        _ => unimplemented!(),
-                    };
+                    current_parent =
+                        match &resources[parent_idx].resource.resource_type {
+                            fplugin::ResourceType::Job(_) => panic!("This should not happen"),
+                            fplugin::ResourceType::Process(_) => panic!("This should not happen"),
+                            fplugin::ResourceType::Vmo(current_vmo) => {
+                                if is_cow_clone(current_vmo) { None } else { current_vmo.parent }
+                            }
+                            _ => unimplemented!(),
+                        };
                 }
             }
 
@@ -2546,5 +2554,259 @@ mod tests {
         let summary = processed.summary();
         assert_eq!(summary.principals.len(), 1);
         assert_eq!(summary.principals[0].processes, vec!["test_proc (6000)".to_owned()]);
+    }
+
+    fn make_vmo_resource(
+        koid: u64,
+        name_index: u64,
+        parent: Option<u64>,
+        private: u64,
+        scaled: u64,
+        total: u64,
+        flags: Option<u32>,
+    ) -> fplugin::Resource {
+        fplugin::Resource {
+            koid: Some(koid),
+            name_index: Some(name_index),
+            resource_type: Some(fplugin::ResourceType::Vmo(fplugin::Vmo {
+                parent,
+                private_committed_bytes: Some(private),
+                private_populated_bytes: Some(private),
+                scaled_committed_bytes: Some(scaled),
+                scaled_populated_bytes: Some(scaled),
+                total_committed_bytes: Some(total),
+                total_populated_bytes: Some(total),
+                flags,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_vmo_ancestry_cycles_and_missing_parent() {
+        let resource_names = vec![name::ZXName::from_string_lossy("vmo")];
+        let principals = vec![make_principal_def(1, "p1")];
+        let paged = Some(zx_types::ZX_INFO_VMO_TYPE_PAGED);
+
+        let resources = vec![
+            // Self-cycle: 9001 -> 9001.
+            make_vmo_resource(9001, 0, Some(9001), 0, 0, 0, paged),
+            // 2-node lasso (e.g., child of a self-parented IOBuffer): 9002 -> 9003 -> 9003.
+            make_vmo_resource(9002, 0, Some(9003), 0, 0, 0, paged),
+            make_vmo_resource(9003, 0, Some(9003), 4096, 4096, 4096, paged),
+            // 2-node direct cycle: 9004 -> 9005 -> 9004.
+            make_vmo_resource(9004, 0, Some(9005), 0, 0, 0, paged),
+            make_vmo_resource(9005, 0, Some(9004), 0, 0, 0, paged),
+            // 3-node non-origin lasso cycle: 9006 -> 9007 -> 9008 -> 9007.
+            make_vmo_resource(9006, 0, Some(9007), 0, 0, 0, paged),
+            make_vmo_resource(9007, 0, Some(9008), 4096, 4096, 4096, paged),
+            make_vmo_resource(9008, 0, Some(9007), 4096, 4096, 4096, paged),
+            // Missing direct parent: 9009 -> 9999 (absent).
+            make_vmo_resource(9009, 0, Some(9999), 0, 0, 0, paged),
+            // Present parent with missing grandparent: 9010 -> 9011 -> 9998 (absent).
+            make_vmo_resource(9010, 0, Some(9011), 0, 0, 0, paged),
+            make_vmo_resource(9011, 0, Some(9998), 4096, 4096, 4096, paged),
+        ];
+
+        let attributions = vec![make_attribution_def(
+            1,
+            1,
+            vec![
+                fplugin::ResourceReference::KernelObject(9001),
+                fplugin::ResourceReference::KernelObject(9002),
+                fplugin::ResourceReference::KernelObject(9004),
+                fplugin::ResourceReference::KernelObject(9006),
+                fplugin::ResourceReference::KernelObject(9009),
+                fplugin::ResourceReference::KernelObject(9010),
+            ],
+        )];
+
+        let processed = attribute_vmos(make_test_attribution_data(
+            principals,
+            resources,
+            resource_names,
+            attributions,
+        ));
+
+        let p1 = processed.principals.get(&GlobalPrincipalIdentifier::new_for_test(1)).unwrap();
+        // Missing parent KOIDs (9998, 9999) must not be added to `principal.resources`.
+        assert_eq!(
+            p1.resources,
+            vec![9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010, 9011]
+        );
+
+        let expected_child_claim = Claim {
+            source: GlobalPrincipalIdentifier::new_for_test(1),
+            subject: GlobalPrincipalIdentifier::new_for_test(1),
+            claim_type: ClaimType::Child,
+        };
+        // Self-cycle and non-origin cycle start must not receive spurious Child claims.
+        assert!(
+            !processed.resources.get(&9001).unwrap().claims.contains_key(&expected_child_claim)
+        );
+        assert!(
+            !processed.resources.get(&9006).unwrap().claims.contains_key(&expected_child_claim)
+        );
+
+        // Each reachable ancestor in the cycles and chains receives exactly one Child claim.
+        for ancestor in [9003, 9005, 9007, 9008, 9011] {
+            let claims = &processed.resources.get(&ancestor).unwrap().claims;
+            assert_eq!(claims.len(), 1, "unexpected claim count on VMO {ancestor}");
+            assert!(claims.contains_key(&expected_child_claim));
+        }
+
+        let summary = processed.summary();
+        assert_eq!(summary.unclaimed, 0);
+        assert_eq!(summary.principals.len(), 1);
+        assert_eq!(summary.principals[0].committed_private, 4 * 4096);
+        assert_eq!(summary.principals[0].committed_scaled, (4 * 4096) as f64);
+        assert_eq!(summary.principals[0].committed_total, 4 * 4096);
+    }
+
+    #[test]
+    fn test_empty_cow_clone_vs_reference_vmo_attribution() {
+        let resource_names = vec![
+            name::ZXName::from_string_lossy("cow_root"),
+            name::ZXName::from_string_lossy("empty_cow_clone"),
+            name::ZXName::from_string_lossy("ref_root"),
+            name::ZXName::from_string_lossy("ref_child"),
+            name::ZXName::from_string_lossy("populated_cow_clone"),
+            name::ZXName::from_string_lossy("slice_of_cow_clone"),
+        ];
+        let principals = vec![
+            make_principal_def(1, "parent_owner"),
+            make_principal_def(2, "empty_cow_owner"),
+            make_principal_def(3, "reference_owner"),
+            make_principal_def(4, "slice_of_cow_owner"),
+        ];
+        let paged = Some(zx_types::ZX_INFO_VMO_TYPE_PAGED);
+        let cow_clone = Some(zx_types::ZX_INFO_VMO_TYPE_PAGED | zx_types::ZX_INFO_VMO_IS_COW_CLONE);
+
+        let resources = vec![
+            // Populated root VMO owned by Principal 1.
+            make_vmo_resource(9101, 0, None, 4096, 4096, 4096, paged),
+            // Empty COW clone of 9101 owned by Principal 2 (must NOT claim 9101).
+            make_vmo_resource(9102, 1, Some(9101), 0, 0, 0, cow_clone),
+            // Populated root VMO owned by Principal 1.
+            make_vmo_resource(9104, 2, None, 4096, 4096, 4096, paged),
+            // Reference/slice child of 9104 owned by Principal 3 (MUST share 9104).
+            make_vmo_resource(9103, 3, Some(9104), 0, 0, 0, paged),
+            // Populated COW clone of 9101 owned by Principal 1.
+            make_vmo_resource(9106, 4, Some(9101), 0, 2048, 4096, cow_clone),
+            // Slice of COW clone 9106 owned by Principal 4 (MUST share 9106, NOT 9101).
+            make_vmo_resource(9105, 5, Some(9106), 0, 0, 0, paged),
+        ];
+
+        let attributions = vec![
+            make_attribution_def(
+                1,
+                1,
+                vec![
+                    fplugin::ResourceReference::KernelObject(9101),
+                    fplugin::ResourceReference::KernelObject(9104),
+                    fplugin::ResourceReference::KernelObject(9106),
+                ],
+            ),
+            make_attribution_def(2, 2, vec![fplugin::ResourceReference::KernelObject(9102)]),
+            make_attribution_def(3, 3, vec![fplugin::ResourceReference::KernelObject(9103)]),
+            make_attribution_def(4, 4, vec![fplugin::ResourceReference::KernelObject(9105)]),
+        ];
+
+        let processed = attribute_vmos(make_test_attribution_data(
+            principals,
+            resources,
+            resource_names,
+            attributions,
+        ));
+
+        // 9101 must only be claimed by Principal 1 (no Child claims from 9102 or 9105).
+        let root_9101_subjects: HashSet<u64> = processed
+            .resources
+            .get(&9101)
+            .unwrap()
+            .claims
+            .keys()
+            .map(|c| c.subject.0.get())
+            .collect();
+        assert_eq!(root_9101_subjects, HashSet::from([1]));
+
+        // 9104 must be shared between Principal 1 and Principal 3 (via reference VMO 9103).
+        let root_9104_subjects: HashSet<u64> = processed
+            .resources
+            .get(&9104)
+            .unwrap()
+            .claims
+            .keys()
+            .map(|c| c.subject.0.get())
+            .collect();
+        assert_eq!(root_9104_subjects, HashSet::from([1, 3]));
+
+        // 9106 must be shared between Principal 1 and Principal 4 (via slice 9105).
+        let cow_9106_subjects: HashSet<u64> = processed
+            .resources
+            .get(&9106)
+            .unwrap()
+            .claims
+            .keys()
+            .map(|c| c.subject.0.get())
+            .collect();
+        assert_eq!(cow_9106_subjects, HashSet::from([1, 4]));
+
+        // Principal resource sets reflect exact propagation boundaries.
+        assert_eq!(
+            processed
+                .principals
+                .get(&GlobalPrincipalIdentifier::new_for_test(2))
+                .unwrap()
+                .resources,
+            vec![9102]
+        );
+        assert_eq!(
+            processed
+                .principals
+                .get(&GlobalPrincipalIdentifier::new_for_test(3))
+                .unwrap()
+                .resources,
+            vec![9103, 9104]
+        );
+        assert_eq!(
+            processed
+                .principals
+                .get(&GlobalPrincipalIdentifier::new_for_test(4))
+                .unwrap()
+                .resources,
+            vec![9105, 9106]
+        );
+
+        let summary = processed.summary();
+        let by_id: HashMap<u64, PrincipalSummary> =
+            summary.principals.into_iter().map(|p| (p.id, p)).collect();
+
+        // Principal 1 retains 9101 as private (4096) and shares 9104 (2048) + 9106 (1024).
+        let p1 = by_id.get(&1).unwrap();
+        assert_eq!(p1.committed_private, 4096);
+        assert_eq!(p1.populated_private, 4096);
+        assert_eq!(p1.committed_scaled, 7168.0);
+        assert_eq!(p1.populated_scaled, 7168.0);
+        assert_eq!(p1.committed_total, 12288);
+
+        // Principal 2's empty COW clone gets zero bytes.
+        let p2 = by_id.get(&2).unwrap();
+        assert_eq!(p2.committed_private, 0);
+        assert_eq!(p2.committed_scaled, 0.0);
+        assert_eq!(p2.committed_total, 0);
+
+        // Principal 3 shares 9104 equally with Principal 1.
+        let p3 = by_id.get(&3).unwrap();
+        assert_eq!(p3.committed_private, 0);
+        assert_eq!(p3.committed_scaled, 2048.0);
+        assert_eq!(p3.committed_total, 4096);
+
+        // Principal 4 shares 9106 equally with Principal 1, without touching 9101.
+        let p4 = by_id.get(&4).unwrap();
+        assert_eq!(p4.committed_private, 0);
+        assert_eq!(p4.committed_scaled, 1024.0);
+        assert_eq!(p4.committed_total, 4096);
     }
 }

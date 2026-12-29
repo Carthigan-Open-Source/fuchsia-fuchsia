@@ -99,6 +99,11 @@ class DisplayEngineInterface {
                                      zx::time_monotonic expected_present_time,
                                      zx::duration frame_interval);
 
+  // Drivers reporting `EngineInfo::is_split_vsync_supported()` as `true` must
+  // override `SetVsyncEnabled()`. Callers must not invoke `SetVsyncEnabled()`
+  // when `EngineInfo::is_split_vsync_supported()` is `false`.
+  virtual void SetVsyncEnabled(display::DisplayId display_id, bool enabled);
+
  protected:
   // Destruction via base class pointer is not supported intentionally.
   // Instances are not expected to be owned by pointers to base classes.

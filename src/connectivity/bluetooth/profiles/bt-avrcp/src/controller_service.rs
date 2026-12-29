@@ -84,14 +84,27 @@ fn should_notify_playback_pos(
     pos.abs_diff(last_pos) >= interval_secs.saturating_mul(MS_PER_SECOND)
 }
 
+fn avc_command_type_from_fidl(command_type: AvcCommandType) -> bt_avctp::AvcCommandType {
+    match command_type {
+        AvcCommandType::Control => bt_avctp::AvcCommandType::Control,
+        AvcCommandType::Status => bt_avctp::AvcCommandType::Status,
+        AvcCommandType::SpecificInquiry => bt_avctp::AvcCommandType::SpecificInquiry,
+        AvcCommandType::Notify => bt_avctp::AvcCommandType::Notify,
+        AvcCommandType::GeneralInquiry => bt_avctp::AvcCommandType::GeneralInquiry,
+    }
+}
 impl From<PeerError> for ControllerError {
     fn from(e: PeerError) -> Self {
         match e {
             PeerError::PacketError(_) => ControllerError::PacketEncoding,
             PeerError::AvctpError(AvctpError::Timeout) => ControllerError::TimedOut,
+            PeerError::AvctpError(
+                AvctpError::PeerDisconnected | AvctpError::PeerWrite(zx::Status::PEER_CLOSED),
+            ) => ControllerError::RemoteNotConnected,
             PeerError::AvctpError(_) => ControllerError::ProtocolError,
             PeerError::RemoteNotFound => ControllerError::RemoteNotConnected,
             PeerError::CommandNotSupported => ControllerError::CommandNotImplemented,
+            PeerError::CommandFailed => ControllerError::CommandRejected,
             PeerError::ConnectionFailure(_) => ControllerError::ConnectionError,
             PeerError::UnexpectedResponse => ControllerError::UnexpectedResponse,
             _ => ControllerError::UnknownFailure,
@@ -503,9 +516,22 @@ impl ControllerExtService {
                     Err(peer_error) => responder.send(Err(ControllerError::from(peer_error)))?,
                 }
             }
-            ControllerExtRequest::SendRawVendorDependentCommand { pdu_id, command, responder } => {
+            ControllerExtRequest::SendRawVendorDependentCommand {
+                command_type,
+                pdu_id,
+                command,
+                responder,
+            } => {
                 responder.send(
-                    match self.controller.send_raw_vendor_command(pdu_id, &command[..]).await {
+                    match self
+                        .controller
+                        .send_raw_vendor_command(
+                            avc_command_type_from_fidl(command_type),
+                            pdu_id,
+                            &command[..],
+                        )
+                        .await
+                    {
                         Ok(ref response) => Ok(response),
                         Err(e) => Err(ControllerError::from(e)),
                     },
@@ -570,7 +596,9 @@ mod tests {
     use assert_matches::assert_matches;
     use async_test_helpers::run_while;
     use async_utils::PollExt;
-    use bt_avctp::{AvcCommand, AvcCommandStream, AvcPeer, AvcResponseType, AvctpPeer};
+    use bt_avctp::{
+        AvcCommand, AvcCommandStream, AvcOpCode, AvcPacketType, AvcPeer, AvcResponseType, AvctpPeer,
+    };
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
@@ -580,6 +608,7 @@ mod tests {
         AvrcpProtocolVersion, AvrcpService, AvrcpTargetFeatures,
     };
     use fuchsia_bluetooth::types::PeerId;
+    use futures::TryStreamExt;
     use packet_encoding::Decodable;
     use std::collections::HashMap;
     use std::pin::pin;
@@ -1635,5 +1664,259 @@ mod tests {
         exec.set_fake_time(zx::MonotonicDuration::from_seconds(5).after_now());
         let _pos_cmd = advance_pos_registration(&mut exec, &mut avc_cmd_stream, pos_cmd, 8, 18_000);
         expect_pos_notification(&mut exec, &proxy, &mut fidl_events, 18_000);
+    }
+
+    #[fuchsia::test]
+    fn peer_error_to_controller_error() {
+        assert_eq!(
+            ControllerError::from(PeerError::PacketError(crate::packets::Error::InvalidMessage)),
+            ControllerError::PacketEncoding
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::AvctpError(bt_avctp::Error::Timeout)),
+            ControllerError::TimedOut
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::AvctpError(bt_avctp::Error::PeerDisconnected)),
+            ControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::AvctpError(bt_avctp::Error::PeerWrite(
+                zx::Status::PEER_CLOSED
+            ))),
+            ControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::AvctpError(bt_avctp::Error::PeerWrite(
+                zx::Status::SHOULD_WAIT
+            ))),
+            ControllerError::ProtocolError
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::AvctpError(bt_avctp::Error::InvalidHeader)),
+            ControllerError::ProtocolError
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::RemoteNotFound),
+            ControllerError::RemoteNotConnected
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::CommandNotSupported),
+            ControllerError::CommandNotImplemented
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::CommandFailed),
+            ControllerError::CommandRejected
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::ConnectionFailure(anyhow::format_err!(
+                "connect failed"
+            ))),
+            ControllerError::ConnectionError
+        );
+        assert_eq!(
+            ControllerError::from(PeerError::UnexpectedResponse),
+            ControllerError::UnexpectedResponse
+        );
+        assert_eq!(ControllerError::from(PeerError::TargetBound), ControllerError::UnknownFailure);
+        assert_eq!(
+            ControllerError::from(PeerError::GenericError(anyhow::format_err!("other"))),
+            ControllerError::UnknownFailure
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn send_command_passthrough_responses(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut client = ControllerService::new(controller, server);
+        let mut run_fut = pin!(client.run());
+        exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+
+        let play_keycode = AvcPanelCommand::Play.into_primitive();
+
+        // Accepted key press sends key release; accepted key release returns Ok(()).
+        {
+            let mut request_fut = proxy.send_command(AvcPanelCommand::Play);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let press = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(press.avc_header().op_code(), &AvcOpCode::Passthrough);
+            assert_eq!(press.body(), &[play_keycode, 0x00]);
+            press.send_response(AvcResponseType::Accepted, &[]).expect("send press response");
+
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("waiting for release");
+
+            let release = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(release.avc_header().op_code(), &AvcOpCode::Passthrough);
+            assert_eq!(release.body(), &[play_keycode | 0x80, 0x00]);
+            release.send_response(AvcResponseType::Accepted, &[]).expect("send release response");
+
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            assert_matches!(
+                exec.run_until_stalled(&mut request_fut).expect("request ready"),
+                Ok(Ok(()))
+            );
+        }
+
+        // Error response on key release after accepted key press returns the mapped error.
+        {
+            let mut request_fut = proxy.send_command(AvcPanelCommand::Play);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let press = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(press.body(), &[play_keycode, 0x00]);
+            press.send_response(AvcResponseType::Accepted, &[]).expect("send press response");
+
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("waiting for release");
+
+            let release = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(release.body(), &[play_keycode | 0x80, 0x00]);
+            release.send_response(AvcResponseType::Rejected, &[]).expect("send release response");
+
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            assert_matches!(
+                exec.run_until_stalled(&mut request_fut).expect("request ready"),
+                Ok(Err(ControllerError::CommandRejected))
+            );
+        }
+
+        // Error responses on key press skip key release and return the mapped ControllerError.
+        for (response_type, expected_err) in [
+            (AvcResponseType::NotImplemented, ControllerError::CommandNotImplemented),
+            (AvcResponseType::Rejected, ControllerError::CommandRejected),
+            (AvcResponseType::ImplementedStable, ControllerError::UnexpectedResponse),
+        ] {
+            let mut request_fut = proxy.send_command(AvcPanelCommand::Play);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let press = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(press.body(), &[play_keycode, 0x00]);
+            press.send_response(response_type, &[]).expect("send press response");
+
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            assert_matches!(
+                exec.run_until_stalled(&mut request_fut).expect("request ready"),
+                Ok(Err(err)) if err == expected_err
+            );
+            exec.run_until_stalled(&mut avc_cmd_stream.try_next())
+                .expect_pending("key release should not be sent after key press error");
+        }
+
+        // Timeout on key press skips key release and returns ControllerError::TimedOut.
+        {
+            let mut request_fut = proxy.send_command(AvcPanelCommand::Play);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let press = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(press.body(), &[play_keycode, 0x00]);
+
+            exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+            let _ = exec.wake_expired_timers();
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            assert_matches!(
+                exec.run_until_stalled(&mut request_fut).expect("request ready"),
+                Ok(Err(ControllerError::TimedOut))
+            );
+            exec.run_until_stalled(&mut avc_cmd_stream.try_next())
+                .expect_pending("key release should not be sent after timeout");
+        }
+
+        // Peer disconnect during key press returns ControllerError::RemoteNotConnected.
+        {
+            let mut request_fut = proxy.send_command(AvcPanelCommand::Play);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let press = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(press.body(), &[play_keycode, 0x00]);
+
+            drop(press);
+            drop(avc_cmd_stream);
+            drop(remote_avc_peer);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            assert_matches!(
+                exec.run_until_stalled(&mut request_fut).expect("request ready"),
+                Ok(Err(ControllerError::RemoteNotConnected))
+            );
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn ext_client_send_raw_vendor_dependent_command_types(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerExtMarker>();
+        let mut client = ControllerExtService { controller, fidl_stream: server };
+        let run_fut = client.run();
+        let mut run_fut = pin!(run_fut);
+        exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+
+        let cases = [
+            (
+                AvcCommandType::Status,
+                bt_avctp::AvcCommandType::Status,
+                AvcResponseType::ImplementedStable,
+                PduId::GetPlayStatus,
+                &[][..],
+                &[0x01, 0x02, 0x03][..],
+            ),
+            (
+                AvcCommandType::Notify,
+                bt_avctp::AvcCommandType::Notify,
+                AvcResponseType::Interim,
+                PduId::RegisterNotification,
+                &[0x01, 0x00, 0x00, 0x00, 0x00][..],
+                &[0x01, 0x01][..],
+            ),
+        ];
+
+        for (fidl_type, wire_type, response_type, pdu_id, payload, response_payload) in cases {
+            let mut request_fut =
+                proxy.send_raw_vendor_dependent_command(fidl_type, u8::from(&pdu_id), payload);
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(command.avc_header().packet_type(), AvcPacketType::Command(wire_type));
+            let (received_pdu_id, received_body) =
+                decode_avc_vendor_command(&command).expect("valid vendor command");
+            assert_eq!(received_pdu_id, pdu_id);
+            assert_eq!(received_body, payload);
+
+            let resp_packet = RawVendorDependentPacket::new(wire_type, pdu_id, response_payload)
+                .encode_packet()
+                .expect("encode response");
+            command.send_response(response_type, &resp_packet[..]).expect("send response");
+
+            exec.run_until_stalled(&mut run_fut).expect_pending("should still be running");
+            let result = exec
+                .run_until_stalled(&mut request_fut)
+                .expect("request should resolve")
+                .expect("FIDL call should succeed");
+            assert_eq!(result, Ok(response_payload.to_vec()));
+        }
     }
 }

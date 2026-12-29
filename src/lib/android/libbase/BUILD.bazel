@@ -38,6 +38,7 @@ fx_cc_library(
     }),
     public_configs = [":libbase_config"],
     visibility = [
+        "//build/bazel/rules/aidl:__subpackages__",
         "//src/lib/android:__subpackages__",
         "//src/microfuchsia:__subpackages__",
         "//vendor/google:__subpackages__",

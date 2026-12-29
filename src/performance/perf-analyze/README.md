@@ -371,6 +371,7 @@ The plugin executes 6 diagnostic queries in prioritized order:
    switch / wakeup counts preventing deep sleep (VddMin).
 2. **Per-Core Utilization & Processing Rate**: Analyzes core duty cycles
    (% active non-idle time) and CPU frequency scaling via Fuchsia kernel
+   per-domain `CpuMask:Rate:M` (64-bit CPU bitmask) and legacy
    `Rate:CPU:N` counters.
 3. **Top CPU Consumers (Usual Suspects)**: Ranks threads by total accumulated
    CPU runtime.
@@ -397,11 +398,66 @@ fx perf-analyze --format markdown analyze \
 
 ---
 
+### `trace-health` (Trace Data Quality)
+
+Reports whether a trace lost data or has parser errors, so that other plugins
+and pre/post comparisons are not silently skewed by missing events. Run it
+before analyzing or comparing traces.
+
+The first section is a verdict:
+
+*   **`UNUSABLE`**: the trace has no slices, a stats query failed, or a
+    category given with `--require-categories` is missing.
+*   **`TRUNCATED`**: a Perfetto buffer discarded chunks or failed patches
+    (`traced_buf_chunks_discarded` or `traced_buf_patches_failed` > 0). Totals
+    undercount and the trace is not comparable to one without loss.
+*   **`DEGRADED`**: other stats with `data_loss` or `error` severity are
+    non-zero (for example `misplaced_end_event` or `flow_duplicate_id`).
+*   **`CLEAN`**: none of the above.
+
+Warnings, which don't change the verdict, cover `info`-severity loss stats
+(e.g. ring-buffer wraps), the session-wide `traced_chunks_discarded` (non-zero
+even in clean traces), slice-only time before the first scheduler record, and
+missing scheduler data. The Event Gaps section flags busy categories that went
+silent while others kept emitting, including ones that started late or stopped
+early (`position` `start`/`end`); it is informational because bursty
+categories (e.g. `magma`) have legitimate gaps.
+
+The remaining sections are: Trace Loss Stats, Perfetto Buffer Usage, Parser
+Errors, Unclosed Slices, Category Coverage, Trace Span, Scheduler Coverage, and
+Event Gaps.
+
+Note: trace_processor ignores FXT provider buffer-overflow records, so dropped
+FXT records don't show up here.
+
+#### Plugin-Specific Arguments
+
+*   **`--limit <int>`**: Maximum rows for ranked sections (default: `20`).
+*   **`--gap-ms <float>`**: Minimum silent time for an event gap (default:
+    `100`).
+*   **`--require-categories <list>`**: Comma-separated categories the trace
+    must contain. `starnix:atrace` and `starnix:atrace:<cat>` match
+    uncategorized (Android atrace) slices, since atrace slices carry no
+    category; `kernel:sched` matches scheduler records.
+*   **`--start-ts <ns>`**, **`--end-ts <ns>`**: Window for category coverage
+    and event gaps.
+
+#### Example
+
+```shell
+fx perf-analyze --format markdown analyze \
+  --trace src/performance/perf-analyze/test-data/sample_fxt.fxt \
+  --plugin trace-health \
+  --require-categories kernel:sched
+```
+
+---
+
 ## Running Tests
 
 Unit tests are written using standard Python `unittest`. To build and run all
 unit tests, execute:
 
 ```shell
-fx test perf_analyze_test app_launch_test critical_path_test binder_test result_formatter_test cpu_test plugins_test
+fx test perf_analyze_test app_launch_test critical_path_test binder_test result_formatter_test cpu_test plugins_test trace_health_test
 ```

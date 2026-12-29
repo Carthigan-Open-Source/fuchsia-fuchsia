@@ -30,12 +30,12 @@ def main() -> None:
         "--depfile",
         intermediate_depfile,
     ]
-    with open(args.rspfile, "r") as rspfile:
+    with open(args.rspfile) as rspfile:
         command.extend([line.strip() for line in rspfile.readlines()])
     subprocess.check_call(command + zbi_args)
 
     # Write the final depfile.
-    with open(intermediate_depfile, "r") as depfile:
+    with open(intermediate_depfile) as depfile:
         contents = depfile.read().strip()
     with open(args.depfile, "w") as final_depfile:
         final_depfile.write(contents + " " + args.rspfile)

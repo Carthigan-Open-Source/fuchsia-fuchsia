@@ -7,6 +7,8 @@
 import contextlib
 import ctypes
 import errno
+import functools
+import operator
 import time
 import unittest
 from typing import Any
@@ -59,7 +61,9 @@ class UsbTestControllerTest(unittest.TestCase):
     def test_load_driver_already_loaded(
         self, mock_exists: mock.MagicMock
     ) -> None:
-        mock_exists.side_effect = lambda p: p == "/sys/module/usbtest"
+        mock_exists.side_effect = functools.partial(
+            operator.eq, "/sys/module/usbtest"
+        )
         controller = UsbTestController()
         # Should return without attempting execution
         controller.load_driver()
@@ -69,7 +73,9 @@ class UsbTestControllerTest(unittest.TestCase):
     def test_load_driver_via_dmc(
         self, mock_exists: mock.MagicMock, mock_run: mock.MagicMock
     ) -> None:
-        mock_exists.side_effect = lambda p: p != "/sys/module/usbtest"
+        mock_exists.side_effect = functools.partial(
+            operator.ne, "/sys/module/usbtest"
+        )
         controller = UsbTestController(vendor=0x18D1, product=0xA022, alt=0)
         controller._dmc_path = "/usr/bin/dmc"
         controller.load_driver()
@@ -303,7 +309,7 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
         """Verifies execute_testusb reuses existing backend if provided."""
         existing_backend = mock.MagicMock()
         mock_runner = mock.MagicMock()
-        mock_runner.run.return_value = []
+        mock_runner.run.return_value = list[TestResult]()
         mock_runner_cls.return_value = mock_runner
 
         test_instance = self._create_test_instance()
@@ -394,7 +400,7 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
 
         mock_monotonic.side_effect = fake_monotonic
         test_instance = self._create_test_instance()
-        mock_exec.return_value = []
+        mock_exec.return_value = list[TestResult]()
         test_instance.execute_testusb_timed(
             dev_node="/dev/bus/usb/001/002",
             test_ids=[0],
@@ -430,11 +436,11 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
         """Verifies setup_class registers the driver if not already present."""
         test_instance = self._create_test_instance()
         dut: Any = test_instance.dut
-        dut.ffx.run.side_effect = (
-            lambda cmd, **kwargs: ""
-            if cmd[:2] == ["driver", "list"]
-            else "Registered"
-        )
+
+        def _ffx_run(cmd: list[str], **_kwargs: object) -> str:
+            return "" if cmd[:2] == ["driver", "list"] else "Registered"
+
+        dut.ffx.run.side_effect = _ffx_run
         with self._mock_configure_zero_function(test_instance):
             await test_instance.setup_class()
 
@@ -846,6 +852,89 @@ class LoopbackDeviceInterruptTest(unittest.TestCase):
             assert dev.ep_intr_in is not None
             self.assertEqual(dev.ep_intr_out.bEndpointAddress, 0x03)
             self.assertEqual(dev.ep_intr_in.bEndpointAddress, 0x83)
+
+    def test_build_interrupt_sg_spec(self) -> None:
+        out_regions, in_regions, lengths = zf_mod.build_interrupt_sg_spec(512)
+        self.assertEqual(sum(size for _off, size in out_regions), 1024)
+        self.assertEqual(sum(size for _off, size in in_regions), 1024)
+        self.assertEqual(lengths, (1024, 639, 256, 1))
+
+    def test_scatter_gather_session_success_and_reset_error(self) -> None:
+        backend = mock.MagicMock(spec=USBTestIoctlBackend)
+        dev = zf_mod.LoopbackDevice(
+            backend,
+            ep_out=0x01,
+            ep_in=0x81,
+            mps=512,
+            ep_intr_out=0x02,
+            ep_intr_in=0x82,
+            intr_mps=512,
+        )
+        out_r, in_r, _lengths = zf_mod.build_interrupt_sg_spec(512)
+        with (
+            mock.patch.object(dev, "configure_scatter_gather") as mock_cfg,
+            mock.patch.object(dev, "reset_scatter_gather") as mock_reset,
+        ):
+            with dev.scatter_gather_session(
+                out_r, in_r, in_short_zlp=True, interrupt=True
+            ):
+                pass
+            mock_cfg.assert_called_once_with(
+                out_r, in_r, in_short_zlp=True, interrupt=True
+            )
+            mock_reset.assert_called_once_with(interrupt=True)
+            backend._clear_halt.assert_not_called()
+
+        # On a passing body, a reset OSError must still propagate.
+        with (
+            mock.patch.object(dev, "configure_scatter_gather"),
+            mock.patch.object(
+                dev,
+                "reset_scatter_gather",
+                side_effect=OSError(errno.EIO, "reset failed"),
+            ),
+        ):
+            with self.assertRaises(OSError):
+                with dev.scatter_gather_session(out_r, in_r, interrupt=True):
+                    pass
+            backend._clear_halt.assert_not_called()
+
+    def test_scatter_gather_session_clears_halts_on_failure(self) -> None:
+        backend = mock.MagicMock(spec=USBTestIoctlBackend)
+        dev = zf_mod.LoopbackDevice(
+            backend,
+            ep_out=0x01,
+            ep_in=0x81,
+            mps=512,
+            ep_intr_out=0x02,
+            ep_intr_in=0x82,
+            intr_mps=512,
+        )
+        out_r, in_r, _lengths = zf_mod.build_interrupt_sg_spec(512)
+        with (
+            mock.patch.object(dev, "configure_scatter_gather"),
+            mock.patch.object(
+                dev,
+                "reset_scatter_gather",
+                side_effect=OSError(errno.EIO, "reset failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with dev.scatter_gather_session(out_r, in_r, interrupt=True):
+                    raise RuntimeError("boom")
+        self.assertEqual(
+            backend._clear_halt.call_args_list,
+            [mock.call(0x02), mock.call(0x82)],
+        )
+
+    def test_get_stress_duration_sec(self) -> None:
+        configs = mock.MagicMock()
+        configs.user_params = dict[str, Any]()
+        test_instance = ZeroFunctionBaseTest(configs)
+        self.assertEqual(test_instance.get_stress_duration_sec(), 120.0)
+        self.assertEqual(test_instance.get_stress_duration_sec(45.0), 45.0)
+        test_instance.user_params = {"stress_duration_sec": "30"}
+        self.assertEqual(test_instance.get_stress_duration_sec(), 30.0)
 
 
 if __name__ == "__main__":

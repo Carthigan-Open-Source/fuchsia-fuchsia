@@ -1,0 +1,25 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake_bt_usb_function",
+    include: [ "driver/dml/usb.constants.dml" ],
+    program: {
+        colocate: "true",
+
+        // Required for synchronous UsbFunction resource/endpoint setup and EndpointClient VMO
+        // registration during Start()/SetConfigured()/SetInterface().
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.WIRELESS",
+                subclass: "usb.WIRELESS_SUBCLASS.MISC",
+                protocol: "usb.WIRELESS_PROTOCOL.BLUETOOTH",
+            },
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+}

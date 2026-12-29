@@ -15,6 +15,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 use debug::dprintf;
 use fbl::RefPtr;
+use kalloc::prelude::*;
 use zx_status::Status;
 
 use crate::arm_smmu::common::mmio::SmmuMmio;
@@ -292,7 +293,7 @@ impl SmmuV2 {
             ($($arg:tt)*) => {{
                 tag.clear();
                 let _ = core::write!(&mut tag, $($arg)*);
-                tag.as_str()
+                tag.valid_utf8_prefix()
             }};
         }
 
@@ -1212,7 +1213,7 @@ impl SmmuV2Bti {
                     S2crType::Invalid => S2cr::FIELDS,
                 };
                 dump_reg(
-                    s2cr_tag.as_str(),
+                    s2cr_tag.valid_utf8_prefix(),
                     s2cr_reg.reg_value() as u64,
                     4,
                     S2cr::offset(ndx),
@@ -1464,7 +1465,7 @@ impl SmmuV2Bti {
     }
 
     /// Locks down this BTI for the debug console `smmuv2 lock` command.
-    fn cmd_lock(&self, smmu: &SmmuV2, ndx: u32) {
+    pub(super) fn cmd_lock(&self, smmu: &SmmuV2, ndx: u32) {
         let name = self.get_name();
         let bti_name = Self::name_display(&name);
 

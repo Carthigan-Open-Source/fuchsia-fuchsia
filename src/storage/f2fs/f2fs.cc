@@ -13,6 +13,8 @@
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 
+#include <limits>
+
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/bcache.h"
@@ -33,7 +35,7 @@
 
 namespace f2fs {
 
-static zx_status_t CheckBlockSize(const Superblock& sb) {
+static zx_status_t CheckBlockSize(const Superblock& sb, uint64_t max_blk, uint64_t max_volume_blk) {
   if (kF2fsSuperMagic != sb.magic) {
     return ZX_ERR_INVALID_ARGS;
   }
@@ -109,6 +111,44 @@ static zx_status_t CheckBlockSize(const Superblock& sb) {
     }
   }
 
+  const uint64_t blocks_per_seg = uint64_t{1} << sb.log_blocks_per_seg;
+  const uint64_t sit_blocks = (uint64_t{segment_count_sit} / 2) * blocks_per_seg;
+  if (uint64_t{segment_count_main} > sit_blocks * kSitEntryPerBlock) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  auto check_area_bounds = [blocks_per_seg](block_t start, uint32_t segs, uint64_t limit) {
+    // |blocks_per_seg| is 512 and |start|/|segs| are 32-bit, so uint64_t arithmetic cannot wrap.
+    const uint64_t end = uint64_t{start} + uint64_t{segs} * blocks_per_seg;
+    return end <= std::numeric_limits<block_t>::max() && end <= limit;
+  };
+
+  if (!check_area_bounds(sb.cp_blkaddr.get(), segment_count_ckpt, max_blk) ||
+      !check_area_bounds(sb.sit_blkaddr.get(), segment_count_sit, max_blk) ||
+      !check_area_bounds(sb.nat_blkaddr.get(), segment_count_nat, max_blk) ||
+      !check_area_bounds(sb.ssa_blkaddr.get(), segment_count_ssa, max_blk) ||
+      // On FVM thin-provisioned volumes, check main area against the non-shrinking volume ceiling
+      // (MaxVolumeBlocks()) rather than Maxblk(), which shrinks when sibling FVM volumes allocate
+      // slices.
+      !check_area_bounds(sb.main_blkaddr.get(), segment_count_main, max_volume_blk)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  const uint64_t total_sit_blocks = uint64_t{segment_count_sit} * blocks_per_seg;
+  const uint64_t nat_segs = segment_count_nat / 2;
+  const uint64_t nat_blocks = nat_segs * blocks_per_seg;
+  const uint64_t total_nat_blocks = uint64_t{segment_count_nat} * blocks_per_seg;
+
+  auto sit_end = safemath::CheckAdd<uint64_t>(sb.sit_blkaddr.get(), total_sit_blocks);
+  auto nat_end = safemath::CheckAdd<uint64_t>(sb.nat_blkaddr.get(), total_nat_blocks);
+  auto max_nid = safemath::CheckMul<uint64_t>(kNatEntryPerBlock, nat_blocks);
+  if (!sit_end.IsValid() || !nat_end.IsValid() || !max_nid.IsValid() ||
+      sb.nat_blkaddr.get() < sit_end.ValueOrDie() || nat_end.ValueOrDie() > sb.ssa_blkaddr.get() ||
+      max_nid.ValueOrDie() > std::numeric_limits<nid_t>::max() ||
+      max_nid.ValueOrDie() <= sb.root_ino.get() || max_nid.ValueOrDie() <= sb.node_ino.get() ||
+      max_nid.ValueOrDie() <= sb.meta_ino.get()) {
+    return ZX_ERR_INVALID_ARGS;
+  }
   return ZX_OK;
 }
 
@@ -123,7 +163,7 @@ zx::result<std::unique_ptr<Superblock>> LoadSuperblock(BcacheMapper& bc) {
     auto superblock = std::make_unique<Superblock>();
     std::memcpy(superblock.get(), block.bytes().subspan<kSuperOffset, sizeof(Superblock)>().data(),
                 sizeof(Superblock));
-    if (status = CheckBlockSize(*superblock); status != ZX_OK) {
+    if (status = CheckBlockSize(*superblock, bc.Maxblk(), bc.MaxVolumeBlocks()); status != ZX_OK) {
       continue;
     }
     return zx::ok(std::move(superblock));
@@ -567,7 +607,9 @@ zx::result<fbl::RefPtr<VnodeF2fs>> F2fs::CreateNewVnode(umode_t mode, std::optio
     vnode = fbl::MakeRefCounted<File>(this, *ino, mode, gid);
   }
 
-  vnode_cache_->Add(vnode.get());
+  if (zx_status_t status = vnode_cache_->Add(vnode.get()); status != ZX_OK) {
+    return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
+  }
   vnode->SetDirty();
   return zx::ok(std::move(vnode));
 }

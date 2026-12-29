@@ -103,11 +103,25 @@ const char* brcmf_fweh_event_name(enum brcmf_fweh_event_code code) {
  *
  * @status: status to lookup.
  */
-#define X(EVENT_STATUS) \
-  case EVENT_STATUS:    \
+#define X(EVENT_STATUS, VAL) \
+  case EVENT_STATUS:         \
     return #EVENT_STATUS;
 const char* brcmf_fweh_get_event_status_str(brcmf_fweh_event_status_t status) {
   switch (status) { BRCMF_FWEH_EVENT_STATUS_LIST };
+  return "(unknown)";
+}
+#undef X
+
+/**
+ * brcmf_fweh_get_prune_reason_str() - returns name for given prune event reason.
+ *
+ * @reason: prune reason code to lookup.
+ */
+#define X(PRUNE_REASON, VAL) \
+  case PRUNE_REASON:         \
+    return #PRUNE_REASON;
+const char* brcmf_fweh_get_prune_reason_str(uint32_t reason) {
+  switch (reason) { BRCMF_FWEH_PRUNE_REASON_LIST };
   return "(unknown)";
 }
 #undef X

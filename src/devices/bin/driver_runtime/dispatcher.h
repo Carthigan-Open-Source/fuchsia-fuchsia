@@ -13,6 +13,7 @@
 
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 #include <fbl/condition_variable.h>
@@ -121,9 +122,22 @@ class Dispatcher : public DispatcherInterface,
   fdf_dispatcher_t* to_fdf_dispatcher() {
     return static_cast<fdf_dispatcher_t*>(static_cast<DispatcherInterface*>(this));
   }
+  void SetInitialSuspendedState();
   void SuspendAsync(fit::closure completion_callback);
   void Resume();
-  void SetResumeRequester(fdf_env_resume_requester_t* requester);
+  // Sets |requester| on this dispatcher after draining any in-flight invocations of the previous
+  // requester. If the dispatcher is running, suspended, and already has wake activity, increments
+  // |in_flight_resume_requests_| and returns |requester|; the caller must pass any non-null return
+  // value to |InvokeResumeRequester| outside any registration locks.
+  [[nodiscard]] fdf_env_resume_requester_t* SetResumeRequester(
+      fdf_env_resume_requester_t* requester);
+  // Invokes |requester->handler| outside |callback_lock_| and decrements
+  // |in_flight_resume_requests_| upon completion. |requester| must have been acquired via
+  // |SetResumeRequester| or |AcquireResumeRequesterLocked|.
+  void InvokeResumeRequester(fdf_env_resume_requester_t* requester) __TA_EXCLUDES(&callback_lock_);
+  // Returns true if the current thread is executing inside a resume requester callback for
+  // |driver|.
+  static bool IsInResumeRequesterForDriver(const void* driver);
   zx_status_t RegisterWakeVector(zx_handle_t handle, zx_signals_t signals);
   zx_status_t UnregisterWakeVector(zx_handle_t handle, zx_signals_t signals);
 
@@ -374,6 +388,17 @@ class Dispatcher : public DispatcherInterface,
     return state_ == DispatcherState::kRunning;
   }
 
+  // If |resume_requester_| has a handler, increments |in_flight_resume_requests_| and returns it.
+  // The caller must pass any non-null return value to |InvokeResumeRequester| outside
+  // |callback_lock_|.
+  fdf_env_resume_requester_t* AcquireResumeRequesterLocked() __TA_REQUIRES(&callback_lock_) {
+    if (resume_requester_ && resume_requester_->handler) {
+      in_flight_resume_requests_++;
+      return resume_requester_;
+    }
+    return nullptr;
+  }
+
   // User provided name. Useful for debugging purposes.
   fbl::StringBuffer<ZX_MAX_NAME_LEN> name_;
   const std::string scheduler_role_;
@@ -457,8 +482,12 @@ class Dispatcher : public DispatcherInterface,
   std::unordered_map<zx_handle_t, zx_signals_t> wake_vectors_ __TA_GUARDED(&callback_lock_);
 
   fdf_env_resume_requester_t* resume_requester_ __TA_GUARDED(&callback_lock_) = nullptr;
+  // Number of threads currently invoking |resume_requester_->handler| outside |callback_lock_|.
+  size_t in_flight_resume_requests_ __TA_GUARDED(&callback_lock_) = 0;
+  // Notified when |in_flight_resume_requests_| drops to 0.
+  fbl::ConditionVariable resume_requester_idle_event_ __TA_GUARDED(&callback_lock_);
 
-  fit::closure suspend_completion_callback_ __TA_GUARDED(&callback_lock_);
+  std::vector<fit::closure> suspend_completion_callbacks_ __TA_GUARDED(&callback_lock_);
 
   // If a call to |Destroy| has been made, this will store the name of the dispatcher that made the
   // call.

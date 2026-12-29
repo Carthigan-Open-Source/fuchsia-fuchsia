@@ -68,24 +68,29 @@ if (is_fuchsia) {
       "src/lib.rs",
     ]
     edition = "2024"
-    deps = [
-      "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
-      "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
-      "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
-      "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
-      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-      "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
-      "//sdk/rust/zx",
-      "//src/devices/bin/driver_manager_rust/types:driver_manager_types",
-      "//src/lib/fidl/rust/fidl",
-      "//src/lib/fuchsia-async",
-      "//src/lib/fuchsia-sync",
-      "//src/storage/lib/vfs/rust:vfs",
-      "//third_party/rust_crates:futures",
-      "//third_party/rust_crates:log",
-      "//third_party/rust_crates:phf",
-      "//third_party/rust_crates:rand",
-    ]
+    deps =
+        [
+          "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+          "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
+          "//sdk/fidl/fuchsia.device:fuchsia.device_rust",
+          "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
+          "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+          "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
+          "//sdk/rust/zx",
+          "//src/devices/bin/driver_manager_rust/types:driver_manager_types",
+          "//src/lib/fidl/rust/fidl",
+          "//src/lib/fuchsia-async",
+          "//src/lib/fuchsia-sync",
+          "//src/storage/lib/vfs/rust:vfs",
+          "//third_party/rust_crates:futures",
+          "//third_party/rust_crates:log",
+          "//third_party/rust_crates:phf",
+          "//third_party/rust_crates:rand",
+        ] +
+        [
+          "//src/lib/fuchsia",
+          "//src/lib/fuchsia-fs",
+        ]
     output_name = "driver_manager_devfs_lib_test"
     lint_config = "//build/config/rust/lints:clippy_warn_all"
   }

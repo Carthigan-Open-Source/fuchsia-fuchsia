@@ -380,6 +380,25 @@ fn trigger_delayed_releaser(current_task: &CurrentTask) {
     current_task.trigger_delayed_releaser();
 }
 
+fn run_spawner_closure(current_task: &CurrentTask, f: BoxedClosure) {
+    let _guard = ThreadLockupDetector::track();
+    debug_assert!(!current_task.flags().contains(TaskFlags::WORK_CANCELLED));
+    // Clear any task-specific signal state before running `f` in case a signal was queued while
+    // this worker sat idle.
+    current_task.reset_signal_state_if_flagged();
+    f(current_task);
+    debug_assert!(!current_task.flags().contains(TaskFlags::WORK_CANCELLED));
+    // Reset per-task signal state if flagged before running delayed releasers and returning to the
+    // idle pool, staying lock-free when no signal state was modified. Kernel threads never return
+    // to userspace to dequeue signals, so leaving pending signals or modified signal state set
+    // would affect delayed release or subsequent dispatches on this worker.
+    current_task.reset_signal_state_if_flagged();
+    // Apply any delayed releasers, then ensure no signal raised during release lingers while the
+    // worker is idle.
+    current_task.trigger_delayed_releaser();
+    current_task.reset_signal_state_if_flagged();
+}
+
 #[derive(Debug)]
 struct RunningThread {
     thread: Option<JoinHandle<()>>,
@@ -403,16 +422,7 @@ impl RunningThread {
                     let result =
                         with_new_current_task(&system_task, debug_task_name, |current_task| {
                             while let Ok(f) = receiver.recv() {
-                                let _guard = ThreadLockupDetector::track();
-                                debug_assert!(
-                                    !current_task.flags().contains(TaskFlags::WORK_CANCELLED)
-                                );
-                                f(&current_task);
-                                debug_assert!(
-                                    !current_task.flags().contains(TaskFlags::WORK_CANCELLED)
-                                );
-                                // Apply any delayed releasers.
-                                current_task.trigger_delayed_releaser();
+                                run_spawner_closure(current_task, f);
                                 let mut state = state.lock();
                                 if state.idle_threads >= state.max_idle_threads {
                                     // Enough threads are already idle, so terminate this one.
@@ -467,11 +477,7 @@ impl RunningThread {
                     };
                     release_after!(current_task, {
                         while let Ok(f) = receiver.recv() {
-                            let _guard = ThreadLockupDetector::track();
-                            f(&current_task);
-
-                            // Apply any delayed releasers.
-                            current_task.trigger_delayed_releaser();
+                            run_spawner_closure(&current_task, f);
                         }
                     });
 
@@ -509,8 +515,14 @@ impl Drop for RunningThread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signals::{SignalInfo, send_standard_signal};
     use crate::task::TaskStateCode;
     use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::buffers::VecInputBuffer;
+    use crate::vfs::pipe::new_pipe;
+    use starnix_sync::InterruptibleEvent;
+    use starnix_uapi::sigaltstack;
+    use starnix_uapi::signals::{SIGPIPE, SIGUSR1, SIGUSR2, SigSet};
 
     #[fuchsia::test]
     async fn run_simple_task() {
@@ -770,6 +782,183 @@ mod tests {
             spawner.spawn_from_request(req2);
             spawner.spawn_from_request(req);
             assert_eq!(result2(), Ok(42));
+        })
+        .await;
+    }
+
+    async fn wait_for_single_idle_worker(spawner: &DynamicThreadSpawner, worker: &Task) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let idle = spawner.state.lock().idle_threads;
+            if idle == 1 && worker.state_code() == TaskStateCode::Sleeping {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for worker to park in idle pool (idle={idle}, state={:?})",
+                worker.state_code()
+            );
+            fuchsia_async::Timer::new(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn assert_task_signal_state_clean(task: &Task) {
+        assert!(!task.flags().intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+        assert!(!task.is_interrupt_pending());
+        let state = task.read();
+        assert_eq!(state.signal_mask(), SigSet::default());
+        assert_eq!(state.task_specific_pending_signals(), SigSet::default());
+        assert!(state.sigaltstack().is_none());
+        assert!(state.saved_signal_mask().is_none());
+    }
+
+    fn assert_reused_worker_clean_and_blockable(
+        spawner: &DynamicThreadSpawner,
+        expected_tid: starnix_uapi::pid_t,
+    ) {
+        let (probe_result, probe_req) = SpawnRequestBuilder::new()
+            .with_sync_closure(move |worker_task: &CurrentTask| {
+                let tid = worker_task.get_tid();
+                let flags = worker_task.flags();
+                let interrupt_pending = worker_task.is_interrupt_pending();
+                let (mask, pending, alt_stack, saved_mask) = {
+                    let state = worker_task.read();
+                    (
+                        state.signal_mask(),
+                        state.task_specific_pending_signals(),
+                        state.sigaltstack(),
+                        state.saved_signal_mask(),
+                    )
+                };
+                let event = InterruptibleEvent::new();
+                let guard = event.begin_wait();
+                event.notify();
+                let block_result = worker_task.block_until(
+                    guard,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(30)),
+                );
+                (tid, flags, interrupt_pending, mask, pending, alt_stack, saved_mask, block_result)
+            })
+            .build_with_sync_result();
+        spawner.spawn_from_request(probe_req);
+
+        let (tid, flags, interrupt_pending, mask, pending, alt_stack, saved_mask, block_result) =
+            probe_result().expect("probe closure");
+        assert_eq!(tid, expected_tid);
+        assert!(!flags.intersects(TaskFlags::SIGNAL_STATE_FLAGS));
+        assert!(!interrupt_pending);
+        assert_eq!(mask, SigSet::default());
+        assert_eq!(pending, SigSet::default());
+        assert!(alt_stack.is_none());
+        assert!(saved_mask.is_none());
+        assert_eq!(block_result, Ok(()));
+    }
+
+    #[fuchsia::test]
+    async fn reused_worker_resets_sigpipe_before_subsequent_block_until() {
+        spawn_kernel_and_run(async |current_task| {
+            let spawner = DynamicThreadSpawner::new(1, current_task.weak_task(), "kthreadd");
+            let (pipe_read, pipe_write) = new_pipe(current_task).expect("new_pipe");
+            drop(pipe_read);
+            current_task.trigger_delayed_releaser();
+
+            let (first_result, first_req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |worker_task: &CurrentTask| {
+                    let err = pipe_write
+                        .write(worker_task, &mut VecInputBuffer::new(b"x"))
+                        .expect_err("broken pipe write should fail with EPIPE");
+                    assert_eq!(err, errno!(EPIPE));
+                    // Signals remain observable for the duration of the closure.
+                    assert!(worker_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+                    assert!(worker_task.is_interrupt_pending());
+                    assert!(worker_task.read().task_specific_pending_signals().has_signal(SIGPIPE));
+                    (worker_task.get_tid(), worker_task.weak_task())
+                })
+                .build_with_sync_result();
+            spawner.spawn_from_request(first_req);
+            let (first_tid, worker_weak) = first_result().expect("first closure");
+            let worker_task = worker_weak.upgrade().expect("pooled worker alive");
+            wait_for_single_idle_worker(&spawner, &worker_task).await;
+
+            assert_task_signal_state_clean(&worker_task);
+            assert_reused_worker_clean_and_blockable(&spawner, first_tid);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn reused_worker_resets_signal_masks_altstack_and_idle_signals() {
+        spawn_kernel_and_run(async |current_task| {
+            let spawner = DynamicThreadSpawner::new(1, current_task.weak_task(), "kthreadd");
+
+            let (first_result, first_req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |worker_task: &CurrentTask| {
+                    {
+                        let mut state = worker_task.write();
+                        state.set_signal_mask(SigSet::from(SIGUSR1));
+                        state.set_temporary_signal_mask(SigSet::from(SIGUSR2));
+                        state.set_sigaltstack(Some(sigaltstack {
+                            ss_size: 4096,
+                            ..Default::default()
+                        }));
+                        state.enqueue_signal(SignalInfo::kernel(SIGUSR1));
+                    }
+                    assert!(worker_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+                    assert!(worker_task.flags().contains(TaskFlags::TEMPORARY_SIGNAL_MASK));
+                    assert!(worker_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+                    assert!(worker_task.is_interrupt_pending());
+                    (worker_task.get_tid(), worker_task.weak_task())
+                })
+                .build_with_sync_result();
+            spawner.spawn_from_request(first_req);
+            let (first_tid, worker_weak) = first_result().expect("first closure");
+            let worker_task = worker_weak.upgrade().expect("pooled worker alive");
+            wait_for_single_idle_worker(&spawner, &worker_task).await;
+
+            // Signal mask, temporary mask, altstack, pending queue, and flags must all be reset
+            // when the worker returns to the idle pool.
+            assert_task_signal_state_clean(&worker_task);
+
+            // A signal queued while the worker sits idle must also be cleared before the next
+            // closure runs.
+            send_standard_signal(&worker_task, SignalInfo::kernel(SIGPIPE));
+            assert!(worker_task.flags().contains(TaskFlags::SIGNALS_AVAILABLE));
+            assert!(worker_task.is_interrupt_pending());
+
+            assert_reused_worker_clean_and_blockable(&spawner, first_tid);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn reused_worker_resets_mask_and_altstack_without_pending_signal() {
+        spawn_kernel_and_run(async |current_task| {
+            let spawner = DynamicThreadSpawner::new(1, current_task.weak_task(), "kthreadd");
+
+            let (first_result, first_req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |worker_task: &CurrentTask| {
+                    {
+                        let mut state = worker_task.write();
+                        state.set_signal_mask(SigSet::from(SIGUSR1));
+                        state.set_sigaltstack(Some(sigaltstack {
+                            ss_size: 4096,
+                            ..Default::default()
+                        }));
+                    }
+                    assert!(!worker_task.flags().intersects(
+                        TaskFlags::SIGNALS_AVAILABLE | TaskFlags::TEMPORARY_SIGNAL_MASK
+                    ));
+                    assert!(worker_task.flags().contains(TaskFlags::SIGNAL_STATE_MODIFIED));
+                    (worker_task.get_tid(), worker_task.weak_task())
+                })
+                .build_with_sync_result();
+            spawner.spawn_from_request(first_req);
+            let (first_tid, worker_weak) = first_result().expect("first closure");
+            let worker_task = worker_weak.upgrade().expect("pooled worker alive");
+            wait_for_single_idle_worker(&spawner, &worker_task).await;
+
+            assert_task_signal_state_clean(&worker_task);
+            assert_reused_worker_clean_and_blockable(&spawner, first_tid);
         })
         .await;
     }

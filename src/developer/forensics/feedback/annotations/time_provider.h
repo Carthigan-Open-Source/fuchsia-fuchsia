@@ -21,7 +21,6 @@ class TimeProvider : public DynamicSyncAnnotationProvider {
  public:
   TimeProvider(async_dispatcher_t* dispatcher, zx::unowned_clock clock_handle,
                std::unique_ptr<timekeeper::Clock> clock);
-  virtual ~TimeProvider() = default;
 
   static std::set<std::string> GetAnnotationKeys();
   std::set<std::string> GetKeys() const override;

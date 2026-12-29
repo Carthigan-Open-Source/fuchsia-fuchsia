@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load(
     "@rules_fuchsia//fuchsia:defs.bzl",
     "fuchsia_cc_driver",
@@ -16,6 +15,7 @@ load(
     "fuchsia_licenses_collection",
     "fuchsia_licenses_spdx",
 )
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 
 dml_outputs(
@@ -35,7 +35,7 @@ fuchsia_driver_bind_bytecode(
     ],
 )
 
-cc_library(
+fx_cc_library(
     name = "driver_inspector",
     srcs = [
         "driver-inspector.cc",
@@ -51,7 +51,7 @@ cc_library(
     ],
 )
 
-cc_library(
+fx_cc_library(
     name = "platform",
     srcs = [
         "compiler.cc",
@@ -110,17 +110,17 @@ cc_library(
         ":rcu_manager",
         "//src/connectivity/wlan/drivers/lib-iwlwifi/wlan",
         "//src/connectivity/wlan/drivers/lib-iwlwifi/log/cpp:dfv2",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
         "@fuchsia_sdk//pkg/driver_mmio_cpp",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp_wire",
+        "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
 
         # Needed only for library purposes (channel and ieee includes)
-        # "@fuchsia_sdk//fidl/fuchsia.hardware.wlan.associnfo:fuchsia.hardware.wlan.associnfo_cpp_driver",
+        # "@fuchsia_sdk//fidl/fuchsia.hardware.wlan.associnfo:fuchsia.hardware.wlan.associnfo_cpp",
     ],
 )
 
 # Support for RCU synchronization.
-cc_library(
+fx_cc_library(
     name = "rcu_manager",
     srcs = ["rcu-manager.cc"],
     hdrs = ["rcu-manager.h"],
@@ -132,7 +132,7 @@ cc_library(
     ],
 )
 
-cc_library(
+fx_cc_library(
     name = "iwlwifi_device",
     srcs = [
         "mvm-mlme.cc",
@@ -158,10 +158,10 @@ cc_library(
         ":rcu_manager",
         "//src/connectivity/wlan/lib/common/cpp:common",
         "//src/connectivity/wlan/drivers/lib/macaddr",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
         "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_cpp",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp_driver",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
         "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
         "@fuchsia_sdk//pkg/sync",
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi:core",

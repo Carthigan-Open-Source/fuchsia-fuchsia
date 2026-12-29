@@ -6,7 +6,8 @@
 //! `PA_LOG_SINK` or `/svc/fuchsia.logger.LogSink`.
 //!
 //! Backed by generated `fidl_fuchsia_logger::LogSinkAsyncProxy` and
-//! `vx_fidl_async_client::wait_for_event_into` (avoiding `zx_channel_call`;
+//! `vx_fidl_async_client::{read_event_into, wait_for_event_into}` (avoiding
+//! `zx_channel_call`; [`try_read_on_init_into`] is non-blocking and
 //! [`wait_on_init_into`] waits via `zx_object_wait_one` up to `deadline`),
 //! `#![forbid(unsafe_code)]`, and zero handle leaks on every success or error path.
 #![forbid(unsafe_code)]
@@ -16,7 +17,9 @@ use fidl_fuchsia_logger::{
     LogSinkAsyncProxy,
 };
 use vx_component_client::IncomingSvc;
-use vx_fidl_async_client::{AlignedBuf, AsyncProxy, ReplyLen, wait_for_event_into};
+use vx_fidl_async_client::{
+    AlignedBuf, AsyncProxy, ReplyLen, read_event_into, wait_for_event_into,
+};
 use vx_runtime::{HandleInfo as StartupHandleInfo, HandleType, take_startup_handle};
 use vx_syslog_encoding::{Interest, normalize_severity};
 use vx_zx::sys::ZxTime;
@@ -74,6 +77,44 @@ fn decode_on_init_into(
     Ok(())
 }
 
+#[inline(always)]
+fn read_and_decode_on_init<F>(
+    out_iob: &mut Option<Iob>,
+    out_interest: &mut Interest,
+    read: F,
+) -> Result<bool, Status>
+where
+    F: FnOnce(&mut [u8], &mut [HandleInfo], &mut ReplyLen) -> Result<bool, Status>,
+{
+    let mut msg_buf = AlignedBuf::<ON_INIT_MAX_MSG_BYTES>::uninit();
+    let buf = msg_buf.as_zeroed_mut();
+    let mut handles = [const { HandleInfo::invalid() }; ON_INIT_MAX_HANDLES];
+    let mut len = ReplyLen::ZERO;
+    if !read(buf, &mut handles, &mut len)? {
+        return Ok(false);
+    }
+    decode_on_init_into(buf, &mut handles, len, out_iob, out_interest)?;
+    Ok(true)
+}
+
+/// Non-blocking poll for the `LogSink.OnInit` event on `chan` (propagating
+/// RFC-0053 epitaphs verbatim and closing any stray or unconsumed handles via
+/// RAII).
+///
+/// Returns `Ok(true)` and populates `out_iob` and `out_interest` when an
+/// `OnInit` event was decoded, `Ok(false)` when no message is queued yet
+/// (`Status::SHOULD_WAIT`), or `Err(status)` on channel or protocol error.
+#[curry::verified]
+pub(crate) fn try_read_on_init_into(
+    chan: &Channel,
+    out_iob: &mut Option<Iob>,
+    out_interest: &mut Interest,
+) -> Result<bool, Status> {
+    read_and_decode_on_init(out_iob, out_interest, |buf, handles, len| {
+        read_event_into(chan, LOG_SINK_ON_INIT_ORDINAL, buf, handles, len)
+    })
+}
+
 /// Wait until `deadline` for the `LogSink.OnInit` event (propagating RFC-0053
 /// epitaphs verbatim and closing any stray or unconsumed handles via RAII),
 /// writing `(buffer, interest)` into `out_iob` and `out_interest`.
@@ -84,17 +125,16 @@ pub(crate) fn wait_on_init_into(
     out_iob: &mut Option<Iob>,
     out_interest: &mut Interest,
 ) -> Result<(), Status> {
-    let mut msg_buf = AlignedBuf::<ON_INIT_MAX_MSG_BYTES>::uninit();
-    let buf = msg_buf.as_zeroed_mut();
-    let mut handles = [const { HandleInfo::invalid() }; ON_INIT_MAX_HANDLES];
-    let mut len = ReplyLen::ZERO;
-    wait_for_event_into(
-        proxy.as_channel(),
-        LOG_SINK_ON_INIT_ORDINAL,
-        deadline,
-        buf,
-        &mut handles,
-        &mut len,
-    )?;
-    decode_on_init_into(buf, &mut handles, len, out_iob, out_interest)
+    let _ = read_and_decode_on_init(out_iob, out_interest, |buf, handles, len| {
+        wait_for_event_into(
+            proxy.as_channel(),
+            LOG_SINK_ON_INIT_ORDINAL,
+            deadline,
+            buf,
+            handles,
+            len,
+        )?;
+        Ok(true)
+    })?;
+    Ok(())
 }

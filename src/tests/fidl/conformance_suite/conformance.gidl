@@ -362,8 +362,6 @@ success("StrictUnion") {
 }
 
 success("RecursiveVectorUnionStruct") {
-    // TODO(https://fxbug.dev/42156344): Fix self-references and enable for Dart.
-    bindings_denylist = [dart],
     value = RecursiveVectorUnionStruct{
         u: RecursiveVectorUnion{
             vec: [
@@ -392,8 +390,6 @@ success("RecursiveVectorUnionStruct") {
 }
 
 success("MutualRecursionUnionStruct") {
-    // TODO(https://fxbug.dev/42156344): Fix self-references and enable for Dart.
-    bindings_denylist = [dart],
     value = MutualRecursionUnionStruct{
         u: MutualRecursionUnion{
             s: MutualRecursionUnionStruct{
@@ -706,6 +702,8 @@ success("Vectors") {
 // Test that bindings can use large arrays. Before const generics, Rust did not
 // support arrays with more than 32 elements.
 success("LargeArrays") {
+    // `LargeArrays` exceeds `vx_fidl_walk`'s 16-bit coding-table inline-size limit.
+    bindings_denylist = [rust_curry],
     value = LargeArrays{
         a33: [
             "first", null, null, null, null, null, null, null, null, null, null,

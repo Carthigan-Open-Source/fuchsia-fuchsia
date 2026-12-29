@@ -54,5 +54,6 @@ template("pkvm_test_product_bundle") {
     name = main_target
     deps = [ ":${assembled_system_target}" ]
     system_a = "${target_out_dir}/${assembled_system_namespace}"
+    generate_size_report = false
   }
 }

@@ -6,7 +6,6 @@
 import abc
 from dataclasses import dataclass
 
-from honeydew import errors
 from honeydew.affordances import affordance
 
 
@@ -51,10 +50,6 @@ class ButtonPressResume(ResumeMode):
 
     def __str__(self) -> str:
         return "ButtonPressResume"
-
-
-class SystemPowerStateControllerError(errors.HoneydewError):
-    """Exception to be raised by SystemPowerStateController affordance."""
 
 
 class SystemPowerStateController(affordance.Affordance):

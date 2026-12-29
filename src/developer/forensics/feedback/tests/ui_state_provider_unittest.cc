@@ -24,7 +24,6 @@
 namespace forensics::feedback {
 namespace {
 
-using ::testing::IsEmpty;
 using ::testing::Pair;
 using ::testing::UnorderedElementsAreArray;
 
@@ -50,64 +49,84 @@ TEST_F(UIStateProviderTest, GetKeys) {
 }
 
 TEST_F(UIStateProviderTest, Get_NoStateChanges) {
-  EXPECT_THAT(ui_state_provider_->Get(), IsEmpty());
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kMissingValue)),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kMissingValue)),
+              }));
 }
 
 TEST_F(UIStateProviderTest, Get) {
-  EXPECT_THAT(ui_state_provider_->Get(), IsEmpty());
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kMissingValue)),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kMissingValue)),
+              }));
 
   server_.SetState(fuchsia_ui_activity::State::kIdle, zx::time_monotonic(zx::sec(1).get()));
   RunLoopFor((zx::sec(3)));
 
   EXPECT_THAT(ui_state_provider_->Get(),
               UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("idle")),
                   Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m02s")),
               }));
 }
 
-TEST_F(UIStateProviderTest, GetOnUpdate) {
-  Annotations annotations;
-  ui_state_provider_->GetOnUpdate(
-      [&annotations](const Annotations& cached_annotations) { annotations = cached_annotations; });
-  EXPECT_THAT(annotations, IsEmpty());
+TEST_F(UIStateProviderTest, GetStateChanges) {
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kMissingValue)),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kMissingValue)),
+              }));
 
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({Pair(kSystemUserActivityCurrentStateKey,
-                                                           ErrorOrString("unknown"))}));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   server_.SetState(fuchsia_ui_activity::State::kActive, zx::time_monotonic(0));
 
   // The change hasn't propagated yet.
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({Pair(kSystemUserActivityCurrentStateKey,
-                                                           ErrorOrString("unknown"))}));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({Pair(kSystemUserActivityCurrentStateKey,
-                                                           ErrorOrString("active"))}));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   server_.SetState(fuchsia_ui_activity::State::kIdle, zx::time_monotonic(0));
 
   // The change hasn't propagated yet.
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({Pair(kSystemUserActivityCurrentStateKey,
-                                                           ErrorOrString("active"))}));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray(
-                               {Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("idle"))}));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("idle")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 }
 
 TEST_F(UIStateProviderTest, DoesNotReconnectIfNotFound) {
-  Annotations annotations;
-
-  ui_state_provider_->GetOnUpdate(
-      [&annotations](const Annotations& cached_annotations) { annotations = cached_annotations; });
-
-  EXPECT_THAT(annotations, IsEmpty());
-
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
-                           }));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   server_.CloseConnection(ZX_ERR_NOT_FOUND);
   ASSERT_FALSE(server_.IsBound());
@@ -119,27 +138,20 @@ TEST_F(UIStateProviderTest, DoesNotReconnectIfNotFound) {
   EXPECT_FALSE(server_.IsBound());
 
   EXPECT_THAT(
-      annotations,
-      UnorderedElementsAreArray({
-          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kNotAvailableInProduct)),
-      }));
-  EXPECT_THAT(
       ui_state_provider_->Get(),
       UnorderedElementsAreArray({
+          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kNotAvailableInProduct)),
           Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kNotAvailableInProduct)),
       }));
 }
 
 TEST_F(UIStateProviderTest, DoesNotReconnectIfNotFoundAfterListenerDisconnect) {
-  Annotations annotations;
-
-  ui_state_provider_->GetOnUpdate(
-      [&annotations](const Annotations& cached_annotations) { annotations = cached_annotations; });
-
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
-                           }));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   // Simulates fuchsia.ui.activity.Provider being unavailable, where the listener client end is
   // dropped at the same time the provider channel is closed with ZX_ERR_NOT_FOUND.
@@ -152,29 +164,20 @@ TEST_F(UIStateProviderTest, DoesNotReconnectIfNotFoundAfterListenerDisconnect) {
   EXPECT_FALSE(server_.IsBound());
 
   EXPECT_THAT(
-      annotations,
-      UnorderedElementsAreArray({
-          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kNotAvailableInProduct)),
-      }));
-  EXPECT_THAT(
       ui_state_provider_->Get(),
       UnorderedElementsAreArray({
+          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kNotAvailableInProduct)),
           Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kNotAvailableInProduct)),
       }));
 }
 
 TEST_F(UIStateProviderTest, ReconnectsOnProviderDisconnect) {
-  Annotations annotations;
-
-  ui_state_provider_->GetOnUpdate(
-      [&annotations](const Annotations& cached_annotations) { annotations = cached_annotations; });
-
-  EXPECT_THAT(annotations, IsEmpty());
-
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
-                           }));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   server_.CloseConnection(ZX_ERR_PEER_CLOSED);
   ASSERT_FALSE(server_.IsBound());
@@ -183,39 +186,29 @@ TEST_F(UIStateProviderTest, ReconnectsOnProviderDisconnect) {
 
   // Connection should stay closed until Backoff allows it to reconnect
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations,
-              UnorderedElementsAreArray({
-                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
-              }));
   EXPECT_THAT(
       ui_state_provider_->Get(),
       UnorderedElementsAreArray({
+          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
           Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kConnectionError)),
       }));
 
   RunLoopFor(zx::sec(1));
   ASSERT_TRUE(server_.IsBound());
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
-                           }));
   EXPECT_THAT(ui_state_provider_->Get(),
               UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
                   Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m01s")),
               }));
 }
 
 TEST_F(UIStateProviderTest, ReconnectsOnListenerDisconnect) {
-  Annotations annotations;
-
-  ui_state_provider_->GetOnUpdate(
-      [&annotations](const Annotations& cached_annotations) { annotations = cached_annotations; });
-
-  EXPECT_THAT(annotations, IsEmpty());
-
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
-                           }));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   server_.UnbindListener();
   server_.SetState(fuchsia_ui_activity::State::kActive, zx::time_monotonic(0));
@@ -224,36 +217,29 @@ TEST_F(UIStateProviderTest, ReconnectsOnListenerDisconnect) {
   // left open so that a concurrent ZX_ERR_NOT_FOUND epitaph on it isn't missed.
   RunLoopUntilIdle();
   ASSERT_TRUE(server_.IsBound());
-  EXPECT_THAT(annotations,
-              UnorderedElementsAreArray({
-                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
-              }));
-  EXPECT_THAT(ui_state_provider_->Get(),
-              UnorderedElementsAreArray({
-                  Pair(kSystemUserActivityCurrentDurationKey, Error::kConnectionError),
-              }));
+  EXPECT_THAT(
+      ui_state_provider_->Get(),
+      UnorderedElementsAreArray({
+          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
+          Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kConnectionError)),
+      }));
 
   RunLoopFor(zx::sec(1));
   ASSERT_TRUE(server_.IsBound());
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
-                           }));
   EXPECT_THAT(ui_state_provider_->Get(),
               UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
                   Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m01s")),
               }));
 }
 
 TEST_F(UIStateProviderTest, ResetsBackoffOnSuccess) {
-  Annotations annotations;
-
-  ui_state_provider_->GetOnUpdate(
-      [&annotations](const Annotations& cached_annotations) { annotations = cached_annotations; });
-
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
-                           }));
+  EXPECT_THAT(ui_state_provider_->Get(),
+              UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("unknown")),
+                  Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m00s")),
+              }));
 
   server_.CloseConnection(ZX_ERR_PEER_CLOSED);
   ASSERT_FALSE(server_.IsBound());
@@ -261,23 +247,18 @@ TEST_F(UIStateProviderTest, ResetsBackoffOnSuccess) {
   server_.SetState(fuchsia_ui_activity::State::kActive, zx::time_monotonic(0));
 
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations,
-              UnorderedElementsAreArray({
-                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
-              }));
   EXPECT_THAT(
       ui_state_provider_->Get(),
       UnorderedElementsAreArray({
+          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
           Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kConnectionError)),
       }));
 
   RunLoopFor(zx::sec(1));
   ASSERT_TRUE(server_.IsBound());
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
-                           }));
   EXPECT_THAT(ui_state_provider_->Get(),
               UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("active")),
                   Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m01s")),
               }));
 
@@ -289,23 +270,18 @@ TEST_F(UIStateProviderTest, ResetsBackoffOnSuccess) {
   // Backoff should have been reset after the previous successful connection, so it should reconnect
   // after 1s instead of 2s.
   RunLoopUntilIdle();
-  EXPECT_THAT(annotations,
-              UnorderedElementsAreArray({
-                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
-              }));
   EXPECT_THAT(
       ui_state_provider_->Get(),
       UnorderedElementsAreArray({
+          Pair(kSystemUserActivityCurrentStateKey, ErrorOrString(Error::kConnectionError)),
           Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString(Error::kConnectionError)),
       }));
 
   RunLoopFor(zx::sec(1));
   ASSERT_TRUE(server_.IsBound());
-  EXPECT_THAT(annotations, UnorderedElementsAreArray({
-                               Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("idle")),
-                           }));
   EXPECT_THAT(ui_state_provider_->Get(),
               UnorderedElementsAreArray({
+                  Pair(kSystemUserActivityCurrentStateKey, ErrorOrString("idle")),
                   Pair(kSystemUserActivityCurrentDurationKey, ErrorOrString("000d00h00m01s")),
               }));
 }

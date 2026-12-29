@@ -322,6 +322,7 @@ void StatusTable::Decode(::fidl::Decoder* _decoder, StatusTable* _value, size_t 
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -587,6 +588,7 @@ void StatusTableAlias::Decode(::fidl::Decoder* _decoder, StatusTableAlias* _valu
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -826,10 +828,10 @@ void StatusUnion::Decode(::fidl::Decoder* _decoder, StatusUnion* value, size_t o
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t StatusUnion::Clone(StatusUnion* result) const {
@@ -1119,10 +1121,10 @@ void StatusUnionAlias::Decode(::fidl::Decoder* _decoder, StatusUnionAlias* value
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t StatusUnionAlias::Clone(StatusUnionAlias* result) const {
@@ -1453,7 +1455,6 @@ void StatusProtocol_A_Result::Decode(::fidl::Decoder* _decoder, StatusProtocol_A
   break;
     }
   }
-
 }
 
 zx_status_t StatusProtocol_A_Result::Clone(StatusProtocol_A_Result* result) const {
@@ -1769,7 +1770,6 @@ void StatusProtocol_B_Result::Decode(::fidl::Decoder* _decoder, StatusProtocol_B
   break;
     }
   }
-
 }
 
 zx_status_t StatusProtocol_B_Result::Clone(StatusProtocol_B_Result* result) const {
@@ -2156,6 +2156,7 @@ void ResultTable::Decode(::fidl::Decoder* _decoder, ResultTable* _value, size_t 
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2421,6 +2422,7 @@ void ResultTableAlias::Decode(::fidl::Decoder* _decoder, ResultTableAlias* _valu
         }
         break;
       default:
+        _decoder->SkipUnknownHandlesInEnvelope(envelope);
         break;
     }
   }
@@ -2660,10 +2662,10 @@ void ResultUnion::Decode(::fidl::Decoder* _decoder, ResultUnion* value, size_t o
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t ResultUnion::Clone(ResultUnion* result) const {
@@ -2953,10 +2955,10 @@ void ResultUnionAlias::Decode(::fidl::Decoder* _decoder, ResultUnionAlias* value
   auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
       value->unknown_data_.resize(unknown_info.num_bytes);
       ::fidl::DecodeUnknownBytesContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+      _decoder->SkipUnknownHandlesInEnvelope(&_union->envelope);
   break;
     }
   }
-
 }
 
 zx_status_t ResultUnionAlias::Clone(ResultUnionAlias* result) const {
@@ -3287,7 +3289,6 @@ void ResultProtocol_A_Result::Decode(::fidl::Decoder* _decoder, ResultProtocol_A
   break;
     }
   }
-
 }
 
 zx_status_t ResultProtocol_A_Result::Clone(ResultProtocol_A_Result* result) const {
@@ -3603,7 +3604,6 @@ void ResultProtocol_B_Result::Decode(::fidl::Decoder* _decoder, ResultProtocol_B
   break;
     }
   }
-
 }
 
 zx_status_t ResultProtocol_B_Result::Clone(ResultProtocol_B_Result* result) const {
@@ -3880,7 +3880,7 @@ zx_status_t StatusProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -4143,7 +4143,7 @@ zx_status_t ResultProtocol_Stub::Dispatch_(
       FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
       return status;
     }
-  } else if (!message.has_only_header()) {
+  } else if (!message.has_only_header() || message.handles().actual() != 0) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 

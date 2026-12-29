@@ -135,14 +135,8 @@ bool MockThreadHandle::WaitForSuspension(TickTimePoint deadline) const {
     return (*on_wait_for_suspension_)();
   }
   // Existing mock callers assume WaitForSuspension succeeds immediately without explicitly
-  // requiring an active suspend handle or exception state, whereas WaitForSuspensionSignal checks
-  // GetState() == kSuspended so tests exercising exception-release transitions (e.g.,
-  // OnThreadStarting) observe false until the thread actually leaves the exception.
+  // requiring an active suspend handle.
   return true;
-}
-
-bool MockThreadHandle::WaitForSuspensionSignal(TickTimePoint) const {
-  return GetState().state == debug_ipc::ThreadRecord::State::kSuspended;
 }
 
 std::optional<GeneralRegisters> MockThreadHandle::GetGeneralRegisters() const {

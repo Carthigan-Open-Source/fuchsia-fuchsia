@@ -11,6 +11,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -98,4 +99,15 @@ fx_component(
     testonly = True,
     compiled_manifest = ":test-fxfs-manifest",
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "test-fxfs-package",
+    package_name = "test-fxfs",
+    testonly = True,
+    components = [
+        ":test-fxfs",
+        "//src/storage/crypt/fxfs",
+    ],
+    visibility = ["//src/starnix:__subpackages__"],
 )

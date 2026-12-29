@@ -11,7 +11,7 @@ load("@fuchsia_rules_common//packages:providers.bzl", "FuchsiaPackageInfo")
 def _relative_file_name(ctx, filename):
     return ctx.label.name + "_expanded/" + filename
 
-def unpack_prebuilt_package_common_impl(ctx, package_tool, package_tool_is_ffx = False, packaged_components = []):
+def unpack_prebuilt_package_common_impl(ctx, package_tool, package_tool_is_ffx = False, packaged_components = [], package_name = None):
     """Unpacks a prebuilt package archive (.far).
 
     Args:
@@ -19,6 +19,8 @@ def unpack_prebuilt_package_common_impl(ctx, package_tool, package_tool_is_ffx =
       package_tool: The path or file of the package_tool.
       package_tool_is_ffx: If the package tool is ffx (so it can be run isolated)
       packaged_components: [list] A list of FuchsiaPackagedComponentInfo structs.
+      package_name: [string] Optional expected Fuchsia package name. When set,
+        it is validated against the archive's package manifest.
 
     Returns:
       A list of providers.
@@ -117,29 +119,36 @@ def unpack_prebuilt_package_common_impl(ctx, package_tool, package_tool_is_ffx =
 
     # rebase paths in package manifest
     rebased_package_manifest_json = ctx.actions.declare_file(_relative_file_name(ctx, "rebased_package_manifest.json"))
+    rebase_args = [
+        "--package-manifest",
+        output_dir.path + "/package_manifest.json",
+        "--updated-package-manifest",
+        rebased_package_manifest_json.path,
+    ]
+    if package_name != None:
+        rebase_args += ["--expected-package-name", package_name]
     ctx.actions.run(
         outputs = [rebased_package_manifest_json],
         inputs = [output_dir],
         executable = ctx.executable._rebase_package_manifest,
-        arguments = [
-            "--package-manifest",
-            output_dir.path + "/package_manifest.json",
-            "--updated-package-manifest",
-            rebased_package_manifest_json.path,
-        ],
+        arguments = rebase_args,
         mnemonic = "RebasePrebuiltPackageManifest",
         **LOCAL_ONLY_ACTION_KWARGS
     )
     output_files.append(rebased_package_manifest_json)
 
+    package_info_kwargs = {
+        "package_manifest": rebased_package_manifest_json,
+        "far_file": far_archive,
+        "packaged_components": packaged_components,
+        "files": output_files,
+        "build_id_dirs": [],
+    }
+    if package_name != None:
+        package_info_kwargs["package_name"] = package_name
+
     return [
         DefaultInfo(files = depset(output_files)),
-        FuchsiaPackageInfo(
-            package_manifest = rebased_package_manifest_json,
-            far_file = far_archive,
-            packaged_components = packaged_components,
-            files = output_files,
-            build_id_dirs = [],
-        ),
+        FuchsiaPackageInfo(**package_info_kwargs),
         FuchsiaDebugSymbolInfo(build_id_dirs_mapping = {}),
     ]

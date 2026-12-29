@@ -6,6 +6,7 @@
 #define SRC_COBALT_BIN_APP_AGGREGATE_AND_UPLOAD_IMPL_H_
 
 #include <fuchsia/cobalt/cpp/fidl.h>
+#include <lib/fit/function.h>
 
 #include "src/cobalt/bin/app/metric_event_logger_factory_impl.h"
 #include "third_party/cobalt/src/public/cobalt_service_interface.h"
@@ -15,9 +16,12 @@ namespace cobalt {
 // Implementation of the AggregateAndUpload fidl interface.
 class AggregateAndUploadImpl : public fuchsia::cobalt::AggregateAndUpload {
  public:
-  // All of the pointers passed to the constructor must be non-null.
+  // All arguments passed to the constructor must be non-null.
+  // |on_shutdown_loggers| is invoked whenever running loggers are shut down
+  // before aggregation so callers can release any internal loggers.
   explicit AggregateAndUploadImpl(CobaltServiceInterface* cobalt_service,
-                                  MetricEventLoggerFactoryImpl* metric_event_logger_factory);
+                                  MetricEventLoggerFactoryImpl* metric_event_logger_factory,
+                                  fit::function<void()> on_shutdown_loggers);
 
   // Locally aggregates all collected metrics and uploads generated observations immediately.
   //
@@ -38,6 +42,7 @@ class AggregateAndUploadImpl : public fuchsia::cobalt::AggregateAndUpload {
 
   CobaltServiceInterface* cobalt_service_;  // not owned
   MetricEventLoggerFactoryImpl* metric_event_logger_factory_impl_;
+  const fit::function<void()> on_shutdown_loggers_;
 };
 }  // namespace cobalt
 

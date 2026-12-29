@@ -6,7 +6,7 @@ import enum
 import typing
 import unittest
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any
 
 from dataparse import DataParseError, dataparse
 
@@ -252,11 +252,11 @@ class TestDataParse(unittest.TestCase):
         @dataparse
         @dataclass
         class OptionalModel:
-            city: Optional[City] = None
-            status: Optional[StatusEnum] = None
-            cities: Optional[list[City]] = None
-            city_set: Optional[set[City]] = None
-            city_map: Optional[dict[str, City]] = None
+            city: City | None = None
+            status: StatusEnum | None = None
+            cities: list[City] | None = None
+            city_set: set[City] | None = None
+            city_map: dict[str, City] | None = None
             statuses: list[StatusEnum] | None = None
             raw_flags: dict[str, Any] | None = None
 
@@ -333,7 +333,7 @@ class TestDataParseErrors(unittest.TestCase):
         @dataparse
         @dataclass
         class BadUnion:
-            val: Union[int, float]
+            val: int | float
 
         self.assertRaises(
             DataParseError,
@@ -365,7 +365,7 @@ class TestDataParseErrors(unittest.TestCase):
         @dataparse
         @dataclass
         class ReversedOptional:
-            val: Union[None, int] = None
+            val: None | int = None
 
         # pyrefly: ignore[missing-attribute]
         obj = ReversedOptional.from_dict({"val": 42})  # type: ignore[attr-defined]

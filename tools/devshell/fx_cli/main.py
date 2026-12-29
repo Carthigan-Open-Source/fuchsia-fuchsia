@@ -15,8 +15,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from typing import Callable, TextIO
+from collections.abc import Callable, Mapping, Sequence
+from typing import TextIO
 
 # Bootstrap sys.path so direct invocation under PYTHONSAFEPATH=1 can import
 # sibling modules from tools/devshell/fx_cli.

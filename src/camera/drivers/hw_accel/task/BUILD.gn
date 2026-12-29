@@ -30,7 +30,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("camera-task") {
   sources = [ "task.cc" ]
   public = [ "task.h" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
     "//src/lib/ddk",

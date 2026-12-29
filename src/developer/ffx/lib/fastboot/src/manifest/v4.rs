@@ -2,81 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::error::FfxFastbootError;
-use crate::file_resolver::FileResolver;
-use crate::manifest::{Boot, Flash, Unlock};
-use crate::util::Event;
-
-type Result<T> = std::result::Result<T, FfxFastbootError>;
-use assembly_partitions_config::UploadMethod;
-use ffx_fastboot_interface::fastboot_interface::FastbootInterface;
-use ffx_flash_manifest::ManifestParams;
-use ffx_flash_manifest::v2::FlashManifest as FlashManifestV2;
-use ffx_flash_manifest::v4::FlashManifest;
-use tokio::sync::mpsc::Sender;
-
-impl Flash for FlashManifest {
-    async fn flash<F, T>(
-        &self,
-        messenger: &Sender<Event>,
-        file_resolver: &mut F,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-        ssh_key_upload_method: Option<&UploadMethod>,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        let v2: FlashManifestV2 = self.into();
-        // If the caller explicitly asked for an SSH upload method it takes priority, otherwise use
-        // the method from our manifest.
-        let method = ssh_key_upload_method.or(self.ssh_key_upload_method.as_ref());
-        v2.flash(messenger, file_resolver, fastboot_interface, cmd, method).await
-    }
-}
-
-impl Unlock for FlashManifest {
-    async fn unlock<F, T>(
-        &self,
-        messenger: &Sender<Event>,
-        file_resolver: &mut F,
-        fastboot_interface: &mut T,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        let v2: FlashManifestV2 = self.into();
-        v2.unlock(messenger, file_resolver, fastboot_interface).await
-    }
-}
-
-impl Boot for FlashManifest {
-    async fn boot<F, T>(
-        &self,
-        messenger: Sender<Event>,
-        file_resolver: &mut F,
-        slot: String,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        let v2: FlashManifestV2 = self.into();
-        v2.boot(messenger, file_resolver, slot, fastboot_interface, cmd).await
-    }
-}
-
 #[cfg(test)]
 mod test {
-    use super::*;
     type Result<T> = std::result::Result<T, anyhow::Error>;
+    use crate::common::Flash;
     use crate::common::vars::{IS_USERSPACE_VAR, MAX_DOWNLOAD_SIZE_VAR, REVISION_VAR};
     use crate::file_resolver::test::TestResolver;
     use ffx_fastboot_interface::test::setup;
+    use ffx_flash_manifest::ManifestParams;
+    use ffx_flash_manifest::v4::FlashManifest;
     use serde_json::{from_str, json};
     use std::path::PathBuf;
     use tempfile::NamedTempFile;

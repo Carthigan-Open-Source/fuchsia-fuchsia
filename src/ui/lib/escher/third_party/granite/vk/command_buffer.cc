@@ -142,6 +142,12 @@ void CommandBuffer::BeginGraphicsOrComputeContext() {
 }
 
 void CommandBuffer::BeginRenderPass(impl::FramebufferPtr framebuffer) {
+  FX_DCHECK(framebuffer);
+  const vk::Rect2D render_area = framebuffer->render_pass_info().render_area;
+  BeginRenderPass(std::move(framebuffer), render_area);
+}
+
+void CommandBuffer::BeginRenderPass(impl::FramebufferPtr framebuffer, vk::Rect2D render_area) {
   TRACE_DURATION("gfx", "CommandBuffer::BeginRenderPass");
   FX_DCHECK(!IsInRenderPass());
   FX_DCHECK(pipeline_state_.current_subpass() == 0);
@@ -155,8 +161,9 @@ void CommandBuffer::BeginRenderPass(impl::FramebufferPtr framebuffer) {
   impl_->KeepAlive(framebuffer_.get());
   impl_->KeepAlive(render_pass.get());
 
-  vk::Rect2D rect = info.render_area;
+  vk::Rect2D rect = render_area;
   impl::ClipToRect(&rect, {{0, 0}, framebuffer_->extent()});
+  FX_DCHECK(rect.extent.width > 0 && rect.extent.height > 0);
 
   // Provide room for a clear value for each color attachment, plus one extra
   // for the depth attachment.
@@ -448,6 +455,7 @@ void CommandBuffer::DrawIndexed(uint32_t index_count, uint32_t instance_count, u
   FlushRenderState();
 
   TRACE_DURATION("gfx", "escher::CommandBuffer::DrawIndexed[vulkan]");
+  ++draw_count_;
   vk().drawIndexed(index_count, instance_count, first_index, vertex_offset, first_instance);
 }
 
@@ -461,6 +469,7 @@ void CommandBuffer::Draw(uint32_t vertex_count, uint32_t instance_count, uint32_
   FlushRenderState();
 
   TRACE_DURATION("gfx", "escher::CommandBuffer::Draw[vulkan]");
+  ++draw_count_;
   vk().draw(vertex_count, instance_count, first_vertex, first_instance);
 }
 

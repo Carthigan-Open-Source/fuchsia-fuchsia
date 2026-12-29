@@ -9,8 +9,8 @@ load(
     "_ALL_BAZEL_FILES",
     "_BUILD_AND_BZL_FILES",
     "_BUILD_FILES",
-    "_bazel_default_applicable_licenses",
     "_bazel_no_glob",
+    "_bazel_no_missing_default_licenses",
     "_bazel_no_recursive_glob",
     "_bazel_no_repo_rules_canonical_names",
     "_make_bazel_lint_check",
@@ -21,10 +21,10 @@ load(
 # Real checks loaded for use in bazel_lint framework tests below.
 load(
     "//scripts/shac/bazel.star",
-    "_bazel_disallowed_workspace_root_package_labels",
-    "_bazel_fuchsia_wrappers",
-    "_bazel_repository_paths",
-    "_bazel_target_visibility",
+    "_bazel_no_public_target_visibility",
+    "_bazel_no_root_package_labels",
+    "_bazel_no_sdk_references_in_platform",
+    "_bazel_no_unwrapped_upstream_rule_uses",
 )  # buildifier: disable=same-origin-load
 
 _ALLOWLISTS = testing.file(
@@ -37,9 +37,9 @@ _ALLOWLISTS = testing.file(
 
 _LICENSES_MSG = "BUILD.bazel files must include `default_applicable_licenses = [\"//:license\"]` within a `package()` call to set the default file-level license."
 
-def test_default_applicable_licenses_missing():
-    res = testing.run(_bazel_default_applicable_licenses, files = {
-        "build/bazel/shac/allowlists.json": _ALLOWLISTS,
+def test_no_missing_default_licenses_missing():
+    res = testing.run(_bazel_no_missing_default_licenses, files = {
+        "build/bazel/shac/bazel_no_missing_default_licenses.json": _ALLOWLISTS,
         "foo/BUILD.bazel": "filegroup(name = \"foo\")\n",
     })
     asserts.eq(res.findings, (
@@ -50,9 +50,9 @@ def test_default_applicable_licenses_missing():
         ),
     ))
 
-def test_default_applicable_licenses_in_other_call():
-    res = testing.run(_bazel_default_applicable_licenses, files = {
-        "build/bazel/shac/allowlists.json": _ALLOWLISTS,
+def test_no_missing_default_licenses_in_other_call():
+    res = testing.run(_bazel_no_missing_default_licenses, files = {
+        "build/bazel/shac/bazel_no_missing_default_licenses.json": _ALLOWLISTS,
         "foo/BUILD.bazel": "filegroup(default_applicable_licenses = [\"//:license\"])\n",
     })
     asserts.eq(res.findings, (
@@ -63,16 +63,16 @@ def test_default_applicable_licenses_in_other_call():
         ),
     ))
 
-def test_default_applicable_licenses_present():
-    res = testing.run(_bazel_default_applicable_licenses, files = {
-        "build/bazel/shac/allowlists.json": _ALLOWLISTS,
+def test_no_missing_default_licenses_present():
+    res = testing.run(_bazel_no_missing_default_licenses, files = {
+        "build/bazel/shac/bazel_no_missing_default_licenses.json": _ALLOWLISTS,
         "foo/BUILD.bazel": "package(\n    default_applicable_licenses = [\"//:license\"],\n)\n",
     })
     asserts.eq(res.findings, ())
 
-def test_default_applicable_licenses_ignored():
-    res = testing.run(_bazel_default_applicable_licenses, files = {
-        "build/bazel/shac/allowlists.json": _ALLOWLISTS,
+def test_no_missing_default_licenses_ignored():
+    res = testing.run(_bazel_no_missing_default_licenses, files = {
+        "build/bazel/shac/bazel_no_missing_default_licenses.json": _ALLOWLISTS,
         "ignored/BUILD.bazel": "",
         "third_party/foo/BUILD.bazel": "",
         # Matches the prefix as a string, but not as a directory.
@@ -109,7 +109,7 @@ def _glob_allowlist(*files):
 
 def test_no_glob():
     res = testing.run(_bazel_no_glob, files = {
-        "build/bazel/shac/glob_allowlist.json": _glob_allowlist(),
+        "build/bazel/shac/bazel_no_glob.json": _glob_allowlist(),
         "foo/BUILD.bazel": "x = 1\nfilegroup(srcs = glob([\"*.txt\"]))\n",
         "foo/defs.bzl": "def f():\n    return native.glob([\"*.txt\"])\n",
     })
@@ -120,7 +120,7 @@ def test_no_glob():
 
 def test_no_glob_allowed():
     res = testing.run(_bazel_no_glob, files = {
-        "build/bazel/shac/glob_allowlist.json": _glob_allowlist(
+        "build/bazel/shac/bazel_no_glob.json": _glob_allowlist(
             "allowed/BUILD.bazel",
             "allowed_dir/",
         ),
@@ -140,7 +140,7 @@ def test_no_glob_allowed():
 
 def test_no_glob_stale_allowlist():
     res = testing.run(_bazel_no_glob, files = {
-        "build/bazel/shac/glob_allowlist.json": _glob_allowlist(
+        "build/bazel/shac/bazel_no_glob.json": _glob_allowlist(
             "clean/BUILD.bazel",
             "clean_dir/",
             "deleted/BUILD.bazel",
@@ -170,17 +170,17 @@ def test_no_glob_stale_allowlist():
         [(f.filepath, f.line, f.message) for f in res.findings],
         [
             (
-                "build/bazel/shac/glob_allowlist.json",
+                "build/bazel/shac/bazel_no_glob.json",
                 3,
                 "clean/BUILD.bazel no longer uses `glob()`; remove it from the allowlist.",
             ),
             (
-                "build/bazel/shac/glob_allowlist.json",
+                "build/bazel/shac/bazel_no_glob.json",
                 4,
                 "clean_dir/ contains no Bazel files that use `glob()`; remove it from the allowlist.",
             ),
             (
-                "build/bazel/shac/glob_allowlist.json",
+                "build/bazel/shac/bazel_no_glob.json",
                 5,
                 "deleted/BUILD.bazel doesn't exist; remove it from the allowlist.",
             ),
@@ -195,7 +195,7 @@ def _recursive_glob_allowlist(*files):
 
 def test_no_recursive_glob():
     res = testing.run(_bazel_no_recursive_glob, files = {
-        "build/bazel/shac/recursive_glob_allowlist.json": _recursive_glob_allowlist(),
+        "build/bazel/shac/bazel_no_recursive_glob.json": _recursive_glob_allowlist(),
         "foo/BUILD.bazel": """filegroup(srcs = glob(["*.txt"]))
 filegroup(srcs = glob(["a/**/*.txt"]))
 """,
@@ -211,7 +211,7 @@ filegroup(srcs = glob(["a/**/*.txt"]))
 
 def test_no_recursive_glob_allowed():
     res = testing.run(_bazel_no_recursive_glob, files = {
-        "build/bazel/shac/recursive_glob_allowlist.json": _recursive_glob_allowlist(
+        "build/bazel/shac/bazel_no_recursive_glob.json": _recursive_glob_allowlist(
             "allowed/BUILD.bazel",
             "allowed_dir/",
         ),
@@ -230,7 +230,7 @@ def test_no_recursive_glob_allowed():
 
 def test_no_recursive_glob_stale_allowlist():
     res = testing.run(_bazel_no_recursive_glob, files = {
-        "build/bazel/shac/recursive_glob_allowlist.json": _recursive_glob_allowlist(
+        "build/bazel/shac/bazel_no_recursive_glob.json": _recursive_glob_allowlist(
             "clean/BUILD.bazel",
             "unaffected/BUILD.bazel",
         ),
@@ -243,7 +243,7 @@ def test_no_recursive_glob_stale_allowlist():
     asserts.eq(
         [(f.filepath, f.line, f.message) for f in res.findings],
         [(
-            "build/bazel/shac/recursive_glob_allowlist.json",
+            "build/bazel/shac/bazel_no_recursive_glob.json",
             3,
             "clean/BUILD.bazel no longer uses recursive glob patterns; remove it from the allowlist.",
         )],
@@ -254,8 +254,8 @@ def test_no_recursive_glob_stale_allowlist():
 # (such as file glob exclusions and allowlists).
 # They use a constant for the file contents and override the allowlist to ensure
 # the tests are actually testing the paths.
-_FRAMEWORK_TEST_CHECK_NAME = "bazel_disallowed_workspace_root_package_labels"
-_FRAMEWORK_TEST_CHECK = _bazel_disallowed_workspace_root_package_labels
+_FRAMEWORK_TEST_CHECK_NAME = "bazel_no_root_package_labels"
+_FRAMEWORK_TEST_CHECK = _bazel_no_root_package_labels
 _FRAMEWORK_TEST_CHECK_ALLOWLIST = (
     "build/bazel/shac/allowlists/%s.json" % _FRAMEWORK_TEST_CHECK_NAME
 )
@@ -352,9 +352,9 @@ def test_bazel_lint_framework_allowlist():
         affected = False,
     )
     res = testing.run(
-        _bazel_target_visibility,
+        _bazel_no_public_target_visibility,
         files = {
-            "build/bazel/shac/allowlists/bazel_target_visibility.json": allowlist,
+            "build/bazel/shac/allowlists/bazel_no_public_target_visibility.json": allowlist,
             "allowlisted_dir/foo/BUILD.bazel": 'filegroup(name = "dir_target", visibility = ["//visibility:public"])\n',
             "allowlisted_file/BUILD.bazel": 'filegroup(name = "file_target", visibility = ["//visibility:public"])\n',
             "some_targets_allowlisted/BUILD.bazel": """
@@ -386,7 +386,7 @@ exports_files(
         ],
     )
 
-def test_bazel_lint_framework_fuchsia_wrappers_mixed_targets_allowlist():
+def test_bazel_lint_framework_no_unwrapped_upstream_rule_uses_mixed_targets_allowlist():
     allowlist = testing.file(
         content = json.encode({
             "entries": [
@@ -405,9 +405,9 @@ def test_bazel_lint_framework_fuchsia_wrappers_mixed_targets_allowlist():
         affected = False,
     )
     res = testing.run(
-        _bazel_fuchsia_wrappers,
+        _bazel_no_unwrapped_upstream_rule_uses,
         files = {
-            "build/bazel/shac/allowlists/bazel_fuchsia_wrappers.json": allowlist,
+            "build/bazel/shac/allowlists/bazel_no_unwrapped_upstream_rule_uses.json": allowlist,
             "mixed_allowlisted/BUILD.bazel": """
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
@@ -940,7 +940,7 @@ def test_bazel_lint_subrepo_loads_default_allowlist_and_skips_workspace_exemptio
 
     In a subrepo without `--allowlists-dir`, `main.py` loads
     `<root>/build/bazel/shac/allowlists/<check>.json`, while workspace-root
-    `policy_exempt_globs` like `build/config/**` in `bazel_target_visibility`
+    `policy_exempt_globs` like `build/config/**` in `bazel_no_public_target_visibility`
     must not match subrepo-relative directories.
     """
     allowlist = testing.file(
@@ -955,11 +955,11 @@ def test_bazel_lint_subrepo_loads_default_allowlist_and_skips_workspace_exemptio
         affected = False,
     )
     res = testing.run(
-        _subrepo_lint_check("bazel_target_visibility", _ALL_BAZEL_FILES),
+        _subrepo_lint_check("bazel_no_public_target_visibility", _ALL_BAZEL_FILES),
         subdir = "vendor/google",
         vars = {"fuchsia_dir": "../.."},
         files = {
-            "build/bazel/shac/allowlists/bazel_target_visibility.json": allowlist,
+            "build/bazel/shac/allowlists/bazel_no_public_target_visibility.json": allowlist,
             "allowlisted/BUILD.bazel": 'filegroup(name = "allowlisted", visibility = ["//visibility:public"])\n',
             "build/config/BUILD.bazel": 'filegroup(name = "not_exempt", visibility = ["//visibility:public"])\n',
         },
@@ -973,9 +973,9 @@ def test_bazel_lint_subrepo_loads_default_allowlist_and_skips_workspace_exemptio
 
 def test_bazel_lint_subrepo_vendor_paths():
     # Under vendor/acme, workspace_path starts with `vendor/`, so
-    # bazel_vendor_paths's `vendor/**` policy exemption applies.
+    # bazel_no_disallowed_vendor_paths's `vendor/**` policy exemption applies.
     res = testing.run(
-        _subrepo_lint_check("bazel_vendor_paths", _ALL_BAZEL_FILES),
+        _subrepo_lint_check("bazel_no_disallowed_vendor_paths", _ALL_BAZEL_FILES),
         subdir = "vendor/acme",
         vars = {"fuchsia_dir": "../.."},
         files = {
@@ -988,7 +988,7 @@ def test_bazel_lint_subrepo_vendor_paths():
     # A non-vendor subrepo is NOT exempted by `vendor/**` and still flags
     # private vendor subpaths with findings relative to the subrepo root.
     res = testing.run(
-        _subrepo_lint_check("bazel_vendor_paths", _ALL_BAZEL_FILES),
+        _subrepo_lint_check("bazel_no_disallowed_vendor_paths", _ALL_BAZEL_FILES),
         subdir = "src/other_repo",
         vars = {"fuchsia_dir": "../.."},
         files = {
@@ -1058,7 +1058,7 @@ def test_bazel_lint_subrepo_root_package_labels():
     # subrepo-relative files, while workspace-root exports (`//:fuchsia_build_generated/`)
     # remain allowed.
     res = testing.run(
-        _subrepo_lint_check("bazel_disallowed_workspace_root_package_labels", _ALL_BAZEL_FILES),
+        _subrepo_lint_check("bazel_no_root_package_labels", _ALL_BAZEL_FILES),
         subdir = "vendor/acme",
         vars = {"fuchsia_dir": "../.."},
         files = {
@@ -1236,8 +1236,8 @@ def test_bazel_lint_framework_invalid_subrepo_enforcement():
         "Unsupported subrepo_enforcement mode: invalid_mode",
     )
 
-def test_bazel_lint_subrepo_repository_paths_enforcement():
-    """Tests bazel_repository_paths enforces all on root and changed lines in subrepos."""
+def test_bazel_lint_subrepo_no_sdk_references_in_platform_enforcement():
+    """Tests bazel_no_sdk_references_in_platform enforces all on root and changed lines in subrepos."""
     files = {
         "partially_changed/BUILD.bazel": testing.file(
             content = """
@@ -1259,9 +1259,9 @@ cc_library(
     }
 
     root_res = testing.run(
-        _bazel_repository_paths,
+        _bazel_no_sdk_references_in_platform,
         files = files | {
-            "build/bazel/shac/allowlists/bazel_repository_paths.json": _FRAMEWORK_TEST_EMPTY_ALLOWLIST,
+            "build/bazel/shac/allowlists/bazel_no_sdk_references_in_platform.json": _FRAMEWORK_TEST_EMPTY_ALLOWLIST,
         },
     )
     asserts.eq(
@@ -1274,7 +1274,7 @@ cc_library(
     )
 
     subrepo_res = testing.run(
-        _bazel_repository_paths,
+        _bazel_no_sdk_references_in_platform,
         subdir = "vendor/acme",
         vars = {"fuchsia_dir": "../.."},
         files = files,

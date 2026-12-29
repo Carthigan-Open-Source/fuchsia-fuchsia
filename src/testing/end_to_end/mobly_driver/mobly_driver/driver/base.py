@@ -9,7 +9,7 @@ interface is used.
 import os
 from abc import ABC, abstractmethod
 from datetime import timedelta
-from typing import Any, Optional
+from typing import Any
 
 TEST_OUTDIR_ENV = "FUCHSIA_TEST_OUTDIR"
 
@@ -23,8 +23,8 @@ class BaseDriver(ABC):
     def __init__(
         self,
         honeydew_config: dict[str, Any],
-        output_path: Optional[str] = None,
-        params_path: Optional[str] = None,
+        output_path: str | None = None,
+        params_path: str | None = None,
     ) -> None:
         """Initializes the instance.
 
@@ -68,6 +68,6 @@ class BaseDriver(ABC):
         self,
         *args: Any,
         timed_out: bool = False,
-        test_timeout: Optional[timedelta] = None,
+        test_timeout: timedelta | None = None,
     ) -> None:
         """Performs any required clean up upon Mobly test completion."""

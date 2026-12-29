@@ -15,13 +15,21 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 
 from honeydew.transports.adb import errors as adb_errors
+from honeydew.utils.deadline import (
+    Deadline,
+    deadline_from_timeout,
+    step_timeout,
+)
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 _PR_SET_PDEATHSIG = 1
+_SERVER_READY_POLL_INTERVAL_SECS = 0.1
+_PGREP_TIMEOUT_SECS = 10.0
 
 _LIBC: ctypes.CDLL | None = None
 if sys.platform == "linux":
@@ -131,7 +139,22 @@ class AdbServer:
         self._server_id: int = 0
         atexit.register(self.stop)
 
-    def start(self) -> None:
+    def start(self, timeout: float | None = None) -> None:
+        """Starts the isolated ADB server thread and waits until it is ready.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the server to become
+                ready. Must be positive and not NaN. If None (default) or
+                positive infinity, waits indefinitely.
+
+        Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
+            AdbTimeoutError: If `timeout` expires before the server becomes
+                ready.
+            AdbServerError: If the restart limit is reached or the server
+                thread dies before setting the ready flag.
+        """
+        deadline = deadline_from_timeout(timeout)
         thread_to_start = None
         with self._lock:
             if self._server_thread and self._server_thread.is_alive():
@@ -173,7 +196,21 @@ class AdbServer:
                     raise adb_errors.AdbServerError(
                         "ADB server thread died before setting ready flag"
                     )
-                time.sleep(0.1)
+                try:
+                    sleep_secs = step_timeout(
+                        deadline,
+                        _SERVER_READY_POLL_INTERVAL_SECS,
+                        message=(
+                            f"Timed out after {timeout}s waiting for "
+                            "isolated ADB server to become ready"
+                        ),
+                        exception_type=adb_errors.AdbTimeoutError,
+                    )
+                except adb_errors.AdbTimeoutError:
+                    self.stop()
+                    raise
+                assert sleep_secs is not None  # Set because step_cap is.
+                time.sleep(sleep_secs)
 
     def stop(self) -> None:
         thread_to_join = None
@@ -213,10 +250,34 @@ class AdbServer:
                     self._server_thread = None
                     self._server_stop_requested.clear()
 
-    def restart(self) -> None:
+    def restart(self, timeout: float | None = None) -> None:
+        """Stops and restarts the isolated ADB server.
+
+        Args:
+            timeout: Maximum time in seconds budgeted across stopping the
+                running server and waiting for the restarted server to become
+                ready. Must be positive and not NaN. If None (default) or
+                positive infinity, waits indefinitely.
+
+        Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
+            AdbTimeoutError: If `timeout` expires while stopping or restarting
+                the server.
+            AdbServerError: If the restart limit is reached or the server
+                thread dies before becoming ready.
+        """
+        deadline = deadline_from_timeout(timeout)
         # Do not use lock here to avoid holding it during stop() join and start() wait
         self.stop()
-        self.start()
+        remaining = step_timeout(
+            deadline,
+            message=(
+                f"Timed out after {timeout}s stopping isolated ADB "
+                "server during restart"
+            ),
+            exception_type=adb_errors.AdbTimeoutError,
+        )
+        self.start(timeout=remaining)
 
     def reset_restart_count(self) -> None:
         """Resets the accumulated server restart count to zero."""
@@ -383,11 +444,14 @@ class AdbServer:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=_PGREP_TIMEOUT_SECS,
             )
-        except (OSError, UnicodeDecodeError) as e:
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as e:
             # `subprocess.run()` raises:
             # - `OSError` if `pgrep` cannot be started, e.g. `FileNotFoundError`
             #   if it is not installed.
+            # - `subprocess.TimeoutExpired` if `pgrep` stalls past
+            #   `_PGREP_TIMEOUT_SECS`.
             # - `UnicodeDecodeError` if the output of `pgrep` cannot be decoded
             #   as text.
             # A non-zero exit status of `pgrep` is handled via
@@ -583,9 +647,9 @@ class AdbServer:
                     output_file.close()
 
             # Poll until the port is open
-            start_time = time.time()
+            port_deadline = Deadline.from_timeout(timedelta(seconds=5))
             port_open = False
-            while time.time() - start_time < 5:
+            while not port_deadline.is_due():
                 if self._server_stop_requested.is_set():
                     break
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

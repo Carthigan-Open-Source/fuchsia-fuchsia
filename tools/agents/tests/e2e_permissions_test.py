@@ -46,7 +46,7 @@ def _extract_command_events(transcript_path: str) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     pending_calls: list[dict[str, Any]] = []
 
-    with open(transcript_path, "r", encoding="utf-8") as fh:
+    with open(transcript_path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:

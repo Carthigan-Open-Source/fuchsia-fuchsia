@@ -20,6 +20,7 @@ source "${_ZERO_SCRIPT_DIR}/../desk_test_common.sh"
 run_zero_desk_test() {
     local serial_socket="${FUCHSIA_SERIAL_SOCKET:-}"
     local keep_driver=false
+    local load_usbtest=true
     local dry_run=false
     local target_name=""
     local additional_args=()
@@ -85,6 +86,10 @@ run_zero_desk_test() {
                 keep_driver=true
                 shift
                 ;;
+            --no-usbtest)
+                load_usbtest=false
+                shift
+                ;;
             -h|--help)
                 local exit_code=0
                 cat <<USAGE_EOF
@@ -103,6 +108,7 @@ USAGE_EOF
                 fi
                 cat <<USAGE_EOF
   --keep-driver                Do not unload usbtest driver on completion.
+  --no-usbtest                 Do not load the host usbtest kernel driver.
   --dry-run                    Validate and print Mobly config without running.
   -h, --help                   Show this help message.
 
@@ -192,7 +198,7 @@ USAGE_EOF
     fi
 
     # 1. Load host usbtest kernel module interactively if needed
-    if [[ "${dry_run}" != "true" ]]; then
+    if [[ "${dry_run}" != "true" && "${load_usbtest}" == "true" ]]; then
         if ! lsmod | grep -q "^usbtest " && \
            [[ ! -d "/sys/module/usbtest" ]]; then
             echo "[*] Host kernel driver 'usbtest' is not loaded."

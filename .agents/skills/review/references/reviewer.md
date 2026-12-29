@@ -95,9 +95,19 @@ When checking commit messages (for a commit-message review skill, or for
     values have a comment stating the contract callers rely on.
   - In `standard` and `deep` modes, when reviewing a commit or a described `jj`
     working copy (skipping uncommitted `git` working copies and undescribed
-    `jj` working copies), its message is concise and describes what the diff
-    does (report with `file_path` `"/COMMIT_MSG"`, and include `revision` only
-    when reviewing a commit).
+    `jj` working copies), its message is concise, describes what the diff does,
+    and follows
+    `<fuchsia.git root>/docs/contribute/commit-message-style-guide.md`. Read
+    that guide and evaluate `/COMMIT_MSG` against it (report with `file_path`
+    `"/COMMIT_MSG"`, and include `revision` only when reviewing a commit). Keep
+    materially false claims, undisclosed behavioral changes, diff-narration
+    walls hiding intent, broken footer parsing (or a missing `Change-Id:` on
+    existing or amended commits), and public-host confidential leaks (including
+    private URLs outside allowed tool-injected tracking footers such as
+    `Intent:`) `blocking`; report style, brevity, wording, and missing context
+    links as `suggestion`. Do not duplicate mechanical line-length or
+    duplicate-tag checks already handled by
+    `scripts/shac/commit_msg_checker.py`.
   - Each new test would fail if the production change were reverted, and
     doesn't hide timing bugs with sleeps or very short poll periods.
 

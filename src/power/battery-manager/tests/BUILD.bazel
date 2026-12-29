@@ -1,0 +1,197 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "battery_manager_integration_test",
+    srcs = [
+        "src/fake_governor_votes.rs",
+        "src/fake_telemetry_governor_votes.rs",
+        "src/integration_test.rs",
+    ],
+    crate_root = "src/integration_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.battery:fuchsia.hardware.power.battery_rust",
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+        "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fake-clock/fidl:fidl_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/test_util",
+        "//src/power/battery-manager/tests/harness:battery_manager_test_harness",
+        "//src/power/testing/fake-hardware-power-control:test.hardwarepowercontrol_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+rustc_binary(
+    name = "fake_governor_bin",
+    testonly = True,
+    srcs = [
+        "src/fake_governor.rs",
+        "src/fake_governor_votes.rs",
+    ],
+    binary_name = "fake_governor",
+    crate_root = "src/fake_governor.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_binary(
+    name = "fake_telemetry_governor_bin",
+    testonly = True,
+    srcs = [
+        "src/fake_telemetry_governor.rs",
+        "src/fake_telemetry_governor_votes.rs",
+    ],
+    binary_name = "fake_telemetry_governor",
+    crate_root = "src/fake_telemetry_governor.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/power/lib/governor",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_governor_bin_packaged",
+    testonly = True,
+    binary = ":fake_governor_bin",
+    binary_name = "fake_governor",
+)
+
+fx_component_manifest(
+    name = "fake_governor_manifest",
+    testonly = True,
+    component_name = "fake_governor",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fake_governor.cml",
+)
+
+fx_component(
+    name = "fake_governor",
+    testonly = True,
+    compiled_manifest = ":fake_governor_manifest",
+    deps = [":fake_governor_bin_packaged"],
+)
+
+fx_packaged_binary(
+    name = "fake_telemetry_governor_bin_packaged",
+    testonly = True,
+    binary = ":fake_telemetry_governor_bin",
+    binary_name = "fake_telemetry_governor",
+)
+
+fx_component_manifest(
+    name = "fake_telemetry_governor_manifest",
+    testonly = True,
+    component_name = "fake_telemetry_governor",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/fake_telemetry_governor.cml",
+)
+
+fx_component(
+    name = "fake_telemetry_governor",
+    testonly = True,
+    compiled_manifest = ":fake_telemetry_governor_manifest",
+    deps = [":fake_telemetry_governor_bin_packaged"],
+)
+
+fx_packaged_binary(
+    name = "battery_manager_integration_test_packaged",
+    testonly = True,
+    binary = ":battery_manager_integration_test",
+    binary_name = "battery_manager_integration_test",
+)
+
+fx_component_manifest(
+    name = "battery_manager_integration_test_manifest",
+    testonly = True,
+    component_name = "battery_manager_integration_test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/battery_manager_test.cml",
+)
+
+fx_test_component(
+    name = "battery_manager_integration_test_component",
+    compiled_manifest = ":battery_manager_integration_test_manifest",
+    deps = [":battery_manager_integration_test_packaged"],
+)
+
+resource(
+    name = "test_config",
+    src = "config/test_config.json",
+    dest = "config/test_config.json",
+)
+
+fx_package(
+    name = "battery-manager-integration-tests",
+    package_name = "battery_manager_integration_test",
+    components = [
+        ":fake_governor",
+        ":fake_telemetry_governor",
+        "//src/devices/bus/drivers/platform:platform-bus",
+        "//src/lib/fake-clock/svc",
+        "//src/power/battery-manager:battery_manager_fake_time",
+        "//src/power/testing/fake-battery:fake_battery_component",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = [":test_config"] + DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":battery_manager_integration_test_component"],
+)
+
+fx_test(
+    name = "battery-manager-integration-tests_test",
+    max_log_severity = "ERROR",
+    package = ":battery-manager-integration-tests",
+)

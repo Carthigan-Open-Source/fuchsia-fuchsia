@@ -7,10 +7,13 @@
 #include <fidl/fuchsia.hardware.usb.policy/cpp/fidl.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
+#include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <optional>
 
@@ -39,7 +42,7 @@ bool IsTestModeRequest(const fdescriptor::wire::UsbSetup& setup) {
 zx_status_t Dwc3::Ep0Init() {
   TRACE_DURATION("dwc3", "Dwc3::Ep0Init");
   // Always use a cached TRB FIFO for EP0.
-  if (zx::result result = ep0_.shared_fifo.Init(bti_, /*cached=*/true); result.is_error()) {
+  if (zx::result result = ep0_.shared_fifo.Init(bti_, CachedFifoMode()); result.is_error()) {
     return result.error_value();
   }
   ep0_.out.queued_trbs = 0;
@@ -55,6 +58,53 @@ zx_status_t Dwc3::Ep0Init() {
   ep0_.in.usb_endpoint_address = 0x80;
 
   return ZX_OK;
+}
+
+zx_status_t Dwc3::Ep0ReadBuffer(size_t length, void* dest) {
+  if (!ep0_.buffer) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (io_coherent_dma_) {
+    if (length == 0) {
+      return ZX_OK;
+    }
+    if (!ep0_.buffer->virt() || !dest) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    if (length > ep0_.buffer->size()) {
+      return ZX_ERR_OUT_OF_RANGE;
+    }
+    // Callers have already ordered DMA completion before this read via TrbFifo::ReadOne()'s
+    // ReadDataMemoryBarrier().
+    std::memcpy(dest, ep0_.buffer->virt(), length);
+    // Order the ep0_.buffer loads above before any subsequent DEPCMD MMIO write hands
+    // ep0_.buffer back to DWC3 DMA.
+    ReadDataSynchronizationBarrier();
+    return ZX_OK;
+  }
+  return ep0_.buffer->Read(0, length, dest).status_value();
+}
+
+zx_status_t Dwc3::Ep0WriteBuffer(const void* src, size_t length) {
+  if (!ep0_.buffer) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (io_coherent_dma_) {
+    if (length == 0) {
+      return ZX_OK;
+    }
+    if (!ep0_.buffer->virt() || !src) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    if (length > ep0_.buffer->size()) {
+      return ZX_ERR_OUT_OF_RANGE;
+    }
+    // EpStartSingleTransfer() orders these ep0_.buffer payload writes before TRB_HWO
+    // (WriteDataMemoryBarrier) and DEPCMD (WriteDataSynchronizationBarrier).
+    std::memcpy(ep0_.buffer->virt(), src, length);
+    return ZX_OK;
+  }
+  return ep0_.buffer->Write(src, 0, length).status_value();
 }
 
 zx_status_t Dwc3::Ep0Start() {
@@ -101,11 +151,13 @@ zx_status_t Dwc3::Ep0QueueSetup() {
     // stale starts have drained.
     return ZX_OK;
   }
-  if (auto status = ep0_.buffer->CacheFlushInvalidate(0, sizeof(fdescriptor::wire::UsbSetup));
-      status.is_error()) {
-    fdf::error("CacheFlushInvalidate failed: {}", status);
-    ep0_.state = Ep0::State::None;
-    return status.status_value();
+  if (!io_coherent_dma_) {
+    if (auto status = ep0_.buffer->CacheFlushInvalidate(0, sizeof(fdescriptor::wire::UsbSetup));
+        status.is_error()) {
+      fdf::error("CacheFlushInvalidate failed: {}", status);
+      ep0_.state = Ep0::State::None;
+      return status.status_value();
+    }
   }
   if (zx_status_t status =
           EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_SETUP, ep0_.buffer->phys(),
@@ -224,10 +276,9 @@ void Dwc3::HandleEp0TransferCompleteEvent(uint8_t ep_num) {
       // Control Endpoint stall is cleared upon receiving SETUP.
       ep0_.out.stalled = false;
 
-      if (auto setup = ep0_.buffer->ReadStruct<decltype(ep0_.cur_setup)>(); setup.is_ok()) {
-        ep0_.cur_setup = *setup;
-      } else {
-        fdf::error("ReadStruct failed: {}", setup.status_string());
+      if (zx_status_t status = Ep0ReadBuffer(sizeof(ep0_.cur_setup), &ep0_.cur_setup);
+          status != ZX_OK) {
+        fdf::error("Ep0ReadBuffer(setup) failed: {}", zx_status_get_string(status));
         Ep0EndAndStall();
         Ep0QueueSetup();
         break;
@@ -273,7 +324,7 @@ void Dwc3::HandleEp0TransferCompleteEvent(uint8_t ep_num) {
         ep0_.state = Ep0::State::DataOut;
       } else {
         ep0_.state = Ep0::State::DataIn;
-        HandleEp0Setup(ep0_.buffer->size());
+        HandleEp0Setup(std::min<size_t>(ep0_.cur_setup.w_length, ep0_.buffer->size()));
       }
       break;
     }
@@ -310,12 +361,14 @@ void Dwc3::HandleEp0TransferCompleteEvent(uint8_t ep_num) {
       ep0_.out.total_transfers++;
       ep0_.out.total_bytes += received;
       ep0_.state = Ep0::State::WaitNrdyIn;
-      if (auto status = ep0_.buffer->CacheFlushInvalidate(0, ep0_.buffer->size());
-          status.is_error()) {
-        fdf::error("CacheFlushInvalidate failed: {}", status);
-        Ep0EndAndStall();
-        Ep0QueueSetup();
-        break;
+      if (!io_coherent_dma_) {
+        if (auto status = ep0_.buffer->CacheFlushInvalidate(0, ep0_.buffer->size());
+            status.is_error()) {
+          fdf::error("CacheFlushInvalidate failed: {}", status);
+          Ep0EndAndStall();
+          Ep0QueueSetup();
+          break;
+        }
       }
       HandleEp0Setup(received);
       break;
@@ -622,6 +675,7 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
   const bool is_out = usb_request_is_out(setup.bm_request_type);
 
   // We can't fit this in FIDL so we can't dispatch. Log loudly and fail.
+  static_assert(fuchsia_hardware_usb_dci::kMaxControlRequestLen <= kEp0BufferSize);
   if (is_out && length > fuchsia_hardware_usb_dci::kMaxControlRequestLen) {
     fdf::error(
         "control data request too large ({}) bm_request_type=0x{:02X}, "
@@ -636,8 +690,8 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
   fidl::VectorView<uint8_t> out_payload;
   if (is_out && length > 0) {
     out_payload = fidl::VectorView<uint8_t>(arena, length);
-    if (auto status = ep0_.buffer->Read(0, length, out_payload.data()); status.is_error()) {
-      fdf::error("ep0 buffer Read failed: {}", status.status_string());
+    if (zx_status_t status = Ep0ReadBuffer(length, out_payload.data()); status != ZX_OK) {
+      fdf::error("ep0 buffer Read failed: {}", zx_status_get_string(status));
       fail();
       return;
     }
@@ -650,12 +704,8 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
       .Then([this, is_out, fail, length, setup,
              setup_gen](fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDciInterface::Control>&
                             result) {
-        if (!power_on_ || !controller_started_ || stopping_) {
-          // Return in case the core was powered off or disabled between the setup event and
-          // the reply from our child.
-          return;
-        }
-
+        // Check setup_generation first so stale replies during a disconnect drain, controller
+        // stop, or power-off log at debug without touching hardware.
         if (ep0_.setup_generation != setup_gen) {
           const char* status_str = "ZX_OK";
           if (!result.ok()) {
@@ -671,6 +721,12 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
           return;
         }
         ep0_.control_in_flight = false;
+
+        if (!is_active() || stopping_) {
+          // Return if the core powered off, stopped, or started draining a disconnect between the
+          // setup event and the reply from the child.
+          return;
+        }
 
         if (!result.ok()) {
           fdf::error("(framework) Control() length = {}: {}", length, result.FormatDescription());
@@ -721,16 +777,27 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
             if (!is_out) {
               // A lightweight byte-span is used to make it easier to process the read data.
               cpp20::span<uint8_t> read_data{result.value()->read.get()};
-              // Don't blow out caller's buffer.
+              // Do not exceed the host's requested w_length or the EP0 buffer size.
               if (read_data.size_bytes() > length) {
+                fdf::error(
+                    "DataIn overflow: response size {}, allowed {} "
+                    "(setup: req_type=0x{:02x}, req=0x{:02x}, val=0x{:04x}, idx=0x{:04x}, len={})",
+                    read_data.size_bytes(), length, setup.bm_request_type, setup.b_request,
+                    setup.w_value, setup.w_index, setup.w_length);
+                metrics_.RecordEvent(std::format(
+                    "ep0: Stalled DataIn overflow "
+                    "[type=0x{:02x} req=0x{:02x} val=0x{:04x} idx=0x{:04x} len={} allowed={} "
+                    "response={}]",
+                    setup.bm_request_type, setup.b_request, setup.w_value, setup.w_index,
+                    setup.w_length, length, read_data.size_bytes()));
                 fail();
                 return;
               }
 
               if (!read_data.empty()) {
-                if (auto status = ep0_.buffer->Write(read_data.data(), 0, read_data.size_bytes());
-                    status.is_error()) {
-                  fdf::error("Write failed: {}", status);
+                if (zx_status_t status = Ep0WriteBuffer(read_data.data(), read_data.size_bytes());
+                    status != ZX_OK) {
+                  fdf::error("Write failed: {}", zx_status_get_string(status));
                   fail();
                   return;
                 }

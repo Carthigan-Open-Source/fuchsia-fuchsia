@@ -23,9 +23,7 @@ group("hermetic_tests") {
   testonly = true
   deps = [
     "driver_test_realm:hermetic_tests",
-    "metadata:hermetic_tests",
     "power:hermetic_tests",
-    "simple/rust:hermetic_tests",
     "transport:hermetic_tests",
   ]
 }

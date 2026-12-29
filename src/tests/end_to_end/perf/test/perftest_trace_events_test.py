@@ -3,12 +3,15 @@
 # found in the LICENSE file.
 
 import collections
+import importlib.resources
 import os
+import stat
 import struct
-import tempfile
+import subprocess
 from collections.abc import Mapping, Sequence
 
 import fuchsia_base_test
+import test_data
 import tp_shell
 from mobly import asserts, test_runner
 from trace_processing import trace_importing, trace_model, trace_utils
@@ -29,15 +32,19 @@ _FXT_LARGE_RECORD = 15
 def _read_kernel_object_names(
     trace_path: str,
 ) -> Mapping[tuple[int, int], Sequence[bytes]]:
-    """Reads the inline names of the kernel object records in an FXT file.
+    """Reads the inline names of the kernel object records in a zstd-compressed
+    FXT file.
 
     Returns:
         The name bytes of each record, in file order, keyed by (object type,
         koid). Records that refer to their name by string table index are
         skipped; the kernel writes names inline.
     """
-    with open(trace_path, "rb") as f:
-        data = f.read()
+    with importlib.resources.as_file(
+        importlib.resources.files(test_data).joinpath("zstd")
+    ) as zstd:
+        zstd.chmod(zstd.stat().st_mode | stat.S_IEXEC)
+        data = subprocess.check_output((zstd, "-d", "-c", trace_path))
     names: dict[tuple[int, int], list[bytes]] = collections.defaultdict(list)
     offset = 0
     while offset + 8 <= len(data):
@@ -121,7 +128,9 @@ class PerfTestTraceEventsTest(fuchsia_base_test.FuchsiaBaseTest):
         ]
         model = trace_importing.create_model_from_trace_file_path(
             os.path.join(self.log_path, "trace.fxt.zst"),
-            patterns=set(expected_event_names),
+            event_filter=trace_importing.EventFilter.from_patterns(
+                expected_event_names
+            ),
         )
         event_names = [
             event.name
@@ -161,11 +170,7 @@ class PerfTestTraceEventsTest(fuchsia_base_test.FuchsiaBaseTest):
         # an object's creation record and its rename record in either order
         # (b/586604601). Check every record directly instead of relying on
         # which name a reader ends up with.
-        # TODO(https://fxbug.dev/587470364): Read the compressed trace directly.
-        with tempfile.TemporaryDirectory() as temp_dir:
-            fxt_path = os.path.join(temp_dir, "rename_trace.fxt")
-            trace_importing.decompress_trace_file(trace_path, fxt_path)
-            names_by_object = _read_kernel_object_names(fxt_path)
+        names_by_object = _read_kernel_object_names(trace_path)
         for obj_type, name, expected_renamed in (
             (_ZX_OBJ_TYPE_PROCESS, _HELPER_PROCESS_NAME, 1),
             (_ZX_OBJ_TYPE_THREAD, _HELPER_THREAD_NAME, _HELPER_THREAD_COUNT),

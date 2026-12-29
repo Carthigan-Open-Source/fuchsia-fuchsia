@@ -7,8 +7,8 @@ import logging
 
 import fuchsia_wlan_base_test
 from honeydew.affordances.connectivity.wlan.core import wlan_core
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from mobly import test_runner
 from mobly.asserts import assert_equal, assert_true
@@ -83,7 +83,7 @@ class DriverRestartTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             for _ in range(int(phy_removal_timeout / poll_interval)):
                 try:
                     await self.dut.wlan_core.ensure_single_phy()
-                except HoneydewWlanError:
+                except WlanError:
                     logger.info("Successfully observed PHY removal")
                     break
 
@@ -101,7 +101,7 @@ class DriverRestartTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     phy = await self.dut.wlan_core.ensure_single_phy()
                     logger.info(f"Successfully found restored PHY: {phy}")
                     break
-                except HoneydewWlanError:
+                except WlanError:
                     pass
 
                 await asyncio.sleep(poll_interval)

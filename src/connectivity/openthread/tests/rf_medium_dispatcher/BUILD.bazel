@@ -108,12 +108,13 @@ fx_component(
 )
 
 # Subpackaged by tests whose realms contain a medium
-# ("rf-medium-dispatcher#meta/rf-medium-dispatcher.cm"), through the GN wrapper
-# in BUILD.gn.
+# ("rf-medium-dispatcher#meta/rf-medium-dispatcher.cm"): directly by Bazel
+# packages, and through the GN wrapper in BUILD.gn by GN ones.
 fx_package(
     name = "rf-medium-dispatcher",
     testonly = True,
     components = [":rf-medium-dispatcher-component"],
+    visibility = ["//src/connectivity/lowpan/tests/thread-integration-tests:__subpackages__"],
 )
 
 rustc_test(

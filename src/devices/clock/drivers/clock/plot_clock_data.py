@@ -27,7 +27,7 @@ def parse_inspect_data(
     print(f"Parsing file: {filepath}")
 
     try:
-        with open(filepath, "r") as f:
+        with open(filepath) as f:
             for i, line in enumerate(f):
                 line = line.strip()
                 match = re.match(r"^(clock_rates|clock_states):(.+):0x.+", line)

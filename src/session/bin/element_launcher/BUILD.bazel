@@ -7,6 +7,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -63,6 +64,11 @@ fx_component(
     name = "element_launcher_component",
     compiled_manifest = ":element_launcher_component_manifest",
     deps = [":element_launcher_bin_packaged"],
+)
+
+fx_package(
+    name = "element_launcher",
+    components = [":element_launcher_component"],
 )
 
 fx_unittest_package(

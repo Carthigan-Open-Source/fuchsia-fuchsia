@@ -81,28 +81,24 @@ independent Python parser used during GN builds so SPDX actions do not depend
 on the Go binary. Keep these differences in mind when editing either tool:
 
 -   **Virtual README lookup precedence**: Checks
-    1.  `vendor/google/tools/check-licenses/assets/readmes/<dir>/README.fuchsia`
+    1.  `vendor/*/tools/check-licenses/assets/readmes/<dir>/README.fuchsia` (sorted)
     2.  `tools/check-licenses/assets/readmes/<dir>/README.fuchsia`
     3.  `<dir>/README.fuchsia`
     walking upward until hitting a barrier directory name (`third_party`,
     `thirdparty`, `prebuilt`, `prebuilts`) or `//` (it still checks *at* the
     barrier directory before stopping).
--   **Supported directives (only 4, matched case-insensitively)**:
-    -   `NAME`: Overwrites `package_name` (last wins).
-    -   `LICENSE FILE`: **Single path per line** (no comma splitting!), resolved
-        relative to the logical target directory. This is why
-        `//tools/readme_fuchsia/formatter.go` prints repeated `License File:`
-        lines instead of comma-separated values.
-    -   `LICENSE FILE URL`: Attaches a custom URL to the immediately preceding
-        `LICENSE FILE` (treated as a legacy ignored key in
-        `//tools/readme_fuchsia`).
-    -   `GENERATED NOTICE FILE`: Splits on commas and resolves each entry
-        relative to the directory containing the `README.fuchsia` itself
-        (supporting sibling `NOTICE.fuchsia` files next to Virtual READMEs).
+-   **Supported directives (matched case-insensitively across `DEPENDENCY DIVIDER`
+    blocks, skipping `Description`, `Local Modifications`/`Modifications`, and
+    `Deprecated` multiline blocks)**:
+    -   `NAME` & `FIRST PARTY` (block 0): `First Party: yes` falls back to the
+        default license when no license files are listed (after scanning any
+        `third_party_resources`).
+    -   `LOCATION` (sub-blocks): Resolves `LICENSE FILE` under `<target>/<Location>`
+        and `GENERATED NOTICE FILE` under `<readme_dir>/<Location>` if present.
+    -   `LICENSE FILE` (plus `LICENSE FILE URL`) & `GENERATED NOTICE FILE`: Split
+        on commas; notice files resolve relative to the README directory.
 -   **Unsupported features compared to `//tools/readme_fuchsia`**:
-    -   No multi-block (`DEPENDENCY DIVIDER`) support or sub-project `Location`.
-    -   No multiline continuation handling, directive aliases, `First Party`,
-        `Non-License File`, `UnknownFields`, or schema/provenance validation.
+    -   No `Non-License File`, `UnknownFields`, or schema/provenance validation.
 
 ## 4. GN-to-Bazel Bridge & Cross-Links
 

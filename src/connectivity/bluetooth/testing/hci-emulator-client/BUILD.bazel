@@ -2,12 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/570694755): Verify whether hci-emulator-client should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 rustc_library(
     name = "hci-emulator-client",
     testonly = True,
@@ -37,17 +47,58 @@ rustc_library(
     ],
 )
 
-# TODO(https://fxbug.dev/571945302): Package `hci-emulator-client-tests` in
-# Bazel once `//src/connectivity/bluetooth/hci/virtual` is migrated to Bazel.
 rustc_test(
     name = "hci-emulator-client_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":hci-emulator-client",
     # Match the binary name referenced by meta/hci-emulator-client-tests.cml.
     crate_name = "hci_emulator_client_lib_test",
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component-test",
     ],
+)
+
+fx_packaged_binary(
+    name = "hci_emulator_client_test_packaged_bin",
+    testonly = True,
+    binary = ":hci-emulator-client_test",
+    binary_name = "hci_emulator_client_lib_test",
+)
+
+fx_component_manifest(
+    name = "hci-emulator-client-tests-manifest",
+    testonly = True,
+    component_name = "hci-emulator-client-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/hci-emulator-client-tests.cml",
+)
+
+fx_test_component(
+    name = "hci-emulator-client-tests-component",
+    compiled_manifest = ":hci-emulator-client-tests-manifest",
+    deps = [":hci_emulator_client_test_packaged_bin"],
+)
+
+fx_package(
+    name = "hci-emulator-client-tests-package",
+    package_name = "hci-emulator-client-tests",
+    testonly = True,
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    subpackages = ["//src/connectivity/bluetooth/hci/virtual"],
+    test_components = [":hci-emulator-client-tests-component"],
+)
+
+fx_test(
+    name = "hci-emulator-client-tests",
+    package = ":hci-emulator-client-tests-package",
 )

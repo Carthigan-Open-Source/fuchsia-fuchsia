@@ -14,6 +14,9 @@ from unittest import mock
 import fuchsia_inspect
 from honeydew import affordances_capable, errors
 from honeydew.affordances.power.system_power_state_controller import (
+    errors as system_power_state_controller_errors,
+)
+from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
 from honeydew.affordances.power.system_power_state_controller import (
@@ -291,7 +294,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Based on SAG inspect data",
         ):
             await self.system_power_state_controller_using_starnix_obj.suspend_resume(
@@ -334,7 +337,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Based on FSH inspect data",
         ):
             await self.system_power_state_controller_using_starnix_obj.suspend_resume(
@@ -381,7 +384,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
             starnix_errors.StarnixError("Error")
         )
         with self.assertRaises(
-            system_power_state_controller_interface.SystemPowerStateControllerError
+            system_power_state_controller_errors.SystemPowerStateControllerError
         ):
             await self.system_power_state_controller_using_starnix_obj._perform_idle_suspend()
 
@@ -445,7 +448,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         self.mock_ffx.popen.side_effect = FileNotFoundError("ffx")
 
         with self.assertRaises(
-            system_power_state_controller_interface.SystemPowerStateControllerError
+            system_power_state_controller_errors.SystemPowerStateControllerError
         ):
             self.system_power_state_controller_using_starnix_obj._set_timer(
                 duration=3
@@ -480,7 +483,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         mock_subprocess_popen.stdout = mock.MagicMock(spec=int)
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Failed to read hrtimer-ctl output",
         ):
             self.system_power_state_controller_using_starnix_obj._wait_for_timer_start(
@@ -498,7 +501,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         )
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Timer has not been started on",
         ):
             self.system_power_state_controller_using_starnix_obj._wait_for_timer_start(
@@ -531,7 +534,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         mock_subprocess_popen.returncode = 0
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "hrtimer-ctl completed without ending the timer",
         ):
             self.system_power_state_controller_using_starnix_obj._wait_for_timer_end(
@@ -550,7 +553,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         mock_subprocess_popen.returncode = 1
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "hrtimer-ctl returned a failure while waiting for the timer to "
             "end. returncode=1.*?error='Mock Error'",
         ):
@@ -567,7 +570,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
             "Inspect operation failed"
         )
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Failed to read SAG inspect data",
         ):
             await self.system_power_state_controller_using_starnix_obj._get_suspend_stats_from_sag_inspect_data()
@@ -581,7 +584,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
             "Inspect operation failed"
         )
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Failed to read FSH inspect data",
         ):
             await self.system_power_state_controller_using_starnix_obj._get_suspend_events_from_fsh_inspect_data()
@@ -590,7 +593,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         """Test case for SystemPowerStateControllerUsingStarnix._validate_using_fsh_inspect_data()
         failure condition"""
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Based on FSH inspect data,",
         ):
             self.system_power_state_controller_using_starnix_obj._validate_using_fsh_inspect_data(
@@ -606,7 +609,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         """Test case for SystemPowerStateControllerUsingStarnix._validate_using_fsh_inspect_data()
         failure condition"""
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Based on FSH inspect data,",
         ):
             self.system_power_state_controller_using_starnix_obj._validate_using_fsh_inspect_data(
@@ -622,7 +625,7 @@ class SystemPowerStateControllerStarnixTests(unittest.IsolatedAsyncioTestCase):
         """Test case for SystemPowerStateControllerUsingStarnix._validate_using_fsh_inspect_data()
         failure condition"""
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Expected it to not take more than",
         ):
             self.system_power_state_controller_using_starnix_obj._validate_using_fsh_inspect_data(

@@ -43,6 +43,7 @@ rustc_binary_host_tool(
     deps = abi_compat_deps,
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "abi_compat_test_data",
     testonly = True,

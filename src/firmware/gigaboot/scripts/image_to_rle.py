@@ -15,7 +15,6 @@ import logging
 import os
 import struct
 import sys
-from typing import Tuple
 
 from PIL import Image
 
@@ -70,7 +69,7 @@ class Rle:
         )
 
 
-def color_to_rle(color: Tuple[int, int, int, int]) -> int:
+def color_to_rle(color: tuple[int, int, int, int]) -> int:
     """Converts an RGBA color to RLE color.
 
     Raises:

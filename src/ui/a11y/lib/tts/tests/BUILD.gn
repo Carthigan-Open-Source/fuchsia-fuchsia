@@ -35,8 +35,8 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 cc_test_executable("tts_manager_tests") {
   sources = [ "tts_manager_unittest.cc" ]
   deps = [
-    "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_hlcpp",
-    "//sdk/lib/sys/cpp",
+    "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_cpp",
+    "//sdk/lib/sys/cpp/testing:cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//src/ui/a11y/lib/tts",

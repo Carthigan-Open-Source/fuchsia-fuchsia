@@ -9,9 +9,8 @@ group("tests") {
   public_deps = [ ":bazel_tests" ]
 }
 
-# Mobly E2E tests that run against a Fuchsia device. They're excluded from
-# //src/testing:bazel_tests, so that they're only included where GN Mobly E2E
-# tests are, through //src/testing:e2e_tests.
+# Mobly E2E tests that run against a Fuchsia device.
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/testing/end_to_end/mobly_driver/tests/functional_tests/..." ]
+  test_kinds = [ "e2e" ]
 }

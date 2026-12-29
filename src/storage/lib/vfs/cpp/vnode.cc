@@ -144,19 +144,56 @@ zx_status_t Vnode::Open(fbl::RefPtr<Vnode>* out_redirect) {
 
   if (zx_status_t status = OpenNode(out_redirect); status != ZX_OK) {
     // Roll back the open count since we won't get a close for it.
-    std::lock_guard lock(mutex_);
-    open_count_--;
+    bool zero_open = false;
+    {
+      std::lock_guard lock(mutex_);
+      open_count_--;
+      zero_open = (open_count_ == 0);
+    }
+    if (zero_open) {
+      // Another connection may have closed while OpenNode() was executing and skipped
+      // OnZeroOpenCount() because open_count_ was still non-zero.
+      OnZeroOpenCount();
+    }
     return status;
   }
   return ZX_OK;
 }
 
 zx_status_t Vnode::Close() {
+  bool zero_open = false;
   {
     std::lock_guard lock(mutex_);
     open_count_--;
+    zero_open = (open_count_ == 0);
   }
-  return CloseNode();
+  zx_status_t status = CloseNode();
+  if (zero_open) {
+    zx_status_t zero_status = OnZeroOpenCount();
+    if (status == ZX_OK) {
+      status = zero_status;
+    }
+  }
+  return status;
+}
+
+void Vnode::OpenNodeReference() {
+  std::lock_guard lock(mutex_);
+  open_count_++;
+}
+
+zx_status_t Vnode::CloseNodeReference() {
+  bool zero_open = false;
+  {
+    std::lock_guard lock(mutex_);
+    ZX_DEBUG_ASSERT(open_count_ > 0);
+    open_count_--;
+    zero_open = (open_count_ == 0);
+  }
+  if (zero_open) {
+    return OnZeroOpenCount();
+  }
+  return ZX_OK;
 }
 
 zx_status_t Vnode::Read(void* data, size_t len, size_t off, size_t* out_actual) {

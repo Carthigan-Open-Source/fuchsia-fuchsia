@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+
+py_library(
+    name = "common_types",
+    srcs = ["common_types.py"],
+    imports = ["../.."],
+    target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
+)
+
+py_library(
+    name = "spdx_types",
+    srcs = ["spdx_types.py"],
+    imports = ["../.."],
+    target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
+    deps = [":common_types"],
+)
+
+py_binary(
+    name = "generate_licenses_spdx",
+    srcs = ["generate_licenses_spdx.py"],
+    main = "generate_licenses_spdx.py",
+    target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
+    deps = [":spdx_types"],
+)

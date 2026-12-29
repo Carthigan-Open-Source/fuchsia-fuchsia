@@ -62,29 +62,36 @@ updates to the images. The most likely place you'll want to modify is
 `debos/config_rootfs.sh` for adjustments to the included kernel modules or other
 initialization procedures. You'll also likely need to make test changes.
 
-After your changes are made, you'll run `build-image.sh` to create artifacts for
-x64 and arm64 image targets. Note that on gLinux hosts, this process can be
-frustratingly flakey. The fakemachine build process is slow, and will frequently
-fail. You can disable fakemachine when targeting an architecture that's the same
-as your host (e.g. building x64 images on an x64 host). When fakemachine is
-necessary, for example building arm64 images on an x64 host, you may need to
-retry the build a few times before it's successful.
+After your changes are made, run `build-image.sh` (without `sudo`) to create
+artifacts for x64 and arm64 image targets. `build-image.sh` requires `debos` to
+run inside an isolated `fakemachine` VM and rejects `--disable-fakemachine` or
+running as root. On gLinux hosts, the fakemachine build can occasionally be
+flaky, so you may need to retry the build if it fails transiently.
 
-Here are some example build commands that you might find useful:
+When sideloading a kernel, pass a pinned `snapshot.debian.org` URL along with
+its 64-character `--sideload-kernel-sha256` digest (and optionally
+`--sideload-kernel-suite`, defaulting to `bookworm`). Both are verified against
+the downloaded `.deb` and signed Debian archive `Release`/`Packages.xz`
+metadata before installing:
+
 ```
-# Building x64 with a sideloaded Linux 6.6 kernel. Note that debos requires sudo
-# permissions when running on the host directly:
-sudo src/virtualization/packages/debian_guest/build-image.sh /tmp/6.6_debian_x64/ x64 --disable-fakemachine --sideload-kernel https://snapshot.debian.org/archive/debian/20240125T031154Z/pool/main/l/linux-signed-amd64/linux-image-6.6.13-amd64_6.6.13-1_amd64.deb
+# Building x64 with a sideloaded Linux 6.6 kernel:
+src/virtualization/packages/debian_guest/build-image.sh /tmp/6.6_debian_x64/ x64 \
+  --sideload-kernel https://snapshot.debian.org/archive/debian/20240125T031154Z/pool/main/l/linux-signed-amd64/linux-image-6.6.13-amd64_6.6.13-1_amd64.deb \
+  --sideload-kernel-sha256 <sha256> \
+  --sideload-kernel-suite sid
 
-# Building arm64, using fakemachine, with a sideloaded Linux 6.6 kernel:
-src/virtualization/packages/debian_guest/build-image.sh /tmp/6.6_debian_arm64 arm64 --sideload-kernel https://snapshot.debian.org/archive/debian/20240125T031154Z/pool/main/l/linux-signed-arm64/linux-image-6.6.13-arm64_6.6.13-1_arm64.deb
+# Building arm64 with a sideloaded Linux 6.6 kernel:
+src/virtualization/packages/debian_guest/build-image.sh /tmp/6.6_debian_arm64 arm64 \
+  --sideload-kernel https://snapshot.debian.org/archive/debian/20240125T031154Z/pool/main/l/linux-signed-arm64/linux-image-6.6.13-arm64_6.6.13-1_arm64.deb \
+  --sideload-kernel-sha256 <sha256> \
+  --sideload-kernel-suite sid
 ```
 
-You can test the images locally by overwriting prebuilt artifacts in your BUILD.
+You can test the images locally by overwriting prebuilt artifacts in your build.
 For example, assuming you are on an x64 host:
 ```
-# Note that overwriting prebuilt artifacts requires elevated permissions.
-sudo cp /tmp/6.6_debian_x64/* prebuilt/virtualization/packages/debian_guest/images/x64/
+cp /tmp/6.6_debian_x64/* prebuilt/virtualization/packages/debian_guest/images/x64/
 ```
 
 After overwriting the prebuilt artifacts, you'll need to rebuild and test. Once

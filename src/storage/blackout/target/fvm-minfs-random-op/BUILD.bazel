@@ -6,6 +6,7 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
+    "fx_test_component",
 )
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
@@ -13,6 +14,8 @@ load(
     "fx_packaged_binary",
 )
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -29,13 +32,19 @@ rustc_binary(
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//sdk/rust/zx",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
         "//src/storage/blackout/target/lib:blackout-target",
         "//src/storage/crypt/policy",
         "//src/storage/crypt/zxcrypt",
         "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_rust",
+        "//src/storage/lib/block_client/rust:block-client",
         "//src/storage/lib/fs_management/rust:fs_management",
         "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:rand",
     ],
@@ -76,4 +85,59 @@ fx_package(
         "//src/storage/fvm:fvm-component",
         "//src/storage/minfs/bin:minfs-component",
     ],
+)
+
+rustc_test(
+    name = "blackout-fvm-minfs-random-op-test-bin",
+    crate = ":blackout-fvm-minfs-random-op-bin",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
+    ],
+)
+
+fx_packaged_binary(
+    name = "blackout-fvm-minfs-random-op-test-bin_packaged",
+    testonly = True,
+    binary = ":blackout-fvm-minfs-random-op-test-bin",
+    binary_name = "blackout_fvm_test",
+)
+
+fx_component_manifest(
+    name = "test_manifest",
+    testonly = True,
+    component_name = "blackout-fvm-minfs-random-op-test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/storage/lib/fs_management:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/blackout_fvm_test.cml",
+)
+
+fx_test_component(
+    name = "blackout-fvm-minfs-random-op-test-component",
+    compiled_manifest = ":test_manifest",
+    deps = [":blackout-fvm-minfs-random-op-test-bin_packaged"],
+)
+
+fx_package(
+    name = "blackout-fvm-minfs-random-op-tests-package",
+    package_name = "blackout-fvm-minfs-random-op-tests",
+    testonly = True,
+    components = [
+        "//src/storage/fvm:fvm-component",
+        "//src/storage/minfs/bin:minfs-component",
+    ],
+    test_components = [":blackout-fvm-minfs-random-op-test-component"],
+)
+
+fx_test(
+    name = "blackout-fvm-minfs-random-op-tests",
+    # Required due to no access to Cobalt for minfs.
+    max_log_severity = "ERROR",
+    package = ":blackout-fvm-minfs-random-op-tests-package",
 )

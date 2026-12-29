@@ -10,6 +10,7 @@
 #include <lib/zx/result.h>
 
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <queue>
 #include <string>
@@ -82,6 +83,12 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
   }
   void SetLatestLatchedDriverConfigStamp(display::DriverConfigStamp stamp);
 
+  // Caches the last state sent to the engine via `Engine.SetVsyncEnabled()`.
+  // Remains `false` when the engine reports `is_split_vsync_supported == false`
+  // (in which case legacy `OnDisplayVsync` is always active).
+  bool engine_vsync_enabled() const { return engine_vsync_enabled_; }
+  void SetEngineVsyncEnabled(bool enabled);
+
   fbl::Vector<display::ModeAndId> preferred_modes;
   fbl::Vector<fuchsia_hardware_display_types::VrrConfig> mode_vrr_configs;
 
@@ -95,8 +102,16 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
 
   const fbl::Vector<display::PixelFormat> pixel_formats;
 
-  // A list of all images which have been sent to display driver.
-  Image::DoublyLinkedList images;
+  struct PresentedImage {
+    fbl::RefPtr<Image> image;
+    display::DriverConfigStamp latest_driver_config_stamp = display::kInvalidDriverConfigStamp;
+  };
+
+  // All images submitted to the display engine for this display that have not
+  // yet been retired. Stored per-display (rather than via an intrusive node on
+  // `Image`) so an image used by multiple displays remains referenced until
+  // every display retires it.
+  std::list<PresentedImage> images;
 
   // TODO(https://fxbug.dev/489243434): Switch away from "applied" terminology.
 
@@ -141,6 +156,9 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
   display::DriverConfigStamp latest_latched_driver_config_stamp_ =
       display::kInvalidDriverConfigStamp;
   inspect::UintProperty latest_latched_driver_config_stamp_property_;
+
+  bool engine_vsync_enabled_ = false;
+  inspect::BoolProperty engine_vsync_enabled_property_;
 
   inspect::Node node;
   inspect::ValueList properties;

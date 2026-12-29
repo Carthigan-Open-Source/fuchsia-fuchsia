@@ -233,9 +233,11 @@ cc_test_executable("connect_test") {
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/test:device_inspect_utils",
     "//src/connectivity/wlan/lib/common/cpp:common",
     "//src/devices/lib/broadcom",
     "//zircon/system/public",
+    "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/zxtest",
   ]
 

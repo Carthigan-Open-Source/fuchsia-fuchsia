@@ -714,6 +714,30 @@ pub fn dentry_create_files_as(
     })
 }
 
+/// Runs `f` with `fscreate_sid` cleared while preserving all other credentials and security
+/// attributes (including `current_sid`).
+///
+/// Synthetic filesystems that insert kernel-created nodes on behalf of a caller (such as `devpts`
+/// creating `root`, `ptmx`, and PTY replicas) must not let a caller's `fscreate` context override
+/// policy-computed labels for those nodes.
+pub fn run_without_fscreate<R>(current_task: &CurrentTask, f: impl FnOnce() -> R) -> R {
+    track_hook_duration!("security.hooks.run_without_fscreate");
+    let override_creds = {
+        let current_creds = current_task.current_creds();
+        if current_creds.security_state.fscreate_sid.is_none() {
+            None
+        } else {
+            let mut creds = Credentials::clone(&current_creds);
+            creds.security_state.fscreate_sid = None;
+            Some(Arc::new(creds))
+        }
+    };
+    match override_creds {
+        Some(creds) => current_task.override_creds(creds, f),
+        None => f(),
+    }
+}
+
 /// Called on creation of anonymous [`crate::vfs::FsNode`]s. APIs that create file-descriptors that
 /// are not linked into any filesystem directory structure create anonymous nodes, labeled by this
 /// hook rather than `fs_node_init_on_create()` above.
@@ -2008,21 +2032,23 @@ pub fn ptrace_traceme(current_task: &CurrentTask, parent_tracer_task: &Task) -> 
     })
 }
 
-/// Checks whether the current `current_task` is allowed to trace `tracee_task`.
+/// Checks whether the current `current_task` is allowed to trace `tracee_task`, using the
+/// provided `tracee_creds` snapshot for credential-based checks.
 /// Corresponds to the `ptrace_access_check()` LSM hook.
 pub fn ptrace_access_check(
     current_task: &CurrentTask,
     tracee_task: &Task,
+    tracee_creds: &Credentials,
     mode: PtraceAccessMode,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.ptrace_access_check");
     yama::ptrace_access_check(current_task, tracee_task, mode)?;
-    common_cap::ptrace_access_check(current_task, tracee_task, mode)?;
+    common_cap::ptrace_access_check(current_task, tracee_creds, mode)?;
     if_selinux_else_default_ok(current_task, |security_server| {
         selinux_hooks::task::ptrace_access_check(
             &selinux_hooks::build_permission_check(current_task, security_server),
             current_task,
-            tracee_task,
+            tracee_creds,
             mode,
         )
     })
@@ -2682,7 +2708,7 @@ mod tests {
         create_task, create_task_with_security_context, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run, spawn_kernel_with_selinux_and_run,
     };
-    use crate::vfs::{FdNumber, Mount, MountInfo, WhatToMount};
+    use crate::vfs::{FdNumber, Mount, MountInfo};
     use linux_uapi::{XATTR_NAME_CAPS, XATTR_NAME_SELINUX};
     use selinux::InitialSid;
     use starnix_uapi::auth::{
@@ -3105,7 +3131,12 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let another_task = create_task(&current_task.kernel(), "another-task");
             assert_eq!(
-                ptrace_access_check(current_task, &another_task, PTRACE_MODE_ATTACH),
+                ptrace_access_check(
+                    current_task,
+                    &another_task,
+                    &another_task.real_creds(),
+                    PTRACE_MODE_ATTACH,
+                ),
                 Ok(())
             );
         })
@@ -3117,12 +3148,22 @@ mod tests {
         spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
             let another_task = create_task(&current_task.kernel(), "another-task");
             assert_eq!(
-                ptrace_access_check(current_task, &another_task, PTRACE_MODE_ATTACH),
+                ptrace_access_check(
+                    current_task,
+                    &another_task,
+                    &another_task.real_creds(),
+                    PTRACE_MODE_ATTACH,
+                ),
                 error!(EACCES)
             );
             security_server.set_enforcing(false);
             assert_eq!(
-                ptrace_access_check(current_task, &another_task, PTRACE_MODE_ATTACH),
+                ptrace_access_check(
+                    current_task,
+                    &another_task,
+                    &another_task.real_creds(),
+                    PTRACE_MODE_ATTACH,
+                ),
                 Ok(())
             );
         })
@@ -3325,14 +3366,7 @@ mod tests {
             .expect("initial set_xattr(security.selinux)");
             assert_eq!(Some(expected_sid), selinux_hooks::get_cached_sid(node));
 
-            let ro_mount: MountInfo = {
-                let mounts_guard = current_task.kernel().mounts_lock();
-                Some(
-                    Mount::new(&mounts_guard, WhatToMount::Fs(node.fs()), MountpointFlags::RDONLY)
-                        .expect("create read-only mount"),
-                )
-                .into()
-            };
+            let ro_mount: MountInfo = Some(Mount::new(node.fs(), MountpointFlags::RDONLY)).into();
 
             // Privileged task cannot set or remove security.selinux on a read-only mount.
             assert_eq!(
@@ -3872,6 +3906,52 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_run_without_fscreate_clears_and_restores_fscreate_sid() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let initial_sid = current_task.current_creds().security_state.current_sid;
+            assert_eq!(current_task.current_creds().security_state.fscreate_sid, None);
+
+            // Fast-path when `fscreate_sid` is already `None` keeps credentials unchanged.
+            let initial_creds_ptr = Arc::as_ptr(&*current_task.current_creds());
+            let observed = run_without_fscreate(current_task, || {
+                let creds = current_task.current_creds();
+                assert_eq!(Arc::as_ptr(&*creds), initial_creds_ptr);
+                assert_eq!(creds.security_state.fscreate_sid, None);
+                assert_eq!(creds.security_state.current_sid, initial_sid);
+                42
+            });
+            assert_eq!(observed, 42);
+            assert_eq!(current_task.current_creds().security_state.fscreate_sid, None);
+
+            // When `fscreate_sid` is set, `run_without_fscreate` clears it inside the closure
+            // while preserving `current_sid`, and restores the original `fscreate_sid` afterward.
+            let fscreate_sid =
+                security_server.security_context_to_sid(VALID_SECURITY_CONTEXT.into()).unwrap();
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.security_state.fscreate_sid = Some(fscreate_sid);
+            current_task.override_creds(Arc::new(creds), || {
+                assert_eq!(
+                    current_task.current_creds().security_state.fscreate_sid,
+                    Some(fscreate_sid)
+                );
+                let result = run_without_fscreate(current_task, || {
+                    let inner = current_task.current_creds();
+                    assert_eq!(inner.security_state.fscreate_sid, None);
+                    assert_eq!(inner.security_state.current_sid, initial_sid);
+                    "cleared"
+                });
+                assert_eq!(result, "cleared");
+                assert_eq!(
+                    current_task.current_creds().security_state.fscreate_sid,
+                    Some(fscreate_sid)
+                );
+                assert_eq!(current_task.current_creds().security_state.current_sid, initial_sid);
+            });
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
     async fn test_check_ptrace_access_mode_noaudit() {
         spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, _security_server| {
             let tracer_task = create_task_with_security_context(
@@ -3888,16 +3968,20 @@ mod tests {
             // 1. Same UID/GID and dumpable: fails in `selinux_hooks::task::ptrace_access_check`.
             let initial_audits = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EACCES)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), initial_audits);
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EACCES)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), initial_audits + 1);
@@ -3911,16 +3995,20 @@ mod tests {
 
             let audits_before_uid = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_uid);
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_uid + 1);
@@ -3931,16 +4019,20 @@ mod tests {
             tracee_task.mm().unwrap().dumpable.store(DumpPolicy::Disable);
             let audits_before_dumpable = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_dumpable);
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(
@@ -3958,10 +4050,12 @@ mod tests {
 
             let audits_before_common_cap = current_task.kernel().audit_logger().audit_count();
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(
-                    PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
-                    &tracee_task
-                ),
+                tracer_task
+                    .check_ptrace_access_mode(
+                        PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT,
+                        &tracee_task,
+                    )
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(
@@ -3970,7 +4064,9 @@ mod tests {
             );
 
             assert_eq!(
-                tracer_task.check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task),
+                tracer_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &tracee_task)
+                    .map(|_| ()),
                 error!(EPERM)
             );
             assert_eq!(
@@ -3985,17 +4081,20 @@ mod tests {
                 current_task.kernel().ptrace_scope.store(scope, Ordering::Relaxed);
                 let audits_before_yama = current_task.kernel().audit_logger().audit_count();
                 assert_eq!(
-                    tracer_task.check_ptrace_access_mode(
-                        PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
-                        &tracee_task
-                    ),
+                    tracer_task
+                        .check_ptrace_access_mode(
+                            PTRACE_MODE_ATTACH_REALCREDS | PTRACE_MODE_NOAUDIT,
+                            &tracee_task,
+                        )
+                        .map(|_| ()),
                     error!(EPERM)
                 );
                 assert_eq!(current_task.kernel().audit_logger().audit_count(), audits_before_yama);
 
                 assert_eq!(
                     tracer_task
-                        .check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task),
+                        .check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee_task)
+                        .map(|_| ()),
                     error!(EPERM)
                 );
                 assert_eq!(
@@ -4235,10 +4334,8 @@ mod tests {
     #[fuchsia::test]
     async fn container_namespace_access_allowed_without_fuchsia_ns_policy_rules() {
         spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-            let policy_without_fuchsia_ns = include_bytes!(
-                "../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-            )
-            .to_vec();
+            let policy_without_fuchsia_ns =
+                selinux_test_policies::BOUNDED_TRANSITION_POLICY.to_vec();
             security_server.set_enforcing(true);
             selinux_hooks::selinuxfs::selinuxfs_load_policy(
                 current_task,

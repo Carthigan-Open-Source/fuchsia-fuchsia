@@ -32,7 +32,7 @@ use netstack3_base::{
     InstantContext, IpAddressId, IpDeviceAddr, IpDeviceAddressIdContext, IpExt, Ipv4DeviceAddr,
     Ipv6DeviceAddr, MonotonicTimer, NetworkSerializationContext, NotFoundError,
     RemoveResourceResultWithContext, ResourceCounterContext, RngContext, SendFrameError,
-    StrongDeviceIdentifier, TimerContext, TimerHandler, TxMetadataBindingsTypes,
+    StrongDeviceIdentifier, TimerContext, TimerHandler, TxMetadataBindingsTypes, WakeTimer,
     WeakDeviceIdentifier, WeakIpAddressId,
 };
 use netstack3_filter::ProofOfEgressCheck;
@@ -504,6 +504,7 @@ pub trait IpDeviceBindingsContext<I: IpDeviceIpExt, D: StrongDeviceIdentifier>:
     IpDeviceStateBindingsTypes
     + DeferredResourceRemovalContext
     + TimerContext<MonotonicTimer>
+    + TimerContext<WakeTimer>
     + RngContext
     + EventContext<IpDeviceEvent<D, I, <Self as InstantBindingsTypes>::Instant>>
 {
@@ -514,6 +515,7 @@ impl<
     BC: IpDeviceStateBindingsTypes
         + DeferredResourceRemovalContext
         + TimerContext<MonotonicTimer>
+        + TimerContext<WakeTimer>
         + RngContext
         + EventContext<IpDeviceEvent<D, I, <Self as InstantBindingsTypes>::Instant>>,
 > IpDeviceBindingsContext<I, D> for BC

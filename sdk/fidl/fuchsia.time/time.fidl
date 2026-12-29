@@ -2,12 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-/// Provides access to a UTC clock for the purposes of
-/// keeping it up-to-date with external time sources.
-///
-/// This is a sensitive capability as it allows the process
-/// that has access to it to change the UTC clock and affect
-/// certificate checking decisions, for example.
+/// Provides system time protocols, including privileged UTC clock maintenance
+/// and read-only observation of the local timezone offset.
 @available(added=HEAD)
 library fuchsia.time;
 
@@ -16,6 +12,10 @@ using zx;
 /// Provides access to a UTC clock for the purposes of
 /// keeping it up-to-date with external time sources.
 ///
+/// This is a sensitive capability as it allows the process
+/// that has access to it to change the UTC clock and affect
+/// certificate checking decisions, for example.
+///
 /// The client does not own the UTC clock, but is given
 /// a lease in order to keep the time synchronized.
 @discoverable
@@ -23,6 +23,31 @@ closed protocol Maintenance {
     /// Retrieve a UTC clock handle with write rights.
     strict GetWritableUtcClock() -> (resource struct {
         utc_clock zx.Handle:CLOCK;
+    });
+};
+
+/// Observes changes to the system's local timezone offset from UTC.
+///
+/// This is a read-only capability. Component routing selects which component
+/// supplies the timezone offset (for example, a guest runtime or a central
+/// time service).
+@discoverable
+open protocol TimezoneOffsetWatcher {
+    /// Hanging get returning the current local offset from UTC, including DST.
+    ///
+    /// The first call on a connection returns immediately if the offset is
+    /// already known, or waits until a provider establishes it. Subsequent
+    /// calls return only when the offset changes.
+    ///
+    /// Clients must have at most one `WatchOffset` call in flight per
+    /// connection; a concurrent call closes the channel with
+    /// `ZX_ERR_BAD_STATE`.
+    flexible WatchOffset() -> (table {
+        /// Offset added to UTC to obtain local time, including any daylight
+        /// saving adjustment (positive east of UTC, e.g. `-8h` for PST),
+        /// matching the sign convention of
+        /// `fuchsia.intl.TimeZoneInfo.total_offset_at_time`.
+        1: utc_offset zx.Duration;
     });
 };
 

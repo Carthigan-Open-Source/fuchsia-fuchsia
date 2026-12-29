@@ -49,7 +49,6 @@ ffx_plugin("ffx_reboot") {
   deps = [
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust_fdomain",
     "//src/developer/ffx/config:lib",
-    "//src/developer/ffx/fidl:fuchsia.developer.ffx_rust_common",
     "//src/developer/ffx/lib/discovery:lib",
     "//src/developer/ffx/lib/errors:lib",
     "//src/developer/ffx/lib/fastboot/connection_factory:lib",
@@ -71,7 +70,6 @@ if (is_host) {
              ":ffx_reboot_args",
              "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust_fdomain",
              "//src/developer/ffx/config:lib",
-             "//src/developer/ffx/fidl:fuchsia.developer.ffx_rust_common",
              "//src/developer/ffx/lib/discovery:lib",
              "//src/developer/ffx/lib/errors:lib",
              "//src/developer/ffx/lib/fastboot/connection_factory:lib",

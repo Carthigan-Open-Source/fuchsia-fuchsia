@@ -116,6 +116,14 @@ closed protocol PartitionsAdmin {
 service PartitionService {
     /// Always present.
     volume client_end:fuchsia.storage.block.Block;
+    /// Always present.  Provides read-only access to the partition (`DeviceFlag.READONLY` is set
+    /// in `BlockInfo.flags`, and write/trim operations fail with `ZX_ERR_ACCESS_DENIED`).
+    ///
+    /// Sessions opened via `read_only_volume` are always served locally by the GPT component
+    /// rather than passed through directly to the underlying block device, so requests share the
+    /// GPT component's underlying FIFO and inline encryption (`Session.RegisterKey`) is not
+    /// supported.
+    read_only_volume client_end:fuchsia.storage.block.Block;
     /// Present when the underlying block device supports mapping.
     mapper client_end:fuchsia.storage.block.Mapper;
     /// Present for partitions which are actual GPT partitions.

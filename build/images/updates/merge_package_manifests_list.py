@@ -24,7 +24,7 @@ def main() -> int:
     try:
         manifest_paths = set()
         for package_manifest_list_path in args.paths:
-            with open(package_manifest_list_path, "r") as f:
+            with open(package_manifest_list_path) as f:
                 package_manifest_list = json.load(f)
                 manifest_paths.update(
                     package_manifest_list["content"].get("manifests", [])

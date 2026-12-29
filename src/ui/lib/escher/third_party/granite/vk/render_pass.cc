@@ -765,9 +765,9 @@ RenderPass::RenderPass(ResourceRecycler* recycler, const RenderPassInfo& info)
   render_pass_create_info.pDependencies =
       vk_subpass_dependencies.empty() ? nullptr : vk_subpass_dependencies.data();
   render_pass_ = ESCHER_CHECKED_VK_RESULT(vk_device().createRenderPass(render_pass_create_info));
-
   create_info_.attachments.assign(attachments, attachments + num_attachments);
   create_info_.dependencies = std::move(vk_subpass_dependencies);
+  render_area_granularity_ = vk_device().getRenderAreaGranularity(render_pass_);
 }
 
 bool RenderPass::SubpassHasDepth(uint32_t subpass) const {

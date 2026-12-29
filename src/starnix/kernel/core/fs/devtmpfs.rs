@@ -171,7 +171,7 @@ pub fn devtmpfs_remove_device(
     let mut context = LookupContext::default();
     let (parent_node, device_name) =
         current_task.lookup_parent(&mut context, &root_node, device_metadata.devname.as_ref())?;
-    parent_node.entry.remove_child_if(device_name, &current_task.kernel().mounts, |child| {
+    parent_node.entry.remove_child_if(device_name, Some(&current_task.kernel().mounts), |child| {
         let info = child.node.info();
         info.mode.fmt() == device_metadata.mode.file_type() && info.rdev == device_metadata.devt
     });

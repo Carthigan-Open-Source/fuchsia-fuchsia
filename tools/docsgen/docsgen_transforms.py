@@ -80,7 +80,7 @@ def _add_markdown_header_and_footer(is_regular_docs: bool) -> None:
         footer = FOOTER_REFERENCE_DOCS
 
     for f in glob.glob("**.md"):
-        matching_file = open(f, "r")
+        matching_file = open(f)
         file_contents = matching_file.read()
         matching_file.close()
         original_file = root_url + f
@@ -107,7 +107,7 @@ def _add_markdown_header_and_footer(is_regular_docs: bool) -> None:
 
 def _remove_toc() -> None:
     for f in glob.glob("**.md"):
-        matching_file = open(f, "r")
+        matching_file = open(f)
         file_contents = matching_file.read()
         matching_file.close()
         mod_file_contents = re.sub(
@@ -132,7 +132,7 @@ def _rename_readme() -> None:
 
 def _canonical_header_anchorid() -> None:
     for f in glob.glob("**.md"):
-        matching_file = open(f, "r")
+        matching_file = open(f)
         file_contents = matching_file.read()
         matching_file.close()
         mod_file_contents = re.sub(
@@ -148,7 +148,7 @@ def _canonical_header_anchorid() -> None:
 
 def _transform_toc_files(is_regular_docs: bool) -> None:
     for f in glob.glob("**/_toc.yaml"):
-        matching_file = open(f, "r")
+        matching_file = open(f)
         file_lines = matching_file.readlines()
         matching_file.close()
         modified = False

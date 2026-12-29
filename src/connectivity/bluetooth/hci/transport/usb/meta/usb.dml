@@ -3,10 +3,7 @@
 // found in the LICENSE file.
 {
     name: "bt-transport-usb",
-    include: [
-        "driver/dml/usb.constants.dml",
-        "driver_component/driver.shard.cml",
-    ],
+    include: [ "driver/dml/usb.constants.dml" ],
     program: {
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
@@ -22,7 +19,10 @@
     capabilities: [
         { service: "fuchsia.hardware.bluetooth.HciService" },
     ],
-    use: [],
+    use: [
+        { service: "fuchsia.driver.compat.Service" },
+        { service: "fuchsia.hardware.usb.UsbService" },
+    ],
     expose: [
         {
             service: "fuchsia.hardware.bluetooth.HciService",

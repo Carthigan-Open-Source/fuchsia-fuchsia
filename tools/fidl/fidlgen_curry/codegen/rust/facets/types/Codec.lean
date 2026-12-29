@@ -57,17 +57,13 @@ private def emitPrimReadExpr (curVar subtype : String) (offExpr : RustExpr) : Ru
   else .try_ (callPath (codecViewPath fnName) [.method (.var curVar) "msg", offExpr])
 
 /-- Safely run `stepStmts` with `(cur.msg(), mut cur.ool())` on `cur : &mut DecodeCursor<'_>`,
-    taking the remaining handle slice in place via `take_handle_slice` and repacking `*cur`
-    afterwards (zero `unsafe`, zero placeholder `DecodeCursor` / `core::mem::replace` stack temporaries). -/
+    advancing `cur.ool()` monotonically in place afterwards (zero `unsafe`, preserving remaining
+    handles, consumed handle count, and decoded-value unknown-handle mode). -/
 def emitCurOolStep (curVar : String) (stepStmts : List RustStmt) : List RustStmt :=
   [ letVar "__ct_ool" (.method (.var curVar) "ool") true,
     letVar "__ct_msg" (.method (.var curVar) "msg") ] ++
   stepStmts ++
-  [ letVar "__ct_rem" (.method (.var curVar) "handles_remaining"),
-    letVar "__ct_handles" (.try_ (.method (.var curVar) "take_handle_slice" [.var "__ct_rem"])),
-    .assign .assign (.unary .deref (.var curVar))
-      (.try_ (callPath (codecViewPath "DecodeCursor" ["new"])
-        [.var "__ct_msg", .var "__ct_handles", .var "__ct_ool"])) ]
+  [ retNoneIfNot (.method (.var curVar) "advance_ool_to" [.var "__ct_ool"]) ]
 
 /-- Advance `__ct_ool` by `alSz` bytes inside `emitCurOolStep`, binding `offVar`. -/
 def emitBoxClaimStep (offVar : String) (alSz : Nat) : List RustStmt :=
@@ -127,6 +123,7 @@ private def emitOpaqueEncodedView (curVar : String) (offExpr : RustExpr) (hasHan
     match envOff? with
     | some eOff =>
       [ retNoneIfNot (.method (.var curVar) "advance_env_ool" [offExpr, eOff]),
+        retNoneIfNot (.method (.var curVar) "close_env_handles" [eOff]),
         mkView ]
     | none => [mkView]
 
@@ -409,9 +406,13 @@ private def emitEncodeVectorFieldStmts (lib : IrLibrary) (cyclicDecls wrappers :
     | some (.enum e) =>
       if en || e.members.isEmpty then [retErr "NOT_SUPPORTED"]
       else encVec [maxBoundExpr maxLen]
-    | some (.bits _) =>
+    | some (.bits b) =>
       if en then [retErr "NOT_SUPPORTED"]
-      else encVec [maxBoundExpr maxLen]
+      else
+        let p := primOfSubtype b.subtype
+        wrapNullableStmts nullable "__ct_vv" valExpr (fun v =>
+          strictBitsVecCheckStmts b.strict p b.mask "__ct_bi" "__ct_bv" v ++
+          [tryStmt (.method v "encode_at" [.var "buf", offExpr, .var "ool", maxBoundExpr maxLen])])
     | some (.protocol _) => encHandleVec zxEndpointObjType zxEndpointRights
     | some (.struct s) =>
       if isEmittableStruct cyclicDecls wrappers s then
@@ -439,8 +440,11 @@ private def emitEncodeIdentFieldStmts (lib : IrLibrary) (cyclicDecls wrappers : 
             [.var "buf", offExpr, .method valExpr "into_raw"]) "BUFFER_TOO_SMALL"]
   | some (.bits b) =>
     if nullable then [retErr "NOT_SUPPORTED"]
-    else [retErrIfNot (callPath (codecEncPath (primEncFnName (primOfSubtype b.subtype)))
-            [.var "buf", offExpr, .method valExpr "bits"]) "BUFFER_TOO_SMALL"]
+    else
+      let p := primOfSubtype b.subtype
+      strictBitsCheckStmts b.strict p b.mask (.method valExpr "bits") ++
+      [retErrIfNot (callPath (codecEncPath (primEncFnName p))
+        [.var "buf", offExpr, .method valExpr "bits"]) "BUFFER_TOO_SMALL"]
   | some (.protocol _) =>
     emitHandleEncodeStmts (RustHandleKind.classifyEndpoint lib cfg.hasClientMarkers "client" n)
       zxEndpointObjType zxEndpointRights nullable offExpr valExpr

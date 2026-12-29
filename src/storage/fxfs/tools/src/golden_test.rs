@@ -8,10 +8,12 @@ mod golden_common;
 
 use crate::golden_common::{
     BLOB_LIST_PATH, DEFAULT_VOLUME, DELETED_FILE_PATH, EXPECTED_FILE_CONTENT,
-    FSCRYPT_NON_INLINE_SYMLINK_PATH, IMAGE_BLOCK_SIZE, LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX,
-    MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH, NON_INLINE_SYMLINK_TARGET,
-    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, REGULAR_GID,
-    REGULAR_UID, UNENCRYPTED_VOLUME, VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
+    FSCRYPT_NON_INLINE_SYMLINK_PATH, FSCRYPT_NON_UTF8_FILE_NAME, IMAGE_BLOCK_SIZE,
+    LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX, MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH,
+    NON_INLINE_SYMLINK_TARGET, NON_UTF8_CASEFOLD_DIRECTORY_PATH, NON_UTF8_CASEFOLD_FILE_NAME,
+    NON_UTF8_DIRECTORY_PATH, NON_UTF8_FILE_NAME, OVERWRITE_PARTIAL_FILE_PATH,
+    REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, REGULAR_GID, REGULAR_UID, UNENCRYPTED_VOLUME,
+    VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
 };
 use anyhow::{Context, Error, ensure};
 use blob_pager_and_verifier::BlobPagerAndVerifier;
@@ -27,6 +29,7 @@ use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
 use fxfs::log::*;
 use fxfs::object_store::volume::root_volume;
+use fxfs::object_store::{Directory, HandleOptions, ObjectDescriptor, ObjectStore};
 use fxfs::serialized_types::{AES_JOURNAL_ENCRYPTION_VERSION, LATEST_VERSION, Version};
 use fxfs_crypto::Crypt;
 use fxfs_insecure_crypto::new_insecure_crypt;
@@ -58,6 +61,7 @@ const SECOND_VOLUME_VERSION: Version = Version { major: 38, minor: 0 };
 const NON_INLINE_SYMLINK_VERSION: Version = Version { major: 62, minor: 0 };
 const OVERWRITE_PARTIAL_RAW_BYTES_VERSION: Version = Version { major: 65, minor: 0 };
 const POSIX_OWNER_QUOTA_VERSION: Version = Version { major: 69, minor: 0 };
+const NON_UTF8_FILENAME_VERSION: Version = Version { major: 71, minor: 0 };
 
 /// Decompresses a zstd compressed local image into a RAM backed FakeDevice.
 fn load_device(path: &Path) -> Result<FakeDevice, Error> {
@@ -275,6 +279,22 @@ async fn check_data_volume(
         ensure!(data[block_size * 9..].iter().all(|&b| b == 0), "Expected zeroes in block 9");
     }
 
+    if version >= NON_UTF8_FILENAME_VERSION {
+        // Legacy `fuchsia.io` directory listing must skip non-UTF-8 entries without erroring.
+        let non_utf8_dir = fuchsia_fs::directory::open_directory(
+            &dir,
+            NON_UTF8_DIRECTORY_PATH,
+            fio::PERM_READABLE,
+        )
+        .await?;
+        let non_utf8_dirents = readdir_inclusive(&non_utf8_dir).await?;
+        ensure!(
+            non_utf8_dirents == [DirEntry { name: ".".to_owned(), kind: DirentKind::Directory }],
+            "Expected fuchsia.io readdir to skip non-UTF-8 entries, got: {:?}",
+            non_utf8_dirents
+        );
+    }
+
     if check_fscrypt {
         if version >= NON_INLINE_SYMLINK_VERSION {
             let (symlink, server_end) = create_proxy::<fio::SymlinkMarker>();
@@ -309,7 +329,7 @@ async fn check_data_volume(
             .map_err(Status::err_from_raw)
             .context("get_attributes encryption_policy on fscrypt file")?;
         ensure!(
-            mut_attrs.encryption_policy.map(|p| p.key_identifier) == Some(WRAPPING_KEY_ID),
+            mut_attrs.encryption_policy.and_then(|p| p.key_identifier) == Some(WRAPPING_KEY_ID),
             "Expected encryption_policy for fscrypt file."
         );
         ensure!(imm_attrs.id.is_some(), "Expected ID for fscrypt file");
@@ -446,6 +466,46 @@ async fn check_data_volume(
     Ok(())
 }
 
+async fn check_non_utf8_entries(
+    vol_and_dir: &FxVolumeAndRoot,
+    check_fscrypt: bool,
+) -> Result<(), Error> {
+    let store = vol_and_dir.volume().store();
+    let root_dir = Directory::open(store, store.root_directory_object_id()).await?;
+
+    let mut cases: Vec<(&str, &[u8], Option<&[u8]>)> = vec![
+        (NON_UTF8_DIRECTORY_PATH, NON_UTF8_FILE_NAME, None),
+        (NON_UTF8_CASEFOLD_DIRECTORY_PATH, NON_UTF8_CASEFOLD_FILE_NAME, Some(b"case_\xfe.txt")),
+    ];
+    if check_fscrypt {
+        cases.push(("fscrypt", FSCRYPT_NON_UTF8_FILE_NAME, Some(b"crypt_\xfd.txt")));
+    }
+
+    for (dir_path, file_name, wrong_case_name) in cases {
+        let Some((dir_id, ObjectDescriptor::Directory, _)) = root_dir.lookup(dir_path).await?
+        else {
+            anyhow::bail!("Expected directory {dir_path}");
+        };
+        let sub_dir = Directory::open(store, dir_id).await?;
+        let Some((file_id, ObjectDescriptor::File, _)) = sub_dir.lookup(file_name).await? else {
+            anyhow::bail!("Expected non-UTF-8 file {file_name:?} in {dir_path}");
+        };
+        let handle = ObjectStore::open_object(store, file_id, HandleOptions::default()).await?;
+        let data = handle.contents(EXPECTED_FILE_CONTENT.len()).await?;
+        ensure!(
+            &*data == EXPECTED_FILE_CONTENT,
+            "Unexpected content for non-UTF-8 file {file_name:?} in {dir_path}"
+        );
+        if let Some(wrong_case) = wrong_case_name {
+            ensure!(
+                sub_dir.lookup(wrong_case).await?.is_none(),
+                "Non-UTF-8 name {wrong_case:?} must not casefold-match in {dir_path}"
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn check_blob(blob_pager: &BlobPagerAndVerifier, hash: Hash) -> Result<(), Error> {
     let vmo = blob_pager.create_vmo(&hash.into()).await?;
     fasync::unblock(move || -> Result<(), Error> {
@@ -564,6 +624,11 @@ async fn check_image(path: &Path) -> Result<(), Error> {
                 check_data_volume(dir, check_fscrypt, version)
                     .await
                     .with_context(|| format!("Checking {}", vol_name))?;
+                if version >= NON_UTF8_FILENAME_VERSION {
+                    check_non_utf8_entries(&vol_and_dir, check_fscrypt)
+                        .await
+                        .with_context(|| format!("Checking non-UTF-8 entries in {vol_name}"))?;
+                }
             }
         }
 

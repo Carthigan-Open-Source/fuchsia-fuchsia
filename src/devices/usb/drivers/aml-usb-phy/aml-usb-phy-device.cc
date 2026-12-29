@@ -23,6 +23,12 @@
 namespace aml_usb_phy {
 namespace {
 
+bool IsValidPortId(std::string_view port_id) {
+  return !port_id.empty() && port_id != "." && port_id != ".." &&
+         port_id.find('/') == std::string_view::npos &&
+         port_id.find('\0') == std::string_view::npos;
+}
+
 fuchsia_hardware_usb_phy::ProtocolVersion ConvertProtocolVersion(
     aml_usb_phy_metadata::ProtocolVersion protocol) {
   switch (protocol) {
@@ -74,6 +80,9 @@ fuchsia_hardware_usb_phy::Metadata ConvertMetadata(
       }
       if (mode.is_otg_capable.has_value()) {
         phy_mode.is_otg_capable(*mode.is_otg_capable);
+      }
+      if (mode.port_id.has_value()) {
+        phy_mode.port_id(*mode.port_id);
       }
       modes.push_back(std::move(phy_mode));
     }
@@ -288,6 +297,10 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
     return usbctrl_mmio.take_error();
   }
 
+  bool has_host_port = false;
+  bool has_otg_port = false;
+  std::optional<std::string> host_port_id;
+  std::optional<std::string> otg_port_id;
   const auto& usb_phy_modes = usb_phy_metadata.usb_phy_modes();
   if (!usb_phy_modes.has_value()) {
     fdf::error("Metadata missing usb_phy_modes field");
@@ -315,6 +328,7 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
       return zx::error(ZX_ERR_INTERNAL);
     }
 
+    bool supported_protocol = true;
     switch (protocol.value()) {
       case fuchsia_hardware_usb_phy::ProtocolVersion::kUsb20: {
         usbphy2.emplace_back(usbphy2.size(), std::move(*mmio), is_otg_capable.value(),
@@ -326,8 +340,46 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
       } break;
       default:
         fdf::error("Unsupported protocol type {}", static_cast<uint32_t>(protocol.value()));
+        supported_protocol = false;
         break;
     }
+
+    if (supported_protocol) {
+      const bool is_dedicated_host =
+          dr_mode.value() == fuchsia_hardware_usb_phy::Mode::kHost && !is_otg_capable.value();
+      auto record_port = [&](bool& has_port, std::optional<std::string>& port_id,
+                             const char* label) {
+        has_port = true;
+        if (phy_mode.port_id().has_value() && !phy_mode.port_id()->empty()) {
+          if (!port_id.has_value()) {
+            port_id = *phy_mode.port_id();
+          } else if (*port_id != *phy_mode.port_id()) {
+            fdf::warn("{} PHY {} has conflicting port_id '{}' (keeping '{}')", label, i,
+                      *phy_mode.port_id(), *port_id);
+          }
+        }
+      };
+      if (is_dedicated_host) {
+        record_port(has_host_port, host_port_id, "Host");
+      } else {
+        record_port(has_otg_port, otg_port_id, "OTG/peripheral");
+      }
+    }
+  }
+
+  std::optional<std::string> resolved_host_port_id;
+  if (has_host_port) {
+    resolved_host_port_id = host_port_id.value_or("host");
+  }
+  std::optional<std::string> resolved_otg_port_id;
+  if (has_otg_port) {
+    resolved_otg_port_id = otg_port_id.value_or("otg");
+  }
+  if (resolved_host_port_id.has_value() && resolved_otg_port_id.has_value() &&
+      *resolved_host_port_id == *resolved_otg_port_id) {
+    fdf::error("Host and OTG/peripheral ports cannot share the same port_id '{}'",
+               *resolved_host_port_id);
+    return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
   zx::result interrupt = pdev.GetInterrupt(0);
@@ -383,10 +435,19 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
                                         std::move(*usbctrl_mmio), std::move(interrupt.value()),
                                         std::move(usbphy2), std::move(usbphy3), needs_hack);
 
+  // Publish RoleService instances before CreateNode()/Init() so any invalid port_id fails Start()
+  // cleanly without leaving child nodes or delayed PHY init tasks running.
+  if (zx::result role_res = ServeRoleServices(resolved_host_port_id, resolved_otg_port_id);
+      role_res.is_error()) {
+    fdf::error("Failed to serve RoleService: {}", role_res);
+    return role_res.take_error();
+  }
+
   {
     auto result = CreateNode();
     if (result.is_error()) {
       fdf::error("Failed to create node: {}", result);
+      RemoveRoleServices();
       return zx::error(result.status_value());
     }
   }
@@ -396,10 +457,171 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
   auto status = device_->Init();
   if (status != ZX_OK) {
     fdf::error("Init() error {}", zx_status_get_string(status));
+    RemoveRoleServices();
     return zx::error(status);
   }
 
   return zx::ok();
+}
+
+fuchsia_hardware_usb_connector::DataRole AmlUsbPhyDevice::RolePortServer::ActiveDataRole() const {
+  if (!parent_->device_) {
+    return fuchsia_hardware_usb_connector::DataRole::kNone;
+  }
+  switch (kind_) {
+    case RolePortKind::kHost:
+      return parent_->device_->ActiveHostPortRole();
+    case RolePortKind::kOtg:
+      return parent_->device_->ActiveOtgPortRole();
+  }
+}
+
+void AmlUsbPhyDevice::RolePortServer::Connect(
+    fidl::ServerEnd<fuchsia_hardware_usb_policy::RoleWatcher> server_end) {
+  if (watchers_.size() >= kMaxRoleWatchers) {
+    if (!watcher_cap_logged_) {
+      fdf::warn("RoleService port '{}' reached watcher cap ({}); rejecting excess clients",
+                port_id_, kMaxRoleWatchers);
+      watcher_cap_logged_ = true;
+    }
+    server_end.Close(ZX_ERR_NO_RESOURCES);
+    return;
+  }
+  watchers_.push_back(std::make_unique<RoleWatcherInstance>(std::move(server_end), this));
+}
+
+size_t AmlUsbPhyDevice::RolePortServer::pending_watcher_count() const {
+  size_t count = 0;
+  for (const auto& watcher : watchers_) {
+    if (watcher->has_pending_completer()) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void AmlUsbPhyDevice::RolePortServer::NotifyRole() {
+  const auto role = ActiveDataRole();
+  for (auto& watcher : watchers_) {
+    watcher->NotifyRole(role);
+  }
+}
+
+void AmlUsbPhyDevice::RolePortServer::OnWatcherClosed(const RoleWatcherInstance* instance) {
+  std::erase_if(watchers_, [instance](const auto& w) { return w.get() == instance; });
+  if (watchers_.size() < kMaxRoleWatchers) {
+    watcher_cap_logged_ = false;
+  }
+}
+
+void AmlUsbPhyDevice::RolePortServer::RoleWatcherInstance::WatchRole(
+    WatchRoleCompleter::Sync& completer) {
+  if (pending_completer_.has_value()) {
+    completer.Reply(zx::error(ZX_ERR_BAD_STATE));
+    return;
+  }
+  const auto current_role = port_->ActiveDataRole();
+  if (!last_sent_role_.has_value() || *last_sent_role_ != current_role) {
+    last_sent_role_ = current_role;
+    completer.Reply(zx::ok(fuchsia_hardware_usb_policy::RoleUpdate{{
+        .data_role = current_role,
+        .port_id = port_->port_id(),
+        .fixed_role = port_->is_fixed_role(),
+    }}));
+    return;
+  }
+  pending_completer_ = completer.ToAsync();
+}
+
+void AmlUsbPhyDevice::RolePortServer::RoleWatcherInstance::NotifyRole(
+    fuchsia_hardware_usb_connector::DataRole role) {
+  if (!pending_completer_.has_value()) {
+    return;
+  }
+  if (last_sent_role_.has_value() && *last_sent_role_ == role) {
+    return;
+  }
+  last_sent_role_ = role;
+  auto completer = std::move(*pending_completer_);
+  pending_completer_.reset();
+  completer.Reply(zx::ok(fuchsia_hardware_usb_policy::RoleUpdate{{
+      .data_role = role,
+      .port_id = port_->port_id(),
+      .fixed_role = port_->is_fixed_role(),
+  }}));
+}
+
+zx::result<> AmlUsbPhyDevice::ServeRoleServices(const std::optional<std::string>& host_port_id,
+                                                const std::optional<std::string>& otg_port_id) {
+  auto add_port = [this](RolePortKind kind, const std::string& port_id) -> zx::result<> {
+    if (!IsValidPortId(port_id)) {
+      fdf::error("Invalid RoleService port_id '{}'", port_id);
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
+    auto server = std::make_shared<RolePortServer>(this, kind, port_id);
+    std::weak_ptr<RolePortServer> weak_server = server;
+    zx::result result = outgoing()->AddService<fuchsia_hardware_usb_policy::RoleService>(
+        fuchsia_hardware_usb_policy::RoleService::InstanceHandler({
+            .watcher = [weak_server = std::move(weak_server)](
+                           fidl::ServerEnd<fuchsia_hardware_usb_policy::RoleWatcher> server_end) {
+              if (auto locked = weak_server.lock()) {
+                locked->Connect(std::move(server_end));
+              }
+            },
+        }),
+        port_id);
+    if (result.is_error()) {
+      fdf::error("Failed to publish RoleService for port '{}': {}", port_id, result);
+      return result.take_error();
+    }
+    role_ports_.push_back(std::move(server));
+    return zx::ok();
+  };
+
+  if (otg_port_id.has_value()) {
+    if (zx::result res = add_port(RolePortKind::kOtg, *otg_port_id); res.is_error()) {
+      RemoveRoleServices();
+      return res.take_error();
+    }
+  }
+  if (host_port_id.has_value()) {
+    if (zx::result res = add_port(RolePortKind::kHost, *host_port_id); res.is_error()) {
+      RemoveRoleServices();
+      return res.take_error();
+    }
+  }
+  return zx::ok();
+}
+
+void AmlUsbPhyDevice::RemoveRoleServices() {
+  for (const auto& port : role_ports_) {
+    (void)outgoing()->RemoveService<fuchsia_hardware_usb_policy::RoleService>(port->port_id());
+  }
+  role_ports_.clear();
+}
+
+void AmlUsbPhyDevice::NotifyRolesChanged() {
+  for (auto& port : role_ports_) {
+    port->NotifyRole();
+  }
+}
+
+size_t AmlUsbPhyDevice::role_watcher_count(std::string_view port_id) const {
+  for (const auto& port : role_ports_) {
+    if (port->port_id() == port_id) {
+      return port->watcher_count();
+    }
+  }
+  return 0;
+}
+
+size_t AmlUsbPhyDevice::role_pending_watcher_count(std::string_view port_id) const {
+  for (const auto& port : role_ports_) {
+    if (port->port_id() == port_id) {
+      return port->pending_watcher_count();
+    }
+  }
+  return 0;
 }
 
 zx::result<> AmlUsbPhyDevice::CreateNode() {
@@ -536,6 +758,7 @@ void AmlUsbPhyDevice::ChildNode::on_fidl_error(fidl::UnbindInfo info) {
 }
 
 void AmlUsbPhyDevice::Stop(fdf::StopCompleter completer) {
+  RemoveRoleServices();
   if (controller_.is_valid()) {
     (void)controller_->Remove();
   }

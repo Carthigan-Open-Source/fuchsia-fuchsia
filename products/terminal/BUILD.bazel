@@ -123,9 +123,9 @@ _PRODUCT_CACHE_PACKAGES = [
     # A font provider with built-in font file assets.
     # TODO(crbug.com/1408597): Once OOT fakes are available, this can be
     # turned into a hermetic component, or a subpackage.
-    "//src/fonts:fonts_hermetic_for_test",
+    ":fonts_hermetic_for_test",
     # A font provider without built-in font file assets.
-    "//src/fonts:fonts_configurable_for_test",
+    ":fonts_configurable_for_test",
     # Codec factory with software codecs for testing (e.g., ffmpeg SW H.264).
     # This is a package used for testing, not a test itself.
     "//src/media/codec:codec_factory_for_test",
@@ -335,6 +335,18 @@ package_from_fuchsia_platform(
 package_from_fuchsia_platform(
     name = "fidl_server_suite_test_harness",
     package = "//src/tests/fidl/dynsuite/server_suite/harness",
+)
+
+# The font test packages are in-tree `fx_package()`s, which must be built in
+# the 'fuchsia_platform' configuration rather than 'fuchsia_sdk'.
+package_from_fuchsia_platform(
+    name = "fonts_hermetic_for_test",
+    package = "//src/fonts:fonts_hermetic_for_test",
+)
+
+package_from_fuchsia_platform(
+    name = "fonts_configurable_for_test",
+    package = "//src/fonts:fonts_configurable_for_test",
 )
 
 fuchsia_prebuilt_package(

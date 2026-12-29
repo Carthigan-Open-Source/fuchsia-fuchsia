@@ -174,7 +174,12 @@ async fn seek_triggers_overflow() {
     let proxy = file::serve_proxy_with_scope(file, fio::PERM_READABLE, &scope);
     assert_seek!(proxy, i64::MAX, Start);
     assert_seek!(proxy, i64::MAX, Current, Ok(u64::MAX - 1));
-    assert_seek!(proxy, 2, Current, Err(Status::OUT_OF_RANGE));
+    assert_seek!(proxy, 2, Current, Err(Status::INVALID_ARGS));
+    assert_seek!(proxy, 0, Current, Ok(u64::MAX - 1));
+    assert_seek!(proxy, 1, Current, Ok(u64::MAX));
+    assert_seek!(proxy, 1, Current, Err(Status::INVALID_ARGS));
+    assert_seek!(proxy, 0, Current, Ok(u64::MAX));
+    assert_seek!(proxy, i64::MIN, Current, Ok(i64::MAX as u64));
     assert_close!(proxy);
 }
 
@@ -185,11 +190,13 @@ async fn seek_invalid_before_0() {
     //                     0        1         2
     //                     12345678901234567890123456
     let proxy = file::serve_proxy_with_scope(file, fio::PERM_READABLE, &scope);
-    assert_seek!(proxy, -10, Current, Err(Status::OUT_OF_RANGE));
+    assert_seek!(proxy, -10, Current, Err(Status::INVALID_ARGS));
     assert_read!(proxy, "Seek");
-    assert_seek!(proxy, -10, Current, Err(Status::OUT_OF_RANGE));
+    assert_seek!(proxy, -1, Start, Err(Status::INVALID_ARGS));
+    assert_seek!(proxy, i64::MIN, Start, Err(Status::INVALID_ARGS));
+    assert_seek!(proxy, -10, Current, Err(Status::INVALID_ARGS));
     assert_read!(proxy, " position");
-    assert_seek!(proxy, -100, End, Err(Status::OUT_OF_RANGE));
+    assert_seek!(proxy, -100, End, Err(Status::INVALID_ARGS));
     assert_read!(proxy, " is unaffected");
     assert_close!(proxy);
 }

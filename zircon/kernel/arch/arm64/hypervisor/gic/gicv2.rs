@@ -15,7 +15,7 @@ use super::IchState;
 use crate::arm_gicv2::{GICH_REG_SIZE, gich_address, gicv_address};
 use crate::gic_common::{ArmGicHwInterfaceOps, InterruptState, arm_gic_hw_interface_register};
 use crate::kernel::bits::bits_shift;
-use crate::kernel::types::PAddr;
+use crate::kernel::types::{PAddr, VAddr};
 use crate::vm::vm::vaddr_to_paddr;
 
 const NUM_LRS: usize = 64;
@@ -213,7 +213,7 @@ impl ArmGicHwInterfaceOps for Gicv2HwInterface {
         if gich_address().is_none() {
             return Err(Status::NOT_SUPPORTED);
         }
-        Ok(vaddr_to_paddr(gicv_addr.as_ptr()))
+        Ok(vaddr_to_paddr(VAddr(gicv_addr.addr().get())))
     }
 
     unsafe fn read_gich_state(&self, state: &mut IchState) {
@@ -296,7 +296,10 @@ pub unsafe fn gicv2_hw_interface_register() {
     }
     // SAFETY: Caller guarantees this is called at most once across all GIC drivers (neither GICv2
     // nor GICv3 has previously registered) during single-threaded post-VM boot before secondary
-    // CPUs are brought up and before any `gic_*` hardware interface calls run.
+    // CPUs are brought up and before any `gic_*` hardware interface calls run. `get_gicv` returns
+    // only the physical address of `gicv_address()`, which by its safety-usable invariant is in the
+    // driver's uncached device mapping of the GICV registers. The physmap covers only RAM, so the
+    // kernel maps them no other way.
     unsafe {
         arm_gic_hw_interface_register(&GICV2_HW_INTERFACE);
     }
@@ -308,6 +311,7 @@ pub unsafe fn gicv2_hw_interface_register() {
 mod tests {
     use core::mem::size_of_val;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use regio::{MmioPtr, RwSafe};
     use unittest::{expect_eq, unwrap_ok};
 
@@ -380,7 +384,7 @@ mod tests {
         const WORDS: usize = GICH_SIZE / size_of::<u32>();
         const LR_WORD_BASE: usize = 0x100 / size_of::<u32>();
 
-        let mut buf = unwrap_ok!(Box::<[u32]>::try_new_zeroed_slice(WORDS));
+        let mut buf = unwrap_ok!(Box::<[u32]>::try_new_zeroed_init_slice(WORDS));
         let uninit_state = unwrap_ok!(Box::<IchState>::try_new_zeroed());
         // SAFETY: `IchState: Zeroable`, so all-zeroes is valid.
         let mut state = unsafe { uninit_state.assume_init() };

@@ -5,9 +5,15 @@
 library fuchsia.lowpan.test;
 
 using fuchsia.lowpan;
+using fuchsia.net;
 using zx;
 
 const MAX_NEIGHBORS uint32 = 1024;
+const MAX_SRP_NAME_LEN uint32 = 256;
+const MAX_SRP_SUBTYPE_LEN uint32 = 64;
+const MAX_SRP_SUBTYPES uint32 = 16;
+const MAX_SRP_HOST_ADDRESSES uint32 = 16;
+const MAX_SRP_CLIENT_SERVICES uint32 = 64;
 
 /// Protocol for connecting to [`DeviceTest`] on a LoWPAN
 /// interface.
@@ -103,6 +109,167 @@ closed protocol DeviceTest {
     /// Returns a snapshot of the current neighbor table.
     strict GetNeighborTable() -> (struct {
         neighbor_table vector<NeighborInfo>:MAX_NEIGHBORS;
+    });
+
+    /// Manually enables or disables the SRP server.
+    ///
+    /// Calling this method puts the SRP server under manual control: the
+    /// Border Router will no longer automatically start or stop it, regardless
+    /// of whether `enabled` is true or false. When `enabled` is true, the
+    /// server may wait asynchronously for Network Data publication before
+    /// starting, so it may not be `RUNNING` yet when this call returns.
+    strict SetSrpServerEnabled(struct {
+        enabled bool;
+    }) -> ();
+
+    /// Sets the SRP server lease and key-lease bounds.
+    ///
+    /// Valid requests satisfy:
+    ///
+    /// * `min_lease_secs <= max_lease_secs`
+    /// * `min_key_lease_secs <= max_key_lease_secs`
+    /// * `min_lease_secs <= min_key_lease_secs`
+    /// * `max_lease_secs <= max_key_lease_secs`
+    /// * `max_key_lease_secs` fits within the underlying stack's maximum timer
+    ///   delay (currently 2,147,483 seconds in OpenThread).
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: The request violates any of the bounds above.
+    strict SetSrpServerLeaseConfig(struct {
+        min_lease_secs uint32;
+        max_lease_secs uint32;
+        min_key_lease_secs uint32;
+        max_key_lease_secs uint32;
+    }) -> () error zx.Status;
+
+    /// Enables or disables SRP client auto-start mode.
+    strict SetSrpClientAutoStartMode(struct {
+        enabled bool;
+    }) -> ();
+
+    /// Stops the SRP client without clearing the configured host or services.
+    ///
+    /// Also turns off auto-start mode, so the client will not restart
+    /// automatically until [`SetSrpClientAutoStartMode`] is called with `true`.
+    strict StopSrpClient() -> ();
+
+    /// Updates the SRP client's default lease and/or key-lease intervals.
+    ///
+    /// Omitted fields are left unchanged.
+    strict SetSrpClientLeaseConfig(table {
+        /// Default lease interval, in seconds.
+        1: lease_secs uint32;
+        /// Default key-lease interval, in seconds.
+        2: key_lease_secs uint32;
+    }) -> ();
+
+    /// Sets the SRP client host name and IPv6 addresses.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: `name` is empty, contains an interior NUL, or
+    ///   exceeds the OpenThread buffer, or `addresses` is empty.
+    /// * `ZX_ERR_NO_MEMORY`: `addresses` exceeds the OpenThread host-address
+    ///   buffer capacity.
+    /// * `ZX_ERR_BAD_STATE`: The host has already started registering or is
+    ///   being removed. Before that, calling this again replaces the host.
+    strict SetSrpClientHost(struct {
+        name string:MAX_SRP_NAME_LEN;
+        addresses vector<fuchsia.net.Ipv6Address>:MAX_SRP_HOST_ADDRESSES;
+    }) -> () error zx.Status;
+
+    /// Adds a service to the SRP client.
+    ///
+    /// Returns once the service is queued locally, before the SRP server
+    /// confirms registration. Call [`GetSrpClientState`] to observe progress.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: Required fields are missing, names/subtypes are
+    ///   empty or contain an interior NUL, or names/subtypes exceed the
+    ///   OpenThread buffer.
+    /// * `ZX_ERR_NO_MEMORY`: The OpenThread service or subtype buffer pool is
+    ///   exhausted.
+    /// * `ZX_ERR_ALREADY_EXISTS`: A matching service is already added.
+    strict AddSrpClientService(table {
+        /// Service instance label (e.g. "my-instance"). Required.
+        1: instance_name string:MAX_SRP_NAME_LEN;
+
+        /// Service type labels (e.g. "_myservice._tcp"). Required.
+        2: service_name string:MAX_SRP_NAME_LEN;
+
+        /// Optional subtype labels (e.g. "_sub1").
+        3: subtypes vector<string:MAX_SRP_SUBTYPE_LEN>:MAX_SRP_SUBTYPES;
+
+        /// Service port number. Required.
+        4: port uint16;
+    }) -> () error zx.Status;
+
+    /// Unregisters a service with the SRP server and removes it from the SRP
+    /// client.
+    ///
+    /// Unlike [`ClearSrpClientService`], this notifies the SRP server to remove
+    /// the service registration. Returns once the service is marked for
+    /// removal, before the server confirms unregistration. Call
+    /// [`GetSrpClientState`] to observe progress.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: `instance_name` or `service_name` contains an
+    ///   interior NUL.
+    /// * `ZX_ERR_NOT_FOUND`: No matching service exists on the client.
+    strict RemoveSrpClientService(struct {
+        instance_name string:MAX_SRP_NAME_LEN;
+        service_name string:MAX_SRP_NAME_LEN;
+    }) -> () error zx.Status;
+
+    /// Removes a service locally from the SRP client without notifying the SRP
+    /// server.
+    ///
+    /// Unlike [`RemoveSrpClientService`], this takes effect immediately and
+    /// leaves any existing registration on the SRP server intact until its
+    /// lease expires.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_INVALID_ARGS`: `instance_name` or `service_name` contains an
+    ///   interior NUL.
+    /// * `ZX_ERR_NOT_FOUND`: No matching service exists on the client.
+    strict ClearSrpClientService(struct {
+        instance_name string:MAX_SRP_NAME_LEN;
+        service_name string:MAX_SRP_NAME_LEN;
+    }) -> () error zx.Status;
+
+    /// Unregisters the SRP client host and all its services with the SRP
+    /// server.
+    ///
+    /// Unlike [`ClearSrpClientHostAndServices`], this notifies the SRP server
+    /// to remove the host and service registrations and optionally the host key
+    /// lease. Returns once removal is initiated, before the server confirms
+    /// unregistration. Call [`GetSrpClientState`] to observe progress.
+    ///
+    /// ## Error
+    ///
+    /// * `ZX_ERR_NOT_FOUND`: The host is already removed or not set.
+    strict RemoveSrpClientHostAndServices(struct {
+        /// Whether to also request removal of the host's key lease on the
+        /// server.
+        remove_key_lease bool;
+    }) -> () error zx.Status;
+
+    /// Clears the SRP client host and all its services locally without
+    /// notifying the SRP server.
+    ///
+    /// Unlike [`RemoveSrpClientHostAndServices`], this takes effect immediately
+    /// and leaves any existing host and service registrations on the SRP server
+    /// intact until their leases expire.
+    strict ClearSrpClientHostAndServices() -> ();
+
+    /// Returns a snapshot of the SRP client's current server, host, services,
+    /// and counters.
+    strict GetSrpClientState() -> (struct {
+        state SrpClientState;
     });
 };
 
@@ -251,4 +418,100 @@ type NeighborInfo = table {
 
     /// Nanoseconds since link establishment with this neighbor.
     18: conntime zx.Duration;
+};
+
+/// Lifecycle state of an SRP client host or service entry.
+type SrpClientItemState = strict enum : uint32 {
+    /// Queued locally to be registered with the SRP server.
+    TO_ADD = 0;
+
+    /// Registration update has been sent and is awaiting server confirmation.
+    ADDING = 1;
+
+    /// Queued locally to be re-registered to renew its lease or apply updates.
+    TO_REFRESH = 2;
+
+    /// Lease-renewal or update message has been sent and is awaiting server
+    /// confirmation.
+    REFRESHING = 3;
+
+    /// Queued locally to be unregistered from the SRP server.
+    TO_REMOVE = 4;
+
+    /// Unregistration update has been sent and is awaiting server confirmation.
+    REMOVING = 5;
+
+    /// Confirmed registered with the SRP server.
+    REGISTERED = 6;
+
+    /// Not registered (never configured, cleared locally, or confirmed removed
+    /// by the SRP server).
+    REMOVED = 7;
+};
+
+/// Observed state of a service configured on the SRP client.
+type SrpClientServiceInfo = table {
+    /// Service instance label (e.g. "my-instance"). Required.
+    1: instance_name string:MAX_SRP_NAME_LEN;
+
+    /// Service type labels (e.g. "_myservice._tcp"). Required.
+    2: service_name string:MAX_SRP_NAME_LEN;
+
+    /// Subtype labels configured for the service (empty if none). Required.
+    3: subtypes vector<string:MAX_SRP_SUBTYPE_LEN>:MAX_SRP_SUBTYPES;
+
+    /// Service port number. Required.
+    4: port uint16;
+
+    /// Current registration lifecycle state of the service. Required.
+    5: state SrpClientItemState;
+};
+
+/// Cumulative SRP client response and transaction counters.
+type SrpClientCounters = table {
+    /// Number of SRP update transactions completed with a successful server
+    /// response. Required.
+    1: success uint32;
+
+    /// Number of transactions rejected by the server due to a name or record
+    /// conflict. Required.
+    2: rejected_duplicate uint32;
+
+    /// Number of transactions rejected by the server due to a security, policy,
+    /// or algorithm error. Required.
+    3: rejected_security uint32;
+
+    /// Number of transactions rejected by the server with any other error
+    /// response. Required.
+    4: rejected_other uint32;
+
+    /// Number of retransmission timers that expired before a server response
+    /// arrived. Required.
+    5: timeouts uint32;
+};
+
+/// Snapshot of the SRP client's state.
+type SrpClientState = table {
+    /// Whether the SRP client is currently running. Required.
+    1: running bool;
+
+    /// Whether SRP client auto-start mode is enabled. Required.
+    2: auto_start_enabled bool;
+
+    /// Selected SRP server socket address. Optional; present only when a server
+    /// with a non-unspecified IPv6 address and non-zero port is selected.
+    3: server_address fuchsia.net.Ipv6SocketAddress;
+
+    /// Configured SRP host name label. Optional; omitted when no host is set or
+    /// after the host is cleared or removed.
+    4: host_name string:MAX_SRP_NAME_LEN;
+
+    /// Current registration lifecycle state of the host. Required.
+    5: host_state SrpClientItemState;
+
+    /// Services currently tracked by the SRP client (empty if none). Required.
+    6: services vector<SrpClientServiceInfo>:MAX_SRP_CLIENT_SERVICES;
+
+    /// Cumulative SRP client response and transaction counters. Required.
+    7: counters SrpClientCounters;
 };

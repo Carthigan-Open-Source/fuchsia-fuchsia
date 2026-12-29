@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("lifecycle") {
   testonly = true
@@ -14,30 +14,14 @@ group("lifecycle") {
   ]
 }
 
-fuchsia_package("lifecycle-example-cpp") {
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("lifecycle-example-cpp") {
   testonly = true
-  deps = [ "cpp:manager-component" ]
-  renameable_subpackages = [
-    {
-      name = "lifecycle"
-      package = "cpp"
-    },
-    {
-      package = "//examples/components/routing/cpp/echo_server"
-    },
-  ]
+  bazel_config = "fuchsia_platform"
 }
 
-fuchsia_package("lifecycle-example-rust") {
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("lifecycle-example-rust") {
   testonly = true
-  deps = [ "rust:manager-component" ]
-  renameable_subpackages = [
-    {
-      name = "lifecycle"
-      package = "rust"
-    },
-    {
-      package = "//examples/components/routing/rust/echo_server"
-    },
-  ]
+  bazel_config = "fuchsia_platform"
 }

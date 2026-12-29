@@ -11,13 +11,15 @@ import argparse
 import contextlib
 import io
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 from unittest import mock
 
-from build.resultstore import rsclient
+from build.resultstore import rs_profile, rsclient, rsproxy_wrap
 from build.scripts import python_subprocess, top_build_wrap
 from build.tui import build_tui_wrap
 
@@ -232,8 +234,6 @@ class TopBuildWrapTest(unittest.TestCase):
                     "--headless",
                     "--unsuccessful_actions_report",
                     str(expected_report),
-                    "--write_failed_actions",
-                    str(expected_summary),
                 ],
             )
             + self.rsproxy_cmd
@@ -268,16 +268,290 @@ class TopBuildWrapTest(unittest.TestCase):
         self.assertIn("--print_failed_actions", prefix)
         self.assertIn("--unsuccessful_actions_report", prefix)
         self.assertIn(str(expected_report), prefix)
-        self.assertIn("--write_failed_actions", prefix)
-        self.assertIn(str(expected_summary), prefix)
+        self.assertNotIn("--write_failed_actions", prefix)
         self.assertNotIn("--headless", prefix)
         self.assertEqual(
-            context.tui.artifacts["unsuccessful_actions"], expected_report
+            context.tui.artifacts[top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS],
+            expected_report,
         )
         self.assertEqual(
-            context.tui.artifacts["failure_summary"],
+            context.tui.artifacts[top_build_wrap.ARTIFACT_FAILURE_SUMMARY],
             expected_summary,
         )
+
+    def _create_fake_buildsnapshot(self) -> pathlib.Path:
+        bin_path = (
+            build_tui_wrap._rsclient_bin_dir(self.tmp_path)
+            / rsclient.BUILDSNAPSHOT_BIN
+        )
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        bin_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        return bin_path
+
+    def test_render_failure_summary_disabled_or_dry_run_is_noop(self) -> None:
+        self._create_fake_buildsnapshot()
+        report_path = (
+            self.log_dir / top_build_wrap.UNSUCCESSFUL_ACTIONS_REPORT_RELPATH
+        )
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text('{"invocations":{}}', encoding="utf-8")
+
+        for summarize_failures, dry_run in ((False, False), (True, True)):
+            with self.subTest(
+                summarize_failures=summarize_failures, dry_run=dry_run
+            ):
+                context = self.make_context(
+                    summarize_failures=summarize_failures, dry_run=dry_run
+                )
+                with mock.patch.object(
+                    subprocess, "run", autospec=True
+                ) as mock_run:
+                    self.assertIsNone(context.render_failure_summary())
+                    mock_run.assert_not_called()
+
+    def test_render_failure_summary_missing_snapshot_is_noop(self) -> None:
+        self._create_fake_buildsnapshot()
+        context = self.make_context(summarize_failures=True)
+        with mock.patch.object(subprocess, "run", autospec=True) as mock_run:
+            self.assertIsNone(context.render_failure_summary())
+            mock_run.assert_not_called()
+
+    def test_render_failure_summary_missing_binary_warns(self) -> None:
+        context = self.make_context(summarize_failures=True)
+        assert context.tui is not None
+        report_path = context.tui.artifacts[
+            top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS
+        ]
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("{}", encoding="utf-8")
+
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stderr(stderr),
+            mock.patch.object(subprocess, "run", autospec=True) as mock_run,
+        ):
+            self.assertIsNone(context.render_failure_summary())
+            mock_run.assert_not_called()
+        self.assertIn("buildsnapshot binary not found", stderr.getvalue())
+
+    def test_render_failure_summary_writes_compact_summary(self) -> None:
+        buildsnapshot_bin = self._create_fake_buildsnapshot()
+        context = self.make_context(summarize_failures=True)
+        assert context.tui is not None
+        report_path = context.tui.artifacts[
+            top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS
+        ]
+        summary_path = context.tui.artifacts[
+            top_build_wrap.ARTIFACT_FAILURE_SUMMARY
+        ]
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text('{"invocations":{}}', encoding="utf-8")
+
+        expected_cmd = [
+            str(buildsnapshot_bin),
+            "summary",
+            f"--format={build_tui_wrap.DEFAULT_FAILURE_SUMMARY_FORMAT}",
+            "--color=never",
+            "--strip_ansi",
+            f"--max_bytes={build_tui_wrap.DEFAULT_FAILURE_SUMMARY_MAX_BYTES}",
+            str(report_path),
+        ]
+        rendered = "1 Failed Action(s) Detected\n[FAILED] foo.o\n"
+        with mock.patch.object(
+            subprocess,
+            "run",
+            autospec=True,
+            return_value=subprocess.CompletedProcess(
+                expected_cmd, 0, stdout=rendered, stderr=""
+            ),
+        ) as mock_run:
+            result = context.render_failure_summary()
+
+        self.assertEqual(result, summary_path)
+        self.assertEqual(summary_path.read_text(encoding="utf-8"), rendered)
+        mock_run.assert_called_once_with(
+            expected_cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=top_build_wrap._FAILURE_SUMMARY_TIMEOUT_SECONDS,
+        )
+
+    def test_render_failure_summary_empty_output_skips_writing_file(
+        self,
+    ) -> None:
+        self._create_fake_buildsnapshot()
+        context = self.make_context(summarize_failures=True)
+        assert context.tui is not None
+        report_path = context.tui.artifacts[
+            top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS
+        ]
+        summary_path = context.tui.artifacts[
+            top_build_wrap.ARTIFACT_FAILURE_SUMMARY
+        ]
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text('{"invocations":{}}', encoding="utf-8")
+        # Pre-create a stale summary file to confirm empty output cleans it up.
+        summary_path.write_text("stale", encoding="utf-8")
+
+        with mock.patch.object(
+            subprocess,
+            "run",
+            autospec=True,
+            return_value=subprocess.CompletedProcess(
+                ["buildsnapshot"], 0, stdout="   \n", stderr=""
+            ),
+        ):
+            self.assertIsNone(context.render_failure_summary())
+
+        self.assertFalse(summary_path.exists())
+
+    def test_render_failure_summary_subprocess_errors_degrade_gracefully(
+        self,
+    ) -> None:
+        self._create_fake_buildsnapshot()
+        context = self.make_context(summarize_failures=True)
+        assert context.tui is not None
+        report_path = context.tui.artifacts[
+            top_build_wrap.ARTIFACT_UNSUCCESSFUL_ACTIONS
+        ]
+        summary_path = context.tui.artifacts[
+            top_build_wrap.ARTIFACT_FAILURE_SUMMARY
+        ]
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("{bad json", encoding="utf-8")
+
+        error_cases: list[tuple[Exception, str]] = [
+            (
+                subprocess.CalledProcessError(
+                    1, ["buildsnapshot"], stderr="invalid JSON\n"
+                ),
+                "invalid JSON",
+            ),
+            (
+                subprocess.TimeoutExpired(["buildsnapshot"], 15.0),
+                "Timed out",
+            ),
+            (
+                OSError("Permission denied"),
+                "Permission denied",
+            ),
+        ]
+        for err, expected_msg in error_cases:
+            with self.subTest(err=type(err).__name__):
+                stderr = io.StringIO()
+                with (
+                    contextlib.redirect_stderr(stderr),
+                    mock.patch.object(
+                        subprocess, "run", autospec=True, side_effect=err
+                    ),
+                ):
+                    self.assertIsNone(context.render_failure_summary())
+                self.assertIn(expected_msg, stderr.getvalue())
+                self.assertFalse(summary_path.exists())
+
+    def test_summarize_failures_without_resultstore_omits_machine_credentials(
+        self,
+    ) -> None:
+        context = self.make_context(
+            needs_reproxy_rbe=True,
+            rbe_auth_type="machine",
+            resultstore_auth_type="none",
+            use_machine_credentials=True,
+            enable_resultstore=False,
+            summarize_failures=True,
+        )
+        assert context.rbe is not None
+        assert context.resultstore is not None
+        self.assertIn("--use-machine-credentials", context.rbe.prefix)
+        self.assertIn("--auth-type", context.resultstore.prefix)
+        self.assertIn("none", context.resultstore.prefix)
+        self.assertNotIn(
+            "--use-machine-credentials", context.resultstore.prefix
+        )
+
+    def test_resultstore_enabled_passes_machine_credentials(self) -> None:
+        context = self.make_context(
+            resultstore_auth_type="machine",
+            use_machine_credentials=True,
+            enable_resultstore=True,
+        )
+        assert context.resultstore is not None
+        self.assertIn("--use-machine-credentials", context.resultstore.prefix)
+        self.assertNotIn(
+            rs_profile.ENV_RESULTSTORE_NINJA, context.resultstore.env
+        )
+
+    def test_config_needs_buildminder_and_rsproxy_mode(self) -> None:
+        disabled = top_build_wrap.Config(build_dir=self.build_dir)
+        self.assertFalse(disabled.needs_buildminder)
+        self.assertIs(disabled.rsproxy_mode, rsproxy_wrap.RsproxyMode.DISABLED)
+
+        for tui, summarize_failures in (
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            local = top_build_wrap.Config(
+                build_dir=self.build_dir,
+                tui=tui,
+                summarize_failures=summarize_failures,
+            )
+            self.assertTrue(local.needs_buildminder)
+            self.assertIs(
+                local.rsproxy_mode, rsproxy_wrap.RsproxyMode.LOCAL_JOBSTATUS
+            )
+
+        cloud_only = top_build_wrap.Config(
+            build_dir=self.build_dir, enable_resultstore=True
+        )
+        self.assertFalse(cloud_only.needs_buildminder)
+        self.assertIs(
+            cloud_only.rsproxy_mode, rsproxy_wrap.RsproxyMode.RESULTSTORE
+        )
+
+        cloud_with_bm = top_build_wrap.Config(
+            build_dir=self.build_dir,
+            enable_resultstore=True,
+            summarize_failures=True,
+        )
+        self.assertTrue(cloud_with_bm.needs_buildminder)
+        self.assertIs(
+            cloud_with_bm.rsproxy_mode, rsproxy_wrap.RsproxyMode.RESULTSTORE
+        )
+
+    def test_local_jobstatus_mode_disables_ninja_resultstore_in_env(
+        self,
+    ) -> None:
+        # Even when top_build_wrap.py is run standalone with an ambient
+        # RS_rs_service and no FX_INTERNAL_RESULTSTORE_NINJA, the resultstore
+        # layer must export FX_INTERNAL_RESULTSTORE_NINJA=0 so rsproxy_wrap.py
+        # stays in local JobStatus bridge mode instead of uploading to cloud.
+        ambient_env = {"RS_rs_service": "resultstore.googleapis.com:443"}
+        for tui, summarize_failures in ((False, True), (True, False)):
+            context = self.make_context(
+                environ=ambient_env,
+                enable_resultstore=False,
+                tui=tui,
+                summarize_failures=summarize_failures,
+            )
+            assert context.resultstore is not None
+            self.assertEqual(
+                context.resultstore.env[rs_profile.ENV_RESULTSTORE_NINJA], "0"
+            )
+            exec_env = context.execution_env()
+            self.assertEqual(exec_env[rs_profile.ENV_RESULTSTORE_NINJA], "0")
+            self.assertIs(
+                rsproxy_wrap.resolve_mode(
+                    exec_env
+                    | {
+                        rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock"
+                    }
+                ),
+                rsproxy_wrap.RsproxyMode.LOCAL_JOBSTATUS,
+            )
 
     def test_profile_enabled(self) -> None:
         cache_file = self.build_dir / "hardware_profile.cache.json"
@@ -417,7 +691,7 @@ class TopBuildWrapTest(unittest.TestCase):
 
         self.assertIn(self.reproxy_wrapper, prefix)
         self.assertIn(self.rsproxy_wrapper, prefix)
-        self.assertNotIn("--async_reproxy_termination", prefix)
+        self.assertIn("--async_reproxy_termination", prefix)
 
         self.assertIn(str(context.rbe.artifacts["metrics"]), prefix)
         self.assertIn(str(context.rbe.artifacts["rrpl"]), prefix)

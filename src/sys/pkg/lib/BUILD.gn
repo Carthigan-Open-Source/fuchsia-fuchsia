@@ -2,39 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("lib") {
-  testonly = true
-  deps = [
-    "async-generator",
-    "blobfs",
-    "bounded-node",
-    "channel-config",
-    "context-authenticator",
-    "eager-package-config",
-    "epoch",
-    "event-queue",
-    "far:lib",
-    "fidl-fuchsia-update-ext",
-    "fidl-fuchsia-update-installer-ext",
-    "forced-fdr",
-    "fuchsia-hash",
-    "fuchsia-merkle",
-    "fuchsia-pkg",
-    "fuchsia-pkg-testing",
-    "fuchsia-repo",
-    "isolated-ota",
-    "isolated-swd",
-    "omaha-client",
-    "omaha-client-fuchsia",
-    "package-directory",
-    "package-tool",
-    "repo",
-    "system-image",
-    "update-package",
-    "work-queue",
-  ]
-}
-
 # TODO(https://fxbug.dev/314036868): Migrate these tests to be hermetic. Delete
 # this when all unused dependencies are removed.
 #

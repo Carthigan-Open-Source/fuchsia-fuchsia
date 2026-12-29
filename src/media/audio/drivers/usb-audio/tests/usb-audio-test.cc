@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.hardware.midi/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fuchsia/hardware/usb/composite/cpp/banjo.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/default.h>
@@ -21,9 +20,12 @@
 #include <array>
 #include <condition_variable>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -142,8 +144,7 @@ fidl::WireSyncClient<audio_fidl::StreamConfig> GetStreamClient(
 }
 
 class FakeDevice
-    : public ddk::UsbProtocol<FakeDevice>,
-      public ddk::UsbCompositeProtocol<FakeDevice>,
+    : public ddk::UsbCompositeProtocol<FakeDevice>,
       public fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb::Usb, TestFakeEndpoint> {
  public:
   FakeDevice()
@@ -152,86 +153,92 @@ class FakeDevice
   virtual ~FakeDevice() = default;
 
   compat::DeviceServer::BanjoConfig GetBanjoConfig() {
-    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
-    config.callbacks[ZX_PROTOCOL_USB] = usb_banjo_server_.callback();
+    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB_COMPOSITE};
     config.callbacks[ZX_PROTOCOL_USB_COMPOSITE] = usb_composite_banjo_server_.callback();
     return config;
   }
 
-  // USB protocol implementation.
-  zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                            int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
-    return ZX_OK;
+  void GetDeviceDescriptor(
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetDeviceDescriptor>::Sync&
+          completer) override {
+    fuchsia_hardware_usb_descriptor::UsbDeviceDescriptor desc;
+    bool close_channel = false;
+    {
+      std::lock_guard<std::mutex> _(state_lock_);
+      close_channel = close_on_get_device_descriptor_;
+      desc = device_descriptor_;
+    }
+    if (close_channel) {
+      completer.Close(ZX_ERR_PEER_CLOSED);
+      return;
+    }
+    completer.Reply(desc);
   }
-  zx_status_t UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                           int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
-                           size_t* out_read_actual) {
-    struct {
-      uint8_t request_type;
-      uint8_t request;
-      uint16_t value;
-      uint16_t index;
-      uint8_t data0;
-      std::optional<uint8_t> data1;
-    } canned_replies[] = {
-        // clang-format off
-        {.request_type=0xA1, .request=0x82, .value=0x201, .index=0x900, .data0=0x00, .data1=0xdb},
-        {.request_type=0xA1, .request=0x83, .value=0x201, .index=0x900, .data0=0x00, .data1=0x00},
-        {.request_type=0xA1, .request=0x84, .value=0x201, .index=0x900, .data0=0x00, .data1=0x01},
-        {.request_type=0xA1, .request=0x82, .value=0x202, .index=0x900, .data0=0x00, .data1=0xdb},
-        {.request_type=0xA1, .request=0x83, .value=0x202, .index=0x900, .data0=0x00, .data1=0x00},
-        {.request_type=0xA1, .request=0x84, .value=0x202, .index=0x900, .data0=0x00, .data1=0x01},
-        {.request_type=0xA1, .request=0x81, .value=0x201, .index=0x900, .data0=0x00, .data1=0xf6},
-        {.request_type=0xA1, .request=0x81, .value=0x100, .index=0x900, .data0=0x00, .data1=std::nullopt},
-        {.request_type=0xA1, .request=0x82, .value=0x200, .index=0xA00, .data0=0x00, .data1=0xf4},
-        {.request_type=0xA1, .request=0x83, .value=0x200, .index=0xA00, .data0=0x00, .data1=0x17},
-        {.request_type=0xA1, .request=0x84, .value=0x200, .index=0xA00, .data0=0x00, .data1=0x01},
-        {.request_type=0xA1, .request=0x81, .value=0x200, .index=0xA00, .data0=0x00, .data1=0x08},
-        {.request_type=0xA1, .request=0x81, .value=0x100, .index=0xA00, .data0=0x00, .data1=std::nullopt},
-        {.request_type=0xA1, .request=0x81, .value=0x700, .index=0xA00, .data0=0x01, .data1=std::nullopt},
-        {.request_type=0xA1, .request=0x82, .value=0x200, .index=0xD00, .data0=0x00, .data1=0xe9},
-        {.request_type=0xA1, .request=0x83, .value=0x200, .index=0xD00, .data0=0x00, .data1=0x08},
-        {.request_type=0xA1, .request=0x84, .value=0x200, .index=0xD00, .data0=0x00, .data1=0x01},
-        {.request_type=0xA1, .request=0x81, .value=0x200, .index=0xD00, .data0=0x00, .data1=0xf9},
-        {.request_type=0xA1, .request=0x81, .value=0x100, .index=0xD00, .data0=0x01, .data1=std::nullopt},
-        // clang-format on
-    };
-    for (auto& canned_reply : canned_replies) {
-      if (request_type == canned_reply.request_type && request == canned_reply.request &&
-          value == canned_reply.value && index == canned_reply.index) {
-        uint8_t* p = out_read_buffer;
-        *p++ = canned_reply.data0;
-        if (canned_reply.data1.has_value()) {
-          *p++ = canned_reply.data1.value();
-          *out_read_actual = 2;
+
+  void GetDescriptors(
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetDescriptors>::Sync& completer)
+      override {
+    zx_status_t status = ZX_OK;
+    std::vector<uint8_t> out;
+    {
+      std::lock_guard<std::mutex> _(state_lock_);
+      status = get_descriptors_status_;
+      if (status == ZX_OK) {
+        if (custom_descriptors_.has_value()) {
+          out = *custom_descriptors_;
         } else {
-          *out_read_actual = 1;
+          std::span<const uint8_t> base = descriptors();
+          out.assign(base.begin(), base.end());
         }
-        return ZX_OK;
+        out.insert(out.end(), claimed_descriptors_.begin(), claimed_descriptors_.end());
       }
     }
-    return ZX_ERR_INTERNAL;
+    if (status != ZX_OK) {
+      completer.Reply(fit::as_error(status));
+      return;
+    }
+    completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetDescriptorsResponse{{
+        .descriptors = std::move(out),
+    }}));
   }
 
-  virtual void UsbRequestQueue(usb_request_t* usb_request,
-                               const usb_request_complete_callback_t* complete_cb) {
-    ADD_FAILURE("Banjo UsbRequestQueue must not be called");
+  void GetStringDescriptor(
+      fidl::Request<fuchsia_hardware_usb::Usb::GetStringDescriptor>& request,
+      fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::GetStringDescriptor>::Sync&
+          completer) override {
+    std::optional<std::string> found;
+    {
+      std::lock_guard<std::mutex> _(state_lock_);
+      if (auto it = string_descriptors_.find(request.desc_id()); it != string_descriptors_.end()) {
+        found = it->second;
+      }
+    }
+    if (!found.has_value()) {
+      completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+      return;
+    }
+    const uint16_t actual_lang = request.lang_id() == 0 ? 0x0409 : request.lang_id();
+    completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetStringDescriptorResponse{{
+        .descriptor = std::move(*found),
+        .actual_lang_id = actual_lang,
+    }}));
   }
 
-  usb_speed_t UsbGetSpeed() { return USB_SPEED_FULL; }
-
-  zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) {
-    std::lock_guard<std::mutex> _(state_lock_);
-    set_interface_calls_.emplace_back(interface_number, alt_setting);
-    return set_interface_status_;
+  void SetInterface(fidl::Request<fuchsia_hardware_usb::Usb::SetInterface>& request,
+                    fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::SetInterface>::Sync&
+                        completer) override {
+    zx_status_t status = ZX_OK;
+    {
+      std::lock_guard<std::mutex> _(state_lock_);
+      set_interface_calls_.emplace_back(request.interface_number(), request.alt_setting());
+      status = set_interface_status_;
+    }
+    if (status == ZX_OK) {
+      completer.Reply(fit::ok());
+    } else {
+      completer.Reply(fit::as_error(status));
+    }
   }
-  uint8_t UsbGetConfiguration() { return 0; }
-  zx_status_t UsbSetConfiguration(uint8_t configuration) { return ZX_ERR_NOT_SUPPORTED; }
-  zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
-                                const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t UsbResetEndpoint(uint8_t ep_address) { return ZX_ERR_NOT_SUPPORTED; }
 
   void ResetEndpoint(
       fidl::Request<fuchsia_hardware_usb::Usb::ResetEndpoint>& request,
@@ -254,10 +261,72 @@ class FakeDevice
       fidl::Request<fuchsia_hardware_usb::Usb::ControlTransfer>& request,
       fidl::internal::NaturalCompleter<fuchsia_hardware_usb::Usb::ControlTransfer>::Sync& completer)
       override {
+    const fuchsia_hardware_usb_descriptor::UsbSetup& setup = request.setup();
+    if (usb_request_is_in(setup.bm_request_type())) {
+      if (!request.write_data().empty()) {
+        completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+        return;
+      }
+      struct {
+        uint8_t request_type;
+        uint8_t request;
+        uint16_t value;
+        uint16_t index;
+        uint8_t data0;
+        std::optional<uint8_t> data1;
+      } canned_replies[] = {
+          // clang-format off
+          {.request_type=0xA1, .request=0x82, .value=0x201, .index=0x900, .data0=0x00, .data1=0xdb},
+          {.request_type=0xA1, .request=0x83, .value=0x201, .index=0x900, .data0=0x00, .data1=0x00},
+          {.request_type=0xA1, .request=0x84, .value=0x201, .index=0x900, .data0=0x00, .data1=0x01},
+          {.request_type=0xA1, .request=0x82, .value=0x202, .index=0x900, .data0=0x00, .data1=0xdb},
+          {.request_type=0xA1, .request=0x83, .value=0x202, .index=0x900, .data0=0x00, .data1=0x00},
+          {.request_type=0xA1, .request=0x84, .value=0x202, .index=0x900, .data0=0x00, .data1=0x01},
+          {.request_type=0xA1, .request=0x81, .value=0x201, .index=0x900, .data0=0x00, .data1=0xf6},
+          {.request_type=0xA1, .request=0x81, .value=0x100, .index=0x900, .data0=0x00, .data1=std::nullopt},
+          {.request_type=0xA1, .request=0x82, .value=0x200, .index=0xA00, .data0=0x00, .data1=0xf4},
+          {.request_type=0xA1, .request=0x83, .value=0x200, .index=0xA00, .data0=0x00, .data1=0x17},
+          {.request_type=0xA1, .request=0x84, .value=0x200, .index=0xA00, .data0=0x00, .data1=0x01},
+          {.request_type=0xA1, .request=0x81, .value=0x200, .index=0xA00, .data0=0x00, .data1=0x08},
+          {.request_type=0xA1, .request=0x81, .value=0x100, .index=0xA00, .data0=0x00, .data1=std::nullopt},
+          {.request_type=0xA1, .request=0x81, .value=0x700, .index=0xA00, .data0=0x01, .data1=std::nullopt},
+          {.request_type=0xA1, .request=0x82, .value=0x200, .index=0xD00, .data0=0x00, .data1=0xe9},
+          {.request_type=0xA1, .request=0x83, .value=0x200, .index=0xD00, .data0=0x00, .data1=0x08},
+          {.request_type=0xA1, .request=0x84, .value=0x200, .index=0xD00, .data0=0x00, .data1=0x01},
+          {.request_type=0xA1, .request=0x81, .value=0x200, .index=0xD00, .data0=0x00, .data1=0xf9},
+          {.request_type=0xA1, .request=0x81, .value=0x100, .index=0xD00, .data0=0x01, .data1=std::nullopt},
+          // clang-format on
+      };
+      for (const auto& canned_reply : canned_replies) {
+        if (setup.bm_request_type() == canned_reply.request_type &&
+            setup.b_request() == canned_reply.request && setup.w_value() == canned_reply.value &&
+            setup.w_index() == canned_reply.index) {
+          std::vector<uint8_t> read_data{canned_reply.data0};
+          if (canned_reply.data1.has_value()) {
+            read_data.push_back(*canned_reply.data1);
+          }
+          if (setup.w_length() < read_data.size()) {
+            completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+            return;
+          }
+          completer.Reply(fit::ok(fuchsia_hardware_usb::UsbControlTransferResponse{
+              {.read_data = std::move(read_data)}}));
+          return;
+        }
+      }
+      completer.Reply(fit::as_error(ZX_ERR_INTERNAL));
+      return;
+    }
+
+    if (request.write_data().size() != setup.w_length()) {
+      completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
+      return;
+    }
+
     zx_status_t status = ZX_OK;
     {
       std::lock_guard<std::mutex> _(state_lock_);
-      control_transfer_calls_.push_back(request.setup());
+      control_transfer_calls_.push_back(setup);
       status = control_transfer_status_;
     }
     if (status == ZX_OK) {
@@ -297,66 +366,102 @@ class FakeDevice
     return control_transfer_calls_;
   }
 
-  zx_status_t UsbResetDevice() { return ZX_ERR_NOT_SUPPORTED; }
-  size_t UsbGetMaxTransferSize(uint8_t ep_address) { return 0; }
-  uint32_t UsbGetDeviceId() { return 0; }
-  void UsbGetDeviceDescriptor(usb_device_descriptor_t* out_desc) {
-    constexpr uint8_t descriptor[] = {
-        0x12, 0x01, 0x00, 0x02, 0xe0, 0x01, 0x01, 0x40, 0x87,
-        0x80, 0xaa, 0x0a, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01,
-    };
-    memcpy(out_desc, descriptor, sizeof(descriptor));
-  }
-  zx_status_t UsbGetConfigurationDescriptorLength(uint8_t configuration, size_t* out_length) {
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  zx_status_t UsbGetConfigurationDescriptor(uint8_t configuration, uint8_t* out_desc_buffer,
-                                            size_t desc_size, size_t* out_desc_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
+  void SetGetDescriptorsStatus(zx_status_t status) {
+    std::lock_guard<std::mutex> _(state_lock_);
+    get_descriptors_status_ = status;
   }
 
-  size_t UsbGetDescriptorsLength() { return sizeof(usb_descriptor_); }
-  virtual void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size,
-                                 size_t* out_descs_actual) {
-    memcpy(out_descs_buffer, usb_descriptor_, sizeof(usb_descriptor_));
-    *out_descs_actual = sizeof(usb_descriptor_);
-  }
-  zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
-                                     uint8_t* out_string_buffer, size_t string_size,
-                                     size_t* out_string_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
+  void SetCloseOnGetDeviceDescriptor(bool close) {
+    std::lock_guard<std::mutex> _(state_lock_);
+    close_on_get_device_descriptor_ = close;
   }
 
-  zx_status_t UsbCancelAll(uint8_t ep_address) {
-    ADD_FAILURE("Banjo UsbCancelAll must not be called");
-    return ZX_ERR_NOT_SUPPORTED;
+  void SetDeviceDescriptor(fuchsia_hardware_usb_descriptor::UsbDeviceDescriptor desc) {
+    std::lock_guard<std::mutex> _(state_lock_);
+    device_descriptor_ = std::move(desc);
   }
-  uint64_t UsbGetCurrentFrame() { return 0; }
-  size_t UsbGetRequestSize() {
-    ADD_FAILURE("Banjo UsbGetRequestSize must not be called");
-    return 0;
+
+  void SetStringDescriptor(uint8_t desc_id, std::string value) {
+    std::lock_guard<std::mutex> _(state_lock_);
+    string_descriptors_[desc_id] = std::move(value);
   }
+
+  void SetCustomDescriptors(std::vector<uint8_t> descriptors) {
+    std::lock_guard<std::mutex> _(state_lock_);
+    custom_descriptors_ = std::move(descriptors);
+  }
+
+  void SetAdditionalDescriptors(std::vector<uint8_t> descriptors) {
+    std::lock_guard<std::mutex> _(state_lock_);
+    additional_descriptors_ = std::move(descriptors);
+  }
+
+  size_t claimed_interface_count() {
+    std::lock_guard<std::mutex> _(state_lock_);
+    return claimed_interface_count_;
+  }
+
+  static std::span<const uint8_t> DefaultAudioDescriptors() { return usb_descriptor_; }
 
   // USB composite protocol implementation.
-  size_t UsbCompositeGetAdditionalDescriptorLength() { return 0; }
+  size_t UsbCompositeGetAdditionalDescriptorLength() {
+    std::lock_guard<std::mutex> _(state_lock_);
+    return additional_descriptors_.size();
+  }
   zx_status_t UsbCompositeGetAdditionalDescriptorList(uint8_t* out_desc_list, size_t desc_count,
                                                       size_t* out_desc_actual) {
-    *out_desc_actual = 0;
+    std::lock_guard<std::mutex> _(state_lock_);
+    if (desc_count < additional_descriptors_.size()) {
+      return ZX_ERR_BUFFER_TOO_SMALL;
+    }
+    if (!additional_descriptors_.empty()) {
+      memcpy(out_desc_list, additional_descriptors_.data(), additional_descriptors_.size());
+    }
+    *out_desc_actual = additional_descriptors_.size();
     return ZX_OK;
   }
   zx_status_t UsbCompositeClaimInterface(const usb_interface_descriptor_t* desc, uint32_t length) {
-    return ZX_ERR_NOT_SUPPORTED;
+    std::lock_guard<std::mutex> _(state_lock_);
+    claimed_interface_count_++;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(desc);
+    claimed_descriptors_.insert(claimed_descriptors_.end(), bytes, bytes + length);
+    return ZX_OK;
   }
+
+ protected:
+  virtual std::span<const uint8_t> descriptors() const { return usb_descriptor_; }
 
  private:
   std::mutex state_lock_;
+  fuchsia_hardware_usb_descriptor::UsbDeviceDescriptor device_descriptor_{{
+      .b_length = 0x12,
+      .b_descriptor_type = 0x01,
+      .bcd_usb = 0x0200,
+      .b_device_class = 0xe0,
+      .b_device_sub_class = 0x01,
+      .b_device_protocol = 0x01,
+      .b_max_packet_size0 = 0x40,
+      .id_vendor = 0x8087,
+      .id_product = 0x0aaa,
+      .bcd_device = 0x0002,
+      .i_manufacturer = 0x00,
+      .i_product = 0x00,
+      .i_serial_number = 0x00,
+      .b_num_configurations = 0x01,
+  }};
+  bool close_on_get_device_descriptor_ = false;
+  zx_status_t get_descriptors_status_ = ZX_OK;
+  std::optional<std::vector<uint8_t>> custom_descriptors_;
+  std::vector<uint8_t> additional_descriptors_;
+  std::vector<uint8_t> claimed_descriptors_;
+  size_t claimed_interface_count_ = 0;
+  std::map<uint8_t, std::string> string_descriptors_;
   zx_status_t set_interface_status_ = ZX_OK;
   std::vector<std::pair<uint8_t, uint8_t>> set_interface_calls_;
   zx_status_t reset_endpoint_status_ = ZX_OK;
   std::vector<uint8_t> reset_endpoint_calls_;
   zx_status_t control_transfer_status_ = ZX_OK;
   std::vector<fuchsia_hardware_usb_descriptor::UsbSetup> control_transfer_calls_;
-  compat::BanjoServer usb_banjo_server_{ZX_PROTOCOL_USB, this, &usb_protocol_ops_};
   compat::BanjoServer usb_composite_banjo_server_{ZX_PROTOCOL_USB_COMPOSITE, this,
                                                   &usb_composite_protocol_ops_};
 
@@ -554,6 +659,23 @@ TEST_F(UsbAudioTest, SetAndGetGain) {
   ASSERT_OK(gain_state.status());
 
   ASSERT_EQ(kTestGain, gain_state.value().gain_state.gain_db());
+
+  // The output path's feature unit (ID 9 on interface 0) only has per-channel volume, so the
+  // new gain must reach the device as one class SET_CUR per channel, for channels 1 and 2.
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment<FakeDevice>& env) {
+    const std::vector<fuchsia_hardware_usb_descriptor::UsbSetup> calls =
+        env.fake_dev.control_transfer_calls();
+    ASSERT_GE(calls.size(), 2u);
+    for (size_t i = 0; i < 2; ++i) {
+      const fuchsia_hardware_usb_descriptor::UsbSetup& setup = calls[calls.size() - 2 + i];
+      EXPECT_EQ(setup.bm_request_type(), kClassInterfaceOut);
+      EXPECT_EQ(setup.b_request(),
+                fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::AudioRequest::kSetCur));
+      EXPECT_EQ(setup.w_value(), 0x0201 + i);
+      EXPECT_EQ(setup.w_index(), 0x0900);
+      EXPECT_EQ(setup.w_length(), 2u);
+    }
+  });
 }
 
 TEST_F(UsbAudioTest, Enumerate) {
@@ -596,11 +718,9 @@ TEST_F(UsbAudioTest, Enumerate) {
 class FakeDeviceContinuousFrameRatesRange : public FakeDevice {
  public:
   FakeDeviceContinuousFrameRatesRange() = default;
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size,
-                         size_t* out_descs_actual) override {
-    memcpy(out_descs_buffer, usb_descriptor2_, sizeof(usb_descriptor2_));
-    *out_descs_actual = sizeof(usb_descriptor2_);
-  }
+
+ protected:
+  std::span<const uint8_t> descriptors() const override { return usb_descriptor2_; }
 
  private:
   static constexpr uint8_t usb_descriptor2_[] = {
@@ -677,11 +797,9 @@ TEST_F(UsbAudioContinuousFrameRatesTest,
 class FakeDeviceBadContinuousFrameRatesRange : public FakeDevice {
  public:
   FakeDeviceBadContinuousFrameRatesRange() = default;
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size,
-                         size_t* out_descs_actual) override {
-    memcpy(out_descs_buffer, usb_descriptor2_, sizeof(usb_descriptor2_));
-    *out_descs_actual = sizeof(usb_descriptor2_);
-  }
+
+ protected:
+  std::span<const uint8_t> descriptors() const override { return usb_descriptor2_; }
 
  private:
   static inline constexpr uint8_t usb_descriptor2_[] = {
@@ -743,11 +861,9 @@ class FakeMidiDevice : public FakeDevice {
   static constexpr uint8_t kInEpAddr = 0x83;
 
   FakeMidiDevice() = default;
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size,
-                         size_t* out_descs_actual) override {
-    memcpy(out_descs_buffer, usb_descriptor_midi_, sizeof(usb_descriptor_midi_));
-    *out_descs_actual = sizeof(usb_descriptor_midi_);
-  }
+
+ protected:
+  std::span<const uint8_t> descriptors() const override { return usb_descriptor_midi_; }
 
  private:
   static constexpr uint8_t usb_descriptor_midi_[] = {
@@ -796,11 +912,9 @@ class FakeFullMidiDevice : public FakeDevice {
   static constexpr uint16_t kMaxPacketSize = 64;
 
   FakeFullMidiDevice() = default;
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size,
-                         size_t* out_descs_actual) override {
-    memcpy(out_descs_buffer, usb_descriptor_midi_, sizeof(usb_descriptor_midi_));
-    *out_descs_actual = sizeof(usb_descriptor_midi_);
-  }
+
+ protected:
+  std::span<const uint8_t> descriptors() const override { return usb_descriptor_midi_; }
 
  private:
   static constexpr uint8_t usb_descriptor_midi_[] = {
@@ -2244,11 +2358,9 @@ class FakeMidiAltSettingDevice : public FakeDevice {
   static constexpr uint8_t kInEpAddr = 0x83;
 
   FakeMidiAltSettingDevice() = default;
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size,
-                         size_t* out_descs_actual) override {
-    memcpy(out_descs_buffer, usb_descriptor_midi_, sizeof(usb_descriptor_midi_));
-    *out_descs_actual = sizeof(usb_descriptor_midi_);
-  }
+
+ protected:
+  std::span<const uint8_t> descriptors() const override { return usb_descriptor_midi_; }
 
  private:
   static constexpr uint8_t usb_descriptor_midi_[] = {
@@ -2693,6 +2805,191 @@ TEST_F(UsbAudioTest, LargeTransferSizeOob) {
     zx::nanosleep(zx::deadline_after(zx::msec(10)));
   }
   th.join();
+}
+
+// A Start() that fails while activating the format must restore the idle alt setting without
+// resetting the isochronous endpoint and close the ring buffer channel so later attempts work.
+TEST_F(UsbAudioTest, RingBufferStartActivateFormatFailureClosesChannel) {
+  ASSERT_OK(driver_test_.StartDriver());
+  zx::result client =
+      driver_test_.ConnectThroughDevfs<audio_fidl::StreamConfigConnector>("usb-audio-output-001");
+  ASSERT_OK(client.status_value());
+  auto stream_client = GetStreamClient(std::move(client.value()));
+  ASSERT_TRUE(stream_client.is_valid());
+
+  fidl::Arena allocator;
+  audio_fidl::wire::Format format(allocator);
+  format.set_pcm_format(allocator, GetDefaultPcmFormat());
+
+  {
+    auto [local, remote] = fidl::Endpoints<audio_fidl::RingBuffer>::Create();
+    ASSERT_OK(stream_client->CreateRingBuffer(format, std::move(remote)).status());
+    ASSERT_OK(fidl::WireCall(local)->GetVmo(kTestFrameRate, 0).status());
+
+    // Fail the sampling frequency SET_CUR control transfer after SetInterface selects alt 1.
+    driver_test_.RunInEnvironmentTypeContext([](TestEnvironment<FakeDevice>& env) {
+      env.fake_dev.SetControlTransferStatus(ZX_ERR_IO_REFUSED);
+    });
+    auto start = fidl::WireCall(local)->Start();
+    ASSERT_EQ(ZX_ERR_PEER_CLOSED, start.status());
+  }
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment<FakeDevice>& env) {
+    EXPECT_EQ(env.fake_dev.set_interface_calls(),
+              (std::vector<std::pair<uint8_t, uint8_t>>{{1, 1}, {1, 0}}));
+    EXPECT_TRUE(env.fake_dev.reset_endpoint_calls().empty());
+    env.fake_dev.SetControlTransferStatus(ZX_OK);
+  });
+
+  auto [local, remote] = fidl::Endpoints<audio_fidl::RingBuffer>::Create();
+  ASSERT_OK(stream_client->CreateRingBuffer(format, std::move(remote)).status());
+  auto vmo = fidl::WireCall(local)->GetVmo(kTestFrameRate, 0);
+  ASSERT_OK(vmo.status());
+  EXPECT_TRUE(vmo->is_ok());
+}
+
+// A Start() that fails after the stream entered the starting state must put the interface back on
+// its idle alt setting and leave the stream stopped, so a new ring buffer can be set up.
+TEST_F(UsbAudioTest, RingBufferStartFailureLeavesStreamStopped) {
+  ASSERT_OK(driver_test_.StartDriver());
+  zx::result client =
+      driver_test_.ConnectThroughDevfs<audio_fidl::StreamConfigConnector>("usb-audio-output-001");
+  ASSERT_OK(client.status_value());
+  auto stream_client = GetStreamClient(std::move(client.value()));
+  ASSERT_TRUE(stream_client.is_valid());
+
+  fidl::Arena allocator;
+  audio_fidl::wire::Format format(allocator);
+  format.set_pcm_format(allocator, GetDefaultPcmFormat());
+
+  {
+    auto [local, remote] = fidl::Endpoints<audio_fidl::RingBuffer>::Create();
+    ASSERT_OK(stream_client->CreateRingBuffer(format, std::move(remote)).status());
+    ASSERT_OK(fidl::WireCall(local)->GetVmo(kTestFrameRate, 0).status());
+
+    // Registering no VMOs makes AddRequests() return 0, so StartRequests() fails.
+    driver_test_.RunInEnvironmentTypeContext([](TestEnvironment<FakeDevice>& env) {
+      env.fake_dev.ExpectConnectToEndpoint(1);
+      env.fake_dev.fake_endpoint(1).SetMaxRegisterVmos(0);
+    });
+    auto start = fidl::WireCall(local)->Start();
+    ASSERT_EQ(ZX_ERR_PEER_CLOSED, start.status());
+  }
+
+  // Interface 1 went to its streaming alt setting 1 and then back to its idle alt setting 0.
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment<FakeDevice>& env) {
+    EXPECT_EQ(env.fake_dev.set_interface_calls(),
+              (std::vector<std::pair<uint8_t, uint8_t>>{{1, 1}, {1, 0}}));
+  });
+
+  // A stream left in the starting state would reject the new ring buffer and close both channels.
+  auto [local, remote] = fidl::Endpoints<audio_fidl::RingBuffer>::Create();
+  ASSERT_OK(stream_client->CreateRingBuffer(format, std::move(remote)).status());
+  auto vmo = fidl::WireCall(local)->GetVmo(kTestFrameRate, 0);
+  ASSERT_OK(vmo.status());
+  EXPECT_TRUE(vmo->is_ok());
+}
+
+TEST_F(UsbAudioTest, StartFailsWhenGetDescriptorsReturnsError) {
+  driver_test_.RunInEnvironmentTypeContext(
+      [](TestEnvironment<FakeDevice>& env) { env.fake_dev.SetGetDescriptorsStatus(ZX_ERR_IO); });
+  EXPECT_STATUS(driver_test_.StartDriver().status_value(), ZX_ERR_IO);
+}
+
+TEST_F(UsbAudioTest, StartFailsWhenGetDeviceDescriptorChannelCloses) {
+  driver_test_.RunInEnvironmentTypeContext(
+      [](TestEnvironment<FakeDevice>& env) { env.fake_dev.SetCloseOnGetDeviceDescriptor(true); });
+  EXPECT_STATUS(driver_test_.StartDriver().status_value(), ZX_ERR_PEER_CLOSED);
+}
+
+TEST_F(UsbAudioTest, StartFetchesStringDescriptorsAndClaimsAdditionalAudioInterfaces) {
+  // Split the default audio descriptors at the first streaming interface (offset 109:
+  // 9-byte control interface + 100 bytes of AC class-specific descriptors) and append a
+  // trailing vendor-specific interface to verify ClaimAudioInterfaces stops at non-audio
+  // interfaces.
+  constexpr size_t kControlInterfaceLen = 109;
+  const std::span<const uint8_t> full = FakeDevice::DefaultAudioDescriptors();
+  ASSERT_GT(full.size(), kControlInterfaceLen);
+  std::vector<uint8_t> control_only(full.begin(), full.begin() + kControlInterfaceLen);
+  std::vector<uint8_t> additional(full.begin() + kControlInterfaceLen, full.end());
+  const usb_interface_info_descriptor_t trailing_vendor_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type =
+          fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::DescriptorType::kInterface),
+      .b_interface_number = 3,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 0,
+      .b_interface_class = fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::UsbClass::kVendor),
+      .b_interface_sub_class = 0,
+      .b_interface_protocol = 0,
+      .i_interface = 0,
+  };
+  const auto* vendor_bytes = reinterpret_cast<const uint8_t*>(&trailing_vendor_ifc);
+  additional.insert(additional.end(), vendor_bytes, vendor_bytes + sizeof(trailing_vendor_ifc));
+
+  // An audio streaming interface after the vendor interface must stay unclaimed, which only
+  // holds if ClaimAudioInterfaces stops at the vendor interface instead of skipping it.
+  const usb_interface_info_descriptor_t audio_after_vendor_ifc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type =
+          fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::DescriptorType::kInterface),
+      .b_interface_number = 4,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 0,
+      .b_interface_class = fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::UsbClass::kAudio),
+      .b_interface_sub_class =
+          fidl::ToUnderlying(fuchsia_hardware_usb_descriptor::AudioSubclass::kStreaming),
+      .b_interface_protocol = 0,
+      .i_interface = 0,
+  };
+  const auto* audio_bytes = reinterpret_cast<const uint8_t*>(&audio_after_vendor_ifc);
+  additional.insert(additional.end(), audio_bytes, audio_bytes + sizeof(audio_after_vendor_ifc));
+
+  driver_test_.RunInEnvironmentTypeContext([&](TestEnvironment<FakeDevice>& env) {
+    env.fake_dev.SetDeviceDescriptor(fuchsia_hardware_usb_descriptor::UsbDeviceDescriptor{{
+        .b_length = 0x12,
+        .b_descriptor_type = 0x01,
+        .bcd_usb = 0x0200,
+        .b_device_class = 0xe0,
+        .b_device_sub_class = 0x01,
+        .b_device_protocol = 0x01,
+        .b_max_packet_size0 = 0x40,
+        .id_vendor = 0x8087,
+        .id_product = 0x0aaa,
+        .bcd_device = 0x0002,
+        .i_manufacturer = 1,
+        .i_product = 2,
+        .i_serial_number = 3,
+        .b_num_configurations = 0x01,
+    }});
+    env.fake_dev.SetStringDescriptor(1, "TestMfr");
+    env.fake_dev.SetStringDescriptor(2, "TestProd");
+    env.fake_dev.SetStringDescriptor(3, "SN12345");
+    env.fake_dev.SetCustomDescriptors(std::move(control_only));
+    env.fake_dev.SetAdditionalDescriptors(std::move(additional));
+  });
+
+  ASSERT_OK(driver_test_.StartDriver());
+
+  driver_test_.RunInEnvironmentTypeContext([](TestEnvironment<FakeDevice>& env) {
+    EXPECT_EQ(env.fake_dev.claimed_interface_count(), 2u);
+  });
+  driver_test_.RunInDriverContext([](UsbAudioDevice& driver) {
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(driver.mfr_name().data()),
+                          driver.mfr_name().size()),
+              "TestMfr");
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(driver.prod_name().data()),
+                          driver.prod_name().size()),
+              "TestProd");
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(driver.serial_num().data()),
+                          driver.serial_num().size()),
+              "SN12345");
+  });
+  driver_test_.RunInNodeContext([](fdf_testing::TestNode& node) {
+    EXPECT_EQ(node.children().size(), 2u);
+    EXPECT_TRUE(node.children().contains("usb-audio-output-001"));
+    EXPECT_TRUE(node.children().contains("usb-audio-input-007"));
+  });
 }
 
 }  // namespace audio::usb

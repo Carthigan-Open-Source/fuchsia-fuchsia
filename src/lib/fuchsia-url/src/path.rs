@@ -30,16 +30,16 @@ impl std::fmt::Display for Path {
     }
 }
 
-impl AsRef<str> for Path {
-    fn as_ref(&self) -> &str {
+impl Path {
+    /// The path as a string slice.
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl std::ops::Deref for Path {
-    type Target = str;
-    fn deref(&self) -> &Self::Target {
-        self.0.as_str()
+impl AsRef<str> for Path {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 

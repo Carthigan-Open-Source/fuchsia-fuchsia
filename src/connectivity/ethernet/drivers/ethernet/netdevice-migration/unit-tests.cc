@@ -525,10 +525,10 @@ TEST_P(RecvFailedPreconditionTest, RemovesDriver) {
       },
   };
   ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
-  uint8_t bytes[input.buf_len];
+  std::vector<uint8_t> bytes(input.buf_len);
   AssertDriverIsRunning();
   // CompleteRx will not be called so do not set a handler.
-  EthernetIfcClient().Recv(bytes, input.buf_len, 0);
+  EthernetIfcClient().Recv(bytes.data(), input.buf_len, 0);
   WaitUntilDriverIsNotRunning();
 }
 
@@ -635,7 +635,7 @@ TEST_P(FillTxQueueTest, Succeeds) {
 
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
   for (uint32_t call = 0; call < input.tx_queue_calls; ++call) {
-    netdev::wire::TxBuffer buffers[input.buffer_count];
+    std::vector<netdev::wire::TxBuffer> buffers(input.buffer_count);
     netdev::wire::BufferRegion region = {.vmo = kVmoId, .length = ETH_MTU_SIZE};
     for (uint32_t buf_id = 0; buf_id < input.buffer_count; ++buf_id) {
       netdev::wire::TxBuffer buf = {
@@ -670,7 +670,7 @@ TEST_P(FillTxQueueTest, Succeeds) {
     ASSERT_OK(NetDeviceClient()
                   .buffer(arena)
                   ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(
-                      buffers, input.buffer_count))
+                      buffers.data(), input.buffer_count))
                   .status());
     ASSERT_OK(all_transmissions_queued.Wait(zx::deadline_after(kWaitTimeout)));
     clear_queue_tx_handler.call();

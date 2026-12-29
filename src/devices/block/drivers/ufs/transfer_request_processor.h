@@ -165,7 +165,7 @@ class TransferRequestProcessor : public RequestProcessor {
 
   zx::result<> FillDescriptorAndSendRequest(
       uint8_t slot, DataDirection data_dir, uint16_t response_offset, uint16_t response_length,
-      uint16_t prdt_offset, uint32_t prdt_entry_count, bool reliable_write = false,
+      uint16_t prdt_offset, uint32_t prdt_entry_count,
       block_server::internal::InlineCryptoOptions inline_crypto = {}) TA_REQ(slot_lock_);
 
   zx::result<> CheckResponse(uint8_t slot_num, AbstractResponseUpiu &response) TA_REQ(slot_lock_);

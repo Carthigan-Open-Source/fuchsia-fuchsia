@@ -10,7 +10,6 @@ group("tests") {
   deps = [
     "biotime:tests",
     "lsblk:tests",
-    "sdio:tests",
     "ufsutil:tests",
   ]
 }
@@ -18,6 +17,7 @@ group("tests") {
 fuchsia_package("block_tools") {
   deps = [
     "biotime",
+    "blktest",
     "gpt",
     "iochk",
     "iotime",

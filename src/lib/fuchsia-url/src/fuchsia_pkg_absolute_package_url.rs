@@ -97,6 +97,52 @@ impl FuchsiaPkgAbsolutePackageUrl {
         }
     }
 
+    /// The Repository URL behind this URL (this URL without the path).
+    pub fn repository(&self) -> &RepositoryUrl {
+        self.as_unpinned().repository()
+    }
+
+    /// The hostname of the repository.
+    pub fn host(&self) -> &str {
+        self.as_unpinned().host()
+    }
+
+    /// The optional package variant.
+    pub fn variant(&self) -> Option<&PackageVariant> {
+        self.as_unpinned().variant()
+    }
+
+    /// The path ("name[/variant]").
+    pub fn path(&self) -> String {
+        self.as_unpinned().path()
+    }
+
+    /// Change the repository to `repository`.
+    pub fn set_repository(&mut self, repository: RepositoryUrl) -> &mut Self {
+        match self {
+            Self::Unpinned(unpinned) => {
+                unpinned.set_repository(repository);
+            }
+            Self::Pinned(pinned) => {
+                pinned.set_repository(repository);
+            }
+        }
+        self
+    }
+
+    /// Clear the variant if there is one.
+    pub fn clear_variant(&mut self) -> &mut Self {
+        match self {
+            Self::Unpinned(unpinned) => {
+                unpinned.clear_variant();
+            }
+            Self::Pinned(pinned) => {
+                pinned.clear_variant();
+            }
+        }
+        self
+    }
+
     /// The pinned URL, if the URL is pinned.
     pub fn pinned(self) -> Option<FuchsiaPkgPinnedAbsolutePackageUrl> {
         match self {
@@ -128,30 +174,6 @@ impl Ord for FuchsiaPkgAbsolutePackageUrl {
 impl PartialOrd for FuchsiaPkgAbsolutePackageUrl {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-// FuchsiaPkgAbsolutePackageUrl does not maintain any invariants in addition to those already
-// maintained by its variants so this is safe.
-impl std::ops::Deref for FuchsiaPkgAbsolutePackageUrl {
-    type Target = FuchsiaPkgUnpinnedAbsolutePackageUrl;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Unpinned(unpinned) => &unpinned,
-            Self::Pinned(pinned) => &pinned,
-        }
-    }
-}
-
-// FuchsiaPkgAbsolutePackageUrl does not maintain any invariants in addition to those already
-// maintained by its variants so this is safe.
-impl std::ops::DerefMut for FuchsiaPkgAbsolutePackageUrl {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Unpinned(unpinned) => unpinned,
-            Self::Pinned(pinned) => pinned,
-        }
     }
 }
 

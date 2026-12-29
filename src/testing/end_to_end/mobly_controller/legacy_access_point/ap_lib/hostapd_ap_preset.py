@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from typing import Any, FrozenSet, TypeVar
+from typing import Any, TypeVar
 
 from legacy_access_point.ap_lib import (
     hostapd_config,
@@ -56,7 +56,7 @@ def create_ap_preset(
     n_capabilities: list[Any] | None = None,
     ac_capabilities: list[Any] | None = None,
     vht_bandwidth: int | None = None,
-    wnm_features: FrozenSet[hostapd_constants.WnmFeature] = frozenset(),
+    wnm_features: frozenset[hostapd_constants.WnmFeature] = frozenset(),
     bss_settings: list[Any] = [],
     ap_max_inactivity: int | None = None,
     country: str | None = None,
@@ -163,6 +163,7 @@ def create_ap_preset(
             interface = iface_wlan_5g
             vht_bandwidth = _get_or_default(vht_bandwidth, 80)
             mode = _get_or_default(mode, hostapd_constants.Mode.MODE_11AC_MIXED)
+            extended_channel = hostapd_constants.N_CAPABILITY_HT20
             if hostapd_config.ht40_plus_allowed(channel):
                 extended_channel = hostapd_constants.N_CAPABILITY_HT40_PLUS
             elif hostapd_config.ht40_minus_allowed(channel):

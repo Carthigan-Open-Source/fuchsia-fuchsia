@@ -23,6 +23,7 @@
 #include <zircon/listnode.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
+#include <zircon/threads.h>
 #include <zircon/types.h>
 
 #include <array>
@@ -136,16 +137,6 @@ zx_status_t IntelI2cController::Init() {
     return status;
   }
 
-  // start irq thread
-  int ret = thrd_create_with_name(
-      &irq_thread_,
-      [](void* arg) -> int { return reinterpret_cast<IntelI2cController*>(arg)->IrqThread(); },
-      this, "i2c-irq");
-  if (ret != thrd_success) {
-    zxlogf(ERROR, "i2c: failed to create irq thread: %d", ret);
-    return status;
-  }
-
   // Run the bus at standard speed by default.
   bus_freq_ = kI2cMaxStandardSpeedHz;
 
@@ -166,45 +157,63 @@ zx_status_t IntelI2cController::Init() {
   GetAcpiConfiguration("SSCN", &ss_scl_hcnt_, &ss_scl_lcnt_, &ss_sda_hold_);
 
   // Configure the I2C controller.
-  fbl::AutoLock lock(&mutex_);
-  status = Reset();
-  if (status < 0) {
-    zxlogf(ERROR, "i2c: reset controller failed: %d", status);
-    return status;
+  {
+    fbl::AutoLock lock(&mutex_);
+    status = Reset();
+    if (status < 0) {
+      zxlogf(ERROR, "i2c: reset controller failed: %d", status);
+      return status;
+    }
   }
 
-  {
+  zx::result forward_metadata_result = metadata_server_.ForwardMetadataIfExists(parent());
+  if (forward_metadata_result.is_error()) {
+    zxlogf(ERROR, "Failed to forward metadata: %s", forward_metadata_result.status_string());
+    return forward_metadata_result.status_value();
+  }
+  has_metadata_ = forward_metadata_result.value();
+
+  fidl::ClientEnd<fuchsia_io::Directory> directory_client;
+  if (has_metadata_) {
     fuchsia_hardware_i2cimpl::Service::InstanceHandler handler({
         .device = bindings_.CreateHandler(this, fdf::Dispatcher::GetCurrent()->get(),
                                           fidl::kIgnoreBindingClosure),
     });
-    auto result = outgoing_.AddService<fuchsia_hardware_i2cimpl::Service>(std::move(handler));
-    if (result.is_error()) {
-      zxlogf(ERROR, "AddService failed: %s", result.status_string());
-      return result.error_value();
+    auto add_service_result =
+        outgoing_.AddService<fuchsia_hardware_i2cimpl::Service>(std::move(handler));
+    if (add_service_result.is_error()) {
+      zxlogf(ERROR, "AddService failed: %s", add_service_result.status_string());
+      return add_service_result.error_value();
     }
-  }
 
-  status = metadata_server_.ForwardMetadata(parent());
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to forward metadata: %s", zx_status_get_string(status));
-    return status;
-  }
-  status = metadata_server_.Serve(outgoing_, fdf::Dispatcher::GetCurrent()->async_dispatcher());
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "Failed to serve metadata: %s", zx_status_get_string(status));
-    return status;
-  }
-
-  auto [directory_client, directory_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
-
-  {
-    auto result = outgoing_.Serve(std::move(directory_server));
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to serve the outgoing directory: %s", result.status_string());
-      return result.error_value();
+    status = metadata_server_.Serve(outgoing_, fdf::Dispatcher::GetCurrent()->async_dispatcher());
+    if (status != ZX_OK) {
+      zxlogf(ERROR, "Failed to serve metadata: %s", zx_status_get_string(status));
+      return status;
     }
+
+    auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    auto serve_result = outgoing_.Serve(std::move(server));
+    if (serve_result.is_error()) {
+      zxlogf(ERROR, "Failed to serve the outgoing directory: %s", serve_result.status_string());
+      return serve_result.error_value();
+    }
+    directory_client = std::move(client);
   }
+
+  // Start the IRQ thread after fallible controller initialization has
+  // succeeded and right before publishing the device. If AddDevice() fails,
+  // ~IntelI2cController() destroys irq_handle_ and joins irq_thread_.
+  thrd_t irq_thread;
+  int ret = thrd_create_with_name(
+      &irq_thread,
+      [](void* arg) -> int { return reinterpret_cast<IntelI2cController*>(arg)->IrqThread(); },
+      this, "i2c-irq");
+  if (ret != thrd_success) {
+    zxlogf(ERROR, "i2c: failed to create irq thread: %d", ret);
+    return thrd_status_to_zx_status(ret);
+  }
+  irq_thread_ = irq_thread;
 
   // TODO: This should be a composite device that also holds interrupt information.
 
@@ -215,10 +224,15 @@ zx_status_t IntelI2cController::Init() {
       ddk::MetadataServer<fuchsia_hardware_i2c_businfo::I2CBusMetadata>::kFidlServiceName,
   };
   std::array<const char*, 1> runtime_service_offers{fuchsia_hardware_i2cimpl::Service::Name};
-  status = DdkAdd(ddk::DeviceAddArgs(name)
-                      .set_outgoing_dir(directory_client.TakeChannel())
-                      .set_fidl_service_offers(fidl_service_offers)
-                      .set_runtime_service_offers(runtime_service_offers));
+  ddk::DeviceAddArgs args(name);
+  if (has_metadata_) {
+    args.set_outgoing_dir(directory_client.TakeChannel())
+        .set_fidl_service_offers(fidl_service_offers)
+        .set_runtime_service_offers(runtime_service_offers);
+  } else {
+    args.set_flags(DEVICE_ADD_NON_BINDABLE);
+  }
+  status = AddDevice(args);
   if (status < 0) {
     zxlogf(ERROR, "device add failed: %s", zx_status_get_string(status));
     return status;
@@ -467,7 +481,9 @@ int IntelI2cController::IrqThread() {
   for (;;) {
     status = irq_handle_.wait(nullptr);
     if (status != ZX_OK) {
-      zxlogf(ERROR, "i2c: error waiting for interrupt: %d", status);
+      if (status != ZX_ERR_CANCELED) {
+        zxlogf(ERROR, "i2c: error waiting for interrupt: %s", zx_status_get_string(status));
+      }
       break;
     }
     uint32_t intr_stat = MmioRead32(&regs_->intr_stat);
@@ -785,23 +801,21 @@ zx_status_t IntelI2cController::DeviceSpecificInit(const uint16_t device_id) {
     uint32_t controller_clock_frequency;
   } dev_props[] = {
       {
-          .device_ids =
-              {
-                  INTEL_SUNRISE_POINT_SERIALIO_I2C0_DID,
-                  INTEL_SUNRISE_POINT_SERIALIO_I2C1_DID,
-                  INTEL_SUNRISE_POINT_SERIALIO_I2C2_DID,
-                  INTEL_SUNRISE_POINT_SERIALIO_I2C3_DID,
-                  INTEL_SUNRISE_POINT_SERIALIO_I2C4_DID,
-              },
+          .device_ids = {
+              INTEL_SUNRISE_POINT_SERIALIO_I2C0_DID,
+              INTEL_SUNRISE_POINT_SERIALIO_I2C1_DID,
+              INTEL_SUNRISE_POINT_SERIALIO_I2C2_DID,
+              INTEL_SUNRISE_POINT_SERIALIO_I2C3_DID,
+              INTEL_SUNRISE_POINT_SERIALIO_I2C4_DID,
+          },
           .reset_offset = 0x204,
           .controller_clock_frequency = 120 * 1000 * 1000,
       },
       {
-          .device_ids =
-              {
-                  INTEL_WILDCAT_POINT_SERIALIO_I2C0_DID,
-                  INTEL_WILDCAT_POINT_SERIALIO_I2C1_DID,
-              },
+          .device_ids = {
+              INTEL_WILDCAT_POINT_SERIALIO_I2C0_DID,
+              INTEL_WILDCAT_POINT_SERIALIO_I2C1_DID,
+          },
           .reset_offset = 0x804,
           .controller_clock_frequency = 100 * 1000 * 1000,
       },
@@ -828,6 +842,11 @@ zx_status_t IntelI2cController::DeviceSpecificInit(const uint16_t device_id) {
 }
 
 zx_status_t IntelI2cController::AddSubordinates() {
+  if (!has_metadata_) {
+    zxlogf(INFO, "No metadata to add subordinates");
+    return ZX_OK;
+  }
+
   // Try to fetch our metadata so that we know who is on the bus.
   zx::result metadata_result =
       ddk::GetMetadataIfExists<fuchsia_hardware_i2c_businfo::I2CBusMetadata>(parent_);
@@ -881,11 +900,21 @@ zx_status_t IntelI2cController::AddSubordinates() {
   return ZX_OK;
 }
 
-void IntelI2cController::DdkUnbind(ddk::UnbindTxn txn) {
-  zxlogf(INFO, "intel-i2c: unbind irq_handle %d irq_thread %lu", irq_handle_.get(), irq_thread_);
+IntelI2cController::~IntelI2cController() { StopIrqThread(); }
 
-  irq_handle_.destroy();
-  thrd_join(irq_thread_, nullptr);
+void IntelI2cController::StopIrqThread() {
+  if (irq_thread_.has_value()) {
+    irq_handle_.destroy();
+    thrd_join(*irq_thread_, nullptr);
+    irq_thread_.reset();
+  }
+}
+
+void IntelI2cController::DdkUnbind(ddk::UnbindTxn txn) {
+  zxlogf(INFO, "intel-i2c: unbind irq_handle %d irq_thread %lu", irq_handle_.get(),
+         irq_thread_.value_or(0));
+
+  StopIrqThread();
 
   txn.Reply();
 }

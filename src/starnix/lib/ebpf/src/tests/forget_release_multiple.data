@@ -12,7 +12,9 @@ exit
 mov %r6, %r0
 mov %r1, 8
 call 103
-jne %r0, 0, +2
+jne %r0, 0, +4
+mov %r1, %r6
+call 104
 mov %r0, 1
 exit
 mov %r7, %r0
@@ -23,4 +25,4 @@ call 104
 mov %r0, 0
 exit
 -- error
-some resources have not been released at exit time at pc 15
+at PC 17: some resources have not been released at exit time

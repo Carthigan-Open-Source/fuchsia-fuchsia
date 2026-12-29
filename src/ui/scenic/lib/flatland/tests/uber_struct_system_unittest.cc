@@ -659,13 +659,17 @@ TEST(UberStructSystemTest, UberStructLayerFieldsRoundTrip) {
   uber_struct->flatland_version = 2u;
 
   const LayerHandle layer_image(kSessionId, 1);
+  const UberStructLayer::ImageModeProperties expected_image_props{
+      .sample_rect = {{.x = 1.f, .y = 2.f, .width = 3.f, .height = 4.f}},
+      .transform = types::RotateFlip::kRotateCcw90(),
+      .image_id = allocation::GlobalImageId(123),
+      .image_width = 100,
+      .image_height = 200,
+      .content_serial = 7u,
+      .hint_damage_rects = {types::Rectangle({.x = 1, .y = 2, .width = 3, .height = 4})},
+  };
   const UberStructLayer us_layer_image{
-      .content = UberStructLayer::ImageModeProperties{
-          .sample_rect = {{.x = 1.f, .y = 2.f, .width = 3.f, .height = 4.f}},
-          .transform = types::RotateFlip::kRotateCcw90(),
-          .image_id = allocation::GlobalImageId(123),
-          .image_width = 100,
-          .image_height = 200},
+      .content = expected_image_props,
       .common = {.display_rect = {{.x = 5, .y = 6, .width = 7, .height = 8}},
                  .opacity = 0.5f,
                  .blend_mode = types::BlendMode::kPremultipliedAlpha()}};
@@ -677,7 +681,11 @@ TEST(UberStructSystemTest, UberStructLayerFieldsRoundTrip) {
                  .opacity = 0.75f,
                  .blend_mode = types::BlendMode::kPremultipliedAlpha()}};
 
-  uber_struct->layers.insert({layer_image, us_layer_image});
+  uber_struct->layers.insert(
+      {layer_image, UberStructLayer{
+                        .content = expected_image_props.CloneWithResource(uber_struct->resource()),
+                        .common = us_layer_image.common,
+                    }});
   uber_struct->layers.insert({layer_color, us_layer_color});
 
   queue->Push(0, std::move(uber_struct));
@@ -692,6 +700,12 @@ TEST(UberStructSystemTest, UberStructLayerFieldsRoundTrip) {
   auto image_iter = iter->second->layers.find(layer_image);
   ASSERT_NE(image_iter, iter->second->layers.end());
   EXPECT_EQ(image_iter->second, us_layer_image);
+  ASSERT_TRUE(
+      std::holds_alternative<UberStructLayer::ImageModeProperties>(image_iter->second.content));
+  EXPECT_EQ(std::get<UberStructLayer::ImageModeProperties>(image_iter->second.content)
+                .hint_damage_rects.get_allocator()
+                .resource(),
+            iter->second->layers.get_allocator().resource());
 
   auto color_iter = iter->second->layers.find(layer_color);
   ASSERT_NE(color_iter, iter->second->layers.end());
@@ -705,6 +719,35 @@ TEST(UberStructSystemTest, MonostateLayerPrints) {
   std::ostringstream str;
   str << layer;
   EXPECT_THAT(str.str(), ::testing::HasSubstr("invisible"));
+}
+
+TEST(UberStructSystemTest, ImageModePropertiesPrints) {
+  UberStructLayer::ImageModeProperties props{
+      .image_id = allocation::GlobalImageId(42),
+      .image_width = 10,
+      .image_height = 20,
+      .content_serial = 3u,
+  };
+  {
+    std::ostringstream str;
+    str << props;
+    EXPECT_THAT(str.str(), ::testing::HasSubstr("content_serial=3"));
+    EXPECT_THAT(str.str(), ::testing::Not(::testing::HasSubstr("hint_damage_rects")));
+  }
+
+  props.hint_damage_rects = {
+      types::Rectangle({.x = 1, .y = 2, .width = 3, .height = 4}),
+      types::Rectangle({.x = 5, .y = 6, .width = 7, .height = 8}),
+  };
+  {
+    std::ostringstream str;
+    str << props;
+    EXPECT_THAT(str.str(), ::testing::HasSubstr("content_serial=3"));
+    EXPECT_THAT(str.str(),
+                ::testing::HasSubstr(
+                    "hint_damage_rects=[{x=1, y=2, width=3, height=4}, {x=5, y=6, width=7, "
+                    "height=8}]"));
+  }
 }
 
 TEST(UberStructSystemTest, UberStructPrintsUndercountedChildCount) {

@@ -5,7 +5,7 @@
 mod tee_client_api;
 
 use self::tee_client_api::*;
-use log::error;
+use log::{error, warn};
 use std::{mem, ptr};
 
 use self::tee_client_api::{
@@ -166,12 +166,16 @@ impl TeeSession {
         &mut self,
         command_id: u32,
         operation: *mut TEEC_Operation,
-        return_origin: *mut u32,
+        return_origin: &mut u32,
     ) -> Result<(), u32> {
         let result =
             unsafe { TEEC_InvokeCommand(&mut self.session, command_id, operation, return_origin) };
+        if result == TEEC_ERROR_NOT_SUPPORTED {
+            warn!("TEEC_InvokeCommand failed with code {:?} origin {:?}", result, *return_origin);
+            return Err(result);
+        }
         if result != TEEC_SUCCESS {
-            error!("TEEC_InvokeCommand failed with code {:?} origin {:?}", result, return_origin);
+            error!("TEEC_InvokeCommand failed with code {:?} origin {:?}", result, *return_origin);
             return Err(result);
         }
         Ok(())

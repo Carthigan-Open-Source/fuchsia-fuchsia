@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 use crate::output::{
-    ArtifactType, DirectoryArtifactType, DynArtifact, DynDirectoryArtifact, EntityId, EntityInfo,
-    ReportedOutcome, Reporter, Timestamp,
+    ArtifactType, DirectoryArtifactType, DynArtifact, DynDirectoryArtifact, DynLogArtifact,
+    EntityId, EntityInfo, LogRecord, LogWrite, ReportedOutcome, Reporter, Timestamp,
 };
 use std::io::{Error, Write};
 use vte::{Params, Parser, Perform};
@@ -64,6 +64,11 @@ impl<R: Reporter> Reporter for AnsiFilterReporter<R> {
         }
     }
 
+    fn new_log_artifact(&self, entity: &EntityId) -> Result<Box<DynLogArtifact>, Error> {
+        let inner = self.inner.new_log_artifact(entity)?;
+        Ok(Box::new(AnsiFilterLogWriter::new(inner)))
+    }
+
     fn new_directory_artifact(
         &self,
         entity: &EntityId,
@@ -71,6 +76,32 @@ impl<R: Reporter> Reporter for AnsiFilterReporter<R> {
         component_moniker: Option<String>,
     ) -> Result<Box<DynDirectoryArtifact>, Error> {
         self.inner.new_directory_artifact(entity, artifact_type, component_moniker)
+    }
+}
+
+/// A wrapper around a `LogWrite` that strips ANSI escape sequences from the formatted text while
+/// forwarding the structured `LogsData` and `is_restricted` flag intact.
+struct AnsiFilterLogWriter {
+    inner: Box<DynLogArtifact>,
+    buf: Vec<u8>,
+}
+
+impl AnsiFilterLogWriter {
+    fn new(inner: Box<DynLogArtifact>) -> Self {
+        Self { inner, buf: Vec::new() }
+    }
+}
+
+impl LogWrite for AnsiFilterLogWriter {
+    fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), Error> {
+        self.buf.clear();
+        {
+            let mut filter = AnsiFilterWriter::new(&mut self.buf);
+            filter.write_all(record.text.as_bytes())?;
+            filter.flush()?;
+        }
+        let filtered = String::from_utf8_lossy(&self.buf);
+        self.inner.write_log(&LogRecord { text: &filtered, ..*record })
     }
 }
 
@@ -199,6 +230,11 @@ impl Perform for FoundChars {
 mod test {
     use super::*;
     use ansi_term::{Color, Style};
+    use diagnostics_data::{
+        BuilderArgs, LogsData, LogsDataBuilder, Severity, Timestamp as LogTimestamp,
+    };
+    use fuchsia_sync::Mutex;
+    use std::sync::Arc;
 
     #[test]
     fn no_ansi_unaffected() {
@@ -386,5 +422,56 @@ mod test {
             drop(filter_writer);
             assert_eq!(&String::from_utf8(output).expect("couldn't parse UTF8"), filtered);
         }
+    }
+
+    #[test]
+    fn ansi_filter_log_writer_filters_text_and_preserves_logs_data() {
+        struct RecordingLogWriter(Arc<Mutex<Vec<(LogsData, String, bool)>>>);
+        impl LogWrite for RecordingLogWriter {
+            fn write_log(&mut self, record: &LogRecord<'_>) -> Result<(), Error> {
+                self.0.lock().push((
+                    record.data.clone(),
+                    record.text.to_string(),
+                    record.is_restricted,
+                ));
+                Ok(())
+            }
+        }
+
+        let log1 = LogsDataBuilder::new(BuilderArgs {
+            moniker: "child".try_into().unwrap(),
+            timestamp: LogTimestamp::from_nanos(0),
+            component_url: Some("test-url".into()),
+            severity: Severity::Error,
+        })
+        .set_message("err")
+        .build();
+        let log2 = LogsDataBuilder::new(BuilderArgs {
+            moniker: "child".try_into().unwrap(),
+            timestamp: LogTimestamp::from_nanos(1),
+            component_url: Some("test-url".into()),
+            severity: Severity::Info,
+        })
+        .set_message("ok")
+        .build();
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = AnsiFilterLogWriter::new(Box::new(RecordingLogWriter(recorded.clone())));
+        writer
+            .write_log(&LogRecord {
+                data: &log1,
+                text: "\u{1b}[31mmalformed\u{1b}",
+                is_restricted: true,
+            })
+            .expect("write log1");
+        let text2 = format!("{}", Color::Blue.paint("okay"));
+        writer
+            .write_log(&LogRecord { data: &log2, text: &text2, is_restricted: false })
+            .expect("write log2");
+
+        let records = recorded.lock();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], (log1, "malformed".to_string(), true));
+        assert_eq!(records[1], (log2, "okay".to_string(), false));
     }
 }

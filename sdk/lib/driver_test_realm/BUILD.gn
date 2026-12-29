@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
 import("//build/packages/exported_fuchsia_package_archive.gni")
 import("//tools/cmc/build/expect_includes.gni")
@@ -33,7 +32,8 @@ group("static") {
 # component that configures the realm, as well as the inner components that are
 # part of the inner realm. Generally this should not be depended on directly,
 # instead either the static target or the realm_builder libraries should be
-# depended on and they bring in this dependency.
+# depended on and they bring in this dependency. bazel2gn maps the Bazel
+# `DRIVER_TEST_REALM_COMPONENTS` package list to this group.
 group("driver_test_realm") {
   deps = [
     ":driver_manager_test",
@@ -97,12 +97,6 @@ fuchsia_package("package") {
 
 exported_fuchsia_package_archive("package-archive") {
   package = ":package"
-}
-
-# Define Bazel input resource so it can be used
-export_fuchsia_package_to_bazel("package-bazel") {
-  package = ":package"
-  package_name = "driver_test_realm"
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

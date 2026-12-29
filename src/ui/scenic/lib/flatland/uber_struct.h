@@ -9,6 +9,7 @@
 #include <memory_resource>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
 #include "src/ui/scenic/lib/flatland/image_import/imported_image.h"
@@ -43,7 +44,8 @@ namespace flatland {
 // `UberStruct`, this contains no session-lifetime state; the sole external handle is
 // `ImageModeProperties::image`, through which the engine reads only atomics and
 // once-written import results while the snapshot keeps the `ImportedImage` alive
-// (image_import/DESIGN.md#ownership).
+// (image_import/DESIGN.md#ownership). Any container stored inside an `UberStructLayer`
+// belonging to an `UberStruct` snapshot must allocate from `UberStruct::resource_`.
 struct UberStructLayer {
   // Properties which are used regardless of the layer's composition mode.
   struct CommonProperties {
@@ -97,6 +99,37 @@ struct UberStructLayer {
     // scene (image_import/DESIGN.md#ownership).
     std::shared_ptr<ImportedImage> image;
 
+    // Monotonic counter scoped per `LayerObject` / `LayerHandle` (not globally unique),
+    // incremented once per committed `Present()` that binds an image, unbinds a previously
+    // presented image, or submits a non-sentinel in-place damage update (and on `ResetLayer()`).
+    // Flatland1 sessions (`flatland_version == 1`) increment `content_serial` on every emitted
+    // `Present()` with empty `hint_damage_rects` because Flatland1 clients may mutate bound
+    // buffers in place without rebinding. Consumer contract: unchanged `content_serial` means
+    // static regardless of `hint_damage_rects`; `content_serial == prev + 1` means apply
+    // `hint_damage_rects`; `content_serial > prev + 1` (e.g., skipped or squashed frames) means
+    // `hint_damage_rects` covers only the last update and consumers must fall back to full damage.
+    uint64_t content_serial = 0;
+
+    // Damage rectangles in untransformed, unclipped source-image (texel) coordinates for the
+    // latest content update. Empty means full `sample_rect` damaged; single `{0, 0, 0, 0}` means
+    // unchanged. Must allocate from `UberStruct::resource_` when stored in an `UberStruct`.
+    std::pmr::vector<types::Rectangle> hint_damage_rects;
+
+    // Clones all fields while allocating `hint_damage_rects` from `resource`.
+    ImageModeProperties CloneWithResource(std::pmr::memory_resource* resource) const {
+      return ImageModeProperties{
+          .sample_rect = sample_rect,
+          .transform = transform,
+          .image_id = image_id,
+          .image_width = image_width,
+          .image_height = image_height,
+          .image = image,
+          .content_serial = content_serial,
+          .hint_damage_rects = std::pmr::vector<types::Rectangle>(
+              hint_damage_rects.begin(), hint_damage_rects.end(), resource),
+      };
+    }
+
     bool operator==(const ImageModeProperties&) const = default;
   };
 
@@ -147,7 +180,8 @@ struct UberStruct {
         layers(&resource_),
         debug_name(&resource_) {}
 
-  // Note: this MUST only be used to allocate memory for this UberStruct's fields
+  // Note: this MUST only be used to allocate memory for this UberStruct's fields (including
+  // snapshot containers inside `UberStructLayer` entries in `layers`).
   std::pmr::memory_resource* resource() { return &resource_; }
 
   // The local topology of this Flatland instance.

@@ -1523,7 +1523,7 @@ async fn write_image_from_package(
     target_config: paver::TargetConfiguration,
     image_type: ImageType<'_>,
 ) -> Result<(), StageError> {
-    let buffer = package.open_image(resource).await.map_err(StageError::OpenImageError)?;
+    let buffer = package.open_image(resource.as_str()).await.map_err(StageError::OpenImageError)?;
     // The paver service requires VMOs that are resizable, and blobfs does not give out resizable
     // VMOs. Fortunately, a copy-on-write child clone of the vmo can be made resizable.
     let buffer = paver::clone_buffer(&buffer).map_err(StageError::Write)?;

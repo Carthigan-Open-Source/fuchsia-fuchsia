@@ -124,7 +124,9 @@ maps to GN `shared_library()`. Like `fx_cc_library()`, `deps` maps to GN
 `public_deps`, `implementation_deps` maps to GN `deps`, `public_configs` maps
 to GN `public_configs`, and `build_flags` / `disable_build_flags` map to
 `configs +=` / `configs -=`. `user_link_flags` applies only to linking the `.so`
-and maps to GN `ldflags`. `bazel2gn` sets `output_name`, `output_extension`, and
+and maps to GN `ldflags`, and `version_script` maps to GN `inputs` and
+`ldflags` (`"-Wl,--version-script=" + rebase_path(<path>, root_build_dir)`).
+`bazel2gn` sets `output_name`, `output_extension`, and
 `output_prefix_override` so the GN output file name matches the Bazel one
 (`shared_lib_name`, or `lib<name>.so` by default), and fails on Bazel-only
 attributes such as `additional_linker_inputs`, `allow_use_in_gn`, and
@@ -578,6 +580,9 @@ counterparts in `//build/devicetree/devicetree.gni` and
     expands `srcs`, `dest`, and `strip_prefix` into `files` on GN
     `resource_group()` otherwise.
 *   `resource_tree()` syncs directly to GN `resource_tree()`.
+*   `validations` on `resource()`, `resource_group()`,
+    `fuchsia_package_resource_group()`, and `resource_tree()` maps to GN
+    `validations`.
 *   `fuchsia_package_resource_collection()` syncs to GN `group()` with
     `resources` mapped to `deps`.
 *   On C++ rules (`cc_library()`, `fx_cc_library()`, `cc_binary()`,
@@ -738,6 +743,46 @@ linux_resource("hello_starnix_bin") {
 }
 ```
 
+`starnix_linux_executable()` (from
+`//src/starnix/build:starnix_linux_executable.bzl`) defines both targets of this
+pattern for a C++ executable in one macro. It syncs to GN's
+`starnix_linux_executable()` template (from
+`//src/starnix/build/starnix_linux_executable.gni`), which also defines the
+Linux executable and its `data/tests/<output_name>` resource:
+
+*   It uses the same attribute mappings as `fx_cc_binary()` (such as
+    `build_flags` to `configs +=`), except that `output_name` passes through
+    unchanged and `disable_build_flags` maps to the GN template's
+    `remove_configs`. The GN template is also evaluated in the Fuchsia
+    toolchain, whose default configs lack Linux-only configs (such as
+    `//build/config/linux:default-pie`), so it removes them only from its Linux
+    executable. Like the Bazel macro, the GN template always excludes the
+    `"instrumented"` toolchain tag, so `exclude_toolchain_tags` and
+    `disable_instrumentation` are rejected.
+*   `target_compatible_with` is rejected, because the GN template must be
+    defined in both the Fuchsia and Linux toolchains. Annotate Bazel-only
+    constraints with `# @bazel2gn:skip`. The Bazel macro already excludes
+    riscv64 by itself.
+
+```bzl
+starnix_linux_executable(
+    name = "hello_linux",
+    srcs = ["hello_linux.cc"],
+    disable_build_flags = ["//build/config/linux:default-pie"],
+    output_name = "hello",
+)
+```
+
+is synced to:
+
+```gn
+starnix_linux_executable("hello_linux") {
+  sources = [ "hello_linux.cc" ]
+  remove_configs = [ "//build/config/linux:default-pie" ]
+  output_name = "hello"
+}
+```
+
 #### Tests
 
 While a library is used in both build systems, its tests run in both (see
@@ -766,9 +811,34 @@ so `bazel2gn` translates test rules too:
     binaries from different packages do not collide in `${root_out_dir}`; name
     the test after the crate (or set `crate_name`, which maps to GN's
     `output_name`).
+*   `rustc_binary_host_tool()` maps to GN `rustc_binary()` inside
+    `if (is_host)` (deduplicating `is_host` when `target_compatible_with =
+    HOST_OS_CONSTRAINTS` is also set), with the same Rust binary attribute
+    mappings (`binary_name` / `crate_name` to `output_name`,
+    `exclude_toolchain_tags`, etc.) and `host_rustc_test(crate = ...)` inlining.
 *   `host_rustc_test()` and `host_go_test()` map to GN `rustc_test()` and
-    `go_test()` inside `if (is_host)`. `data`, `test_data`, and `test_label`
-    are errors, because the GN templates have no equivalent.
+    `go_test()` inside `if (is_host)`. `test_data` maps to GN `data_deps`, and
+    `test_label` on `host_rustc_test()` is omitted (GN always uses the target
+    label). `data` on `host_go_test()` remains an error because GN `go_test()`
+    has no Bazel runfiles equivalent.
+*   `host_test_data_files()` and `host_test_data_map()` map to GN
+    `host_test_data()` inside `if (is_host)` with outputs under `$root_out_dir`
+    (matching GN's variant-safe host test data convention). Because Bazel runs
+    host tests with cwd set to a per-test runtime directory whereas GN runs them
+    from `$root_build_dir` and shares `$root_out_dir` across all targets,
+    dual-built host tests should resolve test data paths relative to the test
+    binary (`argv[0]`'s directory) rather than cwd and avoid overlapping
+    `dest_dir` values in `$root_out_dir` (especially empty `dest_dir`).
+    `host_test_data_files()` emits a single GN `host_test_data()` using
+    `{{source_file_part}}` (default basename flattening),
+    `{{source_target_relative}}` (`preserve_package_relative_paths = True`), or
+    `{{source_root_relative_dir}}/{{source_file_part}}`
+    (`preserve_repo_relative_paths = True`), and groups files into private
+    `host_test_data("<name>.<idx>")` subtargets behind a `group("<name>")` when
+    `strip_prefix`, `host_test_data_map()` renames, or same-file generated
+    outputs (`write_file()`, `copy_file()`, `compiled_action()`, `gzip()`) span
+    multiple destination directories. Same-file binary or unsupported target
+    references in `srcs` / `files_map` fail loudly and require `# @bazel2gn:skip`.
 *   `fx_unittest_package()` maps to `fuchsia_unittest_package()`, or to
     `fuchsia_unittest_component()`s in a `fuchsia_test_package()` when it has
     several `unit_tests`. The GN package name gets a `-gn` suffix so it doesn't
@@ -786,7 +856,11 @@ so `bazel2gn` translates test rules too:
     passed through, `renamed_subpackages` (a dictionary literal or `select()`
     of dictionary literals mapping subpackage name overrides to package labels)
     converts to GN's `renameable_subpackages` list of `{ name, package }`
-    scopes, and `components` and `resources` map to `deps`. For package
+    scopes, and `components` and `resources` map to `deps`. In `components`
+    and `resources`, the list constants in `bazelPackageListVarsToGNDeps` in
+    [constants.go](./constants.go) (such as `DRIVER_TEST_REALM_COMPONENTS` and
+    `TEST_FSHOST_COMPONENTS`) map to the GN groups that bring in the same
+    targets, so packages that use them need no `# @bazel2gn:skip`. For package
     validations, `validate_elf_binaries` (`True` or `False`) maps to GN
     `disable_elf_binaries_checks` with the value inverted, and
     `validate_structured_config` (`True` or `False`) is passed through. Any
@@ -881,8 +955,9 @@ Most Bazel `tags` have no GN equivalent and are ignored, except:
     dependencies, allowing toolchain qualifiers (e.g. `($current_toolchain)`).
 *   `exclude_toolchain_tags = ["<tag>", ...]` on C++ and Rust rules
     (`fx_cc_binary`, `fx_cc_shared_library`, `fx_cc_test_binary`, `fuchsia_cc_dso`,
-    `cc_binary_host_tool`, `icu_executable`, `rustc_binary`, `icu_rustc_binary`,
-    `rustc_test`, `host_rustc_test`, `rustc_cdylib`, `rust_driver`, `rustc_dylib`,
+    `cc_binary_host_tool`, `icu_executable`, `rustc_binary`,
+    `rustc_binary_host_tool`, `icu_rustc_binary`, `rustc_test`,
+    `host_rustc_test`, `rustc_cdylib`, `rust_driver`, `rustc_dylib`,
     `fuchsia_rust_dso`, and on `rustc_library` with `with_unit_tests` or
     `with_host_unit_tests`, where it affects the unit test) transitions the
     target and its transitive dependencies out of the matching toolchain variant
@@ -1165,6 +1240,13 @@ comment explaining why) when `bazel2gn` shouldn't or can't generate a GN copy
 `bazel2gn` doesn't support that rule or attribute, or the cost of running the
 test in both build systems outweighs the benefit); see
 [Testing libraries in both build systems](/docs/development/build/bazel_concepts/tests.md#tests-in-both-build-systems).
+
+`bazel2gn` rejects redundant `# @bazel2gn:skip` annotations on statements it
+already ignores automatically (such as `load()`, `package()`, `noGNEquivalent`
+rules like `fx_packaged_binary()` or `wrap_host_rust_test()`, non-test
+`fx_package()`, `fx_test()` not paired with an unskipped test `fx_package()`,
+and `fx_component_manifest()` targets referenced only by Bazel-only or skipped
+components).
 
 #### `@bazel2gn:clear`
 

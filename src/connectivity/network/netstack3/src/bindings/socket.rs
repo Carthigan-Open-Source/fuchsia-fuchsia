@@ -637,6 +637,7 @@ impl IntoErrno for IpSockCreationError {
     fn to_errno(&self) -> Errno {
         match self {
             IpSockCreationError::Route(e) => e.to_errno(),
+            IpSockCreationError::BroadcastNotAllowed => Errno::Eacces,
         }
     }
 }

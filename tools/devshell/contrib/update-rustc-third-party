@@ -408,6 +408,8 @@ fi
   "${FUCHSIA_DIR}/build/bazel/update-rustc-third-party/postprocess_crates_vendor.py" \
   --search-dir \
   "${VENDOR_DIR}" \
+  "${FUCHSIA_DIR}/third_party/rust_crates/ask2patch" \
+  "${FUCHSIA_DIR}/third_party/rust_crates/empty" \
   "${FUCHSIA_DIR}/third_party/rust_crates/forks" \
   "${FUCHSIA_DIR}/third_party/rust_crates/intree" \
   --fuchsia-dir="${FUCHSIA_DIR}"

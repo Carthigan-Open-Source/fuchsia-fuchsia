@@ -95,6 +95,11 @@ pub struct StartCommand {
     /// (0 disables). Defaults to `gce.max_run_duration_seconds` if configured.
     #[argh(option)]
     pub max_run_duration_seconds: Option<u64>,
+
+    /// enable hardware nested virtualization on the GCE VM (x64 Intel machine types only,
+    /// e.g. `n2-standard-4`). Defaults to `gce.enable_nested_virtualization` if configured.
+    #[argh(switch)]
+    pub enable_nested_virtualization: bool,
 }
 
 #[derive(ArgsInfo, FromArgs, Debug, Default, PartialEq)]

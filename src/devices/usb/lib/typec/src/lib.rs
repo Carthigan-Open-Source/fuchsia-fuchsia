@@ -2,34 +2,48 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Hardware-agnostic USB Type-C Port Manager (TCPM) CC decoding and port state machine.
+//! Hardware-agnostic USB Type-C CC decoding and port state machine.
 //!
 //! | TCPC driver's role | Item |
 //! | :-- | :-- |
-//! | Implements | [`PortController`]: port controller hardware operations |
-//! | Implements | [`Typec`]: partner callbacks |
-//! | Embeds | [`TypecPort`]: port configuration and synchronized state |
-//! | Calls | [`TypecExt`]: events, queries, and Inspect diagnostics |
+//! | Configures | [`TypecConfig`]: timings, [`PortType`], feature flags |
+//! | Implements | [`PortController`]: port controller hardware operations (`&mut self`) |
+//! | Implements | [`Typec`]: partner callbacks (receiving [`AttachInfo`] on attach) |
+//! | Implements | [`IrqHandler`]: optional IRQ and auxiliary timer handler on [`PortHandle`] |
+//! | Drives | [`TypecPort`]: single-owner `&mut self` engine, timers, and snapshots |
+//! | Spawns | [`PortHandle`] / [`spawn_port`] / [`PortActorSetup`]: optional single-task actor shell |
 //! | Reports | [`CcStatus`] and [`RoleControl`]: CC line state and presented terminations |
 
 mod actor;
 mod cc;
+mod engine;
+mod error;
 mod inspect;
 mod port;
 mod power;
 mod runner;
 mod source;
 mod state;
+mod timer;
 mod typec;
 
+pub use actor::{
+    IrqHandler, PortActorSetup, PortHandle, PortStatusReader, spawn_port, spawn_port_with,
+};
 pub use cc::{Accessory, CcPinState, CcStatus, CcTermination, PowerRole, RoleControl, RpValue};
+pub use engine::TypecPort;
+pub use error::{Error, Result};
 pub use fidl_next_fuchsia_hardware_usb_connector::Orientation;
-pub use port::{DebounceDirection, PortType, RecoveryConfig, TryRole, TypecPort, TypecState};
-pub use typec::{DisableReason, PortController, Typec, TypecExt};
+pub use port::{
+    AttachInfo, DebounceDirection, PortType, TryRole, TypecConfig, TypecInspectSnapshot,
+    TypecState, TypecStatus,
+};
+pub use timer::{EnableStatus, PendingTimer, TimerOutcome};
+pub use typec::{DisableReason, PortController, Typec};
 
-/// Test-only helpers for synchronizing with a [`TypecPort`] actor.
+/// Test synchronization helpers for [`PortHandle`].
 pub mod testing {
-    pub use crate::typec::TypecTestExt;
+    pub use crate::actor::testing::PortTestExt;
 }
 
 #[cfg(test)]

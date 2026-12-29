@@ -676,6 +676,11 @@ fn into_address_event(
                 fnet_interfaces::AddressAssignmentState::Unavailable => {
                     dhcp_client_core::client::AddressAssignmentState::Unavailable
                 }
+                fnet_interfaces::AddressAssignmentState::Optimistic => {
+                    unreachable!(
+                        "{debug_log_prefix} impossible IPv4 address assignment state: optimistic"
+                    )
+                }
             };
             dhcp_client_core::client::AddressEvent::AssignmentStateChanged(new_state)
         }

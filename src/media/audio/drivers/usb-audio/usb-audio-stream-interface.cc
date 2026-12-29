@@ -6,7 +6,6 @@
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <lib/fit/defer.h>
-#include <lib/zx/time.h>
 
 #include <algorithm>
 #include <memory>
@@ -15,7 +14,6 @@
 #include <audio-proto-utils/format-utils.h>
 #include <fbl/algorithm.h>
 #include <usb/descriptors.h>
-#include <usb/usb.h>
 
 #include "debug-logging.h"
 #include "usb-audio-device.h"
@@ -34,7 +32,7 @@ std::unique_ptr<UsbAudioStreamInterface> UsbAudioStreamInterface::Create(
   ZX_DEBUG_ASSERT(parent != nullptr);
   ZX_DEBUG_ASSERT(iter != nullptr);
 
-  auto ihdr = iter->hdr_as<usb_interface_descriptor_t>();
+  auto ihdr = iter->hdr_as<usb_interface_info_descriptor_t>();
   ZX_DEBUG_ASSERT(ihdr);  // The caller should have already verified this.
   uint8_t iid = ihdr->b_interface_number;
 
@@ -62,7 +60,7 @@ zx_status_t UsbAudioStreamInterface::AddInterface(DescriptorListMemory::Iterator
   ZX_DEBUG_ASSERT(iter != nullptr);
   ZX_DEBUG_ASSERT(iter->desc_list() == desc_list_);
 
-  auto ihdr = iter->hdr_as<usb_interface_descriptor_t>();
+  auto ihdr = iter->hdr_as<usb_interface_info_descriptor_t>();
   ZX_DEBUG_ASSERT(ihdr != nullptr);
   ZX_DEBUG_ASSERT(ihdr->b_interface_number == iid());
 
@@ -375,7 +373,7 @@ zx_status_t UsbAudioStreamInterface::ActivateFormat(size_t ndx, uint32_t frames_
   // for this interface.
   zx_status_t status;
   const auto& f = format_map_[ndx];
-  status = usb_set_interface(&parent_.usb_proto(), iid(), f.alt_id_);
+  status = parent_.SetInterface(iid(), f.alt_id_);
   if (status != ZX_OK) {
     LOG(ERROR,
         "Failed to select interface (id %u, alt %u, ep %u) "
@@ -402,22 +400,31 @@ zx_status_t UsbAudioStreamInterface::ActivateFormat(size_t ndx, uint32_t frames_
     buffer[0] = static_cast<uint8_t>(frames_per_second);
     buffer[1] = static_cast<uint8_t>(frames_per_second >> 8);
     buffer[2] = static_cast<uint8_t>(frames_per_second >> 16);
-    status = usb_control_out(
-        &parent_.usb_proto(), kClassEndpointOut,
-        fidl::ToUnderlying(fdescriptor::AudioRequest::kSetCur),
-        static_cast<uint16_t>(
-            fidl::ToUnderlying(fdescriptor::AudioEndpointControlSelector::kSamplingFreq))
-            << 8,
-        f.ep_addr_, ZX_TIME_INFINITE, reinterpret_cast<uint8_t*>(&buffer), sizeof(buffer));
+    const fdescriptor::wire::UsbSetup setup = {
+        .bm_request_type = kClassEndpointOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::AudioRequest::kSetCur),
+        .w_value = static_cast<uint16_t>(
+            fidl::ToUnderlying(fdescriptor::AudioEndpointControlSelector::kSamplingFreq) << 8),
+        .w_index = f.ep_addr_,
+        .w_length = sizeof(buffer),
+    };
+    const fidl::WireResult result =
+        fidl::WireCall(parent_.usb_client())
+            ->ControlTransfer(setup, /*timeout_ns=*/0,
+                              fidl::VectorView<uint8_t>::FromExternal(buffer, sizeof(buffer)));
+    if (!result.ok()) {
+      status = result.status();
+    } else if (result->is_error()) {
+      const zx_status_t err = result->error_value();
+      status = err == ZX_OK ? ZX_ERR_INTERNAL : err;
+    } else {
+      status = ZX_OK;
+    }
     if (status != ZX_OK) {
-      if (status == ZX_ERR_IO_REFUSED || status == ZX_ERR_IO_INVALID) {
-        // clear the stall/error
-        usb_reset_endpoint(&parent_.usb_proto(), f.ep_addr_);
-      }
-
+      // usb-bus already resets endpoint 0 after a failed control transfer, and this request
+      // never halts the isochronous endpoint, so there is nothing to reset here.
       LOG(ERROR, "Failed to set frame rate %u for ep address %u (status %d)", frames_per_second,
           f.ep_addr_, status);
-
       return status;
     }
   }
@@ -431,7 +438,7 @@ zx_status_t UsbAudioStreamInterface::ActivateIdleFormat() {
   }
 
   ZX_DEBUG_ASSERT(idle_hdr_->b_interface_number == iid());
-  return usb_set_interface(&parent_.usb_proto(), iid(), idle_hdr_->b_alternate_setting);
+  return parent_.SetInterface(iid(), idle_hdr_->b_alternate_setting);
 }
 
 void UsbAudioStreamInterface::LinkPath(std::unique_ptr<AudioPath> path) {
@@ -519,7 +526,7 @@ zx_status_t UsbAudioStreamInterface::Format::Init(DescriptorListMemory::Iterator
       fmt_desc_ = fmt_desc;
     } else if (hdr->b_descriptor_type ==
                fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint)) {
-      auto ep_desc = iter->hdr_as<usb_endpoint_descriptor_t>();
+      auto ep_desc = iter->hdr_as<usb_endpoint_info_descriptor_t>();
       if (ep_desc == nullptr) {
         LOG(ERROR,
             "Malformed standard endpoint descriptor in class specific audio interface "

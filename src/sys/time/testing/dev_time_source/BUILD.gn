@@ -2,14 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# For use as a subpackage in CTF and similar tests. Kept above the sentinel
-# because bazel2gn does not translate fx_package.
-fuchsia_package("pkg") {
+# For use as a subpackage in CTF and similar tests.
+bazel_fuchsia_package("pkg") {
+  bazel_config = "fuchsia_platform"
   package_name = "dev_time_source"
   testonly = true
-  deps = [ ":component" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

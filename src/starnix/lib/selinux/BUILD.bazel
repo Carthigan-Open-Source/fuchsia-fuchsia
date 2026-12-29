@@ -8,29 +8,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-exports_files(
-    [
-        "testdata/policy/base/initial_sids",
-        "testdata/scripts/merge_policies/a_policy.conf",
-        "testdata/scripts/merge_policies/b_policy.conf",
-        "testdata/scripts/merge_policies/golden_a_b_policy.conf",
-        "testdata/scripts/merge_policies/invalid_policy.conf",
-    ],
-    visibility = ["//src/starnix/lib/selinux/scripts:__pkg__"],
-)
-
-exports_files(
-    [
-        "testdata/micro_policies/hooks_tests_policy",
-        "testdata/policies/aosp_sepolicy",
-        "testdata/policies/prebuilt/bounded_transition_policy",
-    ],
-    visibility = [
-        "//src/starnix/kernel/core:__pkg__",
-        "//src/starnix/modules/binderfs:__pkg__",
-    ],
-)
-
 rustc_library(
     name = "selinux",
     srcs = [
@@ -74,50 +51,6 @@ rustc_library(
         "src/security_server.rs",
         "src/sid_table.rs",
     ],
-    compile_data = [
-        "testdata/expectations/emulator",
-        "testdata/expectations/selinux_testsuite",
-        "testdata/micro_policies/allow_a_attr_b_attr_class0_perm0_policy",
-        "testdata/micro_policies/allow_a_t_a1_attr_class0_perm0_a2_attr_class0_perm1_policy",
-        "testdata/micro_policies/allow_a_t_b_attr_class0_perm0_policy",
-        "testdata/micro_policies/allow_a_t_b_t_class0_perm0_policy",
-        "testdata/micro_policies/allow_with_constraints_policy",
-        "testdata/micro_policies/allowxperm_policy",
-        "testdata/micro_policies/constraints_policy",
-        "testdata/micro_policies/file_no_defaults_policy",
-        "testdata/micro_policies/file_range_source_high_policy",
-        "testdata/micro_policies/file_range_source_low_high_policy",
-        "testdata/micro_policies/file_range_source_low_policy",
-        "testdata/micro_policies/file_range_target_high_policy",
-        "testdata/micro_policies/file_range_target_low_high_policy",
-        "testdata/micro_policies/file_range_target_low_policy",
-        "testdata/micro_policies/file_source_defaults_policy",
-        "testdata/micro_policies/file_target_defaults_policy",
-        "testdata/micro_policies/multiple_levels_and_categories_policy",
-        "testdata/micro_policies/no_allow_a_attr_b_attr_class0_perm0_policy",
-        "testdata/micro_policies/no_allow_a_t_b_attr_class0_perm0_policy",
-        "testdata/micro_policies/no_allow_a_t_b_t_class0_perm0_policy",
-        "testdata/micro_policies/security_context_tests_policy",
-        "testdata/micro_policies/security_server_tests_policy",
-        "testdata/policies/aosp_sepolicy",
-        "testdata/policies/emulator",
-        "testdata/policies/prebuilt/allow_fork_policy",
-        "testdata/policies/prebuilt/class_defaults_policy",
-        "testdata/policies/prebuilt/conditional_policy",
-        "testdata/policies/prebuilt/genfscon_policy",
-        "testdata/policies/prebuilt/genfscon_wildcard_policy",
-        "testdata/policies/prebuilt/handle_unknown_policy-allow",
-        "testdata/policies/prebuilt/handle_unknown_policy-deny",
-        "testdata/policies/prebuilt/handle_unknown_policy-reject",
-        "testdata/policies/prebuilt/minimal_policy",
-        "testdata/policies/prebuilt/range_transition_policy",
-        "testdata/policies/prebuilt/role_transition_not_allowed_policy",
-        "testdata/policies/prebuilt/role_transition_policy",
-        "testdata/policies/prebuilt/type_transition_policy",
-        "testdata/policies/prebuilt/with_additional_domain_policy",
-        "testdata/policies/prebuilt/with_unlabeled_access_domain_policy",
-        "testdata/policies/selinux_testsuite",
-    ],
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
     proc_macro_deps = [
@@ -154,11 +87,18 @@ rustc_test(
     # Link `libstd` statically so the test-only `#[global_allocator]` guard
     # intercepts allocations routed through `libstd`/`liballoc` helpers.
     build_flags = ["//build/config/fuchsia:static_rust_standard_library"],
+    compile_data = [
+        "//src/starnix/lib/selinux/testdata:expectations/emulator",
+        "//src/starnix/lib/selinux/testdata:expectations/selinux_testsuite",
+        "//src/starnix/lib/selinux/testdata:policies/emulator",
+        "//src/starnix/lib/selinux/testdata:policies/selinux_testsuite",
+    ],
     crate = ":selinux",
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia-sync",
+        "//src/starnix/lib/selinux/testdata:selinux_test_policies",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json5",
     ],

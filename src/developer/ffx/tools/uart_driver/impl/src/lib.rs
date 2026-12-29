@@ -59,8 +59,8 @@ pub fn is_char_device(path: &str) -> bool {
 mod adapters;
 use adapters::FDomainTransport;
 use fdomain_client::fidl::DiscoverableProtocolMarker as _;
-use fdomain_fuchsia_developer_remotecontrol as rcs_fdomain;
-use fdomain_fuchsia_io as fio_fdomain;
+use fdomain_fuchsia_developer_remotecontrol as rcs;
+use fdomain_fuchsia_io as fio;
 pub use ffx_tool_uart::stream::{AsyncUart, UartStream, connect_uart_stream};
 
 /// Errors that can occur when managing Unix domain socket lifecycle and stale socket cleanup.
@@ -173,7 +173,7 @@ pub enum IdentityError {
     Fidl(#[source] fidl::Error),
     /// The IdentifyHost service returned an error status.
     #[error("IdentifyHost returned error: {0:?}")]
-    Identify(rcs_fdomain::IdentifyHostError),
+    Identify(rcs::IdentifyHostError),
     /// The FDomain transport closed prematurely during negotiation.
     #[error("FDomain transport closed prematurely")]
     TransportClosed,
@@ -1167,13 +1167,13 @@ impl HostDriver {
     async fn identify_host_over_client(
         client: &Arc<fdomain_client::Client>,
     ) -> Result<(Option<String>, Option<String>), IdentityError> {
-        let (proxy, server_end) = client.create_proxy::<rcs_fdomain::RemoteControlMarker>();
+        let (proxy, server_end) = client.create_proxy::<rcs::RemoteControlMarker>();
         let ns = client.namespace().await.map_err(IdentityError::Namespace)?;
-        let ns = fio_fdomain::DirectoryProxy::new(ns);
+        let ns = fio::DirectoryProxy::new(ns);
         ns.open(
-            rcs_fdomain::RemoteControlMarker::PROTOCOL_NAME,
-            fio_fdomain::Flags::PROTOCOL_SERVICE,
-            &fio_fdomain::Options::default(),
+            rcs::RemoteControlMarker::PROTOCOL_NAME,
+            fio::Flags::PROTOCOL_SERVICE,
+            &fio::Options::default(),
             server_end.into_channel(),
         )
         .map_err(IdentityError::OpenRcs)?;

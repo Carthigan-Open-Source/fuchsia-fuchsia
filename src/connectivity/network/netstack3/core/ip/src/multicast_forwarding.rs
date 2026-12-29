@@ -24,7 +24,7 @@ use core::sync::atomic::Ordering;
 use net_types::ip::{GenericOverIp, Ip, IpVersionMarker};
 use netstack3_base::{
     AnyDevice, AtomicInstant, BindingsSyncTypes, CounterContext, DeviceIdContext, EventContext,
-    HandleableTimer, InstantBindingsTypes, InstantContext, LocalFrameDestination, Marks,
+    GsoInfo, HandleableTimer, InstantBindingsTypes, InstantContext, LocalFrameDestination, Marks,
     MonotonicTimer, TimerBindingsTypes, TimerContext, WeakDeviceIdentifier,
 };
 use packet_formats::ip::IpPacket;
@@ -206,6 +206,7 @@ pub(crate) fn lookup_multicast_route_or_stash_packet<I, B, CC, BC>(
     frame_dst: Option<LocalFrameDestination>,
     max_fragment_len: Option<usize>,
     marks: Marks,
+    gso_info: Option<GsoInfo>,
 ) -> Option<MulticastRouteTargets<CC::DeviceId>>
 where
     I: IpLayerIpExt,
@@ -285,6 +286,7 @@ where
                     frame_dst,
                     max_fragment_len,
                     marks,
+                    gso_info,
                 )
             }) {
                 QueuePacketOutcome::QueuedInNewQueue => {
@@ -726,6 +728,7 @@ mod tests {
             FRAME_DST,
             MAX_FRAGMENT_LEN,
             Default::default(),
+            None,
         );
 
         // Verify that multicast routing events are generated.

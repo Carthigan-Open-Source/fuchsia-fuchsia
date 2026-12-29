@@ -419,9 +419,19 @@ VK_TEST_F(ShaderProgramTest, PipelineBuilder) {
 
   // Now we start testing the pipeline builder!
 
-  // Test that we can create pipelines using a pipeline builder which doesn't us a VkPipeline cache.
+  // Test that the single-argument constructor creates an in-process `vk::PipelineCache` without
+  // enabling persistence callbacks.
   {
     PipelineBuilder builder(escher->vk_device());
+    ASSERT_TRUE(builder.cache_for_test());
+    EXPECT_FALSE(builder.has_pending_pipeline_cache_data());
+
+    std::vector<uint8_t> initial_cache_data;
+    if (!escher::test::GlobalEscherUsesSwiftShader()) {
+      auto initial_result = escher->vk_device().getPipelineCacheData(builder.cache_for_test());
+      EXPECT_EQ(initial_result.result, vk::Result::eSuccess);
+      initial_cache_data = std::move(initial_result.value);
+    }
 
     auto pipeline1 = builder.BuildGraphicsPipeline(*create_info1, /*do_logging=*/false);
 
@@ -440,6 +450,21 @@ VK_TEST_F(ShaderProgramTest, PipelineBuilder) {
     EXPECT_EQ(2U, log_graphics_callback_count);
     auto pipeline6 = builder.BuildGraphicsPipeline(*create_info2, /*do_logging=*/true);
     EXPECT_EQ(3U, log_graphics_callback_count);
+
+    // Without a `StorePipelineCacheDataCallback`, `MaybeStorePipelineCacheData()` must remain a
+    // no-op even though pipelines were compiled into the in-process `vk::PipelineCache`.
+    EXPECT_FALSE(builder.has_pending_pipeline_cache_data());
+    builder.MaybeStorePipelineCacheData();
+    EXPECT_FALSE(builder.has_pending_pipeline_cache_data());
+    if (!escher::test::GlobalEscherUsesSwiftShader()) {
+      const auto cache_data = escher->vk_device().getPipelineCacheData(builder.cache_for_test());
+      EXPECT_EQ(cache_data.result, vk::Result::eSuccess);
+      EXPECT_FALSE(cache_data.value.empty());
+      if (!escher::test::GlobalEscherUsesSoftwareGpu() &&
+          !escher::test::GlobalEscherUsesVirtualGpu()) {
+        EXPECT_NE(cache_data.value, initial_cache_data);
+      }
+    }
 
     ASSERT_TRUE(pipeline1);
     ASSERT_TRUE(pipeline2);

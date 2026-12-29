@@ -52,7 +52,7 @@ def summarize_perf_files(
     output_by_name: dict[tuple[str, str], dict[str, Any]] = {}
     result: list[dict[str, Any]] = []
     for json_file in json_files:
-        with open(json_file, "r") as f:
+        with open(json_file) as f:
             json_data = json.load(f)
         if not isinstance(json_data, list):
             raise ValueError("Top level fuchsiaperf node must be a list")

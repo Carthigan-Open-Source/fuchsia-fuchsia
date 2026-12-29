@@ -12,8 +12,8 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_CLOCK_MONOTONIC, ZX_DEFAULT_TIMER_RIGHTS, ZX_OBJ_TYPE_TIMER, ZX_TIMER_SIGNALED, zx_clock_t,
-    zx_duration_t, zx_rights_t, zx_time_t,
+    ZX_CLOCK_MONOTONIC, ZX_DEFAULT_TIMER_RIGHTS, ZX_TIMER_SIGNALED, zx_clock_t, zx_duration_t,
+    zx_rights_t, zx_time_t,
 };
 
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
@@ -23,16 +23,8 @@ use crate::platform_rs::timer::{
     DurationUnknown, InstantUnknown, current_boot_time, current_mono_time,
 };
 
-use super::timer_dispatcher_ffi::cpp_timer_dispatcher_create;
-use super::{DispatcherOps, KernelHandle};
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    TimerDispatcherState,
-    object_constants::kTimerDispatcherStateSize,
-    object_constants::kTimerDispatcherStateAlign,
-);
+use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 
 /// Timer IRQ callback that enqueues the timer's low-latency DPC.
 ///
@@ -73,7 +65,6 @@ define_kcounter!(DISPATCHER_TIMER_DESTROY_COUNT, "dispatcher.timer.destroy", Sum
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct TimerDispatcherState {
     canary: Canary<{ fbl::magic(b"TIMR") }>,
     options: u32,
@@ -99,8 +90,24 @@ pub struct TimerDispatcherState {
     lock: KMutex<TrackedCriticalMutex>,
 }
 
+// SAFETY:
+// - `canary`, `options`, and `clock_id` are immutable after initialization and `Send + Sync`.
+// - `lock` is `Send + Sync` and synchronizes `deadline`, `slack_amount`, `cancel_pending`, and
+//   `timer`.
+// - `dpc` holds the enclosing pinned `TimerDispatcher` pointer, is synchronized by `DpcRunner`, and
+//   is only enqueued from `timer_irq_callback` while a reference count keeps `TimerDispatcher`
+//   alive.
+// - `PinnedDrop::drop` runs only at refcount 0 on a deferred-deletion thread after any timer
+//   callback and DPC have completed, reading `deadline`/`slack_amount` and updating atomic
+//   kcounters.
+unsafe impl Send for TimerDispatcherState {}
+// SAFETY: See `Send` above; immutable fields (`canary`, `options`, `clock_id`) and `lock` are
+// `Sync`, while concurrent mutable accesses synchronize via `lock` and `DpcRunner`.
+unsafe impl Sync for TimerDispatcherState {}
+
 impl TimerDispatcherState {
-    pub fn init(
+    #[inline]
+    fn init(
         dispatcher: *const TimerDispatcher,
         options: u32,
         clock_id: zx_clock_t,
@@ -130,31 +137,25 @@ impl PinnedDrop for TimerDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-    pub struct TimerDispatcher,
-    TimerDispatcherState,
-    ZX_OBJ_TYPE_TIMER,
-    object_constants::kTimerDispatcherStateOffset
-);
+pub type TimerDispatcher = TypedDispatcher<TimerDispatcherState>;
 
-impl TimerDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_TIMER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `TimerDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_TIMER` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for TimerDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Timer;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_TIMER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = TimerDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for TimerDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &TimerDispatcher) {
+        TimerDispatcher::on_zero_handles(disp);
     }
 }
 
@@ -168,7 +169,7 @@ enum OnTimerFiredAction {
 }
 
 impl TimerDispatcher {
-    /// Creates a new TimerDispatcher via C++ and returns its kernel handle and rights.
+    /// Creates a new `TimerDispatcher` and returns its kernel handle and rights.
     pub fn create(
         options: u32,
         clock_id: zx_clock_t,
@@ -183,15 +184,14 @@ impl TimerDispatcher {
             _ => return Err(Status::INVALID_ARGS),
         }
 
-        // SAFETY: `cpp_timer_dispatcher_create` initializes the handle on success.
-        let handle = unsafe {
-            KernelHandle::create(|out| cpp_timer_dispatcher_create(options, clock_id, out))
-        }?;
-        Ok((handle, ZX_DEFAULT_TIMER_RIGHTS))
+        let disp = Self::alloc_with_state(0, |this, _| {
+            TimerDispatcherState::init(this, options, clock_id)
+        })?;
+        Ok((KernelHandle::new(disp), ZX_DEFAULT_TIMER_RIGHTS))
     }
 
     // Not inlined: acquiring the timer lock would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         // The timers can be kept alive indefinitely by the callbacks, so

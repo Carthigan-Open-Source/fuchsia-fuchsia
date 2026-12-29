@@ -31,7 +31,8 @@ It also provides:
     blocking slices, and chronological handoff timeline per launch (via `critical_path.py`).
 """
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from critical_path import (
     SpineSegment,

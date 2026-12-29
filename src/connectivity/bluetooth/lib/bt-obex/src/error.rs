@@ -37,6 +37,8 @@ pub enum Error {
     NotImplemented { operation: OpCode },
     #[error("Packet size ({}) exceeds the negotiated maximum ({})", .size, .max)]
     PacketTooLarge { size: usize, max: usize },
+    #[error("Authentication failed: {0}")]
+    AuthenticationFailed(String),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -66,6 +68,10 @@ impl Error {
         Self::PacketTooLarge { size, max }
     }
 
+    pub fn authentication_failed(msg: impl Into<String>) -> Self {
+        Self::AuthenticationFailed(msg.into())
+    }
+
     pub fn other(msg: impl Into<String>) -> Self {
         Self::Other(format_err!(msg.into()).into())
     }
@@ -81,20 +87,13 @@ impl Error {
             Self::SrmNotSupported => "Single Response Mode is not supported",
             Self::NotImplemented { .. } => "Operation is not implemented",
             Self::PacketTooLarge { .. } => "Packet exceeds the maximum size",
+            Self::AuthenticationFailed(_) => "Authentication failed",
             Self::IOError(_)
             | Self::PeerDisconnected
             | Self::PeerRejected { .. }
             | Self::PeerResponse { .. }
             | Self::Other(_) => "Could not process the request",
         }
-    }
-}
-
-// TODO(https://fxbug.dev/595294910): Remove once ObexTransport is generic over the channel type.
-#[cfg(target_os = "fuchsia")]
-impl From<zx::Status> for Error {
-    fn from(status: zx::Status) -> Self {
-        Self::io(status)
     }
 }
 
@@ -191,6 +190,7 @@ mod tests {
             Error::from(ObexObjectError::invalid_data(INTERNAL)).description(),
             "Invalid OBEX object",
         );
+        assert_eq!(Error::authentication_failed(INTERNAL).description(), "Authentication failed",);
         for error in [
             Error::io(std::io::Error::other(INTERNAL)),
             Error::PeerDisconnected,

@@ -30,7 +30,7 @@ def main():
     args = parser.parse_args()
 
     # Read the path to the instrumented coverage test binary.
-    with open(args.input, "r") as f:
+    with open(args.input) as f:
         coverage_test_binary_path = f.read().strip()
 
     # Copy instrumented coverage test binary to the given output path.

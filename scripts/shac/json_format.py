@@ -88,7 +88,7 @@ def main():
 
     for json_path in args.file:
         try:
-            with open(json_path, "r", encoding="utf-8") as f:
+            with open(json_path, encoding="utf-8") as f:
                 original = f.read()
             data = json.loads(original)
             formatted = json.dumps(

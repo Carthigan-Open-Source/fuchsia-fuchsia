@@ -5,10 +5,13 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"go.fuchsia.dev/fuchsia/tools/check-licenses/stages/validate"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -157,7 +160,7 @@ func (b *Builder) walkDir(baseDir string) error {
 			return nil
 		}
 
-		if filepath.Ext(path) == ".json" {
+		if (category == "configs" || filepath.Base(absBaseDir) == "configs") && filepath.Ext(path) == ".json" {
 			if filepath.Base(path) == "template.json" || filepath.Base(path) == "config.json" {
 				return nil
 			}
@@ -178,12 +181,21 @@ func (b *Builder) parseConfigFile(path string) error {
 	}
 	b.seen[path] = true
 
-	bytes, err := os.ReadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	var f ConfigFile
-	if err := json.Unmarshal(bytes, &f); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		return fmt.Errorf("failed to parse config file %q: %w", path, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return fmt.Errorf("failed to parse config file %q: unexpected trailing JSON data", path)
+		}
 		return fmt.Errorf("failed to parse config file %q: %w", path, err)
 	}
 

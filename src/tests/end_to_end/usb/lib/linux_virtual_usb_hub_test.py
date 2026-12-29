@@ -9,7 +9,12 @@ from typing import Any
 from unittest import mock
 
 from honeydew import errors
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub,
+)
 from honeydew.utils import common, host_shell
 from testusb import ioctl
 from usb_lib import linux_virtual_usb_hub, usb_power_hub_base_test, usb_reset
@@ -70,7 +75,7 @@ class LinuxVirtualUsbAuthorizePowerHubTests(unittest.TestCase):
         self.platform_patcher.stop()
         with mock.patch.object(platform, "system", return_value="Darwin"):
             with self.assertRaisesRegex(
-                usb_power_hub.UsbPowerHubError,
+                usb_power_hub_errors.UsbPowerHubError,
                 "LinuxVirtualUsbAuthorizePowerHub is only supported on Linux",
             ):
                 linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub()
@@ -225,7 +230,7 @@ class LinuxVirtualUsbAuthorizePowerHubTests(unittest.TestCase):
     ) -> None:
         """Test power_off failure raises UsbPowerHubError."""
         hub = linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub()
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             hub.power_off()
 
     @mock.patch.object(
@@ -260,7 +265,7 @@ class LinuxVirtualUsbAuthorizePowerHubTests(unittest.TestCase):
     ) -> None:
         """Test power_on failure raises UsbPowerHubError."""
         hub = linux_virtual_usb_hub.LinuxVirtualUsbAuthorizePowerHub()
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             hub.power_on()
 
     # Tests for discovery with serial number matching
@@ -587,7 +592,7 @@ class LinuxVirtualUsbResetPowerHubTests(unittest.TestCase):
         """Test init fails when the usbfs device node is not writable."""
         self.mock_access.return_value = False
         with self.assertRaisesRegex(
-            usb_power_hub.UsbPowerHubError, "/dev/bus/usb/001/005"
+            usb_power_hub_errors.UsbPowerHubError, "/dev/bus/usb/001/005"
         ):
             linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub()
 
@@ -621,7 +626,7 @@ class LinuxVirtualUsbResetPowerHubTests(unittest.TestCase):
         """Test a failed USBDEVFS_RESET raises UsbPowerHubError."""
         self.mock_reset.side_effect = OSError(16, "Device or resource busy")
         hub = linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub()
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             hub.reset()
 
     def test_reset_invalid_devnum_raises_error(self) -> None:
@@ -630,14 +635,16 @@ class LinuxVirtualUsbResetPowerHubTests(unittest.TestCase):
         with mock.patch(
             "builtins.open", mock.mock_open(read_data="not-a-number\n")
         ):
-            with self.assertRaises(usb_power_hub.UsbPowerHubError):
+            with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
                 hub.reset()
         self.mock_reset.assert_not_called()
 
     def test_power_off_raises_error(self) -> None:
         """Test power_off is not supported."""
         hub = linux_virtual_usb_hub.LinuxVirtualUsbResetPowerHub()
-        with self.assertRaisesRegex(usb_power_hub.UsbPowerHubError, "reset"):
+        with self.assertRaisesRegex(
+            usb_power_hub_errors.UsbPowerHubError, "reset"
+        ):
             hub.power_off()
         self.mock_reset.assert_not_called()
 

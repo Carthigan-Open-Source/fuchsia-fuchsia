@@ -8,6 +8,7 @@
 #include <lib/async/dispatcher.h>
 #include <lib/zx/event.h>
 #include <lib/zx/result.h>
+#include <sys/types.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls.h>
@@ -15,12 +16,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <fbl/algorithm.h>
 #include <fbl/ref_ptr.h>
 #include <safemath/safe_conversions.h>
 
@@ -34,6 +37,12 @@ namespace memfs {
 size_t GetPageSize() {
   static const size_t kPageSize = static_cast<size_t>(zx_system_get_page_size());
   return kPageSize;
+}
+
+uint64_t GetMaxFileSize() {
+  static const uint64_t kMaxFileSize =
+      fbl::round_down(static_cast<uint64_t>(std::numeric_limits<off_t>::max()), GetPageSize());
+  return kMaxFileSize;
 }
 
 zx::result<fs::FilesystemInfo> Memfs::GetFilesystemInfo() {

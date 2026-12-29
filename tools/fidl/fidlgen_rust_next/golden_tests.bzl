@@ -11,7 +11,6 @@ load("//tools/fidl/fidlc/testdata:info.bzl", "fidl_testdata_info")
 
 visibility("private")
 
-# LINT.IfChange(golden_tests)
 def fidlgen_rust_next_golden_tests(*, name, visibility = None):
     """Defines golden file verification targets for fidlgen_rust_next.
 
@@ -79,5 +78,3 @@ def fidlgen_rust_next_golden_tests(*, name, visibility = None):
         target_compatible_with = HOST_OS_CONSTRAINTS,
         visibility = visibility,
     )
-
-# LINT.ThenChange(BUILD.gn:golden_tests)

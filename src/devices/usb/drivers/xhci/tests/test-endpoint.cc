@@ -18,7 +18,7 @@ Endpoint::Endpoint(UsbXhci* hci, uint32_t device_id, uint8_t address)
 }
 
 zx_status_t Endpoint::Init(EventRing* event_ring, fdf::MmioBuffer* mmio) {
-  return transfer_ring_.Init(zx_system_get_page_size(), kFakeBti, event_ring, false, mmio, hci_);
+  return transfer_ring_.Init(zx_system_get_page_size(), hci_->bti(), event_ring, false, mmio, hci_);
 }
 
 Endpoint::~Endpoint() = default;

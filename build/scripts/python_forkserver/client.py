@@ -121,7 +121,12 @@ class Request:
 # Created in the build directory when an action runs without a server, so
 # that only one warns; forkserver_wrap.py deletes it to re-arm the warning.
 SLOW_PATH_MARKER = ".python_forkserver_slow_path"
-_HANDSHAKE_TIMEOUT_S = 2.0
+# Tolerate transient CPU saturation across concurrent builds; a dead server
+# still fails immediately with ECONNREFUSED or EOF.
+_HANDSHAKE_TIMEOUT_S = 30.0
+# Once the worker pid is known, wake recv() periodically to check whether a
+# signaled worker exited while the server is unresponsive.
+_SIGNAL_POLL_S = 2.0
 _FORWARDED_SIGNALS = (_signal.SIGINT, _signal.SIGTERM, _signal.SIGHUP)
 
 
@@ -198,7 +203,7 @@ class _Messenger:
         """Runs `argv` on the forkserver at `name`, then exits like the worker.
 
         1. Connects and waits for the server's ready message (fails if it
-           doesn't come within 2 s).
+           doesn't come within _HANDSHAKE_TIMEOUT_S).
         2. Sends the request (cwd, umask, argv, environment) along with this
            process's stdin/stdout/stderr, so the worker writes straight to our
            caller's pipes. SIGINT/SIGTERM/SIGHUP are forwarded to the worker
@@ -288,11 +293,11 @@ class _Messenger:
     def _wait_for_worker(self, sock: _socket.socket) -> "NoReturn":
         """Waits for the worker's pid, then exits with its wait status.
 
-        The pid must arrive within the handshake timeout. After that, the
-        action may run as long as it needs: the timeout only wakes this loop so
-        that, once a signal has been forwarded, the client still exits if the
-        worker is gone but the server never reports it (for example, because
-        the server is stopped).
+        The pid must arrive within _HANDSHAKE_TIMEOUT_S. After that, the
+        action may run as long as it needs: the socket timeout drops to
+        _SIGNAL_POLL_S so that, once a signal has been forwarded, the client
+        still exits promptly if the worker is gone but the server never reports
+        it (for example, because the server is stopped).
         """
         buf = b""
         while True:
@@ -325,6 +330,7 @@ class _Messenger:
                 buf = buf[MESSAGE_SIZE:]
                 if tag == TAG_PID:
                     self.worker_pid = value
+                    sock.settimeout(_SIGNAL_POLL_S)
                     if self.pending_signal:
                         self._forward_signal(self.pending_signal, None)
                 elif tag == TAG_STATUS:

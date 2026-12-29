@@ -423,6 +423,7 @@ mod tests {
         let (_features, default_modules) =
             parse_default_features(&default_info, &[]).expect("default modules should parse");
         assert!(!default_modules.is_enabled("battery_manager"));
+        assert!(!default_modules.is_enabled("dma_heap"));
         assert!(!default_modules.is_enabled("goog_chip_info"));
         assert!(!default_modules.is_enabled("power_residency"));
 
@@ -435,6 +436,10 @@ mod tests {
             vec!["battery_manager".to_string(), "hvdcp_opti".to_string()],
         );
         assert!(parse_default_features(&battery_hvdcp_conflict, &[]).is_err());
+
+        let dma_heap_fastrpc_conflict =
+            test_start_info(Vec::new(), vec!["dma_heap".to_string(), "fastrpc".to_string()]);
+        assert!(parse_default_features(&dma_heap_fastrpc_conflict, &[]).is_err());
     }
 
     #[fuchsia::test]

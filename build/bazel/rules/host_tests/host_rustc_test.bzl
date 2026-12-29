@@ -16,6 +16,7 @@ def wrap_host_rust_test(
         test_label = None,
         test_args = [],
         test_data = [],
+        tags = [],
         target_compatible_with = None,
         visibility = None):
     """Generate a host_test() target to run a rust_test().
@@ -79,6 +80,7 @@ def wrap_host_rust_test(
         test_label = test_label,
         test_args = test_args,
         data = test_data,
+        tags = tags,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
     )
@@ -137,13 +139,12 @@ def define_and_wrap_host_rust_test(
     # When tags comes from expanding the kwargs of an inherited parent rule,
     # attributes such as tags can be set to None instead of an empty list. In
     # that case, default to an empty list.
-    tags = (tags or [])
-    if "manual" not in tags:
-        tags = tags + ["manual"]
+    host_tags = list(tags or [])
+    binary_tags = host_tags if "manual" in host_tags else host_tags + ["manual"]
 
     rust_test_rule(
         name = binary_name,
-        tags = tags,
+        tags = binary_tags,
         target_compatible_with = target_compatible_with,
         visibility = ["//visibility:private"],
         **kwargs
@@ -155,6 +156,7 @@ def define_and_wrap_host_rust_test(
         binary_name = binary_name,
         test_args = test_args,
         test_data = test_data,
+        tags = host_tags,
         target_compatible_with = target_compatible_with,
         visibility = visibility,
     )

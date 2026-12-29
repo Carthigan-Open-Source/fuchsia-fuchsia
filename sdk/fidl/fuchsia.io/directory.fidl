@@ -545,8 +545,9 @@ open protocol Directory {
     /// `dst` must be a resolved object name. Including "/" in the string will
     /// return `ZX_ERR_INVALID_ARGS`.
     ///
-    /// This method requires following rights: `OpenFlags.RIGHT_WRITABLE` and
-    /// `OpenFlags.RIGHT_READABLE`, otherwise returns `ZX_ERR_BAD_HANDLE`.
+    /// This method requires [`RW_STAR_DIR`] rights on the current connection and
+    /// [`Rights.MODIFY_DIRECTORY`] on the connection identified by `dst_parent_token`, otherwise
+    /// returns `ZX_ERR_BAD_HANDLE`.
     ///
     /// This will be atomic with respect to renaming or unlinking the source concurrently e.g. if
     /// there are two actors operating concurrently, and one actor performs a rename that affects
@@ -603,22 +604,14 @@ open protocol Directory {
     /// `src` and `dst` must be valid node names.
     /// See [`Name`] for what constitutes a valid name.
     ///
-    /// This method requires the following rights on both the current connection, and the connection
-    /// identified by `dst_parent_token`:
+    /// This method requires the [`Rights.MODIFY_DIRECTORY`] right on both the current connection
+    /// and the connection identified by `dst_parent_token`.
     ///
-    /// * [`Rights.ENUMERATE`]
-    /// * [`Rights.MODIFY_DIRECTORY`]
-    ///
-    /// The following requirements are necessary to avoid rights escalations.
-    ///
-    /// If the source and destination directory differ, the source directory must also have the
-    /// maximal set of abilities supported for files, which would typically be
-    /// [`Rights.READ_BYTES`], [`Rights.WRITE_BYTES`], [`Rights.GET_ATTRIBUTES`] and
-    /// [`Rights.UPDATE_ATTRIBUTES`]. Some filesystems might also support the [`Rights.EXECUTE`]
-    /// right.
-    ///
-    /// If `src` refers to a directory, and differs from the destination directory, then the source
-    /// directory must have also have the [`Rights.CONNECT`] and [`Rights.TRAVERSE`] rights.
+    /// To avoid rights escalations, if the source and destination directories differ, the source
+    /// directory connection must also have [`RW_STAR_DIR`] rights (i.e. [`Rights.CONNECT`],
+    /// [`Rights.ENUMERATE`], [`Rights.TRAVERSE`], [`Rights.READ_BYTES`], [`Rights.WRITE_BYTES`],
+    /// [`Rights.MODIFY_DIRECTORY`], [`Rights.GET_ATTRIBUTES`], and [`Rights.UPDATE_ATTRIBUTES`]).
+    /// Some filesystems might also require the [`Rights.EXECUTE`] right.
     ///
     /// * error `ZX_ERR_INVALID_ARGS` if `src` or `dst` is invalid.
     /// * error `ZX_ERR_ACCESS_DENIED` for insufficient rights.

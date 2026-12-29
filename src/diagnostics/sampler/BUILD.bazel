@@ -11,6 +11,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -119,4 +120,10 @@ fx_component(
 fuchsia_structured_config_rust_lib(
     name = "sampler-component-config",
     cm_label = ":sampler-manifest",
+)
+
+fx_package(
+    name = "sampler",
+    components = [":sampler-component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

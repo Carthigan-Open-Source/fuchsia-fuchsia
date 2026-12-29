@@ -148,7 +148,7 @@ class AdbThroughputTest(fuchsia_base_test.FuchsiaBaseTest):
         processor = cpu.CpuMetricsProcessor(aggregates_only=True)
         model = trace_importing.create_model_from_trace_file_path(
             trace_path,
-            patterns=processor.event_patterns,
+            event_filter=processor.event_filter,
         )
         test_case_results.extend(processor.process_metrics(model))
 

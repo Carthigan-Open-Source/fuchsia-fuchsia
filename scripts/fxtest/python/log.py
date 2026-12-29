@@ -15,8 +15,8 @@ import statistics
 import sys
 import types
 import zlib
-from collections.abc import Iterator, Mapping, Set
-from typing import Any, BinaryIO, Callable, TextIO
+from collections.abc import Callable, Iterator, Mapping, Set
+from typing import Any, BinaryIO, TextIO
 
 import dataparse
 import environment

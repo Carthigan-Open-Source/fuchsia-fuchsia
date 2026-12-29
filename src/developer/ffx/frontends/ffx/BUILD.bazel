@@ -5,6 +5,7 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "rustc_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_host_tool_atom")
 load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 load("//src/developer/ffx/lib/version/build:ffx_apply_version.bzl", "ffx_apply_version")
 
@@ -71,10 +72,19 @@ ffx_apply_version(
     name = "ffx",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     unversioned_binary = ":ffx_bin_unversioned",
-    visibility = [
-        "//build/bazel/rules/tests:__pkg__",
-        "//src/developer/ffx:__pkg__",
-    ],
+    visibility = ["//src/developer/ffx:__pkg__"],
+)
+
+# Packages the versioned `:ffx` executable as an IDK host tool. GN still ships
+# `ffx` through `//src/developer/ffx:bin_sdk`.
+# @bazel2gn:skip
+idk_host_tool_atom(
+    name = "ffx_idk",
+    api_area = "Developer",
+    category = "partner",
+    idk_name = "ffx",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tool = ":ffx",
 )
 
 host_rustc_test(

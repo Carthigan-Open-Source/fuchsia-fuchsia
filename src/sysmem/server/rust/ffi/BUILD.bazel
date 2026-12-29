@@ -1,0 +1,80 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/rust:rustc_staticlib.bzl", "rustc_staticlib")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_staticlib(
+    name = "ffi_staticlib",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    crate_name = "sysmem_server_rust_ffi",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/sysmem/server/rust:sysmem_server",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_test(
+    name = "ffi_staticlib_test",
+    crate = ":ffi_staticlib",
+    # Sets the GN binary name to avoid a `${root_out_dir}` collision with
+    # `//zircon/system/ulib/image-format/rust/ffi:ffi_staticlib_test`.
+    crate_name = "sysmem_server_rust_ffi_staticlib_test",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "sysmem-server-rust-ffi-unittest",
+    unit_tests = [":ffi_staticlib_test"],
+)
+
+fx_cc_library(
+    name = "ffi",
+    testonly = True,
+    hdrs = ["include/lib/sysmem-server-rust/ffi.h"],
+    includes = ["include"],
+    public_configs = [":include_config"],
+    visibility = [
+        "//src/graphics/display/lib/fake-display-stack:__pkg__",
+        "//src/sysmem:__subpackages__",
+    ],
+    deps = [":ffi_staticlib"],
+    alwayslink = True,
+)
+
+# TODO(https://fxbug.dev/570694755): Verify whether ffi_cpp_test should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
+fx_cc_test_binary(
+    name = "ffi_cpp_test",
+    srcs = ["ffi_cpp_test.cc"],
+    gn_output_name = "sysmem_server_rust_ffi_cpp_test",
+    # Fuchsia-only: uses <lib/zx/channel.h> from //zircon/system/ulib/zx.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":ffi",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "sysmem-server-rust-ffi-cpp-unittest",
+    unit_tests = [":ffi_cpp_test"],
+)

@@ -76,6 +76,9 @@ impl DefineSubsystemConfiguration<PlatformKernelConfig> for KernelSubsystem {
         if let Some(warning_mb) = kernel_config.oom.warning_mb {
             builder.kernel_arg(KernelArg::OomWarningMib(warning_mb));
         }
+        if let Some(imminent_oom_delta_mb) = kernel_config.oom.imminent_oom_delta_mb {
+            builder.kernel_arg(KernelArg::OomImminentOomDeltaMib(imminent_oom_delta_mb));
+        }
         let oom_capability = |val: Option<u32>| match val {
             Some(mb) => Config::new(ConfigValueType::Uint32, mb.into()),
             None => Config::new_void(),
@@ -92,9 +95,10 @@ impl DefineSubsystemConfiguration<PlatformKernelConfig> for KernelSubsystem {
             "fuchsia.kernel.oom.WarningMb",
             oom_capability(kernel_config.oom.warning_mb),
         )?;
-        if let Some(imminent_oom_delta_mb) = kernel_config.oom.imminent_oom_delta_mb {
-            builder.kernel_arg(KernelArg::OomImminentOomDeltaMib(imminent_oom_delta_mb));
-        }
+        builder.set_config_capability(
+            "fuchsia.kernel.oom.ImminentOomDeltaMb",
+            oom_capability(kernel_config.oom.imminent_oom_delta_mb),
+        )?;
         if let Some(debounce_mb) = kernel_config.oom.debounce_mb {
             builder.kernel_arg(KernelArg::OomDebounceMib(debounce_mb));
         }
@@ -815,11 +819,9 @@ mod test {
     }
 
     #[test]
-    fn test_oom_thresholds() {
-        use assembly_config_schema::platform_settings::kernel_config::OomConfig;
-
-        // When OomConfig fields are None, no kernel.oom.* args are emitted and the
-        // configuration capabilities are Void.
+    fn test_oom_thresholds_default_void() {
+        // Ensures unset OOM watermarks do not emit kernel command-line overrides (preserving
+        // kernel defaults) while still providing Void capabilities so optional consumers resolve.
         let completed_config = build_with_platform_kernel_config(Default::default());
         assert!(completed_config.kernel_args.is_empty());
         assert_eq!(
@@ -834,14 +836,24 @@ mod test {
             completed_config.configuration_capabilities["fuchsia.kernel.oom.WarningMb"],
             Config::new_void()
         );
+        assert_eq!(
+            completed_config.configuration_capabilities["fuchsia.kernel.oom.ImminentOomDeltaMb"],
+            Config::new_void()
+        );
+    }
 
-        // When OomConfig fields are Some(...), both kernel.oom.*-mb args and Uint32
-        // configuration capabilities are emitted.
+    #[test]
+    fn test_oom_thresholds_configured() {
+        use assembly_config_schema::platform_settings::kernel_config::OomConfig;
+
+        // Ensures configured OOM watermarks stay consistent between kernel arguments and the
+        // Uint32 capabilities consumed by userspace components.
         let completed_config = build_with_platform_kernel_config(PlatformKernelConfig {
             oom: OomConfig {
                 out_of_memory_mb: Some(60),
                 critical_mb: Some(180),
                 warning_mb: Some(360),
+                imminent_oom_delta_mb: Some(20),
                 ..Default::default()
             },
             ..Default::default()
@@ -849,6 +861,7 @@ mod test {
         assert!(completed_config.kernel_args.contains("kernel.oom.outofmemory-mb=60"));
         assert!(completed_config.kernel_args.contains("kernel.oom.critical-mb=180"));
         assert!(completed_config.kernel_args.contains("kernel.oom.warning-mb=360"));
+        assert!(completed_config.kernel_args.contains("kernel.oom.imminent-oom-delta-mb=20"));
         assert_eq!(
             completed_config.configuration_capabilities["fuchsia.kernel.oom.OutOfMemoryMb"],
             Config::new(ConfigValueType::Uint32, 60.into())
@@ -860,6 +873,10 @@ mod test {
         assert_eq!(
             completed_config.configuration_capabilities["fuchsia.kernel.oom.WarningMb"],
             Config::new(ConfigValueType::Uint32, 360.into())
+        );
+        assert_eq!(
+            completed_config.configuration_capabilities["fuchsia.kernel.oom.ImminentOomDeltaMb"],
+            Config::new(ConfigValueType::Uint32, 20.into())
         );
     }
 

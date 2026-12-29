@@ -48,6 +48,21 @@ impl FromExt<ot::SrpServerState> for SrpServerState {
     }
 }
 
+impl FromExt<ot::SrpClientItemState> for SrpClientItemState {
+    fn from_ext(x: ot::SrpClientItemState) -> Self {
+        match x {
+            ot::SrpClientItemState::ToAdd => SrpClientItemState::ToAdd,
+            ot::SrpClientItemState::Adding => SrpClientItemState::Adding,
+            ot::SrpClientItemState::ToRefresh => SrpClientItemState::ToRefresh,
+            ot::SrpClientItemState::Refreshing => SrpClientItemState::Refreshing,
+            ot::SrpClientItemState::ToRemove => SrpClientItemState::ToRemove,
+            ot::SrpClientItemState::Removing => SrpClientItemState::Removing,
+            ot::SrpClientItemState::Registered => SrpClientItemState::Registered,
+            ot::SrpClientItemState::Removed => SrpClientItemState::Removed,
+        }
+    }
+}
+
 impl FromExt<ot::SrpServerAddressMode> for SrpServerAddressMode {
     fn from_ext(x: ot::SrpServerAddressMode) -> Self {
         match x {

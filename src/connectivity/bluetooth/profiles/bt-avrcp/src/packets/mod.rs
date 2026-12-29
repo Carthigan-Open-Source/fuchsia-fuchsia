@@ -614,14 +614,16 @@ pub trait VendorCommand: VendorDependentPdu {
 
 /// For sending raw pre-assembled packets, typically as part of test packets. No decoder for this
 /// packet type.
+#[derive(Debug)]
 pub struct RawVendorDependentPacket {
+    command_type: AvcCommandType,
     pdu_id: PduId,
     payload: Vec<u8>,
 }
 
 impl RawVendorDependentPacket {
-    pub fn new(pdu_id: PduId, payload: &[u8]) -> Self {
-        Self { pdu_id, payload: payload.to_vec() }
+    pub fn new(command_type: AvcCommandType, pdu_id: PduId, payload: &[u8]) -> Self {
+        Self { command_type, pdu_id, payload: payload.to_vec() }
     }
 }
 
@@ -649,12 +651,10 @@ impl VendorDependentPdu for RawVendorDependentPacket {
     }
 }
 
-// TODO(https://fxbug.dev/42117416): Specify the command type with the REPL when sending raw packets.
-// For now, default to Control.
-/// Specifies the AVC command type for this AVC command packet
+/// Specifies the AVC command type for this AVC command packet.
 impl VendorCommand for RawVendorDependentPacket {
     fn command_type(&self) -> AvcCommandType {
-        AvcCommandType::Control
+        self.command_type
     }
 }
 
@@ -1346,9 +1346,33 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn raw_vendor_dependent_packet_preserves_command_type() {
+        for command_type in [
+            AvcCommandType::Control,
+            AvcCommandType::Status,
+            AvcCommandType::SpecificInquiry,
+            AvcCommandType::Notify,
+            AvcCommandType::GeneralInquiry,
+        ] {
+            let packet =
+                RawVendorDependentPacket::new(command_type, PduId::GetPlayStatus, &[0x01, 0x02]);
+            assert_eq!(packet.command_type(), command_type);
+            assert_eq!(packet.pdu_id(), PduId::GetPlayStatus);
+            assert_eq!(
+                packet.encode_packet().expect("should encode"),
+                vec![u8::from(&PduId::GetPlayStatus), 0x00, 0x00, 0x02, 0x01, 0x02]
+            );
+        }
+    }
+
+    #[fuchsia::test]
     fn encode_packet_rejects_payload_exceeding_u16_max() {
         let oversized = vec![0u8; usize::from(u16::MAX) + 1];
-        let packet = RawVendorDependentPacket::new(PduId::GetElementAttributes, &oversized);
+        let packet = RawVendorDependentPacket::new(
+            AvcCommandType::Status,
+            PduId::GetElementAttributes,
+            &oversized,
+        );
         assert_eq!(packet.encode_packet(), Err(Error::InvalidMessageLength));
     }
 
@@ -1356,7 +1380,11 @@ mod tests {
     fn encode_packets_fragments_at_avc_502_byte_payload_limit() {
         // 502 payload bytes fits in a single AV/C frame (6 AV/C header + 4 preamble + 502 = 512).
         let exact = vec![0xAA; AVC_PAYLOAD_SIZE];
-        let pkt = RawVendorDependentPacket::new(PduId::GetElementAttributes, &exact);
+        let pkt = RawVendorDependentPacket::new(
+            AvcCommandType::Status,
+            PduId::GetElementAttributes,
+            &exact,
+        );
         let single = pkt.encode_packets().expect("should encode single packet");
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].len(), VendorDependentPreamble::SIZE + AVC_PAYLOAD_SIZE);
@@ -1364,7 +1392,11 @@ mod tests {
 
         // 503 payload bytes must split into Start (502 payload) + Stop (1 payload).
         let split = vec![0xBB; AVC_PAYLOAD_SIZE + 1];
-        let pkt = RawVendorDependentPacket::new(PduId::GetElementAttributes, &split);
+        let pkt = RawVendorDependentPacket::new(
+            AvcCommandType::Status,
+            PduId::GetElementAttributes,
+            &split,
+        );
         let fragments = pkt.encode_packets().expect("should encode fragmented packets");
         assert_eq!(fragments.len(), 2);
         assert_eq!(fragments[0].len(), VendorDependentPreamble::SIZE + AVC_PAYLOAD_SIZE);

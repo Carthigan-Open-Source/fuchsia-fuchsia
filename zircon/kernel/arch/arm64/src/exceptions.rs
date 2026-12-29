@@ -18,7 +18,7 @@ use core::hint::cold_path;
 use core::mem::{align_of, size_of};
 use core::ptr::with_exposed_provenance;
 
-use arm64_mp_bindings::ARM64_EXCEPTION_FLAG_LOWER_EL;
+use arm64_asm_bindings::ARM64_EXCEPTION_FLAG_LOWER_EL;
 use debug::ltrace::KernelConsoleWriter;
 use debug::ltracef;
 use kprint::kprint;
@@ -41,14 +41,15 @@ use super::thread::{
 use super::uarch::arm64_uarch_do_spectre_v2_mitigation;
 use super::vm::{detag_ptr, is_user_accessible};
 use super::{
-    GeneralRegsSource, Iframe, KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, arch_copy_from_user,
+    GeneralRegsSource, Iframe, KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, SyscallRegs,
+    arch_copy_from_user,
 };
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{disable_ints, enable_ints};
 use crate::counters;
 use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};
 use crate::kernel::stats::inc_page_faults;
-use crate::kernel::thread::{current_get, preempt, process_pending_signals};
+use crate::kernel::thread::{Thread, current_get, preempt, process_pending_signals};
 use crate::pdev_interrupt::platform_irq;
 use crate::platform_rs::power::{
     PlatformHaltAction, ZirconCrashReason, platform_halt, platform_panic_start,
@@ -77,7 +78,7 @@ zr::static_assert!(
 );
 
 /// The arch-specific part of an exception's context (`struct arch_exception_context`).
-pub type ArchExceptionContext = arm64_mp_bindings::arch_exception_context;
+pub type ArchExceptionContext = arm64_types_bindings::arch_exception_context;
 
 zr::static_assert!(size_of::<ArchExceptionContext>() == 32);
 zr::static_assert!(align_of::<ArchExceptionContext>() == 8);
@@ -1098,6 +1099,41 @@ pub unsafe extern "C" fn arm64_unrestricted_arm32_exception(
     platform_halt(PlatformHaltAction::Halt, ZirconCrashReason::Panic);
 }
 
+/// How [`process_pending_signals`] interprets an arm64 [`SyscallRegs`] frame.
+pub const SYSCALL_REGS_SOURCE: GeneralRegsSource = GeneralRegsSource::Iframe;
+
+// LINT.IfChange(arm64_syscall_abi)
+/// Syscall number register (`x16` / IP0) in [`SyscallRegs::r`].
+const SYSCALL_NUM_REG: usize = 16;
+
+/// Returns raw syscall argument register `INDEX` (`x0..x7`, per AAPCS64) from `frame`.
+#[inline(always)]
+pub fn syscall_arg<const INDEX: usize>(frame: &SyscallRegs) -> u64 {
+    const { assert!(INDEX < 8) };
+    frame.r[INDEX]
+}
+
+/// Returns the syscall number (`x16`) and the user return PC (`ELR_EL1`) from `frame`.
+#[inline(always)]
+pub fn syscall_num_and_pc(frame: &SyscallRegs) -> (u64, u64) {
+    (frame.r[SYSCALL_NUM_REG], frame.elr)
+}
+
+/// Stores the syscall's raw return value (`x0`) into `frame` and advances `ELR_EL1` past the
+/// vDSO's post-`svc` speculation barrier.
+#[inline(always)]
+pub fn set_syscall_return(frame: &mut SyscallRegs, status: u64) {
+    frame.r[0] = status;
+    // Skip the vDSO's post-`svc` speculation barrier, which has already done its job.
+    // The ELR is reloaded since it may have been changed while the thread was suspended
+    // inside the syscall.
+    frame.elr = frame.elr.wrapping_add(crate::userabi::ARM64_SYSCALL_SPECULATION_BARRIER_SIZE);
+}
+// LINT.ThenChange(
+//   //zircon/kernel/lib/userabi/vdso/zircon-syscall-arm64.S:arm64_syscall_abi,
+//   //zircon/system/utest/core/bad-syscall/syscall.S:arm64_syscall_abi,
+// )
+
 /// Processes the current thread's pending signals on its way back to user mode.
 ///
 /// # Safety
@@ -1109,20 +1145,6 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     debug_assert!(!iframe.is_null());
     // SAFETY: Discharged by this function's `# Safety` contract.
     unsafe { process_pending_signals(GeneralRegsSource::Iframe, iframe.cast()) };
-}
-
-/// Processes the current thread's pending signals on its way back to user mode.
-///
-/// Called from assembly.
-///
-/// # Safety
-///
-/// Same preconditions as [`iframe_process_pending_signals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: The caller upholds the `iframe_process_pending_signals` preconditions, which are
-    // this function's own.
-    unsafe { iframe_process_pending_signals(iframe) };
 }
 
 /// Dumps `context` to the console, with the bottom of the user stack if it is readable.
@@ -1262,11 +1284,15 @@ pub unsafe fn arch_dispatch_user_policy_exception(
 ///
 /// # Safety
 ///
-/// As for [`arch_set_suspended_general_regs`], and `thread`'s debug state is the caller's too.
-/// `context.frame` is null or stays valid until [`arch_remove_exception_context`].
+/// - `thread` must point to a live [`Thread`] with exclusive access to its
+///   `suspended_general_regs` and `debug_state` fields (holding `thread.lock()`), and
+///   `suspended_general_regs` must currently be null if `context.frame` is non-null.
+/// - `context.frame` must be null or a properly aligned pointer to a live, initialized, writable
+///   [`Iframe`] with no conflicting Rust references that remains valid until
+///   [`arch_remove_exception_context`] is called or the thread exits.
 #[must_use]
 pub unsafe fn arch_install_exception_context(
-    thread: *mut c_void,
+    thread: *mut Thread,
     context: &ArchExceptionContext,
 ) -> bool {
     if context.frame.is_null() {
@@ -1275,13 +1301,15 @@ pub unsafe fn arch_install_exception_context(
         return false;
     }
 
-    // SAFETY: The caller guarantees `thread` and the frame, which is non-null.
+    // SAFETY: The caller guarantees `thread` is live with exclusive access to
+    // `suspended_general_regs` (currently null) and `context.frame` is a non-null, aligned, live,
+    // initialized, writable `Iframe` valid until `arch_remove_exception_context` or thread exit.
     unsafe {
         arch_set_suspended_general_regs(thread, GeneralRegsSource::Iframe, context.frame.cast())
     };
     // SAFETY: The caller guarantees `thread` and access to its debug state, and `thread_arch`
     // only offsets the pointer.
-    let arch = unsafe { thread_arch(thread.cast()) };
+    let arch = unsafe { thread_arch(thread) };
     // SAFETY: As above.
     unsafe { (*arch).debug_state.esr = context.esr };
     // SAFETY: As above.
@@ -1293,8 +1321,9 @@ pub unsafe fn arch_install_exception_context(
 ///
 /// # Safety
 ///
-/// As for [`arch_reset_suspended_general_regs`].
-pub unsafe fn arch_remove_exception_context(thread: *mut c_void) {
+/// As for [`arch_reset_suspended_general_regs`]: `thread` must point to a live [`Thread`] with
+/// exclusive access to its `suspended_general_regs` field (holding `thread.lock()`).
+pub unsafe fn arch_remove_exception_context(thread: *mut Thread) {
     // SAFETY: The caller's guarantees are the callee's.
     unsafe { arch_reset_suspended_general_regs(thread) };
 }

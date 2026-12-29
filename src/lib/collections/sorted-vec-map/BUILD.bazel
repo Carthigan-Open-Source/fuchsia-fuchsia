@@ -16,14 +16,7 @@ rustc_library(
         "src/sorted_vec_set.rs",
     ],
     edition = "2024",
-    visibility = [
-        "//src/starnix/modules/input:__subpackages__",
-        "//src/storage/ext4/lib/metadata:__pkg__",
-        "//src/sys/pkg/bin/pkg-cache:__pkg__",
-        "//src/sys/pkg/lib/system-image:__pkg__",
-        "//src/ui/bin/scene_manager:__pkg__",
-        "//src/ui/lib/input_pipeline:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor:serde",
     ],

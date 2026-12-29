@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::current::current_get;
+use super::handle::assert_no_queue_lock_held;
 use super::{
     THREAD_FLAG_DETACHED, THREAD_FLAG_FREE_STRUCT, THREAD_FLAG_IDLE, THREAD_FLAG_VCPU, Thread,
     ThreadListLockClass, for_each_thread_raw,
@@ -29,7 +30,9 @@ impl Thread {
     ///
     /// If `full` is true then a multi-line verbose dump of much information is performed, otherwise
     /// a single short summary line is dumped.
+    #[inline(never)]
     pub fn dump(&self, full: bool) {
+        assert_no_queue_lock_held("Thread::dump");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             _guard,
             self,
@@ -231,7 +234,9 @@ impl Thread {
     ///
     /// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot be
     /// obtained, it will be left empty.
+    #[inline(never)]
     pub fn get_backtrace(&self, out_bt: &mut Backtrace) {
+        assert_no_queue_lock_held("Thread::get_backtrace");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -430,8 +435,9 @@ unsafe fn dump_thread_raw(t: *const Thread, match_owner: Option<&CStr>, full_dum
     let tname_bytes = tname.as_bytes();
 
     // SAFETY: `t` points to a valid, live, initialized `Thread` per the caller; projecting
-    // `scheduler_state` via raw pointer avoids forming a whole-struct `&SchedulerState`.
-    let ss = unsafe { (*t).scheduler_state.get().cast::<scheduler::SchedulerState>() };
+    // `scheduler_state` via raw pointer avoids forming a whole-struct `&Thread` or
+    // `&SchedulerState`.
+    let ss = unsafe { Thread::scheduler_state_raw(t) };
     debug_assert!(!ss.is_null() && ss.is_aligned());
     // SAFETY: Reading `state` as a raw `u8` avoids enum discriminant UB if `t` is corrupted during
     // a panic dump.
@@ -450,28 +456,30 @@ unsafe fn dump_thread_raw(t: *const Thread, match_owner: Option<&CStr>, full_dum
     }
     let runtime = runtime.0;
 
-    // SAFETY: `ss` points to `t`'s `SchedulerState` storage; `EffectiveProfile` raw helpers read
-    // individual fields without forming `&EffectiveProfile`.
-    let ep = unsafe { &raw const (*ss).effective_profile };
+    // SAFETY: `ss` points to `t`'s `SchedulerState` storage; projecting raw pointers avoids
+    // forming `&EffectiveProfile` (unsafe in unlocked panic dumps) or reading `critical: bool`.
+    let ep = unsafe {
+        scheduler::ThreadProfile::effective_profile_ptr(scheduler::SchedulerState::profile_ptr(ss))
+    };
+    // SAFETY: `discipline` (`#[repr(i32)]`), `weight`, `fifo_tier`, `capacity_ns`, and
+    // `deadline_ns` are integer fields/wrappers inside `t`'s live storage; reading `discipline`
+    // as `i32` avoids UB on unlocked panic-dump reads even if concurrently torn.
+    let discipline = unsafe { (&raw const (*ep).discipline).cast::<i32>().read() };
     let mut profile_buf = [0u8; 64];
-    // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage.
-    let profile_bytes = if unsafe { scheduler::EffectiveProfile::discipline_raw(ep) }
-        == scheduler::SchedDiscipline::Fair
-    {
-        // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage; copy the `Copy` value out
-        // before calling `.raw_value()` so no reference into `*ep` is formed.
-        let weight = unsafe { (*ep).weight }.raw_value();
-        kprint::kformat!(&mut profile_buf, "Fair (w {})", weight)
+    let profile_bytes = if discipline == scheduler::SchedDiscipline::Fair as i32 {
+        let weight = unsafe { (&raw const (*ep).weight).read() };
+        kprint::kformat!(&mut profile_buf, "Fair (w {})", weight.raw_value())
+    } else if discipline == scheduler::SchedDiscipline::Fifo as i32 {
+        let tier = unsafe { (&raw const (*ep).fifo_tier).read() };
+        kprint::kformat!(&mut profile_buf, "Fifo (t {})", tier)
     } else {
-        // SAFETY: `ep` points to `t`'s `EffectiveProfile` storage.
-        debug_assert!(
-            unsafe { scheduler::EffectiveProfile::discipline_raw(ep) }
-                == scheduler::SchedDiscipline::Deadline
-        );
-        // SAFETY: `ep` is a deadline `EffectiveProfile`.
-        let dl = unsafe { scheduler::EffectiveProfile::deadline_raw(ep) };
-        let capacity = dl.capacity_ns.raw_value();
-        let deadline = dl.deadline_ns.raw_value();
+        // SAFETY: `capacity_ns` and `deadline_ns` are `i32` wrappers inside `t`'s live storage.
+        let (capacity, deadline) = unsafe {
+            (
+                (&raw const (*ep).capacity_ns).read().raw_value(),
+                (&raw const (*ep).deadline_ns).read().raw_value(),
+            )
+        };
         kprint::kformat!(&mut profile_buf, "Deadline (c,d = {},{})", capacity, deadline)
     };
 

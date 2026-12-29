@@ -5,7 +5,7 @@
 use aes_gcm_siv::aead::{Aead as _, Payload};
 use aes_gcm_siv::{Aes128GcmSiv, KeyInit as _};
 use anyhow::Error;
-use crypt_policy::{KeyConsumer, KeySource, Policy, unseal_sources};
+use crypt_policy::{KeyConsumer, KeySource, Policy, format_sources, unseal_sources};
 use fidl::endpoints::{ClientEnd, create_request_stream};
 use fidl_fuchsia_fxfs::CryptRequest;
 use futures::{FutureExt, TryStreamExt};
@@ -63,7 +63,7 @@ async fn unwrap_zxcrypt_key(policy: Policy, wrapped_key: &[u8]) -> Result<Vec<u8
 }
 
 async fn create_zxcrypt_key(policy: Policy) -> Result<([u8; 16], Vec<u8>, Vec<u8>), zx::Status> {
-    let sources = unseal_sources(policy);
+    let sources = format_sources(policy);
 
     let header = ZxcryptHeader {
         magic: ZXCRYPT_MAGIC,

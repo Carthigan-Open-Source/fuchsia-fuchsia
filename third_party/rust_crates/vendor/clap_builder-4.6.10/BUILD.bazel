@@ -81,7 +81,7 @@ rust_library(
     }),
     version = "4.6.10",
     deps = [
-        "//third_party/rust_crates/vendor/anstyle-1.0.14:anstyle",
+        "//third_party/rust_crates/vendor/anstyle-1.0.15:anstyle",
         "//third_party/rust_crates/vendor/clap_lex-1.1.2:clap_lex",
         "//third_party/rust_crates/vendor/strsim-0.11.1:strsim",
     ],

@@ -31,10 +31,10 @@ authoring usage see [`docs/users/overview.md`](docs/users/overview.md).
     -   Reuse `//build/bazel_sdk/bazel_rules_fuchsia/fuchsia/tools/licenses:spdx_types`
         and `//build/python/modules/depfile` rather than writing custom JSON or
         depfile serializers.
-    -   Keep `python/readme_fuchsia.py` aligned with canonical formatting in
-        `//tools/readme_fuchsia` (single path per `License File:` line, virtual
-        README precedence across vendor overlays and
-        `tools/check-licenses/assets/readmes/`).
+    -   Keep `python/readme_fuchsia.py` aligned with `//tools/readme_fuchsia`
+        (multi-block `DEPENDENCY DIVIDER`/`Location`, comma-split `License File`
+        and `Generated Notice File`, `First Party`, and sorted `vendor/*/`
+        overlay precedence before `tools/check-licenses/assets/readmes/`).
     -   Keep Python modules strictly type-checked (`enable_mypy` defaults to
         `true` on `python_binary` and `python_host_test`), and keep the literal
         `sources` list on `generated_licenses_spdx_tool` in `python/BUILD.gn`

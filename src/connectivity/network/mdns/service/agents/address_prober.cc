@@ -17,7 +17,6 @@ AddressProber::AddressProber(MdnsAgent::Owner* owner, DnsName host_full_name,
       host_full_name_(std::move(host_full_name)),
       addresses_(std::move(addresses)) {
   FX_DCHECK(!host_full_name_.empty());
-  FX_DCHECK(!addresses_.empty());
 }
 
 AddressProber::~AddressProber() {}
@@ -27,7 +26,7 @@ const DnsName& AddressProber::ResourceName() {
 }
 
 void AddressProber::SendProposedResources(MdnsResourceSection section) {
-  if (addresses_.empty()) {
+  if (host_full_name_.empty()) {
     // Send addresses for the local host.
     SendAddresses(section, ReplyAddress::Multicast(media(), ip_versions()));
   } else {

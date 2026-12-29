@@ -15,4 +15,4 @@ exit
 -- mem
 00000000000000000000000000000000
 -- error
-R6 is not a packet
+at PC 7: R6 is not a packet

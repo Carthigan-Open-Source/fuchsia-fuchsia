@@ -77,6 +77,11 @@ constexpr int kRefreshRateHz = 60;
 
 class TestDisplayEngineListener : public display::DisplayEngineEventsInterface {
  public:
+  enum class EventKind {
+    kConfigLatched,
+    kVsync2,
+  };
+
   // display::DisplayEngineEventsInterface:
   void OnDisplayAdded(display::DisplayId display_id,
                       std::span<const display::ModeAndId> preferred_modes,
@@ -90,6 +95,14 @@ class TestDisplayEngineListener : public display::DisplayEngineEventsInterface {
                       display::DriverConfigStamp config_stamp) override {
     // VSync signals are ignored for now.
   }
+  void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) override {
+    event_log_.push_back(EventKind::kVsync2);
+  }
+  void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                              display::DriverConfigStamp config_stamp) override {
+    event_log_.push_back(EventKind::kConfigLatched);
+    latched_stamps_.push_back(config_stamp);
+  }
   void OnCaptureComplete() override { capture_completed_.Signal(); }
 
   // Signaled when the driver signals that a display was added.
@@ -98,9 +111,14 @@ class TestDisplayEngineListener : public display::DisplayEngineEventsInterface {
   // Signaled when the driver signals that a capture was completed.
   libsync::Completion& capture_completed() { return capture_completed_; }
 
+  const std::vector<EventKind>& event_log() const { return event_log_; }
+  const std::vector<display::DriverConfigStamp>& latched_stamps() const { return latched_stamps_; }
+
  private:
   libsync::Completion display_added_;
   libsync::Completion capture_completed_;
+  std::vector<EventKind> event_log_;
+  std::vector<display::DriverConfigStamp> latched_stamps_;
 };
 
 class FakeDisplayTest : public testing::Test {
@@ -184,6 +202,11 @@ TEST_F(FakeDisplayTest, Inspect) {
       config->node().get_property<inspect::BoolPropertyValue>("is_capture_supported");
   ASSERT_NE(is_capture_supported, nullptr);
   EXPECT_EQ(is_capture_supported->value(), true);
+
+  const inspect::BoolPropertyValue* is_split_vsync_supported =
+      config->node().get_property<inspect::BoolPropertyValue>("is_split_vsync_supported");
+  ASSERT_NE(is_split_vsync_supported, nullptr);
+  EXPECT_EQ(is_split_vsync_supported->value(), false);
 }
 
 // A layer configuration that should pass all the layer tests in FakeDisplay::CheckConfiguration.
@@ -1199,6 +1222,90 @@ TEST_F(FakeDisplayWithoutCaptureRealSysmemTest, StartCapture) {
 TEST_F(FakeDisplayWithoutCaptureRealSysmemTest, ReleaseCapture) {
   static constexpr display::DriverCaptureImageId kFakeCaptureId(1);
   EXPECT_STATUS(fake_display_->ReleaseCapture(kFakeCaptureId), zx::error(ZX_ERR_NOT_SUPPORTED));
+}
+
+TEST_F(FakeDisplayTest, SetVsyncEnabledIgnoredWhenSplitVsyncUnsupported) {
+  EXPECT_FALSE(fake_display_->IsSplitVsyncSupported());
+  EXPECT_FALSE(fake_display_->IsVsyncEnabled());
+  EXPECT_EQ(0u, fake_display_->SetVsyncEnabledCallCount());
+
+  fake_display_->SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  EXPECT_EQ(1u, fake_display_->SetVsyncEnabledCallCount());
+  EXPECT_FALSE(fake_display_->IsVsyncEnabled());
+}
+
+class FakeDisplaySplitVsyncTest : public FakeDisplayTest {
+ public:
+  FakeDisplayDeviceConfig GetFakeDisplayDeviceConfig() const override {
+    return {
+        .display_id = kDisplayId,
+        .display_mode_id = kModeId,
+        .display_mode = display::Mode({
+            .active_width = kDisplayWidth,
+            .active_height = kDisplayHeight,
+            .refresh_rate_millihertz = kRefreshRateHz * 1'000,
+        }),
+        .engine_info = display::EngineInfo({
+            .max_layer_count = 1,
+            .max_connected_display_count = 1,
+            .is_capture_supported = true,
+            .is_split_vsync_supported = true,
+        }),
+        .periodic_vsync = false,
+    };
+  }
+};
+
+TEST_F(FakeDisplaySplitVsyncTest, SetVsyncEnabledTogglesAndIgnoresUnknownDisplay) {
+  EXPECT_TRUE(fake_display_->IsSplitVsyncSupported());
+  EXPECT_FALSE(fake_display_->IsVsyncEnabled());
+  EXPECT_EQ(0u, fake_display_->SetVsyncEnabledCallCount());
+
+  static constexpr display::DisplayId kUnknownDisplayId(999);
+  fake_display_->SetVsyncEnabled(kUnknownDisplayId, /*enabled=*/true);
+  EXPECT_EQ(1u, fake_display_->SetVsyncEnabledCallCount());
+  EXPECT_FALSE(fake_display_->IsVsyncEnabled());
+
+  fake_display_->SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  EXPECT_EQ(2u, fake_display_->SetVsyncEnabledCallCount());
+  EXPECT_TRUE(fake_display_->IsVsyncEnabled());
+
+  fake_display_->SetVsyncEnabled(kDisplayId, /*enabled=*/false);
+  EXPECT_EQ(3u, fake_display_->SetVsyncEnabledCallCount());
+  EXPECT_FALSE(fake_display_->IsVsyncEnabled());
+}
+
+TEST_F(FakeDisplaySplitVsyncTest, TriggerVsyncEmitsConfigLatchedBeforeVsync2) {
+  static constexpr display::DriverConfigStamp kStamp1(1);
+  fake_display_->SetVsyncEnabled(kDisplayId, /*enabled=*/true);
+  fake_display_->SubmitConfiguration(kDisplayId, kModeId, /*layers=*/{}, kStamp1);
+
+  fake_display_->TriggerVsync();
+  EXPECT_THAT(engine_listener_.event_log(),
+              testing::ElementsAre(TestDisplayEngineListener::EventKind::kConfigLatched,
+                                   TestDisplayEngineListener::EventKind::kVsync2));
+  EXPECT_THAT(engine_listener_.latched_stamps(), testing::ElementsAre(kStamp1));
+
+  // Subsequent VSync without a new config only emits OnDisplayVsync2.
+  fake_display_->TriggerVsync();
+  EXPECT_THAT(engine_listener_.event_log(),
+              testing::ElementsAre(TestDisplayEngineListener::EventKind::kConfigLatched,
+                                   TestDisplayEngineListener::EventKind::kVsync2,
+                                   TestDisplayEngineListener::EventKind::kVsync2));
+}
+
+TEST_F(FakeDisplaySplitVsyncTest, InspectRecordsSplitVsyncSupported) {
+  fpromise::result<inspect::Hierarchy> hierarchy_result =
+      inspect::ReadFromVmo(fake_display_->DuplicateInspectorVmoForTesting());
+  ASSERT_TRUE(hierarchy_result.is_ok());
+
+  const inspect::Hierarchy* config = hierarchy_result.value().GetByPath({"device_config"});
+  ASSERT_NE(config, nullptr);
+
+  const inspect::BoolPropertyValue* is_split_vsync_supported =
+      config->node().get_property<inspect::BoolPropertyValue>("is_split_vsync_supported");
+  ASSERT_NE(is_split_vsync_supported, nullptr);
+  EXPECT_EQ(is_split_vsync_supported->value(), true);
 }
 
 class FailingWaitBufferCollection

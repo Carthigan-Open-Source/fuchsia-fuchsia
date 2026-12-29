@@ -19,7 +19,7 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/msd_vsi.cm",
     ],
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/boards:__subpackages__"],
 )
 
 dml_outputs(
@@ -84,10 +84,7 @@ cc_driver(
 driver_component(
     name = "msd_vsi",
     dml = ":msd-vsi-vip-dml",
-    visibility = [
-        "//src/graphics/bundles:__pkg__",
-        "//vendor/google:__subpackages__",
-    ],
+    visibility = ["//src/graphics/bundles:__pkg__"],
     deps = [
         ":msd_vsi-driver",
         ":msd_vsi_bind",

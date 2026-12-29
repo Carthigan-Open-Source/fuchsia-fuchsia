@@ -4,7 +4,7 @@
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydap.dap_types import DapBaseModel, StackFrame, Thread
 from pydap.models import (
     Event,
@@ -138,6 +138,60 @@ class AsyncBacktraceUpdate(Event):
     type: Literal["event"] = "event"
     event: Literal["zxdb.updateAsyncBacktrace"] = "zxdb.updateAsyncBacktrace"
     body: AsyncBacktraceUpdateBody
+
+
+class ZxdbAddressRegion(DapBaseModel):
+    """Address region returned by `zxdb.Aspace` request.
+
+    Attributes:
+        name: Name of the mapping or VMAR.
+        base: Base address of the region.
+        size: Size of the region in bytes.
+        depth: Nesting depth of the region in the address space tree.
+        mmu_flags: Memory protection flags string (for example, "r-x").
+        vmo_koid: Kernel object ID of the mapped VMO (0 for VMARs).
+        vmo_offset: Starting byte offset within the mapped VMO.
+        committed_pages: Number of committed pages in the region.
+        committed_bytes: Number of committed bytes in the region.
+    """
+
+    name: str
+    base: int = 0
+    size: int
+    depth: int
+    mmu_flags: str
+    vmo_koid: int = 0
+    vmo_offset: int = 0
+    committed_pages: int = 0
+    committed_bytes: int = 0
+
+
+class ZxdbAspaceArguments(DapBaseModel):
+    """Arguments for `zxdb.Aspace` request.
+
+    Attributes:
+        process_id: Process ID (KOID) to query address space for.
+        address: Optional address to filter containing regions.
+    """
+
+    process_id: int
+    address: int | None = None
+
+
+class ZxdbAspaceResponseBody(DapBaseModel):
+    """Body of response to `zxdb.Aspace` request.
+
+    Attributes:
+        regions: List of address space regions.
+    """
+
+    regions: list[ZxdbAddressRegion] = Field(default_factory=list)
+
+
+class ZxdbAspaceResponse(Response):
+    """Response to `zxdb.Aspace` request."""
+
+    body: ZxdbAspaceResponseBody = Field(default_factory=ZxdbAspaceResponseBody)
 
 
 class ZxdbAsyncBacktraceArguments(DapBaseModel):
@@ -338,4 +392,94 @@ class ZxdbTracepointEvent(Event):
 
 
 # LINT.ThenChange(//src/developer/debug/zxdb/debug_adapter/handlers/request_tracepoint.h)
+
+
+class ZxdbHandleVmoInfo(DapBaseModel):
+    """VMO-specific metadata for a Zircon handle or mapped VMO.
+
+    Attributes:
+        name: VMO name.
+        size_bytes: Total size of the VMO in bytes.
+        parent_koid: Kernel object ID of the parent VMO (0 if none).
+        num_children: Number of child VMOs.
+        num_mappings: Number of address space mappings.
+        share_count: Number of processes sharing this VMO.
+        flags: VMO info flag names (for example, "ZX_INFO_VMO_TYPE_PAGED").
+        committed_bytes: Number of committed bytes in the VMO.
+        cache_policy: Cache policy name (for example, "ZX_CACHE_POLICY_CACHED").
+        metadata_bytes: Number of bytes used for VMO metadata.
+        committed_change_events: Count of committed page change events.
+    """
+
+    name: str = ""
+    size_bytes: int = 0
+    parent_koid: int = 0
+    num_children: int = 0
+    num_mappings: int = 0
+    share_count: int = 0
+    flags: list[str] = Field(default_factory=list)
+    committed_bytes: int = 0
+    cache_policy: str = ""
+    metadata_bytes: int = 0
+    committed_change_events: int = 0
+
+
+class ZxdbHandleInfo(DapBaseModel):
+    """Information about a single handle or mapped VMO in a process.
+
+    Attributes:
+        handle_value: Handle value (0 for mapped VMOs without a handle).
+        type: Kernel object type name (for example, "ZX_OBJ_TYPE_VMO").
+        koid: Kernel object ID.
+        related_koid: Related kernel object ID (0 if none).
+        peer_owner_koid: KOID of the process owning the peer object (0 if none).
+        rights: List of Zircon right names granted to the handle.
+        vmo: Optional VMO-specific metadata when type is ZX_OBJ_TYPE_VMO.
+    """
+
+    handle_value: int
+    type: str
+    koid: int
+    related_koid: int = 0
+    peer_owner_koid: int = 0
+    rights: list[str] = Field(default_factory=list)
+    vmo: ZxdbHandleVmoInfo | None = None
+
+
+class ZxdbHandlesArguments(DapBaseModel):
+    """Arguments for `zxdb.Handles` request.
+
+    Attributes:
+        process_id: Process ID (KOID) to query handles for.
+        handle_value: Optional handle value filter (mutually exclusive with
+            `koid`).
+        koid: Optional kernel object ID (KOID) filter (mutually exclusive with
+            `handle_value`).
+    """
+
+    process_id: int
+    handle_value: int | None = None
+    koid: int | None = None
+
+    @model_validator(mode="after")
+    def validate_exclusive_filters(self) -> ZxdbHandlesArguments:
+        if self.handle_value is not None and self.koid is not None:
+            raise ValueError("Cannot specify both handle_value and koid")
+        return self
+
+
+class ZxdbHandlesResponseBody(DapBaseModel):
+    """Body of response to `zxdb.Handles` request."""
+
+    handles: list[ZxdbHandleInfo] = Field(default_factory=list)
+
+
+class ZxdbHandlesResponse(Response):
+    """Response to `zxdb.Handles` request."""
+
+    body: ZxdbHandlesResponseBody = Field(
+        default_factory=ZxdbHandlesResponseBody
+    )
+
+
 AsyncTaskNode.model_rebuild()

@@ -1,0 +1,81 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(core_cflags)
+# @bazel2gn:skip
+build_flags(
+    name = "core_cflags",
+    cflags_cc = [
+        # See https://bugs.fuchsia.dev/p/fuchsia/issues/detail?id=130665 for explanation.
+        "-fno-sanitize=function",
+        # See https://bugs.fuchsia.dev/p/fuchsia/issues/detail?id=135338 for explanation.
+        "-Wno-invalid-offsetof",
+        # See https://fxbug.dev/328299654 for explanation.
+        "-Wno-enum-enum-conversion",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:core_cflags)
+
+fx_cc_library(
+    name = "core",
+    srcs = [
+        "//third_party/android/platform/system:core/libcutils/multiuser.cpp",
+        "//third_party/android/platform/system:core/libcutils/native_handle.cpp",
+        "//third_party/android/platform/system:core/libcutils/trace-host.cpp",
+        "//third_party/android/platform/system:core/libutils/SystemClock.cpp",
+        "//third_party/android/platform/system:core/libutils/Threads.cpp",
+        "//third_party/android/platform/system:core/libutils/Timers.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/Errors.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/RefBase.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/SharedBuffer.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/SharedBuffer.h",
+        "//third_party/android/platform/system:core/libutils/binder/String16.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/String8.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/StrongPointer.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/Unicode.cpp",
+        "//third_party/android/platform/system:core/libutils/binder/VectorImpl.cpp",
+        "//third_party/android/platform/system:core/libutils/misc.cpp",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "src/ashmem-dev.cc",
+            "src/sync.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    hdrs = [
+        "include/cutils/atomic.h",
+    ],
+    build_flags = [
+        "//src/lib/android:android_config",
+        ":core_cflags",
+    ],
+    includes = ["include"],
+    public_configs = [":core_config"],
+    visibility = [
+        "//build/bazel/rules/aidl:__subpackages__",
+        "//src/lib/android:__subpackages__",
+        "//src/microfuchsia:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/android/libbase",
+        "//src/lib/android/logging",
+        # Android core headers are provided to GN consumers via `core_config`
+        # in `public_configs`.
+        # @bazel2gn:skip
+        "//third_party/android/platform/system:android_core_headers",
+    ] + select({
+        "@platforms//os:fuchsia": ["//src/lib/android/bionic_compat"],
+        "//conditions:default": [],
+    }),
+    # Link all objects, like a GN source_set. bazel2gn also generates a
+    # GN source_set (instead of a static_library) for this attribute.
+    alwayslink = True,
+)

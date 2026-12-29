@@ -12,7 +12,12 @@ import unittest
 from unittest import mock
 
 from build.auth import auth_env, select_auth_method
-from build.resultstore import related_invocations, rs_profile, rsproxy_wrap
+from build.resultstore import (
+    related_invocations,
+    rs_profile,
+    rsclient,
+    rsproxy_wrap,
+)
 
 
 class IsResultstoreEnabledTest(unittest.TestCase):
@@ -50,6 +55,94 @@ class IsResultstoreEnabledTest(unittest.TestCase):
                     "RS_rs_service": "resultstore.googleapis.com:443",
                 }
             )
+        )
+
+
+class IsJobstatusEnabledTest(unittest.TestCase):
+    def test_disabled_by_default(self) -> None:
+        self.assertFalse(rsproxy_wrap._is_jobstatus_enabled({}))
+
+    def test_disabled_when_empty_or_whitespace(self) -> None:
+        self.assertFalse(
+            rsproxy_wrap._is_jobstatus_enabled(
+                {rsclient.ENV_JOBSTATUS_ADDR: ""}
+            )
+        )
+        self.assertFalse(
+            rsproxy_wrap._is_jobstatus_enabled(
+                {rsclient.ENV_JOBSTATUS_ADDR: "   "}
+            )
+        )
+
+    def test_enabled_when_socket_set(self) -> None:
+        self.assertTrue(
+            rsproxy_wrap._is_jobstatus_enabled(
+                {
+                    rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+                }
+            )
+        )
+
+
+class ResolveModeTest(unittest.TestCase):
+    def test_disabled_by_default(self) -> None:
+        self.assertIs(
+            rsproxy_wrap.resolve_mode({}),
+            rsproxy_wrap.RsproxyMode.DISABLED,
+        )
+
+    def test_disabled_when_zero_and_no_jobstatus(self) -> None:
+        self.assertIs(
+            rsproxy_wrap.resolve_mode(
+                {
+                    rs_profile.ENV_RESULTSTORE_NINJA: "0",
+                    "RS_rs_service": "resultstore.googleapis.com:443",
+                    rsclient.ENV_JOBSTATUS_ADDR: "   ",
+                }
+            ),
+            rsproxy_wrap.RsproxyMode.DISABLED,
+        )
+
+    def test_local_jobstatus_when_resultstore_disabled_and_socket_set(
+        self,
+    ) -> None:
+        self.assertIs(
+            rsproxy_wrap.resolve_mode(
+                {
+                    rs_profile.ENV_RESULTSTORE_NINJA: "0",
+                    "RS_rs_service": "resultstore.googleapis.com:443",
+                    rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+                }
+            ),
+            rsproxy_wrap.RsproxyMode.LOCAL_JOBSTATUS,
+        )
+        self.assertIs(
+            rsproxy_wrap.resolve_mode(
+                {
+                    rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+                }
+            ),
+            rsproxy_wrap.RsproxyMode.LOCAL_JOBSTATUS,
+        )
+
+    def test_resultstore_takes_precedence_over_local_jobstatus(self) -> None:
+        self.assertIs(
+            rsproxy_wrap.resolve_mode(
+                {
+                    rs_profile.ENV_RESULTSTORE_NINJA: "1",
+                    rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+                }
+            ),
+            rsproxy_wrap.RsproxyMode.RESULTSTORE,
+        )
+        self.assertIs(
+            rsproxy_wrap.resolve_mode(
+                {
+                    "RS_rs_service": "unix:///tmp/rs.sock",
+                    rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+                }
+            ),
+            rsproxy_wrap.RsproxyMode.RESULTSTORE,
         )
 
 
@@ -197,6 +290,198 @@ class ComposeRsproxyCommandTest(unittest.TestCase):
             host_tag="test-platform",
         )
         self.assertEqual(wrapped.command, cmd)
+
+    def test_disabled_with_zero_and_no_jobstatus_bypasses(self) -> None:
+        cmd = ["ninja", "default"]
+        env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "0",
+            "RS_rs_service": "resultstore.googleapis.com:443",
+        }
+        wrapped = rsproxy_wrap._compose_rsproxy_command(
+            cmd,
+            fuchsia_dir=self.fuchsia_dir,
+            env=env,
+            host_tag="test-platform",
+        )
+        self.assertEqual(wrapped.command, cmd)
+        self.assertEqual(wrapped.env, env)
+
+    def test_local_jobstatus_bridge_when_resultstore_disabled(self) -> None:
+        cmd = ["rsninja.sh", "default"]
+        env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "0",
+            rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+            "RSPROXY_CFG": "/stale/rsproxy.cfg",
+            "RS_cas_service": "unix:///tmp/rbe.sock",
+            "RS_service_no_auth": "false",
+            "RS_use_application_default_credentials": "true",
+            "RS_use_gce_credentials": "true",
+            "RS_credentials_helper": "/stale/credshelper",
+            "RS_experimental_credentials_helper": "/stale/exp_credshelper",
+            "RS_service_no_security": "true",
+            "RS_tls_ca_cert": "/stale/ca.pem",
+            rs_profile.ENV_PROFILE_NAME: "nonexistent-profile",
+        }
+        with mock.patch.object(
+            rs_profile, "load_if_present", autospec=True
+        ) as mock_load:
+            wrapped = rsproxy_wrap._compose_rsproxy_command(
+                cmd,
+                fuchsia_dir=self.fuchsia_dir,
+                env=env,
+                log_dir=self.log_dir,
+                auth_type=auth_env.AuthType.LOAS,
+                use_machine_credentials=True,
+                override_proxy_options=["--service_no_auth=false"],
+                pre_build_uploads=["/tmp/pre.txt"],
+                post_build_uploads=["/tmp/post.txt"],
+                host_tag="test-platform",
+            )
+
+        mock_load.assert_not_called()
+        self.assertEqual(
+            wrapped.command,
+            [
+                str(self.bin_dir / "rsproxy-wrap.sh"),
+                "--rsproxy",
+                str(self.bin_dir / "rsproxy"),
+                "--log-dir",
+                str(self.log_dir),
+                "--rsproxy_options",
+                "--project_id=fuchsia",
+                "--service_no_auth=false",
+                "--service_no_auth=true",
+                "--",
+                "rsninja.sh",
+                "default",
+            ],
+        )
+        self.assertEqual(wrapped.env["RS_rs_service"], "")
+        self.assertEqual(wrapped.env["RS_cas_service"], "")
+        self.assertEqual(wrapped.env[related_invocations.ENV_RESULTS_URL], "")
+        for var in (
+            "RSPROXY_CFG",
+            "RS_service_no_auth",
+            "RS_use_application_default_credentials",
+            "RS_use_gce_credentials",
+            "RS_credentials_helper",
+            "RS_experimental_credentials_helper",
+            "RS_service_no_security",
+            "RS_tls_ca_cert",
+        ):
+            self.assertNotIn(var, wrapped.env)
+        self.assertEqual(wrapped.env["RS_log_dir"], str(self.log_dir))
+        self.assertEqual(
+            wrapped.env[rsclient.ENV_JOBSTATUS_ADDR],
+            "unix:///tmp/bm/jobstatus.sock",
+        )
+
+    def test_local_jobstatus_bridge_preserves_bazel_only_rs_profile_env(
+        self,
+    ) -> None:
+        # When ResultStore is enabled only for Bazel (FX_INTERNAL_RESULTSTORE_NINJA=0),
+        # main_build.py exports a serialized RsProfile into the environment.
+        # rsproxy must run strictly locally without uploading Ninja events or
+        # setting RS_* auth vars that override besproxy CLI flags, while
+        # preserving the serialized RsProfile fields for child Bazel actions.
+        profile = rs_profile.fake(
+            rs_service="grpcs://bes.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            results_url="http://results.example.com",
+            tls_ca_cert="certs/bes-ca.pem",
+            auth_type="google",
+        )
+        env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "0",
+            rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+            "RSPROXY_CFG": "/stale/rsproxy.cfg",
+            **profile.to_env_dict(fuchsia_dir=self.fuchsia_dir),
+        }
+        wrapped = rsproxy_wrap._compose_rsproxy_command(
+            ["rsninja.sh", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=env,
+            log_dir=self.log_dir,
+            host_tag="test-platform",
+        )
+        self.assertEqual(
+            wrapped.command[0], str(self.bin_dir / "rsproxy-wrap.sh")
+        )
+        self.assertIn("--service_no_auth=true", wrapped.command)
+        self.assertFalse(any("--cfg=" in arg for arg in wrapped.command))
+        self.assertFalse(
+            any("--rs_tls_server_name" in arg for arg in wrapped.command)
+        )
+        self.assertFalse(
+            any("--cas_tls_server_name" in arg for arg in wrapped.command)
+        )
+        self.assertEqual(wrapped.env["RS_rs_service"], "")
+        self.assertEqual(wrapped.env["RS_cas_service"], "")
+        for var in (
+            "RSPROXY_CFG",
+            "RS_service_no_auth",
+            "RS_use_application_default_credentials",
+            "RS_use_gce_credentials",
+            "RS_credentials_helper",
+            "RS_experimental_credentials_helper",
+            "RS_service_no_security",
+            "RS_tls_ca_cert",
+        ):
+            self.assertNotIn(var, wrapped.env)
+        self.assertEqual(
+            wrapped.env[related_invocations.ENV_RESULTS_URL],
+            "http://results.example.com",
+        )
+        self.assertEqual(
+            rs_profile.load_if_present(self.fuchsia_dir, wrapped.env),
+            profile,
+        )
+
+    def test_local_jobstatus_bridge_subbuild_lineage_and_log_nesting(
+        self,
+    ) -> None:
+        lineage = related_invocations.ParentLineage(
+            parent_invocation_id="parent-inv-1",
+            parent_action_id="obj/sdk/subbuild.stamp",
+        )
+        env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "0",
+            rsclient.ENV_JOBSTATUS_ADDR: "unix:///tmp/bm/jobstatus.sock",
+            "RS_log_dir": str(self.log_dir),
+            **lineage.to_environ(),
+        }
+        wrapped = rsproxy_wrap._compose_rsproxy_command(
+            ["rsninja.sh", "-C", "out/subbuild_x64", "sdk"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=env,
+            log_dir=None,
+            host_tag="test-platform",
+        )
+        expected_log_dir = self.log_dir / "subbuild_x64"
+        self.assertTrue(expected_log_dir.is_dir())
+        self.assertEqual(
+            wrapped.command,
+            [
+                str(self.bin_dir / "rsproxy-wrap.sh"),
+                "--rsproxy",
+                str(self.bin_dir / "rsproxy"),
+                "--log-dir",
+                str(expected_log_dir),
+                "--rsproxy_options",
+                "--project_id=fuchsia",
+                "--parent_invocation_id=parent-inv-1",
+                "--parent_action_id=obj/sdk/subbuild.stamp",
+                "--service_no_auth=true",
+                "--",
+                "rsninja.sh",
+                "-C",
+                "out/subbuild_x64",
+                "sdk",
+            ],
+        )
+        self.assertEqual(wrapped.env["RS_log_dir"], str(expected_log_dir))
+        self.assertEqual(wrapped.env["RS_rs_service"], "")
+        self.assertEqual(wrapped.env["RS_cas_service"], "")
 
     def test_loas_auth_flags(self) -> None:
         cmd = ["ninja", "default"]
@@ -711,6 +996,83 @@ class GenerateRsproxyPrefixTest(unittest.TestCase):
         )
         self.assertIn("/tmp/pre.txt", prefix)
         self.assertIn("/tmp/post.txt", prefix)
+
+
+class LocalJobstatusPrefixTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.fuchsia_dir = pathlib.Path(self.tmpdir.name)
+        self.bin_dir = (
+            self.fuchsia_dir / "prebuilt" / "rsclient" / "test-platform" / "bin"
+        )
+        self.bin_dir.mkdir(parents=True)
+        self.log_dir = self.fuchsia_dir / "logs"
+        self.log_dir.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_local_prefix_forwards_lineage_and_appends_service_no_auth(
+        self,
+    ) -> None:
+        lineage = related_invocations.ParentLineage(
+            parent_invocation_id="parent-123",
+            parent_action_id="action-456",
+        )
+        prefix = list(
+            rsproxy_wrap._local_jobstatus_prefix(
+                fuchsia_dir=self.fuchsia_dir,
+                env=lineage.to_environ(),
+                log_dir=self.log_dir,
+                override_proxy_options=["--service_no_auth=false"],
+                host_tag="test-platform",
+            )
+        )
+        self.assertEqual(
+            prefix,
+            [
+                str(self.bin_dir / "rsproxy-wrap.sh"),
+                "--rsproxy",
+                str(self.bin_dir / "rsproxy"),
+                "--log-dir",
+                str(self.log_dir),
+                "--rsproxy_options",
+                "--project_id=fuchsia",
+                "--parent_invocation_id=parent-123",
+                "--parent_action_id=action-456",
+                "--service_no_auth=false",
+                "--service_no_auth=true",
+                "--",
+            ],
+        )
+
+    def test_local_env_pops_rsproxy_cfg_and_auth_vars(self) -> None:
+        env = rsproxy_wrap._local_jobstatus_env(
+            base_env={
+                "RSPROXY_CFG": "/path/to/fuchsia-resultstore.cfg",
+                "RS_rs_service": "resultstore.googleapis.com:443",
+                "RS_cas_service": "remotebuildexecution.googleapis.com:443",
+                "RS_service_no_auth": "false",
+                "RS_use_gce_credentials": "true",
+                "RS_credentials_helper": "/path/to/helper",
+                "RS_service_no_security": "true",
+                "RS_tls_ca_cert": "/path/to/ca.pem",
+            },
+            log_dir=self.log_dir,
+        )
+        self.assertEqual(env["RS_rs_service"], "")
+        self.assertEqual(env["RS_cas_service"], "")
+        self.assertEqual(env[related_invocations.ENV_RESULTS_URL], "")
+        self.assertEqual(env["RS_log_dir"], str(self.log_dir))
+        for var in (
+            "RSPROXY_CFG",
+            "RS_service_no_auth",
+            "RS_use_gce_credentials",
+            "RS_credentials_helper",
+            "RS_service_no_security",
+            "RS_tls_ca_cert",
+        ):
+            self.assertNotIn(var, env)
 
 
 class RsproxyEnvTest(unittest.TestCase):

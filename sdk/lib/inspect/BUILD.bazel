@@ -23,7 +23,6 @@ exports_files(
     ],
 )
 
-# @bazel2gn:skip
 cml_shard(
     name = "offer.shard",
     shard = "offer.shard.cml",
@@ -33,17 +32,16 @@ cml_shard(
         "//sdk/lib/fdio/tests/getaddrinfo:__pkg__",
         "//src:__subpackages__",
         "//tools/cmc:__pkg__",
+        "//vendor/google:__subpackages__",
         "//zircon/system/utest/pty:__pkg__",
     ],
 )
 
-# @bazel2gn:skip
 cml_shard(
     name = "use.shard",
     shard = "use.shard.cml",
 )
 
-# @bazel2gn:skip
 cml_shard(
     name = "client.shard",
     includes = [

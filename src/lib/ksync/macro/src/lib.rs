@@ -3364,10 +3364,10 @@ fn extract_brwlock_type(ty: &Type) -> Result<proc_macro2::TokenStream, syn::Erro
     }
 }
 
-/// Placement of a singleton lock's static storage, mirroring the C++ kernel's `<align.h>`.
+/// Placement of a singleton lock's static storage (see `//zircon/kernel/kernel/align.rs`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SingletonPlacement {
-    /// Like C++ `__CPU_ALIGN`: aligned to (and padded out to) a cache line.
+    /// Aligned to (and padded out to) a cache line.
     CpuAlign,
     /// `CpuAlign`, and placed in `.data.cpu_align_exclusive` for exclusive cache-line use.
     CpuAlignExclusive,
@@ -3471,10 +3471,10 @@ impl syn::parse::Parse for SingletonLockInput {
 /// `RawLockType` is required: `ksync` has no default raw lock type, since it cannot name the
 /// kernel's `TrackedSpinlock`. Passing an untracked storage type (such as `SpinLock`) omits
 /// lockdep class registration and per-acquisition tracking state. The optional `placement`
-/// controls the singleton's static storage, mirroring the C++ kernel's `<align.h>`:
+/// controls the singleton's static storage (see `//zircon/kernel/kernel/align.rs`):
 ///
-/// - `cpu_align`: like C++ `__CPU_ALIGN`, aligns the static to a cache line (64 bytes, the kernel's
-///   `MAX_CACHE_LINE` on every supported architecture) and pads its size to a multiple of it.
+/// - `cpu_align`: aligns the static to a cache line (64 bytes, the kernel's `MAX_CACHE_LINE` on
+///   every supported architecture) and pads its size to a multiple of it.
 /// - `cpu_align_exclusive`: `cpu_align` plus placing the static in `.data.cpu_align_exclusive`,
 ///   so that the lock has exclusive use of its cache line(s).
 ///
@@ -3581,7 +3581,7 @@ fn declare_singleton_lock_impl(input: proc_macro2::TokenStream) -> proc_macro2::
         .then(|| quote! { #[unsafe(link_section = ".data.cpu_align_exclusive")] });
     let singleton_storage = if placement.is_some() {
         // Wrap the lock so that the static is aligned to (and padded out to a multiple of) a cache
-        // line, like C++ `__CPU_ALIGN`.
+        // line.
         quote! {
             #[repr(C, align(64))]
             struct __KsyncCpuAligned(::ksync::KMutex<#name, #raw_lock>);

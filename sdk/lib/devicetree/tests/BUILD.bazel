@@ -1,0 +1,139 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "devicetree-tests",
+    srcs = [
+        "devicetree-tests.cc",
+        "matcher-tests.cc",
+        "node-path-tests.cc",
+    ] + select({
+        # Only arm64 emulation uses a devicetree-based boot shim.
+        "//build/bazel/platforms:is_fuchsia_arm64": [
+            "zbi.h",
+            "zbi-item-test.cc",
+        ],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "//sdk/lib/devicetree",
+        "//sdk/lib/devicetree/testing",
+        "//zircon/system/ulib/zxtest",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_arm64": [
+            "//sdk/fidl/fuchsia.boot:fuchsia.boot_hlcpp",
+            "//sdk/lib/fdio",
+            "//sdk/lib/sys/cpp",
+            "//sdk/lib/zbi-format",
+            "//zircon/system/ulib/zx",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+host_test(
+    name = "devicetree-tests_host_test",
+    binary = ":devicetree-tests",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+fx_packaged_binary(
+    name = "devicetree-tests_packaged",
+    testonly = True,
+    binary = ":devicetree-tests",
+    binary_name = "devicetree-tests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "devicetree-tests-manifest",
+    testonly = True,
+    component_name = "devicetree-test",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/devicetree-tests.cml",
+)
+
+fx_test_component(
+    name = "devicetree-tests-component",
+    compiled_manifest = ":devicetree-tests-manifest",
+    test_type = "system",
+    deps = [":devicetree-tests_packaged"],
+)
+
+fx_package(
+    name = "devicetree-test-package",
+    package_name = "devicetree-test",
+    test_components = [":devicetree-tests-component"],
+)
+
+fx_test(
+    name = "devicetree-test",
+    environments = [
+        # The test requires that a ZBI item of type ZBI_TYPE_DEVICETREE exists,
+        # which is true in the case of the arm64 qemu-boot-shim.
+        "//build/testing/environments:emu_env",
+    ],
+    package = ":devicetree-test-package",
+)
+
+fx_cc_binary(
+    name = "devicetree-extract",
+    testonly = True,
+    srcs = [
+        "zbi.h",
+        "zbi-item-tool.cc",
+    ],
+    # Uses Fuchsia-only zx, fdio, and HLCPP FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_hlcpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/zbi-format",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "devicetree-extract_packaged",
+    testonly = True,
+    binary = ":devicetree-extract",
+    binary_name = "devicetree-extract",
+)
+
+# To use this tool with a product, use developer overrides for assembly
+# to register it as a shell command and add the package to product image.
+#
+# https://fuchsia.dev/fuchsia-src/development/build/assembly_developer_overrides#add-shell-command
+# https://fuchsia.dev/fuchsia-src/development/build/assembly_developer_overrides#add-package
+#
+fx_package(
+    name = "devicetree-extract-package",
+    package_name = "devicetree-extract",
+    testonly = True,
+    resources = [":devicetree-extract_packaged"],
+    visibility = ["//sdk/lib/devicetree/tests:__pkg__"],
+)

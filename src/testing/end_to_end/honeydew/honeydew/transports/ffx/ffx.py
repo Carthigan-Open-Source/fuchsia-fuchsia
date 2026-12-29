@@ -72,9 +72,8 @@ class FFX(transport.Transport):
 
         Raises:
             ValueError: If `timeout` is NaN or `<= 0`.
-            FfxTimeoutError: If the connection check budget expires before
-                waiting for RCS.
-            FfxConnectionError: If FFX connection check fails.
+            FfxConnectionError: If FFX connection check fails, including when
+                `timeout` expires.
         """
 
     @abc.abstractmethod
@@ -209,14 +208,15 @@ class FFX(transport.Transport):
 
         Args:
             timeout: Maximum time in seconds to wait for the FFX command to
-                finish. Defaults to `DEFAULT_TARGET_STATUS_TIMEOUT_SECS`. If
-                None, no time limit is applied.
+                finish. Defaults to `DEFAULT_TARGET_STATUS_TIMEOUT_SECS`. Must
+                be positive and not NaN. If None, no time limit is applied.
 
         Returns:
             Output of FFX command when capture_output is set to True, otherwise
             an empty string.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             FfxTargetStatusError: In case of HostCmdError.
             FfxTimeoutError: If timeout is set and the FFX command does not
                 finish in time.
@@ -237,7 +237,11 @@ class FFX(transport.Transport):
             timeout: Maximum time in seconds to wait for the monitor check and
                 `ffx monitor intentional-disconnect` command to finish.
                 Defaults to `DEFAULT_NOTIFY_INTENTIONAL_DISCONNECT_TIMEOUT_SECS`.
-                If None, no time limit is applied.
+                Must be positive and not NaN. If None, no time limit is
+                applied.
+
+        Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
         """
 
     @abc.abstractmethod
@@ -257,8 +261,8 @@ class FFX(transport.Transport):
 
         Args:
             cmd: FFX command to run.
-            timeout: Timeout to wait for the ffx command to return. By default,
-                timeout is not set.
+            timeout: Timeout to wait for the ffx command to return. Must be
+                positive and not NaN. By default, timeout is not set.
             capture_output: When True, the stdout/err from the command will be
                 captured and returned. When False, the output of the command
                 will be streamed to stdout/err accordingly and it won't be
@@ -288,6 +292,7 @@ class FFX(transport.Transport):
             an empty string.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             DeviceNotConnectedError: If FFX fails to reach target.
             FfxTimeoutError: In case of FFX command timeout.
             FfxCommandError: In case of other FFX command failure.
@@ -413,10 +418,15 @@ class FFX(transport.Transport):
             include_target_name: If set to True, target will be specified by query.
                 Otherwise, target will be specified by address.
             timeout: Maximum time in seconds to wait for the RCS connection.
-                If None (default), waits indefinitely.
+                Must be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
+
         Raises:
-            DeviceNotConnectedError: If FFX fails to reach target within the
-                timeout.
+            ValueError: If `timeout` is NaN or `<= 0`.
+            FfxTimeoutError: If the target does not connect within the
+                timeout. The last FFX error, if any, is chained.
+            DeviceNotConnectedError: If FFX fails to reach target before the
+                timeout expires (or `timeout` is None).
             FfxCommandError: In case of other FFX command failure.
         """
 
@@ -429,9 +439,11 @@ class FFX(transport.Transport):
 
         Args:
             timeout: Maximum time in seconds to wait for the RCS disconnection.
-                If None (default), waits indefinitely.
+                Must be positive and not NaN. If None (default) or positive
+                infinity, waits indefinitely.
 
         Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
             DeviceNotConnectedError: If FFX fails to reach target.
             FfxTimeoutError: If the target does not disconnect within the
                 timeout.

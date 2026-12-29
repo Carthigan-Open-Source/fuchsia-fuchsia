@@ -93,9 +93,15 @@ class FakeDisplay : public display::DisplayEngineInterface {
   zx::result<> ReleaseCapture(display::DriverCaptureImageId capture_image_id) override
       __TA_EXCLUDES(mutex_);
   zx::result<> SetMinimumRgb(uint8_t minimum_rgb) override __TA_EXCLUDES(mutex_);
+  void SetVsyncEnabled(display::DisplayId display_id, bool enabled) override __TA_EXCLUDES(mutex_);
 
   // Can be called from any thread.
   bool IsCaptureSupported() const __TA_EXCLUDES(mutex_);
+
+  // Can be called from any thread.
+  bool IsSplitVsyncSupported() const __TA_EXCLUDES(mutex_) {
+    return device_config_.engine_info.is_split_vsync_supported();
+  }
 
   // Manually triggers the VSync dispatch logic.
   //
@@ -103,12 +109,51 @@ class FakeDisplay : public display::DisplayEngineInterface {
   // serves to ensure good test design, and it is not based on implementation
   // limitations.
   //
-  // May not be called before `SubmitConfiguration()`. Each VSync event must
-  // include a valid `ConfigStamp`, which requires having an applied
-  // configuration.
+  // When `!IsSplitVsyncSupported()`, may not be called before
+  // `SubmitConfiguration()`, since each legacy `OnDisplayVsync` event must
+  // include a valid `ConfigStamp`. When `IsSplitVsyncSupported()`, may be
+  // called before the first `SubmitConfiguration()` (emitting `OnDisplayVsync2`
+  // if VSync delivery is enabled).
   //
   // Can be called from any thread.
   void TriggerVsync() __TA_EXCLUDES(mutex_);
+
+  // Manually triggers `OnDisplayConfigLatched` for `config_stamp`.
+  //
+  // Must only be called when `IsSplitVsyncSupported()` is true and
+  // `periodic_vsync` is false. Does not update internal
+  // `last_reported_latched_config_stamp_` tracking used by `SendVsync()`.
+  //
+  // Can be called from any thread.
+  void TriggerConfigLatched(display::DriverConfigStamp config_stamp) __TA_EXCLUDES(mutex_);
+
+  // Manually triggers `OnDisplayVsync2` regardless of `vsync_enabled_`.
+  //
+  // Must only be called when `IsSplitVsyncSupported()` is true and
+  // `periodic_vsync` is false.
+  //
+  // Can be called from any thread.
+  void TriggerVsync2() __TA_EXCLUDES(mutex_);
+
+  // Manually triggers `OnDisplayRemoved` for the fake display without modifying
+  // `FakeDisplay`'s internal state.
+  //
+  // Must only be called when `periodic_vsync` is false.
+  //
+  // Can be called from any thread.
+  void TriggerDisplayRemoved() __TA_EXCLUDES(mutex_);
+
+  // Can be called from any thread.
+  bool IsVsyncEnabled() const __TA_EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    return vsync_enabled_;
+  }
+
+  // Can be called from any thread.
+  uint64_t SetVsyncEnabledCallCount() const __TA_EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    return set_vsync_enabled_call_count_;
+  }
 
   // Can be called from any thread.
   display::DriverConfigStamp LastSubmittedConfigStamp() const __TA_EXCLUDES(mutex_) {
@@ -142,7 +187,10 @@ class FakeDisplay : public display::DisplayEngineInterface {
   // The loop executed by the capture thread.
   void CaptureThread() __TA_EXCLUDES(mutex_);
 
-  // Dispatches an OnVsync() event to the Display Coordinator.
+  // Dispatches VSync event(s) to the Display Coordinator: legacy
+  // `OnDisplayVsync()` when `!IsSplitVsyncSupported()`, or split
+  // `OnDisplayConfigLatched()` (if a new stamp was submitted) followed by
+  // `OnDisplayVsync2()` (if `vsync_enabled_`) when `IsSplitVsyncSupported()`.
   //
   // Can be called from any thread.
   void SendVsync() __TA_EXCLUDES(mutex_);
@@ -250,6 +298,10 @@ class FakeDisplay : public display::DisplayEngineInterface {
   // Updated by SubmitConfiguration(), used by the VSync thread.
   display::DriverConfigStamp displayed_config_stamp_ __TA_GUARDED(mutex_) =
       display::kInvalidDriverConfigStamp;
+  display::DriverConfigStamp last_reported_latched_config_stamp_ __TA_GUARDED(mutex_) =
+      display::kInvalidDriverConfigStamp;
+  bool vsync_enabled_ __TA_GUARDED(mutex_) = false;
+  uint64_t set_vsync_enabled_call_count_ __TA_GUARDED(mutex_) = 0;
 
   // Minimum value of RGB channels, via the SetMinimumRgb() method.
   //

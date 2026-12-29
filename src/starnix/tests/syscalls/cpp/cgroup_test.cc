@@ -6,14 +6,22 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <poll.h>
+#include <sched.h>
+#include <signal.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -658,6 +666,252 @@ TEST_F(CgroupTest, SubtreeControlNoInternalProcessConstraint) {
   // Moving the process into the leaf grandchild cgroup succeeds.
   ASSERT_TRUE(MoveProcToCgroup(grandchild_path));
   ASSERT_TRUE(MoveProcToCgroup(root_path()));
+}
+
+namespace {
+
+// Kills every PID currently listed in `procs_path` (other than `self_pid`).
+void KillCgroupProcs(const std::string& procs_path, pid_t self_pid) {
+  std::ifstream procs_file(procs_path);
+  pid_t pid = 0;
+  while (procs_file >> pid) {
+    if (pid > 0 && pid != self_pid) {
+      kill(pid, SIGKILL);
+    }
+  }
+}
+
+// Reaps all available non-blocking children, setting `worker_reaped` if `worker_pid` was reaped.
+void ReapAvailableChildren(pid_t worker_pid, bool& worker_reaped) {
+  while (true) {
+    pid_t reaped = HANDLE_EINTR(waitpid(-1, nullptr, WNOHANG));
+    if (reaped <= 0) {
+      break;
+    }
+    if (reaped == worker_pid) {
+      worker_reaped = true;
+    }
+  }
+}
+
+}  // namespace
+
+TEST_F(CgroupTest, ConcurrentForkKillAndEnableSubtreeControl) {
+  ASSERT_TRUE(EnableRootController("memory"));
+
+  test_helper::ForkHelper supervisor_helper;
+  supervisor_helper.RunInForkedProcess([&] {
+    ASSERT_THAT(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0), SyscallSucceeds());
+
+    constexpr int kRounds = 20;
+    constexpr int kForkerThreads = 2;
+    constexpr int kForksPerThread = 16;
+
+    for (int round = 0; round < kRounds; ++round) {
+      std::string round_dir = root_path() + "/race_domain_" + std::to_string(round);
+      std::string round_procs = round_dir + "/" + PROCS_FILE;
+      std::string round_subtree = round_dir + "/" + SUBTREE_CONTROL_FILE;
+      ASSERT_THAT(mkdir(round_dir.c_str(), 0777), SyscallSucceeds());
+
+      test_helper::ScopedPipe release_pipe;
+      test_helper::EventFdSem ready_sem(0);
+      auto start_rv = test_helper::MakeRendezvous();
+
+      pid_t worker_pid = fork();
+      ASSERT_GE(worker_pid, 0);
+      if (worker_pid == 0) {
+        release_pipe.WriteSide().reset();
+        start_rv.poker = test_helper::Poker();
+        start_rv.holder.hold();
+
+        std::atomic<int> started{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kForkerThreads);
+        for (int t = 0; t < kForkerThreads; ++t) {
+          threads.emplace_back([&] {
+            if (started.fetch_add(1, std::memory_order_acq_rel) == 0) {
+              ready_sem.Notify(1);
+            }
+            for (int f = 0; f < kForksPerThread; ++f) {
+              pid_t child = fork();
+              if (child == 0) {
+                char buf = 0;
+                HANDLE_EINTR(read(release_pipe.ReadSide().get(), &buf, 1));
+                _exit(0);
+              }
+            }
+          });
+        }
+        for (auto& t : threads) {
+          t.join();
+        }
+        _exit(0);
+      }
+
+      release_pipe.ReadSide().reset();
+      start_rv.holder = test_helper::Holder();
+
+      {
+        std::string pid_str = std::to_string(worker_pid);
+        fbl::unique_fd procs_fd(open(round_procs.c_str(), O_WRONLY));
+        ASSERT_TRUE(procs_fd.is_valid());
+        ASSERT_THAT(write(procs_fd.get(), pid_str.c_str(), pid_str.size()), SyscallSucceeds());
+      }
+      start_rv.poker.poke();
+
+      ASSERT_EQ(ready_sem.Wait(), 0);
+      kill(worker_pid, SIGKILL);
+
+      fbl::unique_fd subtree_fd(open(round_subtree.c_str(), O_WRONLY));
+      ASSERT_TRUE(subtree_fd.is_valid());
+
+      bool worker_reaped = false;
+      while (true) {
+        ssize_t res = write(subtree_fd.get(), "+memory", 7);
+        if (res == 7) {
+          break;
+        }
+        ASSERT_EQ(errno, EBUSY);
+        KillCgroupProcs(round_procs, getpid());
+        ReapAvailableChildren(worker_pid, worker_reaped);
+        sched_yield();
+      }
+
+      if (!worker_reaped) {
+        ASSERT_EQ(HANDLE_EINTR(waitpid(worker_pid, nullptr, 0)), worker_pid);
+      }
+
+      // Once `+memory` succeeded, no surviving forked grandchild may have been added to `round_dir`
+      // (cgroup v2 no-internal-process constraint).
+      EXPECT_EQ(ReadFile(round_procs), "")
+          << "Process inherited into domain cgroup with active subtree_control (round " << round
+          << ")";
+
+      release_pipe.WriteSide().reset();
+      while (HANDLE_EINTR(waitpid(-1, nullptr, 0)) > 0) {
+      }
+
+      ASSERT_THAT(write(subtree_fd.get(), "-memory", 7), SyscallSucceeds());
+      subtree_fd.reset();
+      ASSERT_THAT(rmdir(round_dir.c_str()), SyscallSucceeds());
+    }
+  });
+  EXPECT_TRUE(supervisor_helper.WaitForChildren());
+}
+
+TEST_F(CgroupTest, ConcurrentForkKillAndRmdir) {
+  test_helper::ForkHelper supervisor_helper;
+  supervisor_helper.RunInForkedProcess([&] {
+    ASSERT_THAT(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0), SyscallSucceeds());
+
+    constexpr int kRounds = 20;
+    constexpr int kForkerThreads = 2;
+    constexpr int kForksPerThread = 16;
+
+    for (int round = 0; round < kRounds; ++round) {
+      std::string rel_name = "/race_rmdir_" + std::to_string(round);
+      std::string round_dir = root_path() + rel_name;
+      std::string round_procs = round_dir + "/" + PROCS_FILE;
+      ASSERT_THAT(mkdir(round_dir.c_str(), 0777), SyscallSucceeds());
+
+      test_helper::ScopedPipe release_pipe;
+      test_helper::EventFdSem ready_sem(0);
+      auto start_rv = test_helper::MakeRendezvous();
+
+      const char* rel_name_cstr = rel_name.c_str();
+      const size_t rel_name_len = rel_name.size();
+
+      pid_t worker_pid = fork();
+      ASSERT_GE(worker_pid, 0);
+      if (worker_pid == 0) {
+        release_pipe.WriteSide().reset();
+        start_rv.poker = test_helper::Poker();
+        start_rv.holder.hold();
+
+        std::atomic<int> started{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kForkerThreads);
+        for (int t = 0; t < kForkerThreads; ++t) {
+          threads.emplace_back([&] {
+            if (started.fetch_add(1, std::memory_order_acq_rel) == 0) {
+              ready_sem.Notify(1);
+            }
+            for (int f = 0; f < kForksPerThread; ++f) {
+              pid_t child = fork();
+              if (child == 0) {
+                char buf = 0;
+                HANDLE_EINTR(read(release_pipe.ReadSide().get(), &buf, 1));
+                // Async-signal-safe check that this surviving child is not attached to the deleted
+                // cgroup.
+                int fd = open("/proc/self/cgroup", O_RDONLY);
+                if (fd < 0) {
+                  _exit(3);
+                }
+                char cg_buf[256];
+                ssize_t n = HANDLE_EINTR(read(fd, cg_buf, sizeof(cg_buf) - 1));
+                close(fd);
+                if (n < 0) {
+                  _exit(3);
+                }
+                cg_buf[n] = '\0';
+                if (memmem(cg_buf, static_cast<size_t>(n), rel_name_cstr, rel_name_len) !=
+                    nullptr) {
+                  _exit(2);
+                }
+                _exit(0);
+              }
+            }
+          });
+        }
+        for (auto& t : threads) {
+          t.join();
+        }
+        _exit(0);
+      }
+
+      release_pipe.ReadSide().reset();
+      start_rv.holder = test_helper::Holder();
+
+      {
+        std::string pid_str = std::to_string(worker_pid);
+        fbl::unique_fd procs_fd(open(round_procs.c_str(), O_WRONLY));
+        ASSERT_TRUE(procs_fd.is_valid());
+        ASSERT_THAT(write(procs_fd.get(), pid_str.c_str(), pid_str.size()), SyscallSucceeds());
+      }
+      start_rv.poker.poke();
+
+      ASSERT_EQ(ready_sem.Wait(), 0);
+      kill(worker_pid, SIGKILL);
+
+      bool worker_reaped = false;
+      while (rmdir(round_dir.c_str()) != 0) {
+        ASSERT_EQ(errno, EBUSY);
+        KillCgroupProcs(round_procs, getpid());
+        ReapAvailableChildren(worker_pid, worker_reaped);
+        sched_yield();
+      }
+
+      if (!worker_reaped) {
+        ASSERT_EQ(HANDLE_EINTR(waitpid(worker_pid, nullptr, 0)), worker_pid);
+      }
+
+      // Release any surviving grandchildren so they verify `/proc/self/cgroup` does not refer to
+      // the deleted cgroup.
+      release_pipe.WriteSide().reset();
+      while (true) {
+        int status = 0;
+        pid_t reaped = HANDLE_EINTR(waitpid(-1, &status, 0));
+        if (reaped <= 0) {
+          break;
+        }
+        if (WIFEXITED(status)) {
+          EXPECT_EQ(WEXITSTATUS(status), 0) << "Surviving child observed deleted cgroup "
+                                            << rel_name << " (round " << round << ")";
+        }
+      }
+    }
+  });
+  EXPECT_TRUE(supervisor_helper.WaitForChildren());
 }
 
 class CgroupV1Test : public ::testing::Test {

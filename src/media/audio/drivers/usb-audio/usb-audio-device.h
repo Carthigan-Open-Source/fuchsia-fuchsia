@@ -6,7 +6,6 @@
 #define SRC_MEDIA_AUDIO_DRIVERS_USB_AUDIO_USB_AUDIO_DEVICE_H_
 
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/zircon-internal/thread_annotations.h>
@@ -18,6 +17,7 @@
 #include <fbl/intrusive_double_list.h>
 #include <fbl/mutex.h>
 #include <fbl/ref_ptr.h>
+#include <usb/descriptors.h>
 
 #include "debug-logging.h"
 #include "usb-audio-control-interface.h"
@@ -43,9 +43,12 @@ class UsbAudioDevice : public fdf::DriverBase2 {
   void RemoveAudioStream(const fbl::RefPtr<UsbAudioStream>& stream);
 
   const char* log_prefix() const { return log_prefix_; }
-  const usb_device_descriptor_t& desc() const { return usb_dev_desc_; }
+  const usb_device_descriptor_info_t& desc() const { return usb_dev_desc_; }
   const fbl::RefPtr<DescriptorListMemory>& desc_list() const { return desc_list_; }
-  const usb_protocol_t& usb_proto() const { return usb_proto_; }
+  fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb_client() const {
+    return usb_client_.borrow();
+  }
+  [[nodiscard]] zx_status_t SetInterface(uint8_t interface_number, uint8_t alt_setting) const;
   uint16_t vid() const { return usb_dev_desc_.id_vendor; }
   uint16_t pid() const { return usb_dev_desc_.id_product; }
   const fbl::Array<uint8_t>& mfr_name() const { return mfr_name_; }
@@ -65,10 +68,10 @@ class UsbAudioDevice : public fdf::DriverBase2 {
   // understand its class specific interfaces, class specific endpoints, and
   // manage multiple alternate interface settings.
   struct MidiStreamingInfo {
-    explicit MidiStreamingInfo(const usb_interface_descriptor_t* i) : ifc(i) {}
-    const usb_interface_descriptor_t* ifc;
-    const usb_endpoint_descriptor_t* in_ep = nullptr;
-    const usb_endpoint_descriptor_t* out_ep = nullptr;
+    explicit MidiStreamingInfo(const usb_interface_info_descriptor_t* i) : ifc(i) {}
+    const usb_interface_info_descriptor_t* ifc;
+    const usb_endpoint_info_descriptor_t* in_ep = nullptr;
+    const usb_endpoint_info_descriptor_t* out_ep = nullptr;
   };
 
   void Probe();
@@ -76,16 +79,19 @@ class UsbAudioDevice : public fdf::DriverBase2 {
 
   char log_prefix_[LOG_PREFIX_STORAGE] = {0};
 
-  usb_protocol_t usb_proto_;
+  // Declared before streams_ and MIDI sub-devices so their unowned client handles stay valid until
+  // Stop() finishes tearing them down.
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_client_;
   fbl::Mutex lock_;
-  usb_device_descriptor_t usb_dev_desc_;
+  // Keep the packed 18-byte wire layout so UsbAudioStream's SHA-based persistent unique ID
+  // calculation over desc() remains byte-identical.
+  usb_device_descriptor_info_t usb_dev_desc_;
+  static_assert(sizeof(usb_device_descriptor_info_t) == 18);
   fbl::Array<uint8_t> mfr_name_;
   fbl::Array<uint8_t> prod_name_;
   fbl::Array<uint8_t> serial_num_;
   fbl::RefPtr<DescriptorListMemory> desc_list_;
   fbl::DoublyLinkedList<fbl::RefPtr<UsbAudioStream>> streams_ TA_GUARDED(lock_);
-  // Declared before MIDI sub-devices so their unowned client handles stay valid until Stop().
-  fidl::ClientEnd<fuchsia_hardware_usb::Usb> midi_usb_client_;
   std::vector<std::unique_ptr<UsbMidiSink>> midi_sinks_;
   std::vector<std::unique_ptr<UsbMidiSource>> midi_sources_;
   std::shared_ptr<fdf::Namespace> incoming_;

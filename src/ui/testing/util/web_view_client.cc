@@ -4,23 +4,23 @@
 
 #include "src/ui/testing/util/web_view_client.h"
 
-#include <fuchsia/buildinfo/cpp/fidl.h>
-#include <fuchsia/component/decl/cpp/fidl.h>
-#include <fuchsia/fonts/cpp/fidl.h>
-#include <fuchsia/intl/cpp/fidl.h>
-#include <fuchsia/kernel/cpp/fidl.h>
-#include <fuchsia/logger/cpp/fidl.h>
-#include <fuchsia/mem/cpp/fidl.h>
-#include <fuchsia/memorypressure/cpp/fidl.h>
-#include <fuchsia/metrics/cpp/fidl.h>
-#include <fuchsia/net/interfaces/cpp/fidl.h>
-#include <fuchsia/posix/socket/cpp/fidl.h>
-#include <fuchsia/process/cpp/fidl.h>
-#include <fuchsia/scheduler/cpp/fidl.h>
-#include <fuchsia/sysmem/cpp/fidl.h>
-#include <fuchsia/sysmem2/cpp/fidl.h>
-#include <fuchsia/tracing/provider/cpp/fidl.h>
-#include <fuchsia/vulkan/loader/cpp/fidl.h>
+#include <fidl/fuchsia.buildinfo/cpp/fidl.h>
+#include <fidl/fuchsia.fonts/cpp/fidl.h>
+#include <fidl/fuchsia.intl/cpp/fidl.h>
+#include <fidl/fuchsia.kernel/cpp/fidl.h>
+#include <fidl/fuchsia.logger/cpp/fidl.h>
+#include <fidl/fuchsia.mem/cpp/fidl.h>
+#include <fidl/fuchsia.memorypressure/cpp/fidl.h>
+#include <fidl/fuchsia.metrics/cpp/fidl.h>
+#include <fidl/fuchsia.net.interfaces/cpp/fidl.h>
+#include <fidl/fuchsia.posix.socket/cpp/fidl.h>
+#include <fidl/fuchsia.process/cpp/fidl.h>
+#include <fidl/fuchsia.scheduler/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <fidl/fuchsia.tracing.provider/cpp/fidl.h>
+#include <fidl/fuchsia.vulkan.loader/cpp/fidl.h>
+#include <lib/fidl/cpp/channel.h>
 #include <lib/stdcompat/string_view.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/vmo.h>
@@ -34,6 +34,7 @@ namespace ui_testing {
 namespace {
 
 using component_testing::ChildRef;
+using component_testing::DependencyType;
 using component_testing::Directory;
 using component_testing::ParentRef;
 using component_testing::Protocol;
@@ -95,8 +96,7 @@ constexpr std::string_view kMessagePortSetupJs = R"JS(
   }
 )JS";
 
-fuchsia::mem::Buffer BufferFromString(std::string_view script) {
-  fuchsia::mem::Buffer buffer;
+fuchsia_mem::Buffer BufferFromString(std::string_view script) {
   uint64_t num_bytes = script.size();
 
   zx::vmo vmo;
@@ -105,17 +105,20 @@ fuchsia::mem::Buffer BufferFromString(std::string_view script) {
 
   status = vmo.write(script.data(), /* offset = */ 0u, num_bytes);
   FX_CHECK(status == ZX_OK) << zx_status_get_string(status);
-  buffer.vmo = std::move(vmo);
-  buffer.size = num_bytes;
-
-  return buffer;
+  return fuchsia_mem::Buffer{{.vmo = std::move(vmo), .size = num_bytes}};
 }
 
-std::string StringFromBuffer(const fuchsia::mem::Buffer& buffer) {
-  std::string str(buffer.size, '\0');
-  zx_status_t status = buffer.vmo.read(str.data(), /* offset = */ 0u, buffer.size);
+std::string StringFromBuffer(const fuchsia_mem::Buffer& buffer) {
+  std::string str(buffer.size(), '\0');
+  zx_status_t status = buffer.vmo().read(str.data(), /* offset = */ 0u, buffer.size());
   FX_CHECK(status == ZX_OK) << zx_status_get_string(status);
   return str;
+}
+
+void CheckOneWayResult(const fit::result<fidl::OneWayError>& result, std::string_view op) {
+  if (result.is_error()) {
+    FX_LOGS(WARNING) << op << " failed: " << result.error_value();
+  }
 }
 
 }  // namespace
@@ -131,87 +134,97 @@ void WebViewClient::AddWebEngineSupportToRealm(component_testing::Realm& realm,
   realm.AddChild(kBuildInfoProvider, kBuildInfoProviderUrl);
   realm.AddChild(kFakeCobalt, kFakeCobaltUrl);
 
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::logger::LogSink::Name_}},
-                  .source = ParentRef(),
-                  .targets = {target, ChildRef{kFontsProvider}, ChildRef{kMemoryPressureSignaler},
-                              ChildRef{kBuildInfoProvider}, ChildRef{kWebContextProvider},
-                              ChildRef{kIntl}, ChildRef{kFakeCobalt}}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::fonts::Provider::Name_}},
-                  .source = ChildRef{kFontsProvider},
-                  .targets = {target}});
   realm.AddRoute(
-      {.capabilities = {Protocol{fuchsia::tracing::provider::Registry::Name_}},
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>}},
+       .source = ParentRef(),
+       .targets = {target, ChildRef{kFontsProvider}, ChildRef{kMemoryPressureSignaler},
+                   ChildRef{kBuildInfoProvider}, ChildRef{kWebContextProvider}, ChildRef{kIntl},
+                   ChildRef{kFakeCobalt}}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_fonts::Provider>}},
+       .source = ChildRef{kFontsProvider},
+       .targets = {target}});
+  realm.AddRoute(
+      {.capabilities = {
+           Protocol{fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>}},
        .source = ParentRef(),
        .targets = {target, ChildRef{kFontsProvider}, ChildRef{kMemoryPressureSignaler}}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::memorypressure::Provider::Name_}},
-                  .source = ChildRef{kMemoryPressureSignaler},
-                  .targets = {target}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::net::interfaces::State::Name_},
-                                   Protocol{fuchsia::posix::socket::Provider::Name_}},
-                  .source = kNetstackRef,
-                  .targets = {target}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::kernel::VmexResource::Name_},
-                                   Protocol{fuchsia::process::Launcher::Name_},
-                                   Protocol{fuchsia::vulkan::loader::Loader::Name_}},
-                  .source = ParentRef(),
-                  .targets = {target}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::web::ContextProvider::Name_}},
-                  .source = ChildRef{kWebContextProvider},
-                  .targets = {target}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::metrics::MetricEventLoggerFactory::Name_}},
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_memorypressure::Provider>}},
+       .source = ChildRef{kMemoryPressureSignaler},
+       .targets = {target}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_net_interfaces::State>},
+                        Protocol{fidl::DiscoverableProtocolName<fuchsia_posix_socket::Provider>}},
+       .source = kNetstackRef,
+       .targets = {target}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_kernel::VmexResource>},
+                        Protocol{fidl::DiscoverableProtocolName<fuchsia_process::Launcher>},
+                        Protocol{fidl::DiscoverableProtocolName<fuchsia_vulkan_loader::Loader>}},
+       .source = ParentRef(),
+       .targets = {target}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_web::ContextProvider>}},
+       .source = ChildRef{kWebContextProvider},
+       .targets = {target}});
+  realm.AddRoute({.capabilities = {Protocol{
+                      fidl::DiscoverableProtocolName<fuchsia_metrics::MetricEventLoggerFactory>}},
                   .source = ChildRef{kFakeCobalt},
                   .targets = {ChildRef{kMemoryPressureSignaler}}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::sysmem::Allocator::Name_},
-                                   Protocol{fuchsia::sysmem2::Allocator::Name_}},
-                  .source = ParentRef(),
-                  .targets = {ChildRef{kMemoryPressureSignaler}, target}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::kernel::RootJobForInspect::Name_},
-                                   Protocol{fuchsia::kernel::Stats::Name_}},
-                  .source = ParentRef(),
-                  .targets = {ChildRef{kMemoryPressureSignaler}}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::scheduler::RoleManager::Name_}},
-                  .source = ParentRef(),
-                  .targets = {ChildRef{kMemoryPressureSignaler}, target}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::buildinfo::Provider::Name_}},
-                  .source = ChildRef{kBuildInfoProvider},
-                  .targets = {target, ChildRef{kWebContextProvider}}});
-  realm.AddRoute({.capabilities =
-                      {
-                          Directory{
-                              .name = "root-ssl-certificates",
-                              .type = fuchsia::component::decl::DependencyType::STRONG,
-                          },
-                          Directory{
-                              .name = "tzdata-icu",
-                              .type = fuchsia::component::decl::DependencyType::STRONG,
-                          },
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem::Allocator>},
+                        Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>}},
+       .source = ParentRef(),
+       .targets = {ChildRef{kMemoryPressureSignaler}, target}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_kernel::RootJobForInspect>},
+                        Protocol{fidl::DiscoverableProtocolName<fuchsia_kernel::Stats>}},
+       .source = ParentRef(),
+       .targets = {ChildRef{kMemoryPressureSignaler}}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_scheduler::RoleManager>}},
+       .source = ParentRef(),
+       .targets = {ChildRef{kMemoryPressureSignaler}, target}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_buildinfo::Provider>}},
+       .source = ChildRef{kBuildInfoProvider},
+       .targets = {target, ChildRef{kWebContextProvider}}});
+  realm.AddRoute({.capabilities = {
+                      Directory{
+                          .name = "root-ssl-certificates",
+                          .type = DependencyType::STRONG,
                       },
+                      Directory{
+                          .name = "tzdata-icu",
+                          .type = DependencyType::STRONG,
+                      },
+                  },
                   .source = ParentRef(),
                   .targets = {ChildRef{kWebContextProvider}}});
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::intl::PropertyProvider::Name_}},
-                  .source = ChildRef{kIntl},
-                  .targets = {target}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_intl::PropertyProvider>}},
+       .source = ChildRef{kIntl},
+       .targets = {target}});
 }
 
 // static
 void WebViewClient::AddToRealm(component_testing::Realm& realm, async_dispatcher_t* dispatcher,
                                WebViewClient** out_client,
-                               fuchsia::web::ContextFeatureFlags features) {
+                               fuchsia_web::ContextFeatureFlags features) {
   realm.AddLocalChild(kChildName, [dispatcher, out_client, features] {
     return std::make_unique<WebViewClient>(dispatcher, features, out_client);
   });
   AddWebEngineSupportToRealm(realm, kChildRef);
-  realm.AddRoute({.capabilities = {Protocol{fuchsia::ui::app::ViewProvider::Name_}},
-                  .source = kChildRef,
-                  .targets = {ParentRef()}});
+  realm.AddRoute(
+      {.capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_app::ViewProvider>}},
+       .source = kChildRef,
+       .targets = {ParentRef()}});
 }
 
 WebViewClient::WebViewClient(async_dispatcher_t* dispatcher,
-                             fuchsia::web::ContextFeatureFlags features, WebViewClient** out_client)
-    : dispatcher_(dispatcher),
-      features_(features),
-      out_client_(out_client),
-      navigation_event_listener_binding_(this) {
+                             fuchsia_web::ContextFeatureFlags features, WebViewClient** out_client)
+    : dispatcher_(dispatcher), features_(features), out_client_(out_client) {
   if (out_client_ != nullptr) {
     *out_client_ = this;
   }
@@ -228,18 +241,18 @@ void WebViewClient::LoadUrl(std::string url) {
   is_main_document_loaded_ = false;
   is_window_resized_ = false;
   title_.clear();
-  navigation_controller_->LoadUrl(std::move(url), fuchsia::web::LoadUrlParams(), [](auto result) {
-    FX_CHECK(!result.is_err()) << "Error while loading URL: "
-                               << static_cast<uint32_t>(result.err());
-  });
+  navigation_controller_->LoadUrl({{.url = std::move(url), .params = {}}})
+      .Then([](fidl::Result<fuchsia_web::NavigationController::LoadUrl>& result) {
+        FX_CHECK(result.is_ok()) << "Error while loading URL: " << result.error_value();
+      });
 }
 
 void WebViewClient::ExecuteJavaScript(std::string_view script, fit::closure on_complete) {
   FX_CHECK(is_started_);
-  web_frame_->ExecuteJavaScript(
-      {"*"}, BufferFromString(script), [on_complete = std::move(on_complete)](auto result) mutable {
-        FX_CHECK(!result.is_err())
-            << "Error while executing JavaScript: " << static_cast<uint32_t>(result.err());
+  web_frame_->ExecuteJavaScript({{.origins = {"*"}, .script = BufferFromString(script)}})
+      .Then([on_complete = std::move(on_complete)](
+                fidl::Result<fuchsia_web::Frame::ExecuteJavaScript>& result) mutable {
+        FX_CHECK(result.is_ok()) << "Error while executing JavaScript: " << result.error_value();
         if (on_complete) {
           on_complete();
         }
@@ -250,19 +263,27 @@ void WebViewClient::RegisterMessagePort(fit::closure on_registered) {
   FX_CHECK(is_started_);
   ExecuteJavaScript(
       kMessagePortSetupJs, [this, on_registered = std::move(on_registered)]() mutable {
-        fuchsia::web::WebMessage web_message;
-        web_message.set_data(BufferFromString("REGISTER_PORT"));
+        auto [port_client, port_server] = fidl::Endpoints<fuchsia_web::MessagePort>::Create();
+        message_port_ = fidl::Client<fuchsia_web::MessagePort>(std::move(port_client), dispatcher_);
 
-        std::vector<fuchsia::web::OutgoingTransferable> outgoing;
-        outgoing.emplace_back(fuchsia::web::OutgoingTransferable::WithMessagePort(
-            message_port_.NewRequest(dispatcher_)));
-        web_message.set_outgoing_transfer(std::move(outgoing));
+        std::vector<fuchsia_web::OutgoingTransferable> outgoing;
+        outgoing.emplace_back(
+            fuchsia_web::OutgoingTransferable::WithMessagePort(std::move(port_server)));
 
-        web_frame_->PostMessage(/*target_origin=*/"*", std::move(web_message),
-                                [](auto result) { FX_CHECK(!result.is_err()); });
-        message_port_->ReceiveMessage(
-            [this, on_registered = std::move(on_registered)](fuchsia::web::WebMessage web_message) {
-              std::string message = StringFromBuffer(web_message.data());
+        fuchsia_web::WebMessage web_message;
+        web_message.data(BufferFromString("REGISTER_PORT"));
+        web_message.outgoing_transfer(std::move(outgoing));
+
+        web_frame_->PostMessage({{.target_origin = "*", .message = std::move(web_message)}})
+            .Then([](fidl::Result<fuchsia_web::Frame::PostMessage>& result) {
+              FX_CHECK(result.is_ok()) << "PostMessage failed: " << result.error_value();
+            });
+        message_port_->ReceiveMessage().Then(
+            [this, on_registered = std::move(on_registered)](
+                fidl::Result<fuchsia_web::MessagePort::ReceiveMessage>& result) mutable {
+              FX_CHECK(result.is_ok()) << "ReceiveMessage failed: " << result.error_value();
+              FX_CHECK(result->message().data().has_value());
+              std::string message = StringFromBuffer(*result->message().data());
               if (message == "PORT_REGISTERED WINDOW_RESIZED") {
                 is_window_resized_ = true;
               } else {
@@ -276,74 +297,104 @@ void WebViewClient::RegisterMessagePort(fit::closure on_registered) {
 }
 
 void WebViewClient::ReceiveMessage(fit::function<void(std::string)> callback) {
-  FX_CHECK(message_port_.is_bound());
-  message_port_->ReceiveMessage(
-      [callback = std::move(callback)](fuchsia::web::WebMessage web_message) {
-        callback(StringFromBuffer(web_message.data()));
+  FX_CHECK(message_port_.is_valid());
+  message_port_->ReceiveMessage().Then(
+      [callback =
+           std::move(callback)](fidl::Result<fuchsia_web::MessagePort::ReceiveMessage>& result) {
+        if (result.is_error()) {
+          if (!result.error_value().is_peer_closed()) {
+            FX_LOGS(WARNING) << "message_port_->ReceiveMessage failed: " << result.error_value();
+          }
+          return;
+        }
+        FX_CHECK(result->message().data().has_value());
+        callback(StringFromBuffer(*result->message().data()));
       });
 }
 
 void WebViewClient::OnStart() {
-  FX_CHECK(outgoing()->AddPublicService(
-               fidl::InterfaceRequestHandler<fuchsia::ui::app::ViewProvider>([this](auto request) {
-                 view_provider_bindings_.AddBinding(this, std::move(request), dispatcher_);
-               })) == ZX_OK);
+  zx::result add_result = outgoing()->AddUnmanagedProtocol<fuchsia_ui_app::ViewProvider>(
+      view_provider_bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure));
+  FX_CHECK(add_result.is_ok()) << add_result.status_string();
 
-  FX_CHECK(svc().Connect(web_context_provider_.NewRequest(dispatcher_)) == ZX_OK);
-  web_context_provider_.set_error_handler([](zx_status_t status) {
-    FX_LOGS(WARNING) << "web_context_provider_: " << zx_status_get_string(status);
-  });
+  zx::result provider_client_end = Connect<fuchsia_web::ContextProvider>();
+  FX_CHECK(provider_client_end.is_ok()) << provider_client_end.status_string();
+  web_context_provider_.Bind(std::move(*provider_client_end), dispatcher_,
+                             &web_context_provider_error_handler_);
 
-  auto incoming_service_clone = svc().CloneChannel();
-  FX_CHECK(incoming_service_clone.is_valid());
+  zx::result svc_dir = svc();
+  FX_CHECK(svc_dir.is_ok()) << svc_dir.status_string();
 
-  fuchsia::web::CreateContextParams params;
-  params.set_service_directory(std::move(incoming_service_clone));
-  params.set_features(features_);
-  web_context_provider_->Create(std::move(params), web_context_.NewRequest(dispatcher_));
-  web_context_.set_error_handler([](zx_status_t status) {
-    FX_LOGS(WARNING) << "web_context_: " << zx_status_get_string(status);
-  });
+  fuchsia_web::CreateContextParams params;
+  params.service_directory(std::move(*svc_dir));
+  params.features(features_);
 
-  web_context_->CreateFrame(web_frame_.NewRequest(dispatcher_));
-  web_frame_.set_error_handler([](zx_status_t status) {
-    FX_LOGS(WARNING) << "web_frame_: " << zx_status_get_string(status);
-  });
-  web_frame_->SetJavaScriptLogLevel(fuchsia::web::ConsoleLogLevel::ERROR);
-  web_frame_->SetNavigationEventListener(
-      navigation_event_listener_binding_.NewBinding(dispatcher_));
-  web_frame_->GetNavigationController(navigation_controller_.NewRequest(dispatcher_));
+  auto [context_client, context_server] = fidl::Endpoints<fuchsia_web::Context>::Create();
+  web_context_.Bind(std::move(context_client), dispatcher_, &web_context_error_handler_);
+  CheckOneWayResult(web_context_provider_->Create(
+                        {{.params = std::move(params), .context = std::move(context_server)}}),
+                    "web_context_provider_->Create");
+
+  auto [frame_client, frame_server] = fidl::Endpoints<fuchsia_web::Frame>::Create();
+  web_frame_.Bind(std::move(frame_client), dispatcher_, &web_frame_error_handler_);
+  CheckOneWayResult(web_context_->CreateFrame({{.frame = std::move(frame_server)}}),
+                    "web_context_->CreateFrame");
+
+  CheckOneWayResult(
+      web_frame_->SetJavaScriptLogLevel({{.level = fuchsia_web::ConsoleLogLevel::kError}}),
+      "web_frame_->SetJavaScriptLogLevel");
+
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_web::NavigationEventListener>::Create();
+  navigation_event_listener_binding_.emplace(dispatcher_, std::move(listener_server), this,
+                                             fidl::kIgnoreBindingClosure);
+  CheckOneWayResult(
+      web_frame_->SetNavigationEventListener({{.listener = std::move(listener_client)}}),
+      "web_frame_->SetNavigationEventListener");
+
+  auto [nav_client, nav_server] = fidl::Endpoints<fuchsia_web::NavigationController>::Create();
+  navigation_controller_.Bind(std::move(nav_client), dispatcher_);
+  CheckOneWayResult(web_frame_->GetNavigationController({{.controller = std::move(nav_server)}}),
+                    "web_frame_->GetNavigationController");
 
   is_started_ = true;
 }
 
-void WebViewClient::CreateView2(fuchsia::ui::app::CreateView2Args args) {
-  fuchsia::web::CreateView2Args create_view_args;
-  create_view_args.set_view_creation_token(std::move(*args.mutable_view_creation_token()));
-  web_frame_->CreateView2(std::move(create_view_args));
+void WebViewClient::CreateView2(CreateView2Request& request,
+                                CreateView2Completer::Sync& completer) {
+  FX_CHECK(request.args().view_creation_token().has_value());
+  fuchsia_web::CreateView2Args create_view_args;
+  create_view_args.view_creation_token(std::move(*request.args().view_creation_token()));
+  CheckOneWayResult(web_frame_->CreateView2({{.args = std::move(create_view_args)}}),
+                    "web_frame_->CreateView2");
 }
 
-void WebViewClient::CreateViewWithViewRef(zx::eventpair token,
-                                          fuchsia::ui::views::ViewRefControl view_ref_control,
-                                          fuchsia::ui::views::ViewRef view_ref) {
+void WebViewClient::CreateViewWithViewRef(CreateViewWithViewRefRequest& request,
+                                          CreateViewWithViewRefCompleter::Sync& completer) {
   ZX_PANIC("Not Implemented");
 }
 
-void WebViewClient::OnNavigationStateChanged(fuchsia::web::NavigationState nav_state,
-                                             OnNavigationStateChangedCallback send_ack) {
-  if (nav_state.has_is_main_document_loaded()) {
-    is_main_document_loaded_ = nav_state.is_main_document_loaded();
+void WebViewClient::OnNavigationStateChanged(OnNavigationStateChangedRequest& request,
+                                             OnNavigationStateChangedCompleter::Sync& completer) {
+  const auto& nav_state = request.change();
+  if (nav_state.is_main_document_loaded().has_value()) {
+    is_main_document_loaded_ = *nav_state.is_main_document_loaded();
   }
-  if (nav_state.has_page_type()) {
-    FX_CHECK(nav_state.page_type() != fuchsia::web::PageType::ERROR);
+  if (nav_state.page_type().has_value()) {
+    FX_CHECK(*nav_state.page_type() != fuchsia_web::PageType::kError);
   }
-  if (nav_state.has_title()) {
-    title_ = nav_state.title();
+  if (nav_state.title().has_value()) {
+    title_ = *nav_state.title();
     if (cpp23::contains(title_, "window_resized")) {
       is_window_resized_ = true;
     }
   }
-  send_ack();
+  completer.Reply();
+}
+
+// static
+void WebViewClient::LogFidlError(std::string_view name, fidl::UnbindInfo error) {
+  FX_LOGS(WARNING) << name << ": " << error;
 }
 
 }  // namespace ui_testing

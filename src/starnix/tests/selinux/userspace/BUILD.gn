@@ -228,58 +228,68 @@ test_subprogram_names = [
 ]
 
 # Policies made available to the tests.
-policy_files = [
-  "policies/prebuilt/minimal_policy",
-  "policies/prebuilt/anon_inode_policy",
-  "policies/prebuilt/append_policy",
-  "policies/prebuilt/audit_access_policy",
-  "policies/prebuilt/binder_policy",
-  "policies/prebuilt/bounds_policy",
-  "policies/prebuilt/bpf_policy",
-  "policies/prebuilt/capabilities_policy",
-  "policies/prebuilt/cgroupfs_policy",
-  "policies/prebuilt/constraints_policy",
-  "policies/prebuilt/fcntl_policy",
-  "policies/prebuilt/file_transition_policy",
-  "policies/prebuilt/fs_policy",
-  "policies/prebuilt/fuse_policy",
-  "policies/prebuilt/genfscon_create_policy",
-  "policies/prebuilt/genfscon_wildcard_policy",
-  "policies/prebuilt/inherit_policy",
-  "policies/prebuilt/inotify_policy",
-  "policies/prebuilt/invalidated_sid_initial_policy",
-  "policies/prebuilt/invalidated_sid_reloaded_policy",
-  "policies/prebuilt/io_uring_policy",
-  "policies/prebuilt/ioctl_policy",
-  "policies/prebuilt/memfd_class_policy",
-  "policies/prebuilt/memfd_transition_policy",
-  "policies/prebuilt/mmap_policy",
-  "policies/prebuilt/mount_policy",
-  "policies/prebuilt/mprotect_policy",
-  "policies/prebuilt/netlink_audit_policy",
-  "policies/prebuilt/netlink_xperms_policy",
-  "policies/prebuilt/open_perms_policy",
-  "policies/prebuilt/overlayfs_policy",
-  "policies/prebuilt/perf_event_policy",
-  "policies/prebuilt/pidfd_policy",
-  "policies/prebuilt/pipe_policy",
-  "policies/prebuilt/procfs_policy",
-  "policies/prebuilt/ptrace_policy",
-  "policies/prebuilt/sched_policy",
-  "policies/prebuilt/selinuxfs_policy",
-  "policies/prebuilt/socket_policy",
-  "policies/prebuilt/sysfs_policy",
-  "policies/prebuilt/syslog_policy",
-  "policies/prebuilt/task_policy",
-  "policies/prebuilt/timerslack_policy",
-  "policies/prebuilt/tun_policy",
-  "policies/prebuilt/userspace_initial_context_policy",
-  "policies/prebuilt/xattr_access_policy",
+policy_names = [
+  # keep-sorted start
+  "anon_inode_policy",
+  "append_policy",
+  "audit_access_policy",
+  "binder_policy",
+  "bounds_policy",
+  "bpf_policy",
+  "capabilities_policy",
+  "cgroupfs_policy",
+  "constraints_policy",
+  "fcntl_policy",
+  "file_transition_policy",
+  "fs_policy",
+  "fuse_policy",
+  "genfscon_create_policy",
+  "genfscon_wildcard_policy",
+  "inherit_policy",
+  "inotify_policy",
+  "invalidated_sid_initial_policy",
+  "invalidated_sid_reloaded_policy",
+  "io_uring_policy",
+  "ioctl_policy",
+  "memfd_class_policy",
+  "memfd_transition_policy",
+  "minimal_policy",
+  "mmap_policy",
+  "mount_policy",
+  "mprotect_policy",
+  "netlink_audit_policy",
+  "netlink_xperms_policy",
+  "open_perms_policy",
+  "overlayfs_policy",
+  "perf_event_policy",
+  "pidfd_policy",
+  "pipe_policy",
+  "procfs_policy",
+  "ptrace_policy",
+  "sched_policy",
+  "selinuxfs_policy",
+  "socket_policy",
+  "sysfs_policy",
+  "syslog_policy",
+  "task_policy",
+  "timerslack_policy",
+  "tun_policy",
+  "userspace_initial_context_policy",
+  "xattr_access_policy",
+
+  # keep-sorted end
 ]
+
+policy_out_dir =
+    get_label_info("policies($default_toolchain)", "target_out_dir")
+policy_files = []
+foreach(policy_name, policy_names) {
+  policy_files += [ "${policy_out_dir}/${policy_name}" ]
+}
 
 resource("policies") {
   testonly = true
-  deps = [ "policies" ]
+  deps = [ "policies($default_toolchain)" ]
   sources = policy_files
   outputs = "data/policies/{{source_file_part}}"
 }
@@ -449,7 +459,7 @@ if (is_host) {
 
   host_test_data("policies_host") {
     testonly = true
-    deps = [ "policies" ]
+    deps = [ "policies($default_toolchain)" ]
     sources = policy_files
     outputs = [ "$target_out_dir/policies/{{source_file_part}}" ]
   }

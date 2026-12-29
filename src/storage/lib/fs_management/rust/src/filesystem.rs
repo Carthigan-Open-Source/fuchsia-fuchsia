@@ -94,7 +94,7 @@ impl BlockConnector for fidl_fuchsia_storage_partitions::PartitionServiceProxy {
 // NB: We have to be specific here; we cannot do a blanket impl for AsRef<T: BlockConnector> because
 // that would conflict with a downstream crate that implements AsRef for a concrete BlockConnector
 // defined here already.
-impl<T: BlockConnector> BlockConnector for Arc<T> {
+impl<T: BlockConnector + ?Sized> BlockConnector for Arc<T> {
     fn connect_channel_to_block(&self, server_end: ServerEnd<BlockMarker>) -> Result<(), Error> {
         self.as_ref().connect_channel_to_block(server_end)
     }

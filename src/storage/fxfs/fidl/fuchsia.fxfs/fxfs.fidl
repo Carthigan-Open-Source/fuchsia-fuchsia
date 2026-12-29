@@ -75,6 +75,18 @@ type WrappedKey = flexible union {
     ///   In: 16-byte wrapping_key_id + 48-byte wrapped key.
     ///   Out: 64-byte unwrapped key (32-byte data key || 32-byte tweak key).
     7: fxfs FxfsKey;
+
+    /// Fscrypt INO_LBLK64 directory using AES-256-HCTR2 filenames (For use with starnix only)
+    ///   In: 16-byte key_identifier + 16-byte nonce.
+    ///   Out: 32-byte hctr2_key, 16-byte dirhash.
+    8: fscrypt_ino_lblk64_hctr2_dir FscryptKeyIdentifierAndNonce;
+
+    /// Fscrypt INO_LBLK64 file in a directory using AES-256-HCTR2 filenames (For use with starnix
+    /// only). Uses the same AES-256-XTS hardware keyslot as `fscrypt_ino_lblk64_file` while
+    /// preserving the filenames mode for policy reporting.
+    ///   In: 16-byte key_identifier.
+    ///   Out: empty unwrapped_key (hardware key slot is registered via `key_token`).
+    9: fscrypt_ino_lblk64_hctr2_file FscryptKeyIdentifier;
 };
 
 @discoverable
@@ -95,15 +107,17 @@ closed protocol Crypt {
 
     /// Creates a new key wrapped with the key identified by `wrapping_key_id`.  `owner` identifies
     /// the owner of the key and must be supplied to `UnwrapKey` along with the returned
-    /// `wrapped_key`.  The `wrapping_key_id` has no meaning to Fxfs. `flags` specifies the fscrypt
-    /// policy flags (e.g. filename padding and IV/DUN derivation mode) for the encrypted directory
-    /// or file.  If the key uses hardware inline encryption, `key_token` is returned so the
-    /// filesystem can register the key with its block session.
+    /// `wrapped_key`.  The `wrapping_key_id` has no meaning to Fxfs. `flags` and `filenames_mode`
+    /// specify the fscrypt policy flags (e.g. filename padding and IV/DUN derivation mode) and
+    /// filenames encryption mode for the encrypted directory or file.  If the key uses hardware
+    /// inline encryption, `key_token` is returned so the filesystem can register the key with its
+    /// block session.
     strict CreateKeyWithId(struct {
         owner uint64;
         wrapping_key_id array<uint8, 16>;
         object_type ObjectType;
         flags fuchsia.io.FscryptPolicyFlags;
+        filenames_mode fuchsia.io.FscryptFilenamesMode;
     }) -> (resource struct {
         wrapped_key WrappedKey;
         unwrapped_key vector<uint8>:80;
@@ -159,10 +173,9 @@ closed protocol CryptManagement {
     }) -> () error zx.Status;
 };
 
-/// A token used for paging through tracked projects. One may be returned by the `ProjectId.List`
-/// call so it can be passed into the succeeding call to continue the listing from where it left
-/// off.
-type ProjectIterToken = struct {
+/// A token used for paging through tracked quotas. One may be returned by the `Quota.List` call so
+/// it can be passed into the succeeding call to continue the listing from where it left off.
+type QuotaIterToken = struct {
     value uint64;
 };
 
@@ -172,65 +185,99 @@ type BytesAndNodes = struct {
     nodes uint64;
 };
 
+/// Identifier for a specific quota entity within a volume.
+type QuotaId = flexible union {
+    /// An XFS-style project ID. Must be non-zero.
+    1: project uint64;
+    /// A POSIX user ID (UID).
+    2: user uint32;
+    /// A POSIX group ID (GID).
+    3: group uint32;
+};
+
+/// Class of quotas to enumerate in `Quota.List`.
+type QuotaType = flexible enum {
+    PROJECT = 1;
+    USER = 2;
+    GROUP = 3;
+};
+
 @discoverable
-closed protocol ProjectId {
-    /// Set the limit in bytes and node count for an XFS project id. Setting limits lower than
-    /// current usage is accepted but may in the future prevent further increases. Returns
-    ///  ZX_ERR_OUT_OF_RANGE if `project_id` is set to zero.
+closed protocol Quota {
+    /// Sets the limit in bytes and node count for a quota `id`. Setting limits lower than current
+    /// usage is accepted but may in the future prevent further increases. Returns
+    /// `ZX_ERR_OUT_OF_RANGE` if `id` is a project with ID zero. Returns `ZX_ERR_NOT_SUPPORTED` for
+    /// user, group, or unknown quota ID variants.
     strict SetLimit(struct {
-        project_id uint64;
+        id QuotaId;
         bytes uint64;
         nodes uint64;
     }) -> () error zx.Status;
 
-    /// Stop tracking a project id. This will return  ZX_ERR_NOT_FOUND if the project isn't
-    /// currently tracked. It will succeed even if the project is still in use more by one or more
-    /// nodes.
+    /// Clears the configured limit for a quota `id`. Succeeds even if the quota is still in use by
+    /// one or more nodes. Returns `ZX_ERR_OUT_OF_RANGE` if `id` is a project with ID zero. Returns
+    /// `ZX_ERR_NOT_SUPPORTED` for user, group, or unknown quota ID variants.
     strict Clear(struct {
-        project_id uint64;
+        id QuotaId;
     }) -> () error zx.Status;
 
-    /// Apply project id to a node_id from a GetAttrs call. This will return ZX_ERR_NOT_FOUND if
-    /// node doesn't exist, and ZX_ERR_OUT_OF_RANGE if `project_id` is set to zero.
-    strict SetForNode(struct {
+    /// Applies a project ID to a `node_id` from a [`fuchsia.io/Node.GetAttributes`] call. This
+    /// will return `ZX_ERR_NOT_FOUND` if the node doesn't exist, and `ZX_ERR_OUT_OF_RANGE` if
+    /// `project_id` is zero.
+    ///
+    /// Note: Node assignment methods are project-specific because POSIX UID/GID ownership is
+    /// mutated via `fuchsia.io/Node.UpdateAttributes`.
+    strict SetProjectForNode(struct {
         node_id uint64;
         project_id uint64;
     }) -> () error zx.Status;
 
-    /// Get the project id based on a given node_id from a GetAttrs call.This will return
-    /// ZX_ERR_NOT_FOUND if the node doesn't exist, and a `project_id` of zero if one is not
-    /// currently applied.
-    strict GetForNode(struct {
+    /// Gets the project ID for a given `node_id` from a [`fuchsia.io/Node.GetAttributes`] call.
+    /// This will return `ZX_ERR_NOT_FOUND` if the node doesn't exist, and a `project_id` of zero
+    /// if one is not currently applied.
+    strict GetProjectForNode(struct {
         node_id uint64;
     }) -> (struct {
         project_id uint64;
     }) error zx.Status;
 
-    /// Remove any project id marker for a given node_id from a GetAttrs call. This will return
-    /// ZX_ERR_NOT_FOUND if the node doesn't exist, or success if the node is found to currently
-    /// have no project id applied to it.
-    strict ClearForNode(struct {
+    /// Removes any project ID marker for a given `node_id` from a
+    /// [`fuchsia.io/Node.GetAttributes`] call. This will return `ZX_ERR_NOT_FOUND` if the node
+    /// doesn't exist, or success if the node is found to currently have no project ID applied to
+    /// it.
+    strict ClearProjectForNode(struct {
         node_id uint64;
     }) -> () error zx.Status;
 
-    /// Fetches project id numbers currently tracked with a limit or with non-zero usage from lowest
-    /// to highest. If `token` is null, start at the beginning, if `token` is populated with a
-    /// previously provided `next_token` the iteration continues where it left off. If there are
-    /// more projects to be listed then `next_token` will be populated, otherwise it will be null.
+    /// Fetches quota IDs of the given `quota_type` currently tracked with a limit or with non-zero
+    /// usage from lowest to highest. If `token` is null, start at the beginning; if `token` is
+    /// populated with a previously provided `next_token`, the iteration continues where it left
+    /// off. If there are more entries to be listed then `next_token` will be populated, otherwise
+    /// it will be null. Returns `ZX_ERR_OUT_OF_RANGE` if `token.value` exceeds `u32::MAX` for
+    /// `USER` or `GROUP`, and `ZX_ERR_NOT_SUPPORTED` for unsupported or unknown quota types.
     strict List(struct {
-        token box<ProjectIterToken>;
+        quota_type QuotaType;
+        token box<QuotaIterToken>;
     }) -> (struct {
         entries vector<uint64>:MAX;
-        next_token box<ProjectIterToken>;
+        next_token box<QuotaIterToken>;
     }) error zx.Status;
 
-    /// Looks up the limit and usage for a tracked `project_id`. If the `project_id` does not have
-    /// a limit set, or non-zero usage it will return ZX_ERR_NOT_FOUND.
+    /// Looks up the limit and usage for a tracked quota `id`. If `id` does not have a limit set or
+    /// non-zero usage, this returns `ZX_ERR_NOT_FOUND`. Returns `ZX_ERR_OUT_OF_RANGE` if `id` is a
+    /// project with ID zero, and `ZX_ERR_NOT_SUPPORTED` for unsupported or unknown quota ID
+    /// variants.
+    ///
+    /// The response is a table rather than a struct because `limit` is optional (user and group
+    /// quotas do not currently have limits, and a tracked project may have usage without a limit
+    /// or a limit without usage) and to allow future extensibility (for example, soft limits or
+    /// grace periods). An absent `limit` means no limit is configured; an absent `usage` means
+    /// current usage is zero.
     strict Info(struct {
-        project_id uint64;
-    }) -> (struct {
-        limit BytesAndNodes;
-        usage BytesAndNodes;
+        id QuotaId;
+    }) -> (table {
+        1: limit BytesAndNodes;
+        2: usage BytesAndNodes;
     }) error zx.Status;
 };
 
@@ -393,6 +440,9 @@ closed protocol FileBackedVolumeProvider {
     /// `parent_directory_token` is a token obtained via `fuchsia.io.Directory/DeprecatedGetToken`.  The
     /// directory connection must have the `MODIFY_DIRECTORY` right.
     ///
+    /// fs-verity files are not supported, and concurrently modifying or enabling fs-verity on a
+    /// file via `fuchsia.io.File` while it is exposed as a block device is not supported.
+    ///
     /// Errors will be sent as an epitaph on `server_end`.
     strict Open(resource struct {
         parent_directory_token zx.Handle;
@@ -473,6 +523,15 @@ type AttributeTarget = strict enum {
     NEW_EXTENDED_ATTRIBUTE = 2;
 };
 
+/// Mode for `RemoteVolume.Sync`.
+type SyncMode = strict enum {
+    /// Flushes cached dirty pager pages without syncing the filesystem journal or block device.
+    DATA_ONLY = 1;
+    /// Flushes cached dirty pager pages and syncs the filesystem journal (and flushes the
+    /// underlying block device when targeting a directory).
+    FULL = 2;
+};
+
 /// Stateless object-ID protocol for serving a mounted volume to a trusted co-located client
 /// (such as Starnix).
 ///
@@ -494,8 +553,9 @@ type AttributeTarget = strict enum {
 ///   (`ReadAttribute`).
 ///
 /// Object RPCs (`GetBackingMemory`, `WriteAttribute`, `ReadAttribute`, `Truncate`, `Allocate`,
-/// `Sync`, `EnableVerity`) and `Close` return `ZX_ERR_BAD_STATE` once the transaction FIFO is
-/// closed or closing (except `QueryFilesystem`, which continues reporting volume metadata).
+/// `Sync`, `TakeModified`, `EnableVerity`, `GetVerityDescriptor`) and `Close` return
+/// `ZX_ERR_BAD_STATE` once the transaction FIFO is closed or closing (except `QueryFilesystem`,
+/// which continues reporting volume metadata).
 closed protocol RemoteVolume {
     /// Allocates between `1` and `count` unused object IDs for the remote volume.
     ///
@@ -580,6 +640,9 @@ closed protocol RemoteVolume {
 
     /// Resizes the primary data attribute of `object_id` to `length` bytes after draining any
     /// pending FIFO entries referencing `object_id`.
+    ///
+    /// On success, clears `TakeModified` state for `object_id`; callers are expected to update
+    /// `mtime`/`ctime` after `Truncate` succeeds.
     strict Truncate(struct {
         object_id uint64;
         length uint64;
@@ -587,6 +650,10 @@ closed protocol RemoteVolume {
 
     /// Allocates disk space (e.g. `fallocate`) for the primary data attribute of `object_id`
     /// after draining any pending FIFO entries referencing `object_id`.
+    ///
+    /// When extending the file size, clears `TakeModified` state for `object_id` on success
+    /// (callers are expected to update `mtime`/`ctime` on size extension); in-bounds allocations
+    /// leave `TakeModified` state untouched.
     strict Allocate(struct {
         object_id uint64;
         offset uint64;
@@ -594,11 +661,51 @@ closed protocol RemoteVolume {
         mode fuchsia.io.AllocateMode;
     }) -> () error zx.Status;
 
-    /// Flushes any dirty pager pages for `object_id` (if cached) and syncs the filesystem
-    /// journal after draining pending FIFO entries referencing `object_id`.
+    /// Syncs `object_id`:
+    /// - On a regular file, drains pending FIFO entries referencing `object_id` and flushes any
+    ///   cached dirty pager pages; with `FULL`, also syncs the filesystem journal.
+    /// - On a symlink, drains pending FIFO entries referencing `object_id`; with `FULL`,
+    ///   also syncs the filesystem journal.
+    /// - On a directory (`syncfs`), drains all pending FIFO entries across the volume and makes a
+    ///   best-effort pass to flush all dirty cached files (per-file flush errors are logged rather
+    ///   than returned); with `FULL`, also syncs the journal and flushes the underlying block
+    ///   device.
+    /// - Succeeds as a no-op on read-only mounts after verifying `object_id` exists; fails with
+    ///   `ZX_ERR_NOT_FOUND` if `object_id` does not exist or is being purged.
     strict Sync(struct {
         object_id uint64;
+        mode SyncMode;
     }) -> () error zx.Status;
+
+    /// Queries and resets Zircon's pager-backed VMO `modified` bit for the primary data VMO of
+    /// `object_id`, preserving unconsumed modification state across pager flushes while the VMO
+    /// remains cached.
+    ///
+    /// Clients must call `TakeModified` before releasing their last writable-mapped child VMO;
+    /// once all child VMOs are closed and dirty pages are flushed, server-side eviction of the
+    /// clean VMO does not preserve any unconsumed `modified` bit.
+    ///
+    /// The kernel `modified` bit is set by any VMO data write (such as writable `mmap` or
+    /// `zx::Stream::write`) since creation or the previous reset. `Truncate` and size-extending
+    /// `Allocate` clear this state on success; callers that set an explicit `mtime` (e.g.
+    /// `utimensat`) must serialize `utimensat` with `zx::Stream::write` and call `TakeModified`
+    /// before committing the transaction updating the timestamps (discarding `TakeModified` only
+    /// when setting `mtime`, not `UTIME_OMIT`) to avoid a TOCTOU race where earlier or concurrent
+    /// VMO writes lose updates or later clobber the explicit timestamp.
+    ///
+    /// Drains any pending FIFO entries referencing `object_id` before querying. Returns `false` for
+    /// directories, symlinks, fs-verity files, read-only mounts, and uncached or unmodified files
+    /// after verifying `object_id` exists.
+    ///
+    /// ## Error
+    ///
+    /// - `ZX_ERR_INVALID_ARGS` if `object_id` is invalid or reserved.
+    /// - `ZX_ERR_NOT_FOUND` if `object_id` does not exist or is being purged.
+    strict TakeModified(struct {
+        object_id uint64;
+    }) -> (struct {
+        modified bool;
+    }) error zx.Status;
 
     /// Enables fs-verity on the primary data attribute of `object_id` after draining any pending
     /// FIFO entries referencing `object_id`.
@@ -606,6 +713,24 @@ closed protocol RemoteVolume {
         object_id uint64;
         options fuchsia.io.VerificationOptions;
     }) -> () error zx.Status;
+
+    /// Returns the fs-verity [`fuchsia.io/VerificationOptions`] and root hash for the primary
+    /// data attribute of `object_id` after draining any pending FIFO entries referencing
+    /// `object_id`.
+    ///
+    /// ## Error
+    ///
+    /// - `ZX_ERR_INVALID_ARGS` if `object_id` is invalid or reserved.
+    /// - `ZX_ERR_NOT_SUPPORTED` if `object_id` is not an fs-verity-enabled regular file.
+    /// - `ZX_ERR_NOT_FOUND` if `object_id` does not exist or is being purged.
+    /// - `ZX_ERR_ACCESS_DENIED` if the file's encryption key is unavailable.
+    /// - `ZX_ERR_IO_DATA_INTEGRITY` if the on-disk Merkle tree is corrupt.
+    strict GetVerityDescriptor(struct {
+        object_id uint64;
+    }) -> (struct {
+        options fuchsia.io.VerificationOptions;
+        root_hash vector<uint8>:64;
+    }) error zx.Status;
 
     /// Returns filesystem information for the volume, matching what
     /// `fuchsia.io/Node.QueryFilesystem` returns for a node in a locally mounted volume. If the

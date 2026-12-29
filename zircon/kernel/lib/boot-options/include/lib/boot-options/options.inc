@@ -48,7 +48,7 @@ DEFINE_OPTION("kernel.compression.storage-strategy", CompressionStorageStrategy,
 DEFINE_OPTION("kernel.compression.strategy", CompressionStrategy, compression_strategy,
               {CompressionStrategy::kNone})
 
-DEFINE_OPTION("kernel.compression.threshold", uint32_t, compression_threshold, {70})
+DEFINE_OPTION("kernel.compression.threshold", uint32_t, compression_threshold, {80})
 
 DEFINE_OPTION("kernel.cprng-disable.hw-rng", bool, cprng_disable_hw_rng, {false})
 
@@ -240,6 +240,9 @@ DEFINE_OPTION("kernel.portpacket.reserve-pages", uint64_t, port_packet_reserve_p
 DEFINE_OPTION("kernel.power.boot-boost", bool, power_boot_boost, {true})
 
 DEFINE_OPTION("kernel.power.cpu-idle", bool, power_cpu_idle, {false})
+
+DEFINE_OPTION("kernel.power.deep-suspend-keep-cpu-state", bool, power_deep_suspend_keep_cpu_state,
+              {false})
 
 DEFINE_OPTION("kernel.power.opp-down-hysteresis-us", uint64_t, power_opp_down_hysteresis_us, {500})
 

@@ -19,10 +19,17 @@ pub fn build_l2cap_descriptor(psm: Psm) -> Vec<bredr::ProtocolDescriptor> {
     }]
 }
 
-fn parse_service_definition(
-    def: &bredr::ServiceDefinition,
+pub(crate) fn is_obex_service(definition: &ServiceDefinition) -> bool {
+    let has_obex = |protocol: &[ProtocolDescriptor]| {
+        protocol.iter().any(|desc| desc.protocol == bredr::ProtocolIdentifier::Obex)
+    };
+    has_obex(&definition.protocol_descriptor_list)
+        || definition.additional_protocol_descriptor_lists.iter().any(|p| has_obex(p))
+}
+
+pub(crate) fn parse_local_service_definition(
+    definition: &ServiceDefinition,
 ) -> Result<ServiceRecord, anyhow::Error> {
-    let definition: ServiceDefinition = def.try_into()?;
     // Parse the service class UUIDs into ServiceClassProfileIdentifiers.
     let svc_ids = {
         let uuids_vec = definition
@@ -45,28 +52,37 @@ fn parse_service_definition(
     }
 
     // Convert (potential) additional PSMs into local Psm type.
-    let additional_psms = definition.additional_psms();
+    // For OBEX services, also register the GOEP L2CAP PSM attribute (0x0200) per GOEP v2.1.1
+    // Section 6.2. Attribute 0x0200 is profile-defined in SDP (e.g., SpecificationID in Device ID),
+    // so only interpret it as GoepL2capPsm when the service uses OBEX.
+    let mut additional_psms = definition.additional_psms();
+    if is_obex_service(definition)
+        && let Some(psm) = definition.goep_l2cap_psm()
+    {
+        let _ = additional_psms.insert(psm);
+    }
 
     Ok(ServiceRecord::new(
         svc_ids,
         primary_protocol,
         additional_psms,
-        definition.profile_descriptors,
-        definition.additional_attributes,
+        definition.profile_descriptors.clone(),
+        definition.additional_attributes.clone(),
     ))
 }
 
+pub(crate) fn parse_local_service_definitions(
+    defs: &[ServiceDefinition],
+) -> Result<Vec<ServiceRecord>, anyhow::Error> {
+    defs.iter().map(parse_local_service_definition).collect()
+}
+
+#[cfg(test)]
 pub fn parse_service_definitions(
     svc_defs: Vec<bredr::ServiceDefinition>,
 ) -> Result<Vec<ServiceRecord>, anyhow::Error> {
-    let mut parsed_svc_defs = vec![];
-
-    for def in &svc_defs {
-        let parsed_def = parse_service_definition(def)?;
-        parsed_svc_defs.push(parsed_def);
-    }
-
-    Ok(parsed_svc_defs)
+    let defs = ServiceDefinition::try_from_fidl(&svc_defs)?;
+    parse_local_service_definitions(&defs)
 }
 
 #[cfg(test)]
@@ -259,10 +275,10 @@ pub(crate) mod tests {
             },
         ];
         let def = bredr::ServiceDefinition {
-            service_class_uuids: Some(vec![Uuid::new16(
-                bredr::ServiceClassProfileIdentifier::SerialPort.into_primitive(),
-            )
-            .into()]),
+            service_class_uuids: Some(vec![
+                Uuid::new16(bredr::ServiceClassProfileIdentifier::SerialPort.into_primitive())
+                    .into(),
+            ]),
             protocol_descriptor_list: Some(protocol_descriptor_list.clone()),
             profile_descriptors: Some(prof_descs.clone()),
             ..Default::default()
@@ -283,5 +299,116 @@ pub(crate) mod tests {
             rfcomm_service_definition(ServerChannel::try_from(3).expect("valid"));
         let parsed = parse_service_definitions(vec![spp_def]);
         assert_eq!(Ok(vec![expected_record]), parsed.map_err(|e| format!("{:?}", e)));
+    }
+
+    pub(crate) fn obex_rfcomm_service_definition(
+        rfcomm_channel: ServerChannel,
+        goep_psm: Psm,
+    ) -> bredr::ServiceDefinition {
+        let goep_attr = Attribute {
+            id: GOEP_L2CAP_PSM_ATTRIBUTE,
+            element: DataElement::Uint16(goep_psm.into()),
+        };
+        bredr::ServiceDefinition {
+            service_class_uuids: Some(vec![
+                Uuid::new16(
+                    bredr::ServiceClassProfileIdentifier::MessageAccessServer.into_primitive(),
+                )
+                .into(),
+            ]),
+            protocol_descriptor_list: Some(vec![
+                bredr::ProtocolDescriptor {
+                    protocol: Some(bredr::ProtocolIdentifier::L2Cap),
+                    params: Some(vec![]),
+                    ..Default::default()
+                },
+                bredr::ProtocolDescriptor {
+                    protocol: Some(bredr::ProtocolIdentifier::Rfcomm),
+                    params: Some(vec![bredr::DataElement::Uint8(rfcomm_channel.into())]),
+                    ..Default::default()
+                },
+                bredr::ProtocolDescriptor {
+                    protocol: Some(bredr::ProtocolIdentifier::Obex),
+                    params: Some(vec![]),
+                    ..Default::default()
+                },
+            ]),
+            additional_attributes: Some(vec![(&goep_attr).into()]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_goep_l2cap_psm_attribute_registers_additional_psm() {
+        let goep_psm = Psm::new(0x1041);
+        let def =
+            obex_rfcomm_service_definition(ServerChannel::try_from(4).expect("valid"), goep_psm);
+
+        let parsed = parse_service_definitions(vec![def]).expect("valid GOEP definition");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].psms(), HashSet::from([Psm::RFCOMM, goep_psm]));
+        assert_eq!(
+            parsed[0].service_ids(),
+            &HashSet::from([bredr::ServiceClassProfileIdentifier::MessageAccessServer])
+        );
+
+        // OBEX in additional_protocol_descriptor_lists also registers the GOEP L2CAP PSM.
+        let goep_attr = Attribute {
+            id: GOEP_L2CAP_PSM_ATTRIBUTE,
+            element: DataElement::Uint16(goep_psm.into()),
+        };
+        let addl_obex_def = bredr::ServiceDefinition {
+            service_class_uuids: Some(vec![
+                Uuid::new16(
+                    bredr::ServiceClassProfileIdentifier::MessageAccessServer.into_primitive(),
+                )
+                .into(),
+            ]),
+            additional_protocol_descriptor_lists: Some(vec![vec![bredr::ProtocolDescriptor {
+                protocol: Some(bredr::ProtocolIdentifier::Obex),
+                params: Some(vec![]),
+                ..Default::default()
+            }]]),
+            additional_attributes: Some(vec![(&goep_attr).into()]),
+            ..Default::default()
+        };
+        let parsed_addl =
+            parse_service_definitions(vec![addl_obex_def]).expect("valid addl OBEX definition");
+        assert_eq!(parsed_addl.len(), 1);
+        assert_eq!(parsed_addl[0].psms(), HashSet::from([goep_psm]));
+    }
+
+    #[test]
+    fn parse_device_id_specification_id_does_not_register_psm() {
+        // Device ID (PnPInformation) uses attribute 0x0200 for SpecificationID (0x0103).
+        const DEVICE_ID_SPECIFICATION_ID_ATTRIBUTE: u16 = 0x0200;
+        let di_spec_id = Attribute {
+            id: DEVICE_ID_SPECIFICATION_ID_ATTRIBUTE,
+            element: DataElement::Uint16(0x0103),
+        };
+        let di_def = bredr::ServiceDefinition {
+            service_class_uuids: Some(vec![
+                Uuid::new16(bredr::ServiceClassProfileIdentifier::PnpInformation.into_primitive())
+                    .into(),
+            ]),
+            additional_attributes: Some(vec![(&di_spec_id).into()]),
+            ..Default::default()
+        };
+        let parsed_di = parse_service_definitions(vec![di_def]).expect("valid DI definition");
+        assert_eq!(parsed_di.len(), 1);
+        assert!(parsed_di[0].psms().is_empty());
+    }
+
+    #[test]
+    fn parse_non_obex_rfcomm_service_ignores_goep_l2cap_psm_attribute() {
+        let non_obex_attr =
+            Attribute { id: GOEP_L2CAP_PSM_ATTRIBUTE, element: DataElement::Uint16(0x1041) };
+        let (mut spp_def, expected) =
+            rfcomm_service_definition(ServerChannel::try_from(4).expect("valid"));
+        spp_def.additional_attributes = Some(vec![(&non_obex_attr).into()]);
+        let parsed_spp = parse_service_definitions(vec![spp_def]).expect("valid SPP definition");
+        assert_eq!(parsed_spp.len(), 1);
+        assert_eq!(parsed_spp[0].psms(), HashSet::from([Psm::RFCOMM]));
+        assert_eq!(parsed_spp[0].service_ids(), expected.service_ids());
     }
 }

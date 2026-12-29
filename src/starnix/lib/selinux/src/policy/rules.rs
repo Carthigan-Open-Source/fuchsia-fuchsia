@@ -1061,8 +1061,7 @@ mod tests {
 
     #[test]
     fn test_type_rule_validate_rejects_attribute_new_type() {
-        let policy_bytes =
-            include_bytes!("../../testdata/micro_policies/allow_a_t_b_attr_class0_perm0_policy");
+        let policy_bytes = selinux_test_policies::ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let a_t = policy.types().get_by_name(b"a_t").expect("look up a_t").id();
@@ -1186,7 +1185,7 @@ mod tests {
 
     #[test]
     fn test_conditional_node_validation() {
-        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/conditional_policy");
+        let policy_bytes = selinux_test_policies::CONDITIONAL_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let nodes = &policy.conditional_nodes;
@@ -1277,7 +1276,7 @@ mod tests {
 
     #[test]
     fn parse_allowxperm_one_ioctl() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+        let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let class_id =
@@ -1299,7 +1298,7 @@ mod tests {
     // high byte, are stored in the same `AccessVectorRule` in the compiled policy.
     #[test]
     fn parse_allowxperm_two_ioctls_same_range_coalesced() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+        let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let class_id = policy
@@ -1325,7 +1324,7 @@ mod tests {
 
     #[test]
     fn parse_allowxperm_one_driver_range() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+        let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let class_id = policy
@@ -1350,7 +1349,7 @@ mod tests {
 
     #[test]
     fn parse_allowxperm_two_ioctls_different_range() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+        let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let class_id = policy
@@ -1379,7 +1378,7 @@ mod tests {
 
     #[test]
     fn parse_allowxperm_one_nlmsg() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+        let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let class_id =
@@ -1403,7 +1402,7 @@ mod tests {
     // policy.
     #[test]
     fn parse_auditallowxperm_not_coalesced() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+        let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let class_id = policy
@@ -1435,7 +1434,7 @@ mod tests {
 
     #[test]
     fn parse_dontauditxperm() {
-        let policy_bytes = include_bytes!("../../testdata/micro_policies/allowxperm_policy");
+        let policy_bytes = selinux_test_policies::ALLOWXPERM_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
 
         let class_id = policy
@@ -1464,7 +1463,7 @@ mod tests {
 
     #[test]
     fn conditional_xperms_v34_roundtrip_and_evaluation() {
-        let policy_bytes = include_bytes!("../../testdata/policies/prebuilt/conditional_policy");
+        let policy_bytes = selinux_test_policies::CONDITIONAL_POLICY;
         let mut policy = Policy::parse(policy_bytes).expect("parse conditional policy");
         policy.version = PolicyVersion::V34;
 

@@ -6,12 +6,15 @@
 
 #include <fidl/fuchsia.hardware.display.engine/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/wire.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/fdf/cpp/dispatcher.h>
+#include <zircon/assert.h>
 
 #include <memory>
+#include <utility>
 
 #include <fbl/alloc_checker.h>
 
@@ -27,10 +30,30 @@ FramebufferDisplayDriver::FramebufferDisplayDriver(std::string_view device_name)
 FramebufferDisplayDriver::~FramebufferDisplayDriver() = default;
 
 void FramebufferDisplayDriver::Stop(fdf::StopCompleter completer) {
-  if (framebuffer_display_ != nullptr) {
-    framebuffer_display_->Deinitialize();
+  if (framebuffer_display_ == nullptr) {
+    completer(zx::ok());
+    return;
   }
-  completer(zx::ok());
+
+  ZX_DEBUG_ASSERT(framebuffer_display_dispatcher_.get() != nullptr);
+
+  // `FramebufferDisplay::Deinitialize()` cancels `vsync_task_`, which must run
+  // on `framebuffer_display_dispatcher_` to satisfy `async::TaskBase`'s
+  // single-dispatcher threading contract.
+  stop_completer_.emplace(std::move(completer));
+  zx_status_t status = async::PostTask(framebuffer_display_dispatcher_.async_dispatcher(), [this] {
+    framebuffer_display_->Deinitialize();
+    fdf::StopCompleter stop_completer = std::move(*stop_completer_);
+    stop_completer_.reset();
+    stop_completer(zx::ok());
+  });
+  if (status != ZX_OK) {
+    fdf::warn("Failed to post Deinitialize task to framebuffer display dispatcher: {}",
+              zx::make_result(status));
+    fdf::StopCompleter stop_completer = std::move(*stop_completer_);
+    stop_completer_.reset();
+    stop_completer(zx::ok());
+  }
 }
 
 zx::result<> FramebufferDisplayDriver::Start(fdf::DriverContext context) {

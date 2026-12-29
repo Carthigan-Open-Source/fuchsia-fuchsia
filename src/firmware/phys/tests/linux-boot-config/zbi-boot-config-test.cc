@@ -20,7 +20,8 @@
 
 #include <ktl/enforce.h>
 
-int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks) {
+int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks,
+             const ArchInitInfo&) {
   Symbolize symbolize("boot-config-zbi-smoke-test");
 
   zbitl::View zbi(

@@ -2,12 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# GN pulls DriverTestRealm and test-fshost runtime components/shared libraries
-# through //src/devices/testing/driver-integration-test-shim's transitive deps.
-DRIVER_TEST_REALM_COMPONENTS = []
-DRIVER_TEST_REALM_RESOURCES = []
-TEST_FSHOST_COMPONENTS = []
-
 group("tests") {
   testonly = true
   deps = [ ":isolateddevmgr-test" ]
@@ -111,9 +105,10 @@ fuchsia_test_package("isolateddevmgr-test") {
   package_name = "isolateddevmgr-gn"
   test_components = [ ":isolateddevmgr-component" ]
   deps = [
-           ":isolateddevmgr-test-driver",
-           "//src/devices/board/drivers/integration-test",
-           "//src/devices/bus/drivers/platform",
-         ] + DRIVER_TEST_REALM_COMPONENTS + TEST_FSHOST_COMPONENTS +
-         DRIVER_TEST_REALM_RESOURCES
+    ":isolateddevmgr-test-driver",
+    "//sdk/lib/driver_test_realm",
+    "//src/devices/board/drivers/integration-test",
+    "//src/devices/bus/drivers/platform",
+    "//src/storage/fshost/testing:test-fshost",
+  ]
 }

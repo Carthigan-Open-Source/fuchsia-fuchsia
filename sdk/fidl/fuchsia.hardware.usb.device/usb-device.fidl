@@ -77,14 +77,23 @@ closed protocol Device {
         s zx.Result;
     });
 
-    /// Returns an implementation specific device ID for a USB device.
-    /// For informational purposes only.
+    /// Returns an implementation specific, controller-local device ID for a
+    /// USB device. IDs may be 0-based (for example, xHCI assigns `device_id` 0
+    /// to slot 1) and are not guaranteed to be unique across multiple host
+    /// controllers. For informational purposes only.
     strict GetDeviceId() -> (struct {
         device_id uint32;
     });
 
-    /// Returns the implementation specific device ID for the hub that a USB device is connected to.
-    /// For informational purposes only.
+    /// Returns the implementation specific, controller-local device ID for
+    /// the hub that a USB device is connected to, in the same ID space as
+    /// `GetDeviceId` (not guaranteed to be unique across host controllers).
+    /// For devices attached to a root port, this may be a virtual root-hub ID
+    /// that does not correspond to any exposed USB device (for example, xHCI
+    /// reports virtual USB 2.0 and USB 3.0 root-hub IDs outside that
+    /// controller's device ID range), or may equal the device's own ID (for
+    /// example, `usb-virtual-bus`). Callers must not assume `0` is a root
+    /// sentinel. For informational purposes only.
     strict GetHubDeviceId() -> (struct {
         hub_device_id uint32;
     });

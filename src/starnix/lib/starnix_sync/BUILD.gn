@@ -82,9 +82,11 @@ rustc_library("starnix_sync") {
     "//src/lib/fuchsia-sync",
     "//src/starnix/lib/atomic_bitflags",
     "//src/starnix/lib/starnix_stack",
+    "//third_party/rust_crates:crossbeam-utils",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:scopeguard",
     "//third_party/rust_crates:smallvec",
+    "//third_party/rust_crates:zerocopy",
   ]
 }
 
@@ -124,15 +126,27 @@ rustc_test("starnix_sync_lib_test") {
     "//src/lib/fuchsia-sync",
     "//src/starnix/lib/atomic_bitflags",
     "//src/starnix/lib/starnix_stack",
+    "//third_party/rust_crates:crossbeam-utils",
     "//third_party/rust_crates:lock_api",
     "//third_party/rust_crates:scopeguard",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:test-case",
+    "//third_party/rust_crates:zerocopy",
   ]
 }
 
-fuchsia_unittest_package("starnix_sync-tests") {
-  package_name = "starnix_sync-tests-gn"
+fuchsia_component_manifest("starnix_sync-tests-manifest") {
+  testonly = true
   component_name = "starnix_sync-tests"
+  manifest = "meta/starnix_sync_tests.cml"
+}
+
+fuchsia_test_component("starnix_sync-tests-component") {
+  cm_label = ":starnix_sync-tests-manifest"
   deps = [ ":starnix_sync_lib_test" ]
+}
+
+fuchsia_test_package("starnix_sync-tests") {
+  package_name = "starnix_sync-tests-gn"
+  test_components = [ ":starnix_sync-tests-component" ]
 }

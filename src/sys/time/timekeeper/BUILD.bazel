@@ -180,6 +180,15 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+fx_package(
+    name = "timekeeper-with-config-for-starnix-tests",
+    package_name = "timekeeper-for-starnix-tests",
+    testonly = True,
+    components = [":service"],
+    subpackages = ["//src/sys/time/testing/dev_time_source:pkg"],
+    visibility = ["//src/starnix:__subpackages__"],
+)
+
 rustc_binary(
     name = "bin_with_fake_time",
     testonly = True,

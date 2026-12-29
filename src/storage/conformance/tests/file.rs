@@ -6,4 +6,5 @@ mod get_backing_memory;
 mod link_into;
 mod read;
 mod resize;
+mod seek;
 mod write;

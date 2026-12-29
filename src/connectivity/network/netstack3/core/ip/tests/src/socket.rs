@@ -121,7 +121,7 @@ impl<T: SendOptions<I>, I: IpExt> DelegatedSendOptions<I> for RestrictMtu<T> {
     }
 }
 
-impl<T: RouteResolutionOptions<I>, I: Ip> DelegatedRouteResolutionOptions<I> for RestrictMtu<T> {
+impl<T: RouteResolutionOptions<I>, I: IpExt> DelegatedRouteResolutionOptions<I> for RestrictMtu<T> {
     fn delegate(&self) -> &impl RouteResolutionOptions<I> {
         &self.inner
     }
@@ -840,4 +840,52 @@ fn get_mms_device_removed<I: IpSocketIpExt + IpExt>(remove_device: bool) {
         ),
         expected
     );
+}
+
+#[test]
+fn test_new_ip_socket_broadcast() {
+    set_logger_for_test();
+
+    struct WithBroadcast(bool);
+    impl OptionDelegationMarker for WithBroadcast {}
+    impl DelegatedRouteResolutionOptions<Ipv4> for WithBroadcast {
+        fn allow_broadcast(&self) -> Option<()> {
+            self.0.then_some(())
+        }
+    }
+
+    let cfg = Ipv4::TEST_ADDRS;
+    let broadcast_ip = SocketIpAddr::new(cfg.subnet.broadcast()).unwrap();
+    let (FakeCtx { core_ctx, mut bindings_ctx }, _device_ids) =
+        FakeCtxBuilder::with_addrs(cfg).build();
+
+    assert_eq!(
+        IpSocketCreator::<Ipv4, _>::new_ip_socket(
+            &mut core_ctx.context(),
+            &mut bindings_ctx,
+            IpSocketArgs {
+                device: None,
+                local_ip: None,
+                remote_ip: broadcast_ip,
+                proto: IpProto::Udp.into(),
+                options: &WithBroadcast(false),
+            },
+        )
+        .expect_err("broadcast socket creation should fail when allow_broadcast is not set"),
+        IpSockCreationError::BroadcastNotAllowed,
+    );
+
+    let sock = IpSocketCreator::<Ipv4, _>::new_ip_socket(
+        &mut core_ctx.context(),
+        &mut bindings_ctx,
+        IpSocketArgs {
+            device: None,
+            local_ip: None,
+            remote_ip: broadcast_ip,
+            proto: IpProto::Udp.into(),
+            options: &WithBroadcast(true),
+        },
+    )
+    .expect("broadcast socket creation should succeed when allow_broadcast is set");
+    assert_eq!(*sock.remote_ip(), broadcast_ip);
 }

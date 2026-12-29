@@ -25,8 +25,9 @@ import dataclasses
 import types
 import typing
 from collections import abc
+from collections.abc import Callable, Mapping
 from enum import Enum
-from typing import Any, Callable, ForwardRef, Mapping
+from typing import Any, ForwardRef
 
 
 class Undefined(Enum):

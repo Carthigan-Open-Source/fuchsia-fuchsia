@@ -131,6 +131,7 @@ inspect::Inspector Dwc3Metrics::RecordMetrics(fdf::MmioBuffer* mmio, Dwc3* dwc3)
   }
 
   if (dwc3) {
+    root.RecordBool("io_coherent_dma", dwc3->io_coherent_dma_);
     auto power_node = root.CreateChild("power_and_connection_state");
     power_node.RecordBool("power_on", dwc3->power_on_);
     power_node.RecordBool("link_connected", dwc3->link_connected_);
@@ -218,6 +219,7 @@ inspect::Inspector Dwc3Metrics::RecordMetrics(fdf::MmioBuffer* mmio, Dwc3* dwc3)
 
       if (uep.server.has_value()) {
         ep_node.RecordUint("active_reqs_count", uep.server->active_reqs.size());
+        ep_node.RecordUint("halted_reqs_count", uep.server->halted_reqs.size());
         ep_node.RecordUint("queued_reqs_count", uep.server->queued_reqs.size());
         ep_node.RecordUint("cancel_completers_pending", uep.server->cancel_completers.size());
 

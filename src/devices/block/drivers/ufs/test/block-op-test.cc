@@ -2,8 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <lib/fpromise/single_threaded_executor.h>
 
+#include <atomic>
 #include <bitset>
 #include <future>
 
@@ -134,11 +136,10 @@ TEST_F(BlockOpTest, FuaWriteTest) {
     ASSERT_OK(client_->BlockAttachVmo(vmo, &owned_vmoid));
 
     BlockFifoRequest request = {
-        .command =
-            {
-                .opcode = BLOCK_OPCODE_WRITE,
-                .flags = BLOCK_IO_FLAG_FORCE_ACCESS,
-            },
+        .command = {
+            .opcode = BLOCK_OPCODE_WRITE,
+            .flags = BLOCK_IO_FLAG_FORCE_ACCESS,
+        },
         .vmoid = owned_vmoid.get(),
         .length = 1,
         .vmo_offset = 0,
@@ -489,6 +490,17 @@ TEST_F(BlockOpTest, ReadPinFailureCompletesWithoutAssertion) {
     storage::Vmoid owned_vmoid;
     ASSERT_OK(client_->BlockAttachVmo(ro_vmo, &owned_vmoid));
 
+    std::atomic<uint32_t> read_calls{0};
+    mock_device_.GetScsiCommandProcessor().SetHook(
+        scsi::Opcode::READ_10, [&](ufs_mock_device::UfsMockDevice& mock_device,
+                                   CommandUpiuData& command_upiu, ResponseUpiuData& response_upiu,
+                                   cpp20::span<PhysicalRegionDescriptionTableEntry>& prdt_upius) {
+          read_calls.fetch_add(1);
+          return ufs_mock_device::ScsiCommandProcessor::DefaultRead10Handler(
+              mock_device, command_upiu, response_upiu, prdt_upius);
+        });
+    auto cleanup = fit::defer([&]() { mock_device_.GetScsiCommandProcessor().Reset(); });
+
     BlockFifoRequest request = {
         .command = {.opcode = BLOCK_OPCODE_READ},
         .vmoid = owned_vmoid.get(),
@@ -496,7 +508,8 @@ TEST_F(BlockOpTest, ReadPinFailureCompletesWithoutAssertion) {
         .vmo_offset = 0,
         .dev_offset = 0,
     };
-    EXPECT_NE(client_->FifoTransaction(&request, 1), ZX_OK);
+    EXPECT_EQ(client_->FifoTransaction(&request, 1), ZX_ERR_ACCESS_DENIED);
+    EXPECT_EQ(read_calls.load(), 0u);
 
     ASSERT_OK(client_->BlockDetachVmo(std::move(owned_vmoid)));
   }));

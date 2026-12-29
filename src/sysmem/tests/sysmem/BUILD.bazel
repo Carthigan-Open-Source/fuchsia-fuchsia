@@ -1,0 +1,234 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest", "fx_test_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "sysmem_test_common",
+    testonly = True,
+    srcs = [
+        "src/common/death.rs",
+        "src/common/mod.rs",
+        "src/common/secure_vmo_read_tester.rs",
+    ],
+    crate_root = "src/common/mod.rs",
+    edition = "2024",
+    # Depends on Fuchsia-only //sdk/rust/zx and //src/lib/fuchsia-component.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+rustc_test(
+    name = "sysmem_test_common_test",
+    crate = ":sysmem_test_common",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_package(
+    name = "sysmem-test-common-tests",
+    unit_tests = [":sysmem_test_common_test"],
+)
+
+_V1_SRCS = [
+    "src/v1/basic_and_constraints.rs",
+    "src/v1/groups_and_formats.rs",
+    "src/v1/helpers.rs",
+    "src/v1/main.rs",
+    "src/v1/secure_and_attach_token.rs",
+]
+
+_V1_DEPS = [
+    ":sysmem_test_common",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-component",
+    "//third_party/rust_crates/vendor:rand",
+    "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
+]
+
+rustc_test(
+    name = "sysmem_v1_bin",
+    srcs = _V1_SRCS,
+    crate_root = "src/v1/main.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _V1_DEPS,
+)
+
+fx_packaged_binary(
+    name = "sysmem-v1",
+    testonly = True,
+    binary = ":sysmem_v1_bin",
+    binary_name = "sysmem-v1",
+    install_root = "test/",
+)
+
+rustc_binary(
+    name = "sysmem_v1_bootfs_bin",
+    testonly = True,
+    srcs = _V1_SRCS,
+    crate_root = "src/v1/main.rs",
+    edition = "2024",
+    # Depends on Fuchsia-only //sdk/rust/zx and //src/lib/fuchsia-component.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _V1_DEPS,
+)
+
+_V2_SRCS = [
+    "src/v2/basic_and_constraints.rs",
+    "src/v2/formats_and_padding.rs",
+    "src/v2/groups_and_weak.rs",
+    "src/v2/helpers.rs",
+    "src/v2/main.rs",
+    "src/v2/secure_and_attach_token.rs",
+]
+
+_V2_DEPS = [
+    ":sysmem_test_common",
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-component",
+    "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_rust",
+    "//src/sysmem/bind/fuchsia.goldfish.platform.sysmem.heap:fuchsia.goldfish.platform.sysmem.heap_rust",
+    "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+    "//src/sysmem/server:fuchsia.sysmem2.internal_rust",
+    "//third_party/rust_crates/vendor:rand",
+    "//zircon/system/ulib/image-format/rust/fidl",
+    "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
+]
+
+rustc_test(
+    name = "sysmem_v2_bin",
+    srcs = _V2_SRCS,
+    crate_root = "src/v2/main.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _V2_DEPS,
+)
+
+fx_packaged_binary(
+    name = "sysmem-v2",
+    testonly = True,
+    binary = ":sysmem_v2_bin",
+    binary_name = "sysmem-v2",
+    install_root = "test/",
+)
+
+rustc_binary(
+    name = "sysmem_v2_bootfs_bin",
+    testonly = True,
+    srcs = _V2_SRCS,
+    crate_root = "src/v2/main.rs",
+    edition = "2024",
+    # Depends on Fuchsia-only //sdk/rust/zx and //src/lib/fuchsia-component.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _V2_DEPS,
+)
+
+fx_component_manifest(
+    name = "sysmem-v1_manifest",
+    testonly = True,
+    component_name = "sysmem-test-v1",
+    includes = [
+        "meta/common.cml",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/sysmem-v1.cml",
+)
+
+fx_test_component(
+    name = "sysmem-v1-component",
+    compiled_manifest = ":sysmem-v1_manifest",
+    test_type = "system",
+    deps = [":sysmem-v1"],
+)
+
+fx_package(
+    name = "sysmem-test-v1.package",
+    package_name = "sysmem-test-v1",
+    testonly = True,
+    test_components = [":sysmem-v1-component"],
+)
+
+fx_test(
+    name = "sysmem-test-v1",
+    package = ":sysmem-test-v1.package",
+    # Tests connect to the real `/bootstrap/sysmem` instance and contend on
+    # shared global contiguous/protected memory pools if run in parallel.
+    parallel = 1,
+)
+
+fx_component_manifest(
+    name = "sysmem-v2_manifest",
+    testonly = True,
+    component_name = "sysmem-test-v2",
+    includes = [
+        "meta/common.cml",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/sysmem-v2.cml",
+)
+
+fx_test_component(
+    name = "sysmem-v2-component",
+    compiled_manifest = ":sysmem-v2_manifest",
+    test_type = "system",
+    deps = [":sysmem-v2"],
+)
+
+fx_package(
+    name = "sysmem-test-v2.package",
+    package_name = "sysmem-test-v2",
+    testonly = True,
+    test_components = [":sysmem-v2-component"],
+)
+
+fx_test(
+    name = "sysmem-test-v2",
+    package = ":sysmem-test-v2.package",
+    # Tests connect to the real `/bootstrap/sysmem` instance and contend on
+    # shared global contiguous/protected memory pools if run in parallel.
+    parallel = 1,
+)
+
+fx_bootfs_test(
+    name = "sysmem-bootfs-test-v1",
+    binary = ":sysmem_v1_bootfs_bin",
+    test_name = "sysmem-v1",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+fx_bootfs_test(
+    name = "sysmem-bootfs-test-v2",
+    binary = ":sysmem_v2_bootfs_bin",
+    test_name = "sysmem-v2",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

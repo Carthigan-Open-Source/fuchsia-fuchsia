@@ -6,7 +6,7 @@ import ipaddress
 import logging
 import re
 import subprocess
-from typing import Iterator
+from collections.abc import Iterator
 
 from libs import errors
 from libs.commands.command import LinuxCommand

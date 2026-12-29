@@ -5,6 +5,3 @@ Security Critical: yes
 
 License: Apache-2.0, BSD-3-Clause, MIT
 License File: LICENSE
-Non-License File: MODULE_LICENSE_APACHE2
-Non-License File: MODULE_LICENSE_BSD
-Non-License File: MODULE_LICENSE_MIT

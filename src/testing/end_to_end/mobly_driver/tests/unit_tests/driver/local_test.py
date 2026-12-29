@@ -7,7 +7,7 @@ import ipaddress
 import unittest
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from mobly_driver.api import api_ffx
 from mobly_driver.driver import common, local
@@ -128,6 +128,216 @@ class LocalDriverTest(unittest.TestCase):
                 "TestBeds": [
                     {
                         "Name": "GeneratedLocalTestbed",
+                        "TestParams": {
+                            "ffx-subtools-search-path": "subtools/search/path",
+                        },
+                    }
+                ]
+            }
+        )
+        self.assertEqual(ret, "yaml_str")
+
+    @patch("builtins.print")
+    @patch("yaml.dump", return_value="yaml_str")
+    @patch("mobly_driver.driver.common.read_yaml_from_file")
+    def test_generate_test_config_from_file_merges_honeydew_config(
+        self,
+        mock_read_yaml: Any,
+        mock_yaml_dump: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test case verifying local YAML Honeydew keys merge with honeydew_config."""
+        mock_read_yaml.return_value = {
+            "TestBeds": [
+                {
+                    "Name": "MyLocalTestbed",
+                    "Controllers": {
+                        "FuchsiaDevice": [
+                            {
+                                "name": "fuchsia-1234-5678-9abc",
+                                "auxiliary_devices": {
+                                    "power_switch": {
+                                        "hardware": {"outlet": 2},
+                                    }
+                                },
+                                "transports": {
+                                    "adb": {
+                                        "serial": "127.0.0.1:5555",
+                                    }
+                                },
+                                "screen_size": {"width": 1080, "height": 2400},
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        driver = local.LocalDriver(
+            honeydew_config={
+                "transports": {
+                    "ffx": {
+                        "path": "/ffx/path",
+                        "subtools_search_path": "subtools/search/path",
+                    },
+                    "adb": {"attempts": 1},
+                }
+            },
+            output_path="output/path",
+            config_path="config/path",
+        )
+        ret = driver.generate_test_config()
+
+        mock_yaml_dump.assert_called_once_with(
+            {
+                "TestBeds": [
+                    {
+                        "Name": "MyLocalTestbed",
+                        "Controllers": {
+                            "FuchsiaDevice": [
+                                {
+                                    "name": "fuchsia-1234-5678-9abc",
+                                    "honeydew_config": {
+                                        "auxiliary_devices": {
+                                            "power_switch": {
+                                                "hardware": {"outlet": 2},
+                                            }
+                                        },
+                                        "screen_size": {
+                                            "width": 1080,
+                                            "height": 2400,
+                                        },
+                                        "transports": {
+                                            "ffx": {
+                                                "path": "/ffx/path",
+                                                "subtools_search_path": "subtools/search/path",
+                                            },
+                                            "adb": {
+                                                "serial": "127.0.0.1:5555",
+                                                "attempts": 1,
+                                            },
+                                        },
+                                    },
+                                }
+                            ]
+                        },
+                        "TestParams": {
+                            "ffx-subtools-search-path": "subtools/search/path",
+                        },
+                    }
+                ]
+            }
+        )
+        self.assertEqual(ret, "yaml_str")
+
+    @patch("builtins.print")
+    @patch("mobly_driver.driver.common.read_yaml_from_file")
+    def test_generate_test_config_from_file_rejects_honeydew_config_key(
+        self,
+        mock_read_yaml: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test case verifying DriverException is raised when local YAML contains honeydew_config."""
+        mock_read_yaml.return_value = {
+            "TestBeds": [
+                {
+                    "Name": "MyLocalTestbed",
+                    "Controllers": {
+                        "FuchsiaDevice": [
+                            {
+                                "name": "fuchsia-1234-5678-9abc",
+                                "honeydew_config": {
+                                    "transports": {
+                                        "adb": {"serial": "127.0.0.1:5555"}
+                                    }
+                                },
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        driver = local.LocalDriver(
+            honeydew_config=_HONEYDEW_CONFIG,
+            output_path="output/path",
+            config_path="config/path",
+        )
+        with self.assertRaisesRegex(
+            common.DriverException, "directly under 'FuchsiaDevice'"
+        ):
+            driver.generate_test_config()
+
+    @patch("builtins.print")
+    @patch("yaml.dump", return_value="yaml_str")
+    @patch("mobly_driver.driver.common.read_yaml_from_file")
+    def test_generate_test_config_from_file_yaml_overrides_conflict(
+        self,
+        mock_read_yaml: Any,
+        mock_yaml_dump: Any,
+        *unused_args: Any,
+    ) -> None:
+        """Test case verifying per-device YAML value wins on conflict with warning."""
+        mock_read_yaml.return_value = {
+            "TestBeds": [
+                {
+                    "Name": "MyLocalTestbed",
+                    "Controllers": {
+                        "FuchsiaDevice": [
+                            {
+                                "name": "fuchsia-1234-5678-9abc",
+                                "transports": {
+                                    "adb": {
+                                        "serial": "127.0.0.1:5555",
+                                        "attempts": 5,
+                                    }
+                                },
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        driver = local.LocalDriver(
+            honeydew_config={
+                "transports": {
+                    "ffx": {
+                        "path": "/ffx/path",
+                        "subtools_search_path": "subtools/search/path",
+                    },
+                    "adb": {"attempts": 1},
+                }
+            },
+            output_path="output/path",
+            config_path="config/path",
+        )
+        with self.assertLogs(level="WARNING") as log_ctx:
+            ret = driver.generate_test_config()
+
+        self.assertIn("fuchsia-1234-5678-9abc", log_ctx.output[0])
+        self.assertIn("transports.adb.attempts", log_ctx.output[0])
+        mock_yaml_dump.assert_called_once_with(
+            {
+                "TestBeds": [
+                    {
+                        "Name": "MyLocalTestbed",
+                        "Controllers": {
+                            "FuchsiaDevice": [
+                                {
+                                    "name": "fuchsia-1234-5678-9abc",
+                                    "honeydew_config": {
+                                        "transports": {
+                                            "ffx": {
+                                                "path": "/ffx/path",
+                                                "subtools_search_path": "subtools/search/path",
+                                            },
+                                            "adb": {
+                                                "serial": "127.0.0.1:5555",
+                                                "attempts": 5,
+                                            },
+                                        },
+                                    },
+                                }
+                            ]
+                        },
                         "TestParams": {
                             "ffx-subtools-search-path": "subtools/search/path",
                         },
@@ -441,8 +651,12 @@ class LocalDriverTest(unittest.TestCase):
         autospec=True,
         return_value=_target_list(),
     )
+    @patch.object(local, "time", autospec=True)
     def test_config_generation_no_devices_raises_exception(
-        self, mock_check_output: Any, *unused_args: Any
+        self,
+        mock_time: Any,
+        mock_target_list: Any,
+        *unused_args: Any,
     ) -> None:
         """Test case for exception being raised when no devices are found"""
         driver = local.LocalDriver(
@@ -451,6 +665,8 @@ class LocalDriverTest(unittest.TestCase):
         )
         with self.assertRaises(common.DriverException):
             driver.generate_test_config()
+        self.assertEqual(mock_target_list.call_count, 10)
+        self.assertEqual(mock_time.sleep.call_args_list, [call(2)] * 10)
 
     @patch("builtins.print")
     @patch(
@@ -458,8 +674,12 @@ class LocalDriverTest(unittest.TestCase):
         side_effect=api_ffx.CommandException(),
         autospec=True,
     )
+    @patch.object(local, "time", autospec=True)
     def test_generate_test_config_from_env_discovery_failure_raises_exception(
-        self, mock_check_output: Any, *unused_args: Any
+        self,
+        mock_time: Any,
+        mock_target_list: Any,
+        *unused_args: Any,
     ) -> None:
         """Test case for exception being raised from discovery failure"""
         driver = local.LocalDriver(
@@ -468,6 +688,8 @@ class LocalDriverTest(unittest.TestCase):
         )
         with self.assertRaises(common.DriverException):
             driver.generate_test_config()
+        self.assertEqual(mock_target_list.call_count, 10)
+        self.assertEqual(mock_time.sleep.call_args_list, [call(2)] * 10)
 
     @parameterized.expand(
         [
@@ -478,10 +700,12 @@ class LocalDriverTest(unittest.TestCase):
     )
     @patch("builtins.print")
     @patch("subprocess.check_output", autospec=True)
+    @patch.object(local, "time", autospec=True)
     def test_generate_test_config_from_env_discovery_output_raises_exception(
         self,
         unused_name: str,
         discovery_output: bytes,
+        mock_time: Any,
         mock_check_output: Any,
         unused_print: Any,
     ) -> None:
@@ -493,6 +717,8 @@ class LocalDriverTest(unittest.TestCase):
         )
         with self.assertRaises(common.DriverException):
             driver.generate_test_config()
+        self.assertEqual(mock_check_output.call_count, 10)
+        self.assertEqual(mock_time.sleep.call_args_list, [call(2)] * 10)
 
     @patch("builtins.print")
     @patch("yaml.dump", return_value="yaml_str")

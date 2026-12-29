@@ -2,4 +2,4 @@
 ja +32767
 exit
 -- error
-overflow
+at PC 0: jump outside of program

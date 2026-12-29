@@ -5,8 +5,8 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_HUB_USB_HUB_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_HUB_USB_HUB_H_
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/bus/cpp/banjo.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hub/cpp/banjo.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/component/cpp/driver_base2.h>
@@ -17,12 +17,16 @@
 #include <zircon/status.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include <fbl/array.h>
@@ -34,7 +38,6 @@
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/descriptors.h>
 #include <usb/request-fidl.h>
-#include <usb/usb.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
@@ -64,7 +67,8 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
 
   UsbHubDevice() : fdf::DriverBase2(kDriverName) {}
 
-  explicit UsbHubDevice(ddk::UsbProtocolClient usb) : fdf::DriverBase2(kDriverName), usb_(usb) {}
+  explicit UsbHubDevice(fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb)
+      : fdf::DriverBase2(kDriverName), usb_(std::move(usb)) {}
 
   ~UsbHubDevice() override;
 
@@ -97,14 +101,14 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
     return !pending_enumeration_list_.is_empty();
   }
   zx::result<usb_hub_descriptor_t> GetUsbHubDescriptor(uint16_t type) {
-    size_t length = sizeof(usb_hub_descriptor_t);
-    auto result =
+    std::array<uint8_t, sizeof(usb_hub_descriptor_t)> buffer{};
+    zx::result<size_t> result =
         ControlIn(kClassDeviceIn, fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
-                  usb_descriptor_w_value(type), 0, length);
+                  usb_descriptor_w_value(type), 0, buffer);
     if (result.is_error()) {
-      return zx::error(result.error_value());
+      return result.take_error();
     }
-    size_t request_size = result.value().size();
+    size_t request_size = result.value();
     constexpr size_t kHubHeaderSize = 7;
     if (request_size < kHubHeaderSize) {
       fdf::error("Size of hub descriptor less than minimum header size");
@@ -112,23 +116,23 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
     }
     usb_hub_descriptor_t hub_descriptor{};
     size_t copy_size = std::min(request_size, sizeof(hub_descriptor));
-    const auto* usb_descriptor =
-        reinterpret_cast<const usb_descriptor_header_t*>(result.value().data());
+    const auto* usb_descriptor = reinterpret_cast<const usb_descriptor_header_t*>(buffer.data());
     if (request_size > sizeof(hub_descriptor) || usb_descriptor->b_length != copy_size) {
       fdf::error("Buffer too small or mismatched descriptor length");
       return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
     }
-    const auto* desc_header = reinterpret_cast<const usb_hub_descriptor_t*>(result.value().data());
+    const auto* desc_header = reinterpret_cast<const usb_hub_descriptor_t*>(buffer.data());
     size_t bitmap_bytes = 2 * ((desc_header->b_nbr_ports / 8) + 1);
     if (request_size < kHubHeaderSize + bitmap_bytes) {
       fdf::error("Size of hub descriptor less than minimum struct size");
       return zx::error(ZX_ERR_IO_REFUSED);
     }
-    memcpy(&hub_descriptor, result.value().data(), copy_size);
+    memcpy(&hub_descriptor, buffer.data(), copy_size);
     return zx::ok(hub_descriptor);
   }
 
  private:
+  zx::result<> InitInterruptEndpoint();
   // Powers on all ports on the hub
   zx_status_t PowerOnPorts();
 
@@ -196,11 +200,13 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
     return PortNumber(index.value() + 1);
   }
 
-  zx::result<std::vector<uint8_t>> ControlIn(uint8_t request_type, uint8_t request, uint16_t value,
-                                             uint16_t index, size_t read_size);
+  zx::result<size_t> ControlTransfer(uint8_t request_type, uint8_t request, uint16_t value,
+                                     uint16_t index, std::span<uint8_t> read_buffer);
 
-  zx_status_t ControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                         const void* write_buffer, size_t write_size);
+  zx::result<size_t> ControlIn(uint8_t request_type, uint8_t request, uint16_t value,
+                               uint16_t index, std::span<uint8_t> read_buffer);
+
+  zx_status_t ControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index);
 
   std::atomic<bool> shutting_down_ = false;
   std::atomic<bool> endpoint_unbound_ = false;
@@ -217,8 +223,7 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
       __TA_GUARDED(async_execution_context_);
   usb_hub_descriptor_t hub_descriptor_{};
   usb_speed_t speed_ = 0;
-  usb_endpoint_descriptor_t interrupt_endpoint_{};
-  ddk::UsbProtocolClient usb_;
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_;
   ddk::UsbBusProtocolClient bus_;
 
   fbl::NullLock async_execution_context_;

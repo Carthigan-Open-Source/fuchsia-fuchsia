@@ -7,6 +7,8 @@
 
 import argparse
 import contextlib
+import dataclasses
+import enum
 import errno
 import os
 import pwd
@@ -32,6 +34,36 @@ _TERMINATE_GRACE_SECONDS = 5.0
 _BUILD_AUTH_CONFIG_RELPATH = Path(".fx", "config", "build-auth")
 _MIN_TEMP_STAGE_FREE_BYTES = 8 * 1024 * 1024 * 1024
 _MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+_CASFS_DIRTY_XATTR = "casfs.dirty"
+_CASFS_ARI_SIZE_XATTR = "casfs.ari_size"
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_XATTR_UNSUPPORTED_ERRNOS = frozenset(
+    {
+        errno.EOPNOTSUPP,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        errno.ENOSYS,
+    }
+)
+
+
+@enum.unique
+class _CasfsCloneStatus(enum.Enum):
+    CLONED = "cloned"
+    NOT_A_STUB = "not_a_stub"
+    UNSUPPORTED_DST = "unsupported_dst"
+
+
+@dataclasses.dataclass(frozen=True)
+class _CasfsCloneResult:
+    status: _CasfsCloneStatus
+    error: OSError | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _MaterializeCapabilities:
+    hardlink_viable: bool
+    casfs_clone_viable: bool
+    casfs_clone_warned: bool = False
 
 
 def _is_machine_build_auth(fuchsia_dir: Path) -> bool:
@@ -206,46 +238,148 @@ def _select_stage_parent(output_parent: Path) -> Path:
     return temp_root
 
 
-def _link_or_copy_file(src: str | Path, dst: str | Path) -> None:
-    """Materialize a file from `src` to `dst` using a hardlink, falling back to copy."""
-    src_path = Path(src).resolve()
-    dst_path = Path(dst)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    if dst_path.exists() or dst_path.is_symlink():
-        dst_path.unlink()
+def _read_clean_casfs_rbe_ari(
+    src: str | os.PathLike[str],
+    src_st: os.stat_result,
+) -> bytes | None:
+    """Return canonical `casfs.ari_size` bytes for a clean RBE stub, or None."""
+    if not hasattr(os, "getxattr") or not stat.S_ISREG(src_st.st_mode):
+        return None
     try:
-        os.link(src_path, dst_path)
+        if os.getxattr(src, _CASFS_DIRTY_XATTR, follow_symlinks=False) != b"0":
+            return None
+        raw_ari = os.getxattr(src, _CASFS_ARI_SIZE_XATTR, follow_symlinks=False)
+        ari_text = raw_ari.decode("ascii").rstrip("\x00\n")
+    except (OSError, UnicodeDecodeError):
+        return None
+    parts = ari_text.split(":")
+    if (
+        len(parts) == 4
+        and parts[0] == "rbe"
+        and len(parts[1]) == 64
+        and all(ch in _HEX_DIGITS for ch in parts[1])
+        and parts[2].isdigit()
+        and parts[2] == parts[3]
+        and (parts[2] == "0" or not parts[2].startswith("0"))
+    ):
+        return f"rbe:{parts[1].lower()}:{parts[2]}:{parts[3]}".encode("ascii")
+    return None
+
+
+def _try_clone_casfs_stub(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+) -> _CasfsCloneResult:
+    """Clone a clean `casfs` RBE stub into a new inode at `dst` without hydrating."""
+    if not (hasattr(os, "getxattr") and hasattr(os, "setxattr")):
+        return _CasfsCloneResult(_CasfsCloneStatus.UNSUPPORTED_DST)
+    try:
+        src_st = os.lstat(src)
     except OSError:
-        shutil.copy2(src_path, dst_path)
+        return _CasfsCloneResult(_CasfsCloneStatus.NOT_A_STUB)
+    ari_size = _read_clean_casfs_rbe_ari(src, src_st)
+    if ari_size is None:
+        return _CasfsCloneResult(_CasfsCloneStatus.NOT_A_STUB)
+
+    mode = stat.S_IMODE(src_st.st_mode)
+    writable_mode = mode | stat.S_IWUSR
+    try:
+        fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, writable_mode)
+    except FileExistsError:
+        try:
+            os.unlink(dst)
+            fd = os.open(
+                dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, writable_mode
+            )
+        except OSError as err:
+            return _CasfsCloneResult(_CasfsCloneStatus.NOT_A_STUB, error=err)
+    except OSError as err:
+        return _CasfsCloneResult(_CasfsCloneStatus.NOT_A_STUB, error=err)
+
+    try:
+        try:
+            # Ensure user-write permission before setxattr even if umask
+            # cleared S_IWUSR or the source file is read-only (for example
+            # 0o444); casfs rejects setxattr with EACCES on read-only inodes.
+            os.fchmod(fd, writable_mode)
+            os.setxattr(fd, _CASFS_ARI_SIZE_XATTR, ari_size)
+            os.utime(fd, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+            if mode != writable_mode:
+                os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    except BaseException as err:
+        with contextlib.suppress(OSError):
+            os.unlink(dst)
+        if not isinstance(err, OSError):
+            raise
+        if err.errno in _XATTR_UNSUPPORTED_ERRNOS:
+            return _CasfsCloneResult(
+                _CasfsCloneStatus.UNSUPPORTED_DST, error=err
+            )
+        return _CasfsCloneResult(_CasfsCloneStatus.NOT_A_STUB, error=err)
+    return _CasfsCloneResult(_CasfsCloneStatus.CLONED)
 
 
 def _link_or_copy_resolved_file(
     src: str | os.PathLike[str],
     dst: str | os.PathLike[str],
-    *,
-    allow_hardlink: bool,
-) -> bool:
+    caps: _MaterializeCapabilities,
+) -> _MaterializeCapabilities:
     """Materialize an already-resolved regular file into a freshly created dir.
 
-    Returns whether hardlinking remains viable for sibling entries.
+    Returns updated hardlink and casfs stub-clone capabilities for sibling entries.
     """
-    if allow_hardlink:
+    if caps.hardlink_viable:
         try:
             os.link(src, dst)
-            return True
+            return caps
         except FileExistsError:
             os.unlink(dst)
             try:
                 os.link(src, dst)
-                return True
+                return caps
             except OSError as err:
-                shutil.copy2(src, dst)
-                return err.errno != errno.EXDEV
+                next_hardlink = err.errno != errno.EXDEV
         except OSError as err:
-            shutil.copy2(src, dst)
-            return err.errno != errno.EXDEV
+            next_hardlink = err.errno != errno.EXDEV
+    else:
+        next_hardlink = False
+
+    next_warned = caps.casfs_clone_warned
+    if caps.casfs_clone_viable:
+        clone_outcome = _try_clone_casfs_stub(src, dst)
+        if clone_outcome.status is _CasfsCloneStatus.CLONED:
+            return _MaterializeCapabilities(
+                hardlink_viable=next_hardlink,
+                casfs_clone_viable=True,
+                casfs_clone_warned=next_warned,
+            )
+        next_clone = (
+            clone_outcome.status is not _CasfsCloneStatus.UNSUPPORTED_DST
+        )
+        if clone_outcome.error is not None and not next_warned:
+            fallback_note = (
+                "disabling casfs stub cloning for remaining files"
+                if not next_clone
+                else "suppressing further warnings"
+            )
+            print(
+                f"WARNING: Failed to clone casfs stub for {dst} "
+                f"(errno={clone_outcome.error.errno}: {clone_outcome.error}); "
+                f"falling back to copy ({fallback_note}).",
+                file=sys.stderr,
+            )
+            next_warned = True
+    else:
+        next_clone = False
+
     shutil.copy2(src, dst)
-    return False
+    return _MaterializeCapabilities(
+        hardlink_viable=next_hardlink,
+        casfs_clone_viable=next_clone,
+        casfs_clone_warned=next_warned,
+    )
 
 
 def _make_dirs_writable(root: Path) -> None:
@@ -292,9 +426,8 @@ def _materialize_tree(
     dst_dir: Path,
     allowed_roots: Collection[Path],
     active_dirs: frozenset[Path],
-    *,
-    allow_hardlink: bool = True,
-) -> bool:
+    caps: _MaterializeCapabilities,
+) -> _MaterializeCapabilities:
     """Recursively materialize `src_dir` into `dst_dir`.
 
     Relative symlinks whose resolved targets remain inside `src_root` are
@@ -303,11 +436,11 @@ def _materialize_tree(
     are validated to remain within `allowed_roots` (`<fuchsia_dir>/.cipd`,
     `<fuchsia_dir>/.jiri_root/packages`, `<fuchsia_dir>/prebuilt`, or the
     staging directory), checked for cycles via `active_dirs`, and dereferenced
-    via hardlink or copy so they remain valid inside `bazel-out/`. Strips
-    `.jiri_cache_hash` stamps.
+    via hardlink, casfs stub clone, or copy so they remain valid inside
+    `bazel-out/`. Strips `.jiri_cache_hash` stamps.
     """
     os.makedirs(dst_dir, exist_ok=True)
-    hardlink_viable = allow_hardlink
+    current_caps = caps
     with os.scandir(src_dir) as entries:
         for entry in entries:
             if entry.name == ".jiri_cache_hash":
@@ -328,46 +461,51 @@ def _materialize_tree(
                         raise ValueError(
                             f"Circular directory symlink detected: {entry.path} -> {resolved}"
                         )
-                    hardlink_viable = _materialize_tree(
+                    current_caps = _materialize_tree(
                         resolved,
                         resolved,
                         dst_entry,
                         allowed_roots,
                         active_dirs | {resolved},
-                        allow_hardlink=hardlink_viable,
+                        current_caps,
                     )
                 elif resolved.is_file():
-                    hardlink_viable = _link_or_copy_resolved_file(
+                    current_caps = _link_or_copy_resolved_file(
                         resolved,
                         dst_entry,
-                        allow_hardlink=hardlink_viable,
+                        current_caps,
                     )
                 else:
                     raise ValueError(
                         f"Dangling external symlink in prebuilt directory: {entry.path} -> {link_target}"
                     )
             elif entry.is_dir(follow_symlinks=False):
-                hardlink_viable = _materialize_tree(
+                current_caps = _materialize_tree(
                     src_root,
                     Path(entry.path),
                     dst_entry,
                     allowed_roots,
                     active_dirs | {Path(entry.path)},
-                    allow_hardlink=hardlink_viable,
+                    current_caps,
                 )
             else:
-                hardlink_viable = _link_or_copy_resolved_file(
+                current_caps = _link_or_copy_resolved_file(
                     entry.path,
                     dst_entry,
-                    allow_hardlink=hardlink_viable,
+                    current_caps,
                 )
-    return hardlink_viable
+    return current_caps
 
 
 def _materialize_directory(
-    src_dir: Path, dst_dir: Path, allowed_roots: Collection[Path]
+    src_dir: Path,
+    dst_dir: Path,
+    allowed_roots: Collection[Path],
+    *,
+    allow_hardlink: bool,
+    allow_casfs_clone: bool,
 ) -> None:
-    """Materialize a directory tree from `src_dir` to `dst_dir` using hardlinks or copies."""
+    """Materialize a directory tree from `src_dir` to `dst_dir`."""
     src_dir_resolved = src_dir.resolve()
     _validate_allowed_path(src_dir_resolved, allowed_roots)
     if dst_dir.exists() or dst_dir.is_symlink():
@@ -376,16 +514,97 @@ def _materialize_directory(
         else:
             dst_dir.unlink()
     try:
+        os.makedirs(dst_dir, exist_ok=True)
+        can_clone_casfs = allow_casfs_clone and _is_casfs_path(dst_dir)
         _materialize_tree(
             src_dir_resolved,
             src_dir_resolved,
             dst_dir,
             allowed_roots,
             frozenset({src_dir_resolved}),
+            _MaterializeCapabilities(
+                hardlink_viable=allow_hardlink,
+                casfs_clone_viable=can_clone_casfs,
+            ),
         )
     except BaseException:
         shutil.rmtree(dst_dir, ignore_errors=True)
         raise
+
+
+def _has_in_source_prebuilt(path: Path) -> bool:
+    """Return True if `path` exists in-source with content to stage.
+
+    Empty leftover directories (or directories containing only
+    `.jiri_cache_hash`, such as from uninstalled or optional packages) are
+    treated as absent so callers fall back to `jiri fetch-package`.
+    """
+    if not path.exists():
+        return False
+    if path.is_dir():
+        try:
+            with os.scandir(path) as entries:
+                return any(
+                    entry.name != ".jiri_cache_hash" for entry in entries
+                )
+        except OSError:
+            return False
+    return True
+
+
+def _materialize_output(
+    src_path: Path,
+    output_file: Path | None,
+    output_dir: Path | None,
+    allowed_roots: Collection[Path],
+    *,
+    allow_hardlink: bool,
+    allow_casfs_clone: bool,
+) -> int:
+    """Validate and materialize `src_path` to either `output_file` or `output_dir`."""
+    try:
+        if output_file is not None:
+            if not src_path.is_file():
+                print(
+                    f"ERROR: Expected a file at {src_path}, but found a directory. "
+                    "Use `cipd_prebuilt_directory` instead of `cipd_prebuilt_file`.",
+                    file=sys.stderr,
+                )
+                return 1
+            resolved_src = src_path.resolve()
+            _validate_allowed_path(resolved_src, allowed_roots)
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            output_file.unlink(missing_ok=True)
+            can_clone_casfs = allow_casfs_clone and _is_casfs_path(
+                output_file.parent
+            )
+            _link_or_copy_resolved_file(
+                resolved_src,
+                output_file,
+                _MaterializeCapabilities(
+                    hardlink_viable=allow_hardlink,
+                    casfs_clone_viable=can_clone_casfs,
+                ),
+            )
+        elif output_dir is not None:
+            if not src_path.is_dir():
+                print(
+                    f"ERROR: Expected a directory at {src_path}, but found a file. "
+                    "Use `cipd_prebuilt_file` instead of `cipd_prebuilt_directory`.",
+                    file=sys.stderr,
+                )
+                return 1
+            _materialize_directory(
+                src_path,
+                output_dir,
+                allowed_roots,
+                allow_hardlink=allow_hardlink,
+                allow_casfs_clone=allow_casfs_clone,
+            )
+    except ValueError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
@@ -452,6 +671,26 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             file=sys.stderr,
         )
         return 1
+
+    in_source_path = fuchsia_dir / norm_path
+    if _has_in_source_prebuilt(in_source_path):
+        in_source_allowed_roots = (
+            (fuchsia_dir / ".cipd").resolve(),
+            (fuchsia_dir / ".jiri_root" / "packages").resolve(),
+            (fuchsia_dir / "prebuilt").resolve(),
+        )
+        # Clone clean casfs stubs or copy rather than hardlink so Bazel's
+        # --experimental_writable_outputs chmod does not mutate read-only
+        # checkout or CIPD store files in place, while avoiding network
+        # hydration of virtualized prebuilts on casfs checkouts.
+        return _materialize_output(
+            in_source_path,
+            args.output_file,
+            args.output_dir,
+            in_source_allowed_roots,
+            allow_hardlink=False,
+            allow_casfs_clone=True,
+        )
 
     output_target = (
         args.output_file if args.output_file is not None else args.output_dir
@@ -528,30 +767,14 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             (fuchsia_dir / "prebuilt").resolve(),
             stage_dir.resolve(),
         )
-
-        try:
-            if args.output_file is not None:
-                if not src_path.is_file():
-                    print(
-                        f"ERROR: Expected a file at {src_path}, but found a directory. "
-                        "Use `cipd_prebuilt_directory` instead of `cipd_prebuilt_file`.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                _validate_allowed_path(src_path.resolve(), allowed_roots)
-                _link_or_copy_file(src_path, args.output_file)
-            elif args.output_dir is not None:
-                if not src_path.is_dir():
-                    print(
-                        f"ERROR: Expected a directory at {src_path}, but found a file. "
-                        "Use `cipd_prebuilt_file` instead of `cipd_prebuilt_directory`.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                _materialize_directory(src_path, args.output_dir, allowed_roots)
-        except ValueError as err:
-            print(f"ERROR: {err}", file=sys.stderr)
-            return 1
+        return _materialize_output(
+            src_path,
+            args.output_file,
+            args.output_dir,
+            allowed_roots,
+            allow_hardlink=True,
+            allow_casfs_clone=_is_casfs_path(stage_dir),
+        )
     finally:
         try:
             if prev_sigterm is not None:
@@ -560,8 +783,6 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         finally:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
-
-    return 0
 
 
 if __name__ == "__main__":

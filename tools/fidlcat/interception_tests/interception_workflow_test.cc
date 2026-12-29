@@ -596,7 +596,6 @@ TEST_F(InterceptionWorkflowTestX64, SyscallsAutomated) {
       "zx_pager_detach_vmo doesn't need automation\n"
       "zx_pager_supply_pages doesn't need automation\n"
       "zx_pmt_unpin doesn't need automation\n"
-      "zx_port_cancel doesn't need automation\n"
       "zx_port_create fully automated\n"
       "zx_port_queue not automated\n"
       "zx_port_wait not automated\n"
@@ -655,7 +654,7 @@ TEST_F(InterceptionWorkflowTestX64, SyscallsAutomated) {
       "zx_vmo_set_size doesn't need automation\n"
       "zx_vmo_write fully automated\n";
   uint32_t expected_fully_automated = 57;
-  uint32_t expected_cant_be_automated = 52;
+  uint32_t expected_cant_be_automated = 51;
   uint32_t expected_partially_automated = 15;
   uint32_t expected_not_automated = 10;
   EXPECT_EQ(actual_fully_automated, expected_fully_automated);

@@ -17,7 +17,6 @@ go_library(
     importpath = "go.fuchsia.dev/fuchsia/tools/staticanalysis/clippy-reporter",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
-        "//third_party/golibs:golang.org/x/exp/maps",
         "//tools/build",
         "//tools/lib/jsonutil",
         "//tools/lib/logger",

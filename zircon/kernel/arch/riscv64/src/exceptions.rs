@@ -6,17 +6,16 @@
 
 //! Exception handling, trap causes, and exception context helpers for RISC-V 64.
 
+use super::GeneralRegsSource;
 use super::arch::{
     RISCV64_CSR_SSTATUS_SPIE, RISCV64_CSR_SSTATUS_SPP, RISCV64_CSR_STVAL, riscv64_csr_read,
 };
 use super::crashlog::CrashlogRegs;
-use super::restricted::Iframe;
-use super::thread::GeneralRegsSource;
+use super::restricted::{Iframe, SyscallRegs};
 use super::user_copy::{RISCV_CAPTURE_USER_COPY_FAULTS_BIT, arch_copy_from_user};
 use super::vm::is_user_accessible;
 use crate::counters;
 use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};
-use crate::syscalls_rs::SyscallResult;
 use core::fmt::Write;
 use debug::ltrace::KernelConsoleWriter;
 use debug::{dprintf, ltracef};
@@ -52,10 +51,8 @@ const RISCV64_EXCEPTION_INS_PAGE_FAULT: i64 = 12;
 const RISCV64_EXCEPTION_LOAD_PAGE_FAULT: i64 = 13;
 const RISCV64_EXCEPTION_STORE_PAGE_FAULT: i64 = 15;
 
-pub const VMM_PF_FLAG_NOT_PRESENT: u32 = 1 << 4;
-
 /// Architectural exception context saved during exception handling.
-pub type ArchExceptionContext = riscv64_regs_bindings::arch_exception_context;
+pub type ArchExceptionContext = riscv64_types_bindings::arch_exception_context;
 
 const _: () = {
     assert!(core::mem::size_of::<ArchExceptionContext>() == 32);
@@ -173,12 +170,6 @@ fn print_frame(frame: &Iframe) {
     let _ = format_iframe(&mut w, frame);
 }
 
-// C++ kernel runtime hooks called from Rust exception handlers.
-unsafe extern "C" {
-    // Defined in exceptions.S and already `extern "C"`; no shim needed.
-    fn riscv64_syscall_dispatcher(frame: *mut Iframe) -> SyscallResult;
-}
-
 /// Records the faulting register state for the crashlog.
 ///
 /// # Safety
@@ -292,7 +283,7 @@ unsafe fn try_dispatch_user_exception(
     EXCEPTIONS_USER.add(1);
 
     let context = ArchExceptionContext {
-        frame,
+        frame: frame.cast(),
         cause,
         tval,
         user_synth_code: error_code,
@@ -326,7 +317,7 @@ unsafe fn try_dispatch_user_exception(
 /// `ChainLockTransaction` held, and no aliasing Rust references to any already-installed
 /// `DeferredDeleteScope`.
 unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, user: bool) {
-    let mut pf_flags = VMM_PF_FLAG_NOT_PRESENT;
+    let mut pf_flags = crate::vm::fault::flag::NOT_PRESENT;
     if cause == RISCV64_EXCEPTION_STORE_PAGE_FAULT {
         pf_flags |= crate::vm::fault::flag::WRITE;
     }
@@ -349,7 +340,7 @@ unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, 
     // is fully constructed by the time any fault can be taken.
     let dfr = unsafe {
         let thread = crate::kernel::thread::current_get();
-        let arch = super::thread::thread_arch(thread.cast());
+        let arch = super::thread::thread_arch(thread);
         (*arch).data_fault_resume
     };
     if !user && dfr == 0 {
@@ -586,38 +577,80 @@ unsafe fn riscv64_breakpoint_handler(cause: i64, tval: u64, frame: *mut Iframe, 
     let _ = unsafe { try_dispatch_user_exception(ZX_EXCP_SW_BREAKPOINT, cause, tval, frame, 0) };
 }
 
+/// How [`crate::kernel::thread::process_pending_signals`] interprets a riscv64 [`SyscallRegs`]
+/// frame.
+pub const SYSCALL_REGS_SOURCE: GeneralRegsSource = GeneralRegsSource::Iframe;
+
+// LINT.IfChange(riscv64_syscall_abi)
+/// Returns raw syscall argument register `INDEX` (`a0..a7`, per RISC-V psABI) from `frame`.
+#[inline(always)]
+pub fn syscall_arg<const INDEX: usize>(frame: &SyscallRegs) -> u64 {
+    const { assert!(INDEX < 8) };
+    match INDEX {
+        0 => frame.regs.a0,
+        1 => frame.regs.a1,
+        2 => frame.regs.a2,
+        3 => frame.regs.a3,
+        4 => frame.regs.a4,
+        5 => frame.regs.a5,
+        6 => frame.regs.a6,
+        _ => frame.regs.a7,
+    }
+}
+
+/// Returns the syscall number (`t0`) and the user return PC (`sepc`, already stepped past
+/// `ecall` by `riscv64_syscall_handler`) from `frame`.
+#[inline(always)]
+pub fn syscall_num_and_pc(frame: &SyscallRegs) -> (u64, u64) {
+    (frame.regs.t0, frame.regs.pc)
+}
+
+/// Stores the syscall's raw return value (`a0`) into `frame`.
+#[inline(always)]
+pub fn set_syscall_return(frame: &mut SyscallRegs, status: u64) {
+    // The trap handler already stepped the PC past the `ecall`.
+    frame.regs.a0 = status;
+}
+// LINT.ThenChange(
+//   //zircon/kernel/lib/userabi/vdso/zircon-syscall-riscv64.S:riscv64_syscall_abi,
+//   //zircon/system/utest/core/bad-syscall/syscall.S:riscv64_syscall_abi,
+// )
+
 /// System call trap handler.
 ///
 /// # Safety
 ///
-/// The caller must ensure that the calling CPU is in S-mode with interrupts disabled and
-/// `ConstructFirstThread` completed (`THREAD_RUNNING` user thread), `frame` points to a valid,
-/// aligned, writable, unaliased user [`Iframe`] on the current stack, blocking is permitted, and no
-/// spinlocks, thread/dispatcher/lockdep-tracked locks, or active `ChainLockTransaction` are held.
+/// The caller must ensure that:
+/// - The calling CPU is in S-mode with interrupts disabled, per-CPU state initialized (`s11`
+///   pointing to this hart's `riscv64_percpu`), and `ConstructFirstThread` completed
+///   (`THREAD_RUNNING` user thread).
+/// - `frame` is non-null, aligned, initialized, valid for reads and writes, and points to an
+///   unaliased user [`Iframe`] on the current kernel stack.
+/// - Blocking is permitted, no spinlocks, thread/dispatcher/lockdep-tracked locks, or active
+///   `ChainLockTransaction` are held, and no `DeferredDeleteScope` is active.
+/// - When `arch_get_restricted_flag()` is true, the current thread has exclusive access to its
+///   bound `RestrictedState`.
 unsafe fn riscv64_syscall_handler(frame: *mut Iframe) {
     // Advance PC over the ECALL instruction (32-bit).
-    // SAFETY: the syscall path is only entered from the trap stub, which passes a
-    // non-null frame. Stepping pc past the `ecall` is what makes the syscall return
-    // to the instruction after it.
+    // SAFETY: Discharged by this function's `# Safety` contract: `frame` is non-null, aligned,
+    // initialized, valid for reads and writes, and unaliased. Stepping `pc` past the `ecall`
+    // makes the syscall return to the instruction after it.
     unsafe {
         (*frame).regs.pc += 4;
     }
-    // SAFETY: `riscv64_syscall_dispatcher` is the assembly entry in exceptions.S; it
-    // reads the argument registers out of the frame and does not retain the pointer.
-    let ret = unsafe { riscv64_syscall_dispatcher(frame) };
-    // SAFETY: same frame as above; a0 carries the syscall result back to userspace.
-    unsafe {
-        (*frame).regs.a0 = ret.status;
+    // SAFETY: Discharged by this function's `# Safety` contract: `s11` holds this hart's
+    // initialized per-CPU pointer.
+    if unsafe { super::mp::arch_get_restricted_flag() } {
+        // SAFETY: Discharged by this function's `# Safety` contract: the current thread is in
+        // restricted mode with exclusive access to its bound `RestrictedState`, interrupts are
+        // disabled, no `DeferredDeleteScope` is active, and `frame` is its saved syscall frame.
+        unsafe { crate::kernel::restricted::syscall_from_restricted(frame) };
     }
-    if ret.is_signaled != 0 {
-        core::hint::cold_path();
-        // SAFETY: Discharged by this function's `# Safety` contract. No `DeferredDeleteScope` is
-        // active: the trap came from user mode, which is only entered with no scope installed,
-        // and the syscall dispatcher above has left the syscall root scope it installed.
-        unsafe {
-            crate::kernel::thread::process_pending_signals(GeneralRegsSource::Iframe, frame.cast());
-        }
-    }
+    // SAFETY: Discharged by this function's `# Safety` contract and the `!restricted` check above:
+    // this is the syscall path of the current, non-restricted-mode user thread, interrupts are
+    // disabled, blocking is permitted, no locks, `ChainLockTransaction`, or `DeferredDeleteScope`
+    // are active, and `frame` is its live, initialized, unaliased syscall register frame.
+    unsafe { crate::syscalls_rs::syscall_dispatch(frame) };
 }
 
 /// Main trap and exception dispatcher for RISC-V 64.
@@ -849,17 +882,6 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     }
 }
 
-/// Process pending signals for the current thread from an interrupt frame.
-///
-/// # Safety
-///
-/// Same preconditions as [`iframe_process_pending_signals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: Discharged by this function's `# Safety` contract.
-    unsafe { iframe_process_pending_signals(iframe) };
-}
-
 /// Dumps the architectural exception context and user stack bottom.
 ///
 /// # Safety
@@ -879,9 +901,12 @@ pub unsafe fn arch_dump_exception_context(context: &ArchExceptionContext) {
         return;
     }
 
-    // SAFETY: null was ruled out immediately above, and the context's frame points
-    // at the trap frame captured for this exception.
-    let frame = unsafe { &*context.frame };
+    // SAFETY: `context.frame` was null-checked above. `restricted.rs` statically asserts that
+    // `Iframe` matches the size (`RISCV64_IFRAME_SIZE`) and alignment (`RISCV64_IFRAME_ALIGN`) of
+    // opaque `iframe_t` and every `RISCV64_IFRAME_OFFSET_*` field offset. The caller's `# Safety`
+    // contract guarantees `context.frame` is properly aligned and points to a valid, initialized
+    // `Iframe` with no conflicting mutable references for the duration of this borrow.
+    let frame = unsafe { &*context.frame.cast::<Iframe>() };
     print_frame(frame);
     dprintf!(0, "cause  {:18} {}\n", context.cause, cause_to_string(context.cause));
     dprintf!(0, "tval   {:#18x}\n", context.tval);
@@ -960,7 +985,7 @@ pub unsafe fn arch_dispatch_user_policy_exception(
 /// writable [`Iframe`] that outlives the installed context until [`arch_remove_exception_context`].
 #[must_use]
 pub unsafe fn arch_install_exception_context(
-    thread: *mut core::ffi::c_void,
+    thread: *mut crate::kernel::thread::Thread,
     context: &ArchExceptionContext,
 ) -> bool {
     if context.frame.is_null() {
@@ -984,8 +1009,8 @@ pub unsafe fn arch_install_exception_context(
 ///
 /// The caller must ensure that `thread` points to a valid, live `Thread` with exclusive access to
 /// its `suspended_general_regs` state.
-pub unsafe fn arch_remove_exception_context(thread: *mut core::ffi::c_void) {
-    // SAFETY: `thread` comes from the caller under this function`s contract.
+pub unsafe fn arch_remove_exception_context(thread: *mut crate::kernel::thread::Thread) {
+    // SAFETY: `thread` comes from the caller under this function's contract.
     unsafe { super::thread::arch_reset_suspended_general_regs(thread) };
 }
 
@@ -997,20 +1022,10 @@ mod tests {
         ArchExceptionContext, Iframe, arch_fill_in_exception_context, cause_to_string,
         format_iframe,
     };
+    use fbl::StringBuffer;
     use unittest::{assert_eq, assert_true};
     use zerocopy::FromZeros;
     use zx_types::zx_exception_report_t;
-
-    struct TestBuffer {
-        written: usize,
-    }
-
-    impl core::fmt::Write for TestBuffer {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.written += s.len();
-            Ok(())
-        }
-    }
 
     /// Test scause code decoding to descriptive strings.
     #[test]
@@ -1031,9 +1046,9 @@ mod tests {
     #[test]
     fn test_format_iframe() {
         let frame = Iframe::default();
-        let mut buf = TestBuffer { written: 0 };
+        let mut buf = StringBuffer::<128>::new();
         assert_true!(format_iframe(&mut buf, &frame).is_ok());
-        assert_true!(buf.written > 100);
+        assert_true!(buf.len() > 100);
     }
 
     /// Test exception context filling into exception report.

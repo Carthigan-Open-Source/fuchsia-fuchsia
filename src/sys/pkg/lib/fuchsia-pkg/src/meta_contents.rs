@@ -49,7 +49,7 @@ impl MetaContents {
     /// let meta_contents = MetaContents::from_map(map).unwrap();
     pub fn from_map(map: PackedMap<str, Hash>) -> Result<Self, MetaContentsError> {
         for resource_path in map.keys() {
-            fuchsia_url::Resource::validate_str(resource_path).map_err(|e| {
+            fuchsia_url::Resource::validate(resource_path).map_err(|e| {
                 MetaContentsError::InvalidResourcePath { cause: e, path: resource_path.to_string() }
             })?;
             if resource_path.starts_with("meta/") || resource_path == "meta" {

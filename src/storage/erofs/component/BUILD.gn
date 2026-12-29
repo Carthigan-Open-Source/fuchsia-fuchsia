@@ -176,6 +176,8 @@ if (is_fuchsia) {
       "//src/lib/fuchsia-component-test",
       "//src/lib/fuchsia-fs",
       "//src/memory/attribution/refaults_vmo",
+      "//src/storage/erofs",
+      "//src/storage/erofs/serializer",
       "//third_party/rust_crates:futures",
       "//third_party/rust_crates:test-case",
     ]

@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -1691,6 +1692,44 @@ TEST(SkipMacrosTest, SkipUnlessPrivilegedBehavior) {
   if (test_helper::IsStarnix()) {
     EXPECT_STREQ(getenv("TEST_REQUIRE_PRIVILEGES"), "1");
   }
+}
+
+TEST(TestHelperTest, SetSelfTimerSlack) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_NICE);
+
+    auto get_timerslack = [] {
+      return static_cast<int64_t>(syscall(SYS_prctl, PR_GET_TIMERSLACK, 0, 0, 0, 0));
+    };
+
+    int64_t initial = get_timerslack();
+    ASSERT_GT(initial, 0) << strerror(errno);
+    uint64_t initial_u64 = static_cast<uint64_t>(initial);
+    uint64_t target = initial_u64 + 12345;
+
+    // prctl path: set a non-default value, verify readback, and reset with 0.
+    ASSERT_TRUE(test_helper::SetSelfTimerSlack(target, /*via_procfs=*/false));
+    EXPECT_EQ(static_cast<uint64_t>(get_timerslack()), target);
+    ASSERT_TRUE(test_helper::SetSelfTimerSlack(0, /*via_procfs=*/false));
+    EXPECT_EQ(static_cast<uint64_t>(get_timerslack()), initial_u64);
+
+    // procfs path: set a non-default value, verify readback, and reset with 0.
+    if (!test_helper::SetSelfTimerSlack(target, /*via_procfs=*/true)) {
+      // SetSelfTimerSlack records a failure unless /proc/self/timerslack_ns returned EROFS.
+      return;
+    }
+    std::string contents;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/timerslack_ns", &contents));
+    EXPECT_EQ(contents, std::to_string(target) + "\n");
+    EXPECT_EQ(static_cast<uint64_t>(get_timerslack()), target);
+
+    ASSERT_TRUE(test_helper::SetSelfTimerSlack(0, /*via_procfs=*/true));
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/timerslack_ns", &contents));
+    EXPECT_EQ(contents, std::to_string(initial_u64) + "\n");
+    EXPECT_EQ(static_cast<uint64_t>(get_timerslack()), initial_u64);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

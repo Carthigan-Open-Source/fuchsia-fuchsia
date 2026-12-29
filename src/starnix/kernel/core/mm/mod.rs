@@ -15,6 +15,7 @@ mod prefetch_pool;
 mod private_anonymous_memory_manager;
 mod procfs;
 pub mod protection_flags;
+mod smaps_accounting;
 pub mod syscalls;
 mod userfault;
 mod vmex_resource;

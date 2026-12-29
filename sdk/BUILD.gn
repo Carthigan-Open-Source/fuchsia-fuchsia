@@ -328,10 +328,6 @@ sdk_molecule("fuchsia_idk_atoms_host_tests") {
 bazel_test_suite("bazel_tests") {
   tests = [ "//sdk/..." ]
   exclude_tests = [
-    # Run by its own suite, which minimal.x64 builds don't include, unlike
-    # this suite.
-    "//sdk/ctf/tests/pkg/fidl/cpp/...",
-
     # Exported by :bazel_bootfs_tests instead, only in builds that install
     # it in BootFS.
     "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
@@ -350,6 +346,13 @@ bazel_test_suite("bazel_tests") {
   if (is_hwasan) {
     exclude_tests += [ "//sdk/ctf/tests/pkg/vulkan/..." ]
   }
+}
+
+# The HLCPP FIDL subset of :bazel_tests, for //bundles/fidl:tests_no_e2e, which
+# must not pull in the rest of //sdk.
+bazel_test_suite("fidl_hlcpp_tests") {
+  visibility += [ "//bundles/fidl:*" ]
+  tests = [ "//sdk/lib/fidl/hlcpp/tests/..." ]
 }
 
 group("tests_no_e2e") {
@@ -888,18 +891,6 @@ if (current_toolchain == default_toolchain) {
       # Note: This is already in the "partner" category.
       ":version_history_sdk($default_toolchain)",
 
-      # TODO(https://fxbug.dev/376105715): Promote devicetree to "partner".
-      # Remove the `fbl` dependency from `devicetree`.
-      "//sdk/lib/driver/devicetree/manager:manager_sdk",
-      "//sdk/lib/driver/devicetree/manager:manager-test-helper_sdk",
-      "//sdk/lib/driver/devicetree/manager:publisher-fake_sdk",
-      "//sdk/lib/driver/devicetree/testing:board-test-helper_sdk",
-      "//sdk/lib/driver/devicetree/testing:visitor-test-helper_sdk",
-      "//sdk/lib/driver/devicetree/visitors:driver-visitor_sdk",
-      "//sdk/lib/driver/devicetree/visitors:load-visitors_sdk",
-      "//sdk/lib/driver/devicetree/visitors:registration_sdk",
-      "//sdk/lib/driver/devicetree/visitors/default:default_sdk",
-
       # TODO(https://fxbug.dev/444519345): Promote these to "partner".
       # Remove the `fbl` dependency from `mock-mmio-reg`.
       "//src/devices/registers/testing/mock-registers:mock-registers_sdk",
@@ -973,12 +964,9 @@ if (current_toolchain == default_toolchain) {
         "//src/developer/ffx/lib/target_net/tests:ffx_target_net_lib_e2e_test_emulator_data",
         "//src/developer/ffx/plugins/component/create/tests/structured_config:verify_ffx_component_create_parent_overrides_emulator_data",
         "//src/developer/ffx/plugins/component/run/tests/structured_config:verify_ffx_component_run_parent_overrides_emulator_data",
-        "//src/developer/ffx/plugins/emulator/tests:emu_e2e_host_test_emulator_data",
         "//src/developer/ffx/plugins/profile/heapdump:verify_ffx_profile_heapdump_emulator_data",
         "//src/developer/ffx/plugins/profile/stacktrack:verify_ffx_profile_stacktrack_emulator_data",
         "//src/developer/ffx/plugins/target/package/explore/tests:verify_ffx_target_package_explore_emulator_data",
-        "//src/developer/ffx/plugins/target/shell:ffx_target_shell_e2e_tests_emulator_data",
-        "//src/developer/ffx/plugins/target/ssh:ffx_target_ssh_e2e_tests_emulator_data",
         "//src/developer/ffx/tests/uart:ffx_uart_e2e_test_emulator_data",
         "//src/developer/ffx/tests/uart:ffx_uart_smoke_test_emulator_data",
         "//src/developer/ffx/tools/power:ffx_power_system_activity_application_activity_e2e_tests_emulator_data",

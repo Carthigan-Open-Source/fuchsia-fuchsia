@@ -4,7 +4,6 @@
 
 #![recursion_limit = "256"]
 
-mod dma_heap;
 mod fastrpc;
 
 pub use fastrpc::fastrpc_device_init;

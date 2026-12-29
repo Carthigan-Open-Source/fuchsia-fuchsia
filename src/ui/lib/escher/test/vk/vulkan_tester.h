@@ -44,6 +44,21 @@ class VulkanTester {
     return cb->current_vk_pipeline_;
   }
 
+  template <typename CommandBufferT>  // CommandBuffer* or CommandBufferPtr
+  static vk::Viewport GetViewport(CommandBufferT cb) {
+    return cb->viewport_;
+  }
+
+  template <typename CommandBufferT>  // CommandBuffer* or CommandBufferPtr
+  static vk::Rect2D GetScissor(CommandBufferT cb) {
+    return cb->scissor_;
+  }
+
+  template <typename CommandBufferT>  // CommandBuffer* or CommandBufferPtr
+  static uint32_t GetDrawCount(CommandBufferT cb) {
+    return cb->draw_count_;
+  }
+
   // Obtain the vk::Pipeline that would be obtained by FlushGraphicsPipeline(),
   // but don't test/clear dirty state, bind the pipeline, etc.
   template <typename CommandBufferT>  // CommandBuffer* or CommandBufferPtr
@@ -68,6 +83,10 @@ class VulkanTester {
 
   static bool WaitOnOldestPendingCommandBuffer(Escher* escher, uint64_t timeout_nanoseconds) {
     return escher->WaitOnOldestPendingCommandBuffer(timeout_nanoseconds);
+  }
+
+  static bool HasProtectedCommandBufferPool(const Escher* escher) {
+    return escher->protected_command_buffer_pool_ != nullptr;
   }
 
   const ShaderProgramPtr& ClearPipelineStash(const ShaderProgramPtr& program) {

@@ -45,6 +45,7 @@
                 "fuchsia.ui.composition.Flatland",
                 "fuchsia.ui.composition.FlatlandDisplay",
                 "fuchsia.ui.composition.FlatlandFactory",
+                "fuchsia.ui.composition.internal.DisplayRegistry",
                 "fuchsia.ui.display.color.Converter",
                 "fuchsia.ui.display.singleton.Info",
                 "fuchsia.ui.focus.FocusChainListenerRegistry",

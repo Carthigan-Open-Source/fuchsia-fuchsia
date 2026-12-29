@@ -41,10 +41,14 @@ by round-trip theorems and the upstream GIDL conformance suite.
    `.ref` cycles. These are user-visible properties, so they are handled separately in
    `SchemaError`.
 -/
-import sdk.vx.tcb.zircon.types.Types
-import sdk.vx.tcb.fidl.Wire
+module
+
+public import sdk.vx.tcb.zircon.types.Types
+public import sdk.vx.tcb.fidl.Wire
 
 namespace Sdk.Vx.Tcb.Fidl.Schema
+
+@[expose] public section
 
 open Sdk.Vx.Tcb.Zircon.Types
 open Sdk.Vx.Tcb.Fidl.Wire
@@ -1169,5 +1173,7 @@ def decodeTransactionalMsg (env : FidlTypeEnv) (method : FidlMethod) (dir : MsgD
     (bytes : List Byte) (handles : List FidlHandle) :
     Except EvalError TransactionalMsg :=
   boundedDecodeTransactionalMsg (refUnfoldFuel env) env method dir bytes handles
+
+end
 
 end Sdk.Vx.Tcb.Fidl.Schema

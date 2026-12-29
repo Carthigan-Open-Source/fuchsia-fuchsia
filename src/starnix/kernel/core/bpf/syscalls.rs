@@ -6,10 +6,11 @@
 #![allow(non_upper_case_globals)]
 
 use crate::bpf::attachments::{BpfAttachAttr, bpf_prog_attach, bpf_prog_detach};
+use crate::bpf::btf::BpfTypeFormat;
 use crate::bpf::check_cap_or_sys_admin;
 use crate::bpf::fs::{BpfFsDir, BpfHandle, get_bpf_map, get_bpf_object, resolve_pinned_bpf_object};
 use crate::bpf::map::{self, BpfMap, BpfMapHandle};
-use crate::bpf::program::{Program, bpf_prog_run};
+use crate::bpf::program::{Program, VerifierLogLevel, bpf_prog_run};
 use crate::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security::{self, PermissionFlags};
 use crate::task::CurrentTask;
@@ -18,6 +19,7 @@ use crate::vfs::{
     Anon, DirectoryMode, FdFlags, FdNumber, LookupContext, OutputBuffer, UserBuffersOutputBuffer,
 };
 use ebpf::{EbpfInstruction, MapFlags, MapSchema};
+use ebpf_api::btf::{BTF_MAX_SIZE, BtfError, BtfErrorKind, BtfTypes};
 use ebpf_api::{MapKey, ProgramType};
 use smallvec::smallvec;
 use starnix_logging::{log_error, log_trace, log_warn, track_stub};
@@ -30,8 +32,8 @@ use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::{
     BPF_F_PATH_FD, BPF_F_RDONLY, BPF_F_WRONLY, bpf_attr__bindgen_ty_1, bpf_attr__bindgen_ty_2,
     bpf_attr__bindgen_ty_4, bpf_attr__bindgen_ty_5, bpf_attr__bindgen_ty_7, bpf_attr__bindgen_ty_8,
-    bpf_attr__bindgen_ty_9, bpf_attr__bindgen_ty_10, bpf_attr__bindgen_ty_12, bpf_cmd,
-    bpf_cmd_BPF_BTF_GET_FD_BY_ID, bpf_cmd_BPF_BTF_GET_NEXT_ID, bpf_cmd_BPF_BTF_LOAD,
+    bpf_attr__bindgen_ty_9, bpf_attr__bindgen_ty_10, bpf_attr__bindgen_ty_12, bpf_btf_info,
+    bpf_cmd, bpf_cmd_BPF_BTF_GET_FD_BY_ID, bpf_cmd_BPF_BTF_GET_NEXT_ID, bpf_cmd_BPF_BTF_LOAD,
     bpf_cmd_BPF_ENABLE_STATS, bpf_cmd_BPF_ITER_CREATE, bpf_cmd_BPF_LINK_CREATE,
     bpf_cmd_BPF_LINK_DETACH, bpf_cmd_BPF_LINK_GET_FD_BY_ID, bpf_cmd_BPF_LINK_GET_NEXT_ID,
     bpf_cmd_BPF_LINK_UPDATE, bpf_cmd_BPF_MAP_CREATE, bpf_cmd_BPF_MAP_DELETE_BATCH,
@@ -50,7 +52,8 @@ use starnix_uapi::{
 };
 use zerocopy::{FromBytes, IntoBytes};
 
-const BTF_MAX_SIZE: u32 = 16 * 1024 * 1024;
+/// Maximum accepted BPF verifier/BTF log buffer size (1 GiB - 1), matching Linux 6.4+.
+const BPF_LOG_MAX_SIZE: u32 = u32::MAX >> 2;
 
 /// Read the arguments for a BPF command. The ABI works like this: If the arguments struct
 /// passed is larger than the kernel knows about, the excess must be zeros. Similarly, if the
@@ -131,10 +134,120 @@ fn install_bpf_fd(
     create_bpf_fd(current_task, handle, open_flags)
 }
 
-#[derive(Debug, Clone)]
-pub struct BpfTypeFormat {
-    #[allow(dead_code)]
-    data: Vec<u8>,
+fn map_btf_error(err: BtfError) -> Errno {
+    match err.kind {
+        BtfErrorKind::Invalid => errno!(EINVAL, err),
+        BtfErrorKind::TooBig => errno!(E2BIG, err),
+        BtfErrorKind::Cycle => errno!(EEXIST, err),
+    }
+}
+
+fn parse_btf_log_level(
+    btf_attr: &bpf_attr__bindgen_ty_12,
+) -> Result<Option<VerifierLogLevel>, Errno> {
+    if btf_attr.btf_log_size > BPF_LOG_MAX_SIZE {
+        return error!(EINVAL);
+    }
+    let has_buf = btf_attr.btf_log_buf != 0;
+    let has_size = btf_attr.btf_log_size != 0;
+    if has_buf != has_size {
+        return error!(EINVAL);
+    }
+    if btf_attr.btf_log_level == 0 {
+        if has_buf {
+            return error!(EINVAL);
+        }
+        return Ok(None);
+    }
+    let level =
+        VerifierLogLevel::from_bits(btf_attr.btf_log_level).ok_or_else(|| errno!(EINVAL))?;
+    Ok(Some(level))
+}
+
+fn write_btf_log_true_size(
+    current_task: &CurrentTask,
+    attr_addr: UserAddress,
+    attr_size: u32,
+    true_size: usize,
+) -> Result<(), Errno> {
+    let true_size_offset = std::mem::offset_of!(bpf_attr__bindgen_ty_12, btf_log_true_size);
+    if attr_size as usize >= true_size_offset + std::mem::size_of::<u32>() {
+        let true_size_addr =
+            attr_addr.checked_add(true_size_offset).ok_or_else(|| errno!(EFAULT))?;
+        let true_size_u32 = u32::try_from(true_size).unwrap_or(u32::MAX);
+        current_task.write_object(UserRef::new(true_size_addr), &true_size_u32)?;
+    }
+    Ok(())
+}
+
+fn write_btf_log(
+    current_task: &CurrentTask,
+    attr_addr: UserAddress,
+    attr_size: u32,
+    btf_attr: &bpf_attr__bindgen_ty_12,
+    level: VerifierLogLevel,
+    log: &str,
+) -> Result<(), Errno> {
+    let log_bytes = log.as_bytes();
+    let true_size = log_bytes.len().saturating_add(1);
+    let buf_size = btf_attr.btf_log_size as usize;
+    let write_result = if buf_size > 0 {
+        let truncated = true_size > buf_size;
+        let copy_len = buf_size - 1;
+        let slice = if !truncated {
+            log_bytes
+        } else if level.contains(VerifierLogLevel::FIXED) {
+            &log_bytes[..copy_len]
+        } else {
+            &log_bytes[log_bytes.len() - copy_len..]
+        };
+        let buf_addr = UserAddress::from(btf_attr.btf_log_buf);
+        let write_slice =
+            if slice.is_empty() { Ok(0) } else { current_task.write_memory(buf_addr, slice) };
+        write_slice.and_then(|_| {
+            let nul_addr = buf_addr.checked_add(slice.len()).ok_or_else(|| errno!(EFAULT))?;
+            current_task.write_memory(nul_addr, b"\0")?;
+            if truncated { error!(ENOSPC) } else { Ok(()) }
+        })
+    } else {
+        Ok(())
+    };
+
+    write_btf_log_true_size(current_task, attr_addr, attr_size, true_size)?;
+    write_result
+}
+
+fn get_bpf_btf_info(
+    current_task: &CurrentTask,
+    get_info_attr: &bpf_attr__bindgen_ty_9,
+    btf: &BpfTypeFormat,
+) -> Result<Vec<u8>, Errno> {
+    let user_info: bpf_btf_info =
+        read_attr(current_task, UserAddress::from(get_info_attr.info), get_info_attr.info_len)?;
+    if (user_info.name == 0) != (user_info.name_len == 0) {
+        return error!(EINVAL);
+    }
+    let raw = btf.raw_data();
+    if user_info.btf_size > 0 {
+        if user_info.btf == 0 {
+            return error!(EFAULT);
+        }
+        let copy_len = std::cmp::min(raw.len(), user_info.btf_size as usize);
+        current_task.write_memory(UserAddress::from(user_info.btf), &raw[..copy_len])?;
+    }
+    if user_info.name_len > 0 {
+        current_task.write_memory(UserAddress::from(user_info.name), b"\0")?;
+    }
+    Ok(bpf_btf_info {
+        btf: user_info.btf,
+        btf_size: raw.len() as u32,
+        id: btf.id(),
+        name: user_info.name,
+        name_len: 0,
+        kernel_btf: 0,
+    }
+    .as_bytes()
+    .to_owned())
 }
 
 fn read_map_key(
@@ -598,8 +711,8 @@ pub fn sys_bpf(
                 BpfHandle::ProgramStub(type_) => {
                     get_bpf_prog_info(current_task, &get_info_attr, type_, None)?
                 }
-                _ => {
-                    return error!(EINVAL);
+                BpfHandle::BpfTypeFormat(btf) => {
+                    get_bpf_btf_info(current_task, &get_info_attr, &btf)?
                 }
             };
 
@@ -621,13 +734,32 @@ pub fn sys_bpf(
             let btf_attr: bpf_attr__bindgen_ty_12 = read_attr(current_task, attr_addr, attr_size)?;
             log_trace!("BPF_BTF_LOAD {:?}", btf_attr);
             security::check_bpf_access(current_task, cmd, &btf_attr, attr_size)?;
+            if btf_attr.btf_flags != 0 || btf_attr.btf_token_fd != 0 {
+                return error!(EINVAL);
+            }
             check_cap_or_sys_admin(current_task, CAP_BPF)?;
-            if btf_attr.btf_size > BTF_MAX_SIZE {
+            if btf_attr.btf_size as usize > BTF_MAX_SIZE {
                 return error!(E2BIG);
             }
-            let data = current_task
-                .read_memory_to_vec(UserAddress::from(btf_attr.btf), btf_attr.btf_size as usize)?;
-            install_bpf_fd(current_task, BpfTypeFormat { data }, OpenFlags::RDWR)
+            let log_level = parse_btf_log_level(&btf_attr)?;
+            let data = match current_task
+                .read_memory_to_vec(UserAddress::from(btf_attr.btf), btf_attr.btf_size as usize)
+            {
+                Ok(data) => data,
+                Err(err) => {
+                    write_btf_log_true_size(current_task, attr_addr, attr_size, 0)?;
+                    return Err(err);
+                }
+            };
+            let (parse_result, log) = BtfTypes::parse_with_log(data, log_level.is_some());
+            if let Some(level) = log_level {
+                write_btf_log(current_task, attr_addr, attr_size, &btf_attr, level, &log)?;
+            } else {
+                write_btf_log_true_size(current_task, attr_addr, attr_size, 0)?;
+            }
+            let btf = parse_result.map_err(map_btf_error)?;
+            let handle = BpfTypeFormat::new(current_task, btf)?;
+            install_bpf_fd(current_task, handle, OpenFlags::RDONLY)
         }
         bpf_cmd_BPF_PROG_DETACH => {
             let attach_attr: BpfAttachAttr = read_attr(current_task, attr_addr, attr_size)?;
@@ -708,8 +840,21 @@ pub fn sys_bpf(
             error!(EINVAL)
         }
         bpf_cmd_BPF_BTF_GET_FD_BY_ID => {
-            track_stub!(TODO("https://fxbug.dev/322874055"), "BPF_BTF_GET_FD_BY_ID");
-            error!(EINVAL)
+            let get_by_id_attr: bpf_attr__bindgen_ty_8 =
+                read_attr(current_task, attr_addr, attr_size)?;
+            security::check_bpf_access(current_task, cmd, &get_by_id_attr, attr_size)?;
+            if get_by_id_attr.next_id != 0 || get_by_id_attr.open_flags != 0 {
+                return error!(EINVAL);
+            }
+            security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
+            // SAFETY: Reading u32 value from a union is safe.
+            let btf_id = unsafe { get_by_id_attr.__bindgen_anon_1.btf_id };
+            let btf = current_task
+                .kernel()
+                .ebpf_state
+                .get_btf_by_id(btf_id)
+                .ok_or_else(|| errno!(ENOENT))?;
+            install_bpf_fd(current_task, btf, OpenFlags::RDONLY)
         }
         bpf_cmd_BPF_TASK_FD_QUERY => {
             track_stub!(TODO("https://fxbug.dev/322874055"), "BPF_TASK_FD_QUERY");
@@ -729,8 +874,28 @@ pub fn sys_bpf(
             Ok(SUCCESS)
         }
         bpf_cmd_BPF_BTF_GET_NEXT_ID => {
-            track_stub!(TODO("https://fxbug.dev/322874055"), "BPF_BTF_GET_NEXT_ID");
-            error!(EINVAL)
+            let get_next_attr: bpf_attr__bindgen_ty_8 =
+                read_attr(current_task, attr_addr, attr_size)?;
+            security::check_bpf_access(current_task, cmd, &get_next_attr, attr_size)?;
+            if get_next_attr.open_flags != 0 {
+                return error!(EINVAL);
+            }
+            // SAFETY: Reading u32 value from a union is safe.
+            let start_id = unsafe { get_next_attr.__bindgen_anon_1.start_id };
+            if start_id >= i32::MAX as u32 {
+                return error!(EINVAL);
+            }
+            security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
+            let next_id = current_task
+                .kernel()
+                .ebpf_state
+                .get_next_btf_id(start_id)
+                .ok_or_else(|| errno!(ENOENT))?;
+            let next_id_addr = attr_addr
+                .checked_add(std::mem::offset_of!(bpf_attr__bindgen_ty_8, next_id))
+                .ok_or_else(|| errno!(EFAULT))?;
+            current_task.write_object(UserRef::new(next_id_addr), &next_id)?;
+            Ok(SUCCESS)
         }
         bpf_cmd_BPF_MAP_LOOKUP_BATCH => {
             track_stub!(TODO("https://fxbug.dev/322874055"), "BPF_MAP_LOOKUP_BATCH");

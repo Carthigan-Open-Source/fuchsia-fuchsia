@@ -10,8 +10,7 @@ use anyhow::Result;
 use async_lock::Mutex;
 use fdomain_client::fidl::{DiscoverableProtocolMarker, Proxy as _};
 use fdomain_fuchsia_developer_remotecontrol::{
-    ConnectCapabilityError, RemoteControlMarker as FDRemoteControlMarker,
-    RemoteControlProxy as FDRemoteControlProxy,
+    ConnectCapabilityError, RemoteControlMarker, RemoteControlProxy,
 };
 use fdomain_fuchsia_io as fio;
 use fdomain_fuchsia_sys2 as fsys;
@@ -26,9 +25,9 @@ pub struct Connection {
     fdomain: Mutex<Option<Arc<fdomain_client::Client>>>,
     fidl_pipe: FidlPipe,
     // Pre-opened FDomain RCS proxy (for example, from identity verification during connect)
-    // handed off once to the next `rcs_proxy_fdomain()` caller so `into_channel()` callers
+    // handed off once to the next `rcs_proxy()` caller so `into_channel()` callers
     // keep exclusive ownership and retries after channel closure open a fresh proxy.
-    preopened_rcs_proxy_fdomain: Mutex<Option<FDRemoteControlProxy>>,
+    preopened_rcs_proxy: Mutex<Option<RemoteControlProxy>>,
     overnet_passthrough_task: Mutex<Option<fuchsia_async::Task<()>>>,
 }
 
@@ -114,7 +113,7 @@ impl Connection {
             overnet,
             fdomain: Mutex::new(client),
             fidl_pipe,
-            preopened_rcs_proxy_fdomain: Default::default(),
+            preopened_rcs_proxy: Default::default(),
             overnet_passthrough_task: Default::default(),
         })
     }
@@ -137,16 +136,16 @@ impl Connection {
     /// Attempts to retrieve an instance of the remote control proxy. When invoked for the first
     /// time, this function will run indefinitely until it finds a remote control proxy, so it is
     /// the caller's responsibility to time out.
-    pub async fn rcs_proxy_fdomain(&self) -> Result<FDRemoteControlProxy, ConnectionError> {
-        if let Some(proxy) = self.preopened_rcs_proxy_fdomain.lock().await.take() {
+    pub async fn rcs_proxy(&self) -> Result<RemoteControlProxy, ConnectionError> {
+        if let Some(proxy) = self.preopened_rcs_proxy.lock().await.take() {
             return Ok(proxy);
         }
         let (fdomain, pass_thru) = self.fdomain_client().await?;
-        let (proxy, server_end) = fdomain.create_proxy::<FDRemoteControlMarker>();
+        let (proxy, server_end) = fdomain.create_proxy::<RemoteControlMarker>();
         let ns = fdomain.namespace().await.map_err(|e| ConnectionError::InternalError(e.into()))?;
         let ns = fio::DirectoryProxy::new(ns);
         ns.open(
-            FDRemoteControlMarker::PROTOCOL_NAME,
+            RemoteControlMarker::PROTOCOL_NAME,
             fio::Flags::PROTOCOL_SERVICE,
             &fio::Options::default(),
             server_end.into_channel(),
@@ -158,8 +157,8 @@ impl Connection {
         Ok(proxy)
     }
 
-    pub(crate) async fn stash_rcs_proxy_fdomain(&self, proxy: FDRemoteControlProxy) {
-        *self.preopened_rcs_proxy_fdomain.lock().await = Some(proxy);
+    pub(crate) async fn stash_rcs_proxy(&self, proxy: RemoteControlProxy) {
+        *self.preopened_rcs_proxy.lock().await = Some(proxy);
     }
 
     /// Takes a given connection error and, if there have been underlying connection errors, adds
@@ -203,7 +202,7 @@ impl Connection {
                 let _ = ns_tx.unbounded_send(ns_chan);
             });
         let rcs =
-            fdomain_client::fidl::ClientEnd::<FDRemoteControlMarker>::new(rcs_fd_chan).into_proxy();
+            fdomain_client::fidl::ClientEnd::<RemoteControlMarker>::new(rcs_fd_chan).into_proxy();
         let toolbox = open_overnet_toolbox_svc(&rcs).await?;
 
         *self.overnet_passthrough_task.lock().await =
@@ -230,7 +229,7 @@ impl Connection {
             overnet: None,
             fdomain: Mutex::new(None),
             fidl_pipe,
-            preopened_rcs_proxy_fdomain: Mutex::new(None),
+            preopened_rcs_proxy: Mutex::new(None),
             overnet_passthrough_task: Mutex::new(None),
         }
     }
@@ -247,7 +246,7 @@ impl Connection {
             overnet: None,
             fdomain: Mutex::new(Some(client)),
             fidl_pipe: FidlPipe::fake(None),
-            preopened_rcs_proxy_fdomain: Mutex::new(None),
+            preopened_rcs_proxy: Mutex::new(None),
             overnet_passthrough_task: Mutex::new(None),
         }
     }
@@ -271,7 +270,7 @@ const LEGACY_TOOLBOX_MONIKER: &str = "core/toolbox";
 
 /// Connects to `fuchsia.sys2.RealmQuery.root` inside the given toolbox moniker.
 async fn connect_overnet_realm_query(
-    rcs: &FDRemoteControlProxy,
+    rcs: &RemoteControlProxy,
     moniker: &'static str,
 ) -> Result<Result<fsys::RealmQueryProxy, ConnectCapabilityError>, OvernetToolboxError> {
     let (query, server) = rcs.domain().create_proxy::<fsys::RealmQueryMarker>();
@@ -298,7 +297,7 @@ async fn connect_overnet_realm_query(
 /// directories (`svc`). Instead, obtain `RealmQuery.root` and open the component's namespace
 /// directory with `RealmQuery.OpenDirectory`, then open `svc` as a directory.
 async fn open_overnet_toolbox_svc(
-    rcs: &FDRemoteControlProxy,
+    rcs: &RemoteControlProxy,
 ) -> Result<fio::DirectoryProxy, OvernetToolboxError> {
     let (query, moniker) = match connect_overnet_realm_query(rcs, rcs::toolbox::MONIKER).await? {
         Ok(query) => (query, rcs::toolbox::MONIKER),
@@ -350,7 +349,7 @@ struct OvernetClient {
 }
 
 impl OvernetClient {
-    /// Attempts to locate a node exposing `FDRemoteControlMarker::PROTOCOL_NAME` as a service. Will
+    /// Attempts to locate a node exposing `RemoteControlMarker::PROTOCOL_NAME` as a service. Will
     /// wait indefinitely until this is found.
     async fn locate_remote_control_node(&self) -> Result<overnet_core::NodeId> {
         let lpc = self.node.new_list_peers_context().await;
@@ -358,7 +357,7 @@ impl OvernetClient {
             let new_peers = lpc.list_peers().await?;
             if let Some(id) = new_peers
                 .iter()
-                .find(|p| p.services.iter().any(|s| s == FDRemoteControlMarker::PROTOCOL_NAME))
+                .find(|p| p.services.iter().any(|s| s == RemoteControlMarker::PROTOCOL_NAME))
                 .map(|p| p.node_id)
             {
                 return Ok(id);
@@ -375,7 +374,7 @@ impl OvernetClient {
         let node_id = self.locate_remote_control_node().await?;
         let _ = self
             .node
-            .connect_to_service(node_id, FDRemoteControlMarker::PROTOCOL_NAME, server)
+            .connect_to_service(node_id, RemoteControlMarker::PROTOCOL_NAME, server)
             .await?;
         Ok(client)
     }
@@ -386,7 +385,7 @@ mod test {
     use super::*;
     use crate::transport_connector::{OvernetConnection, TargetConnection, TargetConnectionError};
     use async_channel::Receiver;
-    use fdomain_fuchsia_developer_remotecontrol::RemoteControlRequest as FDRemoteControlRequest;
+    use fdomain_fuchsia_developer_remotecontrol::RemoteControlRequest;
     use fuchsia_async::{Task, Timer};
     use futures::{FutureExt, StreamExt, TryStreamExt};
     use std::time::Duration;
@@ -477,11 +476,9 @@ mod test {
                                 client.clone(),
                                 fdomain_client::fidl::ServerEnd::new(object),
                             );
-                        } else if path == FDRemoteControlMarker::PROTOCOL_NAME {
+                        } else if path == RemoteControlMarker::PROTOCOL_NAME {
                             let server_end =
-                                fdomain_client::fidl::ServerEnd::<FDRemoteControlMarker>::new(
-                                    object,
-                                );
+                                fdomain_client::fidl::ServerEnd::<RemoteControlMarker>::new(object);
                             let rcs_scope = child_scope.clone();
                             let rcs_client = client.clone();
                             child_scope.spawn_local(async move {
@@ -505,31 +502,31 @@ mod test {
             scope: &fuchsia_async::ScopeHandle,
             behavior: &FakeOvernetBehavior,
             client: &Arc<fdomain_client::Client>,
-            req: FDRemoteControlRequest,
+            req: RemoteControlRequest,
         ) {
             match req {
-                FDRemoteControlRequest::EchoString { value, responder } => {
+                RemoteControlRequest::EchoString { value, responder } => {
                     responder.send(&value).unwrap()
                 }
-                FDRemoteControlRequest::ConnectCapability {
+                RemoteControlRequest::ConnectCapability {
                     moniker,
                     capability_set,
                     capability_name,
                     server_channel,
                     responder,
                 } => match capability_name.as_str() {
-                    FDRemoteControlMarker::PROTOCOL_NAME => {
+                    RemoteControlMarker::PROTOCOL_NAME => {
                         let client = client.clone();
                         scope.spawn_local(async move {
                             let _client = client;
                             let mut stream =
-                                fdomain_client::fidl::ServerEnd::<FDRemoteControlMarker>::new(
+                                fdomain_client::fidl::ServerEnd::<RemoteControlMarker>::new(
                                     server_channel,
                                 )
                                 .into_stream();
                             while let Ok(Some(request)) = stream.try_next().await {
                                 match request {
-                                    FDRemoteControlRequest::EchoString { value, responder } => {
+                                    RemoteControlRequest::EchoString { value, responder } => {
                                         responder.send(&value).unwrap()
                                     }
                                     _ => unreachable!(),
@@ -627,7 +624,7 @@ mod test {
             let behavior = self.behavior.clone();
             let reg_behavior = behavior.clone();
             self.circuit_node
-                .register_service(FDRemoteControlMarker::PROTOCOL_NAME.to_owned(), move |channel| {
+                .register_service(RemoteControlMarker::PROTOCOL_NAME.to_owned(), move |channel| {
                     if matches!(reg_behavior, FakeOvernetBehavior::CloseRcsImmediately) {
                         drop(channel);
                         return Ok(());
@@ -642,7 +639,7 @@ mod test {
                 while let Ok(channel) = rcs_receiver.recv().await {
                     let (client, fd_channel) = fdomain_local::local_client_from_channel(channel);
                     let mut stream =
-                        fdomain_client::fidl::ServerEnd::<FDRemoteControlMarker>::new(fd_channel)
+                        fdomain_client::fidl::ServerEnd::<RemoteControlMarker>::new(fd_channel)
                             .into_stream();
                     let conn_scope = scope.to_handle();
                     let conn_behavior = behavior.clone();
@@ -674,7 +671,7 @@ mod test {
             FakeOvernetBehavior::KeepRcsOpen,
         );
         let conn = Connection::new(circuit).await.expect("making connection");
-        assert!(conn.rcs_proxy_fdomain().await.is_ok());
+        assert!(conn.rcs_proxy().await.is_ok());
     }
 
     #[fuchsia::test]
@@ -701,7 +698,7 @@ mod test {
         );
         let conn = Connection::new(circuit).await.expect("making connection");
         error_sender.send(anyhow::anyhow!("kaboom").into()).await.unwrap();
-        let err = match conn.rcs_proxy_fdomain().await {
+        let err = match conn.rcs_proxy().await {
             Ok(rcs) => rcs.echo_string("").await.unwrap_err().into(),
             Err(e) => anyhow::Error::from(e),
         };
@@ -719,13 +716,13 @@ mod test {
             FakeOvernetBehavior::KeepRcsOpen,
         );
         let conn = Connection::new(circuit).await.expect("making connection");
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(rcs.echo_string("foobart").await.unwrap(), "foobart".to_owned());
-        let rcs2 = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs2 = conn.rcs_proxy().await.unwrap();
         assert_eq!(rcs2.echo_string("foobarr").await.unwrap(), "foobarr".to_owned());
         drop(rcs);
         drop(rcs2);
-        let rcs3 = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs3 = conn.rcs_proxy().await.unwrap();
         assert_eq!(rcs3.echo_string("foobarz").await.unwrap(), "foobarz".to_owned());
     }
 
@@ -746,7 +743,7 @@ mod test {
         let (_, is_pass_thru_cached) = conn.fdomain_client().await.unwrap();
         assert!(is_pass_thru_cached);
 
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(rcs.echo_string("overnet-ok").await.unwrap(), "overnet-ok");
     }
 
@@ -757,17 +754,17 @@ mod test {
         let (_, is_pass_thru) = conn.fdomain_client().await.unwrap();
         assert!(is_pass_thru);
 
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(rcs.echo_string("legacy-ok").await.unwrap(), "legacy-ok");
     }
 
     #[fuchsia::test]
     async fn test_open_overnet_toolbox_svc_fails_fast_on_fidl_error() {
         let client = fdomain_local::local_client_empty();
-        let (rcs, mut stream) = client.create_proxy_and_stream::<FDRemoteControlMarker>();
+        let (rcs, mut stream) = client.create_proxy_and_stream::<RemoteControlMarker>();
         let server = fuchsia_async::Task::local(async move {
             let mut seen = Vec::new();
-            if let Ok(Some(FDRemoteControlRequest::ConnectCapability { moniker, .. })) =
+            if let Ok(Some(RemoteControlRequest::ConnectCapability { moniker, .. })) =
                 stream.try_next().await
             {
                 seen.push(moniker);
@@ -787,11 +784,10 @@ mod test {
     #[fuchsia::test]
     async fn test_open_overnet_toolbox_svc_reports_both_capability_errors() {
         let client = fdomain_local::local_client_empty();
-        let (rcs, mut stream) = client.create_proxy_and_stream::<FDRemoteControlMarker>();
+        let (rcs, mut stream) = client.create_proxy_and_stream::<RemoteControlMarker>();
         let server = fuchsia_async::Task::local(async move {
             while let Ok(Some(req)) = stream.try_next().await {
-                let FDRemoteControlRequest::ConnectCapability { moniker, responder, .. } = req
-                else {
+                let RemoteControlRequest::ConnectCapability { moniker, responder, .. } = req else {
                     panic!("unexpected request: {req:?}");
                 };
                 match moniker.as_str() {
@@ -832,11 +828,11 @@ mod test {
     }
 
     #[fuchsia::test]
-    async fn test_rcs_proxy_fdomain_handoff_preserves_exclusive_ownership_and_reopens() {
+    async fn test_rcs_proxy_handoff_preserves_exclusive_ownership_and_reopens() {
         let (conn, counts) = crate::resolve::test::fake_rcs_connection(
             crate::resolve::test::fake_identity("a-node", "SER123"),
         );
-        let rcs1 = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs1 = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs1.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -845,8 +841,8 @@ mod test {
 
         // Stashing hands the proxy off to the next caller without opening a second one,
         // while preserving exclusive ownership so `into_channel()` succeeds.
-        conn.stash_rcs_proxy_fdomain(rcs1).await;
-        let rcs2 = conn.rcs_proxy_fdomain().await.unwrap();
+        conn.stash_rcs_proxy(rcs1).await;
+        let rcs2 = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs2.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -855,7 +851,7 @@ mod test {
         assert!(rcs2.into_channel().is_ok());
 
         // Subsequent calls after the handoff open a fresh proxy rather than reusing a closed one.
-        let rcs3 = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs3 = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs3.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")

@@ -33,7 +33,7 @@ source_set("test_support") {
   public = [ "async_loop_for_test.h" ]
   visibility = [
     ":*",
-    "//sdk/ctf/tests/pkg/fidl/cpp:*",
+    "//sdk/lib/fidl/hlcpp/tests:*",
     "//src/lib/fidl_codec:*",
     "//src/sys/fuzzing/common/testing:*",
     "//src/sys/fuzzing/libfuzzer/testing:*",
@@ -59,7 +59,7 @@ source_set("test") {
   public_configs = [ "//sdk/config" ]
   visibility = [
     ":*",
-    "//sdk/ctf/tests/pkg/fidl/cpp:*",
+    "//sdk/lib/fidl/hlcpp/tests:*",
     "//src/lib/fidl_codec:*",
   ]
   public_deps = [
@@ -76,7 +76,7 @@ fidl("frobinator") {
   name = "fidl.test.frobinator"
   visibility = [
     ":*",
-    "//sdk/ctf/tests/pkg/fidl/cpp:*",
+    "//sdk/lib/fidl/hlcpp/tests:*",
     "//src/lib/fidl_codec:*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]
@@ -92,9 +92,9 @@ fidl("fidl_test") {
     "//sdk/ctf/tests/fidl/fuchsia.element:*",
     "//sdk/ctf/tests/fidl/fuchsia.hwinfo:*",
     "//sdk/ctf/tests/fidl/fuchsia.settings:*",
-    "//sdk/ctf/tests/pkg/fidl/cpp:*",
     "//sdk/lib/fidl/cpp/wire/tests/conformance:*",
     "//sdk/lib/fidl/cpp/wire/tests/message_container:*",
+    "//sdk/lib/fidl/hlcpp/tests:*",
   ]
 }
 
@@ -105,7 +105,7 @@ fidl("fidl_test_handles") {
   name = "fidl.test.handles"
   visibility = [
     ":*",
-    "//sdk/ctf/tests/pkg/fidl/cpp:*",
+    "//sdk/lib/fidl/hlcpp/tests:*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]
 }
@@ -117,6 +117,6 @@ fidl("collision_test") {
   name = "fidl.test.collision"
   visibility = [
     ":*",
-    "//sdk/ctf/tests/pkg/fidl/cpp:*",
+    "//sdk/lib/fidl/hlcpp/tests:*",
   ]
 }

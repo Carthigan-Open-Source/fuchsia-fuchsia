@@ -5,7 +5,7 @@
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::node::{FxNode, OpenedNode};
 use crate::fuchsia::profile::Recorder;
-use anyhow::Error;
+use anyhow::{Error, anyhow};
 use bitflags::bitflags;
 use fidl_fuchsia_io as fio;
 use fuchsia_async::epoch::{Epoch, EpochGuard};
@@ -40,9 +40,17 @@ fn watch_for_zero_children(file: &impl PagerBacked) -> Result<(), zx::Status> {
 
 pub type PagerPacketReceiverRegistration<T> = fasync::ReceiverRegistration<PagerPacketReceiver<T>>;
 
+struct ReceiverState<T> {
+    file: FileHolder<T>,
+    /// True while a `wait_async(VMO_ZERO_CHILDREN)` registration or its undelivered signal packet
+    /// is in flight on the pager port. Ensures at most one observer exists at a time even when
+    /// `check_zero_children` downgrades synchronously before the port dispatches the packet.
+    watch_armed: bool,
+}
+
 /// A `fuchsia_async::PacketReceiver` that handles pager packets and the `VMO_ZERO_CHILDREN` signal.
 pub struct PagerPacketReceiver<T> {
-    file: Mutex<FileHolder<T>>,
+    state: Mutex<ReceiverState<T>>,
 }
 
 impl<T: PagerBacked> PagerPacketReceiver<T> {
@@ -50,7 +58,37 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
     /// `Pager::watch_for_zero_children` was called. This should only be used when forcibly dropping
     /// the file object. Calls `on_zero_children` if the strong reference was held.
     pub fn stop_watching_for_zero_children(&self) {
-        self.file.lock().downgrade_and_notify();
+        let strong = self.state.lock().file.downgrade();
+        if let Some(strong) = strong {
+            strong.on_zero_children();
+        }
+    }
+
+    /// Synchronously checks whether the watched VMO already has zero children and, if so,
+    /// downgrades the strong reference and invokes `on_zero_children` without waiting for the
+    /// asynchronous `VMO_ZERO_CHILDREN` signal packet to be dispatched.
+    ///
+    /// Callers must hold their own strong reference to the file so downgrading here cannot drop
+    /// the last reference while the receiver lock is held.
+    pub fn check_zero_children(&self) {
+        let strong = {
+            let mut state = self.state.lock();
+            if let FileHolder::Strong(strong) = &state.file {
+                match strong.vmo().info() {
+                    Ok(info) if info.num_children == 0 => state.file.downgrade(),
+                    Ok(_) => None,
+                    Err(e) => {
+                        error!(error:? = e; "Vmo::info failed");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(strong) = strong {
+            strong.on_zero_children();
+        }
     }
 
     fn receive_pager_packet(&self, contents: PagerPacket) {
@@ -60,8 +98,8 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
         }
 
         let (opened_file, epoch_guard) = {
-            let file_lock = self.file.lock();
-            let file = match &*file_lock {
+            let state = self.state.lock();
+            let file = match &state.file {
                 FileHolder::Strong(file) => file.clone(),
                 FileHolder::Weak(file) => {
                     if let Some(file) = file.upgrade() {
@@ -70,6 +108,11 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
                         error!("Received a page request for a file that is closed {:?}", contents);
                         return;
                     }
+                }
+                FileHolder::Detached => {
+                    // `zx_pager_detach_vmo` has already resumed and failed any threads blocked on
+                    // in-flight requests; ignore packets that were queued prior to detach.
+                    return;
                 }
             };
 
@@ -137,30 +180,43 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
         // so, replace the strong reference with a weak one and call on_zero_children on the node.
         // If the file does have children, this asks the kernel to send us the ON_ZERO_CHILDREN
         // notification for the file.
-        let mut file = self.file.lock();
-        if let FileHolder::Strong(strong) = &*file {
-            // If the last strong reference to the Arc is dropped here, then FxVolume's shutdown
-            // won't wait for the inner node object to be dropped. Taking an active guard around
-            // dropping the strong reference forces the FxVolume to wait for the file to be dropped.
-            // If the scope has begun shutdown then we can't take an active guard, so instead we do
-            // nothing here and the strong reference in the FileHolder will be removed by calling
-            // `FxNode.terminate()` as part of `NodeCache.terminate()` in the FxVolume termination
-            // thread.
-            let Some(_guard) = strong.pager().scope.try_active_guard() else {
-                info!("Ignoring zero-children notification due to shutting down");
-                return;
-            };
-            match strong.vmo().info() {
-                Ok(info) => {
-                    if info.num_children == 0 {
-                        file.downgrade_and_notify();
-                    } else {
-                        // There's not much we can do here if this fails, so we panic.
-                        watch_for_zero_children(strong.as_ref()).unwrap();
+        let zero_children = {
+            let mut state = self.state.lock();
+            state.watch_armed = false;
+            if let FileHolder::Strong(strong) = &state.file {
+                // If the last strong reference to the Arc is dropped here, then FxVolume's shutdown
+                // won't wait for the inner node object to be dropped. Taking an active guard around
+                // dropping the strong reference forces the FxVolume to wait for the file to be
+                // dropped. If the scope has begun shutdown then we can't take an active guard, so
+                // instead we do nothing here and the strong reference in the FileHolder will be
+                // removed by calling `FxNode.terminate()` as part of `NodeCache.terminate()` in the
+                // FxVolume termination thread.
+                let Some(guard) = strong.pager().scope.try_active_guard() else {
+                    info!("Ignoring zero-children notification due to shutting down");
+                    return;
+                };
+                match strong.vmo().info() {
+                    Ok(info) => {
+                        if info.num_children == 0 {
+                            state.file.downgrade().map(|strong| (guard, strong))
+                        } else {
+                            // There's not much we can do here if this fails, so we panic.
+                            watch_for_zero_children(strong.as_ref()).unwrap();
+                            state.watch_armed = true;
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        error!(error:? = e; "Vmo::info failed");
+                        None
                     }
                 }
-                Err(e) => error!(error:? = e; "Vmo::info failed"),
+            } else {
+                None
             }
+        };
+        if let Some((_guard, strong)) = zero_children {
+            strong.on_zero_children();
         }
     }
 }
@@ -193,18 +249,34 @@ pub struct Pager {
 enum FileHolder<T> {
     Strong(Arc<T>),
     Weak(Weak<T>),
+    Detached,
 }
 
 impl<T: PagerBacked> FileHolder<T> {
-    /// Downgrades `Strong` to `Weak`, updates `STRONG_FILE_REFS`, and calls `on_zero_children`.
-    fn downgrade_and_notify(&mut self) {
+    /// Downgrades `Strong` to `Weak`, updates `STRONG_FILE_REFS`, and returns the strong reference
+    /// so the caller can invoke `on_zero_children` after dropping the receiver lock.
+    fn downgrade(&mut self) -> Option<Arc<T>> {
         if let FileHolder::Strong(strong) = &*self {
             let weak = FileHolder::Weak(Arc::downgrade(strong));
             let FileHolder::Strong(strong) = mem::replace(self, weak) else {
                 unreachable!();
             };
             STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
-            strong.on_zero_children();
+            Some(strong)
+        } else {
+            None
+        }
+    }
+
+    /// Transitions to `Detached`, returning any previously held strong reference so the caller can
+    /// invoke `on_zero_children` after dropping the receiver lock.
+    fn detach(&mut self) -> Option<Arc<T>> {
+        match mem::replace(self, FileHolder::Detached) {
+            FileHolder::Strong(strong) => {
+                STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
+                Some(strong)
+            }
+            FileHolder::Weak(_) | FileHolder::Detached => None,
         }
     }
 }
@@ -276,28 +348,55 @@ impl Pager {
         &self,
         file: Weak<T>,
     ) -> PagerPacketReceiverRegistration<T> {
-        self.executor
-            .register_receiver(PagerPacketReceiver { file: Mutex::new(FileHolder::Weak(file)) })
+        self.executor.register_receiver(PagerPacketReceiver {
+            state: Mutex::new(ReceiverState { file: FileHolder::Weak(file), watch_armed: false }),
+        })
     }
 
-    /// Starts watching for the `VMO_ZERO_CHILDREN` signal on `file`'s vmo. Returns false if the
-    /// signal is already being watched for. When the pager receives the `VMO_ZERO_CHILDREN` signal
-    /// [`PagerBacked::on_zero_children`] will be called.
-    pub fn watch_for_zero_children(&self, file: &impl PagerBacked) -> Result<bool, Error> {
-        let mut file = file.pager_packet_receiver_registration().file.lock();
+    /// Detaches `file`'s VMO from this pager so no further page requests are queued and any
+    /// pending or subsequent faults on stale handles (such as a pre-verity `zx::Stream`) fail
+    /// immediately with `ZX_ERR_BAD_STATE`.
+    ///
+    /// Also marks `file`'s packet receiver as detached so any `ZX_PAGER_VMO_READ` /
+    /// `ZX_PAGER_VMO_DIRTY` packets already enqueued in the port are ignored cleanly.
+    pub fn detach_vmo<T: PagerBacked>(&self, file: &T) {
+        if let Err(e) = self.pager.detach_vmo(file.vmo()) {
+            warn!(error:? = e; "detach_vmo failed");
+        }
+        let strong = file.pager_packet_receiver_registration().state.lock().file.detach();
+        if let Some(strong) = strong {
+            strong.on_zero_children();
+        }
+    }
 
-        match &*file {
+    /// Starts watching for the `VMO_ZERO_CHILDREN` signal on `file`'s vmo and takes an open count
+    /// while holding the receiver lock when transitioning from unwatched to watched. Returns false
+    /// if the signal is already being watched for. When the pager receives the `VMO_ZERO_CHILDREN`
+    /// signal (or `detach_vmo` detaches a watched VMO), [`PagerBacked::on_zero_children`] will be
+    /// called.
+    pub fn watch_for_zero_children(&self, file: &impl PagerBacked) -> Result<bool, Error> {
+        let mut state = file.pager_packet_receiver_registration().state.lock();
+
+        match &state.file {
             FileHolder::Weak(weak) => {
                 // Should never fail because watch_for_zero_children should be called from `file`.
                 let strong = weak.upgrade().unwrap();
 
-                watch_for_zero_children(strong.as_ref())?;
+                if !state.watch_armed {
+                    watch_for_zero_children(strong.as_ref())?;
+                    state.watch_armed = true;
+                }
 
                 STRONG_FILE_REFS.fetch_add(1, Ordering::Relaxed);
-                *file = FileHolder::Strong(strong);
+                // Take an open count while holding `state` so a concurrent `detach_vmo` cannot
+                // observe `FileHolder::Strong` and invoke `on_zero_children` (`open_count_sub_one`)
+                // before the matching increment runs.
+                strong.open_count_add_one();
+                state.file = FileHolder::Strong(strong);
                 Ok(true)
             }
             FileHolder::Strong(_) => Ok(false),
+            FileHolder::Detached => Err(anyhow!(zx::Status::BAD_STATE)),
         }
     }
 
@@ -311,7 +410,11 @@ impl Pager {
         transfer_offset: u64,
     ) {
         if let Err(e) = self.pager.supply_pages(vmo, range, transfer_vmo, transfer_offset) {
-            error!(error:? = e; "supply_pages failed");
+            // `ZX_ERR_BAD_STATE` means the VMO was detached (e.g. on verity transition), in which
+            // case the kernel has already failed any waiting threads.
+            if e != zx::Status::BAD_STATE {
+                error!(error:? = e; "supply_pages failed");
+            }
         }
     }
 
@@ -334,7 +437,11 @@ impl Pager {
             _ => zx::Status::BAD_STATE,
         };
         if let Err(e) = self.pager.op_range(zx::PagerOp::Fail(pager_status), vmo, range) {
-            error!(error:? = e; "op_range failed");
+            // `ZX_ERR_BAD_STATE` means the VMO was detached, in which case the kernel has already
+            // failed all in-flight page requests.
+            if e != zx::Status::BAD_STATE {
+                error!(error:? = e; "op_range failed");
+            }
         }
     }
 
@@ -344,8 +451,9 @@ impl Pager {
         self.pager.op_range(zx::PagerOp::Dirty, vmo, range).inspect_err(|error| {
             // It is possible for `ZX_ERR_NOT_FOUND` to be returned on a clean page that has
             // been evicted.  In this case, the kernel will retry if necessary.  See
-            // https://fxbug.dev/42086069 for more information.
-            if *error != zx::Status::NOT_FOUND {
+            // https://fxbug.dev/42086069 for more information. `ZX_ERR_BAD_STATE` means the VMO
+            // was concurrently detached.
+            if *error != zx::Status::NOT_FOUND && *error != zx::Status::BAD_STATE {
                 error!(error:?; "dirty_pages failed");
             }
         })
@@ -627,10 +735,7 @@ pub fn create_child_vmo<T: PagerBacked>(
     };
 
     let child_vmo = child_vmo.replace_handle(rights)?;
-    if node.pager().watch_for_zero_children(node).map_err(map_to_status)? {
-        // Take an open count to keep the object alive/cached while any child VMO exists.
-        node.open_count_add_one();
-    }
+    node.pager().watch_for_zero_children(node).map_err(map_to_status)?;
     Ok(child_vmo)
 }
 
@@ -1220,6 +1325,53 @@ mod tests {
         }
         // Wait for `on_zero_children` to be called.
         receiver.next().await.unwrap();
+
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_check_zero_children_synchronous() {
+        let (sender, mut receiver) = mpsc::unbounded();
+        let scope = ExecutionScope::new();
+        let pager = Arc::new(Pager::new(scope.clone()).unwrap());
+        let file = OnZeroChildrenFile::new(pager.clone(), sender);
+        let child_vmo = file
+            .vmo()
+            .create_child(
+                zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE,
+                0,
+                file.vmo().get_content_size().unwrap(),
+            )
+            .unwrap();
+        assert!(pager.watch_for_zero_children(file.as_ref()).unwrap());
+
+        // While a child exists, `check_zero_children` must be a no-op.
+        file.pager_packet_receiver_registration.check_zero_children();
+        assert!(receiver.try_recv().is_err());
+
+        // Once the child drops, `check_zero_children` invokes `on_zero_children` synchronously.
+        drop(child_vmo);
+        file.pager_packet_receiver_registration.check_zero_children();
+        assert_eq!(receiver.try_recv(), Ok(()));
+
+        // Re-watching while a stale `VMO_ZERO_CHILDREN` packet may still be pending must not
+        // notify while `child_vmo_2` is alive, and must yield a single notification once it drops.
+        let child_vmo_2 = file
+            .vmo()
+            .create_child(
+                zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE,
+                0,
+                file.vmo().get_content_size().unwrap(),
+            )
+            .unwrap();
+        assert!(pager.watch_for_zero_children(file.as_ref()).unwrap());
+        // Best-effort yield to give any pending packet from `child_vmo` a chance to dispatch.
+        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        assert!(receiver.try_recv().is_err());
+
+        drop(child_vmo_2);
+        receiver.next().await.unwrap();
+        assert!(receiver.try_recv().is_err());
 
         scope.wait().await;
     }
@@ -2085,6 +2237,28 @@ mod tests {
         for chunk in chunks {
             chunk.consume();
         }
+
+        scope.wait().await;
+    }
+
+    #[fuchsia::test(threads = 2)]
+    async fn test_detach_vmo_fails_faults_and_ignores_detached_ops() {
+        let scope = ExecutionScope::new();
+        let pager = Arc::new(Pager::new(scope.clone()).unwrap());
+        let file = MockFile::new(pager.clone());
+
+        pager.detach_vmo(&*file);
+
+        // Subsequent reads on the detached VMO must fail immediately with `BAD_STATE`.
+        let mut buf = [0u8; 8];
+        assert_eq!(file.vmo().read(&mut buf, 0), Err(zx::Status::BAD_STATE));
+
+        // Re-arming zero-children watches on a detached receiver must fail with `BAD_STATE`.
+        assert!(pager.watch_for_zero_children(&*file).is_err());
+
+        // Late failure reporting on an already-detached VMO must be handled cleanly without
+        // panicking.
+        pager.report_failure(file.vmo(), 0..page_size(), zx::Status::BAD_STATE);
 
         scope.wait().await;
     }

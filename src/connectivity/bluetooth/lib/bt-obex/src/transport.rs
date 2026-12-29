@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fuchsia_bluetooth::types::Channel;
-use futures::stream::{FusedStream, TryStreamExt};
+use bt_channel::Channel;
+use futures::stream::TryStreamExt;
 use log::{info, trace};
 use packet_encoding::Encodable;
 use std::pin::Pin;
@@ -41,15 +41,15 @@ impl TransportType {
 
 /// Holds the underlying RFCOMM or L2CAP transport for an OBEX session.
 #[derive(Debug)]
-pub struct ObexTransport {
+pub struct ObexTransport<C> {
     /// The L2CAP or RFCOMM connection to the remote peer.
-    channel: Channel,
+    channel: C,
     /// The type of transport used in the OBEX connection.
     type_: TransportType,
 }
 
-impl ObexTransport {
-    pub fn new(channel: Channel, type_: TransportType) -> Self {
+impl<C: Channel> ObexTransport<C> {
+    pub fn new(channel: C, type_: TransportType) -> Self {
         Self { channel, type_ }
     }
 
@@ -71,7 +71,7 @@ impl ObexTransport {
             return Err(Error::PeerDisconnected);
         }
 
-        match self.channel.try_next().await? {
+        match self.channel.try_next().await.map_err(Error::io)? {
             Some(raw_data) => {
                 let decoded = ResponsePacket::decode(&raw_data[..], code)?;
                 trace!("Received response: {decoded:?}");
@@ -85,32 +85,33 @@ impl ObexTransport {
     }
 }
 
-impl<T> futures::sink::Sink<T> for ObexTransport
+impl<C, T> futures::sink::Sink<T> for ObexTransport<C>
 where
+    C: Channel,
     T: Encodable<Error = PacketError>,
 {
     type Error = Error;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        Pin::new(&mut this.channel).poll_ready(cx).map_err(Into::into)
+        Pin::new(&mut this.channel).poll_ready(cx).map_err(Error::io)
     }
 
     fn start_send(self: Pin<&mut Self>, data: T) -> Result<(), Self::Error> {
         let mut buf = vec![0; data.encoded_len()];
         data.encode(&mut buf[..])?;
         let this = self.get_mut();
-        Pin::new(&mut this.channel).start_send(buf).map_err(Into::into)
+        Pin::new(&mut this.channel).start_send(buf).map_err(Error::io)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        Pin::new(&mut this.channel).poll_flush(cx).map_err(Into::into)
+        Pin::new(&mut this.channel).poll_flush(cx).map_err(Error::io)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        Pin::new(&mut this.channel).poll_close(cx).map_err(Into::into)
+        Pin::new(&mut this.channel).poll_close(cx).map_err(Error::io)
     }
 }
 
@@ -118,6 +119,7 @@ where
 pub(crate) mod test_utils {
     use super::*;
     use bt_channel_test_support::{Transport, create_test_channels};
+    use fuchsia_bluetooth::types::Channel as FuchsiaChannel;
     use futures::SinkExt;
 
     use async_test_helpers::expect_stream_item;
@@ -130,7 +132,7 @@ pub(crate) mod test_utils {
     pub(crate) fn new_transport(
         transport: Transport,
         srm_supported: bool,
-    ) -> (ObexTransport, Channel) {
+    ) -> (ObexTransport<FuchsiaChannel>, FuchsiaChannel) {
         let (local, remote) = create_test_channels(transport);
         let type_ = if srm_supported { TransportType::L2cap } else { TransportType::Rfcomm };
         (ObexTransport::new(local, type_), remote)
@@ -166,7 +168,11 @@ pub(crate) mod test_utils {
     }
 
     #[track_caller]
-    pub fn reply(exec: &mut fasync::TestExecutor, channel: &mut Channel, response: ResponsePacket) {
+    pub fn reply(
+        exec: &mut fasync::TestExecutor,
+        channel: &mut FuchsiaChannel,
+        response: ResponsePacket,
+    ) {
         let mut response_buf = vec![0; response.encoded_len()];
         response.encode(&mut response_buf[..]).expect("can encode response");
         let mut fut = channel.send(response_buf.to_vec());
@@ -174,7 +180,7 @@ pub(crate) mod test_utils {
     }
 
     #[track_caller]
-    pub fn send_packet<T>(exec: &mut fasync::TestExecutor, channel: &mut Channel, packet: T)
+    pub fn send_packet<T>(exec: &mut fasync::TestExecutor, channel: &mut FuchsiaChannel, packet: T)
     where
         T: Encodable,
         <T as Encodable>::Error: std::fmt::Debug,
@@ -186,8 +192,11 @@ pub(crate) mod test_utils {
     }
 
     #[track_caller]
-    pub fn expect_request<F>(exec: &mut fasync::TestExecutor, channel: &mut Channel, expectation: F)
-    where
+    pub fn expect_request<F>(
+        exec: &mut fasync::TestExecutor,
+        channel: &mut FuchsiaChannel,
+        expectation: F,
+    ) where
         F: FnOnce(RequestPacket),
     {
         let request_raw = expect_stream_item(exec, channel).expect("request");
@@ -198,7 +207,7 @@ pub(crate) mod test_utils {
     #[track_caller]
     pub fn expect_response<F>(
         exec: &mut fasync::TestExecutor,
-        channel: &mut Channel,
+        channel: &mut FuchsiaChannel,
         expectation: F,
         opcode: OpCode,
     ) where
@@ -214,7 +223,7 @@ pub(crate) mod test_utils {
     #[track_caller]
     pub fn expect_request_and_reply<F>(
         exec: &mut fasync::TestExecutor,
-        channel: &mut Channel,
+        channel: &mut FuchsiaChannel,
         expectation: F,
         response: ResponsePacket,
     ) where
@@ -325,5 +334,76 @@ mod tests {
         // Trying again is handled gracefully - still an Error.
         let receive_result = transport.receive_response(OpCode::Connect).await;
         assert_matches!(receive_result, Err(Error::PeerDisconnected));
+    }
+
+    #[fuchsia::test]
+    async fn custom_channel_errors_map_to_io_error() {
+        #[derive(Debug)]
+        struct CustomError;
+        impl std::fmt::Display for CustomError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "custom io error")
+            }
+        }
+        impl std::error::Error for CustomError {}
+
+        struct FailingChannel;
+        impl futures::stream::Stream for FailingChannel {
+            type Item = Result<Vec<u8>, CustomError>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(Some(Err(CustomError)))
+            }
+        }
+        impl futures::stream::FusedStream for FailingChannel {
+            fn is_terminated(&self) -> bool {
+                false
+            }
+        }
+        impl futures::sink::Sink<Vec<u8>> for FailingChannel {
+            type Error = CustomError;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Err(CustomError))
+            }
+            fn start_send(self: Pin<&mut Self>, _item: Vec<u8>) -> Result<(), Self::Error> {
+                Err(CustomError)
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Err(CustomError))
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Channel for FailingChannel {
+            type ChannelError = CustomError;
+            fn max_tx_packet_size(&self) -> usize {
+                MIN_MAX_PACKET_SIZE
+            }
+            fn write(&self, _bytes: &[u8]) -> Result<(), Self::ChannelError> {
+                Err(CustomError)
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn closed(
+                &self,
+            ) -> impl std::future::Future<Output = Result<(), Self::ChannelError>> + Send + 'static
+            {
+                futures::future::pending()
+            }
+        }
+
+        let mut transport = ObexTransport::new(FailingChannel, TransportType::L2cap);
+        assert_matches!(transport.receive_response(OpCode::Connect).await, Err(Error::IOError(_)));
+        assert_matches!(transport.send(TestPacket(1)).await, Err(Error::IOError(_)));
     }
 }

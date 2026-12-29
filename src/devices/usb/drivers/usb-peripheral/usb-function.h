@@ -55,13 +55,18 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   // Callback Semantics:
   // - Invocation: Invoked on `dispatcher_` exactly once: asynchronously when the function driver
   //   acknowledges the `UsbFunctionInterface.SetConfigured(true)` FIDL call (or an error/cancel
-  //   occurs), or synchronously with `ZX_ERR_BAD_STATE` if the function interface is unbound or in
-  //   `kWaitingForBind` / `kCleared`.
+  //   occurs), or synchronously with `ZX_ERR_NOT_SUPPORTED` during intentional peripheral teardown
+  //   or `ZX_ERR_BAD_STATE` if the function interface is unbound or in `kWaitingForBind` /
+  //   `kCleared`.
   // - Status codes:
   //   * `ZX_OK`: Function driver successfully enabled its endpoints and is active.
-  //   * `ZX_ERR_BAD_STATE`: Function interface is unbound or in `kWaitingForBind` / `kCleared`.
-  //   * `ZX_ERR_CANCELED`: Request was superseded by a subsequent `Configure()`, `Unconfigure()`,
-  //     or disconnect before the configure RPC completed.
+  //   * `ZX_ERR_BAD_STATE`: Function interface is unbound or in `kWaitingForBind` / `kCleared`
+  //     outside intentional teardown, or a queued reconfigure was drained after the interface
+  //     closed.
+  //   * `ZX_ERR_NOT_SUPPORTED`: Rejected before sending during intentional peripheral teardown
+  //     (`Deconfigure()`, `ClearFunctions()`, or `Stop()`).
+  //   * `ZX_ERR_CANCELED`: Request was superseded or canceled by a subsequent `Configure()`,
+  //     `Unconfigure()`, interface close, or disconnect before the configure RPC completed.
   //   * Other error codes returned by the function driver or FIDL transport.
   void Configure(fdescriptor::UsbSpeed speed, fit::callback<void(zx_status_t)> completer);
 
@@ -80,9 +85,14 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   // Selects an alternate setting for an interface on the function driver.
   //
   // Callback Semantics:
-  // - Invocation: Invoked on `dispatcher_` exactly once: asynchronously when the function driver
-  //   acknowledges `UsbFunctionInterface.SetInterface()`, or synchronously with `ZX_ERR_BAD_STATE`
-  //   if the function interface is invalid.
+  // - Invocation: Invoked on `dispatcher_` at most once: asynchronously when the function driver
+  //   replies to `UsbFunctionInterface.SetInterface()` (or the peer closes with an error), or
+  //   synchronously with `ZX_ERR_BAD_STATE` if the function interface is unbound.
+  // - Passivation: Resetting `function_intf_` locally (`Deconfigure()`, `UsbFunction` channel
+  //   close, node unbind, or `~UsbFunction()`) skips `completer` and frees its captures
+  //   asynchronously on the FIDL teardown task. Callers must track the outer EP0 completer in
+  //   `UsbPeripheral`'s `Ep0Session` and must not capture an owning
+  //   `std::shared_ptr<UsbFunction>` in `completer`.
   // - Status codes:
   //   * `ZX_OK`: Interface alternate setting applied successfully.
   //   * `ZX_ERR_BAD_STATE`: Function interface is invalid.
@@ -90,13 +100,27 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   void SetInterface(uint8_t interface, uint8_t alt_setting,
                     fit::callback<void(zx_status_t)> completer);
 
+  struct ControlResult {
+    zx::result<std::vector<uint8_t>> result;
+    // True when the FIDL call failed with a fatal transport or binding error (anything other than
+    // `fidl::Reason::kUnknownMethod`), including peer closure with any non-`ZX_OK` epitaph.
+    bool transport_error = false;
+  };
+
   // Forwards a setup control request to the function driver via `UsbFunctionInterface.Control()`.
   //
   // Callback Semantics:
-  // - Invocation: Invoked on `dispatcher_` exactly once with the read payload on success or an
-  //   error status on failure.
+  // - Invocation: Invoked on `dispatcher_` at most once with the read payload on success or an
+  //   error status on failure (synchronously with `ZX_ERR_BAD_STATE` if the function interface is
+  //   unbound). A `ZX_ERR_NOT_SUPPORTED` peer-close epitaph maps to `ZX_ERR_PEER_CLOSED` with
+  //   `transport_error = true` so it does not mask channel closure.
+  // - Passivation: Resetting `function_intf_` locally (`Deconfigure()`, `UsbFunction` channel
+  //   close, node unbind, or `~UsbFunction()`) skips `completer` and frees its captures
+  //   asynchronously on the FIDL teardown task. Callers must track the outer EP0 completer in
+  //   `UsbPeripheral`'s `Ep0Session` and must not capture an owning
+  //   `std::shared_ptr<UsbFunction>` in `completer`.
   void Control(const fdescriptor::wire::UsbSetup& setup, std::span<const uint8_t> write_buffer,
-               fit::callback<void(zx::result<std::vector<uint8_t>>)> completer);
+               fit::callback<void(ControlResult)> completer);
   size_t function_index() const { return index_; }
   std::string name() const { return name_; }
   void RequestRemoval();
@@ -180,7 +204,9 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
     kCleared,
   };
 
-  void CloseFunctionInterface();
+  void CloseFunctionInterface(
+      bool intentional,
+      std::optional<DeconfigureCompleter::Async> deconfigure_completer = std::nullopt);
   void HandleRemoval();
   void StartUnconfigure(fuchsia_hardware_usb_descriptor::wire::UsbSpeed speed);
   void CompletePendingUnconfigures(zx_status_t status);
@@ -193,17 +219,16 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   class FunctionEventHandler
       : public fidl::WireAsyncEventHandler<fuchsia_hardware_usb_function::UsbFunctionInterface> {
    public:
-    FunctionEventHandler(UsbFunction* parent, uint64_t bind_generation)
-        : parent_(parent->weak_from_this()), bind_generation_(bind_generation) {}
-    ~FunctionEventHandler();
+    explicit FunctionEventHandler(UsbFunction* parent) : parent_(parent) {}
     void on_fidl_error(fidl::UnbindInfo info) override;
     void handle_unknown_event(
         fidl::UnknownEventMetadata<fuchsia_hardware_usb_function::UsbFunctionInterface> metadata)
         override;
 
    private:
-    std::weak_ptr<UsbFunction> parent_;
-    const uint64_t bind_generation_;
+    // Non-owning; `parent_` owns this handler and destroys `function_intf_` first, which
+    // synchronously passivates event callbacks on `dispatcher_`.
+    UsbFunction* const parent_;
   };
 
   class NodeControllerEventHandler
@@ -232,6 +257,7 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   };
   FunctionState state_ = FunctionState::kWaitingForBind;
   bool alloc_in_progress_ = false;
+  bool deconfigure_in_progress_ = false;
   uint64_t alloc_generation_ = 0;
   uint64_t bind_generation_ = 0;
   uint64_t rpc_generation_ = 0;
@@ -246,7 +272,13 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   std::vector<fit::callback<void(zx_status_t)>> pending_unconfigure_completers_;
   UsbPeripheral* peripheral_;
 
-  fidl::WireSharedClient<fuchsia_hardware_usb_function::UsbFunctionInterface> function_intf_;
+  // Declared before `function_intf_`, which borrows a non-owning pointer to it on `dispatcher_`.
+  FunctionEventHandler function_event_handler_{this};
+  // Bound and destroyed strictly on `dispatcher_`. Resetting `function_intf_` synchronously
+  // passivates `.Then()` callbacks and `function_event_handler_`, but reclaims `ResponseContext`
+  // storage asynchronously on a teardown task; `.Then()` callbacks must not capture owning
+  // `std::shared_ptr<UsbFunction>` handles.
+  fidl::WireClient<fuchsia_hardware_usb_function::UsbFunctionInterface> function_intf_;
   const fuchsia_hardware_usb_peripheral::wire::FunctionDescriptor function_descriptor_;
 
   uint8_t num_interfaces_ = 0;
@@ -262,7 +294,6 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
       mac_address_metadata_server_;
   std::optional<fdf_metadata::MetadataServer<fuchsia_boot_metadata::SerialNumberMetadata>>
       serial_number_metadata_server_;
-  std::optional<DeconfigureCompleter::Async> deconfigure_completer_;
   std::shared_ptr<fdf::OutgoingDirectory> outgoing_;
   std::string name_;
 

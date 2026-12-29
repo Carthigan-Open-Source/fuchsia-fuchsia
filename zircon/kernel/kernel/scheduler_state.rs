@@ -147,11 +147,10 @@ impl SchedulerState {
 ///   `WaitQueueCollection`'s safety invariant allows.
 ///
 /// The other fields of a blocked thread's `SchedulerState` are guarded by its lock or by a
-/// scheduler's `queue_lock_`, so nothing but `effective_profile` is read through this type. A
-/// blocked thread's `effective_profile` (including `dirty_flags`, present only when
-/// `scheduler_extra_invariant_validation` is enabled) is only written with both the thread's lock
-/// and the lock of the queue it is blocked in held, so either lock excludes concurrent writers of
-/// it.
+/// scheduler's `queue_lock_`, so nothing but `profile` is read through this type. A blocked
+/// thread's `profile` (`base_profile`, `inherited_profile_values`, and `effective_profile`) is
+/// only written with both the thread's lock and the lock of the queue it is blocked in held, so
+/// either lock excludes concurrent writers of it.
 #[repr(transparent)]
 pub(super) struct WaitQueueEffectiveProfile {
     // Safety invariant: `_storage` is private so safe code cannot construct a
@@ -169,60 +168,40 @@ impl WaitQueueEffectiveProfile {
         self._storage.get().cast_const()
     }
 
-    /// Raw place of the `base_profile` field without forming a reference to the whole
+    /// Borrows this thread's `ThreadProfile` without forming a reference to the whole
     /// `crate::kernel::scheduler::SchedulerState`.
     #[inline]
-    fn base_profile_ptr(&self) -> *const crate::kernel::scheduler::BaseProfile {
-        // SAFETY: `self.raw()` points to the underlying `SchedulerState` that `self` spans, and
-        // `&raw const` projects the `base_profile` field place without forming a reference to the
-        // whole struct.
-        unsafe { &raw const (*self.raw()).base_profile }
-    }
-
-    /// Raw place of the `inherited_profile_values` field without forming a reference to the whole
-    /// `crate::kernel::scheduler::SchedulerState`.
-    #[inline]
-    fn inherited_profile_values_ptr(
-        &self,
-    ) -> *const crate::kernel::scheduler::InheritedProfileValues {
-        // SAFETY: `self.raw()` points to the underlying `SchedulerState` that `self` spans, and
-        // `&raw const` projects the `inherited_profile_values` field place without forming a
-        // whole struct.
-        unsafe { &raw const (*self.raw()).inherited_profile_values }
+    fn profile(&self) -> &crate::kernel::scheduler::ThreadProfile {
+        // SAFETY: `self.raw()` points to the underlying initialized `SchedulerState` that `self`
+        // spans, the type's safety invariant excludes concurrent writers of `profile`, and
+        // `profile_ref` projects only the `profile` subobject without forming `&SchedulerState`.
+        unsafe { crate::kernel::scheduler::SchedulerState::profile_ref(self.raw()) }
     }
 
     /// Returns the minimum inheritable relative deadline directly from the synchronously updated
-    /// base profile and inherited profile values (rather than the cached effective profile, which
-    /// may be dirty).
+    /// base profile and inherited profile values.
     #[inline]
     pub(super) fn min_inheritable_relative_deadline(&self) -> DurationMono {
-        // SAFETY: TODO(fifo_tier prototype): `WaitQueueEffectiveProfile`'s invariant documents
-        // reading only `effective_profile`. Confirm `base_profile` and `inherited_profile_values`
-        // cannot change concurrently while only the wait queue lock is held, or restructure to
-        // stay within the contract.
-        unsafe {
-            let mut min_deadline = (*self.inherited_profile_values_ptr()).min_deadline;
-            let base_profile = &*self.base_profile_ptr();
-            if base_profile.is_deadline() {
-                min_deadline = min_deadline.min(base_profile.deadline().deadline_ns);
-            }
-            DurationMono(min_deadline.raw_value())
+        let profile = self.profile();
+        let mut min_deadline = profile.inherited_profile_values().min_deadline;
+        let base_profile = profile.base_profile();
+        if base_profile.is_deadline() {
+            min_deadline = min_deadline.min(base_profile.deadline().deadline_ns);
         }
+        DurationMono(min_deadline.raw_value())
     }
 
     /// Returns the maximum inheritable FIFO tier directly from the synchronously updated base
     /// profile and inherited profile values.
     #[inline]
     pub(super) fn max_inheritable_fifo_tier(&self) -> i32 {
-        // SAFETY: As in `min_inheritable_relative_deadline`.
-        unsafe {
-            let mut thread_fifo = (*self.inherited_profile_values_ptr()).max_fifo_tier;
-            let base_profile = &*self.base_profile_ptr();
-            if base_profile.inheritable && base_profile.is_fifo() {
-                thread_fifo = thread_fifo.max(base_profile.fifo().tier);
-            }
-            thread_fifo
+        let profile = self.profile();
+        let mut thread_fifo = profile.inherited_profile_values().max_fifo_tier;
+        let base_profile = profile.base_profile();
+        if base_profile.inheritable && base_profile.is_fifo() {
+            thread_fifo = thread_fifo.max(base_profile.fifo().tier);
         }
+        thread_fifo
     }
 }
 

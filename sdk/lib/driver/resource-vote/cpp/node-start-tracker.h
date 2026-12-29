@@ -7,12 +7,14 @@
 
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
+#include <lib/driver/resource-vote/cpp/vote-set.h>
 #include <lib/fit/function.h>
 #include <lib/zx/time.h>
 
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fdf_resource_vote {
@@ -41,12 +43,16 @@ class NodeStartTracker {
   // Forces the `on_node_started` callback for tests where the proxy has closed.
   void ForceTrigger(std::string_view key, zx::time_monotonic arm_time);
 
+  // Replaces the log sink. Intended for tests.
+  void SetLogSinkForTesting(LogSink sink) { log_sink_ = std::move(sink); }
+
  private:
   class Node;
 
   async_dispatcher_t* dispatcher_;
   OnNodeStarted on_node_started_;
   OnAllNodesStarted on_all_nodes_started_;
+  LogSink log_sink_;
 
   std::vector<std::shared_ptr<Node>> nodes_;
   bool all_nodes_started_fired_ = false;

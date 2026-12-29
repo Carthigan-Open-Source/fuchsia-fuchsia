@@ -113,6 +113,9 @@ var bazelRuleToGNTemplate = map[string]string{
 	"vulkan_executable": "vulkan_executable",
 	"vulkan_test":       "vulkan_test",
 
+	// Starnix Linux C++ executables, packaged as Fuchsia package resources.
+	"starnix_linux_executable": "starnix_linux_executable",
+
 	// Link stubs of shared libraries that are not built from source.
 	ccLinkStubFromIfsFileRule: "ifs_shared_library",
 
@@ -176,9 +179,10 @@ var bazelRuleToGNTemplate = map[string]string{
 	internalFxTestComponentWithExpectationsRule: "fuchsia_test_component_with_expectations",
 
 	// Host tools
-	"cc_binary_host_tool": "executable",
-	"ffx_plugin":          "ffx_plugin",
-	"go_binary_host_tool": "go_binary",
+	"cc_binary_host_tool":    "executable",
+	"ffx_plugin":             "ffx_plugin",
+	"go_binary_host_tool":    "go_binary",
+	"rustc_binary_host_tool": "rustc_binary",
 
 	// ICU and internationalization
 	"icu_executable":          "icu_executable",
@@ -263,10 +267,15 @@ var bazelRuleToGNTemplate = map[string]string{
 	"fx_unittest_package": "fuchsia_unittest_package",
 	"host_go_test":        "go_test",
 	"host_rustc_test":     "rustc_test",
+	hostTestDataFilesRule: "host_test_data",
+	hostTestDataMapRule:   "host_test_data",
 
 	// `wrap_host_rust_test()` wraps an existing `rustc_test()`, which bazel2gn
 	// translates to a GN `rustc_test()` that already runs as a host test.
 	"wrap_host_rust_test": noGNEquivalent,
+
+	// `fidl_curry_library()` is a Bazel-only VX FIDL codegen and Lean proof macro.
+	"fidl_curry_library": noGNEquivalent,
 
 	// TODO(https://fxbug.dev/574121341): Translate these host test rules too.
 	// Until then, keep hand-written GN copies of these tests above the
@@ -281,9 +290,12 @@ var bazelRuleToGNTemplate = map[string]string{
 
 	// Runtime data and wrappers for Bazel host tests, so they are only consumed
 	// by host test rules.
-	"host_test_data_files":          noGNEquivalent,
 	"host_test_data_product_bundle": noGNEquivalent,
 	"emulator_go_test":              noGNEquivalent,
+
+	// Mobly E2E tests are leaf targets that run only in Bazel, through
+	// `bazel_test_suite()`.
+	"python_mobly_test": noGNEquivalent,
 
 	// `ffx_tool` and `idk_ffx_tool` targets are Bazel-only and reach GN via
 	// handwritten `bazel_ffx_tool()` / `bazel_host_tool()` wrappers when needed.
@@ -348,9 +360,10 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// depfile instead.
 	"rust_proto_library": {"proto_deps": true},
 	// `binary_name` names the inner Bazel test binary that the host test
-	// wraps. GN has no such wrapper.
+	// wraps, and `test_label` overrides the label reported in Bazel's
+	// tests.json. GN has no such wrapper or label override.
 	"host_go_test":    {"size": true, "binary_name": true},
-	"host_rustc_test": {"size": true, "binary_name": true},
+	"host_rustc_test": {"size": true, "binary_name": true, "test_label": true},
 	// `required_package_components` is checked by Bazel `fx_package()` only. In
 	// GN, packages get these components through regular dependencies instead.
 	"expect_includes": {"required_package_components": true},
@@ -392,12 +405,13 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	// includes via depfiles instead.
 	"dml_constants_library": {"includes": true},
 	// AIDL GN templates automatically read `<base>/.hash` when `version` is
-	// defined and do not accept `hash_files`, whereas Bazel requires explicit
-	// input file declarations.
-	"aidl":      {"hash_files": true},
-	"aidl_cpp":  {"hash_files": true},
-	"aidl_ndk":  {"hash_files": true},
-	"aidl_rust": {"hash_files": true},
+	// defined and rely on depfiles for `include_bases`, so they do not accept
+	// `hash_files` or `include_files`, whereas Bazel requires explicit input
+	// file declarations.
+	"aidl":      {"hash_files": true, "include_files": true},
+	"aidl_cpp":  {"hash_files": true, "include_files": true},
+	"aidl_ndk":  {"hash_files": true, "include_files": true},
+	"aidl_rust": {"hash_files": true, "include_files": true},
 	// `allow_symlink` controls whether Bazel symlinks vs. copies the file, and
 	// `is_executable = False` is the default (`validateCopyFile()` rejects
 	// non-`False` values because GN `copy()` does not `chmod +x`).
@@ -422,9 +436,8 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 	"fx_cc_shared_library_zx": fxCcSharedLibUnsupportedAttrs,
 	// GN `python_binary()` stages its own sources at the top level of the
 	// archive and doesn't support `imports` (unlike `python_library()`).
-	"py_binary":       {"imports": true},
-	"host_go_test":    {"data": true, "test_data": true},
-	"host_rustc_test": {"test_data": true, "test_label": true},
+	"py_binary":    {"imports": true},
+	"host_go_test": {"data": true},
 	// `additional_linker_inputs` has no GN `devicetree_visitor()` equivalent,
 	// and GN `devicetree_visitor()` only accepts `defines` (not `local_defines`).
 	"devicetree_visitor": {"additional_linker_inputs": true, "local_defines": true},
@@ -478,6 +491,10 @@ var unsupportedAttrsByRules = map[string]map[string]bool{
 	sanitizerExtraOptionsRule: {
 		"features": true,
 	},
+	// GN `starnix_linux_executable()` defines its resource in every toolchain
+	// and its binary in the Linux toolchain, so wrapping it in `if (...)` via
+	// `target_compatible_with` breaks `gn gen`.
+	"starnix_linux_executable": {"target_compatible_with": true},
 }
 
 // implicitConditionsByRules maps Bazel rules that are only compatible with
@@ -487,6 +504,9 @@ var implicitConditionsByRules = map[string]string{
 	// GN's `go_test()` asserts that `args` and `timeout` are only set on host.
 	"host_go_test":    "is_host",
 	"host_rustc_test": "is_host",
+	// `rustc_binary_host_tool()` defaults `target_compatible_with` to
+	// `HOST_OS_CONSTRAINTS` and is host-only.
+	"rustc_binary_host_tool": "is_host",
 	// GN's `python_c_extension()` uses `//build/config/python`, which asserts
 	// `is_host && is_linux`.
 	"python_c_extension": "is_host && is_linux",
@@ -538,11 +558,15 @@ var ccLibAttrMap = mustMergeMaps(ccCommonAttrMap, map[string]string{
 })
 
 // buildFlagsAttrMap maps the `build_flags()` attributes of the `fx_cc_*()`
-// macros to GN parameter names. Bazel `build_flags()` targets use the same labels
-// as their GN `config()` counterparts, so the labels are kept as-is.
+// and `rustc_*()` macros (and other Rust rules) to GN parameter names. Bazel
+// `build_flags()` targets use the same labels as their GN `config()`
+// counterparts, so the labels are kept as-is (note that `build_flags()`
+// definitions themselves are hand-ported rather than converted by bazel2gn).
 //
-// `build_flags` is converted to `configs +=` and `disable_build_flags` to
-// `configs -=`, see `bazelAttrToGNAssignmentOps`.
+// `attrAssignmentToGNWithConfig` also checks this map to preserve `config()`
+// labels rather than running `bazelCOptToGNConfig`. `build_flags` is converted
+// to `configs +=` and `disable_build_flags` to `configs -=`, see
+// `bazelAttrToGNAssignmentOps`.
 var buildFlagsAttrMap = map[string]string{
 	"build_flags":         "configs",
 	"disable_build_flags": "configs",
@@ -554,6 +578,23 @@ var fxCcBinaryAttrMap = mustMergeMaps(mustMergeMaps(ccBinAttrMap, buildFlagsAttr
 	// `gn_output_name` only exists on `fx_cc_binary()` / `fx_cc_test_binary()` to
 	// set the GN `output_name`; Bazel ignores it.
 	"gn_output_name": "output_name",
+})
+
+// starnixLinuxExecutableAttrMap maps from attribute names in
+// `starnix_linux_executable()` to GN `starnix_linux_executable()` parameter
+// names. It is the same as `fxCcBinaryAttrMap`, except that:
+//   - There is no `gn_output_name`: both the Bazel macro and the GN template use
+//     `output_name`.
+//   - `disable_build_flags` maps to `remove_configs`, which the GN template only
+//     removes from its Linux executable. The template is also evaluated in the
+//     Fuchsia toolchain, whose default configs lack Linux-only configs (such as
+//     `//build/config/linux:default-pie`), so `configs -=` would fail there.
+//
+// `build_flags` becomes `configs +=`, which the GN template's `set_defaults()`
+// supports.
+var starnixLinuxExecutableAttrMap = mustMergeMaps(ccBinAttrMap, map[string]string{
+	"build_flags":         "configs",
+	"disable_build_flags": "remove_configs",
 })
 
 // hwregAsmHeaderAttrMap maps from attribute names in `hwreg_asm_header()` to GN
@@ -604,7 +645,7 @@ var fxCcSharedLibZxAttrMap = mustMergeMaps(fxCcSharedLibAttrMap, platformDepsAtt
 
 // rustCommonAttrMap maps from attribute names common in Bazel Rust rules to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
-var rustCommonAttrMap = map[string]string{
+var rustCommonAttrMap = mustMergeMaps(buildFlagsAttrMap, map[string]string{
 	"compile_data":         "inputs",
 	"data":                 "non_rust_deps",
 	"crate_features":       "features",
@@ -614,13 +655,7 @@ var rustCommonAttrMap = map[string]string{
 	"rustc_flags":          "rustflags",
 	"crate_root":           "source_root",
 	"rustc_env":            "rustenv",
-	// The `build_flags` attribute on `rustc_*()` targets lists `build_flags()`
-	// target labels, which use the same labels as their corresponding GN
-	// `config()` targets (converted to `configs += [...]` in GN; note that
-	// `build_flags()` definitions themselves are hand-ported rather than
-	// converted by bazel2gn).
-	"build_flags": "configs",
-}
+})
 
 // rustBinAttrMap maps from attribute name in Bazel Rust binary and test rules to GN parameter names.
 // This map only includes attributes that have different names in Bazel and GN.
@@ -660,6 +695,7 @@ var ffxPluginAttrMap = mustMergeMaps(rustCommonAttrMap, map[string]string{
 // parameter names.
 var hostTestAttrMap = map[string]string{
 	"test_args": "args",
+	"test_data": "data_deps",
 }
 
 // hostRustTestAttrMap maps from attribute names in `host_rustc_test()` to GN
@@ -860,6 +896,9 @@ var attrMapsByRules = map[string]map[string]string{
 	"vulkan_executable":     fxCcBinaryAttrMap,
 	"vulkan_test":           fxCcBinaryAttrMap,
 
+	// Starnix Linux C++ executables.
+	"starnix_linux_executable": starnixLinuxExecutableAttrMap,
+
 	// C++ Zircon
 	// `fx_cc_shared_library_zx()` wraps `fx_cc_shared_library()`, whereas the
 	// source and static macros wrap `fx_cc_library()`. All support
@@ -870,24 +909,25 @@ var attrMapsByRules = map[string]map[string]string{
 	"hwreg_asm_header":        hwregAsmHeaderAttrMap,
 
 	// Rust
-	"fuchsia_rust_dso":    rustCommonAttrMap,
-	"icu_rustc_binary":    icuRustBinAttrMap,
-	"icu_rustc_library":   icuRustLibAttrMap,
-	"icu_rustc_staticlib": icuRustStaticlibAttrMap,
-	"rust_binary":         rustBinAttrMap,
-	"rust_driver":         rustCommonAttrMap,
-	"rust_library":        rustCommonAttrMap,
-	"rust_proc_macro":     rustCommonAttrMap,
-	"rust_static_library": rustCommonAttrMap,
-	"rustc_binary":        rustBinAttrMap,
-	"rustc_cdylib":        rustCommonAttrMap,
-	"rustc_dylib":         rustCommonAttrMap,
-	"rustc_fuzzer":        rustCommonAttrMap,
-	"rustc_library":       rustCommonAttrMap,
-	"rustc_proc_macro":    rustCommonAttrMap,
-	"rustc_staticlib":     rustCommonAttrMap,
-	"rustc_test":          rustBinAttrMap,
-	"host_rustc_test":     hostRustTestAttrMap,
+	"fuchsia_rust_dso":       rustCommonAttrMap,
+	"icu_rustc_binary":       icuRustBinAttrMap,
+	"icu_rustc_library":      icuRustLibAttrMap,
+	"icu_rustc_staticlib":    icuRustStaticlibAttrMap,
+	"rust_binary":            rustBinAttrMap,
+	"rust_driver":            rustCommonAttrMap,
+	"rust_library":           rustCommonAttrMap,
+	"rust_proc_macro":        rustCommonAttrMap,
+	"rust_static_library":    rustCommonAttrMap,
+	"rustc_binary":           rustBinAttrMap,
+	"rustc_binary_host_tool": rustBinAttrMap,
+	"rustc_cdylib":           rustCommonAttrMap,
+	"rustc_dylib":            rustCommonAttrMap,
+	"rustc_fuzzer":           rustCommonAttrMap,
+	"rustc_library":          rustCommonAttrMap,
+	"rustc_proc_macro":       rustCommonAttrMap,
+	"rustc_staticlib":        rustCommonAttrMap,
+	"rustc_test":             rustBinAttrMap,
+	"host_rustc_test":        hostRustTestAttrMap,
 
 	// Go
 	"host_go_test": hostTestAttrMap,
@@ -1017,6 +1057,28 @@ var bazelConstraintListVarsToGNConditions = map[string]string{
 	"HOST_OS_CONSTRAINTS": "is_host",
 }
 
+// bazelPackageListVarsToGNDeps maps Bazel list constants used in the
+// `components` and `resources` of `fx_package()` to the GN dependencies that
+// bring in the same targets.
+//
+// Bazel packages list every component and resource they contain, so these
+// constants spell out the targets one by one. GN packages collect them
+// through the metadata of their dependencies, so a group that depends on them
+// is enough.
+var bazelPackageListVarsToGNDeps = map[string][]string{
+	// From //sdk/lib/driver_test_realm:driver_test_realm_deps.bzl. The GN
+	// groups bundle the same components plus `driver_shared_libraries`, and
+	// GN gets the Realm Builder server through the DriverTestRealm component.
+	"DRIVER_TEST_REALM_COMPONENTS":                   {"//sdk/lib/driver_test_realm"},
+	"DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER": {"//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager"},
+	// Elided by expandPackageListVars when either DriverTestRealm component
+	// constant above is also present (those GN groups already include it).
+	"DRIVER_TEST_REALM_RESOURCES": {"//src/devices/bin/driver_manager:driver_shared_libraries"},
+	// From //src/storage/fshost/testing:defs.bzl. GN `test-fshost` depends on
+	// the filesystem components that its configuration launches.
+	"TEST_FSHOST_COMPONENTS": {"//src/storage/fshost/testing:test-fshost"},
+}
+
 // thirdPartyRustCrateVendoredRE matches Bazel third-party Rust crate dependency prefixes for purely
 // vendored crates. It is used to extract the crate name from the dependency path.
 var thirdPartyRustCrateVendoredRE = regexp.MustCompile(`^"\/\/third_party\/rust_crates\/vendor:`)
@@ -1075,6 +1137,14 @@ var bazelAttrToGNAssignmentOps = map[string]string{
 	"disable_build_flags": "-=", // Mapped to "configs" with the same labels.
 }
 
+// attrAssignmentOpsByRules overrides `bazelAttrToGNAssignmentOps` for the
+// attributes of specific Bazel rules.
+var attrAssignmentOpsByRules = map[string]map[string]string{
+	// `disable_build_flags` maps to the GN template's `remove_configs` list,
+	// which is assigned rather than removed from.
+	"starnix_linux_executable": {"disable_build_flags": "="},
+}
+
 // excludeToolchainTagsAttr is the name of the attribute that prevents building
 // the target with specific toolchain tags (e.g. variants such as "asan", "heapdump").
 const excludeToolchainTagsAttr = "exclude_toolchain_tags"
@@ -1101,21 +1171,22 @@ var excludeToolchainTagsAttrGNTemplates = map[string]bool{
 // excludeToolchainTagsSupportedBazelRules are the Bazel rules that support
 // `exclude_toolchain_tags` and `disable_instrumentation`.
 var excludeToolchainTagsSupportedBazelRules = map[string]bool{
-	"cc_binary_host_tool":  true,
-	"fx_cc_binary":         true,
-	"fx_cc_shared_library": true,
-	"fx_cc_test_binary":    true,
-	"fuchsia_cc_dso":       true,
-	"fuchsia_rust_dso":     true,
-	"icu_executable":       true,
-	"icu_rustc_binary":     true,
-	"rust_driver":          true,
-	"rustc_binary":         true,
-	"rustc_cdylib":         true,
-	"rustc_dylib":          true,
-	"rustc_library":        true,
-	"rustc_test":           true,
-	"host_rustc_test":      true,
+	"cc_binary_host_tool":    true,
+	"fx_cc_binary":           true,
+	"fx_cc_shared_library":   true,
+	"fx_cc_test_binary":      true,
+	"fuchsia_cc_dso":         true,
+	"fuchsia_rust_dso":       true,
+	"icu_executable":         true,
+	"icu_rustc_binary":       true,
+	"rust_driver":            true,
+	"rustc_binary":           true,
+	"rustc_binary_host_tool": true,
+	"rustc_cdylib":           true,
+	"rustc_dylib":            true,
+	"rustc_library":          true,
+	"rustc_test":             true,
+	"host_rustc_test":        true,
 }
 
 // disableInstrumentationAttr is the name of the attribute on rules in

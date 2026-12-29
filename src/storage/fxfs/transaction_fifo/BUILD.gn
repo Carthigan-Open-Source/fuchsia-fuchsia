@@ -32,10 +32,15 @@ rustc_library("transaction_fifo") {
     "src/errors.rs",
     "src/header.rs",
     "src/lib.rs",
+    "src/platform.rs",
     "src/reader.rs",
     "src/writer.rs",
   ]
   edition = "2024"
+  rustflags = [
+    "--check-cfg=cfg(loom)",
+    "--check-cfg=cfg(test)",
+  ]
   visibility = [
     ":*",
     "//src/starnix/*",
@@ -43,6 +48,7 @@ rustc_library("transaction_fifo") {
   ]
   deps = [
     "//sdk/rust/zx",
+    "//sdk/rust/zx-status",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-runtime",
     "//src/lib/fuchsia-sync",

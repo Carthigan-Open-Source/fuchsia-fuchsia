@@ -8,7 +8,7 @@
 Standalone schema / IR-conformance / decoder invocation:
 ```
 fidlgen_curry --ir <in.fidl.json> [--dep-ir <dep.fidl.json> ...]
-              [--protocols <p1,p2,...>] --namespace <LeanNS>
+              [--protocols <p1,p2,...>] [--extra-types <t1,t2,...>] --namespace <LeanNS>
               [--crate-name <crate>] [--fidl-crate-name <fidl_crate>]
               [--schema-module <Lean.Module.Of.Schema>]
               [--out-schema|--emit-schema <Schema.lean>]
@@ -19,7 +19,7 @@ fidlgen_curry --ir <in.fidl.json> [--dep-ir <dep.fidl.json> ...]
 Single-invocation directory mode (single IR parse & lowering pass + `manifest.json`):
 ```
 fidlgen_curry --ir <in.fidl.json> [--dep-ir <dep.fidl.json> ...]
-              [--protocols <p1,p2,...>] [--namespace <LeanNS>]
+              [--protocols <p1,p2,...>] [--extra-types <t1,t2,...>] [--namespace <LeanNS>]
               --out-dir <dir>
               --emit <comma-list: schema,ir-conformance,coding-table-rs,coding-table-lean,unified-rs>
               [--facets <comma-list: types,coding_table,server,async_client,sync_client,persist>]
@@ -483,8 +483,6 @@ def run (args : List String) : IO UInt32 := do
   let lib ←
     if opts.protocols.isEmpty && opts.extraTypes.isEmpty then
       pure parsedLib
-    else if opts.protocols.isEmpty then
-      throw (IO.userError s!"{irPath}: protocol filter error: --extra-types requires non-empty --protocols")
     else
       match Ir.filterLibraryByProtocols parsedLib opts.protocols opts.extraTypes with
       | .ok l => pure l

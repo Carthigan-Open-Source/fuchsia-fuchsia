@@ -12,6 +12,7 @@
         {
             protocol: [
                 "fuchsia.power.cpu.DomainController",
+                "fuchsia.power.cpu.IdleStats",
                 "fuchsia.power.cpu.manager.Boost",
             ],
         },
@@ -23,6 +24,11 @@
         },
         {
             protocol: "fuchsia.power.cpu.DomainController",
+            from: "self",
+            availability: "optional",
+        },
+        {
+            protocol: "fuchsia.power.cpu.IdleStats",
             from: "self",
             availability: "optional",
         },

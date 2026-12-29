@@ -39,6 +39,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   void ExecuteCommand(ExecuteCommandRequest& request,
                       ExecuteCommandCompleter::Sync& completer) override;
   void RunService(RunServiceRequest& request, RunServiceCompleter::Sync& completer) override;
+  void OpenStreamAndStopReading(OpenStreamAndStopReadingRequest& request,
+                                OpenStreamAndStopReadingCompleter::Sync& completer) override;
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_testing_adb::Client> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override;
 
@@ -56,10 +58,11 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   };
   static zx::result<AdbBulkEndpoints> ParseAdbBulkEndpoints(std::span<const uint8_t> descriptors);
 
-  // Binds endpoint channels and the bulk IN/OUT VMOs directly for unit testing.
+  // Binds endpoint channels and the bulk IN/OUT VMOs directly for unit testing. Each of
+  // |write_vmos| backs one bulk OUT request, and its key is the VMO ID the request refers to.
   void SetEndpointsForTesting(fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in,
                               fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out,
-                              zx::vmo read_vmo, zx::vmo write_vmo);
+                              zx::vmo read_vmo, std::unordered_map<uint64_t, zx::vmo> write_vmos);
   void UnbindBulkOutForTesting() { bulk_out_ = {}; }
 
  private:
@@ -93,7 +96,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   static constexpr uint64_t kBulkReadVmoId = 1;
   static constexpr size_t kBulkReadSize = 16384;
   static constexpr uint64_t kFirstBulkWriteVmoId = 1;
-  static constexpr size_t kBulkWriteVmoCount = 4;
+  // Each packet takes up to two bulk OUT requests: one for its header and one for its payload.
+  static constexpr size_t kBulkWriteVmoCount = 8;
   static constexpr size_t kBulkWriteSize = 16384;
 
   enum class PayloadMode : uint8_t {
@@ -110,6 +114,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   zx_status_t ProcessDevice(fidl::SyncClient<fuchsia_hardware_usb_device::Device>& device);
   zx_status_t ConnectEndpoints(const AdbBulkEndpoints& endpoints);
   zx_status_t SendPacket(apacket* p);
+  // Copies |data| into the VMO of the bulk OUT request |req| and sets |req| up to send it.
+  zx_status_t FillWriteRequest(usb::FidlRequest& req, std::span<const uint8_t> data);
   zx_status_t SendOkay();
   zx_status_t QueueReadRequest();
   void ResetSessionState(zx_status_t status);
@@ -118,9 +124,11 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   void AppendCommandOutput(const uint8_t* data, size_t len);
 
   // Opens a stream to |destination|, writes |input| to it, and calls |done| with everything the
-  // device writes back once the device closes the stream.
-  void OpenStream(std::string_view destination, std::span<const uint8_t> input,
-                  StreamCallback done);
+  // device writes back once the device closes the stream. If |stop_reading_at_first_write| is set,
+  // the client instead stops reading as soon as the device starts writing to the stream (see
+  // OpenStreamAndStopReading()) and calls |done| with an empty string.
+  void OpenStream(std::string_view destination, std::span<const uint8_t> input, StreamCallback done,
+                  bool stop_reading_at_first_write = false);
   // Sends the next chunk of |pending_writes_| if the device acknowledged the previous one.
   zx_status_t SendNextWrite();
   void CompleteStream(zx::result<std::string> result);
@@ -138,6 +146,8 @@ class AdbClientImpl : public fidl::Server<fuchsia_testing_adb::Client>,
   fidl::Client<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out_;
 
   StreamCallback stream_done_;
+  // Whether to stop reading once the device starts writing to the open stream.
+  bool stop_reading_at_first_write_ = false;
   std::string command_output_;
   bool command_output_overflow_ = false;
   // Data still to be written to the open stream, split into packets.

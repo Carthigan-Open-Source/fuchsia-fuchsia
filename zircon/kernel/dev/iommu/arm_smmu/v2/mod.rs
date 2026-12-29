@@ -18,6 +18,12 @@ pub(crate) mod smmu;
 pub(crate) mod smmu_bti;
 pub(crate) mod smmu_pmt;
 pub(crate) mod stream_match_reg;
+#[cfg(not(is_kernel))]
+pub(crate) mod test_interleavings;
+#[cfg(not(is_kernel))]
+pub(crate) mod test_model;
+#[cfg(not(is_kernel))]
+pub(crate) mod test_sequences;
 #[cfg(any(ktest, not(is_kernel)))]
 pub(crate) mod unit_tests;
 pub(crate) mod utils;

@@ -36,27 +36,35 @@ use crate::arch_rs::{
 use crate::counters::define_kcounter;
 use crate::kernel::align::CpuAligned;
 use crate::kernel::deadline::{Deadline, TimerSlack};
-use crate::kernel::mp::{self, AutounsignalMpUnplugEvent, SMP_MAX_CPUS, platform_mp_cpu_hotplug};
+use crate::kernel::mp::{
+    self, AutounsignalMpUnplugEvent, MpIpiTarget, SMP_MAX_CPUS, platform_mp_cpu_hotplug,
+};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler::{
-    DownHoldPreemptTimerAction, SchedDuration, Scheduler, ScopedCpuIdleState, peek_active_mask,
+    DownHoldPreemptTimerAction, SchedDuration, Scheduler, ScopedCpuIdleState,
+    SelectedIdleCandidates, peek_active_mask,
 };
 use crate::kernel::thread::{
     AutoPreemptDisabler, Thread, ThreadPtr, current_preemption_state, preempt_is_enabled,
     preempts_pending, reschedule, sleep,
 };
-use crate::kernel::timer::NextTimerDeadline;
+use crate::kernel::timer::NextTimerDeadlines;
 use crate::kernel::types::{
-    BOOT_CPU_ID, INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask, highest_cpu_set,
-    is_valid_cpu_num,
+    AtomicCpuMask, BOOT_CPU_ID, INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask,
+    highest_cpu_set, is_valid_cpu_num,
 };
 use crate::kernel::wait_queue::Interruptible;
+use crate::ksync_kernel::{KSpinlock, NoIrqSavePolicy, TrackedSpinlock};
+use crate::lockup_detector::{IdleLockupGuard, lockup_percpu_idle_enter};
 use crate::pdev_power::PowerCpuState;
 use crate::platform_rs::power::{
-    CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PreparedCpuIdle,
-    platform_enter_cpu_idle, platform_get_cpu_state, platform_is_idle_state_supported,
-    platform_prepare_cpu_idle, platform_supports_cpu_idle, platform_supports_suspend_cpu,
-    platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_system,
+    CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PlatformDeferrableTimers,
+    PreparedCpuIdle, platform_arm_idle_wakeup_timer, platform_disarm_idle_wakeup_timer,
+    platform_enter_cpu_idle, platform_get_cpu_state, platform_init_idle_wakeup_timer,
+    platform_is_idle_state_supported, platform_prepare_cpu_idle, platform_resume_off_cpu,
+    platform_supports_cpu_idle, platform_supports_suspend_cpu, platform_supports_suspend_off_cpu,
+    platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_off_cpu,
+    platform_suspend_system,
 };
 #[cfg(console_enabled)]
 use crate::platform_rs::timer::zx_nsec;
@@ -66,8 +74,7 @@ use crate::platform_rs::timer::{
     timer_unpause_monotonic, zx_min, zx_msec, zx_sec, zx_usec,
 };
 use crate::power_management::{
-    ControlInterface, IdleAttemptOutcome, IdlePowerState, IdleWakeupPredictor, TimerStopSupport,
-    resolve_idle_wakeup,
+    IdleAttemptOutcome, IdlePowerState, IdleWakeupPredictor, TimerStopSupport, resolve_idle_wakeup,
 };
 use crate::suspend_wakeup_timer::{Callback as SuspendWakeupTimerCallback, SuspendWakeupTimer};
 use crate::userabi::vdso::VDso;
@@ -126,6 +133,511 @@ define_kcounter!(COUNTER_CPU_IDLE_DOMAIN_ENTRIES, "power.cpu_idle.domain_entries
 // requested state, whether the CPU then entered a shallower candidate (domain or per-CPU) or fell
 // back to baseline architectural idle.
 define_kcounter!(COUNTER_CPU_IDLE_DENIED_FALLBACKS, "power.cpu_idle.denied_fallbacks", Sum);
+// Number of times a CPU registered a deadline with the always-on wakeup broadcast before entering
+// a `LOCAL_TIMER_STOPS` idle state.
+define_kcounter!(
+    COUNTER_WAKEUP_BROADCAST_REGISTRATIONS,
+    "power.cpu_idle.wakeup_broadcast_registrations",
+    Sum
+);
+// Number of times the always-on hardware wakeup timer was reprogrammed (from earlier-deadline
+// registration or IRQ re-arm).
+define_kcounter!(
+    COUNTER_WAKEUP_BROADCAST_HW_REARMS,
+    "power.cpu_idle.wakeup_broadcast_hw_rearms",
+    Sum
+);
+// Number of secondary CPUs sent a broadcast wakeup IPI (on deadline expiry or re-arm failure).
+define_kcounter!(
+    COUNTER_WAKEUP_BROADCAST_WOKEN_CPUS,
+    "power.cpu_idle.wakeup_broadcast_woken_cpus",
+    Sum
+);
+
+/// Hardware backend for an always-on oneshot wakeup timer used by [`IdleWakeupBroadcast`].
+trait HardwareWakeupTimer {
+    /// Programs hardware to fire at `deadline` relative to `now` (`ZX_CLOCK_BOOT`), replacing any
+    /// previously armed comparator deadline and clearing any latched interrupt state before
+    /// enabling the new deadline. Returns the effective armed boot instant (`<= deadline`, clamped
+    /// to hardware range) or `None` if no wakeup timer hardware is available.
+    fn arm_deadline(
+        &self,
+        now: zx_instant_boot_t,
+        deadline: zx_instant_boot_t,
+    ) -> Option<zx_instant_boot_t>;
+
+    /// Disarms hardware and clears any latched comparator interrupt state.
+    fn disarm(&self);
+}
+
+struct PlatformWakeupTimer;
+
+impl HardwareWakeupTimer for PlatformWakeupTimer {
+    #[inline]
+    fn arm_deadline(
+        &self,
+        now: zx_instant_boot_t,
+        deadline: zx_instant_boot_t,
+    ) -> Option<zx_instant_boot_t> {
+        platform_arm_idle_wakeup_timer(InstantBoot(now), InstantBoot(deadline)).map(|armed| armed.0)
+    }
+
+    #[inline]
+    fn disarm(&self) {
+        platform_disarm_idle_wakeup_timer();
+    }
+}
+
+/// Outcome of [`IdleWakeupBroadcast::register_deadline_with_now`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum WakeupRegistration {
+    /// Hardware wakeup timer covers `deadline` (via an already-armed earlier deadline or after
+    /// reprogramming hardware directly).
+    Armed,
+    /// `deadline <= now`; caller should abort entering a `LOCAL_TIMER_STOPS` idle state.
+    AlreadyDue,
+    /// No hardware wakeup timer was available when arming was required.
+    Unavailable,
+}
+
+struct BroadcastState<const N: usize, H> {
+    deadlines: [zx_instant_boot_t; N],
+    active_mask: cpu_mask_t,
+    armed_deadline: zx_instant_boot_t,
+    hw: H,
+}
+
+impl<const N: usize, H: HardwareWakeupTimer> BroadcastState<N, H> {
+    /// Clears `idx`'s slot and `bit` in `active_mask`, disarming hardware and resetting `hint`
+    /// immediately when no active sleepers remain.
+    ///
+    /// Intentionally lazy while other sleepers remain (`active_mask != 0`): avoiding an MMIO
+    /// reprogram (and any re-arm-failure IPI path) on the waking CPU's critical dispatch path
+    /// keeps wakeup latency low and `clear_deadline` infallible, at the cost of leaving hardware
+    /// and `armed_deadline_hint` at a departed earliest sleeper's deadline until it fires once
+    /// spuriously on `BOOT_CPU_ID` to advance to the remaining sleeper.
+    // TODO(https://fxbug.dev/594475776): Revisit forward re-arming on earliest-sleeper early exits
+    // once idle lockup heartbeats are suppressed if hardware traces show frequent spurious
+    // broadcast IRQs or conservative `BOOT_CPU_ID` horizon clamping.
+    #[inline]
+    fn clear_slot_and_disarm_if_empty(&mut self, idx: usize, bit: cpu_mask_t, hint: &AtomicI64) {
+        self.deadlines[idx] = ZX_TIME_INFINITE;
+        self.active_mask &= !bit;
+        if self.active_mask == 0 && self.armed_deadline < ZX_TIME_INFINITE {
+            self.hw.disarm();
+            self.armed_deadline = ZX_TIME_INFINITE;
+            hint.store(ZX_TIME_INFINITE, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Timer broadcast multiplexer backed by a single always-on hardware oneshot wakeup timer.
+///
+/// Every CPU (including `BOOT_CPU_ID`) registers its waking local timer deadline
+/// (`next_waking_timer_deadline`) converted to `ZX_CLOCK_BOOT` before entering a
+/// `LOCAL_TIMER_STOPS` deep idle state under a dedicated spinlock (`hw_lock`, lock ordering:
+/// `hw_lock` -> hardware driver `irq_lock`; never acquires `TimerLock`, `QueueLock`, or sends
+/// IPIs while held). Deferrable timers are deliberately excluded from registration so deep idle
+/// suppresses them:
+///
+/// - Registration: records the CPU's deadline and `active_mask` bit; reprograms hardware directly
+///   only when `deadline < armed_deadline`, updating the lock-free `Relaxed` `armed_deadline_hint`
+///   used as a heuristic for boot-CPU/domain horizon clamping.
+/// - Clearance: on wakeup (or CPU offline), clears the CPU's slot and `active_mask` bit and
+///   immediately disarms hardware and resets `armed_deadline_hint` when `active_mask` reaches `0`,
+///   avoiding stale-hint clamping on `BOOT_CPU_ID` and spurious wakeups during active work or
+///   system suspend.
+/// - On wakeup IRQ (pinned to `BOOT_CPU_ID`), `handle_irq_with_now` resets `armed_deadline`,
+///   samples `now` under `hw_lock`, scans only `active_mask`, clears expired slots (`<= now`) into
+///   `wake_mask`, re-arms hardware directly for the earliest remaining future deadline (or disarms
+///   hardware when no future sleeper remains or re-arming fails, fail-safely waking all remaining
+///   active CPUs on re-arm failure), updates `armed_deadline_hint` once with the resulting
+///   `armed_deadline`, and returns `(wake_mask, rearmed)` for IPI delivery outside `hw_lock`.
+///
+/// Slots are registered at each CPU's waking local timer deadline (`next_waking_timer_deadline`,
+/// excluding deferrable timers) converted to `ZX_CLOCK_BOOT` (not reduced by exit latency,
+/// avoiding an early wakeup followed by a second idle cycle; may precede the earliest queued
+/// waking timer when the cached deadline is stale). Consequently, a secondary CPU waking from a
+/// `LOCAL_TIMER_STOPS` state observes up to one boot-CPU idle exit latency, IRQ/IPI delivery, and
+/// its own idle exit latency before its waking local timer runs (and any overdue deferrable timer
+/// fires once interrupts re-enable).
+#[ksync::guarded]
+struct IdleWakeupBroadcast<const N: usize, H> {
+    /// Updated under `hw_lock` and read lock-free (`Relaxed`) as a heuristic for boot-CPU and
+    /// multi-CPU domain horizon clamping. Cache-line aligned so lock-free readers do not contend
+    /// with `hw_lock` acquisitions on other CPUs.
+    armed_deadline_hint: CpuAligned<AtomicI64>,
+
+    #[mutex]
+    hw_lock: ksync::KMutex<TrackedSpinlock>,
+
+    #[guarded_by(hw_lock)]
+    state: BroadcastState<N, H>,
+}
+
+impl<const N: usize, H: HardwareWakeupTimer> IdleWakeupBroadcast<N, H> {
+    /// Compile-time mask of valid slot bits (`0..N.min(cpu_mask_t::BITS as usize)`) so
+    /// `handle_irq_with_now` iterates only in-bounds `deadlines` indices without a runtime CPU
+    /// count load.
+    const VALID_MASK: cpu_mask_t = if N == 0 {
+        0
+    } else if N >= cpu_mask_t::BITS as usize {
+        cpu_mask_t::MAX
+    } else {
+        (1u32 << N) - 1
+    };
+
+    fn pin_init(hw: H) -> impl PinInit<Self> {
+        pin_init!(Self {
+            armed_deadline_hint: CpuAligned::new(AtomicI64::new(ZX_TIME_INFINITE)),
+            hw_lock <- KSpinlock::init(),
+            state: ksync::KCell::new(BroadcastState {
+                deadlines: [ZX_TIME_INFINITE; N],
+                active_mask: 0,
+                armed_deadline: ZX_TIME_INFINITE,
+                hw,
+            }),
+        })
+    }
+
+    /// Registers `deadline` for `cpu_num` (`< N`), returning `(outcome, hw_rearmed)`.
+    ///
+    /// Uses `now_boot` for the initial due check and invokes `now_fn` only when reprogramming
+    /// hardware is needed. Kept out-of-line so spinlock frames do not bloat `IdlePowerThread::run`.
+    #[inline(never)]
+    fn register_deadline_with_now(
+        &self,
+        cpu_num: cpu_num_t,
+        deadline: zx_instant_boot_t,
+        now_boot: zx_instant_boot_t,
+        now_fn: impl FnOnce() -> zx_instant_boot_t,
+    ) -> (WakeupRegistration, bool) {
+        debug_assert!(ints_disabled());
+        let idx = cpu_num as usize;
+        if idx >= N || idx >= cpu_mask_t::BITS as usize {
+            core::hint::cold_path();
+            return (WakeupRegistration::Unavailable, false);
+        }
+        let bit: cpu_mask_t = 1u32 << idx;
+
+        ksync::lock!(let mut guard = self.lock_hw_lock_policy::<NoIrqSavePolicy>());
+        'locked: {
+            let state = guard.state_mut();
+            if deadline == ZX_TIME_INFINITE {
+                state.clear_slot_and_disarm_if_empty(idx, bit, self.armed_deadline_hint.get());
+                break 'locked (WakeupRegistration::Armed, false);
+            }
+
+            if deadline <= now_boot {
+                core::hint::cold_path();
+                state.clear_slot_and_disarm_if_empty(idx, bit, self.armed_deadline_hint.get());
+                break 'locked (WakeupRegistration::AlreadyDue, false);
+            }
+
+            if deadline >= state.armed_deadline {
+                state.deadlines[idx] = deadline;
+                state.active_mask |= bit;
+                break 'locked (WakeupRegistration::Armed, false);
+            }
+
+            let now = now_fn();
+            if deadline <= now {
+                core::hint::cold_path();
+                state.clear_slot_and_disarm_if_empty(idx, bit, self.armed_deadline_hint.get());
+                break 'locked (WakeupRegistration::AlreadyDue, false);
+            }
+
+            let Some(armed) = state.hw.arm_deadline(now, deadline) else {
+                core::hint::cold_path();
+                state.clear_slot_and_disarm_if_empty(idx, bit, self.armed_deadline_hint.get());
+                break 'locked (WakeupRegistration::Unavailable, false);
+            };
+
+            state.deadlines[idx] = deadline;
+            state.active_mask |= bit;
+            state.armed_deadline = armed;
+            self.armed_deadline_hint.get().store(armed, Ordering::Relaxed);
+            (WakeupRegistration::Armed, true)
+        }
+    }
+
+    /// Lock-free heuristic read of the currently armed hardware wakeup deadline
+    /// (`ZX_TIME_INFINITE` if none).
+    #[inline]
+    fn armed_deadline_hint(&self) -> zx_instant_boot_t {
+        self.armed_deadline_hint.get().load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if the broadcast hardware is currently armed while `BOOT_CPU_ID` is the only
+    /// online CPU (or `BOOT_CPU_ID` itself still holds an active slot).
+    ///
+    /// Fast-paths when `armed_deadline_hint == ZX_TIME_INFINITE`; on the cold non-infinite path,
+    /// synchronizes under `hw_lock` so a concurrent secondary-CPU hotplug + idle entry (which
+    /// `platform_suspend_system()` handles via `Err(Status::BAD_STATE)`) never triggers a spurious
+    /// assertion failure.
+    #[cfg(debug_assertions)]
+    fn is_armed_for_only_boot_cpu(&self, online_mask_fn: impl FnOnce() -> cpu_mask_t) -> bool {
+        debug_assert!(ints_disabled());
+        if self.armed_deadline_hint() == ZX_TIME_INFINITE {
+            return false;
+        }
+        ksync::lock!(let guard = self.lock_hw_lock_policy::<NoIrqSavePolicy>());
+        let state = guard.state();
+        if state.armed_deadline == ZX_TIME_INFINITE {
+            return false;
+        }
+        let boot_mask = cpu_num_to_mask(BOOT_CPU_ID);
+        (state.active_mask & boot_mask) != 0 || online_mask_fn() == boot_mask
+    }
+
+    /// Clears `cpu_num`'s broadcast slot on wakeup or CPU offline, disarming hardware and clearing
+    /// `armed_deadline_hint` immediately when no active sleepers remain. Kept out-of-line so
+    /// spinlock frames do not bloat `IdlePowerThread::run`.
+    #[inline(never)]
+    fn clear_deadline(&self, cpu_num: cpu_num_t) {
+        debug_assert!(ints_disabled());
+        let idx = cpu_num as usize;
+        if idx >= N || idx >= cpu_mask_t::BITS as usize {
+            return;
+        }
+        let bit: cpu_mask_t = 1u32 << idx;
+        ksync::lock!(let mut guard = self.lock_hw_lock_policy::<NoIrqSavePolicy>());
+        guard.state_mut().clear_slot_and_disarm_if_empty(idx, bit, self.armed_deadline_hint.get());
+    }
+
+    /// Services a hardware wakeup timer interrupt: resets `armed_deadline`, samples `now_fn`
+    /// inside `hw_lock`, clears expired slots (`<= now`) from `active_mask`, re-arms hardware
+    /// directly for the earliest remaining future deadline (deferring `hw.disarm()` to the
+    /// non-rearmed paths so re-arming IRQs avoid an extra hardware disarm while still canceling
+    /// any concurrent arm when no sleeper remains or re-arming fails), updates
+    /// `armed_deadline_hint` once with the resulting `armed_deadline`, and returns `(wake_mask,
+    /// hw_rearmed)`. If re-arming fails, every remaining registered slot is cleared and added to
+    /// `wake_mask` so no CPU stays in a `LOCAL_TIMER_STOPS` state without a wakeup.
+    fn handle_irq_with_now(
+        &self,
+        now_fn: impl FnOnce() -> zx_instant_boot_t,
+    ) -> (cpu_mask_t, bool) {
+        debug_assert!(ints_disabled());
+
+        ksync::lock!(let mut guard = self.lock_hw_lock_policy::<NoIrqSavePolicy>());
+        let state = guard.state_mut();
+        state.armed_deadline = ZX_TIME_INFINITE;
+        let now = now_fn();
+
+        let mut wake_mask: cpu_mask_t = 0;
+        let mut earliest_future = ZX_TIME_INFINITE;
+        let mut remaining = state.active_mask & Self::VALID_MASK;
+        while remaining != 0 {
+            let cpu = remaining.trailing_zeros();
+            let bit = 1u32 << cpu;
+            remaining &= !bit;
+            let deadline = state.deadlines[cpu as usize];
+            if deadline <= now {
+                state.deadlines[cpu as usize] = ZX_TIME_INFINITE;
+                state.active_mask &= !bit;
+                wake_mask |= bit;
+            } else if deadline < earliest_future {
+                earliest_future = deadline;
+            }
+        }
+
+        let mut rearmed = false;
+        if earliest_future < ZX_TIME_INFINITE {
+            if let Some(armed) = state.hw.arm_deadline(now, earliest_future) {
+                state.armed_deadline = armed;
+                rearmed = true;
+            } else {
+                core::hint::cold_path();
+                // Fail-safe against an unavailable wakeup timer backend: disarm hardware (in case
+                // a concurrent registration armed it between driver IRQ ack and `hw_lock`) and
+                // wake every remaining registered CPU so none remain stranded in a
+                // `LOCAL_TIMER_STOPS` idle state.
+                state.hw.disarm();
+                let mut stranded = state.active_mask & Self::VALID_MASK;
+                while stranded != 0 {
+                    let cpu = stranded.trailing_zeros();
+                    let bit = 1u32 << cpu;
+                    stranded &= !bit;
+                    state.deadlines[cpu as usize] = ZX_TIME_INFINITE;
+                    state.active_mask &= !bit;
+                    wake_mask |= bit;
+                }
+            }
+        } else {
+            // Defer hardware disarm to the non-rearmed path: re-arming calls above replace the
+            // comparator directly, while disarming here cancels any concurrent arm that raced
+            // between driver IRQ ack and acquiring `hw_lock`.
+            state.hw.disarm();
+        }
+        self.armed_deadline_hint.get().store(state.armed_deadline, Ordering::Relaxed);
+        (wake_mask, rearmed)
+    }
+
+    #[cfg(ktest)]
+    fn slot_deadline_for_test(&self, cpu_num: cpu_num_t) -> zx_instant_boot_t {
+        debug_assert!(ints_disabled());
+        ksync::lock!(let guard = self.lock_hw_lock_policy::<NoIrqSavePolicy>());
+        guard.state().deadlines[cpu_num as usize]
+    }
+
+    #[cfg(ktest)]
+    fn active_mask_for_test(&self) -> cpu_mask_t {
+        debug_assert!(ints_disabled());
+        ksync::lock!(let guard = self.lock_hw_lock_policy::<NoIrqSavePolicy>());
+        guard.state().active_mask
+    }
+}
+
+type PlatformIdleWakeupBroadcast = IdleWakeupBroadcast<SMP_MAX_CPUS, PlatformWakeupTimer>;
+
+crate::kernel::align::cpu_align_exclusive! {
+    /// Initialized once at `LK_INIT_LEVEL_PLATFORM` strictly before registering
+    /// [`idle_wakeup_timer_irq_handler`] and storing `HAS_IDLE_WAKEUP_TIMER = true` (`Release`).
+    /// Every reader accesses it via [`idle_wakeup_broadcast`] (`Acquire`) or inside the registered
+    /// IRQ handler. Isolated in `.data.cpu_align_exclusive` so hot `hw_lock` acquisitions do not
+    /// false-share with read-mostly boot statics (`HAS_IDLE_WAKEUP_TIMER` and
+    /// `GOVERNED_IDLE_ENABLED`).
+    static IDLE_WAKEUP_BROADCAST: LazyInit<PlatformIdleWakeupBroadcast, NoCheck> =
+        LazyInit::uninit();
+}
+
+/// Published `Release` in `init_hook` at `LK_INIT_LEVEL_PLATFORM` once `IDLE_WAKEUP_BROADCAST`
+/// and the platform's always-on idle wakeup timer IRQ handler are active.
+static HAS_IDLE_WAKEUP_TIMER: AtomicBool = AtomicBool::new(false);
+
+/// Returns a safe reference to the initialized [`IDLE_WAKEUP_BROADCAST`] if an always-on idle
+/// wakeup timer was enabled at boot, or `None` otherwise.
+#[inline]
+fn idle_wakeup_broadcast() -> Option<&'static PlatformIdleWakeupBroadcast> {
+    if HAS_IDLE_WAKEUP_TIMER.load(Ordering::Acquire) {
+        // SAFETY: `HAS_IDLE_WAKEUP_TIMER` `Acquire` synchronizes with `init_hook`'s `Release`
+        // store after initializing `IDLE_WAKEUP_BROADCAST`.
+        Some(unsafe { IDLE_WAKEUP_BROADCAST.get().get_unchecked() })
+    } else {
+        None
+    }
+}
+
+/// Returns the online secondary-CPU IPI target mask for an expired broadcast wakeup mask,
+/// excluding `BOOT_CPU_ID` (which already services the wakeup timer IRQ) and any CPU that raced
+/// offline after `hw_lock` was released.
+#[inline]
+const fn broadcast_ipi_mask(expired_mask: cpu_mask_t, online_mask: cpu_mask_t) -> cpu_mask_t {
+    expired_mask & online_mask & !cpu_num_to_mask(BOOT_CPU_ID)
+}
+
+/// Control-flow decision after registering a CPU's deadline with [`IdleWakeupBroadcast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BroadcastEntryAction {
+    EnterDeepIdle,
+    ShallowIdle,
+    ReturnEarly { clear_deadline: bool },
+}
+
+/// Maps a wakeup broadcast registration outcome and pending preemption check to the next action in
+/// [`IdlePowerThread::enter_governed_idle`].
+#[inline]
+const fn broadcast_entry_action(
+    registration: WakeupRegistration,
+    preempts_pending: bool,
+) -> BroadcastEntryAction {
+    match registration {
+        WakeupRegistration::Armed if preempts_pending => {
+            BroadcastEntryAction::ReturnEarly { clear_deadline: true }
+        }
+        WakeupRegistration::Armed => BroadcastEntryAction::EnterDeepIdle,
+        WakeupRegistration::AlreadyDue => {
+            BroadcastEntryAction::ReturnEarly { clear_deadline: false }
+        }
+        WakeupRegistration::Unavailable => BroadcastEntryAction::ShallowIdle,
+    }
+}
+
+/// Clamps `BOOT_CPU_ID`'s local timer horizon by the broadcast's already-armed hardware deadline
+/// so `BOOT_CPU_ID` neither enters a deeper state than an upcoming peer wakeup allows nor
+/// misclassifies a peer's broadcast IRQ as an early non-timer wakeup.
+#[inline]
+fn clamp_horizon_with_broadcast_hint(
+    local_remaining_ns: zx_duration_mono_t,
+    now_boot: zx_instant_boot_t,
+    armed_deadline_hint: zx_instant_boot_t,
+) -> zx_duration_mono_t {
+    if armed_deadline_hint == ZX_TIME_INFINITE {
+        return local_remaining_ns;
+    }
+    let hint_remaining_ns = armed_deadline_hint.saturating_sub(now_boot).max(0);
+    local_remaining_ns.min(hint_remaining_ns)
+}
+
+/// Computed idle horizons and published wakeup deadline for a governed idle entry.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct IdleHorizons {
+    /// Horizon for deep-idle state selection and deep-idle predictor training (excluding
+    /// deferrable timers).
+    waking_horizon_ns: zx_duration_mono_t,
+    /// Horizon for shallow architectural idle predictor training (including deferrable timers).
+    all_timers_horizon_ns: zx_duration_mono_t,
+    /// Planned boot-clock wakeup deadline published in [`IDLE_NEXT_WAKEUP_BOOT_NS`] (excluding
+    /// deferrable timers, clamped by any already-armed broadcast hint on `BOOT_CPU_ID`).
+    planned_wakeup_boot: zx_instant_boot_t,
+}
+
+/// Computes [`IdleHorizons`] for `cpu_num`, clamping `BOOT_CPU_ID`'s local horizons and published
+/// planned wakeup deadline by any already-armed broadcast deadline (loaded lazily so secondary
+/// CPUs and non-broadcast configurations avoid extra atomic loads).
+#[inline]
+fn idle_horizons_and_planned_wakeup<H>(
+    cpu_num: cpu_num_t,
+    timer_stop_support: TimerStopSupport,
+    next_deadlines: NextTimerDeadlines,
+    load_armed_hint: H,
+) -> IdleHorizons
+where
+    H: FnOnce() -> zx_instant_boot_t,
+{
+    let waking_rem = next_deadlines.waking.remaining_ns;
+    let all_rem = next_deadlines.all.remaining_ns;
+    let waking_boot = next_deadlines.waking.boot_deadline.0;
+    if cpu_num == BOOT_CPU_ID && timer_stop_support == TimerStopSupport::AlwaysOnWakeupTimer {
+        let armed_hint = load_armed_hint();
+        if armed_hint < ZX_TIME_INFINITE {
+            let now_boot = next_deadlines.all.now_boot.0;
+            return IdleHorizons {
+                waking_horizon_ns: clamp_horizon_with_broadcast_hint(
+                    waking_rem, now_boot, armed_hint,
+                ),
+                all_timers_horizon_ns: clamp_horizon_with_broadcast_hint(
+                    all_rem, now_boot, armed_hint,
+                ),
+                planned_wakeup_boot: waking_boot.min(armed_hint),
+            };
+        }
+    }
+    IdleHorizons {
+        waking_horizon_ns: waking_rem,
+        all_timers_horizon_ns: all_rem,
+        planned_wakeup_boot: waking_boot,
+    }
+}
+
+fn idle_wakeup_timer_irq_handler() {
+    debug_assert!(ints_disabled());
+    debug_assert_eq!(curr_cpu_num(), BOOT_CPU_ID);
+    // SAFETY: `IDLE_WAKEUP_BROADCAST` is initialized in `init_hook` before registering this IRQ
+    // handler with `platform_init_idle_wakeup_timer`.
+    let broadcast = unsafe { IDLE_WAKEUP_BROADCAST.get().get_unchecked() };
+    let (expired_mask, rearmed) = broadcast.handle_irq_with_now(|| current_boot_time().0);
+    if rearmed {
+        COUNTER_WAKEUP_BROADCAST_HW_REARMS.add(1);
+    }
+    // The wakeup timer IRQ is pinned to `BOOT_CPU_ID`, so `BOOT_CPU_ID` is already awake running
+    // this IRQ handler; send cross-CPU wake IPIs only to online secondary CPUs outside `hw_lock`.
+    let ipi_mask = broadcast_ipi_mask(expired_mask, mp::get_online_mask());
+    if ipi_mask != 0 {
+        COUNTER_WAKEUP_BROADCAST_WOKEN_CPUS.add(i64::from(ipi_mask.count_ones()));
+        mp::interrupt(MpIpiTarget::Mask, ipi_mask);
+    }
+}
 
 /// Maps a [`platform_enter_cpu_idle`] result to the idle governor's [`IdleAttemptOutcome`].
 #[inline]
@@ -286,23 +798,113 @@ where
     earliest
 }
 
+/// Safe handle to an active always-on wakeup broadcast timer, exposed by value as
+/// `Option<Self::Broadcast>` by [`CpuIdleBackend::wakeup_broadcast`] so availability is encoded in
+/// the type system while allowing [`CpuIdleBackend`] methods to take `&mut self`.
+trait WakeupBroadcast {
+    /// Returns the currently armed broadcast wakeup timer deadline hint (`ZX_CLOCK_BOOT`, or
+    /// `ZX_TIME_INFINITE` if disarmed).
+    fn armed_deadline_hint(&self) -> zx_instant_boot_t;
+
+    /// Registers `cpu_num`'s `LOCAL_TIMER_STOPS` wakeup `deadline` (`ZX_CLOCK_BOOT`) relative to
+    /// `now_boot` (with interrupts disabled), returning `(registration, rearmed_hw)`.
+    fn register_deadline(
+        &self,
+        cpu_num: cpu_num_t,
+        deadline: zx_instant_boot_t,
+        now_boot: zx_instant_boot_t,
+    ) -> (WakeupRegistration, bool);
+
+    /// Clears `cpu_num`'s broadcast wakeup slot after exiting (or aborting) a `LOCAL_TIMER_STOPS`
+    /// idle entry (with interrupts disabled), disarming hardware if no active sleepers remain.
+    fn clear_deadline(&self, cpu_num: cpu_num_t);
+}
+
+impl<T: WakeupBroadcast + ?Sized> WakeupBroadcast for &T {
+    #[inline(always)]
+    fn armed_deadline_hint(&self) -> zx_instant_boot_t {
+        (**self).armed_deadline_hint()
+    }
+
+    #[inline(always)]
+    fn register_deadline(
+        &self,
+        cpu_num: cpu_num_t,
+        deadline: zx_instant_boot_t,
+        now_boot: zx_instant_boot_t,
+    ) -> (WakeupRegistration, bool) {
+        (**self).register_deadline(cpu_num, deadline, now_boot)
+    }
+
+    #[inline(always)]
+    fn clear_deadline(&self, cpu_num: cpu_num_t) {
+        (**self).clear_deadline(cpu_num);
+    }
+}
+
+impl WakeupBroadcast for PlatformIdleWakeupBroadcast {
+    #[inline(always)]
+    fn armed_deadline_hint(&self) -> zx_instant_boot_t {
+        IdleWakeupBroadcast::armed_deadline_hint(self)
+    }
+
+    #[inline(always)]
+    fn register_deadline(
+        &self,
+        cpu_num: cpu_num_t,
+        deadline: zx_instant_boot_t,
+        now_boot: zx_instant_boot_t,
+    ) -> (WakeupRegistration, bool) {
+        self.register_deadline_with_now(cpu_num, deadline, now_boot, || current_boot_time().0)
+    }
+
+    #[inline(always)]
+    fn clear_deadline(&self, cpu_num: cpu_num_t) {
+        IdleWakeupBroadcast::clear_deadline(self, cpu_num);
+    }
+}
+
 /// Platform entry seam for [`IdlePowerThread::enter_governed_idle_with`], monomorphized to
 /// [`PlatformCpuIdleBackend`] in production and injectable in kernel unit tests without invoking
 /// platform idle hooks or blocking in architectural idle.
 trait CpuIdleBackend {
     type Prepared;
+    type Broadcast: WakeupBroadcast + Copy;
+    type LockupGuard;
 
-    /// Returns whether `(interface, control_argument)` is supported by this backend; for
-    /// [`PlatformCpuIdleBackend`], matches [`platform_is_idle_state_supported`].
-    fn is_state_supported(&self, interface: ControlInterface, control_argument: u64) -> bool;
+    /// Returns whether this backend's power domain exposes at least one selectable deep idle state
+    /// under `timer_stop_support`.
+    fn has_selectable_deep_idle_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+    ) -> bool;
 
-    /// Returns this CPU's next timer deadline without taking `TimerLock`; for
-    /// [`PlatformCpuIdleBackend`], matches [`crate::kernel::timer::TimerQueue::peek_next_deadline`].
+    /// Selects an ordered deepest-to-shallowest chain of platform-supported deep idle states.
+    fn select_idle_power_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+        time_until_timer_ns: zx_duration_mono_t,
+        predictor: &IdleWakeupPredictor,
+    ) -> Option<SelectedIdleCandidates>;
+
+    /// Returns a safe handle to this backend's always-on wakeup broadcast timer when
+    /// `LOCAL_TIMER_STOPS` states are supported, or `None` otherwise; for
+    /// [`PlatformCpuIdleBackend`], matches [`idle_wakeup_broadcast`].
+    fn wakeup_broadcast(&self) -> Option<Self::Broadcast>;
+
+    /// Returns this CPU's cached waking and full comparator deadlines without taking `TimerLock`;
+    /// for [`PlatformCpuIdleBackend`], matches
+    /// [`crate::kernel::timer::TimerQueue::peek_next_deadlines`].
     ///
     /// # Safety
     ///
     /// Must be called on the owning CPU with interrupts disabled.
-    unsafe fn peek_next_deadline(&self) -> NextTimerDeadline;
+    unsafe fn peek_next_deadlines(&self) -> NextTimerDeadlines;
+
+    /// Returns whether any prepared candidate state stops the local architectural timer.
+    fn prepared_local_timer_stops(prepared: &Self::Prepared) -> bool;
 
     /// # Safety
     ///
@@ -313,15 +915,37 @@ trait CpuIdleBackend {
         candidates: &[IdlePowerState],
     ) -> Result<Option<Self::Prepared>, Status>;
 
+    /// Pauses per-CPU lockup detection on the calling CPU for a runtime deep idle entry; for
+    /// [`PlatformCpuIdleBackend`], matches [`lockup_percpu_idle_enter`].
+    ///
+    /// Returns `None` if a peer checker is currently inspecting this CPU, signaling the caller to
+    /// fall back to shallow architectural idle instead of powering down.
+    ///
+    /// # Safety
+    ///
+    /// Must be called after `lockup_init` and `PerCpu` initialization on the owning CPU with
+    /// interrupts and preemption continuously disabled, outside `do_heartbeat_and_check_peer_cpus`
+    /// and any timed critical section (`begin_ticks` remaining `0` for the guard's lifetime), and
+    /// the returned guard must be dropped (not leaked) on the same CPU before returning or
+    /// re-enabling interrupts.
+    unsafe fn try_enter_idle_lockup(&self) -> Option<Self::LockupGuard>;
+
     /// # Safety
     ///
     /// Must be called on the same CPU that created `prepared` with interrupts and preemption
-    /// disabled and `idle_state` entered for that CPU; for [`PlatformCpuIdleBackend`], matches
-    /// [`platform_enter_cpu_idle`].
+    /// disabled, `idle_state` entered for that CPU, per-CPU lockup detection paused via
+    /// [`Self::try_enter_idle_lockup`] for the entire call, a `domain_peer_remaining` callback
+    /// that preserves interrupts/preemption disabled, acquires no forbidden locks, and (when
+    /// `deferrable_timers` is [`PlatformDeferrableTimers::Suppress`]) does not mutate
+    /// `TimerQueue`, and, when [`Self::prepared_local_timer_stops`] is `true`, the calling CPU's
+    /// waking local timer deadline (`next_waking_timer_deadline`, if finite) registered with the
+    /// always-on wakeup broadcast timer for the entire call; for [`PlatformCpuIdleBackend`],
+    /// matches [`platform_enter_cpu_idle`].
     unsafe fn enter(
         &mut self,
         prepared: Self::Prepared,
         idle_state: &ScopedCpuIdleState,
+        deferrable_timers: PlatformDeferrableTimers,
         domain_peer_remaining: impl FnMut(u64) -> DurationMono,
     ) -> Result<CpuIdleOutcome, CpuIdleError>;
 
@@ -337,16 +961,48 @@ struct PlatformCpuIdleBackend;
 
 impl CpuIdleBackend for PlatformCpuIdleBackend {
     type Prepared = PreparedCpuIdle;
+    type Broadcast = &'static PlatformIdleWakeupBroadcast;
+    type LockupGuard = IdleLockupGuard;
 
     #[inline(always)]
-    fn is_state_supported(&self, interface: ControlInterface, control_argument: u64) -> bool {
-        platform_is_idle_state_supported(interface, control_argument)
+    fn has_selectable_deep_idle_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+    ) -> bool {
+        this_scheduler.has_selectable_deep_idle_state(timer_stop_support)
     }
 
     #[inline(always)]
-    unsafe fn peek_next_deadline(&self) -> NextTimerDeadline {
+    fn select_idle_power_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+        time_until_timer_ns: zx_duration_mono_t,
+        predictor: &IdleWakeupPredictor,
+    ) -> Option<SelectedIdleCandidates> {
+        this_scheduler.select_idle_power_state(
+            timer_stop_support,
+            time_until_timer_ns,
+            predictor,
+            platform_is_idle_state_supported,
+        )
+    }
+
+    #[inline(always)]
+    fn wakeup_broadcast(&self) -> Option<Self::Broadcast> {
+        idle_wakeup_broadcast()
+    }
+
+    #[inline(always)]
+    unsafe fn peek_next_deadlines(&self) -> NextTimerDeadlines {
         // SAFETY: Forwarded from caller (running on owning CPU with interrupts disabled).
-        unsafe { PerCpu::get_current().timer_queue.peek_next_deadline() }
+        unsafe { PerCpu::get_current().timer_queue.peek_next_deadlines() }
+    }
+
+    #[inline(always)]
+    fn prepared_local_timer_stops(prepared: &Self::Prepared) -> bool {
+        prepared.local_timer_stops()
     }
 
     #[inline(always)]
@@ -359,20 +1015,61 @@ impl CpuIdleBackend for PlatformCpuIdleBackend {
     }
 
     #[inline(always)]
+    unsafe fn try_enter_idle_lockup(&self) -> Option<Self::LockupGuard> {
+        // SAFETY: Forwarded from caller.
+        unsafe { lockup_percpu_idle_enter() }
+    }
+
+    #[inline(always)]
     unsafe fn enter(
         &mut self,
         prepared: Self::Prepared,
         idle_state: &ScopedCpuIdleState,
+        deferrable_timers: PlatformDeferrableTimers,
         domain_peer_remaining: impl FnMut(u64) -> DurationMono,
     ) -> Result<CpuIdleOutcome, CpuIdleError> {
-        // SAFETY: Forwarded from caller.
-        unsafe { platform_enter_cpu_idle(prepared, idle_state, domain_peer_remaining) }
+        // SAFETY: Forwarded from caller (including paused per-CPU lockup detection, non-mutating
+        // `domain_peer_remaining` under `PlatformDeferrableTimers::Suppress`, and always-on
+        // wakeup broadcast registration for `next_waking_timer_deadline` when
+        // `prepared.local_timer_stops()` is `true`).
+        unsafe {
+            platform_enter_cpu_idle(prepared, idle_state, deferrable_timers, domain_peer_remaining)
+        }
     }
 
     #[inline(always)]
     unsafe fn enter_shallow_idle(&mut self) {
         // SAFETY: Forwarded from caller.
         unsafe { enter_idle_state() };
+    }
+}
+
+/// Clamps a multi-CPU domain's earliest remaining peer sleep (`peer_ns`) against the always-on
+/// wakeup broadcast timer's armed deadline hint when `cpu_num` is a secondary CPU entering a
+/// domain containing `BOOT_CPU_ID` under [`TimerStopSupport::AlwaysOnWakeupTimer`].
+///
+/// Because the always-on wakeup timer IRQ is pinned to `BOOT_CPU_ID`, any domain containing
+/// `BOOT_CPU_ID` will wake when the armed broadcast timer fires even if another cluster armed it
+/// after `BOOT_CPU_ID` entered idle.
+#[inline]
+fn clamp_domain_peer_ns_with_broadcast<F>(
+    peer_ns: zx_duration_mono_t,
+    scope_mask: u64,
+    cpu_num: cpu_num_t,
+    now_boot: zx_instant_boot_t,
+    timer_stop_support: TimerStopSupport,
+    load_armed_hint: F,
+) -> zx_duration_mono_t
+where
+    F: FnOnce() -> zx_instant_boot_t,
+{
+    if cpu_num != BOOT_CPU_ID
+        && timer_stop_support == TimerStopSupport::AlwaysOnWakeupTimer
+        && (scope_mask & (1u64 << BOOT_CPU_ID)) != 0
+    {
+        clamp_horizon_with_broadcast_hint(peer_ns, now_boot, load_armed_hint())
+    } else {
+        peer_ns
     }
 }
 
@@ -505,13 +1202,28 @@ enum SuspendMode<'a> {
     ///
     /// Carries proof that [`mp::HotplugLock`] is held across the entire operation.
     System(&'a LockToken<'a, mp::HotplugLock>),
+    /// Like [`Self::System`], but power the active non-boot CPUs off with their state kept (see
+    /// `platform_suspend_off_cpu`) instead of taking them offline, and resume them from where
+    /// they left off instead of booting them from scratch. Selected by the
+    /// `kernel.power.deep-suspend-keep-cpu-state` boot option.
+    ///
+    /// Carries proof that [`mp::HotplugLock`] is held across the entire operation, so that no CPU
+    /// is hotplugged or unplugged meanwhile.
+    SystemKeepCpuState(&'a LockToken<'a, mp::HotplugLock>),
 }
 
 impl SuspendMode<'_> {
-    /// Returns `true` if `self` is [`Self::System`].
+    /// Returns `true` if `self` suspends the whole system, i.e. is [`Self::System`] or
+    /// [`Self::SystemKeepCpuState`].
     #[inline]
     const fn is_system(self) -> bool {
-        matches!(self, Self::System(_))
+        matches!(self, Self::System(_) | Self::SystemKeepCpuState(_))
+    }
+
+    /// Returns `true` if `self` is [`Self::SystemKeepCpuState`].
+    #[inline]
+    const fn keeps_cpu_state(self) -> bool {
+        matches!(self, Self::SystemKeepCpuState(_))
     }
 }
 
@@ -542,6 +1254,8 @@ impl StateMachine {
     const SUSPEND: Self = Self { current: State::Suspend, target: State::Suspend };
     /// Shorthand expression for `(Suspend, Wakeup)`.
     const SUSPEND_TO_WAKEUP: Self = Self { current: State::Suspend, target: State::Wakeup };
+    /// Shorthand expression for `(Suspend, Active)`.
+    const SUSPEND_TO_ACTIVE: Self = Self { current: State::Suspend, target: State::Active };
 
     /// Encodes `(current, target)` into a native-endian `u16` matching `struct StateMachine`.
     #[inline]
@@ -676,6 +1390,32 @@ static SYSTEM_SUSPEND_STATE: AtomicU64 = AtomicU64::new(SYSTEM_SUSPEND_STATE_ACT
 /// CPU's transitions by `state`.
 static SYSTEM_SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// The non-boot CPUs whose idle/power threads should power the CPU off with its state kept (see
+/// `platform_suspend_off_cpu`), rather than suspend it, when they are in the `Suspend` state.
+///
+/// Set by `suspend_all_active` in [`SuspendMode::SystemKeepCpuState`] (while holding
+/// `TransitionLock`) before it transitions those CPUs to `Suspend`, and cleared by it before it
+/// resumes them. A CPU clears its own bit if the platform refuses to power it off, so that it
+/// suspends normally instead of asking again.
+static SUSPEND_OFF_REQUESTED: AtomicCpuMask = AtomicCpuMask::new(0);
+
+/// The CPUs that were asked to power off (see [`SUSPEND_OFF_REQUESTED`]) and were refused by the
+/// platform. Lets `suspend_all_active` stop waiting for a CPU that will never be reported as off,
+/// and abort.
+static SUSPEND_OFF_REFUSED: AtomicCpuMask = AtomicCpuMask::new(0);
+
+// The number of times a CPU powered off with its state kept and was resumed. Each CPU counts its
+// own in its slot.
+define_kcounter!(
+    COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED,
+    "suspend.keep_cpu_state.cpu_resumed",
+    Sum
+);
+
+// The number of `SuspendMode::SystemKeepCpuState` suspend attempts that were aborted because a CPU
+// could not be confirmed off.
+define_kcounter!(COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED, "suspend.keep_cpu_state.aborted", Sum);
+
 /// A timer on the boot timeline used to resume the system at the given boot time if no other wake
 /// events occur by then.
 static RESUME_TIMER: LazyInit<SuspendWakeupTimer, AtomicCheck> = LazyInit::uninit();
@@ -751,7 +1491,6 @@ fn wait_for_cpu_power_off(cpu: cpu_num_t, timeout_at: zx_instant_mono_t) -> Resu
 /// handling these functions and delegates to the platform-specific subsystems for the relevant
 /// operations.
 #[pin_data]
-#[repr(C)]
 pub struct IdlePowerThread {
     /// Current and target power state of this CPU (see `TransitionLock`).
     state: StateMachineAtomic,
@@ -1120,6 +1859,9 @@ impl IdlePowerThread {
                             IDLE_PREDICTORS
                                 .with_current_cpu_mut(cpu_num, |predictor| predictor.reset());
                         }
+                        if let Some(broadcast) = idle_wakeup_broadcast() {
+                            broadcast.clear_deadline(cpu_num);
+                        }
 
                         // Flush any deferred OPP down-scale owned by this CPU before halting it
                         // so the domain does not remain pinned at a higher OPP once this CPU
@@ -1194,16 +1936,26 @@ impl IdlePowerThread {
                     core::hint::cold_path();
                     let _trace = crate::ktrace::cpu_begin_scope!("kernel:sched", "suspend");
 
-                    // Make sure our `RESUME_TIMER` has been started if we are the `BOOT_CPU_ID` and
-                    // it has a deadline set.
+                    // Start `RESUME_TIMER` if set. `IdleWakeupBroadcast::clear_deadline` eagerly
+                    // disarms hardware as soon as the last active sleeper exits idle or goes
+                    // offline, so no stale comparator remains armed entering whole-system suspend.
                     if cpu_num == BOOT_CPU_ID {
+                        #[cfg(debug_assertions)]
+                        if SYSTEM_SUSPEND_REQUESTED.load(Ordering::Relaxed)
+                            && let Some(broadcast) = idle_wakeup_broadcast()
+                        {
+                            debug_assert!(
+                                !broadcast.is_armed_for_only_boot_cpu(mp::get_online_mask)
+                            );
+                        }
                         RESUME_TIMER.ensure_started();
                     }
 
                     // `Relaxed` load suffices because `SYSTEM_SUSPEND_REQUESTED` writes are
                     // ordered before the boot CPU's `state` transition to `Suspend` (`AcqRel`).
                     if cpu_num == BOOT_CPU_ID && SYSTEM_SUSPEND_REQUESTED.load(Ordering::Relaxed) {
-                        // `suspend_system` has taken all other CPUs offline. Suspend the whole
+                        // `suspend_system` has powered off all other active CPUs (either by taking
+                        // them offline or by powering them off in place). Suspend the whole
                         // system.
                         // SAFETY: Called on the kernel-only boot CPU idle/power thread (no user
                         // `VmAspace` attached) with interrupts and preemption disabled.
@@ -1220,6 +1972,52 @@ impl IdlePowerThread {
                             // `Relaxed` store suffices because only the boot CPU idle thread reads
                             // this flag during the current suspend cycle.
                             SYSTEM_SUSPEND_REQUESTED.store(false, Ordering::Relaxed);
+                        }
+                    } else if cpu_num != BOOT_CPU_ID
+                        && (SUSPEND_OFF_REQUESTED.load(Ordering::Acquire)
+                            & cpu_num_to_mask(cpu_num))
+                            != 0
+                    {
+                        // `suspend_all_active` asked this CPU to power off with its state kept.
+                        // If that works, this does not return until the boot CPU powers this CPU
+                        // back on, by which time it has also asked for `Active`, so the next
+                        // iteration of the loop makes the transition and reschedules. That
+                        // reschedule matters: a reschedule IPI sent while this CPU was off was
+                        // dropped.
+                        //
+                        // `platform_suspend_off_cpu` publishes this CPU's idle state itself, and
+                        // leaves the thread sampling session for as long as the CPU is off.
+                        // SAFETY: Called on a kernel-only idle/power thread pinned to this
+                        // non-boot CPU (no user `VmAspace` attached) with interrupts and
+                        // preemption disabled, outside of any `mp::sync_exec` task. Nothing unplugs
+                        // or starts this CPU until this returns: `suspend_all_active` holds
+                        // `HotplugLock` while it asks for this, and if it gives up waiting and
+                        // drops the lock while this CPU is still off, unplug refuses this CPU
+                        // because it is not online, and hotplug because it is still active.
+                        match unsafe { platform_suspend_off_cpu() } {
+                            Ok(()) => {
+                                COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.add(1);
+                            }
+                            Err(err) => {
+                                core::hint::cold_path();
+                                // The platform refused, and the CPU is running as before. A
+                                // refusal is likely permanent, so do not ask again: clear the
+                                // request, so that this CPU suspends normally for the rest of this
+                                // suspend operation, and tell `suspend_all_active`, which aborts.
+                                //
+                                // Logging may pend a preemption (see the warning above), but that
+                                // is fine here since we will not power off during this iteration
+                                // of the loop.
+                                let cpu_mask = cpu_num_to_mask(cpu_num);
+                                SUSPEND_OFF_REQUESTED.fetch_and(!cpu_mask, Ordering::AcqRel);
+                                SUSPEND_OFF_REFUSED.fetch_or(cpu_mask, Ordering::Release);
+                                dprintf!(
+                                    INFO,
+                                    "CPU {}: platform_suspend_off_cpu failed: {}\n",
+                                    cpu_num,
+                                    err.into_raw(),
+                                );
+                            }
                         }
                     } else if platform_supports_suspend_cpu() {
                         // `platform_suspend_cpu` may power down the CPU and its enclosing domain;
@@ -1368,9 +2166,15 @@ impl IdlePowerThread {
         debug_assert!(!preempt_is_enabled());
         debug_assert!(is_valid_cpu_num(cpu_num));
 
-        // Lock-free fast path: skip `queue_lock_` when no domain is registered or no deep idle
-        // state is selectable on this CPU under `TimerStopSupport::Unsupported`.
-        if !this_scheduler.has_selectable_deep_idle_state(TimerStopSupport::Unsupported) {
+        let broadcast = backend.wakeup_broadcast();
+        let timer_stop_support = if broadcast.is_some() {
+            TimerStopSupport::AlwaysOnWakeupTimer
+        } else {
+            TimerStopSupport::Unsupported
+        };
+        // Lock-free fast path: skip idle-state selection when no domain is registered or no deep
+        // idle state is selectable on this CPU under `timer_stop_support`.
+        if !backend.has_selectable_deep_idle_state(this_scheduler, timer_stop_support) {
             let _ = Self::enter_baseline_idle_with(cpu_num, this_scheduler, || {
                 // SAFETY: Preconditions match `backend.enter_shallow_idle`.
                 unsafe { backend.enter_shallow_idle() };
@@ -1378,22 +2182,50 @@ impl IdlePowerThread {
             return;
         }
 
-        // Lock-free read of this CPU's armed hardware timer comparator (`next_timer_deadline`),
-        // matching when the hardware timer will actually wake this CPU without taking `TimerLock`.
+        // Lock-free read of this CPU's cached waking deadline (`next_waking_timer_deadline`) and
+        // full hardware comparator deadline (`next_timer_deadline`) without taking `TimerLock`.
+        // Deep-idle residency selection, broadcast registration, and peer-deadline publication
+        // ignore deferrable timers so quiet idle does not wake for 1 Hz lockup heartbeats, while
+        // shallow-idle fallback restores deferrable timers and trains against all timers.
         // SAFETY: Running on the owning CPU with interrupts disabled.
-        let next_deadline = unsafe { backend.peek_next_deadline() };
+        let next_deadlines = unsafe { backend.peek_next_deadlines() };
+
+        // If any local timer (including a deferrable timer such as the lockup heartbeat) is
+        // already due, fall back to shallow idle without suppressing it so an overdue heartbeat
+        // cannot be starved across repeated non-preempting wakeups (for example, when GICv3
+        // services a lower-INTID SGI/SPI first and the idle loop re-masks IRQs before the timer
+        // PPI fires). Because `raw_ticks_to_next_deadline` rounds up and `current_boot_time`
+        // rounds down, `remaining_ns == 0` guarantees `all_ticks <= current_raw_ticks`, so shallow
+        // idle wakes immediately without poisoning the predictor (`planned_timer_ns == 0`). Check
+        // this before `idle_horizons_and_planned_wakeup` so `BOOT_CPU_ID` avoids an unnecessary
+        // shared broadcast-hint atomic load when the shallow horizon is already `0`.
+        if next_deadlines.all.remaining_ns == 0 {
+            core::hint::cold_path();
+            // SAFETY: Preconditions match `enter_shallow_idle_with`.
+            unsafe {
+                Self::enter_shallow_idle_with(cpu_num, this_scheduler, 0, backend);
+            }
+            return;
+        }
+
+        // `BOOT_CPU_ID` services the broadcast wakeup timer IRQ for all CPUs; clamp its horizons
+        // (and published planned wakeup deadline) by any already-armed broadcast deadline
+        // (lock-free `Relaxed` heuristic load) so peer wakeups neither break residency break-even
+        // nor pollute `BOOT_CPU_ID`'s predictor.
+        let horizons =
+            idle_horizons_and_planned_wakeup(cpu_num, timer_stop_support, next_deadlines, || {
+                broadcast.map_or(ZX_TIME_INFINITE, |b| b.armed_deadline_hint())
+            });
 
         // SAFETY: `is_valid_cpu_num(cpu_num)`, running on `cpu_num` with interrupts disabled,
-        // `this_scheduler`'s `queue_lock_` not held, and no aliasing predictor reference.
+        // and no aliasing predictor reference.
         let selected = unsafe {
             IDLE_PREDICTORS.with_current_cpu(cpu_num, |predictor| {
-                this_scheduler.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    next_deadline.remaining_ns,
+                backend.select_idle_power_state(
+                    this_scheduler,
+                    timer_stop_support,
+                    horizons.waking_horizon_ns,
                     predictor,
-                    |interface, control_argument| {
-                        backend.is_state_supported(interface, control_argument)
-                    },
                 )
             })
         };
@@ -1404,7 +2236,7 @@ impl IdlePowerThread {
                 Self::enter_shallow_idle_with(
                     cpu_num,
                     this_scheduler,
-                    next_deadline.remaining_ns,
+                    horizons.all_timers_horizon_ns,
                     backend,
                 );
             }
@@ -1425,7 +2257,7 @@ impl IdlePowerThread {
                     Self::enter_shallow_idle_with(
                         cpu_num,
                         this_scheduler,
-                        next_deadline.remaining_ns,
+                        horizons.all_timers_horizon_ns,
                         backend,
                     );
                 }
@@ -1433,31 +2265,140 @@ impl IdlePowerThread {
             }
         };
 
+        let active_broadcast = if B::prepared_local_timer_stops(&prepared) {
+            let Some(broadcast) = broadcast else {
+                core::hint::cold_path();
+                // SAFETY: Preconditions match `enter_shallow_idle_with`.
+                unsafe {
+                    Self::enter_shallow_idle_with(
+                        cpu_num,
+                        this_scheduler,
+                        horizons.all_timers_horizon_ns,
+                        backend,
+                    );
+                }
+                return;
+            };
+            if next_deadlines.waking.boot_deadline.0 == ZX_TIME_INFINITE {
+                // No waking local timer is armed on this CPU (only deferrable timers, if any), so
+                // stopping the local timer cannot miss a waking deadline; skip broadcast
+                // registration and clearance to avoid `hw_lock` acquisitions and wakeup IRQs
+                // during quiet idle.
+                None
+            } else {
+                let (registration, rearmed) = broadcast.register_deadline(
+                    cpu_num,
+                    next_deadlines.waking.boot_deadline.0,
+                    next_deadlines.waking.now_boot.0,
+                );
+                if registration == WakeupRegistration::Armed {
+                    COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.add(1);
+                }
+                if rearmed {
+                    COUNTER_WAKEUP_BROADCAST_HW_REARMS.add(1);
+                }
+                let has_pending_preempt =
+                    registration == WakeupRegistration::Armed && preempts_pending() != 0;
+                match broadcast_entry_action(registration, has_pending_preempt) {
+                    BroadcastEntryAction::EnterDeepIdle => Some(broadcast),
+                    BroadcastEntryAction::ReturnEarly { clear_deadline } => {
+                        core::hint::cold_path();
+                        if clear_deadline {
+                            broadcast.clear_deadline(cpu_num);
+                        }
+                        return;
+                    }
+                    BroadcastEntryAction::ShallowIdle => {
+                        core::hint::cold_path();
+                        // SAFETY: Preconditions match `enter_shallow_idle_with`.
+                        unsafe {
+                            Self::enter_shallow_idle_with(
+                                cpu_num,
+                                this_scheduler,
+                                horizons.all_timers_horizon_ns,
+                                backend,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        // Pause per-CPU lockup detection across the deep idle entry so peer checkers neither
+        // report false heartbeat lockups nor issue ARM64 DAP reads while this CPU may be powered
+        // down.
+        // SAFETY: Running after `LK_INIT_LEVEL_THREADING` (so `lockup_init` and `PerCpu` are
+        // initialized) on `cpu_num`'s idle/power thread (not `do_heartbeat_and_check_peer_cpus`)
+        // with interrupts and preemption continuously disabled, outside any timed critical section
+        // (`begin_ticks` stays `0`), and `_lockup_guard` drops without leaking before returning,
+        // falling back to shallow idle, or re-enabling interrupts.
+        let Some(lockup_guard) = (unsafe { backend.try_enter_idle_lockup() }) else {
+            core::hint::cold_path();
+            if let Some(broadcast) = active_broadcast {
+                broadcast.clear_deadline(cpu_num);
+            }
+            // SAFETY: Preconditions match `enter_shallow_idle_with`.
+            unsafe {
+                Self::enter_shallow_idle_with(
+                    cpu_num,
+                    this_scheduler,
+                    horizons.all_timers_horizon_ns,
+                    backend,
+                );
+            }
+            return;
+        };
+
         let idle_start_time = current_mono_time();
         let idle_result = {
+            let _lockup_guard = lockup_guard;
             let _wakeup_deadline =
-                ScopedIdleWakeupDeadline::enter(cpu_num, next_deadline.boot_deadline.0);
+                ScopedIdleWakeupDeadline::enter(cpu_num, horizons.planned_wakeup_boot);
             let idle_state = ScopedCpuIdleState::enter(cpu_num, 0);
+            let deferrable_timers = if next_deadlines.has_earlier_deferrable {
+                PlatformDeferrableTimers::Suppress
+            } else {
+                PlatformDeferrableTimers::Keep
+            };
+            let peer_remaining = move |scope_mask| {
+                let now = current_boot_time().0;
+                let peer_ns = earliest_domain_peer_remaining_ns(
+                    scope_mask,
+                    u64::from(mp::get_online_mask()),
+                    cpu_num,
+                    now,
+                    load_idle_wakeup_deadline_boot,
+                );
+                DurationMono::from_nanos(clamp_domain_peer_ns_with_broadcast(
+                    peer_ns,
+                    scope_mask,
+                    cpu_num,
+                    now,
+                    timer_stop_support,
+                    || broadcast.map_or(ZX_TIME_INFINITE, |b| b.armed_deadline_hint()),
+                ))
+            };
             // SAFETY: Running after `LK_INIT_LEVEL_THREADING` on `cpu_num` with interrupts and
             // preemption disabled, no locks held (`TimerLock`, `DLog`/`DputcSpinLock`, or
-            // scheduler/`WaitQueue` chain locks), and `idle_state` entered for `cpu_num` (and on
+            // scheduler/`WaitQueue` chain locks), `idle_state` entered for `cpu_num`,
+            // `_lockup_guard` pausing per-CPU lockup detection for the entire call (and on
             // `cpu_num`'s kernel-only idle/power thread when `backend` is
-            // `PlatformCpuIdleBackend`). `TimerStopSupport::Unsupported` excludes states flagged
-            // `IdleStateFlags::LOCAL_TIMER_STOPS`, so the local architectural timer remains active
-            // as a wakeup source, provided the registered platform energy model flags every state
-            // that stops it.
-            unsafe {
-                backend.enter(prepared, &idle_state, move |scope_mask| {
-                    DurationMono::from_nanos(earliest_domain_peer_remaining_ns(
-                        scope_mask,
-                        u64::from(mp::get_online_mask()),
-                        cpu_num,
-                        current_boot_time().0,
-                        load_idle_wakeup_deadline_boot,
-                    ))
-                })
-            }
+            // `PlatformCpuIdleBackend`), and `peer_remaining` performing only lock-free atomic
+            // reads without mutating `TimerQueue` while `deferrable_timers` is `Suppress`.
+            // Provided the registered platform energy model flags every timer-stopping state with
+            // `IdleStateFlags::LOCAL_TIMER_STOPS`, either the local architectural timer remains
+            // active (with earlier deferrable timers suppressed and restored by `backend.enter`),
+            // no waking local timer is armed, or the wakeup broadcast backend was armed above (and
+            // `platform_prepare_psci_idle` promotes `StateType`-compatible OSI candidates under an
+            // active wakeup timer).
+            unsafe { backend.enter(prepared, &idle_state, deferrable_timers, peer_remaining) }
         };
+        if let Some(broadcast) = active_broadcast {
+            broadcast.clear_deadline(cpu_num);
+        }
 
         if idle_result.is_err() {
             if preempts_pending() != 0 {
@@ -1485,13 +2426,13 @@ impl IdlePowerThread {
         let actual_sleep_ns = (current_mono_time() - idle_start_time).0;
         let attempt_outcome = attempt_outcome_from_cpu_idle_result(&idle_result);
 
-        // Lockup heartbeat timers stay armed across runtime deep idle (see
-        // https://fxbug.dev/594475776), so the deep-idle and all-timers horizons are identical.
+        // Deep idle suppresses deferrable timers (`waking_horizon_ns`), whereas a shallow fallback
+        // restores the full comparator first (`all_timers_horizon_ns`).
         let resolution = resolve_idle_wakeup(
             attempt_outcome,
             &selected.states,
-            next_deadline.remaining_ns,
-            next_deadline.remaining_ns,
+            horizons.waking_horizon_ns,
+            horizons.all_timers_horizon_ns,
         );
         if resolution.count_cpu_entry {
             COUNTER_CPU_IDLE_CPU_ENTRIES.add(1);
@@ -1769,16 +2710,20 @@ impl IdlePowerThread {
     /// resume time.
     ///
     /// Similar to [`Self::transition_all_active_to_suspend`], except that rather than
-    /// transitioning the active non-boot CPUs to `Suspend`, transitions them to `Offline`
-    /// (powering them off). Once the platform has confirmed that every one of them has powered
-    /// off, the boot CPU is transitioned to `Suspend` and its idle/power thread suspends the
-    /// system with `platform_suspend_system`. If power off cannot be confirmed for every CPU, the
-    /// suspend operation is aborted. Upon resume, the non-boot CPUs which were taken offline are
-    /// brought back online. (If bringing a CPU back online fails, a `kernel_oops!` is logged and
-    /// that CPU remains `Offline` until explicitly transitioned to `Active`. Its timers are
-    /// migrated to the boot CPU, but its queued DPCs and pinned threads remain with it until it is
-    /// brought back online.) CPUs that are `Offline` before suspend will remain `Offline` after
-    /// resume until explicitly transitioned to `Active`.
+    /// transitioning the active non-boot CPUs to `Suspend`, powers them off: either by
+    /// transitioning them to `Offline`, or (when `kernel.power.deep-suspend-keep-cpu-state` is
+    /// enabled and the platform supports `platform_suspend_off_cpu`) by powering them off in place
+    /// with their state kept via [`Self::power_off_cpus_in_place`]. Once the platform has
+    /// confirmed that every one of them has powered off, the boot CPU is transitioned to `Suspend`
+    /// and its idle/power thread suspends the system with `platform_suspend_system`. If power off
+    /// cannot be confirmed for every CPU, the suspend operation is aborted. Upon resume, the
+    /// non-boot CPUs which were powered off are brought back online or resumed in place. (If
+    /// bringing an offline CPU back online fails, a `kernel_oops!` is logged and that CPU remains
+    /// `Offline` until explicitly transitioned to `Active`; its timers are migrated to the boot
+    /// CPU, while its queued DPCs and pinned threads remain with it until it is brought back
+    /// online. If resuming a CPU powered off in place fails, a `kernel_oops!` is logged and it
+    /// remains powered off while still active in the scheduler.) CPUs that are `Offline` before
+    /// suspend will remain `Offline` after resume until explicitly transitioned to `Active`.
     ///
     /// If the platform does not support system suspend, or cannot report CPU power state (see
     /// `platform_get_cpu_state`), this behaves like [`Self::transition_all_active_to_suspend`].
@@ -1807,12 +2752,345 @@ impl IdlePowerThread {
             Self::suspend_all_active(
                 resume_at,
                 if supports_system && can_confirm_power_off {
-                    SuspendMode::System(hotplug_guard.token())
+                    Self::system_suspend_mode(hotplug_guard.token())
                 } else {
                     SuspendMode::Cpu
                 },
             )
         }
+    }
+
+    /// Returns the mode in which to suspend the whole system: [`SuspendMode::SystemKeepCpuState`]
+    /// if the `kernel.power.deep-suspend-keep-cpu-state` boot option asks for it and the platform
+    /// can power a CPU off with its state kept, otherwise [`SuspendMode::System`].
+    fn system_suspend_mode<'a>(
+        hotplug_token: &'a LockToken<'a, mp::HotplugLock>,
+    ) -> SuspendMode<'a> {
+        if BootOptions::get().power_deep_suspend_keep_cpu_state
+            && platform_supports_suspend_off_cpu()
+        {
+            SuspendMode::SystemKeepCpuState(hotplug_token)
+        } else {
+            SuspendMode::System(hotplug_token)
+        }
+    }
+
+    /// Powers the non-boot CPUs in `cpus` off with their state kept, for
+    /// [`SuspendMode::SystemKeepCpuState`], and waits until `timeout_at` for the platform to
+    /// report each of them as off.
+    ///
+    /// Returns the CPUs that were moved towards `Suspend`, all of which the caller must pass to
+    /// [`Self::resume_cpus_in_place`] whatever the result, and `Ok(())` if every CPU in `cpus` was
+    /// confirmed off. The error is `Status::CANCELED` if a wake event was triggered before every
+    /// CPU had been asked to power off (in which case the rest are not asked) and none of the
+    /// already-asked CPUs failed to power off; any refusal, confirmation error, or timeout takes
+    /// precedence over `Status::CANCELED` so that the caller still counts it as an abort.
+    ///
+    /// Whatever the result, each returned CPU has been reported off or was refused by the time
+    /// this returns, so that none is powered on again while another may still be powering off.
+    /// Only if that wait times out, or the platform cannot report a CPU's power state, may some of
+    /// them still be on their way off.
+    ///
+    /// # Safety
+    ///
+    /// `cpus` must be a subset of `peek_active_mask()` without the boot CPU, `TransitionLock` and
+    /// [`mp::HotplugLock`] must be held, the caller must run on the boot CPU in a normal thread
+    /// context where blocking is permitted, and no spinlocks or active `ChainLockTransaction` may
+    /// be held.
+    unsafe fn power_off_cpus_in_place(
+        cpus: cpu_mask_t,
+        timeout_at: zx_instant_mono_t,
+    ) -> (cpu_mask_t, Result<(), Status>) {
+        // `Release` pairs with the `Acquire` load in `run`. The transitions below order these
+        // stores before each CPU's first look at its bit.
+        SUSPEND_OFF_REFUSED.store(0, Ordering::Release);
+        SUSPEND_OFF_REQUESTED.store(cpus, Ordering::Release);
+
+        // Ask every CPU first, and then wait for all of them, so that they power off in parallel.
+        let mut suspended: cpu_mask_t = 0;
+        let mut canceled = false;
+        let mut result: Result<(), Status> = Ok(());
+        let mut remaining = cpus;
+        while remaining != 0 {
+            // Stop asking if a wake event has already been triggered, as `suspend_all_active` does
+            // when it suspends the non-boot CPUs or takes them offline. The suspend is going to be
+            // aborted, and the CPUs asked so far resumed, so asking the rest only delays that.
+            if !Self::system_suspended() {
+                core::hint::cold_path();
+                dprintf!(INFO, "Wake event triggered while suspending non-boot CPUs.\n");
+                canceled = true;
+                break;
+            }
+
+            let cpu_id = highest_cpu_set(remaining);
+            remaining &= !cpu_num_to_mask(cpu_id);
+            // SAFETY: The caller guarantees `cpus` is a subset of `peek_active_mask()`, whose set
+            // bits only ever name CPUs `< PerCpu::processor_count()`.
+            let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+            // SAFETY: `idle_power_thread` is an initialized `'static` per-CPU `IdlePowerThread`,
+            // and the caller guarantees normal thread context with blocking permitted and no
+            // spinlocks or active `ChainLockTransaction` held.
+            let transition = unsafe {
+                idle_power_thread.transition_from_to(State::Active, State::Suspend, timeout_at)
+            };
+            if let Err(err) = transition.status {
+                core::hint::cold_path();
+                // If the request timed out it is still pending, and the CPU may yet act on it, so
+                // it has to be resumed too.
+                // `Acquire` synchronizes with state updates on `cpu_id`.
+                let state = idle_power_thread.state.load(Ordering::Acquire);
+                if state.current == State::Suspend || state.target == State::Suspend {
+                    suspended |= cpu_num_to_mask(cpu_id);
+                }
+                kernel_oops!(
+                    "Failed to transition CPU {} to suspend: {}\n",
+                    cpu_id,
+                    err.into_raw()
+                );
+                result = Err(err);
+                break;
+            }
+            suspended |= cpu_num_to_mask(cpu_id);
+        }
+
+        // Wait for every CPU that was asked to be reported off, even if the suspend is going to be
+        // aborted. It is critical that each CPU has finished powering off (i.e. completed PSCI
+        // CPU_OFF) before the boot CPU calls `platform_suspend_system`, so require confirmation
+        // from the platform for every one of them. And no CPU may be powered on again while another
+        // may still be powering off. On Iris, powering CPUs on while another CPU of their power
+        // domain was still powering off has left every CPU of that domain reported on its way on
+        // (PSCI ON_PENDING) a minute later, with none of them running any code, although every
+        // CPU_ON returned success.
+        //
+        // `SUSPEND_OFF_REQUESTED` stays set until `resume_cpus_in_place` clears it, so each CPU
+        // that acted on its request either powers off or is refused, and the wait ends.
+        let timeout_at = InstantMono(timeout_at);
+        let start = current_mono_time();
+        let mut log_at = start + DurationMono(CPU_POWER_OFF_WAIT_LOG_INTERVAL);
+        let mut waiting = suspended;
+        loop {
+            // A refused CPU stays on, so stop waiting for it. The suspend is aborted.
+            let refused = SUSPEND_OFF_REFUSED.load(Ordering::Acquire) & waiting;
+            if refused != 0 {
+                core::hint::cold_path();
+                dprintf!(INFO, "CPUs {:#x} were not allowed to power off\n", refused);
+                waiting &= !refused;
+                result = result.and(Err(Status::ACCESS_DENIED));
+            }
+
+            let mut remaining = waiting;
+            while remaining != 0 {
+                let cpu_id = highest_cpu_set(remaining);
+                remaining &= !cpu_num_to_mask(cpu_id);
+                match platform_get_cpu_state(cpu_id) {
+                    Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped) => {
+                        waiting &= !cpu_num_to_mask(cpu_id);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        core::hint::cold_path();
+                        // Nothing can confirm this CPU off, so stop waiting for it.
+                        kernel_oops!(
+                            "Failed to get the power state of CPU {}: {}\n",
+                            cpu_id,
+                            err.into_raw(),
+                        );
+                        waiting &= !cpu_num_to_mask(cpu_id);
+                        result = result.and(Err(err));
+                    }
+                }
+            }
+            if waiting == 0 {
+                return (
+                    suspended,
+                    result.and(if canceled { Err(Status::CANCELED) } else { Ok(()) }),
+                );
+            }
+
+            let now = current_mono_time();
+            if now >= timeout_at {
+                core::hint::cold_path();
+                kernel_oops!("Timed out waiting for CPUs {:#x} to power off\n", waiting);
+                return (suspended, result.and(Err(Status::TIMED_OUT)));
+            }
+            if now >= log_at {
+                core::hint::cold_path();
+                dprintf!(
+                    INFO,
+                    "Still waiting for CPUs {:#x} to power off after {} ms\n",
+                    waiting,
+                    (now - start).0 / zx_msec(1),
+                );
+                log_at = now + DurationMono(CPU_POWER_OFF_WAIT_LOG_INTERVAL);
+            }
+            let _ = sleep((now + DurationMono(CPU_STATE_POLL_INTERVAL)).min(timeout_at));
+        }
+    }
+
+    /// Brings back the CPUs that [`Self::power_off_cpus_in_place`] returned, whatever state each
+    /// one reached: off, still on its way off, or running because the platform refused. Waits
+    /// until `timeout_at` for all of them to be `Active`.
+    ///
+    /// Every CPU is first asked to become `Active`, then every CPU that is off is powered on, and
+    /// only then are they waited for, so that they come up in parallel. Asking first also means
+    /// that a CPU makes the transition as soon as it is back, instead of suspending again until an
+    /// IPI arrives.
+    ///
+    /// A CPU that has not yet acted on its request to suspend (because that request timed out) is
+    /// only asked once it has. Withdrawing the request instead would race with the CPU making the
+    /// transition, and `run` only expects the boot CPU's transition to change under it.
+    ///
+    /// Returns the CPUs that are not back: those that the platform failed to power on, and those
+    /// that were not `Active` by `timeout_at`. Returns zero if every CPU came back.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::power_off_cpus_in_place`], with `cpus` being the CPUs it returned.
+    unsafe fn resume_cpus_in_place(cpus: cpu_mask_t, timeout_at: zx_instant_mono_t) -> cpu_mask_t {
+        // Nothing may power off from here on. A CPU that wakes up, or that has not yet acted on
+        // the request, must suspend normally instead.
+        SUSPEND_OFF_REQUESTED.store(0, Ordering::Release);
+
+        let timeout_at = InstantMono(timeout_at);
+        let mut to_ask = cpus;
+        let mut pending: cpu_mask_t = 0;
+        let mut powered_on: cpu_mask_t = 0;
+        let mut failed: cpu_mask_t = 0;
+        loop {
+            // Ask each CPU to become `Active`.
+            let mut remaining = to_ask;
+            while remaining != 0 {
+                let cpu_id = highest_cpu_set(remaining);
+                let cpu_mask = cpu_num_to_mask(cpu_id);
+                remaining &= !cpu_mask;
+                // SAFETY: The caller guarantees `cpus` is a subset of `peek_active_mask()`, whose
+                // set bits only ever name CPUs `< PerCpu::processor_count()`.
+                let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+                let mut expected = StateMachine::SUSPEND;
+                if idle_power_thread
+                    .compare_exchange_state(&mut expected, StateMachine::SUSPEND_TO_ACTIVE)
+                {
+                    pending |= cpu_mask;
+                } else if expected == StateMachine::ACTIVE_TO_SUSPEND {
+                    // The CPU has not yet acted on the request to suspend. Ask it on a later pass.
+                    continue;
+                } else if expected == StateMachine::SUSPEND_TO_ACTIVE {
+                    // A previous suspend failed to resume this CPU and left it powered off in
+                    // `SUSPEND_TO_ACTIVE`. Retry resuming it here, and keep it in `not_back` if it
+                    // still does not come back.
+                    pending |= cpu_mask;
+                } else {
+                    if expected != StateMachine::ACTIVE {
+                        failed |= cpu_mask;
+                    }
+                    kernel_oops!(
+                        "CPU {} is in an unexpected state: current={:s} target={:s}\n",
+                        cpu_id,
+                        expected.current.as_str(),
+                        expected.target.as_str(),
+                    );
+                }
+                to_ask &= !cpu_mask;
+            }
+
+            // Power on the CPUs that are off and wait for all of them. A CPU that is not off is
+            // either running, in which case a reschedule IPI wakes it from its suspend, or still
+            // on its way off. Such a CPU stops being online before it powers off, and
+            // `mp::reschedule` skips CPUs that are not online, so it usually gets no IPI (one sent
+            // just before stays pending). Either way, a later pass sees it off and powers it on.
+            let mut remaining = pending;
+            while remaining != 0 {
+                let cpu_id = highest_cpu_set(remaining);
+                let cpu_mask = cpu_num_to_mask(cpu_id);
+                remaining &= !cpu_mask;
+                // SAFETY: As above.
+                let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+                // `Acquire` synchronizes with `cpu_id` completing its transition to `ACTIVE`.
+                if idle_power_thread.state.load(Ordering::Acquire) == StateMachine::ACTIVE {
+                    pending &= !cpu_mask;
+                    continue;
+                }
+                if (powered_on & cpu_mask) != 0 {
+                    continue;
+                }
+                // SAFETY: `TransitionLock` serializes every caller that resumes a CPU this way,
+                // and `HotplugLock` keeps `cpu_id` from being unplugged or started meanwhile.
+                match unsafe { platform_resume_off_cpu(cpu_id) } {
+                    Ok(()) => powered_on |= cpu_mask,
+                    Err(Status::BAD_STATE) => {
+                        // Not off, at least not yet.
+                        let _interrupt_disable = InterruptDisableGuard::new();
+                        mp::reschedule(cpu_mask, 0);
+                    }
+                    Err(err) => {
+                        // This includes `Status::INVALID_ARGS`, which cannot happen here: `cpu_id`
+                        // is an active non-boot CPU.
+                        core::hint::cold_path();
+                        // Nothing more is tried for this CPU, so stop waiting for it.
+                        failed |= cpu_mask;
+                        pending &= !cpu_mask;
+                        kernel_oops!("Failed to resume CPU {}: {}\n", cpu_id, err.into_raw());
+                    }
+                }
+            }
+            if (to_ask | pending) == 0 {
+                break;
+            }
+
+            let now = current_mono_time();
+            if now >= timeout_at {
+                core::hint::cold_path();
+                // TODO(https://fxbug.dev/593578190): Decide what to do about a CPU that does not
+                // come back. For now it is left as it is, powered off but active in the scheduler:
+                // placement avoids it, and the threads and timers it owns wait until something
+                // powers it on. The alternatives are to retry, to deactivate it and migrate its
+                // work the way an unplug does, or to panic. A CPU that never acted on the request
+                // to suspend keeps that request, and stays in `Suspend` once it does.
+                kernel_oops!(
+                    "Timed out waiting for CPUs {:#x} to resume (never suspended {:#x}, powered \
+                     on {:#x}, failed {:#x})\n",
+                    to_ask | pending,
+                    to_ask,
+                    powered_on,
+                    failed,
+                );
+                // Say what the platform reports for each CPU that is not back, which tells a CPU
+                // that never started from one that started and stopped on its way back, or one
+                // that is off again.
+                let mut not_back = to_ask | pending | failed;
+                while not_back != 0 {
+                    let cpu_id = highest_cpu_set(not_back);
+                    not_back &= !cpu_num_to_mask(cpu_id);
+                    // SAFETY: As above.
+                    let idle_power_thread = &unsafe { PerCpu::get(cpu_id) }.idle_power_thread;
+                    // `Acquire` synchronizes with state updates on `cpu_id`.
+                    let state = idle_power_thread.state.load(Ordering::Acquire);
+                    match platform_get_cpu_state(cpu_id) {
+                        Ok(power_state) => dprintf!(
+                            INFO,
+                            "CPU {}: current={} target={}, platform reports {:?}\n",
+                            cpu_id,
+                            state.current.as_str(),
+                            state.target.as_str(),
+                            power_state,
+                        ),
+                        Err(err) => dprintf!(
+                            INFO,
+                            "CPU {}: current={} target={}, platform_get_cpu_state failed: {}\n",
+                            cpu_id,
+                            state.current.as_str(),
+                            state.target.as_str(),
+                            err.into_raw(),
+                        ),
+                    }
+                }
+                break;
+            }
+            let _ = sleep((now + DurationMono(CPU_STATE_POLL_INTERVAL)).min(timeout_at));
+        }
+
+        SUSPEND_OFF_REFUSED.store(0, Ordering::Release);
+        to_ask | pending | failed
     }
 
     /// Implements [`Self::transition_all_active_to_suspend`] and [`Self::suspend_system`].
@@ -1823,8 +3101,8 @@ impl IdlePowerThread {
     ///   `RESUME_TIMER_WAKE_EVENT` initialized).
     /// - Must be called from a normal thread context where blocking and CPU affinity changes are
     ///   permitted, with no spinlocks, `TransitionLock`, or active `ChainLockTransaction` held
-    ///   (when `mode` is [`SuspendMode::System`], [`mp::HotplugLock`] is held as proven by its
-    ///   token).
+    ///   (when `mode` is [`SuspendMode::System`] or [`SuspendMode::SystemKeepCpuState`],
+    ///   [`mp::HotplugLock`] is held as proven by its token).
     unsafe fn suspend_all_active(
         resume_at: zx_instant_boot_t,
         mode: SuspendMode<'_>,
@@ -1943,11 +3221,18 @@ impl IdlePowerThread {
         dprintf!(INFO, "Active non-boot CPUs before suspend: {:#x}\n", cpus_active_before_suspend);
 
         // Suspend all of the active CPUs besides the boot CPU. For a system suspend, take them
-        // offline instead, since `platform_suspend_system` requires that they be powered off.
+        // offline instead, since `platform_suspend_system` requires that they be powered off, or
+        // power them off in place.
         dprintf!(
             INFO,
             "{} non-boot CPUs...\n",
-            if mode.is_system() { "Taking offline" } else { "Suspending" },
+            if mode.keeps_cpu_state() {
+                "Powering off"
+            } else if mode.is_system() {
+                "Taking offline"
+            } else {
+                "Suspending"
+            },
         );
 
         // TODO(https://fxbug.dev/592002834): If the boot CPU's transition to `Suspend` times out,
@@ -1958,7 +3243,30 @@ impl IdlePowerThread {
         let suspend_timeout_at = Deadline::after_mono(DurationMono(zx_min(1)), TimerSlack::none());
         let mut cpus_to_suspend = cpus_active_before_suspend;
         let mut cpus_to_resume: cpu_mask_t = 0;
-        while cpus_to_suspend != 0 {
+        if mode.keeps_cpu_state() {
+            // SAFETY: `cpus_active_before_suspend` is a subset of `peek_active_mask()` without the
+            // boot CPU, `TransitionLock` is held (`guard`), `mode` proves `HotplugLock` is held,
+            // this thread was moved to the boot CPU above, and the caller guarantees normal thread
+            // context with blocking permitted and no spinlocks or active `ChainLockTransaction`
+            // held.
+            let (suspended, result) = unsafe {
+                Self::power_off_cpus_in_place(
+                    cpus_active_before_suspend,
+                    suspend_timeout_at.when().0,
+                )
+            };
+            cpus_to_resume = suspended;
+            // Leave `cpus_to_suspend` non-zero on failure, which aborts the suspend below.
+            match result {
+                Ok(()) => cpus_to_suspend = 0,
+                // A wake event was triggered, which is not a failure to power off.
+                Err(Status::CANCELED) => {}
+                Err(_) => {
+                    COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.add(1);
+                }
+            }
+        }
+        while !mode.keeps_cpu_state() && cpus_to_suspend != 0 {
             // Stop suspending non-boot CPUs if a wake event has already been triggered. The wake
             // event is moving the boot CPU towards the `Wakeup` state, so attempting to suspend it
             // below would fail anyway.
@@ -2028,19 +3336,34 @@ impl IdlePowerThread {
             cpus_to_resume |= cpu_num_to_mask(cpu_id);
         }
 
+        // While the non-boot CPUs are powered off with their state kept, they are still active in
+        // the scheduler and still own threads, some of which may hold locks. A thread woken in
+        // that time can also still end up on one of them (see `CpuIdleState::DeepSuspend`). So
+        // from here until those CPUs have been resumed, this thread must not block on anything
+        // that a thread on another CPU could hold, such as a mutex. Waiting for this CPU's own
+        // idle/power thread and sleeping are fine.
         if cpus_to_suspend != 0 {
             dprintf!(INFO, "Aborting suspend and resuming non-boot CPUs...\n");
 
             // The boot CPU suspend path below, which dumps the wake events, is skipped, so dump
             // them here to help triage the aborted suspend (e.g. when a wake event triggered while
-            // suspending the non-boot CPUs).
-            dprintf!(INFO, "Wake events triggered during suspend:\n");
-            WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            // suspending the non-boot CPUs). Dumping them takes a mutex, so with the non-boot CPUs
+            // powered off in place, that has to wait until they have been resumed (see below).
+            if !mode.keeps_cpu_state() {
+                dprintf!(INFO, "Wake events triggered during suspend:\n");
+                WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            }
         } else {
             dprintf!(
                 INFO,
                 "Done {} non-boot CPUs.\n",
-                if mode.is_system() { "taking offline" } else { "suspending" },
+                if mode.keeps_cpu_state() {
+                    "powering off"
+                } else if mode.is_system() {
+                    "taking offline"
+                } else {
+                    "suspending"
+                },
             );
 
             // Set the resume timer before suspending the boot CPU.
@@ -2122,8 +3445,12 @@ impl IdlePowerThread {
                 }
             }
 
-            dprintf!(INFO, "Wake events triggered after/during suspend:\n");
-            WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            // Dumping the wake events takes a mutex. With the non-boot CPUs powered off in place,
+            // that has to wait until they have been resumed (see below).
+            if !mode.keeps_cpu_state() {
+                dprintf!(INFO, "Wake events triggered after/during suspend:\n");
+                WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            }
         }
 
         // Clear the global suspended flag, unless a wake event already claimed it, and return the
@@ -2200,7 +3527,32 @@ impl IdlePowerThread {
         dprintf!(INFO, "Resuming non-boot CPUs...\n");
 
         let resume_timeout_at = Deadline::after_mono(DurationMono(zx_min(1)), TimerSlack::none());
-        if let SuspendMode::System(hotplug_token) = mode {
+        if mode.keeps_cpu_state() {
+            // SAFETY: As for `power_off_cpus_in_place` above, which returned `cpus_to_resume`.
+            let not_back =
+                unsafe { Self::resume_cpus_in_place(cpus_to_resume, resume_timeout_at.when().0) };
+
+            if not_back == 0 {
+                // Now that the non-boot CPUs are back, dump the wake events (see above).
+                dprintf!(
+                    INFO,
+                    "Wake events triggered {}:\n",
+                    if cpus_to_suspend != 0 { "during suspend" } else { "after/during suspend" },
+                );
+                WakeEvent::dump(&mut debug::dprintf::KernelConsoleWriter, suspend_start_time);
+            } else {
+                core::hint::cold_path();
+                // `WakeEvent::dump` takes `GlobalListLock`, which a thread on a CPU that is not
+                // back could hold, and this thread would then block holding `TransitionLock` and
+                // `HotplugLock` (see above).
+                dprintf!(
+                    INFO,
+                    "Not dumping the wake events: CPUs {:#x} are not back, and a thread on one of \
+                     them could hold the lock that the dump takes.\n",
+                    not_back,
+                );
+            }
+        } else if let SuspendMode::System(hotplug_token) = mode {
             // The CPUs were taken offline via their idle/power threads rather than unplugged (see
             // `suspend_system`), so their `TimerQueue`s, `DpcRunner`s, and pinned threads stayed
             // with them. If a CPU cannot be brought back online, migrate its timers to this CPU
@@ -2485,8 +3837,8 @@ impl IdlePowerThread {
 }
 
 /// Initializes the global resume timer wake event at `LK_INIT_LEVEL_EARLIEST`, the
-/// `SuspendWakeupTimer` instance at `LK_INIT_LEVEL_PLATFORM`, and governed CPU idle enablement at
-/// `LK_INIT_LEVEL_SMP_READY`.
+/// `SuspendWakeupTimer` instance and idle wakeup broadcast timer at `LK_INIT_LEVEL_PLATFORM`, and
+/// governed CPU idle enablement at `LK_INIT_LEVEL_SMP_READY`.
 fn init_hook(level: init::LkInitLevel) {
     if level == init::LK_INIT_LEVEL_EARLIEST {
         // Construct the global wake event list lock, which registering the resume timer wake event
@@ -2529,6 +3881,30 @@ fn init_hook(level: init::LkInitLevel) {
                 SuspendWakeupTimerCallback::new(IdlePowerThread::resume_from_timer_irq),
             ))
         };
+        if BootOptions::get().power_cpu_idle && platform_supports_cpu_idle() {
+            // Initialize the idle wakeup broadcast multiplexer after `platform_driver_handoff_late`
+            // (e.g. `sst_timer_init`) has completed, BEFORE unmasking the wakeup timer IRQ.
+            // SAFETY: Called once at `LK_INIT_LEVEL_PLATFORM` before any caller can observe
+            // `HAS_IDLE_WAKEUP_TIMER == true`.
+            let Ok(()) = unsafe {
+                Pin::static_ref(IDLE_WAKEUP_BROADCAST.get())
+                    .init_pin(IdleWakeupBroadcast::pin_init(PlatformWakeupTimer))
+            };
+            match platform_init_idle_wakeup_timer(idle_wakeup_timer_irq_handler) {
+                Ok(()) => {
+                    HAS_IDLE_WAKEUP_TIMER.store(true, Ordering::Release);
+                    dprintf!(INFO, "IdlePowerThread: always-on idle wakeup timer enabled\n");
+                }
+                Err(Status::NOT_SUPPORTED) => {}
+                Err(err) => {
+                    dprintf!(
+                        CRITICAL,
+                        "IdlePowerThread: failed to initialize idle wakeup timer: {}\n",
+                        err.into_raw()
+                    );
+                }
+            }
+        }
     } else if level == init::LK_INIT_LEVEL_SMP_READY {
         // Defer governed CPU idle until after `LK_INIT_LEVEL_SMP_WAIT`
         // (`mp_all_cpu_startup_sync`), preserving `mp.rs`'s invariant that no CPU enters deep idle
@@ -2642,19 +4018,29 @@ crate::console::static_command!(
 #[unittest::suite(name = "idle_power_thread_rust")]
 mod tests {
     use crate::arch_rs::set_blocking_disallowed;
+    use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
+    use crate::kernel::scheduler::CpuIdlePowerCache;
+    use crate::kernel::scheduler_state::ThreadStateKind;
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
+    use crate::kernel::timer::NextTimerDeadline;
+    use crate::kernel::types::lowest_cpu_set;
+    use crate::platform_rs::power::platform_suspend_off_cpu_refuse_for_testing;
     use crate::power_management::{
-        ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerStateConfig, IdleStateFlags,
-        MAX_IDLE_SELECTION_CANDIDATES, PowerDomain, PowerDomainConfig, PowerDomainSet,
+        ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
+        IdlePowerStateConfig, IdleStateFlags, MAX_IDLE_SELECTION_CANDIDATES, PowerDomain,
+        PowerDomainConfig,
     };
     use core::ffi::CStr;
-    use phys_handoff::{Handoff, Optional};
-    #[cfg(target_arch = "aarch64")]
-    use unittest::expect_ne;
+    use core::sync::atomic::AtomicU32;
+    use phys_handoff::Handoff;
+    use pin_init::stack_pin_init;
+    use stdbind::Optional;
     use unittest::{
         assert_eq, assert_true, expect_eq, expect_false, expect_ge, expect_le, expect_ok,
         expect_true, unwrap_ok, unwrap_some,
     };
+    #[cfg(target_arch = "aarch64")]
+    use unittest::{expect_ne, subtest};
 
     /// Whether physboot identified the board as Iris via `ZBI_TYPE_PLATFORM_ID`.
     ///
@@ -2761,16 +4147,806 @@ mod tests {
         expect_le!(suspend_start, current_boot_time().0);
     }
 
-    /// Verifies that `SuspendMode::System` restores all active CPUs after system suspend/resume.
+    /// What the worker thread of `suspend_all_active_keep_cpu_state_restores_cpus` reports. It is a
+    /// `static` so that the worker can still write it if the test stops waiting for the worker.
+    struct PinnedWorker {
+        /// The worker's CPU's slot of `COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED` before the
+        /// worker's sleep.
+        resumes_before: AtomicI64,
+        /// The same slot after the worker's sleep.
+        resumes_after: AtomicI64,
+        /// The CPU that the worker woke up on.
+        ran_on: AtomicU32,
+    }
+
+    static PINNED_WORKER: PinnedWorker = PinnedWorker {
+        resumes_before: AtomicI64::new(0),
+        resumes_after: AtomicI64::new(0),
+        ran_on: AtomicU32::new(INVALID_CPU),
+    };
+
+    /// Sleeps, which arms a timer on the CPU this thread is pinned to, then reports the CPU it
+    /// woke up on, and how many times that CPU powered off with its state kept and resumed before
+    /// and after the sleep.
+    extern "C" fn pinned_worker_entry(_arg: *mut c_void) -> c_int {
+        // This thread is pinned, so these are the counts of the CPU it is pinned to.
+        let resumes = || COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.value_curr_cpu();
+        PINNED_WORKER.resumes_before.store(resumes(), Ordering::Relaxed);
+        let _ = sleep_relative(DurationMono(zx_msec(500)));
+        PINNED_WORKER.resumes_after.store(resumes(), Ordering::Relaxed);
+        // `Release` publishes the counts to the `Acquire` load of `ran_on`.
+        PINNED_WORKER.ran_on.store(curr_cpu_num(), Ordering::Release);
+        0
+    }
+
+    /// Returns whether `thread` is sleeping.
+    ///
+    /// # Safety
+    ///
+    /// `thread` must point to a live `Thread` that is not joined or destroyed while this runs, and
+    /// the caller must not hold any locks or an active `ChainLockTransaction`.
+    unsafe fn is_sleeping(thread: ThreadPtr) -> bool {
+        // SAFETY: The caller guarantees that `thread` stays live while this runs, and
+        // `thread_ref` does not outlive this function.
+        let thread_ref = unsafe { thread.as_ref() };
+        single_chain_lock_guard_owned!(
+            guard,
+            thread_ref,
+            IRQ_SAVE_OPTION,
+            clt_tag!("idle_power_thread_test_is_sleeping")
+        );
+        guard.proof().state() == ThreadStateKind::Sleeping
+    }
+
+    /// Returns true if the platform can power a CPU off with its state kept, which
+    /// [`SuspendMode::SystemKeepCpuState`] needs. That also means it can report CPU power state.
+    fn keep_cpu_state_supported() -> bool {
+        if !platform_supports_suspend_off_cpu() {
+            kprintln!("platform_suspend_off_cpu is not supported, skipping test");
+            return false;
+        }
+        true
+    }
+
+    /// Returns true if every CPU in `cpus` is online, active in the scheduler, ready, and has an
+    /// idle/power thread in the `Active` state.
+    fn all_running(cpus: cpu_mask_t) -> bool {
+        let mut remaining = cpus;
+        while remaining != 0 {
+            let cpu = highest_cpu_set(remaining);
+            remaining &= !cpu_num_to_mask(cpu);
+            // SAFETY: `cpu` comes from the active mask, so it is `< PerCpu::processor_count()`.
+            let idle_power_thread = &unsafe { PerCpu::get(cpu) }.idle_power_thread;
+            if !mp::is_cpu_online(cpu)
+                || !mp::is_cpu_ready(cpu)
+                || (peek_active_mask() & cpu_num_to_mask(cpu)) == 0
+                || idle_power_thread.state.load(Ordering::Acquire) != StateMachine::ACTIVE
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks on each CPU in `cpus` the state that the kernel sets up at boot and that a CPU loses
+    /// when it powers down, so that the resume path has to restore it:
+    /// - PSTATE.PAN is set (when FEAT_PAN is implemented). It is not saved and restored
+    ///   per-thread, so if a CPU had resumed with PAN clear, the threads it switches to would
+    ///   observe it clear as well.
+    /// - The OS lock is clear. A cold reset sets it, and while set it disables breakpoint,
+    ///   watchpoint and software step exceptions.
+    /// - The PMU is set up as at boot (when FEAT_PMUv3 is implemented), so that the cycle counter
+    ///   counts and EL0 may read it.
+    ///
+    /// Returns false, after printing what is wrong on which CPU, if any of that is not restored.
+    #[cfg(target_arch = "aarch64")]
+    fn cpu_state_restored(cpus: cpu_mask_t) -> bool {
+        (subtest!(|| {
+            // SAFETY: Called from normal thread context with no spinlocks held.
+            let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+            let _restore = zr::defer(move || {
+                // SAFETY: Restores the original CPU affinity on unwind.
+                let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+            });
+            for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
+                if (cpus & cpu_num_to_mask(cpu)) == 0 {
+                    continue;
+                }
+                // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
+                let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
+                if crate::arch_rs::arm64::arm64_mmu_features_pan() {
+                    // SAFETY: `arm64_mmu_features_pan()` confirmed `FEAT_PAN` is supported on
+                    // every online CPU, and kernel code executes at EL1 or higher
+                    // (`CurrentEL.EL >= 1`).
+                    let pan = unsafe { crate::arch_rs::arm64::arm64_read_pan() };
+                    if pan == 0 {
+                        kprintln!("PSTATE.PAN is clear on CPU {}", cpu);
+                    }
+                    expect_ne!(0u64, pan);
+                }
+                let os_lock = libarch::arm64::OSLSR_EL1.read().oslk();
+                if os_lock {
+                    kprintln!("The OS lock is set on CPU {}", cpu);
+                }
+                expect_false!(os_lock);
+                let (boot, now) = (
+                    crate::arch_rs::arm64::Arm64PmuSetup::expected(),
+                    crate::arch_rs::arm64::Arm64PmuSetup::current(),
+                );
+                if now != boot {
+                    dprintf!(ALWAYS, "PMU on CPU {}: {:?}, at boot {:?}\n", cpu, now, boot);
+                }
+                expect_true!(now == boot);
+            }
+        }))()
+    }
+
+    /// Verifies that `SystemKeepCpuState` powers the non-boot CPUs off and resumes them in place.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_restores_cpus() {
+        // Exercises `SystemKeepCpuState` whatever the `kernel.power.deep-suspend-keep-cpu-state`
+        // boot option says, and whether or not the platform supports `platform_suspend_system` (if
+        // it does not, the boot CPU falls back to suspending just itself).
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+        if IS_IRIS_PLATFORM.load(Ordering::Relaxed) {
+            // As for `suspend_all_active_system_mode_restores_cpus`.
+            kprintln!(
+                "skipping test on Iris without userspace suspend coordination \
+                 (https://fxbug.dev/585556915)"
+            );
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries == 0 {
+            kprintln!("no non-boot CPU, skipping test");
+            return true;
+        }
+
+        // A thread pinned to a non-boot CPU, asleep on a timer on that CPU while it is powered
+        // off. Both have to still be there when the CPU comes back.
+        let target = highest_cpu_set(secondaries);
+        PINNED_WORKER.resumes_before.store(0, Ordering::Relaxed);
+        PINNED_WORKER.resumes_after.store(0, Ordering::Relaxed);
+        PINNED_WORKER.ran_on.store(INVALID_CPU, Ordering::Relaxed);
+        // SAFETY: `pinned_worker_entry` ignores its argument and only writes `PINNED_WORKER`, a
+        // `static`, and this thread may block with no active `ChainLockTransaction`.
+        let worker = unwrap_ok!(unsafe {
+            create_with_priority(
+                c"suspend_keep_state".as_ptr(),
+                pinned_worker_entry,
+                core::ptr::null_mut(),
+                DEFAULT_PRIORITY,
+            )
+        });
+        // SAFETY: `worker` was just created and has not been resumed or joined yet.
+        unsafe {
+            let _ = worker.set_cpu_affinity(cpu_num_to_mask(target));
+            worker.resume();
+        }
+        // Only suspend once the worker is asleep.
+        let deadline = Deadline::after_mono(DurationMono(zx_sec(10)), TimerSlack::none());
+        // SAFETY: `worker` stays live until it is joined below, and no locks or
+        // `ChainLockTransaction` are held.
+        let asleep = || unsafe { is_sleeping(worker) };
+        while !asleep() && current_mono_time().0 < deadline.when().0 {
+            let _ = sleep_relative(DurationMono(zx_usec(200)));
+        }
+        expect_true!(asleep());
+
+        // Suspend until two suspends have powered every non-boot CPU off and resumed it. The
+        // second can only work if the first left every CPU able to suspend again. A wake event
+        // that the test does not control can end an attempt before every CPU has powered off, so
+        // allow a few more attempts, but not so many that a CPU that no longer powers off passes.
+        const FULL_SUSPENDS: u32 = 2;
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut full_suspends = 0;
+        for attempt in 1..=MAX_ATTEMPTS {
+            if full_suspends == FULL_SUSPENDS {
+                break;
+            }
+            let resumed_before = COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus();
+            let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+            {
+                ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+                // SAFETY: Kernel unit tests run in normal thread context after
+                // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+                unsafe {
+                    IdlePowerThread::suspend_all_active(
+                        current_boot_time().0.saturating_add(zx_msec(100)),
+                        SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                    );
+                }
+            }
+
+            // The CPUs resume in place, so everything is back as soon as the suspend returns.
+            expect_eq!(online_before, mp::get_online_mask());
+            expect_eq!(active_before, peek_active_mask());
+            let all_back = all_running(active_before);
+            expect_true!(all_back);
+            if !all_back {
+                // `cpu_state_restored` runs on each CPU in turn, and would wait forever on one
+                // that is not back. Break rather than returning so `worker` is still joined or
+                // detached below.
+                break;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                expect_true!(cpu_state_restored(active_before));
+            }
+
+            // No CPU was refused or failed to power off. A wake event does not count as that.
+            expect_eq!(
+                aborted_before,
+                COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus()
+            );
+            let resumed =
+                COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus() - resumed_before;
+            if resumed == i64::from(secondaries.count_ones()) {
+                full_suspends += 1;
+            } else {
+                kprintln!(
+                    "Suspend attempt {} powered off and resumed {} of {} non-boot CPUs",
+                    attempt,
+                    resumed,
+                    secondaries.count_ones()
+                );
+            }
+        }
+        expect_eq!(FULL_SUSPENDS, full_suspends);
+
+        // The pinned thread's timer fired and the thread ran, on the CPU it was pinned to, and
+        // that CPU powered off and resumed while the thread was asleep.
+        // SAFETY: `worker` was created above and has not been joined yet.
+        let joined =
+            unsafe { worker.join(InstantMono(current_mono_time().0.saturating_add(zx_sec(10)))) };
+        if joined.is_err() {
+            // What the worker writes is a `static`, so let it finish and free itself on its own.
+            // SAFETY: The failed `join` left `worker` neither joined nor detached, it is not used
+            // afterwards, and no lock or `ChainLockTransaction` is held.
+            let _ = unsafe { worker.detach() };
+        }
+        let ret = unwrap_ok!(joined);
+        expect_eq!(ret, 0);
+        expect_eq!(target, PINNED_WORKER.ran_on.load(Ordering::Acquire));
+        expect_true!(
+            PINNED_WORKER.resumes_after.load(Ordering::Relaxed)
+                > PINNED_WORKER.resumes_before.load(Ordering::Relaxed),
+            "the worker's CPU did not power off and resume while the worker was asleep"
+        );
+    }
+
+    /// Verifies that `SystemKeepCpuState` aborts cleanly when CPUs are not allowed to power off.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_aborts_when_refused() {
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries == 0 {
+            kprintln!("no non-boot CPU, skipping test");
+            return true;
+        }
+
+        // No firmware we test on refuses to power a CPU off, so have the platform act as if it
+        // had. This refuses every CPU, so none of them powers off, and the boot CPU never
+        // suspends.
+        platform_suspend_off_cpu_refuse_for_testing(Some(|| true));
+        let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
+
+        let resumed_before = COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus();
+
+        // Do it twice, to check that an aborted suspend leaves every CPU able to try again. A wake
+        // event that the test does not control can end an attempt before any refusal is counted, so
+        // allow a few more attempts.
+        const SUSPENDS: u32 = 2;
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut refusal_aborts = 0;
+        for attempt in 1..=MAX_ATTEMPTS {
+            if refusal_aborts == SUSPENDS {
+                break;
+            }
+            let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+            let start = current_mono_time();
+            {
+                ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+                // SAFETY: Kernel unit tests run in normal thread context after
+                // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+                unsafe {
+                    IdlePowerThread::suspend_all_active(
+                        current_boot_time().0.saturating_add(zx_sec(30)),
+                        SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                    );
+                }
+            }
+            // The boot CPU never suspended, so this returned long before the resume time. It also
+            // did not wait out the power-off timeout for the CPUs that were refused.
+            expect_le!((current_mono_time() - start).0, zx_sec(10));
+
+            expect_eq!(online_before, mp::get_online_mask());
+            expect_eq!(active_before, peek_active_mask());
+            expect_true!(all_running(active_before));
+
+            let aborted =
+                COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus() - aborted_before;
+            if aborted == 0 {
+                kprintln!("Suspend attempt {} ended before the refusal", attempt);
+                continue;
+            }
+            expect_eq!(1, aborted);
+            refusal_aborts += 1;
+        }
+
+        // Two attempts were aborted by refusal, and no CPU powered off across any attempt.
+        expect_eq!(SUSPENDS, refusal_aborts);
+        expect_eq!(
+            resumed_before,
+            COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus()
+        );
+    }
+
+    /// The CPU that `suspend_all_active_keep_cpu_state_mixed_refusal` has the platform refuse.
+    static MIXED_REFUSAL_REFUSED_CPU: AtomicU32 = AtomicU32::new(INVALID_CPU);
+
+    /// The CPUs that `suspend_all_active_keep_cpu_state_mixed_refusal` lets power off.
+    static MIXED_REFUSAL_OFF_CPUS: AtomicCpuMask = AtomicCpuMask::new(0);
+
+    /// Verifies that `SystemKeepCpuState` brings every CPU back when only some could power off.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_mixed_refusal() {
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+        if IS_IRIS_PLATFORM.load(Ordering::Relaxed) {
+            // TODO(https://fxbug.dev/599403890): Re-enable on Iris before turning on
+            // `kernel.power.deep-suspend-keep-cpu-state` by default, once the firmware race
+            // between `PSCI_CPU_OFF` completion and a prompt `PSCI_CPU_ON` is fixed.
+            kprintln!(
+                "skipping test on Iris due to firmware CPU_OFF/CPU_ON race \
+                 (https://fxbug.dev/599403890)"
+            );
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries.count_ones() < 2 {
+            kprintln!("fewer than two non-boot CPUs, skipping test");
+            return true;
+        }
+
+        /// Runs where a CPU would power off. Refuses `MIXED_REFUSAL_REFUSED_CPU`, but only once
+        /// every CPU in `MIXED_REFUSAL_OFF_CPUS` is off (or 10 seconds have passed), so that the
+        /// abort finds those CPUs off and this one running. Lets every other CPU power off.
+        fn refuse_one_cpu() -> bool {
+            // `Relaxed` suffices: installing this function published both values.
+            if curr_cpu_num() != MIXED_REFUSAL_REFUSED_CPU.load(Ordering::Relaxed) {
+                return false;
+            }
+            let mut waiting = MIXED_REFUSAL_OFF_CPUS.load(Ordering::Relaxed);
+            let deadline = Deadline::after_mono(DurationMono(zx_sec(10)), TimerSlack::none());
+            while waiting != 0 && current_mono_time().0 < deadline.when().0 {
+                let cpu = highest_cpu_set(waiting);
+                if matches!(
+                    platform_get_cpu_state(cpu),
+                    Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped)
+                ) {
+                    waiting &= !cpu_num_to_mask(cpu);
+                } else {
+                    libarch::r#yield();
+                }
+            }
+            true
+        }
+
+        // `suspend_all_active` asks the lowest non-boot CPU last, so by the time it is refused,
+        // the others are on their way off.
+        let refused = lowest_cpu_set(secondaries);
+        let off_cpus = secondaries & !cpu_num_to_mask(refused);
+        MIXED_REFUSAL_REFUSED_CPU.store(refused, Ordering::Relaxed);
+        MIXED_REFUSAL_OFF_CPUS.store(off_cpus, Ordering::Relaxed);
+        platform_suspend_off_cpu_refuse_for_testing(Some(refuse_one_cpu));
+        let _stop_refusing = zr::defer(|| platform_suspend_off_cpu_refuse_for_testing(None));
+
+        // A wake event that the test does not control can end an attempt before the refused CPU
+        // is asked, which does not count as an abort. Try again then, a few times.
+        const MAX_ATTEMPTS: u32 = 5;
+        let mut refusal_aborted = false;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let resumed_before = COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus();
+            let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+            {
+                ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+                // SAFETY: Kernel unit tests run in normal thread context after
+                // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+                unsafe {
+                    IdlePowerThread::suspend_all_active(
+                        current_boot_time().0.saturating_add(zx_sec(30)),
+                        SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                    );
+                }
+            }
+
+            // Every CPU is back: those that powered off, and the one that was refused.
+            expect_eq!(online_before, mp::get_online_mask());
+            expect_eq!(active_before, peek_active_mask());
+            expect_true!(all_running(active_before));
+
+            let aborted =
+                COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus() - aborted_before;
+            if aborted == 0 {
+                kprintln!("Suspend attempt {} ended before the refusal", attempt);
+                continue;
+            }
+            // The refusal aborted the suspend, after every other CPU had powered off. Those were
+            // resumed.
+            expect_eq!(1, aborted);
+            expect_eq!(
+                i64::from(off_cpus.count_ones()),
+                COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.sum_across_all_cpus() - resumed_before
+            );
+            refusal_aborted = true;
+            break;
+        }
+        expect_true!(refusal_aborted);
+    }
+
+    /// What the helper threads of `suspend_all_active_keep_cpu_state_aborts_on_wake` share with
+    /// the test. It is a `static` so that the helpers can still write it if the test stops waiting
+    /// for them.
+    struct AbortOnWake {
+        /// The CPUs that the boot CPU asks to power off before the waker's CPU.
+        asked_first: AtomicCpuMask,
+        /// How many of the two helpers hold their CPU.
+        holding: AtomicU32,
+        /// Set by the test once the suspend has returned (or was not attempted), so that the
+        /// helpers stop waiting.
+        give_up: AtomicBool,
+        /// Whether the boot CPU asked the waker's CPU to suspend.
+        waker_cpu_asked: AtomicBool,
+        /// Whether every CPU in `asked_first` was off when the waker triggered the wake event.
+        asked_first_off: AtomicBool,
+        /// Whether the wake event aborted the suspend (`WakeResult::SuspendAborted`).
+        suspend_aborted: AtomicBool,
+        /// Whether the wake event left the boot CPU in `Wakeup`.
+        boot_cpu_woke: AtomicBool,
+        /// Set by the waker once it has triggered the wake event.
+        woke: AtomicBool,
+        /// Whether the watcher's CPU was still `Active` once the boot CPU had stopped asking, so
+        /// was never asked to suspend.
+        watched_cpu_not_asked: AtomicBool,
+    }
+
+    static ABORT_ON_WAKE: AbortOnWake = AbortOnWake {
+        asked_first: AtomicCpuMask::new(0),
+        holding: AtomicU32::new(0),
+        give_up: AtomicBool::new(false),
+        waker_cpu_asked: AtomicBool::new(false),
+        asked_first_off: AtomicBool::new(false),
+        suspend_aborted: AtomicBool::new(false),
+        boot_cpu_woke: AtomicBool::new(false),
+        woke: AtomicBool::new(false),
+        watched_cpu_not_asked: AtomicBool::new(false),
+    };
+
+    /// Runs on the second-lowest non-boot CPU for
+    /// `suspend_all_active_keep_cpu_state_aborts_on_wake`. Keeps that CPU from acting on its
+    /// request to suspend until the CPUs asked before it are off and this thread has triggered a
+    /// wake event. The boot CPU waits for this CPU to act on the request before it asks the next
+    /// one, so that is when it sees the wake event.
+    extern "C" fn abort_on_wake_waker_entry(_arg: *mut c_void) -> c_int {
+        let state = &ABORT_ON_WAKE;
+        // SAFETY: `curr_cpu_num()` is the calling CPU, so it is `< PerCpu::processor_count()`.
+        let idle_power_thread = &unsafe { PerCpu::get(curr_cpu_num()) }.idle_power_thread;
+
+        // With preemption disabled, the reschedule that comes with the request to suspend only
+        // pends, so this CPU's idle/power thread cannot act on the request until this thread
+        // returns.
+        let _preempt_disabled = AutoPreemptDisabler::new();
+        // `Release` pairs with the `Acquire` load on the test thread.
+        state.holding.fetch_add(1, Ordering::Release);
+
+        // `Acquire` synchronizes with the request to suspend.
+        let asked = loop {
+            if idle_power_thread.state.load(Ordering::Acquire) == StateMachine::ACTIVE_TO_SUSPEND {
+                break true;
+            }
+            if state.give_up.load(Ordering::Acquire) {
+                break false;
+            }
+            libarch::r#yield();
+        };
+        state.waker_cpu_asked.store(asked, Ordering::Relaxed);
+        if !asked {
+            return 0;
+        }
+
+        // The boot CPU has asked the CPUs above this one, and now waits for this one. Wait for
+        // those to be off, so that each of them is known to have powered off.
+        let mut waiting = state.asked_first.load(Ordering::Relaxed);
+        let deadline = current_mono_time().0.saturating_add(zx_sec(10));
+        while waiting != 0 && current_mono_time().0 < deadline {
+            let cpu = highest_cpu_set(waiting);
+            if matches!(
+                platform_get_cpu_state(cpu),
+                Ok(PowerCpuState::Off) | Ok(PowerCpuState::Stopped)
+            ) {
+                waiting &= !cpu_num_to_mask(cpu);
+            } else {
+                libarch::r#yield();
+            }
+        }
+        state.asked_first_off.store(waiting == 0, Ordering::Relaxed);
+
+        // Trigger a wake event the way a wake vector does, and acknowledge it right away, as
+        // `WakeEvent::strobe` does, so that it does not hold off later suspends.
+        let wake_result = {
+            let _interrupt_disable = InterruptDisableGuard::new();
+            let was_blocking_disallowed = blocking_disallowed();
+            set_blocking_disallowed(true);
+            // SAFETY: The current `Thread` is initialized, and interrupts, preemption, and blocking
+            // are disabled on the calling CPU.
+            let wake_result = unsafe { IdlePowerThread::trigger_system_wake_event() };
+            set_blocking_disallowed(was_blocking_disallowed);
+            wake_result
+        };
+        IdlePowerThread::acknowledge_system_wake_event();
+        state.suspend_aborted.store(wake_result == WakeResult::SuspendAborted, Ordering::Relaxed);
+        // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is non-zero.
+        let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
+        // `Acquire` synchronizes with state updates on the boot CPU.
+        let boot_state = boot_idle_power_thread.state.load(Ordering::Acquire);
+        state.boot_cpu_woke.store(boot_state == StateMachine::WAKEUP, Ordering::Relaxed);
+        // `Release` publishes the results above to the `Acquire` loads of `woke`.
+        state.woke.store(true, Ordering::Release);
+        0
+    }
+
+    /// Runs on the lowest non-boot CPU for `suspend_all_active_keep_cpu_state_aborts_on_wake`,
+    /// which the boot CPU should never ask. Keeps that CPU from acting on a request to suspend, so
+    /// that one would stay visible, until the boot CPU has stopped asking. Then records whether
+    /// there was one.
+    extern "C" fn abort_on_wake_watcher_entry(_arg: *mut c_void) -> c_int {
+        let state = &ABORT_ON_WAKE;
+        // SAFETY: `curr_cpu_num()` is the calling CPU, so it is `< PerCpu::processor_count()`.
+        let idle_power_thread = &unsafe { PerCpu::get(curr_cpu_num()) }.idle_power_thread;
+
+        // As in `abort_on_wake_waker_entry`.
+        let _preempt_disabled = AutoPreemptDisabler::new();
+        // `Release` pairs with the `Acquire` load on the test thread.
+        state.holding.fetch_add(1, Ordering::Release);
+
+        // `power_off_cpus_in_place` sets `SUSPEND_OFF_REQUESTED` before it asks any CPU, and
+        // `resume_cpus_in_place` clears it once the boot CPU has stopped asking. The waker
+        // triggers the wake event while the boot CPU waits for the waker's CPU, with the mask set,
+        // so a clear mask after that means that no more CPUs are asked.
+        // `Acquire` pairs with the `Release` stores of `woke` and of the mask.
+        while !(state.woke.load(Ordering::Acquire)
+            && SUSPEND_OFF_REQUESTED.load(Ordering::Acquire) == 0)
+            && !state.give_up.load(Ordering::Acquire)
+        {
+            libarch::r#yield();
+        }
+        // `Acquire` synchronizes with a request to suspend.
+        let not_asked = idle_power_thread.state.load(Ordering::Acquire) == StateMachine::ACTIVE;
+        state.watched_cpu_not_asked.store(not_asked, Ordering::Relaxed);
+        0
+    }
+
+    /// Returns the total count of resumes in place of the CPUs in `cpus`, each read on its own
+    /// CPU, and leaves the calling thread on the boot CPU.
+    fn resumes_in_place(cpus: cpu_mask_t) -> i64 {
+        let mut resumes = 0;
+        let mut remaining = cpus;
+        while remaining != 0 {
+            let cpu = highest_cpu_set(remaining);
+            remaining &= !cpu_num_to_mask(cpu);
+            // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
+            resumes += COUNTER_SUSPEND_KEEP_CPU_STATE_CPU_RESUMED.value_curr_cpu();
+        }
+        // SAFETY: Pins the test thread to the boot CPU with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        resumes
+    }
+
+    /// Verifies that `SystemKeepCpuState` aborts cleanly on a wake event while it asks the CPUs.
+    #[test]
+    fn suspend_all_active_keep_cpu_state_aborts_on_wake() {
+        // A wake event that arrives while the boot CPU asks the non-boot CPUs to power off aborts
+        // the suspend: the CPUs asked so far are resumed once all of them are off, the rest are
+        // never asked, and the boot CPU is returned to `Active`.
+        if !keep_cpu_state_supported() {
+            return true;
+        }
+        if IS_IRIS_PLATFORM.load(Ordering::Relaxed) {
+            // TODO(https://fxbug.dev/599403890): As for
+            // `suspend_all_active_keep_cpu_state_mixed_refusal`, re-enable on Iris before turning
+            // on `kernel.power.deep-suspend-keep-cpu-state` by default.
+            kprintln!(
+                "skipping test on Iris due to firmware CPU_OFF/CPU_ON race \
+                 (https://fxbug.dev/599403890)"
+            );
+            return true;
+        }
+
+        let online_before = mp::get_online_mask();
+        let active_before = peek_active_mask();
+        let secondaries = active_before & !cpu_num_to_mask(BOOT_CPU_ID);
+        if secondaries.count_ones() < 2 {
+            kprintln!("fewer than two non-boot CPUs, skipping test");
+            return true;
+        }
+
+        // `power_off_cpus_in_place` asks the non-boot CPUs from the highest down, and checks for a
+        // wake event before each one. The waker keeps the second-lowest from acting on its request
+        // until the CPUs above it are off and it has triggered a wake event, so the boot CPU sees
+        // the wake event right after that CPU acts on the request, and never asks the lowest. The
+        // watcher holds the lowest the same way, so that a request to it would stay visible.
+        let watched_cpu = lowest_cpu_set(secondaries);
+        let waker_cpu = lowest_cpu_set(secondaries & !cpu_num_to_mask(watched_cpu));
+        let asked_first = secondaries & !cpu_num_to_mask(watched_cpu) & !cpu_num_to_mask(waker_cpu);
+        let groups = [asked_first, cpu_num_to_mask(waker_cpu), cpu_num_to_mask(watched_cpu)];
+
+        // Run on the boot CPU, which the helpers leave free.
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity =
+            unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Runs when `_restore_affinity` is dropped, in normal thread context with no
+            // spinlocks held.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let resumed_before = groups.map(resumes_in_place);
+        let aborted_before = COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus();
+
+        let state = &ABORT_ON_WAKE;
+        state.asked_first.store(asked_first, Ordering::Relaxed);
+        state.holding.store(0, Ordering::Relaxed);
+        state.give_up.store(false, Ordering::Relaxed);
+        state.waker_cpu_asked.store(false, Ordering::Relaxed);
+        state.asked_first_off.store(false, Ordering::Relaxed);
+        state.suspend_aborted.store(false, Ordering::Relaxed);
+        state.boot_cpu_woke.store(false, Ordering::Relaxed);
+        state.woke.store(false, Ordering::Relaxed);
+        state.watched_cpu_not_asked.store(false, Ordering::Relaxed);
+        // However the test ends, let the helpers go.
+        let _release_helpers = zr::defer(|| ABORT_ON_WAKE.give_up.store(true, Ordering::Release));
+
+        // SAFETY: Both entry functions ignore their argument and only touch `ABORT_ON_WAKE`, a
+        // `static`, and this thread may block with no active `ChainLockTransaction`.
+        let (waker, watcher) = unsafe {
+            (
+                unwrap_ok!(create_with_priority(
+                    c"suspend_wake_waker".as_ptr(),
+                    abort_on_wake_waker_entry,
+                    core::ptr::null_mut(),
+                    DEFAULT_PRIORITY,
+                )),
+                unwrap_ok!(create_with_priority(
+                    c"suspend_wake_watcher".as_ptr(),
+                    abort_on_wake_watcher_entry,
+                    core::ptr::null_mut(),
+                    DEFAULT_PRIORITY,
+                )),
+            )
+        };
+        // SAFETY: Both threads were just created and have not been resumed or joined yet.
+        unsafe {
+            let _ = waker.set_cpu_affinity(cpu_num_to_mask(waker_cpu));
+            let _ = watcher.set_cpu_affinity(cpu_num_to_mask(watched_cpu));
+            waker.resume();
+            watcher.resume();
+        }
+
+        // Only suspend once both helpers hold their CPU. Without the waker, nothing would abort
+        // the suspend.
+        let deadline = Deadline::after_mono(DurationMono(zx_sec(10)), TimerSlack::none());
+        while state.holding.load(Ordering::Acquire) < 2 && current_mono_time().0 < deadline.when().0
+        {
+            let _ = sleep_relative(DurationMono(zx_usec(200)));
+        }
+        let holding = state.holding.load(Ordering::Acquire) == 2;
+        expect_true!(holding);
+        let start = current_mono_time();
+        if holding {
+            ksync::lock!(let hotplug_guard = mp::HotplugLock::get().lock());
+            // SAFETY: Kernel unit tests run in normal thread context after
+            // `LK_INIT_LEVEL_PLATFORM` with no other locks held.
+            unsafe {
+                IdlePowerThread::suspend_all_active(
+                    current_boot_time().0.saturating_add(zx_sec(30)),
+                    SuspendMode::SystemKeepCpuState(hotplug_guard.token()),
+                );
+            }
+        }
+        // The boot CPU never suspended, so this returned long before the resume time.
+        expect_le!((current_mono_time() - start).0, zx_sec(10));
+        state.give_up.store(true, Ordering::Release);
+
+        let mut helpers_joined = true;
+        for helper in [waker, watcher] {
+            // SAFETY: `helper` was created above and has not been joined or detached yet.
+            match unsafe {
+                helper.join(InstantMono(current_mono_time().0.saturating_add(zx_sec(10))))
+            } {
+                Ok(ret) => {
+                    expect_eq!(0, ret);
+                }
+                Err(_) => {
+                    helpers_joined = false;
+                    // What the helper writes is a `static`, so let it finish and free itself.
+                    // SAFETY: The failed `join` left `helper` neither joined nor detached, it is
+                    // not used afterwards, and no lock or `ChainLockTransaction` is held.
+                    let _ = unsafe { helper.detach() };
+                }
+            }
+        }
+        expect_true!(helpers_joined);
+
+        // The joins published what the helpers wrote. The boot CPU asked the waker's CPU after
+        // the CPUs above it, which were off by the time of the wake event.
+        expect_true!(state.waker_cpu_asked.load(Ordering::Relaxed));
+        expect_true!(state.asked_first_off.load(Ordering::Relaxed));
+        // The wake event arrived during the suspend and moved the boot CPU to `Wakeup`. Only the
+        // branch of `suspend_all_active` for a wake event returns it to `Active`.
+        expect_true!(state.suspend_aborted.load(Ordering::Relaxed));
+        expect_true!(state.boot_cpu_woke.load(Ordering::Relaxed));
+        // SAFETY: `BOOT_CPU_ID` is `0`, and `PerCpu::processor_count()` is non-zero.
+        let boot_idle_power_thread = &unsafe { PerCpu::get(BOOT_CPU_ID) }.idle_power_thread;
+        // `Acquire` synchronizes with state updates on the boot CPU.
+        let boot_state = boot_idle_power_thread.state.load(Ordering::Acquire);
+        expect_true!(boot_state == StateMachine::ACTIVE);
+        // The suspended flag is clear, and no wake event is pending.
+        expect_eq!(SYSTEM_SUSPEND_STATE_ACTIVE, SYSTEM_SUSPEND_STATE.load(Ordering::Acquire));
+        // The boot CPU stopped at the wake event, so it never asked the lowest CPU.
+        expect_true!(state.watched_cpu_not_asked.load(Ordering::Relaxed));
+        // A wake event is not a failure to power off.
+        expect_eq!(aborted_before, COUNTER_SUSPEND_KEEP_CPU_STATE_ABORTED.sum_across_all_cpus());
+
+        // Every CPU is back, with the state it had at boot.
+        expect_eq!(online_before, mp::get_online_mask());
+        expect_eq!(active_before, peek_active_mask());
+        let all_back = all_running(active_before);
+        expect_true!(all_back);
+        if !all_back {
+            // The checks below run on each CPU in turn, and would wait forever on one that is not
+            // back.
+            return false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            expect_true!(cpu_state_restored(active_before));
+        }
+
+        // Each CPU asked before the waker's CPU powered off and was resumed, and so did the waker's
+        // CPU: the boot CPU waited for it to power off before it resumed any CPU. The lowest never
+        // powered off.
+        let resumed_after = groups.map(resumes_in_place);
+        expect_eq!(i64::from(asked_first.count_ones()), resumed_after[0] - resumed_before[0]);
+        expect_eq!(1, resumed_after[1] - resumed_before[1]);
+        expect_eq!(resumed_before[2], resumed_after[2]);
+    }
+
+    /// Verifies that the system suspend mode the boot options select restores all active CPUs.
     #[test]
     fn suspend_all_active_system_mode_restores_cpus() {
-        // Exercises the `System` mode of `suspend_all_active` (used by `suspend_system`)
-        // regardless of whether the platform supports `platform_suspend_system`. The non-boot CPUs
-        // are taken offline (waiting for the platform to confirm that they have powered off), the
-        // boot CPU suspends the system (or, if system suspend is not supported, falls back to
+        // Exercises the system mode of `suspend_all_active` (used by `suspend_system`) that the
+        // `kernel.power.deep-suspend-keep-cpu-state` boot option selects, regardless of whether the
+        // platform supports `platform_suspend_system`. The non-boot CPUs are taken offline or
+        // powered off in place (waiting for the platform to confirm that they have powered off),
+        // the boot CPU suspends the system (or, if system suspend is not supported, falls back to
         // suspending just itself) until the resume timer fires, and then the non-boot CPUs are
-        // brought back online. Verifies that every CPU which was online and active beforehand is
-        // online and active again afterwards.
+        // brought back. Verifies that every CPU which was online and active beforehand is online
+        // and active again afterwards.
         #[cfg(target_arch = "riscv64")]
         {
             // TODO(https://fxbug.dev/42086046): Re-enable when RISC-V supports CPU hotplug.
@@ -2807,7 +4983,7 @@ mod tests {
                 unsafe {
                     IdlePowerThread::suspend_all_active(
                         current_boot_time().0.saturating_add(zx_msec(100)),
-                        SuspendMode::System(hotplug_guard.token()),
+                        IdlePowerThread::system_suspend_mode(hotplug_guard.token()),
                     );
                 }
             }
@@ -2826,55 +5002,19 @@ mod tests {
             // masks are back as well.
             expect_eq!(online_before, mp::get_online_mask());
             expect_eq!(active_before, peek_active_mask());
+            let all_back = all_running(active_before);
+            expect_true!(all_back);
+            if !all_back {
+                // `cpu_state_restored` runs on each CPU in turn, and would wait forever on one
+                // that is not back.
+                return false;
+            }
 
+            // Some state the kernel sets at boot is lost when a CPU powers down, so make sure the
+            // resume path restored it on every CPU that may have powered down.
             #[cfg(target_arch = "aarch64")]
             {
-                // Some state the kernel sets at boot is lost when a CPU powers down, so make sure
-                // the resume path restored it on every CPU that may have powered down. Run on each
-                // CPU and check:
-                // - PSTATE.PAN is set (when FEAT_PAN is implemented). It is not saved and restored
-                //   per-thread, so if a CPU had resumed with PAN clear, the threads it switches to
-                //   would observe it clear as well.
-                // - The OS lock is clear. A cold reset sets it, and while set it disables
-                //   breakpoint, watchpoint and software step exceptions.
-                // - The PMU is set up as at boot (when FEAT_PMUv3 is implemented), so that the
-                //   cycle counter counts and EL0 may read it.
-                // SAFETY: Called from normal thread context with no spinlocks held.
-                let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
-                let _restore = zr::defer(move || {
-                    // SAFETY: Restores the original CPU affinity on unwind.
-                    let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
-                });
-                for cpu in 0..(PerCpu::processor_count() as cpu_num_t) {
-                    if (active_before & cpu_num_to_mask(cpu)) == 0 {
-                        continue;
-                    }
-                    // SAFETY: Pins the test thread to `cpu` with no spinlocks held.
-                    let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(cpu)) };
-                    if crate::arch_rs::arm64::arm64_mmu_features_pan() {
-                        // SAFETY: `arm64_mmu_features_pan()` confirmed `FEAT_PAN` is supported on
-                        // every online CPU, and kernel code executes at EL1 or higher
-                        // (`CurrentEL.EL >= 1`).
-                        let pan = unsafe { crate::arch_rs::arm64::arm64_read_pan() };
-                        if pan == 0 {
-                            kprintln!("PSTATE.PAN is clear on CPU {}", cpu);
-                        }
-                        expect_ne!(0u64, pan);
-                    }
-                    let os_lock = libarch::arm64::OSLSR_EL1.read().oslk();
-                    if os_lock {
-                        kprintln!("The OS lock is set on CPU {}", cpu);
-                    }
-                    expect_false!(os_lock);
-                    let (boot, now) = (
-                        crate::arch_rs::arm64::Arm64PmuSetup::expected(),
-                        crate::arch_rs::arm64::Arm64PmuSetup::current(),
-                    );
-                    if now != boot {
-                        dprintf!(ALWAYS, "PMU on CPU {}: {:?}, at boot {:?}\n", cpu, now, boot);
-                    }
-                    expect_true!(now == boot);
-                }
+                expect_true!(cpu_state_restored(active_before));
             }
         }
     }
@@ -3236,147 +5376,398 @@ mod tests {
         expect_eq!(load_idle_wakeup_deadline_boot(cpu as usize), IDLE_WAKEUP_ACTIVE_SENTINEL);
     }
 
-    /// Drives `enter_governed_idle_with` end to end with a fake domain set and backend.
-    #[test]
-    fn enter_governed_idle_with_fake_domain() {
-        const ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 1] = [ActivePowerLevelConfig {
-            options: 0,
-            control_interface: ControlInterface::CpuDriver,
-            control_argument: 0,
-            processing_rate: 1_000,
-            active_power_nw: 1_000_000,
-            static_power_nw: 100_000,
-            diagnostic_name: "p0",
-        }];
+    const TEST_ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 1] = [ActivePowerLevelConfig {
+        options: 0,
+        control_interface: ControlInterface::CpuDriver,
+        control_argument: 0,
+        processing_rate: 1_000,
+        frequency_khz: 0,
+        active_power_nw: 1_000_000,
+        static_power_nw: 100_000,
+        diagnostic_name: "p0",
+    }];
 
-        fn make_domain_set(
+    fn make_test_domain(
+        cpu: cpu_num_t,
+        idle_states: &[IdlePowerStateConfig<'_>],
+    ) -> Result<PowerDomain, Status> {
+        let cpu_mask = u64::from(cpu_num_to_mask(cpu));
+        let cfg = PowerDomainConfig {
+            domain_id: 0,
+            cpu_mask,
+            active_levels: &TEST_ACTIVE_LEVELS,
+            idle_states,
+            active_transitions: &[],
+        };
+        let model = EnergyModel::create_from_config(&cfg, 1_000)?;
+        PowerDomain::create_for_test(0, cpu_mask, model)
+    }
+
+    struct FakeBroadcast<'b, 'h> {
+        cpu: cpu_num_t,
+        broadcast: &'b IdleWakeupBroadcast<8, &'h FakeHardwareWakeupTimer>,
+        register_now_advance_ns: core::cell::Cell<zx_duration_mono_t>,
+        pend_preempt_on_register: core::cell::Cell<bool>,
+        clear_wakeup_calls: core::cell::Cell<usize>,
+    }
+
+    impl<'b, 'h> FakeBroadcast<'b, 'h> {
+        #[inline(never)]
+        fn new(
             cpu: cpu_num_t,
-            idle_states: &[IdlePowerStateConfig<'_>],
-        ) -> Result<PowerDomainSet, Status> {
-            let cpu_mask = u64::from(cpu_num_to_mask(cpu));
-            let cfg = PowerDomainConfig {
-                domain_id: 0,
-                cpu_mask,
-                active_levels: &ACTIVE_LEVELS,
-                idle_states,
-                active_transitions: &[],
+            broadcast: &'b IdleWakeupBroadcast<8, &'h FakeHardwareWakeupTimer>,
+        ) -> Self {
+            Self {
+                cpu,
+                broadcast,
+                register_now_advance_ns: core::cell::Cell::new(0),
+                pend_preempt_on_register: core::cell::Cell::new(false),
+                clear_wakeup_calls: core::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl WakeupBroadcast for FakeBroadcast<'_, '_> {
+        fn armed_deadline_hint(&self) -> zx_instant_boot_t {
+            self.broadcast.armed_deadline_hint()
+        }
+
+        fn register_deadline(
+            &self,
+            cpu_num: cpu_num_t,
+            deadline: zx_instant_boot_t,
+            now_boot: zx_instant_boot_t,
+        ) -> (WakeupRegistration, bool) {
+            let slow_now = now_boot.saturating_add(self.register_now_advance_ns.get());
+            let res =
+                self.broadcast.register_deadline_with_now(cpu_num, deadline, now_boot, || slow_now);
+            if self.pend_preempt_on_register.get() {
+                // SAFETY: Running on `self.cpu` with interrupts and preemption disabled;
+                // `current_preemption_state()` points to the current thread's live
+                // `PreemptionState`.
+                unsafe {
+                    (*current_preemption_state()).preempts_pending_add(cpu_num_to_mask(self.cpu));
+                }
+            }
+            res
+        }
+
+        fn clear_deadline(&self, cpu_num: cpu_num_t) {
+            self.clear_wakeup_calls.set(self.clear_wakeup_calls.get() + 1);
+            self.broadcast.clear_deadline(cpu_num);
+        }
+    }
+
+    struct FakeLockup {
+        contention: core::cell::Cell<bool>,
+        paused: core::cell::Cell<bool>,
+        enter_calls: core::cell::Cell<usize>,
+        drop_calls: core::cell::Cell<usize>,
+    }
+
+    impl FakeLockup {
+        const fn new() -> Self {
+            Self {
+                contention: core::cell::Cell::new(false),
+                paused: core::cell::Cell::new(false),
+                enter_calls: core::cell::Cell::new(0),
+                drop_calls: core::cell::Cell::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.paused.set(false);
+            self.enter_calls.set(0);
+            self.drop_calls.set(0);
+        }
+    }
+
+    struct FakeLockupGuard<'f>(Option<&'f FakeLockup>);
+
+    impl Drop for FakeLockupGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(lockup) = self.0 {
+                lockup.paused.set(false);
+                lockup.drop_calls.set(lockup.drop_calls.get() + 1);
+            }
+        }
+    }
+
+    struct FakePrepared {
+        primary_scope_mask: u64,
+        local_timer_stops: bool,
+    }
+
+    struct FakeBackend<'f, 'b, 'h> {
+        cpu: cpu_num_t,
+        domain: Option<PowerDomain>,
+        idle_cache: CpuIdlePowerCache,
+        broadcast_enabled: bool,
+        fake_broadcast: &'f FakeBroadcast<'b, 'h>,
+        fake_lockup: Option<&'f FakeLockup>,
+        fixed_now_boot: Option<zx_instant_boot_t>,
+        next_timer_remaining_ns: zx_duration_mono_t,
+        next_deferrable_remaining_ns: Option<zx_duration_mono_t>,
+        force_prepared_local_timer_stops: Option<bool>,
+        prepare_returns_none: bool,
+        prepare_error: Option<Status>,
+        pend_preempt_on_enter: bool,
+        next_result: Result<CpuIdleOutcome, CpuIdleError>,
+        prepare_calls: usize,
+        enter_calls: usize,
+        shallow_idle_calls: usize,
+        seen_candidates: [IdlePowerState; MAX_IDLE_SELECTION_CANDIDATES],
+        seen_len: usize,
+        last_peeked_boot_deadline: core::cell::Cell<zx_instant_boot_t>,
+        observed_wakeup_deadline: zx_instant_boot_t,
+        observed_peer_remaining: zx_duration_mono_t,
+        observed_broadcast_slot: zx_instant_boot_t,
+        observed_active_mask_on_shallow: cpu_mask_t,
+        observed_armed_hint_on_shallow: zx_instant_boot_t,
+        observed_lockup_paused_on_enter: bool,
+        observed_lockup_paused_on_shallow: bool,
+        observed_deferrable_timers_on_enter: Option<PlatformDeferrableTimers>,
+    }
+
+    impl<'f, 'b, 'h> FakeBackend<'f, 'b, 'h> {
+        #[inline(never)]
+        fn new(
+            cpu: cpu_num_t,
+            fake_broadcast: &'f FakeBroadcast<'b, 'h>,
+            domain: Option<PowerDomain>,
+        ) -> Self {
+            let mut backend = Self {
+                cpu,
+                domain: None,
+                idle_cache: CpuIdlePowerCache::new(),
+                broadcast_enabled: false,
+                fake_broadcast,
+                fake_lockup: None,
+                fixed_now_boot: None,
+                next_timer_remaining_ns: zx_msec(200),
+                next_deferrable_remaining_ns: None,
+                force_prepared_local_timer_stops: None,
+                prepare_returns_none: false,
+                prepare_error: None,
+                pend_preempt_on_enter: false,
+                next_result: Ok(CpuIdleOutcome {
+                    candidate_pos: 0,
+                    domain_last_cpu: true,
+                    denied_by_platform: false,
+                }),
+                prepare_calls: 0,
+                enter_calls: 0,
+                shallow_idle_calls: 0,
+                seen_candidates: [IdlePowerState::default(); MAX_IDLE_SELECTION_CANDIDATES],
+                seen_len: 0,
+                last_peeked_boot_deadline: core::cell::Cell::new(IDLE_WAKEUP_ACTIVE_SENTINEL),
+                observed_wakeup_deadline: IDLE_WAKEUP_ACTIVE_SENTINEL,
+                observed_peer_remaining: -1,
+                observed_broadcast_slot: ZX_TIME_INFINITE,
+                observed_active_mask_on_shallow: cpu_mask_t::MAX,
+                observed_armed_hint_on_shallow: IDLE_WAKEUP_ACTIVE_SENTINEL,
+                observed_lockup_paused_on_enter: false,
+                observed_lockup_paused_on_shallow: false,
+                observed_deferrable_timers_on_enter: None,
             };
-            let model = EnergyModel::create_from_config(&cfg, 1_000)?;
-            let domain = PowerDomain::create_for_test(0, cpu_mask, model)?;
-            Ok(PowerDomainSet::create_for_test(Some(&domain)))
+            backend.set_domain(domain);
+            backend
         }
 
-        struct FakeBackend {
-            cpu: cpu_num_t,
-            next_timer_remaining_ns: zx_duration_mono_t,
-            prepare_returns_none: bool,
-            prepare_error: Option<Status>,
-            pend_preempt_on_enter: bool,
-            next_result: Result<CpuIdleOutcome, CpuIdleError>,
-            prepare_calls: usize,
-            enter_calls: usize,
-            shallow_idle_calls: usize,
-            seen_candidates: [IdlePowerState; MAX_IDLE_SELECTION_CANDIDATES],
-            seen_len: usize,
-            last_peeked_boot_deadline: core::cell::Cell<zx_instant_boot_t>,
-            observed_wakeup_deadline: zx_instant_boot_t,
-            observed_peer_remaining: zx_duration_mono_t,
+        fn is_state_supported(interface: ControlInterface, control_argument: u64) -> bool {
+            interface == ControlInterface::ArmPsci && u32::try_from(control_argument).is_ok()
         }
 
-        impl FakeBackend {
-            fn reset_counts(&mut self) {
-                self.prepare_calls = 0;
-                self.enter_calls = 0;
-                self.shallow_idle_calls = 0;
-                self.seen_len = 0;
-                self.observed_wakeup_deadline = IDLE_WAKEUP_ACTIVE_SENTINEL;
-                self.observed_peer_remaining = -1;
+        fn set_domain(&mut self, domain: Option<PowerDomain>) -> Option<PowerDomain> {
+            let previous = core::mem::replace(&mut self.domain, domain);
+            self.idle_cache.refresh_selectable_deep_idle(
+                self.cpu,
+                self.domain.as_ref(),
+                Self::is_state_supported,
+            );
+            previous
+        }
+
+        fn reset_counts(&mut self) {
+            self.fake_broadcast.clear_wakeup_calls.set(0);
+            if let Some(lockup) = self.fake_lockup {
+                lockup.reset();
             }
+            self.prepare_calls = 0;
+            self.enter_calls = 0;
+            self.shallow_idle_calls = 0;
+            self.seen_len = 0;
+            self.observed_wakeup_deadline = IDLE_WAKEUP_ACTIVE_SENTINEL;
+            self.observed_peer_remaining = -1;
+            self.observed_broadcast_slot = ZX_TIME_INFINITE;
+            self.observed_active_mask_on_shallow = cpu_mask_t::MAX;
+            self.observed_armed_hint_on_shallow = IDLE_WAKEUP_ACTIVE_SENTINEL;
+            self.observed_lockup_paused_on_enter = false;
+            self.observed_lockup_paused_on_shallow = false;
+            self.observed_deferrable_timers_on_enter = None;
+        }
+    }
+
+    impl<'f, 'b, 'h> CpuIdleBackend for FakeBackend<'f, 'b, 'h> {
+        type Prepared = FakePrepared;
+        type Broadcast = &'f FakeBroadcast<'b, 'h>;
+        type LockupGuard = FakeLockupGuard<'f>;
+
+        fn has_selectable_deep_idle_state(
+            &self,
+            _this_scheduler: &Scheduler,
+            timer_stop_support: TimerStopSupport,
+        ) -> bool {
+            self.idle_cache.has_selectable_deep_idle(timer_stop_support)
         }
 
-        impl CpuIdleBackend for FakeBackend {
-            type Prepared = u64;
+        fn select_idle_power_state(
+            &self,
+            _this_scheduler: &Scheduler,
+            timer_stop_support: TimerStopSupport,
+            time_until_timer_ns: zx_duration_mono_t,
+            predictor: &IdleWakeupPredictor,
+        ) -> Option<SelectedIdleCandidates> {
+            self.idle_cache.select_idle_power_state(
+                self.cpu,
+                self.domain.as_ref(),
+                timer_stop_support,
+                time_until_timer_ns,
+                predictor,
+                Self::is_state_supported,
+            )
+        }
 
-            fn is_state_supported(
-                &self,
-                interface: ControlInterface,
-                control_argument: u64,
-            ) -> bool {
-                interface == ControlInterface::ArmPsci && u32::try_from(control_argument).is_ok()
-            }
+        fn wakeup_broadcast(&self) -> Option<Self::Broadcast> {
+            self.broadcast_enabled.then_some(self.fake_broadcast)
+        }
 
-            unsafe fn peek_next_deadline(&self) -> NextTimerDeadline {
-                let now_boot = current_boot_time().0;
-                let boot_deadline = now_boot.saturating_add(self.next_timer_remaining_ns);
-                self.last_peeked_boot_deadline.set(boot_deadline);
+        unsafe fn peek_next_deadlines(&self) -> NextTimerDeadlines {
+            let now_boot = self.fixed_now_boot.unwrap_or_else(|| current_boot_time().0);
+            let mk = |remaining_ns: zx_duration_mono_t| {
+                let boot_deadline = if remaining_ns == ZX_TIME_INFINITE {
+                    ZX_TIME_INFINITE
+                } else {
+                    now_boot.saturating_add(remaining_ns)
+                };
                 NextTimerDeadline {
-                    remaining_ns: self.next_timer_remaining_ns,
+                    remaining_ns,
                     boot_deadline: InstantBoot(boot_deadline),
+                    now_boot: InstantBoot(now_boot),
                 }
-            }
-
-            unsafe fn prepare(
-                &mut self,
-                candidates: &[IdlePowerState],
-            ) -> Result<Option<Self::Prepared>, Status> {
-                self.prepare_calls += 1;
-                let count = candidates.len().min(MAX_IDLE_SELECTION_CANDIDATES);
-                self.seen_candidates[..count].copy_from_slice(&candidates[..count]);
-                self.seen_len = count;
-                if let Some(err) = self.prepare_error {
-                    return Err(err);
-                }
-                if self.prepare_returns_none {
-                    return Ok(None);
-                }
-                Ok(Some(candidates[0].scope_cpu_mask()))
-            }
-
-            unsafe fn enter(
-                &mut self,
-                prepared_scope_mask: Self::Prepared,
-                _idle_state: &ScopedCpuIdleState,
-                mut domain_peer_remaining: impl FnMut(u64) -> DurationMono,
-            ) -> Result<CpuIdleOutcome, CpuIdleError> {
-                self.enter_calls += 1;
-                self.observed_wakeup_deadline = load_idle_wakeup_deadline_boot(self.cpu as usize);
-                self.observed_peer_remaining =
-                    domain_peer_remaining(prepared_scope_mask).into_nanos();
-                if self.pend_preempt_on_enter {
-                    // SAFETY: Running on `self.cpu` with interrupts and preemption disabled;
-                    // `current_preemption_state()` points to the current thread's live
-                    // `PreemptionState`.
-                    unsafe {
-                        (*current_preemption_state())
-                            .preempts_pending_add(cpu_num_to_mask(self.cpu));
-                    }
-                }
-                self.next_result
-            }
-
-            unsafe fn enter_shallow_idle(&mut self) {
-                self.shallow_idle_calls += 1;
-            }
+            };
+            let waking = mk(self.next_timer_remaining_ns);
+            self.last_peeked_boot_deadline.set(waking.boot_deadline.0);
+            let (all, has_earlier_deferrable) = match self.next_deferrable_remaining_ns {
+                Some(def_rem) if def_rem < self.next_timer_remaining_ns => (mk(def_rem), true),
+                _ => (waking, false),
+            };
+            NextTimerDeadlines { waking, all, has_earlier_deferrable }
         }
 
-        // Pin to a fixed active CPU (preferring a non-boot CPU when available) so the fake domain
-        // sets are constructed once outside the wait loop and the test thread stays off the boot
-        // CPU while interrupts are disabled.
-        // SAFETY: Called from normal thread context with no spinlocks held.
-        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
-        let _restore_affinity = zr::defer(move || {
-            // SAFETY: Restores the original CPU affinity on exit.
-            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
-        });
-        let active_mask = peek_active_mask();
-        let target_cpu = (0..(PerCpu::processor_count() as cpu_num_t))
-            .find(|&cpu| cpu != BOOT_CPU_ID && (active_mask & cpu_num_to_mask(cpu)) != 0)
-            .unwrap_or(BOOT_CPU_ID);
-        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
-        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
-        let local_cpu = curr_cpu_num();
-        expect_eq!(local_cpu, target_cpu);
+        fn prepared_local_timer_stops(prepared: &Self::Prepared) -> bool {
+            prepared.local_timer_stops
+        }
 
+        unsafe fn prepare(
+            &mut self,
+            candidates: &[IdlePowerState],
+        ) -> Result<Option<Self::Prepared>, Status> {
+            self.prepare_calls += 1;
+            let count = candidates.len().min(MAX_IDLE_SELECTION_CANDIDATES);
+            self.seen_candidates[..count].copy_from_slice(&candidates[..count]);
+            self.seen_len = count;
+            if let Some(err) = self.prepare_error {
+                return Err(err);
+            }
+            if self.prepare_returns_none {
+                return Ok(None);
+            }
+            Ok(Some(FakePrepared {
+                primary_scope_mask: candidates[0].scope_cpu_mask(),
+                local_timer_stops: self
+                    .force_prepared_local_timer_stops
+                    .unwrap_or_else(|| candidates.iter().any(IdlePowerState::local_timer_stops)),
+            }))
+        }
+
+        unsafe fn try_enter_idle_lockup(&self) -> Option<Self::LockupGuard> {
+            let Some(lockup) = self.fake_lockup else {
+                return Some(FakeLockupGuard(None));
+            };
+            lockup.enter_calls.set(lockup.enter_calls.get() + 1);
+            if lockup.contention.get() {
+                return None;
+            }
+            lockup.paused.set(true);
+            Some(FakeLockupGuard(Some(lockup)))
+        }
+
+        unsafe fn enter(
+            &mut self,
+            prepared: Self::Prepared,
+            _idle_state: &ScopedCpuIdleState,
+            deferrable_timers: PlatformDeferrableTimers,
+            mut domain_peer_remaining: impl FnMut(u64) -> DurationMono,
+        ) -> Result<CpuIdleOutcome, CpuIdleError> {
+            self.enter_calls += 1;
+            self.observed_lockup_paused_on_enter =
+                self.fake_lockup.is_some_and(|lockup| lockup.paused.get());
+            self.observed_deferrable_timers_on_enter = Some(deferrable_timers);
+            self.observed_wakeup_deadline = load_idle_wakeup_deadline_boot(self.cpu as usize);
+            self.observed_peer_remaining =
+                domain_peer_remaining(prepared.primary_scope_mask).into_nanos();
+            self.observed_broadcast_slot =
+                self.fake_broadcast.broadcast.slot_deadline_for_test(self.cpu);
+            if self.pend_preempt_on_enter {
+                // SAFETY: Running on `self.cpu` with interrupts and preemption disabled;
+                // `current_preemption_state()` points to the current thread's live
+                // `PreemptionState`.
+                unsafe {
+                    (*current_preemption_state()).preempts_pending_add(cpu_num_to_mask(self.cpu));
+                }
+            }
+            self.next_result
+        }
+
+        unsafe fn enter_shallow_idle(&mut self) {
+            self.shallow_idle_calls += 1;
+            self.observed_lockup_paused_on_shallow =
+                self.fake_lockup.is_some_and(|lockup| lockup.paused.get());
+            self.observed_active_mask_on_shallow =
+                self.fake_broadcast.broadcast.active_mask_for_test();
+            self.observed_armed_hint_on_shallow =
+                self.fake_broadcast.broadcast.armed_deadline_hint();
+        }
+    }
+
+    #[inline(never)]
+    fn pick_governed_idle_test_cpu() -> cpu_num_t {
+        let active_mask = peek_active_mask();
+        (0..(PerCpu::processor_count().min(8) as cpu_num_t))
+            .find(|&cpu| cpu != BOOT_CPU_ID && (active_mask & cpu_num_to_mask(cpu)) != 0)
+            .unwrap_or(BOOT_CPU_ID)
+    }
+
+    #[inline(never)]
+    fn acquire_governed_idle_irq_context(
+        target_cpu: cpu_num_t,
+    ) -> Option<(AutoPreemptDisabler, InterruptDisableGuard)> {
+        for _ in 0..100 {
+            let preempt = AutoPreemptDisabler::new();
+            let irqd = InterruptDisableGuard::new();
+            if curr_cpu_num() == target_cpu && preempts_pending() == 0 {
+                return Some((preempt, irqd));
+            }
+            drop(irqd);
+            drop(preempt);
+            let _ = sleep_relative(DurationMono(zx_msec(1)));
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn make_fast_test_domain(local_cpu: cpu_num_t) -> Result<PowerDomain, Status> {
         let cpu_bit = u64::from(cpu_num_to_mask(local_cpu));
         let cluster_mask = cpu_bit | (1u64 << ((local_cpu + 1) % u64::BITS));
         // Synthetic `control_argument` values are never issued to firmware.
@@ -3405,6 +5796,11 @@ mod tests {
                 diagnostic_name: "test-c3",
             },
         ];
+        make_test_domain(local_cpu, &fast_states)
+    }
+
+    #[inline(never)]
+    fn make_long_residency_test_domain(local_cpu: cpu_num_t) -> Result<PowerDomain, Status> {
         let long_states = [
             IdlePowerStateConfig::ARM_WFI,
             IdlePowerStateConfig {
@@ -3419,46 +5815,60 @@ mod tests {
                 diagnostic_name: "test-long",
             },
         ];
-        let fast_set = unwrap_ok!(make_domain_set(local_cpu, &fast_states));
-        let long_residency_set = unwrap_ok!(make_domain_set(local_cpu, &long_states));
-        let empty_set = PowerDomainSet::default();
+        make_test_domain(local_cpu, &long_states)
+    }
 
-        // Acquire preemption- and interrupt-disabled context on `local_cpu` with no preemption
-        // pending; `FakeBackend::peek_next_deadline` supplies a deterministic 200 ms horizon so
-        // Cases 1-5 never race the fair scheduler's 10 ms preemption timer or QEMU TCG stalls.
-        let mut acquired = None;
-        for _ in 0..100 {
-            let preempt = AutoPreemptDisabler::new();
-            let irqd = InterruptDisableGuard::new();
-            if curr_cpu_num() == local_cpu && preempts_pending() == 0 {
-                acquired = Some((preempt, irqd));
-                break;
-            }
-            drop(irqd);
-            drop(preempt);
-            let _ = sleep_relative(DurationMono(zx_msec(1)));
-        }
+    #[inline(never)]
+    fn make_timer_stops_test_domain(local_cpu: cpu_num_t) -> Result<PowerDomain, Status> {
+        let timer_stops_states = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 50_000 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 5_000,
+                entry_latency_ns: 200,
+                exit_latency_ns: 200,
+                scope_cpu_mask: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x0000_0003,
+                diagnostic_name: "test-timer-stops",
+            },
+        ];
+        make_test_domain(local_cpu, &timer_stops_states)
+    }
+
+    /// Drives `enter_governed_idle_with` end to end for entry, cascade, and fallback outcomes.
+    #[test]
+    fn enter_governed_idle_with_fake_domain() {
+        // Pin to a fixed active CPU `< 8` (matching the local `IdleWakeupBroadcast<8, _>` table,
+        // preferring a non-boot CPU when available) so fake domains are constructed once outside
+        // the IRQ-disabled section and dropped after interrupts are re-enabled.
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let fast_domain = unwrap_ok!(make_fast_test_domain(local_cpu));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(fast_domain));
+
         let (_preempt, _irqd) = unwrap_some!(
-            acquired,
+            acquire_governed_idle_irq_context(local_cpu),
             "failed to acquire IRQ/preempt-disabled context on target CPU with preempts_pending == 0"
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(fast_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let retired_fast;
-        let retired_long;
-        let mut retired_end: Option<PowerDomainSet> = None;
-
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
@@ -3466,45 +5876,16 @@ mod tests {
                 sched.reset_processor_idle_time();
             });
 
-            // Reset predictor and idle time before driving governed idle passes.
             // SAFETY: Running on `local_cpu` with interrupts disabled.
             unsafe {
                 IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
             }
             sched.reset_processor_idle_time();
 
-            // 1. Governed domain entry: exercises `peek_next_deadline` -> `select_idle_power_state`
-            //    -> `prepare` -> `ScopedIdleWakeupDeadline` -> `enter` -> kcounter +
-            //    `complete_deep_idle` + predictor update.
+            // 1. Governed domain entry: exercises `peek_next_deadlines`, `select_idle_power_state`,
+            //    `prepare`, `ScopedIdleWakeupDeadline`, `enter`, kcounters, `complete_deep_idle`,
+            //    and predictor updates.
             let domain_before = COUNTER_CPU_IDLE_DOMAIN_ENTRIES.value_curr_cpu();
-            let mut backend = FakeBackend {
-                cpu: local_cpu,
-                next_timer_remaining_ns: zx_msec(200),
-                prepare_returns_none: false,
-                prepare_error: None,
-                pend_preempt_on_enter: false,
-                next_result: Ok(CpuIdleOutcome {
-                    candidate_pos: 0,
-                    domain_last_cpu: true,
-                    denied_by_platform: false,
-                }),
-                prepare_calls: 0,
-                enter_calls: 0,
-                shallow_idle_calls: 0,
-                seen_candidates: [IdlePowerState::default(); MAX_IDLE_SELECTION_CANDIDATES],
-                seen_len: 0,
-                last_peeked_boot_deadline: core::cell::Cell::new(IDLE_WAKEUP_ACTIVE_SENTINEL),
-                observed_wakeup_deadline: IDLE_WAKEUP_ACTIVE_SENTINEL,
-                observed_peer_remaining: -1,
-            };
-            // Populate `SELECTABLE_DEEP_IDLE_FLAGS` using `FakeBackend`'s predicate so this test
-            // does not depend on host `platform_supports_cpu_idle()`.
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
             // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
             // held, and using `FakeBackend`.
             unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
@@ -3613,8 +5994,51 @@ mod tests {
                     IDLE_WAKEUP_ACTIVE_SENTINEL
                 );
             }
+        }
+    }
 
-            // 6. Pending preemption before `prepare` returns early without calling `prepare`,
+    /// Drives `enter_governed_idle_with` for pending-preemption aborts and horizon/empty fast paths.
+    #[test]
+    fn enter_governed_idle_preemption_and_fast_paths() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let fast_domain = unwrap_ok!(make_fast_test_domain(local_cpu));
+        let long_residency_domain = unwrap_ok!(make_long_residency_test_domain(local_cpu));
+
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(fast_domain));
+        // Stash swapped-out domains outside the IRQ-disabled scope so heap frees run with IRQs on.
+        let retired_fast: Option<PowerDomain>;
+        let retired_long: Option<PowerDomain>;
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU with preempts_pending == 0"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+        {
+            let _restore = zr::defer(|| {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            // 1. Pending preemption before `prepare` returns early without calling `prepare`,
             //    `enter`, or shallow idle.
             // SAFETY: Running on `local_cpu` with interrupts disabled.
             unsafe {
@@ -3630,7 +6054,9 @@ mod tests {
                 unsafe {
                     (*current_preemption_state()).preempts_pending_add(cpu_num_to_mask(local_cpu));
                 }
-                // SAFETY: Same as above.
+                // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+                // held, using `FakeBackend`, and `_restore` resets predictor and idle accounting
+                // before re-enabling interrupts.
                 unsafe {
                     IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend);
                 }
@@ -3639,7 +6065,7 @@ mod tests {
             expect_eq!(backend.enter_calls, 0);
             expect_eq!(backend.shallow_idle_calls, 0);
 
-            // 7. `enter` error with a pending preemption aborts directly without falling back to
+            // 2. `enter` error with a pending preemption aborts directly without falling back to
             //    shallow idle or biasing `IDLE_PREDICTORS`, incrementing `denied_fallbacks` only
             //    for `CpuIdleError::Denied`.
             for (err, expect_denied_delta) in
@@ -3680,33 +6106,27 @@ mod tests {
                 );
                 // Predictor was not biased by the aborted attempt: without resetting it, a
                 // follow-up selection still picks `[C3, C2]`.
-                // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
                 let still_selected = unsafe {
                     IDLE_PREDICTORS.with_current_cpu(local_cpu, |predictor| {
-                        sched.select_idle_power_state(
+                        backend.select_idle_power_state(
+                            sched,
                             TimerStopSupport::Unsupported,
                             zx_msec(200),
                             predictor,
-                            |interface, arg| backend.is_state_supported(interface, arg),
                         )
                     })
                 };
                 expect_true!(still_selected.is_some());
             }
 
-            // 8. Residency above timer horizon (10 s > 200 ms fake horizon) takes the shallow
+            // 3. Residency above timer horizon (10 s > 200 ms fake horizon) takes the shallow
             //    idle path without calling `prepare` or `enter`.
             // SAFETY: Running on `local_cpu` with interrupts disabled.
             unsafe {
                 IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
             }
-            retired_fast = sched.exchange_power_domain_set(long_residency_set);
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
+            retired_fast = backend.set_domain(Some(long_residency_domain));
             backend.reset_counts();
             // SAFETY: Same as above.
             unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
@@ -3714,9 +6134,9 @@ mod tests {
             expect_eq!(backend.enter_calls, 0);
             expect_eq!(backend.shallow_idle_calls, 1);
 
-            // 9. Empty domain set takes the lock-free `has_selectable_deep_idle_state` fast path
+            // 4. Empty domain takes the lock-free `has_selectable_deep_idle_state` fast path
             //    straight to baseline shallow idle.
-            retired_long = sched.exchange_power_domain_set(empty_set);
+            retired_long = backend.set_domain(None);
             backend.reset_counts();
             // SAFETY: Same as above.
             unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
@@ -3725,14 +6145,1722 @@ mod tests {
             expect_eq!(backend.shallow_idle_calls, 1);
         }
 
-        // Re-enable interrupts and preemption before synchronizing across CPUs and dropping retired
-        // `PowerDomainSet`s so heap deallocation happens with interrupts enabled.
         drop(_irqd);
         drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
+        drop((retired_fast, retired_long));
+    }
+
+    /// Drives `enter_governed_idle_with` broadcast guards, non-timer-stopping bypass, and armed registration.
+    #[test]
+    fn enter_governed_idle_broadcast_guards_and_registration() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let fast_domain = unwrap_ok!(make_fast_test_domain(local_cpu));
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(fast_domain));
+        let retired_fast: Option<PowerDomain>;
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU with preempts_pending == 0"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+        {
+            let _restore = zr::defer(|| {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            // 1. Defensive guard: if `prepare` reports `local_timer_stops == true` while
+            //    `wakeup_broadcast()` is `None`, fall back to shallow idle without arming hardware
+            //    or entering deep idle.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let arms_before_guard = fake_hw.arm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.force_prepared_local_timer_stops = Some(true);
+            // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+            // held, using `FakeBackend`, and `_restore` resets predictor and idle accounting
+            // before re-enabling interrupts.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            backend.force_prepared_local_timer_stops = None;
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 0);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_guard);
+
+            // 2. Non-timer-stopping bypass: with `wakeup_broadcast()` enabled on a domain whose
+            //    prepared states do NOT stop the local timer (`fast_set`), deep idle proceeds
+            //    without registering, clearing, or incrementing broadcast kcounters.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let regs_before_non_ts = COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu();
+            let rearms_before_non_ts = COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu();
+            let arms_before_non_ts = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_non_ts = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.broadcast_enabled = true;
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            backend.broadcast_enabled = false;
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(backend.observed_broadcast_slot, ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 0);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_non_ts);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_non_ts);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(), regs_before_non_ts);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before_non_ts);
+
+            // 3. `LOCAL_TIMER_STOPS` domain with `wakeup_broadcast() == None` takes fast path
+            //    straight to shallow idle.
+            retired_fast = backend.set_domain(Some(timer_stops_domain));
+            let arms_before_no_bc = fake_hw.arm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 0);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_no_bc);
+
+            // 4. `AlwaysOnWakeupTimer` + `WakeupRegistration::Armed`: arms broadcast hardware,
+            //    increments registration + rearm kcounters, enters deep idle with slot armed, and
+            //    clears the slot + eagerly disarms hardware on exit.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let regs_before = COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu();
+            let rearms_before = COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu();
+            let cpu_before_ts = COUNTER_CPU_IDLE_CPU_ENTRIES.value_curr_cpu();
+            let arms_before_ts = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_ts = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.broadcast_enabled = true;
+            backend.next_result = Ok(CpuIdleOutcome {
+                candidate_pos: 0,
+                domain_last_cpu: false,
+                denied_by_platform: false,
+            });
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(backend.observed_broadcast_slot, backend.last_peeked_boot_deadline.get());
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 1);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_ts + 1);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_ts + 1);
+            expect_eq!(fake_broadcast.slot_deadline_for_test(local_cpu), ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+            expect_eq!(fake_broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(), regs_before + 1);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before + 1);
+            expect_eq!(COUNTER_CPU_IDLE_CPU_ENTRIES.value_curr_cpu(), cpu_before_ts + 1);
+
+            // 5. `AlwaysOnWakeupTimer` + `Armed` with pending preemption after registration:
+            //    clears the broadcast slot, eagerly disarms hardware, and returns early.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let regs_before_preempt = COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu();
+            let rearms_before_preempt = COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu();
+            let arms_before_preempt = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_preempt = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            fake_broadcast_handle.pend_preempt_on_register.set(true);
+            {
+                let _clear_pending = zr::defer(|| {
+                    // SAFETY: Running on `local_cpu` with interrupts and preemption disabled.
+                    unsafe { (*current_preemption_state()).preempts_pending_clear() };
+                });
+                // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+                // held, using `FakeBackend`, and `_restore` resets predictor and idle accounting
+                // before re-enabling interrupts.
+                unsafe {
+                    IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend);
+                }
+                expect_true!(preempts_pending() != 0);
+            }
+            fake_broadcast_handle.pend_preempt_on_register.set(false);
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 1);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_preempt + 1);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_preempt + 1);
+            expect_eq!(fake_broadcast.slot_deadline_for_test(local_cpu), ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+            expect_eq!(fake_broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+            expect_eq!(
+                COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(),
+                regs_before_preempt + 1
+            );
+            expect_eq!(
+                COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(),
+                rearms_before_preempt + 1
+            );
         }
-        drop((retired_fast, retired_long, retired_end));
+
+        drop(_irqd);
+        drop(_preempt);
+        drop(retired_fast);
+    }
+
+    /// Drives `enter_governed_idle_with` broadcast `AlreadyDue`, `Unavailable`, and peer-hint paths.
+    #[test]
+    fn enter_governed_idle_broadcast_due_unavailable_and_peer() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend =
+            FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU with preempts_pending == 0"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+        {
+            let _restore = zr::defer(|| {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            // 1. `AlwaysOnWakeupTimer` + `WakeupRegistration::AlreadyDue`: returns early without
+            //    entering deep or shallow idle or calling `clear_deadline`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let regs_before_due = COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu();
+            let rearms_before_due = COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu();
+            let arms_before_due = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_due = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            fake_broadcast_handle.register_now_advance_ns.set(zx_msec(200));
+            // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+            // held, using `FakeBackend`, and `_restore` resets predictor and idle accounting
+            // before re-enabling interrupts.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            fake_broadcast_handle.register_now_advance_ns.set(0);
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 0);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_due);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_due);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(), regs_before_due);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before_due);
+            expect_eq!(fake_broadcast.slot_deadline_for_test(local_cpu), ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+            expect_eq!(
+                load_idle_wakeup_deadline_boot(local_cpu as usize),
+                IDLE_WAKEUP_ACTIVE_SENTINEL
+            );
+
+            // 2. `AlwaysOnWakeupTimer` + `WakeupRegistration::Unavailable`: attempts hardware
+            //    arming once, falls back to shallow idle without entering deep idle or calling
+            //    `clear_deadline`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let regs_before_unavail = COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu();
+            let rearms_before_unavail = COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu();
+            let arms_before_unavail = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_unavail = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            fake_hw.available.store(false, Ordering::Relaxed);
+            backend.reset_counts();
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            fake_hw.available.store(true, Ordering::Relaxed);
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 0);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_unavail + 1);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_unavail);
+            expect_eq!(
+                COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(),
+                regs_before_unavail
+            );
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before_unavail);
+            expect_eq!(fake_broadcast.slot_deadline_for_test(local_cpu), ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+            expect_eq!(
+                load_idle_wakeup_deadline_boot(local_cpu as usize),
+                IDLE_WAKEUP_ACTIVE_SENTINEL
+            );
+
+            // 3. Registration behind an already-armed earlier peer deadline (`Armed && !rearmed`)
+            //    neither re-arms nor disarms hardware, leaves `hw_rearms` unchanged, preserves the
+            //    peer slot/hint across `clear_deadline`, and clamps only `BOOT_CPU_ID`'s published
+            //    wakeup deadline (secondary CPUs publish their unclamped local comparator deadline).
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let peer = if local_cpu == 7 { 6 } else { 7 };
+            let now: zx_instant_boot_t = 1_000_000_000;
+            expect_true!(
+                fake_broadcast.register_deadline_with_now(peer, now + zx_msec(50), now, || now)
+                    == (WakeupRegistration::Armed, true)
+            );
+            let peer_hint = fake_broadcast.armed_deadline_hint();
+            let regs_before_peer = COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu();
+            let rearms_before_peer = COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu();
+            let arms_before_peer = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_peer = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.fixed_now_boot = Some(now);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            backend.fixed_now_boot = None;
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(backend.observed_broadcast_slot, backend.last_peeked_boot_deadline.get());
+            let expected_published_wakeup = if local_cpu == BOOT_CPU_ID {
+                peer_hint
+            } else {
+                backend.last_peeked_boot_deadline.get()
+            };
+            expect_eq!(backend.observed_wakeup_deadline, expected_published_wakeup);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 1);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_peer);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_peer);
+            expect_eq!(
+                COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(),
+                regs_before_peer + 1
+            );
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before_peer);
+            expect_eq!(fake_broadcast.slot_deadline_for_test(local_cpu), ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast.armed_deadline_hint(), peer_hint);
+            expect_eq!(fake_broadcast.active_mask_for_test(), cpu_num_to_mask(peer));
+            fake_broadcast.clear_deadline(peer);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+            expect_eq!(fake_broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+        }
+    }
+
+    /// Drives `enter_governed_idle_with` broadcast cleanup on denial and timerless `LOCAL_TIMER_STOPS`.
+    #[test]
+    fn enter_governed_idle_broadcast_denial_and_timerless() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend =
+            FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU with preempts_pending == 0"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+        {
+            let _restore = zr::defer(|| {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            // 1. `enter` returning `Err(CpuIdleError::Denied)` clears the broadcast slot and
+            //    disarms hardware when returning early on pending preemption.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let denied_before_ts_err = COUNTER_CPU_IDLE_DENIED_FALLBACKS.value_curr_cpu();
+            let arms_before_ts_err = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_ts_err = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.next_result = Err(CpuIdleError::Denied);
+            backend.pend_preempt_on_enter = true;
+            {
+                let _clear_pending = zr::defer(|| {
+                    // SAFETY: Running on `local_cpu` with interrupts and preemption disabled.
+                    unsafe { (*current_preemption_state()).preempts_pending_clear() };
+                });
+                // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+                // held, using `FakeBackend`, and `_restore` resets predictor and idle accounting
+                // before re-enabling interrupts.
+                unsafe {
+                    IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend);
+                }
+                expect_true!(preempts_pending() != 0);
+            }
+            backend.pend_preempt_on_enter = false;
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 1);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_ts_err + 1);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_ts_err + 1);
+            expect_eq!(fake_broadcast.slot_deadline_for_test(local_cpu), ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+            expect_eq!(fake_broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+            expect_eq!(
+                COUNTER_CPU_IDLE_DENIED_FALLBACKS.value_curr_cpu(),
+                denied_before_ts_err + 1
+            );
+
+            // 2. Denied without a pending preemption falls back to shallow idle only *after*
+            //    clearing the broadcast slot and disarming hardware.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let denied_before_ts_shallow = COUNTER_CPU_IDLE_DENIED_FALLBACKS.value_curr_cpu();
+            let arms_before_ts_shallow = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_ts_shallow = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            backend.next_result = Ok(CpuIdleOutcome {
+                candidate_pos: 0,
+                domain_last_cpu: false,
+                denied_by_platform: false,
+            });
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_eq!(backend.observed_active_mask_on_shallow, 0);
+            expect_eq!(backend.observed_armed_hint_on_shallow, ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 1);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_ts_shallow + 1);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_ts_shallow + 1);
+            expect_eq!(fake_broadcast.slot_deadline_for_test(local_cpu), ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+            expect_eq!(fake_broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+            expect_eq!(
+                COUNTER_CPU_IDLE_DENIED_FALLBACKS.value_curr_cpu(),
+                denied_before_ts_shallow + 1
+            );
+
+            // 3. Timerless `LOCAL_TIMER_STOPS` entry (`boot_deadline == ZX_TIME_INFINITE`) enters
+            //    deep idle without acquiring `hw_lock` for registration or clearance or
+            //    incrementing broadcast kcounters.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let regs_before_inf = COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu();
+            let rearms_before_inf = COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu();
+            let arms_before_inf = fake_hw.arm_calls.load(Ordering::Relaxed);
+            let disarms_before_inf = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            backend.next_timer_remaining_ns = zx_msec(200);
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(backend.observed_broadcast_slot, ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 0);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_inf);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before_inf);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(), regs_before_inf);
+            expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before_inf);
+        }
+    }
+
+    /// Verifies `IdleLockupGuard` scoping across deep idle entry, error fallback, and contention.
+    #[test]
+    fn enter_governed_idle_lockup_guard_lifecycle() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let fake_lockup = FakeLockup::new();
+        let mut backend =
+            FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
+        backend.fake_lockup = Some(&fake_lockup);
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+
+        {
+            let _restore = zr::defer(|| {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            // 1. Successful deep idle pauses lockup detection across `enter` and restores on exit.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+            // held, using `FakeBackend`.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_true!(backend.observed_lockup_paused_on_enter);
+            expect_false!(fake_lockup.paused.get());
+            expect_eq!(fake_lockup.enter_calls.get(), 1);
+            expect_eq!(fake_lockup.drop_calls.get(), 1);
+
+            // 2. Denied deep idle drops the lockup guard before falling back to shallow idle.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_result = Err(CpuIdleError::Denied);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_lockup_paused_on_enter);
+            expect_false!(backend.observed_lockup_paused_on_shallow);
+            expect_false!(fake_lockup.paused.get());
+            expect_eq!(fake_lockup.enter_calls.get(), 1);
+            expect_eq!(fake_lockup.drop_calls.get(), 1);
+
+            // 3. Peer-checker contention (`try_enter_idle_lockup() == None`) skips `enter`, clears
+            //    the armed broadcast slot, and falls back to shallow idle.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let disarms_before = fake_hw.disarm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.next_result = Ok(CpuIdleOutcome {
+                candidate_pos: 0,
+                domain_last_cpu: false,
+                denied_by_platform: false,
+            });
+            fake_lockup.contention.set(true);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            fake_lockup.contention.set(false);
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_false!(backend.observed_lockup_paused_on_shallow);
+            expect_eq!(backend.observed_active_mask_on_shallow, 0);
+            expect_eq!(backend.observed_armed_hint_on_shallow, ZX_TIME_INFINITE);
+            expect_eq!(fake_broadcast_handle.clear_wakeup_calls.get(), 1);
+            expect_eq!(fake_hw.disarm_calls.load(Ordering::Relaxed), disarms_before + 1);
+            expect_eq!(fake_lockup.enter_calls.get(), 1);
+            expect_eq!(fake_lockup.drop_calls.get(), 0);
+        }
+    }
+
+    /// Verifies `enter_governed_idle_with` on `BOOT_CPU_ID` clamps horizon and wakeup deadline.
+    #[test]
+    fn enter_governed_idle_boot_cpu_clamps_to_broadcast_hint() {
+        // Pin unconditionally to `BOOT_CPU_ID` so SMP runs exercise `BOOT_CPU_ID`'s broadcast-hint
+        // clamping end to end.
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        // SAFETY: Pins the test thread to `BOOT_CPU_ID` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(BOOT_CPU_ID)) };
+        assert_eq!(curr_cpu_num(), BOOT_CPU_ID);
+
+        let timer_stops_states = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 200_000 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: 10_000,
+                entry_latency_ns: 200,
+                exit_latency_ns: 200,
+                scope_cpu_mask: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x0000_0004,
+                diagnostic_name: "boot-c2-ts",
+            },
+        ];
+        let timer_stops_domain = unwrap_ok!(make_test_domain(BOOT_CPU_ID, &timer_stops_states));
+
+        let fixed_now: zx_instant_boot_t = 1_000_000_000;
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(BOOT_CPU_ID, &fake_broadcast);
+        let mut backend =
+            FakeBackend::new(BOOT_CPU_ID, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
+        backend.fixed_now_boot = Some(fixed_now);
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(BOOT_CPU_ID),
+            "failed to acquire IRQ/preempt-disabled context on BOOT_CPU_ID"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+        {
+            let _restore = zr::defer(|| {
+                // SAFETY: Running on `BOOT_CPU_ID` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS
+                        .with_current_cpu_mut(BOOT_CPU_ID, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            // SAFETY: Running on `BOOT_CPU_ID` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(BOOT_CPU_ID, |predictor| predictor.reset());
+            }
+            sched.reset_processor_idle_time();
+
+            // 1. Peer deadline earlier than `BOOT_CPU_ID`'s comparator but above `min_residency_ns`
+            //    clamps `BOOT_CPU_ID`'s published wakeup deadline to `peer_hint` while registering
+            //    `BOOT_CPU_ID`'s unclamped local comparator deadline in its broadcast slot.
+            let peer: cpu_num_t = BOOT_CPU_ID + 1;
+            let peer_hint = fixed_now + zx_msec(50);
+            expect_true!(
+                fake_broadcast.register_deadline_with_now(peer, peer_hint, fixed_now, || fixed_now)
+                    == (WakeupRegistration::Armed, true)
+            );
+            backend.reset_counts();
+            // SAFETY: Running on `BOOT_CPU_ID` with interrupts and preemption disabled.
+            unsafe { IdlePowerThread::enter_governed_idle_with(BOOT_CPU_ID, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(backend.observed_wakeup_deadline, peer_hint);
+            expect_eq!(backend.observed_broadcast_slot, fixed_now + zx_msec(200));
+            expect_eq!(fake_broadcast.active_mask_for_test(), cpu_num_to_mask(peer));
+            expect_eq!(fake_broadcast.armed_deadline_hint(), peer_hint);
+            fake_broadcast.clear_deadline(peer);
+
+            // 2. Imminent peer deadline below `min_residency_ns` (1 us < 10 us) clamps
+            //    `BOOT_CPU_ID`'s selection horizon so it falls back to shallow idle without
+            //    calling `prepare` or `enter`.
+            // SAFETY: Running on `BOOT_CPU_ID` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(BOOT_CPU_ID, |predictor| predictor.reset());
+            }
+            let imminent_hint = fixed_now + 1_000;
+            expect_true!(
+                fake_broadcast
+                    .register_deadline_with_now(peer, imminent_hint, fixed_now, || fixed_now)
+                    == (WakeupRegistration::Armed, true)
+            );
+            backend.reset_counts();
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(BOOT_CPU_ID, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 0);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_eq!(fake_broadcast.active_mask_for_test(), cpu_num_to_mask(peer));
+            expect_eq!(fake_broadcast.armed_deadline_hint(), imminent_hint);
+            fake_broadcast.clear_deadline(peer);
+            expect_eq!(fake_broadcast.active_mask_for_test(), 0);
+        }
+    }
+
+    /// Verifies `clamp_domain_peer_ns_with_broadcast` across caller, scope, mode, and hint cases.
+    #[test]
+    fn clamp_domain_peer_ns_with_broadcast_branches() {
+        let now_boot: zx_instant_boot_t = 100_000_000;
+        let peer_ns: zx_duration_mono_t = 20_000_000;
+        let boot_bit = 1u64 << BOOT_CPU_ID;
+        let other_cluster = 0xf0u64 & !boot_bit;
+        let secondary_cpu = BOOT_CPU_ID + 1;
+
+        struct Case {
+            name: &'static str,
+            scope_mask: u64,
+            cpu_num: cpu_num_t,
+            timer_stop_support: TimerStopSupport,
+            armed_hint: zx_instant_boot_t,
+            expect_loaded: bool,
+            expected_ns: zx_duration_mono_t,
+        }
+
+        let cases = [
+            Case {
+                name: "secondary in boot-containing domain clamps to earlier broadcast hint",
+                scope_mask: boot_bit | (1u64 << secondary_cpu),
+                cpu_num: secondary_cpu,
+                timer_stop_support: TimerStopSupport::AlwaysOnWakeupTimer,
+                armed_hint: now_boot + 2_000_000,
+                expect_loaded: true,
+                expected_ns: 2_000_000,
+            },
+            Case {
+                name: "secondary in boot domain keeps smaller peer_ns when hint is later",
+                scope_mask: boot_bit | (1u64 << secondary_cpu),
+                cpu_num: secondary_cpu,
+                timer_stop_support: TimerStopSupport::AlwaysOnWakeupTimer,
+                armed_hint: now_boot + 50_000_000,
+                expect_loaded: true,
+                expected_ns: peer_ns,
+            },
+            Case {
+                name: "infinite armed hint leaves peer_ns unchanged",
+                scope_mask: boot_bit | (1u64 << secondary_cpu),
+                cpu_num: secondary_cpu,
+                timer_stop_support: TimerStopSupport::AlwaysOnWakeupTimer,
+                armed_hint: ZX_TIME_INFINITE,
+                expect_loaded: true,
+                expected_ns: peer_ns,
+            },
+            Case {
+                name: "overdue broadcast hint clamps to 0",
+                scope_mask: boot_bit | (1u64 << secondary_cpu),
+                cpu_num: secondary_cpu,
+                timer_stop_support: TimerStopSupport::AlwaysOnWakeupTimer,
+                armed_hint: now_boot - 500,
+                expect_loaded: true,
+                expected_ns: 0,
+            },
+            Case {
+                name: "domain without BOOT_CPU_ID skips broadcast hint",
+                scope_mask: other_cluster,
+                cpu_num: 4,
+                timer_stop_support: TimerStopSupport::AlwaysOnWakeupTimer,
+                armed_hint: now_boot + 1_000_000,
+                expect_loaded: false,
+                expected_ns: peer_ns,
+            },
+            Case {
+                name: "caller == BOOT_CPU_ID skips broadcast hint (already clamped own horizon)",
+                scope_mask: boot_bit | (1u64 << secondary_cpu),
+                cpu_num: BOOT_CPU_ID,
+                timer_stop_support: TimerStopSupport::AlwaysOnWakeupTimer,
+                armed_hint: now_boot + 1_000_000,
+                expect_loaded: false,
+                expected_ns: peer_ns,
+            },
+            Case {
+                name: "TimerStopSupport::Unsupported skips broadcast hint",
+                scope_mask: boot_bit | (1u64 << secondary_cpu),
+                cpu_num: secondary_cpu,
+                timer_stop_support: TimerStopSupport::Unsupported,
+                armed_hint: now_boot + 1_000_000,
+                expect_loaded: false,
+                expected_ns: peer_ns,
+            },
+        ];
+
+        for case in cases {
+            let mut loaded = false;
+            let actual = clamp_domain_peer_ns_with_broadcast(
+                peer_ns,
+                case.scope_mask,
+                case.cpu_num,
+                now_boot,
+                case.timer_stop_support,
+                || {
+                    loaded = true;
+                    case.armed_hint
+                },
+            );
+            expect_eq!(loaded, case.expect_loaded, case.name);
+            expect_eq!(actual, case.expected_ns, case.name);
+        }
+    }
+
+    /// Fake always-on wakeup timer backend for deterministic `IdleWakeupBroadcast` tests.
+    struct FakeHardwareWakeupTimer {
+        available: AtomicBool,
+        max_delta_ns: AtomicI64,
+        arm_calls: AtomicU32,
+        disarm_calls: AtomicU32,
+        last_armed: AtomicI64,
+    }
+
+    impl FakeHardwareWakeupTimer {
+        const fn new(available: bool, max_delta_ns: i64) -> Self {
+            Self {
+                available: AtomicBool::new(available),
+                max_delta_ns: AtomicI64::new(max_delta_ns),
+                arm_calls: AtomicU32::new(0),
+                disarm_calls: AtomicU32::new(0),
+                last_armed: AtomicI64::new(ZX_TIME_INFINITE),
+            }
+        }
+    }
+
+    impl HardwareWakeupTimer for &FakeHardwareWakeupTimer {
+        fn arm_deadline(
+            &self,
+            now: zx_instant_boot_t,
+            deadline: zx_instant_boot_t,
+        ) -> Option<zx_instant_boot_t> {
+            self.arm_calls.fetch_add(1, Ordering::Relaxed);
+            if !self.available.load(Ordering::Relaxed) {
+                return None;
+            }
+            let max_delta = self.max_delta_ns.load(Ordering::Relaxed);
+            let armed =
+                if max_delta > 0 { now.saturating_add(max_delta).min(deadline) } else { deadline };
+            self.last_armed.store(armed, Ordering::Relaxed);
+            Some(armed)
+        }
+
+        fn disarm(&self) {
+            self.disarm_calls.fetch_add(1, Ordering::Relaxed);
+            self.last_armed.store(ZX_TIME_INFINITE, Ordering::Relaxed);
+        }
+    }
+
+    /// Verifies `IdleWakeupBroadcast` registration, re-arm, due/unavailable checks, and bounds.
+    #[test]
+    fn wakeup_broadcast_registration_paths() {
+        let hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&hw));
+        let _irq_guard = InterruptDisableGuard::new();
+
+        // Out-of-range CPU is rejected without touching hardware or sampling `now_fn`.
+        let mut unexpected_now = false;
+        expect_true!(
+            broadcast.register_deadline_with_now(8, 2_000, 1_000, || {
+                unexpected_now = true;
+                1_000
+            }) == (WakeupRegistration::Unavailable, false)
+        );
+        expect_false!(unexpected_now);
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 0);
+
+        // `ZX_TIME_INFINITE` succeeds without arming hardware.
+        expect_true!(
+            broadcast.register_deadline_with_now(0, ZX_TIME_INFINITE, 1_000, || {
+                unexpected_now = true;
+                1_000
+            }) == (WakeupRegistration::Armed, false)
+        );
+        expect_false!(unexpected_now);
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(broadcast.active_mask_for_test(), 0);
+
+        // Already-due deadline returns `AlreadyDue` without arming hardware.
+        expect_true!(
+            broadcast.register_deadline_with_now(1, 1_000, 1_000, || {
+                unexpected_now = true;
+                1_000
+            }) == (WakeupRegistration::AlreadyDue, false)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(1, 900, 1_000, || {
+                unexpected_now = true;
+                1_000
+            }) == (WakeupRegistration::AlreadyDue, false)
+        );
+        expect_false!(unexpected_now);
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(broadcast.active_mask_for_test(), 0);
+
+        // First future registration on `BOOT_CPU_ID` (`cpu 0`) arms hardware.
+        expect_true!(
+            broadcast.register_deadline_with_now(0, 5_000, 1_000, || 1_000)
+                == (WakeupRegistration::Armed, true)
+        );
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 1);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), 5_000);
+        expect_eq!(broadcast.active_mask_for_test(), cpu_num_to_mask(0));
+
+        // Later or equal deadline on CPUs 2 and 3 records slots without reprogramming hardware or
+        // re-sampling `now_fn`.
+        expect_true!(
+            broadcast.register_deadline_with_now(2, 5_000, 1_100, || {
+                unexpected_now = true;
+                1_100
+            }) == (WakeupRegistration::Armed, false)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(3, 9_000, 1_200, || {
+                unexpected_now = true;
+                1_200
+            }) == (WakeupRegistration::Armed, false)
+        );
+        expect_false!(unexpected_now);
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 1);
+
+        // Earlier deadline on CPU 4 reprograms hardware directly.
+        expect_true!(
+            broadcast.register_deadline_with_now(4, 3_000, 1_300, || 1_300)
+                == (WakeupRegistration::Armed, true)
+        );
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 2);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), 3_000);
+
+        // Overwriting an existing finite slot with `ZX_TIME_INFINITE` or an `AlreadyDue` deadline
+        // clears that slot and bit without disarming hardware while other CPUs remain active.
+        expect_eq!(broadcast.slot_deadline_for_test(2), 5_000);
+        expect_true!(
+            broadcast.register_deadline_with_now(2, ZX_TIME_INFINITE, 1_400, || 1_400)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_eq!(broadcast.slot_deadline_for_test(2), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.slot_deadline_for_test(3), 9_000);
+        expect_true!(
+            broadcast.register_deadline_with_now(3, 1_400, 1_400, || 1_400)
+                == (WakeupRegistration::AlreadyDue, false)
+        );
+        expect_eq!(broadcast.slot_deadline_for_test(3), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.active_mask_for_test(), cpu_num_to_mask(0) | cpu_num_to_mask(4));
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 2);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 0);
+
+        // If `now_fn` advances past `deadline` before arming, clear any prior slot and return
+        // `AlreadyDue`.
+        expect_true!(
+            broadcast.register_deadline_with_now(5, 6_000, 1_450, || 1_450)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_eq!(broadcast.slot_deadline_for_test(5), 6_000);
+        let res = broadcast.register_deadline_with_now(5, 2_000, 1_500, || 2_000);
+        expect_true!(res == (WakeupRegistration::AlreadyDue, false));
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), 2);
+        expect_eq!(broadcast.slot_deadline_for_test(5), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.active_mask_for_test(), cpu_num_to_mask(0) | cpu_num_to_mask(4));
+
+        // Clamped arming passes the fresh post-lock `now_fn()` timestamp (700, not stale pre-lock
+        // `now_boot` 500) to `arm_deadline`, preserves the unclamped CPU deadline, and records the
+        // clamped hardware deadline in `armed_deadline_hint`.
+        let clamped_hw = FakeHardwareWakeupTimer::new(true, 1_000);
+        stack_pin_init!(let clamped_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&clamped_hw));
+        expect_true!(
+            clamped_broadcast.register_deadline_with_now(1, 10_000, 500, || 700)
+                == (WakeupRegistration::Armed, true)
+        );
+        expect_eq!(clamped_hw.last_armed.load(Ordering::Relaxed), 1_700);
+        expect_eq!(clamped_broadcast.armed_deadline_hint(), 1_700);
+        expect_eq!(clamped_broadcast.slot_deadline_for_test(1), 10_000);
+
+        // Overwriting the sole active slot with `ZX_TIME_INFINITE` disarms hardware immediately.
+        expect_true!(
+            clamped_broadcast.register_deadline_with_now(1, ZX_TIME_INFINITE, 600, || 600)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_eq!(clamped_hw.disarm_calls.load(Ordering::Relaxed), 1);
+        expect_eq!(clamped_broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+        expect_eq!(clamped_broadcast.active_mask_for_test(), 0);
+
+        // Exercise `is_armed_for_only_boot_cpu` across disarmed, boot-CPU-armed, and
+        // secondary-CPU-armed states for both single-CPU and SMP online masks.
+        #[cfg(debug_assertions)]
+        {
+            let boot_only = cpu_num_to_mask(BOOT_CPU_ID);
+            let smp_online = boot_only | cpu_num_to_mask(1);
+            let mut online_mask_calls = 0usize;
+            expect_false!(clamped_broadcast.is_armed_for_only_boot_cpu(|| {
+                online_mask_calls += 1;
+                boot_only
+            }));
+            expect_eq!(online_mask_calls, 0);
+            expect_false!(clamped_broadcast.is_armed_for_only_boot_cpu(|| smp_online));
+            expect_true!(
+                clamped_broadcast.register_deadline_with_now(BOOT_CPU_ID, 2_000, 700, || 700)
+                    == (WakeupRegistration::Armed, true)
+            );
+            expect_true!(clamped_broadcast.is_armed_for_only_boot_cpu(|| {
+                online_mask_calls += 1;
+                smp_online
+            }));
+            expect_eq!(online_mask_calls, 0);
+            expect_true!(clamped_broadcast.is_armed_for_only_boot_cpu(|| boot_only));
+            clamped_broadcast.clear_deadline(BOOT_CPU_ID);
+            expect_false!(clamped_broadcast.is_armed_for_only_boot_cpu(|| boot_only));
+            expect_true!(
+                clamped_broadcast.register_deadline_with_now(1, 2_000, 700, || 700)
+                    == (WakeupRegistration::Armed, true)
+            );
+            expect_false!(clamped_broadcast.is_armed_for_only_boot_cpu(|| {
+                online_mask_calls += 1;
+                smp_online
+            }));
+            expect_eq!(online_mask_calls, 1);
+            expect_true!(clamped_broadcast.is_armed_for_only_boot_cpu(|| boot_only));
+            clamped_broadcast.clear_deadline(1);
+            expect_false!(clamped_broadcast.is_armed_for_only_boot_cpu(|| boot_only));
+        }
+
+        // Unavailable hardware attempts arming once, clears any prior slot, preserves the prior
+        // armed hint, and returns `Unavailable`.
+        expect_true!(
+            broadcast.register_deadline_with_now(6, 7_000, 1_450, || 1_450)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_eq!(broadcast.slot_deadline_for_test(6), 7_000);
+        let arms_before_unavail = hw.arm_calls.load(Ordering::Relaxed);
+        hw.available.store(false, Ordering::Relaxed);
+        expect_true!(
+            broadcast.register_deadline_with_now(6, 2_500, 1_500, || 1_500)
+                == (WakeupRegistration::Unavailable, false)
+        );
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), arms_before_unavail + 1);
+        expect_eq!(broadcast.slot_deadline_for_test(6), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.active_mask_for_test(), cpu_num_to_mask(0) | cpu_num_to_mask(4));
+        expect_eq!(broadcast.armed_deadline_hint(), 3_000);
+    }
+
+    /// Verifies `IdleWakeupBroadcast` IRQ dispatch, boot+secondary wakes, and clamped re-arms.
+    #[test]
+    fn wakeup_broadcast_irq_dispatch_and_clamped_rearm() {
+        // Simulate a hardware timer clamped to at most 10_000 ns per oneshot arm.
+        let hw = FakeHardwareWakeupTimer::new(true, 10_000);
+        stack_pin_init!(let broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&hw));
+        let _irq_guard = InterruptDisableGuard::new();
+
+        // CPU 0 (`BOOT_CPU_ID`) at 2_500 (strictly past when IRQ arrives at 3_000), CPU 3 at
+        // 25_000, CPU 4 at 3_000 (expired after a future slot), and CPU 5 at 24_000 (earlier than
+        // lower-numbered CPU 3 so ascending bit-scan order exercises `d < earliest_future`).
+        expect_true!(
+            broadcast.register_deadline_with_now(0, 2_500, 1_000, || 1_000)
+                == (WakeupRegistration::Armed, true)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(3, 25_000, 1_000, || 1_000)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(4, 3_000, 1_000, || 1_000)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(5, 24_000, 1_000, || 1_000)
+                == (WakeupRegistration::Armed, false)
+        );
+
+        // IRQ fires at `now = 3_000`: wakes CPUs 0 (`deadline < now`) and 4 (`deadline == now`),
+        // re-arms clamped to `3_000 + 10_000` toward CPU 5's earlier 24_000 deadline without
+        // calling `hw.disarm()`.
+        let (mask1, rearmed1) = broadcast.handle_irq_with_now(|| 3_000);
+        expect_eq!(mask1, cpu_num_to_mask(0) | cpu_num_to_mask(4));
+        expect_eq!(broadcast_ipi_mask(mask1, cpu_mask_t::MAX), cpu_num_to_mask(4));
+        expect_true!(rearmed1);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), 13_000);
+        expect_eq!(broadcast.armed_deadline_hint(), 13_000);
+        // A later registration while re-armed must take the fast path
+        // (`state.armed_deadline == 13_000`).
+        expect_true!(
+            broadcast.register_deadline_with_now(1, 20_000, 3_100, || 3_100)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), 13_000);
+        broadcast.clear_deadline(1);
+        expect_eq!(broadcast.slot_deadline_for_test(0), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.slot_deadline_for_test(4), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.slot_deadline_for_test(3), 25_000);
+        expect_eq!(broadcast.slot_deadline_for_test(5), 24_000);
+        expect_eq!(broadcast.active_mask_for_test(), cpu_num_to_mask(3) | cpu_num_to_mask(5));
+
+        // Intermediate clamped IRQ at `now = 13_000`: wakes 0 CPUs, re-arms to `13_000 + 10_000`
+        // without calling `hw.disarm()`.
+        let (mask2, rearmed2) = broadcast.handle_irq_with_now(|| 13_000);
+        expect_eq!(mask2, 0);
+        expect_true!(rearmed2);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), 23_000);
+        expect_eq!(broadcast.armed_deadline_hint(), 23_000);
+
+        // Second intermediate clamped IRQ at `now = 23_000`: wakes 0 CPUs, re-arms to CPU 5's
+        // exact 24_000 (not CPU 3's 25_000) without calling `hw.disarm()`.
+        let (mask3, rearmed3) = broadcast.handle_irq_with_now(|| 23_000);
+        expect_eq!(mask3, 0);
+        expect_true!(rearmed3);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), 24_000);
+        expect_eq!(broadcast.armed_deadline_hint(), 24_000);
+
+        // At `now = 24_000`: wakes CPU 5 and re-arms for CPU 3 at 25_000 without disarming.
+        let (mask4, rearmed4) = broadcast.handle_irq_with_now(|| 24_000);
+        expect_eq!(mask4, cpu_num_to_mask(5));
+        expect_true!(rearmed4);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), 25_000);
+        expect_eq!(broadcast.armed_deadline_hint(), 25_000);
+
+        // Final IRQ at `now = 25_000`: wakes CPU 3 and disarms hardware on the non-rearmed path.
+        let (mask5, rearmed5) = broadcast.handle_irq_with_now(|| 25_000);
+        expect_eq!(mask5, cpu_num_to_mask(3));
+        expect_false!(rearmed5);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 1);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.active_mask_for_test(), 0);
+
+        // If hardware re-arm fails (`None`) while future sleepers remain, `handle_irq_with_now`
+        // disarms hardware, clears their slots, and wakes them fail-safely so no CPU is stranded.
+        expect_true!(
+            broadcast.register_deadline_with_now(2, 30_000, 26_000, || 26_000)
+                == (WakeupRegistration::Armed, true)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(4, 35_000, 26_000, || 26_000)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(6, 40_000, 26_000, || 26_000)
+                == (WakeupRegistration::Armed, false)
+        );
+        let arms_before_fail = hw.arm_calls.load(Ordering::Relaxed);
+        let disarms_before_fail = hw.disarm_calls.load(Ordering::Relaxed);
+        hw.available.store(false, Ordering::Relaxed);
+        let (mask_fail, rearmed_fail) = broadcast.handle_irq_with_now(|| 30_000);
+        expect_eq!(hw.arm_calls.load(Ordering::Relaxed), arms_before_fail + 1);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), disarms_before_fail + 1);
+        expect_eq!(mask_fail, cpu_num_to_mask(2) | cpu_num_to_mask(4) | cpu_num_to_mask(6));
+        expect_false!(rearmed_fail);
+        expect_eq!(broadcast.slot_deadline_for_test(2), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.slot_deadline_for_test(4), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.slot_deadline_for_test(6), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.active_mask_for_test(), 0);
+        expect_eq!(broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+
+        // Exercise the full-width `N == cpu_mask_t::BITS as usize` (32-CPU) `VALID_MASK` without
+        // shift overflow (`1u32 << 32`), verifying both bit 0 and bit 31 are scanned.
+        let hw32 = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let broadcast32 = IdleWakeupBroadcast::<32, _>::pin_init(&hw32));
+        expect_true!(
+            broadcast32.register_deadline_with_now(0, 1_000, 500, || 500)
+                == (WakeupRegistration::Armed, true)
+        );
+        expect_true!(
+            broadcast32.register_deadline_with_now(31, 2_000, 500, || 500)
+                == (WakeupRegistration::Armed, false)
+        );
+        let (mask32, rearmed32) = broadcast32.handle_irq_with_now(|| 1_000);
+        expect_eq!(mask32, cpu_num_to_mask(0));
+        expect_true!(rearmed32);
+        expect_eq!(hw32.disarm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(hw32.last_armed.load(Ordering::Relaxed), 2_000);
+        let (mask32_hi, rearmed32_hi) = broadcast32.handle_irq_with_now(|| 2_000);
+        expect_eq!(mask32_hi, 1u32 << 31);
+        expect_false!(rearmed32_hi);
+        expect_eq!(hw32.disarm_calls.load(Ordering::Relaxed), 1);
+        expect_eq!(broadcast32.active_mask_for_test(), 0);
+    }
+
+    /// Verifies `broadcast_ipi_mask`, `broadcast_entry_action`, and broadcast horizon clamping.
+    #[test]
+    fn wakeup_broadcast_pure_helpers() {
+        let online_0_3 = cpu_num_to_mask(BOOT_CPU_ID) | cpu_num_to_mask(3);
+        expect_eq!(broadcast_ipi_mask(cpu_num_to_mask(BOOT_CPU_ID), online_0_3), 0);
+        expect_eq!(
+            broadcast_ipi_mask(cpu_num_to_mask(BOOT_CPU_ID) | cpu_num_to_mask(3), online_0_3),
+            cpu_num_to_mask(3)
+        );
+        // Offline secondary CPUs (e.g., CPU 2 not in `online_mask`) are filtered out.
+        expect_eq!(
+            broadcast_ipi_mask(
+                cpu_num_to_mask(BOOT_CPU_ID) | cpu_num_to_mask(2) | cpu_num_to_mask(3),
+                online_0_3
+            ),
+            cpu_num_to_mask(3)
+        );
+        expect_eq!(broadcast_ipi_mask(cpu_num_to_mask(2), online_0_3), 0);
+
+        for (registration, preempts_pending, expected) in [
+            (WakeupRegistration::Armed, false, BroadcastEntryAction::EnterDeepIdle),
+            (
+                WakeupRegistration::Armed,
+                true,
+                BroadcastEntryAction::ReturnEarly { clear_deadline: true },
+            ),
+            (
+                WakeupRegistration::AlreadyDue,
+                false,
+                BroadcastEntryAction::ReturnEarly { clear_deadline: false },
+            ),
+            (
+                WakeupRegistration::AlreadyDue,
+                true,
+                BroadcastEntryAction::ReturnEarly { clear_deadline: false },
+            ),
+            (WakeupRegistration::Unavailable, false, BroadcastEntryAction::ShallowIdle),
+            (WakeupRegistration::Unavailable, true, BroadcastEntryAction::ShallowIdle),
+        ] {
+            expect_true!(broadcast_entry_action(registration, preempts_pending) == expected);
+        }
+
+        expect_eq!(
+            clamp_horizon_with_broadcast_hint(1_000_000, 10_000, ZX_TIME_INFINITE),
+            1_000_000
+        );
+        expect_eq!(clamp_horizon_with_broadcast_hint(1_000_000, 10_000, 10_300), 300);
+        expect_eq!(clamp_horizon_with_broadcast_hint(1_000_000, 10_000, 9_500), 0);
+        expect_eq!(clamp_horizon_with_broadcast_hint(200, 10_000, 10_300), 200);
+    }
+
+    /// Verifies eager hardware disarm when `clear_deadline` clears the last active sleeper.
+    #[test]
+    fn wakeup_broadcast_clear_and_eager_disarm() {
+        let hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&hw));
+        let _irq_guard = InterruptDisableGuard::new();
+
+        expect_true!(
+            broadcast.register_deadline_with_now(1, 5_000, 1_000, || 1_000)
+                == (WakeupRegistration::Armed, true)
+        );
+        expect_true!(
+            broadcast.register_deadline_with_now(2, 8_000, 1_000, || 1_000)
+                == (WakeupRegistration::Armed, false)
+        );
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(broadcast.active_mask_for_test(), cpu_num_to_mask(1) | cpu_num_to_mask(2));
+
+        // Clearing CPU 1 while CPU 2 remains active keeps hardware armed and preserves the hint.
+        broadcast.clear_deadline(1);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 0);
+        expect_eq!(broadcast.slot_deadline_for_test(1), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.active_mask_for_test(), cpu_num_to_mask(2));
+        expect_eq!(broadcast.armed_deadline_hint(), 5_000);
+
+        // Clearing CPU 2 empties `active_mask`, immediately disarming hardware and clearing hint.
+        broadcast.clear_deadline(2);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 1);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.slot_deadline_for_test(2), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.active_mask_for_test(), 0);
+        expect_eq!(broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+
+        // Repeated or out-of-range `clear_deadline` calls when already disarmed are no-ops.
+        broadcast.clear_deadline(2);
+        broadcast.clear_deadline(99);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 1);
+
+        // A spurious IRQ arriving after eager disarm wakes 0 CPUs and does not re-arm hardware.
+        let (mask, rearmed) = broadcast.handle_irq_with_now(|| 6_000);
+        expect_eq!(mask, 0);
+        expect_false!(rearmed);
+        expect_eq!(hw.disarm_calls.load(Ordering::Relaxed), 2);
+        expect_eq!(hw.last_armed.load(Ordering::Relaxed), ZX_TIME_INFINITE);
+        expect_eq!(broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
+    }
+
+    /// Verifies deferrable timers are suppressed in deep idle and skipped by wakeup broadcast.
+    #[test]
+    fn enter_governed_idle_deferrable_suppression_and_horizons() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let long_ts_states = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 50_000 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: zx_sec(5),
+                entry_latency_ns: 200,
+                exit_latency_ns: 200,
+                scope_cpu_mask: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x0000_0005,
+                diagnostic_name: "test-long-ts",
+            },
+        ];
+        let long_ts_domain = unwrap_ok!(make_test_domain(local_cpu, &long_ts_states));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(long_ts_domain));
+        backend.broadcast_enabled = true;
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+
+        {
+            let _restore = zr::defer(|| {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            let predictor_is_clear = || {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS
+                        .with_current_cpu(local_cpu, |p| *p == IdleWakeupPredictor::new())
+                }
+            };
+
+            // 1. Deferrable-only timer (1 s < 5 s min_residency, waking == INFINITE): selects the
+            //    5 s deep state, skips broadcast registration, and requests deferrable suppression
+            //    on `enter`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let arms_before = fake_hw.arm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_sec(1));
+            // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+            // held, using `FakeBackend`.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(backend.observed_wakeup_deadline, ZX_TIME_INFINITE);
+            expect_eq!(backend.observed_broadcast_slot, ZX_TIME_INFINITE);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+
+            // 2. Already-due deferrable timer (`remaining_ns == 0`, `waking == INFINITE`): falls
+            //    back directly to shallow idle without calling `prepare` or `enter` so overdue
+            //    heartbeats cannot be starved across repeated non-preempting wakeups, and does
+            //    not poison the predictor (`planned_timer_ns == 0`).
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(0);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 0);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_deferrable_timers_on_enter.is_none());
+            expect_true!(predictor_is_clear(), "overdue fallback must not record an early wakeup");
+
+            // 3. Denied deep idle, `prepare` -> `None`, and `select_idle_power_state` -> `None`
+            //    with an imminent positive deferrable timer (`10 us < TIMER_WAKEUP_SLACK_NS`)
+            //    each fall back to shallow idle and train the predictor against
+            //    `all_timers_horizon_ns` rather than `waking_horizon_ns`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_usec(10));
+            backend.next_result = Err(CpuIdleError::Denied);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+            expect_true!(predictor_is_clear(), "denied fallback must train against all timers");
+
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.prepare_returns_none = true;
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            backend.prepare_returns_none = false;
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_deferrable_timers_on_enter.is_none());
+            expect_true!(
+                predictor_is_clear(),
+                "prepare-none fallback must train against all timers"
+            );
+
+            // `select_idle_power_state` -> `None` (waking 1 s < 5 s min_residency, earlier
+            // deferrable 10 us): falls back directly to shallow idle and trains against `10 us`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = zx_sec(1);
+            backend.next_deferrable_remaining_ns = Some(zx_usec(10));
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 0);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_deferrable_timers_on_enter.is_none());
+            expect_true!(
+                predictor_is_clear(),
+                "select-none fallback must train against all timers"
+            );
+
+            // 4. Aborted `enter` (`Err(CpuIdleError::Denied)` with `pend_preempt_on_enter`) and
+            //    an earlier deferrable timer passes `Suppress` to `enter`, skips shallow idle,
+            //    and leaves the predictor unbiased.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_sec(1));
+            backend.next_result = Err(CpuIdleError::Denied);
+            backend.pend_preempt_on_enter = true;
+            {
+                let _clear_pending = zr::defer(|| {
+                    // SAFETY: Running on `local_cpu` with interrupts and preemption disabled;
+                    // `current_preemption_state()` points to the current thread's live
+                    // `PreemptionState`.
+                    unsafe { (*current_preemption_state()).preempts_pending_clear() };
+                });
+                // SAFETY: Same as above.
+                unsafe {
+                    IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend)
+                };
+                expect_true!(preempts_pending() != 0);
+            }
+            backend.pend_preempt_on_enter = false;
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+            expect_true!(predictor_is_clear(), "aborted enter must leave predictor unbiased");
+
+            // 5. When a waking timer is earlier than or equal to any deferrable timer, `enter`
+            //    receives `PlatformDeferrableTimers::Keep`.
+            for deferrable_ns in [zx_sec(12), zx_sec(10)] {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                backend.reset_counts();
+                backend.next_result = Ok(CpuIdleOutcome {
+                    candidate_pos: 0,
+                    domain_last_cpu: false,
+                    denied_by_platform: false,
+                });
+                backend.next_timer_remaining_ns = zx_sec(10);
+                backend.next_deferrable_remaining_ns = Some(deferrable_ns);
+                // SAFETY: Same as above.
+                unsafe {
+                    IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend)
+                };
+                expect_eq!(backend.enter_calls, 1);
+                expect_true!(
+                    backend.observed_deferrable_timers_on_enter
+                        == Some(PlatformDeferrableTimers::Keep)
+                );
+            }
+
+            // 6. Mixed finite partition (`deferrable = 1 s < waking = 10 s < INFINITE`): arms
+            //    broadcast and publishes wakeup at the waking deadline (not the earlier
+            //    deferrable deadline) while requesting `PlatformDeferrableTimers::Suppress`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let fixed_now: zx_instant_boot_t = 1_000_000_000;
+            let arms_before_mixed = fake_hw.arm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.fixed_now_boot = Some(fixed_now);
+            backend.next_timer_remaining_ns = zx_sec(10);
+            backend.next_deferrable_remaining_ns = Some(zx_sec(1));
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.observed_wakeup_deadline, fixed_now + zx_sec(10));
+            expect_eq!(backend.observed_broadcast_slot, fixed_now + zx_sec(10));
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_mixed + 1);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+
+            // 7. Successful deep entry with an imminent deferrable timer (`10 us < slack`) and no
+            //    waking timer trains against `waking_horizon_ns` (`INFINITE`), recording an early
+            //    wakeup that training against `all_timers_horizon_ns` (`10 us`) would suppress.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.fixed_now_boot = None;
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_usec(10));
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+            expect_false!(
+                predictor_is_clear(),
+                "successful deep entry must train against waking_horizon_ns"
+            );
+        }
+    }
+
+    /// Verifies `idle_horizons_and_planned_wakeup` clamping and lazy reads across CPU/mode cases.
+    #[test]
+    fn idle_horizons_and_planned_wakeup_cases() {
+        const NOW: zx_instant_boot_t = 10_000;
+        struct Case {
+            name: &'static str,
+            cpu_num: cpu_num_t,
+            support: TimerStopSupport,
+            waking_rem: zx_duration_mono_t,
+            waking_boot: zx_instant_boot_t,
+            all_rem: zx_duration_mono_t,
+            hint: zx_instant_boot_t,
+            exp_waking_rem: zx_duration_mono_t,
+            exp_all_rem: zx_duration_mono_t,
+            exp_boot: zx_instant_boot_t,
+            exp_hint_read: bool,
+        }
+        let cases = [
+            Case {
+                name: "non-boot CPU skips hint read even with earlier armed hint",
+                cpu_num: 1,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
+                hint: 10_300,
+                exp_waking_rem: 5_000,
+                exp_all_rem: 1_000,
+                exp_boot: 15_000,
+                exp_hint_read: false,
+            },
+            Case {
+                name: "boot CPU without always-on wakeup timer skips hint read",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::Unsupported,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
+                hint: 10_300,
+                exp_waking_rem: 5_000,
+                exp_all_rem: 1_000,
+                exp_boot: 15_000,
+                exp_hint_read: false,
+            },
+            Case {
+                name: "boot CPU with infinite armed hint loads hint and preserves horizons",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
+                hint: ZX_TIME_INFINITE,
+                exp_waking_rem: 5_000,
+                exp_all_rem: 1_000,
+                exp_boot: 15_000,
+                exp_hint_read: true,
+            },
+            Case {
+                name: "earlier armed hint clamps both waking/all horizons and planned wakeup",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
+                hint: 10_300,
+                exp_waking_rem: 300,
+                exp_all_rem: 300,
+                exp_boot: 10_300,
+                exp_hint_read: true,
+            },
+            Case {
+                name: "middle armed hint clamps waking horizon while preserving deferrable all",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
+                hint: 12_000,
+                exp_waking_rem: 2_000,
+                exp_all_rem: 1_000,
+                exp_boot: 12_000,
+                exp_hint_read: true,
+            },
+            Case {
+                name: "later armed hint preserves local horizons and planned wakeup",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: 200,
+                waking_boot: 10_200,
+                all_rem: 200,
+                hint: 10_300,
+                exp_waking_rem: 200,
+                exp_all_rem: 200,
+                exp_boot: 10_200,
+                exp_hint_read: true,
+            },
+            Case {
+                name: "infinite waking deadline with deferrable timer and finite hint",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: ZX_TIME_INFINITE,
+                waking_boot: ZX_TIME_INFINITE,
+                all_rem: 1_000,
+                hint: 10_800,
+                exp_waking_rem: 800,
+                exp_all_rem: 800,
+                exp_boot: 10_800,
+                exp_hint_read: true,
+            },
+            Case {
+                name: "overdue armed hint clamps both horizons to 0 and publishes overdue deadline",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
+                hint: 9_500,
+                exp_waking_rem: 0,
+                exp_all_rem: 0,
+                exp_boot: 9_500,
+                exp_hint_read: true,
+            },
+        ];
+
+        for case in cases {
+            let mut hint_read = false;
+            let all_boot = if case.all_rem == ZX_TIME_INFINITE {
+                ZX_TIME_INFINITE
+            } else {
+                NOW + case.all_rem
+            };
+            let deadlines = NextTimerDeadlines {
+                waking: NextTimerDeadline {
+                    remaining_ns: case.waking_rem,
+                    boot_deadline: InstantBoot(case.waking_boot),
+                    now_boot: InstantBoot(NOW),
+                },
+                all: NextTimerDeadline {
+                    remaining_ns: case.all_rem,
+                    boot_deadline: InstantBoot(all_boot),
+                    now_boot: InstantBoot(NOW),
+                },
+                has_earlier_deferrable: case.all_rem < case.waking_rem,
+            };
+            let horizons =
+                idle_horizons_and_planned_wakeup(case.cpu_num, case.support, deadlines, || {
+                    hint_read = true;
+                    case.hint
+                });
+            expect_eq!(horizons.waking_horizon_ns, case.exp_waking_rem, case.name);
+            expect_eq!(horizons.all_timers_horizon_ns, case.exp_all_rem, case.name);
+            expect_eq!(horizons.planned_wakeup_boot, case.exp_boot, case.name);
+            expect_eq!(hint_read, case.exp_hint_read, case.name);
+        }
     }
 }

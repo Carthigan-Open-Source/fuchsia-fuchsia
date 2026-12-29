@@ -595,7 +595,7 @@ class TestSkillLinter(unittest.TestCase):
                 suggest_fix_in_json_mode=False,
             )
             self.assertEqual(code_fixit, 1)
-            with open(dirty_skill, "r", encoding="utf-8") as f:
+            with open(dirty_skill, encoding="utf-8") as f:
                 updated_disk = f.read()
             self.assertNotIn("# Overview \n\n\n", updated_disk)
         finally:
@@ -628,7 +628,7 @@ class TestSkillLinter(unittest.TestCase):
                 suggest_fix_in_json_mode=False,
             )
             self.assertEqual(code, 0)
-            with open(skill_path, "r", encoding="utf-8") as f:
+            with open(skill_path, encoding="utf-8") as f:
                 updated = f.read()
             self.assertNotIn("{'hardware':", updated)
             meta, _ = skill_linter._parse_skill_frontmatter(updated)
@@ -1379,7 +1379,7 @@ class TestSkillLinter(unittest.TestCase):
                     suggest_fix_in_json_mode=False,
                 )
                 self.assertEqual(code_fix, 1)
-                with open(skill_path, "r", encoding="utf-8") as f:
+                with open(skill_path, encoding="utf-8") as f:
                     after_fix = f.read()
                 meta, _ = skill_linter._parse_skill_frontmatter(after_fix)
                 self.assertIsInstance(meta["name"], str)

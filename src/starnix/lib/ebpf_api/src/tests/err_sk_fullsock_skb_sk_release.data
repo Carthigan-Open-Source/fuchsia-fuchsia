@@ -1,0 +1,18 @@
+# Verify that the result of bpf_sk_fullsock() for `skb->sk`, which is not a releasable
+# resource, cannot be passed to bpf_sk_release().
+-- asm
+# r6 = skb->sk
+ldxdw %r6, [%r1+168]
+jeq %r6, 0, +6
+# r7 = bpf_sk_fullsock(r6)
+mov %r1, %r6
+call 95
+mov %r7, %r0
+jeq %r7, 0, +2
+# bpf_sk_release(r7)
+mov %r1, %r7
+call 86
+mov %r0, 0
+exit
+-- error
+at PC 7: incorrect type for helper argument 0

@@ -45,6 +45,7 @@ rustc_library("lz4") {
     "//src/diagnostics/archivist:*",
     "//src/storage/erofs/*",
     "//src/storage/lib/delivery_blob:*",
+    "//src/storage/lib/f2fs_compression:*",
   ]
   with_unit_tests = true
   deps = [

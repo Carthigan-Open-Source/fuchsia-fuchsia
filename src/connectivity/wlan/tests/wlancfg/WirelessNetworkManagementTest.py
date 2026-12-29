@@ -6,7 +6,6 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
-from typing import FrozenSet
 
 import fidl_fuchsia_wlan_policy as f_wlan_policy
 import fuchsia_wlan_base_test
@@ -110,7 +109,7 @@ class WirelessNetworkManagementTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         security: DeprecatedSecurity | None = None,
         additional_ap_parameters: dict[str, int] | None = None,
         channel: int = hostapd_constants.AP_DEFAULT_CHANNEL_2G,
-        wnm_features: FrozenSet[hostapd_constants.WnmFeature] = frozenset(),
+        wnm_features: frozenset[hostapd_constants.WnmFeature] = frozenset(),
     ) -> None:
         """Sets up an AP using the provided parameters.
 

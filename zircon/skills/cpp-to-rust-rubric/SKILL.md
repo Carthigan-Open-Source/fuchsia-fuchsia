@@ -155,18 +155,23 @@ zr::static_assert!(core::mem::align_of::<PortedStruct>() == 8);
 
 - Kernel code must **never** use standard `alloc::boxed::Box` or collections
   that panic on OOM.
-- Use `kalloc::Box::try_new(val)` for single values.
-- Use `kalloc::Box::<[T]>::try_new_zeroed_slice(len)` for slices of `FromZeros`
-  types; the slice it returns is already initialized. Otherwise use
+- Import `kalloc::prelude::*`, which has the fallible constructors, and use
+  `kalloc::Box::try_new(val)` for single values.
+- Use `kalloc::Box::<[T]>::try_new_zeroed_init_slice(len)` for slices of
+  `FromZeros` types; the slice it returns is already initialized. Otherwise use
   `try_new_uninit_slice(len)` and `assume_init()` once every element is written.
 - Use `try_grow(&mut slice, new_len)` and `unsafe { try_shrink(&mut slice,
   new_len) }` for resizing slices.
 - Allocation fails with `kalloc::AllocError`; map it to `Status::NO_MEMORY`.
+- Assume `kalloc::Box` is non-aliasing and write through `Box::as_mut_ptr`; see
+  `zircon/skills/kernel-review/references/concurrency_and_provenance.md`.
 
 ```rust
+use kalloc::prelude::*;
+
 let my_box = kalloc::Box::try_new(42u32).map_err(|_| Status::NO_MEMORY)?;
 let slice =
-    kalloc::Box::<[u32]>::try_new_zeroed_slice(10).map_err(|_| Status::NO_MEMORY)?;
+    kalloc::Box::<[u32]>::try_new_zeroed_init_slice(10).map_err(|_| Status::NO_MEMORY)?;
 ```
 
 ### 3.3. Pointer Safety, `NonNull`, & Strict Provenance
@@ -293,13 +298,12 @@ let fields = guard.as_mut().fields_mut();
   on C++ side that invokes `Recyclable::recycle_ffi`.
 - Unported C++ `fbl::RefCounted` Types (`Opaque<bindings::T>` vs
   `fbl::impl_opaque_ref_counted_facade!`):
-  - **Bindgen-Backed Types** (e.g., `VmObject`, `PageSource`):
-    When `bindgen` generates a struct (`bindings::T`) for a C++
-    `fbl::RefCounted` type, **do NOT use
-    `fbl::impl_opaque_ref_counted_facade!`**. That macro replaces the struct
-    body with a zero-sized `OpaqueRefCountedFacade<T>`, losing the true C++
-    size/alignment (`size_of::<T>() == 0`) and creating a pointer-type mismatch
-    between `*mut Self` and `*mut bindings::T`. Instead, keep `raw:
+  - **Bindgen-Backed Types** (e.g., `VmObject`, `PageSource`): When `bindgen`
+    generates a struct (`bindings::T`) for a C++ `fbl::RefCounted` type, **do
+    NOT use `fbl::impl_opaque_ref_counted_facade!`**. That macro replaces the
+    struct body with a zero-sized `OpaqueRefCountedFacade<T>`, losing the true
+    C++ size/alignment (`size_of::<T>() == 0`) and creating a pointer-type
+    mismatch between `*mut Self` and `*mut bindings::T`. Instead, keep `raw:
     Opaque<bindings::T>` (with `phantom: PhantomData<PhantomPinned>`), define
     `as_raw(&self) -> *mut bindings::T { self.raw.get() }`, and manually
     implement `fbl::HasRefCount` and `fbl::Recyclable` delegating to
@@ -445,6 +449,11 @@ pin_init!(Self {
 - Before writing a helper, search for an existing one: status conversions
   (`zx_status::Status` methods such as `result_into_raw`), the rights-checking
   handle lookups, `pin_init!`, `kernel_oops!`, `zerocopy`, and `core` methods.
+- To format text, do not write a custom buffer or console sink implementing
+  `core::fmt::Write` (thin test adapters are fine). Use `fbl::StringBuffer`,
+  `fbl::NameArray::from_fmt` (object names), `libc::stdio::StringFile` or
+  `debug::KernelConsoleWriter`. See
+  `zircon/skills/kernel-review/references/cpp_to_rust_checklist.md`.
 - Never call a `cpp_*` function directly where a Rust facade for that object
   already exists; use the facade.
 
@@ -847,7 +856,9 @@ Reviewers and Coders must audit code against this checklist:
 52.  [ ] **Read-Only Provenance on Mutable Raw Pointers**: Mutable raw pointers
      (`*mut T`) are derived from `&mut T`, `UnsafeCell::get()`, `addr_of_mut!`,
      or existing `*mut T` pointers rather than cast from shared references (`&T
-     as *const T as *mut T`).
+     as *const T as *mut T`), and nothing is written through a `kalloc::Box`'s
+     `Box::as_ptr` pointer outside an `UnsafeCell` (writers use
+     `Box::as_mut_ptr`).
 53.  [ ] **Plain `//` Comments Above Item Declarations**: Declaration comments
      above functions, types, fields, and constants (including `pub(crate)` and
      private items not covered by `missing_docs`) use `///` doc comments rather

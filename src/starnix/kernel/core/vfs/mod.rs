@@ -17,7 +17,6 @@ mod fs_node;
 mod fs_node_posix_acl;
 mod memory_regular;
 mod namespace;
-mod posix_acl;
 mod record_locks;
 mod symlink_node;
 mod wd_number;

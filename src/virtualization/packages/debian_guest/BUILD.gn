@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/python/python_host_test.gni")
+import("//build/testing/host_test_data.gni")
 import("//src/virtualization/buildtools/linux_paths.gni")
 import("//src/virtualization/buildtools/romfs_image.gni")
 import("//src/virtualization/packages/guest_package.gni")
@@ -137,4 +139,32 @@ guest_package("debian_guest") {
     },
   ]
   block_devices += [ "data/extras.img,ro" ]
+}
+
+if (is_host && is_linux) {
+  host_test_data("build_scripts_test_data") {
+    sources = [
+      "build-image.sh",
+      "debos/sideload_kernel.sh",
+    ]
+    outputs = [ "$target_out_dir/build_scripts/{{source_target_relative}}" ]
+  }
+
+  python_host_test("build_scripts_test") {
+    main_source = "build_scripts_test.py"
+    main_callable = "main"
+    extra_args = [
+      "--scripts-dir",
+      rebase_path("$target_out_dir/build_scripts", root_build_dir),
+    ]
+    test_data_deps = [ ":build_scripts_test_data" ]
+  }
+}
+
+group("host_tests") {
+  testonly = true
+  deps = []
+  if (host_os == "linux") {
+    deps += [ ":build_scripts_test($host_toolchain)" ]
+  }
 }

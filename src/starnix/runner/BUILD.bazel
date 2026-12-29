@@ -11,6 +11,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -50,6 +51,7 @@ rustc_binary(
         "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
         "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
         "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
+        "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
         "//sdk/lib/async/rust/scope_dispatcher",
         "//sdk/lib/scheduler/rust",
         "//sdk/rust/zx",
@@ -103,6 +105,17 @@ fx_component(
     name = "starnix_runner_component",
     compiled_manifest = ":starnix_runner_component_manifest",
     deps = [":starnix_runner_packaged_bin"],
+)
+
+fx_package(
+    name = "starnix_package",
+    package_name = "starnix",
+    components = [
+        ":starnix_runner_component",
+        "//src/starnix/psi_provider",
+    ],
+    subpackages = ["//src/starnix/kernel:starnix_kernel_package"],
+    visibility = ["//src/starnix:__subpackages__"],
 )
 
 fx_unittest_package(

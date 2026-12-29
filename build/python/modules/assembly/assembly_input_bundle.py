@@ -679,7 +679,7 @@ class AIBCreator:
         # Copy the package that contains the bootfs files, but only if it's not empty.
         if self.bootfs_files_package:
             deps.add(self.bootfs_files_package)
-            with open(self.bootfs_files_package, "r") as fname:
+            with open(self.bootfs_files_package) as fname:
                 manifest = json_load(PackageManifest, fname)
                 if [
                     path
@@ -805,7 +805,7 @@ class AIBCreator:
             package_contents = []
             package_manifests = []
             for package_manifest_path in package.packages:
-                with open(package_manifest_path, "r") as f:
+                with open(package_manifest_path) as f:
                     package_manifest = json_load(PackageManifest, f)
                     package_manifests.append(package_manifest_path)
 

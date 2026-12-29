@@ -346,6 +346,75 @@ impl Driver for DummyDevice {
         }]);
     }
 
+    async fn set_srp_server_enabled(&self, _enabled: bool) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn set_srp_server_lease_config(
+        &self,
+        _config: DeviceTestSetSrpServerLeaseConfigRequest,
+    ) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn set_srp_client_auto_start_mode(&self, _enabled: bool) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn stop_srp_client(&self) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn set_srp_client_lease_config(
+        &self,
+        _config: DeviceTestSetSrpClientLeaseConfigRequest,
+    ) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn set_srp_client_host(
+        &self,
+        _name: String,
+        _addresses: Vec<fidl_fuchsia_net::Ipv6Address>,
+    ) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn add_srp_client_service(
+        &self,
+        _service: DeviceTestAddSrpClientServiceRequest,
+    ) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn remove_srp_client_service(
+        &self,
+        _instance_name: String,
+        _service_name: String,
+    ) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn clear_srp_client_service(
+        &self,
+        _instance_name: String,
+        _service_name: String,
+    ) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn remove_srp_client_host_and_services(&self, _remove_key_lease: bool) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn clear_srp_client_host_and_services(&self) -> ZxResult<()> {
+        Ok(())
+    }
+
+    async fn get_srp_client_state(&self) -> ZxResult<SrpClientState> {
+        Ok(SrpClientState::default())
+    }
+
     async fn get_counters(&self) -> ZxResult<AllCounters> {
         return Ok(AllCounters {
             mac_tx: Some(MacCounters {

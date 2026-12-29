@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/vx:fidl_curry_library.bzl", "fidl_curry_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -16,4 +17,9 @@ fidl_library(
     enable_hlcpp = True,
     stable = True,
     visibility = ["//visibility:public"],
+)
+
+fidl_curry_library(
+    name = "fuchsia_buildinfo",
+    facets = ["server"],
 )

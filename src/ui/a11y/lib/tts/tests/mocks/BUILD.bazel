@@ -11,10 +11,11 @@ fx_cc_library(
     testonly = True,
     srcs = ["mock_tts_manager.cc"],
     hdrs = ["mock_tts_manager.h"],
-    implementation_deps = [
-        "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_hlcpp",
-    ],
     visibility = ["//src/ui/a11y/lib/screen_reader/tests:__pkg__"],
-    deps = ["//src/ui/a11y/lib/tts"],
+    deps = [
+        "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_cpp",
+        "//sdk/lib/fit",
+        "//src/ui/a11y/lib/tts",
+    ],
     alwayslink = True,
 )

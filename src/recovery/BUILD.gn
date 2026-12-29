@@ -36,11 +36,6 @@ group("tests_no_e2e") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/recovery/..." ]
-  exclude_tests = [
-    # E2E tests that boot their own emulator; they run from :e2e_tests
-    # instead.
-    "//src/recovery/simulator/...",
-  ]
 }
 
 group("e2e_tests") {

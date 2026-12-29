@@ -85,11 +85,15 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateFlatland(
     fidl::ServerEnd<fuchsia_ui_composition::Flatland> request, const FlatlandConfig& config) {
   utils::CheckIsOnMainThread();
 
-  if (config.use_trusted_flatland_api) {
-    return CreateTrustedFlatland(std::move(request), config);
-  } else {
-    return CreateUntrustedFlatland(std::move(request), config);
+  std::optional<scheduling::SessionId> id =
+      config.use_trusted_flatland_api ? CreateTrustedFlatland(std::move(request), config)
+                                      : CreateUntrustedFlatland(std::move(request), config);
+  if (id.has_value() && config.skips_on_frame_presented) {
+    // `CreateFlatland()` runs on the main thread, and every present reaches the scheduler through a
+    // main-thread task that cannot run before it returns.
+    flatland_presenter_->SetSessionSkipsOnFramePresented(*id);
   }
+  return id;
 }
 
 std::optional<scheduling::SessionId> FlatlandManager::CreateTrustedFlatland(
@@ -189,22 +193,55 @@ std::shared_ptr<Flatland> FlatlandManager::NewFlatland(
                        /*register_mouse_source_v2*/ register_mouse_source_v2_, config);
 }
 
+void FlatlandManager::SetDisplayLookup(DisplayLookupFunc display_lookup,
+                                       DefaultDisplayLookupFunc default_display_lookup) {
+  utils::CheckIsOnMainThread();
+  display_lookup_ = std::move(display_lookup);
+  default_display_lookup_ = std::move(default_display_lookup);
+}
+
+std::shared_ptr<display::Display> FlatlandManager::ResolveDefaultDisplay() const {
+  if (default_display_lookup_) {
+    return default_display_lookup_();
+  }
+  return primary_display_;
+}
+
 void FlatlandManager::CreateFlatlandDisplay(
     fidl::ServerEnd<fuchsia_ui_composition::FlatlandDisplay> request) {
+  utils::CheckIsOnMainThread();
+  auto default_display = ResolveDefaultDisplay();
+  if (!default_display) {
+    FX_LOGS(ERROR) << "No primary display available to instantiate FlatlandDisplay.";
+    return;
+  }
+  CreateFlatlandDisplay(default_display->display_id(), std::move(request));
+}
+
+zx_status_t FlatlandManager::CreateFlatlandDisplay(
+    display::DisplayId display_id,
+    fidl::ServerEnd<fuchsia_ui_composition::FlatlandDisplay> request) {
+  utils::CheckIsOnMainThread();
   const scheduling::SessionId id = uber_struct_system_->GetNextInstanceId();
   FX_DCHECK(flatland_instances_.find(id) == flatland_instances_.end());
   FX_DCHECK(flatland_display_instances_.find(id) == flatland_display_instances_.end());
 
-  // TODO(https://fxbug.dev/42156949): someday there will be a DisplayToken or something for the
-  // client to identify which hardware display this FlatlandDisplay is associated with.  For now:
-  // hard-coded.
-  auto hw_display = primary_display_;
+  std::shared_ptr<display::Display> hw_display;
+  if (display_lookup_) {
+    hw_display = display_lookup_(display_id);
+  } else if (primary_display_ && primary_display_->display_id() == display_id) {
+    hw_display = primary_display_;
+  }
+  if (!hw_display) {
+    FX_LOGS(ERROR) << "Display id=" << display_id.value()
+                   << " not found, cannot instantiate FlatlandDisplay.";
+    return ZX_ERR_NOT_FOUND;
+  }
 
   if (hw_display->is_claimed()) {
-    // TODO(https://fxbug.dev/42156567): error reporting direct to client somehow?
     FX_LOGS(ERROR) << "Display id=" << hw_display->display_id().value()
                    << " is already claimed, cannot instantiate FlatlandDisplay.";
-    return;
+    return ZX_ERR_ALREADY_BOUND;
   }
   hw_display->Claim();
 
@@ -238,6 +275,23 @@ void FlatlandManager::CreateFlatlandDisplay(
   FX_DCHECK(status == ZX_OK);
 
   alive_sessions_++;
+  return ZX_OK;
+}
+
+void FlatlandManager::OnDisplayRemoved(display::DisplayId display_id) {
+  utils::CheckIsOnMainThread();
+  if (primary_display_ && primary_display_->display_id() == display_id) {
+    primary_display_.reset();
+  }
+  std::vector<scheduling::SessionId> sessions_to_remove;
+  for (const auto& [session_id, instance] : flatland_display_instances_) {
+    if (instance->display && instance->display->display_id() == display_id) {
+      sessions_to_remove.push_back(session_id);
+    }
+  }
+  for (scheduling::SessionId session_id : sessions_to_remove) {
+    RemoveFlatlandInstance(session_id);
+  }
 }
 
 void FlatlandManager::UpdateInstances(
@@ -387,6 +441,8 @@ void FlatlandManager::SendFramePresented(
 
   if (instance->impl->config().skips_on_frame_presented) {
     // This Flatland session has opted out of `-> OnFramePresented` events.
+    // `DefaultFrameScheduler` normally drops opted-out sessions before this point; this check keeps
+    // the opt-out for presenters and tests that do not.
     return;
   }
 
@@ -465,7 +521,11 @@ void FlatlandManager::RemoveFlatlandInstance(scheduling::SessionId session_id) {
       flatland_display_instances_.erase(session_id);
     }
   }
-  FX_DCHECK(found) << "No instance or display with ID: " << session_id;
+  if (!found) {
+    // A `FlatlandDisplay` session may already have been removed synchronously by
+    // `OnDisplayRemoved()` before a concurrent client peer-close task drained on the main thread.
+    return;
+  }
 
   // Other resource cleanup can safely occur on the main thread.
   uber_struct_system_->RemoveSession(session_id);
@@ -479,9 +539,52 @@ void FlatlandManager::DestroyInstanceFunction(scheduling::SessionId session_id) 
 }
 
 std::shared_ptr<FlatlandDisplay> FlatlandManager::GetPrimaryFlatlandDisplayForRendering() {
-  FX_CHECK(flatland_display_instances_.size() <= 1);
-  return flatland_display_instances_.empty() ? nullptr
-                                             : flatland_display_instances_.begin()->second->impl;
+  utils::CheckIsOnMainThread();
+  if (flatland_display_instances_.empty()) {
+    return nullptr;
+  }
+  if (auto default_display = ResolveDefaultDisplay()) {
+    if (auto primary = GetFlatlandDisplayForRendering(default_display->display_id())) {
+      return primary;
+    }
+  }
+  std::shared_ptr<FlatlandDisplay> lowest;
+  std::optional<display::DisplayId> lowest_id;
+  for (const auto& [_, instance] : flatland_display_instances_) {
+    if (instance->display && instance->impl &&
+        (!lowest_id.has_value() || instance->display->display_id() < *lowest_id)) {
+      lowest_id = instance->display->display_id();
+      lowest = instance->impl;
+    }
+  }
+  return lowest;
+}
+
+std::vector<std::shared_ptr<FlatlandDisplay>> FlatlandManager::GetFlatlandDisplaysForRendering() {
+  utils::CheckIsOnMainThread();
+  std::map<display::DisplayId, std::shared_ptr<FlatlandDisplay>> ordered;
+  for (const auto& [_, instance] : flatland_display_instances_) {
+    if (instance->display && instance->impl) {
+      ordered.emplace(instance->display->display_id(), instance->impl);
+    }
+  }
+  std::vector<std::shared_ptr<FlatlandDisplay>> result;
+  result.reserve(ordered.size());
+  for (auto& [_, impl] : ordered) {
+    result.push_back(std::move(impl));
+  }
+  return result;
+}
+
+std::shared_ptr<FlatlandDisplay> FlatlandManager::GetFlatlandDisplayForRendering(
+    display::DisplayId display_id) {
+  utils::CheckIsOnMainThread();
+  for (const auto& [_, instance] : flatland_display_instances_) {
+    if (instance->display && instance->display->display_id() == display_id) {
+      return instance->impl;
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace flatland

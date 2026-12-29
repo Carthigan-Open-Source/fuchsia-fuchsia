@@ -1040,6 +1040,10 @@ void SimFirmware::TriggerFirmwareSoftApMicError(uint16_t flags, const MacAddr& a
                     nullptr, flags, 0, addr);
 }
 
+void SimFirmware::TriggerFirmwarePruneEvent(brcmf_fweh_event_status_t status, uint32_t reason) {
+  SendEventToDriver(0, nullptr, BRCMF_E_PRUNE, status, kClientIfidx, nullptr, 0, reason);
+}
+
 // Process an RX CTL message. We simply pass back the results of the previous TX CTL
 // operation, which has been stored in bcdc_response_. In real hardware, we may have to
 // indicate that the TX CTL operation has not completed. In simulated hardware, we perform

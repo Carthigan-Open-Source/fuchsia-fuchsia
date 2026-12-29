@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use fbl::NameArray;
 
 use super::mp::{
-    PERCPU_CPU_NUM_OFFSET, PERCPU_DEFAULT_TSS_OFFSET, PERCPU_DIRECT_OFFSET,
+    INTERRUPT_STACK_SIZE, PERCPU_CPU_NUM_OFFSET, PERCPU_DEFAULT_TSS_OFFSET, PERCPU_DIRECT_OFFSET,
     PERCPU_INTERRUPT_STACKS_NMI_OFFSET, PERCPU_KERNEL_SP_OFFSET,
 };
 
@@ -27,7 +27,7 @@ unsafe impl Sync for TempGdt {}
 use super::x86::{x86_lgdt, x86_ltr, x86_read_gs_offset64, x86_write_gs_offset64};
 use crate::arch_rs::curr_cpu_num;
 use crate::kernel::mp;
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm::ALLOC_FLAG_ANY;
 use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::VmAspace;
@@ -41,10 +41,8 @@ pub const IO_BITMAP_BITS: usize = 65536;
 pub const IO_BITMAP_BYTES: usize = IO_BITMAP_BITS / 8;
 const TSS_BITMAP_OFFSET: usize = offset_of!(Tss64, tss_bitmap);
 
-const INTERRUPT_STACK_SIZE: usize = 4096;
-
 /// Kernel 64-bit code segment selector (`CODE_64_SELECTOR` in `arch/x86/descriptor.h`).
-pub const CODE_64_SELECTOR: u16 = 0x10;
+pub use super::CODE_64_SELECTOR;
 /// Kernel data segment selector (`DATA_SELECTOR`).
 pub const DATA_SELECTOR: u16 = 0x18;
 
@@ -74,7 +72,7 @@ pub unsafe fn disable_ldt() {
     }
 }
 
-/// 64-bit Task State Segment (`tss_64_t` / `tss_t` in `arch/x86.h`).
+/// 64-bit Task State Segment.
 #[repr(C, packed)]
 pub struct Tss64 {
     rsvd0: u32,
@@ -464,7 +462,7 @@ pub(super) unsafe fn gdt_setup() {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )
         .expect("create_vm_mapping failed for gdt-rw");
 
@@ -480,7 +478,7 @@ pub(super) unsafe fn gdt_setup() {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             gdt_real_map_size as u64,
-            ARCH_MMU_FLAG_PERM_READ,
+            ArchMmuFlags { read: true, ..Default::default() },
         )
         .expect("create_vm_mapping failed for gdt-ro");
 

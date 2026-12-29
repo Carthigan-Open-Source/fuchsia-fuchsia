@@ -444,4 +444,23 @@ TEST(LockDep, FlagsPassedToSystemGetThreadLockState) {
   }
 }
 
+TEST(LockDep, LockDependencySetIteratorCachesLoadedEntry) {
+  lockdep::LockDependencySet set;
+  lockdep::LockClassState class_a;
+  lockdep::LockClassState class_b;
+  EXPECT_EQ(lockdep::LockResult::Success, set.AddLockClass(class_a.id()));
+  EXPECT_EQ(lockdep::LockResult::Success, set.AddLockClass(class_b.id()));
+
+  auto it = set.begin();
+  ASSERT_TRUE(it != set.end());
+  const lockdep::LockClassId first = *it;
+  EXPECT_TRUE(first == class_a.id() || first == class_b.id());
+
+  // Clearing the set after advancing the iterator must not cause *it to reload
+  // kInvalidLockClassId (nullptr).
+  set.clear();
+  EXPECT_EQ(first, *it);
+  EXPECT_FALSE(++it != set.end());
+}
+
 }  // namespace

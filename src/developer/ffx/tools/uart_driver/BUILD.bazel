@@ -48,7 +48,6 @@ ffx_tool(
     deps = [
         ":lib",
         "//src/developer/ffx/lib/fho:lib",
-        "//src/developer/ffx/lib/version:lib",
         "//src/lib/fuchsia-async",
     ],
 )

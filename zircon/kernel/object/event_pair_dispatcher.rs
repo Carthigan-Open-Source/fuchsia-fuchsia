@@ -4,20 +4,13 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{
-    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState,
-    impl_peered_dispatcher_facade_with_state,
-};
-use super::event_pair_dispatcher_ffi::cpp_event_pair_dispatcher_create;
+use super::dispatcher::{PeerHolder, PeerHolderMuClass, PeeredState, define_peered_dispatcher};
 use super::handle::KernelHandle;
 use crate::counters::define_kcounter;
 use core::convert::Infallible;
 use core::pin::Pin;
 use fbl::{Canary, RefPtr};
 use ksync::guarded;
-use object_constants_rs::{
-    kEventPairDispatcherStateAlign, kEventPairDispatcherStateOffset, kEventPairDispatcherStateSize,
-};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
@@ -27,18 +20,11 @@ use zx_types::{
 
 const ALLOWED_SIGNALS: u32 = ZX_USER_SIGNAL_ALL | ZX_EVENT_SIGNALED;
 
-zr::static_assert_size_and_align!(
-    EventPairDispatcherState,
-    kEventPairDispatcherStateSize,
-    kEventPairDispatcherStateAlign,
-);
-
 define_kcounter!(DISPATCHER_EVENTPAIR_CREATE_COUNT, "dispatcher.eventpair.create", Sum);
 define_kcounter!(DISPATCHER_EVENTPAIR_DESTROY_COUNT, "dispatcher.eventpair.destroy", Sum);
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct EventPairDispatcherState {
     canary: Canary<{ fbl::magic(b"EVPD") }>,
 
@@ -47,6 +33,7 @@ pub struct EventPairDispatcherState {
 }
 
 impl EventPairDispatcherState {
+    #[inline]
     pub fn init(holder: RefPtr<PeerHolder<EventPairDispatcher>>) -> impl PinInit<Self, Infallible> {
         DISPATCHER_EVENTPAIR_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -63,29 +50,24 @@ impl PinnedDrop for EventPairDispatcherState {
     }
 }
 
-impl_peered_dispatcher_facade_with_state!(
+define_peered_dispatcher!(
     pub struct EventPairDispatcher,
     EventPairDispatcherState,
     ZX_OBJ_TYPE_EVENTPAIR,
-    kEventPairDispatcherStateOffset,
     allowed_signals: ALLOWED_SIGNALS,
 );
 
 impl EventPairDispatcher {
-    /// Creates a new EventPairDispatcher pair and returns their kernel handles and rights.
+    /// Creates a new `EventPairDispatcher` pair and returns their kernel handles and rights.
     pub fn create() -> Result<(KernelHandle<Self>, KernelHandle<Self>, zx_rights_t), Status> {
         let holder0 = PeerHolder::<Self>::create().map_err(|_| Status::NO_MEMORY)?;
         let holder1 = holder0.clone();
 
         let create_single =
             |holder: RefPtr<PeerHolder<Self>>| -> Result<KernelHandle<Self>, Status> {
-                // SAFETY: `holder` transfers an acquired reference count into C++, and
-                // `cpp_event_pair_dispatcher_create` initializes `handle` on success.
-                unsafe {
-                    KernelHandle::create(|out| {
-                        cpp_event_pair_dispatcher_create(RefPtr::into_raw(holder) as *mut _, out)
-                    })
-                }
+                let disp =
+                    Self::alloc_with_state(0, |_, _| EventPairDispatcherState::init(holder))?;
+                Ok(KernelHandle::new(disp))
             };
 
         let handle0 = create_single(holder0)?;

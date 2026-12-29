@@ -6,9 +6,6 @@
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <lib/driver/compat/cpp/banjo_client.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
@@ -21,6 +18,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,6 +29,8 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <fbl/auto_lock.h>
+#include <usb/descriptors.h>
+#include <usb/interface-list.h>
 
 namespace asix_88772b {
 
@@ -45,6 +45,12 @@ constexpr zx_duration_t kPhyWaitDelay = ZX_USEC(50);
 bool IsTerminalStatus(zx_status_t status) {
   return status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
          status == ZX_ERR_PEER_CLOSED || status == ZX_ERR_BAD_STATE;
+}
+
+// xHCI returns ZX_ERR_INVALID_ARGS when an endpoint is not marked stalled; treat other non-OK
+// statuses as failed resets so stalled rings do not spin in an immediate requeue loop.
+bool IsEndpointResetOk(zx_status_t status) {
+  return status == ZX_OK || status == ZX_ERR_INVALID_ARGS;
 }
 
 bool IsRetryableStatus(zx_status_t status) {
@@ -141,22 +147,92 @@ void Ax88772b::FinishRequeue(size_t count) {
   }
 }
 
+zx_status_t Ax88772b::ControlOut(uint8_t request, uint16_t value, uint16_t index) {
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = kVendorDeviceOut,
+      .b_request = request,
+      .w_value = value,
+      .w_index = index,
+      .w_length = 0,
+  };
+  const fidl::WireResult result =
+      fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  if (!result.ok()) {
+    return result.status();
+  }
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  }
+  return ZX_OK;
+}
+
+zx_status_t Ax88772b::ControlIn(uint8_t request, uint16_t value, uint16_t index,
+                                std::span<uint8_t> read_buffer) {
+  static_assert(fuchsia_hardware_usb::kMaxControlRequestLen <=
+                std::numeric_limits<uint16_t>::max());
+  if (read_buffer.size() > fuchsia_hardware_usb::kMaxControlRequestLen) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = kVendorDeviceIn,
+      .b_request = request,
+      .w_value = value,
+      .w_index = index,
+      .w_length = static_cast<uint16_t>(read_buffer.size()),
+  };
+  const fidl::WireResult result =
+      fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  if (!result.ok()) {
+    return result.status();
+  }
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  }
+  const fidl::VectorView<uint8_t>& read_data = result->value()->read_data;
+  if (read_data.size() != read_buffer.size()) {
+    fdf::error("ControlIn response size mismatch ({} != {})", read_data.size(), read_buffer.size());
+    return ZX_ERR_IO;
+  }
+  if (!read_data.empty()) {
+    std::memcpy(read_buffer.data(), read_data.data(), read_data.size());
+  }
+  return ZX_OK;
+}
+
+zx_status_t Ax88772b::ResetEndpoint(uint8_t ep_addr) {
+  const fidl::WireResult result = fidl::WireCall(usb_)->ResetEndpoint(ep_addr);
+  if (!result.ok()) {
+    if (IsTerminalStatus(result.status())) {
+      fdf::debug("ResetEndpoint(0x{:02x}) transport closed: {}", ep_addr,
+                 result.FormatDescription());
+    } else {
+      fdf::warn("ResetEndpoint(0x{:02x}) transport failed: {}", ep_addr,
+                result.FormatDescription());
+    }
+    return result.status();
+  }
+  if (result->is_error()) {
+    const zx_status_t err =
+        result->error_value() == ZX_OK ? ZX_ERR_INTERNAL : result->error_value();
+    if (err == ZX_ERR_INVALID_ARGS || IsTerminalStatus(err)) {
+      fdf::debug("ResetEndpoint(0x{:02x}) failed: {}", ep_addr, zx_status_get_string(err));
+    } else {
+      fdf::warn("ResetEndpoint(0x{:02x}) failed: {}", ep_addr, zx_status_get_string(err));
+    }
+    return err;
+  }
+  return ZX_OK;
+}
+
 zx_status_t Ax88772b::SetValue(uint8_t request, uint16_t value) {
-  return usb_.ControlOut(kVendorDeviceOut, request, value, 0, ZX_TIME_INFINITE, nullptr, 0);
+  return ControlOut(request, value, 0);
 }
 
 zx_status_t Ax88772b::GetValue(uint8_t request, uint16_t* value_addr) {
-  size_t out_length = 0;
-  zx_status_t status =
-      usb_.ControlIn(kVendorDeviceIn, request, 0, 0, ZX_TIME_INFINITE,
-                     reinterpret_cast<uint8_t*>(value_addr), sizeof(uint16_t), &out_length);
-  if (status != ZX_OK) {
-    return status;
-  }
-  if (out_length != sizeof(uint16_t)) {
-    return ZX_ERR_IO;
-  }
-  return ZX_OK;
+  return ControlIn(request, 0, 0,
+                   std::span<uint8_t>(reinterpret_cast<uint8_t*>(value_addr), sizeof(uint16_t)));
 }
 
 zx_status_t Ax88772b::MdioRead(uint8_t offset, uint16_t* value) {
@@ -165,16 +241,11 @@ zx_status_t Ax88772b::MdioRead(uint8_t offset, uint16_t* value) {
     fdf::error("ASIX_REQ_SW_SERIAL_MGMT_CTRL failed: {}", zx_status_get_string(status));
     return status;
   }
-  size_t out_length = 0;
-  status = usb_.ControlIn(kVendorDeviceIn, ASIX_REQ_PHY_READ, phy_id_, offset, ZX_TIME_INFINITE,
-                          reinterpret_cast<uint8_t*>(value), sizeof(*value), &out_length);
+  status = ControlIn(ASIX_REQ_PHY_READ, phy_id_, offset,
+                     std::span<uint8_t>(reinterpret_cast<uint8_t*>(value), sizeof(*value)));
   if (status != ZX_OK) {
     fdf::error("ASIX_REQ_PHY_READ failed: {}", zx_status_get_string(status));
     return status;
-  }
-  if (out_length != sizeof(*value)) {
-    fdf::error("ASIX_REQ_PHY_READ short read: {}", out_length);
-    return ZX_ERR_IO;
   }
   status = SetValue(ASIX_REQ_HW_SERIAL_MGMT_CTRL, 0);
   if (status != ZX_OK) {
@@ -212,16 +283,10 @@ zx_status_t Ax88772b::InitHardware() {
 
   // Select the PHY.
   uint8_t phy_addr[2] = {};
-  size_t out_length = 0;
-  status = usb_.ControlIn(kVendorDeviceIn, ASIX_REQ_PHY_ADDR, 0, 0, ZX_TIME_INFINITE, phy_addr,
-                          sizeof(phy_addr), &out_length);
+  status = ControlIn(ASIX_REQ_PHY_ADDR, 0, 0, phy_addr);
   if (status != ZX_OK) {
     fdf::error("ASIX_REQ_PHY_ADDR failed: {}", zx_status_get_string(status));
     return status;
-  }
-  if (out_length != sizeof(phy_addr)) {
-    fdf::error("ASIX_REQ_PHY_ADDR short read: {}", out_length);
-    return ZX_ERR_IO;
   }
   phy_id_ = phy_addr[1];
   const uint16_t embed_phy = (phy_id_ & 0x1F) == 0x10 ? 1 : 0;
@@ -267,9 +332,8 @@ zx_status_t Ax88772b::InitHardware() {
     return status;
   }
 
-  status = usb_.ControlOut(kVendorDeviceOut, ASIX_REQ_IPG_WRITE,
-                           ASIX_IPG_DEFAULT | (ASIX_IPG1_DEFAULT << 8), ASIX_IPG2_DEFAULT,
-                           ZX_TIME_INFINITE, nullptr, 0);
+  status = ControlOut(ASIX_REQ_IPG_WRITE, ASIX_IPG_DEFAULT | (ASIX_IPG1_DEFAULT << 8),
+                      ASIX_IPG2_DEFAULT);
   if (status != ZX_OK) {
     fdf::error("ASIX_REQ_IPG_WRITE failed: {}", zx_status_get_string(status));
     return status;
@@ -282,15 +346,10 @@ zx_status_t Ax88772b::InitHardware() {
     return status;
   }
 
-  status = usb_.ControlIn(kVendorDeviceIn, ASIX_REQ_NODE_ID_READ, 0, 0, ZX_TIME_INFINITE,
-                          mac_addr_.data(), mac_addr_.size(), &out_length);
+  status = ControlIn(ASIX_REQ_NODE_ID_READ, 0, 0, mac_addr_);
   if (status != ZX_OK) {
     fdf::error("ASIX_REQ_NODE_ID_READ failed: {}", zx_status_get_string(status));
     return status;
-  }
-  if (out_length != mac_addr_.size()) {
-    fdf::error("ASIX_REQ_NODE_ID_READ short read: {}", out_length);
-    return ZX_ERR_IO;
   }
   fdf::info("MAC address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac_addr_[0], mac_addr_[1],
             mac_addr_[2], mac_addr_[3], mac_addr_[4], mac_addr_[5]);
@@ -547,7 +606,8 @@ void Ax88772b::TransmitAndDrain(usb::FidlRequest request, eth::BorrowedOperation
       if (--tx_completions_in_progress_ == 0) {
         tx_completions_done_.Broadcast();
       }
-      if (!unbound_ && !endpoints_unbound_ && started_ && !pending_tx_queue_.is_empty()) {
+      if (!unbound_ && !endpoints_unbound_ && !tx_aborted_ && started_ &&
+          !pending_tx_queue_.is_empty()) {
         if (std::optional<usb::FidlRequest> next_req = bulk_out_ep_.GetRequest()) {
           std::optional<eth::BorrowedOperation<>> next_op = pending_tx_queue_.pop();
           ZX_DEBUG_ASSERT(next_op.has_value());
@@ -570,7 +630,7 @@ void Ax88772b::TransmitAndDrain(usb::FidlRequest request, eth::BorrowedOperation
 
     const bool request_reusable = (send_status == ZX_ERR_INVALID_ARGS);
     fbl::AutoLock lock(&mutex_);
-    if (request_reusable && !unbound_ && !endpoints_unbound_ && started_) {
+    if (request_reusable && !unbound_ && !endpoints_unbound_ && !tx_aborted_ && started_) {
       if (std::optional<eth::BorrowedOperation<>> next_op = pending_tx_queue_.pop()) {
         op = std::move(*next_op);
         continue;
@@ -625,16 +685,17 @@ void Ax88772b::HandleReadCompletion(fendpoint::Completion completion) {
     is_stopped = unbound_ || endpoints_unbound_;
   }
 
+  bool reset_failed = false;
   if (!is_stopped) {
     if (response_status == ZX_ERR_IO_REFUSED) {
       fdf::debug("ReadComplete resetting bulk IN endpoint");
-      usb_.ResetEndpoint(bulk_in_addr_);
+      reset_failed = !IsEndpointResetOk(ResetEndpoint(bulk_in_addr_));
     } else if (response_status == ZX_ERR_IO_INVALID) {
       if (std::optional<uint64_t> new_delay =
               IncrementDelayCapped(rx_endpoint_delay_, kEthernetRecvDelay, kEthernetMaxRecvDelay)) {
         fdf::debug("ReadComplete slowing down RX requests to {} usec", *new_delay);
       }
-      usb_.ResetEndpoint(bulk_in_addr_);
+      reset_failed = !IsEndpointResetOk(ResetEndpoint(bulk_in_addr_));
     } else if (response_status == ZX_OK) {
       Recv(request, transfer_size);
     } else {
@@ -645,7 +706,7 @@ void Ax88772b::HandleReadCompletion(fendpoint::Completion completion) {
   bool requeue = false;
   {
     fbl::AutoLock lock(&mutex_);
-    if (!unbound_ && !endpoints_unbound_ && online_) {
+    if (!reset_failed && !unbound_ && !endpoints_unbound_ && online_) {
       requeue = true;
       requeues_in_progress_++;
     } else {
@@ -709,37 +770,63 @@ void Ax88772b::HandleWriteCompletion(fendpoint::Completion completion) {
   bool is_stopped = false;
   {
     fbl::AutoLock lock(&mutex_);
-    is_stopped = unbound_ || endpoints_unbound_;
+    is_stopped = unbound_ || endpoints_unbound_ || tx_aborted_;
   }
 
+  bool reset_failed = false;
   if (!is_stopped) {
     if (response_status == ZX_ERR_IO_REFUSED) {
       fdf::debug("WriteComplete resetting bulk OUT endpoint");
-      usb_.ResetEndpoint(bulk_out_addr_);
+      reset_failed = !IsEndpointResetOk(ResetEndpoint(bulk_out_addr_));
     } else if (response_status == ZX_ERR_IO_INVALID) {
       if (std::optional<uint64_t> new_delay = IncrementDelayCapped(
               tx_endpoint_delay_, kEthernetTransmitDelay, kEthernetMaxTransmitDelay)) {
         fdf::debug("WriteComplete slowing down TX requests to {} usec", *new_delay);
       }
-      usb_.ResetEndpoint(bulk_out_addr_);
+      reset_failed = !IsEndpointResetOk(ResetEndpoint(bulk_out_addr_));
     } else if (response_status != ZX_OK) {
       fdf::warn("WriteComplete unexpected status: {}", zx_status_get_string(response_status));
     }
   }
 
   std::optional<eth::BorrowedOperation<>> next_op;
+  eth::BorrowedOperationQueue<> aborted_tx;
   {
     fbl::AutoLock lock(&mutex_);
-    if (!tx_submitting_ && !unbound_ && !endpoints_unbound_ && started_) {
-      next_op = pending_tx_queue_.pop();
-    }
-
-    if (next_op.has_value()) {
-      tx_submitting_ = true;
-      requeues_in_progress_++;
-      tx_completions_in_progress_++;
-    } else {
+    if (reset_failed) {
+      tx_aborted_ = true;
+      aborted_tx = std::move(pending_tx_queue_);
+      if (!aborted_tx.is_empty()) {
+        tx_completions_in_progress_++;
+      }
       bulk_out_ep_.PutRequest(std::move(request));
+    } else {
+      if (!tx_submitting_ && !tx_aborted_ && !unbound_ && !endpoints_unbound_ && started_) {
+        next_op = pending_tx_queue_.pop();
+      }
+
+      if (next_op.has_value()) {
+        tx_submitting_ = true;
+        requeues_in_progress_++;
+        tx_completions_in_progress_++;
+      } else {
+        bulk_out_ep_.PutRequest(std::move(request));
+      }
+    }
+  }
+
+  if (!aborted_tx.is_empty()) {
+    aborted_tx.CompleteAll(ZX_ERR_UNAVAILABLE);
+    std::optional<fdf::StopCompleter> stop_completer;
+    {
+      fbl::AutoLock lock(&mutex_);
+      if (--tx_completions_in_progress_ == 0) {
+        tx_completions_done_.Broadcast();
+      }
+      TakeStopCompleterIfDrainedLocked(stop_completer);
+    }
+    if (stop_completer.has_value()) {
+      (*stop_completer)(zx::ok());
     }
   }
 
@@ -784,13 +871,14 @@ void Ax88772b::HandleInterruptCompletion(fendpoint::Completion completion) {
     is_stopped = unbound_ || endpoints_unbound_;
   }
 
+  bool reset_failed = false;
   std::array<uint8_t, kIntrReqSize> new_status = {};
   bool have_status = false;
   if (!is_stopped) {
     if (response_status == ZX_ERR_IO_REFUSED || response_status == ZX_ERR_IO_INVALID) {
       fdf::debug("InterruptComplete resetting interrupt endpoint: {}",
                  zx_status_get_string(response_status));
-      usb_.ResetEndpoint(intr_addr_);
+      reset_failed = !IsEndpointResetOk(ResetEndpoint(intr_addr_));
     } else if (response_status == ZX_OK && transfer_size == new_status.size()) {
       zx::result<std::span<const uint8_t>> buffer =
           MapAndInvalidateInBuffer(request, intr_ep_, kIntrReqSize, transfer_size);
@@ -827,7 +915,7 @@ void Ax88772b::HandleInterruptCompletion(fendpoint::Completion completion) {
       }
     }
 
-    if (!unbound_ && !endpoints_unbound_) {
+    if (!reset_failed && !unbound_ && !endpoints_unbound_) {
       requeue_intr = true;
       requeues_in_progress_++;
     } else {
@@ -984,6 +1072,11 @@ void Ax88772b::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
       op.Complete(ZX_ERR_BAD_STATE);
       return;
     }
+    if (tx_aborted_) {
+      lock.release();
+      op.Complete(ZX_ERR_UNAVAILABLE);
+      return;
+    }
     if (tx_submitting_ || !pending_tx_queue_.is_empty()) {
       pending_tx_queue_.push(std::move(op));
       return;
@@ -1056,31 +1149,17 @@ zx_status_t Ax88772b::EthernetImplSetParam(uint32_t param, int32_t value, const 
 zx::result<> Ax88772b::Start(fdf::DriverContext context) {
   auto incoming = std::shared_ptr<fdf::Namespace>(context.take_incoming());
 
-  zx::result<ddk::UsbProtocolClient> usb_client =
-      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
-  if (usb_client.is_error()) {
-    fdf::error("Failed to connect to USB banjo protocol: {}", usb_client);
-    return usb_client.take_error();
-  }
-  usb_protocol_t usb_proto = {};
-  usb_client->GetProto(&usb_proto);
-  usb_ = usb::UsbDevice(&usb_proto);
-  if (!usb_.is_valid()) {
-    fdf::error("Received invalid USB banjo protocol client");
-    return zx::error(ZX_ERR_PROTOCOL_NOT_SUPPORTED);
-  }
-
   zx::result usb_fidl = incoming->Connect<fuchsia_hardware_usb::UsbService::Device>();
   if (usb_fidl.is_error()) {
     fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
     return usb_fidl.take_error();
   }
+  usb_ = std::move(*usb_fidl);
 
-  std::optional<usb::InterfaceList> interfaces;
-  zx_status_t status = usb::InterfaceList::Create(usb_, /*skip_alt=*/true, &interfaces);
-  if (status != ZX_OK) {
-    fdf::error("usb::InterfaceList::Create failed: {}", zx_status_get_string(status));
-    return zx::error(status);
+  zx::result interfaces = usb_descriptors::InterfaceList::Create(usb_.borrow(), /*skip_alt=*/true);
+  if (interfaces.is_error()) {
+    fdf::error("usb_descriptors::InterfaceList::Create failed: {}", interfaces);
+    return interfaces.take_error();
   }
 
   auto intf_it = interfaces->begin();
@@ -1092,7 +1171,7 @@ zx::result<> Ax88772b::Start(fdf::DriverContext context) {
   uint8_t bulk_out_addr = 0;
   uint8_t intr_addr = 0;
   for (const auto& ep : intf_it->GetEndpointList()) {
-    const usb_endpoint_descriptor_t* endp = ep.descriptor();
+    const usb_endpoint_info_descriptor_t* endp = ep.descriptor();
     if (usb_ep_direction(endp) == fdescriptor::EndpointDirection::kOut) {
       if (usb_ep_type(endp) == fdescriptor::EndpointType::kBulk) {
         bulk_out_addr = endp->b_endpoint_address;
@@ -1122,10 +1201,9 @@ zx::result<> Ax88772b::Start(fdf::DriverContext context) {
     bulk_out_ep_.Close();
   });
 
-  auto init_ep = [this, &usb_fidl](usb::EndpointClient<Ax88772b>& ep, uint8_t addr,
-                                   const char* name, size_t req_count,
-                                   size_t req_size) -> zx::result<> {
-    const zx_status_t ep_status = ep.Init(addr, *usb_fidl, dispatcher());
+  auto init_ep = [this](usb::EndpointClient<Ax88772b>& ep, uint8_t addr, const char* name,
+                        size_t req_count, size_t req_size) -> zx::result<> {
+    const zx_status_t ep_status = ep.Init(addr, usb_, dispatcher());
     if (ep_status != ZX_OK) {
       fdf::error("Failed to init {} endpoint (0x{:02x}): {}", name, addr,
                  zx_status_get_string(ep_status));
@@ -1156,7 +1234,7 @@ zx::result<> Ax88772b::Start(fdf::DriverContext context) {
     return result.take_error();
   }
 
-  status = InitHardware();
+  zx_status_t status = InitHardware();
   if (status != ZX_OK) {
     return zx::error(status);
   }

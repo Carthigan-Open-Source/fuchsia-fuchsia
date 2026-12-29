@@ -15,7 +15,7 @@ use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping::MappingProviderMarker;
 use fidl_fuchsia_storage_partitions as fpartitions;
 use fs_management::Fxfs;
-use fs_management::filesystem::{BlockConnector as _, Filesystem as FsManagementFilesystem};
+use fs_management::filesystem::{BlockConnector, Filesystem as FsManagementFilesystem};
 use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_component::client::{Service, connect_to_protocol, connect_to_protocol_at_dir_svc};
 use fuchsia_merkle::Hash;
@@ -55,8 +55,10 @@ impl TestBlob {
     }
 }
 
+const BENCHMARK_BLOCK_PATH: &str = "/block/tests/benchmark";
+
 struct TestPartitionEnv {
-    partition: Arc<fpartitions::PartitionServiceProxy>,
+    partition: Arc<dyn BlockConnector>,
     serving: fs_management::filesystem::ServingMultiVolumeFilesystem,
     volume: fs_management::filesystem::ServingVolume,
     blob_creator: fidl_fuchsia_fxfs::BlobCreatorProxy,
@@ -67,84 +69,93 @@ struct TestPartitionEnv {
 
 impl TestPartitionEnv {
     async fn new() -> Result<Self, Error> {
-        log::info!("Connecting to partition service...");
-        let (partition_service, partitions_manager, _gpt) = match (
-            Service::open(fpartitions::PartitionServiceMarker),
-            connect_to_protocol::<fpartitions::PartitionsManagerMarker>(),
-        ) {
-            (Ok(service), Ok(manager))
-                if service.clone().enumerate().await.is_ok_and(|list| !list.is_empty()) =>
-            {
-                log::info!("Using system GPT partition service on block device.");
-                (service, manager, None)
-            }
-            _ => {
-                log::warn!(
-                    "=============================================================================="
-                );
-                log::warn!(
-                    "WARNING: No system GPT partition service found! \
-                    Falling back to VmoBackedServer!"
-                );
-                log::warn!(
-                    "=============================================================================="
-                );
-                let block_size = 4096u64;
-                let block_count = 256 * 1024 * 1024 / block_size;
-                let vmo = zx::Vmo::create(block_count * block_size)?;
-                let block_server = Arc::new(
-                    VmoBackedServer::from_vmo(block_size as u32, vmo)
-                        .context("Failed to create VmoBackedServer")?,
-                );
-                let gpt_fs = FsManagementFilesystem::new(
-                    VmoBackedServerConnector::new(block_server),
-                    fs_management::Gpt { ..fs_management::Gpt::dynamic_child() },
-                );
-                let serving = gpt_fs.serve_multi_volume().await.context("Failed to start GPT")?;
-                let partitions_admin =
-                    fuchsia_component::client::connect_to_protocol_at_dir_root::<
-                        fpartitions::PartitionsAdminMarker,
+        let (partition, _gpt): (Arc<dyn BlockConnector>, _) = if let Some(connector) =
+            block_matcher::try_connect_benchmark_block(BENCHMARK_BLOCK_PATH)
+                .await
+                .context("Failed to check /block/tests/benchmark")?
+        {
+            (Arc::new(connector), None)
+        } else {
+            log::info!("Connecting to partition service...");
+            let (partition_service, partitions_manager, _gpt) = match (
+                Service::open(fpartitions::PartitionServiceMarker),
+                connect_to_protocol::<fpartitions::PartitionsManagerMarker>(),
+            ) {
+                (Ok(service), Ok(manager))
+                    if service.clone().enumerate().await.is_ok_and(|list| !list.is_empty()) =>
+                {
+                    log::info!("Using system GPT partition service on block device.");
+                    (service, manager, None)
+                }
+                _ => {
+                    log::warn!(
+                        "=========================================================================="
+                    );
+                    log::warn!(
+                        "WARNING: No system GPT partition service found! \
+                            Falling back to VmoBackedServer!"
+                    );
+                    log::warn!(
+                        "=========================================================================="
+                    );
+                    let block_size = 4096u64;
+                    let block_count = 256 * 1024 * 1024 / block_size;
+                    let vmo = zx::Vmo::create(block_count * block_size)?;
+                    let block_server = Arc::new(
+                        VmoBackedServer::from_vmo(block_size as u32, vmo)
+                            .context("Failed to create VmoBackedServer")?,
+                    );
+                    let gpt_fs = FsManagementFilesystem::new(
+                        VmoBackedServerConnector::new(block_server),
+                        fs_management::Gpt { ..fs_management::Gpt::dynamic_child() },
+                    );
+                    let serving =
+                        gpt_fs.serve_multi_volume().await.context("Failed to start GPT")?;
+                    let partitions_admin =
+                        fuchsia_component::client::connect_to_protocol_at_dir_root::<
+                            fpartitions::PartitionsAdminMarker,
+                        >(serving.exposed_dir())
+                        .context("Failed to connect to PartitionsAdmin")?;
+                    let num_blocks = block_matcher::DEFAULT_BENCHMARK_FVM_SIZE_BYTES / block_size;
+                    let initial_partitions = vec![fpartitions::PartitionEntry {
+                        name: fs_management::format::constants::BENCHMARK_FVM_VOLUME_NAME
+                            .to_string(),
+                        type_guid: fblock::Guid {
+                            value: fs_management::format::constants::BENCHMARK_FVM_TYPE_GUID,
+                        },
+                        instance_guid: fblock::Guid { value: [1u8; 16] },
+                        start_block: 4,
+                        num_blocks,
+                        flags: 0,
+                    }];
+                    partitions_admin
+                        .reset_partition_table(&initial_partitions)
+                        .await
+                        .context("FIDL error on reset_partition_table")?
+                        .map_err(zx::Status::err_from_raw)
+                        .context("Failed to reset partition table")?;
+                    let partitions = Service::open_from_dir(
+                        serving.exposed_dir(),
+                        fpartitions::PartitionServiceMarker,
+                    )
+                    .context("Failed to open PartitionService from GPT")?;
+                    let manager = fuchsia_component::client::connect_to_protocol_at_dir_root::<
+                        fpartitions::PartitionsManagerMarker,
                     >(serving.exposed_dir())
-                    .context("Failed to connect to PartitionsAdmin")?;
-                let num_blocks = block_matcher::DEFAULT_BENCHMARK_FVM_SIZE_BYTES / block_size;
-                let initial_partitions = vec![fpartitions::PartitionEntry {
-                    name: fs_management::format::constants::BENCHMARK_FVM_VOLUME_NAME.to_string(),
-                    type_guid: fblock::Guid {
-                        value: fs_management::format::constants::BENCHMARK_FVM_TYPE_GUID,
-                    },
-                    instance_guid: fblock::Guid { value: [1u8; 16] },
-                    start_block: 4,
-                    num_blocks,
-                    flags: 0,
-                }];
-                partitions_admin
-                    .reset_partition_table(&initial_partitions)
-                    .await
-                    .context("FIDL error on reset_partition_table")?
-                    .map_err(zx::Status::err_from_raw)
-                    .context("Failed to reset partition table")?;
-                let partitions = Service::open_from_dir(
-                    serving.exposed_dir(),
-                    fpartitions::PartitionServiceMarker,
-                )
-                .context("Failed to open PartitionService from GPT")?;
-                let manager = fuchsia_component::client::connect_to_protocol_at_dir_root::<
-                    fpartitions::PartitionsManagerMarker,
-                >(serving.exposed_dir())
-                .context("Failed to connect to PartitionsManager")?;
-                (partitions, manager, Some(serving))
-            }
-        };
+                    .context("Failed to connect to PartitionsManager")?;
+                    (partitions, manager, Some(serving))
+                }
+            };
 
-        let partition = Arc::new(
-            block_matcher::find_or_create_test_partition(
+            let partition = block_matcher::find_or_create_test_partition(
                 partition_service,
                 partitions_manager,
                 block_matcher::DEFAULT_BENCHMARK_FVM_SIZE_BYTES,
             )
             .await
-            .context("Failed to find or create test partition")?,
-        );
+            .context("Failed to find or create test partition")?;
+            (Arc::new(partition), _gpt)
+        };
 
         log::info!("Formatting Fxfs on test partition...");
         let mut fs = FsManagementFilesystem::new(
@@ -175,7 +186,14 @@ impl TestPartitionEnv {
             connect_to_protocol_at_dir_svc::<MappingProviderMarker>(volume.exposed_dir())
                 .context("Failed to connect to MappingProvider")?;
 
-        let mapper_proxy = partition.connect_to_mapper()?;
+        let block_proxy = partition.connect_block()?.into_proxy();
+        let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+        block_proxy
+            .connect_mapper(mapper_server)
+            .await
+            .context("FIDL error on connect_mapper")?
+            .map_err(zx::Status::err_from_raw)
+            .context("Failed to connect to Mapper")?;
 
         Ok(Self { partition, serving, volume, blob_creator, mapping_provider, mapper_proxy, _gpt })
     }
@@ -228,18 +246,20 @@ impl TestPartitionEnv {
             .map_err(zx::Status::err_from_raw)
             .context("Failed to open blob in mapping session")?;
         let msg = receiver.peek().context("Failed to peek Mappings command")?;
-        let cmd = mapping::MappingCommand::try_from(*msg).context("Invalid MappingCommand")?;
-        let (offset, extent_count) = match cmd {
-            mapping::MappingCommand::Mappings { offset, extent_count, .. } => {
-                (offset, extent_count)
-            }
-            other => bail!("Expected Mappings command, got {other:?}"),
+        let cmd = mapping::MappingCommand::decode(&msg).context("Invalid MappingCommand")?;
+        let data_extents = match cmd {
+            mapping::MappingCommand::Payload {
+                payload: mapping::MappingPayload::Blob { data_extents, .. },
+                ..
+            } => data_extents,
+            other => bail!("Expected Blob payload command, got {other:?}"),
         };
-        ensure!(extent_count == 1, "Expected 1 contiguous data extent, got {extent_count}");
-        let extents =
-            mapping::Extents::from_encoded(msg.payload_slice(offset, 8).iter_as::<u64>(), 0)
-                .ok_or_else(|| anyhow!("Failed to decode data extents"))?;
-        let mut iter = extents.iter_extents(0);
+        ensure!(
+            data_extents.len() == 1,
+            "Expected 1 contiguous data extent, got {}",
+            data_extents.len()
+        );
+        let mut iter = data_extents.iter_extents(0);
         let first_extent = iter.next().ok_or_else(|| anyhow!("Expected 1 decoded data extent"))?;
         ensure!(iter.next().is_none(), "Expected a single decoded data extent");
         let device_offset = first_extent
@@ -461,18 +481,23 @@ async fn test_mapper_with_verification_corrupted_block_on_gpt_partition() -> Res
     )
     .context("Failed to create receiver for temp mapping vmo")?;
     let msg = receiver.peek().context("Failed to peek temp mapping message")?;
-    let cmd = mapping::MappingCommand::try_from(*msg)
+    let cmd = mapping::MappingCommand::decode(&msg)
         .map_err(|e| anyhow!("Invalid mapping command: {e:?}"))?;
-    let (offset, extent_count) = match cmd {
-        mapping::MappingCommand::Mappings { offset, extent_count, .. } => (offset, extent_count),
-        other => bail!("Expected Mappings command, got {other:?}"),
+    let data_extents = match cmd {
+        mapping::MappingCommand::Payload {
+            payload: mapping::MappingPayload::Blob { data_extents, .. },
+            ..
+        } => data_extents,
+        other => bail!("Expected Blob payload command, got {other:?}"),
     };
-    ensure!(extent_count > 0, "Expected at least one extent for test blob");
-    let payload_slice = msg.payload_slice(offset, 8);
-    let mut packed_bytes = [0u8; 8];
-    payload_slice.copy_to_slice(&mut packed_bytes);
-    let packed_extent = u64::from_le_bytes(packed_bytes);
-    let device_block_offset = packed_extent & 0xffff_ffff;
+    let first_extent = data_extents
+        .iter_extents(0)
+        .next()
+        .ok_or_else(|| anyhow!("Expected at least one extent for test blob"))?;
+    let device_block_offset = first_extent
+        .device_offset()
+        .ok_or_else(|| anyhow!("Expected non-sparse extent for test blob"))?
+        / mapping::BLOCK_SIZE;
     drop(msg);
     drop(receiver);
     temp_session
@@ -981,26 +1006,15 @@ async fn test_corrupted_blob_metadata_fails_and_recovers_on_overwrite() -> Resul
             .map_err(zx::Status::err_from_raw)
             .context("Failed to open blob in temporary mapping session")?;
         let msg = receiver.peek().context("Failed to peek Mappings command")?;
-        let cmd = mapping::MappingCommand::try_from(*msg).context("Invalid MappingCommand")?;
-        let (offset, extent_count, metadata_count, device_offset) = match cmd {
-            mapping::MappingCommand::Mappings {
-                offset,
-                extent_count,
-                metadata_count,
-                device_offset,
+        let cmd = mapping::MappingCommand::decode(&msg).context("Invalid MappingCommand")?;
+        let metadata_extents = match cmd {
+            mapping::MappingCommand::Payload {
+                payload: mapping::MappingPayload::Blob { metadata_extents, .. },
                 ..
-            } => (offset, extent_count, metadata_count, device_offset),
-            other => bail!("Expected Mappings command, got {other:?}"),
+            } => metadata_extents,
+            other => bail!("Expected Blob payload command, got {other:?}"),
         };
-        ensure!(metadata_count > 0, "Expected metadata extents for compressed blob");
-        let extent_bytes_len = (extent_count as usize) * std::mem::size_of::<u64>();
-        let metadata_bytes_len = (metadata_count as usize) * std::mem::size_of::<u64>();
-        let payload = msg.payload_slice(offset, (extent_bytes_len + metadata_bytes_len) as u32);
-        let metadata_bytes =
-            payload.subslice(extent_bytes_len..extent_bytes_len + metadata_bytes_len);
-        let metadata_extents =
-            mapping::Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset)
-                .ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
+        ensure!(!metadata_extents.is_empty(), "Expected metadata extents for compressed blob");
         let first_meta = metadata_extents
             .iter_extents(0)
             .next()

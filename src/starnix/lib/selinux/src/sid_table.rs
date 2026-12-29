@@ -220,8 +220,7 @@ impl SidTable {
 mod tests {
     use super::*;
 
-    const TESTS_BINARY_POLICY: &[u8] =
-        include_bytes!("../testdata/micro_policies/security_server_tests_policy");
+    const TESTS_BINARY_POLICY: &[u8] = selinux_test_policies::SECURITY_SERVER_TESTS_POLICY;
 
     fn test_policy() -> Policy {
         let policy = Policy::parse(TESTS_BINARY_POLICY).unwrap();

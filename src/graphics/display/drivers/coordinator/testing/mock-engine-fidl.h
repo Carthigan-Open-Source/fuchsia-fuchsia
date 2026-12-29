@@ -68,6 +68,9 @@ class MockEngineFidl final : public fdf::WireServer<fuchsia_hardware_display_eng
   using NotifyExpectedPresentChecker = fit::function<void(
       fuchsia_hardware_display_engine::wire::EngineNotifyExpectedPresentRequest* request,
       fdf::Arena& arena)>;
+  using SetVsyncEnabledChecker = fit::function<void(
+      fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+      fdf::Arena& arena)>;
 
   MockEngineFidl();
   MockEngineFidl(const MockEngineFidl&) = delete;
@@ -90,6 +93,7 @@ class MockEngineFidl final : public fdf::WireServer<fuchsia_hardware_display_eng
   void ExpectStartCapture(StartCaptureChecker checker);
   void ExpectReleaseCapture(ReleaseCaptureChecker checker);
   void ExpectNotifyExpectedPresent(NotifyExpectedPresentChecker checker);
+  void ExpectSetVsyncEnabled(SetVsyncEnabledChecker checker);
 
   // Must be called at least once during an instance's lifetime.
   //
@@ -136,6 +140,8 @@ class MockEngineFidl final : public fdf::WireServer<fuchsia_hardware_display_eng
   void NotifyExpectedPresent(
       fuchsia_hardware_display_engine::wire::EngineNotifyExpectedPresentRequest* request,
       fdf::Arena& arena, NotifyExpectedPresentCompleter::Sync& completer) override;
+  void SetVsyncEnabled(fuchsia_hardware_display_engine::wire::EngineSetVsyncEnabledRequest* request,
+                       fdf::Arena& arena, SetVsyncEnabledCompleter::Sync& completer) override;
 
   void handle_unknown_method(
       fidl::UnknownMethodMetadata<fuchsia_hardware_display_engine::Engine> metadata,

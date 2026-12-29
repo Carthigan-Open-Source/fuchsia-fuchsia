@@ -1,0 +1,62 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library fuchsia.hardware.network;
+
+/// A control channel between the component that manages a port's device and
+/// the network stack that has the port installed as an interface.
+///
+/// Here, "interface" refers to a [`Port`] once installed in the network stack.
+/// The device's control component holds the client end and the network stack
+/// serves it. It carries ongoing runtime coordination for the installed
+/// interface and is separate from the data path.
+@available(added=HEAD)
+open protocol InterfaceManagement {};
+
+/// Opens [`InterfaceManagement`] connections to a port.
+///
+/// Held by the component that manages the port's device. The connector stays
+/// usable for the lifetime of the port, so a new connection can be opened
+/// whenever a previous one closes.
+@available(added=HEAD)
+closed protocol InterfaceManagementConnector {
+    /// Requests a new [`InterfaceManagement`] connection.
+    ///
+    /// The server end is handed to the client watching the port with
+    /// [`InterfaceManagementWatcher`]. If no client is watching yet, a single
+    /// request is held until one does. A newer request replaces a held one,
+    /// which is closed with `ZX_ERR_CANCELED`.
+    ///
+    /// + request `management` server end of the new connection.
+    strict Connect(resource struct {
+        management server_end:InterfaceManagement;
+    });
+};
+
+/// Receives [`InterfaceManagement`] connection requests made on a port.
+@available(added=HEAD)
+closed protocol InterfaceManagementWatcher {
+    /// Blocks until a connection is requested through the port's
+    /// [`InterfaceManagementConnector`].
+    ///
+    /// If a call is made while a previous call is blocking, the watcher is
+    /// closed with `ZX_ERR_BAD_STATE`.
+    ///
+    /// - response `management` server end to serve.
+    strict Watch() -> (resource struct {
+        management server_end:InterfaceManagement;
+    });
+
+    /// Takes the [`InterfaceManagement`] connection request held for this port, if
+    /// any, without waiting.
+    ///
+    /// Lets a client that will not keep watching the port answer a request that
+    /// is already waiting, for example by closing it with an error. If called
+    /// while a [`Watch`] call is blocking, the watcher is closed with
+    /// `ZX_ERR_BAD_STATE`.
+    ///
+    /// - response `management` absent if no request is held.
+    strict TryNext() -> (resource struct {
+        management server_end:<InterfaceManagement, optional>;
+    });
+};

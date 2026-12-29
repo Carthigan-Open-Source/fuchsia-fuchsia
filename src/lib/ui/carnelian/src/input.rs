@@ -420,7 +420,10 @@ pub(crate) fn spawn_input_report_reader(
                     for report in reports {
                         // TODO(https://fxbug.dev/571677177): Use Rc/Arc for DeviceId to avoid heap allocation on every report.
                         input_report_sender
-                            .unbounded_send(MessageInternal::InputReport(device_id.clone(), report))
+                            .unbounded_send(MessageInternal::InputReport(
+                                device_id.clone(),
+                                Box::new(report),
+                            ))
                             .expect("unbounded_send");
                     }
                 }

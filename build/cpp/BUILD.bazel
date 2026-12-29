@@ -9,6 +9,14 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "extract_imported_symbols.sh",
+        "verify_imported_symbols.sh",
+    ],
+    visibility = ["//build/bazel/rules/cc:__pkg__"],
+)
+
 # LINT.IfChange(fidl-wire-deprecated-mutable-tables)
 # @bazel2gn:skip
 build_flags(

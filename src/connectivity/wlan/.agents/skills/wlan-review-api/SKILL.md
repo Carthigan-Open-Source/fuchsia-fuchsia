@@ -17,5 +17,7 @@ description: >
 Ensure the FIDL API follows the guidance in:
 
 - docs/development/api/fidl.md: FIDL API readability rubric.
-- docs/development/languages/fidl/guides/style.md: FIDL style guide.
 - src/connectivity/wlan/FIDL.md: WLAN-specific FIDL API guidance.
+
+FIDL style-guide checks are covered separately by
+`tools/fidl/skills/fidl-style-review/SKILL.md`; do not duplicate them here.

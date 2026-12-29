@@ -50,9 +50,6 @@ fx_cc_test_binary(
     ],
 )
 
-# Transitively #includes headers from visibility-restricted target
-# //sdk/banjo/fuchsia.hardware.usb.bus:fuchsia.hardware.usb.bus_banjo_cpp.
-# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_test_binary(
     name = "usb-virtual-bus-unit-test-bin",
     srcs = ["usb-virtual-bus-unit-test.cc"],

@@ -22,6 +22,16 @@ pub fn consumer_control_button_to_linux_key(button: fir::ConsumerControlButton) 
     }
 }
 
+/// Maps a Fuchsia `ConsumerControlButton` to a Linux switch code (`EV_SW`).
+///
+/// Switches report a state rather than a press, e.g. `SW_LID` is 1 while the lid is closed.
+pub fn consumer_control_button_to_linux_switch(button: fir::ConsumerControlButton) -> Option<u32> {
+    match button {
+        fir::ConsumerControlButton::Lid => Some(uapi::SW_LID),
+        _ => None,
+    }
+}
+
 /// Consumer control keycodes advertised by `InputFile::new_keyboard()`.
 pub const RELAY_CONSUMER_CONTROL_KEYS: [u32; 4] =
     [uapi::KEY_VOLUMEUP, uapi::KEY_VOLUMEDOWN, uapi::KEY_POWER, uapi::KEY_PAUSE];
@@ -35,12 +45,17 @@ pub fn is_relay_supported_consumer_control_key(lkey: u32) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct ConsumerControlReportConverter {
     pressed_buttons: SortedVecSet<u16>,
+    active_switches: SortedVecSet<u16>,
     allow_extended_buttons: bool,
 }
 
 impl Default for ConsumerControlReportConverter {
     fn default() -> Self {
-        Self { pressed_buttons: SortedVecSet::new(), allow_extended_buttons: true }
+        Self {
+            pressed_buttons: SortedVecSet::new(),
+            active_switches: SortedVecSet::new(),
+            allow_extended_buttons: true,
+        }
     }
 }
 
@@ -54,25 +69,100 @@ impl ConsumerControlReportConverter {
         Self { allow_extended_buttons: false, ..Self::default() }
     }
 
+    /// Converts `report` into key events for buttons and switch events for switches.
     pub fn handle(
         &mut self,
         report: &fir::ConsumerControlInputReport,
         event_time: zx::MonotonicInstant,
+    ) -> Vec<uapi::input_event> {
+        self.handle_internal(report, event_time, true, true)
+    }
+
+    /// Like [`Self::handle`], but leaves the state of switches untouched.
+    ///
+    /// Used to release held buttons without reporting a spurious switch change, e.g. reporting a
+    /// closed lid as opened when direct input is paused.
+    pub fn handle_keys_only(
+        &mut self,
+        report: &fir::ConsumerControlInputReport,
+        event_time: zx::MonotonicInstant,
+    ) -> Vec<uapi::input_event> {
+        self.handle_internal(report, event_time, true, false)
+    }
+
+    /// Like [`Self::handle`], but leaves the state of buttons untouched.
+    ///
+    /// Used to keep reporting switches (e.g. the lid), which describe the state of the device
+    /// rather than user input, while direct input is paused and buttons are delivered elsewhere.
+    pub fn handle_switches_only(
+        &mut self,
+        report: &fir::ConsumerControlInputReport,
+        event_time: zx::MonotonicInstant,
+    ) -> Vec<uapi::input_event> {
+        self.handle_internal(report, event_time, false, true)
+    }
+
+    fn handle_internal(
+        &mut self,
+        report: &fir::ConsumerControlInputReport,
+        event_time: zx::MonotonicInstant,
+        update_keys: bool,
+        update_switches: bool,
     ) -> Vec<uapi::input_event> {
         let mut events = Vec::new();
         let time = timeval_from_time(event_time);
 
         let pressed_buttons = report.pressed_buttons.as_deref().unwrap_or(&[]);
         let mut current_buttons = SortedVecSet::new();
+        let mut current_switches = SortedVecSet::new();
         for &btn in pressed_buttons.iter() {
             if let Some(lkey) = consumer_control_button_to_linux_key(btn) {
                 if self.allow_extended_buttons || is_relay_supported_consumer_control_key(lkey) {
                     current_buttons.insert(lkey as u16);
                 }
             }
+            if self.allow_extended_buttons {
+                if let Some(lswitch) = consumer_control_button_to_linux_switch(btn) {
+                    current_switches.insert(lswitch as u16);
+                }
+            }
         }
 
-        crate::emit_key_transitions(&mut self.pressed_buttons, current_buttons, time, &mut events);
+        if update_keys {
+            crate::emit_key_transitions(
+                &mut self.pressed_buttons,
+                current_buttons,
+                time,
+                &mut events,
+            );
+        }
+
+        // A report without `pressed_buttons` carries no switch state, so switches keep their
+        // previous state. Correlated relay nodes (`!allow_extended_buttons`) do not advertise
+        // EV_SW capabilities and suppress switch events.
+        if update_switches && self.allow_extended_buttons && report.pressed_buttons.is_some() {
+            for &switch in self.active_switches.iter() {
+                if !current_switches.contains(&switch) {
+                    events.push(uapi::input_event {
+                        time,
+                        type_: uapi::EV_SW as u16,
+                        code: switch,
+                        value: 0,
+                    });
+                }
+            }
+            for &switch in current_switches.iter() {
+                if !self.active_switches.contains(&switch) {
+                    events.push(uapi::input_event {
+                        time,
+                        type_: uapi::EV_SW as u16,
+                        code: switch,
+                        value: 1,
+                    });
+                }
+            }
+            self.active_switches = current_switches;
+        }
 
         if !events.is_empty() {
             events.push(uapi::input_event {
@@ -258,5 +348,126 @@ mod tests {
             ..Default::default()
         };
         assert!(held_converter.handle(&held_plus_unsupported, time).is_empty());
+    }
+
+    fn summarize(events: &[uapi::input_event]) -> Vec<(u16, u16, i32)> {
+        events.iter().map(|e| (e.type_, e.code, e.value)).collect()
+    }
+
+    fn report(buttons: Vec<fir::ConsumerControlButton>) -> fir::ConsumerControlInputReport {
+        fir::ConsumerControlInputReport { pressed_buttons: Some(buttons), ..Default::default() }
+    }
+
+    #[::fuchsia::test]
+    fn test_consumer_control_lid_maps_to_sw_lid() {
+        let mut converter = ConsumerControlReportConverter::new();
+        let time = zx::MonotonicInstant::from_nanos(800_000_000);
+
+        // Closing the lid sets SW_LID.
+        let events = converter.handle(&report(vec![fir::ConsumerControlButton::Lid]), time);
+        assert_eq!(
+            summarize(&events),
+            vec![
+                (uapi::EV_SW as u16, uapi::SW_LID as u16, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // Pressing power while the lid is closed only reports the key.
+        let events = converter.handle(
+            &report(vec![fir::ConsumerControlButton::Lid, fir::ConsumerControlButton::Power]),
+            time,
+        );
+        assert_eq!(
+            summarize(&events),
+            vec![
+                (uapi::EV_KEY as u16, uapi::KEY_POWER as u16, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // Opening the lid and releasing power clears both.
+        let events = converter.handle(&report(vec![]), time);
+        assert_eq!(
+            summarize(&events),
+            vec![
+                (uapi::EV_KEY as u16, uapi::KEY_POWER as u16, 0),
+                (uapi::EV_SW as u16, uapi::SW_LID as u16, 0),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+    }
+
+    #[::fuchsia::test]
+    fn test_consumer_control_keys_only_preserves_switches() {
+        let mut converter = ConsumerControlReportConverter::new();
+        let time = zx::MonotonicInstant::from_nanos(900_000_000);
+
+        converter.handle(
+            &report(vec![fir::ConsumerControlButton::Lid, fir::ConsumerControlButton::Power]),
+            time,
+        );
+
+        // Releasing keys only must not report the lid as opened.
+        let events = converter.handle_keys_only(&report(vec![]), time);
+        assert_eq!(
+            summarize(&events),
+            vec![
+                (uapi::EV_KEY as u16, uapi::KEY_POWER as u16, 0),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // The lid is still known to be closed, so reporting it again emits nothing.
+        assert!(converter.handle(&report(vec![fir::ConsumerControlButton::Lid]), time).is_empty());
+    }
+
+    #[::fuchsia::test]
+    fn test_consumer_control_switches_only_preserves_keys() {
+        let mut converter = ConsumerControlReportConverter::new();
+        let time = zx::MonotonicInstant::from_nanos(950_000_000);
+
+        // Closing the lid while pressing power only reports the lid.
+        let events = converter.handle_switches_only(
+            &report(vec![fir::ConsumerControlButton::Lid, fir::ConsumerControlButton::Power]),
+            time,
+        );
+        assert_eq!(
+            summarize(&events),
+            vec![
+                (uapi::EV_SW as u16, uapi::SW_LID as u16, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // Opening the lid reports the lid, and no power release for a press never reported.
+        let events = converter.handle_switches_only(&report(vec![]), time);
+        assert_eq!(
+            summarize(&events),
+            vec![
+                (uapi::EV_SW as u16, uapi::SW_LID as u16, 0),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // A button-only change emits nothing.
+        assert!(
+            converter
+                .handle_switches_only(&report(vec![fir::ConsumerControlButton::Power]), time)
+                .is_empty()
+        );
+    }
+
+    #[::fuchsia::test]
+    fn test_consumer_control_none_pressed_buttons_preserves_switches() {
+        let mut converter = ConsumerControlReportConverter::new();
+        let time = zx::MonotonicInstant::from_nanos(1_000_000_000);
+
+        converter.handle(&report(vec![fir::ConsumerControlButton::Lid]), time);
+        let events = converter.handle(
+            &fir::ConsumerControlInputReport { pressed_buttons: None, ..Default::default() },
+            time,
+        );
+        assert!(events.is_empty());
     }
 }

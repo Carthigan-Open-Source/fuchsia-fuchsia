@@ -25,6 +25,9 @@ class EngineListener {
   virtual void OnDisplayRemoved(display::DisplayId display_id) = 0;
   virtual void OnDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                               display::DriverConfigStamp driver_config_stamp) = 0;
+  virtual void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) = 0;
+  virtual void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                      display::DriverConfigStamp driver_config_stamp) = 0;
   virtual void OnCaptureComplete() = 0;
 };
 

@@ -32,7 +32,7 @@
       "optionality": "optional",
       "long": "--fxt",
       "short": null,
-      "description": "trace file to be symbolized.",
+      "description": "trace file to be symbolized (may be raw .fxt, or zstd- or gzip-compressed, detected by magic bytes).",
       "hidden": false
     },
     {
@@ -44,7 +44,7 @@
       "optionality": "optional",
       "long": "--outfile",
       "short": null,
-      "description": "symbolized file path. Defaults to overwriting the input file.",
+      "description": "symbolized file path. Defaults to overwriting the input file, preserving the input's compression format regardless of filename extension.",
       "hidden": false
     },
     {

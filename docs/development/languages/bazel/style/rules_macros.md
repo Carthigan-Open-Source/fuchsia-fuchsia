@@ -349,7 +349,7 @@ Note: `rustc_*` are an exception because these do not conflict with `rust_*`.
 
 When adding a new C/C++ or Rust wrapper macro or rule, see
 `//build/bazel/rules/cc/README.md` or `//build/bazel/rules/rust/README.md` for
-instructions on updating the `bazel_fuchsia_wrappers` SHAC check and related
+instructions on updating the `bazel_no_unwrapped_upstream_rule_uses` SHAC check and related
 documentation.
 
 ## Avoid configuration transitions

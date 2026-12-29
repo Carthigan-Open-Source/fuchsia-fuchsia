@@ -12,10 +12,6 @@ fx_cc_library(
     name = "camera-task",
     srcs = ["task.cc"],
     hdrs = ["task.h"],
-    copts = [
-        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-        "-Wno-vla-cxx-extension",
-    ],
     implementation_deps = [
         "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
         "//src/lib/ddk",

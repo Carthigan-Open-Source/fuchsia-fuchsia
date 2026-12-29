@@ -7,19 +7,22 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/composite/cpp/banjo.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/driver/compat/cpp/banjo_client.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/fit/defer.h>
 #include <string.h>
 #include <zircon/status.h>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 #include <fbl/intrusive_double_list.h>
-#include <usb/usb.h>
+#include <usb/descriptors.h>
+#include <usb/interface-list.h>
 
 #include "usb-audio-stream-interface.h"
 #include "usb-audio-stream.h"
@@ -32,10 +35,62 @@ namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace audio {
 namespace usb {
 
+namespace {
+
+zx_status_t ClaimAudioInterfaces(ddk::UsbCompositeProtocolClient& composite) {
+  const size_t length = composite.GetAdditionalDescriptorLength();
+  if (length == 0) {
+    return ZX_OK;
+  }
+
+  std::vector<uint8_t> descriptors(length);
+  size_t actual = 0;
+  zx_status_t status =
+      composite.GetAdditionalDescriptorList(descriptors.data(), descriptors.size(), &actual);
+  if (status != ZX_OK) {
+    return status;
+  }
+  descriptors.resize(std::min(actual, descriptors.size()));
+
+  usb_descriptors::UnownedInterfaceList interfaces(descriptors, /*skip_alt=*/true);
+  for (const usb_descriptors::Interface& intf : interfaces) {
+    const usb_interface_info_descriptor_t* desc = intf.descriptor();
+    if (!(desc->b_interface_class == fdescriptor::UsbClass::kAudio &&
+          desc->b_interface_sub_class != fdescriptor::AudioSubclass::kControl)) {
+      break;
+    }
+    const size_t intf_length = intf.length(/*skip_alt=*/true);
+    if (intf_length == 0 || intf_length > std::numeric_limits<uint32_t>::max()) {
+      return ZX_ERR_INTERNAL;
+    }
+    static_assert(sizeof(usb_interface_descriptor_t) == sizeof(usb_interface_info_descriptor_t));
+    status = composite.ClaimInterface(reinterpret_cast<const usb_interface_descriptor_t*>(desc),
+                                      static_cast<uint32_t>(intf_length));
+    if (status != ZX_OK) {
+      return status;
+    }
+  }
+  return ZX_OK;
+}
+
+}  // namespace
+
 UsbAudioDevice::UsbAudioDevice() : fdf::DriverBase2(kDriverName) {
-  ::memset(&usb_proto_, 0, sizeof(usb_proto_));
   ::memset(&usb_dev_desc_, 0, sizeof(usb_dev_desc_));
   snprintf(log_prefix_, sizeof(log_prefix_), "UsbAud Unknown");
+}
+
+zx_status_t UsbAudioDevice::SetInterface(uint8_t interface_number, uint8_t alt_setting) const {
+  const fidl::WireResult result =
+      fidl::WireCall(usb_client_)->SetInterface(interface_number, alt_setting);
+  if (!result.ok()) {
+    return result.status();
+  }
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  }
+  return ZX_OK;
 }
 
 void UsbAudioDevice::RemoveAudioStream(const fbl::RefPtr<UsbAudioStream>& stream) {
@@ -49,15 +104,14 @@ void UsbAudioDevice::RemoveAudioStream(const fbl::RefPtr<UsbAudioStream>& stream
 zx::result<> UsbAudioDevice::Start(fdf::DriverContext context) {
   incoming_ = context.take_incoming();
 
-  // Fetch our protocol.  We will need it to do pretty much anything with this
-  // device.
-  zx::result<ddk::UsbProtocolClient> usb_client =
-      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming_);
-  if (usb_client.is_error()) {
-    LOG(ERROR, "Failed to get USB protocol thunks (status %d)", usb_client.status_value());
-    return usb_client.take_error();
+  // Connect to the FIDL USB device protocol. We will need it to do pretty much
+  // anything with this device.
+  zx::result usb_fidl = incoming_->Connect<fuchsia_hardware_usb::UsbService::Device>();
+  if (usb_fidl.is_error()) {
+    LOG(ERROR, "Failed to connect to UsbService (status %s)", usb_fidl.status_string());
+    return usb_fidl.take_error();
   }
-  usb_client->GetProto(&usb_proto_);
+  usb_client_ = std::move(*usb_fidl);
 
   zx::result<ddk::UsbCompositeProtocolClient> usb_composite_client =
       compat::ConnectBanjo<ddk::UsbCompositeProtocolClient>(incoming_);
@@ -66,50 +120,64 @@ zx::result<> UsbAudioDevice::Start(fdf::DriverContext context) {
         usb_composite_client.status_value());
     return usb_composite_client.take_error();
   }
-  usb_composite_protocol_t usb_composite_proto;
-  usb_composite_client->GetProto(&usb_composite_proto);
 
   // Fetch our top level device descriptor, so we know stuff like the values
   // of our VID/PID.
-  usb_get_device_descriptor(&usb_proto_, &usb_dev_desc_);
+  const fidl::WireResult dev_desc_res = fidl::WireCall(usb_client_)->GetDeviceDescriptor();
+  if (!dev_desc_res.ok()) {
+    LOG(ERROR, "Failed to get USB device descriptor: %s", dev_desc_res.FormatDescription().c_str());
+    return zx::error(dev_desc_res.status());
+  }
+  const fdescriptor::wire::UsbDeviceDescriptor& desc = dev_desc_res->descriptor;
+  usb_dev_desc_ = {
+      .b_length = desc.b_length,
+      .b_descriptor_type = desc.b_descriptor_type,
+      .bcd_usb = desc.bcd_usb,
+      .b_device_class = desc.b_device_class,
+      .b_device_sub_class = desc.b_device_sub_class,
+      .b_device_protocol = desc.b_device_protocol,
+      .b_max_packet_size0 = desc.b_max_packet_size0,
+      .id_vendor = desc.id_vendor,
+      .id_product = desc.id_product,
+      .bcd_device = desc.bcd_device,
+      .i_manufacturer = desc.i_manufacturer,
+      .i_product = desc.i_product,
+      .i_serial_number = desc.i_serial_number,
+      .b_num_configurations = desc.b_num_configurations,
+  };
   snprintf(log_prefix_, sizeof(log_prefix_), "UsbAud %04x:%04x", vid(), pid());
 
   // Attempt to cache the string descriptors for our manufacturer name,
   // product name, and serial number.
   if (usb_dev_desc_.i_manufacturer) {
-    mfr_name_ = FetchStringDescriptor(usb_proto_, usb_dev_desc_.i_manufacturer);
+    mfr_name_ = FetchStringDescriptor(usb_client_, usb_dev_desc_.i_manufacturer);
   }
 
   if (usb_dev_desc_.i_product) {
-    prod_name_ = FetchStringDescriptor(usb_proto_, usb_dev_desc_.i_product);
+    prod_name_ = FetchStringDescriptor(usb_client_, usb_dev_desc_.i_product);
   }
 
   if (usb_dev_desc_.i_serial_number) {
-    serial_num_ = FetchStringDescriptor(usb_proto_, usb_dev_desc_.i_serial_number);
+    serial_num_ = FetchStringDescriptor(usb_client_, usb_dev_desc_.i_serial_number);
   }
 
   // Our top level binding script has only claimed audio interfaces with a
   // subclass of control.  Go ahead and claim anything which has a top level
-  // class of of "audio"; this is where we will find our Audio and MIDI
+  // class of "audio"; this is where we will find our Audio and MIDI
   // streaming interfaces.
-  zx_status_t status = usb_claim_additional_interfaces(
-      &usb_composite_proto,
-      [](usb_interface_descriptor_t* intf, void* arg) -> bool {
-        return (intf->b_interface_class == fdescriptor::UsbClass::kAudio &&
-                intf->b_interface_sub_class != fdescriptor::AudioSubclass::kControl);
-      },
-      NULL);
+  zx_status_t status = ClaimAudioInterfaces(*usb_composite_client);
   if (status != ZX_OK) {
     LOG(ERROR, "Failed to claim additional audio interfaces (status %d)", status);
     return zx::error(status);
   }
 
   // Allocate and read in our descriptor list.
-  desc_list_ = DescriptorListMemory::Create(&usb_proto_);
-  if (desc_list_ == nullptr) {
-    LOG(ERROR, "Failed to fetch descriptor list");
-    return zx::error(ZX_ERR_NO_MEMORY);
+  zx::result desc_list = DescriptorListMemory::Create(usb_client_);
+  if (desc_list.is_error()) {
+    LOG(ERROR, "Failed to fetch descriptor list (status %s)", desc_list.status_string());
+    return desc_list.take_error();
   }
+  desc_list_ = std::move(*desc_list);
 
   // Publish stream and MIDI endpoint nodes as children of our node.
   Probe();
@@ -142,7 +210,7 @@ void UsbAudioDevice::Probe() {
       continue;
     }
 
-    auto ihdr = iter.hdr_as<usb_interface_descriptor_t>();
+    auto ihdr = iter.hdr_as<usb_interface_info_descriptor_t>();
     if (ihdr == nullptr) {
       LOG(WARNING, "Skipping bad interface descriptor header @ offset %zu/%zu", iter.offset(),
           iter.desc_list()->size());
@@ -245,8 +313,8 @@ void UsbAudioDevice::Probe() {
         }
 
         if (info.ifc->b_alternate_setting != 0) {
-          zx_status_t set_status = usb_set_interface(&usb_proto_, info.ifc->b_interface_number,
-                                                     info.ifc->b_alternate_setting);
+          zx_status_t set_status =
+              SetInterface(info.ifc->b_interface_number, info.ifc->b_alternate_setting);
           if (set_status != ZX_OK) {
             LOG(WARNING, "Failed to set MIDI interface (iid %u, alt %u): %s",
                 info.ifc->b_interface_number, info.ifc->b_alternate_setting,
@@ -255,21 +323,11 @@ void UsbAudioDevice::Probe() {
           }
         }
 
-        if (!midi_usb_client_.is_valid()) {
-          zx::result usb_fidl = incoming_->Connect<fuchsia_hardware_usb::UsbService::Device>();
-          if (usb_fidl.is_error()) {
-            LOG(ERROR, "Failed to connect to UsbService for MIDI endpoints: %s",
-                usb_fidl.status_string());
-            break;
-          }
-          midi_usb_client_ = std::move(*usb_fidl);
-        }
-
         if (info.out_ep != nullptr) {
           LOG(DEBUG, "Adding MIDI sink (iid %u, ep 0x%02x)", info.ifc->b_interface_number,
               info.out_ep->b_endpoint_address);
           auto sink =
-              UsbMidiSink::Create(node(), midi_usb_client_, midi_sink_index_++,
+              UsbMidiSink::Create(node(), usb_client_, midi_sink_index_++,
                                   info.out_ep->b_endpoint_address, usb_ep_max_packet(info.out_ep));
           if (sink.is_ok()) {
             midi_sinks_.push_back(std::move(*sink));
@@ -284,7 +342,7 @@ void UsbAudioDevice::Probe() {
           LOG(DEBUG, "Adding MIDI source (iid %u, ep 0x%02x)", info.ifc->b_interface_number,
               info.in_ep->b_endpoint_address);
           auto source =
-              UsbMidiSource::Create(node(), midi_usb_client_, midi_source_index_++,
+              UsbMidiSource::Create(node(), usb_client_, midi_source_index_++,
                                     info.in_ep->b_endpoint_address, usb_ep_max_packet(info.in_ep));
           if (source.is_ok()) {
             midi_sources_.push_back(std::move(*source));
@@ -387,7 +445,7 @@ void UsbAudioDevice::ParseMidiStreamingIfc(DescriptorListMemory::Iterator* iter,
     switch (hdr->b_descriptor_type) {
       // Generic interface
       case fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface): {
-        auto ihdr = iter->hdr_as<usb_interface_descriptor_t>();
+        auto ihdr = iter->hdr_as<usb_interface_info_descriptor_t>();
         if (ihdr == nullptr) {
           return;
         }
@@ -448,7 +506,7 @@ void UsbAudioDevice::ParseMidiStreamingIfc(DescriptorListMemory::Iterator* iter,
 
       // Generic Endpoint
       case fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint): {
-        auto ep_desc = iter->hdr_as<usb_endpoint_descriptor_t>();
+        auto ep_desc = iter->hdr_as<usb_endpoint_info_descriptor_t>();
         if (ep_desc == nullptr) {
           return;
         }

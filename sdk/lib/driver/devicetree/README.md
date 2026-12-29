@@ -22,7 +22,7 @@ using the |fuchsia_boot::Items| protocol. The board driver can invoke the |Walk|
 manager to parse the devicetree blob and collect node properties. During the walk call, several
 visitors can be provided to parse and transform node properties into Fuchsia driver metadata and
 bind rules. Once the walk is completed, the board driver invokes |PublishDevices| to publish all the
-driver framework devices/nodes. Check out the `examples` folder for reference implementation.
+driver framework devices/nodes.
 
 ## Devicetree Bindings and Visitors
 

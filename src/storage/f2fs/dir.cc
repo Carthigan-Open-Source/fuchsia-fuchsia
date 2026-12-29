@@ -163,7 +163,9 @@ zx::result<DentryInfo> Dir::FindInBlock(fbl::RefPtr<Page> dentry_page, std::stri
     return zx::error(ZX_ERR_NOT_FOUND);
   }
   if (nids.size() > 1) {
-    ZX_ASSERT(fs()->GetNodeManager().GetNodePages(nids).is_ok());
+    if (auto pages = fs()->GetNodeManager().GetNodePages(nids); pages.is_error()) {
+      FX_LOGS(WARNING) << "Failed to readahead node pages: " << pages.status_string();
+    }
   }
   return zx::ok(info);
 }

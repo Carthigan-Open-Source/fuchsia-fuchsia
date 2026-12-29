@@ -13,4 +13,4 @@ ldxw %r3, [%r1+16]
 mov %r0, 0
 exit
 -- error
-instruction mixes struct and non-struct memory access
+at PC 8: instruction mixes struct and non-struct memory access

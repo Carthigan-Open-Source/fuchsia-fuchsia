@@ -21,6 +21,7 @@ load(
     "DRIVER_TEST_REALM_COMPONENTS",
     "DRIVER_TEST_REALM_RESOURCES",
 )
+load("//src/storage/fshost/testing:defs.bzl", "TEST_FSHOST_COMPONENTS")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -132,8 +133,8 @@ fx_packaged_binary(
     install_root = "test/",
 )
 
-# Only used by the Bazel fx_package below (skipped by bazel2gn).
-# @bazel2gn:skip
+# GN packages the binary directly through `@bazel2gn:path_overwrite` in the
+# fx_package below (fx_packaged_binary is skipped by bazel2gn).
 fx_packaged_binary(
     name = "blktest-packaged",
     testonly = True,
@@ -141,8 +142,8 @@ fx_packaged_binary(
     binary_name = "blktest",
 )
 
-# Only used by the Bazel fx_package below (skipped by bazel2gn).
-# @bazel2gn:skip
+# GN packages the binary directly through `@bazel2gn:path_overwrite` in the
+# fx_package below (fx_packaged_binary is skipped by bazel2gn).
 fx_packaged_binary(
     name = "iochk-packaged",
     testonly = True,
@@ -170,10 +171,6 @@ fx_test_component(
     deps = [":ftl-integration-packaged"],
 )
 
-# DRIVER_TEST_REALM_COMPONENTS, DRIVER_TEST_REALM_RESOURCES, and
-# test-fshost components cannot be translated by bazel2gn; the GN test
-# component and package are kept above the sentinel.
-# @bazel2gn:skip
 fx_package(
     name = "ftl-integration-package",
     package_name = "ftl-integration",
@@ -187,18 +184,10 @@ fx_package(
         "//src/devices/nand/drivers/nand:nand-component",
         "//src/devices/nand/drivers/ram-nand",
         "//src/devices/tests/sysdev",
-        # Runtime components required by driver-integration-test-shim's
-        # IsolatedDevmgr (mirrors //src/storage/fshost/testing:defs.bzl).
-        "//src/storage/fshost/testing:test-fshost.comp",
-        "//src/storage/fshost/testing:test-fshost.config",
-        "//src/storage/fshost/testing:gpt_component",
-        "//src/storage/fshost/testing:memfs_component",
-        "//src/storage/fshost/testing:fxfs_crypt",
-        "//src/storage/fxfs:fxfs_component",
-    ],
+    ] + TEST_FSHOST_COMPONENTS,
     resources = DRIVER_TEST_REALM_RESOURCES + [
-        ":blktest-packaged",
-        ":iochk-packaged",
+        ":blktest-packaged",  # @bazel2gn:path_overwrite://src/devices/block/bin/blktest
+        ":iochk-packaged",  # @bazel2gn:path_overwrite://src/devices/block/bin/iochk
     ],
     test_components = [":ftl-integration-test-component"],
 )

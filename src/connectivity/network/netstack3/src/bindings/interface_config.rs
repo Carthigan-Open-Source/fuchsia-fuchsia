@@ -526,6 +526,9 @@ impl FidlInterfaceConfig {
                 max: Some(max_router_solicitations.map_or(0, NonZeroU8::get)),
                 __source_breaking: fidl::marker::SourceBreaking,
             }),
+            // TODO(https://fxbug.dev/587388922): Populate optimistic_dad once
+            // optimistic DAD is implemented in Netstack3.
+            optimistic_dad: None,
             __source_breaking: fidl::marker::SourceBreaking,
         });
 
@@ -630,6 +633,9 @@ impl FidlInterfaceConfig {
                 slaac,
                 route_discovery,
                 router_solicitations,
+                // TODO(https://fxbug.dev/587388922): Populate optimistic_dad
+                // once optimistic DAD is implemented in Netstack3.
+                optimistic_dad: None,
                 __source_breaking: fidl::marker::SourceBreaking,
             });
 
@@ -739,6 +745,9 @@ impl FidlInterfaceConfig {
                     slaac,
                     route_discovery,
                     router_solicitations,
+                    // TODO(https://fxbug.dev/587388922): Plumb optimistic_dad
+                    // once optimistic DAD is implemented in Netstack3.
+                    optimistic_dad: _,
                     __source_breaking,
                 } = ndp.unwrap_or_default();
 

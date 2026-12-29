@@ -8,14 +8,15 @@ Use [`zx_clock_get_monotonic()`] to get the current time as the number of nanose
 
 ## Kernel-internal time units
 
-*lk\_time\_t* is in nanoseconds.
+Kernel time values are in nanoseconds.
 
-When writing code that will run in the kernel, to read the current monotonic clock value, use:
+When writing code that will run in the kernel, to read the current monotonic clock value, use
+`current_mono_time()` from `//zircon/kernel/platform/timer.rs`:
 
-```
-#include <platform.h>
+```rust
+use crate::platform_rs::timer::current_mono_time;
 
-lk_time_t current_time(void);
+let now = current_mono_time();
 ```
 
 [`zx_clock_get_monotonic()`]: /reference/syscalls/clock_get_monotonic.md

@@ -15,21 +15,13 @@ use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_PMT_RIGHTS, ZX_OBJ_TYPE_PMT, zx_rights_t};
+use zx_types::{ZX_DEFAULT_PMT_RIGHTS, zx_rights_t};
 
 use super::KernelHandle;
 use super::bus_transaction_initiator_dispatcher::BusTransactionInitiatorDispatcher;
-use super::pinned_memory_token_dispatcher_ffi::cpp_pinned_memory_token_dispatcher_create;
-
-use object_constants_rs as object_constants;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 
 const LOCAL_TRACE: u32 = 0;
-
-zr::static_assert_size_and_align!(
-    PinnedMemoryTokenDispatcherState,
-    object_constants::kPinnedMemoryTokenDispatcherStateSize,
-    object_constants::kPinnedMemoryTokenDispatcherStateAlign,
-);
 
 define_kcounter!(
     DISPATCHER_PINNED_MEMORY_TOKEN_CREATE_COUNT,
@@ -45,7 +37,6 @@ define_kcounter!(
 /// Internal state storage for `PinnedMemoryTokenDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct PinnedMemoryTokenDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"PIMT") }>,
@@ -70,15 +61,15 @@ pub struct PinnedMemoryTokenDispatcherState {
 
 impl PinnedMemoryTokenDispatcherState {
     /// Initializes the `PinnedMemoryTokenDispatcherState`.
-    pub fn init(
-        _dispatcher: *const PinnedMemoryTokenDispatcher,
-        bti: &RefPtr<BusTransactionInitiatorDispatcher>,
+    #[inline]
+    fn init(
+        bti: RefPtr<BusTransactionInitiatorDispatcher>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_PINNED_MEMORY_TOKEN_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
             kernel_cleanup_needed: true.into(),
-            bti: bti.clone(),
+            bti,
             pmt: None.into(),
             lock <- KMutex::init(),
         })
@@ -98,32 +89,26 @@ impl PinnedDrop for PinnedMemoryTokenDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-    /// Dispatcher representing a token of memory pinned by a Bus Transaction Initiator.
-    pub struct PinnedMemoryTokenDispatcher,
-    PinnedMemoryTokenDispatcherState,
-    ZX_OBJ_TYPE_PMT,
-    object_constants::kPinnedMemoryTokenDispatcherStateOffset
-);
+/// Dispatcher representing a token of memory pinned by a Bus Transaction Initiator.
+pub type PinnedMemoryTokenDispatcher = TypedDispatcher<PinnedMemoryTokenDispatcherState>;
 
-impl PinnedMemoryTokenDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_PMT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `PinnedMemoryTokenDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PMT` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for PinnedMemoryTokenDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::PinnedMemoryToken;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_PMT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = PinnedMemoryTokenDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for PinnedMemoryTokenDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &PinnedMemoryTokenDispatcher) {
+        PinnedMemoryTokenDispatcher::on_zero_handles(disp);
     }
 }
 
@@ -142,10 +127,9 @@ impl PinnedMemoryTokenDispatcher {
         debug_assert!(page::is_aligned(pinned_vmo.size() as usize));
         debug_assert!(pinned_vmo.vmo().is_some());
 
-        // SAFETY: `cpp_pinned_memory_token_dispatcher_create` initializes `out` on `ZX_OK`.
-        let handle = unsafe {
-            KernelHandle::create(|out| cpp_pinned_memory_token_dispatcher_create(&bti, out))
-        }?;
+        let handle = KernelHandle::new(Self::alloc_with_state(0, |_, _| {
+            PinnedMemoryTokenDispatcherState::init(bti)
+        })?);
 
         // TODO(b/502262026): It feels like whether or not we require a contiguous
         // mapping should come as a flag from user mode, not as an expectation based
@@ -199,7 +183,7 @@ impl PinnedMemoryTokenDispatcher {
 
     /// Callback invoked when all handles to this dispatcher are closed.
     // Not inlined: acquiring the PMT lock would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();
@@ -228,6 +212,7 @@ mod tests {
     use crate::vm::pmm;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
     use zx_status::Status;
     use zx_types::{ZX_IOMMU_TYPE_STUB, zx_iommu_desc_stub_t};
@@ -235,8 +220,8 @@ mod tests {
     /// Tests PMT cleanup responsibility before and after `clear_kernel_cleanup_needed`.
     #[test]
     fn test_pmt_handoff_cleanup_responsibility() {
-        let desc = Box::<[u8]>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
-            .expect("failed to allocate stub iommu desc");
+        let desc =
+            unwrap_ok!(Box::<[u8]>::try_new_zeroed_init_slice(size_of::<zx_iommu_desc_stub_t>()));
         let (iommu_handle, _iommu_rights) =
             IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
 
@@ -299,8 +284,8 @@ mod tests {
     /// Tests that late BTI `release_quarantine` after `on_zero_handles` is a no-op (b/575647999).
     #[test]
     fn test_bti_release_quarantine_after_zero_handles() {
-        let desc = Box::<[u8]>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
-            .expect("failed to allocate stub iommu desc");
+        let desc =
+            unwrap_ok!(Box::<[u8]>::try_new_zeroed_init_slice(size_of::<zx_iommu_desc_stub_t>()));
         let (iommu_handle, _iommu_rights) =
             IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
 
@@ -386,8 +371,8 @@ mod tests {
     /// Tests that `StubPmt::query_address` enforces pinned sub-range bounds and error precedence.
     #[test]
     fn test_stub_pmt_query_address_bounds() {
-        let desc = Box::<[u8]>::try_new_zeroed_slice(core::mem::size_of::<zx_iommu_desc_stub_t>())
-            .expect("failed to allocate stub iommu desc");
+        let desc =
+            unwrap_ok!(Box::<[u8]>::try_new_zeroed_init_slice(size_of::<zx_iommu_desc_stub_t>()));
         let (iommu_handle, _iommu_rights) =
             IommuDispatcher::create(ZX_IOMMU_TYPE_STUB, desc).expect("failed to create stub iommu");
 

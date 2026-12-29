@@ -15,6 +15,7 @@ use crate::platform_rs::halt_helper::platform_graceful_halt_helper;
 use crate::platform_rs::power::{PlatformHaltAction, ZirconCrashReason};
 use crate::platform_rs::timer::InstantMono;
 use crate::user_copy::{UserInPtr, UserOutPtr};
+use kalloc::prelude::*;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::*;
@@ -31,11 +32,7 @@ zr::static_assert!(core::mem::align_of::<zx_wake_source_report_entry_t>() == 8);
 pub const MEMORY_STALL_MAX_WINDOW: zx_duration_mono_t = 10 * 1_000_000_000;
 
 #[syscall]
-pub fn sys_system_get_event(
-    root_job: HandleValue,
-    kind: u32,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_system_get_event(root_job: HandleValue, kind: u32) -> Result<HandleValue, Status> {
     let rights = if kind == ZX_SYSTEM_EVENT_OUT_OF_MEMORY {
         ZX_RIGHT_MANAGE_PROCESS
     } else {
@@ -61,10 +58,9 @@ pub fn sys_system_get_event(
                 get_memory_watchdog().get_mem_pressure_event(kind).ok_or(Status::INVALID_ARGS)?;
             // Do not grant default event rights, as we don't want userspace to, for
             // example, be able to signal this event.
-            *out = ProcessDispatcher::with_current(|up| {
+            ProcessDispatcher::with_current(|up| {
                 up.make_and_add_handle_from_ref(event, ZX_DEFAULT_SYSTEM_EVENT_LOW_MEMORY_RIGHTS)
-            })?;
-            Ok(())
+            })
         }
         _ => Err(Status::INVALID_ARGS),
     }
@@ -76,9 +72,8 @@ pub fn sys_system_watch_memory_stall(
     kind: u32,
     threshold: zx_duration_mono_t,
     window: zx_duration_mono_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
-    *out = ProcessDispatcher::with_current(|up| {
+) -> Result<HandleValue, Status> {
+    ProcessDispatcher::with_current(|up| {
         up.enforce_basic_policy(ZX_POL_NEW_EVENT)?;
 
         if window > MEMORY_STALL_MAX_WINDOW || window <= 0 || threshold <= 0 || threshold > window {
@@ -88,8 +83,7 @@ pub fn sys_system_watch_memory_stall(
 
         let (handle, rights) = EventDispatcher::create_memory_stall(kind, threshold, window)?;
         up.make_and_add_handle(handle, rights)
-    })?;
-    Ok(())
+    })
 }
 
 #[syscall]
@@ -187,7 +181,7 @@ pub fn sys_system_get_performance_info(
     match topic {
         ZX_CPU_PERF_SCALE => {
             let mut info =
-                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_slice(info_count)
+                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_init_slice(info_count)
                     .map_err(|_| Status::NO_MEMORY)?;
             // SAFETY: `info.len() == info_count == num_cpus` and no scheduler queue lock is held
             // on the syscall entry path.
@@ -198,7 +192,7 @@ pub fn sys_system_get_performance_info(
         }
         ZX_CPU_DEFAULT_PERF_SCALE => {
             let mut info =
-                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_slice(info_count)
+                kalloc::Box::<[zx_cpu_performance_info_t]>::try_new_zeroed_init_slice(info_count)
                     .map_err(|_| Status::NO_MEMORY)?;
             // SAFETY: `info.len() == info_count == num_cpus` and no scheduler queue lock is held
             // on the syscall entry path.
@@ -208,8 +202,9 @@ pub fn sys_system_get_performance_info(
             Ok(())
         }
         ZX_CPU_PERF_LIMIT => {
-            let mut info = kalloc::Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_slice(info_count)
-                .map_err(|_| Status::NO_MEMORY)?;
+            let mut info =
+                kalloc::Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_init_slice(info_count)
+                    .map_err(|_| Status::NO_MEMORY)?;
             // SAFETY: `info.len() == info_count == num_cpus` and no scheduler queue lock is held
             // on the syscall entry path.
             unsafe { Scheduler::get_processing_limits(&mut info) };

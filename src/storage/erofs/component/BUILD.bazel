@@ -128,6 +128,12 @@ fx_component(
     deps = [":erofs_packaged_bin"],
 )
 
+fx_package(
+    name = "erofs",
+    components = [":erofs_component"],
+    visibility = ["//src/starnix:__subpackages__"],
+)
+
 rustc_test(
     name = "erofs_integration_test_bin",
     srcs = ["tests/integration_test.rs"],
@@ -148,6 +154,8 @@ rustc_test(
         "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-fs",
         "//src/memory/attribution/refaults_vmo",
+        "//src/storage/erofs",
+        "//src/storage/erofs/serializer",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:test-case",
     ],

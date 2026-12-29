@@ -6,6 +6,7 @@
 #define SRC_MEDIA_AUDIO_DRIVERS_USB_AUDIO_USB_AUDIO_UNITS_H_
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 
 #include <memory>
 #include <utility>
@@ -68,7 +69,7 @@ class AudioUnit : public fbl::WAVLTreeContainable<fbl::RefPtr<AudioUnit>>,
   // A hook which allows certain audio units/terminals to read their
   // capabilities at startup.  Not all of the units need to do this, so the
   // default hook implementation is a no-op.
-  virtual zx_status_t Probe(const usb_protocol_t& proto) { return ZX_OK; }
+  virtual zx_status_t Probe(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb) { return ZX_OK; }
 
   // A state flag used by the audio control interface class when it is
   // searching the terminal/unit graph for audio paths to publish.
@@ -90,8 +91,9 @@ class AudioUnit : public fbl::WAVLTreeContainable<fbl::RefPtr<AudioUnit>>,
   DISALLOW_COPY_ASSIGN_AND_MOVE(AudioUnit);
 
   template <typename T>
-  zx_status_t CtrlReq(const usb_protocol_t& proto, uint8_t code, uint16_t val, T* data) {
-    return CtrlReq(proto, code, val, sizeof(*data), data);
+  zx_status_t CtrlReq(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t code,
+                      uint16_t val, T* data) {
+    return CtrlReq(usb, code, val, sizeof(*data), data);
   }
 
   // See note in UsbAudioControlInterface.  Holding a constant RefPtr to our
@@ -106,8 +108,8 @@ class AudioUnit : public fbl::WAVLTreeContainable<fbl::RefPtr<AudioUnit>>,
   const uint8_t iid_;
 
  private:
-  zx_status_t CtrlReq(const usb_protocol_t& proto, uint8_t code, uint16_t val, uint16_t len,
-                      void* data);
+  zx_status_t CtrlReq(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t code,
+                      uint16_t val, uint16_t len, void* data);
 
   // State flags used when building valid audio paths.
   bool visited_ = false;
@@ -238,7 +240,7 @@ class SelectorUnit : public AudioUnit {
 
   // Select the input to the selector unit identified by the desired upstream
   // unit's id;
-  zx_status_t Select(const usb_protocol_t& proto, uint8_t upstream_id);
+  zx_status_t Select(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t upstream_id);
 
  private:
   friend class AudioUnit;
@@ -283,12 +285,12 @@ class FeatureUnit : public AudioUnit {
   }
   const usb_audio_ac_feature_unit_desc_1* feature_desc_1() const { return feature_desc_1_; }
 
-  zx_status_t Probe(const usb_protocol_t& proto) final;
+  zx_status_t Probe(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb) final;
 
   // Do the best we can to set the volume/mute/agc.  Return the value actually set.
-  float SetVol(const usb_protocol_t& proto, float db);
-  bool SetMute(const usb_protocol_t& proto, bool mute);
-  bool SetAgc(const usb_protocol_t& proto, bool enabled);
+  float SetVol(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, float db);
+  bool SetMute(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, bool mute);
+  bool SetAgc(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, bool enabled);
 
   // Get a reasonable default volume for the unit.  It can be tricky
   // to pick a reasonable default, and this is an attempt to keep
@@ -341,25 +343,24 @@ class FeatureUnit : public AudioUnit {
   DISALLOW_COPY_ASSIGN_AND_MOVE(FeatureUnit);
 
   template <typename T>
-  zx_status_t FeatCtrlReq(const usb_protocol_t& proto, uint8_t code, uint8_t ctrl, uint8_t ch,
-                          T* data) {
+  zx_status_t FeatCtrlReq(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t code,
+                          uint8_t ctrl, uint8_t ch, T* data) {
     // See Section 5.2.2.4 in the USB Audio 1.0 spec for the encoding of val.
     uint16_t val = static_cast<uint16_t>((static_cast<uint16_t>(ctrl) << 8) | ch);
-    return CtrlReq<T>(proto, code, val, data);
+    return CtrlReq<T>(usb, code, val, data);
   }
 
   template <typename T>
-  void SetFeature(const usb_protocol_t& proto, uint8_t feature, T val) {
+  void SetFeature(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t feature, T val) {
     auto mask = FeatureToBit(feature);
 
     if (master_feat_ & mask) {
-      FeatCtrlReq(proto,
-                  static_cast<uint8_t>(fuchsia_hardware_usb_descriptor::AudioRequest::kSetCur),
+      FeatCtrlReq(usb, static_cast<uint8_t>(fuchsia_hardware_usb_descriptor::AudioRequest::kSetCur),
                   feature, 0, &val);
     } else {
       for (size_t i = 1; i < features_.size(); ++i) {
         uint8_t ch = static_cast<uint8_t>(i);
-        FeatCtrlReq(proto,
+        FeatCtrlReq(usb,
                     static_cast<uint8_t>(fuchsia_hardware_usb_descriptor::AudioRequest::kSetCur),
                     feature, ch, &val);
       }

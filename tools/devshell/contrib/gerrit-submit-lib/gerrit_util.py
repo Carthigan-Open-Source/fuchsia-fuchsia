@@ -21,7 +21,7 @@ import urllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple, cast
+from typing import Any, cast
 
 import util
 
@@ -68,10 +68,10 @@ class Authenticator:
         # get() can always construct an authenticator, even if something is broken.
         # This allows 'creds-check' to proceed to actually checking creds later,
         # rigorously (instead of blowing up with a cryptic error if they are wrong).
-        self._gitcookies: Optional[Dict[str, Tuple[str, str]]] = None
+        self._gitcookies: dict[str, tuple[str, str]] | None = None
 
     @property
-    def gitcookies(self) -> Dict[str, Tuple[str, str]]:
+    def gitcookies(self) -> dict[str, tuple[str, str]]:
         if self._gitcookies is None:
             self._gitcookies = self._get_gitcookies()
         return self._gitcookies
@@ -116,7 +116,7 @@ class Authenticator:
             return os.path.expanduser(os.path.join("~", ".gitcookies"))
 
     @classmethod
-    def _get_gitcookies(cls) -> Dict[str, Tuple[str, str]]:
+    def _get_gitcookies(cls) -> dict[str, tuple[str, str]]:
         # Read the cookies file.
         path = cls.get_gitcookies_path()
         if not os.path.exists(path):
@@ -127,7 +127,7 @@ class Authenticator:
             return {}
 
         # Parse each line.
-        gitcookies: Dict[str, Tuple[str, str]] = {}
+        gitcookies: dict[str, tuple[str, str]] = {}
         for line in f.splitlines():
             try:
                 fields = line.strip().split("\t")
@@ -149,13 +149,13 @@ class Authenticator:
                 LOGGER.warning(exc)
         return gitcookies
 
-    def _get_auth_for_host(self, host: str) -> Optional[Tuple[str, str]]:
+    def _get_auth_for_host(self, host: str) -> tuple[str, str] | None:
         for domain, creds in self.gitcookies.items():
             if cookielib.domain_match(host, domain):  # type: ignore
                 return creds
         return None
 
-    def get_auth_header(self, host: str) -> Optional[str]:
+    def get_auth_header(self, host: str) -> str | None:
         a = self._get_auth_for_host(host)
         if a:
             if a[0]:
@@ -167,7 +167,7 @@ class Authenticator:
                 return "Bearer %s" % a[1]
         return None
 
-    def get_auth_email(self, host: str) -> Optional[str]:
+    def get_auth_email(self, host: str) -> str | None:
         """Best effort parsing of email to be used for auth for the given host."""
         a = self._get_auth_for_host(host)
         if not a:
@@ -210,19 +210,19 @@ class GerritHttpRequest:
         self,
         url: str,
         data: bytes = None,
-        headers: Optional[Dict[str, str]] = None,
+        headers: dict[str, str] | None = None,
         method: str = "GET",
     ):
         self.url: str = url
-        self.data: Optional[bytes] = data
-        self.headers: Dict[str, str] = headers or {}
+        self.data: bytes | None = data
+        self.headers: dict[str, str] = headers or {}
         self.method: str = method
 
     @property
     def host(self) -> str:
         return urllib.parse.urlparse(self.url).netloc
 
-    def execute(self) -> Tuple[http.client.HTTPResponse, bytes]:
+    def execute(self) -> tuple[http.client.HTTPResponse, bytes]:
         request = urllib.request.Request(
             self.url, data=self.data, headers=self.headers, method=self.method
         )
@@ -237,9 +237,9 @@ def _SendGerritHttpRequest(
     host: str,
     path: str,
     reqtype: str = "GET",
-    headers: Optional[Dict[str, str]] = None,
+    headers: dict[str, str] | None = None,
     body: Any = None,
-    accept_statuses: FrozenSet[int] = frozenset([200]),
+    accept_statuses: frozenset[int] = frozenset([200]),
 ) -> io.StringIO:
     """Send a request to the given Gerrit host.
 
@@ -274,7 +274,7 @@ def _SendGerritHttpRequest(
     if "Authorization" in headers and not url.startswith("/a/"):
         url = "/a%s" % url
 
-    body_bytes: Optional[bytes] = None
+    body_bytes: bytes | None = None
     if body:
         body_bytes = json.dumps(body, sort_keys=True).encode("utf-8")
         headers.setdefault("Content-Type", "application/json")
@@ -356,10 +356,10 @@ def _SendGerritJsonRequest(
     host: str,
     path: str,
     reqtype: str = "GET",
-    headers: Optional[Dict[str, str]] = None,
+    headers: dict[str, str] | None = None,
     body: Any = None,
-    accept_statuses: FrozenSet[int] = frozenset([200]),
-) -> Optional[Any]:
+    accept_statuses: frozenset[int] = frozenset([200]),
+) -> Any | None:
     """Send a request to Gerrit, expecting a JSON response."""
     result = _SendGerritHttpRequest(
         host, path, reqtype, headers, body, accept_statuses
@@ -379,12 +379,12 @@ def _SendGerritJsonRequest(
 
 def QueryChanges(
     host: str,
-    params: List[Tuple[str, str]],
-    first_param: Optional[Any] = None,
-    limit: Optional[int] = None,
-    o_params: Optional[List[Any]] = None,
-    start: Optional[int] = None,
-) -> List[Any]:
+    params: list[tuple[str, str]],
+    first_param: Any | None = None,
+    limit: int | None = None,
+    o_params: list[Any] | None = None,
+    start: int | None = None,
+) -> list[Any]:
     """
     Queries a gerrit-on-borg server for changes matching query terms.
 
@@ -521,8 +521,8 @@ def SubmitChange(host, change, wait_for_merge=True):
 def SetReview(
     host: str,
     change: str,
-    msg: Optional[str] = None,
-    labels: Optional[Dict[str, Any]] = None,
+    msg: str | None = None,
+    labels: dict[str, Any] | None = None,
     notify: bool = False,
     ready: bool = False,
 ) -> None:
@@ -530,7 +530,7 @@ def SetReview(
     if not msg and not labels:
         return
     path = "changes/%s/revisions/current/review" % change
-    body: Dict[str, Any] = {"drafts": "KEEP"}
+    body: dict[str, Any] = {"drafts": "KEEP"}
     if msg:
         body["message"] = msg
     if labels:

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::{Error, format_err};
+use bt_channel::{Channel, ChannelFactory};
 use bt_common::PeerId;
 use detachable_map::{DetachableMap, DetachableWeak};
 use futures::FutureExt;
@@ -21,7 +22,6 @@ use crate::error::Error as RfcommError;
 use crate::frame::mux_commands::RlsError;
 use crate::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
 use crate::session::{OutboundChannelFn, Session, SessionRunner};
-use crate::transport::BrEdrChannel;
 use crate::types::SecurityRequirements;
 
 /// Callback invoked to deliver an inbound RFCOMM channel opened by a remote peer.
@@ -154,12 +154,12 @@ impl<C, D: Diagnostics> Clients<C, D> {
 pub struct SessionFuture {
     runner: SessionRunner,
     /// Removes the peer's session entry from `RfcommServer`. Boxed so that `SessionFuture` is not
-    /// generic over the server's `BrEdrChannel` or `Diagnostics` types.
+    /// generic over the server's `Channel` or `Diagnostics` types.
     detach_session: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl SessionFuture {
-    fn new<C: BrEdrChannel, D: Diagnostics>(
+    fn new<C: Channel + ChannelFactory, D: Diagnostics>(
         runner: SessionRunner,
         session: DetachableWeak<PeerId, Session<C, D>>,
     ) -> Self {
@@ -202,7 +202,7 @@ impl Drop for SessionFuture {
 }
 
 /// The RfcommServer handles connection requests from profiles clients and remote peers.
-pub struct RfcommServer<C: BrEdrChannel, D: Diagnostics> {
+pub struct RfcommServer<C: Channel + ChannelFactory, D: Diagnostics> {
     /// The currently registered profile clients of the RFCOMM server.
     clients: Clients<C, D>,
 
@@ -215,7 +215,7 @@ pub struct RfcommServer<C: BrEdrChannel, D: Diagnostics> {
     inspect: RfcommServerInspect<D>,
 }
 
-impl<C: BrEdrChannel, D: Diagnostics> RfcommServer<C, D> {
+impl<C: Channel + ChannelFactory, D: Diagnostics> RfcommServer<C, D> {
     pub fn new() -> Self {
         Self {
             clients: Clients::new(),

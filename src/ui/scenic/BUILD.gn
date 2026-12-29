@@ -36,6 +36,7 @@ group("tests") {
     ":scenic_shutdown_unittests",
     ":scenic_types_unittests",
     ":scenic_utils_unittests",
+    ":scenic_vsync_mode_integration_test",
     ":scheduling_unittests",
     ":screen_capture2_unittests",
     ":screen_capture_unittests",
@@ -295,6 +296,21 @@ fuchsia_unittest_package("focus_unittests") {
 
 fuchsia_unittest_package("health_inspector_unittests") {
   deps = [ "//src/ui/scenic/bin/tests:unittests" ]
+}
+
+fuchsia_unittest_package("scenic_vsync_mode_integration_test") {
+  manifest = "bin/tests/meta/vsync_mode_integration_test.cml"
+  deps = [
+    "//src/ui/scenic/bin/tests:vsync_mode_integration_test_bin",
+    "//src/ui/testing/ui_test_realm:test_realms",
+  ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+    environments = vulkan_envs
+  }
+  test_type = "vulkan"
 }
 
 fuchsia_unittest_package("image_import_unittests") {

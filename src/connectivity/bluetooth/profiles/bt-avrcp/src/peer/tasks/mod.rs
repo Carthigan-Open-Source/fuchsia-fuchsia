@@ -339,7 +339,8 @@ fn start_notifications_processing_task(peer: Arc<RwLock<RemotePeer>>) -> fasync:
 /// reset. Started when we have a connection to the remote peer and we have any type of valid SDP
 /// profile from the peer.
 fn start_control_stream_processing_task(peer: Arc<RwLock<RemotePeer>>) -> fasync::Task<()> {
-    fasync::Task::spawn(process_control_stream(peer).map(|_| ()))
+    // Control command handling awaits sapphire_async::notification::WaitFuture, which is !Send.
+    fasync::Task::local(process_control_stream(peer).map(|_| ()))
 }
 
 /// Starts a task to poll browse messages from the peer.

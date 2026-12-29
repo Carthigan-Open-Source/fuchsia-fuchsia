@@ -10,8 +10,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Mapping
-from typing import Callable, Literal
+from collections.abc import Callable, Mapping
+from typing import Literal
 from unittest import mock
 
 import args

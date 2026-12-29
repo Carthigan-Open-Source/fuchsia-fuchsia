@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::task::{TaskStateCode, Waiter, WaiterRef};
+use crate::task::{TaskStateCode, WaiterRef};
 use starnix_sync::InterruptibleEvent;
 use std::ptr::NonNull;
 
@@ -64,11 +64,10 @@ pub enum RunState {
     /// This thread is blocked in an `InterruptibleEvent`.
     Event(EventRef),
 
-    /// This thread is frozen by a `Waiter`.
+    /// This thread is frozen by a cgroup freezer.
     ///
-    /// When waiting on the `Waiter`, it should have a loop to prevent any signals except
-    /// notification.
-    Frozen(Waiter),
+    /// While frozen, signals other than SIGKILL do not interrupt the wait.
+    Frozen,
 
     /// This thread is stopped by a tracer (or stopped by job control).
     ///
@@ -90,7 +89,7 @@ impl RunState {
         match self {
             RunState::Running => false,
             RunState::Waiter(waiter) | RunState::KillableWaiter(waiter) => waiter.is_valid(),
-            RunState::Event(_) | RunState::Frozen(_) | RunState::TracingStopped => true,
+            RunState::Event(_) | RunState::Frozen | RunState::TracingStopped => true,
         }
     }
 
@@ -102,7 +101,7 @@ impl RunState {
     /// Whether this task ignores signals other than SIGKILL while blocked in this state.
     pub fn ignores_signals(&self) -> bool {
         match self {
-            RunState::Frozen(_) | RunState::TracingStopped => true,
+            RunState::Frozen | RunState::TracingStopped => true,
             RunState::Running
             | RunState::Waiter(_)
             | RunState::KillableWaiter(_)
@@ -123,7 +122,7 @@ impl RunState {
             // SAFETY: Guaranteed by the caller.
             RunState::Event(event) => unsafe { event.interrupt() },
             // When frozen or stopped, the task is immune to any interrupts.
-            RunState::Frozen(_) | RunState::TracingStopped => (),
+            RunState::Frozen | RunState::TracingStopped => (),
         }
     }
 
@@ -138,7 +137,7 @@ impl RunState {
                     TaskStateCode::Running
                 }
             }
-            RunState::Event(_) | RunState::Frozen(_) => TaskStateCode::Sleeping,
+            RunState::Event(_) | RunState::Frozen => TaskStateCode::Sleeping,
             // TODO(https://fxbug.dev/566829060): Job-control stops currently report
             // `TaskStateCode::TracingStop` ('t'). Distinguish them to report
             // `TaskStateCode::Stopped` ('T').

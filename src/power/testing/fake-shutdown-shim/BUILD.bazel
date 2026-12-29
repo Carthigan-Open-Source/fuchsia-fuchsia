@@ -84,7 +84,10 @@ fx_package(
     name = "package",
     package_name = "fake-shutdown-shim",
     components = [":fake-shutdown-shim"],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/starnix/tests:starnix_test_subpackages_users",
+    ],
 )
 
 fx_unittest_package(

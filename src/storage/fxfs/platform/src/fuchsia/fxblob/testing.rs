@@ -16,8 +16,12 @@ use fuchsia_async as fasync;
 use fuchsia_component_client::connect_to_protocol_at_dir_svc;
 use fuchsia_merkle::Hash;
 use fxfs::errors::FxfsError;
+use fxfs::object_handle::ObjectHandle;
 use fxfs::object_store::directory::Directory;
-use fxfs::object_store::{DataObjectHandle, HandleOptions, ObjectStore};
+use fxfs::object_store::transaction::Mutation;
+use fxfs::object_store::{
+    AttributeId, AttributeKey, DataObjectHandle, HandleOptions, ObjectKey, ObjectStore, ObjectValue,
+};
 use std::sync::Arc;
 use storage_device::DeviceHolder;
 use storage_device::fake_device::FakeDevice;
@@ -150,4 +154,28 @@ impl BlobFixture for TestFixture {
             },
         }
     }
+}
+
+/// Overwrites `AttributeId::BLOB_METADATA` on an existing blob while preserving the
+/// `ObjectValue::BlobMetadataAttribute` record with `uncompressed_size`.
+pub async fn overwrite_blob_metadata_attr(
+    handle: &DataObjectHandle<FxVolume>,
+    data: &[u8],
+    uncompressed_size: u64,
+) {
+    handle.write_attr(AttributeId::BLOB_METADATA, data).await.expect("write_attr failed");
+    let mut transaction =
+        (**handle).new_transaction(AttributeId::BLOB_METADATA).await.expect("new_txn failed");
+    transaction.add(
+        handle.store().store_object_id(),
+        Mutation::replace_or_insert_object(
+            ObjectKey::attribute(
+                handle.object_id(),
+                AttributeId::BLOB_METADATA,
+                AttributeKey::Attribute,
+            ),
+            ObjectValue::blob_metadata_attribute(data.len() as u64, uncompressed_size),
+        ),
+    );
+    transaction.commit().await.expect("commit failed");
 }

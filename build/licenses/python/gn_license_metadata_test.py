@@ -112,6 +112,28 @@ class GnLicenseMetadataDBTest(unittest.TestCase):
             ),
         )
 
+    def test_load_bazel_licenses_collection_file(self) -> None:
+        fuchsia_source_path = "/absolute/path/to/fuchsia/dir"
+        input = [
+            {
+                "target_label": "//pkg:my_pkg.license(//toolchain)",
+                "public_package_name": "my_pkg",
+                "license_files": ["//out/obj/pkg/my_pkg/licenses.spdx.json"],
+                "bazel_licenses_collection_file": "//out/obj/pkg/my_pkg/licenses_collection.json",
+            },
+        ]
+
+        db = GnLicenseMetadataDB.from_json_list(
+            input, fuchsia_source_path=fuchsia_source_path
+        )
+        lic = db.licenses_by_label[
+            GnLabel.from_str("//pkg:my_pkg.license(//toolchain)")
+        ]
+        self.assertEqual(
+            lic.bazel_licenses_collection_file,
+            GnLabel.from_str("//out/obj/pkg/my_pkg/licenses_collection.json"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

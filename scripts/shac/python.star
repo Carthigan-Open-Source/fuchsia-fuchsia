@@ -172,15 +172,29 @@ def _ruff_lint(ctx):
         start = diag["location"]
         end = diag["end_location"]
 
-        # Offer single-edit safe fixes as replacements. Use the edit's span,
-        # since shac applies replacements to the finding's span.
-        replacements = []
+        # Offer safe fixes as edits so the finding stays on the diagnostic's
+        # own span and multi-edit fixes apply atomically.
+        edits = []
         fix = diag.get("fix")
-        if fix and fix["applicability"] == "safe" and len(fix["edits"]) == 1:
-            edit = fix["edits"][0]
-            start = edit["location"]
-            end = edit["end_location"]
-            replacements = [edit["content"]]
+        if fix and fix["applicability"] == "safe":
+            edits = [
+                shac.edit(
+                    edit["content"],
+                    line = edit["location"]["row"],
+                    col = _ruff_byte_col(
+                        lines,
+                        edit["location"]["row"],
+                        edit["location"]["column"],
+                    ),
+                    end_line = edit["end_location"]["row"],
+                    end_col = _ruff_byte_col(
+                        lines,
+                        edit["end_location"]["row"],
+                        edit["end_location"]["column"],
+                    ),
+                )
+                for edit in fix["edits"]
+            ]
 
         code = diag.get("code") or "syntax-error"
         msg = "%s: %s" % (code, diag["message"])
@@ -207,7 +221,7 @@ def _ruff_lint(ctx):
                     }
                 is_error = any([
                     n in changed_lines[filepath]
-                    for n in range(diag["location"]["row"], diag["end_location"]["row"] + 1)
+                    for n in range(start["row"], end["row"] + 1)
                 ])
 
         # Ruff doesn't accept `# noqa` for syntax and I/O errors.
@@ -222,7 +236,7 @@ def _ruff_lint(ctx):
             col = _ruff_byte_col(lines, start["row"], start["column"]),
             end_line = end["row"],
             end_col = _ruff_byte_col(lines, end["row"], end["column"]),
-            replacements = replacements,
+            edits = edits,
         )
 
 def register_python_checks():

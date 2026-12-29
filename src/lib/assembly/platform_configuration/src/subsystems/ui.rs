@@ -83,6 +83,10 @@ impl DefineSubsystemConfiguration<PlatformUiConfig> for UiSubsystem {
             "fuchsia.ui.BacklightEnabled",
             Config::new_bool(context.board_config.provides_feature(BoardFeature::Backlight)),
         )?;
+        builder.set_config_capability(
+            "fuchsia.scenic.EnableMultiDisplay",
+            Config::new_bool(ui_config.enable_multi_display),
+        )?;
 
         if !ui_config.enabled {
             return Ok(());

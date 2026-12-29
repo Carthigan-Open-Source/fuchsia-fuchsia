@@ -373,6 +373,7 @@ def _verify_rustc_bindgen_golden_impl(ctx):
         OutputGroupInfo(_validation = depset([stamp])),
     ]
 
+# LINT.IfChange(rustc_bindgen_golden_rule)
 _verify_rustc_bindgen_golden = rule(
     doc = "Verifies the output of a `_rustc_bindgen()` target against a checked-in file.",
     implementation = _verify_rustc_bindgen_golden_impl,
@@ -390,6 +391,7 @@ _verify_rustc_bindgen_golden = rule(
             allow_single_file = [".rs"],
             mandatory = True,
         ),
+        # LINT.ThenChange(//tools/devshell/contrib/check-goldens.py:bazel_golden_rules)
         "_verify_script": attr.label(
             default = "//build/testing:verify_golden_files",
             executable = True,

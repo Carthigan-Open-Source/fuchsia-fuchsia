@@ -16,6 +16,7 @@ use fbl::{
     Recyclable, RefPtr, UniquePtr, WavlTree, WavlTreeContainable, WavlTreeKeyable, WavlTreeNode,
     pin_make_ref_counted, ref_counted,
 };
+use kalloc::prelude::*;
 use ksync::{KCell, LockClass};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use range_check::intersects_offset_len;
@@ -112,10 +113,7 @@ impl BlockingPortAllocator {
     /// - `port_packet` must have been allocated by that `BlockingPortAllocator` and not yet freed,
     ///   must not be linked in any list, must be exclusively owned by the caller, and must not be
     ///   accessed again afterwards.
-    unsafe extern "C" fn free_packet(
-        allocator: *const PortAllocator,
-        port_packet: NonNull<PortPacket>,
-    ) {
+    unsafe fn free_packet(allocator: *const PortAllocator, port_packet: NonNull<PortPacket>) {
         let this_ptr = allocator.wrapping_byte_sub(offset_of!(Self, allocator)).cast::<Self>();
         // SAFETY: Per this function's contract, `allocator` points to the `allocator` field of a
         // live, adopted `BlockingPortAllocator` with full-allocation provenance and carries the
@@ -453,11 +451,12 @@ impl TrapMap {
             None => None,
         };
         let uninit = kalloc::Box::<Trap>::try_new_uninit().map_err(|_| Status::NO_MEMORY)?;
-        let ptr = kalloc::Box::into_raw(uninit).cast::<Trap>();
+        let ptr = kalloc::Box::into_raw_with_allocator(uninit).0.cast::<Trap>();
         // SAFETY: `ptr` is the non-null, aligned, exclusively writable root heap allocation
-        // pointer from `kalloc::Box::into_raw`, which remains pinned until dropped in place via
-        // `Trap::recycle` (avoiding `kalloc::Box::try_pin_init`'s intermediate `DerefMut` reborrow
-        // so `self_ptr` and `UniquePtr` share identical root allocation provenance).
+        // pointer from `kalloc::Box::into_raw_with_allocator`, which remains pinned until dropped
+        // in place via `Trap::recycle`. Taking the raw pointer before initializing avoids moving
+        // a `Box<Trap>` after `Trap::new` captures `self_ptr`, so `self_ptr` and `UniquePtr` share
+        // identical root allocation provenance.
         let Ok(()) = unsafe { Trap::new(kind, addr, len, port_trap, key).__pinned_init(ptr) };
         // SAFETY: `ptr` was just fully initialized above, is uniquely owned, and was allocated via
         // `kalloc::Box` matching `Trap::recycle` (`UniquePtr::deref_mut` is never called on
@@ -563,8 +562,8 @@ mod tests {
     use fbl::HasRefCount;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_ok, assert_true, expect_eq, expect_err, expect_ok, expect_true, subtest, unwrap_ok,
-        unwrap_some,
+        assert_ok, assert_true, expect_eq, expect_err, expect_ok, expect_true, subtest,
+        test_helper, unwrap_ok, unwrap_some,
     };
     use zx_types::{ZX_EVENT_SIGNALED, zx_packet_type_t};
 
@@ -646,32 +645,31 @@ mod tests {
     }
 
     impl<T: Send, F: FnMut(T) -> bool + Send> RaceDriver<'_, T, F> {
+        #[test_helper]
         fn start_round(&mut self, payload: T) -> bool {
-            (subtest!(|| {
-                assert_true!(!self.round_active);
-                // SAFETY: `round_active` is false, so either no round has started or the previous
-                // `finish_round` waited on `done` (happens-after the worker consumed the prior
-                // payload); the worker is blocked on `start` and will not read `payload` until we
-                // signal `start` below.
-                unsafe {
-                    *self.state.payload.get() = Some(payload);
-                }
-                self.round_active = true;
-                self.state.start.signal();
-                assert_ok!(self.state.started.wait(&race_wait_deadline()));
-            }))()
+            assert_true!(!self.round_active);
+            // SAFETY: `round_active` is false, so either no round has started or the previous
+            // `finish_round` waited on `done` (happens-after the worker consumed the prior
+            // payload); the worker is blocked on `start` and will not read `payload` until we
+            // signal `start` below.
+            unsafe {
+                *self.state.payload.get() = Some(payload);
+            }
+            self.round_active = true;
+            self.state.start.signal();
+            assert_ok!(self.state.started.wait(&race_wait_deadline()));
         }
 
+        #[test_helper]
         fn finish_round(&mut self) -> bool {
-            (subtest!(|| {
-                assert_true!(self.round_active);
-                assert_ok!(self.state.done.wait(&race_wait_deadline()));
-                self.round_active = false;
-                assert_true!(self.state.ok.load(Ordering::Acquire));
-            }))()
+            assert_true!(self.round_active);
+            assert_ok!(self.state.done.wait(&race_wait_deadline()));
+            self.round_active = false;
+            assert_true!(self.state.ok.load(Ordering::Acquire));
         }
     }
 
+    #[test_helper]
     fn with_race_worker<T: Send, F: FnMut(T) -> bool + Send>(
         name: &'static CStr,
         step: F,
@@ -706,49 +704,46 @@ mod tests {
             i32::from(passed)
         }
 
-        (subtest!(|| {
-            stack_pin_init!(let state = pin_init!(RaceWorker {
-                payload: UnsafeCell::new(None),
-                step: UnsafeCell::new(step),
-                start <- AutounsignalEvent::init_unsignaled(),
-                started <- AutounsignalEvent::init_unsignaled(),
-                done <- AutounsignalEvent::init_unsignaled(),
-                stop: AtomicBool::new(false),
-                ok: AtomicBool::new(true),
-            }));
+        stack_pin_init!(let state = pin_init!(RaceWorker {
+            payload: UnsafeCell::new(None),
+            step: UnsafeCell::new(step),
+            start <- AutounsignalEvent::init_unsignaled(),
+            started <- AutounsignalEvent::init_unsignaled(),
+            done <- AutounsignalEvent::init_unsignaled(),
+            stop: AtomicBool::new(false),
+            ok: AtomicBool::new(true),
+        }));
 
-            let state_ptr = core::ptr::from_ref(&*state).cast_mut().cast::<c_void>();
-            // SAFETY: `name` is a valid NUL-terminated static C string; `worker_entry` accesses
-            // `state` via synchronized interior mutability (`AutounsignalEvent` / `AtomicBool`,
-            // `start`/`done`-synchronized `payload` with `T: Send`, and worker-exclusive `step`
-            // with `F: Send`); `_join_worker` stops and joins the worker before `state` drops; and
-            // kernel unit tests run in a blockable thread context with no locks or active
-            // `ChainLockTransaction`.
-            let worker = unwrap_ok!(unsafe {
-                thread::create(name.as_ptr(), worker_entry::<T, F>, state_ptr)
-            });
-            // SAFETY: `worker` is a newly created, non-idle, non-detached thread in
-            // `ThreadStateKind::Initial` that has not been resumed, joined, or destroyed (with no
-            // concurrent start or free), and `num_spinlocks_held() == 0` with no active
-            // `ChainLockTransaction`.
-            unsafe {
-                worker.resume();
-            }
-            let _join_worker = zr::defer(|| {
-                state.stop.store(true, Ordering::Release);
-                state.start.signal();
-                // SAFETY: `worker` is valid, non-detached, not yet joined or forgotten (with no
-                // concurrent join/detach/forget), and not the current thread; no `&Thread`
-                // references remain live across `join` and `worker` is consumed here; neither
-                // `worker`'s lock nor `Thread::get_list_lock()` is held; blocking is permitted with
-                // no locks or active `ChainLockTransaction`. Panic via `expect` on `Err` so `state`
-                // cannot drop while the worker could still dereference `arg`.
-                unsafe { worker.join(InstantMono::INFINITE) }.expect("worker.join failed");
-            });
+        let state_ptr = core::ptr::from_ref(&*state).cast_mut().cast::<c_void>();
+        // SAFETY: `name` is a valid NUL-terminated static C string; `worker_entry` accesses
+        // `state` via synchronized interior mutability (`AutounsignalEvent` / `AtomicBool`,
+        // `start`/`done`-synchronized `payload` with `T: Send`, and worker-exclusive `step`
+        // with `F: Send`); `_join_worker` stops and joins the worker before `state` drops; and
+        // kernel unit tests run in a blockable thread context with no locks or active
+        // `ChainLockTransaction`.
+        let worker =
+            unwrap_ok!(unsafe { thread::create(name.as_ptr(), worker_entry::<T, F>, state_ptr) });
+        // SAFETY: `worker` is a newly created, non-idle, non-detached thread in
+        // `ThreadStateKind::Initial` that has not been resumed, joined, or destroyed (with no
+        // concurrent start or free), and `num_spinlocks_held() == 0` with no active
+        // `ChainLockTransaction`.
+        unsafe {
+            worker.resume();
+        }
+        let _join_worker = zr::defer(|| {
+            state.stop.store(true, Ordering::Release);
+            state.start.signal();
+            // SAFETY: `worker` is valid, non-detached, not yet joined or forgotten (with no
+            // concurrent join/detach/forget), and not the current thread; no `&Thread`
+            // references remain live across `join` and `worker` is consumed here; neither
+            // `worker`'s lock nor `Thread::get_list_lock()` is held; blocking is permitted with
+            // no locks or active `ChainLockTransaction`. Panic via `expect` on `Err` so `state`
+            // cannot drop while the worker could still dereference `arg`.
+            unsafe { worker.join(InstantMono::INFINITE) }.expect("worker.join failed");
+        });
 
-            let mut driver = RaceDriver { state: &state, round_active: false };
-            assert_true!(body(&mut driver));
-        }))()
+        let mut driver = RaceDriver { state: &state, round_active: false };
+        assert_true!(body(&mut driver));
     }
 
     /// Verifies that an outstanding packet keeps `BlockingPortAllocator` alive after owner drop.

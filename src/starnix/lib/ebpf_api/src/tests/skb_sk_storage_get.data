@@ -1,0 +1,19 @@
+# Verify that the scalar fields next to `skb->sk` are readable, and that `skb->sk` can be
+# dereferenced and passed to bpf_sk_storage_get() after a null check.
+-- asm
+# r2 = skb->tstamp, skb->gso_size, skb->tstamp_type
+ldxdw %r2, [%r1+152]
+ldxw %r2, [%r1+176]
+ldxb %r2, [%r1+180]
+# r2 = skb->sk
+ldxdw %r2, [%r1+168]
+jeq %r2, 0, +6
+# r0 = r2->family
+ldxw %r0, [%r2+4]
+# bpf_sk_storage_get(map, r2, 0, 0)
+lddw %r1, map[0]
+mov %r3, 0
+mov %r4, 0
+call 107
+mov %r0, 0
+exit

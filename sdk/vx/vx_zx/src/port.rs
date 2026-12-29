@@ -7,11 +7,11 @@
 use core::mem::MaybeUninit;
 
 use vx_sys::{
-    ZX_HANDLE_INVALID, ZxHandle, ZxPortPacket, ZxTime, zx_port_cancel, zx_port_cancel_key,
-    zx_port_create, zx_port_wait,
+    ZX_HANDLE_INVALID, ZxHandle, ZxPortPacket, ZxTime, zx_port_cancel_key, zx_port_create,
+    zx_port_wait,
 };
 
-use crate::handle::{HandleRef, impl_handle_based};
+use crate::handle::impl_handle_based;
 use crate::rights::Rights;
 use crate::status::Status;
 
@@ -65,16 +65,6 @@ impl Port {
     pub fn cancel(&self, key: u64) -> Result<(), Status> {
         // SAFETY: `self` is a valid borrowed Zircon port handle; `options` is `0`.
         let st = unsafe { zx_port_cancel_key(self.raw_handle(), 0, key) };
-        Status::ok(st)
-    }
-
-    /// Cancel pending `zx_object_wait_async` registrations (and any queued signal
-    /// packets) on this port matching `(source, key)` via `zx_port_cancel`.
-    #[inline(always)]
-    pub fn cancel_source(&self, source: HandleRef<'_>, key: u64) -> Result<(), Status> {
-        // SAFETY: `self` and `source` are valid borrowed Zircon handles;
-        // `zx_port_cancel` takes no pointers.
-        let st = unsafe { zx_port_cancel(self.raw_handle(), source.raw_handle(), key) };
         Status::ok(st)
     }
 }

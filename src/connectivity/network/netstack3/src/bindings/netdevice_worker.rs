@@ -40,6 +40,7 @@ use crate::bindings::settings::Settings;
 use crate::bindings::stats_sampler::{InterfaceStatusBufferedState, InterfaceStatusSampler};
 use crate::bindings::sync::CoreRwLock;
 use crate::bindings::util::{IntoFidl, NeedsDataNotifier, ScopeExt as _};
+use crate::bindings::waker::WakeLease;
 use crate::bindings::{
     BindingId, BindingsCtx, Ctx, DEFAULT_INTERFACE_METRIC, DeviceId, GlobalConfig, Netstack,
     devices, interfaces_admin, routes,
@@ -229,12 +230,13 @@ impl NetdeviceWorker {
                     let lease = match r {
                         Ok(l) => l,
                         Err(e) => {
-                            error!("error watching rx leases: {e:?}");
+                            error!("stopped watching rx leases due to error: {e:?}");
                             return;
                         }
                     };
                     let bindings_ctx = ctx.bindings_ctx();
-                    bindings_ctx.wake_groups.delegate_rx_lease(lease, bindings_ctx.clone());
+                    let lease = WakeLease::new(lease, bindings_ctx.clone());
+                    bindings_ctx.wake_groups.delegate_rx_lease(lease);
                 })
                 .collect::<()>();
             let _: fasync::JoinHandle<()> = fasync::Scope::current().spawn(fut);
@@ -587,7 +589,8 @@ impl DeviceHandler {
     ) -> Result<
         (
             BindingId,
-            impl futures::Stream<Item = netdevice_client::Result<netdevice_client::PortStatus>> + use<>,
+            impl futures::Stream<Item = netdevice_client::Result<netdevice_client::PortStatusWithLease>>
+            + use<>,
             fasync::scope::ScopeActiveGuard,
             TxTask,
             Option<LinkMulticastWorker>,
@@ -631,8 +634,10 @@ impl DeviceHandler {
 
         let tx_offload_spec = tx_offload_spec_from_port_info(&base_info);
 
-        let netdevice_client::client::PortStatus { flags, mtu } =
-            status_stream.try_next().await?.ok_or_else(|| Error::PortClosed)?;
+        let netdevice_client::PortStatusWithLease {
+            status: netdevice_client::client::PortStatus { flags, mtu },
+            wake_lease: _,
+        } = status_stream.try_next().await?.ok_or_else(|| Error::PortClosed)?;
         let phy_up = flags.contains(fhardware_network::StatusFlags::ONLINE);
         let netdevice_client::client::PortBaseInfo {
             port_class: hw_port_class,

@@ -1,0 +1,171 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_test_binary(
+    name = "boot_info_unittest_exe",
+    srcs = ["boot_info_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/feedback/previous_boot_logs:boot_info",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "multi_previous_boot_logs_unittest_exe",
+    srcs = ["multi_previous_boot_logs_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback:constants",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback/previous_boot_logs",
+        "//src/developer/forensics/feedback/previous_boot_logs:boot_info",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "previous_boot_logs_factory_unittest_exe",
+    srcs = ["previous_boot_logs_factory_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/feedback:config",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback/previous_boot_logs",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/lib/timekeeper:testing",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "single_previous_boot_logs_unittest_exe",
+    srcs = ["single_previous_boot_logs_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback/previous_boot_logs",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/testing:gmatchers",
+        "//src/developer/forensics/testing:gpretty_printers",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:errors",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "startup_unittest_exe",
+    srcs = ["startup_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/developer/forensics/feedback:constants",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/feedback/previous_boot_logs:boot_info",
+        "//src/developer/forensics/feedback/previous_boot_logs:startup",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:cobalt",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/files",
+        "//src/lib/timekeeper:testing",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_unittest_component(
+    name = "boot_info_unittest",
+    binary = ":boot_info_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "multi_previous_boot_logs_unittest",
+    binary = ":multi_previous_boot_logs_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "previous_boot_logs_factory_unittest",
+    binary = ":previous_boot_logs_factory_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "single_previous_boot_logs_unittest",
+    binary = ":single_previous_boot_logs_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "startup_unittest",
+    binary = ":startup_unittest_exe",
+    tags = ["manual"],
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "previous-boot-logs-tests.package",
+    package_name = "previous-boot-logs-tests",
+    testonly = True,
+    tags = ["manual"],
+    test_components = [
+        ":boot_info_unittest",
+        ":multi_previous_boot_logs_unittest",
+        ":previous_boot_logs_factory_unittest",
+        ":single_previous_boot_logs_unittest",
+        ":startup_unittest",
+    ],
+)
+
+fx_test(
+    name = "previous-boot-logs-tests",
+    max_log_severity = "ERROR",
+    package = ":previous-boot-logs-tests.package",
+)

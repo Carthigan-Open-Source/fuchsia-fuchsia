@@ -5,16 +5,15 @@
 import json
 import os
 import sys
-import typing as t
 
 
 class DeclState(object):
-    def __init__(self, indent: str = "", parents: t.Set[str] = frozenset()):
+    def __init__(self, indent: str = "", parents: set[str] = frozenset()):
         self.indent = indent
         self.parents = parents
 
     def nest(
-        self, indent: str = "", identifier: t.Optional[str] = None
+        self, indent: str = "", identifier: str | None = None
     ) -> DeclState:
         indent = self.indent + indent
         parents = self.parents
@@ -125,7 +124,7 @@ class Enum(Declaration):
         )
 
     @property
-    def members(self) -> t.List[EnumMember]:
+    def members(self) -> list[EnumMember]:
         return [EnumMember(self, m) for m in self["members"]]
 
     def decl(self, state: DeclState) -> str:
@@ -173,13 +172,13 @@ class Method(Declaration):
     def is_one_way(self) -> bool:
         return "maybe_response" not in self
 
-    def request(self) -> t.Optional[t.List[Argument]]:
+    def request(self) -> list[Argument] | None:
         if self["has_request"]:
             return [Argument(self, a) for a in self["maybe_request"]]
         else:
             return None
 
-    def response(self) -> t.Optional[t.List[Argument]]:
+    def response(self) -> list[Argument] | None:
         if self["has_response"]:
             return [Argument(self, a) for a in self["maybe_response"]]
         else:
@@ -214,7 +213,7 @@ class Method(Declaration):
 
 class Protocol(Declaration):
     @property
-    def methods(self) -> t.List[Method]:
+    def methods(self) -> list[Method]:
         return [Method(self, m) for m in self.get("methods", [])]
 
 
@@ -234,7 +233,7 @@ class StructMember(Declaration):
 
 class Struct(Declaration):
     @property
-    def members(self) -> t.List[StructMember]:
+    def members(self) -> list[StructMember]:
         return [StructMember(self, m) for m in self["members"]]
 
     def decl(self, state: DeclState) -> str:
@@ -258,7 +257,7 @@ class TableMember(Declaration):
         self.table = table
 
     @property
-    def name(self) -> t.Optional[str]:
+    def name(self) -> str | None:
         return self.get("name")
 
     @property
@@ -273,7 +272,7 @@ class TableMember(Declaration):
 
 class Table(Declaration):
     @property
-    def members(self) -> t.List[TableMember]:
+    def members(self) -> list[TableMember]:
         return [TableMember(self, m) for m in self["members"]]
 
     def decl(self, state: DeclState) -> str:
@@ -306,7 +305,7 @@ class UnionMember(Declaration):
 
 class Union(Declaration):
     @property
-    def members(self) -> t.List[UnionMember]:
+    def members(self) -> list[UnionMember]:
         return [UnionMember(self, m) for m in self["members"]]
 
     def decl(self, state: DeclState) -> str:
@@ -345,42 +344,42 @@ class Library(dict):
         return "Library<%s>" % self.name
 
     @property
-    def consts(self) -> t.List[Const]:
+    def consts(self) -> list[Const]:
         return [Const(self, value) for value in self["const_declarations"]]
 
     @property
-    def enums(self) -> t.List[Enum]:
+    def enums(self) -> list[Enum]:
         return [Enum(self, value) for value in self["enum_declarations"]]
 
     @property
-    def bits(self) -> t.List[Bits]:
+    def bits(self) -> list[Bits]:
         return [Bits(self, value) for value in self["bits_declarations"]]
 
     @property
-    def protocols(self) -> t.List[Protocol]:
+    def protocols(self) -> list[Protocol]:
         return [Protocol(self, v) for v in self["protocol_declarations"]]
 
     @property
-    def structs(self) -> t.List[Struct]:
+    def structs(self) -> list[Struct]:
         return [Struct(self, value) for value in self["struct_declarations"]]
 
     @property
-    def tables(self) -> t.List[Table]:
+    def tables(self) -> list[Table]:
         return [Table(self, value) for value in self["table_declarations"]]
 
     @property
-    def unions(self) -> t.List[Union]:
+    def unions(self) -> list[Union]:
         return [Union(self, value) for value in self["union_declarations"]]
 
     @property
-    def methods(self) -> t.List[Method]:
+    def methods(self) -> list[Method]:
         return [
             method for protocol in self.protocols for method in protocol.methods
         ]
 
     def find(
         self, identifier: str
-    ) -> t.Union[None, Const, Enum, Protocol, Struct, Table, Union]:
+    ) -> None | Const | Enum | Protocol | Struct | Table | Union:
         if identifier not in self["declarations"]:
             return None
         declaration_type = self["declarations"][identifier]
@@ -415,40 +414,40 @@ class Libraries(list):
         self.by_name = dict((library.name, library) for library in self)
 
     @property
-    def consts(self) -> t.List[Const]:
+    def consts(self) -> list[Const]:
         return [const for library in self for const in library.consts]
 
     @property
-    def enums(self) -> t.List[Enum]:
+    def enums(self) -> list[Enum]:
         return [enum for library in self for enum in library.enums]
 
     @property
-    def bits(self) -> t.List[Bits]:
+    def bits(self) -> list[Bits]:
         return [bit for library in self for bit in library.bits]
 
     @property
-    def protocols(self) -> t.List[Protocol]:
+    def protocols(self) -> list[Protocol]:
         return [protocol for library in self for protocol in library.protocols]
 
     @property
-    def structs(self) -> t.List[Struct]:
+    def structs(self) -> list[Struct]:
         return [struct for library in self for struct in library.structs]
 
     @property
-    def tables(self) -> t.List[Table]:
+    def tables(self) -> list[Table]:
         return [table for library in self for table in library.tables]
 
     @property
-    def unions(self) -> t.List[Union]:
+    def unions(self) -> list[Union]:
         return [union for library in self for union in library.unions]
 
     @property
-    def methods(self) -> t.List[Method]:
+    def methods(self) -> list[Method]:
         return [method for library in self for method in library.methods]
 
     def find(
         self, identifier: str
-    ) -> t.Union[None, Const, Enum, Protocol, Struct, Table, Union]:
+    ) -> None | Const | Enum | Protocol | Struct | Table | Union:
         library_name, _ = identifier.split("/")
         if library_name not in self.by_name:
             return None

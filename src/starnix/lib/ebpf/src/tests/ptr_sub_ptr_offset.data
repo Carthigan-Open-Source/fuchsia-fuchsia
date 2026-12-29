@@ -12,4 +12,4 @@ add %r7, %r6
 ldxb %r0, [%r7]
 exit
 -- error
-pointer arithmetic with uninitialized scalar
+at PC 5: pointer arithmetic with uninitialized scalar

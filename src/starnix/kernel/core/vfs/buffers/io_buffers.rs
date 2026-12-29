@@ -315,14 +315,18 @@ pub trait InputBufferExt: InputBuffer {
     ///
     /// Returns an error if `len` is larger than the number of available bytes.
     fn read_to_vec_exact(&mut self, len: usize) -> Result<Vec<u8>, Errno> {
+        if len > self.available() {
+            return error!(EINVAL);
+        }
         // SAFETY: `data.read_exact` returns `len` bytes on success.
         unsafe { read_to_vec::<u8, _>(len, |buf| self.read_exact(buf).map(NumberOfElementsRead)) }
     }
 
     /// Reads up to `limit` bytes into a returned `Vec`.
     fn read_to_vec_limited(&mut self, limit: usize) -> Result<Vec<u8>, Errno> {
+        let max_len = std::cmp::min(self.available(), limit);
         // SAFETY: `data.read` returns the number of bytes read.
-        unsafe { read_to_vec::<u8, _>(limit, |buf| self.read(buf).map(NumberOfElementsRead)) }
+        unsafe { read_to_vec::<u8, _>(max_len, |buf| self.read(buf).map(NumberOfElementsRead)) }
     }
 
     /// Reads bytes into the array.
@@ -1215,5 +1219,77 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_read_to_vec_exact_rejects_len_above_available() {
+        let mut input = VecInputBuffer::new(b"hello");
+        assert_eq!(input.read_to_vec_exact(6), Err(errno!(EINVAL)));
+        assert_eq!(input.bytes_read(), 0);
+        assert_eq!(input.available(), 5);
+
+        assert_eq!(input.read_to_vec_exact(usize::MAX), Err(errno!(EINVAL)));
+        assert_eq!(input.bytes_read(), 0);
+        assert_eq!(input.available(), 5);
+
+        assert_eq!(input.read_to_vec_exact(5), Ok(b"hello".to_vec()));
+        assert_eq!(input.bytes_read(), 5);
+        assert_eq!(input.available(), 0);
+    }
+
+    #[::fuchsia::test]
+    fn test_read_to_vec_limited_clamps_to_available() {
+        let mut input = VecInputBuffer::new(b"hello");
+        // An unfulfillable limit must clamp to `available()` (5) instead of returning `ENOMEM`.
+        let bytes = input.read_to_vec_limited(usize::MAX).expect("read_to_vec_limited");
+        assert_eq!(bytes, b"hello");
+        assert_eq!(input.available(), 0);
+        assert_eq!(input.bytes_read(), 5);
+    }
+
+    #[::fuchsia::test]
+    fn test_read_all_huge_available_returns_enomem() {
+        #[derive(Debug)]
+        struct HugeFakeInputBuffer {
+            available: usize,
+        }
+
+        impl Buffer for HugeFakeInputBuffer {
+            fn segments_count(&self) -> Result<usize, Errno> {
+                Ok(1)
+            }
+            fn peek_each_segment(
+                &mut self,
+                _callback: &mut PeekBufferSegmentsCallback<'_>,
+            ) -> Result<(), Errno> {
+                panic!("peek_each_segment must not run");
+            }
+        }
+
+        impl InputBuffer for HugeFakeInputBuffer {
+            fn peek_each(
+                &mut self,
+                _callback: &mut InputBufferCallback<'_>,
+            ) -> Result<usize, Errno> {
+                panic!("peek_each must not run when allocation fails");
+            }
+            fn available(&self) -> usize {
+                self.available
+            }
+            fn bytes_read(&self) -> usize {
+                0
+            }
+            fn drain(&mut self) -> usize {
+                std::mem::take(&mut self.available)
+            }
+            fn advance(&mut self, _length: usize) -> Result<(), Errno> {
+                panic!("advance must not run when allocation fails");
+            }
+        }
+
+        let mut input = HugeFakeInputBuffer { available: usize::MAX };
+        assert_eq!(input.peek_all(), Err(errno!(ENOMEM)));
+        assert_eq!(input.read_all(), Err(errno!(ENOMEM)));
+        assert_eq!(input.available(), usize::MAX);
     }
 }

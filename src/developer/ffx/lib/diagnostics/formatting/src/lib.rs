@@ -125,6 +125,7 @@ pub fn format_query(query: &TargetInfoQuery) -> ReadableQuery {
         TargetInfoQuery::NodenameOrId(v) => {
             ("nodename or id (serial number)", TermSafe::from_str_escaped(v).to_string())
         }
+        TargetInfoQuery::Nodename(v) => ("nodename", TermSafe::from_str_escaped(v).to_string()),
         TargetInfoQuery::First => {
             ("not set. We will search for any device on the network", "".to_string())
         }
@@ -222,6 +223,11 @@ mod tests {
         let query = TargetInfoQuery::NodenameOrId("test".to_string());
         let f = format_query(&query);
         assert_eq!(f.kind, "nodename or id (serial number)");
+        assert_eq!(f.value, "test");
+
+        let query = TargetInfoQuery::Nodename("test".to_string());
+        let f = format_query(&query);
+        assert_eq!(f.kind, "nodename");
         assert_eq!(f.value, "test");
 
         let query = TargetInfoQuery::First;
@@ -406,6 +412,11 @@ mod tests {
         let formatted_query = format_query(&query);
         assert!(!formatted_query.value.contains('\x1b'));
         assert_eq!(formatted_query.value, "query\\u{1b}[34m_target");
+
+        let query_name = TargetInfoQuery::Nodename("query\x1b[34m_name".to_string());
+        let formatted_query_name = format_query(&query_name);
+        assert!(!formatted_query_name.value.contains('\x1b'));
+        assert_eq!(formatted_query_name.value, "query\\u{1b}[34m_name");
 
         let query_id = TargetInfoQuery::Id("query\x1b[35m_id".to_string());
         let formatted_query_id = format_query(&query_id);

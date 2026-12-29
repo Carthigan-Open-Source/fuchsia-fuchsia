@@ -114,7 +114,7 @@ pub fn compile(
 mod tests {
     use super::*;
     use crate::api::{BPF_CALL, BPF_EXIT, BPF_JMP, BPF_LDDW, BPF_PSEUDO_CALL};
-    use crate::conformance::test::parse_asm;
+    use ebpf_asm::parse_asm;
 
     #[test]
     fn test_compile_simple_exit() {

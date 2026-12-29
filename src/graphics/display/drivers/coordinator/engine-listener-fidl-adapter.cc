@@ -58,6 +58,23 @@ void EngineListenerFidlAdapter::OnDisplayVsync(
                                   display::DriverConfigStamp(request->config_stamp.value));
 }
 
+void EngineListenerFidlAdapter::OnDisplayVsync2(
+    fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayVsync2Request* request,
+    fdf::Arena& arena, OnDisplayVsync2Completer::Sync& completer) {
+  ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->get() == dispatcher_->get());
+  engine_listener_.OnDisplayVsync2(display::DisplayId(request->display_id.value),
+                                   zx::time_monotonic(request->timestamp));
+}
+
+void EngineListenerFidlAdapter::OnDisplayConfigLatched(
+    fuchsia_hardware_display_engine::wire::EngineListenerOnDisplayConfigLatchedRequest* request,
+    fdf::Arena& arena, OnDisplayConfigLatchedCompleter::Sync& completer) {
+  ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->get() == dispatcher_->get());
+  engine_listener_.OnDisplayConfigLatched(display::DisplayId(request->display_id.value),
+                                          zx::time_monotonic(request->timestamp),
+                                          display::DriverConfigStamp(request->config_stamp.value));
+}
+
 void EngineListenerFidlAdapter::OnCaptureComplete(fdf::Arena& arena,
                                                   OnCaptureCompleteCompleter::Sync& completer) {
   ZX_DEBUG_ASSERT(fdf::Dispatcher::GetCurrent()->get() == dispatcher_->get());

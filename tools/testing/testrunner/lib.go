@@ -542,6 +542,8 @@ func runAndOutputTests(
 	// the length check in the for loop condition.
 	testIndex := 0
 	shouldRunHealthCheck := false
+	lastTestFailed := false
+	lastFailureRanUSBDiag := false
 	for len(testQueue) > 0 {
 		if shouldRunHealthCheck && fuchsiaTester != nil {
 			if err := runHealthCheck(ctx, fuchsiaTester); err != nil {
@@ -556,6 +558,7 @@ func runAndOutputTests(
 			cleanup()
 			var err error
 			if cleanup, err = reconnectSSH(); err != nil {
+				runDMCUsbDiag(ctx, newRunner("", os.Environ()))
 				return cleanup, err
 			}
 		}
@@ -566,9 +569,14 @@ func runAndOutputTests(
 			return cleanup, err
 		}
 
+		lastTestFailed = false
+		lastFailureRanUSBDiag = false
 		var result *runtests.TestDetails
 		var outDir string
 		if err := retryOnConnectionFailure(ctx, t, func() error {
+			if st, ok := t.(*SubprocessTester); ok {
+				st.consumeUSBDiagRan()
+			}
 			runIndex := test.previousRuns
 
 			outDir = filepath.Join(globalOutDir, url.PathEscape(strings.ReplaceAll(test.Name, ":", "")), strconv.Itoa(runIndex))
@@ -587,22 +595,35 @@ func runAndOutputTests(
 			test.totalDuration += result.Duration()
 			return testErr
 		}); err != nil {
+			if st, ok := t.(*SubprocessTester); ok && st.consumeUSBDiagRan() {
+				lastFailureRanUSBDiag = true
+			}
 			if result != nil && !isConnectionError(err) {
 				if recordErr := outputs.Record(ctx, *result); recordErr != nil {
 					logger.Errorf(ctx, "failed to record %v: %s", result, recordErr)
 				}
 				*sinks = append(*sinks, result.DataSinks)
 			}
+			if !lastFailureRanUSBDiag {
+				runDMCUsbDiag(ctx, newRunner("", os.Environ()))
+			}
 			return cleanup, err
+		}
+		if st, ok := t.(*SubprocessTester); ok && st.consumeUSBDiagRan() {
+			lastFailureRanUSBDiag = true
 		}
 
 		if err := outputs.Record(ctx, *result); err != nil {
+			if !result.Passed() && !lastFailureRanUSBDiag {
+				runDMCUsbDiag(ctx, newRunner("", os.Environ()))
+			}
 			return cleanup, fmt.Errorf("failed to record %v: %w", result, err)
 		}
 		testIndex++
 
 		if !result.Passed() {
 			shouldRunHealthCheck = true
+			lastTestFailed = true
 		}
 		if shouldKeepGoing(test.Test, result, test.totalDuration) {
 			// Schedule the test to be run again.
@@ -614,6 +635,9 @@ func runAndOutputTests(
 		// TODO(olivernewman): Add a unit test to make sure data sinks are
 		// recorded correctly.
 		*sinks = append(*sinks, result.DataSinks)
+	}
+	if lastTestFailed && !lastFailureRanUSBDiag {
+		runDMCUsbDiag(ctx, newRunner("", os.Environ()))
 	}
 	return cleanup, nil
 }
@@ -657,6 +681,61 @@ func againstDevice() bool {
 		os.Getenv(botanistconstants.NodenameEnvKey) != "")
 }
 
+// dmcUsbDiagTimeout bounds `dmc usb-diag` subprocess execution. It must
+// exceed dmc's 19s RPC deadline (`-timeout 5` + 14s host probe budget).
+var dmcUsbDiagTimeout = 20 * time.Second
+
+// runDMCUsbDiag runs `dmc usb-diag` with dmcUsbDiagTimeout and reports whether
+// an invocation was attempted.
+func runDMCUsbDiag(ctx context.Context, r cmdRunner) bool {
+	return runDMCUsbDiagWithTimeout(ctx, r, dmcUsbDiagTimeout)
+}
+
+// runDMCUsbDiagWithTimeout runs `dmc usb-diag -nodename <nodename> -timeout 5`
+// for non-emulator targets when DMC_PATH is set, logging output and ignoring
+// errors. It returns true when invoked and false when skipped.
+func runDMCUsbDiagWithTimeout(ctx context.Context, r cmdRunner, timeout time.Duration) bool {
+	dmcPath := os.Getenv(constants.DMCPathEnvKey)
+	nodename := os.Getenv(botanistconstants.NodenameEnvKey)
+	if !againstDevice() || dmcPath == "" {
+		return false
+	}
+	if err := ctx.Err(); err != nil {
+		logger.Infof(ctx, "skipping dmc usb-diag: %v", err)
+		return false
+	}
+	if timeout <= 0 {
+		timeout = dmcUsbDiagTimeout
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd := []string{
+		dmcPath,
+		"usb-diag",
+		"-nodename",
+		nodename,
+		"-timeout",
+		"5",
+	}
+	err := r.Run(diagCtx, cmd, subprocess.RunOptions{
+		Stdout:  &stdoutBuf,
+		Stderr:  &stderrBuf,
+		Setpgid: true,
+	})
+	if stdout := strings.TrimSpace(stdoutBuf.String()); stdout != "" {
+		logger.Infof(diagCtx, "dmc usb-diag stdout:\n%s", stdout)
+	}
+	if stderr := strings.TrimSpace(stderrBuf.String()); stderr != "" {
+		logger.Warningf(diagCtx, "dmc usb-diag stderr:\n%s", stderr)
+	}
+	if err != nil {
+		logger.Warningf(diagCtx, "dmc usb-diag failed: %s", err)
+	}
+	return true
+}
+
 func runHealthCheck(ctx context.Context, t Tester) error {
 	if err := t.Reconnect(ctx); err == nil {
 		return nil
@@ -665,7 +744,8 @@ func runHealthCheck(ctx context.Context, t Tester) error {
 		// so just return the error if we fail to reconnect.
 		return err
 	}
-	r := &subprocess.Runner{Env: os.Environ()}
+	r := newRunner("", os.Environ())
+	runDMCUsbDiag(ctx, r)
 	if err := setPowerState(ctx, r, "cycle"); err != nil {
 		return fmt.Errorf("failed to power cycle target: %w", err)
 	}

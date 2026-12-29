@@ -135,12 +135,10 @@ class Vnode : public VnodeRefCounted<Vnode>, public fbl::Recyclable<Vnode> {
   // Vnode implementations should override OpenNode() which this function calls after some
   // bookkeeping.
   //
-  // Open will never be invoked when a node reference connection is created. This corresponds
-  // to Posix open()'s O_PATH flag which will create a thing representing the path to the file
-  // without giving the ability to do most operations like read or write. In the future, we may want
-  // the ability to track these connections, in which case we should add a Connect()/Disconnect()
-  // pair that would surround the Open()/Close() for the normal case, but would be called regardless
-  // of the flags to cover the node-reference case.
+  // Open will never be invoked when a node reference connection is created (fuchsia.io/Flags
+  // PROTOCOL_NODE, equivalent to POSIX O_PATH). Instead, node reference connections call
+  // OpenNodeReference() and CloseNodeReference(), which track open_count() without invoking
+  // OpenNode() / CloseNode() or permitting I/O redirection.
   //
   // If the implementation of |Open()| sets |out_redirect| to a non-null value, all following I/O
   // operations on the opened object will be redirected to the indicated vnode instead of being
@@ -149,6 +147,11 @@ class Vnode : public VnodeRefCounted<Vnode>, public fbl::Recyclable<Vnode> {
   // vnode is not |Open()|ed further for the purpose of creating this connection. Furthermore, the
   // redirected vnode must support the same set of protocols as the original vnode.
   zx_status_t Open(fbl::RefPtr<Vnode>* out_redirect) __TA_EXCLUDES(mutex_);
+
+  // Opens the vnode as a node reference (PROTOCOL_NODE / POSIX O_PATH). Increments open_count()
+  // without invoking OpenNode() or permitting I/O redirection. Must be balanced by a call to
+  // CloseNodeReference().
+  void OpenNodeReference() __TA_EXCLUDES(mutex_);
 
   // METHODS FOR OPENED NODES
   //
@@ -228,9 +231,13 @@ class Vnode : public VnodeRefCounted<Vnode>, public fbl::Recyclable<Vnode> {
 
   // Closes the vnode. Will be called once for each successful Open().
   //
-  // Vnode implementations should override CloseNode() which this function calls after some
-  // bookkeeping.
+  // Vnode implementations should override CloseNode() for per-connection teardown, and/or
+  // OnZeroOpenCount() for last-connection teardown when open_count() reaches zero.
   zx_status_t Close() __TA_EXCLUDES(mutex_);
+
+  // Closes a node reference connection opened via OpenNodeReference(). Decrements open_count() and
+  // invokes OnZeroOpenCount() if open_count() reaches zero.
+  zx_status_t CloseNodeReference() __TA_EXCLUDES(mutex_);
 
   // Read data from the vnode at offset.
   //
@@ -327,8 +334,9 @@ class Vnode : public VnodeRefCounted<Vnode>, public fbl::Recyclable<Vnode> {
   virtual void RecycleNode() { delete this; }
 
   // Opens/Closes the vnode. These are the callbacks that the Vnode implementation overrides to do
-  // the open and close work. They are called by the public Open() and Close() functions which
-  // handles bookkeeping for the base class.
+  // per-connection open and close work. They are called by the public Open() and Close() functions
+  // which handle bookkeeping for the base class. They are not called for node reference
+  // connections (OpenNodeReference() / CloseNodeReference()).
   //
   // The open_count() will be updated BEFORE each call. If OpenNode fails, the open count will be
   // rolled back.
@@ -339,13 +347,22 @@ class Vnode : public VnodeRefCounted<Vnode>, public fbl::Recyclable<Vnode> {
   }
   virtual zx_status_t CloseNode() __TA_EXCLUDES(mutex_) { return ZX_OK; }
 
+  // Called by Close() (after CloseNode()), CloseNodeReference(), and Open() rollback (if
+  // OpenNode() fails) when open_count() drops to zero. Implementations that defer last-connection
+  // cleanup (such as flushing cached writes or purging unlinked nodes) should override this
+  // instead of checking open_count() == 0 in CloseNode().
+  //
+  // Because mutex_ is released before invoking this hook, implementations where concurrent opens
+  // are possible must re-check open_count() == 0 under mutex_.
+  virtual zx_status_t OnZeroOpenCount() __TA_EXCLUDES(mutex_) { return ZX_OK; }
+
   Vnode() = default;
 
   // Mutex for the data of this vnode. This is a shared mutex to support derived classes
   // implementing multiple simultaneous readers if desired.
   mutable std::shared_mutex mutex_;
 
-  // Returns the number of open connections, not counting node_reference connections. See Open().
+  // Returns the total number of open connections, including node reference connections.
   size_t open_count() const __TA_REQUIRES_SHARED(mutex_) { return open_count_; }
 
  private:

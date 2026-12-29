@@ -73,6 +73,7 @@ rustc_library(
             "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
             "//sdk/rust/zx",
             "//sdk/rust/zx-status-ext",
+            "//src/connectivity/bluetooth/lib/bt-channel",
             "//src/lib/async-utils",
             "//src/lib/diagnostics/inspect/contrib/rust",
             "//src/lib/diagnostics/inspect/derive",

@@ -14,7 +14,7 @@ load(
     "LEAN_TOOLCHAIN_ATTR",
     "LeanInfo",
     "collect_lean_deps",
-    "lean_module_name",
+    "declare_lean_module_outputs",
     "package_relative_stem",
     "run_lean_compile",
     "run_lean_env_audit",
@@ -170,15 +170,16 @@ def _lean_binary_impl(ctx):
     )
     if role == "test" and not ctx.attr.audit_env:
         fail("{}: `audit_env = False` is forbidden for `role = \"test\"` targets.".format(ctx.label))
+    if not ctx.attr.audit_env and ctx.attr.theorems:
+        fail("{}: `theorems` requires `audit_env = True`.".format(ctx.label))
 
-    mod_name = lean_module_name(src)
+    mod_paths, out_olean, out_olean_root = declare_lean_module_outputs(ctx, stem)
+    mod_name = mod_paths.module_name
     deps = collect_lean_deps(ctx.attr.deps)
     lean_dir = ctx.file._lean_toolchain
     cc_toolchain = find_cc_toolchain(ctx)
 
     build_prefix = ctx.label.name + "_leanc/" + stem
-    out_olean = ctx.actions.declare_file(stem + ".olean")
-    out_olean_root = ctx.bin_dir.path
     out_c = ctx.actions.declare_file(build_prefix + ".c")
     out_o = ctx.actions.declare_file(build_prefix + ".o")
     out_bin = ctx.actions.declare_file(ctx.label.name)
@@ -195,6 +196,7 @@ def _lean_binary_impl(ctx):
         out_olean,
         out_olean_root,
         warnings_as_errors = ctx.attr.warnings_as_errors,
+        stage_rel = mod_paths.stage_rel,
         out_c = out_c,
     )
 
@@ -216,6 +218,7 @@ def _lean_binary_impl(ctx):
             all_oleans,
             all_olean_roots,
             audit_stamp,
+            required_theorems = ctx.attr.theorems,
         )
         audit_inputs = [audit_stamp]
         providers.append(OutputGroupInfo(_validation = depset([audit_stamp])))
@@ -283,6 +286,10 @@ _lean_binary = rule(
             default = list(DEFAULT_ALLOWED_AXIOMS),
             doc = "Permitted kernel axioms when `audit_env = True` (`sorryAx` is always rejected).",
         ),
+        "theorems": attr.string_list(
+            default = [],
+            doc = "Optional fully-qualified `theorem` (or `lemma`) names required to be defined in an audited module.",
+        ),
         "warnings_as_errors": attr.bool(
             default = True,
             doc = "Treat Lean compiler warnings as errors.",
@@ -333,6 +340,7 @@ def _lean_test_impl(
         src,
         deps,
         allowed_axioms,
+        theorems,
         warnings_as_errors,
         target_compatible_with,
         **kwargs):
@@ -345,6 +353,7 @@ def _lean_test_impl(
         role = "test",
         audit_env = True,
         allowed_axioms = allowed_axioms,
+        theorems = theorems,
         warnings_as_errors = warnings_as_errors,
         target_compatible_with = effective_target_compat,
         tags = ["manual"],
@@ -400,6 +409,10 @@ lean_test = macro(
         "allowed_axioms": attr.string_list(
             default = list(DEFAULT_ALLOWED_AXIOMS),
             doc = "Permitted kernel axioms across the test and all transitive dependencies (`sorryAx` is always rejected).",
+        ),
+        "theorems": attr.string_list(
+            default = [],
+            doc = "Optional fully-qualified `theorem` (or `lemma`) names required to be defined in an audited module.",
         ),
         "warnings_as_errors": attr.bool(
             default = True,

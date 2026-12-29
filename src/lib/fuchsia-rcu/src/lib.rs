@@ -38,6 +38,7 @@ pub use state_machine::{
 };
 
 pub mod subtle {
+    pub use super::rcu_box::rcu_drop_box;
     pub use super::rcu_droppable_arc::{rcu_ptr_to_arc, rcu_ptr_upgrade};
     pub use super::rcu_ptr::{RcuPtr, RcuPtrRef};
 }

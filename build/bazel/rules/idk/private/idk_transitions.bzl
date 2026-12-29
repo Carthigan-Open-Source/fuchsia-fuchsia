@@ -4,7 +4,12 @@
 
 """Transitions used to build the IDK."""
 
-load("@fuchsia_build_info//:args.bzl", "idk_buildable_api_levels", "idk_buildable_cpus", "target_cpu")
+load(
+    "@fuchsia_build_info//:args.bzl",
+    "idk_buildable_api_levels",
+    "idk_buildable_cpus",
+    "target_cpu",
+)
 
 visibility([
     "//build/bazel/rules/idk/...",
@@ -94,6 +99,16 @@ BUILD_SETTINGS_TO_RESET_FOR_HOST_TOOLS = [
 BUILD_SETTINGS_RESET_FOR_HOST_TOOLS_VALUES = {
 }
 
+_HOST_TOOL_TRANSITION_INPUTS = [
+    "@//build/bazel/versioning:api_level",
+    "//command_line_option:host_cpu",
+    "//command_line_option:platforms",
+]
+
+_IDK_CROSS_COMPILE_HOST_TOOLS_SETTING = "@//build/bazel/config/variables:idk_cross_compile_host_tools"
+
+_HOST_TOOL_TRANSITION_OUTPUTS = ["//command_line_option:platforms"] + BUILD_SETTINGS_TO_RESET_FOR_HOST_TOOLS
+
 def _get_host_platform_cpu(host_cpu):
     """Returns the CPU string, following Fuchsia conventions, for the host CPU architecture.
 
@@ -110,54 +125,44 @@ def _get_host_platform_cpu(host_cpu):
     else:
         fail("Unsupported host CPU architecture: '%s'" % host_cpu)
 
-def _current_host_cpu_transition_impl(settings, _attr):
-    _verify_is_main_platform_configuration(
-        settings["//command_line_option:platforms"],
-        settings["@//build/bazel/versioning:api_level"],
-    )
-
-    host_platform_cpu = _get_host_platform_cpu(settings["//command_line_option:host_cpu"])
+def _get_host_tool_transition_settings(host_platform_cpu):
+    """Returns the transition output settings for a single host CPU architecture."""
     host_platform_os = "linux"
-
     return {
         "//command_line_option:platforms": "@//build/bazel/platforms:host_%s_%s" % (host_platform_os, host_platform_cpu),
     } | BUILD_SETTINGS_RESET_FOR_HOST_TOOLS_VALUES
 
+def _current_host_cpu_transition_impl(settings, _attr):
+    _verify_is_main_platform_configuration_from_settings(settings)
+
+    host_platform_cpu = _get_host_platform_cpu(settings["//command_line_option:host_cpu"])
+    return _get_host_tool_transition_settings(host_platform_cpu)
+
+# A 1:1 transition to the configuration for the current host CPU architecture.
 current_host_cpu_transition = transition(
     implementation = _current_host_cpu_transition_impl,
-    inputs = [
-        "@//build/bazel/versioning:api_level",
-        "//command_line_option:host_cpu",
-        "//command_line_option:platforms",
-    ],
-    outputs = ["//command_line_option:platforms"] + BUILD_SETTINGS_TO_RESET_FOR_HOST_TOOLS,
+    inputs = _HOST_TOOL_TRANSITION_INPUTS,
+    outputs = _HOST_TOOL_TRANSITION_OUTPUTS,
 )
 
 def _configured_host_cpus_transition_impl(settings, _attr):
-    _verify_is_main_platform_configuration(
-        settings["//command_line_option:platforms"],
-        settings["@//build/bazel/versioning:api_level"],
-    )
+    _verify_is_main_platform_configuration_from_settings(settings)
 
-    host_platform_os = "linux"
+    if settings[_IDK_CROSS_COMPILE_HOST_TOOLS_SETTING]:
+        host_platform_cpus = ["arm64", "x64"]
+    else:
+        host_platform_cpus = [
+            _get_host_platform_cpu(settings["//command_line_option:host_cpu"]),
+        ]
 
-    # TODO(https://fxbug.dev/442025401): Make this conditional on `sdk_cross_compile_host_tools`.
-    # Consider merging this function with `_current_host_cpu_transition_impl()`.
     return [
-        {
-            "//command_line_option:platforms": "@//build/bazel/platforms:host_%s_arm64" % host_platform_os,
-        } | BUILD_SETTINGS_RESET_FOR_HOST_TOOLS_VALUES,
-        {
-            "//command_line_option:platforms": "@//build/bazel/platforms:host_%s_x64" % host_platform_os,
-        } | BUILD_SETTINGS_RESET_FOR_HOST_TOOLS_VALUES,
+        _get_host_tool_transition_settings(host_platform_cpu)
+        for host_platform_cpu in host_platform_cpus
     ]
 
+# A 1:n transition to configurations for the configured host CPU architectures.
 configured_host_cpus_transition = transition(
     implementation = _configured_host_cpus_transition_impl,
-    inputs = [
-        "@//build/bazel/versioning:api_level",
-        "//command_line_option:host_cpu",
-        "//command_line_option:platforms",
-    ],
-    outputs = ["//command_line_option:platforms"] + BUILD_SETTINGS_TO_RESET_FOR_HOST_TOOLS,
+    inputs = _HOST_TOOL_TRANSITION_INPUTS + [_IDK_CROSS_COMPILE_HOST_TOOLS_SETTING],
+    outputs = _HOST_TOOL_TRANSITION_OUTPUTS,
 )

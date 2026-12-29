@@ -719,30 +719,6 @@ mod test {
     }
 
     #[::fuchsia::test]
-    async fn ui_set_absbit() {
-        spawn_kernel_and_run(async move |current_task| {
-            let (dev, file_object) = new_kernel_objects(current_task).await;
-            let r = dev.ioctl(
-                &file_object,
-                current_task,
-                uapi::UI_SET_ABSBIT,
-                SyscallArg::from(uapi::ABS_MT_SLOT as u64),
-            );
-            assert_eq!(r, Ok(SUCCESS));
-
-            // also test call multi times.
-            let r = dev.ioctl(
-                &file_object,
-                current_task,
-                uapi::UI_SET_ABSBIT,
-                SyscallArg::from(uapi::ABS_MT_TOUCH_MAJOR as u64),
-            );
-            assert_eq!(r, Ok(SUCCESS));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn ui_set_propbit() {
         spawn_kernel_and_run(async move |current_task| {
             let (dev, file_object) = new_kernel_objects(current_task).await;

@@ -157,7 +157,7 @@ JSON configuration files.
 *   `include=<list of paths>`: Reads specified JSON files for test parameters. `test-pilot` processes all included JSON files in the order they are encountered.
 *   `require=<list of parameter names>`: Fails the run if the listed parameters are not present in the test configuration.
 *   `prohibit=<list of parameter names>`: Fails the run if the listed parameters _are_ present in the test configuration.
-*   `--debug`: (Command line only) Prints a log of parameter processing for debugging purposes.
+*   `--debug`: (Command line only) Prints a log of parameter processing and the resulting test configuration for debugging purposes.
 
 ### Test Parameters understood by `test-pilot`
 

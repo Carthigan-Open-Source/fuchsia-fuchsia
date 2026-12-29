@@ -97,6 +97,17 @@ class TestNetworkDeviceIfc
     }
   }
 
+  void AttachInterfaceManagementConnector(
+      fuchsia_hardware_network_driver::wire::
+          NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+      fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) override {
+    if (attach_interface_management_connector_) {
+      attach_interface_management_connector_(request, arena, completer);
+    } else {
+      completer.buffer(arena).Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+    }
+  }
+
   std::function<void(
       fuchsia_hardware_network_driver::wire::NetworkDeviceIfcPortStatusChangedRequest*, fdf::Arena&,
       PortStatusChangedCompleter::Sync&)>
@@ -123,6 +134,10 @@ class TestNetworkDeviceIfc
   std::function<void(fuchsia_hardware_network_driver::wire::NetworkDeviceIfcRequestRxSpaceRequest*,
                      fdf::Arena&, RequestRxSpaceCompleter::Sync&)>
       request_rx_space_;
+  std::function<void(fuchsia_hardware_network_driver::wire::
+                         NetworkDeviceIfcAttachInterfaceManagementConnectorRequest*,
+                     fdf::Arena&, AttachInterfaceManagementConnectorCompleter::Sync&)>
+      attach_interface_management_connector_;
 
  private:
   std::optional<fdf::ServerBindingRef<fuchsia_hardware_network_driver::NetworkDeviceIfc>> binding_;

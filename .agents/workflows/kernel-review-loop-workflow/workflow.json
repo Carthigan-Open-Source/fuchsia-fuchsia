@@ -1,6 +1,6 @@
 {
     "name": "kernel-review-loop-workflow",
-    "description": "Iteratively run gated /kernel-review on HEAD and apply fixes in a persistent coder agent until the full non-short-circuited review completes with READY or only [LOCAL] findings (or max_rounds is reached).",
+    "description": "Iteratively run gated /kernel-review on HEAD and apply fixes in a persistent coder agent until the full non-short-circuited review completes with READY or only [LOCAL] findings (or max_rounds is reached). Only use when the user invokes /kernel-review-loop-workflow or explicitly requests an iterative/unattended multi-round review-fix-review loop. Do NOT use for one-shot reviews or single-run review-and-fix requests (e.g., \"run kernel-review and fix the issues\"); instead, run /kernel-review (zircon/skills/kernel-review/SKILL.md) once and, when fixes are requested, fix only those findings without re-running /kernel-review.",
     "entry": "workflow.py",
     "args": {
         "type": "object",
@@ -52,6 +52,16 @@
                 ],
                 "default": "standard",
                 "description": "Step 4a upstream Fuchsia /review effort level."
+            },
+            "chain": {
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "local",
+                    "none"
+                ],
+                "default": "auto",
+                "description": "Step 9 chain-aware comment filter mode: 'auto' (local and Gerrit), 'local' (local only, no Gerrit), or 'none' (disabled). Round 1's chain_index.json is reused on later rounds so amending HEAD mid-stack preserves local descendants."
             },
             "coder_type": {
                 "type": "string",

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Callable
 
@@ -79,7 +80,11 @@ class _FakeServer:
     """Accepts one connection and answers it with `respond`."""
 
     def __init__(
-        self, test: unittest.TestCase, respond: Callable[[socket.socket], None]
+        self,
+        test: unittest.TestCase,
+        respond: Callable[[socket.socket], None],
+        *,
+        ready_delay_s: float = 0.0,
     ) -> None:
         self.name = f"fx-python-forkserver-client-test-{os.getpid()}-{id(self)}"
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -87,6 +92,7 @@ class _FakeServer:
         self.listener.listen(1)
         test.addCleanup(self.listener.close)
         self.request: bytes = b""
+        self.ready_delay_s = ready_delay_s
         self.thread = threading.Thread(target=self._serve, args=(respond,))
         self.thread.start()
         test.addCleanup(self.thread.join, 10)
@@ -94,6 +100,8 @@ class _FakeServer:
     def _serve(self, respond: Callable[[socket.socket], None]) -> None:
         conn, _ = self.listener.accept()
         with conn:
+            if self.ready_delay_s > 0.0:
+                time.sleep(self.ready_delay_s)
             conn.sendall(_msg(client.TAG_READY, 0))
             data, fds, _, _ = socket.recv_fds(conn, 1 << 20, 3)
             for fd in fds:
@@ -280,6 +288,64 @@ class LauncherTest(unittest.TestCase):
         self.assertTrue(sent_pid.wait(20))
         proc.send_signal(signal.SIGTERM)
         self.assertEqual(proc.wait(timeout=20), -signal.SIGTERM)
+
+    def test_survives_handshake_delay_past_old_two_second_limit(self) -> None:
+        def respond(conn: socket.socket) -> None:
+            # Cover _wait_for_worker()'s pre-TAG_PID timeout as well as
+            # _connect()'s TAG_READY timeout (ready_delay_s).
+            time.sleep(2.2)
+            conn.sendall(_msg(client.TAG_PID, 2**31 - 1))
+            conn.sendall(_msg(client.TAG_STATUS, 0))
+
+        fake = _FakeServer(self, respond, ready_delay_s=2.2)
+        res = self._run(FX_PYTHON_FORKSERVER_SOCKET=fake.name)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_signal_exits_promptly_when_server_stalls_after_pid(self) -> None:
+        sent_pid = threading.Event()
+        release_server = threading.Event()
+
+        def respond(conn: socket.socket) -> None:
+            worker = subprocess.Popen(
+                [sys.executable, "-S", "-c", "import time; time.sleep(30)"],
+                process_group=0,
+            )
+            try:
+                conn.sendall(_msg(client.TAG_PID, worker.pid))
+                sent_pid.set()
+                worker.wait(timeout=20)
+                # Hold the socket open without sending TAG_STATUS (like a
+                # SIGSTOP'd server) until the client exits on its own.
+                release_server.wait(timeout=20)
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait()
+
+        fake = _FakeServer(self, respond)
+        # Register after _FakeServer so LIFO teardown unblocks the server
+        # thread before _FakeServer's thread.join(10).
+        self.addCleanup(release_server.set)
+        proc = subprocess.Popen(
+            self._cmd(),
+            cwd=self.dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=self._env(FX_PYTHON_FORKSERVER_SOCKET=fake.name),
+        )
+
+        def cleanup_proc() -> None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        self.addCleanup(cleanup_proc)
+        self.assertTrue(sent_pid.wait(20))
+        proc.send_signal(signal.SIGTERM)
+        # Must exit on _SIGNAL_POLL_S (~2 s), well before _HANDSHAKE_TIMEOUT_S (30 s).
+        rc = proc.wait(timeout=15)
+        release_server.set()
+        self.assertEqual(rc, -signal.SIGTERM)
 
 
 class MainLauncherTest(LauncherTest):

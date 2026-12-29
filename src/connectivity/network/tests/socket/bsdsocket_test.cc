@@ -36,6 +36,11 @@
 #define SO_COOKIE 57
 #endif
 
+#ifndef SO_BINDTOIFINDEX
+// Our host toolchain's <sys/socket.h> appears not to define SO_BINDTOIFINDEX.
+#define SO_BINDTOIFINDEX 62
+#endif
+
 #endif
 
 namespace {
@@ -1061,10 +1066,9 @@ TEST_P(SocketOptsTest, SetUDPMulticastIfImrAddress) {
   ASSERT_TRUE(s = NewSocket()) << strerror(errno);
 
   ip_mreqn param_in = {
-      .imr_address =
-          {
-              .s_addr = htonl(INADDR_LOOPBACK),
-          },
+      .imr_address = {
+          .s_addr = htonl(INADDR_LOOPBACK),
+      },
   };
   ASSERT_EQ(setsockopt(s.get(), IPPROTO_IP, IP_MULTICAST_IF, &param_in, sizeof(param_in)), 0)
       << strerror(errno);
@@ -1365,10 +1369,9 @@ TEST_P(ReuseTest, AllowsAddressReuse) {
     ASSERT_TRUE(s = fbl::unique_fd(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP))) << strerror(errno);
     ip_mreqn param = {
         .imr_multiaddr = addr.sin_addr,
-        .imr_address =
-            {
-                .s_addr = htonl(INADDR_ANY),
-            },
+        .imr_address = {
+            .s_addr = htonl(INADDR_ANY),
+        },
         .imr_ifindex = 1,
     };
     ASSERT_EQ(setsockopt(s.get(), SOL_IP, IP_ADD_MEMBERSHIP, &param, sizeof(param)), 0)
@@ -1481,10 +1484,9 @@ class AnyAddrSocketTest : public SocketTest<socktype> {
       case AddrKind::Kind::V4MAPPEDV6: {
         sockaddr_in v4_addr{
             .sin_port = port,
-            .sin_addr =
-                {
-                    .s_addr = htonl(INADDR_ANY),
-                },
+            .sin_addr = {
+                .s_addr = htonl(INADDR_ANY),
+            },
         };
         *reinterpret_cast<sockaddr_in6*>(&addr) = MapIpv4SockaddrToIpv6Sockaddr(v4_addr);
         return addr;
@@ -2064,11 +2066,285 @@ TEST(SocketKindTest, IoctlLookupForNonSocketFd) {
   }
 }
 
+void ExpectBoundToDevice(int fd, std::string_view expected_name, int32_t expected_index) {
+  char dev[IFNAMSIZ] = {};
+  socklen_t dev_len = sizeof(dev);
+  ASSERT_EQ(getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len), 0) << strerror(errno);
+  if (expected_name.empty()) {
+    EXPECT_EQ(dev_len, socklen_t{0});
+    EXPECT_STREQ(dev, "");
+  } else {
+    ASSERT_EQ(dev_len, expected_name.size() + 1);
+    EXPECT_EQ(std::string_view(dev, expected_name.size()), expected_name);
+    EXPECT_EQ(dev[expected_name.size()], '\0');
+  }
+
+  int32_t index = -1;
+  socklen_t index_len = sizeof(index);
+  ASSERT_EQ(getsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &index, &index_len), 0) << strerror(errno);
+  EXPECT_EQ(index_len, socklen_t{sizeof(index)});
+  EXPECT_EQ(index, expected_index);
+}
+
+TEST_P(SocketKindTest, BindToDevice) {
+  constexpr char kLoopback[] = "lo";
+  constexpr char kMissing[] = "no_such_dev";
+  const int32_t lo_index = static_cast<int32_t>(if_nametoindex(kLoopback));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  {
+    fbl::unique_fd fd;
+    ASSERT_TRUE(fd = NewSocket()) << strerror(errno);
+
+    // Unbound defaults.
+    ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), "", 0));
+
+    // Binding to a nonexistent device fails with ENODEV and leaves the socket unbound.
+    EXPECT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, kMissing, sizeof(kMissing)), -1);
+    EXPECT_EQ(errno, ENODEV) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), "", 0));
+
+    // Binding an unbound socket by device name succeeds without CAP_NET_RAW on Linux 5.7+.
+    ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)), 0)
+        << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), kLoopback, lo_index));
+
+    // Reading back SO_BINDTODEVICE with a too-small buffer fails with EINVAL.
+    char small_dev[] = "";
+    socklen_t small_len = sizeof(small_dev);
+    EXPECT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, small_dev, &small_len), -1);
+    EXPECT_EQ(errno, EINVAL) << strerror(errno);
+    EXPECT_EQ(small_len, sizeof(small_dev));
+
+    EXPECT_EQ(close(fd.release()), 0) << strerror(errno);
+  }
+
+  {
+    fbl::unique_fd fd;
+    ASSERT_TRUE(fd = NewSocket()) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), "", 0));
+
+    // Binding an unbound socket by interface index succeeds without CAP_NET_RAW on Linux 5.7+.
+    ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)), 0)
+        << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), kLoopback, lo_index));
+
+    EXPECT_EQ(close(fd.release()), 0) << strerror(errno);
+  }
+}
+
+TEST_P(SocketKindTest, BindToDeviceClear) {
+  SKIP_IF_CANT_ACCESS_RAW_SOCKETS();
+
+  constexpr char kLoopback[] = "lo";
+  constexpr char kEmpty[] = "";
+  const int32_t lo_index = static_cast<int32_t>(if_nametoindex(kLoopback));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+  const int32_t zero_index = 0;
+
+  fbl::unique_fd fd;
+  ASSERT_TRUE(fd = NewSocket()) << strerror(errno);
+
+  ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), kLoopback, lo_index));
+
+  // Rebinding and clearing an already-bound socket via SO_BINDTODEVICE.
+  ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), kLoopback, lo_index));
+  ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, 0), 0) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), "", 0));
+
+  // Rebinding and clearing via SO_BINDTOIFINDEX.
+  ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &lo_index, sizeof(lo_index)), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), kLoopback, lo_index));
+  ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTOIFINDEX, &zero_index, sizeof(zero_index)), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), "", 0));
+
+  // Clearing with a NUL-terminated empty string also unbinds.
+  ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), kLoopback, lo_index));
+  ASSERT_EQ(setsockopt(fd.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, sizeof(kEmpty)), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(fd.get(), "", 0));
+
+  EXPECT_EQ(close(fd.release()), 0) << strerror(errno);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     NetSocket, SocketKindTest,
     testing::Combine(testing::Values(SocketDomain::IPv4(), SocketDomain::IPv6()),
                      testing::Values(SocketType::Dgram(), SocketType::Stream())),
     SocketKindToString);
+
+std::string SocketDomainToString(const testing::TestParamInfo<SocketDomain>& info) {
+  return std::string(socketDomainToString(info.param));
+}
+
+class StreamBindToDeviceTest : public testing::TestWithParam<SocketDomain> {
+ protected:
+  static fbl::unique_fd NewStreamSocket() {
+    return fbl::unique_fd(socket(GetParam().Get(), SOCK_STREAM, 0));
+  }
+
+  static void StartLoopbackListenerAndConnect(const char* listener_device,
+                                              const char* client_device, bool reuse_addr,
+                                              fbl::unique_fd& listener, fbl::unique_fd& client) {
+    ASSERT_TRUE(listener = NewStreamSocket()) << strerror(errno);
+    if (reuse_addr) {
+      ASSERT_EQ(
+          setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn, sizeof(kSockOptOn)), 0)
+          << strerror(errno);
+    }
+    if (listener_device != nullptr) {
+      ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, listener_device,
+                           static_cast<socklen_t>(strlen(listener_device) + 1)),
+                0)
+          << strerror(errno);
+    }
+
+    auto [addr, addrlen] = InitLoopbackAddr(GetParam());
+    ASSERT_EQ(bind(listener.get(), reinterpret_cast<const sockaddr*>(&addr), addrlen), 0)
+        << strerror(errno);
+    socklen_t bound_len = addrlen;
+    ASSERT_EQ(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &bound_len), 0)
+        << strerror(errno);
+    ASSERT_EQ(bound_len, addrlen);
+    ASSERT_EQ(listen(listener.get(), 1), 0) << strerror(errno);
+
+    ASSERT_TRUE(client = NewStreamSocket()) << strerror(errno);
+    if (client_device != nullptr) {
+      ASSERT_EQ(setsockopt(client.get(), SOL_SOCKET, SO_BINDTODEVICE, client_device,
+                           static_cast<socklen_t>(strlen(client_device) + 1)),
+                0)
+          << strerror(errno);
+    }
+    ASSERT_EQ(connect(client.get(), reinterpret_cast<const sockaddr*>(&addr), addrlen), 0)
+        << strerror(errno);
+
+    pollfd pfd = {.fd = listener.get(), .events = POLLIN, .revents = 0};
+    const int timeout_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(kPositiveCheckTimeout).count());
+    ASSERT_EQ(poll(&pfd, 1, timeout_ms), 1) << strerror(errno);
+    ASSERT_NE(static_cast<unsigned int>(pfd.revents) & static_cast<unsigned int>(POLLIN), 0u);
+  }
+};
+
+TEST_P(StreamBindToDeviceTest, ListenerConnectedAndAccepted) {
+  constexpr char kLoopback[] = "lo";
+  const int32_t lo_index = static_cast<int32_t>(if_nametoindex(kLoopback));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  fbl::unique_fd listener;
+  ASSERT_TRUE(listener = NewStreamSocket()) << strerror(errno);
+  ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+            0)
+      << strerror(errno);
+
+  auto [addr, addrlen] = InitLoopbackAddr(GetParam());
+  ASSERT_EQ(bind(listener.get(), reinterpret_cast<const sockaddr*>(&addr), addrlen), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(listener.get(), kLoopback, lo_index));
+
+  socklen_t bound_len = addrlen;
+  ASSERT_EQ(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&addr), &bound_len), 0)
+      << strerror(errno);
+  ASSERT_EQ(bound_len, addrlen);
+
+  ASSERT_EQ(listen(listener.get(), 1), 0) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(listener.get(), kLoopback, lo_index));
+
+  fbl::unique_fd client;
+  ASSERT_TRUE(client = NewStreamSocket()) << strerror(errno);
+  ASSERT_EQ(setsockopt(client.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)), 0)
+      << strerror(errno);
+  ASSERT_EQ(connect(client.get(), reinterpret_cast<const sockaddr*>(&addr), addrlen), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(client.get(), kLoopback, lo_index));
+
+  fbl::unique_fd accepted;
+  ASSERT_TRUE(accepted = fbl::unique_fd(accept(listener.get(), nullptr, nullptr)))
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(accepted.get(), kLoopback, lo_index));
+
+  EXPECT_EQ(close(accepted.release()), 0) << strerror(errno);
+  EXPECT_EQ(close(client.release()), 0) << strerror(errno);
+  EXPECT_EQ(close(listener.release()), 0) << strerror(errno);
+}
+
+TEST_P(StreamBindToDeviceTest, QueuedAcceptRemainsUnboundWhenListenerBound) {
+  constexpr char kLoopback[] = "lo";
+  const int32_t lo_index = static_cast<int32_t>(if_nametoindex(kLoopback));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  // Enable SO_REUSEADDR so Netstack3 allows updating the listener's bound device while a queued
+  // connection shares the same (addr, port).
+  fbl::unique_fd listener;
+  fbl::unique_fd client;
+  ASSERT_NO_FATAL_FAILURE(StartLoopbackListenerAndConnect(
+      /*listener_device=*/nullptr, /*client_device=*/nullptr, /*reuse_addr=*/true, listener,
+      client));
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(listener.get(), "", 0));
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(client.get(), "", 0));
+
+  // Binding an unbound listener succeeds without CAP_NET_RAW on Linux 5.7+; the already-queued
+  // connection must remain unbound when accepted.
+  ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, kLoopback, sizeof(kLoopback)),
+            0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(listener.get(), kLoopback, lo_index));
+
+  fbl::unique_fd accepted;
+  ASSERT_TRUE(accepted = fbl::unique_fd(accept(listener.get(), nullptr, nullptr)))
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(accepted.get(), "", 0));
+
+  EXPECT_EQ(close(accepted.release()), 0) << strerror(errno);
+  EXPECT_EQ(close(client.release()), 0) << strerror(errno);
+  EXPECT_EQ(close(listener.release()), 0) << strerror(errno);
+}
+
+TEST_P(StreamBindToDeviceTest, QueuedAcceptRetainsBindingWhenListenerCleared) {
+  SKIP_IF_CANT_ACCESS_RAW_SOCKETS();
+
+  constexpr char kLoopback[] = "lo";
+  constexpr char kEmpty[] = "";
+  const int32_t lo_index = static_cast<int32_t>(if_nametoindex(kLoopback));
+  ASSERT_GT(lo_index, 0) << strerror(errno);
+
+  // Enable SO_REUSEADDR so Netstack3 allows clearing the listener's bound device while a queued
+  // connection shares the same (addr, port).
+  fbl::unique_fd listener;
+  fbl::unique_fd client;
+  ASSERT_NO_FATAL_FAILURE(StartLoopbackListenerAndConnect(
+      /*listener_device=*/kLoopback, /*client_device=*/kLoopback, /*reuse_addr=*/true, listener,
+      client));
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(listener.get(), kLoopback, lo_index));
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(client.get(), kLoopback, lo_index));
+
+  // Clearing the listener's bound device after the connection is queued must not affect the
+  // accepted socket, which preserves the SYN-time binding.
+  ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, kEmpty, 0), 0)
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(listener.get(), "", 0));
+
+  fbl::unique_fd accepted;
+  ASSERT_TRUE(accepted = fbl::unique_fd(accept(listener.get(), nullptr, nullptr)))
+      << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(ExpectBoundToDevice(accepted.get(), kLoopback, lo_index));
+
+  EXPECT_EQ(close(accepted.release()), 0) << strerror(errno);
+  EXPECT_EQ(close(client.release()), 0) << strerror(errno);
+  EXPECT_EQ(close(listener.release()), 0) << strerror(errno);
+}
+
+INSTANTIATE_TEST_SUITE_P(NetSocket, StreamBindToDeviceTest,
+                         testing::Values(SocketDomain::IPv4(), SocketDomain::IPv6()),
+                         SocketDomainToString);
 
 using DomainProtocol = std::tuple<SocketDomain, int>;
 class IcmpSocketTest : public testing::TestWithParam<DomainProtocol> {

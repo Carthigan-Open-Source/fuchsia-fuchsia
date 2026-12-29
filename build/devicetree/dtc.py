@@ -48,9 +48,7 @@ def print_dtc_stderr(dtc_stderr: str) -> None:
             dts_file, line_num, start_char, errmsg = match.groups()
 
             try:
-                with open(
-                    dts_file, "r", encoding="utf-8", errors="replace"
-                ) as f:
+                with open(dts_file, encoding="utf-8", errors="replace") as f:
                     src_lines = f.readlines()
             except FileNotFoundError:
                 print(f"Error: '{dts_file}' not found.", file=sys.stderr)

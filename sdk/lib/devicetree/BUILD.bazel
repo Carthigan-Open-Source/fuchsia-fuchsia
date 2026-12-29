@@ -33,10 +33,8 @@ fx_cc_library_headers(
 # for Zircon toolchains; Bazel gets `fbl` via `deps` (GN `public_deps`), and
 # Bazel forbids listing the same label in both `deps` and `implementation_deps`.
 # TODO(https://fxbug.dev/456186319): Kernel builds are not yet supported in Bazel.
-# TODO(https://fxbug.dev/376105715): Promote devicetree to "partner" or remove internal SDK usage.
 # @bazel2gn:raw_attribute:deps += [ "//zircon/system/ulib/fbl" ]
 # @bazel2gn:raw_attribute:if (is_kernel) { public_deps += [ "//zircon/kernel/lib/ktl", "//zircon/kernel/lib/libc:headers" ] }
-# @bazel2gn:raw_attribute:sdk_publishable = "internal"
 fx_cc_static_library_zx(
     name = "devicetree",
     srcs = [

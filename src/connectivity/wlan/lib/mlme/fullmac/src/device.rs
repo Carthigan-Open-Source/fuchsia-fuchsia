@@ -332,7 +332,7 @@ impl DeviceOps for FullmacDevice {
         req: fidl_fullmac::WlanFullmacImplOnLinkStateChangedRequest,
     ) -> anyhow::Result<()> {
         self.fullmac_impl_sync_proxy
-            .on_link_state_changed(&req, zx::MonotonicInstant::INFINITE)
+            .on_link_state_changed(req, zx::MonotonicInstant::INFINITE)
             .context("FIDL error on OnLinkStateChanged")
     }
     fn set_mac_address(

@@ -11,7 +11,7 @@ import fidl_fuchsia_bluetooth_sys as f_btsys_controller
 import fuchsia_controller_py as fc
 from honeydew import affordances_capable
 from honeydew.affordances import affordance
-from honeydew.affordances.connectivity.bluetooth.utils import (
+from honeydew.affordances.connectivity.bluetooth import (
     errors as bluetooth_errors,
 )
 from honeydew.affordances.connectivity.bluetooth.utils import types as bt_types

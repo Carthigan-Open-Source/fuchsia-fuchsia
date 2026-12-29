@@ -60,7 +60,9 @@ bool Bus::NextDevices(std::optional<PciFidl::wire::Bdf>* last_bdf,
     for (; it != devices_.end(); ++it) {
       // Only an extended ECAM can reach offsets past 256. Proxied config access goes through
       // pciroot, which may alias or reject extended offsets.
-      const bool has_ext_cfg = it->second->is_pcie() && ecam_.has_value() && is_extended_;
+      zx::result<fdf::MmioView> view = it->second->config()->get_view();
+      const bool has_ext_cfg = it->second->is_pcie() && view.is_ok() &&
+                               view->get_size() == PciFidl::wire::kExtendedConfigSize;
       const uint32_t cfg_size =
           has_ext_cfg ? PciFidl::wire::kExtendedConfigSize : PciFidl::wire::kBaseConfigSize;
       const size_t entry_bytes =

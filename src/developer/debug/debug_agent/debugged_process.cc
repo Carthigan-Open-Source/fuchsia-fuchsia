@@ -597,16 +597,12 @@ void DebuggedProcess::OnThreadStarting(std::unique_ptr<ExceptionHandle> exceptio
   threads_.emplace(thread_id, std::move(new_thread));
 
   if (suspend_new_threads_) {
-    // Acquire the suspend token while the thread is held in the start exception, release the
-    // exception, and wait strictly for the suspended signal so the thread record reflects
-    // suspension rather than a stale exception block.
-    thread->ClientSuspend(false);
+    // Suspend and wait for ZX_THREAD_SUSPENDED while the thread is held in the start exception.
+    // Closing the exception then synchronously transitions ZX_INFO_THREAD to
+    // ZX_THREAD_STATE_SUSPENDED, so the thread record reflects suspension rather than a transient
+    // exception block.
+    thread->ClientSuspend(true);
     exception.reset();
-    if (!thread->thread_handle().WaitForSuspensionSignal(
-            DebuggedThread::DefaultSuspendDeadline())) {
-      DEBUG_LOG(Process) << LogPreamble(this) << "Thread " << thread_id
-                         << " did not reach suspended state before deadline.";
-    }
     thread->SendThreadNotification();
   } else {
     // Queue the running notification before closing the start exception on return so the client

@@ -71,7 +71,7 @@ layout:
 src/testing/end_to_end/honeydew/honeydew/affordances/<domain>/<affordance_name>/
 ├── __init__.py                # Empty (license header only)
 ├── <affordance_name>.py       # Concrete affordance class inheriting affordance.Affordance
-├── errors.py                  # Domain-specific exceptions inheriting HoneydewError
+├── errors.py                  # Domain-specific exceptions inheriting AffordanceError
 ├── types.py                   # (Optional) Data types, Enums, and Dataclasses
 └── tests/
     ├── unit_tests/
@@ -90,7 +90,7 @@ src/testing/end_to_end/honeydew/honeydew/affordances/<domain>/<affordance_name>/
 ├── <affordance_name>.py                # ABC class <AffordanceName>(affordance.Affordance)
 ├── <affordance_name>_using_ffx.py      # Concrete class <AffordanceName>UsingFfx(<AffordanceName>)
 ├── <affordance_name>_using_fc.py       # Concrete class <AffordanceName>UsingFc(<AffordanceName>)
-├── errors.py                           # Domain-specific exceptions inheriting HoneydewError
+├── errors.py                           # Domain-specific exceptions inheriting AffordanceError
 ├── types.py                            # Includes Implementation(enum.StrEnum) for honeydew_config
 └── tests/
     ├── unit_tests/
@@ -104,10 +104,10 @@ src/testing/end_to_end/honeydew/honeydew/affordances/<domain>/<affordance_name>/
 
 ## 3. Step-by-Step Implementation Workflow
 
-### Step 1: Define Custom Exceptions (`errors.py`)
+### Step 1: Define custom exceptions in errors.py
 
 Create a domain-specific exception hierarchy inheriting from
-`honeydew.errors.HoneydewError`:
+`honeydew.errors.AffordanceError`:
 
 ```python
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
@@ -118,15 +118,15 @@ Create a domain-specific exception hierarchy inheriting from
 from honeydew import errors
 
 
-class HoneydewMyFeatureError(errors.HoneydewError):
+class MyFeatureError(errors.AffordanceError):
     """Base error raised by MyFeature affordance."""
 
 
-class MyFeatureCommandError(HoneydewMyFeatureError):
+class MyFeatureCommandError(MyFeatureError):
     """Raised when an FFX command fails for MyFeature."""
 
 
-class MyFeatureStateError(HoneydewMyFeatureError):
+class MyFeatureStateError(MyFeatureError):
     """Raised when MyFeature is in an invalid state for the operation."""
 ```
 

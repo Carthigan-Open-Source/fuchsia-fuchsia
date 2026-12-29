@@ -22,6 +22,7 @@ use coresight::{
 use debug::{dprintf, ltrace_entry, ltracef};
 use fbl::NameArray;
 use init::{LK_INIT_LEVEL_ARCH, LkInitFlags, LkInitLevel};
+use kalloc::prelude::*;
 use kprint::kprint;
 #[cfg(console_enabled)]
 use libc::stdio::stdout;
@@ -47,10 +48,8 @@ use crate::kernel::thread::AutoPreemptDisabler;
 use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority};
 use crate::kernel::types::{CPU_MASK_ALL, PAddr, cpu_mask_t, cpu_num_t, cpu_num_to_mask};
 use crate::platform_rs::timer::{DurationMono, current_mono_time};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-};
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
+use crate::vm::vm_aspace::{Commit, VmAspace};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -229,7 +228,8 @@ fn arm_dap_init(_level: LkInitLevel) {
     // allocate a list of parsed dap structures, to be filled in by each cpu as they run their init
     // hook
     {
-        let Ok(dp) = kalloc::Box::<[DebugPort]>::try_new_zeroed_slice(arch_max_num_cpus() as usize)
+        let Ok(dp) =
+            kalloc::Box::<[DebugPort]>::try_new_zeroed_init_slice(arch_max_num_cpus() as usize)
         else {
             return;
         };
@@ -259,9 +259,14 @@ fn arm_dap_init(_level: LkInitLevel) {
                 None,              // requested virtual address
                 page::SHIFT as u8, // alignment log2
                 da.base,           // physical address
-                0,                 // vmm flags
+                Commit::No,        // commit
                 // arch mmu flags
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+                ArchMmuFlags {
+                    cache: CachePolicy::UncachedDevice,
+                    read: true,
+                    write: true,
+                    ..Default::default()
+                },
             )
         };
         let Ok(vaddr) = result else {
@@ -786,7 +791,9 @@ unsafe fn read_processor_state(
 ///
 /// # Safety
 ///
-/// `cpu` must stay powered up until the `dap debug` thread this starts has finished its read.
+/// `cpu` must stay powered up (including preventing runtime deep CPU idle, for example by keeping
+/// `cpu` busy or disabling `kernel.power.cpu-idle`) until the `dap debug` thread this starts has
+/// finished its read.
 #[cfg(console_enabled)]
 unsafe fn cpu_debug_command(cpu: cpu_num_t) {
     kprint!("attempting to debug cpu {:u}\n", cpu);
@@ -897,7 +904,8 @@ fn dump() {
 ///
 /// `argv` must point to `argc` initialized `CmdArgs` whose `arg_str` fields point to
 /// NUL-terminated strings, and `argc` is at least 1. For `cpu_debug <n>`, CPU `n` must stay
-/// powered up until the `dap debug` thread the command starts has finished its read.
+/// powered up (not entering runtime deep idle or power-off) until the `dap debug` thread the
+/// command starts has finished its read.
 #[cfg(console_enabled)]
 unsafe extern "C" fn cmd_dap(argc: c_int, argv: *const CmdArgs, _flags: u32) -> c_int {
     // SAFETY: The caller guarantees that `argv` points to `argc` initialized `CmdArgs`.
@@ -1149,15 +1157,6 @@ fn enabled_daps() -> Option<&'static [DebugPort]> {
     }
 
     Some(daps)
-}
-
-/// Returns true if `arm_dap_init` configured DAP apertures for this SoC.
-///
-/// Unlike [`arm64_dap_is_enabled`], this is stable once `LK_INIT_LEVEL_ARCH` completes and
-/// becomes `true` before secondary CPUs finish `arm_dap_init_percpu`.
-#[must_use]
-pub fn arm64_dap_is_configured() -> bool {
-    !dap_apertures().is_empty()
 }
 
 /// Returns true if DAP ports have been detected and initialized for all the CPUs. When it does,

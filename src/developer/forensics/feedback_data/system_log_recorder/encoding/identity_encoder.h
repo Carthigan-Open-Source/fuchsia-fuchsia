@@ -5,6 +5,8 @@
 #ifndef SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_SYSTEM_LOG_RECORDER_ENCODING_IDENTITY_ENCODER_H_
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_DATA_SYSTEM_LOG_RECORDER_ENCODING_IDENTITY_ENCODER_H_
 
+#include <cstddef>
+#include <optional>
 #include <string>
 
 #include "src/developer/forensics/feedback_data/system_log_recorder/encoding/encoder.h"
@@ -16,15 +18,15 @@ namespace system_log_recorder {
 
 class IdentityEncoder : public Encoder {
  public:
-  IdentityEncoder(){}
+  IdentityEncoder() = default;
 
-  virtual ~IdentityEncoder(){}
-
-  virtual EncodingVersion GetEncodingVersion() const { return EncodingVersion::kIdentity; }
+  ~IdentityEncoder() override = default;
 
   // |Encoder|
-  virtual std::string Encode(const std::string& msg) { return msg; }
-  virtual void Reset(){}
+  EncodingVersion GetEncodingVersion() const override { return EncodingVersion::kIdentity; }
+  std::optional<size_t> MaxEncodeSize() const override { return std::nullopt; }
+  std::string Encode(const std::string& msg) override { return msg; }
+  void Reset() override {}
 };
 
 }  // namespace system_log_recorder

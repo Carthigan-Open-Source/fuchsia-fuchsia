@@ -41,7 +41,7 @@ pub fn spawn_allocator_v2(
 ) {
     let host_for_task = Rc::clone(&host);
     host.borrow().scope().spawn_local(async move {
-        serve_allocator_v2(host_for_task, stream, client_debug_info).await;
+        serve_allocator_v2(host_for_task, stream, client_debug_info, None).await;
     });
 }
 
@@ -70,6 +70,7 @@ async fn serve_allocator_v1(
     mut stream: fsysmem::AllocatorRequestStream,
 ) {
     let mut client_debug_info: Option<ClientDebugInfo> = None;
+    let allocator_id = host.borrow().oplock_registry().borrow_mut().next_allocator_id();
 
     while let Some(req_result) = stream.next().await {
         let Ok(req) = req_result else {
@@ -86,14 +87,15 @@ async fn serve_allocator_v1(
                 // encouraged to use `AllocateSharedCollection` so they can share the
                 // `LogicalBufferCollection` with other participants). Implement this degenerate
                 // case in terms of the normal shared-collection flow via a local token pair: the
-                // server end goes to `create_v1`, and the client end goes to
+                // server end goes to `create_v1_with_allocator_id`, and the client end goes to
                 // `bind_shared_collection`, which resolves the token via koids as usual.
                 let (token_client, token_server) =
                     create_endpoints::<fsysmem::BufferCollectionTokenMarker>();
-                LogicalBufferCollection::create_v1(
+                LogicalBufferCollection::create_v1_with_allocator_id(
                     Rc::clone(&host),
                     token_server,
                     client_debug_info.as_ref(),
+                    allocator_id,
                 );
                 LogicalBufferCollection::bind_shared_collection(
                     &host,
@@ -113,10 +115,11 @@ async fn serve_allocator_v1(
                 // first `BufferCollectionToken` channel exists, and allocating the
                 // `LogicalBufferCollection` here associates all future `BufferCollectionToken` and
                 // `BufferCollection` bindings to the same `LogicalBufferCollection`.
-                LogicalBufferCollection::create_v1(
+                LogicalBufferCollection::create_v1_with_allocator_id(
                     Rc::clone(&host),
                     token_request,
                     client_debug_info.as_ref(),
+                    allocator_id,
                 );
             }
             fsysmem::AllocatorRequest::BindSharedCollection {
@@ -153,7 +156,17 @@ async fn serve_allocator_v1(
                 allocator_request,
                 control_handle: _,
             } => {
-                create_owned_v2(Rc::clone(&host), allocator_request, client_debug_info.clone());
+                let host_for_task = Rc::clone(&host);
+                let debug_info = client_debug_info.clone();
+                host.borrow().scope().spawn_local(async move {
+                    serve_allocator_v2(
+                        host_for_task,
+                        allocator_request.into_stream(),
+                        debug_info,
+                        Some(allocator_id),
+                    )
+                    .await;
+                });
             }
         }
     }
@@ -163,7 +176,10 @@ async fn serve_allocator_v2(
     host: Rc<RefCell<dyn SysmemHost>>,
     mut stream: fsysmem2::AllocatorRequestStream,
     mut client_debug_info: Option<ClientDebugInfo>,
+    inherited_allocator_id: Option<u64>,
 ) {
+    let allocator_id = inherited_allocator_id
+        .unwrap_or_else(|| host.borrow().oplock_registry().borrow_mut().next_allocator_id());
     while let Some(req_result) = stream.next().await {
         let Ok(req) = req_result else {
             break;
@@ -179,14 +195,15 @@ async fn serve_allocator_v2(
                     break;
                 };
                 // Skip past the token stage for single-participant callers by creating a local
-                // token pair and delegating to `create_v2` + `bind_shared_collection` (resolved via
-                // server koid).
+                // token pair and delegating to `create_v2_with_allocator_id` +
+                // `bind_shared_collection` (resolved via server koid).
                 let (token_client, token_server) =
                     create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
-                LogicalBufferCollection::create_v2(
+                LogicalBufferCollection::create_v2_with_allocator_id(
                     Rc::clone(&host),
                     token_server,
                     client_debug_info.as_ref(),
+                    allocator_id,
                 );
                 LogicalBufferCollection::bind_shared_collection(
                     &host,
@@ -205,10 +222,11 @@ async fn serve_allocator_v2(
                 // `LogicalBufferCollection` is self-owned via the node channels (and VMO waits) it
                 // serves; allocate it now with the initial `BufferCollectionToken` channel so all
                 // future token and collection bindings associate with the same collection.
-                LogicalBufferCollection::create_v2(
+                LogicalBufferCollection::create_v2_with_allocator_id(
                     Rc::clone(&host),
                     token_request,
                     client_debug_info.as_ref(),
+                    allocator_id,
                 );
             }
             fsysmem2::AllocatorRequest::BindSharedCollection { payload, control_handle } => {

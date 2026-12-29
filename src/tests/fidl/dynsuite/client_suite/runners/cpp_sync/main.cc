@@ -221,11 +221,8 @@ class RunnerServer : public fidl::Server<fidl_clientsuite::Runner> {
       // Sync HandleOneEvent borrows the channel and returns the epitaph error without closing the
       // underlying channel handle.
       case fidl_clientsuite::Test::kReceiveEpitaphClosesImmediatelyIgnoringTrailingMessages:
-      // C++ IncomingHeaderAndMessage only validates epitaph txid == 0 and magic number; it does
-      // not validate byte length (24), 0 handles, zero padding, or the V2 at-rest flag.
-      case fidl_clientsuite::Test::kReceiveEpitaphTooShort:
-      case fidl_clientsuite::Test::kReceiveEpitaphExtraBytes:
-      case fidl_clientsuite::Test::kReceiveEpitaphWithHandle:
+      // C++ IncomingHeaderAndMessage validates epitaph txid == 0, magic number, byte length (24),
+      // and 0 handles, but does not validate zero padding or the V2 at-rest flag.
       case fidl_clientsuite::Test::kReceiveEpitaphNonZeroPadding:
       case fidl_clientsuite::Test::kReceiveEpitaphV1:
       // C++ sync HandleOneEvent uses a statically sized IncomingEventsStorage<OpenTarget> buffer

@@ -7,7 +7,6 @@ import("//sdk/ctf/build/ctf.gni")
 group("tests") {
   deps = [
     "fdio:tests",
-    "fidl/cpp:tests",
     "svc:tests",
     "vulkan:tests",
   ]

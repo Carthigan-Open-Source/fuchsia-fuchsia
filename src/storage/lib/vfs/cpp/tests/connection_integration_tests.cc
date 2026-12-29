@@ -24,6 +24,7 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -489,8 +490,8 @@ TEST_F(ConnectionTest, TraverseRights) {
   }
 }
 
-// A vnode which maintains a counter of number of |Open| calls that have not been balanced out with
-// a |Close|.
+// A vnode which maintains a counter of number of |Open| / |OpenNodeReference| calls that have not
+// been balanced out with a |Close| / |CloseNodeReference|.
 class CountOutstandingOpenVnode : public fs::Vnode {
  public:
   CountOutstandingOpenVnode() = default;
@@ -503,6 +504,30 @@ class CountOutstandingOpenVnode : public fs::Vnode {
     std::lock_guard lock(mutex_);
     return open_count();
   }
+
+  uint64_t open_node_calls() const { return open_node_calls_.load(); }
+  uint64_t close_node_calls() const { return close_node_calls_.load(); }
+  uint64_t zero_open_count_calls() const { return zero_open_count_calls_.load(); }
+
+ private:
+  zx_status_t OpenNode(fbl::RefPtr<Vnode>* out_redirect) final {
+    open_node_calls_.fetch_add(1);
+    return ZX_OK;
+  }
+
+  zx_status_t CloseNode() final {
+    close_node_calls_.fetch_add(1);
+    return ZX_OK;
+  }
+
+  zx_status_t OnZeroOpenCount() final {
+    zero_open_count_calls_.fetch_add(1);
+    return ZX_OK;
+  }
+
+  std::atomic<uint64_t> open_node_calls_ = 0;
+  std::atomic<uint64_t> close_node_calls_ = 0;
+  std::atomic<uint64_t> zero_open_count_calls_ = 0;
 };
 
 class ConnectionClosingTest : public testing::Test {
@@ -558,13 +583,188 @@ TEST_F(ConnectionClosingTest, ClosingChannelImpliesClosingNode) {
 
   ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
   ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), kNumActiveClients);
+  ASSERT_EQ(count_outstanding_open_vnode()->open_node_calls(), kNumActiveClients);
+  ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 0u);
 
-  // Drop all the clients, leading to |Close| being invoked on "count_outstanding_open_vnode"
-  // eventually.
+  // Closing a non-final connection invokes CloseNode() but not OnZeroOpenCount().
+  clients.pop_back();
+  ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), kNumActiveClients - 1);
+  ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 1u);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 0u);
+
+  // Drop the remaining clients, leading to |Close| and |OnZeroOpenCount| being invoked on
+  // "count_outstanding_open_vnode".
   clients.clear();
 
   ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
   ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), kNumActiveClients);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 1u);
+}
+
+TEST_F(ConnectionClosingTest, ClosingNodeReferenceImpliesClosingNode) {
+  auto [root_client, root_server] = fidl::Endpoints<fio::Directory>::Create();
+  ASSERT_EQ(ConnectClient(std::move(root_server)), ZX_OK);
+
+  constexpr unsigned kNumActiveClients = 20;
+
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
+
+  std::vector<fidl::ClientEnd<fio::Node>> clients;
+  for (unsigned i = 0; i < kNumActiveClients; i++) {
+    auto [client, server] = fidl::Endpoints<fio::Node>::Create();
+    ASSERT_EQ(fidl::WireCall(root_client)
+                  ->Open(fidl::StringView("count_outstanding_open_vnode"),
+                         fio::wire::Flags::kProtocolNode, {}, server.TakeChannel())
+                  .status(),
+              ZX_OK);
+    clients.push_back(std::move(client));
+  }
+
+  ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), kNumActiveClients);
+  // Node reference connections must not invoke OpenNode() or CloseNode().
+  ASSERT_EQ(count_outstanding_open_vnode()->open_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 0u);
+
+  // Explicitly close half via Node.Close(); OnZeroOpenCount() must not fire yet.
+  unsigned closed_replies = 0;
+  std::vector<fidl::WireClient<fio::Node>> explicit_clients;
+  explicit_clients.reserve(kNumActiveClients / 2);
+  for (unsigned i = 0; i < kNumActiveClients / 2; i++) {
+    explicit_clients.emplace_back(std::move(clients[i]), loop().dispatcher());
+    explicit_clients.back()->Close().ThenExactlyOnce(
+        [&closed_replies](fidl::WireUnownedResult<fio::Node::Close>& result) {
+          EXPECT_TRUE(result.ok());
+          if (result.ok()) {
+            EXPECT_TRUE(result->is_ok());
+          }
+          closed_replies++;
+        });
+  }
+
+  ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(closed_replies, kNumActiveClients / 2);
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), kNumActiveClients / 2);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 0u);
+
+  // Drop the remaining channels; OnZeroOpenCount() should fire once when open_count() hits zero.
+  clients.clear();
+  explicit_clients.clear();
+
+  ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->open_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 1u);
+}
+
+TEST_F(ConnectionClosingTest, ClosingDeprecatedNodeReferenceImpliesClosingNode) {
+  auto [root_client, root_server] = fidl::Endpoints<fio::Directory>::Create();
+  ASSERT_EQ(ConnectClient(std::move(root_server)), ZX_OK);
+
+  constexpr unsigned kNumActiveClients = 10;
+
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
+
+  std::vector<fidl::ClientEnd<fio::Node>> clients;
+  for (unsigned i = 0; i < kNumActiveClients; i++) {
+    auto [client, server] = fidl::Endpoints<fio::Node>::Create();
+    ASSERT_EQ(
+        fidl::WireCall(root_client)
+            ->DeprecatedOpen(fio::OpenFlags::kNodeReference, {},
+                             fidl::StringView("count_outstanding_open_vnode"), std::move(server))
+            .status(),
+        ZX_OK);
+    clients.push_back(std::move(client));
+  }
+
+  ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), kNumActiveClients);
+  ASSERT_EQ(count_outstanding_open_vnode()->open_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 0u);
+
+  clients.pop_back();
+  ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), kNumActiveClients - 1);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 0u);
+
+  clients.clear();
+
+  ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->open_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 0u);
+  ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 1u);
+}
+
+TEST_F(ConnectionClosingTest, MixedConnectionsOnZeroOpenCount) {
+  auto [root_client, root_server] = fidl::Endpoints<fio::Directory>::Create();
+  ASSERT_EQ(ConnectClient(std::move(root_server)), ZX_OK);
+
+  // Open a regular connection and a node-reference connection; close regular first.
+  {
+    auto [regular_client, regular_server] = fidl::Endpoints<fio::Node>::Create();
+    auto [node_client, node_server] = fidl::Endpoints<fio::Node>::Create();
+    ASSERT_EQ(fidl::WireCall(root_client)
+                  ->Open(fidl::StringView("count_outstanding_open_vnode"), fio::wire::kPermReadable,
+                         {}, regular_server.TakeChannel())
+                  .status(),
+              ZX_OK);
+    ASSERT_EQ(fidl::WireCall(root_client)
+                  ->Open(fidl::StringView("count_outstanding_open_vnode"),
+                         fio::wire::Flags::kProtocolNode, {}, node_server.TakeChannel())
+                  .status(),
+              ZX_OK);
+    ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+    ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 2u);
+
+    regular_client.reset();
+    ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+    ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 1u);
+    ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 1u);
+    ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 0u);
+
+    node_client.reset();
+    ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+    ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
+    ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 1u);
+    ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 1u);
+  }
+
+  // Open both again; close node-reference first.
+  {
+    auto [regular_client, regular_server] = fidl::Endpoints<fio::Node>::Create();
+    auto [node_client, node_server] = fidl::Endpoints<fio::Node>::Create();
+    ASSERT_EQ(fidl::WireCall(root_client)
+                  ->Open(fidl::StringView("count_outstanding_open_vnode"), fio::wire::kPermReadable,
+                         {}, regular_server.TakeChannel())
+                  .status(),
+              ZX_OK);
+    ASSERT_EQ(fidl::WireCall(root_client)
+                  ->Open(fidl::StringView("count_outstanding_open_vnode"),
+                         fio::wire::Flags::kProtocolNode, {}, node_server.TakeChannel())
+                  .status(),
+              ZX_OK);
+    ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+    ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 2u);
+
+    node_client.reset();
+    ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+    ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 1u);
+    ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 1u);
+    ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 1u);
+
+    regular_client.reset();
+    ASSERT_EQ(loop().RunUntilIdle(), ZX_OK);
+    ASSERT_EQ(count_outstanding_open_vnode()->GetOpenCount(), 0u);
+    ASSERT_EQ(count_outstanding_open_vnode()->close_node_calls(), 2u);
+    ASSERT_EQ(count_outstanding_open_vnode()->zero_open_count_calls(), 2u);
+  }
 }
 
 TEST_F(ConnectionTest, ClosingNodeLeadsToClosingServerEndChannel) {

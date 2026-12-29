@@ -21,8 +21,8 @@ from honeydew.affordances.affordance import (
     AsyncLazyReady,
     ensure_ready,
 )
-from honeydew.affordances.connectivity.wlan.utils.errors import (
-    HoneydewWlanError,
+from honeydew.affordances.connectivity.wlan.errors import (
+    WlanError,
 )
 from honeydew.affordances.connectivity.wlan.utils.types import (
     BssDescriptionParser,
@@ -103,7 +103,7 @@ class ClientIface:
             )
             result = on_connect_result_req.result
         except TimeoutError as e:
-            raise HoneydewWlanError(
+            raise WlanError(
                 f'Timed out waiting for the WLAN SME to connect to "{ssid}"'
             ) from e
         finally:
@@ -115,11 +115,11 @@ class ClientIface:
 
         if result.code != f_wlan_ieee80211.StatusCode.SUCCESS:
             code = f_wlan_ieee80211.StatusCode(result.code)
-            raise HoneydewWlanError(
+            raise WlanError(
                 f'Failed to connect to "{ssid}", received {code.name}({code.value})'
             )
         if result.is_credential_rejected:
-            raise HoneydewWlanError(
+            raise WlanError(
                 f'Failed to connect to "{ssid}", credentials were rejected.'
             )
 
@@ -127,19 +127,19 @@ class ClientIface:
         if client_status.connected:
             got_ssid = bytes(client_status.connected.ssid).decode("utf-8")
             if got_ssid != ssid:
-                raise HoneydewWlanError(
+                raise WlanError(
                     f'Connected to wrong network. Expected "{ssid}", got "{got_ssid}".'
                 )
             if (
                 client_status.connected.primary.number
                 != bss_desc.primary.number
             ):
-                raise HoneydewWlanError(
+                raise WlanError(
                     f"Connected to wrong channel. Expected channel {bss_desc.primary.number}, "
                     f"got {client_status.connected.primary.number}."
                 )
         else:
-            raise HoneydewWlanError(
+            raise WlanError(
                 f"Expected ClientStatusResponse.connected, got {client_status}"
             )
 
@@ -164,7 +164,7 @@ class ClientIface:
                 )
             target_bss_desc = target_bss_desc_list[0]
         except KeyError as e:
-            raise HoneydewWlanError(
+            raise WlanError(
                 f"Failed to find a BSS with SSID {ssid}: {scan_results}"
             ) from e
 
@@ -514,11 +514,9 @@ class WlanCore(Affordance, AsyncLazyReady):
         """Asserts there is only one PHY device and returns its Phy object."""
         phy_list = (await self._device_monitor_proxy.list_phys()).phy_list
         if len(phy_list) == 0:
-            raise HoneydewWlanError(
-                "DeviceMonitor.ListPhys() reported no PHYs."
-            )
+            raise WlanError("DeviceMonitor.ListPhys() reported no PHYs.")
         if len(phy_list) > 1:
-            raise HoneydewWlanError(
+            raise WlanError(
                 f"Expected a single PHY, but found {len(phy_list)}: {list(phy_list)}"
             )
         return Phy(

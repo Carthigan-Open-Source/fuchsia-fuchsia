@@ -6,7 +6,6 @@ Security Critical: yes
 License: Apache-2.0, BSD-2-Clause, ISC
 License File: NOTICE
 Generated Notice File: NOTICE.fuchsia
-Non-License File: MODULE_LICENSE_APACHE2
 
 Description:
   Android common C utilities library (libcutils).

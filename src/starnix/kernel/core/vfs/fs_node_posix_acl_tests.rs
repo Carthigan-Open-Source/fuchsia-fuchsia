@@ -12,7 +12,7 @@ use crate::vfs::{
     CacheMode, CheckAccessReason, DirEntry, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
     FileSystemOptions, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeLinkBehavior, FsNodeOps,
     FsString, MemoryXattrStorage, Mount, MountInfo, Namespace, PosixAclEntry, PosixAclTag,
-    TimestampPolicy, WhatToMount, XattrStorage, fs_node_impl_not_dir, fs_node_impl_symlink,
+    TimestampPolicy, XattrStorage, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use starnix_sync::{LockGuarded, Mutex};
 use starnix_uapi::auth::{
@@ -3058,14 +3058,7 @@ async fn xattr_error_precedence_sgid_and_exec_seal() {
         let acl_fs = create_test_fs(&current_task, true);
         let non_acl_fs = create_test_fs(&current_task, false);
         let rw_mount = MountInfo::detached();
-        let ro_mount: MountInfo = {
-            let mounts_guard = current_task.kernel().mounts_lock();
-            Some(
-                Mount::new(&mounts_guard, WhatToMount::Fs(acl_fs.clone()), MountpointFlags::RDONLY)
-                    .expect("ro mount"),
-            )
-            .into()
-        };
+        let ro_mount: MountInfo = Some(Mount::new(acl_fs.clone(), MountpointFlags::RDONLY)).into();
         let access_name = PosixAclKind::Access.xattr_name();
         let default_name = PosixAclKind::Default.xattr_name();
         let valid_raw = sample_extended_acl().to_xattr();
@@ -3373,7 +3366,7 @@ async fn check_access_and_apply_suid_and_sgid_enforcement() {
             )
         };
 
-        // 1. Extended ACL enforcement, chmod mask restriction, and 0o707 explicit-deny-by-mask.
+        // 1. Extended ACL enforcement, chmod mask restriction, and IRWXG gating (0o717 vs 0o707).
         let file = make_node(
             &acl_fs,
             InMemoryNodeOps,
@@ -3396,16 +3389,29 @@ async fn check_access_and_apply_suid_and_sgid_enforcement() {
         assert_eq!(check(&file, RW), Ok(()));
         assert_eq!(check(&file, X), error!(EACCES));
 
-        // Restrict Mask to --- while granting Other rwx (mode 0o707): UID 2000 matches
-        // User(2000) masked to --- and MUST NOT fall through to Other!
+        // Restrict Mask to --x while granting Other rwx (mode 0o717, IRWXG != 0): UID 2000
+        // matches User(2000) masked to --- and MUST NOT fall through to Other.
         current_task.set_creds(Credentials::with_ids(1000, 1000));
-        file.chmod(&current_task, &mount, mode!(IFREG, 0o707)).unwrap();
-        assert_eq!(file.info().mode, mode!(IFREG, 0o707));
+        file.chmod(&current_task, &mount, mode!(IFREG, 0o717)).unwrap();
+        assert_eq!(file.info().mode, mode!(IFREG, 0o717));
 
         current_task.set_creds(Credentials::with_ids(2000, 9999));
         assert_eq!(check(&file, R), error!(EACCES));
         current_task.set_creds(Credentials::with_ids(3333, 9999));
         assert_eq!(check(&file, RWX), Ok(()));
+
+        // Clear Mask to --- while granting Other rwx (mode 0o707, IRWXG == 0): matching Linux
+        // `acl_permission_check` (`IS_POSIXACL && (mode & S_IRWXG)`), ACL evaluation is skipped so
+        // non-group UID 2000 falls back to Other (`Ok(())`), while file-group callers use empty
+        // group bits (`EACCES`).
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        file.chmod(&current_task, &mount, mode!(IFREG, 0o707)).unwrap();
+        assert_eq!(file.info().mode, mode!(IFREG, 0o707));
+
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        assert_eq!(check(&file, RWX), Ok(()));
+        current_task.set_creds(Credentials::with_ids(3333, 1000));
+        assert_eq!(check(&file, R), error!(EACCES));
 
         // 2. Linux `generic_permission()` capability semantics: when ACL/mode DAC fails,
         // CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE are evaluated against the FULL requested
@@ -3555,7 +3561,7 @@ async fn check_access_and_apply_suid_and_sgid_enforcement() {
         assert_eq!(check(&cold_node, RW), Ok(()));
         assert_eq!(cold_state.get_access_calls.load(Ordering::SeqCst), 1);
 
-        // Mode 0o700 skips ACL lookup completely even when cold.
+        // Mode 0o700 and 0o704 (`IRWXG == 0`) both skip cold ACL lookup completely.
         let zero_other_state = MockCachedState::new();
         let zero_other_node = make_node(
             &acl_fs,
@@ -3567,7 +3573,21 @@ async fn check_access_and_apply_suid_and_sgid_enforcement() {
         assert_eq!(check(&zero_other_node, R), error!(EACCES));
         assert_eq!(zero_other_state.get_access_calls.load(Ordering::SeqCst), 0);
 
-        // 4. apply_suid_and_sgid enforces extended ACL for execute permission.
+        let zero_group_state = MockCachedState::new();
+        *zero_group_state.access.lock() = Some(Arc::new(acl.clone()));
+        let zero_group_node = make_node(
+            &acl_fs,
+            MockCachedNodeOps::new(zero_group_state.clone()),
+            mode!(IFREG, 0o704),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::empty(),
+        );
+        current_task.set_creds(Credentials::with_ids(2000, 9999));
+        assert_eq!(check(&zero_group_node, R), Ok(()));
+        assert_eq!(check(&zero_group_node, W), error!(EACCES));
+        assert_eq!(zero_group_state.get_access_calls.load(Ordering::SeqCst), 0);
+
+        // 4. apply_suid_and_sgid enforces extended ACL when IRWXG != 0 and skips it when IRWXG == 0.
         let suid_file = make_node(
             &acl_fs,
             InMemoryNodeOps,
@@ -3605,6 +3625,35 @@ async fn check_access_and_apply_suid_and_sgid_enforcement() {
             .expect("apply_suid_and_sgid for allowed user");
         assert_eq!(creds_2001.euid, 0);
         assert_eq!(creds_2001.egid, 0);
+
+        // Clearing IRWXG (`0o4505`) skips ACL evaluation in apply_suid_and_sgid (matching Linux):
+        // non-group UID 2000 falls back to Other(RX) and escalates euid to 0, whereas GID 0 uses
+        // empty group bits (EACCES). Restoring IRWXG (`0o4515`) re-enables ACL denial for UID 2000.
+        current_task.set_creds(Credentials::with_ids(0, 0));
+        suid_file.chmod(&current_task, &mount, mode!(IFREG, 0o4505)).unwrap();
+        let mut creds_2000_4505 = Credentials::with_ids(2000, 9999);
+        current_task.set_creds(creds_2000_4505.clone());
+        suid_file
+            .apply_suid_and_sgid(&current_task, &mut creds_2000_4505)
+            .expect("0o4505 skips ACL for non-group UID");
+        assert_eq!(creds_2000_4505.euid, 0);
+        let mut creds_gid0_4505 = Credentials::with_ids(3333, 0);
+        current_task.set_creds(creds_gid0_4505.clone());
+        assert_eq!(
+            suid_file.apply_suid_and_sgid(&current_task, &mut creds_gid0_4505),
+            error!(EACCES)
+        );
+        assert_eq!(creds_gid0_4505.euid, 3333);
+
+        current_task.set_creds(Credentials::with_ids(0, 0));
+        suid_file.chmod(&current_task, &mount, mode!(IFREG, 0o4515)).unwrap();
+        let mut creds_2000_4515 = Credentials::with_ids(2000, 9999);
+        current_task.set_creds(creds_2000_4515.clone());
+        assert_eq!(
+            suid_file.apply_suid_and_sgid(&current_task, &mut creds_2000_4515),
+            error!(EACCES)
+        );
+        assert_eq!(creds_2000_4515.euid, 2000);
     })
     .await;
 }
@@ -4396,9 +4445,7 @@ fn auth_basis_intersect_and_allows() {
 #[::fuchsia::test]
 async fn xattr_selinux_denials_precede_support_and_non_dir_default() {
     spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-        let policy_bytes =
-            include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                .to_vec();
+        let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
         security_server.set_enforcing(false);
         security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
@@ -5465,9 +5512,7 @@ async fn create_node_unlinks_child_on_posix_acl_init_failure() {
 #[::fuchsia::test]
 async fn create_node_unlinks_child_on_security_init_failure() {
     spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
-        let policy_bytes =
-            include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
-                .to_vec();
+        let policy_bytes = selinux_test_policies::HOOKS_TESTS_POLICY.to_vec();
         security_server.set_enforcing(false);
         security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 

@@ -17,6 +17,7 @@
 #include <lib/zx/vmo.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
@@ -48,18 +49,6 @@
 
 namespace memfs {
 namespace {
-
-zx_status_t GetMaxFileSize(uint64_t* size) {
-  zx::vmo vmo;
-
-  // Use the size of an unbounded VMO as the maximum vmo size.
-  zx_status_t status = zx::vmo::create(0, ZX_VMO_UNBOUNDED, &vmo);
-  if (status != ZX_OK) {
-    return status;
-  }
-
-  return vmo.get_size(size);
-}
 
 zx_status_t ShutdownMemfs(memfs::Memfs& memfs) {
   std::promise<zx_status_t> promise;
@@ -477,14 +466,15 @@ TEST(MemfsTest, WriteMaxFileSize) {
   ASSERT_TRUE(stream.is_ok()) << stream.status_string();
   ASSERT_TRUE(stream->is_valid());
 
+  const uint64_t max_file_size = GetMaxFileSize();
+  ASSERT_LE(max_file_size, static_cast<uint64_t>(std::numeric_limits<off_t>::max()));
+  ASSERT_EQ(max_file_size % GetPageSize(), 0u);
+
   std::string data = "1";
   zx_iovec_t iov = {
       .buffer = data.data(),
       .capacity = data.size(),
   };
-
-  uint64_t max_file_size = 0;
-  ASSERT_OK(GetMaxFileSize(&max_file_size));
 
   size_t actual = 0;
   ASSERT_OK(stream->writev_at(0, max_file_size - 1, &iov, 1, &actual));
@@ -493,6 +483,27 @@ TEST(MemfsTest, WriteMaxFileSize) {
   zx::result attributes = file->GetAttributes();
   ASSERT_TRUE(attributes.is_ok()) << attributes.status_string();
   ASSERT_EQ(attributes->content_size, max_file_size);
+
+  char read_byte = '\0';
+  zx_iovec_t read_iov = {
+      .buffer = &read_byte,
+      .capacity = 1,
+  };
+  ASSERT_OK(stream->readv_at(0, max_file_size - 1, &read_iov, 1, &actual));
+  ASSERT_EQ(actual, 1u);
+  ASSERT_EQ(read_byte, '1');
+
+  // Writing across the max file size boundary performs a partial write up to max_file_size.
+  std::string two_bytes = "ab";
+  zx_iovec_t two_byte_iov = {
+      .buffer = two_bytes.data(),
+      .capacity = two_bytes.size(),
+  };
+  ASSERT_OK(stream->writev_at(0, max_file_size - 1, &two_byte_iov, 1, &actual));
+  ASSERT_EQ(actual, 1u);
+  ASSERT_OK(stream->readv_at(0, max_file_size - 1, &read_iov, 1, &actual));
+  ASSERT_EQ(actual, 1u);
+  ASSERT_EQ(read_byte, 'a');
 
   // Try to write beyond the max file size.
   ASSERT_STATUS(stream->writev_at(0, max_file_size, &iov, 1, &actual), ZX_ERR_OUT_OF_RANGE);
@@ -505,8 +516,8 @@ TEST(MemfsTest, TruncateToMaxFileSize) {
   ASSERT_TRUE(result.is_ok()) << result.status_string();
   auto& [vfs, root] = result.value();
 
-  uint64_t max_file_size = 0;
-  ASSERT_OK(GetMaxFileSize(&max_file_size));
+  const uint64_t max_file_size = GetMaxFileSize();
+  ASSERT_LE(max_file_size, static_cast<uint64_t>(std::numeric_limits<off_t>::max()));
 
   zx::result file = root->Create("file", fs::CreationType::kFile);
   ASSERT_OK(file.status_value());
@@ -514,9 +525,66 @@ TEST(MemfsTest, TruncateToMaxFileSize) {
   zx::result attributes = file->GetAttributes();
   ASSERT_TRUE(attributes.is_ok()) << attributes.status_string();
   ASSERT_EQ(attributes->content_size, max_file_size);
+  ASSERT_EQ(attributes->storage_size, max_file_size);
 
   // Try to truncate beyond the max file size.
   ASSERT_STATUS(file->Truncate(max_file_size + 1), ZX_ERR_OUT_OF_RANGE);
+  attributes = file->GetAttributes();
+  ASSERT_TRUE(attributes.is_ok()) << attributes.status_string();
+  ASSERT_EQ(attributes->content_size, max_file_size);
+}
+
+TEST(MemfsTest, BackingStoreCreationDoesNotModifyMtime) {
+  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+
+  zx::result result = memfs::Memfs::Create(loop.dispatcher(), "<tmp>");
+  ASSERT_TRUE(result.is_ok()) << result.status_string();
+  auto& [vfs, root] = result.value();
+
+  zx::result file = root->Create("file", fs::CreationType::kFile);
+  ASSERT_TRUE(file.is_ok()) << file.status_string();
+
+  constexpr uint64_t kExplicitMtime = 12345;
+  ASSERT_OK(file->UpdateAttributes(fs::VnodeAttributesUpdate{.modification_time = kExplicitMtime}));
+
+  // Requesting a read-only VMO lazily initializes the fixed-size backing store without modifying
+  // the file's mtime or content size.
+  zx::vmo vmo;
+  ASSERT_OK(file->GetVmo(fuchsia_io::wire::VmoFlags::kRead, &vmo));
+  uint64_t vmo_size = 0;
+  ASSERT_OK(vmo.get_size(&vmo_size));
+  ASSERT_EQ(vmo_size, GetMaxFileSize());
+  uint64_t stream_size = 0;
+  ASSERT_OK(vmo.get_stream_size(&stream_size));
+  ASSERT_EQ(stream_size, 0u);
+
+  zx::result attributes = file->GetAttributes();
+  ASSERT_TRUE(attributes.is_ok()) << attributes.status_string();
+  ASSERT_EQ(attributes->content_size, 0u);
+  ASSERT_EQ(attributes->modification_time, kExplicitMtime);
+
+  // Writing to the file should update mtime and subsequent backing-store lookups must preserve the
+  // existing stream size.
+  zx::result<zx::stream> stream = file->CreateStream(ZX_STREAM_MODE_READ | ZX_STREAM_MODE_WRITE);
+  ASSERT_TRUE(stream.is_ok()) << stream.status_string();
+  char byte = 'a';
+  zx_iovec_t iov = {
+      .buffer = &byte,
+      .capacity = 1,
+  };
+  size_t actual = 0;
+  ASSERT_OK(stream->writev_at(0, 0, &iov, 1, &actual));
+  ASSERT_EQ(actual, 1u);
+
+  zx::vmo vmo2;
+  ASSERT_OK(file->GetVmo(fuchsia_io::wire::VmoFlags::kRead, &vmo2));
+  ASSERT_OK(vmo2.get_stream_size(&stream_size));
+  ASSERT_EQ(stream_size, 1u);
+
+  attributes = file->GetAttributes();
+  ASSERT_TRUE(attributes.is_ok()) << attributes.status_string();
+  ASSERT_EQ(attributes->content_size, 1u);
+  ASSERT_NE(attributes->modification_time, kExplicitMtime);
 }
 
 TEST(MemfsTest, GetFilesystemInfo) {

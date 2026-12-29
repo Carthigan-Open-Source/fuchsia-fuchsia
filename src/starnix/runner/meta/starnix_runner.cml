@@ -39,6 +39,7 @@
                 "fuchsia.component.runner.ComponentRunner",
                 "fuchsia.input.injection.InputDeviceRegistry", // test-only
                 "fuchsia.starnix.runner.Manager",
+                "fuchsia.time.TimezoneOffsetWatcher",
             ],
         },
     ],
@@ -300,6 +301,7 @@
             protocol: [
                 "fuchsia.input.injection.InputDeviceRegistry", // test-only
                 "fuchsia.starnix.runner.Manager",
+                "fuchsia.time.TimezoneOffsetWatcher",
             ],
             from: "self",
         },

@@ -57,7 +57,7 @@ Path | Description
 -----|------------
 [/tools/fidl/gidl] | Source code and build templates for the GIDL tool itself.
 [/src/tests/fidl/conformance_suite] | Test definitions (`.fidl` and `.gidl` files) for conformance tests.
-[/sdk/ctf/tests/pkg/fidl/cpp/test/{test,handle}_util.h](/sdk/ctf/tests/pkg/fidl/cpp/test) | Runtime support for HLCPP conformance tests.
+[/sdk/lib/fidl/hlcpp/tests/{test,handle}_util.h](/sdk/lib/fidl/hlcpp/tests) | Runtime support for HLCPP conformance tests.
 [/sdk/lib/fidl/cpp/wire/tests/conformance/conformance_utils.h] | Runtime support for C++ wire types conformance tests.
 [/src/lib/fidl/rust/gidl_util] | Runtime support for Rust conformance tests.
 [/src/tests/benchmarks/fidl/benchmark_suite] | Benchmark definitions (`.fidl` and `.gidl` files).
@@ -452,7 +452,7 @@ useful for debugging issues that prevent boot of the device.
 | c runtime test, coding tables      | `fx test fidl_c_tests`    | //sdk/lib/fidl_base                                                |
 | walker, misc             | `fx test fidl-walker-tests`         |  //sdk/lib/fidl_base
 | walker tests w/ handle closing checks | `fx test fidl-handle-closing-tests` | //sdk/lib/fidl_base
-| hlcpp bindings tests including conformance tests     | `fx test fidl_hlcpp_unit_test_package fidl_hlcpp_conformance_test_package`         | //sdk/lib/fidl                                                             |
+| hlcpp bindings tests including conformance tests     | `fx test fidl_hlcpp_unit_tests fidl_hlcpp_conformance_tests`         | //sdk/lib/fidl/hlcpp                                                             |
 | New C++ wire tests       | `fx test //sdk/lib/fidl/cpp/wire/tests` | //sdk/lib/fidl/cpp/wire
 | New C++ tests            | `fx test //sdk/lib/fidl/cpp`        | //sdk/lib/fidl/cpp
 | rust bindings tests      | `fx test //src/lib/fidl/rust`           | //src/lib/fidl/rust |
@@ -462,8 +462,8 @@ useful for debugging issues that prevent boot of the device.
 | Name                     | Test Command                                    | Coverage
 |--------------------------|-------------------------------------------------|---------------------------
 | walker, misc             | `fx test --host fidl-walker-host-tests`         | //sdk/lib/fidl_base
-| hlcpp unittests          | `fx test --host fidl_hlcpp_unit_tests`          | //sdk/lib/fidl
-| hlcpp conformance tests  | `fx test --host fidl_hlcpp_conformance_tests`   | //sdk/lib/fidl
+| hlcpp unittests          | `fx test --host fidl_hlcpp_unit_tests_host_test`          | //sdk/lib/fidl/hlcpp
+| hlcpp conformance tests  | `fx test --host fidl_hlcpp_conformance_tests_host_test`   | //sdk/lib/fidl/hlcpp
 | C++ wire types conformance tests  | `fx test --host fidl_cpp_wire_conformance_tests_bin` | //sdk/lib/fidl/cpp/wire
 | C++ natural types conformance tests  | `fx test --host fidl_cpp_conformance_tests`   | //sdk/lib/fidl/cpp
 | rust conformance tests   | `fx test --host fidl_rust_conformance_tests`    | //src/lib/fidl/rust

@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -82,6 +81,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "0.1.36",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor/once_cell-1.21.4:once_cell",
     ],

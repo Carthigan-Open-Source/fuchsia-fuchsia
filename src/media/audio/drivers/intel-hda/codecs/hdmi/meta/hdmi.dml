@@ -18,6 +18,9 @@
             },
         },
     },
+    capabilities: [
+        { devfs_class: "audio-output" },
+    ],
     use: [
         { service: "fuchsia.hardware.intel.hda.CodecService" },
     ],

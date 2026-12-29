@@ -485,6 +485,7 @@ pub struct GceTunnelConfig {
     pub private_key: Option<PathBuf>,
     pub reverse_ports: Vec<u16>,
     pub serial_number: Option<String>,
+    pub enable_nested_virtualization: Option<bool>,
     pub ssh_binary: PathBuf,
     pub tunnel_mode: SshTunnelMode,
     pub iap_gcloud_binary: PathBuf,
@@ -514,6 +515,7 @@ impl GceTunnelConfig {
             private_key: None,
             reverse_ports,
             serial_number: None,
+            enable_nested_virtualization: None,
             ssh_binary: PathBuf::from("ssh"),
             tunnel_mode,
             iap_gcloud_binary,
@@ -535,6 +537,13 @@ impl GceTunnelConfig {
     /// Sets the instance serial number (`GC-...`) to record in the discovery target handle.
     pub fn with_serial_number(mut self, serial_number: impl Into<String>) -> Self {
         self.serial_number = Some(serial_number.into());
+        self
+    }
+
+    /// Records whether nested virtualization is enabled on the GCE instance in local discovery
+    /// metadata.
+    pub fn with_enable_nested_virtualization(mut self, enable_nested_virtualization: bool) -> Self {
+        self.enable_nested_virtualization = Some(enable_nested_virtualization);
         self
     }
 
@@ -589,7 +598,7 @@ impl GceTunnel {
             gce_watcher::Instance::new(&config.project, &config.zone, &config.instance_name)?;
 
         match instance.read(ctx) {
-            Ok(Some(data)) => {
+            Ok(Some(mut data)) => {
                 let config_satisfied =
                     config.reverse_ports.iter().all(|p| data.reverse_ports.contains(p))
                         && (config.serial_number.is_none()
@@ -599,6 +608,14 @@ impl GceTunnel {
                     && is_tunnel_port_ready(data.pid, data.ssh_port)
                     && is_discovered_by_watcher(ctx, &instance.name)
                 {
+                    if let Some(enabled) = config.enable_nested_virtualization {
+                        if data.enable_nested_virtualization != Some(enabled) {
+                            data.enable_nested_virtualization = Some(enabled);
+                            instance.write(ctx, &data).io_context(|| {
+                                format!("Failed to update GCE instance state for {}", instance.name)
+                            })?;
+                        }
+                    }
                     log::info!(
                         "Reusing active GCE SSH tunnel for {} (pid {}, port {})",
                         instance.name,
@@ -747,6 +764,7 @@ impl GceTunnel {
                 ssh_port: port,
                 reverse_ports: config.reverse_ports.clone(),
                 serial_number: config.serial_number.clone(),
+                enable_nested_virtualization: config.enable_nested_virtualization,
             };
 
             let mut tunnel_guard = ActiveTunnelGuard::new(ctx, &instance, child, &data)?;
@@ -1266,6 +1284,7 @@ while True:
             ssh_port: port,
             reverse_ports: vec![8083],
             serial_number: Some("GC-REUSE123".to_string()),
+            enable_nested_virtualization: None,
         };
         instance.write(&env.context, &data).expect("write instance data");
 
@@ -1872,6 +1891,221 @@ if port is not None:
         assert!(started.is_running());
 
         GceTunnel::stop_tunnel(&env.context, "my-project", "us-central1-a", "stale-log-vm")
+            .expect("stop tunnel");
+    }
+
+    struct StopTunnelGuard<'a> {
+        ctx: &'a EnvironmentContext,
+        project: &'a str,
+        zone: &'a str,
+        instance_name: &'a str,
+    }
+
+    impl Drop for StopTunnelGuard<'_> {
+        fn drop(&mut self) {
+            let _ = GceTunnel::stop_tunnel(self.ctx, self.project, self.zone, self.instance_name);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_start_tunnel_records_nested_virtualization_metadata() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let log_dir = temp.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let auth_keys_path = temp.path().join("authorized_keys");
+        let priv_key_path = temp.path().join("private_key");
+
+        let mock_ssh_path = temp.path().join("mock_ssh_nested.py");
+        let script = r#"#!/usr/bin/python3
+import socket
+import sys
+import time
+
+port = None
+args = sys.argv[1:]
+for i, arg in enumerate(args):
+    if arg == "-L" and i + 1 < len(args):
+        port = int(args[i + 1].split(":")[0])
+        break
+
+if port is not None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(5)
+    while True:
+        time.sleep(1)
+"#;
+        write_mock_executable(&mock_ssh_path, script);
+
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
+            .runtime_config("log.dir", log_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PUB_KEY, auth_keys_path.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PRIVATE_KEY, priv_key_path.to_str().unwrap())
+            .build()
+            .expect("test env");
+
+        let _stop_guard = StopTunnelGuard {
+            ctx: &env.context,
+            project: "my-project",
+            zone: "us-central1-a",
+            instance_name: "nested-vm",
+        };
+
+        let default_cfg =
+            GceTunnelConfig::new(&env.context, "my-project", "us-central1-a", "nested-vm")
+                .expect("default tunnel config");
+        assert_eq!(default_cfg.enable_nested_virtualization, None);
+
+        let nested_cfg = default_cfg
+            .clone()
+            .with_serial_number("GC-NESTED")
+            .with_enable_nested_virtualization(true)
+            .with_ssh_binary(&mock_ssh_path);
+        assert_eq!(nested_cfg.enable_nested_virtualization, Some(true));
+
+        let started = GceTunnel::start_tunnel_with_config(&env.context, nested_cfg.clone())
+            .await
+            .expect("start nested tunnel");
+        assert_eq!(started.enable_nested_virtualization, Some(true));
+
+        let inst = gce_watcher::Instance::new("my-project", "us-central1-a", "nested-vm").unwrap();
+        let on_disk = inst.read(&env.context).unwrap().expect("state file on disk");
+        assert_eq!(on_disk.enable_nested_virtualization, Some(true));
+
+        // Matching config and unspecified config both reuse the running tunnel.
+        let reused_matching = GceTunnel::start_tunnel_with_config(&env.context, nested_cfg)
+            .await
+            .expect("reuse matching nested tunnel");
+        assert_eq!(reused_matching.pid, started.pid);
+        assert_eq!(reused_matching.ssh_port, started.ssh_port);
+
+        let reused_unspecified =
+            GceTunnel::start_tunnel(&env.context, "my-project", "us-central1-a", "nested-vm")
+                .await
+                .expect("reuse tunnel when nested virt is unspecified");
+        assert_eq!(reused_unspecified.pid, started.pid);
+        assert_eq!(reused_unspecified.enable_nested_virtualization, Some(true));
+
+        // Updating nested virt metadata updates the state file in place without tearing down the
+        // healthy tunnel or rotating its port.
+        let non_nested_cfg = default_cfg
+            .with_serial_number("GC-NESTED")
+            .with_enable_nested_virtualization(false)
+            .with_ssh_binary(&mock_ssh_path);
+        let updated = GceTunnel::start_tunnel_with_config(&env.context, non_nested_cfg)
+            .await
+            .expect("reuse tunnel and update metadata in place");
+        assert_eq!(updated.pid, started.pid);
+        assert_eq!(updated.ssh_port, started.ssh_port);
+        assert_eq!(updated.enable_nested_virtualization, Some(false));
+
+        let updated_on_disk = inst.read(&env.context).unwrap().expect("updated state file");
+        assert_eq!(updated_on_disk.enable_nested_virtualization, Some(false));
+
+        GceTunnel::stop_tunnel(&env.context, "my-project", "us-central1-a", "nested-vm")
+            .expect("stop tunnel");
+    }
+
+    #[fuchsia::test]
+    async fn test_start_tunnel_reuses_legacy_none_as_disabled() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let log_dir = temp.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log dir");
+        let auth_keys_path = temp.path().join("authorized_keys");
+        let priv_key_path = temp.path().join("private_key");
+
+        let mock_ssh_path = temp.path().join("mock_ssh_legacy_none.py");
+        let script = r#"#!/usr/bin/python3
+import socket
+import sys
+import time
+
+port = None
+args = sys.argv[1:]
+for i, arg in enumerate(args):
+    if arg == "-L" and i + 1 < len(args):
+        port = int(args[i + 1].split(":")[0])
+        break
+
+if port is not None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(5)
+    while True:
+        time.sleep(1)
+"#;
+        write_mock_executable(&mock_ssh_path, script);
+
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::GCE_INSTANCE_ROOT_DIR, temp.path().to_str().unwrap())
+            .runtime_config("log.dir", log_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PUB_KEY, auth_keys_path.to_str().unwrap())
+            .runtime_config(ffx_config::keys::SSH_PRIVATE_KEY, priv_key_path.to_str().unwrap())
+            .build()
+            .expect("test env");
+
+        let _stop_guard = StopTunnelGuard {
+            ctx: &env.context,
+            project: "my-project",
+            zone: "us-central1-a",
+            instance_name: "legacy-vm",
+        };
+
+        // Legacy tunnel state with `enable_nested_virtualization: None`.
+        let legacy_cfg =
+            GceTunnelConfig::new(&env.context, "my-project", "us-central1-a", "legacy-vm")
+                .expect("legacy tunnel config")
+                .with_ssh_binary(&mock_ssh_path);
+        assert_eq!(legacy_cfg.enable_nested_virtualization, None);
+        let started = GceTunnel::start_tunnel_with_config(&env.context, legacy_cfg.clone())
+            .await
+            .expect("start legacy tunnel");
+        assert_eq!(started.enable_nested_virtualization, None);
+
+        let inst = gce_watcher::Instance::new("my-project", "us-central1-a", "legacy-vm").unwrap();
+
+        // Requesting `Some(false)` reuses the live tunnel and records `Some(false)` in place.
+        let disabled_cfg = legacy_cfg.clone().with_enable_nested_virtualization(false);
+        let reused_disabled = GceTunnel::start_tunnel_with_config(&env.context, disabled_cfg)
+            .await
+            .expect("reuse legacy tunnel when nested virt is disabled");
+        assert_eq!(reused_disabled.pid, started.pid);
+        assert_eq!(reused_disabled.ssh_port, started.ssh_port);
+        assert_eq!(reused_disabled.enable_nested_virtualization, Some(false));
+        assert_eq!(
+            inst.read(&env.context).unwrap().expect("state file").enable_nested_virtualization,
+            Some(false)
+        );
+
+        // Requesting `Some(true)` preserves the live tunnel and updates metadata in place.
+        let enabled_cfg = legacy_cfg.clone().with_enable_nested_virtualization(true);
+        let reused_enabled = GceTunnel::start_tunnel_with_config(&env.context, enabled_cfg)
+            .await
+            .expect("reuse legacy tunnel and update nested virt metadata in place");
+        assert_eq!(reused_enabled.pid, started.pid);
+        assert_eq!(reused_enabled.ssh_port, started.ssh_port);
+        assert_eq!(reused_enabled.enable_nested_virtualization, Some(true));
+        assert_eq!(
+            inst.read(&env.context).unwrap().expect("state file").enable_nested_virtualization,
+            Some(true)
+        );
+
+        // Reusing with `None` keeps existing `Some(true)` metadata intact.
+        let reused_unspecified = GceTunnel::start_tunnel_with_config(&env.context, legacy_cfg)
+            .await
+            .expect("reuse tunnel when nested virt is unspecified");
+        assert_eq!(reused_unspecified.pid, started.pid);
+        assert_eq!(reused_unspecified.ssh_port, started.ssh_port);
+        assert_eq!(reused_unspecified.enable_nested_virtualization, Some(true));
+        assert_eq!(
+            inst.read(&env.context).unwrap().expect("state file").enable_nested_virtualization,
+            Some(true)
+        );
+
+        GceTunnel::stop_tunnel(&env.context, "my-project", "us-central1-a", "legacy-vm")
             .expect("stop tunnel");
     }
 }

@@ -4,9 +4,11 @@
 
 load(
     "@bazel_skylib//rules:common_settings.bzl",
+    "bool_flag",
     "int_flag",
     "string_flag",
 )
+load("@fuchsia_build_info//:args.bzl", "idk_cross_compile_host_tools")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -76,3 +78,18 @@ string_flag(
 #   //build/config/compilation_modes.gni:valid_optimize_values,
 #   //build/config/lto/BUILD.bazel:valid_optimize_values,
 # )
+
+# Whether IDK host tool molecules cross-compile host tools for all supported
+# host CPU architectures rather than only the current host CPU.
+#
+# Defaults to the `sdk_cross_compile_host_tools` GN build arg (via
+# `@fuchsia_build_info//:args.bzl`). Exposed as a `bool_flag` so analysis tests
+# can override both values without modifying `args.gn`.
+bool_flag(
+    name = "idk_cross_compile_host_tools",
+    build_setting_default = idk_cross_compile_host_tools,
+    visibility = [
+        "//build/bazel/bazel_idk/tests:__pkg__",
+        "//build/bazel/rules/idk/private:__pkg__",
+    ],
+)

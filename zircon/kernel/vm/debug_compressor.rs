@@ -15,6 +15,7 @@ use crate::vm::vm_cow_pages::{self, VmCowPages};
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
+use kalloc::prelude::*;
 use ksync::guarded;
 use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
 use rand::rngs::SmallRng;
@@ -67,7 +68,7 @@ pub struct DebugCompressor {
     #[guarded_by(lock)]
     state: State,
 
-    // Private rng state to avoid further synchronization overhead with the global rand().
+    // Private rng state, so drawing from it needs no synchronization beyond `lock`.
     #[guarded_by(lock)]
     rng: SmallRng,
 
@@ -151,7 +152,7 @@ impl DebugCompressor {
                 return;
             }
             // Allow 10% of pages to get added.
-            if !fields.rng.random_ratio(1, 10) {
+            if fields.rng.random_range(0u32..10) != 0 {
                 return;
             }
             // If currently empty then the compression thread will need a kick.

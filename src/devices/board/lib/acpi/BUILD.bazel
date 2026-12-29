@@ -39,7 +39,6 @@ fx_cc_library(
     implementation_deps = [
         "//sdk/lib/zircon-assert",
         "//src/devices/lib/acpi:util",
-        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
     ],
     # device-for-host.h errors out on Fuchsia (`#ifdef __Fuchsia__`).
@@ -53,6 +52,7 @@ fx_cc_library(
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
         "//third_party/acpica",
         "//zircon/system/public",
         "//zircon/system/ulib/zx",
@@ -112,7 +112,6 @@ fx_cc_library(
         "//src/devices/lib/acpi:util",
         "//src/devices/pci/lib/cpp:headers",
         "//src/devices/pci/lib/pci",
-        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zircon-internal",
     ],
@@ -134,8 +133,9 @@ fx_cc_library(
         "//src/lib/ddk",
         "//src/lib/ddk:ddk-deprecated-binding-headers",
         "//src/lib/ddktl",
-        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//src/zircon/lib/zircon",
         "//third_party/acpica",
+        "//zircon/system/public",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/region-alloc",
         "//zircon/system/ulib/region-alloc:headers",

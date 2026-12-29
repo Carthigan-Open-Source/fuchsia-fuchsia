@@ -1,0 +1,111 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Fuchsia build rules for the experimental Emboss Rust backend. The upstream
+# BUILD files under src/ need repositories (such as @pip) that do not exist in
+# this workspace, so they are masked with --deleted_packages and
+# toplevel.REPO.bazel, and this package exposes the targets Fuchsia uses.
+
+load("@rules_license//rules:license.bzl", "license")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = [":license"])
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:Apache-2.0"],
+    license_text = "src/LICENSE",
+    package_name = "emboss",
+)
+
+py_library(
+    name = "emboss_compiler",
+    srcs = [
+        "src/compiler/__init__.py",
+        "src/compiler/back_end/__init__.py",
+        "src/compiler/back_end/cpp/__init__.py",
+        "src/compiler/back_end/cpp/attributes.py",
+        "src/compiler/back_end/cpp/emboss_codegen_cpp.py",
+        "src/compiler/back_end/cpp/header_generator.py",
+        "src/compiler/back_end/experimental/__init__.py",
+        "src/compiler/back_end/experimental/rust/__init__.py",
+        "src/compiler/back_end/experimental/rust/emboss_codegen_rust.py",
+        "src/compiler/back_end/util/__init__.py",
+        "src/compiler/back_end/util/code_template.py",
+        "src/compiler/front_end/__init__.py",
+        "src/compiler/front_end/attribute_checker.py",
+        "src/compiler/front_end/attributes.py",
+        "src/compiler/front_end/constraints.py",
+        "src/compiler/front_end/dependency_checker.py",
+        "src/compiler/front_end/emboss_front_end.py",
+        "src/compiler/front_end/expression_bounds.py",
+        "src/compiler/front_end/generated/cached_parser.py",
+        "src/compiler/front_end/glue.py",
+        "src/compiler/front_end/lr1.py",
+        "src/compiler/front_end/make_parser.py",
+        "src/compiler/front_end/module_ir.py",
+        "src/compiler/front_end/parser.py",
+        "src/compiler/front_end/symbol_resolver.py",
+        "src/compiler/front_end/synthetics.py",
+        "src/compiler/front_end/tokenizer.py",
+        "src/compiler/front_end/type_check.py",
+        "src/compiler/front_end/write_inference.py",
+        "src/compiler/util/__init__.py",
+        "src/compiler/util/attribute_util.py",
+        "src/compiler/util/error.py",
+        "src/compiler/util/expression_parser.py",
+        "src/compiler/util/ir_data.py",
+        "src/compiler/util/ir_data_fields.py",
+        "src/compiler/util/ir_data_utils.py",
+        "src/compiler/util/ir_util.py",
+        "src/compiler/util/name_conversion.py",
+        "src/compiler/util/parser_types.py",
+        "src/compiler/util/parser_util.py",
+        "src/compiler/util/resources.py",
+        "src/compiler/util/simple_memoizer.py",
+        "src/compiler/util/traverse_ir.py",
+    ],
+    data = [
+        "src/compiler/back_end/cpp/generated_code_templates",
+        "src/compiler/back_end/experimental/rust/generated_code_templates",
+        "src/compiler/front_end/error_examples",
+        "src/compiler/front_end/prelude.emb",
+        "src/compiler/front_end/reserved_words",
+    ],
+    imports = ["src"],
+    tags = ["no-pyrefly"],
+    visibility = ["//visibility:private"],
+)
+
+py_binary(
+    name = "embossc",
+    srcs = ["embossc_lib.py"],
+    imports = ["src"],
+    main = "embossc_lib.py",
+    tags = ["no-pyrefly"],
+    visibility = ["//visibility:private"],
+    deps = [":emboss_compiler"],
+)
+
+rustc_library(
+    name = "emboss_runtime",
+    srcs = [
+        "src/runtime/experimental/rust/src/lib.rs",
+        "src/runtime/experimental/rust/src/prelude.rs",
+        "src/runtime/experimental/rust/src/typestate.rs",
+    ],
+    crate_name = "emboss_runtime",
+    crate_root = "src/runtime/experimental/rust/src/lib.rs",
+    disable_clippy = True,
+    edition = "2024",
+    version = "0.1.0",
+    # This backend is still experimental and as such should only be used
+    # by the `sunstone` project.
+    visibility = [
+        "//build/bazel/rules/rust/tests:__pkg__",
+        "//src/connectivity/bluetooth/sunstone:__subpackages__",
+    ],
+)

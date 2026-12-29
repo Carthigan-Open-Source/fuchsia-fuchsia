@@ -19,7 +19,7 @@
                     "third_party/rust_crates/empty/portable-atomic",
                     "third_party/rust_crates/empty/portable-atomic-util",
                     "third_party/rust_crates/empty/r-efi",
-                    "third_party/rust_crates/empty/r-efi-6",
+                    "third_party/rust_crates/empty/r-efi-7",
                     "third_party/rust_crates/empty/security-framework-3",
                     "third_party/rust_crates/empty/vcpkg",
                     "third_party/rust_crates/empty/wasi-0.11.0-wasi-snapshot-preview1",

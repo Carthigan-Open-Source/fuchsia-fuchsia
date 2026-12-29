@@ -32,6 +32,37 @@ void VsyncSourceManager::CreateBinding(
   vsync_listeners_.emplace(id, std::move(vsync_listener));
 }
 
+zx_status_t VsyncSourceManager::CreateBindingForDisplay(
+    DisplayId display_id, fidl::ServerEnd<fuchsia_ui_display_singleton::VsyncSource> server_end) {
+  if (!display_manager_.GetDisplay(display_id)) {
+    return ZX_ERR_NOT_FOUND;
+  }
+  const auto id = ++listener_id_;
+  auto vsync_listener = std::make_unique<VsyncSource>(
+      dispatcher_, display_manager_, std::move(server_end),
+      [weak_ptr = weak_factory_.GetWeakPtr(), id,
+       dispatcher = dispatcher_](fidl::UnbindInfo unbind_info) {
+        FX_DCHECK(dispatcher == async_get_default_dispatcher());
+        if (!weak_ptr) {
+          return;
+        }
+        weak_ptr->RemoveVsyncSource(id);
+      },
+      display_id);
+  vsync_listeners_.emplace(id, std::move(vsync_listener));
+  return ZX_OK;
+}
+
+void VsyncSourceManager::OnDisplayRemoved(DisplayId display_id) {
+  for (auto it = vsync_listeners_.begin(); it != vsync_listeners_.end();) {
+    if (it->second->target_display_id() == display_id) {
+      it = vsync_listeners_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void VsyncSourceManager::RemoveVsyncSource(uint32_t id) {
   const bool removed = vsync_listeners_.erase(id);
   FX_DCHECK(removed) << "no listener with id=" << id;

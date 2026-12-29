@@ -141,14 +141,13 @@ both scripts use only the standard library.
   `third_party/<name>`) as `--project`, with paths relative to that project.
   Only config entries that list that project or list no project can match, so
   these projects often get just the `general` task.
+- Create `<out_dir>` with `mktemp -d "${TMPDIR:-/tmp}/fuchsia_review.XXXXXX"`.
+  Never write review files inside the checkout.
 - If `retained_files` is empty across **all** repositories in scope, skip Step 4
   (do not load a mode skill) and render `decision: "not_applicable"` with
   `skipped_files` in Step 5.
 
 ## Step 4: Load and execute the selected mode profile
-
-Use `${TMPDIR:-/tmp}/fuchsia_review_<run_id>` as `<out_dir>`, where `<run_id>`
-comes from `uuidgen`. Never write review files inside the checkout.
 
 Read **only** the `SKILL.md` for the effort level chosen in Step 1 (do **not**
 read the other mode files) and follow its task-building, Round-1 reviewer, and

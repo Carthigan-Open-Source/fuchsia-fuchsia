@@ -2,15 +2,32 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import json
 import unittest
 
-from shared.protocol import make_request
-from shared.protocol.aspace import AspaceRequest, AspaceResponse
+from pydantic import ValidationError
+from shared.protocol import (
+    Response,
+    deserialize_response,
+    make_request,
+    serialize,
+)
+from shared.protocol.aspace import (
+    AddressRegionEntry,
+    AspaceRequest,
+    AspaceResponse,
+)
 from shared.protocol.diagnose_hang import (
     DiagnoseHangRequest,
     DiagnoseHangResponse,
 )
-from shared.protocol.handles import HandlesRequest, HandlesResponse
+from shared.protocol.handles import (
+    MAX_DAP_INTEGER,
+    HandleInfo,
+    HandlesRequest,
+    HandlesResponse,
+    HandleVmoInfo,
+)
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
 from shared.tests.helpers import ProtocolTestCase
@@ -26,12 +43,15 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
         as_req = AspaceRequest(pid=48291, address="0x1000", filter="mmio")
         self.assertEqual(as_req.command, "aspace")
         self.assertEqual(AspaceRequest.response_type, AspaceResponse)
-        self.assertIsInstance(AspaceResponse(), AspaceResponse)
+        self.assertIsInstance(AspaceResponse(process_id=48291), AspaceResponse)
 
-        h_req = HandlesRequest(pid=48291, type="interrupt", detail=True)
+        h_req = HandlesRequest(pid=48291, filter="interrupt")
         self.assertEqual(h_req.command, "handles")
+        self.assertEqual(h_req.filter, "interrupt")
         self.assertEqual(HandlesRequest.response_type, HandlesResponse)
-        self.assertIsInstance(HandlesResponse(), HandlesResponse)
+        self.assertIsInstance(
+            HandlesResponse(process_id=48291), HandlesResponse
+        )
 
         mr_req = MemReadRequest(address="0x7ffee1234000", size=32, pid=48291)
         self.assertEqual(mr_req.command, "mem-read")
@@ -40,6 +60,235 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
             MemReadResponse(address="0x7ffee1234000", size=32, hex_bytes=""),
             MemReadResponse,
         )
+
+    def test_aspace_request_schema(self) -> None:
+        req = AspaceRequest(pid=1234, address="0x1000")
+        self.assertEqual(req.command, "aspace")
+        self.assertEqual(req.pid, 1234)
+        self.assertEqual(req.address, "0x1000")
+
+        for valid_addr in (
+            "0",
+            "0x0",
+            "0X0",
+            "4096",
+            "0x1000",
+            "0XABCDEF",
+            "0x8000000000000000",
+            "0xffffffffffffffff",
+            "18446744073709551615",
+        ):
+            valid_req = AspaceRequest(pid=1234, address=valid_addr)
+            self.assertEqual(valid_req.address, valid_addr)
+
+        for bad_address in (
+            "",
+            " ",
+            " 0x1000",
+            "0x1000 ",
+            "+1",
+            "-1",
+            "-0x1",
+            "0x",
+            "0X",
+            "not_an_addr",
+            "0x10000000000000000",
+            "18446744073709551616",
+            0,
+            4096,
+            True,
+        ):
+            with self.assertRaises(ValidationError):
+                AspaceRequest.model_validate(
+                    {"command": "aspace", "pid": 1234, "address": bad_address}
+                )
+
+        default_req = AspaceRequest()
+        self.assertEqual(default_req.command, "aspace")
+        self.assertIsNone(default_req.pid)
+        self.assertIsNone(default_req.address)
+
+        parsed = make_request(
+            {"command": "aspace", "pid": 1234, "address": "0x1000"}
+        )
+        self.assertIsInstance(parsed, AspaceRequest)
+        assert isinstance(parsed, AspaceRequest)
+        self.assertEqual(parsed.pid, 1234)
+        self.assertEqual(parsed.address, "0x1000")
+
+    def test_aspace_response_schema(self) -> None:
+        region = AddressRegionEntry(
+            name="blob-123",
+            base="0xffffffff80002000",
+            size=0x4000,
+            depth=2,
+            mmu_flags="r-x",
+            vmo_koid=5555,
+            vmo_offset=0x1000,
+            committed_pages=4,
+            committed_bytes=16384,
+        )
+        resp: Response[AspaceResponse] = Response(
+            success=True,
+            body=AspaceResponse(
+                process_id=1234,
+                regions=[region],
+            ),
+        )
+        serialized = serialize(resp)
+        wire = json.loads(serialized)
+        self.assertEqual(wire["body"]["process_id"], 1234)
+        self.assertEqual(len(wire["body"]["regions"]), 1)
+        region_wire = wire["body"]["regions"][0]
+        self.assertEqual(region_wire["name"], "blob-123")
+        self.assertEqual(region_wire["base"], "0xffffffff80002000")
+        self.assertEqual(region_wire["size"], 0x4000)
+        self.assertEqual(region_wire["depth"], 2)
+        self.assertEqual(region_wire["mmu_flags"], "r-x")
+        self.assertEqual(region_wire["vmo_koid"], 5555)
+        self.assertEqual(region_wire["vmo_offset"], 0x1000)
+        self.assertEqual(region_wire["committed_pages"], 4)
+        self.assertEqual(region_wire["committed_bytes"], 16384)
+        self.assertNotIn("mmuFlags", region_wire)
+        self.assertNotIn("committedBytes", region_wire)
+        self.assertNotIn("populated_bytes", region_wire)
+
+        for bad_base in ("", "1000", "0x", "0x10000000000000000", 0x1000, True):
+            with self.assertRaises(ValidationError):
+                AddressRegionEntry.model_validate(
+                    {
+                        "name": "root",
+                        "base": bad_base,
+                        "size": 0x1000,
+                        "depth": 0,
+                        "mmu_flags": "---",
+                    }
+                )
+
+        round_trip = deserialize_response(serialized, AspaceRequest())
+        self.assertEqual(round_trip, resp)
+
+        empty_line = (
+            '{"success": true, "message": null, "events": null, "body": '
+            '{"process_id": 1234, "regions": []}}'
+        )
+        empty_resp = deserialize_response(empty_line, AspaceRequest(pid=1234))
+        self.assertTrue(empty_resp.success)
+        self.assertIsInstance(empty_resp.body, AspaceResponse)
+        assert empty_resp.body is not None
+        self.assertEqual(empty_resp.body.process_id, 1234)
+        self.assertEqual(empty_resp.body.regions, [])
+
+    def test_handles_request_schema(self) -> None:
+        default_req = HandlesRequest()
+        self.assertEqual(default_req.command, "handles")
+        self.assertIsNone(default_req.pid)
+        self.assertIsNone(default_req.handle)
+        self.assertIsNone(default_req.koid)
+        self.assertIsNone(default_req.filter)
+
+        handle_req = HandlesRequest(pid=1234, handle=42)
+        self.assertEqual(handle_req.pid, 1234)
+        self.assertEqual(handle_req.handle, 42)
+        self.assertIsNone(handle_req.koid)
+
+        koid_req = HandlesRequest(pid=1234, koid=9999)
+        self.assertEqual(koid_req.pid, 1234)
+        self.assertIsNone(koid_req.handle)
+        self.assertEqual(koid_req.koid, 9999)
+
+        max_handle_req = HandlesRequest(pid=1234, handle=MAX_DAP_INTEGER)
+        self.assertEqual(max_handle_req.handle, MAX_DAP_INTEGER)
+
+        max_koid_req = HandlesRequest(pid=1234, koid=MAX_DAP_INTEGER)
+        self.assertEqual(max_koid_req.koid, MAX_DAP_INTEGER)
+
+        with self.assertRaises(ValidationError):
+            HandlesRequest(pid=1234, handle=42, koid=9999)
+
+        for bad_val in (0, -1, MAX_DAP_INTEGER + 1):
+            with self.assertRaises(ValidationError):
+                HandlesRequest(pid=1234, handle=bad_val)
+            with self.assertRaises(ValidationError):
+                HandlesRequest(pid=1234, koid=bad_val)
+
+        parsed = make_request({"command": "handles", "pid": 1234, "koid": 5678})
+        self.assertIsInstance(parsed, HandlesRequest)
+        assert isinstance(parsed, HandlesRequest)
+        self.assertEqual(parsed.pid, 1234)
+        self.assertEqual(parsed.koid, 5678)
+        self.assertIsNone(parsed.handle)
+
+        parsed_filter = make_request(
+            {"command": "handles", "pid": 1234, "filter": "vmo"}
+        )
+        self.assertIsInstance(parsed_filter, HandlesRequest)
+        assert isinstance(parsed_filter, HandlesRequest)
+        self.assertEqual(parsed_filter.filter, "vmo")
+
+    def test_handles_response_schema(self) -> None:
+        vmo = HandleVmoInfo(
+            name="test_vmo",
+            size_bytes=4096,
+            parent_koid=10,
+            num_children=0,
+            num_mappings=1,
+            share_count=1,
+            flags=["ZX_INFO_VMO_TYPE_PAGED"],
+            committed_bytes=4096,
+            cache_policy="ZX_CACHE_POLICY_CACHED",
+            metadata_bytes=64,
+            committed_change_events=0,
+        )
+        handle = HandleInfo(
+            handle_value=3,
+            type="ZX_OBJ_TYPE_VMO",
+            koid=100,
+            related_koid=0,
+            peer_owner_koid=0,
+            rights=["ZX_RIGHT_READ"],
+            vmo=vmo,
+        )
+        resp: Response[HandlesResponse] = Response(
+            success=True,
+            body=HandlesResponse(process_id=1234, handles=[handle]),
+        )
+        serialized = serialize(resp)
+        wire = json.loads(serialized)
+        body = wire["body"]
+        self.assertEqual(body["process_id"], 1234)
+        self.assertEqual(len(body["handles"]), 1)
+        handle_wire = body["handles"][0]
+        self.assertEqual(handle_wire["handle_value"], 3)
+        self.assertEqual(handle_wire["type"], "ZX_OBJ_TYPE_VMO")
+        self.assertEqual(handle_wire["vmo"]["name"], "test_vmo")
+        self.assertEqual(handle_wire["vmo"]["size_bytes"], 4096)
+        self.assertEqual(handle_wire["vmo"]["committed_bytes"], 4096)
+        self.assertNotIn("handleValue", handle_wire)
+        self.assertNotIn("committedBytes", handle_wire["vmo"])
+
+        round_trip = deserialize_response(serialized, HandlesRequest(pid=1234))
+        self.assertTrue(round_trip.success)
+        self.assertEqual(round_trip, resp)
+
+        camel_json_line = (
+            '{"success": true, "message": null, "events": null, "body": '
+            '{"process_id": 1234, "handles": [{"handleValue": 3, '
+            '"type": "ZX_OBJ_TYPE_CHANNEL", "koid": 100}]}}'
+        )
+        with self.assertRaises(ValidationError):
+            deserialize_response(camel_json_line, HandlesRequest(pid=1234))
+
+        with self.assertRaises(ValidationError):
+            HandleVmoInfo.model_validate({"sizeBytes": 4096})
+        with self.assertRaises(ValidationError):
+            HandleInfo.model_validate(
+                {"handleValue": 3, "type": "ZX_OBJ_TYPE_VMO", "koid": 100}
+            )
+        with self.assertRaises(ValidationError):
+            HandlesResponse.model_validate(
+                {"process_id": 1234, "extra_field": True}
+            )
 
     def test_diagnose_hang_schema(self) -> None:
         hang_req = make_request(

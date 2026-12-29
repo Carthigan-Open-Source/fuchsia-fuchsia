@@ -10,7 +10,7 @@ This script allows for the conversion between ids.txt and .build-id formats.
 import argparse
 import errno
 import os
-from typing import Callable
+from collections.abc import Callable
 
 
 def abs_path(path: str, rel_to: str) -> str:

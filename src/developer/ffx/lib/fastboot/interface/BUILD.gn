@@ -37,6 +37,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_host) {
   rustc_library("lib") {
     sources = [
+      "src/caching.rs",
       "src/fastboot_interface.rs",
       "src/fastboot_proxy.rs",
       "src/interface_factory.rs",

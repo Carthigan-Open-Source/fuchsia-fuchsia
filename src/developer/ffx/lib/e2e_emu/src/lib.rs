@@ -60,6 +60,75 @@ pub enum IsolatedEmulatorError {
 
     #[error("Command spawn failed: {0}")]
     CommandSpawn(#[source] std::io::Error),
+
+    #[error("Failed to read SDK overrides file {path}: {source}")]
+    SdkOverridesRead {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Configures `sdk.overrides.<tool>` on an isolated `ffx` environment from a
+/// JSON file mapping tool names to paths relative to the current directory.
+pub async fn configure_sdk_overrides(
+    ffx_isolate: &Isolate,
+    sdk_overrides_path: &str,
+) -> Result<(), IsolatedEmulatorError> {
+    let contents = std::fs::read_to_string(sdk_overrides_path).map_err(|e| {
+        IsolatedEmulatorError::SdkOverridesRead { path: sdk_overrides_path.to_string(), source: e }
+    })?;
+    let overrides: std::collections::HashMap<String, String> = serde_json::from_str(&contents)
+        .map_err(|e| IsolatedEmulatorError::SetupFailed {
+            step: format!("parse {sdk_overrides_path}"),
+            source: Box::new(IsolatedEmulatorError::JsonParse(e)),
+        })?;
+    // Unset sdk.root so ffx falls back to SdkRoot::HostTools (host-tools/)
+    // instead of requiring sdk/exported/core/meta/manifest.json.
+    let remove_output = ffx_isolate.ffx(&["config", "remove", "sdk.root"]).await.map_err(|e| {
+        IsolatedEmulatorError::SetupFailed {
+            step: "config remove sdk.root".to_string(),
+            source: Box::new(IsolatedEmulatorError::CommandSpawn(std::io::Error::other(
+                e.to_string(),
+            ))),
+        }
+    })?;
+    if !remove_output.status.success() {
+        return Err(IsolatedEmulatorError::SetupFailed {
+            step: "config remove sdk.root".to_string(),
+            source: Box::new(IsolatedEmulatorError::FfxCommandFailed {
+                args: vec!["config".to_string(), "remove".to_string(), "sdk.root".to_string()],
+                stderr: remove_output.stderr,
+            }),
+        });
+    }
+    let cwd = env::current_dir().expect("current directory");
+    for (tool, rel_path) in overrides {
+        let abs_path = cwd.join(&rel_path);
+        let output = ffx_isolate
+            .ffx(&["config", "set", &format!("sdk.overrides.{tool}"), &abs_path.to_string_lossy()])
+            .await
+            .map_err(|e| IsolatedEmulatorError::SetupFailed {
+                step: format!("sdk.overrides.{tool}"),
+                source: Box::new(IsolatedEmulatorError::CommandSpawn(std::io::Error::other(
+                    e.to_string(),
+                ))),
+            })?;
+        if !output.status.success() {
+            return Err(IsolatedEmulatorError::SetupFailed {
+                step: format!("sdk.overrides.{tool}"),
+                source: Box::new(IsolatedEmulatorError::FfxCommandFailed {
+                    args: vec![
+                        "config".to_string(),
+                        "set".to_string(),
+                        format!("sdk.overrides.{tool}"),
+                    ],
+                    stderr: output.stderr,
+                }),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// An isolated environment for testing ffx against a running emulator.
@@ -181,6 +250,9 @@ impl IsolatedEmulator {
                 source: Box::new(e),
             }
         })?;
+        if let Ok(sdk_overrides_path) = std::env::var("FFX_SDK_OVERRIDES_PATH") {
+            configure_sdk_overrides(&this.ffx_isolate, &sdk_overrides_path).await?;
+        }
         if let Some(symbol_index_path) = symbol_index_path {
             this.ffx(&["debug", "symbol-index", "add", &symbol_index_path]).await.map_err(|e| {
                 IsolatedEmulatorError::SetupFailed {

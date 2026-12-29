@@ -2,134 +2,68 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/driver-unit-test/utils.h>
-#include <lib/stdcompat/string_view.h>
-#include <lib/sync/completion.h>
+#include <lib/async-loop/default.h>
+#include <lib/fidl/cpp/wire/channel.h>
+#include <lib/zx/port.h>
+#include <lib/zx/time.h>
 
-#include <zxtest/zxtest.h>
+#include <limits>
+#include <optional>
+
+#include <gtest/gtest.h>
 
 #include "ot_radio.h"
-#include "ot_radio_bootloader.h"
 
 namespace {
 
-#ifdef INTERNAL_ACCESS
+class OtRadioChannelTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(zx::port::create(0, &dev_.port_), ZX_OK);
+    dev_.InitSpinelFramerForTest();
+    ASSERT_EQ(setup_loop_.StartThread("ot-radio-test-setup-loop"), ZX_OK);
 
-TEST(OtRadioTestCase, BootloaderGetVersionTest) {
-  std::unique_ptr<ot::OtRadioDevice> dev;
-  // Init device
-  ASSERT_OK(ot::OtRadioDevice::Create(nullptr, driver_unit_test::GetParent(), &dev));
-  // Bind port to interrupt
-  ASSERT_OK(dev->CreateAndBindPortToIntr());
-  // Create a bootloader device object:
-  ot::OtRadioDeviceBootloader dev_bl(dev.get());
-  // Put in Bootloader mode:
-  ASSERT_OK(dev_bl.PutRcpInBootloader());
-  // Get version in a string:
-  std::string bl_version;
-  ot::OtRadioBlResult result = dev_bl.GetBootloaderVersion(bl_version);
-  // Exit the bootloader mode by resetting the device:
-  ASSERT_OK(dev->Reset());
-
-  // Ensure that command succeeded
-  ASSERT_EQ(result, ot::BL_RET_SUCCESS);
-  // Ensure that version contains string 'Bootloader'
-  ASSERT_TRUE(cpp23::contains(bl_version, "Bootloader"));
-  // Teardown
-  ASSERT_OK(dev->ShutDown());
-}
-
-// Note: This test flashes the rcp with whatever firmware is bundled with the
-// build. In most cases, it is same firmware as what is already on the radio
-// chip. But if the firmware is changed in the build, new firmware is flashed
-// on the radio chip. This test should be run before SpinelFramerTest and
-// InitTest so that they use the updated firmware.
-TEST(OtRadioTestCase, BootloaderUpdateFirmwareTest) {
-  std::unique_ptr<ot::OtRadioDevice> dev;
-  // Init device
-  ASSERT_OK(ot::OtRadioDevice::Create(nullptr, driver_unit_test::GetParent(), &dev));
-  // Bind port to interrupt
-  ASSERT_OK(dev->CreateAndBindPortToIntr());
-  // Create a bootloader device object:
-  ot::OtRadioDeviceBootloader dev_bl(dev.get());
-  // Update firmware
-  ot::OtRadioBlResult result = dev_bl.UpdateRadioFirmware();
-  ASSERT_EQ(result, ot::BL_RET_SUCCESS);
-  // Teardown
-  ASSERT_OK(dev->ShutDown());
-}
-
-#endif  // INTERNAL_ACCESS
-
-TEST(OtRadioTestCase, InitTest) {
-  std::unique_ptr<ot::OtRadioDevice> dev;
-  // Init device
-  ASSERT_OK(ot::OtRadioDevice::Create(nullptr, driver_unit_test::GetParent(), &dev));
-  // Bind port to interrupt
-  ASSERT_OK(dev->CreateAndBindPortToIntr());
-  // Starts the radio thread
-  dev->StartRadioThread();
-  // Trigger a reset so the radio send us something
-  ASSERT_OK(dev->DriverUnitTestGetResetEvent());
-  // Wait for interrupt to fire and for SPI transaction to complete
-  ASSERT_OK(sync_completion_wait(&dev->spi_rx_complete_, ZX_SEC(30)));
-  // Verify that a valid byte was sent by the radio
-  fbl::AutoLock lock(&dev->spi_rx_lock_);
-  ASSERT_NE(dev->spi_rx_buffer_[0], 0);
-  // Teardown
-  ASSERT_OK(dev->ShutDown());
-}
-
-TEST(OtRadioTestCase, SpinelFramerTest) {
-  std::unique_ptr<ot::OtRadioDevice> dev;
-  // Init device
-  ASSERT_OK(ot::OtRadioDevice::Create(nullptr, driver_unit_test::GetParent(), &dev));
-  // Bind port to interrupt
-  ASSERT_OK(dev->CreateAndBindPortToIntr());
-  // Starts the thread
-  dev->StartRadioThread();
-  // Trigger a reset so the radio send us something to ensure a clean state
-  ASSERT_OK(dev->DriverUnitTestGetResetEvent());
-  // Wait for interrupt to fire and for SPI transaction to complete
-  ASSERT_OK(sync_completion_wait(&dev->spi_rx_complete_, ZX_SEC(30)));
-  // Reset the completion signal
-  sync_completion_reset(&dev->spi_rx_complete_);
-  // Send get version command
-  ASSERT_OK(dev->DriverUnitTestGetNCPVersion());
-
-  const int kMaxAttempts = 5;
-  int attempt;
-
-  // Keep polling responses until we get response for GetNCPVersion
-  for (attempt = 0; attempt < kMaxAttempts; attempt++) {
-    // Wait for interrupt to fire and for SPI transaction to complete
-    ASSERT_OK(sync_completion_wait(&dev->spi_rx_complete_, ZX_SEC(30)));
-
-    // Reset the completion signal
-    sync_completion_reset(&dev->spi_rx_complete_);
-
-    // Update inbound allowance
-    dev->SetMaxInboundAllowance();
-
-    // Break if we find matching TID, so we have received a response
-    fbl::AutoLock lock(&dev->spi_rx_lock_);
-    if ((dev->spi_rx_buffer_[0] & 0xf) == ot::kGetNcpVersionTID) {
-      break;
-    }
+    auto setup_endpoints = fidl::CreateEndpoints<fuchsia_lowpan_spinel::DeviceSetup>();
+    ASSERT_EQ(setup_endpoints.status_value(), ZX_OK);
+    setup_binding_.emplace(
+        fidl::BindServer(setup_loop_.dispatcher(), std::move(setup_endpoints->server), &dev_));
+    setup_client_.Bind(std::move(setup_endpoints->client));
   }
 
-  // Ensure that we didn't use all attempts without getting expected response:
-  ASSERT_NE(attempt, kMaxAttempts);
+  void TearDown() override {
+    device_client_ = {};
+    ASSERT_EQ(dev_.LoopForTest().RunUntilIdle(), ZX_OK);
+    if (setup_binding_.has_value()) {
+      setup_binding_->Unbind();
+    }
+    setup_loop_.Shutdown();
+    dev_.LoopForTest().Shutdown();
+  }
 
-  // Verify that a valid version response containing the string 'OPENTHREAD' is received
-  uint8_t version_openthread_ascii[] = {0x4f, 0x50, 0x45, 0x4E, 0x54, 0x48, 0x52, 0x45, 0x41, 0x44};
-  ASSERT_EQ(
-      memcmp(version_openthread_ascii, &dev->spi_rx_buffer_[3], sizeof(version_openthread_ascii)),
-      0);
+  void ConnectChannel() {
+    auto device_endpoints = fidl::CreateEndpoints<fuchsia_lowpan_spinel::Device>();
+    ASSERT_EQ(device_endpoints.status_value(), ZX_OK);
+    auto set_channel_result = setup_client_->SetChannel(std::move(device_endpoints->server));
+    ASSERT_EQ(set_channel_result.status(), ZX_OK);
+    ASSERT_TRUE(set_channel_result->is_ok());
+    device_client_.Bind(std::move(device_endpoints->client));
+  }
 
-  // Teardown
-  ASSERT_OK(dev->ShutDown());
-}
+  void DisconnectChannel() {
+    device_client_ = {};
+    ASSERT_EQ(dev_.LoopForTest().RunUntilIdle(), ZX_OK);
+  }
+
+  ot::OtRadioDevice& dev() { return dev_; }
+  fidl::WireSyncClient<fuchsia_lowpan_spinel::Device>& device_client() { return device_client_; }
+
+ private:
+  ot::OtRadioDevice dev_{nullptr};
+  async::Loop setup_loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
+  std::optional<fidl::ServerBindingRef<fuchsia_lowpan_spinel::DeviceSetup>> setup_binding_;
+  fidl::WireSyncClient<fuchsia_lowpan_spinel::DeviceSetup> setup_client_;
+  fidl::WireSyncClient<fuchsia_lowpan_spinel::Device> device_client_;
+};
 
 TEST(OtRadioTestCase, ResetRetryWithoutFidlBindingTest) {
   ot::OtRadioDevice dev(nullptr);
@@ -148,4 +82,136 @@ TEST(OtRadioTestCase, ResetRetryWithoutFidlBindingTest) {
   dev.HandleResetRetry();
   ASSERT_FALSE(dev.IsHardResetting());
 }
+
+TEST_F(OtRadioChannelTest, EmptyFrameRejectedTest) {
+  ASSERT_NO_FATAL_FAILURE(ConnectChannel());
+
+  dev().SetPowerStatusForTest(OT_SPINEL_DEVICE_ON);
+  dev().SetOutboundAllowanceForTest(ot::kOutboundAllowanceInit);
+
+  // Sending a zero-length frame while powered on with positive outbound
+  // allowance must emit OnError(kUnspecified, false) without out-of-bounds
+  // reads, queueing an empty TX packet, or consuming outbound allowance.
+  fidl::VectorView<uint8_t> empty_frame;
+  ASSERT_EQ(device_client()->SendFrame(empty_frame).status(), ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().GetTxQueueSizeForTest(), 0u);
+  ASSERT_EQ(dev().GetOutboundAllowanceForTest(), ot::kOutboundAllowanceInit);
+
+  class EventHandler final : public fidl::WireSyncEventHandler<fuchsia_lowpan_spinel::Device> {
+   public:
+    void OnReadyForSendFrames(
+        fidl::WireEvent<fuchsia_lowpan_spinel::Device::OnReadyForSendFrames>* event) override {
+      unexpected_events_++;
+    }
+    void OnReceiveFrame(
+        fidl::WireEvent<fuchsia_lowpan_spinel::Device::OnReceiveFrame>* event) override {
+      unexpected_events_++;
+    }
+    void OnError(fidl::WireEvent<fuchsia_lowpan_spinel::Device::OnError>* event) override {
+      on_error_called_ = true;
+      error_ = event->error;
+      did_close_ = event->did_close;
+    }
+
+    size_t unexpected_events_ = 0;
+    bool on_error_called_ = false;
+    fuchsia_lowpan_spinel::wire::Error error_ = fuchsia_lowpan_spinel::wire::Error::kClosed;
+    bool did_close_ = true;
+  };
+
+  EventHandler event_handler;
+  ASSERT_TRUE(event_handler.HandleOneEvent(device_client().client_end()).ok());
+  ASSERT_EQ(event_handler.unexpected_events_, 0u);
+  ASSERT_TRUE(event_handler.on_error_called_);
+  ASSERT_EQ(event_handler.error_, fuchsia_lowpan_spinel::wire::Error::kUnspecified);
+  ASSERT_FALSE(event_handler.did_close_);
+}
+
+TEST_F(OtRadioChannelTest, SetChannelResetsInboundAllowanceTest) {
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), 0u);
+  ASSERT_FALSE(dev().HasInboundAllowanceForTest());
+
+  dev().SetMaxInboundAllowance();
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), ot::kOutboundAllowanceInit);
+  ASSERT_TRUE(dev().HasInboundAllowanceForTest());
+
+  // Initial `SetChannel()` must reset both `inbound_allowance_` and
+  // `SpinelFramer`'s inbound allowance status under `spi_rx_lock_`.
+  ASSERT_NO_FATAL_FAILURE(ConnectChannel());
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), 0u);
+  ASSERT_FALSE(dev().HasInboundAllowanceForTest());
+
+  // Grant allowance, then unbind the client channel and verify a subsequent
+  // `SetChannel()` cleanly resets both the allowance and the framer status.
+  ASSERT_EQ(device_client()->ReadyToReceiveFrames(std::numeric_limits<uint32_t>::max()).status(),
+            ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), std::numeric_limits<uint32_t>::max());
+  ASSERT_TRUE(dev().HasInboundAllowanceForTest());
+
+  ASSERT_NO_FATAL_FAILURE(DisconnectChannel());
+
+  ASSERT_NO_FATAL_FAILURE(ConnectChannel());
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), 0u);
+  ASSERT_FALSE(dev().HasInboundAllowanceForTest());
+}
+
+TEST_F(OtRadioChannelTest, ReadyToReceiveFramesGrantsAllowanceTest) {
+  ASSERT_NO_FATAL_FAILURE(ConnectChannel());
+
+  // A positive allowance request updates both `inbound_allowance_` and
+  // `SpinelFramer`'s allowance status and queues a wakeup on `dev().port_`.
+  ASSERT_EQ(device_client()->ReadyToReceiveFrames(2).status(), ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), 2u);
+  ASSERT_TRUE(dev().HasInboundAllowanceForTest());
+
+  zx_port_packet_t packet = {};
+  ASSERT_EQ(dev().port_.wait(zx::time::infinite_past(), &packet), ZX_OK);
+  ASSERT_EQ(packet.key, static_cast<uint64_t>(ot::PORT_KEY_RADIO_IRQ));
+}
+
+TEST_F(OtRadioChannelTest, ZeroInboundAllowanceIgnoredTest) {
+  ASSERT_NO_FATAL_FAILURE(ConnectChannel());
+
+  // A zero allowance request when allowance is 0 must be ignored without
+  // queuing a wakeup on `dev().port_`.
+  ASSERT_EQ(device_client()->ReadyToReceiveFrames(0).status(), ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), 0u);
+  ASSERT_FALSE(dev().HasInboundAllowanceForTest());
+
+  zx_port_packet_t packet = {};
+  ASSERT_EQ(dev().port_.wait(zx::time::infinite_past(), &packet), ZX_ERR_TIMED_OUT);
+
+  // Grant positive allowance and drain the resulting wakeup packet.
+  ASSERT_EQ(device_client()->ReadyToReceiveFrames(2).status(), ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().port_.wait(zx::time::infinite_past(), &packet), ZX_OK);
+
+  // A zero allowance request while allowance is already positive must also be
+  // ignored without queuing a spurious wakeup on `dev().port_`.
+  ASSERT_EQ(device_client()->ReadyToReceiveFrames(0).status(), ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), 2u);
+  ASSERT_TRUE(dev().HasInboundAllowanceForTest());
+  ASSERT_EQ(dev().port_.wait(zx::time::infinite_past(), &packet), ZX_ERR_TIMED_OUT);
+}
+
+TEST_F(OtRadioChannelTest, InboundAllowanceSaturatesTest) {
+  ASSERT_NO_FATAL_FAILURE(ConnectChannel());
+
+  ASSERT_EQ(device_client()->ReadyToReceiveFrames(2).status(), ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), 2u);
+
+  // Adding beyond `UINT32_MAX` must saturate instead of wrapping around to 0.
+  ASSERT_EQ(device_client()->ReadyToReceiveFrames(std::numeric_limits<uint32_t>::max()).status(),
+            ZX_OK);
+  ASSERT_EQ(dev().LoopForTest().RunUntilIdle(), ZX_OK);
+  ASSERT_EQ(dev().GetInboundAllowanceForTest(), std::numeric_limits<uint32_t>::max());
+  ASSERT_TRUE(dev().HasInboundAllowanceForTest());
+}
+
 }  // namespace

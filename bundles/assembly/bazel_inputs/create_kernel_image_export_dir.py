@@ -34,7 +34,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    with open(args.metadata, "r") as f:
+    with open(args.metadata) as f:
         metadata = json.load(f)
 
     if not metadata:

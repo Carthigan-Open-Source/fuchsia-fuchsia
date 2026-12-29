@@ -6,7 +6,6 @@ load("//tools/fidl/fidlc/testdata:fidl_golden_library.bzl", "fidl_golden_library
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
 fidl_golden_library(
     name = "test.multifile",
     srcs = [
@@ -15,4 +14,3 @@ fidl_golden_library(
         "overview.test.fidl",
     ],
 )
-# LINT.ThenChange(BUILD.gn)

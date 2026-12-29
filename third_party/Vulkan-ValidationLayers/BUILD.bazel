@@ -39,12 +39,83 @@ _CPP_LINK_LARGE_WORKER = {
     for k, v in RBE_USE_LARGE_WORKER.items()
 }
 
+_VVL_COPTS = [
+    "-Wno-conversion",
+    "-Wno-deprecated-copy",
+    "-Wno-deprecated-declarations",
+    "-Wno-extra-semi",
+    "-Wno-implicit-fallthrough",
+    "-Wno-missing-field-initializers",
+    "-Wno-newline-eof",
+    "-Wno-nullability-completeness",
+    "-Wno-sign-compare",
+    "-Wno-thread-safety-analysis",
+    "-Wno-unused-const-variable",
+    "-Wno-unused-function",
+    "-Wno-unused-result",
+    "-Wno-unused-variable",
+]
+
+_VVL_BUILD_FLAGS = [
+    "//build/config:rtti",
+    "//build/config:Wno-unused-but-set-variable",
+    # Disable LTO to reduce build overhead.
+    "//build/config/lto:no-lto",
+]
+
+_VVL_DEFINES = ["VK_ENABLE_BETA_EXTENSIONS"]
+
+_VVL_DISABLE_BUILD_FLAGS = ["//build/config:thread_safety_annotations"]
+
+_VVL_INCLUDES = [
+    "src/layers",
+    "src/layers/external",
+    "src/layers/vulkan",
+]
+
+_VVL_DEPS = [
+    "//third_party/Vulkan-Headers:vulkan_headers",
+    "//third_party/Vulkan-Utility-Libraries:vulkan_layer_settings",
+    "@spirv_headers//:spirv_common_headers",
+    "@spirv_headers//:spirv_cpp_headers",
+    "@spirv_tools//:spirv_tools",
+    "@spirv_tools//:spirv_tools_opt",
+]
+
+_VVL_HEADERS = glob(["src/layers/**/*.h"])
+
 selects.config_setting_group(
     name = "is_coverage_or_sanitizer",
     match_any = [
         "//build/bazel/config/select/is_coverage:true",
         "//build/bazel/config/select/is_sanitizer:true",
     ],
+)
+
+# `logging.cpp` includes the ~9 MB generated `vk_validation_error_messages.h`
+# table (27k+ VUID entries) and OOM-kills clang (SIGKILL, exit 137) on default
+# RBE workers under HWASan (https://fxbug.dev/570694755). Split it out into a
+# private static library so its CppCompile action routes to a large RBE worker
+# under coverage/sanitizers while keeping the other 231 layer TUs on default
+# workers.
+fx_cc_library(
+    name = "layer_logging",
+    srcs = [
+        "src/layers/error_message/logging.cpp",
+    ] + _VVL_HEADERS,
+    build_flags = _VVL_BUILD_FLAGS,
+    copts = _VVL_COPTS,
+    disable_build_flags = _VVL_DISABLE_BUILD_FLAGS,
+    exec_properties = select({
+        ":is_coverage_or_sanitizer": RBE_USE_LARGE_WORKER,
+        "//conditions:default": {},
+    }),
+    includes = _VVL_INCLUDES,
+    linkstatic = True,
+    local_defines = _VVL_DEFINES,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = _VVL_DEPS,
+    alwayslink = True,
 )
 
 # The Khronos validation layer, loaded by the Vulkan loader with dlopen().
@@ -116,7 +187,6 @@ fx_cc_binary(
         "src/layers/drawdispatch/drawdispatch_vuids.cpp",
         "src/layers/error_message/error_location.cpp",
         "src/layers/error_message/error_strings.cpp",
-        "src/layers/error_message/logging.cpp",
         "src/layers/error_message/spirv_logging.cpp",
         "src/layers/external/vma/vma.cpp",
         "src/layers/gpu_dump/gpu_dump.cpp",
@@ -288,43 +358,20 @@ fx_cc_binary(
         "src/layers/vulkan/generated/vk_dispatch_table_helper.cpp",
         "src/layers/vulkan/generated/vk_extension_helper.cpp",
         "src/layers/vulkan/generated/vk_object_types.cpp",
-    ] + glob(["src/layers/**/*.h"]),
-    copts = [
-        "-Wno-conversion",
-        "-Wno-deprecated-copy",
-        "-Wno-deprecated-declarations",
-        "-Wno-extra-semi",
-        "-Wno-implicit-fallthrough",
-        "-Wno-missing-field-initializers",
-        "-Wno-newline-eof",
-        "-Wno-nullability-completeness",
-        "-Wno-sign-compare",
-        "-Wno-thread-safety-analysis",
-        "-Wno-unused-const-variable",
-        "-Wno-unused-function",
-        "-Wno-unused-result",
-        "-Wno-unused-variable",
-    ],
-    build_flags = [
-        "//build/config:rtti",
-        "//build/config:Wno-unused-but-set-variable",
-        # Disable LTO to reduce build overhead.
-        "//build/config/lto:no-lto",
-    ],
-    defines = ["VK_ENABLE_BETA_EXTENSIONS"],
-    disable_build_flags = ["//build/config:thread_safety_annotations"],
+    ] + _VVL_HEADERS,
+    build_flags = _VVL_BUILD_FLAGS,
+    copts = _VVL_COPTS,
+    defines = _VVL_DEFINES,
+    disable_build_flags = _VVL_DISABLE_BUILD_FLAGS,
     # Coverage and sanitizer links OOM/hang on default RBE workers (mirroring
     # GN's no_remote_link/highmem overrides in src/BUILD.gn); route only
-    # CppLink to large workers so the 232 compile actions stay on default ones.
+    # CppLink to large workers so the 231 remaining compile actions stay on
+    # default ones (`logging.cpp` is routed via `:layer_logging`).
     exec_properties = select({
         ":is_coverage_or_sanitizer": _CPP_LINK_LARGE_WORKER,
         "//conditions:default": {},
     }),
-    includes = [
-        "src/layers",
-        "src/layers/external",
-        "src/layers/vulkan",
-    ],
+    includes = _VVL_INCLUDES,
     linkopts = [
         "-static-libstdc++",
         # Match the DT_SONAME of the GN loadable_module() (and the installed
@@ -334,14 +381,7 @@ fx_cc_binary(
     linkshared = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/lib/vulkan/validation_layers:__pkg__"],
-    deps = [
-        "//third_party/Vulkan-Headers:vulkan_headers",
-        "//third_party/Vulkan-Utility-Libraries:vulkan_layer_settings",
-        "@spirv_headers//:spirv_common_headers",
-        "@spirv_headers//:spirv_cpp_headers",
-        "@spirv_tools//:spirv_tools",
-        "@spirv_tools//:spirv_tools_opt",
-    ],
+    deps = [":layer_logging"] + _VVL_DEPS,
 )
 
 # Generates the layer manifest that the Vulkan loader reads from

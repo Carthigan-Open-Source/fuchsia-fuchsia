@@ -9,7 +9,6 @@
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/cpp/banjo.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/component/cpp/driver_base2.h>
@@ -27,7 +26,6 @@
 #include <fbl/mutex.h>
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/request-fidl.h>
-#include <usb/usb.h>
 
 #include "src/connectivity/ethernet/drivers/usb-cdc-ecm/usb-cdc-ecm-lib.h"
 
@@ -84,7 +82,11 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
 
   // Parses the USB descriptors, selects the data interface, and initializes FIDL endpoints and
   // request pools.
-  zx_status_t Init(fidl::ClientEnd<fuchsia_hardware_usb::Usb>& usb_fidl);
+  zx_status_t Init();
+
+  zx_status_t ControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index);
+  zx_status_t ResetEndpoint(uint8_t ep_addr);
+  zx_status_t SetInterface(uint8_t interface_number, uint8_t alt_setting);
 
   // Queues all available interrupt IN requests.
   void QueueInterruptRequests() __TA_EXCLUDES(mutex_, ethernet_mutex_);
@@ -133,7 +135,7 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   // ZX_ERR_UNAVAILABLE if `tx_aborted_` is set.
   void DrainPendingTx() __TA_EXCLUDES(mutex_, ethernet_mutex_);
 
-  usb::UsbDevice usb_;
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_;
 
   // Declare banjo_server_ before device_server_ so device_server_ tears down first in reverse
   // destruction order while banjo_server_ is still alive.

@@ -43,6 +43,14 @@ void AssertStartOptionsEqual(const fuchsia_fs_startup::wire::StartOptions& a,
   if (a.has_fsck_before_start()) {
     ASSERT_EQ(a.fsck_before_start(), b.fsck_before_start());
   }
+  ASSERT_EQ(a.has_passthrough_partition_labels(), b.has_passthrough_partition_labels());
+  if (a.has_passthrough_partition_labels()) {
+    ASSERT_EQ(a.passthrough_partition_labels().size(), b.passthrough_partition_labels().size());
+    for (size_t i = 0; i < a.passthrough_partition_labels().size(); ++i) {
+      ASSERT_EQ(a.passthrough_partition_labels()[i].get(),
+                b.passthrough_partition_labels()[i].get());
+    }
+  }
 }
 
 void AssertFormatOptionsEqual(const fuchsia_fs_startup::wire::FormatOptions& a,

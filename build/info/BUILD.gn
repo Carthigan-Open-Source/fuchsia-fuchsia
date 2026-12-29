@@ -55,10 +55,7 @@ if (current_toolchain == default_toolchain) {
 
   # LINT.IfChange
   action("latest-commit-date-and-hash") {
-    visibility = [
-      ":*",
-      "bootfs/*",
-    ]
+    visibility = [ ":*" ]
 
     deps = [
       ":integration_commit_hash",

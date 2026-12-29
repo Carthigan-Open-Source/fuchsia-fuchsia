@@ -86,19 +86,19 @@ void ChangeSemanticLevelAction::Run(a11y::gesture_util_v2::GestureContext gestur
 
 fpromise::promise<> ChangeSemanticLevelAction::SpeakSemanticLevelPromise(
     ScreenReaderContext::SemanticLevel semantic_level) {
-  fuchsia::intl::l10n::MessageIds message_id;
+  fuchsia_intl_l10n::MessageIds message_id;
   switch (semantic_level) {
     case ScreenReaderContext::SemanticLevel::kDefault:
-      message_id = fuchsia::intl::l10n::MessageIds::DEFAULT_NAVIGATION_GRANULARITY;
+      message_id = fuchsia_intl_l10n::MessageIds::kDefaultNavigationGranularity;
       break;
     case ScreenReaderContext::SemanticLevel::kAdjustValue:
-      message_id = fuchsia::intl::l10n::MessageIds::ADJUST_VALUE_GRANULARITY;
+      message_id = fuchsia_intl_l10n::MessageIds::kAdjustValueGranularity;
       break;
     case ScreenReaderContext::SemanticLevel::kCharacter:
-      message_id = fuchsia::intl::l10n::MessageIds::CHARACTER_GRANULARITY;
+      message_id = fuchsia_intl_l10n::MessageIds::kCharacterGranularity;
       break;
     case ScreenReaderContext::SemanticLevel::kWord:
-      message_id = fuchsia::intl::l10n::MessageIds::WORD_GRANULARITY;
+      message_id = fuchsia_intl_l10n::MessageIds::kWordGranularity;
       break;
     default:
       return fpromise::make_error_promise();

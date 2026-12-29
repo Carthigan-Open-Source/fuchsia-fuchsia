@@ -3,9 +3,9 @@
 # found in the LICENSE file.
 
 import json
+from collections.abc import Iterator
 from functools import cached_property
 from pathlib import Path
-from typing import Dict, Iterator, List, Set
 
 import debug_json
 import images_json
@@ -13,7 +13,7 @@ import smaps
 from multidict import multidict
 
 
-def _parse_android_ps_into_command_by_pid(path: Path) -> Dict[int, str]:
+def _parse_android_ps_into_command_by_pid(path: Path) -> dict[int, str]:
     with open(path) as f:
         pid_command = (
             line.strip().split(maxsplit=1) for line in f.readlines()[1:]
@@ -21,7 +21,7 @@ def _parse_android_ps_into_command_by_pid(path: Path) -> Dict[int, str]:
         return {int(pid): command for pid, command in pid_command}
 
 
-def _parse_inspect_into_koid_by_pid(inspect_path: Path) -> Dict[int, int]:
+def _parse_inspect_into_koid_by_pid(inspect_path: Path) -> dict[int, int]:
     koid_by_pid = {}
     with open(inspect_path) as f:
         for proc in json.load(f):
@@ -61,18 +61,18 @@ class Snapshot:
         return self.directory.name
 
     @cached_property
-    def command_by_pid(self) -> Dict[int, str]:
+    def command_by_pid(self) -> dict[int, str]:
         return _parse_android_ps_into_command_by_pid(
             self.directory / "android-ps.txt"
         )
 
     @cached_property
-    def pids_by_command(self) -> Dict[str, List[int]]:
+    def pids_by_command(self) -> dict[str, list[int]]:
         return multidict(
             (command, pid) for pid, command in self.command_by_pid.items()
         )
 
-    def smaps(self, pid: int) -> List[smaps.SmapEntry]:
+    def smaps(self, pid: int) -> list[smaps.SmapEntry]:
         return smaps.parse(self.directory / "proc" / str(pid) / "smaps")
 
     # Fuchsia only properties below. Will fail because of missing files.
@@ -87,21 +87,21 @@ class Snapshot:
         )
 
     @cached_property
-    def koid_by_pid(self) -> Dict[int, int]:
+    def koid_by_pid(self) -> dict[int, int]:
         return _parse_inspect_into_koid_by_pid(
             self.directory / "snapshot" / "inspect.json"
         )
 
     @cached_property
-    def pid_by_koid(self) -> Dict[int, int]:
+    def pid_by_koid(self) -> dict[int, int]:
         return {koid: pid for pid, koid in self.koid_by_pid.items()}
 
     @cached_property
-    def images_json(self) -> List[images_json.Image]:
+    def images_json(self) -> list[images_json.Image]:
         return images_json.parse(self.directory / "images.json")
 
     @cached_property
-    def blob_file_by_vmo_name(self) -> Dict[str, Set[str]]:
+    def blob_file_by_vmo_name(self) -> dict[str, set[str]]:
         return multidict(
             (
                 (f"blob-{b.merkle[:8]}", b.path)

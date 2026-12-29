@@ -25,7 +25,7 @@ BATTERY_MANAGER_MONIKER = "core/battery_manager"
 
 def _check_framework_err(method: str, result: Any) -> None:
     if result.framework_err is not None:
-        raise bm_errors.HoneydewBatteryManagerError(
+        raise bm_errors.BatteryManagerError(
             f"{method} failed with framework error {result.framework_err}"
         )
 
@@ -161,7 +161,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             )
         except errors.FIDL_ERRORS as err:
             self._reset_connection()
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Transport error during open_governor({name!r})"
             ) from err
         _check_framework_err("open_governor", result)
@@ -190,7 +190,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         Raises:
             bm_errors.BatteryManagerNotFoundError: If connecting the
                 `GovernorDebug` proxy fails.
-            bm_errors.HoneydewBatteryManagerError: If a framework, transport,
+            bm_errors.BatteryManagerError: If a framework, transport,
                 or state-parsing error occurs.
         """
         assert self._proxy is not None
@@ -198,7 +198,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             result = await self._proxy.get_state()
         except errors.FIDL_ERRORS as err:
             self._reset_connection()
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 "Transport error during get_state"
             ) from err
         _check_framework_err("get_state", result)
@@ -206,7 +206,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         try:
             return bm_types.BatteryManagerState.from_fidl(result.response)
         except ValueError as err:
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Malformed charge-control state in get_state: {err}"
             ) from err
 
@@ -217,7 +217,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         Raises:
             bm_errors.GovernorNotFoundError: If no governor is named `governor`.
             bm_errors.BatteryManagerRequestError: If opening `governor` fails.
-            bm_errors.HoneydewBatteryManagerError: If a framework, transport,
+            bm_errors.BatteryManagerError: If a framework, transport,
                 or state-parsing error occurs.
         """
         client = await self._governor(governor)
@@ -225,7 +225,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             result = await client.get_state()
         except errors.FIDL_ERRORS as err:
             self._governors.pop(governor, None)
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Transport error during get_governor_state({governor!r})"
             ) from err
         _check_framework_err("get_governor_state", result)
@@ -233,7 +233,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         try:
             return bm_types.GovernorState.from_fidl(result.response)
         except ValueError as err:
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Malformed governor state for {governor!r}: {err}"
             ) from err
 
@@ -244,7 +244,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         Raises:
             bm_errors.GovernorNotFoundError: If no governor is named `governor`.
             bm_errors.BatteryManagerRequestError: If opening `governor` fails.
-            bm_errors.HoneydewBatteryManagerError: If a framework or transport
+            bm_errors.BatteryManagerError: If a framework or transport
                 error occurs.
         """
         client = await self._governor(governor)
@@ -252,7 +252,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             result = await client.pause()
         except errors.FIDL_ERRORS as err:
             self._governors.pop(governor, None)
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Transport error during pause({governor!r})"
             ) from err
         _check_framework_err("pause", result)
@@ -264,7 +264,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         Raises:
             bm_errors.GovernorNotFoundError: If no governor is named `governor`.
             bm_errors.BatteryManagerRequestError: If opening `governor` fails.
-            bm_errors.HoneydewBatteryManagerError: If a framework or transport
+            bm_errors.BatteryManagerError: If a framework or transport
                 error occurs.
         """
         client = await self._governor(governor)
@@ -272,7 +272,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             result = await client.resume()
         except errors.FIDL_ERRORS as err:
             self._governors.pop(governor, None)
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Transport error during resume({governor!r})"
             ) from err
         _check_framework_err("resume", result)
@@ -284,7 +284,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         Raises:
             bm_errors.BatteryManagerRequestError: If `GovernorDebug.SetControl`
                 returns an error.
-            bm_errors.HoneydewBatteryManagerError: If a framework or transport
+            bm_errors.BatteryManagerError: If a framework or transport
                 error occurs.
         """
         assert self._proxy is not None
@@ -292,7 +292,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             result = await self._proxy.set_control(options=options.to_fidl())
         except errors.FIDL_ERRORS as err:
             self._reset_connection()
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 "Transport error during set_override"
             ) from err
         _check_charger_debug_result("set_override", result)
@@ -306,7 +306,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
         Raises:
             bm_errors.BatteryManagerRequestError: If
                 `GovernorDebug.ClearControl` returns an error.
-            bm_errors.HoneydewBatteryManagerError: If a framework or transport
+            bm_errors.BatteryManagerError: If a framework or transport
                 error occurs.
         """
         assert self._proxy is not None
@@ -319,7 +319,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             )
         except errors.FIDL_ERRORS as err:
             self._reset_connection()
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 "Transport error during clear_overrides"
             ) from err
         _check_charger_debug_result("clear_overrides", result)
@@ -334,7 +334,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             bm_errors.GovernorNotFoundError: If no governor is named `governor`.
             bm_errors.BatteryManagerRequestError: If opening `governor` or
                 `Governor.SetControl` returns an error.
-            bm_errors.HoneydewBatteryManagerError: If a framework or transport
+            bm_errors.BatteryManagerError: If a framework or transport
                 error occurs.
         """
         client = await self._governor(governor)
@@ -342,7 +342,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             result = await client.set_control(options=options.to_fidl())
         except errors.FIDL_ERRORS as err:
             self._governors.pop(governor, None)
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Transport error during set_governor_override({governor!r})"
             ) from err
         _check_charger_debug_result("set_governor_override", result)
@@ -359,7 +359,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             bm_errors.GovernorNotFoundError: If no governor is named `governor`.
             bm_errors.BatteryManagerRequestError: If opening `governor` or
                 `Governor.ClearControl` returns an error.
-            bm_errors.HoneydewBatteryManagerError: If a framework or transport
+            bm_errors.BatteryManagerError: If a framework or transport
                 error occurs.
         """
         client = await self._governor(governor)
@@ -370,7 +370,7 @@ class BatteryManager(affordance.Affordance, affordance.AsyncLazyReady):
             result = await client.clear_control(options=effective.to_fidl())
         except errors.FIDL_ERRORS as err:
             self._governors.pop(governor, None)
-            raise bm_errors.HoneydewBatteryManagerError(
+            raise bm_errors.BatteryManagerError(
                 f"Transport error during clear_governor_overrides({governor!r})"
             ) from err
         _check_charger_debug_result("clear_governor_overrides", result)

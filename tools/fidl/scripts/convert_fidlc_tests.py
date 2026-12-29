@@ -31,11 +31,11 @@ def convert_fidl(old: str) -> str:
             subprocess.run(args)
             files = os.listdir(out_dir_name)
             assert len(files) == 1
-            return open(os.path.join(out_dir_name, files[0]), "r").read()
+            return open(os.path.join(out_dir_name, files[0])).read()
 
 
 def convert_file(test_file: str):
-    contents = open(os.path.join(FUCHSIA_DIR, TEST_DIR, test_file), "r").read()
+    contents = open(os.path.join(FUCHSIA_DIR, TEST_DIR, test_file)).read()
     errors = []
     for test in get_test_bodies(contents):
         test = test[test.find("{") :]
@@ -65,7 +65,7 @@ def convert_file(test_file: str):
 
 
 def remove_old_only_tests(test_file: str):
-    contents = open(os.path.join(FUCHSIA_DIR, TEST_DIR, test_file), "r").read()
+    contents = open(os.path.join(FUCHSIA_DIR, TEST_DIR, test_file)).read()
     for test in get_test_bodies(contents):
         if "Old)" in test:
             contents = contents.replace(f"\n{test}\n", "")

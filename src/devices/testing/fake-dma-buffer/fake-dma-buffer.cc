@@ -4,6 +4,7 @@
 
 #include <lib/dma-buffer/buffer.h>
 #include <lib/zx/vmar.h>
+#include <zircon/types.h>
 
 #include <string_view>
 
@@ -65,6 +66,38 @@ class PagedBufferImpl : public dma_buffer::PagedBuffer {
   zx::pmt pmt_;
 };
 
+namespace {
+
+zx_status_t CreateAndMapFakeVmo(size_t size, dma_buffer::CacheOptions cache_options,
+                                std::string_view vmo_name, zx::vmo* out_vmo, void** out_virt) {
+  zx::vmo real_vmo;
+  zx_status_t status = zx::vmo::create(size, 0, &real_vmo);
+  if (status != ZX_OK) {
+    return status;
+  }
+  if (cache_options == dma_buffer::CacheOptions::kDisabled) {
+    // Set cache policy before mapping so uncached fake buffers enforce
+    // Device-memory alignment rules (e.g., on arm64), matching dma_buffer.
+    status = real_vmo.set_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE);
+    if (status != ZX_OK) {
+      return status;
+    }
+  }
+  real_vmo.set_property(ZX_PROP_NAME, vmo_name.data(), vmo_name.length());
+
+  zx_vaddr_t virt_addr = 0;
+  status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, real_vmo, 0, size,
+                                      &virt_addr);
+  if (status != ZX_OK) {
+    return status;
+  }
+  *out_vmo = std::move(real_vmo);
+  *out_virt = reinterpret_cast<void*>(virt_addr);
+  return ZX_OK;
+}
+
+}  // namespace
+
 class BufferFactoryImpl : public dma_buffer::BufferFactory {
   zx_status_t CreateContiguous(const zx::bti& bti, size_t size, uint32_t alignment_log2,
                                dma_buffer::CacheOptions cache_options,
@@ -74,17 +107,9 @@ class BufferFactoryImpl : public dma_buffer::BufferFactory {
       return ZX_ERR_NOT_SUPPORTED;
     }
     zx::vmo real_vmo;
-    zx_status_t status = zx::vmo::create(size, 0, &real_vmo);
-    if (status != ZX_OK) {
-      return status;
-    }
-
-    constexpr std::string_view kVmoName = "fake-dma-buffer-contiguous";
-    real_vmo.set_property(ZX_PROP_NAME, kVmoName.data(), kVmoName.length());
-
-    void* virt;
-    status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, real_vmo, 0, size,
-                                        reinterpret_cast<zx_vaddr_t*>(&virt));
+    void* virt = nullptr;
+    zx_status_t status =
+        CreateAndMapFakeVmo(size, cache_options, "fake-dma-buffer-contiguous", &real_vmo, &virt);
     if (status != ZX_OK) {
       return status;
     }
@@ -109,20 +134,13 @@ class BufferFactoryImpl : public dma_buffer::BufferFactory {
   zx_status_t CreatePaged(const zx::bti& bti, size_t size, dma_buffer::CacheOptions cache_options,
                           std::unique_ptr<dma_buffer::PagedBuffer>* out) const override {
     zx::vmo real_vmo;
-    zx_status_t status = zx::vmo::create(size, 0, &real_vmo);
+    void* virt_ptr = nullptr;
+    zx_status_t status =
+        CreateAndMapFakeVmo(size, cache_options, "fake-dma-buffer-paged", &real_vmo, &virt_ptr);
     if (status != ZX_OK) {
       return status;
     }
-
-    constexpr std::string_view kVmoName = "fake-dma-buffer-paged";
-    real_vmo.set_property(ZX_PROP_NAME, kVmoName.data(), kVmoName.length());
-
-    uint8_t* virt;
-    status = zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, real_vmo, 0, size,
-                                        reinterpret_cast<zx_vaddr_t*>(&virt));
-    if (status != ZX_OK) {
-      return status;
-    }
+    auto* virt = static_cast<uint8_t*>(virt_ptr);
     size_t pages = fbl::round_up(size, zx_system_get_page_size()) / zx_system_get_page_size();
     std::vector<zx_paddr_t> physvec;
     physvec.resize(pages);

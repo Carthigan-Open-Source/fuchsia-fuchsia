@@ -214,3 +214,25 @@ async fn lease_max_and_min_frequency_multi_client() {
         domain_controller.get_min_frequency(DOMAIN_ID0).await.unwrap().unwrap()
     );
 }
+
+#[fuchsia::test]
+async fn clear_boot_min_frequency() {
+    let env = create_test_env().await;
+    let domain_controller = env.connect_to_protocol::<fcpu::DomainControllerMarker>();
+
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID0).await.unwrap().unwrap();
+
+    // Active runtime floor leases remain enforced across ClearBootMinFrequency.
+    let min_lease =
+        domain_controller.lease_min_frequency(DOMAIN_ID0, 1, "min_voter").await.unwrap().unwrap();
+    domain_controller.clear_boot_min_frequency(DOMAIN_ID0).await.unwrap().unwrap();
+    assert_eq!(1, domain_controller.get_min_frequency(DOMAIN_ID0).await.unwrap().unwrap());
+    drop(min_lease);
+    assert_eq!(
+        (FREQUENCIES_HZ[0].len() - 1) as u64,
+        domain_controller.get_min_frequency(DOMAIN_ID0).await.unwrap().unwrap()
+    );
+
+    let err = domain_controller.clear_boot_min_frequency(4).await.unwrap().unwrap_err();
+    assert_eq!(fcpu::DomainControllerError::InvalidArguments, err);
+}

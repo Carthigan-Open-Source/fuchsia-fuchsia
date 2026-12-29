@@ -87,7 +87,7 @@ rust_library(
         "//third_party/rust_crates/vendor/http-1.6.0:http",
         "//third_party/rust_crates/vendor/http-body-1.1.0:http_body",
         "//third_party/rust_crates/vendor/httparse-1.10.1:httparse",
-        "//third_party/rust_crates/vendor/hyper-1.13.0:hyper",
+        "//third_party/rust_crates/vendor/hyper-1.13.1:hyper",
         "//third_party/rust_crates/vendor/pin-project-lite-0.2.19:pin_project_lite",
         "//third_party/rust_crates/vendor/socket2-0.6.5:socket2",
         "//third_party/rust_crates/vendor/tokio-1.54.1:tokio",

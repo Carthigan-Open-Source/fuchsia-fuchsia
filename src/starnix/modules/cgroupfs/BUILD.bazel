@@ -29,6 +29,7 @@ rustc_library(
         "fs.rs",
         "kill.rs",
         "lib.rs",
+        "memory.rs",
         "procs.rs",
     ],
     crate_name = "starnix_modules_cgroupfs",

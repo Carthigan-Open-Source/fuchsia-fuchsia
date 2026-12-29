@@ -8,4 +8,4 @@ mov %r1, %r0
 call 200
 exit
 -- error
-incorrect parameter for index 0
+at PC 6: incorrect type for helper argument 0

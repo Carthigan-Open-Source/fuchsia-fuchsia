@@ -8,6 +8,8 @@ using fuchsia.hardware.usb.endpoint;
 using zx;
 
 /// ADB USB interface status flags.
+///
+/// An empty flag set (`StatusFlags(0)`) indicates the USB interface is offline.
 type StatusFlags = flexible bits : uint32 {
     ONLINE = 0x1;
 };
@@ -15,35 +17,11 @@ type StatusFlags = flexible bits : uint32 {
 /// Max length of arguments passed in adb OPEN message.
 const MAX_ARGS_LENGTH uint64 = 1024;
 
-/// USB ADB implementation protocol. The USB ADB driver would start serving this interface on the
-/// server endpoint passed to a driver during Device::Start.
+/// USB ADB implementation protocol. The USB ADB driver starts serving this interface on the
+/// server endpoint passed to the driver during `Device.StartAdb`.
 closed protocol UsbAdbImpl {
-    /// Request transmission of the packet in |data|.
-    ///
-    /// Return status indicates transmission result:
-    ///   ZX_OK: Packet has been transmitted over USB to the host.
-    ///   ZX_ERR_INVALID_ARGS: |data| is empty.
-    ///   ZX_ERR_BAD_STATE: USB ADB device is not in an online or waiting state (e.g. stopping).
-    ///   ZX_ERR_IO: Low-level transport error submitting request to the USB endpoint.
-    ///   ZX_ERR_CANCELED: Transmission was canceled prior to completion (e.g. driver reset or teardown).
-    strict QueueTx(struct {
-        data vector<uint8>:MAX;
-    }) -> () error zx.Status;
-
-    /// Request to receive data. This method ensures flow control by allowing the client to queue
-    /// |Receive| requests proactively. The driver will complete the requests only when data is
-    /// available.
-    ///
-    /// Return data or error.
-    ///    ZX_OK: Success. data is valid.
-    ///    ZX_ERR_BAD_STATE: Subsequent requests will not succeed as well.
-    /// Other error codes are from underlying subsystem and the caller should retry |Receive| in
-    /// that case.
-    strict Receive() -> (struct {
-        data vector<uint8>:MAX;
-    }) error zx.Status;
-
-    /// Event triggered when USB ADB interface status changes.
+    /// Event triggered when USB ADB interface status changes. An empty `status`
+    /// (`StatusFlags(0)`) indicates the USB interface is offline.
     strict -> OnStatusChanged(struct {
         status StatusFlags;
     });
@@ -52,25 +30,24 @@ closed protocol UsbAdbImpl {
 /// Device interface for USB ADB. The device manages the USB endpoints needed for ADB.
 @discoverable
 closed protocol Device {
-    /// Start USB ADB protocol with |interface| and optionally bind bulk OUT and bulk IN endpoints.
-    ///
-    /// |bulk_out| and |bulk_in| must either both be provided or both be omitted; passing only one
-    /// fails with `ZX_ERR_INVALID_ARGS`.
-    ///
-    /// Passing external endpoints performs a one-way handoff for the lifetime of this driver
-    /// instance: `UsbAdbImpl.QueueTx`, `UsbAdbImpl.Receive`, and subsequent `StartAdb` calls
-    /// without external endpoints fail with `ZX_ERR_BAD_STATE`, while `UsbAdbImpl.OnStatusChanged`
-    /// remains active for USB online/offline lifecycle notifications. A failed external `StartAdb`
-    /// closes the passed endpoint handles, and the one-way handoff remains latched if `bulk_out`
-    /// was already disconnected. Handing off external endpoints while USB is already online
-    /// triggers a USB reset before emitting `StatusFlags.ONLINE`.
+    /// Start USB ADB protocol with `interface` and bind the bulk OUT and bulk IN USB endpoints.
     ///
     /// Caller-owned endpoint channels persist across USB bus unconfigure (`SetConfigured(false)`)
     /// and are disconnected on `StopAdb`, `UsbAdbImpl` channel closure, or driver teardown.
+    ///
+    /// Errors:
+    ///   * `ZX_ERR_ALREADY_BOUND`: An active `UsbAdbImpl` client is already bound or another
+    ///     `StartAdb` call is already pending.
+    ///   * `ZX_ERR_BAD_STATE`: The driver is stopping for unbind.
+    ///   * `ZX_ERR_CANCELED`: The call was canceled by `StopAdb`, or one of the supplied channels
+    ///     was peer-closed before binding completed.
+    ///   * Endpoint binding or USB restart errors propagated from
+    ///     `fuchsia.hardware.usb.function.UsbFunction` (`ConnectToEndpoint`,
+    ///     `DisconnectEndpoint`, or `Configure`).
     strict StartAdb(resource struct {
         interface server_end:UsbAdbImpl;
-        bulk_out server_end:<fuchsia.hardware.usb.endpoint.Endpoint, optional>;
-        bulk_in server_end:<fuchsia.hardware.usb.endpoint.Endpoint, optional>;
+        bulk_out server_end:fuchsia.hardware.usb.endpoint.Endpoint;
+        bulk_in server_end:fuchsia.hardware.usb.endpoint.Endpoint;
     }) -> () error zx.Status;
 
     /// Stops USB ADB protocol.

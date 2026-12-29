@@ -9,7 +9,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
 exports_files(
     [
         "core/src/lib.rs",
@@ -69,7 +68,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "fuchsia-merkle_host_test",
     binary_name = "fuchsia-merkle_test",

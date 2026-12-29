@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -13,9 +14,16 @@ fx_cc_binary(
     deps = [
         "//sdk/lib/fdio",
         "//sdk/lib/fit",
-        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//src/zircon/lib/zircon:headers",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/pretty",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "ping_packaged",
+    binary = ":ping",
+    binary_name = "ping",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

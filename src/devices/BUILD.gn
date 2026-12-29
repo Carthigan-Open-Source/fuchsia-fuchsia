@@ -28,7 +28,6 @@ group("tests") {
     "gpio:tests",
     "hrtimer:tests",
     "i2c:tests",
-    "interconnect:tests",
     "lib:tests",
     "light-sensor:tests",
     "mcu:tests",
@@ -41,13 +40,11 @@ group("tests") {
     "radar:tests",
     "ram:tests",
     "registers:tests",
-    "reset:tests",
     "rtc:tests",
     "securemem:tests",
     "serial:tests",
     "spi:tests",
     "spmi:tests",
-    "suspend:tests",
     "tee:tests",
     "temperature:tests",
     "testing:tests",
@@ -56,7 +53,6 @@ group("tests") {
     "tools:tests",
     "tpm:tests",
     "usb:tests",
-    "usb/tests",
   ]
 }
 
@@ -71,10 +67,6 @@ bazel_test_suite("bazel_tests") {
     "//src/devices/board/lib/smbios:smbios-bootfs-test",
     "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
     "//src/devices/usb/tests/usb:usb-bootfs-test",  # HW-required.
-
-    # E2E test that boots its own emulator; runs from
-    # //src/devices/block/drivers/ufs:bazel_e2e_tests instead.
-    "//src/devices/block/drivers/ufs/test/e2e/...",
   ]
   if (is_asan) {
     exclude_tests += [
@@ -111,5 +103,6 @@ group("e2e_tests") {
   deps = [
     "block:e2e_tests",
     "pci:e2e_tests",
+    "usb:e2e_tests",
   ]
 }

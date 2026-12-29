@@ -31,6 +31,7 @@ use std::rc::Rc;
 ///     - GetOperatingPoint
 ///     - SetOperatingPoint
 ///     - GetCpuOperatingPoints
+///     - SetMaximumOperatingPointLimit
 ///     - SetMinimumOperatingPointLimit
 ///
 /// FIDL dependencies:
@@ -240,7 +241,9 @@ impl CpuDeviceHandler {
         self.init_done.wait().await;
 
         let result = self.set_maximum_operating_point_limit(opp).await;
-        log_if_err!(result, "Failed to set maximum operating point limit");
+        if !matches!(result, Err(CpuManagerError::Unsupported)) {
+            log_if_err!(result, "Failed to set maximum operating point limit");
+        }
         fuchsia_trace::instant!(
             c"cpu_manager",
             c"CpuDeviceHandler::set_maximum_operating_point_limit_result",
@@ -249,10 +252,7 @@ impl CpuDeviceHandler {
             "result" => format!("{:?}", result).as_str()
         );
 
-        match result {
-            Ok(_) => Ok(MessageReturn::SetMaximumOperatingPointLimit),
-            Err(e) => Err(CpuManagerError::GenericError(e)),
-        }
+        result.map(|()| MessageReturn::SetMaximumOperatingPointLimit)
     }
 
     async fn handle_set_minimum_operating_point_limit(
@@ -307,24 +307,30 @@ impl CpuDeviceHandler {
         Ok(())
     }
 
-    async fn set_maximum_operating_point_limit(&self, opp: u32) -> Result<(), Error> {
+    async fn set_maximum_operating_point_limit(&self, opp: u32) -> Result<(), CpuManagerError> {
         let proxy = &self.mutable_inner.borrow().cpu_ctrl_proxy;
 
         proxy
             .as_ref()
             .ok_or_else(|| format_err!("Missing driver_proxy"))
-            .or_debug_panic()?
+            .or_debug_panic()
+            .map_err(CpuManagerError::GenericError)?
             .set_maximum_operating_point_limit(opp)
             .await
             .map_err(|e| {
-                format_err!("{}: set_maximum_operating_point_limit IPC failed: {}", self.name(), e)
+                CpuManagerError::GenericError(format_err!(
+                    "{}: set_maximum_operating_point_limit IPC failed: {}",
+                    self.name(),
+                    e
+                ))
             })?
-            .map_err(|e| {
-                format_err!(
+            .map_err(|e| match zx::Status::err_from_raw(e) {
+                zx::Status::NOT_SUPPORTED => CpuManagerError::Unsupported,
+                status => CpuManagerError::GenericError(format_err!(
                     "{}: set_maximum_operating_point_limit driver returned error: {}",
                     self.name(),
-                    zx::Status::err_from_raw(e)
-                )
+                    status
+                )),
             })?;
         Ok(())
     }
@@ -557,15 +563,17 @@ mod tests {
 
     /// Creates a fake fuchsia.hardware.cpu_ctrl.Device proxy
     fn setup_fake_cpu_ctrl_proxy(opps: Vec<OperatingPoint>) -> fcpu_ctrl::DeviceProxy {
-        setup_fake_cpu_ctrl_proxy_with_limits(opps, true)
+        setup_fake_cpu_ctrl_proxy_with_limits(opps, true).0
     }
 
-    /// Creates a fake fuchsia.hardware.cpu_ctrl.Device proxy. If `supports_limits` is false, the
-    /// fake responds to SetMinimumOperatingPointLimit with ZX_ERR_NOT_SUPPORTED.
+    /// Creates a fake fuchsia.hardware.cpu_ctrl.Device proxy and returns a cell tracking the most
+    /// recently accepted `SetMaximumOperatingPointLimit` value. If `supports_limits` is false, the
+    /// fake responds to SetMinimumOperatingPointLimit and SetMaximumOperatingPointLimit with
+    /// ZX_ERR_NOT_SUPPORTED.
     fn setup_fake_cpu_ctrl_proxy_with_limits(
         opps: Vec<OperatingPoint>,
         supports_limits: bool,
-    ) -> fcpu_ctrl::DeviceProxy {
+    ) -> (fcpu_ctrl::DeviceProxy, Rc<Cell<Option<u32>>>) {
         let operating_point = Rc::new(Cell::new(0));
         let operating_point_clone_1 = operating_point.clone();
         let operating_point_clone_2 = operating_point.clone();
@@ -573,6 +581,8 @@ mod tests {
         let set_operating_point = move |opp| {
             operating_point_clone_2.set(opp);
         };
+        let max_opp_limit = Rc::new(Cell::new(None));
+        let max_opp_limit_clone = max_opp_limit.clone();
 
         let (proxy, mut stream) =
             fidl::endpoints::create_proxy_and_stream::<fcpu_ctrl::DeviceMarker>();
@@ -605,6 +615,20 @@ mod tests {
                         set_operating_point(requested_opp as u32);
                         let _ = responder.send(Ok(requested_opp));
                     }
+                    Some(fcpu_ctrl::DeviceRequest::SetMaximumOperatingPointLimit {
+                        maximum_opp,
+                        responder,
+                    }) => {
+                        let result = if !supports_limits {
+                            Err(zx::Status::NOT_SUPPORTED.into_raw())
+                        } else if (maximum_opp as usize) < opps.len() {
+                            max_opp_limit_clone.set(Some(maximum_opp));
+                            Ok(())
+                        } else {
+                            Err(zx::Status::OUT_OF_RANGE.into_raw())
+                        };
+                        let _ = responder.send(result);
+                    }
                     Some(fcpu_ctrl::DeviceRequest::SetMinimumOperatingPointLimit {
                         minimum_opp,
                         responder,
@@ -625,7 +649,7 @@ mod tests {
         })
         .detach();
 
-        proxy
+        (proxy, max_opp_limit)
     }
 
     async fn setup_simple_test_node(opps: Vec<OperatingPoint>) -> Rc<CpuDeviceHandler> {
@@ -643,6 +667,84 @@ mod tests {
             Err(CpuManagerError::Unsupported) => {}
             e => panic!("Unexpected return value: {:?}", e),
         }
+    }
+
+    /// Tests that SetMaximumOperatingPointLimit forwards valid OPPs to the driver and returns a
+    /// generic error for an out-of-range OPP without mutating `current_operating_point` Inspect.
+    #[fuchsia::test]
+    async fn test_set_maximum_operating_point_limit() {
+        let opps = vec![
+            OperatingPoint { frequency: Hertz(1.2e9), voltage: Volts(1.0) },
+            OperatingPoint { frequency: Hertz(1.0e9), voltage: Volts(0.9) },
+        ];
+        let inspector = inspect::Inspector::default();
+        let (proxy, max_opp_limit) = setup_fake_cpu_ctrl_proxy_with_limits(opps, true);
+        let node = CpuDeviceHandlerBuilder::new_with_proxies(1, 0, proxy)
+            .with_inspect_root(inspector.root())
+            .build_and_init()
+            .await;
+
+        match node.handle_message(&Message::SetMaximumOperatingPointLimit(1)).await {
+            Ok(MessageReturn::SetMaximumOperatingPointLimit) => {}
+            e => panic!("Unexpected return value: {:?}", e),
+        }
+        assert_eq!(max_opp_limit.get(), Some(1));
+
+        match node.handle_message(&Message::SetMaximumOperatingPointLimit(99)).await {
+            Err(CpuManagerError::GenericError(err)) => {
+                assert!(format!("{err:#}").contains("OUT_OF_RANGE"), "Unexpected error: {err:#}");
+            }
+            e => panic!("Unexpected return value: {:?}", e),
+        }
+        assert_eq!(max_opp_limit.get(), Some(1));
+
+        assert_data_tree!(
+            inspector,
+            root: {
+                "CpuDeviceHandler (perf_rank: 0)": contains {
+                    "current_operating_point": contains {
+                        operating_point: 0u64,
+                        set_operating_point_errors: 0u64,
+                        last_set_operating_point_error: "",
+                    }
+                }
+            }
+        );
+    }
+
+    /// Tests that ZX_ERR_NOT_SUPPORTED from SetMaximumOperatingPointLimit is mapped to
+    /// CpuManagerError::Unsupported without recording an error in Inspect.
+    #[fuchsia::test]
+    async fn test_set_maximum_operating_point_limit_unsupported() {
+        let opps = vec![
+            OperatingPoint { frequency: Hertz(1.2e9), voltage: Volts(1.0) },
+            OperatingPoint { frequency: Hertz(1.0e9), voltage: Volts(0.9) },
+        ];
+        let inspector = inspect::Inspector::default();
+        let (proxy, max_opp_limit) = setup_fake_cpu_ctrl_proxy_with_limits(opps, false);
+        let node = CpuDeviceHandlerBuilder::new_with_proxies(1, 0, proxy)
+            .with_inspect_root(inspector.root())
+            .build_and_init()
+            .await;
+
+        match node.handle_message(&Message::SetMaximumOperatingPointLimit(1)).await {
+            Err(CpuManagerError::Unsupported) => {}
+            e => panic!("Unexpected return value: {:?}", e),
+        }
+        assert_eq!(max_opp_limit.get(), None);
+
+        assert_data_tree!(
+            inspector,
+            root: {
+                "CpuDeviceHandler (perf_rank: 0)": contains {
+                    "current_operating_point": contains {
+                        operating_point: 0u64,
+                        set_operating_point_errors: 0u64,
+                        last_set_operating_point_error: "",
+                    }
+                }
+            }
+        );
     }
 
     /// Tests that SetMinimumOperatingPointLimit succeeds for a valid OPP and returns a generic
@@ -671,13 +773,8 @@ mod tests {
     #[fuchsia::test]
     async fn test_set_minimum_operating_point_limit_unsupported() {
         let opps = vec![OperatingPoint { frequency: Hertz(1e9), voltage: Volts(1.0) }];
-        let node = CpuDeviceHandlerBuilder::new_with_proxies(
-            1,
-            0,
-            setup_fake_cpu_ctrl_proxy_with_limits(opps, false),
-        )
-        .build_and_init()
-        .await;
+        let (proxy, _) = setup_fake_cpu_ctrl_proxy_with_limits(opps, false);
+        let node = CpuDeviceHandlerBuilder::new_with_proxies(1, 0, proxy).build_and_init().await;
 
         match node.handle_message(&Message::SetMinimumOperatingPointLimit(0)).await {
             Err(CpuManagerError::Unsupported) => {}

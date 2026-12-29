@@ -70,9 +70,9 @@ def is_subset(golden: object, generated: object) -> bool:
 def main() -> None:
     args = parse_args()
 
-    with open(args.generated, "r") as f:
+    with open(args.generated) as f:
         gen = json.load(f)
-    with open(args.golden, "r") as f:
+    with open(args.golden) as f:
         golden = json.load(f)
 
     is_correct = False

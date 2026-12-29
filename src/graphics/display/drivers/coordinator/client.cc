@@ -19,6 +19,7 @@
 #include <lib/sysmem-version/sysmem-version.h>
 #include <lib/trace/event.h>
 #include <lib/zx/clock.h>
+#include <lib/zx/handle.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <lib/zx/vmo.h>
@@ -28,6 +29,7 @@
 #include <zircon/types.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -90,6 +92,21 @@ constexpr bool OriginRectangleContains(const display::Rectangle& outer,
 // layers, so we limit the total number of layers to prevent blowing the stack.
 constexpr uint64_t kMaxLayers = 65536;
 
+// Returns the status to report to the client for a failed image import.
+//
+// On `Coordinator.ImportImage()`, `ZX_ERR_CANCELED` means that the client
+// released the image while the import was outstanding. So, an engine driver's
+// `ZX_ERR_CANCELED` is reported as `ZX_ERR_INTERNAL`.
+zx_status_t ImportImageEngineToClientErrorStatus(zx_status_t engine_status,
+                                                 display::ImageId image_id) {
+  ZX_DEBUG_ASSERT(engine_status != ZX_OK);
+  if (engine_status != ZX_ERR_CANCELED) {
+    return engine_status;
+  }
+  fdf::warn("Engine driver failed to import image ID {} with ZX_ERR_CANCELED", image_id.value());
+  return ZX_ERR_INTERNAL;
+}
+
 }  // namespace
 
 namespace display_coordinator {
@@ -112,6 +129,18 @@ void Client::ImportImage(ImportImageRequestView request, ImportImageCompleter::S
     completer.ReplyError(ZX_ERR_ALREADY_EXISTS);
     return;
   }
+  if (outstanding_image_imports_.contains(image_id)) {
+    completer.ReplyError(ZX_ERR_ALREADY_EXISTS);
+    return;
+  }
+
+  // The limit applies to capture images too, even though they are imported
+  // synchronously, so the rule is simple for clients.
+  if (outstanding_image_imports_.size() >=
+      fuchsia_hardware_display::wire::kMaxOutstandingImageImports) {
+    completer.ReplyError(ZX_ERR_SHOULD_WAIT);
+    return;
+  }
 
   if (!display::ImageMetadata::IsValid(request->image_metadata)) {
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
@@ -132,50 +161,87 @@ void Client::ImportImage(ImportImageRequestView request, ImportImageCompleter::S
     return;
   }
 
-  zx_status_t import_status =
-      ImportImageForDisplay(image_metadata, buffer_collection_id, buffer_index, image_id);
-  if (import_status == ZX_OK) {
-    completer.ReplySuccess();
-  } else {
-    completer.ReplyError(import_status);
-  }
+  ImportImageForDisplay(image_metadata, buffer_collection_id, buffer_index, image_id, completer);
 }
 
-zx_status_t Client::ImportImageForDisplay(const display::ImageMetadata& image_metadata,
-                                          display::BufferCollectionId buffer_collection_id,
-                                          uint32_t buffer_index, display::ImageId image_id) {
+void Client::ImportImageForDisplay(const display::ImageMetadata& image_metadata,
+                                   display::BufferCollectionId buffer_collection_id,
+                                   uint32_t buffer_index, display::ImageId image_id,
+                                   ImportImageCompleter::Sync& completer) {
   ZX_DEBUG_ASSERT(image_metadata.tiling_type() != display::ImageTilingType::kCapture);
   ZX_DEBUG_ASSERT(!images_.find(image_id).IsValid());
   ZX_DEBUG_ASSERT(!capture_images_.find(image_id).IsValid());
+  ZX_DEBUG_ASSERT(!outstanding_image_imports_.contains(image_id));
 
   auto collection_map_it = collection_map_.find(buffer_collection_id);
   if (collection_map_it == collection_map_.end()) {
-    return ZX_ERR_INVALID_ARGS;
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
   }
-  const Collections& collections = collection_map_it->second;
+  const display::DriverBufferCollectionId driver_buffer_collection_id =
+      collection_map_it->second.driver_buffer_collection_id;
 
-  zx::result<display::DriverImageId> result = controller_.engine_driver_client()->ImportImage(
-      image_metadata, collections.driver_buffer_collection_id, buffer_index);
+  zx::result<> import_result = controller_.ImportImage(id_, image_id, image_metadata,
+                                                       driver_buffer_collection_id, buffer_index);
+  if (import_result.is_error()) {
+    completer.ReplyError(import_result.error_value());
+    return;
+  }
+
+  // `OnImportImageComplete()` sends the reply, in a later task.
+  //
+  // The `TRACE_DURATION` in `ImportImage()` measures how long the handler holds
+  // the coordinator's dispatcher. This async event spans the import, from the
+  // engine call to the reply.
+  const uint64_t trace_id = TRACE_CATEGORY_ENABLED("gfx") ? TRACE_NONCE() : 0;
+  TRACE_ASYNC_BEGIN("gfx", "Display::Client::ImportImage::Outstanding", trace_id, "image_id",
+                    image_id.value());
+  outstanding_image_imports_.emplace(image_id, OutstandingImageImport{
+                                                   .image_metadata = image_metadata,
+                                                   .buffer_collection_id = buffer_collection_id,
+                                                   .completer = completer.ToAsync(),
+                                                   .trace_id = trace_id,
+                                               });
+}
+
+void Client::OnImportImageComplete(display::ImageId image_id,
+                                   zx::result<display::DriverImageId> result) {
+  ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
+
+  auto outstanding_import_it = outstanding_image_imports_.find(image_id);
+  ZX_ASSERT_MSG(outstanding_import_it != outstanding_image_imports_.end(),
+                "No outstanding ImportImage() for image ID %" PRIu64, image_id.value());
+  OutstandingImageImport outstanding_import = std::move(outstanding_import_it->second);
+  outstanding_image_imports_.erase(outstanding_import_it);
+  TRACE_ASYNC_END("gfx", "Display::Client::ImportImage::Outstanding", outstanding_import.trace_id);
+
+  if (outstanding_import.canceled) {
+    if (result.is_ok()) {
+      controller_.ImageWillBeDestroyed(result.value());
+    }
+    outstanding_import.completer.ReplyError(ZX_ERR_CANCELED);
+    return;
+  }
+
   if (result.is_error()) {
-    return result.error_value();
+    outstanding_import.completer.ReplyError(
+        ImportImageEngineToClientErrorStatus(result.error_value(), image_id));
+    return;
   }
 
   const display::DriverImageId driver_image_id = result.value();
-  auto release_image =
-      fit::defer([this, driver_image_id]() { controller_.ImageWillBeDestroyed(driver_image_id); });
-
   fbl::AllocChecker alloc_checker;
   fbl::RefPtr<Image> image = fbl::AdoptRef(new (&alloc_checker) Image(
-      &controller_, image_metadata, image_id, driver_image_id, &node(), id_));
+      &controller_, outstanding_import.image_metadata, image_id, driver_image_id, &node(), id_));
   if (!alloc_checker.check()) {
     fdf::debug("Alloc checker failed while constructing Image.\n");
-    return ZX_ERR_NO_MEMORY;
+    controller_.ImageWillBeDestroyed(driver_image_id);
+    outstanding_import.completer.ReplyError(ZX_ERR_NO_MEMORY);
+    return;
   }
-  // `dc_image` is now owned by the Image instance.
-  release_image.cancel();
 
   images_.insert(std::move(image));
-  return ZX_OK;
+  outstanding_import.completer.ReplySuccess();
 }
 
 void Client::ReleaseImage(ReleaseImageRequestView request, ReleaseImageCompleter::Sync&) {
@@ -204,7 +270,18 @@ void Client::ReleaseImage(ReleaseImageRequestView request, ReleaseImageCompleter
     return;
   }
 
-  fdf::error("Invalid Image ID requested for release");
+  auto outstanding_import_it = outstanding_image_imports_.find(image_id);
+  if (outstanding_import_it != outstanding_image_imports_.end()) {
+    OutstandingImageImport& outstanding_import = outstanding_import_it->second;
+    if (outstanding_import.canceled) {
+      fdf::warn("Image ID {} released again while its import is outstanding", image_id.value());
+    }
+    // `OnImportImageComplete()` replies with `ZX_ERR_CANCELED`.
+    outstanding_import.canceled = true;
+    return;
+  }
+
+  fdf::warn("Ignoring release of unknown image ID {}", image_id.value());
 }
 
 void Client::ImportEvent(ImportEventRequestView request, ImportEventCompleter::Sync& completer) {
@@ -264,13 +341,21 @@ void Client::ReleaseBufferCollection(ReleaseBufferCollectionRequestView request,
     return;
   }
 
-  [[maybe_unused]] zx::result<> result =
-      controller_.engine_driver_client()->ReleaseBufferCollection(
-          it->second.driver_buffer_collection_id);
-  if (result.is_error()) {
-    // TODO(https://fxbug.dev/42180237) Consider handling the error instead of ignoring it.
+  const bool import_outstanding = std::ranges::any_of(
+      outstanding_image_imports_,
+      [&](const std::pair<const display::ImageId, OutstandingImageImport>& outstanding_import) {
+        return outstanding_import.second.buffer_collection_id == buffer_collection_id;
+      });
+  if (import_outstanding) {
+    fdf::error(
+        "ReleaseBufferCollection() called on buffer collection {} used by an outstanding "
+        "ImportImage()",
+        buffer_collection_id.value());
+    completer.Close(ZX_ERR_BAD_STATE);
+    return;
   }
 
+  controller_.ReleaseDriverBufferCollection(it->second.driver_buffer_collection_id);
   collection_map_.erase(it);
 }
 
@@ -704,29 +789,29 @@ void Client::SetLayerColorConfig(SetLayerColorConfigRequestView request,
   // One-way call. No reply required.
 }
 
-void Client::SetLayerImage2(SetLayerImage2RequestView request,
-                            SetLayerImage2Completer::Sync& completer) {
-  TRACE_DURATION("gfx", "Display::Client::SetLayerImage2");
-
-  display::LayerId layer_id(request->layer_id);
-  display::ImageId image_id(request->image_id);
-  display::EventId wait_event_id(request->wait_event_id);
-
+zx_status_t Client::SetLayerImageImpl(display::LayerId layer_id, display::ImageId image_id,
+                                      fbl::RefPtr<Fence> wait_fence) {
   auto layers_it = layers_.find(layer_id);
   if (!layers_it.IsValid()) {
     fdf::error("SetLayerImage called with unknown layer ID: {}", layer_id.value());
-    completer.Close(ZX_ERR_INVALID_ARGS);
-    return;
+    return ZX_ERR_INVALID_ARGS;
   }
   Layer& layer = *layers_it;
 
   auto images_it = images_.find(image_id);
   if (!images_it.IsValid()) {
     fdf::error("SetLayerImage called with unknown image ID: {}", image_id.value());
-    completer.Close(ZX_ERR_INVALID_ARGS);
-    return;
+    return ZX_ERR_INVALID_ARGS;
   }
   Image& image = *images_it;
+
+  // Reject non-primary layers before comparing metadata: color and unconfigured
+  // layers have empty 0x0 linear metadata, which would otherwise match an
+  // imported 0x0 linear image instead of closing with `ZX_ERR_BAD_STATE`.
+  if (!layer.is_primary()) {
+    fdf::error("SetLayerImage called on a non-primary layer: {}", layer_id.value());
+    return ZX_ERR_BAD_STATE;
+  }
 
   // TODO(https://fxbug.dev/42076907): Currently this logic only compares size
   // and usage type between the current `Image` and a given `Layer`'s accepted
@@ -746,13 +831,85 @@ void Client::SetLayerImage2(SetLayerImage2RequestView request,
   // `Layer`'s format support.
   if (image.metadata() != display::ImageMetadata(layer.draft_image_metadata())) {
     fdf::error("SetLayerImage with mismatching layer and image metadata");
-    completer.Close(ZX_ERR_BAD_STATE);
+    return ZX_ERR_BAD_STATE;
+  }
+
+  layer.SetImage(images_it.CopyPointer(), std::move(wait_fence));
+  return ZX_OK;
+}
+
+void Client::SetLayerImage(SetLayerImageRequestView request,
+                           SetLayerImageCompleter::Sync& completer) {
+  TRACE_DURATION("gfx", "Display::Client::SetLayerImage");
+
+  if (!request->has_layer_id()) {
+    fdf::error("SetLayerImage called without a layer ID");
+    completer.Close(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  if (!request->has_image_id()) {
+    fdf::error("SetLayerImage called without an image ID");
+    completer.Close(ZX_ERR_INVALID_ARGS);
     return;
   }
 
-  // TODO(https://fxbug.dev/42080337): Check if the IDs are valid (i.e. imported but not
-  // yet released) before calling `SetImage()`.
-  layer.SetImage(images_it.CopyPointer(), wait_event_id);
+  fbl::RefPtr<Fence> wait_fence;
+  if (request->has_wait_fence()) {
+    zx::handle fence_handle;
+    zx_signals_t wait_signal = 0;
+    switch (request->wait_fence().Which()) {
+      case fhd::wire::WaitFence::Tag::kEvent:
+        fence_handle = std::move(request->wait_fence().event());
+        wait_signal = ZX_EVENT_SIGNALED;
+        break;
+      case fhd::wire::WaitFence::Tag::kCounter:
+        fence_handle = std::move(request->wait_fence().counter());
+        wait_signal = ZX_COUNTER_SIGNALED;
+        break;
+      default:
+        // Unknown `WaitFence` union ordinals cannot be constructed via C++ wire bindings without
+        // hand-crafted raw FIDL wire framing, so this defensive branch is intentionally untested.
+        fdf::error("SetLayerImage called with unknown wait_fence union tag");
+        completer.Close(ZX_ERR_INVALID_ARGS);
+        return;
+    }
+
+    zx::result<fbl::RefPtr<Fence>> create_fence_result = Fence::CreateOneShot(
+        this, controller_.driver_dispatcher()->borrow(), std::move(fence_handle), wait_signal);
+    if (create_fence_result.is_error()) {
+      completer.Close(create_fence_result.error_value());
+      return;
+    }
+    wait_fence = std::move(create_fence_result).value();
+  }
+
+  const display::LayerId layer_id(request->layer_id());
+  const display::ImageId image_id(request->image_id());
+  const zx_status_t status = SetLayerImageImpl(layer_id, image_id, std::move(wait_fence));
+  if (status != ZX_OK) {
+    completer.Close(status);
+    return;
+  }
+
+  // One-way call. No reply required.
+}
+
+void Client::SetLayerImage2(SetLayerImage2RequestView request,
+                            SetLayerImage2Completer::Sync& completer) {
+  TRACE_DURATION("gfx", "Display::Client::SetLayerImage2");
+
+  const display::LayerId layer_id(request->layer_id);
+  const display::ImageId image_id(request->image_id);
+  const display::EventId wait_event_id(request->wait_event_id);
+
+  // TODO(https://fxbug.dev/42080337): Check if `wait_event_id` is valid (i.e. imported and not
+  // yet released) before calling `SetLayerImageImpl()`.
+  fbl::RefPtr<Fence> wait_fence = fences_.GetFence(wait_event_id);
+  const zx_status_t status = SetLayerImageImpl(layer_id, image_id, std::move(wait_fence));
+  if (status != ZX_OK) {
+    completer.Close(status);
+    return;
+  }
 
   // One-way call. No reply required.
 }
@@ -810,28 +967,37 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
   // This guarantees that layers moved between displays don't end up in two
   // layer lists while each display's committed configuration is updated to match
   // its draft configuration.
+  bool any_display_has_layer_list_change = false;
   for (DisplayConfig& display_config : display_configs_) {
     if (display_config.draft_has_layer_list_change_) {
+      any_display_has_layer_list_change = true;
       display_config.committed_layers_.clear();
     }
   }
 
+  bool any_display_marked_dirty = false;
   for (DisplayConfig& display_config : display_configs_) {
     if (display_config.has_draft_nonlayer_config_change_) {
       display_config.committed_ = display_config.draft_;
       display_config.has_draft_nonlayer_config_change_ = false;
+      display_config.needs_submit_ = true;
+      any_display_marked_dirty = true;
     }
 
     // Update any image layers. This needs to be done before migrating layers, as
     // that needs to know if there are any waiting images.
     for (LayerNode& draft_layer_node : display_config.draft_layers_) {
+      if (draft_layer_node.layer->draft_image_ != nullptr) {
+        display_config.needs_submit_ = true;
+        any_display_marked_dirty = true;
+      }
       if (!draft_layer_node.layer->ResolveDraftLayerProperties()) {
         fdf::error("Failed to resolve draft layer properties for layer {}",
                    draft_layer_node.layer->id().value());
         completer.Close(ZX_ERR_BAD_STATE);
         return;
       }
-      if (!draft_layer_node.layer->ResolveDraftImage(&fences_, latest_config_stamp_)) {
+      if (!draft_layer_node.layer->ResolveDraftImage(latest_config_stamp_)) {
         fdf::error("Failed to resolve draft image for layer {}",
                    draft_layer_node.layer->id().value());
         completer.Close(ZX_ERR_BAD_STATE);
@@ -855,6 +1021,7 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
         if (committed_layer->applied_to_display_id_ != display_config.id() &&
             committed_layer->committed_image_ != nullptr && committed_layer->HasWaitingImages()) {
           committed_layer->committed_image_ = nullptr;
+          committed_layer->committed_image_config_stamp_ = display::kInvalidConfigStamp;
 
           // This doesn't need to be reset anywhere, since we really care about the last
           // display this layer was shown on. Ignoring the 'null' display could cause
@@ -866,11 +1033,39 @@ void Client::CommitConfig(CommitConfigRequestView request, CommitConfigCompleter
       display_config.draft_has_layer_list_change_property_.Set(false);
       display_config.pending_commit_layer_change_ = true;
       display_config.pending_commit_layer_change_property_.Set(true);
+      display_config.needs_submit_ = true;
+      any_display_marked_dirty = true;
     }
 
     // Commit draft configuration changes in committed layers.
     for (LayerNode& committed_layer_node : display_config.committed_layers_) {
+      if (committed_layer_node.layer->draft_layer_config_differs_from_committed_) {
+        display_config.needs_submit_ = true;
+        any_display_marked_dirty = true;
+      }
       committed_layer_node.layer->CommitChanges();
+    }
+  }
+
+  // If the client called CommitConfig() with no draft changes on any display
+  // (e.g. to advance the config stamp on an existing single-display config),
+  // submit all configured displays so the stamp is not silently dropped.
+  if (!any_display_marked_dirty) {
+    for (DisplayConfig& display_config : display_configs_) {
+      if (!display_config.committed_layers_.is_empty()) {
+        display_config.needs_submit_ = true;
+      }
+    }
+  }
+
+  // Retire stale waiting images on layers that are no longer attached to any
+  // display, so their fences do not trigger spurious config submissions or
+  // activate outdated images if the layer is later re-attached.
+  if (any_display_has_layer_list_change) {
+    for (Layer& layer : layers_) {
+      if (!layer.committed_display_config_list_node_.InContainer()) {
+        layer.ClearWaitingImages();
+      }
     }
   }
 
@@ -896,6 +1091,7 @@ zx_status_t Client::ImportImageForCapture(const display::ImageMetadata& image_me
   ZX_DEBUG_ASSERT(image_metadata.tiling_type() == display::ImageTilingType::kCapture);
   ZX_DEBUG_ASSERT(!images_.find(image_id).IsValid());
   ZX_DEBUG_ASSERT(!capture_images_.find(image_id).IsValid());
+  ZX_DEBUG_ASSERT(!outstanding_image_imports_.contains(image_id));
 
   // Ensure display driver supports/implements capture.
   if (!controller_.supports_capture()) {
@@ -912,7 +1108,7 @@ zx_status_t Client::ImportImageForCapture(const display::ImageMetadata& image_me
       controller_.engine_driver_client()->ImportImageForCapture(
           collections.driver_buffer_collection_id, buffer_index);
   if (import_result.is_error()) {
-    return import_result.error_value();
+    return ImportImageEngineToClientErrorStatus(import_result.error_value(), image_id);
   }
   const display::DriverCaptureImageId driver_capture_image_id = import_result.value();
   auto release_image = fit::defer([this, driver_capture_image_id]() {
@@ -1026,6 +1222,7 @@ void Client::SetDisplayPowerMode(SetDisplayPowerModeRequestView request,
     completer.ReplyError(result.error_value());
     return;
   }
+  controller_.OnDisplayPowerModeChanged(display_id, power_mode);
   completer.ReplySuccess();
 }
 
@@ -1053,13 +1250,6 @@ void Client::SetVsyncEnabled(SetVsyncEnabledRequestView request,
   TRACE_DURATION("gfx", "Display::Client::SetVsyncEnabled", "display_id", request->display_id.value,
                  "enabled", request->enabled);
 
-  // Opt-in is unconditional and permanent, even if `display_id` is unknown, so
-  // the event contract does not depend on hot-plug races.
-  if (!uses_split_vsync_events_) {
-    uses_split_vsync_events_ = true;
-    uses_split_vsync_events_property_.Set(true);
-  }
-
   const display::DisplayId display_id(request->display_id);
   auto display_configs_it = display_configs_.find(display_id);
   if (!display_configs_it.IsValid()) {
@@ -1067,11 +1257,13 @@ void Client::SetVsyncEnabled(SetVsyncEnabledRequestView request,
     return;
   }
 
-  display_configs_it->vsync_enabled_ = request->enabled;
+  if (display_configs_it->vsync_enabled_ != request->enabled) {
+    display_configs_it->vsync_enabled_ = request->enabled;
+    controller_.OnClientVsyncPreferencesChanged(*this);
+  }
 }
 
 bool Client::IsVsync2Enabled(display::DisplayId display_id) const {
-  ZX_DEBUG_ASSERT(uses_split_vsync_events_);
   auto display_configs_it = display_configs_.find(display_id);
   return display_configs_it.IsValid() && display_configs_it->vsync_enabled_;
 }
@@ -1079,6 +1271,7 @@ bool Client::IsVsync2Enabled(display::DisplayId display_id) const {
 display::ConfigCheckResult Client::CheckConfigImpl() {
   TRACE_DURATION("gfx", "Display::Client::CheckConfig");
 
+  bool checked_any_display = false;
   for (const DisplayConfig& display_config : display_configs_) {
     if (display_config.draft_layers_.is_empty()) {
       // `SetDisplayLayers()` prevents the client from directly specifying an
@@ -1104,12 +1297,17 @@ display::ConfigCheckResult Client::CheckConfigImpl() {
     }
 
     std::span<const display::ModeAndId> preferred_modes = preferred_modes_result.value();
-    return CheckConfigForDisplay(display_config, preferred_modes);
+    display::ConfigCheckResult result = CheckConfigForDisplay(display_config, preferred_modes);
+    if (result != display::ConfigCheckResult::kOk) {
+      return result;
+    }
+    checked_any_display = true;
   }
 
   // The client needs to process display changes and prepare a configuration
   // that accounts for the added / removed displays.
-  return display::ConfigCheckResult::kEmptyConfig;
+  return checked_any_display ? display::ConfigCheckResult::kOk
+                             : display::ConfigCheckResult::kEmptyConfig;
 }
 
 display::ConfigCheckResult Client::CheckConfigForDisplay(
@@ -1193,6 +1391,11 @@ display::ConfigCheckResult Client::CheckConfigForDisplay(
 
 void Client::SubmitLastCommittedConfig() {
   if (latest_config_stamp_ != display::kInvalidConfigStamp) {
+    for (DisplayConfig& display_config : display_configs_) {
+      if (!display_config.committed_layers_.is_empty()) {
+        display_config.needs_submit_ = true;
+      }
+    }
     SubmitConfig();
   }
 }
@@ -1203,40 +1406,43 @@ void Client::SubmitConfig() {
 
   ZX_DEBUG_ASSERT_MSG(!layers_.is_empty(), "Empty layers during SubmitConfig");
 
-  bool config_missing_image = false;
-
-  // Layers may have pending images, and it is possible that a layer still
-  // uses images from previous configurations. We should take this into account
-  // when sending the config_stamp to `Controller`.
-  //
-  // We keep track of the "current client config stamp" for each image, the
-  // value of which is only updated when a configuration uses an image that is
-  // ready on application, or when the image's wait fence has been signaled and
-  // `ActivateLatestReadyImage()` activates the new image.
-  //
-  // The final config_stamp sent to `Controller` will be the minimum of all
-  // per-layer stamps.
-  display::ConfigStamp displayed_config_stamp = latest_config_stamp_;
-
   for (DisplayConfig& display_config : display_configs_) {
     display_config.committed_.layer_count = 0;
 
-    // Displays with no current layers are filtered out in `Controller::SubmitConfig`,
-    // after it updates its own image tracking logic.
+    if (display_config.committed_layers_.is_empty()) {
+      continue;
+    }
+
+    // Layers may have pending images, and it is possible that a layer still
+    // uses images from previous configurations. We should take this into account
+    // when sending the config_stamp to `Controller`.
+    //
+    // We keep track of the "current client config stamp" for each image, the
+    // value of which is only updated when a configuration uses an image that is
+    // ready on application, or when the image's wait fence has been signaled and
+    // `ActivateLatestReadyImage()` activates the new image.
+    //
+    // The final config_stamp sent to `Controller` will be the minimum of all
+    // per-layer stamps for this display.
+    display::ConfigStamp displayed_config_stamp = latest_config_stamp_;
+    bool config_missing_image = false;
 
     for (LayerNode& applied_layer_node : display_config.committed_layers_) {
       display_config.committed_.layer_count++;
       Layer* applied_layer = applied_layer_node.layer;
       const bool activated = applied_layer->ActivateLatestReadyImage();
-      if (activated && applied_layer->committed_image()) {
-        display_config.pending_commit_layer_change_ = true;
-        display_config.pending_commit_layer_change_property_.Set(true);
+      if (activated) {
+        display_config.needs_submit_ = true;
+        if (applied_layer->committed_image()) {
+          display_config.pending_commit_layer_change_ = true;
+          display_config.pending_commit_layer_change_property_.Set(true);
+        }
       }
 
       // This is subtle. Compute the config stamp for this config as the *earliest* stamp of any
       // `Image` that appears on a `Layer` in this config. The goal is to satisfy the contract of
-      // the `displayed_config_stamp` field of `CoordinatorListener.OnVsync()`, which returns the
-      // config stamp of the latest *fully applied* config. For example, a config is not fully
+      // the `latched_config_stamp` field of `CoordinatorListener.OnConfigLatched()`, which returns
+      // the config stamp of the latest *fully applied* config. For example, a config is not fully
       // applied if one of the images in the config is still waiting on a fence, even if the other
       // images in the config have appeared on-screen.
       //
@@ -1260,10 +1466,9 @@ void Client::SubmitConfig() {
         }
       }
     }
-  }
 
-  if (!config_missing_image && is_owner_) {
-    for (DisplayConfig& display_config : display_configs_) {
+    if (display_config.needs_submit_ && !config_missing_image && is_owner_) {
+      display_config.needs_submit_ = false;
       controller_.SubmitConfig(display_config, displayed_config_stamp, id_);
     }
   }
@@ -1321,22 +1526,6 @@ void Client::NotifyOwnershipChange(bool client_has_ownership) {
       coordinator_listener_->OnClientOwnershipChange(client_has_ownership);
   if (!fidl_transport_status.ok()) {
     fdf::error("FIDL error calling OnClientOwnershipChange: {}", fidl_transport_status.error());
-  }
-}
-
-void Client::NotifyVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                         display::ConfigStamp config_stamp,
-                         display::VsyncAckCookie vsync_ack_cookie) {
-  ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-
-  if (!coordinator_listener_.is_valid()) {
-    return;
-  }
-
-  fidl::OneWayStatus fidl_transport_status = coordinator_listener_->OnVsync(
-      display_id.ToFidl(), timestamp, config_stamp.ToFidl(), vsync_ack_cookie.ToFidl());
-  if (!fidl_transport_status.ok()) {
-    fdf::error("FIDL error calling OnVsync: {}", fidl_transport_status.error());
   }
 }
 
@@ -1510,9 +1699,16 @@ void Client::OnDisplaysChanged(std::span<const display::DisplayId> added_display
   fidl_removed_display_ids.reserve(removed_display_ids.size());
 
   for (display::DisplayId removed_display_id : removed_display_ids) {
+    std::erase_if(pending_displayed_config_stamps_,
+                  [removed_display_id](const ConfigStampPair& stamp) {
+                    return stamp.display_id == removed_display_id;
+                  });
     std::unique_ptr<DisplayConfig> display_config = display_configs_.erase(removed_display_id);
     if (display_config != nullptr) {
       display_config->draft_layers_.clear();
+      for (LayerNode& committed_layer_node : display_config->committed_layers_) {
+        committed_layer_node.layer->ClearWaitingImages();
+      }
       display_config->committed_layers_.clear();
       fidl_removed_display_ids.push_back(display_config->id().ToFidl());
     }
@@ -1524,6 +1720,9 @@ void Client::OnDisplaysChanged(std::span<const display::DisplayId> added_display
 }
 
 void Client::OnFenceSignaled(Fence& fence) {
+  // Keep `fence` alive for the duration of the loop, as `MarkFenceReady()` may
+  // drop the last reference to a one-shot (or released) fence.
+  fbl::RefPtr<Fence> fence_ref(&fence);
   bool new_image_ready = false;
   for (auto& layer : layers_) {
     new_image_ready |= layer.MarkFenceReady(fence);
@@ -1585,6 +1784,15 @@ void Client::ReleaseResources() {
   release_resources_called_ = true;
   draft_display_config_was_validated_ = false;
 
+  // The client's Coordinator FIDL connection is closed, so the outstanding
+  // imports cannot be replied to. The Controller releases the engine driver
+  // images they produce, unless `PrepareStop()` has run.
+  for (const auto& [image_id, outstanding_import] : outstanding_image_imports_) {
+    TRACE_ASYNC_END("gfx", "Display::Client::ImportImage::Outstanding",
+                    outstanding_import.trace_id);
+  }
+  outstanding_image_imports_.clear();
+
   CleanUpAllImages();
   fdf::info("Releasing {} capture images cur={}, pending={}", capture_images_.size(),
             current_capture_image_id_.value(), pending_release_capture_image_id_.value());
@@ -1601,14 +1809,10 @@ void Client::ReleaseResources() {
   // The layer's images have already been handled in `CleanUpImageLayerState`.
   layers_.clear();
 
-  // Release all imported buffer collections on display drivers.
+  // Release all imported buffer collections on display drivers. The Controller
+  // defers releasing collections used by outstanding imports.
   for (const auto& [k, v] : collection_map_) {
-    zx::result<> result =
-        controller_.engine_driver_client()->ReleaseBufferCollection(v.driver_buffer_collection_id);
-    if (result.is_error()) {
-      fdf::warn("Failed to release buffer collection {} on driver: {}",
-                v.driver_buffer_collection_id.value(), result.status_string());
-    }
+    controller_.ReleaseDriverBufferCollection(v.driver_buffer_collection_id);
   }
   collection_map_.clear();
 }
@@ -1620,7 +1824,18 @@ bool Client::CleanUpAllImages() {
     // short-circuit here.
     bool any_layer_changed = false;
     for (Layer& layer : layers_) {
-      any_layer_changed |= layer.CleanUpAllImages();
+      const bool layer_changed = layer.CleanUpAllImages();
+      if (layer_changed) {
+        for (DisplayConfig& display_config : display_configs_) {
+          for (const LayerNode& committed_layer_node : display_config.committed_layers_) {
+            if (committed_layer_node.layer == &layer) {
+              display_config.needs_submit_ = true;
+              break;
+            }
+          }
+        }
+      }
+      any_layer_changed |= layer_changed;
     }
     return any_layer_changed;
   }();
@@ -1636,7 +1851,18 @@ bool Client::CleanUpImage(Image& image) {
     // short-circuit here.
     bool any_layer_changed = false;
     for (Layer& layer : layers_) {
-      any_layer_changed |= layer.CleanUpImage(image);
+      const bool layer_changed = layer.CleanUpImage(image);
+      if (layer_changed) {
+        for (DisplayConfig& display_config : display_configs_) {
+          for (const LayerNode& committed_layer_node : display_config.committed_layers_) {
+            if (committed_layer_node.layer == &layer) {
+              display_config.needs_submit_ = true;
+              break;
+            }
+          }
+        }
+      }
+      any_layer_changed |= layer_changed;
     }
     return any_layer_changed;
   }();
@@ -1755,57 +1981,50 @@ void Client::OnCaptureComplete() {
 }
 
 display::ConfigStamp Client::MapLatchedDriverConfigStamp(
-    display::DriverConfigStamp driver_config_stamp) {
-  auto it =
-      std::find_if(pending_displayed_config_stamps_.begin(), pending_displayed_config_stamps_.end(),
-                   [driver_config_stamp](const ConfigStampPair& stamp) {
-                     return stamp.driver_stamp >= driver_config_stamp;
-                   });
+    display::DisplayId display_id, display::DriverConfigStamp driver_config_stamp) {
+  auto it = std::find_if(
+      pending_displayed_config_stamps_.begin(), pending_displayed_config_stamps_.end(),
+      [display_id, driver_config_stamp](const ConfigStampPair& stamp) {
+        return stamp.display_id == display_id && stamp.driver_stamp >= driver_config_stamp;
+      });
 
   if (it == pending_displayed_config_stamps_.end() || it->driver_stamp != driver_config_stamp) {
     return display::kInvalidConfigStamp;
   }
 
   const display::ConfigStamp client_stamp = it->client_stamp;
-  pending_displayed_config_stamps_.erase(pending_displayed_config_stamps_.begin(), it);
+  // Evict only strictly older stamps for this display so VSyncs from one
+  // display never prune pending stamps belonging to another display.
+  for (auto cur = pending_displayed_config_stamps_.begin(); cur != it;) {
+    if (cur->display_id == display_id) {
+      cur = pending_displayed_config_stamps_.erase(cur);
+    } else {
+      ++cur;
+    }
+  }
   return client_stamp;
-}
-
-void Client::OnDisplayVsync(display::DisplayId display_id, zx_instant_mono_t timestamp,
-                            display::DriverConfigStamp driver_config_stamp) {
-  ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-  ZX_DEBUG_ASSERT(!uses_split_vsync_events_);
-
-  const display::ConfigStamp client_stamp = MapLatchedDriverConfigStamp(driver_config_stamp);
-
-  vsync_queue_.Push(ClientVsyncQueue::Message{.display_id = display_id,
-                                              .timestamp = zx::time_monotonic(timestamp),
-                                              .config_stamp = client_stamp,
-                                              .is_vsync2 = false});
-  DrainVsyncQueue();
 }
 
 void Client::OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp) {
   ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-  ZX_DEBUG_ASSERT(uses_split_vsync_events_);
 
-  vsync_queue_.Push(ClientVsyncQueue::Message{.display_id = display_id,
-                                              .timestamp = timestamp,
-                                              .config_stamp = display::kInvalidConfigStamp,
-                                              .is_vsync2 = true});
+  vsync_queue_.Push(ClientVsyncQueue::Message{
+      .display_id = display_id,
+      .timestamp = timestamp,
+  });
   DrainVsyncQueue();
 }
 
 void Client::OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
                                     display::DriverConfigStamp driver_config_stamp) {
   ZX_DEBUG_ASSERT(controller_.IsRunningOnDriverDispatcher());
-  ZX_DEBUG_ASSERT(uses_split_vsync_events_);
 
   if (!display_configs_.find(display_id).IsValid()) {
     return;
   }
 
-  const display::ConfigStamp client_stamp = MapLatchedDriverConfigStamp(driver_config_stamp);
+  const display::ConfigStamp client_stamp =
+      MapLatchedDriverConfigStamp(display_id, driver_config_stamp);
   if (client_stamp == display::kInvalidConfigStamp) {
     return;
   }
@@ -1821,11 +2040,7 @@ void Client::DrainVsyncQueue() {
   // message would leave the client throttled forever.
   vsync_queue_.DrainUntilThrottled(
       [&](const ClientVsyncQueue::Message& message, display::VsyncAckCookie ack_cookie) {
-        if (message.is_vsync2) {
-          NotifyVsync2(message.display_id, message.timestamp, ack_cookie);
-        } else {
-          NotifyVsync(message.display_id, message.timestamp, message.config_stamp, ack_cookie);
-        }
+        NotifyVsync2(message.display_id, message.timestamp, ack_cookie);
       });
 }
 
@@ -1842,6 +2057,7 @@ void Client::UpdateConfigStampMapping(ConfigStampPair stamps) {
                   pending_displayed_config_stamps_.back().driver_stamp < stamps.driver_stamp);
 
   pending_displayed_config_stamps_.push_back({
+      .display_id = stamps.display_id,
       .driver_stamp = stamps.driver_stamp,
       .client_stamp = stamps.client_stamp,
   });
@@ -1854,8 +2070,6 @@ void Client::AttachInspectNode(inspect::Node client_node) {
   node_ = std::move(client_node);
   node_.RecordUint("priority", priority().ValueForLogging());
   is_owner_property_ = node_.CreateBool("is_owner", false);
-  uses_split_vsync_events_property_ =
-      node_.CreateBool("uses_split_vsync_events", uses_split_vsync_events_);
 }
 
 }  // namespace display_coordinator

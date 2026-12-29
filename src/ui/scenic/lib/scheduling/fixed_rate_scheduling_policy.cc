@@ -6,7 +6,6 @@
 
 #include <lib/syslog/cpp/macros.h>
 
-#include <algorithm>
 #include <utility>
 
 namespace scheduling {
@@ -26,12 +25,14 @@ ScheduledFrameTimes FixedRateSchedulingPolicy::ComputeAsapTargetAndWakeup(
   FX_DCHECK(vsync_interval.get() > 0);
   FX_DCHECK(last_vsync_time.get() >= 0);
 
-  const zx::time next_vsync = FramePredictor::ComputeNextVsyncTime(
-      last_vsync_time, vsync_interval, std::max(now, last_vsync_time + vsync_interval));
+  const zx::time snapped_requested_presentation_time =
+      FramePredictor::SnapRequestedPresentationTime(requested_presentation_time, last_vsync_time,
+                                                    vsync_interval);
+  const zx::time unadvanced_earliest_target = last_vsync_time + vsync_interval;
   return ComputeAsapWakeup({
       .now = now,
-      .requested_presentation_time = requested_presentation_time,
-      .earliest_target = next_vsync,
+      .snapped_requested_presentation_time = snapped_requested_presentation_time,
+      .unadvanced_earliest_target = unadvanced_earliest_target,
       .last_vsync_time = last_vsync_time,
       .vsync_interval = vsync_interval,
   });
@@ -44,9 +45,12 @@ ScheduledFrameTimes FixedRateSchedulingPolicy::ComputePredictedTargetAndWakeup(
   FX_DCHECK(vsync_interval.get() > 0);
   FX_DCHECK(last_vsync_time.get() >= 0);
 
+  const zx::time snapped_requested_presentation_time =
+      FramePredictor::SnapRequestedPresentationTime(requested_presentation_time, last_vsync_time,
+                                                    vsync_interval);
   const PredictedTimes times = frame_predictor_->GetPrediction({
       .now = now,
-      .requested_presentation_time = requested_presentation_time,
+      .requested_presentation_time = snapped_requested_presentation_time,
       .last_vsync_time = last_vsync_time,
       .vsync_interval = vsync_interval,
   });

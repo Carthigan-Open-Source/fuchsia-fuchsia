@@ -199,6 +199,10 @@ impl<DirectoryType: MutableDirectory> MutableConnection<DirectoryType> {
             return Err(Status::ACCESS_DENIED);
         }
 
+        if src.starts_with('/') || dst.starts_with('/') {
+            return Err(Status::INVALID_ARGS);
+        }
+
         let src = Path::validate_and_split(src)?;
         let dst = Path::validate_and_split(dst)?;
 
@@ -577,13 +581,43 @@ mod tests {
 
     #[cfg(not(feature = "fdomain"))]
     #[fuchsia::test]
+    async fn test_rename_invalid_name() {
+        let events = Events::new();
+        let fs = Arc::new(MockFilesystem::new(&events));
+        let (_dir, proxy) = fs.clone().make_connection(fio::PERM_READABLE | fio::PERM_WRITABLE);
+        let (_dir2, proxy2) = fs.clone().make_connection(fio::PERM_READABLE | fio::PERM_WRITABLE);
+
+        for bad_name in ["", ".", "..", "/", "/a", "a/b", "\0", "a\0b"] {
+            let (status, token) = proxy2.deprecated_get_token().await.unwrap();
+            assert_eq!(status, zx_status::sys::ZX_OK);
+            let err = proxy
+                .rename(bad_name, token.unwrap().into(), "dest")
+                .await
+                .unwrap()
+                .expect_err("rename with invalid src should fail");
+            assert_eq!(Status::err_from_raw(err), Status::INVALID_ARGS, "src={bad_name:?}");
+
+            let (status, token) = proxy2.deprecated_get_token().await.unwrap();
+            assert_eq!(status, zx_status::sys::ZX_OK);
+            let err = proxy
+                .rename("src", token.unwrap().into(), bad_name)
+                .await
+                .unwrap()
+                .expect_err("rename with invalid dst should fail");
+            assert_eq!(Status::err_from_raw(err), Status::INVALID_ARGS, "dst={bad_name:?}");
+        }
+        assert!(events.0.lock().is_empty());
+    }
+
+    #[cfg(not(feature = "fdomain"))]
+    #[fuchsia::test]
     async fn test_link_invalid_name() {
         let events = Events::new();
         let fs = Arc::new(MockFilesystem::new(&events));
         let (_dir, proxy) = fs.clone().make_connection(fio::PERM_READABLE | fio::PERM_WRITABLE);
         let (_dir2, proxy2) = fs.clone().make_connection(fio::PERM_READABLE | fio::PERM_WRITABLE);
 
-        for bad_name in ["", ".", "..", "a/b", "\0", "a\0b"] {
+        for bad_name in ["", ".", "..", "/", "/a", "a/b", "\0", "a\0b"] {
             let (status, token) = proxy2.deprecated_get_token().await.unwrap();
             assert_eq!(status, zx_status::sys::ZX_OK);
             let status = proxy.link(bad_name, token.unwrap(), "dest").await.unwrap();

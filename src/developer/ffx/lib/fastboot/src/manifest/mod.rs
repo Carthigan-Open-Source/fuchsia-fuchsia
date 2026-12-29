@@ -14,6 +14,7 @@ use crate::file_resolver::resolvers::Resolver;
 use crate::manifest::resolvers::{
     ArchiveResolver, FlashManifestResolver, FlashManifestTarResolver, ManifestResolver,
 };
+use crate::plan_executor::{FlashConfig, flash_target};
 use crate::util::Event;
 
 type Result<T> = std::result::Result<T, FfxFastbootError>;
@@ -22,15 +23,22 @@ use camino::Utf8Path;
 use chrono::Duration;
 use ffx_config::EnvironmentContext;
 use ffx_fastboot_interface::fastboot_interface::FastbootInterface;
+use ffx_fastboot_plan::{FileResolveError, FlashFile};
 use ffx_flash_manifest::v1::Partition as PartitionV1;
 use ffx_flash_manifest::v2::FlashManifest as FlashManifestV2;
-use ffx_flash_manifest::{BootParams, Command, FlashManifestVersion, ManifestParams};
+use ffx_flash_manifest::{
+    BootParams, Command, FlashManifestError, FlashManifestVersion, FlashPlanOptions,
+    ManifestParams, convert_upload_method,
+};
 use pbms::load_product_bundle;
 use product_bundle::ProductBundle;
 use serde::Deserialize;
 use std::fs::File;
+use std::future::Future;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 
 pub mod resolvers;
@@ -46,40 +54,206 @@ pub struct Image {
     // Ignore the rest of the fields
 }
 
-impl Flash for FlashManifestVersion {
-    async fn flash<F, T>(
-        &self,
-        messenger: &Sender<Event>,
-        file_resolver: &mut F,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-        ssh_key_upload_method: Option<&UploadMethod>,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        match self {
-            Self::V1(v) => {
-                v.flash(messenger, file_resolver, fastboot_interface, cmd, ssh_key_upload_method)
-                    .await?
-            }
-            Self::V2(v) => {
-                v.flash(messenger, file_resolver, fastboot_interface, cmd, ssh_key_upload_method)
-                    .await?
-            }
-            Self::V3(v) => {
-                v.flash(messenger, file_resolver, fastboot_interface, cmd, ssh_key_upload_method)
-                    .await?
-            }
-            Self::V4(v) => {
-                v.flash(messenger, file_resolver, fastboot_interface, cmd, ssh_key_upload_method)
-                    .await?
-            }
-        };
-        Ok(())
+#[derive(Debug)]
+enum ResolverFileKind {
+    Direct(PathBuf),
+    Manifest(String),
+}
+
+pub(crate) struct ResolverFlashFile<'a, F: FileResolver + Send> {
+    resolver: &'a Mutex<&'a mut F>,
+    kind: ResolverFileKind,
+}
+
+impl<F: FileResolver + Send> std::fmt::Debug for ResolverFlashFile<'_, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolverFlashFile").field("kind", &self.kind).finish()
     }
 }
+
+impl<'a, F: FileResolver + Send> ResolverFlashFile<'a, F> {
+    pub(crate) fn manifest(resolver: &'a Mutex<&'a mut F>, file: &str) -> Self {
+        Self { resolver, kind: ResolverFileKind::Manifest(file.to_owned()) }
+    }
+
+    pub(crate) fn host(resolver: &'a Mutex<&'a mut F>, path: &Path) -> Self {
+        Self { resolver, kind: ResolverFileKind::Direct(path.to_path_buf()) }
+    }
+}
+
+impl<F: FileResolver + Send> FlashFile for ResolverFlashFile<'_, F> {
+    fn resolve(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<PathBuf, FileResolveError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            match &self.kind {
+                ResolverFileKind::Direct(path) => Ok(path.clone()),
+                ResolverFileKind::Manifest(file) => {
+                    let mut guard = self.resolver.lock().await;
+                    guard.get_file(file).await.map(PathBuf::from).map_err(|err| match err {
+                        FfxFastbootError::CanonicalizePath { path, source } => {
+                            FileResolveError::CanonicalizePath { path, source }
+                        }
+                        FfxFastbootError::PathOutsideDirectory { path, root } => {
+                            FileResolveError::PathOutsideDirectory { path, root }
+                        }
+                        FfxFastbootError::FileNotFoundInArchive { file } => {
+                            FileResolveError::FileNotFoundInArchive { file }
+                        }
+                        FfxFastbootError::InvalidArchiveFileName => {
+                            FileResolveError::InvalidArchiveFileName { path: PathBuf::from(file) }
+                        }
+                        FfxFastbootError::Io(e) => FileResolveError::Io(e),
+                        other => FileResolveError::ArchiveExtract { message: other.to_string() },
+                    })
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn plan_options_from_params(
+    cmd: &ManifestParams,
+    ssh_key_upload_method: Option<&UploadMethod>,
+) -> FlashPlanOptions {
+    FlashPlanOptions {
+        product: cmd.product.clone(),
+        skip_verify: cmd.skip_verify,
+        no_bootloader_reboot: cmd.no_bootloader_reboot,
+        skip_partitions: cmd.skip_partitions.clone(),
+        oem_stage: cmd.oem_stage.clone(),
+        ssh_key: cmd.ssh_key.as_ref().map(PathBuf::from),
+        ssh_key_upload_method: ssh_key_upload_method.map(convert_upload_method),
+    }
+}
+
+pub(crate) fn flash_config_from_params(cmd: &ManifestParams) -> FlashConfig {
+    FlashConfig {
+        min_timeout_secs: cmd.flash_min_timeout_seconds,
+        timeout_rate_mb_per_second: cmd.flash_timeout_rate_mb_per_second,
+        streaming_flash: cmd.streaming_flash,
+        stream_max_chunk_bytes: cmd.stream_max_chunk_bytes,
+        override_max_download_size: None,
+    }
+}
+
+pub(crate) async fn execute_plan_with_resolver<F, T>(
+    messenger: &Sender<Event>,
+    file_resolver: &mut F,
+    fastboot_interface: &mut T,
+    config: &FlashConfig,
+    build: impl for<'a> FnOnce(
+        &'a Mutex<&'a mut F>,
+    ) -> std::result::Result<
+        ffx_fastboot_plan::FlashPlan<ResolverFlashFile<'a, F>>,
+        FlashManifestError,
+    >,
+) -> Result<()>
+where
+    F: FileResolver + Sync + Send,
+    T: FastbootInterface,
+{
+    let resolver = Mutex::new(file_resolver);
+    let plan = build(&resolver)?;
+    flash_target(&plan, fastboot_interface, config, messenger).await
+}
+
+macro_rules! impl_flash_and_boot_via_plan {
+    ($ty:ty) => {
+        impl Flash for $ty {
+            async fn flash<F, T>(
+                &self,
+                messenger: &Sender<Event>,
+                file_resolver: &mut F,
+                fastboot_interface: &mut T,
+                cmd: ManifestParams,
+                ssh_key_upload_method: Option<&UploadMethod>,
+            ) -> Result<()>
+            where
+                F: FileResolver + Sync + Send,
+                T: FastbootInterface,
+            {
+                let opts = plan_options_from_params(&cmd, ssh_key_upload_method);
+                let config = flash_config_from_params(&cmd);
+                execute_plan_with_resolver(
+                    messenger,
+                    file_resolver,
+                    fastboot_interface,
+                    &config,
+                    |r| {
+                        self.build_flash_plan(
+                            &opts,
+                            |file| ResolverFlashFile::manifest(r, file),
+                            |path| ResolverFlashFile::host(r, path),
+                        )
+                    },
+                )
+                .await
+            }
+        }
+
+        impl Boot for $ty {
+            async fn boot<F, T>(
+                &self,
+                messenger: Sender<Event>,
+                file_resolver: &mut F,
+                slot: String,
+                fastboot_interface: &mut T,
+                cmd: ManifestParams,
+            ) -> Result<()>
+            where
+                F: FileResolver + Sync + Send,
+                T: FastbootInterface,
+            {
+                execute_plan_with_resolver(
+                    &messenger,
+                    file_resolver,
+                    fastboot_interface,
+                    &FlashConfig::default(),
+                    |r| {
+                        self.build_boot_plan(&cmd.product, &slot, cmd.skip_verify, |file| {
+                            ResolverFlashFile::manifest(r, file)
+                        })
+                    },
+                )
+                .await
+            }
+        }
+    };
+}
+
+macro_rules! impl_infallible_unlock_via_plan {
+    ($ty:ty) => {
+        impl Unlock for $ty {
+            async fn unlock<F, T>(
+                &self,
+                messenger: &Sender<Event>,
+                file_resolver: &mut F,
+                fastboot_interface: &mut T,
+            ) -> Result<()>
+            where
+                F: FileResolver + Sync + Send,
+                T: FastbootInterface,
+            {
+                execute_plan_with_resolver(
+                    messenger,
+                    file_resolver,
+                    fastboot_interface,
+                    &FlashConfig::default(),
+                    |r| Ok(self.build_unlock_plan(|file| ResolverFlashFile::manifest(r, file))),
+                )
+                .await
+            }
+        }
+    };
+}
+
+impl_flash_and_boot_via_plan!(FlashManifestVersion);
+impl_flash_and_boot_via_plan!(ffx_flash_manifest::v1::FlashManifest);
+impl_flash_and_boot_via_plan!(ffx_flash_manifest::v2::FlashManifest);
+impl_flash_and_boot_via_plan!(ffx_flash_manifest::v3::FlashManifest);
+impl_flash_and_boot_via_plan!(ffx_flash_manifest::v4::FlashManifest);
 
 impl Unlock for FlashManifestVersion {
     async fn unlock<F, T>(
@@ -92,38 +266,21 @@ impl Unlock for FlashManifestVersion {
         F: FileResolver + Sync + Send,
         T: FastbootInterface,
     {
-        match self {
-            Self::V1(v) => v.unlock(messenger, file_resolver, fastboot_interface).await?,
-            Self::V2(v) => v.unlock(messenger, file_resolver, fastboot_interface).await?,
-            Self::V3(v) => v.unlock(messenger, file_resolver, fastboot_interface).await?,
-            Self::V4(v) => v.unlock(messenger, file_resolver, fastboot_interface).await?,
-        };
-        Ok(())
+        execute_plan_with_resolver(
+            messenger,
+            file_resolver,
+            fastboot_interface,
+            &FlashConfig::default(),
+            |r| self.build_unlock_plan(|file| ResolverFlashFile::manifest(r, file)),
+        )
+        .await
     }
 }
 
-impl Boot for FlashManifestVersion {
-    async fn boot<F, T>(
-        &self,
-        messenger: Sender<Event>,
-        file_resolver: &mut F,
-        slot: String,
-        fastboot_interface: &mut T,
-        cmd: ManifestParams,
-    ) -> Result<()>
-    where
-        F: FileResolver + Sync + Send,
-        T: FastbootInterface,
-    {
-        match self {
-            Self::V1(v) => v.boot(messenger, file_resolver, slot, fastboot_interface, cmd).await?,
-            Self::V2(v) => v.boot(messenger, file_resolver, slot, fastboot_interface, cmd).await?,
-            Self::V3(v) => v.boot(messenger, file_resolver, slot, fastboot_interface, cmd).await?,
-            Self::V4(v) => v.boot(messenger, file_resolver, slot, fastboot_interface, cmd).await?,
-        };
-        Ok(())
-    }
-}
+impl Unlock for ffx_flash_manifest::v1::FlashManifest {}
+impl_infallible_unlock_via_plan!(ffx_flash_manifest::v2::FlashManifest);
+impl_infallible_unlock_via_plan!(ffx_flash_manifest::v3::FlashManifest);
+impl_infallible_unlock_via_plan!(ffx_flash_manifest::v4::FlashManifest);
 
 /// Flash target of Fuchsia userspace fastboot that replaces the blob volume while keeping user
 /// data intact.

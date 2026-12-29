@@ -4,6 +4,7 @@
 
 #include "src/devices/usb/drivers/usb-hub/usb-hub.h"
 
+#include <endian.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
@@ -23,7 +24,10 @@
 #include <atomic>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <utility>
+
+#include <usb/interface-list.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace fendpoint = fuchsia_hardware_usb_endpoint;
@@ -54,6 +58,9 @@ void PortStatus::Reset() {
 UsbHubDevice::~UsbHubDevice() { Shutdown(); }
 
 zx_status_t UsbHubDevice::UsbHubInterfaceResetPort(uint32_t port) {
+  // Synchronous ControlOut/ControlTransfer runs on the shared usb-bus synchronized dispatcher;
+  // usb-bus needs EP0 offload (fxr/1997780) before wiring up UsbHciInterface.ResetPort to avoid
+  // self-deadlock.
   return SetFeature(kClassPortOut, USB_FEATURE_PORT_RESET, static_cast<uint8_t>(port));
 }
 
@@ -76,18 +83,112 @@ zx_status_t UsbHubDevice::GetPortStatus() {
   return ZX_OK;
 }
 
+zx::result<> UsbHubDevice::InitInterruptEndpoint() {
+  zx::result interfaces = usb_descriptors::InterfaceList::Create(usb_.borrow(), /*skip_alt=*/false);
+  if (interfaces.is_error()) {
+    fdf::error("Failed to fetch USB descriptors: {}", interfaces);
+    return interfaces.take_error();
+  }
+  bool found_ep = false;
+  usb_endpoint_info_descriptor_t interrupt_endpoint{};
+  const usb_ss_ep_comp_descriptor_info_t* interrupt_ss_comp = nullptr;
+  // According to USB 2.0 Specification section 11.12.1 a hub should have exactly one
+  // interrupt endpoint and no other endpoints.
+  for (const auto& interface : *interfaces) {
+    if (interface.descriptor()->b_num_endpoints == 1) {
+      auto eplist = interface.GetEndpointList();
+      auto ep = eplist.begin();
+      if (ep == eplist.end() || !usb_ep_is_int(ep->descriptor()) ||
+          !usb_ep_is_in(ep->descriptor())) {
+        continue;
+      }
+      interrupt_endpoint = *ep->descriptor();
+      interrupt_ss_comp = ep->ss_companion().value_or(nullptr);
+      found_ep = true;
+      break;
+    }
+  }
+  if (!found_ep) {
+    fdf::error("Initialization failed: no interrupt endpoint found");
+    return zx::error(ZX_ERR_IO);
+  }
+  const size_t max_packet = usb_ep_max_packet(&interrupt_endpoint);
+  if (max_packet == 0) {
+    fdf::error("Initialization failed: interrupt endpoint has zero max packet size");
+    return zx::error(ZX_ERR_IO);
+  }
+  interrupt_max_packet_ = max_packet;
+  const fdescriptor::wire::UsbEndpointDescriptor fidl_ep_desc{
+      .b_length = interrupt_endpoint.b_length,
+      .b_descriptor_type = interrupt_endpoint.b_descriptor_type,
+      .b_endpoint_address = interrupt_endpoint.b_endpoint_address,
+      .bm_attributes = interrupt_endpoint.bm_attributes,
+      .w_max_packet_size = le16toh(interrupt_endpoint.w_max_packet_size),
+      .b_interval = interrupt_endpoint.b_interval,
+  };
+  fdescriptor::wire::UsbSsEpCompDescriptor fidl_ss_comp_desc{};
+  if (interrupt_ss_comp != nullptr) {
+    fidl_ss_comp_desc = {
+        .b_length = interrupt_ss_comp->b_length,
+        .b_descriptor_type = interrupt_ss_comp->b_descriptor_type,
+        .b_max_burst = interrupt_ss_comp->b_max_burst,
+        .bm_attributes = interrupt_ss_comp->bm_attributes,
+        .w_bytes_per_interval = le16toh(interrupt_ss_comp->w_bytes_per_interval),
+    };
+  }
+  const uint8_t ep_addr = interrupt_endpoint.b_endpoint_address;
+  const auto enable_endpoint = [&](bool enable) -> zx_status_t {
+    const fidl::WireResult result =
+        fidl::WireCall(usb_)->EnableEndpoint(fidl_ep_desc, fidl_ss_comp_desc, enable);
+    if (!result.ok()) {
+      if (!enable && result.is_peer_closed()) {
+        fdf::debug("EnableEndpoint(0x{:02x}, false) on closed channel: {}", ep_addr,
+                   result.FormatDescription());
+        return ZX_ERR_PEER_CLOSED;
+      }
+      fdf::error("EnableEndpoint(0x{:02x}, {}) transport error: {}", ep_addr, enable,
+                 result.FormatDescription());
+      return result.status();
+    }
+    if (result->is_error()) {
+      const zx_status_t err = result->error_value();
+      return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+    }
+    return ZX_OK;
+  };
+  zx_status_t status = enable_endpoint(true);
+  if (status != ZX_OK) {
+    fdf::error("Initialization failed due to {}", zx_status_get_string(status));
+    return zx::error(status);
+  }
+  auto disable_endpoint = fit::defer([&] {
+    zx_status_t disable_status = enable_endpoint(false);
+    if (disable_status != ZX_OK && disable_status != ZX_ERR_IO_NOT_PRESENT &&
+        disable_status != ZX_ERR_PEER_CLOSED) {
+      fdf::warn("Failed to disable interrupt endpoint 0x{:02x} during cleanup: {}", ep_addr,
+                zx_status_get_string(disable_status));
+    }
+  });
+
+  status = interrupt_ep_.Init(ep_addr, usb_, dispatcher());
+  if (status != ZX_OK) {
+    fdf::error("Failed to initialize interrupt endpoint client: {}", zx_status_get_string(status));
+    return zx::error(status);
+  }
+  // Once the Endpoint channel is bound, closing it triggers controller-side endpoint disable.
+  disable_endpoint.cancel();
+  return zx::ok();
+}
+
 zx::result<> UsbHubDevice::Start(fdf::DriverContext context) {
   std::shared_ptr<fdf::Namespace> incoming(context.take_incoming());
 
-  zx::result usb = compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
+  zx::result usb = incoming->Connect<fusb::UsbService::Device>();
   if (usb.is_error()) {
-    fdf::error("Failed to connect to parent USB protocol: {}", usb);
+    fdf::error("Failed to connect to parent USB FIDL service: {}", usb);
     return usb.take_error();
   }
-  usb_ = *usb;
-  if (!usb_.is_valid()) {
-    return zx::error(ZX_ERR_NOT_SUPPORTED);
-  }
+  usb_ = std::move(*usb);
 
   zx::result bus = compat::ConnectBanjo<ddk::UsbBusProtocolClient>(incoming);
   if (bus.is_error()) {
@@ -100,65 +201,9 @@ zx::result<> UsbHubDevice::Start(fdf::DriverContext context) {
   }
 
   // First -- configure all endpoints and initialize the hub interface
-  std::optional<usb::InterfaceList> interfaces;
-  zx_status_t status = usb::InterfaceList::Create(usb_, false, &interfaces);
-  if (status != ZX_OK) {
-    return zx::error(status);
+  if (zx::result ep_status = InitInterruptEndpoint(); ep_status.is_error()) {
+    return ep_status.take_error();
   }
-  bool found_ep = false;
-  const usb_ss_ep_comp_descriptor_t* interrupt_ss_comp = nullptr;
-  // According to USB 2.0 Specification section 11.12.1 a hub should have exactly one
-  // interrupt endpoint and no other endpoints.
-  for (auto& interface : *interfaces) {
-    if (interface.descriptor()->b_num_endpoints == 1) {
-      auto eplist = interface.GetEndpointList();
-      auto ep = eplist.begin();
-      if (ep == eplist.end() || !usb_ep_is_int(ep->descriptor()) ||
-          !usb_ep_is_in(ep->descriptor())) {
-        continue;
-      }
-      interrupt_endpoint_ = *ep->descriptor();
-      interrupt_ss_comp = ep->ss_companion().value_or(nullptr);
-      found_ep = true;
-      break;
-    }
-  }
-  if (!found_ep) {
-    fdf::error("Initialization failed: no interrupt endpoint found");
-    return zx::error(ZX_ERR_IO);
-  }
-  const size_t max_packet = usb_ep_max_packet(&interrupt_endpoint_);
-  if (max_packet == 0) {
-    fdf::error("Initialization failed: interrupt endpoint has zero max packet size");
-    return zx::error(ZX_ERR_IO);
-  }
-  interrupt_max_packet_ = max_packet;
-  status = usb_.EnableEndpoint(&interrupt_endpoint_, interrupt_ss_comp, true);
-  if (status != ZX_OK) {
-    fdf::error("Initialization failed due to {}", zx_status_get_string(status));
-    return zx::error(status);
-  }
-  auto disable_endpoint = fit::defer([&] {
-    zx_status_t disable_status =
-        usb_.EnableEndpoint(&interrupt_endpoint_, interrupt_ss_comp, false);
-    if (disable_status != ZX_OK && disable_status != ZX_ERR_IO_NOT_PRESENT) {
-      fdf::warn("Failed to disable interrupt endpoint during cleanup: {}",
-                zx_status_get_string(disable_status));
-    }
-  });
-
-  zx::result usb_fidl = incoming->Connect<fusb::UsbService::Device>();
-  if (usb_fidl.is_error()) {
-    fdf::error("Failed to connect to parent USB FIDL service: {}", usb_fidl);
-    return usb_fidl.take_error();
-  }
-  status = interrupt_ep_.Init(interrupt_endpoint_.b_endpoint_address, *usb_fidl, dispatcher());
-  if (status != ZX_OK) {
-    fdf::error("Failed to initialize interrupt endpoint client: {}", zx_status_get_string(status));
-    return zx::error(status);
-  }
-  // Once the Endpoint channel is bound, closing it triggers controller-side endpoint disable.
-  disable_endpoint.cancel();
   interrupt_ep_.SetOnUnbind([this](fidl::UnbindInfo info) { OnInterruptEndpointUnbind(info); });
   {
     fbl::AutoLock l(&interrupt_queue_lock_);
@@ -184,7 +229,12 @@ zx::result<> UsbHubDevice::Start(fdf::DriverContext context) {
     }
     interrupt_vmo_id_ = *vmo_id;
   }
-  speed_ = usb_.GetSpeed();
+  const fidl::WireResult speed_result = fidl::WireCall(usb_)->GetDeviceSpeed();
+  if (!speed_result.ok()) {
+    fdf::error("Failed to get device speed: {}", speed_result.FormatDescription());
+    return zx::error(speed_result.status());
+  }
+  speed_ = fidl::ToUnderlying(speed_result->speed);
   uint16_t desc_type = (speed_ == fdescriptor::UsbSpeed::kSuper
                             ? fidl::ToUnderlying(fdescriptor::DescriptorType::kHubSuperSpeed)
                             : fidl::ToUnderlying(fdescriptor::DescriptorType::kHub));
@@ -204,7 +254,7 @@ zx::result<> UsbHubDevice::Start(fdf::DriverContext context) {
   auto raw_desc = descriptor;
 
   // Config bus
-  status = bus_.SetHubInterface(this, &usb_hub_interface_protocol_ops_);
+  zx_status_t status = bus_.SetHubInterface(this, &usb_hub_interface_protocol_ops_);
   if (status != ZX_OK) {
     fdf::error("Could not set hub interface");
     return zx::error(status);
@@ -684,7 +734,7 @@ void UsbHubDevice::HandleResetComplete(PortNumber port) {
       constexpr uint16_t kClearTtEp0Addr0Out = 0x0000;
       constexpr uint16_t kClearTtEp0Addr0In = 0x8000;
       for (uint16_t tt_value : {kClearTtEp0Addr0Out, kClearTtEp0Addr0In}) {
-        zx_status_t tt_status = ControlOut(kClassPortOut, kClearTtBuffer, tt_value, 1, nullptr, 0);
+        zx_status_t tt_status = ControlOut(kClassPortOut, kClearTtBuffer, tt_value, 1);
         if (tt_status != ZX_OK && tt_status != ZX_ERR_IO_NOT_PRESENT) {
           fdf::error("Failed to clear TT buffer ({:#06x}) for port {}: {}", tt_value, port.value(),
                      zx_status_get_string(tt_status));
@@ -714,19 +764,17 @@ zx_status_t UsbHubDevice::PowerOnPorts() {
 }
 
 zx::result<usb_port_status_t> UsbHubDevice::GetPortStatus(PortNumber port) {
-  zx::result<std::vector<uint8_t>> result =
-      ControlIn(kClassPortIn, fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0,
-                port.value(), sizeof(usb_port_status_t));
-  if (result.is_error()) {
-    return zx::error(result.error_value());
+  usb_port_status_t status{};
+  zx::result<size_t> actual = ControlIn(
+      kClassPortIn, fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0, port.value(),
+      std::span<uint8_t>(reinterpret_cast<uint8_t*>(&status), sizeof(status)));
+  if (actual.is_error()) {
+    return actual.take_error();
   }
-  auto data = result.value();
-  if (data.size() != sizeof(usb_port_status_t)) {
+  if (*actual != sizeof(status)) {
     fdf::error("ERROR: Request response size does not match port_status size");
     return zx::error(ZX_ERR_BAD_STATE);
   }
-  usb_port_status_t status;
-  memcpy(&status, data.data(), sizeof(status));
   uint16_t port_change = status.w_port_change;
   std::vector<zx_status_t> pending_operations;
   if (port_change & USB_C_PORT_CONNECTION) {
@@ -842,48 +890,68 @@ zx_status_t UsbHubDevice::Shutdown() {
 
 zx_status_t UsbHubDevice::SetFeature(uint8_t request_type, uint16_t feature, uint16_t index) {
   return ControlOut(request_type, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
-                    feature, index, nullptr, 0);
+                    feature, index);
 }
 
 zx_status_t UsbHubDevice::ClearFeature(uint8_t request_type, uint16_t feature, uint16_t index) {
   return ControlOut(request_type, fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
-                    feature, index, nullptr, 0);
+                    feature, index);
 }
 
-zx::result<std::vector<uint8_t>> UsbHubDevice::ControlIn(uint8_t request_type, uint8_t request,
-                                                         uint16_t value, uint16_t index,
-                                                         size_t read_size) {
-  if (!usb_request_is_in(request_type)) {
-    return zx::error(ZX_ERR_INVALID_ARGS);
+zx::result<size_t> UsbHubDevice::ControlTransfer(uint8_t request_type, uint8_t request,
+                                                 uint16_t value, uint16_t index,
+                                                 std::span<uint8_t> read_buffer) {
+  if (!usb_.is_valid()) {
+    return zx::error(ZX_ERR_BAD_STATE);
   }
-  ZX_ASSERT(read_size <= kMaxRequestLength);
 
-  std::vector<uint8_t> data(read_size);
-  size_t actual = 0;
-  zx_status_t status = usb_.ControlIn(request_type, request, value, index, ZX_TIME_INFINITE,
-                                      read_size == 0 ? nullptr : data.data(), read_size, &actual);
-  if (status != ZX_OK) {
-    return zx::error(status);
+  const fdescriptor::wire::UsbSetup setup{
+      .bm_request_type = request_type,
+      .b_request = request,
+      .w_value = value,
+      .w_index = index,
+      .w_length = static_cast<uint16_t>(read_buffer.size()),
+  };
+  const fidl::WireResult result =
+      fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  if (!result.ok()) {
+    if (result.is_peer_closed() || result.is_canceled()) {
+      fdf::debug("ControlTransfer on closed channel: {}", result.FormatDescription());
+    } else {
+      fdf::error("ControlTransfer transport error: {}", result.FormatDescription());
+    }
+    return zx::error(result.status());
   }
-  if (actual > read_size) {
-    fdf::error("ControlIn returned {} bytes, exceeding buffer size {}", actual, read_size);
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return zx::error(err == ZX_OK ? ZX_ERR_INTERNAL : err);
+  }
+  const fidl::VectorView<uint8_t>& read_data = result->value()->read_data;
+  if (read_data.size() > read_buffer.size()) {
+    fdf::error("ControlTransfer returned {} bytes, exceeding buffer size {}", read_data.size(),
+               read_buffer.size());
     return zx::error(ZX_ERR_IO_OVERRUN);
   }
-  data.resize(actual);
-  return zx::ok(std::move(data));
+  if (!read_data.empty()) {
+    memcpy(read_buffer.data(), read_data.data(), read_data.size());
+  }
+  return zx::ok(read_data.size());
+}
+
+zx::result<size_t> UsbHubDevice::ControlIn(uint8_t request_type, uint8_t request, uint16_t value,
+                                           uint16_t index, std::span<uint8_t> read_buffer) {
+  if (!usb_request_is_in(request_type) || read_buffer.size() > kMaxRequestLength) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  return ControlTransfer(request_type, request, value, index, read_buffer);
 }
 
 zx_status_t UsbHubDevice::ControlOut(uint8_t request_type, uint8_t request, uint16_t value,
-                                     uint16_t index, const void* write_buffer, size_t write_size) {
+                                     uint16_t index) {
   if (!usb_request_is_out(request_type)) {
     return ZX_ERR_INVALID_ARGS;
   }
-  ZX_ASSERT(write_size <= kMaxRequestLength);
-  if (write_size > 0 && write_buffer == nullptr) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-  return usb_.ControlOut(request_type, request, value, index, ZX_TIME_INFINITE,
-                         static_cast<const uint8_t*>(write_buffer), write_size);
+  return ControlTransfer(request_type, request, value, index, {}).status_value();
 }
 
 }  // namespace usb_hub

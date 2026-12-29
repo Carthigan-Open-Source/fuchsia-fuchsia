@@ -4,12 +4,27 @@
 
 """Fuchsia FXT trace binary builder for generating in-memory and file-based traces."""
 
+import enum
 import hashlib
 import io
 import json
 import os
 import struct
 from typing import Any, BinaryIO, Self
+
+
+class BlobType(enum.IntEnum):
+    """FXT type-5 Blob record payload format types."""
+
+    DATA = 1
+    LAST_BRANCH = 2
+    PERFETTO = 3
+
+
+# Maximum payload bytes per type-5 Perfetto blob record; leaves room for the
+# header word and an inline name up to 255 bytes within the 4095-word record
+# limit.
+_MAX_PERFETTO_BLOB_PAYLOAD_BYTES = 32_000
 
 
 class Builder:
@@ -882,6 +897,83 @@ class Builder:
         res += Builder._pack_word(tid)
         res += args_bytes
         self._buf.write(res)
+        return self
+
+    def add_blob(
+        self,
+        name: str,
+        payload: bytes,
+        blob_type: int = BlobType.DATA,
+    ) -> Self:
+        """Append an FXT type-5 Blob record.
+
+        Args:
+            name: Inline blob name (may be empty).
+            payload: Raw blob payload bytes.
+            blob_type: 8-bit blob format type (see `BlobType`).
+
+        Returns:
+            The builder instance for method chaining.
+
+        Raises:
+            ValueError: If `blob_type` is out of range, or the record exceeds
+                the maximum FXT record size (4095 words) or 15-bit payload
+                length limit (32767 bytes).
+        """
+        blob_type_int = int(blob_type)
+        if not 0 <= blob_type_int <= 0xFF:
+            raise ValueError(
+                f"blob_type must be in 0..255, got {blob_type_int}"
+            )
+        if len(payload) > 0x7FFF:
+            raise ValueError(
+                f"Blob payload too long ({len(payload)} bytes > 32767)"
+            )
+        name_ref = Builder._make_string_ref(name)
+        name_bytes = name.encode("utf-8")
+        words = (
+            1
+            + Builder._align(len(name_bytes)) // 8
+            + Builder._align(len(payload)) // 8
+        )
+        if words > 0xFFF:
+            raise ValueError(
+                f"Record exceeds maximum FXT size of 4095 words: {words}"
+            )
+        header = (
+            5
+            | (words << 4)
+            | (name_ref << 16)
+            | (len(payload) << 32)
+            | (blob_type_int << 48)
+        )
+        res = Builder._pack_word(header)
+        res += Builder._pad_bytes(name_bytes)
+        res += Builder._pad_bytes(payload)
+        self._buf.write(res)
+        return self
+
+    def add_perfetto_blob(self, payload: bytes, name: str = "") -> Self:
+        """Append serialized Perfetto `Trace` protobuf bytes as Perfetto blob record(s).
+
+        Payloads larger than `_MAX_PERFETTO_BLOB_PAYLOAD_BYTES` are split across
+        consecutive `BlobType.PERFETTO` records, matching Perfetto's FXT
+        tokenizer which concatenates Perfetto blob payloads before parsing.
+
+        Args:
+            payload: Serialized Perfetto `Trace` protobuf bytes.
+            name: Optional inline blob name.
+
+        Returns:
+            The builder instance for method chaining.
+        """
+        if not payload:
+            return self.add_blob(
+                name=name, payload=b"", blob_type=BlobType.PERFETTO
+            )
+        for offset in range(0, len(payload), _MAX_PERFETTO_BLOB_PAYLOAD_BYTES):
+            chunk = payload[offset : offset + _MAX_PERFETTO_BLOB_PAYLOAD_BYTES]
+            self.add_blob(name=name, payload=chunk, blob_type=BlobType.PERFETTO)
         return self
 
     def to_bytes(self) -> bytes:

@@ -307,13 +307,108 @@ class GeneratedWorkspaceFiles(object):
             else:
                 assert False, "Unknown entry type: %s" % entry["type"]
 
+    @staticmethod
+    def _ensure_parent_writable(parent_dir: str, stop_dir: str) -> None:
+        """Ensure the nearest existing ancestor of `parent_dir` inside `stop_dir` is writable."""
+        cur = os.path.normpath(parent_dir)
+        stop = os.path.normpath(stop_dir)
+        while not os.path.exists(cur):
+            next_cur = os.path.dirname(cur)
+            if next_cur == cur:
+                return
+            cur = next_cur
+            if cur == stop:
+                break
+        if os.path.isdir(cur):
+            make_removable(cur)
+
+    def _sync_in_place(self, out_dir: Path) -> None:
+        """Synchronize recorded entries into `out_dir`, preserving unchanged mtimes."""
+        desired_paths = {
+            os.path.normpath(path)
+            for path, entry in self._files.items()
+            if entry["type"] != "input_file"
+        }
+
+        # Remove stale files, symlinks, and empty directories bottom-up so
+        # path kind transitions (file <-> directory) succeed cleanly.
+        out_root = str(out_dir)
+        for root, subdirs, files in os.walk(out_root, topdown=False):
+            rel_root = os.path.relpath(root, out_root)
+            for name in files:
+                full_path = os.path.join(root, name)
+                rel_path = os.path.normpath(os.path.join(rel_root, name))
+                if rel_path not in desired_paths:
+                    make_removable(root)
+                    make_removable(full_path)
+                    os.unlink(full_path)
+            for name in subdirs:
+                full_path = os.path.join(root, name)
+                rel_path = os.path.normpath(os.path.join(rel_root, name))
+                if os.path.islink(full_path):
+                    if rel_path not in desired_paths:
+                        make_removable(root)
+                        make_removable(full_path)
+                        os.unlink(full_path)
+                elif not os.listdir(full_path):
+                    make_removable(root)
+                    make_removable(full_path)
+                    os.rmdir(full_path)
+
+        for path, entry in self._files.items():
+            entry_type = entry["type"]
+            if entry_type in ("symlink", "raw_symlink"):
+                link_path = os.path.join(out_root, path)
+                self._ensure_parent_writable(
+                    os.path.dirname(link_path), out_root
+                )
+                if os.path.lexists(link_path) and not os.path.islink(link_path):
+                    make_removable(link_path)
+                if entry_type == "symlink":
+                    build_utils.force_symlink(link_path, entry["target"])
+                else:
+                    build_utils.force_raw_symlink(link_path, entry["target"])
+            elif entry_type == "file":
+                file_path = os.path.join(out_root, path)
+                expected_bytes = entry["content"].encode("utf-8")
+                want_exec = bool(entry.get("executable", False))
+                unchanged = False
+                if not os.path.islink(file_path) and os.path.isfile(file_path):
+                    st = os.stat(file_path)
+                    mode_ok = (
+                        stat.S_IMODE(st.st_mode) == 0o755
+                        if want_exec
+                        else not (st.st_mode & 0o111)
+                    )
+                    if mode_ok:
+                        try:
+                            with open(file_path, "rb") as f:
+                                unchanged = f.read() == expected_bytes
+                        except OSError:
+                            unchanged = False
+                if not unchanged:
+                    parent_dir = os.path.dirname(file_path)
+                    self._ensure_parent_writable(parent_dir, out_root)
+                    if os.path.lexists(file_path):
+                        make_removable(file_path)
+                        os.unlink(file_path)
+                    os.makedirs(parent_dir, exist_ok=True)
+                    with open(file_path, "wb") as f:
+                        f.write(expected_bytes)
+                    if want_exec:
+                        os.chmod(file_path, 0o755)
+            elif entry_type == "input_file":
+                pass
+            else:
+                raise AssertionError(f"Unknown entry type: {entry_type}")
+
     def update_if_needed(self, out_dir: Path, manifest_path: Path) -> bool:
         """Write all recorded entries if they differ from the content of a given manifest.
 
         If the manifest exists and its content matches the recorded entries,
-        then this method does not do anything. Otherwise, it will overwrite
-        the manifests with new values, clean the output directory, and re-populate
-        it entirely with new content.
+        then this method does not do anything. Otherwise, it updates the
+        manifest and synchronizes `out_dir` in place so unchanged files and
+        symlinks keep their mtimes.
 
         Args:
             out_dir: Output directory to update if needed.
@@ -327,10 +422,17 @@ class GeneratedWorkspaceFiles(object):
                 # Nothing to change here.
                 return False
 
+        # Invalidate the manifest before mutating `out_dir` and rewrite it only
+        # after the update succeeds so an interrupted sync is never mistaken
+        # for an up-to-date directory on the next run.
+        manifest_path.unlink(missing_ok=True)
+        if out_dir.is_dir() and not out_dir.is_symlink():
+            self._sync_in_place(out_dir)
+        else:
+            create_clean_dir(str(out_dir))
+            self.write(out_dir)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(current_manifest)
-        create_clean_dir(str(out_dir))
-        self.write(out_dir)
         return True
 
 
@@ -639,6 +741,7 @@ def record_fuchsia_workspace(
     )
 
     _record_abseil_cpp_repository(generated, fuchsia_dir)
+    _record_zlib_repository(generated, fuchsia_dir)
 
 
 def _record_abseil_cpp_repository(
@@ -695,7 +798,7 @@ def _record_abseil_cpp_repository(
             "@platforms//os:fuchsia": [
                 "@@//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
                 "@@//sdk/lib/async-loop:async-loop-cpp",
-                "@@//sdk/lib/fdio",
+                "@@//sdk/lib/fdio:directory_headers",
             ],
             "//conditions:default": [],
         },
@@ -710,6 +813,36 @@ def _record_abseil_cpp_repository(
                 )
             else:
                 generated.record_symlink(dst_path, src_dir / name)
+
+
+def _record_zlib_repository(
+    generated: GeneratedWorkspaceFiles,
+    fuchsia_dir: Path,
+) -> None:
+    """Record the @zlib repository in workspace/fuchsia_build_generated/zlib.
+
+    Overlay //third_party/zlib/BUILD.bazel with Fuchsia's checked-in
+    //build/bazel/zlib.BUILD.bazel so @zlib builds libz.so as a shared library
+    on Fuchsia and a static library on host/default, while symlinking all other
+    entries directly to //third_party/zlib.
+    """
+    zlib_src = fuchsia_dir / "third_party" / "zlib"
+    if not zlib_src.exists():
+        return
+
+    zlib_build_overlay = fuchsia_dir / "build" / "bazel" / "zlib.BUILD.bazel"
+    assert (
+        zlib_build_overlay.exists()
+    ), f"Expected @zlib overlay BUILD file not found at {zlib_build_overlay}"
+
+    # LINT.IfChange
+    dst_root = "workspace/fuchsia_build_generated/zlib"
+    # LINT.ThenChange(//build/bazel/toplevel.MODULE.bazel)
+    for name in sorted(os.listdir(zlib_src)):
+        if name in (".git", "BUILD.bazel"):
+            continue
+        generated.record_symlink(f"{dst_root}/{name}", zlib_src / name)
+    generated.record_symlink(f"{dst_root}/BUILD.bazel", zlib_build_overlay)
 
 
 def _sync_toplevel_symlinks(
@@ -1190,7 +1323,7 @@ bazel_dep(name = "fuchsia_rules_common", version = "0.0")
             with (file_path).open("rb") as f:
                 gn_args_json = json.load(f)
             args_bzl_content = GnBuildArgs.generate_args_bzl(
-                gn_args_json, file_path
+                gn_args_json, Path(relative_path)
             )
 
             if relative_path.startswith("vendor_"):
@@ -2054,10 +2187,6 @@ def generate_fuchsia_platform_sysroot_repository(
         module(name = "{repository_name}")
 
         bazel_dep(name = "fuchsia_rules_common", version = "")
-        local_path_override(
-            module_name = "fuchsia_rules_common",
-            path = "{fuchsia_dir}/build/bazel_sdk/fuchsia_rules_common",
-        )
         bazel_dep(name = "platforms", version = "1.1.0")
         bazel_dep(name = "rules_license", version = "1.0.0")
         """

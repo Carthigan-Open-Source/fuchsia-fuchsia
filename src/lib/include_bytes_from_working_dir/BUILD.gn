@@ -34,6 +34,7 @@ rustc_macro("include_bytes_from_working_dir") {
     ":*",
     "//src/lib/assembly/vbmeta:*",
     "//src/lib/versioning/version-history/rust/proc-macro:*",
+    "//src/starnix/lib/selinux/testdata:*",
     "//src/sys/component_manager:*",
     "//src/sys/pkg/lib/update-package:*",
   ]

@@ -124,14 +124,10 @@ fx_cc_test_binary(
     # The tests use EXPECT_DEATH, so the generated manifest needs the gtest
     # death test shard.
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
-    copts = [
-        # TODO(https://fxbug.dev/570694755): bazel2gn maps copts to GN
-        # configs += [...]; cflags_cc is emitted via raw_attribute above.
-        # @bazel2gn:skip
-        "--std=c++20",
-        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-        "-Wno-vla-cxx-extension",
-    ],
+    # TODO(https://fxbug.dev/570694755): bazel2gn maps copts to GN
+    # configs += [...]; cflags_cc is emitted via raw_attribute above.
+    # @bazel2gn:skip
+    copts = ["--std=c++20"],
     disable_build_flags = ["//build/config:language"],
     deps = [
         ":base",

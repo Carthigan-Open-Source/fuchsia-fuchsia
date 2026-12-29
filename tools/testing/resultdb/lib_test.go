@@ -67,7 +67,7 @@ func TestSetTestDetailsToResultSink(t *testing.T) {
 	extraTags := []*resultpb.StringPair{
 		{Key: "key1", Value: "value1"},
 	}
-	result, _, _, err := testDetailsToResultSink(extraTags, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink(extraTags, detail, DetermineSubInvocationTarget(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Cannot parse test detail. got %s", err)
 	}
@@ -134,7 +134,7 @@ func TestSetTestDetailsToResultSink_FailureReason_ExceedsMaxSize(t *testing.T) {
 	extraTags := []*resultpb.StringPair{
 		{Key: "key1", Value: "value1"},
 	}
-	result, _, _, err := testDetailsToResultSink(extraTags, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink(extraTags, detail, DetermineSubInvocationTarget(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Cannot parse test detail. got %s", err)
 	}
@@ -225,7 +225,7 @@ func TestSetTestDetailsToResultSink_NonSuccessCases(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			extraTags := []*resultpb.StringPair{}
-			result, _, _, err := testDetailsToResultSink(extraTags, &tc.detail, outputRoot)
+			result, _, _, err := testDetailsToResultSink(extraTags, &tc.detail, DetermineSubInvocationTarget(&tc.detail), outputRoot)
 			if err != nil {
 				t.Fatalf("Cannot parse test detail: %s", err)
 			}
@@ -265,7 +265,7 @@ func TestSetTestCaseToResultSink(t *testing.T) {
 		},
 		ComponentID: 1478143,
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 5 {
 		t.Errorf("Got %d test case results, want 5", len(results))
 	}
@@ -342,7 +342,7 @@ func TestSetTestCaseToResultSink_WithFailureReason(t *testing.T) {
 		},
 	}
 
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("Got %d test case results, want 1", len(results))
 	}
@@ -391,7 +391,7 @@ func TestSetTestCaseToResultSink_WithFailureReason_DefaultKind(t *testing.T) {
 		},
 	}
 
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 2 {
 		t.Fatalf("Got %d test case results, want 2", len(results))
 	}
@@ -441,7 +441,7 @@ func TestTestDetailsToResultSink_PanicsOnNilErrorsInCases(t *testing.T) {
 		},
 	}
 
-	_, _, _, _ = testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	_, _, _, _ = testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 }
 
 func TestToResultDBFailureReason_PanicsOnNilError(t *testing.T) {
@@ -848,7 +848,7 @@ func TestPropertiesReportedInResults(t *testing.T) {
 		t.Errorf("Got tags %v, want a %q tag", result.Tags, key)
 	}
 
-	result, _, _, err := testDetailsToResultSink(buildTags, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink(buildTags, detail, DetermineSubInvocationTarget(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Cannot parse test detail. got %s", err)
 	}
@@ -858,7 +858,7 @@ func TestPropertiesReportedInResults(t *testing.T) {
 	}
 	assertBuilderReported(t, result)
 
-	caseResults, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, outputRoot)
+	caseResults, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(caseResults) != 1 {
 		t.Fatalf("Got %d test case results, want 1", len(caseResults))
 	}
@@ -1100,7 +1100,7 @@ func TestExoneratedTestCase(t *testing.T) {
 		},
 	}
 
-	results, exonerations, skipped := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, exonerations, skipped := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 
 	if len(results) != 2 {
 		t.Fatalf("Got %d test case results, want 2", len(results))
@@ -1153,7 +1153,7 @@ func TestExoneratedTestCase(t *testing.T) {
 
 	// Custom ExonerationExplanation overrides the default and is HTML-escaped.
 	detail.Cases[0].ExonerationExplanation = "Exonerated by LUCI Analysis <flake_rate & failure_rate>."
-	_, customExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	_, customExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(customExonerations) != 1 {
 		t.Fatalf("Got %d custom exonerations, want 1", len(customExonerations))
 	}
@@ -1164,7 +1164,7 @@ func TestExoneratedTestCase(t *testing.T) {
 
 	// Oversized ExonerationExplanation is truncated to MaxExplanationHTMLLength without splitting HTML entities.
 	detail.Cases[0].ExonerationExplanation = strings.Repeat("a", MaxExplanationHTMLLength-5) + "<<<<"
-	_, truncatedExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	_, truncatedExonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(truncatedExonerations) != 1 {
 		t.Fatalf("Got %d truncated exonerations, want 1", len(truncatedExonerations))
 	}
@@ -1186,7 +1186,7 @@ func TestExoneratedTestDetail(t *testing.T) {
 		DurationMillis: 500,
 	}
 
-	result, exoneration, skipped, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	result, exoneration, skipped, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Unexpected error mapping details: %v", err)
 	}
@@ -1221,7 +1221,7 @@ func TestExoneratedTestDetail(t *testing.T) {
 
 	// Custom ExonerationExplanation overrides the default and is HTML-escaped.
 	detail.ExonerationExplanation = "Exonerated by LUCI Analysis (met failure_rate <threshold>)."
-	_, customExoneration, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	_, customExoneration, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("Unexpected error mapping details with custom explanation: %v", err)
 	}
@@ -1678,7 +1678,7 @@ func TestTestDetailsToResultSink_Location(t *testing.T) {
 		Status:      runtests.TestSuccess,
 		StartTime:   time.Now(),
 	}
-	result, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+	result, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 	if err != nil {
 		t.Fatalf("testDetailsToResultSink failed: %v", err)
 	}
@@ -1712,7 +1712,7 @@ func TestTestCaseToResultSink_Location(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1747,7 +1747,7 @@ func TestTestCaseToResultSink_StructuredTestID_TargetTest(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1756,6 +1756,7 @@ func TestTestCaseToResultSink_StructuredTestID_TargetTest(t *testing.T) {
 		t.Fatalf("expected TestIdStructured to be set")
 	}
 	want := &sinkpb.TestIdentifier{
+		CoarseName:         "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
 		FineName:           "FrobnicatedSuite",
 		CaseNameComponents: []string{"VerifyOutput"},
 	}
@@ -1770,44 +1771,49 @@ func TestTestCaseToResultSink_StructuredTestID_TargetTest(t *testing.T) {
 // The legacy test_id keeps its pre-split form.
 func TestTestCaseToResultSink_StructuredTestID_RunnerDerived(t *testing.T) {
 	for _, tc := range []struct {
-		runner       string
-		caseName     string
-		wantFineName string
-		wantCaseName string
-		wantScheme   string
-		wantLegacyID string
+		runner         string
+		caseName       string
+		wantCoarseName string
+		wantFineName   string
+		wantCaseName   string
+		wantScheme     string
+		wantLegacyID   string
 	}{
 		{
-			runner:       "gtest_runner",
-			caseName:     "Inst/FrobnicatedSuite.VerifyOutput/0",
-			wantFineName: "Inst/FrobnicatedSuite",
-			wantCaseName: "VerifyOutput/0",
-			wantScheme:   "gtest",
-			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:Inst/FrobnicatedSuite.VerifyOutput/0",
+			runner:         "gtest_runner",
+			caseName:       "Inst/FrobnicatedSuite.VerifyOutput/0",
+			wantCoarseName: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
+			wantFineName:   "Inst/FrobnicatedSuite",
+			wantCaseName:   "VerifyOutput/0",
+			wantScheme:     "gtest",
+			wantLegacyID:   "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:Inst/FrobnicatedSuite.VerifyOutput/0",
 		},
 		{
-			runner:       "rust_test_runner",
-			caseName:     "tests::verify_output",
-			wantFineName: "tests",
-			wantCaseName: "verify_output",
-			wantScheme:   "rust",
-			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:tests::verify_output",
+			runner:         "rust_test_runner",
+			caseName:       "tests::verify_output",
+			wantCoarseName: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
+			wantFineName:   "tests",
+			wantCaseName:   "verify_output",
+			wantScheme:     "rust",
+			wantLegacyID:   "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:tests::verify_output",
 		},
 		{
-			runner:       "rust_test_runner",
-			caseName:     "verify_output",
-			wantFineName: "crate",
-			wantCaseName: "verify_output",
-			wantScheme:   "rust",
-			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:verify_output",
+			runner:         "rust_test_runner",
+			caseName:       "verify_output",
+			wantCoarseName: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
+			wantFineName:   "crate",
+			wantCaseName:   "verify_output",
+			wantScheme:     "rust",
+			wantLegacyID:   "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:verify_output",
 		},
 		{
-			runner:       "elf_test_runner",
-			caseName:     "main",
-			wantFineName: "",
-			wantCaseName: "main",
-			wantScheme:   "flat",
-			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:main",
+			runner:         "elf_test_runner",
+			caseName:       "main",
+			wantCoarseName: "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
+			wantFineName:   "undefined",
+			wantCaseName:   "main",
+			wantScheme:     "flat",
+			wantLegacyID:   "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm/:main",
 		},
 	} {
 		t.Run(tc.runner+"/"+tc.caseName, func(t *testing.T) {
@@ -1829,14 +1835,16 @@ func TestTestCaseToResultSink_StructuredTestID_RunnerDerived(t *testing.T) {
 					},
 				},
 			}
-			if got := DetermineScheme(detail); got != tc.wantScheme {
-				t.Errorf("DetermineScheme() = %q, want %q", got, tc.wantScheme)
+			scheme := DetermineScheme(detail)
+			if scheme != tc.wantScheme {
+				t.Errorf("DetermineScheme() = %q, want %q", scheme, tc.wantScheme)
 			}
-			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, t.TempDir())
+			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), scheme, t.TempDir())
 			if len(results) != 1 {
 				t.Fatalf("expected 1 result, got %d", len(results))
 			}
 			want := &sinkpb.TestIdentifier{
+				CoarseName:         tc.wantCoarseName,
 				FineName:           tc.wantFineName,
 				CaseNameComponents: []string{tc.wantCaseName},
 			}
@@ -1868,7 +1876,7 @@ func TestTestCaseToResultSink_StructuredTestID_HostTest(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1877,6 +1885,7 @@ func TestTestCaseToResultSink_StructuredTestID_HostTest(t *testing.T) {
 		t.Fatalf("expected TestIdStructured to be set")
 	}
 	want := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/absl_hardening_tests",
 		FineName:           "AbseilHardeningTest",
 		CaseNameComponents: []string{"TestFeatureA"},
 	}
@@ -1906,7 +1915,7 @@ func TestTestCaseToResultSink_StructuredTestID_RustEmptySuiteName(t *testing.T) 
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
 	}
@@ -1915,6 +1924,7 @@ func TestTestCaseToResultSink_StructuredTestID_RustEmptySuiteName(t *testing.T) 
 		t.Fatalf("expected TestIdStructured to be set")
 	}
 	want := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/structured_config_repackaging_test",
 		FineName:           "crate",
 		CaseNameComponents: []string{"config_requires_values"},
 	}
@@ -2001,7 +2011,7 @@ func TestGoPackageName(t *testing.T) {
 					Status:   runtests.TestSuccess,
 				},
 			}
-			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, &detail, "")
+			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, &detail, DetermineSubInvocationTarget(&detail), DetermineScheme(&detail), "")
 			if len(results) == 0 || results[0].TestIdStructured == nil {
 				t.Fatalf("expected structured test result")
 			}
@@ -2072,13 +2082,14 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 7 {
 		t.Fatalf("expected 7 results, got %d", len(results))
 	}
 
 	// 1. Top-level test: package fine_name, test function as single case component.
 	want0 := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/resultdb_lib_tests",
 		FineName:           "tools/testing/resultdb",
 		CaseNameComponents: []string{"TestTopLevel"},
 	}
@@ -2088,6 +2099,7 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 
 	// 2. Subtest: package fine_name, full DisplayName as single case component without splitting.
 	want1 := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/resultdb_lib_tests",
 		FineName:           "tools/testing/resultdb",
 		CaseNameComponents: []string{"TestParent/subtest_1"},
 	}
@@ -2097,6 +2109,7 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 
 	// 3. Nested subtest: package fine_name, full DisplayName preserved verbatim.
 	want2 := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/resultdb_lib_tests",
 		FineName:           "tools/testing/resultdb",
 		CaseNameComponents: []string{"TestParent/subtest_2/nested"},
 	}
@@ -2106,6 +2119,7 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 
 	// 4. Leading / consecutive slashes in subtest name (e.g. t.Run("/some/dir")): slashes preserved verbatim.
 	want3 := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/resultdb_lib_tests",
 		FineName:           "tools/testing/resultdb",
 		CaseNameComponents: []string{"TestSSHRmDir//some/dir"},
 	}
@@ -2115,6 +2129,7 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 
 	// 5. Trailing slash subtest (e.g. t.Run(".../\\s+.../")): slashes preserved verbatim.
 	want4 := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/resultdb_lib_tests",
 		FineName:           "tools/testing/resultdb",
 		CaseNameComponents: []string{"TestParse/trailing/\\s+.../"},
 	}
@@ -2124,6 +2139,7 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 
 	// 6. Leading reserved character: reserved char <= ',' wrapped in brackets, slashes preserved verbatim.
 	want5 := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/resultdb_lib_tests",
 		FineName:           "tools/testing/resultdb",
 		CaseNameComponents: []string{"[ #1/!2]"},
 	}
@@ -2133,6 +2149,7 @@ func TestTestCaseToResultSink_StructuredTestID_Go(t *testing.T) {
 
 	// 7. Fallback to CaseName when DisplayName is empty.
 	want6 := &sinkpb.TestIdentifier{
+		CoarseName:         "host_x64/resultdb_lib_tests",
 		FineName:           "tools/testing/resultdb",
 		CaseNameComponents: []string{"FallbackCase"},
 	}
@@ -2159,7 +2176,7 @@ func TestTestCaseToResultSink_StructuredTestID_Exoneration(t *testing.T) {
 			},
 		},
 	}
-	_, exonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	_, exonerations, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(exonerations) != 1 {
 		t.Fatalf("expected 1 exoneration, got %d", len(exonerations))
 	}
@@ -2168,6 +2185,7 @@ func TestTestCaseToResultSink_StructuredTestID_Exoneration(t *testing.T) {
 		t.Fatalf("expected TestIdStructured to be set on exoneration")
 	}
 	want := &sinkpb.TestIdentifier{
+		CoarseName:         "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
 		FineName:           "Suite",
 		CaseNameComponents: []string{"ExoneratedCase"},
 	}
@@ -2182,21 +2200,24 @@ func TestTestCaseToResultSink_StructuredTestID_Exoneration(t *testing.T) {
 func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 	outputRoot := t.TempDir()
 
-	t.Run("target test", func(t *testing.T) {
+	t.Run("target test with product bundle suffix", func(t *testing.T) {
 		detail := &runtests.TestDetails{
-			Name:      "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm",
+			Name:      "fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm-core.x64",
 			Status:    runtests.TestExonerated,
 			StartTime: time.Now(),
 		}
-		res, exon, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		res, exon, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := &sinkpb.TestIdentifier{
-			CaseNameComponents: []string{"*fixture"},
+			CaseNameComponents: []string{"fuchsia-pkg://fuchsia.com/my-package#meta/my-test.cm"},
 		}
 		if !proto.Equal(res.TestIdStructured, want) {
 			t.Errorf("TestIdStructured diff: got %+v, want %+v", res.TestIdStructured, want)
+		}
+		if res.TestId != detail.Name {
+			t.Errorf("TestId = %q, want %q", res.TestId, detail.Name)
 		}
 		if exon == nil || exon.TestIdStructured == nil {
 			t.Fatalf("expected exoneration with TestIdStructured")
@@ -2212,12 +2233,12 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 			Status:    runtests.TestSuccess,
 			StartTime: time.Now(),
 		}
-		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		want := &sinkpb.TestIdentifier{
-			CaseNameComponents: []string{"*fixture"},
+			CaseNameComponents: []string{"host_x64/standalone_tool_test"},
 		}
 		if !proto.Equal(res.TestIdStructured, want) {
 			t.Errorf("TestIdStructured diff: got %+v, want %+v", res.TestIdStructured, want)
@@ -2239,7 +2260,7 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 				},
 			},
 		}
-		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2257,7 +2278,7 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 			Status:    runtests.TestSkipped,
 			StartTime: time.Now(),
 		}
-		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, outputRoot)
+		res, _, _, err := testDetailsToResultSink([]*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), outputRoot)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2273,10 +2294,12 @@ func TestTestDetailsToResultSink_StructuredTestID(t *testing.T) {
 func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing.T) {
 	outputRoot := t.TempDir()
 
+	const pkgName = "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm"
 	testCases := []struct {
 		name         string
 		suiteName    string
 		caseName     string
+		wantCoarse   string
 		wantFine     string
 		wantCase     string
 		wantLegacyID string
@@ -2285,7 +2308,8 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "component URL fragment case name starting with hash",
 			suiteName:    "",
 			caseName:     "#meta/test.cm",
-			wantFine:     "",
+			wantCoarse:   pkgName,
+			wantFine:     "undefined",
 			wantCase:     "[#meta/test.cm]",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/:#meta/test.cm",
 		},
@@ -2293,6 +2317,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "quoted case name starting with double quote",
 			suiteName:    "TestParseValues",
 			caseName:     "\"hello\"",
+			wantCoarse:   pkgName,
 			wantFine:     "TestParseValues",
 			wantCase:     "[\"hello\"]",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/TestParseValues:\"hello\"",
@@ -2301,6 +2326,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "case name with multiple leading disallowed characters and spaces",
 			suiteName:    "my-suite",
 			caseName:     "   #!test_case",
+			wantCoarse:   pkgName,
 			wantFine:     "my-suite",
 			wantCase:     "[   #!test_case]",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/my-suite:   #!test_case",
@@ -2309,6 +2335,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "leading asterisk is wrapped in brackets",
 			suiteName:    "MySuite",
 			caseName:     "*fixture",
+			wantCoarse:   pkgName,
 			wantFine:     "MySuite",
 			wantCase:     "[*fixture]",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/MySuite:*fixture",
@@ -2317,6 +2344,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "regular case name without disallowed prefix is unchanged",
 			suiteName:    "MySuite",
 			caseName:     "MyCase",
+			wantCoarse:   pkgName,
 			wantFine:     "MySuite",
 			wantCase:     "MyCase",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/MySuite:MyCase",
@@ -2325,6 +2353,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "empty case name produces empty case component",
 			suiteName:    "MySuite",
 			caseName:     "",
+			wantCoarse:   pkgName,
 			wantFine:     "MySuite",
 			wantCase:     "",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/MySuite:",
@@ -2333,6 +2362,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "case name starting with hash is wrapped in brackets",
 			suiteName:    "MySuite",
 			caseName:     "###",
+			wantCoarse:   pkgName,
 			wantFine:     "MySuite",
 			wantCase:     "[###]",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/MySuite:###",
@@ -2341,6 +2371,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 			name:         "case name with single double quote is wrapped in brackets",
 			suiteName:    "TestFailsParseValues",
 			caseName:     "\"",
+			wantCoarse:   pkgName,
 			wantFine:     "TestFailsParseValues",
 			wantCase:     "[\"]",
 			wantLegacyID: "fuchsia-pkg://fuchsia.com/my-pkg#meta/my-test.cm/TestFailsParseValues:\"",
@@ -2364,7 +2395,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 					},
 				},
 			}
-			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+			results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 			if len(results) != 1 {
 				t.Fatalf("expected 1 result, got %d", len(results))
 			}
@@ -2373,6 +2404,7 @@ func TestTestCaseToResultSink_StructuredTestID_LeadingDisallowedChars(t *testing
 				t.Fatalf("expected TestIdStructured to be set")
 			}
 			want := &sinkpb.TestIdentifier{
+				CoarseName:         tc.wantCoarse,
 				FineName:           tc.wantFine,
 				CaseNameComponents: []string{tc.wantCase},
 			}
@@ -2417,13 +2449,14 @@ func TestTestCaseToResultSink_StructuredTestID_FlatScheme(t *testing.T) {
 			},
 		},
 	}
-	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, outputRoot)
+	results, _, _ := testCaseToResultSink(detail.Cases, []*resultpb.StringPair{}, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), outputRoot)
 	if len(results) != 3 {
 		t.Fatalf("expected 3 results, got %d", len(results))
 	}
-	// ResultDB scheme "flat" defines only the case level; fine_name must be empty.
+	// Multi-case flat suites use coarse=testName and fine="undefined" under fuchsia bundling.
 	want0 := &sinkpb.TestIdentifier{
-		FineName:           "",
+		CoarseName:         "//scripts/shac/tests:cml_test",
+		FineName:           "undefined",
 		CaseNameComponents: []string{"test_cml_format"},
 	}
 	if !proto.Equal(results[0].TestIdStructured, want0) {
@@ -2431,7 +2464,8 @@ func TestTestCaseToResultSink_StructuredTestID_FlatScheme(t *testing.T) {
 	}
 
 	want1 := &sinkpb.TestIdentifier{
-		FineName:           "",
+		CoarseName:         "//scripts/shac/tests:cml_test",
+		FineName:           "undefined",
 		CaseNameComponents: []string{"InlineDirTest.InlineDirPino"},
 	}
 	if !proto.Equal(results[1].TestIdStructured, want1) {
@@ -2439,7 +2473,8 @@ func TestTestCaseToResultSink_StructuredTestID_FlatScheme(t *testing.T) {
 	}
 
 	want2 := &sinkpb.TestIdentifier{
-		FineName:           "",
+		CoarseName:         "//scripts/shac/tests:cml_test",
+		FineName:           "undefined",
 		CaseNameComponents: []string{"some_case"},
 	}
 	if !proto.Equal(results[2].TestIdStructured, want2) {
@@ -2604,7 +2639,7 @@ func TestCasePropertyCacheWithTags(t *testing.T) {
 	}
 	buildTags := []*resultpb.StringPair{{Key: "builder", Value: "core.x64-release"}}
 
-	results, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, t.TempDir())
+	results, _, _ := testCaseToResultSink(detail.Cases, buildTags, detail, DetermineSubInvocationTarget(detail), DetermineScheme(detail), t.TempDir())
 	if len(results) != len(detail.Cases) {
 		t.Fatalf("got %d results, want %d", len(results), len(detail.Cases))
 	}
@@ -3156,7 +3191,7 @@ func TestTestToUploadRequests(t *testing.T) {
 		logFile := writeTestFile(t, outputRoot, filepath.Join("my_output_dir", "stdout-and-stderr.txt"), "log content")
 
 		detail := suiteDetail(runtests.TestSuccess)
-		reqs, skipped, err := testToUploadRequests(detail, nil, outputRoot, 0)
+		reqs, skipped, err := testToUploadRequests(detail, nil, outputRoot, DetermineSubInvocationTarget(detail), 0)
 		if err != nil || len(skipped) != 0 {
 			t.Fatalf("testToUploadRequests(passing) = skipped:%v err:%v", skipped, err)
 		}
@@ -3171,7 +3206,7 @@ func TestTestToUploadRequests(t *testing.T) {
 		logFile := writeTestFile(t, outputRoot, filepath.Join("my_output_dir", "stdout-and-stderr.txt"), "log content")
 
 		detail := suiteDetail(runtests.TestFailure)
-		reqs, skipped, err := testToUploadRequests(detail, nil, outputRoot, 1)
+		reqs, skipped, err := testToUploadRequests(detail, nil, outputRoot, DetermineSubInvocationTarget(detail), 1)
 		if err != nil || len(skipped) != 0 {
 			t.Fatalf("testToUploadRequests(failing) = skipped:%v err:%v", skipped, err)
 		}
@@ -3184,7 +3219,7 @@ func TestTestToUploadRequests(t *testing.T) {
 	t.Run("oversized skipped test name", func(t *testing.T) {
 		longName := strings.Repeat("a", MaxTestIDLength+1)
 		detail := &runtests.TestDetails{Name: longName, Status: runtests.TestFailure}
-		reqs, skipped, err := testToUploadRequests(detail, nil, t.TempDir(), 0)
+		reqs, skipped, err := testToUploadRequests(detail, nil, t.TempDir(), DetermineSubInvocationTarget(detail), 0)
 		if err != nil || len(reqs) != 0 || !cmp.Equal(skipped, []string{longName}) {
 			t.Errorf("skipped long test got reqs=%d skipped=%v err=%v", len(reqs), skipped, err)
 		}
@@ -3207,12 +3242,12 @@ func TestTestToUploadRequests(t *testing.T) {
 			StartTime:  time.Unix(1700000000, 0),
 			TestResult: runtests.TestResult{Cases: cases},
 		}
-		reqs, skipped, err := testToUploadRequests(detail, nil, t.TempDir(), 0)
+		reqs, skipped, err := testToUploadRequests(detail, nil, t.TempDir(), DetermineSubInvocationTarget(detail), 0)
 		if err != nil || len(skipped) != 0 {
 			t.Fatalf("batch testToUploadRequests = skipped:%v err:%v", skipped, err)
 		}
 		decoded := decodeUploadRequests(t, reqs)
-		if diff := cmp.Diff(decoded.resultBatchSizes, []int{MaxBatchSize, MaxBatchSize, 11}); diff != "" {
+		if diff := cmp.Diff(decoded.resultBatchSizes, []int{MaxBatchSize, MaxBatchSize, 10}); diff != "" {
 			t.Errorf("result batch sizes diff (-got +want):\n%s", diff)
 		}
 		if diff := cmp.Diff(decoded.exonBatchSizes, []int{MaxBatchSize, MaxBatchSize, 10}); diff != "" {
@@ -3273,19 +3308,14 @@ func TestPartitionSummarySubInvocations(t *testing.T) {
 		wantTestIDs := map[SubInvocationTarget][]string{
 			gtestTarget: {
 				"fuchsia-pkg://fuchsia.com/gtest-ok#meta/ok.cm/Suite:Ok",
-				"fuchsia-pkg://fuchsia.com/gtest-ok#meta/ok.cm",
 			},
 			rustTarget: {
 				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r1.cm/ModA:c1",
-				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r1.cm",
 				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r2.cm/ModB:c2",
-				"fuchsia-pkg://fuchsia.com/pkg-r#meta/r2.cm",
 			},
 			goTarget: {
 				"host_x64/go_suite/:TestGo",
-				"host_x64/go_suite",
 				"host_x64/go_suite/:TestGo",
-				"host_x64/go_suite",
 			},
 			flatTarget: {
 				"host_x64/single_pass",
@@ -3552,4 +3582,69 @@ func TestPartitionSummarySubInvocations(t *testing.T) {
 			t.Errorf("expected empty temp dir after summary error, got %d entries", len(entries))
 		}
 	})
+}
+
+func TestBundledStructuredTestIDLengthLimit_Exonerations(t *testing.T) {
+	hashSuffix := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return "_" + hex.EncodeToString(sum[:4])
+	}
+	encodedStructuredLen := func(target SubInvocationTarget, id *sinkpb.TestIdentifier) int {
+		n := len(":!::#") +
+			countEscapedBytes(target.ModuleName) +
+			len(target.ModuleScheme) +
+			countEscapedBytes(id.GetCoarseName()) +
+			countEscapedBytes(id.GetFineName())
+		for i, c := range id.GetCaseNameComponents() {
+			if i > 0 {
+				n++
+			}
+			n += countEscapedBytes(c)
+		}
+		return n
+	}
+
+	rawCase := strings.Repeat("x", 420)
+	caseDetail := &runtests.TestDetails{
+		Name:   "fuchsia-pkg://fuchsia.com/my-package#meta/my-component-test.cm-core.x64",
+		Status: runtests.TestFailure,
+		TestResult: runtests.TestResult{
+			Cases: []runtests.TestCaseResult{{
+				SuiteName: "suite",
+				CaseName:  rawCase,
+				Status:    runtests.TestExonerated,
+				Format:    "Rust",
+			}},
+		},
+	}
+	caseTarget := DetermineSubInvocationTarget(caseDetail)
+	res, exon, skipped := testCaseToResultSink(caseDetail.Cases, nil, caseDetail, caseTarget, DetermineScheme(caseDetail), t.TempDir())
+	if len(skipped) != 0 || len(res) != 1 || len(exon) != 1 {
+		t.Fatalf("cased truncated exoneration got res=%d exon=%d skipped=%v", len(res), len(exon), skipped)
+	}
+	gotCase := res[0].TestIdStructured.GetCaseNameComponents()[0]
+	if gotCase == rawCase || !strings.HasSuffix(gotCase, hashSuffix(rawCase)) || len(res[0].TestIdStructured.GetCoarseName()) > maxStructuredLevelLength || encodedStructuredLen(caseTarget, res[0].TestIdStructured) > MaxTestIDLength {
+		t.Errorf("cased case name was not hash-truncated within limits: got=%q (encoded=%d)", gotCase, encodedStructuredLen(caseTarget, res[0].TestIdStructured))
+	}
+	if !proto.Equal(res[0].TestIdStructured, exon[0].TestIdStructured) || res[0].TestId != exon[0].TestId {
+		t.Errorf("cased result/exoneration mismatch: res=%+v exon=%+v", res[0], exon[0])
+	}
+
+	caselessBase := "fuchsia-pkg://fuchsia.com/" + strings.Repeat("s", 460) + "#meta/t.cm"
+	caselessDetail := &runtests.TestDetails{
+		Name:   caselessBase + "-core.x64",
+		Status: runtests.TestExonerated,
+	}
+	caselessTarget := DetermineSubInvocationTarget(caselessDetail)
+	cRes, cExon, skippedID, err := testDetailsToResultSink(nil, caselessDetail, caselessTarget, t.TempDir())
+	if err != nil || skippedID != "" {
+		t.Fatalf("caseless truncated exoneration got skipped=%q err=%v", skippedID, err)
+	}
+	gotCaseless := cRes.TestIdStructured.GetCaseNameComponents()[0]
+	if gotCaseless == caselessBase || !strings.HasSuffix(gotCaseless, hashSuffix(caselessBase)) || encodedStructuredLen(caselessTarget, cRes.TestIdStructured) > MaxTestIDLength {
+		t.Errorf("caseless case name was not hash-truncated within limits: got=%q (encoded=%d)", gotCaseless, encodedStructuredLen(caselessTarget, cRes.TestIdStructured))
+	}
+	if !proto.Equal(cRes.TestIdStructured, cExon.TestIdStructured) || cRes.TestId != caselessDetail.Name || cExon.TestId != caselessDetail.Name {
+		t.Errorf("caseless result/exoneration mismatch: res=%+v exon=%+v", cRes, cExon)
+	}
 }

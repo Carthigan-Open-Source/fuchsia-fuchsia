@@ -27,6 +27,18 @@ TestBase::TestBase() : loop_(&kAsyncLoopConfigNeverAttachToThread) {}
 
 TestBase::~TestBase() = default;
 
+fake_display::FakeDisplayDeviceConfig TestBase::GetFakeDisplayDeviceConfig() const {
+  return {
+      .engine_info = display::EngineInfo({
+          .max_layer_count = 1,
+          .max_connected_display_count = 1,
+          .is_capture_supported = true,
+          .is_split_vsync_supported = false,
+      }),
+      .periodic_vsync = false,
+  };
+}
+
 void TestBase::SetUp() {
   loop_.StartThread("display::TestBase::loop_");
 
@@ -35,16 +47,8 @@ void TestBase::SetUp() {
   ASSERT_OK(create_sysmem_provider_result);
   ASSERT_NE(create_sysmem_provider_result.value(), nullptr);
 
-  static constexpr fake_display::FakeDisplayDeviceConfig kDeviceConfig = {
-      .engine_info = display::EngineInfo({
-          .max_layer_count = 1,
-          .max_connected_display_count = 1,
-          .is_capture_supported = true,
-      }),
-      .periodic_vsync = false,
-  };
   fake_display_stack_ = std::make_unique<fake_display::FakeDisplayStack>(
-      std::move(create_sysmem_provider_result).value(), kDeviceConfig);
+      std::move(create_sysmem_provider_result).value(), GetFakeDisplayDeviceConfig());
   incoming_root_directory_ = fake_display_stack_->ServeCoordinator();
 }
 

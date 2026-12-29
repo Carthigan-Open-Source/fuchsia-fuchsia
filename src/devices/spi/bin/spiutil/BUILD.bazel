@@ -3,19 +3,23 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Preserve GN-only //src/lib/ddk dependency for GN build parity.
-# @bazel2gn:raw_attribute:deps += [ "//src/lib/ddk" ]
 fx_cc_binary(
     name = "spiutil",
     srcs = ["spiutil.cc"],
-    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-    copts = ["-Wno-vla-cxx-extension"],
     deps = [
         "//sdk/lib/component/incoming/cpp",
         "//src/zircon/lib/zircon",
         "//zircon/system/ulib/spi",
     ],
+)
+
+fx_packaged_binary(
+    name = "spiutil_packaged",
+    binary = ":spiutil",
+    binary_name = "spiutil",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

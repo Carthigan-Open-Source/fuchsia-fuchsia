@@ -26,7 +26,7 @@ TEST(FakeBti, CreateFakeBti) {
   zx::bti bti = std::move(result.value());
 
   EXPECT_NE(bti.get(), ZX_HANDLE_INVALID);
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, PinVmo) {
@@ -55,7 +55,7 @@ TEST(FakeBti, PinVmo) {
   EXPECT_EQ(addrs[kPageCount], 42);
 
   ASSERT_NO_DEATH(([pmt_handle]() { EXPECT_OK(zx_pmt_unpin(pmt_handle)); }));
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, GetPinnedVmos) {
@@ -92,7 +92,7 @@ TEST(FakeBti, GetPinnedVmos) {
   EXPECT_EQ(pinned_vmo_info[0].offset, 0u);
 
   // Close the returned VMO handle.
-  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.get()), ZX_OK);
+  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.release()), ZX_OK);
 
   // Unpin all the PMT handles.
   ASSERT_NO_DEATH(([pmt_handle]() { EXPECT_OK(zx_pmt_unpin(pmt_handle)); }));
@@ -101,7 +101,7 @@ TEST(FakeBti, GetPinnedVmos) {
   EXPECT_TRUE(vmo_result.is_ok());
   EXPECT_TRUE(vmo_result->empty());
 
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, GetPinnedVmosWithOffset) {
@@ -145,14 +145,14 @@ TEST(FakeBti, GetPinnedVmosWithOffset) {
   EXPECT_EQ(val, read_val);
 
   // Close the returned VMO handle.
-  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.get()), ZX_OK);
+  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.release()), ZX_OK);
 
   // Unpin all the PMT handles.
   ASSERT_NO_DEATH(([pmt_handle]() { EXPECT_OK(zx_pmt_unpin(pmt_handle)); }));
   vmo_result = fake_bti::GetPinnedVmo(zx::unowned_bti(bti));
   EXPECT_TRUE(vmo_result.is_ok());
   EXPECT_TRUE(vmo_result->empty());
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, GetMultiplePinnedVmos) {
@@ -196,8 +196,8 @@ TEST(FakeBti, GetMultiplePinnedVmos) {
   EXPECT_EQ(pinned_vmo_info[1].offset, kPageSize);
 
   // Close the returned VMO handles.
-  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.get()), ZX_OK);
-  EXPECT_EQ(zx_handle_close(pinned_vmo_info[1].vmo.get()), ZX_OK);
+  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.release()), ZX_OK);
+  EXPECT_EQ(zx_handle_close(pinned_vmo_info[1].vmo.release()), ZX_OK);
 
   // Unpin all the PMT handles.
   ASSERT_NO_DEATH(([pmt_handle]() { EXPECT_OK(zx_pmt_unpin(pmt_handle)); }));
@@ -210,7 +210,7 @@ TEST(FakeBti, GetMultiplePinnedVmos) {
   EXPECT_TRUE(vmo_result.is_ok());
   EXPECT_TRUE(vmo_result->empty());
 
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, PinVmoWithPaddrGenerator) {
@@ -244,7 +244,7 @@ TEST(FakeBti, PinVmoWithPaddrGenerator) {
   EXPECT_EQ(addrs[kPageCount], 42);
 
   ASSERT_NO_DEATH(([pmt_handle]() { EXPECT_OK(zx_pmt_unpin(pmt_handle)); }));
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, GetPhysFromPinnedVmo) {
@@ -295,13 +295,13 @@ TEST(FakeBti, GetPhysFromPinnedVmo) {
   EXPECT_BYTES_EQ(addrs2.data(), paddrs.data(), addrs2.size() * sizeof(zx_paddr_t));
 
   // Close the returned VMO handles.
-  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.get()), ZX_OK);
-  EXPECT_EQ(zx_handle_close(pinned_vmo_info[1].vmo.get()), ZX_OK);
+  EXPECT_EQ(zx_handle_close(pinned_vmo_info[0].vmo.release()), ZX_OK);
+  EXPECT_EQ(zx_handle_close(pinned_vmo_info[1].vmo.release()), ZX_OK);
 
   // Unpin all the PMT handles.
   ASSERT_NO_DEATH(([pmt_handle]() { EXPECT_OK(zx_pmt_unpin(pmt_handle)); }));
   ASSERT_NO_DEATH(([pmt2_handle]() { EXPECT_OK(zx_pmt_unpin(pmt2_handle)); }));
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, CreateContiguousVmo) {
@@ -321,7 +321,7 @@ TEST(FakeBti, CreateContiguousVmo) {
   EXPECT_EQ(addr, FAKE_BTI_PHYS_ADDR);
 
   ASSERT_NO_DEATH(([pmt_handle]() { EXPECT_OK(zx_pmt_unpin(pmt_handle)); }));
-  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.get()); }));
+  ASSERT_NO_DEATH(([&bti]() { zx_handle_close(bti.release()); }));
 }
 
 TEST(FakeBti, PmoCount) {

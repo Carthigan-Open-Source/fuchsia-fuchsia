@@ -40,6 +40,7 @@ wlancfg_tests_for_postsubmit = [
   "//src/connectivity/wlan/tests/wlancfg:regulatory_recovery_test",
   "//src/connectivity/wlan/tests/wlancfg:security_type_test",
   "//src/connectivity/wlan/tests/wlancfg:soft_ap_lifecycle_test",
+  "//src/connectivity/wlan/tests/wlancfg:suspend_resume_test",
   "//src/connectivity/wlan/tests/wlancfg:target_security_test",
   "//src/connectivity/wlan/tests/wlancfg:vape_interop_test",
   "//src/connectivity/wlan/tests/wlancfg:wireless_network_management_test",
@@ -55,7 +56,6 @@ wlancfg_tests_for_fyi = [
   "//src/connectivity/wlan/tests/wlancfg:saved_networks_test",
   "//src/connectivity/wlan/tests/wlancfg:reboot_soft_test",
   "//src/connectivity/wlan/tests/wlancfg:reboot_hard_test",
-  "//src/connectivity/wlan/tests/wlancfg:suspend_resume_test",
 ]
 
 # FYI Tests that require an iperf server

@@ -14,15 +14,19 @@ closed protocol ProxyHostPublisher {
     /// for publishing service instances on behalf of that host.
     ///
     /// + request `host` host name to publish.
-    /// + request `addresses` addresses to publish for the host name.
+    /// + request `addresses` addresses to publish for the host name. Each address must be a
+    ///   routable, non-link-local unicast address. Unspecified, loopback, link-local, multicast,
+    ///   reserved, broadcast, discard-only, deprecated site-local, and embedded-IPv4 (IPv4-mapped,
+    ///   IPv4-translated, and deprecated IPv4-compatible) addresses are rejected by closing the
+    ///   channel with `ZX_ERR_INVALID_ARGS`. An empty vector is permitted.
     /// + request `options` options to be applied to the publication.
     /// + request `service_instance_publisher` server end of the `ServiceInstancePublisher` for
     ///   the proxied host.
     ///
     /// This method causes the service to publish the host name at the specified addresses. The
-    /// actual host must not be present on any relevant links or there will be a conflict. If
-    /// the `perform_probe` option is true or not supplied (true by default), a probe will occur
-    /// to verify that the host name isn't otherwise published.
+    /// actual host must not be present on any relevant links or there will be a conflict. A probe
+    /// is always performed to verify that the host name isn't otherwise published, even if the
+    /// `perform_probe` option is set to `false`.
     ///
     /// The proxy host created by this method persists until the `ServiceInstancePublisher`
     /// channel is closed.
@@ -47,8 +51,8 @@ type ProxyHostPublicationOptions = table {
     /// versions.
     2: ip_versions IpVersions;
 
-    /// Whether a probe for conflicting host names should be performed prior to publishing the
-    /// host name. If this value is not supplied, probing is performed.
+    /// Ignored. Probing for conflicting host names is always performed prior to publishing the
+    /// host name, even if this field is set to `false`, to enforce RFC 6762 conflict resolution.
     3: perform_probe bool;
 };
 

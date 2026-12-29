@@ -115,7 +115,7 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
 
     {
         let state = mock.state.lock();
-        assert!(!state.endpoints.is_empty(), "No endpoints allocated by driver");
+        assert!(!state.allocated_endpoints.is_empty(), "No endpoints allocated by driver");
         let any_registered_vmos =
             state.events.iter().any(|e| matches!(e, MockEvent::RegisterVmos { .. }));
         for (&addr, ep) in &state.endpoints {
@@ -182,11 +182,22 @@ pub async fn verify_endpoint_vmo_registration_and_teardown_order(
                     // Loopback bulk OUT pre-queues max_packet_bytes() transfers in shared
                     // DEFAULT_VMO_SIZE VMOs (covered by the offset + size <= registered_size check above).
                     if is_bulk && !parsed_config.is_usb_zero_loopback() {
-                        assert_eq!(
-                            req_size, registered_size,
-                            "Bulk endpoint 0x{:02x} pre-queued Request size {} did not use full registered VMO size {}",
-                            addr, req_size, registered_size
-                        );
+                        if parsed_config.is_vsock() {
+                            // vsock-usb registers full-MTU VMOs on configure and queues Bulk OUT
+                            // requests at the 1024-byte default transfer MTU until protocol
+                            // negotiation resizes them via `Usb.SetTransferMtu`.
+                            assert_eq!(
+                                req_size, 1024,
+                                "vsock-usb bulk endpoint 0x{:02x} pre-queued Request size {} did not match 1024-byte default MTU (VMO size {})",
+                                addr, req_size, registered_size
+                            );
+                        } else {
+                            assert_eq!(
+                                req_size, registered_size,
+                                "Bulk endpoint 0x{:02x} pre-queued Request size {} did not use full registered VMO size {}",
+                                addr, req_size, registered_size
+                            );
+                        }
                     }
                 }
             }

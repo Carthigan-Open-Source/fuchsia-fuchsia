@@ -1318,6 +1318,69 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertIn("--config=fuchsia_platform", query_command)
         self.assertIn("FuchsiaTestInfo.cquery", query_command)
 
+    def test_generate_device_tests_json_package_deps(self) -> None:
+        self._setUpDeviceTests(["//src/my_test:my_test"])
+
+        mock_runner = MockCommandRunner()
+        test_info = {
+            "label": "@@//src/my_test:my_test",
+            "package_manifest_execroot_path": "bazel-out/my_test/package_manifest.json",
+            "package_dep_manifest_execroot_paths": [
+                "bazel-out/my_test/dep_a.package_manifest.json",
+                "bazel-out/my_test/dep_b.package_manifest.json",
+                "bazel-out/my_test/dep_a.package_manifest.json",
+                "bazel-out/my_test/package_manifest.json",
+            ],
+            "os": "fuchsia",
+            "cpu": "x64",
+            "test_components": [
+                {
+                    "component_name": "my_test",
+                    "package_url": "fuchsia-pkg://fuchsia.com/my-test-package#meta/my_test.cm",
+                },
+                {
+                    "component_name": "my_other_test",
+                    "package_url": "fuchsia-pkg://fuchsia.com/my-test-package#meta/my_other_test.cm",
+                },
+            ],
+        }
+        mock_runner.push_result(stdout=json.dumps(test_info))
+
+        tests_json = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        package_manifest = export_path_for_manifest(
+            "bazel-out/my_test/package_manifest.json"
+        )
+        dep_a_manifest = export_path_for_manifest(
+            "bazel-out/my_test/dep_a.package_manifest.json"
+        )
+        dep_b_manifest = export_path_for_manifest(
+            "bazel-out/my_test/dep_b.package_manifest.json"
+        )
+        expected_manifests = [
+            package_manifest,
+            dep_a_manifest,
+            dep_b_manifest,
+        ]
+        self.assertEqual(len(tests_json), 2)
+        for entry in tests_json:
+            self.assertEqual(
+                entry["test"]["package_manifests"], expected_manifests
+            )
+
+        packages_list = (
+            self.bazel_paths.ninja_build_dir / "bazel_test_packages.list"
+        )
+        self.assertEqual(
+            json.loads(packages_list.read_text()),
+            {
+                "content": {"manifests": sorted(expected_manifests)},
+                "version": "1",
+            },
+        )
+
     def test_generate_device_tests_json_with_debug_symbols(self) -> None:
         self._setUpDeviceTests(
             ["//src/my_test:my_test", "//src/other_test:other_test"]
@@ -2736,6 +2799,7 @@ def _query_output(
     *rules: str,
     manual: Sequence[str] = (),
     needs_assembly: Sequence[str] = (),
+    e2e: Sequence[str] = (),
     source_files: Sequence[str] = (),
 ) -> str:
     """Fake `bazel query --output=streamed_jsonproto` output.
@@ -2744,6 +2808,7 @@ def _query_output(
         rules: Rules, as "<kind> <label>".
         manual: Labels of rules tagged "manual".
         needs_assembly: Labels of rules tagged "fuchsia:needs_assembly".
+        e2e: Labels of rules tagged "fuchsia:e2e".
         source_files: Labels of source files, e.g. from `buildfiles()`.
     """
     lines = [
@@ -2758,6 +2823,8 @@ def _query_output(
             tag_values.append("manual")
         if label in needs_assembly:
             tag_values.append("fuchsia:needs_assembly")
+        if label in e2e:
+            tag_values.append("fuchsia:e2e")
         if tag_values:
             tags["stringListValue"] = tag_values
         lines.append(
@@ -2826,9 +2893,10 @@ class BazelTestDiscoveryTest(unittest.TestCase):
 
     def _write_suites(
         self,
-        ungrouped: list[tuple[str, list[str]]],
-        built: list[tuple[str, list[str]]],
-        exclude_tests: dict[str, list[str]] | None = None,
+        ungrouped: Sequence[tuple[str, Sequence[str]]],
+        built: Sequence[tuple[str, Sequence[str]]],
+        exclude_tests: Mapping[str, Sequence[str]] | None = None,
+        test_kinds: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         """Write `bazel_test_suite()` metadata.
 
@@ -2836,28 +2904,27 @@ class BazelTestDiscoveryTest(unittest.TestCase):
             ungrouped: (GN label, tests) pairs for ungrouped_bazel_tests.json.
             built: (GN label, tests) pairs for bazel_tests_to_build.json.
             exclude_tests: The `exclude_tests` of each GN label.
+            test_kinds: Optional `test_kinds` filter of each GN label.
         """
-        resolved_exclude_tests: dict[str, list[str]] = (
-            exclude_tests if exclude_tests is not None else {}
-        )
         for filename, suites in (
             ("ungrouped_bazel_tests.json", ungrouped),
             ("bazel_tests_to_build.json", built),
         ):
-            (self.build_dir / filename).write_text(
-                json.dumps(
-                    [
-                        {
-                            "gn_label": gn_label,
-                            "tests": tests,
-                            "exclude_tests": resolved_exclude_tests.get(
-                                gn_label, []
-                            ),
-                        }
-                        for gn_label, tests in suites
-                    ]
-                )
-            )
+            entries = []
+            for gn_label, tests in suites:
+                entry = {
+                    "gn_label": gn_label,
+                    "tests": tests,
+                    "exclude_tests": (
+                        exclude_tests.get(gn_label, ())
+                        if exclude_tests is not None
+                        else ()
+                    ),
+                }
+                if test_kinds is not None and gn_label in test_kinds:
+                    entry["test_kinds"] = test_kinds[gn_label]
+                entries.append(entry)
+            (self.build_dir / filename).write_text(json.dumps(entries))
 
     def _generate(
         self, runner: MockCommandRunner
@@ -3136,9 +3203,13 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         # Only behind a `tests_barrier`, e.g. in
         # //bundles/buildbot/fuchsia:additional_build_targets.
         barriered = ("//b:bazel_tests", ["//b/..."])
+        all_suites = (ungrouped, target, target_only, host, barriered)
         self._write_suites(
             ungrouped=[ungrouped],
             built=[ungrouped, target, host, barriered],
+            test_kinds={
+                gn_label: ("host", "e2e") for gn_label, _ in all_suites
+            },
         )
         # Also in a group's `target_tests`, so it's grouped and ungrouped.
         for name, suites in (
@@ -3148,7 +3219,11 @@ class BazelTestDiscoveryTest(unittest.TestCase):
             (self.build_dir / f"{name}.json").write_text(
                 json.dumps(
                     [
-                        {"gn_label": gn_label, "tests": tests}
+                        {
+                            "gn_label": gn_label,
+                            "tests": tests,
+                            "test_kinds": ["host", "e2e"],
+                        }
                         for gn_label, tests in suites
                     ]
                 )
@@ -3158,7 +3233,10 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         ]
         runner = MockCommandRunner()
         runner.push_result(
-            stdout=_query_output(*(f"host_test {label}" for label in labels))
+            stdout=_query_output(
+                *(f"host_test {label}" for label in labels),
+                e2e=[label for label in labels if label.endswith(":e2e")],
+            )
         )
         runner.push_result(
             stdout="\n".join(
@@ -3479,6 +3557,218 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         self.assertEqual(
             (self.build_dir / "bazel_host_test_targets.txt").read_text(),
             "//src/area:t\n",
+        )
+
+    def test_filters_by_test_kinds(self):
+        area_query = _query_output(
+            "host_test @@//src/area:host",
+            "fx_test @@//src/area:device",
+            "fx_bootfs_test @@//src/area:bootfs",
+        )
+        bootfs_line = json.dumps(
+            {
+                "label": "@@//src/area:bootfs",
+                "build_rule": "bootfs_test",
+                "test_path": "/boot/test/bootfs",
+                "os": "fuchsia",
+                "cpu": "x64",
+                "unstripped_binary_execroot_paths": [],
+            }
+        )
+        all_device_lines = (
+            _device_cquery_line("@@//src/area:device"),
+            bootfs_line,
+        )
+        cases = (
+            (("host", "host"), ("//src/area:host",), ()),
+            (("device",), (), ("//src/area:device",)),
+            (("bootfs",), (), ("//src/area:bootfs",)),
+            (("device", "host"), ("//src/area:host",), ("//src/area:device",)),
+        )
+        for kinds, expected_host, expected_device in cases:
+            with self.subTest(kinds=kinds):
+                self._write_suites(
+                    ungrouped=(
+                        ("//src/area:bazel_tests", ("//src/area/...",)),
+                    ),
+                    built=(("//src/area:bazel_tests", ("//src/area/...",)),),
+                    test_kinds={"//src/area:bazel_tests": kinds},
+                )
+                runner = _QueryCapturingRunner()
+                runner.push_result(stdout=area_query)
+                if expected_host:
+                    runner.push_result(
+                        stdout=_host_cquery_line("@@//src/area:host")
+                    )
+                if expected_device:
+                    # Include both device and bootfs cquery records so any leak
+                    # between device and bootfs targets fails assertions.
+                    runner.push_result(stdout="\n".join(all_device_lines))
+
+                tests = self._generate(runner).tests
+
+                self.assertEqual(
+                    (
+                        self.build_dir / "bazel_host_test_targets.txt"
+                    ).read_text(),
+                    "".join(f"{t}\n" for t in expected_host),
+                )
+                self.assertEqual(
+                    (
+                        self.build_dir / "bazel_target_test_targets.txt"
+                    ).read_text(),
+                    "".join(f"{t}\n" for t in expected_device),
+                )
+                expected_cqueries = tuple(
+                    f"set({' '.join(targets)})"
+                    for targets in (expected_host, expected_device)
+                    if targets
+                )
+                self.assertSequenceEqual(runner.queries[1:], expected_cqueries)
+                self.assertSequenceEqual(
+                    tuple(t["test"]["label"] for t in tests),
+                    tuple(f"@@{t}" for t in (*expected_host, *expected_device)),
+                )
+
+    def test_test_kinds_rejects_filtered_exclusions_and_empty_matches(self):
+        self._write_suites(
+            ungrouped=(),
+            built=(("//src/foo:bazel_tests", ("//src/foo/...",)),),
+            exclude_tests={"//src/foo:bazel_tests": ("//src/foo:device",)},
+            test_kinds={"//src/foo:bazel_tests": ("host",)},
+        )
+        runner = MockCommandRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test @@//src/foo:host",
+                "fx_test @@//src/foo:device",
+            )
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"^Excluded Bazel test pattern '//src/foo:device' in "
+            r"//src/foo:bazel_tests for test_kinds \[host\] matched none of "
+            r"the suite's tests\.$",
+        ):
+            self._generate(runner)
+
+        self._write_suites(
+            ungrouped=(),
+            built=(("//src/foo:bazel_tests", ("//src/foo/...",)),),
+            test_kinds={"//src/foo:bazel_tests": ("host",)},
+        )
+        runner = MockCommandRunner()
+        runner.push_result(stdout=_query_output("fx_test @@//src/foo:device"))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"^Bazel test pattern '//src/foo/\.\.\.' in "
+            r"//src/foo:bazel_tests for test_kinds \[host\] matched no tests\.$",
+        ):
+            self._generate(runner)
+
+    def test_rejects_invalid_test_kinds(self):
+        cases = (
+            ((), r"must not be empty"),
+            (("unknown",), r"Invalid test_kind 'unknown'"),
+        )
+        for kinds, error in cases:
+            with self.subTest(kinds=kinds):
+                self._write_suites(
+                    ungrouped=(),
+                    built=(("//src/foo:bazel_tests", ("//src/foo/...",)),),
+                    test_kinds={"//src/foo:bazel_tests": kinds},
+                )
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self._generate(MockCommandRunner())
+
+    def test_e2e_tests_excluded_by_default_and_selected_with_e2e_kind(self):
+        # Default test_kinds skips `fuchsia:e2e` tests without needing
+        # `exclude_tests`.
+        self._write_suites(
+            ungrouped=(("//src/area:bazel_tests", ("//src/area/...",)),),
+            built=(("//src/area:bazel_tests", ("//src/area/...",)),),
+        )
+        runner = _QueryCapturingRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test @@//src/area:host",
+                "host_test @@//src/area:mobly_e2e",
+                e2e=("@@//src/area:mobly_e2e",),
+            )
+        )
+        runner.push_result(stdout=_host_cquery_line("@@//src/area:host"))
+        tests = self._generate(runner).tests
+        self.assertSequenceEqual(
+            [t["test"]["label"] for t in tests], ["@@//src/area:host"]
+        )
+
+        # A pattern matching only E2E tests under default test_kinds fails
+        # with a hint pointing to `"e2e"` in `test_kinds`.
+        self._write_suites(
+            ungrouped=(),
+            built=(("//src/e2e:bazel_tests", ("//src/e2e/...",)),),
+        )
+        runner = MockCommandRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test @@//src/e2e:mobly_e2e",
+                e2e=("@@//src/e2e:mobly_e2e",),
+            )
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r'matched no tests \(E2E tests require "e2e" in test_kinds\)\.$',
+        ):
+            self._generate(runner)
+
+        # When `exclude_tests` is what emptied a pattern, don't emit the E2E
+        # hint even if an E2E test also exists under the pattern.
+        self._write_suites(
+            ungrouped=(),
+            built=(("//src/e2e:bazel_tests", ("//src/e2e/...",)),),
+            exclude_tests={"//src/e2e:bazel_tests": ("//src/e2e:host",)},
+        )
+        runner = MockCommandRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test @@//src/e2e:host",
+                "host_test @@//src/e2e:mobly_e2e",
+                e2e=("@@//src/e2e:mobly_e2e",),
+            )
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"^Bazel test pattern '//src/e2e/\.\.\.' in "
+            r"//src/e2e:bazel_tests matched no tests\.$",
+        ):
+            self._generate(runner)
+
+        # Explicit `test_kinds = ["e2e"]` selects only E2E tests.
+        self._write_suites(
+            ungrouped=(("//src/area:e2e_tests", ("//src/area/...",)),),
+            built=(("//src/area:e2e_tests", ("//src/area/...",)),),
+            test_kinds={"//src/area:e2e_tests": ("e2e",)},
+        )
+        runner = _QueryCapturingRunner()
+        runner.push_result(
+            stdout=_query_output(
+                "host_test @@//src/area:host",
+                "host_test @@//src/area:mobly_e2e",
+                e2e=("@@//src/area:mobly_e2e",),
+            )
+        )
+        runner.push_result(
+            stdout=json.dumps(
+                {
+                    **json.loads(_host_cquery_line("@@//src/area:mobly_e2e")),
+                    "environments": [{"dimensions": {"device_type": "QEMU"}}],
+                    "expects_ssh": True,
+                }
+            )
+        )
+        tests = self._generate(runner).tests
+        self.assertSequenceEqual(
+            [t["test"]["label"] for t in tests], ["@@//src/area:mobly_e2e"]
         )
 
     def test_recursive_patterns_covering(self) -> None:

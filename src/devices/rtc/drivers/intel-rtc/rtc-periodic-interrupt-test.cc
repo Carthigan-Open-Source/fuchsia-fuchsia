@@ -214,7 +214,7 @@ TEST_F(RtcPeriodicInterruptTest, InterruptDispatcherWaitTeardownRace) {
   SpinBarrier barrier_done(3);
 
   auto run_worker = [&](auto&& body) {
-    while (!shutdown.load()) {
+    while (true) {
       barrier_ready.ArriveAndWait();
 
       if (shutdown.load()) {

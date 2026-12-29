@@ -245,8 +245,7 @@ mod tests {
     use super::*;
 
     fn test_policy() -> Policy {
-        const TEST_POLICY: &[u8] =
-            include_bytes!("../../testdata/micro_policies/security_context_tests_policy");
+        const TEST_POLICY: &[u8] = selinux_test_policies::SECURITY_CONTEXT_TESTS_POLICY;
         let policy = Policy::parse(TEST_POLICY).unwrap();
         policy.validate().unwrap();
         policy
@@ -654,8 +653,7 @@ mod tests {
 
     #[test]
     fn validate_security_context_rejects_type_attribute() {
-        let policy_bytes =
-            include_bytes!("../../testdata/micro_policies/allow_a_t_b_attr_class0_perm0_policy");
+        let policy_bytes = selinux_test_policies::ALLOW_A_T_B_ATTR_CLASS0_PERM0_POLICY;
         let policy = Policy::parse_and_validate(policy_bytes);
         let valid_context = policy.initial_context(crate::InitialSid::Kernel);
         let attr_id = policy.types().get_attribute_by_name(b"b_attr").expect("look up b_attr").id();

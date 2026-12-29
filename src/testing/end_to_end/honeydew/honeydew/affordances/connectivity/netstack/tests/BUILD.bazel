@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -11,9 +12,6 @@ host_py_test(
     name = "unit_tests",
     testonly = True,
     srcs = ["unit_tests.py"],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing implicit-any-lambda
-    # Pyrefly errors in unit_tests.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     test_args = ["-v"],
     deps = [
         "//sdk/fidl/fuchsia.net:fuchsia.net_python",
@@ -25,3 +23,20 @@ host_py_test(
     ],
 )
 # LINT.ThenChange(BUILD.gn:unit_tests)
+
+python_mobly_test(
+    name = "functional_tests",
+    environments = [
+        # Only enable for AEMU-x64 as host-tests aren't supported on QEMU-arm64.
+        "//build/testing/environments:aemu_env",
+        "//build/testing/environments:nuc11_env",
+        "//build/testing/environments:vim3_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+    ],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "functional_tests.py",
+)

@@ -39,6 +39,17 @@ libc_testonly_configs = libc_configs + [ "$libc:testonly.config" ]
 # These additional configs are needed when compiling for the real libc.
 libc_configs += [ "$libc:llvm-libc-export.config" ]
 
+# Scope for `forward_variables_from(libc_optimize_speed_vars, "*")` in
+# performance-critical non-test libc targets (such as string functions) that
+# should always be maximally optimized for speed and exempted from coverage
+# instrumentation while preserving PGO profile and sanitizer / sancov
+# instrumentation.  Unit tests (*.testonly) do not use these so they still
+# collect coverage and test under default build settings.
+libc_optimize_speed_vars = {
+  non_test_remove_configs = [ "//build/config:default_optimize" ]
+  non_test_configs = [ "$libc:optimize-speed.config" ]
+}
+
 # These symbols are always allowed as undefined references in a
 # libc_source_set() using `basic_abi = true`.  The compiler generates calls to
 # some of these and they are defined in string/ using the basic ABI.
@@ -164,6 +175,18 @@ libc_test_namespace = "fuchsia_libc_unittest"
 #     - Type: list(label)
 #     - Default: []
 #
+#   * non_test_configs
+#     - Optional: Extra configs to append for the main target (after
+#     $libc_configs and before $configs) but not the testonly target.
+#     - Type: list(config)
+#     - Default: []
+#
+#   * non_test_remove_configs
+#     - Optional: Configs to remove from the defaults for the main target
+#     but not the testonly target.
+#     - Type: list(config)
+#     - Default: []
+#
 #   * non_test_deps
 #     - Optional: Extra deps to append for the main target but
 #     not the testonly target.
@@ -233,7 +256,9 @@ template("libc_source_set") {
                              "libc_deps",
                              "libc_public_deps",
                              "local_sources",
+                             "non_test_configs",
                              "non_test_deps",
+                             "non_test_remove_configs",
                              "non_test_vars",
                              "objfile_metadata",
                              "public",
@@ -318,6 +343,10 @@ template("libc_source_set") {
                  "allow_fini",
                  "allow_init",
                  "global_symbols",
+                 "non_test_configs",
+                 "non_test_deps",
+                 "non_test_remove_configs",
+                 "non_test_vars",
                  "objfile_metadata",
                  "undefined_symbols",
                ])
@@ -356,7 +385,15 @@ template("libc_source_set") {
           configs += invoker.remove_configs
           configs -= invoker.remove_configs
         }
-        configs += libc_configs + set_configs
+        if (defined(invoker.non_test_remove_configs)) {
+          configs += invoker.non_test_remove_configs
+          configs -= invoker.non_test_remove_configs
+        }
+        configs += libc_configs
+        if (defined(invoker.non_test_configs)) {
+          configs += invoker.non_test_configs
+        }
+        configs += set_configs
         deps = []
         public_deps = []
         forward_variables_from(set_vars, "*")
@@ -610,7 +647,8 @@ variant_replaces_allocator = toolchain_variant.tags + [ "replaces-allocator" ] -
 #     - Type: list(label)
 #
 #   * allow_fini, allow_init, basic_abi, configs, global_symbols,
-#     libc_deps, libc_public_deps, non_test_deps, remove_configs,
+#     libc_deps, libc_public_deps, non_test_configs, non_test_deps,
+#     non_test_remove_configs, non_test_vars, remove_configs,
 #     testonly_deps, testonly_public_deps, undefined_symbols
 #     - Optional: See libc_source_set().  If $global_symbols is omitted
 #     and $basic_abi is true, then it defaults to $functions.
@@ -689,7 +727,9 @@ template("llvm_libc_source_set") {
                              "libc_deps",
                              "libc_public_deps",
                              "local_sources",
+                             "non_test_configs",
                              "non_test_deps",
+                             "non_test_remove_configs",
                              "non_test_vars",
                              "public",
                              "public_configs",

@@ -4,7 +4,8 @@
 
 use crate::output::{
     ArtifactType, DirectoryArtifactType, DirectoryWrite, DynArtifact, DynDirectoryArtifact,
-    EntityId, EntityInfo, ReportedOutcome, Reporter, Timestamp, ZxTime,
+    DynLogArtifact, EntityId, EntityInfo, ReportedOutcome, Reporter, TextLogWriter, Timestamp,
+    ZxTime,
 };
 use anyhow::format_err;
 use fuchsia_sync::Mutex;
@@ -280,6 +281,10 @@ impl Reporter for DirectoryReporter {
     ) -> Result<Box<DynArtifact>, Error> {
         let file = self.new_artifact_inner(entity, (*artifact_type).into())?;
         Ok(Box::new(file))
+    }
+
+    fn new_log_artifact(&self, entity: &EntityId) -> Result<Box<DynLogArtifact>, Error> {
+        Ok(Box::new(TextLogWriter(self.new_artifact(entity, &ArtifactType::Syslog)?)))
     }
 
     fn new_directory_artifact(

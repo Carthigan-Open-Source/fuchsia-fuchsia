@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The `<platform.h>` entry points for the generic RISC-V 64 platform: early
+//! The platform entry points for the generic RISC-V 64 platform: early
 //! init and the persistent RAM carve-up, CPU topology and secondary CPU
 //! bring-up, the resource ranges, and the panic and halt paths.
 
@@ -48,7 +48,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, tracef};
 use kprint::kprint;
 use lazy_init::{LazyInit, NoCheck};
-use phys_handoff::{Handoff, Optional};
+use phys_handoff::Handoff;
+use stdbind::Optional;
 #[cfg(ktest)]
 use unittest as _;
 use zx_status::Status;
@@ -83,11 +84,6 @@ zr::static_assert!(
     TARGET_PERSISTENT_DEBUGLOG_SIZE.is_multiple_of(PERSISTENT_RAM_ALLOCATION_GRANULARITY)
 );
 zr::static_assert!(TARGET_PERSISTENT_DEBUGLOG_SIZE <= u32::MAX as usize);
-
-/// The console is compiled out, so the panic shell is a no-op like the
-/// `<lib/console.h>` stub.
-#[cfg(not(console_enabled))]
-fn panic_shell_start() {}
 
 static PANIC_STARTED: AtomicBool = AtomicBool::new(false);
 static HALTED: AtomicBool = AtomicBool::new(false);
@@ -537,11 +533,12 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
         // and before `MAPPED_CRASHLOG` is read via `PlatformCrashlog::bind`. `crashlog` is a
         // subslice of the page-mapped kernel persistent RAM `range`, so its outward
         // data-cache-line-aligned range does not wrap around `usize` and stays mapped for the life
-        // of the kernel.
-        unsafe {
-            let _ = Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(crashlog));
-            let _ = PlatformCrashlog::bind(MAPPED_CRASHLOG.get_unchecked());
-        }
+        // of the kernel, and `MAPPED_CRASHLOG` lives in `'static` storage and is never mutably
+        // borrowed or dropped after `init_pin`.
+        let Ok(()) =
+            unsafe { Pin::static_ref(&MAPPED_CRASHLOG).init_pin(MappedCrashlog::new(crashlog)) };
+        // SAFETY: The infallible `init_pin` above just initialized `MAPPED_CRASHLOG`.
+        let _ = PlatformCrashlog::bind(unsafe { MAPPED_CRASHLOG.get_unchecked() });
     }
 
     // Configure the persistent debuglog RAM (if we have any)
@@ -552,8 +549,11 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
             "Persistent debug logging enabled and configured with {} bytes\n",
             pdlog_size
         );
-        // SAFETY: `allocate_persistent_ram` runs once during single-core early boot, before
-        // `LK_INIT_LEVEL_HEAP`.
+        // SAFETY: `allocate_persistent_ram` runs once during single-CPU early platform
+        // initialization after `arch_early_init` (when architectural CPU/cache feature init has
+        // already completed) and before `LK_INIT_LEVEL_HEAP`. `pdlog` is a subslice of the
+        // page-mapped kernel persistent RAM `range`, so its outward data-cache-line-aligned range
+        // does not wrap around `usize` and stays mapped for the life of the kernel.
         unsafe { persistent_debuglog::persistent_dlog_set_location(pdlog) };
     }
 
@@ -695,7 +695,14 @@ pub fn platform_specific_halt(
         }
         dprintf!(ALWAYS, "CRASH: starting debug shell... (reason = {})\n", reason as u32);
         arch_disable_ints();
-        panic_shell_start();
+        halt_other_cpus();
+        #[cfg(console_enabled)]
+        {
+            // SAFETY: Terminal panic path with interrupts disabled and secondary CPUs halted
+            // above, so lockless panic-shell UART output has exclusive access (best-effort via
+            // maskable halt IPI, matching `platform_panic_start`).
+            unsafe { panic_shell_start() };
+        }
     }
 
     dprintf!(ALWAYS, "HALT: spinning forever... (reason = {})\n", reason as u32);

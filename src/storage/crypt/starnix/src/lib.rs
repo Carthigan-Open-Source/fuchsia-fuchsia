@@ -88,10 +88,26 @@ impl FscryptMode {
     }
 }
 
+/// Validated directory key derivation mode combining `FscryptMode` and filenames encryption mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectoryKeyMode {
+    InoLblk32Cts,
+    InoLblk64Cts,
+    InoLblk64Hctr2,
+}
+
+const MODE_FLAGS_MASK: u8 = fidl_fuchsia_io::FscryptPolicyFlags::DIRECT_KEY.bits()
+    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64.bits()
+    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32.bits();
+const PAD_FLAGS_MASK: u8 = fidl_fuchsia_io::FscryptPolicyFlags::PAD_8.bits()
+    | fidl_fuchsia_io::FscryptPolicyFlags::PAD_16.bits();
+
 struct KeyInfo {
     users: BTreeSet<u32>,
     key: Box<[u8]>,
     key_token: Option<zx::EventPair>,
+    /// Per-key generation assigned when this entry is inserted into `user_keys`.
+    generation: u64,
 }
 
 impl KeyInfo {
@@ -117,6 +133,8 @@ impl KeyInfo {
 struct CryptServiceInner {
     user_keys: HashMap<EncryptionKeyId, KeyInfo>,
     uid_key_counts: HashMap<u32, usize>,
+    /// Next per-key generation to assign when a key is newly inserted into `user_keys`.
+    next_key_generation: u64,
 }
 
 impl CryptServiceInner {
@@ -136,9 +154,12 @@ impl CryptServiceInner {
         key: Box<[u8]>,
         key_token: Option<zx::EventPair>,
     ) -> EncryptionKeyId {
-        let prev = self
-            .user_keys
-            .insert(key_identifier, KeyInfo { users: BTreeSet::from([uid]), key, key_token });
+        let generation = self.next_key_generation;
+        self.next_key_generation = self.next_key_generation.wrapping_add(1);
+        let prev = self.user_keys.insert(
+            key_identifier,
+            KeyInfo { users: BTreeSet::from([uid]), key, key_token, generation },
+        );
         debug_assert!(prev.is_none());
         *self.uid_key_counts.entry(uid).or_insert(0) += 1;
         key_identifier
@@ -215,6 +236,7 @@ impl CryptService {
             inner: Mutex::new(CryptServiceInner {
                 user_keys: HashMap::new(),
                 uid_key_counts: HashMap::new(),
+                next_key_generation: 1,
             }),
             inline_crypto_proxy,
             uuid: OnceLock::new(),
@@ -253,6 +275,17 @@ impl CryptService {
     /// Returns true if `key` is registered as an active user wrapping key with the service.
     pub fn contains_key(&self, key: EncryptionKeyId) -> bool {
         self.inner.lock().user_keys.contains_key(&key)
+    }
+
+    /// Returns this wrapping key's per-key generation if currently present, or `None` if absent.
+    ///
+    /// Each insertion of a key into `user_keys` assigns a fresh generation to that key only.
+    /// Attaching/detaching additional users while the key stays present, or adding/removing
+    /// unrelated keys on the same service, leaves this key's generation unchanged. Comparing
+    /// `Some(gen)` snapshots before and after a lookup RPC therefore proves this specific key
+    /// remained present throughout the interval without false positives from other keys.
+    pub fn key_generation(&self, key: EncryptionKeyId) -> Option<u64> {
+        self.inner.lock().user_keys.get(&key).map(|info| info.generation)
     }
 
     /// Returns the users registered for `key`.
@@ -332,9 +365,16 @@ impl CryptService {
                     wrapping_key_id,
                     object_type,
                     flags,
+                    filenames_mode,
                     responder,
                 }) => {
-                    match self.create_key_with_id(owner, wrapping_key_id, object_type, flags) {
+                    match self.create_key_with_id(
+                        owner,
+                        wrapping_key_id,
+                        object_type,
+                        flags,
+                        filenames_mode,
+                    ) {
                         Ok((key, unwrapped_key, key_token)) => {
                             responder.send(Ok((&key.into(), &unwrapped_key[..], key_token)))
                         }
@@ -381,21 +421,42 @@ impl CryptService {
         &self,
         key: &[u8],
         nonce: &[u8],
-        mode: FscryptMode,
+        mode: DirectoryKeyMode,
     ) -> Result<Vec<u8>, zx::Status> {
         let uuid = self.uuid.get().ok_or(zx::Status::BAD_STATE)?;
         Ok(match mode {
-            FscryptMode::InoLblk64 => fscrypt::to_directory_keys_lblk64(
+            DirectoryKeyMode::InoLblk32Cts => {
+                fscrypt::to_directory_keys(key, uuid, nonce).to_unwrapped_key()
+            }
+            DirectoryKeyMode::InoLblk64Cts => fscrypt::to_directory_keys_lblk64(
                 key,
                 uuid,
                 nonce,
                 fscrypt::FilenamesMode::Aes256Cts,
             )
             .to_unwrapped_key(),
-            FscryptMode::InoLblk32 | FscryptMode::Standard => {
-                fscrypt::to_directory_keys(key, uuid, nonce).to_unwrapped_key()
-            }
+            DirectoryKeyMode::InoLblk64Hctr2 => fscrypt::to_directory_keys_lblk64(
+                key,
+                uuid,
+                nonce,
+                fscrypt::FilenamesMode::Aes256Hctr2,
+            )
+            .to_unwrapped_key(),
         })
+    }
+
+    fn unwrap_directory_key(
+        &self,
+        wrapped: &FscryptKeyIdentifierAndNonce,
+        mode: DirectoryKeyMode,
+    ) -> Result<(UnwrappedKey, Option<zx::EventPair>), zx::Status> {
+        let inner = self.inner.lock();
+        let key_info =
+            inner.user_keys.get(&wrapped.key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
+        Ok((
+            UnwrappedKey::new(self.derive_directory_key(&key_info.key, &wrapped.nonce, mode)?),
+            None,
+        ))
     }
 
     fn create_key(
@@ -438,26 +499,64 @@ impl CryptService {
         wrapping_key_id: WrappingKeyId,
         object_type: ObjectType,
         flags: fidl_fuchsia_io::FscryptPolicyFlags,
+        filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, UnwrappedKey, Option<zx::EventPair>), zx::Status> {
         let inner = self.inner.lock();
         let key_info = inner.user_keys.get(&wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
+        if flags.has_unknown_bits() {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
+        if (flags.bits() & MODE_FLAGS_MASK).count_ones() > 1 {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        if flags.contains(fidl_fuchsia_io::FscryptPolicyFlags::DIRECT_KEY) {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
         let mode = FscryptMode::from_flags(flags);
+        if mode == FscryptMode::InoLblk64 && u32::try_from(owner).is_err() {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        let dir_mode = match (mode, filenames_mode) {
+            (FscryptMode::InoLblk64, fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts) => {
+                DirectoryKeyMode::InoLblk64Cts
+            }
+            (FscryptMode::InoLblk64, fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2) => {
+                // TODO(https://fxbug.dev/375700939): Wire per-directory PAD_* into
+                // FscryptInoLblk64Hctr2DirCipher instead of rejecting non-PAD_16 policies here.
+                if (flags.bits() & PAD_FLAGS_MASK)
+                    != fidl_fuchsia_io::FscryptPolicyFlags::PAD_16.bits()
+                {
+                    return Err(zx::Status::NOT_SUPPORTED);
+                }
+                if key_info.key.len() < AES256_KEY_SIZE {
+                    return Err(zx::Status::INVALID_ARGS);
+                }
+                DirectoryKeyMode::InoLblk64Hctr2
+            }
+            (
+                FscryptMode::InoLblk32 | FscryptMode::Standard,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
+            ) => DirectoryKeyMode::InoLblk32Cts,
+            _ => return Err(zx::Status::NOT_SUPPORTED),
+        };
         match object_type {
             ObjectType::Directory | ObjectType::Symlink => {
                 let mut nonce = [0; 16];
                 zx::cprng_draw(&mut nonce);
-                let unwrapped_key = self.derive_directory_key(&key_info.key, &nonce, mode)?;
-                let encryption_key = match mode {
-                    FscryptMode::InoLblk64 => EncryptionKey::FscryptInoLblk64Dir {
+                let unwrapped_key = self.derive_directory_key(&key_info.key, &nonce, dir_mode)?;
+                let encryption_key = match dir_mode {
+                    DirectoryKeyMode::InoLblk32Cts => EncryptionKey::FscryptInoLblk32Dir {
                         key_identifier: wrapping_key_id,
                         nonce,
                     },
-                    FscryptMode::InoLblk32 | FscryptMode::Standard => {
-                        EncryptionKey::FscryptInoLblk32Dir {
-                            key_identifier: wrapping_key_id,
-                            nonce,
-                        }
-                    }
+                    DirectoryKeyMode::InoLblk64Cts => EncryptionKey::FscryptInoLblk64Dir {
+                        key_identifier: wrapping_key_id,
+                        nonce,
+                    },
+                    DirectoryKeyMode::InoLblk64Hctr2 => EncryptionKey::FscryptInoLblk64Hctr2Dir {
+                        key_identifier: wrapping_key_id,
+                        nonce,
+                    },
                 };
                 Ok((encryption_key, UnwrappedKey::new(unwrapped_key), None))
             }
@@ -471,14 +570,18 @@ impl CryptService {
                 {
                     let dup_token = key_token.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
                     let unwrapped_key = derive_file_key(&key_info.key, mode);
-                    let encryption_key = match mode {
-                        FscryptMode::InoLblk64 => {
+                    let encryption_key = match dir_mode {
+                        DirectoryKeyMode::InoLblk64Cts => {
                             EncryptionKey::FscryptInoLblk64File { key_identifier: wrapping_key_id }
                         }
-                        FscryptMode::InoLblk32 => {
+                        DirectoryKeyMode::InoLblk64Hctr2 => {
+                            EncryptionKey::FscryptInoLblk64Hctr2File {
+                                key_identifier: wrapping_key_id,
+                            }
+                        }
+                        DirectoryKeyMode::InoLblk32Cts => {
                             EncryptionKey::FscryptInoLblk32File { key_identifier: wrapping_key_id }
                         }
-                        FscryptMode::Standard => unreachable!(),
                     };
                     Ok((encryption_key, UnwrappedKey::new(unwrapped_key), Some(dup_token)))
                 } else {
@@ -563,7 +666,8 @@ impl CryptService {
                     Some(dup_token),
                 ))
             }
-            WrappedKey::FscryptInoLblk64File(FscryptKeyIdentifier { key_identifier }) => {
+            WrappedKey::FscryptInoLblk64File(FscryptKeyIdentifier { key_identifier })
+            | WrappedKey::FscryptInoLblk64Hctr2File(FscryptKeyIdentifier { key_identifier }) => {
                 let inner = self.inner.lock();
                 let key_info =
                     inner.user_keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
@@ -576,39 +680,14 @@ impl CryptService {
                     Some(dup_token),
                 ))
             }
-            WrappedKey::FscryptInoLblk32Dir(FscryptKeyIdentifierAndNonce {
-                key_identifier,
-                nonce,
-            }) => {
-                let inner = self.inner.lock();
-                let key_info =
-                    inner.user_keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
-
-                Ok((
-                    UnwrappedKey::new(self.derive_directory_key(
-                        &key_info.key,
-                        nonce,
-                        FscryptMode::InoLblk32,
-                    )?),
-                    None,
-                ))
+            WrappedKey::FscryptInoLblk32Dir(wrapped) => {
+                self.unwrap_directory_key(wrapped, DirectoryKeyMode::InoLblk32Cts)
             }
-            WrappedKey::FscryptInoLblk64Dir(FscryptKeyIdentifierAndNonce {
-                key_identifier,
-                nonce,
-            }) => {
-                let inner = self.inner.lock();
-                let key_info =
-                    inner.user_keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
-
-                Ok((
-                    UnwrappedKey::new(self.derive_directory_key(
-                        &key_info.key,
-                        nonce,
-                        FscryptMode::InoLblk64,
-                    )?),
-                    None,
-                ))
+            WrappedKey::FscryptInoLblk64Dir(wrapped) => {
+                self.unwrap_directory_key(wrapped, DirectoryKeyMode::InoLblk64Cts)
+            }
+            WrappedKey::FscryptInoLblk64Hctr2Dir(wrapped) => {
+                self.unwrap_directory_key(wrapped, DirectoryKeyMode::InoLblk64Hctr2)
             }
             _ => Err(zx::Status::NOT_SUPPORTED),
         }
@@ -631,9 +710,10 @@ impl Crypt for CryptService {
         wrapping_key_id: WrappingKeyId,
         object_type: ObjectType,
         flags: fidl_fuchsia_io::FscryptPolicyFlags,
+        filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status> {
         let (key, unwrapped_key, _key_token) =
-            self.create_key_with_id(owner, wrapping_key_id, object_type, flags)?;
+            self.create_key_with_id(owner, wrapping_key_id, object_type, flags, filenames_mode)?;
         Ok((key, unwrapped_key))
     }
 
@@ -755,6 +835,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create key with id failed");
 
@@ -774,6 +855,7 @@ mod tests {
                     EncryptionKeyId::from(u128::to_le_bytes(1)),
                     ObjectType::File,
                     fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                    fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
                 )
                 .expect_err(
                     "create_key_with_id should fail if the key hasn't been added by the caller"
@@ -818,6 +900,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .unwrap();
         assert!(key_token.is_none());
@@ -855,6 +938,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key failed");
         assert_matches!(wrapped_key, EncryptionKey::FscryptInoLblk32File { .. });
@@ -910,6 +994,7 @@ mod tests {
                 wrapping_key_id_2,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .unwrap();
         // Before registering key_token_2 with the session, using expected_slot + 1 must fail.
@@ -980,6 +1065,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key failed");
         assert_matches!(
@@ -1040,6 +1126,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key_with_id failed");
         // TODO(https://fxbug.dev/436902004): Switch to lkb32 wrapped key type.
@@ -1061,6 +1148,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key_with_id failed");
         // TODO(https://fxbug.dev/436902004): Switch to lkb32 wrapped key type.
@@ -1089,6 +1177,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key_with_id failed");
 
@@ -1112,6 +1201,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect_err("create_key_with_id should fail if the wrapping key does not exist");
     }
@@ -1181,6 +1271,7 @@ mod tests {
                 key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key failed");
         assert_eq!(unwrapped_lblk32.len(), 16);
@@ -1191,6 +1282,7 @@ mod tests {
                 key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key dir failed");
         assert_eq!(unwrapped_dir32.len(), 64);
@@ -1205,6 +1297,7 @@ mod tests {
                 key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key failed");
         assert!(unwrapped_lblk64.is_empty());
@@ -1215,9 +1308,31 @@ mod tests {
                 key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key dir failed");
         assert_eq!(unwrapped_dir64.len(), 48);
+
+        // 2b. IV_INO_LBLK_64 + AES-256-HCTR2 returns FscryptInoLblk64Hctr2File and shares the
+        //     same unwrap path as FscryptInoLblk64File.
+        let (wrapped_hctr2_file, unwrapped_hctr2_file, token_hctr2_file) = service
+            .create_key_with_id(
+                2,
+                key_id,
+                ObjectType::File,
+                fidl_fuchsia_io::FscryptPolicyFlags::PAD_16
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+            )
+            .expect("create hctr2 file key failed");
+        assert!(matches!(wrapped_hctr2_file, EncryptionKey::FscryptInoLblk64Hctr2File { .. }));
+        assert!(unwrapped_hctr2_file.is_empty());
+        assert!(token_hctr2_file.is_some());
+        let (reunwrapped_hctr2_file, reunwrapped_token) = service
+            .unwrap_key(&WrappedKey::from(wrapped_hctr2_file), 2)
+            .expect("unwrap hctr2 file key failed");
+        assert!(reunwrapped_hctr2_file.is_empty());
+        assert!(reunwrapped_token.is_some());
         assert!(token_dir64.is_none());
 
         // 3. Standard policy (PAD_16 only, no IV_INO_LBLK_*) uses per-file WrappedKey::Fxfs (64B).
@@ -1228,6 +1343,7 @@ mod tests {
                 key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::PAD_16,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create_key failed");
         assert!(matches!(wrapped_std, EncryptionKey::Fxfs(_)));
@@ -1304,6 +1420,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect("create_key_with_id dir failed");
@@ -1318,6 +1435,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::PAD_16,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect("create_key_with_id file failed");
@@ -1345,6 +1463,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect("create_key_with_id failed");
@@ -1397,6 +1516,7 @@ mod tests {
                 wrapping_key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .expect("create_key_with_id failed");
@@ -2034,6 +2154,7 @@ mod tests {
                         volume_key_id,
                         ObjectType::File,
                         fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                        fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
                     )
                     .unwrap_err(),
                 zx::Status::UNAVAILABLE
@@ -2073,6 +2194,7 @@ mod tests {
                 metadata_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create lblk32 file key with colliding metadata_key failed");
         assert!(meta_token.is_some());
@@ -2083,6 +2205,7 @@ mod tests {
                 data_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create lblk32 file key failed");
         assert!(token32.is_some());
@@ -2092,6 +2215,7 @@ mod tests {
                 data_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create lblk64 file key failed");
         assert!(token64.is_some());
@@ -2101,6 +2225,7 @@ mod tests {
                 data_key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create lblk32 dir key failed");
         let (dir64_key, _, _) = service
@@ -2109,6 +2234,7 @@ mod tests {
                 data_key_id,
                 ObjectType::Directory,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("create lblk64 dir key failed");
 
@@ -2130,6 +2256,7 @@ mod tests {
                 data_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("fscrypt create_key_with_id must stay active while uid 2000 remains");
         assert!(still_active_token.is_some());
@@ -2159,6 +2286,7 @@ mod tests {
                         volume_key_id,
                         ObjectType::File,
                         fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                        fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
                     )
                     .unwrap_err(),
                 zx::Status::UNAVAILABLE
@@ -2170,6 +2298,7 @@ mod tests {
                         volume_key_id,
                         ObjectType::Directory,
                         fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                        fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
                     )
                     .unwrap_err(),
                 zx::Status::UNAVAILABLE
@@ -2213,6 +2342,7 @@ mod tests {
                 data_key_id,
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .expect("fscrypt create_key_with_id must succeed after re-adding colliding volume key");
         assert!(restored_token.is_some());
@@ -2310,5 +2440,210 @@ mod tests {
         service
             .add_wrapping_key(&extra_key, overflow_uid)
             .expect("adding key after global reclamation should succeed");
+    }
+
+    #[test]
+    fn test_lblk64_hctr2_dir_create_and_unwrap() {
+        let service = CryptService::new(&[0; 32], &[1; 32], None);
+        service.set_uuid([0x5a; 16]);
+        let key_id = service.add_wrapping_key(&[0x42; 64], 0).expect("add_wrapping_key failed");
+        let hctr2_flags = fidl_fuchsia_io::FscryptPolicyFlags::PAD_16
+            | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64;
+
+        let (hctr2_key, hctr2_unwrapped, hctr2_token) = service
+            .create_key_with_id(
+                7,
+                key_id,
+                ObjectType::Directory,
+                hctr2_flags,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+            )
+            .expect("create_key_with_id for HCTR2 dir failed");
+        assert!(hctr2_token.is_none());
+        assert_eq!(hctr2_unwrapped.len(), 48);
+        let nonce = match hctr2_key {
+            EncryptionKey::FscryptInoLblk64Hctr2Dir { nonce, .. } => nonce,
+            other => panic!("expected FscryptInoLblk64Hctr2Dir, got {other:?}"),
+        };
+
+        // Unwrapping the persisted key reproduces the exact 48-byte HCTR2 unwrapped key.
+        let (reunwrapped, token) = service
+            .unwrap_key(&WrappedKey::from(hctr2_key.clone()), 7)
+            .expect("unwrap_key for HCTR2 dir failed");
+        assert!(token.is_none());
+        assert_eq!(&*reunwrapped, &*hctr2_unwrapped);
+
+        // Unwrapping the same nonce as CTS derives a distinct filename key but the same dirhash.
+        let (cts_unwrapped, cts_token) = service
+            .unwrap_key(
+                &WrappedKey::from(EncryptionKey::FscryptInoLblk64Dir {
+                    key_identifier: key_id,
+                    nonce,
+                }),
+                7,
+            )
+            .expect("unwrap_key for CTS dir failed");
+        assert!(cts_token.is_none());
+        assert_ne!(&cts_unwrapped[..32], &hctr2_unwrapped[..32]);
+        assert_eq!(&cts_unwrapped[32..48], &hctr2_unwrapped[32..48]);
+
+        // Symlinks use FscryptInoLblk64Hctr2Dir; regular files fall back to Fxfs without a token.
+        let (sym_key, sym_unwrapped, sym_token) = service
+            .create_key_with_id(
+                8,
+                key_id,
+                ObjectType::Symlink,
+                hctr2_flags,
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+            )
+            .expect("create_key_with_id for HCTR2 symlink failed");
+        assert!(sym_token.is_none());
+        assert_eq!(sym_unwrapped.len(), 48);
+        assert!(matches!(sym_key, EncryptionKey::FscryptInoLblk64Hctr2Dir { .. }));
+
+        assert!(
+            service
+                .create_key_with_id(
+                    9,
+                    key_id,
+                    ObjectType::File,
+                    hctr2_flags,
+                    fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+                )
+                .is_ok()
+        );
+
+        // Unknown filenames modes are rejected.
+        assert_eq!(
+            service
+                .create_key_with_id(
+                    10,
+                    key_id,
+                    ObjectType::Directory,
+                    hctr2_flags,
+                    fidl_fuchsia_io::FscryptFilenamesMode::from_primitive_allow_unknown(99),
+                )
+                .unwrap_err(),
+            zx::Status::NOT_SUPPORTED
+        );
+
+        // HCTR2 with Standard, IV_INO_LBLK_32, DIRECT_KEY, or non-PAD_16 is rejected.
+        for object_type in [ObjectType::Directory, ObjectType::File] {
+            for flags in [
+                fidl_fuchsia_io::FscryptPolicyFlags::PAD_16,
+                fidl_fuchsia_io::FscryptPolicyFlags::PAD_16
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                fidl_fuchsia_io::FscryptPolicyFlags::DIRECT_KEY,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptPolicyFlags::PAD_8
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptPolicyFlags::PAD_8
+                    | fidl_fuchsia_io::FscryptPolicyFlags::PAD_16
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+                fidl_fuchsia_io::FscryptPolicyFlags::from_bits_retain(0x80),
+            ] {
+                assert_eq!(
+                    service
+                        .create_key_with_id(
+                            11,
+                            key_id,
+                            object_type,
+                            flags,
+                            fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+                        )
+                        .unwrap_err(),
+                    zx::Status::NOT_SUPPORTED,
+                    "object_type={object_type:?} flags={flags:?}"
+                );
+            }
+        }
+
+        // Mutually exclusive mode flags are rejected.
+        for flags in [
+            fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64
+                | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64
+                | fidl_fuchsia_io::FscryptPolicyFlags::DIRECT_KEY,
+        ] {
+            assert_eq!(
+                service
+                    .create_key_with_id(
+                        12,
+                        key_id,
+                        ObjectType::Directory,
+                        flags,
+                        fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
+                    )
+                    .unwrap_err(),
+                zx::Status::INVALID_ARGS
+            );
+        }
+
+        // IV_INO_LBLK_64 requires 32-bit inode numbers.
+        assert_eq!(
+            service
+                .create_key_with_id(
+                    u64::from(u32::MAX) + 1,
+                    key_id,
+                    ObjectType::Directory,
+                    hctr2_flags,
+                    fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+                )
+                .unwrap_err(),
+            zx::Status::INVALID_ARGS
+        );
+
+        // AES-256-HCTR2 requires at least a 32-byte master key.
+        let short_key_id =
+            service.add_wrapping_key(&[0x11; 16], 1).expect("add short wrapping key failed");
+        assert_eq!(
+            service
+                .create_key_with_id(
+                    13,
+                    short_key_id,
+                    ObjectType::Directory,
+                    hctr2_flags,
+                    fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+                )
+                .unwrap_err(),
+            zx::Status::INVALID_ARGS
+        );
+    }
+
+    #[test]
+    fn test_key_generation_tracks_active_key_transitions() {
+        let service = CryptService::new(&[0x11u8; 32], &[0x22u8; 32], None);
+        let raw_key = [0x33u8; 64];
+        let other_key = [0x44u8; 64];
+        let key_id = derive_lblk32_wrapping_key_id(&raw_key);
+
+        assert_eq!(service.key_generation(key_id), None);
+
+        // Adding a new key transitions absent -> present with a per-key generation.
+        assert_eq!(service.add_wrapping_key(&raw_key, 0), Ok(key_id));
+        let gen_after_add = service.key_generation(key_id).expect("key should be present");
+        assert_eq!(gen_after_add, 1);
+
+        // Attaching or detaching a second UID while the key remains present keeps its generation.
+        assert_eq!(service.add_wrapping_key(&raw_key, 1000), Ok(key_id));
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+        assert_eq!(service.forget_wrapping_key(key_id, 1000), Ok(()));
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+
+        // Adding and removing an unrelated key must leave this key's generation unchanged.
+        let other_id = service.add_wrapping_key(&other_key, 1).expect("add unrelated key");
+        assert_ne!(other_id, key_id);
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+        assert_eq!(service.forget_wrapping_key(other_id, 1), Ok(()));
+        assert_eq!(service.key_generation(key_id), Some(gen_after_add));
+
+        // Removing the last UID makes the key absent.
+        assert_eq!(service.forget_wrapping_key(key_id, 0), Ok(()));
+        assert_eq!(service.key_generation(key_id), None);
+
+        // Re-adding the same key assigns a fresh generation so ABA is observable.
+        assert_eq!(service.add_wrapping_key(&raw_key, 0), Ok(key_id));
+        let gen_after_readd = service.key_generation(key_id).expect("key should be present again");
+        assert_ne!(gen_after_readd, gen_after_add);
     }
 }

@@ -4,8 +4,6 @@
 
 load(":fuchsia_sdk_cc_source_library_test.bzl", "fuchsia_sdk_cc_source_library_test")
 
-package(default_visibility = ["//visibility:public"])
-
 fuchsia_sdk_cc_source_library_test(
     name = "cc_20_all",
     cc_version = "c++20",
@@ -24,4 +22,5 @@ fuchsia_sdk_cc_source_library_test(
         "//pkg/async_patterns_cpp",
         "//pkg/async_patterns_testing_cpp",
     ],
+    visibility = ["//:__pkg__"],
 )

@@ -1132,7 +1132,7 @@ def lint_single_skill(
     rel_path = os.path.relpath(skill_file)
 
     try:
-        with open(skill_file, "r", encoding="utf-8") as f:
+        with open(skill_file, encoding="utf-8") as f:
             original_content = f.read()
     except OSError as e:
         msg = f"Error reading '{skill_file}': {e}"
@@ -1528,7 +1528,7 @@ def _lint_skill_semantic(
     rel_path = _rel_filepath(abs_file, repo_root)
 
     try:
-        with open(abs_file, "r", encoding="utf-8") as f:
+        with open(abs_file, encoding="utf-8") as f:
             raw_content = f.read()
     except OSError as e:
         findings.append(
@@ -1962,7 +1962,7 @@ def _lint_workflow_script(
     """
     findings: list[Finding] = []
     try:
-        with open(script_path, "r", encoding="utf-8") as f:
+        with open(script_path, encoding="utf-8") as f:
             source = f.read()
     except OSError as e:
         findings.append(
@@ -2210,7 +2210,7 @@ def _lint_workflow_dir(
         return tuple(findings)
 
     try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
+        with open(manifest_path, encoding="utf-8") as f:
             manifest = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         findings.append(
@@ -2380,7 +2380,7 @@ def _lint_workflow_dir(
     if os.path.isfile(readme_path):
         rel_readme = _rel_filepath(readme_path, repo_root)
         try:
-            with open(readme_path, "r", encoding="utf-8") as f:
+            with open(readme_path, encoding="utf-8") as f:
                 readme_lines = f.read().splitlines()
         except OSError as e:
             findings.append(
@@ -2472,7 +2472,7 @@ def _lint_discovery_json(
     )
 
     try:
-        with open(abs_json, "r", encoding="utf-8") as f:
+        with open(abs_json, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         findings.append(

@@ -2,16 +2,30 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_python//python:defs.bzl", "py_test")
 load(":fuchsia_transition_test.bzl", "fuchsia_transition_test_suite")
 
 fuchsia_transition_test_suite(
     name = "fuchsia_transition_tests",
 )
 
+py_test(
+    name = "rebase_package_manifest_test",
+    srcs = ["rebase_package_manifest_test.py"],
+    python_version = "PY3",
+    # b/319458863: py_test() does not support our custom Python
+    # toolchain with remote builds!
+    tags = ["no-remote"],
+    deps = [
+        "@rules_fuchsia//fuchsia_rules_common/packages:rebase_package_manifest_lib",
+    ],
+)
+
 test_suite(
     name = "tests",
     tests = [
         ":fuchsia_transition_tests",
+        ":rebase_package_manifest_test",
         "//fuchsia/packaging/fuchsia_package:tests",
         "//fuchsia/packaging/provider_tests:tests",
     ],

@@ -27,7 +27,6 @@ ffx_plugin(
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/version:lib",
         "//src/developer/ffx/lib/writer:lib",
-        "//third_party/rust_crates/vendor:chrono",
         "//third_party/rust_crates/vendor:schemars",
         "//third_party/rust_crates/vendor:serde",
     ],

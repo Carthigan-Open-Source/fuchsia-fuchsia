@@ -50,6 +50,7 @@
 #include <rapidjson/pointer.h>
 
 #include "src/cobalt/bin/testapp/cobalt_testapp_logger.h"
+#include "src/cobalt/bin/testapp/internal_metrics_registry.cb.h"
 #include "src/cobalt/bin/testapp/test_constants.h"
 #include "src/cobalt/bin/testapp/testapp_metrics_registry.cb.h"
 #include "src/cobalt/bin/utils/error_utils.h"
@@ -446,42 +447,39 @@ class CobaltKeyRotationTest : public ::testing::Test {
     realm_builder.ReplaceComponentDecl(kCobaltUnderTestChild, std::move(cobalt_decl));
 
     realm_builder.AddRoute(component_testing::Route{
-        .capabilities =
-            {
-                component_testing::Protocol{"fuchsia.net.http.Loader"},
-                component_testing::Protocol{"fuchsia.net.reachability.Monitor"},
-                component_testing::Protocol{fuchsia::time::Maintenance::Name_},
-                component_testing::Directory{
-                    .name = kKeyRotationDataCapability,
-                    .rights = fuchsia::io::RW_STAR_DIR,
-                    .path = kKeyRotationDataSourcePath,
-                },
+        .capabilities = {
+            component_testing::Protocol{"fuchsia.net.http.Loader"},
+            component_testing::Protocol{"fuchsia.net.reachability.Monitor"},
+            component_testing::Protocol{fuchsia::time::Maintenance::Name_},
+            component_testing::Directory{
+                .name = kKeyRotationDataCapability,
+                .rights = fuchsia::io::RW_STAR_DIR,
+                .path = kKeyRotationDataSourcePath,
             },
+        },
         .source = component_testing::ChildRef{kFakeServicesChild},
         .targets = {component_testing::ChildRef{kCobaltUnderTestChild}},
     });
     realm_builder.AddRoute(component_testing::Route{
-        .capabilities =
-            {
-                component_testing::Directory{
-                    .name = "config-data",
-                    .rights = fuchsia::io::R_STAR_DIR,
-                    .path = "/config/data",
-                },
-                component_testing::Protocol{"fuchsia.scheduler.RoleManager"},
-                component_testing::Protocol{"fuchsia.sysinfo.SysInfo"},
-                component_testing::Protocol{"fuchsia.tracing.provider.Registry"},
-                component_testing::Protocol{"fuchsia.update.channel.Provider"},
+        .capabilities = {
+            component_testing::Directory{
+                .name = "config-data",
+                .rights = fuchsia::io::R_STAR_DIR,
+                .path = "/config/data",
             },
+            component_testing::Protocol{"fuchsia.scheduler.RoleManager"},
+            component_testing::Protocol{"fuchsia.sysinfo.SysInfo"},
+            component_testing::Protocol{"fuchsia.tracing.provider.Registry"},
+            component_testing::Protocol{"fuchsia.update.channel.Provider"},
+        },
         .source = component_testing::ParentRef{},
         .targets = {component_testing::ChildRef{kCobaltUnderTestChild}},
     });
     realm_builder.AddRoute(component_testing::Route{
-        .capabilities =
-            {
-                component_testing::Protocol{"fuchsia.cobalt.Controller"},
-                component_testing::Protocol{"fuchsia.metrics.MetricEventLoggerFactory"},
-            },
+        .capabilities = {
+            component_testing::Protocol{"fuchsia.cobalt.Controller"},
+            component_testing::Protocol{"fuchsia.metrics.MetricEventLoggerFactory"},
+        },
         .source = component_testing::ChildRef{kCobaltUnderTestChild},
         .targets = {component_testing::ParentRef{}},
     });
@@ -954,6 +952,108 @@ TEST_F(CobaltKeyRotationTest, OfflineKeyExpiryBuffersAndUploadsOnReconnect) {
   const OnDiskObservationCounts post_key_b_disk_counts = CountOnDiskObservations();
   EXPECT_EQ(0u, post_key_b_disk_counts.project_unencrypted_count);
   EXPECT_FALSE(post_key_b_disk_counts.has_in_progress_file);
+}
+
+TEST_F(CobaltKeyRotationTest, LogsKeyFetchStatusInternalMetric) {
+  auto make_key_fetch_report_specs = [] {
+    std::vector<fuchsia::cobalt::ReportSpec> report_specs;
+    report_specs.push_back(std::move(
+        fuchsia::cobalt::ReportSpec()
+            .set_customer_id(cobalt_internal_registry::kCustomerId)
+            .set_project_id(cobalt_internal_registry::kProjectId)
+            .set_metric_id(cobalt_internal_registry::kKeyFetchStatusMetricId)
+            .set_report_id(cobalt_internal_registry::kKeyFetchStatusUniqueDeviceCountsReportId)));
+    report_specs.push_back(std::move(
+        fuchsia::cobalt::ReportSpec()
+            .set_customer_id(cobalt_internal_registry::kCustomerId)
+            .set_project_id(cobalt_internal_registry::kProjectId)
+            .set_metric_id(cobalt_internal_registry::kKeyFetchStatusMetricId)
+            .set_report_id(cobalt_internal_registry::kKeyFetchStatusPerDeviceHistogramReportId)));
+    return report_specs;
+  };
+
+  // Wait for the initial offline fetch attempt (NetworkError) and verify it generates
+  // observations for both key_fetch_status reports on day_index_.
+  WaitForKeyRotationInspect("expired", "expired", kBootstrapExpiredShufflerKeyIndex,
+                            kBootstrapExpiredAnalyzerKeyIndex, "NetworkError",
+                            /*expected_consecutive_failures=*/1);
+
+  std::vector<uint64_t> network_error_num_obs;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->GenerateAggregatedObservations(
+                       day_index_, make_key_fetch_report_specs(), &network_error_num_obs));
+  ASSERT_EQ(network_error_num_obs.size(), 2u);
+  EXPECT_EQ(network_error_num_obs[0], 1u);
+  EXPECT_EQ(network_error_num_obs[1], 1u);
+
+  // Advance the UTC clock into the next day before triggering Success so LocalAggregation
+  // generates distinct observations for the Success fetch on day_index_ + 1.
+  constexpr int64_t kSecondsPerDay = int64_t{24} * 60 * 60;
+  const int64_t next_day_secs = CurrentFakeTimeSecs() + kSecondsPerDay;
+  ASSERT_EQ(ZX_OK, fake_utc_clock_.update(
+                       zx::clock::update_args().set_value(zx::time(next_day_secs * ZX_SEC(1)))));
+  const uint32_t next_day_index =
+      util::TimeToDayIndex(static_cast<time_t>(next_day_secs), MetricDefinition::UTC);
+  ASSERT_EQ(next_day_index, day_index_ + 1);
+
+  // Serve Key A and bring the network online so KeyFetcher succeeds.
+  const int64_t key_a_expiration_secs = CurrentFakeTimeSecs() + kStandardKeyLifetimeSecs;
+  SetPublicKeysBytes(
+      BuildPublicKeysBytes(kKeyAShufflerIndex, kKeyAAnalyzerIndex, key_a_expiration_secs));
+  SetNetworkConnected(/*connected=*/true);
+
+  WaitForKeyRotationInspect("valid", "valid", kKeyAShufflerIndex, kKeyAAnalyzerIndex, "Success",
+                            /*expected_consecutive_failures=*/0);
+
+  std::vector<uint64_t> success_num_obs;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->GenerateAggregatedObservations(
+                       next_day_index, make_key_fetch_report_specs(), &success_num_obs));
+  ASSERT_EQ(success_num_obs.size(), 2u);
+  EXPECT_EQ(success_num_obs[0], 1u);
+  EXPECT_EQ(success_num_obs[1], 1u);
+
+  // Verify Inspect reflects both fetch statuses (via the DiagnosticsImpl observer)
+  // and that PauseInternalLogging() prevented key_fetch_status calls from recording
+  // logger_calls under cobalt_internal/metrics. Exact per-outcome event-code mapping
+  // is verified in cobalt_app_unittests.
+  const std::string inspect_json = logger_.GetInspectJson();
+  rapidjson::Document inspect;
+  inspect.Parse(inspect_json);
+  ASSERT_FALSE(inspect.HasParseError());
+  EXPECT_EQ(rapidjson::GetValueByPointerWithDefault(
+                inspect,
+                rapidjson::Pointer("/payload/root/cobalt_app/core/internal_metrics/"
+                                   "key_fetch_status/NetworkError"),
+                -1)
+                .GetInt64(),
+            1);
+  EXPECT_EQ(rapidjson::GetValueByPointerWithDefault(
+                inspect,
+                rapidjson::Pointer("/payload/root/cobalt_app/core/internal_metrics/"
+                                   "key_fetch_status/Success"),
+                -1)
+                .GetInt64(),
+            1);
+  EXPECT_EQ(rapidjson::GetValueByPointerWithDefault(
+                inspect,
+                rapidjson::Pointer("/payload/root/cobalt_app/core/internal_metrics/"
+                                   "logger_calls/total"),
+                -1)
+                .GetInt64(),
+            0);
+  EXPECT_EQ(rapidjson::GetValueByPointer(
+                inspect, rapidjson::Pointer("/payload/root/cobalt_app/core/"
+                                            "internal_metrics/logger_calls/"
+                                            "per_project/cobalt_internal~1metrics")),
+            nullptr);
+
+  // Verify pending observations (including key_fetch_status) encrypt and upload under Key A.
+  bool send_success = false;
+  ASSERT_EQ(ZX_OK, cobalt_controller_->RequestSendSoon(&send_success));
+  EXPECT_TRUE(send_success);
+  const std::vector<uint32_t> uploaded_indices = http_loader_.TakeUploadedShufflerKeyIndices();
+  ASSERT_FALSE(uploaded_indices.empty());
+  EXPECT_TRUE(std::all_of(uploaded_indices.begin(), uploaded_indices.end(),
+                          [](uint32_t idx) { return idx == kKeyAShufflerIndex; }));
 }
 
 }  // namespace

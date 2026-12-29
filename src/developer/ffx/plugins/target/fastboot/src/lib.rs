@@ -302,8 +302,9 @@ async fn cmd_impl(
     writer: &mut VerifiedMachineWriter<FastbootMessage>,
     command: &FastbootCommand,
 ) -> fho::Result<()> {
-    let handle =
-        ffx_target::discover_single_default_target(ctx).await.map_err(anyhow::Error::from)?;
+    let handle = ffx_target::discover_single_default_target(ctx)
+        .await
+        .map_err(ffx_target::FfxTargetCrateError::into_command_error)?;
 
     if !matches!(handle.state, TargetState::Fastboot(_)) {
         ffx_bail!("This plugin only works when the target is in Fastboot mode");
@@ -597,5 +598,32 @@ mod test {
             Err(ffx_config::api::ConfigError::ConversionFailed { .. })
         ));
         assert_eq!(stream_max_chunk_bytes(&env_invalid.context), None);
+    }
+
+    #[fuchsia::test]
+    async fn test_agent_ownership_denial_is_user_error() {
+        let mut builder = ffx_config::test_env();
+        let lock_dir = builder.isolate_root().join("agent-locks");
+        let env = builder
+            .runtime_config(ffx_config::keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(ffx_config::keys::AGENT_LOCK_DIR, lock_dir.to_str().unwrap())
+            .runtime_config(ffx_config::keys::TARGET_DEFAULT_KEY, "id:UNCLAIMED")
+            .env_var("ANTIGRAVITY_AGENT", "1")
+            .env_var("ANTIGRAVITY_CONVERSATION_ID", "session-a")
+            .build()
+            .unwrap();
+        let tool = FastbootTool {
+            cmd: FastbootCommand {
+                subcommand: FastbootSubcommand::Authorize(AuthorizeSubcommand {
+                    product_bundle: None,
+                }),
+            },
+            ctx: env.context.clone(),
+        };
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+        let err = tool.main(writer).await.unwrap_err();
+        assert!(matches!(err, fho::Error::User(_)), "expected Error::User, got {err:?}");
+        assert!(err.to_string().contains("ffx agent claim id:UNCLAIMED"), "{err}");
     }
 }

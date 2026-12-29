@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
@@ -98,4 +99,21 @@ fx_component(
     testonly = True,
     compiled_manifest = ":realm-factory-manifest",
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "realm-factory",
+    package_name = "sampler-realm-factory",
+    testonly = True,
+    components = [
+        ":realm-factory-component",
+        "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+        "//src/diagnostics/archivist:archivist-for-embedding-component",
+        "//src/diagnostics/sampler:sampler-component",
+        "//src/diagnostics/sampler/tests/test_component:single_counter_test_component",
+        # In GN, the Realm Builder server component came in transitively
+        # through //src/lib/fuchsia-component-test.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    visibility = ["//src/diagnostics/sampler/tests:__pkg__"],
 )

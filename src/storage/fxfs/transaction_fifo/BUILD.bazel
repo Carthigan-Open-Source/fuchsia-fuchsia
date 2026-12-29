@@ -2,28 +2,38 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Passing `--check-cfg=cfg(loom)` overrides rustc's default well-known check-cfg
+# set in Fuchsia builds, so `cfg(test)` must be listed explicitly alongside it.
 rustc_library(
     name = "transaction_fifo",
     srcs = [
         "src/errors.rs",
         "src/header.rs",
         "src/lib.rs",
+        "src/platform.rs",
         "src/reader.rs",
         "src/writer.rs",
     ],
     edition = "2024",
+    rustc_flags = [
+        "--check-cfg=cfg(loom)",
+        "--check-cfg=cfg(test)",
+    ],
     visibility = [
         "//src/starnix:__subpackages__",
         "//src/storage/fxfs:__subpackages__",
     ],
     deps = [
         "//sdk/rust/zx",
+        "//sdk/rust/zx-status",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-runtime",
         "//src/lib/fuchsia-sync",
@@ -42,6 +52,10 @@ rustc_test(
     name = "transaction_fifo_test",
     crate = ":transaction_fifo",
     edition = "2024",
+    rustc_flags = [
+        "--check-cfg=cfg(loom)",
+        "--check-cfg=cfg(test)",
+    ],
     deps = [
         "//src/lib/fuchsia",
         "//src/storage/lib/storage_device",
@@ -53,4 +67,49 @@ rustc_test(
 fx_unittest_package(
     name = "transaction-fifo-tests",
     unit_tests = [":transaction_fifo_test"],
+)
+
+# @bazel2gn:skip
+rustc_library(
+    name = "transaction_fifo_loom",
+    testonly = True,
+    srcs = [
+        "src/errors.rs",
+        "src/header.rs",
+        "src/lib.rs",
+        "src/platform.rs",
+        "src/reader.rs",
+        "src/writer.rs",
+    ],
+    build_flags = ["//build/config:optimize_moderate"],
+    crate_name = "transaction_fifo",
+    edition = "2024",
+    rustc_flags = [
+        "--cfg=loom",
+        "--check-cfg=cfg(loom)",
+        "--check-cfg=cfg(test)",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/rust/zx-status",
+        "//third_party/rust_crates/vendor:bincode",
+        "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:loom",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+# @bazel2gn:skip
+host_rustc_test(
+    name = "transaction_fifo_loom_test",
+    srcs = ["tests/loom.rs"],
+    build_flags = ["//build/config:optimize_moderate"],
+    crate_root = "tests/loom.rs",
+    edition = "2024",
+    deps = [
+        ":transaction_fifo_loom",
+        "//third_party/rust_crates/vendor:loom",
+        "//third_party/rust_crates/vendor:serde",
+    ],
 )

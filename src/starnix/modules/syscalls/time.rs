@@ -9,7 +9,7 @@ use starnix_core::signals::SignalEvent;
 use starnix_core::task::{
     CurrentTask, EventHandler, SignalHandler, SignalHandlerInner, Task, ThreadGroup, Waiter,
 };
-use starnix_core::time::utc::{estimate_boot_deadline_from_utc, utc_now};
+use starnix_core::time::utc::{estimate_boot_deadline_from_utc, report_timezone_offset, utc_now};
 use starnix_core::time::{
     ClockId, GenericDuration, ITimerSpecPtr, ITimerValPtr, TimeSpecPtr, TimeValPtr, Timeline,
     TimerId, TimerWakeup,
@@ -19,9 +19,13 @@ use starnix_types::time::{
     NANOS_PER_SECOND, duration_from_timespec, duration_to_scheduler_clock, time_from_timespec,
     timespec_from_duration, timespec_is_zero, timeval_from_time,
 };
+#[cfg(target_arch = "x86_64")]
+use starnix_types::time::{duration_from_timeval, timeval_from_duration};
 use starnix_uapi::auth::CAP_WAKE_ALARM;
 use starnix_uapi::errors::{EINTR, Errno};
 use starnix_uapi::user_address::UserRef;
+#[cfg(target_arch = "x86_64")]
+use starnix_uapi::{__kernel_time_t, ITIMER_REAL, itimerval};
 use starnix_uapi::{
     CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
     CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
@@ -152,15 +156,15 @@ pub fn sys_settimeofday(
         if !(-MAX_TZ_MINUTESWEST..=MAX_TZ_MINUTESWEST).contains(&tz.tz_minuteswest) {
             return error!(EINVAL);
         }
-        track_stub!(TODO("https://fxbug.dev/322874502"), "settimeofday tz argument");
     }
 
-    let Some(utc_now_nanos) = utc_now_nanos else {
-        return Ok(());
-    };
-
-    let kernel = current_task.kernel();
-    if let Some(ref proxy) = kernel.time_adjustment_proxy {
+    if let Some(utc_now_nanos) = utc_now_nanos {
+        let kernel = current_task.kernel();
+        let Some(ref proxy) = kernel.time_adjustment_proxy else {
+            // We expect most systems not to be allowed to set time.
+            log_debug!("settimeofday: No functionality");
+            return error!(ENOSYS);
+        };
         // Setting time is allowed.
         let boot_now = zx::BootInstant::get();
         log_debug!(
@@ -186,12 +190,18 @@ pub fn sys_settimeofday(
                 // Remote should normally report an error only as a result of
                 // invalid user input. Hence, EINVAL.
                 errno!(EINVAL)
-            })
-    } else {
-        // We expect most systems not to be allowed to set time.
-        log_debug!("settimeofday: No functionality");
-        error!(ENOSYS)
+            })?;
     }
+
+    if let Some(tz) = tz {
+        // Linux `tz_minuteswest` is positive west of UTC; `fuchsia.time` is positive east of UTC.
+        let utc_offset_nanos = -i64::from(tz.tz_minuteswest) * 60 * SEC_IN_NANOS;
+        report_timezone_offset(utc_offset_nanos);
+        // `gettimeofday` does not yet return the stored timezone.
+        track_stub!(TODO("https://fxbug.dev/322874502"), "settimeofday tz argument");
+    }
+
+    Ok(())
 }
 
 pub fn sys_clock_nanosleep(
@@ -311,7 +321,7 @@ fn clock_nanosleep_boot_with_deadline(
         .wake_on_zircon_signals(&timer, zx::Signals::TIMER_SIGNALED, signal_handler)
         .expect("wait can only fail in OOM conditions");
     let timer_slack = current_task.get_timerslack();
-    timer.set(deadline, timer_slack).expect("timer set cannot fail with valid handles and slack");
+    timer.set(deadline, timer_slack).map_err(|status| from_status_like_fdio!(status))?;
     match waiter.wait(current_task) {
         Err(err) if err == EINTR && is_absolute => error!(ERESTARTNOHAND),
         Err(err) if err == EINTR => {
@@ -568,6 +578,40 @@ pub fn sys_times(current_task: &CurrentTask, buf: UserRef<tms>) -> Result<i64, E
     Ok(duration_to_scheduler_clock(zx::MonotonicInstant::get() - zx::MonotonicInstant::ZERO))
 }
 
+#[cfg(target_arch = "x86_64")]
+pub fn sys_alarm(current_task: &CurrentTask, duration: u32) -> Result<u32, Errno> {
+    let duration = zx::MonotonicDuration::from_seconds(duration.into());
+    let new_value = timeval_from_duration(duration);
+    let old_value = current_task.thread_group().set_itimer(
+        current_task,
+        ITIMER_REAL,
+        itimerval { it_value: new_value, it_interval: Default::default() },
+    )?;
+
+    let remaining = duration_from_timeval(old_value.it_value)?;
+
+    let old_value_seconds = remaining.into_seconds();
+    if old_value_seconds == 0 && remaining != zx::MonotonicDuration::default() {
+        // We can't return a zero value if the alarm was scheduled even if it had
+        // less than one second remaining. Return 1 instead.
+        return Ok(1);
+    }
+    old_value_seconds.try_into().map_err(|_| errno!(EDOM))
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_time(
+    current_task: &CurrentTask,
+    time_addr: UserRef<__kernel_time_t>,
+) -> Result<__kernel_time_t, Errno> {
+    let time = (utc_now().into_nanos() / zx::MonotonicDuration::from_seconds(1).into_nanos())
+        as __kernel_time_t;
+    if !time_addr.is_null() {
+        current_task.write_object(time_addr, &time)?;
+    }
+    Ok(time)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -707,6 +751,28 @@ mod test {
                 elapsed + duration_from_timespec(remaining_written).unwrap(),
                 UtcDuration::from_seconds(2)
             );
+        })
+        .await;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[::fuchsia::test]
+    async fn test_time() {
+        spawn_kernel_and_run(async |current_task| {
+            let time1 = sys_time(&current_task, Default::default()).expect("time");
+            assert!(time1 > 0);
+            let address = map_memory(
+                &current_task,
+                UserAddress::default(),
+                std::mem::size_of::<__kernel_time_t>() as u64,
+            );
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let time2 = sys_time(&current_task, address.into()).expect("time");
+            assert!(time2 >= time1 + 2);
+            assert!(time2 < time1 + 10);
+            let time3: __kernel_time_t =
+                current_task.read_object(address.into()).expect("read_object");
+            assert_eq!(time2, time3);
         })
         .await;
     }

@@ -14,8 +14,7 @@ import dataclasses
 import logging
 import time
 import types
-from collections.abc import Mapping, Sequence
-from typing import Callable
+from collections.abc import Callable, Mapping, Sequence
 
 from honeydew import errors as honeydew_errors
 from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub

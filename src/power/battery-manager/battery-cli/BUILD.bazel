@@ -1,0 +1,140 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "battery_cli_bin",
+    srcs = [
+        "src/commands.rs",
+        "src/governor.rs",
+        "src/main.rs",
+    ],
+    binary_name = "battery_cli",
+    crate_name = "battery_cli",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_rust",
+        "//sdk/fidl/fuchsia.power.battery.test:fuchsia.power.battery.test_rust",
+        "//sdk/rust/zx-status",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/line-editor",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:bstr",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_test(
+    name = "battery_cli_bin_test",
+    crate = ":battery_cli_bin",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_packaged_binary(
+    name = "battery_cli_bin_packaged",
+    binary = ":battery_cli_bin",
+    binary_name = "battery_cli",
+)
+
+fx_component_manifest(
+    name = "battery_cli_manifest",
+    component_name = "battery_cli",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/battery_cli.cml",
+)
+
+fx_component(
+    name = "battery_cli",
+    compiled_manifest = ":battery_cli_manifest",
+    deps = [":battery_cli_bin_packaged"],
+)
+
+# Shell components
+fx_package(
+    name = "battery-cli",
+    components = [":battery_cli"],
+)
+
+# Test components
+fx_packaged_binary(
+    name = "battery_cli_bin_test_packaged",
+    testonly = True,
+    binary = ":battery_cli_bin_test",
+    binary_name = "battery_cli_bin_test",
+)
+
+fx_component_manifest(
+    name = "battery_cli_test_driver_manifest",
+    testonly = True,
+    component_name = "battery_cli_test_driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default",
+    ],
+    manifest = "meta/battery_cli_test_driver.cml",
+)
+
+fx_component(
+    name = "battery_cli_test_driver",
+    testonly = True,
+    compiled_manifest = ":battery_cli_test_driver_manifest",
+    deps = [":battery_cli_bin_test_packaged"],
+)
+
+fx_component_manifest(
+    name = "battery_cli_tests_manifest",
+    testonly = True,
+    component_name = "battery_cli_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:offer.shard",
+    ],
+    manifest = "meta/battery_cli_tests.cml",
+)
+
+fx_test_component(
+    name = "battery_cli_tests",
+    compiled_manifest = ":battery_cli_tests_manifest",
+)
+
+fx_package(
+    name = "battery-cli-tests",
+    components = [
+        ":battery_cli_test_driver",
+        "//src/power/battery-manager:battery_manager",
+    ],
+    test_components = [":battery_cli_tests"],
+)
+
+fx_test(
+    name = "battery-cli-tests_test",
+    max_log_severity = "ERROR",
+    package = ":battery-cli-tests",
+)

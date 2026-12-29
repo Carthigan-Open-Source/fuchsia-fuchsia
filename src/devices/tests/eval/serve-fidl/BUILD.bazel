@@ -9,6 +9,11 @@ load(
     "//build/bazel/rules/testing:fx_unittest_component.bzl",
     "fx_unittest_component",
 )
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -42,19 +47,9 @@ fx_package(
     name = "eval_driver_serve_fidl_test_cpp",
     components = [
         "//sdk/lib/driver_test_realm:driver_manager_test_rust",
-        "//sdk/lib/driver_test_realm:driver_test_realm_component",
-        "//sdk/lib/driver_test_realm:dtr_support_component",
-        "//sdk/lib/driver_test_realm:fake_resolver",
-        "//sdk/lib/driver_test_realm:manifest_provider",
-        "//src/devices/bin/devfs:component-for-test",
-        "//src/devices/bin/driver-host:component",
-        "//src/devices/bin/driver-host:next_component",
-        "//src/devices/bin/driver-index:component",
-        "//src/devices/bin/driver_manager/devfs:component",
         "//src/devices/tests/eval/serve-fidl/cpp:component",
-        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-    ],
-    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    ] + DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER,
+    resources = DRIVER_TEST_REALM_RESOURCES,
     test_components = [":eval_driver_serve_fidl_test_cpp-component"],
 )
 
@@ -77,19 +72,9 @@ fx_package(
     name = "eval_driver_serve_fidl_test_rust",
     components = [
         "//sdk/lib/driver_test_realm:driver_manager_test_rust",
-        "//sdk/lib/driver_test_realm:driver_test_realm_component",
-        "//sdk/lib/driver_test_realm:dtr_support_component",
-        "//sdk/lib/driver_test_realm:fake_resolver",
-        "//sdk/lib/driver_test_realm:manifest_provider",
-        "//src/devices/bin/devfs:component-for-test",
-        "//src/devices/bin/driver-host:component",
-        "//src/devices/bin/driver-host:next_component",
-        "//src/devices/bin/driver-index:component",
-        "//src/devices/bin/driver_manager/devfs:component",
         "//src/devices/tests/eval/serve-fidl/rust:component",
-        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-    ],
-    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    ] + DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER,
+    resources = DRIVER_TEST_REALM_RESOURCES,
     test_components = [":eval_driver_serve_fidl_test_rust-component"],
 )
 

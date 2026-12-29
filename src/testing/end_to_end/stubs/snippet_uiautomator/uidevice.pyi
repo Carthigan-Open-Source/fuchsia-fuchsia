@@ -2,7 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from snippet_uiautomator import uiobject2
 

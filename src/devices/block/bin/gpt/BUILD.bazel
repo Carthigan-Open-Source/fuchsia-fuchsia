@@ -9,10 +9,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "gpt",
     srcs = ["gpt.cc"],
-    copts = [
-        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-        "-Wno-vla-cxx-extension",
-    ],
     # Uses Fuchsia-only Zircon, component incoming, and FIDL headers/dependencies.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [

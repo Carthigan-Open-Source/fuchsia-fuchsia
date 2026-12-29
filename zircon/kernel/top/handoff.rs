@@ -6,11 +6,10 @@
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use core::mem::offset_of;
 use core::ptr::{NonNull, null_mut};
 
 use boot_options::BootOptions;
-use fbl::{RefPtr, Vector};
+use fbl::{NameArray, RefPtr, Vector};
 use init::LkInitLevel;
 use libarch::EarlyTicks;
 use page::{SIZE as PAGE_SIZE, is_page_rounded};
@@ -111,15 +110,9 @@ unsafe impl Send for PhysHandoffPtr {}
 #[unsafe(export_name = "gPhysHandoff")]
 pub static PHYS_HANDOFF: BootGlobal<PhysHandoffPtr> = BootGlobal::new(PhysHandoffPtr(null_mut()));
 
-// SAFETY: Exported symbol matches `extern vaddr_t gPhysmapBase` in `<vm/physmap.h>`
-// (`#[repr(transparent)]` over `usize`) and has no other definition.
-#[unsafe(export_name = "gPhysmapBase")]
-pub static PHYSMAP_BASE: BootGlobal<usize> = BootGlobal::new(0);
+static PHYSMAP_BASE: BootGlobal<usize> = BootGlobal::new(0);
 
-// SAFETY: Exported symbol matches `extern size_t gPhysmapSize` in `<vm/physmap.h>`
-// (`#[repr(transparent)]` over `usize`) and has no other definition.
-#[unsafe(export_name = "gPhysmapSize")]
-pub static PHYSMAP_SIZE: BootGlobal<usize> = BootGlobal::new(0);
+static PHYSMAP_SIZE: BootGlobal<usize> = BootGlobal::new(0);
 
 #[cfg(any(lk_debuglevel = "2", lk_debuglevel_gt2))]
 // SAFETY: Exported symbol matches `extern constinit volatile bool gDebugBootSpinReady` in
@@ -130,7 +123,7 @@ pub static DEBUG_BOOT_SPIN_READY: DebugBootSpinFlag = DebugBootSpinFlag::new();
 /// Returns the base virtual address of the kernel physmap.
 #[inline(always)]
 pub fn physmap_base() -> usize {
-    // SAFETY: `gPhysmapBase` is initialized once in `post_handoff_bootstrap` at kernel entry
+    // SAFETY: `PHYSMAP_BASE` is initialized once in `post_handoff_bootstrap` at kernel entry
     // before any caller runs and is read-only thereafter.
     unsafe { PHYSMAP_BASE.get() }
 }
@@ -138,17 +131,18 @@ pub fn physmap_base() -> usize {
 /// Returns the size in bytes of the kernel physmap.
 #[inline(always)]
 pub fn physmap_size() -> usize {
-    // SAFETY: `gPhysmapSize` is initialized once in `post_handoff_bootstrap` at kernel entry
+    // SAFETY: `PHYSMAP_SIZE` is initialized once in `post_handoff_bootstrap` at kernel entry
     // before any caller runs and is read-only thereafter.
     unsafe { PHYSMAP_SIZE.get() }
 }
 
 unsafe extern "C" {
-    static __executable_start: [u8; 0];
+    pub(crate) static __executable_start: [u8; 0];
     static __data_end: [u8; 0];
     static __text_start: [u8; 0];
     #[link_name = "kBootConstants"]
-    static BOOT_CONSTANTS: BootConstants;
+    pub(crate) static BOOT_CONSTANTS: BootConstants;
+    #[cfg(not(target_arch = "x86_64"))]
     fn PhysbootHandoff(handoff: *mut Handoff);
     fn CodePatchingNopTest();
 }
@@ -204,7 +198,10 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
     unsafe_stack: crate::thread_stack::UNSAFE_STACK,
     #[cfg(not(sanitize = "safestack"))]
     unsafe_stack: NO_STACK,
-    entry: Some(PhysbootHandoff),
+    #[cfg(target_arch = "x86_64")]
+    entry: crate::arch_rs::x86::start::physboot_handoff,
+    #[cfg(not(target_arch = "x86_64"))]
+    entry: PhysbootHandoff,
     // SAFETY: `BOOT_CONSTANTS` (`kBootConstants`) is non-null, resides in the kernel's `.rodata`
     // aligned to `BootConstants` via `.balign` below, and is initialized by physboot before kernel
     // entry.
@@ -234,9 +231,6 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
 // and therefore cannot fold away reads of its contents. The link-time image is filled with
 // distinctive `0xdd` bytes; before the kernel runs, physboot writes the real `BootConstants`
 // contents here.
-//
-// TODO(https://fxbug.dev/379891035): arch/x86/start.S uses the
-// kKernelPhysicalLoadAddress symbol.  It can be removed when that is gone.
 const BOOT_CONSTANTS_FILL: u8 = 0xdd;
 global_asm!(
     r#"
@@ -248,16 +242,11 @@ global_asm!(
     kBootConstants:
       .space {size}, {fill}
     .size kBootConstants, {size}
-    .globl kKernelPhysicalLoadAddress
-    .hidden kKernelPhysicalLoadAddress
-    .type kKernelPhysicalLoadAddress, %object
-    kKernelPhysicalLoadAddress = kBootConstants + {offsetof_loadaddr}
     .popsection
     "#,
     alignment = const align_of::<BootConstants>(),
     size = const size_of::<BootConstants>(),
     fill = const BOOT_CONSTANTS_FILL,
-    offsetof_loadaddr = const offset_of!(BootConstants, kernel_physical_load_address),
 );
 
 /// Provides the `boot-options` crate with the global `BootOptions` instance: the one that physboot
@@ -337,11 +326,11 @@ init::lk_init_hook!(TimelineCounters, timeline_counters, init::LK_INIT_LEVEL_PLA
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `phys_vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+/// any VMO, and `phys_vmo.vm_object.name` must satisfy [`NameArray::from_array_ref`].
 unsafe fn create_phys_vmo(phys_vmo: &phys_handoff::Vmo) -> RefPtr<VmObject> {
-    // SAFETY: Caller guarantees `phys_vmo` satisfies `phys_handoff::Vmo::name_array`'s
+    // SAFETY: Caller guarantees `phys_vmo.vm_object.name` satisfies `NameArray::from_array_ref`'s
     // preconditions.
-    let name = unsafe { phys_vmo.name_array() };
+    let name = unsafe { NameArray::from_array_ref(&phys_vmo.vm_object.name) };
     debug_assert!(!name.as_bytes().is_empty());
 
     let size_bytes = phys_vmo.size_bytes::<PAGE_SIZE>();
@@ -382,7 +371,7 @@ fn create_handle(vmo: RefPtr<VmObject>, stream_size: usize, writable: bool) -> H
 ///
 /// The kernel physmap must be initialized (`post_handoff_bootstrap`), and `phys_vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `phys_vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+/// any VMO, and `phys_vmo.vm_object.name` must satisfy [`NameArray::from_array_ref`].
 unsafe fn create_phys_vmo_handle(phys_vmo: &phys_handoff::Vmo, writable: bool) -> HandleOwner {
     // SAFETY: Forwarded from caller.
     create_handle(unsafe { create_phys_vmo(phys_vmo) }, phys_vmo.stream_size, writable)
@@ -399,7 +388,7 @@ fn create_stub_vmo_handle() -> HandleOwner {
 /// Temporary hand-off memory backing `image.vmar` must still be mapped and live, the kernel
 /// physmap must be initialized (`post_handoff_bootstrap`), and `image.vmo` must describe
 /// page-aligned, wired physical pages owned exclusively by the kernel and not already wrapped in
-/// any VMO, and `image.vmo` must satisfy [`phys_handoff::Vmo::name_array`].
+/// any VMO, and `image.vmo.vm_object.name` must satisfy [`NameArray::from_array_ref`].
 unsafe fn create_phys_elf(image: &ElfImage) -> HandoffEndElf {
     debug_assert!(image.vmar.base == 0);
     let mut elf = HandoffEndElf {
@@ -439,8 +428,8 @@ pub(super) unsafe fn post_handoff_bootstrap(handoff: *mut Handoff) {
     unsafe { PHYS_HANDOFF.set(PhysHandoffPtr(handoff)) };
 
     debug_assert!(
-        KernelPhysicalAddressOf((&raw const __executable_start).addr())
-            == kernel_physical_load_address()
+        kernel_physical_address_of((&raw const __executable_start).addr())
+            == PAddr(kernel_physical_load_address())
     );
 
     // SAFETY: `handoff` points to a valid `Handoff` in temporary hand-off memory, and we
@@ -467,17 +456,16 @@ fn kernel_physical_load_address() -> usize {
 
 /// Translates a virtual address inside the contiguous kernel file image
 /// (`[__executable_start, __data_end)`) into its physical address.
-// SAFETY: Exported symbol matches `extern "C" paddr_t KernelPhysicalAddressOf(uintptr_t va)` in
-// `<vm/handoff-end.h>` and has no other definition.
-#[unsafe(no_mangle)]
-pub extern "C" fn KernelPhysicalAddressOf(va: usize) -> usize {
+///
+/// The bss pages are not necessarily physically contiguous with the file image.
+pub fn kernel_physical_address_of(va: usize) -> PAddr {
     // Only allow addresses within the bounds of the original file image, which
     // is physically contiguous.  The bss pages are not necessarily contiguous.
     let start = (&raw const __executable_start).addr();
     let end = (&raw const __data_end).addr();
     debug_assert!(va >= start, "{va:#x} < {start:#x}");
     debug_assert!(va < end, "{va:#x} >= {end:#x}");
-    kernel_physical_load_address() + (va - start)
+    PAddr(kernel_physical_load_address() + (va - start))
 }
 
 /// Formally ends the hand-off phase, unsetting `gPhysHandoff` and returning the
@@ -491,9 +479,9 @@ pub extern "C" fn KernelPhysicalAddressOf(va: usize) -> usize {
 ///
 /// Must be called at most once on the primary CPU after `post_handoff_bootstrap` initialized
 /// `gPhysHandoff` from `physboot` (so `Handoff` and its `phys_handoff::Vmo` / `ElfImage` entries
-/// satisfy [`phys_handoff::Vmo::name_array`], physmap, and exclusive-wired-page preconditions) and
-/// after all consumers of `gPhysHandoff` and temporary hand-off memory have completed, with no
-/// remaining references into temporary hand-off memory.
+/// have names satisfying [`NameArray::from_array_ref`] and satisfy physmap and
+/// exclusive-wired-page preconditions) and after all consumers of `gPhysHandoff` and temporary
+/// hand-off memory have completed, with no remaining references into temporary hand-off memory.
 pub unsafe fn end_handoff() -> HandoffEnd {
     // SAFETY: Caller guarantees `gPhysHandoff`, initialized by `physboot`, is still valid prior to
     // hand-off teardown, temporary hand-off memory remains live until `vm_end_handoff` below, and

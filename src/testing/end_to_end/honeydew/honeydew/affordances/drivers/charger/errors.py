@@ -7,11 +7,11 @@ import fidl_fuchsia_hardware_power_charger as f_charger
 from honeydew import errors
 
 
-class HoneydewChargerError(errors.HoneydewError):
+class ChargerError(errors.AffordanceError):
     """Base error raised by the charger affordance."""
 
 
-class ChargerRequestError(HoneydewChargerError):
+class ChargerRequestError(ChargerError):
     """Raised when a charger FIDL method returns an application error."""
 
     def __init__(self, method: str, error: f_charger.Error | int) -> None:
@@ -27,5 +27,5 @@ class ChargerRequestError(HoneydewChargerError):
         self.error = resolved_error
 
 
-class ChargerDeviceNotFoundError(HoneydewChargerError):
+class ChargerDeviceNotFoundError(ChargerError):
     """Raised when no matching charger capability or device proxy is found."""

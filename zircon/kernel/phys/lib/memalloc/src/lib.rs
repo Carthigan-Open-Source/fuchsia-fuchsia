@@ -4,6 +4,8 @@
 
 #![cfg_attr(not(test), no_std)]
 
+mod algorithm;
+mod list;
 mod pool;
 mod range;
 pub mod testing;

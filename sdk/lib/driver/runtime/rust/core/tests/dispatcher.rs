@@ -4,7 +4,7 @@
 
 //! Integration tests for driver runtime dispatchers.
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use fdf_core::dispatcher::{DispatcherBuilder, DriverDispatcherRef, OnDriverDispatcher};
 use fdf_env::test::with_driver_dispatcher;
@@ -316,6 +316,52 @@ fn always_on_dispatcher_runs_task_and_irq_while_suspended() {
 
             driver.driver_resume();
             normal_rx.recv().unwrap();
+        },
+    );
+}
+
+#[test]
+fn failed_create_drops_shutdown_observer() {
+    let guard = Arc::new(());
+    let captured = guard.clone();
+    // Creating a dispatcher outside any driver context fails with INVALID_ARGS and must drop the
+    // ShutdownObserver allocation (and its captured state) rather than leaking it.
+    let err = DispatcherBuilder::new()
+        .name("no-driver-context")
+        .shutdown_observer(move |_| {
+            drop(captured);
+            panic!("shutdown observer must not run when dispatcher creation fails");
+        })
+        .create()
+        .unwrap_err();
+    assert_eq!(err, Status::INVALID_ARGS);
+    assert_eq!(Arc::strong_count(&guard), 1);
+}
+
+#[test]
+fn failed_create_with_driver_drops_shutdown_observer() {
+    let guard = Arc::new(());
+    let captured = guard.clone();
+    with_driver_dispatcher(
+        "thread-limit-first",
+        |env, dispatcher| {
+            env.set_thread_limit("", 1).unwrap();
+            dispatcher.allow_thread_blocking()
+        },
+        |driver, _dispatcher| {
+            let err = driver
+                .new_dispatcher(
+                    DispatcherBuilder::new()
+                        .name("thread-limit-second")
+                        .allow_thread_blocking()
+                        .shutdown_observer(move |_| {
+                            drop(captured);
+                            panic!("shutdown observer must not run when dispatcher creation fails");
+                        }),
+                )
+                .unwrap_err();
+            assert_eq!(err, Status::NO_RESOURCES);
+            assert_eq!(Arc::strong_count(&guard), 1);
         },
     );
 }

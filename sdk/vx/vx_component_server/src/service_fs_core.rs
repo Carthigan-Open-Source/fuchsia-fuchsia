@@ -60,9 +60,9 @@ impl ServiceFsMeta {
     pub(crate) const EMPTY: Self = Self { num_entries: 0, state_mask: 0 };
 
     #[inline(always)]
-    fn next_slot(&self, uses_state: bool) -> Option<usize> {
+    fn next_slot(&self, uses_state: bool) -> Result<usize, Status> {
         let idx = self.num_entries;
-        if uses_state && idx >= MAX_STATEFUL_SERVICES { None } else { Some(idx) }
+        if uses_state && idx >= MAX_STATEFUL_SERVICES { Err(Status::NO_RESOURCES) } else { Ok(idx) }
     }
 
     #[inline(always)]
@@ -76,25 +76,26 @@ impl ServiceFsMeta {
 
 /// Append `entry` into uninitialized `entries[meta.num_entries]`, recording
 /// `uses_state` in `meta.state_mask` and incrementing `meta.num_entries`.
+///
+/// Returns `Err(Status::NO_RESOURCES)` if `entries` is full or if `uses_state`
+/// is `true` and [`MAX_STATEFUL_SERVICES`] is exceeded.
 #[curry::verified]
 pub(crate) fn push_uninit_service_entry(
     meta: &mut ServiceFsMeta,
     entries: &mut [MaybeUninit<ServiceEntry>],
     entry: &ServiceEntry,
     uses_state: bool,
-) -> bool {
-    let Some(idx) = meta.next_slot(uses_state) else {
-        return false;
-    };
-    let Some(dst) = entries.get_mut(idx) else {
-        return false;
-    };
+) -> Result<(), Status> {
+    let idx = meta.next_slot(uses_state)?;
+    let dst = entries.get_mut(idx).ok_or(Status::NO_RESOURCES)?;
     dst.write(*entry);
     meta.commit_slot(idx, uses_state);
-    true
+    Ok(())
 }
 
 /// Construct and append a stateless or raw [`ServiceEntry`].
+///
+/// Returns `Err(Status::NO_RESOURCES)` if `entries` is full.
 #[curry::verified]
 pub(crate) fn push_uninit_service_raw(
     meta: &mut ServiceFsMeta,
@@ -103,13 +104,16 @@ pub(crate) fn push_uninit_service_raw(
     required_rights: Rights,
     receiver: PacketReceiverFn,
     ctx: *mut u8,
-) -> bool {
+) -> Result<(), Status> {
     let entry = ServiceEntry::new(proto, required_rights, receiver, ctx);
     push_uninit_service_entry(meta, entries, &entry, false)
 }
 
 /// Construct and append a stateful [`ServiceEntry`] (whose `ctx` will be bound
 /// to `&mut state` at serve time).
+///
+/// Returns `Err(Status::NO_RESOURCES)` if `entries` is full or
+/// [`MAX_STATEFUL_SERVICES`] is exceeded.
 #[curry::verified]
 pub(crate) fn push_uninit_service_stateful(
     meta: &mut ServiceFsMeta,
@@ -117,7 +121,7 @@ pub(crate) fn push_uninit_service_stateful(
     proto: &'static str,
     required_rights: Rights,
     receiver: PacketReceiverFn,
-) -> bool {
+) -> Result<(), Status> {
     let entry = ServiceEntry::new(proto, required_rights, receiver, core::ptr::null_mut());
     push_uninit_service_entry(meta, entries, &entry, true)
 }
@@ -335,25 +339,30 @@ impl<'a> ServiceFsCore<'a> {
 
     /// Register `entry` into the next free slot in `self.entries`.
     ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `self.entries` is full or if
+    /// `uses_state` is `true` and [`MAX_STATEFUL_SERVICES`] is exceeded.
+    ///
     /// # Safety
     ///
     /// If `uses_state` is `false`, `entry.ctx` must satisfy `entry.receiver`'s
     /// preconditions when dispatched. If `uses_state` is `true`, `entry.receiver`
     /// must accept the `state_ptr` later passed to [`Self::bind_state`] / [`Self::serve*`].
     #[curry::verified]
-    pub unsafe fn add_entry(&mut self, entry: &ServiceEntry, uses_state: bool) -> bool {
-        let Some(idx) = self.meta.next_slot(uses_state) else {
-            return false;
-        };
-        let Some(dst) = self.entries.get_mut(idx) else {
-            return false;
-        };
+    pub unsafe fn add_entry(
+        &mut self,
+        entry: &ServiceEntry,
+        uses_state: bool,
+    ) -> Result<(), Status> {
+        let idx = self.meta.next_slot(uses_state)?;
+        let dst = self.entries.get_mut(idx).ok_or(Status::NO_RESOURCES)?;
         *dst = *entry;
         self.meta.commit_slot(idx, uses_state);
-        true
+        Ok(())
     }
 
     /// Register a low-level [`PacketReceiverFn`] service under `"svc/<proto>"`.
+    ///
+    /// Returns `Err(Status::NO_RESOURCES)` if `self.entries` is full.
     ///
     /// # Safety
     ///
@@ -366,7 +375,7 @@ impl<'a> ServiceFsCore<'a> {
         required_rights: Rights,
         receiver: PacketReceiverFn,
         ctx: *mut u8,
-    ) -> bool {
+    ) -> Result<(), Status> {
         let entry = ServiceEntry::new(proto, required_rights, receiver, ctx);
         // SAFETY: Caller upholds the `ctx` precondition for `receiver`.
         unsafe { self.add_entry(&entry, false) }

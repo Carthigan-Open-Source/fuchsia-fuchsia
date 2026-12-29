@@ -218,7 +218,7 @@ def main() -> None:
 
     config = {}
     if os.path.exists(config_path):
-        with open(config_path, "r") as f:
+        with open(config_path) as f:
             loaded = yaml.safe_load(f)
             if isinstance(loaded, dict):
                 config = loaded

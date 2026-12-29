@@ -39,6 +39,7 @@ rustc_library("serializer") {
   edition = "2024"
   visibility = [ "//*" ]
   deps = [
+    "//src/starnix/lib/linux_uapi",
     "//src/storage/erofs",
     "//third_party/rust_crates:zerocopy",
   ]
@@ -48,6 +49,7 @@ if (is_fuchsia) {
     sources = [ "src/lib.rs" ]
     edition = "2024"
     deps = [
+             "//src/starnix/lib/linux_uapi",
              "//src/storage/erofs",
              "//third_party/rust_crates:zerocopy",
            ] + [ "//src/lib/fuchsia" ]

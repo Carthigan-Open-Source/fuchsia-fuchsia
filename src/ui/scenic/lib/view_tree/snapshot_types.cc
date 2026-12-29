@@ -170,6 +170,8 @@ bool ViewNode::operator==(const ViewNode& other) const {
     return false;
   } else if (is_focusable != other.is_focusable) {
     return false;
+  } else if (is_multi_display_forest_root != other.is_multi_display_forest_root) {
+    return false;
   } else if (children != other.children) {
     return false;
   } else if ((view_ref && !other.view_ref) || (!view_ref && other.view_ref)) {

@@ -93,6 +93,13 @@ build:resultstore --config=_resultstore --config=_bes_user
 build:resultstore_infra --config=_resultstore --config=_bes_infra
 # LINT.ThenChange(//build/bazel/scripts/bazel_invocation.py:bazel_remote_services_configs)
 
+# `cquery` and `aquery` inherit `build` options (only `query` does not).
+# Clear `--bes_backend` unconditionally rather than under `:_resultstore` to
+# avoid Bazel's duplicate-expansion warning; explicit CLI `--config=resultstore`
+# or `--bes_backend=<url>` still overrides these.
+cquery --bes_backend=
+aquery --bes_backend=
+
 # RBE keeps CAS blobs far longer than Bazel's 3h default, after which Bazel
 # treats every remote output in its local action cache as expired.
 build:_remote_common --experimental_remote_cache_ttl=7d

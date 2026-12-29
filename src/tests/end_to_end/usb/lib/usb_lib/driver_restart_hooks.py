@@ -563,7 +563,7 @@ class UsbHealthChecks:
         problems, _ = await asyncio.to_thread(
             find_dut_diag_problems,
             ctx.dut,
-            over_ssh=True,
+            over_ffx=True,
             timeout_sec=_COMMAND_TIMEOUT_SEC,
         )
         asserts.assert_false(

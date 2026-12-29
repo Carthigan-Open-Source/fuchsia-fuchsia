@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -75,6 +74,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "0.10.0",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/ask2patch/csv",
         "//third_party/rust_crates/vendor/encode_unicode-1.0.0:encode_unicode",

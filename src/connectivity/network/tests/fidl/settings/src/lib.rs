@@ -137,6 +137,7 @@ async fn interface_defaults(name: &str) {
         slaac,
         route_discovery,
         router_solicitations,
+        optimistic_dad: _,
         __source_breaking,
     } = ndp.expect("missing ndp");
     let fnet_interfaces_admin::SlaacConfiguration { temporary_address, __source_breaking } =
@@ -161,6 +162,7 @@ async fn interface_defaults(name: &str) {
         router_solicitations: Some(modify_router_solicitations(
             router_solicitations.expect("missing router solicitations"),
         )),
+        optimistic_dad: None,
         __source_breaking: fidl::marker::SourceBreaking,
     };
     let ipv6 = fnet_interfaces_admin::Ipv6Configuration {

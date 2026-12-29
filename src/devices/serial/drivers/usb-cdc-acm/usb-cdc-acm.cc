@@ -5,12 +5,10 @@
 #include "usb-cdc-acm.h"
 
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
-#include <lib/driver/compat/cpp/banjo_client.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
-#include <lib/zx/time.h>
 #include <zircon/assert.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
@@ -20,7 +18,8 @@
 #include <span>
 
 #include <usb/cdc.h>
-#include <usb/usb.h>
+#include <usb/descriptors.h>
+#include <usb/interface-list.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace fendpoint = fuchsia_hardware_usb_endpoint;
@@ -1206,15 +1205,28 @@ zx::result<> UsbCdcAcmDevice::ClearEndpointHalt(uint8_t ep_addr) {
   if (!usb_client_.is_valid()) {
     return zx::error(ZX_ERR_BAD_STATE);
   }
-  const zx_status_t reset_status = usb_client_.ResetEndpoint(ep_addr);
-  if (reset_status != ZX_OK && reset_status != ZX_ERR_INVALID_ARGS &&
-      reset_status != ZX_ERR_NOT_SUPPORTED) {
-    return zx::error(reset_status);
+  fidl::WireResult reset_result = fidl::WireCall(usb_client_)->ResetEndpoint(ep_addr);
+  if (!reset_result.ok()) {
+    return zx::error(reset_result.status());
   }
-  const zx_status_t clear_status = usb_client_.ControlOut(
-      kStandardEndpointOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
-      fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt), ep_addr, ZX_TIME_INFINITE,
-      nullptr, 0);
+  if (reset_result->is_error()) {
+    const zx_status_t err = reset_result->error_value();
+    if (err != ZX_ERR_INVALID_ARGS && err != ZX_ERR_NOT_SUPPORTED) {
+      return zx::error(err == ZX_OK ? ZX_ERR_INTERNAL : err);
+    }
+  }
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = kStandardEndpointOut,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+      .w_value = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt),
+      .w_index = ep_addr,
+      .w_length = 0,
+  };
+  fidl::WireResult clear_result =
+      fidl::WireCall(usb_client_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  const zx_status_t clear_status =
+      !clear_result.ok() ? clear_result.status()
+                         : (clear_result->is_error() ? clear_result->error_value() : ZX_OK);
   if (clear_status != ZX_OK) {
     return zx::error(clear_status);
   }
@@ -1226,23 +1238,31 @@ zx_status_t UsbCdcAcmDevice::ConfigureDevice(uint32_t baud_rate, uint32_t flags)
     return ZX_ERR_INVALID_ARGS;
   }
 
-  zx_status_t status = ZX_OK;
-
   usb_cdc_acm_line_coding_t coding{};
   const bool baud_rate_only =
       (flags & fuchsia_hardware_serialimpl::wire::kSerialSetBaudRateOnly) != 0;
   if (baud_rate_only) {
-    size_t coding_length = 0;
-    status = usb_client_.ControlIn(kClassInterfaceIn, kUsbCdcAcmGetLineCoding, 0, comm_intf_num_,
-                                   ZX_TIME_INFINITE, reinterpret_cast<uint8_t*>(&coding),
-                                   sizeof(coding), &coding_length);
-    if (status != ZX_OK) {
-      return status;
+    const fdescriptor::wire::UsbSetup get_setup = {
+        .bm_request_type = kClassInterfaceIn,
+        .b_request = kUsbCdcAcmGetLineCoding,
+        .w_value = 0,
+        .w_index = comm_intf_num_,
+        .w_length = sizeof(coding),
+    };
+    fidl::WireResult get_result =
+        fidl::WireCall(usb_client_)->ControlTransfer(get_setup, /*timeout_ns=*/0, {});
+    if (!get_result.ok()) {
+      return get_result.status();
     }
-    if (coding_length != sizeof(coding)) {
+    if (get_result->is_error()) {
+      return get_result->error_value();
+    }
+    const fidl::VectorView<uint8_t>& read_data = get_result->value()->read_data;
+    if (read_data.size() != sizeof(coding)) {
       fdf::trace("usb-cdc-acm: failed to fetch line coding");
       return ZX_ERR_IO;
     }
+    std::memcpy(&coding, read_data.data(), sizeof(coding));
   } else {
     switch (flags & fuchsia_hardware_serialimpl::wire::kSerialStopBitsMask) {
       case fuchsia_hardware_serialimpl::wire::kSerialStopBits1:
@@ -1287,9 +1307,21 @@ zx_status_t UsbCdcAcmDevice::ConfigureDevice(uint32_t baud_rate, uint32_t flags)
 
   coding.dwDTERate = baud_rate;
 
-  status =
-      usb_client_.ControlOut(kClassInterfaceOut, kUsbCdcAcmSetLineCoding, 0, comm_intf_num_,
-                             ZX_TIME_INFINITE, reinterpret_cast<uint8_t*>(&coding), sizeof(coding));
+  const fdescriptor::wire::UsbSetup set_setup = {
+      .bm_request_type = kClassInterfaceOut,
+      .b_request = kUsbCdcAcmSetLineCoding,
+      .w_value = 0,
+      .w_index = comm_intf_num_,
+      .w_length = sizeof(coding),
+  };
+  fidl::WireResult set_result =
+      fidl::WireCall(usb_client_)
+          ->ControlTransfer(set_setup, /*timeout_ns=*/0,
+                            fidl::VectorView<uint8_t>::FromExternal(
+                                reinterpret_cast<uint8_t*>(&coding), sizeof(coding)));
+  const zx_status_t status = !set_result.ok()
+                                 ? set_result.status()
+                                 : (set_result->is_error() ? set_result->error_value() : ZX_OK);
 
   if (status == ZX_OK) {
     baud_rate_ = baud_rate;
@@ -1303,29 +1335,19 @@ zx_status_t UsbCdcAcmDevice::ConfigureDevice(uint32_t baud_rate, uint32_t flags)
 zx::result<> UsbCdcAcmDevice::Start(fdf::DriverContext context) {
   std::shared_ptr<fdf::Namespace> incoming(context.take_incoming());
 
-  zx::result<ddk::UsbProtocolClient> usb_client =
-      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
-  if (usb_client.is_error()) {
-    fdf::error("Failed to connect to USB protocol: {}", usb_client);
-    return usb_client.take_error();
-  }
-  usb_client_ = *usb_client;
-
-  if (!usb_client_.is_valid()) {
-    return zx::error(ZX_ERR_PROTOCOL_NOT_SUPPORTED);
-  }
-
   zx::result usb_fidl = incoming->Connect<fuchsia_hardware_usb::UsbService::Device>();
   if (usb_fidl.is_error()) {
     fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
     return usb_fidl.take_error();
   }
+  usb_client_ = std::move(*usb_fidl);
 
   // Enumerate available interfaces and find bulk-in and bulk-out endpoints.
-  std::optional<usb::InterfaceList> usb_interface_list;
-  zx_status_t status = usb::InterfaceList::Create(usb_client_, true, &usb_interface_list);
-  if (status != ZX_OK) {
-    return zx::error(status);
+  zx::result usb_interface_list =
+      usb_descriptors::InterfaceList::Create(usb_client_.borrow(), /*skip_alt=*/true);
+  if (usb_interface_list.is_error()) {
+    fdf::error("Failed to get USB interface list: {}", usb_interface_list);
+    return usb_interface_list.take_error();
   }
 
   uint8_t bulk_in_address = 0;
@@ -1370,7 +1392,7 @@ zx::result<> UsbCdcAcmDevice::Start(fdf::DriverContext context) {
   bulk_in_addr_ = bulk_in_address;
   bulk_out_addr_ = bulk_out_address;
 
-  status = ConfigureDevice(kDefaultBaudRate, kDefaultConfig);
+  zx_status_t status = ConfigureDevice(kDefaultBaudRate, kDefaultConfig);
   if (status != ZX_OK) {
     fdf::error("usb-cdc-acm: failed to set default baud rate: {}", zx::make_result(status));
     return zx::error(status);
@@ -1403,10 +1425,9 @@ zx::result<> UsbCdcAcmDevice::Start(fdf::DriverContext context) {
     }
   });
 
-  auto init_ep = [this, &usb_fidl](usb::EndpointClient<UsbCdcAcmDevice>& ep, uint8_t addr,
-                                   const char* name, size_t req_count,
-                                   bool* initialized) -> zx::result<> {
-    const zx_status_t ep_status = ep.Init(addr, *usb_fidl, dispatcher());
+  auto init_ep = [this](usb::EndpointClient<UsbCdcAcmDevice>& ep, uint8_t addr, const char* name,
+                        size_t req_count, bool* initialized) -> zx::result<> {
+    const zx_status_t ep_status = ep.Init(addr, usb_client_, dispatcher());
     if (ep_status != ZX_OK) {
       fdf::error("usb-cdc-acm: failed to init {} endpoint (0x{:02x}): {}", name, addr,
                  zx_status_get_string(ep_status));

@@ -11,6 +11,9 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use pin_init::{PinInit, pin_data, pin_init};
 
+#[cfg(all(feature = "lock_dep", panic = "unwind"))]
+compile_error!("ksync's `lock_dep` feature requires `panic = \"abort\"`");
+
 #[cfg(feature = "lock_dep")]
 unsafe extern "C" {
     fn cpp_lock_dep_acquire(
@@ -320,6 +323,53 @@ unsafe impl<
         }
     }
 
+    /// Records the acquisition with lockdep at `order` without asserting that the lock class is
+    /// nestable, and otherwise acquires the lock as [`acquire`](LockPolicy::acquire) does.
+    ///
+    /// # Safety
+    ///
+    /// As for [`LockPolicy::acquire_with_order`].
+    #[inline(always)]
+    unsafe fn acquire_with_order(
+        lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
+        state: &mut Self::GuardState,
+        args: Self::AcquireArgs,
+        order: usize,
+    ) {
+        #[cfg(feature = "lock_dep")]
+        {
+            // SAFETY: Paired directly with `P::post_validate_acquire` below on the same thread;
+            // the `compile_error!` at the top of this module guarantees `panic = "abort"` when
+            // `lock_dep` is enabled, so neither `lockdep_acquire` nor `P::post_validate_acquire`
+            // can unwind after `P::pre_validate`. The caller guarantees a matching `release` on
+            // this thread per the `LockPolicy::acquire_with_order` contract.
+            unsafe {
+                P::pre_validate(&lock.lock, &mut state.state, args);
+            }
+            // SAFETY: `lock` is initialized; `P::pre_validate` only accessed `state.state`, so
+            // `state.entry` still holds no live entry per the `LockPolicy::acquire_with_order`
+            // contract; `panic = "abort"` prevents unwinding before the matching `release`; and
+            // the caller guarantees `state` stays pinned in place until released or moved.
+            unsafe {
+                lockdep_acquire(lock, &state.entry, order, false);
+            }
+            // SAFETY: Caller upholds the `LockPolicy::acquire_with_order` contract;
+            // `P::pre_validate` ran on `&mut state.state` above, and `lockdep_acquire` only
+            // touched the disjoint `state.entry` field.
+            unsafe {
+                P::post_validate_acquire(&lock.lock, &mut state.state, args);
+            }
+        }
+        #[cfg(not(feature = "lock_dep"))]
+        // SAFETY: Caller upholds the `LockPolicy::acquire_with_order` contract. Forwarding
+        // directly to `P::acquire_with_order` avoids splitting `P::pre_validate` /
+        // `P::post_validate_acquire` in unwinding builds, so `P`'s unwind obligation leaves
+        // `&lock.lock` unacquired and `state.state` unregistered if acquisition panics.
+        unsafe {
+            P::acquire_with_order(&lock.lock, &mut state.state, args, order);
+        }
+    }
+
     #[inline]
     unsafe fn reacquire(lock: &LockdepTracked<L, LP, LOCK_FLAGS>, state: &mut Self::GuardState) {
         // SAFETY: Caller upholds the `LockPolicy::reacquire` contract.
@@ -410,8 +460,8 @@ unsafe impl<
     ) {
         #[cfg(feature = "lock_dep")]
         // SAFETY: The caller guarantees `state` holds the active, tracked `GuardState` (from
-        // `acquire`, `try_acquire`, `reacquire`, or `move_state` with `LOCK_FLAGS`) and that the
-        // current thread holds the lock.
+        // `acquire`, `acquire_with_order`, `try_acquire`, `reacquire`, or `move_state` with
+        // `LOCK_FLAGS`) and that the current thread holds the lock.
         unsafe {
             lockdep_release(&state.entry, LOCK_FLAGS);
         }
@@ -818,6 +868,21 @@ macro_rules! impl_lockdep_tracked_lock_policy {
                     <$crate::LockdepTracked<$l, $policy, LOCK_FLAGS> as $crate::LockPolicy<
                         $crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
                     >>::post_validate_acquire(lock, state, args);
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn acquire_with_order(
+                lock: &$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
+                state: &mut Self::GuardState,
+                args: Self::AcquireArgs,
+                order: usize,
+            ) {
+                // SAFETY: Caller upholds the `LockPolicy::acquire_with_order` contract.
+                unsafe {
+                    <$crate::LockdepTracked<$l, $policy, LOCK_FLAGS> as $crate::LockPolicy<
+                        $crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
+                    >>::acquire_with_order(lock, state, args, order);
                 }
             }
 

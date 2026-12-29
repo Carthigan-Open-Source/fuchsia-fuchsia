@@ -4,12 +4,15 @@
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
     "deprecated_do_not_use_legacy_dfv1_cc_driver",
     "deprecated_do_not_use_legacy_dfv1_driver_component",
 )
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -54,14 +57,15 @@ driver_bind_bytecode(
     ],
 )
 
-# @bazel2gn:raw_attribute:public = []
-deprecated_do_not_use_legacy_dfv1_cc_driver(
-    name = "intel-i2c-driver",
+fx_cc_library(
+    name = "common",
     srcs = [
-        "binding.h",
         "intel-i2c-controller.cc",
-        "intel-i2c-controller.h",
         "intel-i2c-subordinate.cc",
+    ],
+    hdrs = [
+        "binding.h",
+        "intel-i2c-controller.h",
         "intel-i2c-subordinate.h",
     ],
     build_flags = [
@@ -70,7 +74,6 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     ],
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
     copts = ["-Wno-conversion"],
-    output_name = "intel-i2c",
     deps = [
         "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
@@ -80,7 +83,6 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//sdk/lib/driver/outgoing/cpp",
         "//sdk/lib/driver/pci/cpp",
         "//sdk/lib/fit",
-        "//src/devices/lib/driver",
         "//src/devices/lib/driver:driver_runtime",
         "//src/devices/pci/lib/pci",
         "//src/lib/ddk",
@@ -91,6 +93,16 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zircon-internal",
         "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "intel-i2c-driver",
+    output_name = "intel-i2c",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver",
     ],
 )
 
@@ -122,4 +134,48 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
         ":intel-i2c-driver",
         ":intel_i2c_bind_dfv2",
     ],
+)
+
+fx_cc_test_binary(
+    name = "intel-i2c-controller-test",
+    srcs = [
+        "intel-i2c-controller-test.cc",
+    ],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/pci/cpp",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//src/devices/lib/acpi/mock:mock-acpi",
+        "//src/devices/pci/testing:pci-protocol-fake",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "intel-i2c-test",
+    # Error-path tests intentionally trigger driver error logs.
+    max_log_severity = "ERROR",
+    unit_tests = [":intel-i2c-controller-test"],
 )

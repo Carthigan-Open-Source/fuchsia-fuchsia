@@ -17,6 +17,10 @@ namespace fake_object {
 
 __EXPORT
 bool HandleTable::IsValidFakeHandle(zx_handle_t handle) {
+  if (handle == ZX_HANDLE_INVALID || REAL_SYSCALL(zx_handle_check_valid)(handle) != ZX_OK) {
+    return false;
+  }
+
   char prop_name[ZX_MAX_NAME_LEN] = {0};
 
   zx_status_t status =

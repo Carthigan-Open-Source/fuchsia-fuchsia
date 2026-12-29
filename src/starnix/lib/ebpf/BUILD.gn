@@ -49,7 +49,10 @@ rustc_library("ebpf_core") {
   source_root = "core/src/lib.rs"
   edition = "2024"
   lint_config = "//src/starnix/build:kernel_library_config"
-  visibility = [ ":*" ]
+  visibility = [
+    ":*",
+    "//src/starnix/lib/ebpf_asm:*",
+  ]
 }
 
 rustc_library("ebpf") {
@@ -130,8 +133,7 @@ rustc_test("ebpf_test") {
     sources += [ "src/jit/arm64.rs" ]
   }
   edition = "2024"
-  proc_macro_deps = [ "//third_party/rust_crates:derivative" ] +
-                    [ "//third_party/rust_crates:pest_derive" ]
+  proc_macro_deps = [ "//third_party/rust_crates:derivative" ]
   deps = []
   deps += [
     ":ebpf_core",
@@ -152,8 +154,8 @@ rustc_test("ebpf_test") {
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
     "//src/lib/fdio/rust:fdio",
     "//src/lib/test_util",
+    "//src/starnix/lib/ebpf_asm",
     "//third_party/rust_crates:libc",
-    "//third_party/rust_crates:pest",
     "//third_party/rust_crates:test-case",
   ]
   inputs = [
@@ -201,6 +203,7 @@ rustc_test("ebpf_test") {
     "src/tests/err_context_parameter_releasable_alias.data",
     "src/tests/err_infinite_loop_counter.data",
     "src/tests/err_infinite_loop_same_state.data",
+    "src/tests/err_jump_before_pc_zero.data",
     "src/tests/err_lddw_punning.data",
     "src/tests/err_loop_jmp_seq_limit.data",
     "src/tests/err_loop_path_depth_limit.data",
@@ -246,6 +249,7 @@ rustc_test("ebpf_test") {
     "src/tests/jeq32_disjoint_known_bits.data",
     "src/tests/jeq64_disjoint_known_bits.data",
     "src/tests/jeq64_known_bits_above_umax.data",
+    "src/tests/jump_to_pc_zero.data",
     "src/tests/malloc_double_free.data",
     "src/tests/malloc_multiple_use_free.data",
     "src/tests/malloc_null_check_jeq.data",

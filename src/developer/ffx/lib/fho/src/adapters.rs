@@ -8,14 +8,14 @@
 /// used to do.
 #[macro_export]
 macro_rules! embedded_plugin {
-    ($tool:ty) => {
-        $crate::embedded_plugin!($tool, $crate::macro_deps::fho::Error);
+    ($tool:ty, $_err:ty) => {
+        $crate::embedded_plugin!($tool);
     };
-    ($tool:ty, $err:ty) => {
+    ($tool:ty) => {
         /// FFX Plugin implementation.
         pub async fn ffx_plugin_impl(
             env: &$crate::macro_deps::fho::FhoEnvironment,
-            cmd: <$tool as $crate::FfxTool<$err>>::Command,
+            cmd: <$tool as $crate::FfxTool>::Command,
         ) -> $crate::Result<()> {
             #[allow(unused_imports)]
             use $crate::macro_deps::{
@@ -26,7 +26,7 @@ macro_rules! embedded_plugin {
             $crate::macro_deps::check_strict_constraints(
                 &env.ffx_command().global,
                 Some(env.environment_context()),
-                <$tool as $crate::FfxTool<$err>>::target_need(),
+                <$tool as $crate::FfxTool>::target_need(),
             )?;
 
             // Create the writer, and if the schema is flag is set,
@@ -50,8 +50,7 @@ macro_rules! embedded_plugin {
             }
 
             ffx_diagnostics_analytics_state::set_command_line_context(env.ffx_command(), &cmd);
-            let tool =
-                <$tool as $crate::subtool::FfxTool<$err>>::from_env(env.clone(), cmd).await?;
+            let tool = <$tool as $crate::subtool::FfxTool>::from_env(env.clone(), cmd).await?;
             env.update_log_file(tool.log_basename())?;
             let res = <$tool as $crate::FfxMain>::main(tool, writer).await;
             // The env must not be dropped entirely until after the main function has completed, as

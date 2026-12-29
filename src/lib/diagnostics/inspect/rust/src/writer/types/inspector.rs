@@ -130,8 +130,9 @@ impl Inspector {
     /// The returned handle has `zx::Rights::BASIC | zx::Rights::READ | zx::Rights::MAP |
     /// zx::Rights::GET_PROPERTY` (no `zx::Rights::WRITE`).
     ///
-    /// Returns [`Error::VmoMissing`] if no blob with `link_name` exists, or an error if the
-    /// inspector or blob lock is currently held.
+    /// Returns [`Error::VmoMissing`] if no blob with `link_name` exists,
+    /// [`Error::ConcurrentTransaction`] if an `atomic_update` transaction is currently active,
+    /// or [`Error::ExpectedLockState`] if the blob lock is currently held.
     pub fn duplicate_blob_vmo(&self, link_name: &str) -> Result<zx::Vmo, Error> {
         let blob = self.get_blob(link_name)?;
         let guard = blob.try_lock().ok_or(Error::ExpectedLockState(false))?;
@@ -141,6 +142,10 @@ impl Inspector {
     /// Produces a read-only Copy-on-Write VMO snapshot with `VMO_FROZEN` set in its
     /// `"BLOB"` header for the blob child identified by `link_name` (the unique link content
     /// key stored in the `LINK_VALUE` block's `content` index, e.g. `"events-0"`).
+    ///
+    /// Returns [`Error::VmoMissing`] if no blob with `link_name` exists,
+    /// [`Error::ConcurrentTransaction`] if an `atomic_update` transaction is currently active,
+    /// or [`Error::ExpectedLockState`] if the blob lock is currently held.
     pub fn frozen_blob_vmo_copy(&self, link_name: &str) -> Result<zx::Vmo, Error> {
         let blob = self.get_blob(link_name)?;
         let mut guard = blob.try_lock().ok_or(Error::ExpectedLockState(false))?;
@@ -151,8 +156,9 @@ impl Inspector {
     /// `link_name` (the unique link content key stored in the `LINK_VALUE` block's `content`
     /// index, e.g. `"events-0"`).
     ///
-    /// Returns [`Error::VmoMissing`] if no blob with `link_name` exists, or an error if the
-    /// inspector or blob lock is currently held.
+    /// Returns [`Error::VmoMissing`] if no blob with `link_name` exists,
+    /// [`Error::ConcurrentTransaction`] if an `atomic_update` transaction is currently active,
+    /// or [`Error::ExpectedLockState`] if the blob lock is currently held.
     pub fn copy_blob_vmo(&self, link_name: &str) -> Result<zx::Vmo, Error> {
         let data = self.copy_blob_vmo_data(link_name)?;
         let vmo = zx::Vmo::create(data.len() as u64).map_err(Error::AllocateVmo)?;
@@ -224,8 +230,9 @@ impl Inspector {
     /// the `LINK_VALUE` block's `content` index, e.g. `"events-0"`, rather than the
     /// user-provided property name).
     ///
-    /// Returns [`Error::VmoMissing`] if no blob with `link_name` exists, or an error if the
-    /// inspector or blob lock is currently held.
+    /// Returns [`Error::VmoMissing`] if no blob with `link_name` exists,
+    /// [`Error::ConcurrentTransaction`] if an `atomic_update` transaction is currently active,
+    /// or [`Error::ExpectedLockState`] if the blob lock is currently held.
     pub fn copy_blob_vmo_data(&self, link_name: &str) -> Result<Box<[u8]>, Error> {
         let blob = self.get_blob(link_name)?;
         let guard = blob.try_lock().ok_or(Error::ExpectedLockState(false))?;
@@ -234,8 +241,7 @@ impl Inspector {
 
     pub(crate) fn get_blob(&self, link_name: &str) -> Result<Arc<Mutex<BlobBuffer>>, Error> {
         let state = self.state().ok_or(Error::VmoMissing)?;
-        let guard = state.try_lock()?;
-        guard.blobs().get(link_name).cloned().ok_or(Error::VmoMissing)
+        state.get_blob(link_name)
     }
 
     pub fn max_size(&self) -> Option<usize> {

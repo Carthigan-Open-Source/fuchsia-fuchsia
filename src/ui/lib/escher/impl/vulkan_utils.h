@@ -95,12 +95,33 @@ uint32_t SampleCountFlagBitsToInt(vk::SampleCountFlagBits bits);
 // an invalid value is provided.
 vk::SampleCountFlagBits SampleCountFlagBitsFromInt(uint32_t sample_count);
 
-// Clip |clippee| so that it is completely contained within |clipper|.
+// Clip `clippee` so that it is completely contained within `clipper`. If `clippee` and `clipper`
+// are disjoint (or produce a zero-area intersection), `clippee->offset` is clamped to
+// `clipper.offset` and `clippee->extent` is set to `{0, 0}`.
 void ClipToRect(vk::Rect2D* clippee, const vk::Rect2D& clipper);
 
 // Check if an Ycbcr format can be used to create VkSamplerYcbcrConversion
 // using the Vulkan physical device.
 bool IsYuvConversionSupported(vk::PhysicalDevice device, vk::Format format);
+
+// Normalizes explicit identity component mappings (`eR` on `r`, `eG` on `g`, `eB` on `b`, `eA` on
+// `a`) to `vk::ComponentSwizzle::eIdentity` so semantically identical `vk::ComponentMapping`
+// values (for example from different Vulkan ICDs) map to the same sampler and cache entry.
+constexpr vk::ComponentMapping CanonicalizeComponentMapping(vk::ComponentMapping mapping) {
+  if (mapping.r == vk::ComponentSwizzle::eR) {
+    mapping.r = vk::ComponentSwizzle::eIdentity;
+  }
+  if (mapping.g == vk::ComponentSwizzle::eG) {
+    mapping.g = vk::ComponentSwizzle::eIdentity;
+  }
+  if (mapping.b == vk::ComponentSwizzle::eB) {
+    mapping.b = vk::ComponentSwizzle::eIdentity;
+  }
+  if (mapping.a == vk::ComponentSwizzle::eA) {
+    mapping.a = vk::ComponentSwizzle::eIdentity;
+  }
+  return mapping;
+}
 
 template <class S, class T>
 S* GetFromStructChain(T* from) {

@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <cstdarg>
+
+#include <fbl/string_printf.h>
+
 #include "dispatcher.h"
 #include "dispatcher_state.h"
 #include "thread_pool.h"
@@ -29,11 +33,9 @@ const char* BoolToString(bool b) { return b ? "true" : "false"; }
 void OutputFormattedString(std::vector<std::string>* dump_out, const char* fmt, ...) {
   va_list args;
   va_start(args, fmt);
-  int size = std::vsnprintf(nullptr, 0, fmt, args);
-  std::vector<char> buf(size + 1);
-  std::vsnprintf(buf.data(), buf.size(), fmt, args);
-  dump_out->push_back(&buf[0]);
+  fbl::String str = fbl::StringVPrintf(fmt, args);
   va_end(args);
+  dump_out->emplace_back(str.data(), str.size());
 }
 
 void AppendCallbackRequestAsTask(DumpState* out_state, CallbackRequest& callback_request) {
@@ -78,6 +80,9 @@ void Dispatcher::DumpLocked(DumpState* out_state) {
   out_state->synchronized = !unsynchronized_;
   out_state->allow_sync_calls = allow_sync_calls_;
   out_state->state = state_;
+  out_state->suspended = (suspend_state_ == SuspendState::kSuspended);
+  out_state->num_sleeping_requests = sleep_queue_.size_slow();
+  out_state->num_wake_requests = wake_queue_.size_slow();
   out_state->queued_tasks.clear();
   out_state->debug_stats = debug_stats_;
   out_state->dispatcher_destroy_context = dispatcher_destroy_context_;
@@ -112,6 +117,11 @@ void Dispatcher::FormatDump(DumpState* state, std::vector<std::string>* dump_out
   OutputFormattedString(dump_out, "Synchronized: %s", BoolToString(state->synchronized));
   OutputFormattedString(dump_out, "Allow sync calls: %s", BoolToString(state->allow_sync_calls));
   OutputFormattedString(dump_out, "State: %s", DispatcherStateToString(state->state));
+  OutputFormattedString(dump_out, "Suspended: %s", BoolToString(state->suspended));
+  if (state->suspended || state->num_sleeping_requests > 0 || state->num_wake_requests > 0) {
+    OutputFormattedString(dump_out, "Sleeping requests: %zu, wake requests: %zu",
+                          state->num_sleeping_requests, state->num_wake_requests);
+  }
   if (state->state == DispatcherState::kDestroyed) {
     OutputFormattedString(dump_out, "A call to Destroy() was made by dispatcher: %s",
                           state->dispatcher_destroy_context.c_str());

@@ -103,6 +103,10 @@ class Escher final {
   // finishes the drain, so callers must not retry from inside a callback.
   bool Cleanup();
 
+  // Returns true if `Cleanup()` has pending command buffers to retire or pipeline cache data to
+  // store. Safe to call without lazily allocating the protected command buffer pool.
+  bool NeedsCleanup() const;
+
   // Allow clients to set the pipeline builder; if this isn't called then Escher will use a
   // default builder.
   void set_pipeline_builder(std::unique_ptr<PipelineBuilder> pipeline_builder);

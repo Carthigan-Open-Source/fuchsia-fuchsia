@@ -12,7 +12,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include "src/graphics/display/lib/api-types/cpp/config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/vsync-ack-cookie.h"
 
@@ -29,7 +28,6 @@ constexpr ClientVsyncQueue::Message CreateTestMessage(int sequence_number) {
   return {
       .display_id = display::DisplayId(1000 + sequence_number),
       .timestamp = zx::time_monotonic(2000 + sequence_number),
-      .config_stamp = display::ConfigStamp(3000 + sequence_number),
   };
 }
 

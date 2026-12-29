@@ -3,13 +3,10 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# In GN, temperature-cli includes //sdk/lib/fidl/cpp/wire headers directly;
-# Bazel visibility on //sdk/lib/fidl/cpp/wire is restricted.
-# @bazel2gn:raw_attribute:public = []
-# @bazel2gn:raw_attribute:deps += [ "//sdk/lib/fidl/cpp/wire" ]
 fx_cc_binary(
     name = "temperature-cli",
     srcs = [
@@ -17,7 +14,6 @@ fx_cc_binary(
         "device_resolver.h",
         "main.cc",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.adc:fuchsia.hardware.adc_cpp",
         "//sdk/fidl/fuchsia.hardware.temperature:fuchsia.hardware.temperature_cpp",
@@ -26,4 +22,11 @@ fx_cc_binary(
         "//sdk/lib/component/incoming/cpp",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "temperature-cli_packaged",
+    binary = ":temperature-cli",
+    binary_name = "temperature-cli",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

@@ -50,6 +50,13 @@
             to: "#feedback",
         },
         {
+            protocol: "fuchsia.debugger.internal.ZxdumpCollector",
+            from: "#zxdump_collector",
+            to: "#feedback",
+            source_availability: "unknown",
+            availability: "optional",
+        },
+        {
             protocol: "fuchsia.diagnostics.persistence.PreviousBootDataProvider",
             from: "#diagnostics",
             to: "#feedback",

@@ -56,6 +56,7 @@ use starnix_uapi::{
 use starnix_core::security::{self, PerfEventOpenType, PerfEventTarget, PerfEventType};
 use starnix_core::task::Kernel;
 use starnix_core::task::tracing::{LinuxIdentity, PidKoidSession};
+use starnix_modules_tracefs::is_known_tracepoint_id;
 
 static READ_FORMAT_ID_GENERATOR: AtomicU64 = AtomicU64::new(0);
 // Size of the VMO backing each event's metadata page and ring buffer; mmap
@@ -1247,6 +1248,17 @@ unsafe fn create_seq_lock(
     }
 }
 
+/// Checks whether `current_task` holds `CAP_SYS_ADMIN` or `CAP_PERFMON`.
+///
+/// `CAP_SYS_ADMIN` is checked without auditing so nothing is audit-logged when the caller holds
+/// either capability, and only `CAP_PERFMON` is audit-logged when it holds neither.
+fn check_perfmon_or_sys_admin(current_task: &CurrentTask) -> Result<(), Errno> {
+    if !security::is_task_capable_noaudit(current_task, CAP_SYS_ADMIN) {
+        security::check_task_capable(current_task, CAP_PERFMON)?;
+    }
+    Ok(())
+}
+
 pub fn sys_perf_event_open(
     current_task: &CurrentTask,
     attr: UserRef<perf_event_attr>,
@@ -1292,27 +1304,32 @@ pub fn sys_perf_event_open(
     // regardless of `target`, so apply the CPU-wide threshold (`paranoid > 0`) to all targets
     // until sampling is scoped to the target task.
     let paranoid = current_task.kernel().perf_event_paranoid.load(Ordering::Relaxed);
-    let requires_capability = (paranoid > 1 && perf_event_attrs.exclude_kernel() == 0)
-        || paranoid > 0
-        || (paranoid > -1 && event_type == PerfEventType::Tracepoint);
+    let requires_kernel_capability = paranoid > 1 && perf_event_attrs.exclude_kernel() == 0;
+    let requires_capability =
+        paranoid > 0 || (paranoid > -1 && event_type == PerfEventType::Tracepoint);
     // Exceptionally, a tracepoint perf event on the current task that excludes the kernel never
     // requires a capability. The kernel and CPU access checks below do not apply to such an event.
     let is_exempt = matches!(
         (event_type, perf_event_attrs.exclude_kernel(), &target),
         (PerfEventType::Tracepoint, 1, PerfEventTarget::CurrentTask)
     );
-    // CAP_SYS_ADMIN is checked without auditing, so that nothing is audit-logged if the caller has
-    // either capability, and only CAP_PERFMON is audit-logged if it has neither.
-    if requires_capability
-        && !is_exempt
-        && !security::is_task_capable_noaudit(current_task, CAP_SYS_ADMIN)
-    {
-        security::check_task_capable(current_task, CAP_PERFMON).map_err(|_| errno!(EACCES))?;
+    if requires_kernel_capability {
+        check_perfmon_or_sys_admin(current_task).map_err(|_| errno!(EACCES))?;
     }
 
     // Check access to monitor the kernel when `exclude_kernel` is 0.
     if perf_event_attrs.exclude_kernel() == 0 {
         security::check_perf_event_open_access(current_task, PerfEventOpenType::Kernel)?;
+    }
+
+    // Validate the tracepoint ID against known tracefs events before non-kernel capability,
+    // `cpu`, and `tracepoint` checks, matching Linux's check ordering.
+    if event_type == PerfEventType::Tracepoint && !is_known_tracepoint_id(perf_event_attrs.config) {
+        return error!(EINVAL);
+    }
+
+    if requires_capability && !is_exempt && !requires_kernel_capability {
+        check_perfmon_or_sys_admin(current_task).map_err(|_| errno!(EACCES))?;
     }
 
     // Check access to monitor CPU-wide activity when

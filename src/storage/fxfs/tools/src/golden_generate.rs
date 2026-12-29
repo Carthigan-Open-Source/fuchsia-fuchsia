@@ -4,19 +4,21 @@
 
 use crate::golden_common::{
     BLOB_LIST_PATH, DEFAULT_VOLUME, DELETED_FILE_PATH, EXPECTED_FILE_CONTENT,
-    FSCRYPT_NON_INLINE_SYMLINK_PATH, IMAGE_BLOCK_SIZE, LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX,
-    MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH, NON_INLINE_SYMLINK_TARGET,
-    OVERWRITE_PARTIAL_FILE_PATH, REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, REGULAR_GID,
-    REGULAR_UID, UNENCRYPTED_VOLUME, VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
+    FSCRYPT_NON_INLINE_SYMLINK_PATH, FSCRYPT_NON_UTF8_FILE_NAME, IMAGE_BLOCK_SIZE,
+    LARGE_ATTR_COUNT, LARGE_ATTR_PREFIX, MAX_INLINE_XATTR_SIZE, NON_INLINE_SYMLINK_PATH,
+    NON_INLINE_SYMLINK_TARGET, NON_UTF8_CASEFOLD_DIRECTORY_PATH, NON_UTF8_CASEFOLD_FILE_NAME,
+    NON_UTF8_DIRECTORY_PATH, NON_UTF8_FILE_NAME, OVERWRITE_PARTIAL_FILE_PATH,
+    REGULAR_DIRECTORY_PATH, REGULAR_FILE_PATH, REGULAR_GID, REGULAR_UID, UNENCRYPTED_VOLUME,
+    VERITY_FILE_PATH, WRAPPING_KEY_ID, latest_image_filename,
 };
 use crate::ops;
 use anyhow::{Context, Error, bail};
 use chrono::Local;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{FxFilesystem, OpenFxFilesystem, SyncOptions};
-use fxfs::object_handle::ObjectHandle as _;
+use fxfs::object_handle::{ObjectHandle as _, WriteObjectHandle as _};
 use fxfs::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
-use fxfs::object_store::{AttributeId, ObjectKey, ObjectStore, ObjectValue, ProjectId};
+use fxfs::object_store::{AttributeId, Directory, ObjectKey, ObjectStore, ObjectValue, ProjectId};
 use fxfs_crypto::Crypt;
 use fxfs_insecure_crypto::new_insecure_crypt;
 use fxfs_make_blob_image::{CompressionAlgorithm, FxBlobBuilder};
@@ -66,6 +68,28 @@ async fn save_device(device: DeviceHolder, path: &Path) -> Result<(), Error> {
 /// Takes a path, removing the file at the end.
 fn drop_file_from_path(original: &str) -> PathBuf {
     Path::new(original).parent().map(Path::to_path_buf).unwrap_or_else(PathBuf::new)
+}
+
+/// Creates a file with a raw byte `name` in `dir` and writes `EXPECTED_FILE_CONTENT` to it.
+async fn create_non_utf8_file(
+    fs: &OpenFxFilesystem,
+    vol: &Arc<ObjectStore>,
+    dir: &Directory<ObjectStore>,
+    name: &[u8],
+) -> Result<(), Error> {
+    let mut transaction = fs
+        .root_store()
+        .new_transaction(
+            lock_keys![LockKey::object(vol.store_object_id(), dir.object_id())],
+            Options::default(),
+        )
+        .await?;
+    let handle = dir.create_child_file(&mut transaction, name).await?;
+    transaction.commit().await?;
+    let mut buf = handle.allocate_buffer(EXPECTED_FILE_CONTENT.len()).await;
+    buf.copy_from_slice(EXPECTED_FILE_CONTENT);
+    handle.write_or_append(Some(0), buf.as_ref()).await?;
+    Ok(())
 }
 
 async fn activity_in_volume(fs: &OpenFxFilesystem, vol: &Arc<ObjectStore>) -> Result<(), Error> {
@@ -122,6 +146,20 @@ async fn activity_in_volume(fs: &OpenFxFilesystem, vol: &Arc<ObjectStore>) -> Re
         transaction.commit().await?;
     }
 
+    // Exercise non-UTF-8 Child and CasefoldChild directory entries (V71+).
+    {
+        let non_utf8_dir_path = Path::new(NON_UTF8_DIRECTORY_PATH);
+        ops::mkdir(fs, vol, non_utf8_dir_path).await?;
+        let non_utf8_dir = ops::walk_dir(vol, non_utf8_dir_path).await?;
+        create_non_utf8_file(fs, vol, &non_utf8_dir, NON_UTF8_FILE_NAME).await?;
+
+        let non_utf8_cf_dir_path = Path::new(NON_UTF8_CASEFOLD_DIRECTORY_PATH);
+        ops::mkdir(fs, vol, non_utf8_cf_dir_path).await?;
+        ops::enable_casefold(vol, non_utf8_cf_dir_path).await?;
+        let non_utf8_cf_dir = ops::walk_dir(vol, non_utf8_cf_dir_path).await?;
+        create_non_utf8_file(fs, vol, &non_utf8_cf_dir, NON_UTF8_CASEFOLD_FILE_NAME).await?;
+    }
+
     fs.journal().force_compact().await?;
 
     ops::set_extended_attribute_for_node(vol, regular_dir_path, b"security.selinux", b"test value")
@@ -172,6 +210,8 @@ async fn activity_in_volume(fs: &OpenFxFilesystem, vol: &Arc<ObjectStore>) -> Re
             NON_INLINE_SYMLINK_TARGET,
         )
         .await?;
+        let fscrypt_dir = ops::walk_dir(vol, fscrypt_dir_path.as_path()).await?;
+        create_non_utf8_file(fs, vol, &fscrypt_dir, FSCRYPT_NON_UTF8_FILE_NAME).await?;
     }
 
     Ok(())

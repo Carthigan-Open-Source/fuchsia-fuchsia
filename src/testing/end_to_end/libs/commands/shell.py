@@ -6,7 +6,7 @@ import re
 import shlex
 import signal
 import time
-from typing import Iterator
+from collections.abc import Iterator
 
 from libs.proc.runner import CalledProcessError, Runner
 

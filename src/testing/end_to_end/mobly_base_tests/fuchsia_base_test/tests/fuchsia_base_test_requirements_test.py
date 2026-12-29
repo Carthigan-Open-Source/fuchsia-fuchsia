@@ -7,6 +7,7 @@ import dataclasses
 import pathlib
 import tempfile
 import types
+import typing
 import unittest
 from typing import Any
 from unittest import mock
@@ -31,6 +32,7 @@ from mobly import base_test, config_parser, signals
 # pylint: disable=protected-access
 
 _EVENTS: list[str] = []
+_TestT = typing.TypeVar("_TestT", bound=fuchsia_base_test.FuchsiaBaseTest)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122,9 +124,7 @@ class FuchsiaBaseTestRequirementsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.android_dut.android_session = session
 
-    def _make_test(
-        self, cls: type[fuchsia_base_test.FuchsiaBaseTest]
-    ) -> fuchsia_base_test.FuchsiaBaseTest:
+    def _make_test(self, cls: type[_TestT]) -> _TestT:
         config = config_parser.TestRunConfig()
         config.testbed_name = "FakeTestbed"
         config.log_path = self.log_path
@@ -226,8 +226,12 @@ class FuchsiaBaseTestRequirementsTests(unittest.IsolatedAsyncioTestCase):
         await test.setup_class()
         _EVENTS.clear()
         test.snapshot_on = fuchsia_base_test.SnapshotOn.TEARDOWN_CLASS
+
+        def _record_snapshot(**_: object):
+            _EVENTS.append("snapshot")
+
         for device in (self.fuchsia_dut, self.android_dut):
-            device.snapshot.side_effect = lambda **_: _EVENTS.append("snapshot")
+            device.snapshot.side_effect = _record_snapshot
 
         await test.teardown_class()
 

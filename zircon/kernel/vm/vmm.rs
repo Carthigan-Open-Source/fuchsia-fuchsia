@@ -89,7 +89,8 @@ pub unsafe fn context_switch(oldspace: Option<&VmAspace>, newaspace: Option<&VmA
     // space loaded on this CPU, distinct `VmAspace`s embed distinct `ArchVmAspace`s so the old and
     // new `ArchVmAspace`s do not match, and `newaspace`'s `ArchVmAspace` is an initialized user
     // `ArchVmAspace` (`flags == 0` for `Type::User` and `Type::LowKernel`) that is not destroyed
-    // while loaded on this CPU.
+    // while loaded on this CPU (for a unified `VmAspace`, its live reference also keeps its
+    // `shared` and `restricted` constituents live across the switch and while loaded on this CPU).
     unsafe {
         ArchVmAspace::context_switch(
             oldspace.map(VmAspace::arch_aspace),
@@ -262,10 +263,8 @@ mod console {
     use crate::kernel::thread;
     use crate::kernel::types::PAddr;
     use crate::platform_rs::timer::InstantMono;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-    };
-    use crate::vm::vm_aspace::{Type, VmAspace};
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
+    use crate::vm::vm_aspace::{Commit, Type, VmAspace};
     use core::ffi::{c_int, c_void};
     use core::pin::Pin;
     use fbl::{NameArray, RefPtr};
@@ -425,10 +424,13 @@ mod console {
                     None,
                     align,
                     PAddr(args[2].arg_uint as usize),
-                    0,
-                    ARCH_MMU_FLAG_UNCACHED_DEVICE
-                        | ARCH_MMU_FLAG_PERM_READ
-                        | ARCH_MMU_FLAG_PERM_WRITE,
+                    Commit::No,
+                    ArchMmuFlags {
+                        cache: CachePolicy::UncachedDevice,
+                        read: true,
+                        write: true,
+                        ..Default::default()
+                    },
                 )
             };
             if let Ok(base) = res
@@ -452,8 +454,8 @@ mod console {
                     args[2].arg_uint as usize,
                     None,
                     align,
-                    0,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    Commit::No,
+                    ArchMmuFlags { read: true, write: true, ..Default::default() },
                 )
             };
             if let Ok(base) = res {

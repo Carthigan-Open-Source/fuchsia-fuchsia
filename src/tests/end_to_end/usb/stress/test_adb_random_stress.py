@@ -275,7 +275,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 os.remove(local_file)
 
                 self.dut.adb.run(["pull", remote_file, local_file])
-                with open(local_file, "r", encoding="utf-8") as f_in:
+                with open(local_file, encoding="utf-8") as f_in:
                     pulled_content = f_in.read()
 
                 asserts.assert_equal(
@@ -519,7 +519,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 self.dut.adb.run(["push", local_file, remote_file])
                 os.remove(local_file)
                 self.dut.adb.run(["pull", remote_file, local_file])
-                with open(local_file, "r", encoding="utf-8") as f_in:
+                with open(local_file, encoding="utf-8") as f_in:
                     pulled_content = f_in.read()
                 asserts.assert_equal(
                     pulled_content,
@@ -567,7 +567,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                         os.path.exists(pulled_path),
                         msg=f"Expected pulled file {pulled_path} missing",
                     )
-                    with open(pulled_path, "r", encoding="utf-8") as f_in:
+                    with open(pulled_path, encoding="utf-8") as f_in:
                         asserts.assert_equal(
                             f_in.read(),
                             data,
@@ -598,7 +598,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 self.dut.adb.run(["push", "-z", algo, local_file, remote_file])
                 os.remove(local_file)
                 self.dut.adb.run(["pull", remote_file, local_file])
-                with open(local_file, "r", encoding="utf-8") as f_in:
+                with open(local_file, encoding="utf-8") as f_in:
                     pulled = f_in.read()
                 asserts.assert_equal(
                     pulled,

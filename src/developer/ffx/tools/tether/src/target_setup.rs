@@ -758,7 +758,10 @@ async fn wait_for_address_assigned(
             tokio::select! {
                 res = &mut state_fut => {
                     match res {
-                        Ok(finterfaces::AddressAssignmentState::Assigned) => return Ok(()),
+                        Ok(
+                            finterfaces::AddressAssignmentState::Assigned
+                            | finterfaces::AddressAssignmentState::Optimistic,
+                        ) => return Ok(()),
                         Ok(
                             finterfaces::AddressAssignmentState::Tentative
                             | finterfaces::AddressAssignmentState::Unavailable,

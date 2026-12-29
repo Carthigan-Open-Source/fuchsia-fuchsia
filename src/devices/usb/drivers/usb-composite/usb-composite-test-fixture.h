@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include <bind/fuchsia/cpp/bind.h>
 #include <fbl/auto_lock.h>
 #include <usb/descriptors.h>
 #include <zxtest/zxtest.h>
@@ -123,7 +124,16 @@ class UsbCompositeTest : public zxtest::Test {
           node.children().at(kCompositeNodeName).children();
       EXPECT_EQ(interfaces.size(), expected.size());
       for (const auto& e : expected) {
-        EXPECT_TRUE(interfaces.contains(e.name), "Missing child node %s", e.name.c_str());
+        ASSERT_TRUE(interfaces.contains(e.name), "Missing child node %s", e.name.c_str());
+        size_t service_prop_count = 0;
+        for (const auto& prop : interfaces.at(e.name).GetProperties()) {
+          if (prop.key() == bind_fuchsia::SERVICE) {
+            ++service_prop_count;
+            ASSERT_TRUE(prop.value().string_value().has_value());
+            EXPECT_EQ(prop.value().string_value().value(), fuchsia_hardware_usb::UsbService::Name);
+          }
+        }
+        EXPECT_EQ(service_prop_count, 1u);
       }
     });
 
@@ -207,6 +217,10 @@ class UsbCompositeTest : public zxtest::Test {
   static bool IsInterfaceAvailable(UsbComposite& driver, uint8_t interface_id) {
     fbl::AutoLock _(&driver.lock_);
     return driver.interface_statuses_[interface_id] == UsbComposite::InterfaceStatus::AVAILABLE;
+  }
+
+  static const std::shared_ptr<fdf::OutgoingDirectory>& Outgoing(UsbComposite& driver) {
+    return driver.outgoing();
   }
 
  protected:

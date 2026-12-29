@@ -9,7 +9,7 @@ use crate::counters::define_kcounter;
 use crate::kconcurrent::{
     Action, ChainLockProof, ChainLockResult, ChainLockTransaction, ChainLockTransactionToken,
     ChainLocked, DONE, EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, OwnerGuard, TransactionResult,
-    assert_no_transaction_active, clt_tag,
+    clt_tag,
 };
 use crate::kernel::scheduler;
 use crate::kernel::scheduler::{
@@ -17,7 +17,7 @@ use crate::kernel::scheduler::{
     SchedDiscipline, SchedDuration, SchedUtilization, SchedWeight,
     WaitQueueInheritedSchedulerState,
 };
-use crate::kernel::thread::{PreemptDisabledToken, Thread};
+use crate::kernel::thread::{PreemptDisabledToken, Thread, assert_scheduler_op_context};
 use crate::kernel::wait_queue::{ForceInheritance, assert_in_wait_queue};
 use core::ptr::NonNull;
 
@@ -153,8 +153,11 @@ pub(crate) trait PropagateOpTag: Copy {
     /// - `upstream` and `target` must be distinct nodes whose locks, along with every lock in the
     ///   PI chain downstream of `target` (including any wait queue `target` is blocked in), are
     ///   held by the active `ChainLockTransaction`.
-    /// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on
-    ///   the current CPU.
+    /// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live
+    ///   current `Thread` with an initialized preemption state.
+    /// - Interrupts must be disabled, preemption must be disabled via a disable count
+    ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`, guaranteed by
+    ///   `preempt_disabled_token`), and no scheduler `queue_lock_` may be held on the current CPU.
     /// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
     ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
     ///   `WaitQueueInheritedSchedulerState` may exist across the call.
@@ -198,7 +201,8 @@ impl PropagateOpTag for AddSingleEdgeTag {
         preempt_disabled_token: &PreemptDisabledToken,
     ) {
         preempt_disabled_token.assert_held();
-        // SAFETY: Forwarded from the caller.
+        // SAFETY: Forwarded from the caller; `preempt_disabled_token` guarantees a non-zero
+        // preemption disable count.
         unsafe {
             scheduler::join_node_to_pi_graph(upstream, target, clt_token);
         }
@@ -223,7 +227,8 @@ impl PropagateOpTag for RemoveSingleEdgeTag {
         preempt_disabled_token: &PreemptDisabledToken,
     ) {
         preempt_disabled_token.assert_held();
-        // SAFETY: Forwarded from the caller.
+        // SAFETY: Forwarded from the caller; `preempt_disabled_token` guarantees a non-zero
+        // preemption disable count.
         unsafe {
             scheduler::split_node_from_pi_graph(upstream, target, old_target_ep, clt_token);
         }
@@ -257,7 +262,8 @@ impl PropagateOpTag for BaseProfileChangedTag {
         let PiNodeRef::Thread(upstream) = upstream.pi_node_ref() else {
             unreachable!();
         };
-        // SAFETY: Forwarded from the caller.
+        // SAFETY: Forwarded from the caller; `preempt_disabled_token` guarantees a non-zero
+        // preemption disable count.
         unsafe {
             scheduler::upstream_thread_base_profile_changed(upstream, target, clt_token);
         }
@@ -706,8 +712,11 @@ impl OwnedWaitQueue {
     ///   `ChainLockTransaction`, and that PI chain is acyclic and does not contain
     ///   `upstream_node.owner()`. (The locks of `upstream_node` and `downstream_node` themselves
     ///   are proven held by their `ChainLockProof`s.)
-    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
-    ///   current CPU.
+    /// - `PerCpu::initialize_boot` has completed and the current CPU has a live current `Thread`
+    ///   with an initialized preemption state.
+    /// - Interrupts are disabled, preemption is disabled via a disable count
+    ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`, guaranteed by
+    ///   `preempt_disabled_token`), and no scheduler `queue_lock_` is held on the current CPU.
     /// - Other than `upstream_node` and `downstream_node` (which are mutably borrowed for this
     ///   call), no conflicting `ChainLockProof`, `OwnerGuard`, or live borrow of `SchedulerState`,
     ///   `inherited_scheduler_state_storage` `KCell`, or pointed-to
@@ -865,8 +874,11 @@ impl OwnedWaitQueue {
     ///   `upstream_proof.owner()`. (The lock of the upstream queue is proven held by
     ///   `upstream_proof`.) The transaction need not be finalized: the `assign_owner` paths
     ///   propagate before finalizing, as in C++.
-    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
-    ///   current CPU.
+    /// - `PerCpu::initialize_boot` has completed and the current CPU has a live current `Thread`
+    ///   with an initialized preemption state.
+    /// - Interrupts are disabled, preemption is disabled via a disable count
+    ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`, guaranteed by
+    ///   `preempt_disabled_token`), and no scheduler `queue_lock_` is held on the current CPU.
     /// - Other than `upstream_proof` (which is mutably borrowed for this call), no conflicting
     ///   `ChainLockProof`, `OwnerGuard`, or live borrow of `SchedulerState`,
     ///   `inherited_scheduler_state_storage` `KCell`, or pointed-to
@@ -966,8 +978,11 @@ impl OwnedWaitQueue {
     ///   in) are held by the active `ChainLockTransaction`, and the chain starting at
     ///   `upstream_node` through `downstream_node` is acyclic (so `upstream_node` is distinct from
     ///   `downstream_node` and from every node downstream of `downstream_node`).
-    /// - Interrupts and preemption are disabled, and no scheduler `queue_lock_` is held on the
-    ///   current CPU.
+    /// - `PerCpu::initialize_boot` has completed and the current CPU has a live current `Thread`
+    ///   with an initialized preemption state.
+    /// - Interrupts are disabled, preemption is disabled via a disable count
+    ///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`, guaranteed by
+    ///   `preempt_disabled_token`), and no scheduler `queue_lock_` is held on the current CPU.
     /// - No conflicting `ChainLockProof`, `OwnerGuard`, or live borrow of `SchedulerState`,
     ///   `inherited_scheduler_state_storage` `KCell`, or pointed-to
     ///   `WaitQueueInheritedSchedulerState` (including via `added_ipv` or `lost_ipv`) exists
@@ -1270,7 +1285,7 @@ impl OwnedWaitQueue {
 
     /// Changes a thread's base profile and deals with profile propagation side effects.
     pub fn set_thread_base_profile_and_propagate(thread: &Thread, profile: &BaseProfile) {
-        assert_no_transaction_active();
+        assert_scheduler_op_context("OwnedWaitQueue::set_thread_base_profile_and_propagate");
         // To change this thread's base profile, we need to start by locking the
         // entire PI chain starting from this thread.
         let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult<()> {
@@ -1315,8 +1330,11 @@ impl OwnedWaitQueue {
             // Pass the new base profile directly into the scheduler, which will atomically
             // update `base_profile` and `effective_profile`, reposition `thread` if blocked,
             // and update dynamic parameters and scheduler bookkeeping.
-            // SAFETY: The entire PI chain starting from `thread` is locked, the transaction is
-            // finalized, interrupts/preemption are disabled with no `queue_lock_` held, and no
+            // SAFETY: `PerCpu::initialize_boot` has completed and the current CPU has a live
+            // current `Thread` with an initialized preemption state; the entire PI chain starting
+            // from `thread` is locked; the transaction is finalized;
+            // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION` disables interrupts and keeps
+            // `eager_resched_disable_count() > 0`; no scheduler `queue_lock_` is held; and no
             // conflicting proof or borrow is live (`thread_guard` is unused across the call).
             unsafe {
                 scheduler::thread_base_profile_changed(thread, profile, token);
@@ -1331,7 +1349,7 @@ impl OwnedWaitQueue {
                 // SAFETY: The entire acyclic PI chain starting from `thread` was locked by
                 // `lock_pi_chain_from_thread`, interrupts and preemption are disabled by
                 // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION` with no scheduler `queue_lock_` held
-                // (`assert_no_transaction_active` at entry), `new_ipvs` and `old_ipvs` are stack
+                // (`assert_scheduler_op_context` at entry), `new_ipvs` and `old_ipvs` are stack
                 // copies, and no conflicting proofs, guards, or scheduler/storage borrows exist
                 // across the call.
                 unsafe {

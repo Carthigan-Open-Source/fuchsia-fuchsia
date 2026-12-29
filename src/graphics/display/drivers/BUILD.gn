@@ -11,6 +11,5 @@ group("tests") {
     "coordinator:tests",
     "goldfish-display:tests",
     "intel-display:tests",
-    "virtio-gpu-display:tests",
   ]
 }

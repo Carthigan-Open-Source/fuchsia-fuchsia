@@ -2,44 +2,39 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fho::subtool_suite::{FfxSubtoolSuite, Subtool, SubtoolBox, SubtoolSuite};
+use fho::{Subtool, SubtoolSuite};
 
 mod args;
-use args::{ProductCommand, ProductSubCommand};
+pub use args::ProductCommand;
+use args::ProductSubCommand;
 
-pub struct ProductSuite;
-
-impl SubtoolSuite for ProductSuite {
-    type Command = ProductCommand;
-
-    fn new_subtool(cmd: ProductCommand) -> Box<dyn SubtoolBox> {
-        match cmd.subcommand {
+impl SubtoolSuite for ProductCommand {
+    fn into_subtool(self) -> Subtool {
+        match self.subcommand {
             ProductSubCommand::CreateOld(cmd) => {
-                Subtool::<ffx_product_create_old::ProductCreateTool>::new(cmd)
+                Subtool::new::<ffx_product_create_old::ProductCreateTool>(cmd)
             }
             ProductSubCommand::Download(cmd) => {
-                Subtool::<ffx_product_download::PbDownloadTool>::new(cmd)
+                Subtool::new::<ffx_product_download::PbDownloadTool>(cmd)
             }
             ProductSubCommand::ExtractBlobs(cmd) => {
-                Subtool::<ffx_product_extract_blobs::PbExtractBlobsTool>::new(cmd)
+                Subtool::new::<ffx_product_extract_blobs::PbExtractBlobsTool>(cmd)
             }
             ProductSubCommand::GetArtifacts(cmd) => {
-                Subtool::<ffx_product_get_artifacts::PbGetArtifactsTool>::new(cmd)
+                Subtool::new::<ffx_product_get_artifacts::PbGetArtifactsTool>(cmd)
             }
             ProductSubCommand::GetImagePath(cmd) => {
-                Subtool::<ffx_product_get_image_path::PbGetImagePathTool>::new(cmd)
+                Subtool::new::<ffx_product_get_image_path::PbGetImagePathTool>(cmd)
             }
             ProductSubCommand::GetRepository(cmd) => {
-                Subtool::<ffx_product_get_repository::ProductGetRepoTool>::new(cmd)
+                Subtool::new::<ffx_product_get_repository::ProductGetRepoTool>(cmd)
             }
             ProductSubCommand::GetVersion(cmd) => {
-                Subtool::<ffx_product_get_version::PbGetVersionTool>::new(cmd)
+                Subtool::new::<ffx_product_get_version::PbGetVersionTool>(cmd)
             }
-            ProductSubCommand::List(cmd) => Subtool::<ffx_product_list::ProductListTool>::new(cmd),
-            ProductSubCommand::Lookup(cmd) => Subtool::<ffx_product_lookup::PbLookupTool>::new(cmd),
-            ProductSubCommand::Show(cmd) => Subtool::<ffx_product_show::ProductShowTool>::new(cmd),
+            ProductSubCommand::List(cmd) => Subtool::new::<ffx_product_list::ProductListTool>(cmd),
+            ProductSubCommand::Lookup(cmd) => Subtool::new::<ffx_product_lookup::PbLookupTool>(cmd),
+            ProductSubCommand::Show(cmd) => Subtool::new::<ffx_product_show::ProductShowTool>(cmd),
         }
     }
 }
-
-pub type ProductSuiteTool = FfxSubtoolSuite<ProductSuite>;

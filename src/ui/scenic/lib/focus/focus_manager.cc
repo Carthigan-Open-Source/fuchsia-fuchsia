@@ -92,7 +92,15 @@ FocusChangeStatus FocusManager::RequestFocus(zx_koid_t requester, zx_koid_t requ
   }
 
   // Transfer policy: requester must be authorized.
-  if (std::find(focus_chain_.begin(), focus_chain_.end(), requester) == focus_chain_.end()) {
+  // Under a synthetic multi-display forest root, each display root (direct child of the forest
+  // root) is a top-level display authority and may request focus within its subtree even when
+  // focus currently rests on the forest root or another display.
+  const bool requester_is_forest_display_root =
+      snapshot.root != ZX_KOID_INVALID && snapshot.view_tree.contains(snapshot.root) &&
+      snapshot.view_tree.at(snapshot.root).is_multi_display_forest_root &&
+      snapshot.view_tree.at(requester).parent == snapshot.root;
+  if (!requester_is_forest_display_root &&
+      std::find(focus_chain_.begin(), focus_chain_.end(), requester) == focus_chain_.end()) {
     return FocusChangeStatus::kErrorRequesterNotAuthorized;
   }
 
@@ -291,10 +299,30 @@ fuchsia_ui_focus::FocusChain FocusManager::CloneFocusChain(
 }
 
 void FocusManager::RepairFocus(const view_tree::Snapshot& snapshot) {
-  // Old root no longer valid -> move focus to new root.
-  if (focus_chain_.empty() || snapshot.root != focus_chain_.front()) {
+  if (focus_chain_.empty() || snapshot.root == ZX_KOID_INVALID) {
     SetFocus(snapshot.root, snapshot);
     return;
+  }
+
+  // Handle transitions between a single-display root and a synthetic multi-display forest root
+  // without dropping focus from the currently focused display subtree.
+  size_t chain_start = 0;
+  if (snapshot.root != focus_chain_.front()) {
+    const auto root_it = snapshot.view_tree.find(snapshot.root);
+    const bool wrapped_under_forest =
+        root_it != snapshot.view_tree.end() && root_it->second.is_multi_display_forest_root &&
+        snapshot.view_tree.contains(focus_chain_.front()) &&
+        snapshot.view_tree.at(focus_chain_.front()).parent == snapshot.root;
+    const bool unwrapped_from_forest = focus_chain_.size() >= 2 && focus_chain_[1] == snapshot.root;
+    if (wrapped_under_forest) {
+      chain_start = 0;
+    } else if (unwrapped_from_forest) {
+      chain_start = 1;
+    } else {
+      // Old root no longer valid -> move focus to new root.
+      SetFocus(snapshot.root, snapshot);
+      return;
+    }
   }
 
   // Even if the focus chain isn't invalid we still want to call SetFocus() on the currently focused
@@ -303,8 +331,8 @@ void FocusManager::RepairFocus(const view_tree::Snapshot& snapshot) {
 
   // See if there's any place where the old focus chain breaks a parent-child relationship, and
   // truncate from there.
-  // Note: Start at i = 1 so we can compare with i - 1.
-  for (size_t child_index = 1; child_index < focus_chain_.size(); ++child_index) {
+  // Note: Start at chain_start + 1 so we can compare with i - 1.
+  for (size_t child_index = chain_start + 1; child_index < focus_chain_.size(); ++child_index) {
     const zx_koid_t child = focus_chain_.at(child_index);
     const zx_koid_t parent = focus_chain_.at(child_index - 1);
     if (!snapshot.view_tree.contains(child) || snapshot.view_tree.at(child).parent != parent) {

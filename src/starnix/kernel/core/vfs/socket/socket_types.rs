@@ -44,7 +44,7 @@ bitflags! {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SocketDomain {
     /// The `Unix` socket domain contains sockets that were created with the `AF_UNIX` domain. These
     /// sockets communicate locally, with other sockets on the same host machine.

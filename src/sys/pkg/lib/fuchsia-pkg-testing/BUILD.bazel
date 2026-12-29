@@ -2,15 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# The test package (`:fuchsia-pkg-testing-tests`) stays in BUILD.gn because it
-# packages `//src/connectivity/network/dns:component`,
-# `//src/connectivity/network/netstack3:component-for-tests`, and
-# `//src/storage/tools/blobfs-compression`, which remain in GN.
 rustc_library(
     name = "fuchsia-pkg-testing",
     testonly = True,
@@ -31,13 +38,13 @@ rustc_library(
         "//src/sys/pkg/lib/fuchsia-pkg-testing/certs:wildcard.fuchsia-updates.googleusercontent.com.certchain",
         "//src/sys/pkg/lib/fuchsia-pkg-testing/certs:wildcard.fuchsia-updates.googleusercontent.com.rsa",
     ],
-    # In GN, `testonly = true` targets omit `clippy_warn_production` (which
-    # enables `clippy::needless_collect`), whereas Bazel `clippy_warn_all`
-    # unconditionally bakes `_CLIPPY_WARN_PRODUCTION` in and trips
-    # `needless_collect` on `src/package.rs:315`.
-    disable_clippy = True,  # @bazel2gn:skip
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # Bazel `clippy_warn_all` includes `_CLIPPY_WARN_PRODUCTION`, which trips
+    # `clippy::needless_collect` on `src/package.rs:315` (required to release the
+    # immutable borrow before mutating `meta_far`), whereas GN omits
+    # `clippy_warn_production` on `testonly = true` targets.
+    rustc_flags = ["-Aclippy::needless_collect"],
     visibility = [
         "//src/recovery/system:__pkg__",
         "//src/storage/benchmarks/fuchsia:__pkg__",
@@ -95,19 +102,75 @@ rustc_library(
     ],
 )
 
-# The library is defined in BUILD.bazel. Its unit tests stay in GN because
-# fuchsia-pkg-testing-tests packages //src/connectivity/network/dns:component,
-# //src/connectivity/network/netstack3:component-for-tests, and
-# //src/storage/tools/blobfs-compression.
 rustc_test(
     name = "fuchsia-pkg-testing_test",
     crate = ":fuchsia-pkg-testing",
     crate_name = "fuchsia_pkg_testing_lib_test",
-    disable_clippy = True,  # @bazel2gn:skip
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    # Bazel `clippy_warn_all` includes `_CLIPPY_WARN_PRODUCTION`, which trips
+    # `clippy::needless_collect` on `src/package.rs:315` (required to release the
+    # immutable borrow before mutating `meta_far`), whereas GN omits
+    # `clippy_warn_production` on `testonly = true` targets.
+    rustc_flags = ["-Aclippy::needless_collect"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:test-case",
     ],
+)
+
+fx_packaged_binary(
+    name = "fuchsia-pkg-testing_test_packaged",
+    testonly = True,
+    binary = ":fuchsia-pkg-testing_test",
+    binary_name = "fuchsia_pkg_testing_lib_test",
+)
+
+fx_packaged_binary(
+    name = "blobfs-compression_packaged",
+    testonly = True,
+    binary = "//src/storage/tools/blobfs-compression",
+    binary_name = "blobfs-compression",
+)
+
+fx_component_manifest(
+    name = "fuchsia-pkg-testing-tests_manifest",
+    testonly = True,
+    component_name = "fuchsia-pkg-testing-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network:meta/isolated-network.shard",
+        "//src/storage/lib/fs_management:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/fuchsia-pkg-testing-tests.cml",
+)
+
+fx_test_component(
+    name = "fuchsia-pkg-testing-tests_component",
+    compiled_manifest = ":fuchsia-pkg-testing-tests_manifest",
+    deps = [
+        ":blobfs-compression_packaged",  # @bazel2gn:path_overwrite://src/storage/tools/blobfs-compression
+        ":fuchsia-pkg-testing_test_packaged",
+    ],
+)
+
+fx_package(
+    name = "fuchsia-pkg-testing-tests_package",
+    package_name = "fuchsia-pkg-testing-tests",
+    testonly = True,
+    subpackages = [
+        "//src/connectivity/network/dns:package",
+        "//src/connectivity/network/netstack3:package-for-tests",
+    ],
+    test_components = [":fuchsia-pkg-testing-tests_component"],
+)
+
+fx_test(
+    name = "fuchsia-pkg-testing-tests",
+    package = ":fuchsia-pkg-testing-tests_package",
 )

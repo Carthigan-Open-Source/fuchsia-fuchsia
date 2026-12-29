@@ -12,10 +12,8 @@ use crate::arch_rs::InterruptDisableGuard;
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 use crate::kernel::types::{CPU_MASK_ALL, highest_cpu_set, lowest_cpu_set, mask_all_but_one};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-};
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
+use crate::vm::vm_aspace::{Commit, VmAspace};
 use debug::dprintf;
 use fbl::NameArray;
 use kprint::kprint;
@@ -191,8 +189,13 @@ pub fn apic_vm_init() {
                 None,
                 page::SHIFT as u8,
                 crate::kernel::types::PAddr(APIC_PHYS_BASE),
-                0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+                Commit::No,
+                ArchMmuFlags {
+                    cache: CachePolicy::UncachedDevice,
+                    read: true,
+                    write: true,
+                    ..Default::default()
+                },
             )
         };
         let vaddr = match res {

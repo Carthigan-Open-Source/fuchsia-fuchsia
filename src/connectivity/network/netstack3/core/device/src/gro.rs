@@ -705,8 +705,9 @@ impl TcpFlow {
     fn finalize(&self, mut transport_view: &mut [u8], checksum: [u8; 2]) {
         let mut tcp =
             TcpSegmentRaw::parse_mut(&mut transport_view, ()).expect("valid TCP segment header");
-        tcp.set_checksum(checksum);
-        tcp.set_flags(self.flags);
+        let mut hdr = tcp.header_prefix_mut().expect("complete TCP header prefix");
+        hdr.set_checksum(checksum);
+        hdr.set_flags(self.flags);
     }
 }
 
@@ -735,10 +736,11 @@ impl UdpFlow {
             let mut udp =
                 UdpPacketRaw::parse_mut(&mut transport_view, IpVersionMarker::<I>::default())
                     .expect("valid UDP header");
+            let mut hdr = udp.header_mut().expect("complete UDP header");
             if let Some(checksum) = checksum {
-                udp.set_checksum(checksum);
+                hdr.set_checksum(checksum);
             }
-            udp.set_length(udp_len_u16);
+            hdr.set_length(udp_len_u16);
         });
     }
 }

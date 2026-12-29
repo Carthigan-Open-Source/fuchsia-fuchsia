@@ -19,16 +19,16 @@ driver_bind_bytecode(
     name = "bind",
     bind_output = "target_1.bindbc",
     dml = ":target_1-dml",
+    visibility = [
+        "//src/devices/tests/v2/replace-driver:__pkg__",
+        "//src/devices/tests/v2/replace-driver/target-1-replacement:__pkg__",
+    ],
     deps = [
         "//src/devices/bind/fuchsia",
         "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test",
     ],
 )
 
-# Preserve `:bind` on GN `driver` because `//src/devices/tests/v2/replace-driver:component`
-# (still in GN) depends on `//src/devices/tests/v2/reload-driver/target-1:driver` to pull in
-# `meta/bind/target_1.bindbc`, while Bazel `cc_driver` only accepts C++ deps.
-# @bazel2gn:raw_attribute:deps += [ ":bind" ]
 cc_driver(
     name = "driver",
     testonly = True,

@@ -10,6 +10,7 @@
 library fuchsia.net.routes;
 
 using fuchsia.net;
+using fuchsia.net.resources;
 
 /// A `RouteV6` specifies an IPv6 network route.
 @available(added=HEAD)
@@ -60,12 +61,27 @@ closed protocol StateV6 {
     /// + request `watch_options` specifies the behavior of the `WatcherV6`.
     strict GetWatcherV6(resource struct {
         watcher server_end:WatcherV6;
-        options @generated_name("WatcherOptionsV6") table {
+        options @generated_name("WatcherOptionsV6") resource table {
             /// Filter events on tables matching `table_interest`.
             ///
             /// Interpreted as `all` if absent. The server does not validate if
             /// `TableInterest` contains valid table IDs.
             1: table_interest TableInterest;
+            /// The wake group to add this watcher to on creation.
+            ///
+            /// See [`fuchsia.net.power/WakeGroupProvider`] for wake group
+            /// signaling semantics. While attached, the watcher requests wakeup
+            /// whenever events are queued (including the initial `existing` and
+            /// `idle` events) and after delivering a batch until the client
+            /// calls [`WatcherV6.Watch`] again. Because the netstack may keep the
+            /// system awake until the client re-parks its watcher, clients
+            /// should handle events and call [`WatcherV6.Watch`] again in a
+            /// timely manner.
+            ///
+            /// Optional; if absent, the watcher is not added to any wake group.
+            /// If the token does not correspond to an existing wake group,
+            /// `watcher` is closed with `ZX_ERR_NOT_FOUND`.
+            2: wake_group fuchsia.net.resources.WakeGroupToken;
         };
     });
 

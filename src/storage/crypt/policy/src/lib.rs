@@ -91,6 +91,13 @@ impl TeeDerivedKeySource {
             .await
             .context("failed to get hardware key")
     }
+
+    /// Rotates the hardware-derived key in the TEE.
+    pub async fn rotate_key(&self) -> Result<(), kms_stateless::Error> {
+        // Regardless of the consumer of this key, the key we rotate with kms is always
+        // named "zxcrypt". This matches `get_key` and factory reset key rotation.
+        kms_stateless::rotate_hardware_derived_key(kms_stateless::KeyInfo::new_zxcrypt()).await
+    }
 }
 
 /// Bundles together a handle to a Keymint sealing key together with a list of keys sealed by the

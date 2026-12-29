@@ -5,6 +5,7 @@
 
 """Unit tests for planter_check_lib (and rdeps_lib)."""
 
+import ast
 import io
 import json
 import os
@@ -35,6 +36,68 @@ class PlanterCheckLibTest(unittest.TestCase):
         self.assertIn("template", pcl.GN_NON_TARGET_KEYWORDS)
         self.assertIn("declare_args", pcl.GN_NON_TARGET_KEYWORDS)
         self.assertEqual(pcl.NOT_TARGETS, pcl.GN_NON_TARGET_KEYWORDS)
+
+    def test_parse_bazel2gn_rule_map_resolves_go_consts(self):
+        constants_go = textwrap.dedent(
+            """\
+            package bazel2gn
+
+            const noGNEquivalent = "__NO_GN_EQUIVALENT__"
+
+            var bazelRuleToGNTemplate = map[string]string{
+            \t"fx_cc_library": "static_library",
+            \t// Constant defined in sibling Go file:
+            \tccLinkStubFromIfsFileRule: "ifs_shared_library",
+            \tinternalFxTestComponentRule: "fuchsia_test_component",
+            \t"fx_test": noGNEquivalent,
+            \tbazelOnlyCustomRule: noGNEquivalent,
+            }
+            """
+        )
+        ifs_go = textwrap.dedent(
+            """\
+            package bazel2gn
+
+            const ccLinkStubFromIfsFileRule = "cc_link_stub_from_ifs_file"
+            const (
+            \tinternalFxTestComponentRule = "$fx_test_component"
+            \tbazelOnlyCustomRule = "bazel_only_custom"
+            )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            b2gn_dir = os.path.join(tmpdir, "build", "tools", "bazel2gn")
+            os.makedirs(b2gn_dir, exist_ok=True)
+            with open(
+                os.path.join(b2gn_dir, "constants.go"), "w", encoding="utf-8"
+            ) as f:
+                f.write(constants_go)
+            with open(
+                os.path.join(b2gn_dir, "ifs_shared_library.go"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(ifs_go)
+            with open(
+                os.path.join(b2gn_dir, "ifs_shared_library_test.go"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'package bazel2gn\nconst testOnlyRule = "ignored_rule"\n'
+                )
+            combined = pcl.read_bazel2gn_go_sources(tmpdir)
+            self.assertNotIn("ignored_rule", combined)
+            rule_map = pcl.parse_bazel2gn_rule_map(combined)
+            self.assertEqual(
+                rule_map,
+                {
+                    "fx_cc_library": "static_library",
+                    "cc_link_stub_from_ifs_file": "ifs_shared_library",
+                    "fx_test": "noGNEquivalent",
+                    "bazel_only_custom": "noGNEquivalent",
+                },
+            )
 
     def test_emit_and_emit_json(self):
         findings = []
@@ -530,6 +593,24 @@ class RdepsLibAndScriptsTest(unittest.TestCase):
             ["//:__subpackages__"],
         )
 
+        # Non-library production rules (e.g. binaries, components, packages) do
+        # not infer //:__subpackages__ solely from test/benchmark caller paths.
+        self.assertTrue(rl.is_non_library_target_rule("fx_cc_binary"))
+        self.assertTrue(rl.is_non_library_target_rule("fx_component"))
+        self.assertTrue(rl.is_non_library_target_rule("fx_package"))
+        self.assertFalse(rl.is_non_library_target_rule("fx_cc_library"))
+        non_lib_vis = rl.recommend_visibility(
+            test_callers,
+            "src/lib/helper",
+            target_name="helper_bin",
+            allow_test_bench_rdep_inference=False,
+        )
+        self.assertNotIn("//:__subpackages__", non_lib_vis)
+        self.assertEqual(
+            non_lib_vis,
+            rl.recommend_narrow_visibility(test_callers, "src/lib/helper"),
+        )
+
     def test_find_rdeps_and_visibility_audit_integration(self):
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         tools_dir = os.path.abspath(os.path.join(checks_dir, "..", "tools"))
@@ -657,9 +738,7 @@ rustc_library(
             git("init", "-q")
             git("config", "user.email", "test-user")
             git("config", "user.name", "Test")
-            allow_rel = (
-                "build/bazel/shac/allowlists/bazel_target_visibility.json"
-            )
+            allow_rel = "build/bazel/shac/allowlists/bazel_no_public_target_visibility.json"
             write(
                 allow_rel,
                 json.dumps(
@@ -1951,7 +2030,7 @@ rustc_library(
 
             # 4. run_checks._is_missing_agg_disputable_finding matches child
             # subpackages and overflow summary findings.
-            with open(run_checks_sh, "r", encoding="utf-8") as rcf:
+            with open(run_checks_sh, encoding="utf-8") as rcf:
                 rc_src = rcf.read()
             m_fn = re.search(
                 r"(def _missing_agg_disputable_dirs.*?\n(?=def _format_script_blocking_summary))",
@@ -3400,6 +3479,139 @@ class BazelTestPatternTest(unittest.TestCase):
                 ["//src/foo:t", "//vendor/google/foo:v"],
             )
 
+    def test_find_bazel_test_pattern_groups_force_tracked_ignored_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            with open(os.path.join(tmpdir, ".gitignore"), "w") as f:
+                f.write("/ignored_tree/*\n")
+            tracked_dir = os.path.join(tmpdir, "ignored_tree/pkg")
+            os.makedirs(tracked_dir)
+            tracked_gn = os.path.join(tracked_dir, "BUILD.gn")
+            with open(tracked_gn, "w") as f:
+                f.write(
+                    'bazel_test_suite("s") { tests = [ "//ignored_tree/pkg/..." ] }\n'
+                )
+            subprocess.run(
+                ["git", "-C", tmpdir, "add", "-f", "ignored_tree/pkg/BUILD.gn"],
+                check=True,
+            )
+            untracked_dir = os.path.join(tmpdir, "ignored_tree/untracked")
+            os.makedirs(untracked_dir)
+            with open(os.path.join(untracked_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    'bazel_test_suite("u") { tests = [ "//ignored_tree/untracked/..." ] }\n'
+                )
+            groups = pcl.find_bazel_test_pattern_groups(tmpdir)
+            self.assertEqual(
+                sorted(g.gn_label for g in groups),
+                ["//ignored_tree/pkg:s"],
+            )
+
+    def test_rdeps_lib_force_tracked_file_in_ignored_dir(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        find_rdeps_sh = os.path.abspath(
+            os.path.join(checks_dir, "..", "tools", "find_rdeps.sh")
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo: str, *args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", repo, *args],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
+            def write(rel: str, content: str) -> str:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                return path
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(".gitignore", "/ignored_tree/*\n/third_party/*\n")
+            write("src/lib/foo/BUILD.gn", 'source_set("foo") {}\n')
+            committed_gn = write(
+                "ignored_tree/committed/BUILD.gn",
+                'source_set("c") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            git(tmpdir, "add", ".gitignore", "src/lib/foo/BUILD.gn")
+            git(tmpdir, "add", "-f", "ignored_tree/committed/BUILD.gn")
+            git(tmpdir, "commit", "-q", "-m", "init")
+
+            # Staged (uncommitted) force-tracked file in an ignored directory.
+            staged_gn = write(
+                "ignored_tree/staged/BUILD.gn",
+                'source_set("s") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            git(tmpdir, "add", "-f", "ignored_tree/staged/BUILD.gn")
+
+            # Untracked non-ignored file (must be found).
+            untracked_gn = write(
+                "src/untracked_caller/BUILD.gn",
+                'source_set("u") { deps = [ "//src/lib/foo" ] }\n',
+            )
+
+            # Untracked ignored file (must stay excluded).
+            write(
+                "ignored_tree/untracked/BUILD.gn",
+                'source_set("skip") { deps = [ "//src/lib/foo" ] }\n',
+            )
+
+            # Nested sub-repository with its own .gitignore and force-tracked file.
+            sub_repo = os.path.join(tmpdir, "third_party/sub")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write("third_party/sub/.gitignore", "/ignored_sub/*\n")
+            sub_tracked_gn = write(
+                "third_party/sub/ignored_sub/pkg/BUILD.gn",
+                'source_set("p") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            write(
+                "third_party/sub/ignored_sub/skip/BUILD.gn",
+                'source_set("skip") { deps = [ "//src/lib/foo" ] }\n',
+            )
+            git(sub_repo, "add", ".gitignore")
+            git(sub_repo, "add", "-f", "ignored_sub/pkg/BUILD.gn")
+            git(sub_repo, "commit", "-q", "-m", "init sub")
+
+            with mock.patch.object(rl.shutil, "which", return_value=None):
+                hits = rl.grep_checkout_files(
+                    tmpdir, ["-e", "//src/lib/foo"], ("*BUILD.gn",)
+                )
+            self.assertEqual(
+                hits,
+                {committed_gn, staged_gn, untracked_gn, sub_tracked_gn},
+            )
+
+            env = os.environ.copy()
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_GIT_ROOT"] = tmpdir
+            proc = subprocess.run(
+                [find_rdeps_sh, "src/lib/foo"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(proc.stdout)
+            rdeps = set(data["true_rdep_packages"])
+            self.assertTrue(
+                {
+                    "//ignored_tree/committed",
+                    "//ignored_tree/staged",
+                    "//src/untracked_caller",
+                    "//third_party/sub/ignored_sub/pkg",
+                }.issubset(rdeps),
+                rdeps,
+            )
+            self.assertNotIn("//ignored_tree/untracked", rdeps)
+
     def test_build_only_scope_readme_test_name_updates(self) -> None:
         checks_dir = os.path.dirname(os.path.abspath(__file__))
         scope_sh = os.path.join(checks_dir, "build_only_scope.sh")
@@ -3714,9 +3926,7 @@ class BazelTestPatternTest(unittest.TestCase):
             git(sub_repo, "init", "-q")
             git(sub_repo, "config", "user.email", "test-user")
             git(sub_repo, "config", "user.name", "Test")
-            allow_repo_rel = (
-                "build/bazel/shac/allowlists/bazel_target_visibility.json"
-            )
+            allow_repo_rel = "build/bazel/shac/allowlists/bazel_no_public_target_visibility.json"
             allow_ws_rel = f"vendor/acme/{allow_repo_rel}"
             write(
                 sub_repo,
@@ -6549,6 +6759,1757 @@ class BazelTestPatternTest(unittest.TestCase):
                         ],
                     }
                 ],
+            )
+
+    def test_find_skewed_jiri_subprojects_peels_annotated_tags(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git_in(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+
+            def init_subrepo(rel_path: str, with_tag: bool) -> tuple[str, str]:
+                sub = os.path.join(tmpdir, rel_path)
+                os.makedirs(sub, exist_ok=True)
+                git_in(sub, "init", "-q")
+                git_in(sub, "config", "user.email", "test-user")
+                git_in(sub, "config", "user.name", "Test User")
+                with open(
+                    os.path.join(sub, "README"), "w", encoding="utf-8"
+                ) as f:
+                    f.write("v1\n")
+                git_in(sub, "add", ".")
+                git_in(sub, "commit", "-q", "-m", "v1")
+                c1 = git_in(sub, "rev-parse", "HEAD")
+                if with_tag:
+                    git_in(sub, "tag", "-a", "v1.0", "-m", "annotated tag")
+                    tag_sha = git_in(sub, "rev-parse", "v1.0")
+                    self.assertNotEqual(tag_sha, c1)
+                    return tag_sha, c1
+                with open(
+                    os.path.join(sub, "README"), "w", encoding="utf-8"
+                ) as f:
+                    f.write("v2\n")
+                git_in(sub, "add", ".")
+                git_in(sub, "commit", "-q", "-m", "v2")
+                c2 = git_in(sub, "rev-parse", "HEAD")
+                return c1, c2
+
+            tag_sha, _ = init_subrepo("third_party/tagrepo/src", with_tag=True)
+            skew_exp, skew_act = init_subrepo(
+                "third_party/skewrepo/src", with_tag=False
+            )
+
+            os.makedirs(os.path.join(tmpdir, "manifests"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "manifests", "third_party"),
+                "w",
+                encoding="utf-8",
+            ) as mf:
+                mf.write(
+                    textwrap.dedent(
+                        f"""\
+                        <manifest>
+                          <projects>
+                            <project name="tagrepo"
+                                     path="third_party/tagrepo/src"
+                                     revision="{tag_sha}"/>
+                            <project name="skewrepo"
+                                     path="third_party/skewrepo/src"
+                                     revision="{skew_exp}"/>
+                          </projects>
+                        </manifest>
+                        """
+                    )
+                )
+
+            skewed = pcl.find_skewed_jiri_subprojects(tmpdir)
+            self.assertEqual(
+                skewed,
+                [("third_party/skewrepo/src", skew_act, skew_exp)],
+            )
+
+    def test_unrelated_gn_jiri_subproject_skew_call_stack_gn_code_and_nested_repo(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git_in(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+
+            git_in(tmpdir, "init", "-q")
+            git_in(tmpdir, "config", "user.email", "test-user")
+            git_in(tmpdir, "config", "user.name", "Test User")
+            with open(
+                os.path.join(tmpdir, ".gitignore"), "w", encoding="utf-8"
+            ) as f:
+                f.write("/third_party/\n/subrepos/\n")
+
+            os.makedirs(os.path.join(tmpdir, "build", "config"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "build", "config", "BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'label_tag = "v1#anchor"; import("//build/config/skew.gni")\n'
+                )
+            with open(
+                os.path.join(tmpdir, "build", "config", "skew.gni"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    'label_tag = "keep#str"; import("//src/caller/defs.gni")\n'
+                    'dep_path = "//third_party/skewrepo/src/lib.gn"\n'
+                )
+            os.makedirs(os.path.join(tmpdir, "src", "caller"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "src", "caller", "defs.gni"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write("x = 1\n")
+            with open(
+                os.path.join(tmpdir, "src", "caller", "BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write('group("caller") {}\n')
+            os.makedirs(os.path.join(tmpdir, "src", "target"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "src", "target", "BUILD.gn"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write('source_set("target") {}\n')
+            git_in(tmpdir, "add", ".")
+            git_in(tmpdir, "commit", "-q", "-m", "base")
+            root_base = git_in(tmpdir, "rev-parse", "HEAD")
+
+            sub = os.path.join(tmpdir, "third_party", "skewrepo", "src")
+            os.makedirs(sub, exist_ok=True)
+            git_in(sub, "init", "-q")
+            git_in(sub, "config", "user.email", "test-user")
+            git_in(sub, "config", "user.name", "Test User")
+            with open(
+                os.path.join(sub, "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('group("lib") {}\n')
+            git_in(sub, "add", ".")
+            git_in(sub, "commit", "-q", "-m", "c1")
+            exp_rev = git_in(sub, "rev-parse", "HEAD")
+            with open(
+                os.path.join(sub, "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('group("lib2") {}\n')
+            git_in(sub, "add", ".")
+            git_in(sub, "commit", "-q", "-m", "c2")
+
+            os.makedirs(os.path.join(tmpdir, "manifests"), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, "manifests", "all"),
+                "w",
+                encoding="utf-8",
+            ) as mf:
+                mf.write(
+                    f'<manifest><projects><project name="s" path="third_party/skewrepo/src" revision="{exp_rev}"/></projects></manifest>\n'
+                )
+
+            # 1. Untouched GN error referencing skewed subproject is detected.
+            skew_err = (
+                "ERROR at //build/config/BUILD.gn:1:1: Unable to load.\n"
+                "See //build/config/skew.gni:2:1: whence it was imported.\n"
+                'Unable to load "//third_party/skewrepo/src/lib.gn".\n'
+            )
+            note = pcl.unrelated_gn_jiri_subproject_skew(
+                skew_err,
+                workdir=tmpdir,
+                changed_paths={"src/target/BUILD.bazel"},
+                target_dirs=["src/target"],
+                change_base=root_base,
+            )
+            self.assertIsNotNone(note)
+            self.assertIn("third_party/skewrepo/src", note)
+            self.assertIn("//build/config/BUILD.gn", note)
+
+            # 2. `See //` line pointing at a modified BUILD.gn is NOT misclassified.
+            see_modified_err = (
+                "ERROR at //build/config/skew.gni:2:1: Bad arg.\n"
+                "See //src/caller/BUILD.gn:1:1: whence it was called.\n"
+            )
+            self.assertIsNone(
+                pcl.unrelated_gn_jiri_subproject_skew(
+                    see_modified_err,
+                    workdir=tmpdir,
+                    changed_paths={"src/caller/BUILD.gn"},
+                    target_dirs=["src/target"],
+                    change_base=root_base,
+                )
+            )
+
+            # 3. `gn_code` preserves `import(...)` after a string containing `#`
+            #    so a modified imported `.gni` is still recognized as touched.
+            self.assertIsNone(
+                pcl.unrelated_gn_jiri_subproject_skew(
+                    skew_err,
+                    workdir=tmpdir,
+                    changed_paths={"src/caller/defs.gni"},
+                    target_dirs=["src/target"],
+                    change_base=root_base,
+                )
+            )
+
+            # 4. Nested sub-repo uses nested git_root + git_pathspec_lines cleanly.
+            vrepo = os.path.join(tmpdir, "subrepos", "acme")
+            os.makedirs(os.path.join(vrepo, "pkg"), exist_ok=True)
+            git_in(vrepo, "init", "-q")
+            git_in(vrepo, "config", "user.email", "test-user")
+            git_in(vrepo, "config", "user.name", "Test User")
+            with open(
+                os.path.join(vrepo, "pkg", "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('source_set("pkg") {}\n')
+            git_in(vrepo, "add", ".")
+            git_in(vrepo, "commit", "-q", "-m", "vbase")
+            vbase = git_in(vrepo, "rev-parse", "HEAD")
+            with open(
+                os.path.join(vrepo, "pkg", "BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write('source_set("pkg") { testonly = true }\n')
+            v_note = pcl.unrelated_gn_jiri_subproject_skew(
+                skew_err,
+                workdir=tmpdir,
+                changed_paths={"subrepos/acme/pkg/BUILD.bazel"},
+                target_dirs=["subrepos/acme/pkg"],
+                change_base=vbase,
+                git_root=vrepo,
+                repo_prefix="subrepos/acme",
+            )
+            self.assertIsNotNone(v_note)
+            # When the failing file is in the nested sub-repo and modified in git_root,
+            # git_pathspec_lines detects it and returns None.
+            nested_err = (
+                "ERROR at //subrepos/acme/pkg/BUILD.gn:1:1: Bad.\n"
+                'Unable to load "//third_party/skewrepo/src/lib.gn".\n'
+            )
+            self.assertIsNone(
+                pcl.unrelated_gn_jiri_subproject_skew(
+                    nested_err,
+                    workdir=tmpdir,
+                    changed_paths=set(),
+                    target_dirs=["subrepos/acme/other"],
+                    change_base=vbase,
+                    git_root=vrepo,
+                    repo_prefix="subrepos/acme",
+                )
+            )
+
+    def test_expand_gn_local_label_refs_template_and_scope_foreach(self):
+        gn_src = textwrap.dedent(
+            """\
+            alpha_label = "alpha"
+            beta_label = "beta"
+            unused_label = "unused"
+            dead_ref = ":demo_${unused_label}_test"
+
+            template("unused_tmpl") {
+              fuchsia_unittest_component(target_name) {
+                deps = [ ":demo_unused_test" ]
+              }
+            }
+
+            template("demo_test_component") {
+              comp_label = target_name
+              _comp_name = invoker.component_name
+              test_target = ":demo_${comp_label}_test"
+              if (defined(invoker.expects_path)) {
+                fuchsia_test_component_with_expectations("${_comp_name}_component") {
+                  deps = [ test_target ]
+                  expectations = rebase_path(invoker.expects_path)
+                }
+              } else {
+                fuchsia_unittest_component("${_comp_name}_component") {
+                  deps = [ test_target ]
+                  if (defined(invoker.extra_dep)) {
+                    deps += [ invoker.extra_dep ]
+                  }
+                }
+              }
+            }
+
+            demo_tests = [
+              {
+                label = alpha_label
+                expects = true
+              },
+              {
+                label = beta_label
+                extra_dep = ":extra_includes"
+              },
+            ]
+
+            comp_names = []
+            foreach(item, demo_tests) {
+              _name = "demo_${item.label}_test"
+              demo_test_component(item.label) {
+                component_name = _name
+                if (defined(item.expects) && item.expects) {
+                  expects_path = "expects/${item.label}.json5"
+                }
+                if (defined(item.extra_dep)) {
+                  extra_dep = item.extra_dep
+                }
+              }
+              comp_names += [ _name ]
+            }
+
+            fuchsia_test_package("demo-tests") {
+              visibility = [ ":demo_vis_only_test" ]
+              assert_no_deps = [ ":demo_forbidden_test" ]
+              test_components = []
+              foreach(c, comp_names) {
+                test_components += [ ":${c}_component" ]
+              }
+              deps = [ "//src/demo/pkg:explicit_pkg_dep($host_toolchain)" ]
+              deps -= [ ":demo_subtracted_test" ]
+            }
+            """
+        )
+        refs = pcl.expand_gn_local_label_refs(gn_src, pkg_dir="src/demo/pkg")
+        self.assertIn("demo_alpha_test", refs)
+        self.assertIn("demo_beta_test", refs)
+        self.assertIn("extra_includes", refs)
+        self.assertIn("demo_alpha_test_component", refs)
+        self.assertIn("demo_beta_test_component", refs)
+        self.assertIn("explicit_pkg_dep", refs)
+        self.assertNotIn("demo_unused_test", refs)
+        self.assertNotIn("demo_vis_only_test", refs)
+        self.assertNotIn("demo_forbidden_test", refs)
+        self.assertNotIn("demo_subtracted_test", refs)
+        self.assertNotIn("demo-tests", refs)
+
+    def test_expand_gn_local_label_refs_same_pkg_gni_and_forward_vars(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg = os.path.join(tmpdir, "src/demo/pkg")
+            os.makedirs(pkg)
+            with open(
+                os.path.join(pkg, "helpers.gni"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    textwrap.dedent(
+                        """\
+                        shared_items = [ "one", "two" ]
+                        template("wrap_unit") {
+                          fuchsia_unittest_component("${target_name}_comp") {
+                            forward_variables_from(invoker, [ "deps" ])
+                          }
+                        }
+                        """
+                    )
+                )
+            gn_src = textwrap.dedent(
+                """\
+                import("helpers.gni")
+                foreach(it, shared_items) {
+                  wrap_unit(it) {
+                    deps = [ ":mod_${it}_test" ]
+                  }
+                }
+                """
+            )
+            refs = pcl.expand_gn_local_label_refs(
+                gn_src, pkg_dir="src/demo/pkg", workdir=tmpdir
+            )
+            self.assertEqual(refs, {"mod_one_test", "mod_two_test"})
+
+    def test_cq_reachability_interpolated_pre_sentinel_template_ref(self):
+        script = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "cq_reachability.sh"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def write(rel, content):
+                full = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test.local"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+            write("build/bazel/rules/testing/fx_test.bzl", "")
+            write("build/bazel/bazel_test_suite.gni", "# exclude_tests\n")
+            write(
+                "src/demo/BUILD.gn",
+                """\
+                group("tests") {
+                  testonly = true
+                  deps = [ "pkg:tests" ]
+                }
+                """,
+            )
+            write(
+                "src/demo/pkg/BUILD.gn",
+                """\
+                group("tests") {
+                  testonly = true
+                }
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-qm", "init"], check=True
+            )
+
+            write(
+                "src/demo/pkg/BUILD.bazel",
+                """\
+                load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+                fx_cc_test_binary(
+                    name = "demo_wired_test",
+                    srcs = ["wired_test.cc"],
+                )
+
+                fx_cc_test_binary(
+                    name = "demo_orphan_test",
+                    srcs = ["orphan_test.cc"],
+                )
+                """,
+            )
+            write(
+                "src/demo/pkg/BUILD.gn",
+                """\
+                wired_label = "wired"
+
+                template("demo_comp") {
+                  test_target = ":demo_${target_name}_test"
+                  fuchsia_unittest_component("${target_name}_component") {
+                    deps = [ test_target ]
+                  }
+                }
+
+                items = [
+                  {
+                    label = wired_label
+                  },
+                ]
+
+                foreach(it, items) {
+                  demo_comp(it.label) {
+                  }
+                }
+
+                group("tests") {
+                  testonly = true
+                  deps = [ ":wired_component" ]
+                }
+
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                cc_test_executable("demo_wired_test") {
+                  sources = [ "wired_test.cc" ]
+                }
+                cc_test_executable("demo_orphan_test") {
+                  sources = [ "orphan_test.cc" ]
+                }
+                """,
+            )
+            env = dict(os.environ)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+            env.pop("PLANTER_CHANGE_BASE", None)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/demo/pkg"
+            env["PLANTER_TARGET_DIRS"] = "src/demo/pkg"
+            env["PLANTER_SKIP_BUILD"] = "1"
+            res = subprocess.run(
+                ["bash", script],
+                cwd=tmpdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            found = [
+                f
+                for f in json.loads(res.stdout)
+                if f["category"] == "orphaned_test_target"
+            ]
+            self.assertEqual(
+                [f["message"].split("'")[1] for f in found],
+                [":demo_orphan_test"],
+            )
+
+    def test_gni_template_injected_target_allows_subpackages_visibility(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "test-user"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+            with open(os.path.join(tmpdir, ".gitignore"), "w") as f:
+                f.write("/vendor/\n")
+            pkg_dir = os.path.join(tmpdir, "src/example/service")
+            consumer_dir = os.path.join(tmpdir, "src/consumer")
+            os.makedirs(pkg_dir)
+            os.makedirs(consumer_dir)
+            with open(os.path.join(pkg_dir, "package.gni"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        template("_private_only") {
+                          group(target_name) {
+                            deps = [ "//src/example/service:private_tmpl_dep" ]
+                          }
+                        }
+
+                        template("service_package") {
+                          fuchsia_package(target_name) {
+                            deps = [
+                              "//src/example/service:pkg_config",
+                              "//src/example/service:narrow_orig",
+                            ]
+                            deps -= [ "//src/example/service:removed_dep" ]
+                          }
+                        }
+                        """
+                    )
+                )
+            with open(os.path.join(pkg_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        fuchsia_component("pkg_config") {
+                          manifest = "meta/pkg_config.cml"
+                        }
+                        source_set("unreferenced_lib") {}
+                        source_set("private_tmpl_dep") {}
+                        source_set("removed_dep") {}
+                        source_set("vendor_tmpl_dep") {}
+                        source_set("narrow_orig") {
+                          visibility = [ "//src/consumer:*" ]
+                        }
+                        """
+                    )
+                )
+            with open(os.path.join(consumer_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        import("//src/example/service/package.gni")
+                        service_package("app") {}
+                        """
+                    )
+                )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "base"], check=True
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    tmpdir,
+                    "update-ref",
+                    "refs/remotes/origin/main",
+                    "HEAD",
+                ],
+                check=True,
+            )
+
+            vg = os.path.join(tmpdir, rl.VG_ROOT)
+            os.makedirs(os.path.join(vg, "tmpl"))
+            subprocess.run(["git", "init", "-q", vg], check=True)
+            with open(os.path.join(vg, "tmpl/pkg.gni"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        template("vendor_pkg") {
+                          group(target_name) {
+                            deps = [ "//src/example/service:vendor_tmpl_dep" ]
+                          }
+                        }
+                        """
+                    )
+                )
+
+            with open(os.path.join(pkg_dir, "BUILD.gn"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                        fuchsia_component("pkg_config") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("unreferenced_lib") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("private_tmpl_dep") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("removed_dep") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("vendor_tmpl_dep") {
+                          visibility = [ "//*" ]
+                        }
+                        source_set("narrow_orig") {
+                          visibility = [ "//*" ]
+                        }
+                        """
+                    )
+                )
+            with open(os.path.join(pkg_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+                        load("//build/bazel/rules/components:fx_component.bzl", "fx_component")
+
+                        fx_component(
+                            name = "pkg_config",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "unreferenced_lib",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "private_tmpl_dep",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "removed_dep",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "vendor_tmpl_dep",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        fx_cc_library(
+                            name = "narrow_orig",
+                            visibility = ["//:__subpackages__"],
+                        )
+                        """
+                    )
+                )
+
+            env = dict(os.environ)
+            env["PLANTER_WORKDIR"] = tmpdir
+            env["PLANTER_TARGET_DIR"] = "src/example/service"
+            env["PLANTER_SKIP_FETCH"] = "1"
+            env["PLANTER_SKIP_DIFF_COVERAGE"] = "1"
+            env.pop("PLANTER_CHANGED_FILES", None)
+            env.pop("PLANTER_RESOLVED_CHANGE_BASE", None)
+
+            va_out = subprocess.check_output([vis_audit_sh], env=env, text=True)
+            findings = json.loads(va_out)
+            disguised_targets = sorted(
+                re.search(r"Target '([^']+)'", f["message"]).group(1)
+                for f in findings
+                if f.get("category") == "disguised_public_visibility"
+            )
+            self.assertEqual(
+                disguised_targets,
+                [
+                    "narrow_orig",
+                    "private_tmpl_dep",
+                    "removed_dep",
+                    "unreferenced_lib",
+                    "vendor_tmpl_dep",
+                ],
+                findings,
+            )
+
+            # Keeping narrow visibility on pkg_config must remain valid (not forced wide).
+            with open(os.path.join(pkg_dir, "BUILD.bazel"), "w") as f:
+                f.write(
+                    textwrap.dedent(
+                        """
+                        load("//build/bazel/rules/components:fx_component.bzl", "fx_component")
+
+                        fx_component(
+                            name = "pkg_config",
+                            visibility = ["//src/consumer:__pkg__"],
+                        )
+                        """
+                    )
+                )
+            va_out_narrow = subprocess.check_output(
+                [vis_audit_sh], env=env, text=True
+            )
+            narrow_errors = [
+                f
+                for f in json.loads(va_out_narrow)
+                if f.get("severity", "").lower() != "info"
+            ]
+            self.assertEqual(narrow_errors, [], narrow_errors)
+
+    def test_gn_format_stale_prebuilt_downgrades_to_info_when_pinned_passes(
+        self,
+    ):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        gn_format_sh = os.path.join(checks_dir, "gn_format.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            iso_tmp = os.path.join(tmpdir, "iso_tmp")
+            os.makedirs(iso_tmp, exist_ok=True)
+            repo = os.path.join(tmpdir, "repo")
+            os.makedirs(repo, exist_ok=True)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(rel, content, executable=False):
+                full = os.path.join(repo, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                if executable:
+                    os.chmod(full, 0o755)
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+            write(".gitignore", "/prebuilt/\n/.jiri_root/\n")
+            write(
+                "manifests/jiri.lock",
+                json.dumps(
+                    [
+                        {
+                            "package": "gn/gn/linux-amd64",
+                            "version": "git_revision:2222222222223333333333334444444444445555",
+                        }
+                    ]
+                )
+                + "\n",
+            )
+            write("src/pkg/BUILD.gn", 'group("pkg") {\n  deps = []\n}\n')
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+            base_rev = git("rev-parse", "HEAD")
+
+            # Local GN prebuilt is stale relative to manifests/jiri.lock.
+            write(
+                os.path.join(
+                    "prebuilt", "third_party", "gn", "linux-x64", "gn"
+                ),
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "if '--version' in sys.argv:\n"
+                    "    print('2673 (111111111111)')\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n"
+                ),
+                executable=True,
+            )
+            write("src/pkg/BUILD.gn", 'group("pkg") {\n  deps = [ ":a" ]\n}\n')
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env = dict(
+                base_env,
+                TMPDIR=iso_tmp,
+                PLANTER_WORKDIR=repo,
+                PLANTER_TARGET_DIR="src/pkg",
+                PLANTER_TARGET_DIRS="src/pkg",
+                PLANTER_CHANGE_BASE=base_rev,
+            )
+
+            # (1) CIPD export succeeds with pinned GN passing `format --dry-run`
+            # -> `stale_gn_prebuilt` is non-blocking INFO and no error is emitted.
+            write(
+                ".jiri_root/bin/cipd",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    "root = sys.argv[sys.argv.index('-root') + 1]\n"
+                    "gn_path = os.path.join(root, 'gn')\n"
+                    "with open(gn_path, 'w') as f:\n"
+                    "    f.write('#!/usr/bin/env python3\\n')\n"
+                    "    f.write('import sys\\n')\n"
+                    "    f.write(\"if '--version' in sys.argv: print('2674 (222222222222)'); sys.exit(0)\\n\")\n"
+                    "    f.write('sys.exit(0)\\n')\n"
+                    "os.chmod(gn_path, 0o755)\n"
+                ),
+                executable=True,
+            )
+            out_clean = json.loads(
+                subprocess.check_output(
+                    ["bash", gn_format_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(len(out_clean), 1, out_clean)
+            self.assertEqual(out_clean[0]["category"], "stale_gn_prebuilt")
+            self.assertEqual(out_clean[0]["severity"], "info")
+
+            # (2) Pinned GN reports formatting drift (exit 2)
+            # -> both `stale_gn_prebuilt` and `gn_format` are blocking ERRORs.
+            iso_tmp_drift = os.path.join(tmpdir, "iso_tmp_drift")
+            os.makedirs(iso_tmp_drift, exist_ok=True)
+            write(
+                ".jiri_root/bin/cipd",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    "root = sys.argv[sys.argv.index('-root') + 1]\n"
+                    "gn_path = os.path.join(root, 'gn')\n"
+                    "with open(gn_path, 'w') as f:\n"
+                    "    f.write('#!/usr/bin/env python3\\n')\n"
+                    "    f.write('import sys\\n')\n"
+                    "    f.write(\"if '--version' in sys.argv: print('2674 (222222222222)'); sys.exit(0)\\n\")\n"
+                    "    f.write(\"if 'format' in sys.argv: sys.exit(2)\\n\")\n"
+                    "    f.write('sys.exit(0)\\n')\n"
+                    "os.chmod(gn_path, 0o755)\n"
+                ),
+                executable=True,
+            )
+            out_drift = json.loads(
+                subprocess.check_output(
+                    ["bash", gn_format_sh],
+                    env=dict(env, TMPDIR=iso_tmp_drift),
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "stale_gn_prebuilt"
+                    and f["severity"] == "error"
+                    for f in out_drift
+                ),
+                out_drift,
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "gn_format" and f["severity"] == "error"
+                    for f in out_drift
+                ),
+                out_drift,
+            )
+
+            # (3) CIPD export fails even though stale local GN exits 0
+            # -> `stale_gn_prebuilt` stays a blocking ERROR because pinned GN
+            # could not be verified.
+            iso_tmp_fail = os.path.join(tmpdir, "iso_tmp_fail")
+            os.makedirs(iso_tmp_fail, exist_ok=True)
+            write(
+                ".jiri_root/bin/cipd",
+                "#!/usr/bin/env bash\nexit 1\n",
+                executable=True,
+            )
+            out_unverified = json.loads(
+                subprocess.check_output(
+                    ["bash", gn_format_sh],
+                    env=dict(env, TMPDIR=iso_tmp_fail),
+                    text=True,
+                )
+            )
+            self.assertEqual(len(out_unverified), 1, out_unverified)
+            self.assertEqual(out_unverified[0]["category"], "stale_gn_prebuilt")
+            self.assertEqual(out_unverified[0]["severity"], "error")
+
+    def test_orig_gn_visibility_local_vars_and_templates(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", tmpdir, *args], text=True
+                ).strip()
+
+            def write(rel: str, content: str) -> None:
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git("init", "-q")
+            git("config", "user.email", "test-user")
+            git("config", "user.name", "Test")
+
+            write(
+                "zircon/system/ulib/demo/rust/ffi/BUILD.gn",
+                '_base_vis = [ ":*", "//zircon/system/ulib/demo:*" ]\n'
+                '_visibility = _base_vis + [ "//zircon/system/ulib/demo/alt:*" ]\n'
+                '_wildcard_vis = [ "*" ]\n'
+                'template("local_restricted") {\n'
+                "  source_set(target_name) {\n"
+                "    visibility = _visibility\n"
+                "  }\n"
+                "}\n"
+                'template("local_passthrough") {\n'
+                "  source_set(target_name) {\n"
+                "    if (defined(invoker.visibility)) {\n"
+                "      visibility = invoker.visibility\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                'source_set("ffi") {\n'
+                '  public = [ "ffi.h" ]\n'
+                "  visibility = _visibility\n"
+                "}\n"
+                'source_set("extended") {\n'
+                "  visibility = _base_vis\n"
+                "  if (is_fuchsia) {\n"
+                '    visibility += [ "//zircon/system/ulib/demo/extra:*" ]\n'
+                "  }\n"
+                "}\n"
+                'source_set("imported_restricted") {\n'
+                "  visibility = some_imported_visibility\n"
+                "}\n"
+                'source_set("wildcard_via_var") {\n'
+                "  visibility = _wildcard_vis\n"
+                "}\n"
+                'local_restricted("via_tmpl_restricted") {\n'
+                '  sources = [ "a.cc" ]\n'
+                "}\n"
+                'local_passthrough("via_tmpl_open") {\n'
+                '  sources = [ "b.cc" ]\n'
+                "}\n"
+                'source_set("default_open") {\n'
+                '  sources = [ "c.cc" ]\n'
+                "}\n",
+            )
+            write(
+                "zircon/system/ulib/demo/file_vis/BUILD.gn",
+                'visibility = [ ":*" ]\n'
+                'source_set("inherits_file_vis") {\n'
+                '  sources = [ "a.cc" ]\n'
+                "}\n"
+                'source_set("overrides_open") {\n'
+                '  visibility = [ "*" ]\n'
+                '  sources = [ "b.cc" ]\n'
+                "}\n",
+            )
+            write(
+                "zircon/system/ulib/demo/BUILD.bazel",
+                'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                "fx_cc_library(\n"
+                '    name = "demo",\n'
+                '    deps = ["//zircon/system/ulib/demo/rust/ffi:ffi"],\n'
+                ")\n",
+            )
+            write(
+                "zircon/system/ulib/demo/alt/BUILD.gn",
+                'source_set("alt") {\n'
+                '  deps = [ "//zircon/system/ulib/demo/rust/ffi:ffi" ]\n'
+                "}\n",
+            )
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+
+            pkg = "zircon/system/ulib/demo/rust/ffi"
+            gn_scopes = rl.get_orig_gn_visibility_scopes(
+                tmpdir, pkg, change_base="HEAD"
+            )
+            self.assertEqual(
+                gn_scopes.get("ffi"),
+                [
+                    (pkg, "pkg"),
+                    ("zircon/system/ulib/demo", "pkg"),
+                    ("zircon/system/ulib/demo/alt", "pkg"),
+                ],
+            )
+            self.assertEqual(
+                gn_scopes.get("extended"),
+                [
+                    (pkg, "pkg"),
+                    ("zircon/system/ulib/demo", "pkg"),
+                    ("zircon/system/ulib/demo/extra", "pkg"),
+                ],
+            )
+            self.assertEqual(
+                gn_scopes.get("via_tmpl_restricted"), gn_scopes.get("ffi")
+            )
+            self.assertNotIn("imported_restricted", gn_scopes)
+            self.assertNotIn("wildcard_via_var", gn_scopes)
+            self.assertNotIn("via_tmpl_open", gn_scopes)
+            self.assertNotIn("default_open", gn_scopes)
+
+            unrestricted = rl.get_orig_gn_unrestricted_targets(
+                tmpdir, pkg, change_base="HEAD"
+            )
+            self.assertNotIn("ffi", unrestricted)
+            self.assertNotIn("extended", unrestricted)
+            self.assertNotIn("imported_restricted", unrestricted)
+            self.assertNotIn("via_tmpl_restricted", unrestricted)
+            self.assertIn("wildcard_via_var", unrestricted)
+            self.assertIn("via_tmpl_open", unrestricted)
+            self.assertIn("default_open", unrestricted)
+
+            file_vis_pkg = "zircon/system/ulib/demo/file_vis"
+            self.assertEqual(
+                rl.get_orig_gn_visibility_scopes(
+                    tmpdir, file_vis_pkg, change_base="HEAD"
+                ).get("inherits_file_vis"),
+                [(file_vis_pkg, "pkg")],
+            )
+            file_vis_unrestricted = rl.get_orig_gn_unrestricted_targets(
+                tmpdir, file_vis_pkg, change_base="HEAD"
+            )
+            self.assertNotIn("inherits_file_vis", file_vis_unrestricted)
+            self.assertIn("overrides_open", file_vis_unrestricted)
+
+            # End-to-end visibility_audit: narrow visibility on `ffi` (which used
+            # `visibility = _visibility` in GN) must NOT trigger
+            # `visibility_tightened_from_gn`.
+            write(
+                f"{pkg}/BUILD.bazel",
+                'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                "fx_cc_library(\n"
+                '    name = "ffi",\n'
+                '    hdrs = ["ffi.h"],\n'
+                "    visibility = [\n"
+                '        "//zircon/system/ulib/demo:__pkg__",\n'
+                '        "//zircon/system/ulib/demo/alt:__pkg__",\n'
+                "    ],\n"
+                ")\n",
+            )
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=pkg,
+                PLANTER_CHANGE_BASE="HEAD",
+                PLANTER_SKIP_DIFF_COVERAGE="1",
+            )
+            out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(
+                [f for f in out if f.get("severity") == "error"], [], out
+            )
+
+    def test_expand_gn_local_label_refs_respects_target_dep_subtraction(self):
+        gn_text = (
+            'group("tests") {\n'
+            '  deps = [ ":kept_test", ":dropped_test" ]\n'
+            '  deps -= [ ":dropped_test" ]\n'
+            "}\n"
+        )
+        refs = pcl.expand_gn_local_label_refs(gn_text, pkg_dir="src/demo")
+        self.assertIn("kept_test", refs)
+        self.assertNotIn("dropped_test", refs)
+
+        scalar_gn = (
+            'fuchsia_test_component("c") {\n'
+            '  binary = ":default_bin"\n'
+            "  if (is_debug) {\n"
+            '    binary = ":debug_bin"\n'
+            "  }\n"
+            "}\n"
+        )
+        scalar_refs = pcl.expand_gn_local_label_refs(
+            scalar_gn, pkg_dir="src/demo"
+        )
+        self.assertEqual(scalar_refs, {"default_bin", "debug_bin"})
+
+    def test_run_checks_disputable_branch_rejects_genuine_review_diff_error(
+        self,
+    ):
+        run_checks_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "..",
+            "tools",
+            "run_checks.sh",
+        )
+        with open(run_checks_path, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("missing_agg_findings\n            or all(", src)
+        self.assertIn(
+            "_is_missing_agg_disputable_finding(f, blocking_findings)\n"
+            "            or _is_disputable_review_diff_finding(f, workdir)",
+            src,
+        )
+
+    def test_bazel_test_kind_and_test_kinds_selection(self):
+        def parse_expr(src):
+            return ast.parse(src, mode="eval").body
+
+        self.assertEqual(pcl.bazel_test_kind("fx_bootfs_test"), "bootfs")
+        self.assertEqual(pcl.bazel_test_kind("fx_test"), "device")
+        self.assertEqual(pcl.bazel_test_kind("fx_unittest_package"), "device")
+        self.assertEqual(pcl.bazel_test_kind("fuzzer_package"), "device")
+        self.assertEqual(pcl.bazel_test_kind("python_mobly_test"), "e2e")
+        self.assertEqual(pcl.bazel_test_kind("emulator_go_test"), "e2e")
+        self.assertEqual(pcl.bazel_test_kind("ffx_e2e_test"), "e2e")
+        self.assertEqual(pcl.bazel_test_kind("host_test"), "host")
+        self.assertEqual(pcl.bazel_test_kind("host_rustc_test"), "host")
+        self.assertEqual(
+            pcl.bazel_test_kind(
+                "host_test", tags_node=parse_expr('["fuchsia:e2e"]')
+            ),
+            "e2e",
+        )
+        self.assertEqual(
+            pcl.bazel_test_kind(
+                "host_go_test", tags_node=parse_expr('["manual"] + [E2E_TAG]')
+            ),
+            "e2e",
+        )
+        self.assertEqual(
+            pcl.bazel_test_kind(
+                "host_test",
+                tags_node=parse_expr(
+                    'select({"//conditions:default": [E2E_TAG]})'
+                ),
+            ),
+            "e2e",
+        )
+        self.assertTrue(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr('["//build/testing/environments:aemu_env"]')
+            )
+        )
+        self.assertTrue(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr(
+                    'select({"//conditions:default": [emu_env]}) + [linux_env]'
+                )
+            )
+        )
+        self.assertFalse(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr('["//build/testing/environments:linux_env"]')
+            )
+        )
+        self.assertFalse(
+            pcl.bazel_ast_has_device_environments(
+                parse_expr('[":custom_service_account_env"]')
+            )
+        )
+        self.assertTrue(
+            pcl.bazel_ast_has_tag(
+                parse_expr('["manual"] + [E2E_TAG]'), "manual"
+            )
+        )
+
+        gn = textwrap.dedent(
+            """\
+            bazel_test_suite("default_suite") {
+              tests = [ "//src/..." ]
+            }
+
+            bazel_test_suite("e2e_suite") {
+              tests = [ "//src/e2e/..." ]
+              test_kinds = [ "e2e" ]
+            }
+
+            bazel_test_suite("no_bootfs_suite") {
+              tests = [ "//src/bringup/..." ]
+              test_kinds = [ "device", "host" ]
+            }
+
+            bazel_test_suite("bootfs_suite") {
+              tests = [ "//src/bringup/bin/foo:my_bootfs_test" ]
+              test_kinds = [ "bootfs" ]
+            }
+
+            bazel_test_suite("minus_suite") {
+              tests = [ "//src/minus/..." ]
+              test_kinds = [ "bootfs", "device", "host" ]
+              test_kinds -= [ "bootfs" ]
+              if (is_asan) {
+                test_kinds -= [ "device" ]
+              }
+            }
+
+            bazel_test_suite("cond_only_suite") {
+              tests = [ "//src/cond/..." ]
+              if (enable_e2e) {
+                test_kinds += [ "e2e" ]
+              }
+            }
+
+            bazel_test_suite("quoted_braces_suite") {
+              tests = [ "//src/quoted/..." ]
+              metadata = [ "{ test_kinds = [ \"e2e\" ] }" ]
+              test_kinds = [ "device" ]
+            }
+            """
+        )
+        groups = pcl.parse_bazel_test_pattern_groups(gn, "src/BUILD.gn")
+        by_name = {g.name: g for g in groups}
+        self.assertEqual(
+            by_name["default_suite"].test_kinds, ("bootfs", "device", "host")
+        )
+        self.assertEqual(by_name["e2e_suite"].test_kinds, ("e2e",))
+        self.assertEqual(
+            by_name["no_bootfs_suite"].test_kinds, ("device", "host")
+        )
+        self.assertEqual(by_name["bootfs_suite"].test_kinds, ("bootfs",))
+        self.assertEqual(by_name["minus_suite"].test_kinds, ("device", "host"))
+        self.assertEqual(
+            by_name["cond_only_suite"].test_kinds,
+            ("bootfs", "device", "host", "e2e"),
+        )
+        self.assertEqual(by_name["quoted_braces_suite"].test_kinds, ("device",))
+
+        # Default suite skips E2E tests even with no exclude_tests.
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["default_suite"]],
+                "//src/foo:mobly_test",
+                test_kind="e2e",
+            ),
+            ([], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["default_suite"], by_name["e2e_suite"]],
+                "//src/e2e/foo:mobly_test",
+                test_kind="e2e",
+            ),
+            ([by_name["e2e_suite"]], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["e2e_suite"]],
+                "//src/e2e/foo:unit_test",
+                test_kind="host",
+            ),
+            ([], []),
+        )
+        # Area suite with test_kinds = ["device", "host"] skips bootfs tests.
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["no_bootfs_suite"]],
+                "//src/bringup/bin/foo:my_bootfs_test",
+                test_kind="bootfs",
+            ),
+            ([], []),
+        )
+        self.assertEqual(
+            pcl.bazel_test_selection(
+                [by_name["no_bootfs_suite"], by_name["bootfs_suite"]],
+                "//src/bringup/bin/foo:my_bootfs_test",
+                test_kind="bootfs",
+            ),
+            ([by_name["bootfs_suite"]], []),
+        )
+
+        # nearest_bazel_test_suite_for_package respects test_kind.
+        scoped_groups = (
+            pcl.parse_bazel_test_pattern_groups(
+                'bazel_test_suite("area") { tests = [ "//src/testing/..." ] }',
+                "src/testing/BUILD.gn",
+            )
+            + pcl.parse_bazel_test_pattern_groups(
+                'bazel_test_suite("e2e") {\n'
+                '  tests = [ "//src/testing/e2e/sub/..." ]\n'
+                '  test_kinds = [ "e2e" ]\n'
+                "}\n",
+                "src/testing/e2e/BUILD.gn",
+            )
+            + pcl.parse_bazel_test_pattern_groups(
+                'bazel_test_suite("bazel_tests") {\n'
+                '  tests = [ "//src/bringup/..." ]\n'
+                '  test_kinds = [ "device", "host" ]\n'
+                "}\n"
+                'bazel_test_suite("bazel_bootfs_tests") {\n'
+                '  tests = [ "//src/bringup/bin/a:t" ]\n'
+                '  test_kinds = [ "bootfs" ]\n'
+                "}\n",
+                "src/bringup/BUILD.gn",
+            )
+        )
+        self.assertEqual(
+            pcl.nearest_bazel_test_suite_for_package(
+                scoped_groups, "src/testing/e2e/sub/pkg", test_kind="e2e"
+            ).name,
+            "e2e",
+        )
+        self.assertIsNone(
+            pcl.nearest_bazel_test_suite_for_package(
+                scoped_groups, "src/testing/other/pkg", test_kind="e2e"
+            )
+        )
+        self.assertEqual(
+            pcl.nearest_bazel_test_suite_for_package(
+                scoped_groups, "src/bringup/bin/b", test_kind="bootfs"
+            ).name,
+            "bazel_bootfs_tests",
+        )
+        # Non-covering product/specific E2E ancestor suites must not match
+        # unrelated sibling E2E packages.
+        non_covering_e2e = pcl.parse_bazel_test_pattern_groups(
+            'bazel_test_suite("bazel_tests") { tests = [ "//src/tests/..." ] }\n'
+            'bazel_test_suite("bazel_e2e_tests") {\n'
+            '  tests = [ "//src/tests/disable_shell/..." ]\n'
+            '  test_kinds = [ "e2e" ]\n'
+            "}\n",
+            "src/tests/BUILD.gn",
+        ) + pcl.parse_bazel_test_pattern_groups(
+            'bazel_test_suite("ffx_log_e2e_tests") {\n'
+            '  tests = [ "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test" ]\n'
+            '  test_kinds = [ "e2e" ]\n'
+            "}\n",
+            "src/developer/BUILD.gn",
+        )
+        self.assertIsNone(
+            pcl.nearest_bazel_test_suite_for_package(
+                non_covering_e2e,
+                "src/tests/end_to_end/snapshot",
+                test_kind="e2e",
+            )
+        )
+        self.assertIsNone(
+            pcl.nearest_bazel_test_suite_for_package(
+                non_covering_e2e,
+                "src/developer/ffx/tests/e2e",
+                test_kind="e2e",
+            )
+        )
+
+    def test_cq_reachability_test_kinds_e2e_and_bootfs(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        cq_sh = os.path.join(checks_dir, "cq_reachability.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def write(rel, content):
+                path = os.path.join(tmpdir, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(textwrap.dedent(content))
+
+            def run_cq(target_dir):
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("PLANTER_")
+                } | {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": target_dir,
+                    "PLANTER_TARGET_DIRS": target_dir,
+                    "PLANTER_CHANGE_BASE": base_sha,
+                    "PLANTER_SKIP_BUILD": "1",
+                }
+                proc = subprocess.run(
+                    ["bash", cq_sh],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return json.loads(proc.stdout)
+
+            subprocess.run(["git", "init", "-q", tmpdir], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.email", "t@example.com"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", tmpdir, "config", "user.name", "Test"],
+                check=True,
+            )
+            write(
+                "build/bazel/rules/testing/fx_test.bzl",
+                "def fx_test(**kwargs): pass\n",
+            )
+            write(
+                "src/testing/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/testing/..." ]
+                }
+                """,
+            )
+            write(
+                "src/testing/end_to_end/foo/BUILD.gn",
+                """
+                python_mobly_test("foo_e2e_test") {
+                  main_source = "foo.py"
+                }
+                """,
+            )
+            write(
+                "src/bringup/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/bringup/..." ]
+                  test_kinds = [ "device", "host" ]
+                }
+                """,
+            )
+            write(
+                "src/bringup/bin/bar/BUILD.gn",
+                """
+                bootfs_test("bar_bootfs_test") {}
+                """,
+            )
+            subprocess.run(["git", "-C", tmpdir, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", tmpdir, "commit", "-q", "-m", "base"], check=True
+            )
+            base_sha = subprocess.check_output(
+                ["git", "-C", tmpdir, "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # 1. E2E test under default-test_kinds area suite (no exclude_tests)
+            # must be flagged as unexported and recommend test_kinds = ["e2e"]
+            # instead of adding it to exclude_tests.
+            os.remove(
+                os.path.join(tmpdir, "src/testing/end_to_end/foo/BUILD.gn")
+            )
+            write(
+                "src/testing/end_to_end/foo/BUILD.bazel",
+                """
+                load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+                python_mobly_test(
+                    name = "foo_e2e_test",
+                    environments = ["//build/testing/environments:aemu_env"],
+                    main = "foo.py",
+                )
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "orphaned_test_target"
+                ],
+                [],
+                findings,
+            )
+            unexp = [
+                f for f in findings if f["category"] == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp), 1, findings)
+            self.assertIn('test_kinds = [ "e2e" ]', unexp[0]["remediation"])
+            self.assertIn("do not add", unexp[0]["remediation"].lower())
+
+            # 2. A wired per-package E2E suite when no ancestor E2E suite exists
+            # exports the test cleanly and does not emit per_package_bazel_test_suite.
+            write(
+                "src/testing/end_to_end/foo/BUILD.gn",
+                """
+                import("//build/bazel/bazel_test_suite.gni")
+
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/testing/end_to_end/foo/..." ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "unexported_bazel_test"
+                ],
+                [],
+                findings,
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "per_package_bazel_test_suite"
+                ],
+                [],
+                findings,
+            )
+
+            # 3a. A non-covering sibling E2E ancestor suite does not reject a
+            # wired per-package E2E suite.
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_e2e_tests" ]
+                }
+                bazel_test_suite("bazel_e2e_tests") {
+                  tests = [ "//src/testing/end_to_end/other/..." ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "per_package_bazel_test_suite"
+                ],
+                [],
+                findings,
+            )
+
+            # 3b. Once a covering ancestor E2E suite exists, a redundant
+            # per-package E2E suite triggers per_package_bazel_test_suite.
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_e2e_tests" ]
+                }
+                bazel_test_suite("bazel_e2e_tests") {
+                  tests = [ "//src/testing/end_to_end/..." ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            per_pkg = [
+                f
+                for f in findings
+                if f["category"] == "per_package_bazel_test_suite"
+            ]
+            self.assertEqual(len(per_pkg), 1, findings)
+            self.assertIn("bazel_e2e_tests", per_pkg[0]["remediation"])
+            self.assertIn('test_kinds = [ "e2e" ]', per_pkg[0]["remediation"])
+
+            # Removing the per-package suite and wiring into the ancestor E2E suite
+            # passes with zero unexported_bazel_test or per_package_bazel_test_suite.
+            os.remove(
+                os.path.join(tmpdir, "src/testing/end_to_end/foo/BUILD.gn")
+            )
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = [ ":bazel_e2e_tests" ]
+                }
+                bazel_test_suite("bazel_e2e_tests") {
+                  tests = [
+                    "//src/testing/end_to_end/foo/...",
+                    "//src/testing/end_to_end/other/...",
+                  ]
+                  test_kinds = [ "e2e" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"]
+                    in ("unexported_bazel_test", "per_package_bazel_test_suite")
+                ],
+                [],
+                findings,
+            )
+
+            # 4. BootFS test under test_kinds = ["device", "host"] area suite
+            # (no exclude_tests) is unexported until added to a bootfs suite.
+            os.remove(os.path.join(tmpdir, "src/bringup/bin/bar/BUILD.gn"))
+            write(
+                "src/bringup/bin/bar/BUILD.bazel",
+                """
+                load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+                fx_bootfs_test(
+                    name = "bar_bootfs_test",
+                    binary = ":bar_bin",
+                )
+                """,
+            )
+            findings = run_cq("src/bringup/bin/bar")
+            unexp = [
+                f for f in findings if f["category"] == "unexported_bazel_test"
+            ]
+            self.assertEqual(len(unexp), 1, findings)
+            self.assertIn('test_kinds = [ "bootfs" ]', unexp[0]["remediation"])
+
+            write(
+                "src/bringup/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ ":bazel_tests" ]
+                }
+                bazel_test_suite("bazel_tests") {
+                  tests = [ "//src/bringup/..." ]
+                  test_kinds = [ "device", "host" ]
+                }
+                group("bootfs_tests") {
+                  testonly = true
+                  deps = [ ":bazel_bootfs_tests" ]
+                }
+                bazel_test_suite("bazel_bootfs_tests") {
+                  tests = [ "//src/bringup/bin/bar:bar_bootfs_test" ]
+                  test_kinds = [ "bootfs" ]
+                }
+                """,
+            )
+            write(
+                "src/bringup/tests/BUILD.gn",
+                """
+                group("tests") {
+                  testonly = true
+                  deps = [ "//src/bringup:bootfs_tests" ]
+                }
+                """,
+            )
+            findings = run_cq("src/bringup/bin/bar")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "unexported_bazel_test"
+                ],
+                [],
+                findings,
+            )
+
+            # 5. Deleting BUILD.gn for an E2E test with an external GN caller
+            # suggests a forwarding bazel_test_suite with test_kinds = ["e2e"].
+            write(
+                "src/testing/end_to_end/caller/BUILD.gn",
+                """
+                group("caller") {
+                  testonly = true
+                  deps = [ "//src/testing/end_to_end/foo:foo_e2e_test($host_toolchain)" ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            del_findings = [
+                f
+                for f in findings
+                if f["category"] == "deleted_gn_build_file_with_callers"
+            ]
+            self.assertEqual(len(del_findings), 1, findings)
+            self.assertIn(
+                'test_kinds = [ "e2e" ]', del_findings[0]["remediation"]
+            )
+
+            # 5b. Mixed E2E + non-E2E callers still emit test_kinds = ["e2e"]
+            # when the sampled first target is E2E.
+            write(
+                "src/testing/end_to_end/foo/BUILD.bazel",
+                """
+                load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+                load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+                load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG")
+
+                python_mobly_test(
+                    name = "foo_e2e_test",
+                    environments = ["//build/testing/environments:aemu_env"],
+                    main = "foo.py",
+                )
+                host_test(
+                    name = "foo_unit_test",
+                )
+                host_test(
+                    name = "foo_manual_e2e_test",
+                    tags = ["manual"] + [E2E_TAG],
+                )
+                """,
+            )
+            write(
+                "src/testing/end_to_end/caller/BUILD.gn",
+                """
+                group("caller") {
+                  testonly = true
+                  deps = [
+                    "//src/testing/end_to_end/foo:foo_e2e_test($host_toolchain)",
+                    "//src/testing/end_to_end/foo:foo_unit_test($host_toolchain)",
+                  ]
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            del_findings = [
+                f
+                for f in findings
+                if f["category"] == "deleted_gn_build_file_with_callers"
+            ]
+            self.assertEqual(len(del_findings), 1, findings)
+            self.assertIn(
+                'test_kinds = [ "e2e" ]', del_findings[0]["remediation"]
+            )
+            # Compound `tags = ["manual"] + [E2E_TAG]` is recognized as manual
+            # and does not emit unexported_bazel_test or orphaned_test_target.
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"]
+                    in ("unexported_bazel_test", "orphaned_test_target")
+                    and "foo_manual_e2e_test" in f["message"]
+                ],
+                [],
+                findings,
+            )
+            # Dual-build sentinel BUILD.gn with unwired E2E test must not emit
+            # orphaned_test_target for discoverable HOST_TEST_RULES.
+            write(
+                "src/testing/end_to_end/foo/BUILD.gn",
+                """
+                ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+                """,
+            )
+            write(
+                "src/testing/end_to_end/BUILD.gn",
+                """
+                group("e2e_tests") {
+                  testonly = true
+                  deps = []
+                }
+                """,
+            )
+            findings = run_cq("src/testing/end_to_end/foo")
+            self.assertEqual(
+                [
+                    f
+                    for f in findings
+                    if f["category"] == "orphaned_test_target"
+                ],
+                [],
+                findings,
             )
 
 

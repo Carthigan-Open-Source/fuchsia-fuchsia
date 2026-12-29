@@ -6,5 +6,5 @@
 from honeydew import errors
 
 
-class HelloWorldAffordanceError(errors.AffordanceError):
+class HelloWorldError(errors.AffordanceError):
     """Raised by HelloWorld affordance."""

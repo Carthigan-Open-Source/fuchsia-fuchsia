@@ -92,11 +92,16 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
+fx_package(
+    name = "audio_ffx_daemon",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Sets the GN output_name to match meta/audio_ffx_daemon_unittests.cml's program.binary.
-    crate_name = "audio_ffx_daemon_bin_test",
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 

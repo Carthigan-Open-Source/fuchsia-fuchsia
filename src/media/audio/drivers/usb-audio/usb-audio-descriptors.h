@@ -6,15 +6,20 @@
 #define SRC_MEDIA_AUDIO_DRIVERS_USB_AUDIO_USB_AUDIO_DESCRIPTORS_H_
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
-#include <fuchsia/hardware/usb/c/banjo.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
+#include <lib/zx/result.h>
 #include <sys/types.h>
 #include <threads.h>
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
 
+#include <cstdint>
+#include <vector>
+
+#include <fbl/macros.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
-#include <usb/usb.h>
+#include <usb/descriptors.h>
 
 namespace audio {
 namespace usb {
@@ -64,18 +69,18 @@ class DescriptorListMemory : public fbl::RefCounted<DescriptorListMemory> {
     size_t offset_ = 0;
   };
 
-  static fbl::RefPtr<DescriptorListMemory> Create(usb_protocol_t* proto);
-  const void* data() const { return data_; }
-  size_t size() const { return size_; }
+  static zx::result<fbl::RefPtr<DescriptorListMemory>> Create(
+      fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb);
+  const void* data() const { return data_.data(); }
+  size_t size() const { return data_.size(); }
 
  private:
   friend class fbl::RefPtr<DescriptorListMemory>;
 
   DescriptorListMemory() = default;
-  ~DescriptorListMemory();
+  ~DescriptorListMemory() = default;
 
-  void* data_ = nullptr;
-  size_t size_ = 0;
+  std::vector<uint8_t> data_;
 };
 
 }  // namespace usb

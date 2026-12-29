@@ -114,6 +114,11 @@ bool get_boot_item_mac(fidl::UnownedClientEnd<fuchsia_io::Directory> svc_root, u
     return false;
   }
 
+  if (!response->payload.is_valid()) {
+    printf("device-name-provider: Could not find MAC address in Boot Items\n");
+    return false;
+  }
+
   size_t len = std::min(response->length, 6u);
   auto status = response->payload.read(mac, 0, len);
 

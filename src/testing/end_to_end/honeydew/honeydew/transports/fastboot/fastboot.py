@@ -414,32 +414,17 @@ class Fastboot(transport.Transport):
 
         Raises:
             ValueError: If `timeout` is NaN or `<= 0`.
-            errors.HoneydewTimeoutError: If device does not go to fuchsia mode
+            ffx_errors.FfxTimeoutError: If device does not go to fuchsia mode
                 within specified timeout.
-            errors.DeviceNotConnectedError: If timeout is None or positive
-                infinity and FFX fails to reach the target.
+            errors.DeviceNotConnectedError: If FFX fails to reach the target.
             ffx_errors.FfxCommandError: In case of other FFX command failure.
         """
         validated_timeout = common.validate_timeout_arg(timeout=timeout)
         _LOGGER.info("Waiting for %s to go fuchsia mode...", self._device_name)
-        timeout_message = (
-            f"Timeout occurred while waiting for '{self._device_name}' to go "
-            f"to fuchsia mode"
+        self.ffx.wait_for_rcs_connection(
+            include_target_name=not self._reboot_affordance.is_static_address,
+            timeout=validated_timeout,
         )
-
-        include_target_name = not self._reboot_affordance.is_static_address
-        try:
-            self.ffx.wait_for_rcs_connection(
-                include_target_name=include_target_name,
-                timeout=validated_timeout,
-            )
-        except errors.DeviceNotConnectedError as err:
-            # wait_for_rcs_connection() reports an expired timeout as
-            # DeviceNotConnectedError; keep raising HoneydewTimeoutError as
-            # documented above.
-            if validated_timeout is None:
-                raise
-            raise errors.HoneydewTimeoutError(timeout_message) from err
         _LOGGER.info("%s is in fuchsia mode...", self._device_name)
 
     # List all the private methods

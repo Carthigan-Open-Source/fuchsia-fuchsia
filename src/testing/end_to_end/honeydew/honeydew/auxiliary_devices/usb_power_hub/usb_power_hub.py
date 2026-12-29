@@ -6,15 +6,15 @@
 import abc
 import contextlib
 import enum
-import logging
 import math
 import time
 from collections.abc import Iterator, Mapping
 
 from honeydew import errors
 from honeydew.auxiliary_devices import config as aux_config
-
-_LOGGER: logging.Logger = logging.getLogger(__name__)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
 
 
 @enum.unique
@@ -31,21 +31,6 @@ class UsbRole(enum.StrEnum):
     SINK = "sink"
     # USB Sink role presentation with VBUS disconnected (CC-only attach).
     VBUSLESS_SINK = "vbusless-sink"
-
-
-class UsbPowerHubError(Exception):
-    """Exception class for UsbPowerHub relates error."""
-
-    def __init__(self, msg: str | Exception) -> None:
-        """Inits UsbPowerHubError with 'msg' (an error message string).
-
-        Args:
-            msg: an error message string or an Exception instance.
-
-        Note: Additionally, logs 'msg' to debug log level file.
-        """
-        super().__init__(msg)
-        _LOGGER.debug(repr(self), exc_info=True)
 
 
 class UsbPowerHub(abc.ABC):
@@ -78,7 +63,7 @@ class UsbPowerHub(abc.ABC):
             device_config=device_config,
             device_key="usb_power_hub",
             expected_type=cls,
-            error_cls=UsbPowerHubError,
+            error_cls=usb_power_hub_errors.UsbPowerHubError,
         )
 
     # List all the public methods
@@ -160,7 +145,7 @@ def validate_power_off_duration(duration: float) -> None:
         or not math.isfinite(duration)
         or duration <= 0
     ):
-        raise UsbPowerHubError(
+        raise usb_power_hub_errors.UsbPowerHubError(
             f"Invalid power-off duration '{duration}': expected a positive "
             "finite number of seconds."
         )

@@ -72,7 +72,7 @@ private def emitDecodeStmts (useCursor : Bool) : Nat → ServerType → RustExpr
       let rhs := if strict then .try_ (callPath (RustPath.plainAssoc rs ["from_raw"]) [raw])
                  else callPath (RustPath.plainAssoc rs ["from_raw_allow_unknown"]) [raw]
       [ letVar varName rhs ]
-    | .bitsTy rs pk =>
+    | .bitsTy rs pk _ _ =>
       [ letVar varName (callPath (RustPath.plainAssoc rs ["from_bits_retain"])
           [emitPrimReadExpr useCursor pk offExpr]) ]
     | .handle .generic false objType rights =>
@@ -105,7 +105,7 @@ private def emitDecodeStmts (useCursor : Bool) : Nat → ServerType → RustExpr
       let raw := .try_ (.method (.var "__curry_cur") "take_bytes" [offExpr, maxBoundExpr maxLen])
       [ letVar varName (matchSomeExpr raw "__curry_b"
           (callPath (vecViewsPath "BoolVec" ["from_wire"]) [.var "__curry_b"])) ]
-    | .scalarVec _ elemSz maxLen nullable =>
+    | .scalarVec _ elemSz maxLen nullable _ =>
       let mkScalar (v : RustExpr) := .try_ (callPath (vecViewsPath "ScalarVec" ["from_vec_view"]) [v])
       let args := [.var "__curry_msg", offExpr, .unary .refMut (.var "__curry_ool"),
                    intLit elemSz, maxBoundExpr maxLen]
@@ -234,7 +234,8 @@ private def emitEncodeValStmts (inHandles : Bool) :
     | .enumTy _ pk _ =>
       [ retErrIfNot (callPath (codecEncPath (primEncFnName pk))
           [.var "scratch", offExpr, .method valExpr "into_raw"]) "BUFFER_TOO_SMALL" ]
-    | .bitsTy _ pk =>
+    | .bitsTy _ pk strict mask =>
+      strictBitsCheckStmts strict pk mask (.method valExpr "bits") ++
       [ retErrIfNot (callPath (codecEncPath (primEncFnName pk))
           [.var "scratch", offExpr, .method valExpr "bits"]) "BUFFER_TOO_SMALL" ]
     | .handle .generic true objType rights =>
@@ -252,8 +253,12 @@ private def emitEncodeValStmts (inHandles : Bool) :
       wrapNullableStmts nullable "__curry_bv" valExpr (fun v => oolEnc "write_u8_vec" v [maxBoundExpr maxLen])
     | .boolVec maxLen nullable =>
       wrapNullableStmts nullable "__curry_vv" valExpr (fun v => oolEnc "write_bool_vec" v [maxBoundExpr maxLen])
-    | .scalarVec _ _ maxLen nullable =>
-      wrapNullableStmts nullable "__curry_vv" valExpr (fun v => oolEnc "write_vec" v [maxBoundExpr maxLen])
+    | .scalarVec _ _ maxLen nullable strictBits? =>
+      wrapNullableStmts nullable "__curry_vv" valExpr (fun v =>
+        (match strictBits? with
+         | some (pk, mask) => strictBitsVecCheckStmts true pk mask "__curry_bi" "__curry_bv" v
+         | none => []) ++
+        oolEnc "write_vec" v [maxBoundExpr maxLen])
     | .stringVec elemMax elemNull maxLen nullable =>
       let fn := if elemNull then "write_opt_str_vec" else "write_str_vec"
       wrapNullableStmts nullable "__curry_vv" valExpr (fun v =>

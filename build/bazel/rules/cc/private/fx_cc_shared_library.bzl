@@ -33,6 +33,7 @@ def _fx_cc_shared_library_common_impl(
         deps,
         user_link_flags,
         additional_linker_inputs,
+        version_script,
         aspect_hints,
         build_flags,
         deprecation,
@@ -80,7 +81,8 @@ def _fx_cc_shared_library_common_impl(
 
     # The following attributes are intentionally not passed to `fx_cc_library()`
     # (named parameters above exclude them from `**kwargs`):
-    # - `user_link_flags` and `additional_linker_inputs` apply only to linking the `.so`.
+    # - `user_link_flags`, `additional_linker_inputs`, and `version_script`
+    #   apply only to linking the `.so`.
     # - `disable_instrumentation` is rejected above until `fx_cc_library()`
     #   supports it.
     # - `transitive_features` is applied by `fx_cc_shared_library_only()` (when
@@ -119,12 +121,21 @@ def _fx_cc_shared_library_common_impl(
         cc_shared_library_deprecation = deprecation
         cc_shared_library_transitive_features = transitive_features
 
+    if version_script != None:
+        user_link_flags = user_link_flags + [
+            "-Wl,--version-script=$(execpath %s)" % version_script,
+        ]
+        additional_linker_inputs = (
+            [version_script] if additional_linker_inputs == None else additional_linker_inputs + [version_script]
+        )
+
     fx_cc_shared_library_only(
         name = cc_shared_library_name,
         shared_lib_name = shared_lib_name,
         deps = [":" + cc_library_name],
-        # Forward `user_link_flags` and `additional_linker_inputs` here so they
-        # apply only to linking the `.so` (and do not propagate to dependents).
+        # Forward `user_link_flags` and `additional_linker_inputs` (including
+        # any entry folded in from `version_script`) here so they apply only to
+        # linking the `.so` (and do not propagate to dependents).
         user_link_flags = user_link_flags,
         additional_linker_inputs = additional_linker_inputs,
         aspect_hints = cc_shared_library_aspect_hints,
@@ -195,6 +206,18 @@ _FX_CC_SHARED_LIBRARY_COMMON_ATTRS = {
         """,
         default = [],
     ),
+    "version_script": attr.label(
+        doc = """Optional linker version script passed via `-Wl,--version-script=...`.
+
+        Equivalent to adding the label to `additional_linker_inputs` and
+        `"-Wl,--version-script=$(execpath <version_script>)"` to
+        `user_link_flags`. Applied only when linking the shared library (not
+        propagated to dependents).
+        """,
+        allow_single_file = True,
+        default = None,
+        configurable = False,
+    ),
     # Static-archive-only attributes from `fx_cc_library()` are not
     # meaningful on shared libraries; `@rules_cc`'s `cc_shared_library()`
     # automatically links its direct `deps` with whole-archive semantics.
@@ -228,11 +251,12 @@ fx_cc_shared_library_no_import = macro(
     `@rules_cc`'s `cc_shared_library()`).
 
     Linking and dependencies:
-      * Pass linker flags and extra linker inputs (such as version scripts) via
-        `user_link_flags` and `additional_linker_inputs`, which are forwarded
-        only to the shared-library link step (not to `{name}.cc_library` or
-        dependents). `cc_library()`'s `linkopts` is not supported; use
-        `user_link_flags` instead.
+      * Pass a linker version script via `version_script`, or other linker
+        flags and extra linker inputs via `user_link_flags` and
+        `additional_linker_inputs`, which are forwarded only to the
+        shared-library link step (not to `{name}.cc_library` or dependents).
+        `cc_library()`'s `linkopts` is not supported; use `user_link_flags`
+        instead.
         TODO(https://fxbug.dev/590592070): Consider which (or both) of the
         linking-related attributes (`user_link_flags` and `linkopts`) should be
         exposed (`cc_driver_common()` and `bazel2gn` may also need updates
@@ -301,11 +325,12 @@ fx_cc_shared_library = macro(
         in GN.
 
     Linking and dependencies:
-      * Pass linker flags and extra linker inputs (such as version scripts) via
-        `user_link_flags` and `additional_linker_inputs`, which are forwarded
-        only to `{name}.cc_shared_library` (not to `{name}.cc_library` or
-        dependents via `CcInfo`). `cc_library()`'s `linkopts` is not supported;
-        use `user_link_flags` instead.
+      * Pass a linker version script via `version_script`, or other linker
+        flags and extra linker inputs via `user_link_flags` and
+        `additional_linker_inputs`, which are forwarded only to
+        `{name}.cc_shared_library` (not to `{name}.cc_library` or dependents via
+        `CcInfo`). `cc_library()`'s `linkopts` is not supported; use
+        `user_link_flags` instead.
         TODO(https://fxbug.dev/590592070): Consider which (or both) of the
         linking-related attributes (`user_link_flags` and `linkopts`) should be
         exposed (`cc_driver_common()` and `bazel2gn` may also need updates

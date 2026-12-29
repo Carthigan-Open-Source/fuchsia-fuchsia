@@ -9,6 +9,9 @@ from unittest import mock
 
 from honeydew import errors
 from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
+from honeydew.auxiliary_devices.power_switch import (
     power_switch,
     power_switch_using_pdu,
 )
@@ -43,7 +46,7 @@ class PowerSwitchUsingPduTests(unittest.TestCase):
     ) -> None:
         """Test case to make sure creating PDU object fails if SSH key is missing."""
         with self.assertRaisesRegex(
-            power_switch_using_pdu.PowerSwitchPduError,
+            power_switch_errors.PowerSwitchError,
             "SSH private key not found at path",
         ):
             power_switch_using_pdu.PowerSwitchUsingPdu(
@@ -106,7 +109,7 @@ class PowerSwitchUsingPduTests(unittest.TestCase):
         self, _: mock.Mock
     ) -> None:
         """Test PowerSwitch.from_config() raises PowerSwitchError when outlet is missing."""
-        with self.assertRaises(power_switch.PowerSwitchError):
+        with self.assertRaises(power_switch_errors.PowerSwitchError):
             power_switch.PowerSwitch.from_config(
                 device_config={
                     "auxiliary_devices": {
@@ -168,7 +171,7 @@ class PowerSwitchUsingPduTests(unittest.TestCase):
     )
     def test_run_error(self, mock_host_shell_run: mock.Mock) -> None:
         """Test case for PowerSwitchUsingPdu._run() failure case, wrapping HostCmdError."""
-        with self.assertRaises(power_switch_using_pdu.PowerSwitchPduError):
+        with self.assertRaises(power_switch_errors.PowerSwitchError):
             self.pdu_obj._run(
                 command=["ssh", "fail-command"]
             )  # pylint: disable=protected-access

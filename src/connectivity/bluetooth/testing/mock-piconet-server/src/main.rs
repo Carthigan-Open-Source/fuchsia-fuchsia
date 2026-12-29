@@ -551,10 +551,10 @@ mod tests {
 
     use assert_matches::assert_matches;
     use async_utils::PollExt;
+    use core::task::Poll;
     use fidl::endpoints::{create_proxy, create_proxy_and_stream, create_request_stream};
     use fidl_fuchsia_bluetooth_bredr::*;
     use fidl_fuchsia_bluetooth_bredr_test::*;
-    use futures::task::Poll;
     use std::pin::pin;
 
     async fn get_next_profile_test_request(

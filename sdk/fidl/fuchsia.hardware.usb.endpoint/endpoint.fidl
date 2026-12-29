@@ -84,6 +84,9 @@ type VmoInfo = resource table {
     1: id fuchsia.hardware.usb.request.VmoId;
     /// Size (in bytes) of a new VMO for the endpoint server to allocate and pin under `id`.
     /// Must be non-zero, and must be omitted when `vmo` is provided.
+    ///
+    /// Server-allocated VMOs are returned with no dirty CPU cache lines from allocation before
+    /// the first DMA transfer (requiring a server flush only on systems with non-coherent DMA).
     2: size uint64;
     /// Client-supplied VMO handle to register and pin across its full kernel size (`zx_vmo_get_size`,
     /// which must be non-zero) under `id`. Must be omitted when `size` is provided.

@@ -32,8 +32,9 @@ use smallvec::SmallVec;
 use starnix_lifecycle::DropNotifier;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_error, log_warn, track_stub};
 use starnix_sync::{
-    LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded,
-    MemoryManagerCachedStatsLock, MemoryManagerStateLock, Unlocked, assert_lock_level,
+    LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockFreeAtomicCell,
+    LockGuarded, MemoryManagerCachedStatsLock, MemoryManagerStateLock, Unlocked, WriteProof,
+    assert_lock_level,
 };
 use starnix_types::futex_address::FutexAddress;
 use starnix_types::math::{round_down_to_system_page_size, round_up_to_system_page_size};
@@ -114,6 +115,17 @@ fn usercopy() -> &'static usercopy::Usercopy {
     LazyLock::force(&USERCOPY)
 }
 
+fn shared_aspace_range() -> Range<usize> {
+    static SHARED_ASPACE_RANGE: LazyLock<Range<usize>> = LazyLock::new(|| {
+        let info =
+            fuchsia_runtime::vmar_root_self().info().expect("failed to query root VMAR info");
+        let start = info.base.max(RESTRICTED_ASPACE_HIGHEST_ADDRESS + (*PAGE_SIZE as usize));
+        let end = info.base.checked_add(info.len).expect("root VMAR range overflows usize");
+        start..end
+    });
+    SHARED_ASPACE_RANGE.clone()
+}
+
 /// Provides an implementation for zxio's `zxio_maybe_faultable_copy` that supports
 /// catching faults.
 ///
@@ -121,10 +133,14 @@ fn usercopy() -> &'static usercopy::Usercopy {
 ///
 /// # Safety
 ///
-/// Only one of `src`/`dest` may be an address to a buffer owned by user/restricted-mode
-/// (`ret_dest` indicates whether the user-owned buffer is `dest` when `true`).
-/// The other must be a valid Starnix/normal-mode buffer that will never cause a fault
-/// when the first `count` bytes are read/written.
+/// `ret_dest` identifies the potentially faultable buffer (`dest` when `true`, `src` when
+/// `false`). When `count > 0`:
+/// - The non-faultable buffer (`src` when `ret_dest` is `true`, or `dest` when `ret_dest` is
+///   `false`) must be valid for `count` bytes and never fault when accessed.
+/// - The potentially faultable buffer (`dest` when `ret_dest` is `true`, or `src` when `ret_dest`
+///   is `false`) must be a valid, non-faulting buffer for `count` bytes if its range falls within
+///   `shared_aspace_range()`. Otherwise, out-of-range or invalid addresses outside
+///   `shared_aspace_range()` (and faults in restricted-mode memory) are safely caught or rejected.
 #[unsafe(no_mangle)]
 pub unsafe fn zxio_maybe_faultable_copy_impl(
     dest: *mut u8,
@@ -136,11 +152,21 @@ pub unsafe fn zxio_maybe_faultable_copy_impl(
         return true;
     }
     let faultable_addr = if ret_dest { dest as usize } else { src as usize };
-    if faultable_addr < RESTRICTED_ASPACE_BASE {
+    let Some(faultable_end) = faultable_addr.checked_add(count) else {
         return false;
+    };
+    let shared_range = shared_aspace_range();
+    if faultable_addr >= shared_range.start && faultable_end <= shared_range.end {
+        // SAFETY: `faultable_addr..faultable_end` lies in Starnix's shared/normal VMAR, so both
+        // `src` and `dest` are valid, non-faulting Starnix/zxio buffers for `count` bytes per
+        // `zxio_maybe_faultable_copy`'s contract.
+        unsafe { std::ptr::copy(src, dest, count) };
+        return true;
     }
-    // SAFETY: Only one of `src`/`dest` may be an address in user/restricted-mode by to our own
-    // SAFETY guarantee.
+    // SAFETY: The non-user buffer is valid for `count` bytes per our own SAFETY guarantee.
+    // `raw_hermetic_copy` rejects addresses outside `RESTRICTED_ASPACE_RANGE` (including below
+    // `RESTRICTED_ASPACE_BASE`, straddling `RESTRICTED_ASPACE_HIGHEST_ADDRESS`, Zircon's guard
+    // page, and addresses above `shared_range.end`) by returning `0`.
     let ret = unsafe { usercopy().raw_hermetic_copy(dest, src, count, ret_dest) };
     ret == count
 }
@@ -247,7 +273,6 @@ impl TryFrom<i32> for DumpPolicy {
 }
 
 static_assertions::const_assert!(AtomicCell::<DumpPolicy>::is_lock_free());
-static_assertions::const_assert!(AtomicCell::<UserAddress>::is_lock_free());
 
 // Supported types of membarriers.
 pub enum MembarrierType {
@@ -452,6 +477,11 @@ pub struct MemoryManagerState {
     forkable_state: MemoryManagerForkableState,
 }
 
+// `MemoryManagerState` is non-`Clone`/`Copy`/`Default`, has private fields (preventing external
+// construction), and is only stored inside `MemoryManager::state`, so `&mut self` methods can
+// prove write access to `LockGuarded<_, MemoryManagerState>` fields.
+impl WriteProof<MemoryManagerState> for &mut MemoryManagerState {}
+
 #[derive(Default, Clone)]
 pub struct MemoryManagerForkableState {
     /// State for the brk and sbrk syscalls.
@@ -488,7 +518,7 @@ impl DerefMut for MemoryManagerState {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ReleasedMappings {
+struct ReleasedMappings {
     doomed: Vec<Mapping>,
     doomed_pins: Vec<Arc<PinnedMapping>>,
     doomed_pin_map: RangeMap<UserAddress, Arc<PinnedMapping>>,
@@ -516,7 +546,7 @@ impl ReleasedMappings {
         self.doomed.len() + self.doomed_pins.len() + self.doomed_pin_map.len()
     }
 
-    pub(super) fn finalize(&mut self, mm_state: LockDepWriteGuard<'_, MemoryManagerState>) {
+    fn finalize(&mut self, mm_state: LockDepWriteGuard<'_, MemoryManagerState>) {
         // Drop the state before the unmapped mappings, since dropping a mapping may acquire a lock
         // in `DirEntry`'s `drop`.
         std::mem::drop(mm_state);
@@ -924,6 +954,21 @@ impl MemoryManagerState {
         self.brk.as_ref().map(|brk| brk.base..brk.current)
     }
 
+    /// Returns the total mapped virtual address space size in bytes.
+    pub fn total_usage(&self) -> usize {
+        self.mappings.total_usage
+    }
+
+    /// Returns the total mapped stack virtual address space size in bytes.
+    pub fn stack_usage(&self) -> usize {
+        self.mappings.stack_usage
+    }
+
+    /// Returns the total locked virtual address space size in bytes.
+    pub fn locked_usage(&self) -> usize {
+        self.mappings.locked_usage
+    }
+
     /// Returns occupied address ranges that intersect with the given range.
     ///
     /// An address range is "occupied" if (a) there is already a mapping in that range or (b) there
@@ -1025,11 +1070,15 @@ impl MemoryManagerState {
     // from `mmap_top` downwards.
     pub fn find_next_unused_range(&self, length: usize) -> Option<UserAddress> {
         let gap_size = length as u64;
+        let min_addr = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
         let mut upper_bound = self.mmap_top;
 
         loop {
             let gap_end = self.mappings.find_gap_end(gap_size, &upper_bound);
             let candidate = gap_end.checked_sub(length)?;
+            if candidate < min_addr {
+                return None;
+            }
 
             // Is there a next mapping? If not, the candidate is already good.
             let Some((occupied_range, mapping)) = self.mappings.get(gap_end) else {
@@ -1415,7 +1464,7 @@ impl MemoryManagerState {
     ///
     /// For writing, writable `LAZY_PRIVATE_FILE` mappings are first moved onto a copy-on-write
     /// child of their file VMO.
-    pub(super) fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
+    fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
         &mut self,
         ranges: I,
         access: MappingAccess,
@@ -2150,7 +2199,7 @@ impl MemoryManagerState {
                     && mm.vdso_base() == src_addr
                     && matches!(src_mapping.name(), MappingNameRef::Vdso)
                 {
-                    mm.set_vdso_base(new_address);
+                    mm.vdso_base.write(&self).store(new_address);
                 }
 
                 let dst_mapping =
@@ -2290,7 +2339,7 @@ impl MemoryManagerState {
         if !preserve_vdso_base {
             let vdso_base = mm.vdso_base();
             if !vdso_base.is_null() && unmap_range.contains(&vdso_base) {
-                mm.set_vdso_base(UserAddress::NULL);
+                mm.vdso_base.write(&self).store(UserAddress::NULL);
             }
         }
 
@@ -2359,9 +2408,11 @@ impl MemoryManagerState {
         //     segment or a segment mapped with the MAP_GROWSDOWN flag
         //     set).
         let mut start = range.start;
-        while let Some((range, mapping)) =
-            self.mappings.get(start.saturating_sub(*PAGE_SIZE as usize))
-        {
+        while let Some(prev_addr) = start.checked_sub(*PAGE_SIZE as usize) {
+            let Some((range, mapping)) = self.mappings.get(prev_addr) else {
+                break;
+            };
+            debug_assert!(range.start < start);
             if !mapping.flags().contains(MappingFlags::GROWSDOWN)
                 || mapping.flags().access_flags() != access_flags
             {
@@ -4666,8 +4717,15 @@ impl MemoryManagerState {
             return Ok(brk.current);
         }
 
-        let old_end = brk.current.round_up(*PAGE_SIZE).unwrap();
-        let new_end = addr.round_up(*PAGE_SIZE).unwrap();
+        let Ok(old_end) = brk.current.round_up(*PAGE_SIZE) else {
+            return Ok(brk.current);
+        };
+        let Ok(new_end) = addr.round_up(*PAGE_SIZE) else {
+            return Ok(brk.current);
+        };
+        if new_end > mm.maximum_valid_user_address {
+            return Ok(brk.current);
+        }
 
         match new_end.cmp(&old_end) {
             std::cmp::Ordering::Less => {
@@ -4952,6 +5010,11 @@ impl MlockShadowProcess {
         })
     }
 
+    /// Returns the kernel's shared memory-pinning shadow process if it has been initialized.
+    pub fn peek(kernel: &Kernel) -> Option<Arc<Self>> {
+        kernel.expando.peek::<Self>()
+    }
+
     /// Pins `[offset..offset + length]` of `vmo` in the shadow process VMAR.
     pub fn pin_pages(
         &self,
@@ -4960,6 +5023,15 @@ impl MlockShadowProcess {
         length: usize,
     ) -> Result<Arc<PinnedMapping>, Errno> {
         self.0.pin_pages(vmo, offset, length)
+    }
+
+    /// Returns whether `koid` is currently pinned in this mlock shadow process (via `pin_pages` or
+    /// `pin_in_same_vmar`).
+    ///
+    /// Because all pins share a single shadow address space, a `true` result represents at most
+    /// `+1` in Zircon's `ZX_INFO_VMO` `share_count` regardless of how many ranges are pinned.
+    pub fn is_vmo_pinned(&self, koid: zx::Koid) -> bool {
+        self.0.is_vmo_pinned(koid)
     }
 
     /// Returns the koids of the VMOs currently mapped into the mlock shadow process, or an empty
@@ -4974,7 +5046,7 @@ impl MlockShadowProcess {
     /// process has not been initialized.
     #[cfg(test)]
     pub fn pinned_mappings(kernel: &Kernel) -> Vec<(zx::Koid, u64, usize)> {
-        let Some(shadow_process) = kernel.expando.peek::<Self>() else {
+        let Some(shadow_process) = Self::peek(kernel) else {
             return Vec::new();
         };
         let mut mappings: Vec<_> = shadow_process
@@ -5030,10 +5102,46 @@ impl MemoryManager {
     /// (updating the mapping covering `addr`), whereas `length: Some(len)` (with `len > 0`) updates
     /// all mappings intersecting the range `addr..(addr + len)`. Returns `true` if any mappings
     /// were updated in the user VMAR.
+    ///
+    /// Intended for fault and user-buffer access; intentionally does not invalidate `cached_stats`.
+    /// For `/proc/[pid]` accounting walks that bulk-materialize the address space, use
+    /// [`Self::materialize_all_lazy_mappings_for_stats`].
     pub fn ensure_ranges_mapped_in_user_vmar_for_access<I>(
         &self,
         ranges: I,
         access: MappingAccess,
+    ) -> Result<bool, Errno>
+    where
+        I: IntoIterator<Item = (UserAddress, Option<usize>)>,
+        I::IntoIter: Clone,
+    {
+        self.ensure_ranges_mapped_in_user_vmar_inner(
+            ranges, access, /* invalidate_stats = */ false,
+        )
+    }
+
+    /// Materializes all `MappingMode::Lazy` entries across the address space into `user_vmar` for
+    /// `/proc/[pid]` accounting (such as `smaps`) so their resident and swap pages appear in
+    /// `ZX_INFO_VMAR_MAPS`, invalidating `cached_stats` whenever mappings may have been flushed.
+    ///
+    /// Uses `MappingAccess::ForReading` so unmodified writable `LAZY_PRIVATE_FILE` mappings are not
+    /// promoted onto Copy-on-Write children just to inspect stats. For fault or user-buffer access
+    /// (which should not invalidate `cached_stats`), use [`Self::ensure_range_mapped_in_user_vmar`]
+    /// or [`Self::ensure_ranges_mapped_in_user_vmar_for_access`] instead.
+    pub(super) fn materialize_all_lazy_mappings_for_stats(&self) -> Result<(), Errno> {
+        self.ensure_ranges_mapped_in_user_vmar_inner(
+            std::iter::once((UserAddress::from(0), Some(self.maximum_valid_user_address.ptr()))),
+            MappingAccess::ForReading,
+            /* invalidate_stats = */ true,
+        )
+        .map(|_| ())
+    }
+
+    fn ensure_ranges_mapped_in_user_vmar_inner<I>(
+        &self,
+        ranges: I,
+        access: MappingAccess,
+        invalidate_stats: bool,
     ) -> Result<bool, Errno>
     where
         I: IntoIterator<Item = (UserAddress, Option<usize>)>,
@@ -5062,6 +5170,13 @@ impl MemoryManager {
             &self.mapping_context,
             &mut released_mappings,
         );
+        if invalidate_stats && !matches!(result, Ok(false)) {
+            // Invalidate the cached stats while the state is still locked, so that no `get_stats`
+            // call that locks the state after this change uses or caches stats from before it.
+            // Invalidate unless we know nothing was flushed: a mid-batch error may have already
+            // mapped earlier ranges into `user_vmar`.
+            self.invalidate_cached_stats();
+        }
         released_mappings.finalize(state);
         result
     }
@@ -5078,7 +5193,7 @@ impl MemoryManager {
         self.inflight_vmspliced_payloads
             .handle_unmapping(&self.mapping_context.private_anonymous.backing, &(base..end))?;
         self.mapping_context.private_anonymous.zero(base, len)?;
-        self.invalidate_cached_stats();
+        self.clear_cached_stats();
         Ok(())
     }
 
@@ -5401,6 +5516,20 @@ impl MemoryManager {
         unsafe { Self::finalize_partial_read(bytes, copied) }
     }
 
+    /// Returns `error!(EFAULT)` if `addr..addr + len` is non-empty and overflows `usize` or falls
+    /// outside `self.base_addr..self.maximum_valid_user_address`.
+    #[inline]
+    fn check_user_range(&self, addr: UserAddress, len: usize) -> Result<(), Errno> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or_else(|| errno!(EFAULT))?;
+        if addr < self.base_addr || end > self.maximum_valid_user_address {
+            return error!(EFAULT);
+        }
+        Ok(())
+    }
+
     pub fn unified_read_memory_partial<'a>(
         &self,
         current_task: &CurrentTask,
@@ -5408,6 +5537,7 @@ impl MemoryManager {
         bytes: &'a mut [MaybeUninit<u8>],
     ) -> Result<&'a mut [u8], Errno> {
         debug_assert!(self.has_same_address_space(&current_task.mm().unwrap()));
+        self.check_user_range(addr, bytes.len())?;
 
         let copied = self.unified_transfer_loop(
             addr,
@@ -5496,6 +5626,7 @@ impl MemoryManager {
         bytes: &[u8],
     ) -> Result<usize, Errno> {
         debug_assert!(self.has_same_address_space(&current_task.mm().unwrap()));
+        self.check_user_range(addr, bytes.len())?;
 
         let len = bytes.len();
         let copied =
@@ -5533,6 +5664,7 @@ impl MemoryManager {
         length: usize,
     ) -> Result<usize, Errno> {
         debug_assert!(self.has_same_address_space(&current_task.mm().unwrap()));
+        self.check_user_range(addr, length)?;
 
         {
             let page_size = *PAGE_SIZE as usize;
@@ -5717,11 +5849,11 @@ pub struct MemoryManager {
 
     /// The address at which the vDSO is mapped.
     ///
-    /// Set when the executable is loaded, copied by `fork()`, and updated if `[vdso]` is moved or
-    /// unmapped. Kept out of `MemoryManagerState` because every signal delivery reads it (to set
-    /// the `sigreturn` trampoline on arm64 and riscv64), and those reads must not wait for the
-    /// state lock while other threads map or unmap memory.
-    vdso_base: AtomicCell<UserAddress>,
+    /// Set when `[vdso]` is mapped, copied by `fork()`, and updated if `[vdso]` is moved or
+    /// unmapped while holding `state` exclusively. Kept out of `MemoryManagerState` because every
+    /// signal delivery reads it (to set the `sigreturn` trampoline on arm64 and riscv64), and those
+    /// reads must not wait for the state lock while other threads map or unmap memory.
+    vdso_base: LockGuarded<LockFreeAtomicCell<UserAddress>, MemoryManagerState>,
 
     /// Maximum valid user address for this vmar.
     pub maximum_valid_user_address: UserAddress,
@@ -5944,8 +6076,19 @@ impl MemoryManager {
         }
     }
 
-    /// Invalidates `cached_stats`, so that the next `get_stats` call computes the stats again.
+    /// Marks `cached_stats` as expired so the next `get_stats` call recomputes live stats, while
+    /// retaining the previous stats for budget-limited poller clamping and `/proc/[pid]/stat`.
     fn invalidate_cached_stats(&self) {
+        let mut cached_stats = self.cached_stats.lock();
+        self.cached_stats_invalidations.write(&cached_stats).fetch_add(1, Ordering::Relaxed);
+        if let Some((timestamp, _)) = &mut *cached_stats {
+            *timestamp = zx::MonotonicInstant::INFINITE_PAST;
+        }
+    }
+
+    /// Drops `cached_stats` completely after `process_mrelease(2)` so `/proc/[pid]/stat` and
+    /// budget-limited pollers immediately drop pre-release RSS rather than serving cached stats.
+    fn clear_cached_stats(&self) {
         let mut cached_stats = self.cached_stats.lock();
         self.cached_stats_invalidations.write(&cached_stats).fetch_add(1, Ordering::Relaxed);
         *cached_stats = None;
@@ -6037,7 +6180,7 @@ impl MemoryManager {
             }
             .into(),
             dumpable: AtomicCell::new(DumpPolicy::User),
-            vdso_base: AtomicCell::new(UserAddress::default()),
+            vdso_base: LockGuarded::default(),
             maximum_valid_user_address: UserAddress::from_ptr(
                 user_vmar_info.base + user_vmar_info.len,
             ),
@@ -6236,6 +6379,7 @@ impl MemoryManager {
             private_anonymous,
             target_state,
             dumpable,
+            vdso_base,
             has_lazy_mappings,
             has_aio_contexts,
             cached_stats,
@@ -6245,6 +6389,7 @@ impl MemoryManager {
 
             let mut target_mappings = Mappings::new(true);
             let mut has_aio_contexts = false;
+            let mut vdso_base = source_mm.vdso_base();
             let mut wipe_on_fork: Vec<Range<UserAddress>> = Vec::new();
             let push_wipe_on_fork =
                 |wipe_on_fork: &mut Vec<Range<UserAddress>>, range: &Range<UserAddress>| {
@@ -6262,6 +6407,12 @@ impl MemoryManager {
 
             for (range, mapping) in state.mappings.iter() {
                 if mapping.flags().contains(MappingFlags::DONTFORK) {
+                    if !vdso_base.is_null()
+                        && matches!(mapping.name(), MappingNameRef::Vdso)
+                        && range.contains(&vdso_base)
+                    {
+                        vdso_base = UserAddress::NULL;
+                    }
                     // `private_anonymous` is snapshotted across the full user address space, and
                     // `map_private_anonymous` assumes unmapped offsets are zero-filled. Zero
                     // omitted `DONTFORK` private-anonymous ranges in the child snapshot so
@@ -6389,6 +6540,7 @@ impl MemoryManager {
                 private_anonymous,
                 target_state,
                 dumpable,
+                vdso_base,
                 has_lazy_mappings,
                 has_aio_contexts,
                 cached_stats,
@@ -6400,7 +6552,7 @@ impl MemoryManager {
             mapping_context: MappingContext { user_vmar, user_vmar_info, private_anonymous },
             state: target_state.into(),
             dumpable: AtomicCell::new(dumpable),
-            vdso_base: AtomicCell::new(source_mm.vdso_base.load()),
+            vdso_base: LockGuarded::new(LockFreeAtomicCell::new(vdso_base)),
             maximum_valid_user_address: UserAddress::from_ptr(
                 user_vmar_info.base + user_vmar_info.len,
             ),
@@ -6507,9 +6659,25 @@ impl MemoryManager {
     }
 
     pub fn initialize_brk_origin(&self, executable_end: UserAddress) -> Result<(), Errno> {
-        self.state.write().brk_origin = executable_end
-            .checked_add(generate_random_offset_for_aslr())
-            .ok_or_else(|| errno!(EINVAL))?;
+        self.initialize_brk_origin_with_aslr(executable_end, generate_random_offset_for_aslr())
+    }
+
+    fn initialize_brk_origin_with_aslr(
+        &self,
+        executable_end: UserAddress,
+        aslr_offset: usize,
+    ) -> Result<(), Errno> {
+        if executable_end >= self.maximum_valid_user_address {
+            return error!(ENOMEM);
+        }
+        let max_offset = round_down_to_system_page_size(
+            (self.maximum_valid_user_address - executable_end).saturating_sub(1),
+        )?;
+        let clamped_offset = std::cmp::min(aslr_offset, max_offset);
+        let brk_origin =
+            executable_end.checked_add(clamped_offset).ok_or_else(|| errno!(ENOMEM))?;
+        debug_assert!(brk_origin < self.maximum_valid_user_address);
+        self.state.write().brk_origin = brk_origin;
         Ok(())
     }
 
@@ -6536,8 +6704,13 @@ impl MemoryManager {
     }
 
     /// Records the address at which the vDSO is mapped.
-    pub fn set_vdso_base(&self, vdso_base: UserAddress) {
-        self.vdso_base.store(vdso_base);
+    #[cfg(test)]
+    pub(crate) fn set_vdso_base(
+        &self,
+        vdso_base: UserAddress,
+        guard: &LockDepWriteGuard<'_, MemoryManagerState>,
+    ) {
+        self.vdso_base.write(guard).store(vdso_base);
     }
 
     #[track_caller]
@@ -6577,6 +6750,7 @@ impl MemoryManager {
         name: MappingName,
     ) -> Result<UserAddress, Errno> {
         let flags = MappingFlags::from_access_flags_and_options(prot_flags, options);
+        let is_vdso = matches!(name, MappingName::Vdso);
 
         // Unmapped mappings must be released after the state is unlocked.
         let mut released_mappings = ReleasedMappings::default();
@@ -6597,12 +6771,18 @@ impl MemoryManager {
             &mut released_mappings,
         );
 
-        // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
-        // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
-        // Invalidate the cached stats while the state is still locked, so that no `get_stats` call
-        // that locks the state after this change uses or caches stats from before it.
-        if options.contains(MappingOptions::POPULATE) && !prot_flags.is_empty() && result.is_ok() {
-            self.invalidate_cached_stats();
+        if let Ok(mapped_addr) = result {
+            if is_vdso {
+                self.vdso_base.write(&state).store(mapped_addr);
+            }
+
+            // `MAP_POPULATE` only commits or faults in pages when the mapping is accessible
+            // (`!prot_flags.is_empty()`); `PROT_NONE` mappings leave resident stats unchanged.
+            // Invalidate the cached stats while the state is still locked, so that no `get_stats`
+            // call that locks the state after this change uses or caches stats from before it.
+            if options.contains(MappingOptions::POPULATE) && !prot_flags.is_empty() {
+                self.invalidate_cached_stats();
+            }
         }
 
         // Drop the state before the unmapped mappings, since dropping a mapping may acquire a lock
@@ -7641,9 +7821,10 @@ impl MemoryManager {
     /// - `vm_size` and `vm_stack` are always exact (`O(1)` from `Mappings::{total_usage,
     ///   stack_usage}`), and so is `vm_lck` (from `Mappings::locked_usage`).
     /// - `MAP_POPULATE` (when `!prot_flags.is_empty()`, since `PROT_NONE` does not populate
-    ///   pages), `mlock`, `munlock`, `mlockall`, `munlockall`, and `process_mrelease` explicitly
-    ///   invalidate the cache, so bulk page population/reclaim and `rss_locked` changes are
-    ///   reflected immediately.
+    ///   pages), `mlock`, `munlock`, `mlockall`, `munlockall`, and
+    ///   `materialize_all_lazy_mappings_for_stats` expire the cache, while `process_mrelease`
+    ///   clears it, so bulk page population/reclaim, lazy materialization, and `rss_locked`
+    ///   changes trigger a fresh walk on the next permitted read.
     /// - Other `Mappings` mutations (lazy VMA fault materialization, `mprotect`, `PR_SET_VMA`,
     ///   `madvise`, non-`POPULATE` `mmap`, `PROT_NONE` `MAP_POPULATE`, `munmap`) and in-place page
     ///   faults do not invalidate the cache, so `vm_rss`, `rss_*`, `vm_swap`, `vm_data`, and
@@ -7669,6 +7850,32 @@ impl MemoryManager {
         state: LockDepReadGuard<'_, MemoryManagerState>,
         cache_mode: StatsCacheMode,
     ) -> MemoryStats {
+        self.get_stats_locked_impl(current_task, state, cache_mode, None)
+    }
+
+    /// Like [`Self::get_stats_locked`], using an explicit `now` timestamp (clamped to current
+    /// monotonic time so callers cannot pin future timestamps) for deterministic test clocks.
+    pub fn get_stats_locked_at(
+        &self,
+        current_task: &CurrentTask,
+        state: LockDepReadGuard<'_, MemoryManagerState>,
+        cache_mode: StatsCacheMode,
+        now: zx::MonotonicInstant,
+    ) -> MemoryStats {
+        self.get_stats_locked_impl(current_task, state, cache_mode, Some(now))
+    }
+
+    fn get_stats_locked_impl(
+        &self,
+        current_task: &CurrentTask,
+        state: LockDepReadGuard<'_, MemoryManagerState>,
+        cache_mode: StatsCacheMode,
+        fixed_now: Option<zx::MonotonicInstant>,
+    ) -> MemoryStats {
+        let sample_now = || match fixed_now {
+            Some(ts) => ts.min(zx::MonotonicInstant::get()),
+            None => zx::MonotonicInstant::get(),
+        };
         let is_self_read =
             current_task.mm().map_or(false, |mm| std::ptr::eq(Arc::as_ptr(&mm), self));
 
@@ -7677,20 +7884,22 @@ impl MemoryManager {
         // Like `VmSize`, `VmLck` counts the full size of the locked mappings, whether or not their
         // pages are resident.
         let locked_usage = state.mappings.locked_usage;
-        let now = zx::MonotonicInstant::get();
         let cache_ttl = match (cache_mode, is_self_read) {
             (StatsCacheMode::BypassForSelf, true) => None,
             (StatsCacheMode::AllowStaleForOthers, false) => Some(OTHER_READER_STATS_CACHE_TTL),
             _ => Some(STATS_CACHE_TTL),
         };
-        if let Some(cache_ttl) = cache_ttl {
+        let now = if let Some(cache_ttl) = cache_ttl {
             let cached = self.cached_stats.lock();
+            // Sample monotonic time under `cached_stats.lock()` on the production path so a reader
+            // waiting behind a writer does not observe a freshly cached `timestamp > now`.
+            let now = sample_now();
             if let Some((timestamp, mut stats)) = *cached {
                 // `munmap` does not invalidate `cached_stats`, so unmapping a large populated
                 // region can drop `total_usage` (`vm_size`) below the cached `vm_rss`. Bypass the
                 // cache when `stats.vm_rss > total_usage` so `vm_rss <= vm_size` always holds.
                 // Likewise for `rss_locked` and `locked_usage` (`vm_lck`).
-                if now - timestamp < cache_ttl
+                if is_cached_stats_fresh(timestamp, now, cache_ttl)
                     && stats.vm_rss <= total_usage
                     && stats.rss_locked <= locked_usage
                 {
@@ -7700,7 +7909,10 @@ impl MemoryManager {
                     return stats;
                 }
             }
-        }
+            now
+        } else {
+            sample_now()
+        };
 
         let mut stats = MemoryStats::default();
         // Recounting all the mappings is O(number of mappings), so it's only done in debug builds.
@@ -7805,9 +8017,16 @@ impl MemoryManager {
         // the committed bytes high water mark.
         stats.vm_rss_hwm = STUB_VM_RSS_HWM;
         // Do not cache the stats if the cache was invalidated after the snapshot was taken, as they
-        // may not reflect the change that invalidated it.
+        // may not reflect the change that invalidated it, or if a strictly newer valid walk already
+        // populated `cached_stats`.
         let mut cached_stats = self.cached_stats.lock();
-        if self.cached_stats_invalidations.load(Ordering::Relaxed) == invalidations {
+        let cached_is_newer = cached_stats.is_some_and(|(cached_ts, _)| {
+            cached_ts != zx::MonotonicInstant::INFINITE_PAST && cached_ts > now
+        });
+        if self.cached_stats_invalidations.load(Ordering::Relaxed) == invalidations
+            && now != zx::MonotonicInstant::INFINITE_PAST
+            && !cached_is_newer
+        {
             *cached_stats = Some((now, stats));
         }
         stats
@@ -8031,6 +8250,14 @@ const _: () = assert!(STATS_CACHE_TTL.into_nanos() < OTHER_READER_STATS_CACHE_TT
 /// below it and get exact first reads.
 const MIN_FORK_SEED_TOTAL_USAGE: usize = 1 << 30;
 
+fn is_cached_stats_fresh(
+    timestamp: zx::MonotonicInstant,
+    now: zx::MonotonicInstant,
+    ttl: zx::MonotonicDuration,
+) -> bool {
+    timestamp != zx::MonotonicInstant::INFINITE_PAST && now >= timestamp && now - timestamp < ttl
+}
+
 /// Returns the `cached_stats` entry that a forked child with `child_total_usage` bytes of mappings
 /// starts with, given its parent's entry.
 ///
@@ -8049,7 +8276,9 @@ fn seed_child_cached_stats(
     let (timestamp, mut stats) = parent?;
     // `get_stats` would never use an entry that is expired for every reader, or that has more
     // resident memory than the child has mappings.
-    if now - timestamp >= OTHER_READER_STATS_CACHE_TTL || stats.vm_rss > child_total_usage {
+    if !is_cached_stats_fresh(timestamp, now, OTHER_READER_STATS_CACHE_TTL)
+        || stats.vm_rss > child_total_usage
+    {
         return None;
     }
     // Memory locks are not inherited across fork.
@@ -8159,7 +8388,7 @@ mod tests {
     use starnix_uapi::user_address::{UserCString, UserRef};
     use starnix_uapi::{
         MAP_ANONYMOUS, MAP_FIXED, MAP_GROWSDOWN, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE,
-        PROT_READ, PROT_WRITE,
+        PROT_READ, PROT_WRITE, rlimit,
     };
     use test_case::test_case;
     use zerocopy::{FromBytes, Immutable, KnownLayout};
@@ -8474,6 +8703,142 @@ mod tests {
                 .expect("failed to drastically shrink brk to zero");
             assert_eq!(addr5, base_addr);
             assert_eq!(get_range(base_addr), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_initialize_brk_origin_bounds() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let initial_brk_origin = mm.state.read().brk_origin;
+
+            // Executable end at or beyond the user address space limit must be rejected without
+            // modifying `brk_origin`.
+            assert_eq!(mm.initialize_brk_origin(mm.maximum_valid_user_address), error!(ENOMEM));
+            assert_eq!(mm.state.read().brk_origin, initial_brk_origin);
+            assert_eq!(
+                mm.initialize_brk_origin(UserAddress::from(0xffffff00_0000_0000)),
+                error!(ENOMEM)
+            );
+            assert_eq!(
+                mm.initialize_brk_origin(UserAddress::from(u64::MAX - 0x7ff)),
+                error!(ENOMEM)
+            );
+
+            // An executable end inside user space with an ASLR offset that would reach or exceed
+            // `maximum_valid_user_address` clamps the offset to the remaining page-aligned space.
+            let last_user_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(last_user_page, *PAGE_SIZE as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+            assert_eq!(mm.initialize_brk_origin_with_aslr(last_user_page, usize::MAX), Ok(()));
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+
+            let two_pages_below = (mm.maximum_valid_user_address - (*PAGE_SIZE * 2)).unwrap();
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(two_pages_below, (*PAGE_SIZE * 5) as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+            assert_eq!(
+                mm.initialize_brk_origin_with_aslr(two_pages_below, *PAGE_SIZE as usize),
+                Ok(())
+            );
+            assert_eq!(mm.state.read().brk_origin, last_user_page);
+
+            // `0` succeeds for ELFs with no `PT_LOAD` segments.
+            assert_eq!(mm.initialize_brk_origin(UserAddress::NULL), Ok(()));
+            assert!(mm.state.read().brk_origin < mm.maximum_valid_user_address);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_brk_top_page_overflow_does_not_panic() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            // Lower RLIMIT_DATA so `brk.base + rlimit_data` stays within `u64` in the top page
+            // and reaches page-rounding logic in `set_brk`.
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::DATA, rlimit { rlim_cur: 0x400, rlim_max: 0x400 });
+
+            // Unaligned `brk_origin` in the top page: `brk.current.round_up(*PAGE_SIZE)` fails.
+            let top_page_unaligned = UserAddress::from(u64::MAX - 0x7ff);
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = top_page_unaligned;
+            }
+            let requested = UserAddress::from(u64::MAX - 0x5ff);
+            assert_eq!(mm.set_brk(&current_task, requested), Ok(top_page_unaligned));
+
+            // Page-aligned `brk_origin` at the start of the top page: `brk.current.round_up`
+            // succeeds while `addr.round_up(*PAGE_SIZE)` fails.
+            let top_page_start = UserAddress::from(u64::MAX - (*PAGE_SIZE - 1));
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = top_page_start;
+            }
+            let requested_in_top_page = UserAddress::from(top_page_start.ptr() as u64 + 0x100);
+            assert_eq!(mm.set_brk(&current_task, requested_in_top_page), Ok(top_page_start));
+
+            // Out-of-user-space `brk_origin` below the top page must not advance `brk.current`
+            // even when `old_end == new_end`.
+            let non_canonical = UserAddress::from(0xffffff00_0000_0001);
+            {
+                let mut state = mm.state.write();
+                state.brk = None;
+                state.brk_origin = non_canonical;
+            }
+            let requested_non_canonical = UserAddress::from(0xffffff00_0000_0100);
+            assert_eq!(mm.set_brk(&current_task, requested_non_canonical), Ok(non_canonical));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_brk_user_address_upper_bound() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let last_user_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            assert_eq!(mm.initialize_brk_origin_with_aslr(last_user_page, 0), Ok(()));
+            mm.state.write().brk = None;
+
+            // Ensure RLIMIT_DATA permits requests past `maximum_valid_user_address` so the
+            // rejection below is enforced by the user-space upper bound.
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::DATA, rlimit { rlim_cur: *PAGE_SIZE * 4, rlim_max: *PAGE_SIZE * 4 });
+
+            // Attempting to grow past `maximum_valid_user_address` from a valid origin is
+            // rejected without advancing `brk.current`.
+            let past_max = (mm.maximum_valid_user_address + 1u64).unwrap();
+            assert_eq!(mm.set_brk(&current_task, past_max), Ok(last_user_page));
+            assert_eq!(mm.set_brk(&current_task, UserAddress::NULL), Ok(last_user_page));
+
+            // Growing up to `maximum_valid_user_address` succeeds and maps the final user page.
+            assert_eq!(
+                mm.set_brk(&current_task, mm.maximum_valid_user_address),
+                Ok(mm.maximum_valid_user_address)
+            );
+            assert!(mm.state.read().mappings.get(last_user_page).is_some());
+
+            // Growing further past `maximum_valid_user_address` is rejected without advancing
+            // `brk.current`.
+            assert_eq!(mm.set_brk(&current_task, past_max), Ok(mm.maximum_valid_user_address));
+            assert_eq!(
+                mm.set_brk(&current_task, UserAddress::NULL),
+                Ok(mm.maximum_valid_user_address)
+            );
         })
         .await;
     }
@@ -9011,6 +9376,249 @@ mod tests {
 
             // Searching for more memory than available should fail.
             assert_eq!(mm.state.read().find_next_unused_range(mmap_top), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_find_next_unused_range_respects_restricted_aspace_base() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
+            let mmap_top = mm.state.read().mmap_top;
+            let total_available = mmap_top - base;
+
+            // With no mappings, an allocation filling `[RESTRICTED_ASPACE_BASE, mmap_top)` fits at
+            // `RESTRICTED_ASPACE_BASE`, while anything larger fails rather than dropping below it.
+            assert_eq!(mm.state.read().find_next_unused_range(total_available), Some(base));
+            assert_eq!(mm.state.read().find_next_unused_range(total_available + page_size), None);
+
+            // Fill `[RESTRICTED_ASPACE_BASE, mmap_top)` so the lowest mapping starts at
+            // `RESTRICTED_ASPACE_BASE` and no gaps exist.
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(base),
+                    total_available,
+                    ProtectionFlags::empty(),
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                Ok(base),
+            );
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE), None);
+            assert_eq!(mm.state.read().find_next_unused_range(page_size), None);
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE / 2), None);
+
+            // Opening a single page at `RESTRICTED_ASPACE_BASE` fits exactly one page.
+            mm.unmap(base, page_size).expect("unmap lowest page");
+            assert_eq!(mm.state.read().find_next_unused_range(page_size), Some(base));
+            assert_eq!(mm.state.read().find_next_unused_range(2 * page_size), None);
+            assert_eq!(mm.state.read().find_next_unused_range(RESTRICTED_ASPACE_BASE), None);
+
+            // Clear `[RESTRICTED_ASPACE_BASE, mmap_top)` and test GROWSDOWN guard-page exhaustion.
+            mm.unmap((base + page_size).unwrap(), total_available - page_size)
+                .expect("unmap remainder");
+
+            let check_growsdown_boundary =
+                |growsdown_addr: UserAddress,
+                 expected_one_page: Option<UserAddress>,
+                 larger_len: usize| {
+                    assert_eq!(
+                        mm.map_anonymous(
+                            DesiredAddress::Fixed(growsdown_addr),
+                            page_size,
+                            ProtectionFlags::READ | ProtectionFlags::WRITE,
+                            MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+                            MappingName::None,
+                        ),
+                        Ok(growsdown_addr),
+                    );
+                    let filler_start = (growsdown_addr + page_size).unwrap();
+                    assert_eq!(
+                        mm.map_anonymous(
+                            DesiredAddress::Fixed(filler_start),
+                            mmap_top - filler_start,
+                            ProtectionFlags::empty(),
+                            MappingOptions::ANONYMOUS,
+                            MappingName::None,
+                        ),
+                        Ok(filler_start),
+                    );
+                    assert_eq!(
+                        mm.state.read().find_next_unused_range(page_size),
+                        expected_one_page
+                    );
+                    assert_eq!(mm.state.read().find_next_unused_range(larger_len), None);
+                    mm.unmap(growsdown_addr, mmap_top - growsdown_addr)
+                        .expect("unmap growsdown and filler");
+                };
+
+            let guard_size = GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS * page_size;
+
+            // A GROWSDOWN mapping within `GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS` pages of
+            // `RESTRICTED_ASPACE_BASE` inflates its guard region below `RESTRICTED_ASPACE_BASE`,
+            // consuming all space below it.
+            let near_base_growsdown = (base + 10 * page_size).unwrap();
+            check_growsdown_boundary(near_base_growsdown, None, RESTRICTED_ASPACE_BASE);
+
+            // Placing the GROWSDOWN mapping exactly `GUARD_PAGE_COUNT_FOR_GROWSDOWN_MAPPINGS`
+            // pages above `RESTRICTED_ASPACE_BASE` leaves zero usable pages below its guard region;
+            // shifting it up by one page leaves exactly one page at `RESTRICTED_ASPACE_BASE`.
+            let exact_guard_growsdown = (base + guard_size).unwrap();
+            check_growsdown_boundary(exact_guard_growsdown, None, RESTRICTED_ASPACE_BASE);
+
+            let one_page_above_guard_growsdown = (base + (guard_size + page_size)).unwrap();
+            check_growsdown_boundary(one_page_above_guard_growsdown, Some(base), 2 * page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_protection_range_at_null_terminates() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let page_one = (UserAddress::NULL + page_size).unwrap();
+            let page_two = (UserAddress::NULL + 2 * page_size).unwrap();
+            let growsdown_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+            );
+            let low_mapping = Mapping::new_private_anonymous(
+                growsdown_flags,
+                MappingName::None,
+                MappingMode::Eager,
+            );
+            let high_mapping = Mapping::new_private_anonymous(
+                growsdown_flags,
+                MappingName::Stack,
+                MappingMode::Eager,
+            );
+
+            let mut state = mm.state.write();
+            let _ = state.mappings.insert(UserAddress::NULL..page_one, low_mapping);
+            assert_eq!(
+                state.protection_range(
+                    UserAddress::NULL,
+                    page_one,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                Ok(UserAddress::NULL..page_one),
+            );
+
+            // Insert a distinct adjacent GROWSDOWN mapping above page 0 so `protection_range`
+            // walks down to `UserAddress::NULL` and stops without looping.
+            let _ = state.mappings.insert(page_one..page_two, high_mapping);
+            assert_eq!(state.mappings.get(page_one).unwrap().0, &(page_one..page_two));
+            assert_eq!(
+                state.protection_range(
+                    page_one,
+                    page_two,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                Ok(UserAddress::NULL..page_two),
+            );
+
+            let _ = state.mappings.remove(UserAddress::NULL..page_two);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remap_move_forked_lazy_growsdown_exhausted_aspace_returns_enomem() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let base = UserAddress::from_ptr(RESTRICTED_ASPACE_BASE);
+            let mmap_top = mm.state.read().mmap_top;
+            let growsdown_len = RESTRICTED_ASPACE_BASE / 2;
+            let target_len = RESTRICTED_ASPACE_BASE;
+            assert_eq!(growsdown_len * 2, target_len);
+
+            // Place a MAP_GROWSDOWN mapping at `RESTRICTED_ASPACE_BASE` and fill the rest of
+            // `[RESTRICTED_ASPACE_BASE, mmap_top)` immediately above it so in-place growth is
+            // blocked and no gap fits the remapped size.
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(base),
+                    growsdown_len,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS | MappingOptions::GROWSDOWN,
+                    MappingName::None,
+                ),
+                Ok(base),
+            );
+            current_task.write_memory(base, b"growsdown").expect("write growsdown page");
+
+            let blocker_start = (base + growsdown_len).unwrap();
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Fixed(blocker_start),
+                    mmap_top - blocker_start,
+                    ProtectionFlags::empty(),
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                ),
+                Ok(blocker_start),
+            );
+
+            // Fork so the child inherits the MAP_GROWSDOWN mapping as `MappingMode::Lazy`.
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            {
+                let state = child_mm.state.read();
+                let (_, mapping) = state.mappings.get(base).expect("forked growsdown mapping");
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::GROWSDOWN));
+            }
+
+            // Growing to `RESTRICTED_ASPACE_BASE` or `growsdown_len + page_size` must fail with
+            // `ENOMEM` instead of placing a lazy mapping at `UserAddress::NULL` or below
+            // `RESTRICTED_ASPACE_BASE`.
+            assert_eq!(
+                child_mm.remap(
+                    &child,
+                    base,
+                    growsdown_len,
+                    target_len,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::NULL,
+                ),
+                error!(ENOMEM),
+            );
+            assert_eq!(
+                child_mm.remap(
+                    &child,
+                    base,
+                    growsdown_len,
+                    growsdown_len + page_size,
+                    MremapFlags::MAYMOVE,
+                    UserAddress::NULL,
+                ),
+                error!(ENOMEM),
+            );
+
+            {
+                let state = child_mm.state.read();
+                assert!(state.mappings.range(UserAddress::NULL..base).next().is_none());
+                let (range, mapping) =
+                    state.mappings.get(base).expect("original growsdown mapping preserved");
+                assert_eq!(range, &(base..blocker_start));
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::GROWSDOWN));
+            }
+
+            assert_eq!(
+                child_mm.protect(
+                    &child,
+                    UserAddress::NULL,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::GROWSDOWN,
+                ),
+                error!(EINVAL),
+            );
+            assert_eq!(child.read_memory_to_array::<9>(base).unwrap(), *b"growsdown");
         })
         .await;
     }
@@ -10108,40 +10716,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_set_vma_name_partial() {
-        spawn_kernel_and_run(async |current_task| {
-            let mapping_addr = map_memory(&current_task, UserAddress::default(), 3 * *PAGE_SIZE);
-
-            assert_eq!(
-                current_task.mm().unwrap().set_mapping_name(
-                    (mapping_addr + *PAGE_SIZE).unwrap(),
-                    *PAGE_SIZE as usize,
-                    Some("foo".into()),
-                ),
-                Ok(())
-            );
-
-            // This should split the mapping into 3 pieces with the second piece having the name "foo"
-            {
-                let mm = current_task.mm().unwrap();
-                let state = mm.state.read();
-
-                let (_, mapping) = state.mappings.get(mapping_addr).unwrap();
-                assert_eq!(mapping.name(), MappingName::None);
-
-                let (_, mapping) =
-                    state.mappings.get((mapping_addr + *PAGE_SIZE).unwrap()).unwrap();
-                assert_eq!(mapping.name(), MappingName::Vma("foo".into()));
-
-                let (_, mapping) =
-                    state.mappings.get((mapping_addr + (2 * *PAGE_SIZE)).unwrap()).unwrap();
-                assert_eq!(mapping.name(), MappingName::None);
-            }
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_preserve_name_snapshot() {
         spawn_kernel_and_run(async |current_task| {
             let mapping_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
@@ -11030,15 +11604,23 @@ mod tests {
             mm.mlock(current_task, addr, page_size * 2, false).expect("mlock failed");
             let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
             assert!(stats.rss_locked > 0);
-            // Keep the cached stats from expiring, even if this thread is preempted.
-            let far_future = zx::MonotonicInstant::get() + zx::MonotonicDuration::from_hours(1);
-            mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
+            // Keep the cached stats within STATS_CACHE_TTL deterministically without pinning a
+            // future timestamp (which `get_stats_locked_at` treats as a miss before checking
+            // `rss_locked`).
+            let fake_ts = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+            let hit_now = fake_ts + zx::MonotonicDuration::from_millis(500);
+            mm.cached_stats.lock().as_mut().unwrap().0 = fake_ts;
 
             // munmap() doesn't invalidate the cached stats, but they are no longer used once their
             // locked resident memory exceeds the locked memory.
             mm.unmap(addr, page_size * 2).expect("munmap failed");
             assert!(stats.vm_rss <= mm.state.read().mappings.total_usage);
-            let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+            let stats = mm.get_stats_locked_at(
+                current_task,
+                mm.state.read(),
+                StatsCacheMode::AllowCached,
+                hit_now,
+            );
             assert_eq!(stats.vm_lck, 0);
             assert_eq!(stats.rss_locked, 0);
         })
@@ -12182,16 +12764,23 @@ mod tests {
                 assert!(initial_stats.vm_size >= 2 * page_size);
                 assert!(initial_stats.vm_rss >= page_size);
 
-                // Pin the cached timestamp far in the future for cache-hit assertions so the test
-                // cannot flake if the thread is preempted for longer than the TTL on a loaded bot.
-                let far_future = zx::MonotonicInstant::get() + zx::MonotonicDuration::from_hours(1);
-                mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
+                // Use an injected negative timestamp for deterministic within-TTL cache-hit checks
+                // so the test cannot flake even under >2s scheduler preemption, while keeping
+                // `timestamp <= MonotonicInstant::get()` (`get_stats_locked_at` rejects `now < timestamp`).
+                let fake_ts = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+                let hit_now = fake_ts + zx::MonotonicDuration::from_millis(500);
+                mm.cached_stats.lock().as_mut().unwrap().0 = fake_ts;
 
                 // Commit the second page of addr1 in-place (without changing mappings.generation)
                 // and verify a subsequent read within the TTL hits the cache.
                 current_task.write_memory((addr1 + page_size).unwrap(), &[1u8; 8]).unwrap();
 
-                let cached_hit = mm.get_stats(&reader, StatsCacheMode::AllowCached);
+                let cached_hit = mm.get_stats_locked_at(
+                    &reader,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    hit_now,
+                );
                 assert_eq!(
                     (cached_hit.vm_size, cached_hit.vm_rss),
                     (initial_stats.vm_size, initial_stats.vm_rss)
@@ -12209,7 +12798,7 @@ mod tests {
                 let expired_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(expired_stats.vm_size, initial_stats.vm_size);
                 assert_eq!(expired_stats.vm_rss - initial_stats.vm_rss, page_size);
-                mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
+                mm.cached_stats.lock().as_mut().unwrap().0 = fake_ts;
 
                 let addr2 = map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
                 current_task.write_memory(addr2, &[1u8; 8]).unwrap();
@@ -12218,13 +12807,23 @@ mod tests {
 
                 // Within the TTL, non-POPULATE VMA churn updates vm_size and vm_stack in O(1)
                 // without walking Zircon mappings (so vm_rss remains the cached value).
-                let churn_cached_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
+                let churn_cached_stats = mm.get_stats_locked_at(
+                    &reader,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    hit_now,
+                );
                 assert_eq!(churn_cached_stats.vm_size - initial_stats.vm_size, 3 * page_size);
                 assert_eq!(churn_cached_stats.vm_stack - initial_stats.vm_stack, page_size);
                 assert_eq!(churn_cached_stats.vm_rss, expired_stats.vm_rss);
 
                 mm.unmap(stack_addr, page_size).unwrap();
-                let unmapped_stack_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
+                let unmapped_stack_stats = mm.get_stats_locked_at(
+                    &reader,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    hit_now,
+                );
                 assert_eq!(unmapped_stack_stats.vm_size - initial_stats.vm_size, 2 * page_size);
                 assert_eq!(unmapped_stack_stats.vm_stack, initial_stats.vm_stack);
                 assert_eq!(unmapped_stack_stats.vm_rss, expired_stats.vm_rss);
@@ -12240,7 +12839,7 @@ mod tests {
                         MappingName::None,
                     )
                     .unwrap();
-                assert!(mm.cached_stats.lock().is_some());
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(fake_ts));
                 mm.unmap(prot_none_populated, page_size).unwrap();
 
                 // Accessible MappingOptions::POPULATE invalidates cached_stats so an immediate
@@ -12256,16 +12855,23 @@ mod tests {
                         MappingName::None,
                     )
                     .unwrap();
-                assert!(mm.cached_stats.lock().is_none());
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
                 let bulk_populated_stats = mm.get_stats(&current_task, StatsCacheMode::AllowCached);
                 assert_eq!(
                     bulk_populated_stats.vm_rss - initial_stats.vm_rss,
                     3 * page_size + bulk_populated_len
                 );
-                mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
+                mm.cached_stats.lock().as_mut().unwrap().0 = fake_ts;
                 mm.unmap(bulk_populated_addr, bulk_populated_len).unwrap();
-                let after_bulk_unmap_stats =
-                    mm.get_stats(&current_task, StatsCacheMode::AllowCached);
+                let after_bulk_unmap_stats = mm.get_stats_locked_at(
+                    &current_task,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    hit_now,
+                );
                 assert_eq!(after_bulk_unmap_stats.vm_rss - initial_stats.vm_rss, 3 * page_size);
 
                 let _populated_addr = mm
@@ -12277,7 +12883,10 @@ mod tests {
                         MappingName::None,
                     )
                     .unwrap();
-                assert!(mm.cached_stats.lock().is_none());
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
 
                 let refreshed_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(refreshed_stats.vm_size - initial_stats.vm_size, 3 * page_size);
@@ -12296,7 +12905,7 @@ mod tests {
 
                 let synthetic_cached_rss = refreshed_stats.vm_size;
                 *mm.cached_stats.lock() = Some((
-                    far_future,
+                    fake_ts,
                     MemoryStats { vm_rss: synthetic_cached_rss, ..Default::default() },
                 ));
 
@@ -12306,7 +12915,12 @@ mod tests {
                             let mm = Arc::clone(&mm);
                             move |kthread| {
                                 assert!(kthread.mm().is_err());
-                                mm.get_stats(kthread, StatsCacheMode::BypassForSelf)
+                                mm.get_stats_locked_at(
+                                    kthread,
+                                    mm.state.read(),
+                                    StatsCacheMode::BypassForSelf,
+                                    hit_now,
+                                )
                             }
                         })
                         .build_with_sync_result();
@@ -12317,7 +12931,12 @@ mod tests {
                     (refreshed_stats.vm_size, synthetic_cached_rss)
                 );
 
-                let sibling_cached = mm.get_stats(&sibling, StatsCacheMode::AllowCached);
+                let sibling_cached = mm.get_stats_locked_at(
+                    &sibling,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    hit_now,
+                );
                 assert_eq!(
                     (sibling_cached.vm_size, sibling_cached.vm_rss),
                     (refreshed_stats.vm_size, synthetic_cached_rss)
@@ -12328,13 +12947,87 @@ mod tests {
                     (refreshed_stats.vm_size, refreshed_stats.vm_rss)
                 );
 
-                // 4. MemoryManager::mrelease() invalidates cached_stats so an immediate non-self read
-                // observes the released RSS rather than stale cached stats.
+                // Calling `get_stats_locked_at` with `now < cached_ts` must NOT false-hit via
+                // negative saturating `zx::Duration` subtraction, and must NOT overwrite the
+                // strictly newer valid cached entry with the older `fake_ts`.
+                *mm.cached_stats.lock() =
+                    Some((hit_now, MemoryStats { vm_rss: 123, ..Default::default() }));
+                let earlier_now_stats = mm.get_stats_locked_at(
+                    &reader,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    fake_ts,
+                );
+                assert_ne!(earlier_now_stats.vm_rss, 123);
+                assert!(earlier_now_stats.vm_rss >= refreshed_stats.vm_rss);
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, s)| (ts, s.vm_rss)),
+                    Some((hit_now, 123))
+                );
+
+                // An INFINITE_PAST cache entry must be treated as expired even if `now` is also
+                // INFINITE_PAST, and a miss at `INFINITE_PAST` must not store `INFINITE_PAST`.
+                *mm.cached_stats.lock() = None;
+                let inf_past_miss = mm.get_stats_locked_at(
+                    &reader,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    zx::MonotonicInstant::INFINITE_PAST,
+                );
+                assert!(inf_past_miss.vm_rss >= refreshed_stats.vm_rss);
+                assert!(mm.cached_stats.lock().is_none());
+
+                *mm.cached_stats.lock() = Some((
+                    zx::MonotonicInstant::INFINITE_PAST,
+                    MemoryStats { vm_rss: 123, ..Default::default() },
+                ));
+                let inf_past_stats = mm.get_stats_locked_at(
+                    &reader,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    zx::MonotonicInstant::INFINITE_PAST,
+                );
+                assert_ne!(inf_past_stats.vm_rss, 123);
+                assert!(inf_past_stats.vm_rss >= refreshed_stats.vm_rss);
+
+                // Calling `get_stats_locked_at` with a future timestamp clamps `now` to
+                // `MonotonicInstant::get()` instead of caching a future timestamp. This also
+                // repopulates `cached_stats` with a valid timestamp before the `madvise` check.
+                let future_now = zx::MonotonicInstant::get() + zx::MonotonicDuration::from_hours(1);
+                let clamped_stats = mm.get_stats_locked_at(
+                    &reader,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    future_now,
+                );
+                assert!(clamped_stats.vm_rss >= refreshed_stats.vm_rss);
+                let after_clamped_now = zx::MonotonicInstant::get();
+                assert!(mm.cached_stats.lock().is_some_and(|(ts, _)| {
+                    ts != zx::MonotonicInstant::INFINITE_PAST && ts <= after_clamped_now
+                }));
+
+                // 4. `madvise(MADV_DONTNEED | MADV_FREE)` preserves `cached_stats` so allocator
+                // and thread-stack reclaim do not force VMAR walks; `mrelease()` clears
+                // `cached_stats` to `None`.
+                let pre_madvise_ts = mm.cached_stats.lock().as_ref().map(|c| c.0);
+                assert!(pre_madvise_ts.is_some_and(|ts| ts != zx::MonotonicInstant::INFINITE_PAST));
+                mm.madvise(&current_task, addr2, page_size, starnix_uapi::MADV_DONTNEED).unwrap();
+                assert_eq!(mm.cached_stats.lock().as_ref().map(|c| c.0), pre_madvise_ts);
+                mm.madvise(
+                    &current_task,
+                    (addr2 + page_size).unwrap(),
+                    page_size,
+                    starnix_uapi::MADV_FREE,
+                )
+                .unwrap();
+                assert_eq!(mm.cached_stats.lock().as_ref().map(|c| c.0), pre_madvise_ts);
+
+                let pre_release_stats = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
                 mm.mrelease().unwrap();
                 assert!(mm.cached_stats.lock().is_none());
                 let post_release_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(post_release_stats.vm_size, refreshed_stats.vm_size);
-                assert!(post_release_stats.vm_rss + 5 * page_size <= refreshed_stats.vm_rss);
+                assert!(post_release_stats.vm_rss + 3 * page_size <= pre_release_stats.vm_rss);
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
@@ -12353,6 +13046,20 @@ mod tests {
         // Nor are entries that `get_stats` would not use.
         let expired = now - OTHER_READER_STATS_CACHE_TTL;
         assert!(seed_child_cached_stats(Some((expired, stats)), large, now).is_none());
+        assert!(
+            seed_child_cached_stats(Some((zx::MonotonicInstant::INFINITE_PAST, stats)), large, now)
+                .is_none()
+        );
+        assert!(
+            seed_child_cached_stats(
+                Some((zx::MonotonicInstant::INFINITE_PAST, stats)),
+                large,
+                zx::MonotonicInstant::INFINITE_PAST,
+            )
+            .is_none()
+        );
+        let future = now + zx::MonotonicDuration::from_seconds(1);
+        assert!(seed_child_cached_stats(Some((future, stats)), large, now).is_none());
         let too_resident = MemoryStats { vm_rss: large + 1, ..stats };
         assert!(seed_child_cached_stats(Some((now, too_resident)), large, now).is_none());
 
@@ -12550,6 +13257,136 @@ mod tests {
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_materialize_all_lazy_mappings_for_stats_invalidates_cached_stats() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
+            let page_size = *PAGE_SIZE as usize;
+
+            let memory = create_anonymous_mapping_memory(page_size as u64).unwrap();
+            memory.write(&[0x42; 16], 0).unwrap();
+            let addr = (mm.base_addr + 8 * page_size).unwrap();
+            let mapping = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(addr, memory, 0)),
+                MappingFlags::from_access_flags_and_options(
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                ),
+                MappingName::None,
+                MappingMode::Lazy,
+            );
+            mm.state.write().mappings.insert(addr..(addr + page_size).unwrap(), mapping);
+
+            // Before materializing lazy mappings, `get_stats` caches `vm_rss == 0`.
+            let before = mm.get_stats(current_task, StatsCacheMode::BypassForSelf);
+            assert_eq!(before.vm_rss, 0);
+            assert!(mm.cached_stats.lock().is_some());
+
+            // `materialize_all_lazy_mappings_for_stats()` materializes the mapping and expires
+            // `cached_stats` so a cached read immediately observes the newly mapped resident page.
+            mm.materialize_all_lazy_mappings_for_stats()
+                .expect("materialize_all_lazy_mappings_for_stats");
+            assert_eq!(
+                mm.cached_stats.lock().map(|(ts, _)| ts),
+                Some(zx::MonotonicInstant::INFINITE_PAST)
+            );
+            let after = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+            assert!(after.vm_rss >= page_size);
+            let cached_ts = mm.cached_stats.lock().map(|(ts, _)| ts);
+            assert!(cached_ts.is_some_and(|ts| ts != zx::MonotonicInstant::INFINITE_PAST));
+
+            // A second call when no lazy mappings remain takes the no-op fast path and leaves
+            // `cached_stats` valid.
+            mm.materialize_all_lazy_mappings_for_stats()
+                .expect("no-op materialize_all_lazy_mappings_for_stats");
+            assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), cached_ts);
+
+            // Single-range fault/usercopy materialization leaves `cached_stats` valid.
+            let memory2 = create_anonymous_mapping_memory(page_size as u64).unwrap();
+            memory2.write(&[0x43; 16], 0).unwrap();
+            let addr2 = (mm.base_addr + 12 * page_size).unwrap();
+            let mapping2 = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(addr2, memory2, 0)),
+                MappingFlags::from_access_flags_and_options(
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                ),
+                MappingName::None,
+                MappingMode::Lazy,
+            );
+            mm.state.write().mappings.insert(addr2..(addr2 + page_size).unwrap(), mapping2);
+            assert_eq!(mm.ensure_range_mapped_in_user_vmar(addr2, Some(page_size)), Ok(true));
+            assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), cached_ts);
+
+            // A writable unmodified `LAZY_PRIVATE_FILE` mapping inherited as `MappingMode::Lazy`
+            // across `fork()` must materialize as `MappingMode::Eager` without being CoW-promoted
+            // onto a child VMO.
+            let file = new_memfd(
+                current_task,
+                b"lazy_private_file_stats".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+            file.node().truncate(current_task, &file.name.mount, *PAGE_SIZE).unwrap();
+            let fd = current_task.add_file(file, FdFlags::empty()).unwrap();
+            let file_addr = do_mmap(
+                current_task,
+                UserAddress::default(),
+                page_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE,
+                fd,
+                0,
+            )
+            .expect("mmap private file");
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            let orig_koid = {
+                let state = child_mm.state.read();
+                let (_, m) = state.mappings.get(file_addr).expect("lazy private file present");
+                assert_eq!(m.mapping_mode(), MappingMode::Lazy);
+                assert!(m.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+                assert!(m.is_unmodified_private_file());
+                state
+                    .get_mapping_backing(m)
+                    .as_memory()
+                    .expect("memory backing")
+                    .memory()
+                    .get_koid()
+            };
+            child_mm
+                .materialize_all_lazy_mappings_for_stats()
+                .expect("materialize child lazy mappings");
+            {
+                let state = child_mm.state.read();
+                let (_, m) = state.mappings.get(file_addr).expect("eager private file present");
+                assert_eq!(m.mapping_mode(), MappingMode::Eager);
+                assert!(m.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+                assert!(m.is_unmodified_private_file());
+                assert_eq!(
+                    state
+                        .get_mapping_backing(m)
+                        .as_memory()
+                        .expect("memory backing")
+                        .memory()
+                        .get_koid(),
+                    orig_koid,
+                );
+            }
+            drop(child);
+
+            // A torn-down `MemoryManager` has its mappings cleared by `exec_internal`, so
+            // `materialize_all_lazy_mappings_for_stats()` returns `Ok(())` without touching the
+            // destroyed VMAR.
+            let _replacement_mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
+            assert!(mm.is_torn_down());
+            mm.materialize_all_lazy_mappings_for_stats()
+                .expect("torn-down materialize_all_lazy_mappings_for_stats");
+        })
         .await;
     }
 
@@ -12799,7 +13636,7 @@ mod tests {
             assert_eq!(mm.vdso_base(), UserAddress::default());
 
             let vdso_base = UserAddress::from_ptr(0x1234_0000);
-            mm.set_vdso_base(vdso_base);
+            mm.set_vdso_base(vdso_base, &mm.state.write());
             {
                 // Reading `vdso_base` must not acquire `mm.state`.
                 let _state_write_guard = mm.state.write();
@@ -12811,7 +13648,7 @@ mod tests {
                 let child_task = current_task.clone_task_for_test(0, None);
                 let child_mm = child_task.mm().expect("child task has mm");
                 assert_eq!(child_mm.vdso_base(), vdso_base);
-                child_mm.set_vdso_base(UserAddress::from_ptr(0x5678_0000));
+                child_mm.set_vdso_base(UserAddress::from_ptr(0x5678_0000), &child_mm.state.write());
                 assert_eq!(mm.vdso_base(), vdso_base);
             }
 
@@ -12827,6 +13664,51 @@ mod tests {
             .expect("failed to exec memory manager");
             assert_eq!(new_mm.vdso_base(), UserAddress::default());
             current_task.set_mm_for_test(new_mm);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_vdso_base_cleared_on_dontfork() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = Arc::clone(current_task.mm().expect("task has mm"));
+            let page_size = *PAGE_SIZE as usize;
+            let vmo = Arc::new(MemoryObject::from(
+                zx::Vmo::create(*PAGE_SIZE).unwrap().replace_as_executable(&VMEX_RESOURCE).unwrap(),
+            ));
+            let vdso_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    vmo,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    MappingOptions::DONT_SPLIT | MappingOptions::DONT_EXPAND,
+                    MappingName::Vdso,
+                )
+                .unwrap();
+            assert_eq!(mm.vdso_base(), vdso_addr);
+
+            // Forking before `MADV_DONTFORK` inherits both the mapping and `vdso_base`.
+            {
+                let child_task = current_task.clone_task_for_test(0, None);
+                let child_mm = child_task.mm().expect("child task has mm");
+                assert_eq!(child_mm.vdso_base(), vdso_addr);
+                assert!(child_mm.state.read().mappings.get(vdso_addr).is_some());
+            }
+
+            // Marking `[vdso]` `MADV_DONTFORK` clears `vdso_base` in the forked child while
+            // keeping the parent's `vdso_base` intact.
+            mm.madvise(current_task, vdso_addr, page_size, MADV_DONTFORK)
+                .expect("madvise MADV_DONTFORK");
+            assert_eq!(mm.vdso_base(), vdso_addr);
+            {
+                let child_task = current_task.clone_task_for_test(0, None);
+                let child_mm = child_task.mm().expect("child task has mm");
+                assert_eq!(child_mm.vdso_base(), UserAddress::NULL);
+                assert!(child_mm.state.read().mappings.get(vdso_addr).is_none());
+            }
+            assert_eq!(mm.vdso_base(), vdso_addr);
         })
         .await;
     }
@@ -13285,6 +14167,7 @@ mod tests {
                     MappingName::Vdso,
                 )
                 .unwrap();
+            assert_eq!(mm.vdso_base(), mem_vdso);
             let mem_blocker = mm
                 .map_anonymous(
                     DesiredAddress::Fixed((mem_region + 2 * page_size).unwrap()),
@@ -13294,7 +14177,6 @@ mod tests {
                     MappingName::None,
                 )
                 .unwrap();
-            mm.set_vdso_base(mem_vdso);
 
             // In-place growth (`1 -> 2` pages) preserves `vdso_base`.
             let grown_in_place = mm
@@ -13370,7 +14252,7 @@ mod tests {
                     MappingName::Vdso,
                 )
                 .unwrap();
-            mm.set_vdso_base(unmapped_vdso);
+            assert_eq!(mm.vdso_base(), unmapped_vdso);
             mm.unmap(unmapped_vdso, page_size).unwrap();
             assert_eq!(mm.vdso_base(), UserAddress::NULL);
             assert_eq!(compute_vdso_sigreturn_address(mm.vdso_base(), sigreturn_offset), 0);
@@ -13387,7 +14269,7 @@ mod tests {
                     MappingName::Vdso,
                 )
                 .unwrap();
-            mm.set_vdso_base(target_vdso);
+            assert_eq!(mm.vdso_base(), target_vdso);
             let other = mm
                 .map_anonymous(
                     DesiredAddress::Any,
@@ -15570,6 +16452,232 @@ mod tests {
             );
 
             mm.unmap(base, 3 * page_size).expect("cleanup");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_zxio_maybe_faultable_copy_out_of_range() {
+        let initial = [0x5au8; 32];
+        let mut kernel_buf = initial;
+        let page_size = *PAGE_SIZE as usize;
+        let shared_range = shared_aspace_range();
+
+        let cases = [
+            (0usize, 1usize),
+            (RESTRICTED_ASPACE_BASE - 1, 1),
+            (RESTRICTED_ASPACE_BASE - 4, 8),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS - 8, 16),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS - 1, 2),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS, 1),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS, page_size),
+            (shared_range.start - 1, 2),
+            (shared_range.end - 8, 16),
+            (shared_range.end, 1),
+            (shared_range.end + page_size, 1),
+            (RESTRICTED_ASPACE_HIGHEST_ADDRESS - 8, usize::MAX),
+            (usize::MAX - 4, 8),
+            (usize::MAX, 1),
+        ];
+
+        for (faultable_addr, count) in cases {
+            // SAFETY: Each `faultable_addr..faultable_addr + count` falls outside
+            // `RESTRICTED_ASPACE_RANGE`, inside Zircon's 1-page guard gap, past
+            // `shared_range.end`, or overflows `usize`, so `zxio_maybe_faultable_copy_impl`
+            // returns `false` before accessing either pointer.
+            let copy_in_ok = unsafe {
+                zxio_maybe_faultable_copy_impl(
+                    kernel_buf.as_mut_ptr(),
+                    faultable_addr as *const u8,
+                    count,
+                    /*ret_dest=*/ false,
+                )
+            };
+            assert!(
+                !copy_in_ok,
+                "expected copy-in rejection for addr={faultable_addr:#x} count={count}"
+            );
+            assert_eq!(kernel_buf, initial);
+
+            // SAFETY: Same as above, with the out-of-range pointer as `dest`.
+            let copy_out_ok = unsafe {
+                zxio_maybe_faultable_copy_impl(
+                    faultable_addr as *mut u8,
+                    kernel_buf.as_ptr(),
+                    count,
+                    /*ret_dest=*/ true,
+                )
+            };
+            assert!(
+                !copy_out_ok,
+                "expected copy-out rejection for addr={faultable_addr:#x} count={count}"
+            );
+        }
+
+        // Zero-length copies always succeed without accessing either pointer.
+        // SAFETY: `count == 0` returns `true` immediately without dereferencing either pointer.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                kernel_buf.as_mut_ptr(),
+                RESTRICTED_ASPACE_HIGHEST_ADDRESS as *const u8,
+                0,
+                /*ret_dest=*/ false,
+            )
+        });
+        // SAFETY: Same as above, with `ret_dest = true`.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                RESTRICTED_ASPACE_HIGHEST_ADDRESS as *mut u8,
+                kernel_buf.as_ptr(),
+                0,
+                /*ret_dest=*/ true,
+            )
+        });
+    }
+
+    #[::fuchsia::test]
+    fn test_zxio_maybe_faultable_copy_normal_aspace() {
+        let shared_range = shared_aspace_range();
+        let assert_in_shared = |buf: &[u8]| {
+            let start = buf.as_ptr() as usize;
+            let end = start + buf.len();
+            assert!(start >= shared_range.start, "{start:#x} < {:#x}", shared_range.start);
+            assert!(end <= shared_range.end, "{end:#x} > {:#x}", shared_range.end);
+        };
+
+        let payload = b"normal-aspace-payload";
+        let mut buf_a = payload.to_vec();
+        let mut buf_b = vec![0u8; payload.len()];
+        assert_in_shared(&buf_a);
+        assert_in_shared(&buf_b);
+
+        // SAFETY: `buf_a` and `buf_b` are valid, non-faulting, disjoint buffers inside
+        // `shared_aspace_range()` of equal length.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                buf_b.as_mut_ptr(),
+                buf_a.as_ptr(),
+                buf_a.len(),
+                /*ret_dest=*/ true,
+            )
+        });
+        assert_eq!(buf_b, payload);
+
+        let reverse_payload = b"reverse-normal-string";
+        assert_eq!(reverse_payload.len(), buf_b.len());
+        buf_b.copy_from_slice(reverse_payload);
+        // SAFETY: `buf_a` and `buf_b` are valid, non-faulting, disjoint buffers inside
+        // `shared_aspace_range()` of equal length.
+        assert!(unsafe {
+            zxio_maybe_faultable_copy_impl(
+                buf_a.as_mut_ptr(),
+                buf_b.as_ptr(),
+                buf_b.len(),
+                /*ret_dest=*/ false,
+            )
+        });
+        assert_eq!(buf_a, reverse_payload);
+    }
+
+    #[::fuchsia::test]
+    async fn test_unified_transfer_straddling_ceiling_does_not_materialize_or_promote() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let file = new_memfd(
+                current_task,
+                b"top_page_memfd".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .unwrap();
+            file.node().truncate(current_task, &file.name.mount, *PAGE_SIZE).unwrap();
+            let fd = current_task.add_file(file, FdFlags::empty()).unwrap();
+
+            let mm = current_task.mm().unwrap();
+            let top_page = (mm.maximum_valid_user_address - *PAGE_SIZE).unwrap();
+            let mapped = do_mmap(
+                current_task,
+                top_page,
+                page_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_FIXED,
+                fd,
+                0,
+            )
+            .expect("mmap top page");
+            assert_eq!(mapped, top_page);
+
+            // Fork so the child's mapping is both `MappingMode::Lazy` and `LAZY_PRIVATE_FILE`.
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            {
+                let state = child_mm.state.read();
+                let (_, mapping) = state.mappings.get(top_page).expect("top page mapped");
+                assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+                assert!(mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+            }
+
+            let straddle = (top_page + (page_size - 8)).unwrap();
+            let mut read_buf = [MaybeUninit::<u8>::uninit(); 16];
+            assert_eq!(
+                child_mm.unified_read_memory_partial(&child, straddle, &mut read_buf).unwrap_err(),
+                errno!(EFAULT)
+            );
+            assert_eq!(
+                child_mm.unified_write_memory_partial(&child, straddle, &[0xaa; 16]),
+                error!(EFAULT)
+            );
+            assert_eq!(child_mm.unified_zero(&child, straddle, 16), error!(EFAULT));
+
+            // Below `base_addr` and overflowing ranges also return `EFAULT` upfront.
+            let below_base = (child_mm.base_addr - 8usize).unwrap();
+            let overflow = UserAddress::from_ptr(usize::MAX - 4);
+            assert_eq!(
+                child_mm.unified_write_memory_partial(&child, below_base, &[1; 16]),
+                error!(EFAULT)
+            );
+            assert_eq!(child_mm.unified_zero(&child, overflow, 16), error!(EFAULT));
+
+            // The failing transfers must not materialize the lazy mapping or CoW-promote it.
+            let state = child_mm.state.read();
+            let (_, mapping) = state.mappings.get(top_page).expect("top page still mapped");
+            assert_eq!(mapping.mapping_mode(), MappingMode::Lazy);
+            assert!(mapping.flags().contains(MappingFlags::LAZY_PRIVATE_FILE));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mlock_shadow_process_is_vmo_pinned() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let vmo = zx::Vmo::create(2 * page_size as u64).expect("vmo");
+            let koid = vmo.koid().expect("koid");
+
+            assert!(MlockShadowProcess::peek(kernel).is_none());
+
+            let shadow = MlockShadowProcess::get_or_try_init(kernel).expect("shadow");
+            assert!(!shadow.is_vmo_pinned(koid));
+
+            let pin1 = shadow.pin_pages(&vmo, 0, page_size).expect("pin1");
+            {
+                // Verify LockDep ordering: `peek` and `is_vmo_pinned` are safe while holding
+                // `mm.state.read()`.
+                let _state = mm.state.read();
+                let peeked = MlockShadowProcess::peek(kernel).expect("peeked shadow");
+                assert!(peeked.is_vmo_pinned(koid));
+            }
+
+            let pin2 = pin1.pin_in_same_vmar(&vmo, page_size as u64, page_size).expect("pin2");
+            assert!(shadow.is_vmo_pinned(koid));
+
+            drop(pin1);
+            assert!(shadow.is_vmo_pinned(koid));
+
+            drop(pin2);
+            assert!(!shadow.is_vmo_pinned(koid));
         })
         .await;
     }

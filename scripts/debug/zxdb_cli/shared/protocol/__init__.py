@@ -55,8 +55,10 @@ from shared.protocol.get_state import (
 )
 from shared.protocol.handles import (
     HandleEntry,
+    HandleInfo,
     HandlesRequest,
     HandlesResponse,
+    HandleVmoInfo,
 )
 from shared.protocol.hello import HelloRequest
 from shared.protocol.mem_read import (
@@ -161,8 +163,10 @@ __all__ = [
     "AspaceRequest",
     "AspaceResponse",
     "HandleEntry",
+    "HandleInfo",
     "HandlesRequest",
     "HandlesResponse",
+    "HandleVmoInfo",
     "MemoryRowEntry",
     "MemReadRequest",
     "MemReadResponse",

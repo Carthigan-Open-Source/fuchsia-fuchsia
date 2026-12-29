@@ -27,7 +27,6 @@
 #include "src/graphics/display/lib/api-types/cpp/config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/coordinate-transformation.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-image-id.h"
-#include "src/graphics/display/lib/api-types/cpp/event-id.h"
 #include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 #include "src/graphics/display/lib/api-types/cpp/layer-id.h"
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
@@ -113,16 +112,17 @@ bool Layer::ResolveDraftLayerProperties() {
 
     waiting_images_.RemoveAllImages();
     committed_image_ = nullptr;
+    committed_image_config_stamp_ = display::kInvalidConfigStamp;
   }
   return true;
 }
 
-bool Layer::ResolveDraftImage(FenceCollection* fences, display::ConfigStamp stamp) {
+bool Layer::ResolveDraftImage(display::ConfigStamp stamp) {
   if (draft_image_ != nullptr) {
-    auto wait_fence = fences->GetFence(draft_image_wait_event_id_);
-    draft_image_wait_event_id_ = display::kInvalidEventId;
-    if (auto result = waiting_images_.PushImage(std::move(draft_image_), std::move(wait_fence));
-        result.is_error()) {
+    const zx::result<> push_image_result =
+        waiting_images_.PushImage(std::move(draft_image_), std::move(draft_image_wait_fence_));
+    if (push_image_result.is_error()) {
+      fdf::error("Failed to push waiting image: {}", push_image_result);
       return false;
     }
   }
@@ -135,8 +135,8 @@ bool Layer::ResolveDraftImage(FenceCollection* fences, display::ConfigStamp stam
   //
   // This is because the same image can appear in multiple configs. If we only
   // set the stamp when the image moves from `draft_image_` to
-  // `waiting_images_`, then we would improperly compute the vsync config stamp
-  // sent in `CoordinatorListener.OnVsync`. Consequently, the client would
+  // `waiting_images_`, then we would improperly compute the config stamp sent
+  // in `CoordinatorListener.OnConfigLatched`. Consequently, the client would
   // improperly compute whether a particular image is free to reuse.
   waiting_images_.UpdateLatestClientConfigStamp(stamp);
   return true;
@@ -151,6 +151,7 @@ void Layer::CommitChanges() {
   const bool is_solid_color_fill = image_source.width() == 0 && image_source.height() == 0;
   if (is_solid_color_fill) {
     committed_image_ = nullptr;
+    committed_image_config_stamp_ = display::kInvalidConfigStamp;
     waiting_images_.RemoveAllImages();
   }
 
@@ -169,7 +170,7 @@ void Layer::CommitChanges() {
 
 void Layer::DiscardChanges() {
   draft_image_config_gen_ = applied_image_config_gen_;
-  draft_image_ = nullptr;
+  RetireDraftImage();
   if (draft_layer_config_differs_from_committed_) {
     draft_layer_config_ = committed_layer_config_;
     draft_layer_config_differs_from_committed_ = false;
@@ -199,7 +200,7 @@ bool Layer::CleanUpImage(const Image& image) {
 
 std::optional<display::ConfigStamp> Layer::GetCurrentClientConfigStamp() const {
   if (committed_image_ != nullptr) {
-    return committed_image_->latest_client_config_stamp();
+    return committed_image_config_stamp_;
   }
   return std::nullopt;
 }
@@ -210,23 +211,25 @@ bool Layer::ActivateLatestReadyImage() {
     return false;
   }
 
+  const display::ConfigStamp newest_ready_config_stamp =
+      newest_ready_image->latest_client_config_stamp();
+
   // `newest_ready_image` can have the same config stamp as `committed_image_`,
   // since an image can be reused across multiple configs.
   if (committed_image_ != nullptr) {
     ZX_DEBUG_ASSERT_MSG(
-        newest_ready_image->latest_client_config_stamp() >=
-            committed_image_->latest_client_config_stamp(),
+        newest_ready_config_stamp >= committed_image_config_stamp_,
         "Invalid image applied on Layer #%" PRIu64 ": The most recent ready image (#%" PRIu64
         ") was applied in config #%" PRIu64 "; the current applied image (#%" PRIu64
         ") was applied in config #%" PRIu64
         ". It's not allowed to apply an image in a config "
         "with an earlier stamp.",
-        id().value(), newest_ready_image->id().value(),
-        newest_ready_image->latest_client_config_stamp().value(), committed_image_->id().value(),
-        committed_image_->latest_client_config_stamp().value());
+        id().value(), newest_ready_image->id().value(), newest_ready_config_stamp.value(),
+        committed_image_->id().value(), committed_image_config_stamp_.value());
   }
 
   committed_image_ = std::move(newest_ready_image);
+  committed_image_config_stamp_ = newest_ready_config_stamp;
   committed_layer_config_ = display::DriverLayer({
       .display_destination = committed_layer_config_.display_destination(),
       .image_source = committed_layer_config_.image_source(),
@@ -278,7 +281,7 @@ void Layer::SetPrimaryConfig(display::ImageMetadata image_metadata) {
   draft_layer_config_differs_from_committed_ = true;
 
   ++draft_image_config_gen_;
-  draft_image_ = nullptr;
+  RetireDraftImage();
 }
 
 void Layer::SetPrimaryPosition(display::CoordinateTransformation image_source_transformation,
@@ -336,21 +339,24 @@ void Layer::SetColorConfig(display::Color color, display::Rectangle display_dest
 
   draft_layer_config_differs_from_committed_ = true;
 
-  draft_image_ = nullptr;
+  RetireDraftImage();
 }
 
-void Layer::SetImage(fbl::RefPtr<Image> image, display::EventId wait_event_id) {
+void Layer::SetImage(fbl::RefPtr<Image> image, fbl::RefPtr<Fence> wait_fence) {
+  ZX_DEBUG_ASSERT(image != nullptr);
   draft_image_ = std::move(image);
-  draft_image_wait_event_id_ = wait_event_id;
+  draft_image_wait_fence_ = std::move(wait_fence);
 }
 
 bool Layer::MarkFenceReady(Fence& fence) { return waiting_images_.MarkFenceReady(fence); }
 
 bool Layer::HasWaitingImages() const { return waiting_images_.size() > 0; }
 
+void Layer::ClearWaitingImages() { waiting_images_.RemoveAllImages(); }
+
 void Layer::RetireDraftImage() {
   draft_image_ = nullptr;
-  draft_image_wait_event_id_ = display::kInvalidEventId;
+  draft_image_wait_fence_ = nullptr;
 }
 
 void Layer::RetireWaitingImage(const Image& image) { waiting_images_.RemoveImage(image); }
@@ -360,6 +366,7 @@ bool Layer::RetireAppliedImage() {
     return false;
   }
   committed_image_ = nullptr;
+  committed_image_config_stamp_ = display::kInvalidConfigStamp;
   return in_use();
 }
 

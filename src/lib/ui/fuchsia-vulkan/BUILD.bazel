@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component_manifest",
@@ -28,14 +29,11 @@ rustc_library(
     ],
 )
 
-# meta/fuchsia_vulkan_tests.cml expects bin/fuchsia_vulkan_lib_test.
-# @bazel2gn:raw_attribute:output_name = "fuchsia_vulkan_lib_test"
 rustc_test(
     name = "fuchsia-vulkan_test",
     crate = ":fuchsia-vulkan",
     # Explicit link_deps puts libvulkan.so in default_runfiles for
-    # fx_packaged_binary; skip in bazel2gn since `crate` already supplies it.
-    # @bazel2gn:skip
+    # fx_packaged_binary.
     link_deps = ["//src/lib/vulkan"],
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
@@ -44,6 +42,7 @@ fx_packaged_binary(
     name = "fuchsia-vulkan_test_packaged_bin",
     testonly = True,
     binary = ":fuchsia-vulkan_test",
+    # meta/fuchsia_vulkan_tests.cml expects bin/fuchsia_vulkan_lib_test.
     binary_name = "fuchsia_vulkan_lib_test",
 )
 
@@ -65,8 +64,6 @@ fx_test_component(
     deps = [":fuchsia-vulkan_test_packaged_bin"],
 )
 
-# GN copy is hand-written in BUILD.gn because it uses `vulkan_envs`, which has no Bazel equivalent.
-# @bazel2gn:skip
 fx_package(
     name = "fuchsia_vulkan_tests-package",
     package_name = "fuchsia_vulkan_tests",
@@ -75,18 +72,22 @@ fx_package(
 
 fx_test(
     name = "fuchsia_vulkan_tests",
+    # Mirrors `vulkan_envs` in //src/lib/vulkan/vulkan.gni.
     environments = [
         "//build/testing/environments:aemu_env",
         "//build/testing/environments:astro_env",
         "//build/testing/environments:nelson_env",
-        "//build/testing/environments:nuc11_env",
         "//build/testing/environments:sherlock_env",
         "//build/testing/environments:sorrel_env",
         "//build/testing/environments:vim3_env",
-    ],
+    ] + (select({
+        # TODO(https://fxbug.dev/578611325) - address perf issues causing
+        # flakiness of graphics tests with coverage enabled.
+        "//build/bazel/config/select/is_coverage:false": [
+            "//build/testing/environments:qemu_env",
+        ],
+        "//conditions:default": [],
+    }) if target_cpu == "x64" else []),
     package = ":fuchsia_vulkan_tests-package",
-    # The GN copy in BUILD.gn runs instead. Both publish a package named
-    # fuchsia_vulkan_tests, so building both breaks package publishing.
-    tags = ["manual"],
     test_type = "vulkan",
 )

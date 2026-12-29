@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "bin",
+    srcs = [
+        "src/fake_power_backend.rs",
+        "src/puppet.rs",
+        "src/tests.rs",
+    ],
+    crate_name = "starnix_magma_power_test",
+    crate_root = "src/tests.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_rust",
+        "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-runtime",
+        "//src/lib/fuchsia-sync",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:libc",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_binary(
+    name = "gpu_power_puppet_bin_bin",
+    testonly = True,
+    srcs = ["src/linux_puppet.rs"],
+    binary_name = "gpu_power_puppet",
+    crate_root = "src/linux_puppet.rs",
+    disable_instrumentation = True,
+    edition = "2024",
+    tags = ["manual"],
+)
+
+linux_resource(
+    name = "gpu_power_puppet_bin",
+    testonly = True,
+    src = ":gpu_power_puppet_bin_bin",
+    dest = "data/tests/gpu_power_puppet",
+)

@@ -13,9 +13,9 @@ from honeydew.affordances.affordance import (
     AsyncLazyReady,
     ensure_ready,
 )
-from honeydew.affordances.drivers.hardware.power.utils.errors import (
-    HoneydewPowerSourceError,
+from honeydew.affordances.drivers.hardware.power.errors import (
     PowerSourceDeviceNotFoundError,
+    PowerSourceError,
     PowerSourceRequestError,
 )
 from honeydew.affordances.drivers.hardware.power.utils.types import (
@@ -50,7 +50,7 @@ __all__ = [
     "Auto",
     "Disconnected",
     "Error",
-    "HoneydewPowerSourceError",
+    "PowerSourceError",
     "PowerSource",
     "PowerSourceDeviceNotFoundError",
     "PowerSourceRequestError",
@@ -187,7 +187,7 @@ class PowerSource(Affordance, AsyncLazyReady):
 
         Raises:
             PowerSourceRequestError: If driver returns an error.
-            HoneydewPowerSourceError: If transport fails.
+            PowerSourceError: If transport fails.
         """
         assert self._proxy is not None
         try:
@@ -197,9 +197,7 @@ class PowerSource(Affordance, AsyncLazyReady):
             assert res.response is not None
             return Spec.from_fidl(res.response.spec)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewPowerSourceError(
-                "Transport error during get_spec"
-            ) from err
+            raise PowerSourceError("Transport error during get_spec") from err
 
     @ensure_ready
     async def get_status(self) -> Status:
@@ -210,7 +208,7 @@ class PowerSource(Affordance, AsyncLazyReady):
 
         Raises:
             PowerSourceRequestError: If driver returns an error.
-            HoneydewPowerSourceError: If transport fails.
+            PowerSourceError: If transport fails.
         """
         assert self._proxy is not None
         try:
@@ -220,9 +218,7 @@ class PowerSource(Affordance, AsyncLazyReady):
             assert res.response is not None
             return Status.from_fidl(res.response.status)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewPowerSourceError(
-                "Transport error during get_status"
-            ) from err
+            raise PowerSourceError("Transport error during get_status") from err
 
     @ensure_ready
     async def set_role(self, role: Role) -> None:
@@ -233,7 +229,7 @@ class PowerSource(Affordance, AsyncLazyReady):
 
         Raises:
             PowerSourceRequestError: If driver returns an error.
-            HoneydewPowerSourceError: If transport fails.
+            PowerSourceError: If transport fails.
         """
         assert self._proxy is not None
         try:
@@ -241,9 +237,7 @@ class PowerSource(Affordance, AsyncLazyReady):
             if res.err is not None:
                 raise PowerSourceRequestError("set_role", res.err)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewPowerSourceError(
-                "Transport error during set_role"
-            ) from err
+            raise PowerSourceError("Transport error during set_role") from err
 
     @ensure_ready
     async def watch(
@@ -262,7 +256,7 @@ class PowerSource(Affordance, AsyncLazyReady):
 
         Raises:
             PowerSourceRequestError: If driver returns an error.
-            HoneydewPowerSourceError: If transport fails.
+            PowerSourceError: If transport fails.
         """
         assert self._proxy is not None
         fidl_interest = (
@@ -280,6 +274,4 @@ class PowerSource(Affordance, AsyncLazyReady):
             assert res.response is not None
             return Status.from_fidl(res.response.status)
         except (FcTransportStatus, ZxStatus) as err:
-            raise HoneydewPowerSourceError(
-                "Transport error during watch"
-            ) from err
+            raise PowerSourceError("Transport error during watch") from err

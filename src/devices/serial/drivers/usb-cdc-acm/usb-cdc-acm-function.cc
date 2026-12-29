@@ -22,7 +22,6 @@
 #include <usb/descriptors.h>
 #include <usb/hid.h>
 #include <usb/peripheral.h>
-#include <usb/usb.h>
 
 namespace fake_usb_cdc_acm_function {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -61,9 +60,9 @@ class FakeUsbCdcAcmFunction
       usb::EndpointType::BULK, this, std::mem_fn(&FakeUsbCdcAcmFunction::OutComplete)};
 
   struct Descriptor {
-    usb_interface_descriptor_t interface;
-    usb_endpoint_descriptor_t bulk_in;
-    usb_endpoint_descriptor_t bulk_out;
+    usb_interface_info_descriptor_t interface;
+    usb_endpoint_info_descriptor_t bulk_in;
+    usb_endpoint_info_descriptor_t bulk_out;
   } __PACKED descriptor_;
 
   uint8_t bulk_out_addr_ = 0;
@@ -196,7 +195,7 @@ zx::result<> FakeUsbCdcAcmFunction::Start(fdf::DriverContext context) {
   function_ = fidl::SyncClient<fuchsia_hardware_usb_function::UsbFunction>(std::move(*svc));
 
   descriptor_.interface = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -207,7 +206,7 @@ zx::result<> FakeUsbCdcAcmFunction::Start(fdf::DriverContext context) {
       .i_interface = 0,
   };
   descriptor_.bulk_in = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),  // set later
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -215,7 +214,7 @@ zx::result<> FakeUsbCdcAcmFunction::Start(fdf::DriverContext context) {
       .b_interval = 0,
   };
   descriptor_.bulk_out = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),  // set later
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),

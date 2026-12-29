@@ -89,7 +89,7 @@ fx_unittest_component(
     component_name = "ddk-fallback-test-v2",
 )
 
-# Needs reviewer attention (bazel2gn skip): cut over to Bazel (//src/devices:bazel_tests); uses DriverTestRealm lists.
+# Needs reviewer attention (bazel2gn skip): cut over to Bazel (//src/devices:bazel_tests).
 # @bazel2gn:skip
 fx_package(
     name = "ddk-fallback-test-v2-package",

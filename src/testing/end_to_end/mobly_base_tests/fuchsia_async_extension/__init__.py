@@ -9,9 +9,9 @@ import functools
 import inspect
 import logging
 import typing
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from functools import wraps
-from typing import Any, Callable, ParamSpec, Sequence, TypeVar
+from typing import Any, ParamSpec, TypeVar
 
 from mobly import base_test, records, signals
 

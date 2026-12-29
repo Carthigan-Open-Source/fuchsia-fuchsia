@@ -43,6 +43,9 @@ class TxQueue {
   // the session is notified when data is available to be fetched and sent to
   // the device through |Session::FetchTx|.
   void SetSession(Session* session) __TA_REQUIRES(parent_->tx_lock());
+  // Stops fetching new TX buffers from the installed session while keeping it
+  // installed so in-flight TX buffers can still be returned to the session.
+  void StopSession() __TA_REQUIRES(parent_->tx_lock());
   bool HasSession() __TA_REQUIRES(parent_->tx_lock());
 
   // Helper class to handle Tx transactions from the session.
@@ -99,6 +102,7 @@ class TxQueue {
   struct SessionWaiter {
     Session* session;
     bool wait_installed;
+    bool stopped;
   };
 
   // Adds the provided session:descriptor tuple to the queue and returns the buffer id.

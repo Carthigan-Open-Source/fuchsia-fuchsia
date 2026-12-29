@@ -67,6 +67,12 @@ bitflags! {
 struct LoopDeviceState {
     block_size: u32,
     k_device: Option<Device>,
+    /// Incremented whenever the bound backing file or `size_limit` is attached, replaced,
+    /// cleared, refreshed, or updated (`set_backing_file`, `clear`, `LOOP_CHANGE_FD`,
+    /// `update_size_limit`, `set_info`), so lock-free stat paths like `LOOP_SET_CAPACITY` reject
+    /// stale sizes after concurrent rebinds (including ABA rebinds to the same `FileHandle`),
+    /// capacity refreshes, or `LOOP_SET_STATUS64`.
+    backing_generation: u64,
 
     // See struct loop_info64 for details about these fields.
     offset: u64,
@@ -84,6 +90,7 @@ impl Default for LoopDeviceState {
         LoopDeviceState {
             block_size: MIN_BLOCK_SIZE,
             k_device: Default::default(),
+            backing_generation: 0,
             offset: Default::default(),
             size_limit: Default::default(),
             flags: Default::default(),
@@ -99,6 +106,7 @@ impl LoopDeviceState {
         let encrypt_key_size = info.lo_encrypt_key_size.clamp(0, LO_KEY_SIZE);
         self.offset = info.lo_offset;
         self.size_limit = info.lo_sizelimit;
+        self.backing_generation = self.backing_generation.wrapping_add(1);
         self.flags = LoopDeviceFlags::from_bits_truncate(info.lo_flags);
         self.encrypt_type = info.lo_encrypt_type;
         self.encrypt_key = info.lo_encrypt_key[0..(encrypt_key_size as usize)].to_owned();
@@ -214,21 +222,44 @@ impl LoopDevice {
             })?;
         }
         state.size_limit = backing_size;
+        state.backing_generation = state.backing_generation.wrapping_add(1);
         let prev = self.backing_file.write(&*state).swap(Some(backing_file));
         debug_assert!(prev.is_none());
         Ok(())
     }
 
-    fn update_size_limit(
-        &self,
-        state: &mut LockDepGuard<'_, LoopDeviceState>,
-        current_task: &CurrentTask,
-    ) -> Result<(), Errno> {
-        if let Some(backing_file) = self.backing_file() {
-            let backing_stat = backing_file.node().stat(current_task)?;
-            state.size_limit = backing_stat.st_size as u64;
+    /// Refreshes `size_limit` from the bound backing file without holding `LoopDeviceStateLock`
+    /// across `FsNode::stat` (which may acquire locks ordered before `UninterruptibleLock`, such
+    /// as remote filesystem pending atime updates).
+    fn update_size_limit(&self, current_task: &CurrentTask) -> Result<(), Errno> {
+        let (mut backing_file, mut generation) = {
+            let state = self.state.lock();
+            let backing_file = self.backing_file().ok_or_else(|| errno!(ENXIO))?;
+            (backing_file, state.backing_generation)
+        };
+        // This loop only retries when another completed loop operation (`LOOP_SET_FD`,
+        // `LOOP_CLR_FD`, `LOOP_CHANGE_FD`, `LOOP_SET_CAPACITY`, `LOOP_SET_STATUS64` /
+        // `LOOP_CONFIGURE`) updated `backing_generation` while `stat()` ran unlocked.
+        loop {
+            let stat_res = backing_file.node().stat(current_task);
+            let retry = {
+                let mut state = self.state.lock();
+                if !self.is_bound() {
+                    return error!(ENXIO);
+                }
+                if state.backing_generation == generation {
+                    let backing_size = stat_res?.st_size as u64;
+                    state.size_limit = backing_size;
+                    state.backing_generation = state.backing_generation.wrapping_add(1);
+                    return Ok(());
+                }
+                let next_backing = self.backing_file().ok_or_else(|| errno!(ENXIO))?;
+                (next_backing, state.backing_generation)
+            };
+            // Drop the previous `backing_file` (and `stat_res`) only after releasing `self.state`.
+            std::mem::drop(stat_res);
+            (backing_file, generation) = retry;
         }
-        Ok(())
     }
 
     fn clear(&self, state: &mut LockDepGuard<'_, LoopDeviceState>) -> Option<FileHandle> {
@@ -236,7 +267,11 @@ impl LoopDevice {
             sysfs_dir.remove(b"loop".into());
         }
         let prev = self.backing_file.write(&*state).swap(None);
-        **state = LoopDeviceState { k_device: state.k_device.take(), ..Default::default() };
+        **state = LoopDeviceState {
+            k_device: state.k_device.take(),
+            backing_generation: state.backing_generation.wrapping_add(1),
+            ..Default::default()
+        };
         prev
     }
 
@@ -758,7 +793,7 @@ impl FileOps for LoopDeviceFile {
                 let registry = current_task.kernel().expando.get::<LoopDeviceRegistry>();
                 let devices =
                     self.device.lock_and_validate_backing_file(&registry, &backing_file)?;
-                let state = self.device.state.lock();
+                let mut state = self.device.state.lock();
                 if self.device.is_bound() {
                     // https://man7.org/linux/man-pages/man4/loop.4.html says:
                     //
@@ -771,6 +806,7 @@ impl FileOps for LoopDeviceFile {
                         TODO("https://fxbug.dev/322874313"),
                         "check backing store size before change loop fd"
                     );
+                    state.backing_generation = state.backing_generation.wrapping_add(1);
                     let prev = self.device.backing_file.write(&state).swap(Some(backing_file));
                     std::mem::drop(state);
                     std::mem::drop(devices);
@@ -781,9 +817,7 @@ impl FileOps for LoopDeviceFile {
                 }
             }
             LOOP_SET_CAPACITY => {
-                let mut state = self.device.state.lock();
-                self.device.check_bound(&state)?;
-                self.device.update_size_limit(&mut state, current_task)?;
+                self.device.update_size_limit(current_task)?;
                 Ok(SUCCESS)
             }
             LOOP_SET_DIRECT_IO => {
@@ -1032,12 +1066,16 @@ mod tests {
         Anon, DirEntry, FdFlags, FdNumber, FsNodeInfo, FsNodeOps, MemoryRegularFile, Mount,
         Namespace, new_memfd,
     };
+    use starnix_sync::{
+        LockLevel, SimpleDirectoryEntriesLock, UninterruptibleLock, Unlocked, assert_lock_level,
+    };
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Barrier, OnceLock};
 
     #[derive(Clone)]
     struct PassthroughTestFile(Vec<u8>);
@@ -2684,6 +2722,544 @@ mod tests {
             cropped.drain();
             assert_eq!(cropped.segments_count().unwrap(), 0);
             assert!(cropped.peek_all_segments_as_iovecs().unwrap().is_empty());
+        })
+        .await;
+    }
+
+    struct StatHookFileOps;
+    impl FileOps for StatHookFileOps {
+        fileops_impl_dataless!();
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+    }
+
+    struct StatHookBackingOps {
+        size: Arc<AtomicUsize>,
+        stat_calls: Arc<AtomicUsize>,
+        on_stat: Arc<dyn Fn() -> Result<(), Errno> + Send + Sync>,
+    }
+
+    impl FsNodeOps for StatHookBackingOps {
+        starnix_core::vfs::fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &starnix_core::vfs::FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(StatHookFileOps))
+        }
+
+        fn fetch_and_refresh_info<'a>(
+            &self,
+            _node: &starnix_core::vfs::FsNode,
+            _current_task: &CurrentTask,
+            info: &'a starnix_sync::DynamicLockDepRwLock<FsNodeInfo>,
+            _flags: starnix_core::vfs::StatxFlags,
+        ) -> Result<starnix_sync::LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+            // Capture size before the test hook runs so concurrent rebind/ABA tests can verify
+            // stale pre-rebind `st_size` values are rejected and retried.
+            let observed_size = self.size.load(Ordering::SeqCst);
+            self.stat_calls.fetch_add(1, Ordering::SeqCst);
+            (self.on_stat)()?;
+            {
+                let mut guard = info.write();
+                guard.size = observed_size;
+            }
+            Ok(info.read())
+        }
+    }
+
+    fn make_stat_hook_backing_file(
+        current_task: &CurrentTask,
+        initial_size: usize,
+        on_stat: Arc<dyn Fn() -> Result<(), Errno> + Send + Sync>,
+    ) -> (FileHandle, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let size = Arc::new(AtomicUsize::new(initial_size));
+        let stat_calls = Arc::new(AtomicUsize::new(0));
+        let mut info = FsNodeInfo::new(mode!(IFREG, 0o644), current_task.current_fscred());
+        info.size = initial_size;
+        let node = starnix_core::vfs::anon_fs(current_task.kernel())
+            .create_node_and_allocate_node_id(
+                StatHookBackingOps {
+                    size: Arc::clone(&size),
+                    stat_calls: Arc::clone(&stat_calls),
+                    on_stat,
+                },
+                info,
+            );
+        let file = FileObject::new_anonymous(
+            current_task,
+            Box::new(StatHookFileOps),
+            node,
+            OpenFlags::RDWR,
+        );
+        (file, size, stat_calls)
+    }
+
+    #[::fuchsia::test]
+    async fn loop_set_capacity_stats_outside_state_lock_and_checks_lockdep() {
+        assert!(UninterruptibleLock::LOCK_ID < LoopDevicesLock::LOCK_ID);
+        assert!(LoopDevicesLock::LOCK_ID < LoopDeviceStateLock::LOCK_ID);
+        assert!(LoopDeviceStateLock::LOCK_ID < SimpleDirectoryEntriesLock::LOCK_ID);
+
+        spawn_kernel_and_run(async move |current_task| {
+            let device = Arc::new(LoopDevice::default());
+            let loop_file = open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+
+            // Unbound loop device must return `ENXIO`.
+            assert_eq!(
+                loop_file.ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into()),
+                error!(ENXIO)
+            );
+
+            let device_for_hook = Arc::clone(&device);
+            let (backing_file, backing_size, stat_calls) = make_stat_hook_backing_file(
+                current_task,
+                4096,
+                Arc::new(move || {
+                    // `LoopDeviceStateLock` must NOT be held across backing-file `stat()`, so
+                    // locks ordered before `UninterruptibleLock` (such as remote filesystem
+                    // pending atime updates) can be acquired without a LockDep inversion.
+                    assert!(
+                        device_for_hook.state.try_lock().is_some(),
+                        "LoopDeviceStateLock must not be held during backing-file stat"
+                    );
+                    assert_lock_level::<Unlocked>();
+                    let _uninterruptible = assert_lock_level::<UninterruptibleLock>();
+                    Ok(())
+                }),
+            );
+
+            let backing_fd =
+                current_task.add_file(backing_file, FdFlags::empty()).expect("add backing fd");
+            loop_file
+                .ioctl(current_task, LOOP_SET_FD, (backing_fd.raw() as u64).into())
+                .expect("LOOP_SET_FD");
+            assert_eq!(device.size().expect("initial size"), 4096);
+            assert_eq!(stat_calls.load(Ordering::SeqCst), 1);
+
+            backing_size.store(8192, Ordering::SeqCst);
+            loop_file
+                .ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into())
+                .expect("LOOP_SET_CAPACITY");
+            assert_eq!(device.size().expect("updated size"), 8192);
+            assert_eq!(stat_calls.load(Ordering::SeqCst), 2);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn loop_set_capacity_concurrent_mutations_reject_stale_size() {
+        spawn_kernel_and_run(async move |current_task| {
+            let spawner = current_task.kernel().kthreads.spawner();
+
+            // Helper creating a backing file whose `on_stat` parks once when armed, synchronizing
+            // on `(entered, resume)` barriers so another thread can mutate the loop device while
+            // `LOOP_SET_CAPACITY` is unlocked in `stat()`.
+            let make_parkable_backing = |initial_size: usize| {
+                let armed = Arc::new(AtomicBool::new(false));
+                let barriers: Arc<OnceLock<(Arc<Barrier>, Arc<Barrier>)>> =
+                    Arc::new(OnceLock::new());
+                let armed_clone = Arc::clone(&armed);
+                let barriers_clone = Arc::clone(&barriers);
+                let (file, size, stat_calls) = make_stat_hook_backing_file(
+                    current_task,
+                    initial_size,
+                    Arc::new(move || {
+                        if armed_clone.swap(false, Ordering::SeqCst) {
+                            let (entered, resume) =
+                                barriers_clone.get().expect("barriers installed before arming");
+                            entered.wait();
+                            resume.wait();
+                        }
+                        Ok(())
+                    }),
+                );
+                (file, size, stat_calls, armed, barriers)
+            };
+
+            // 1. Concurrent `LOOP_CLR_FD` during `LOOP_SET_CAPACITY`: must not deadlock, must
+            //    return `ENXIO`, and must not write the stale pre-clear size into `size_limit`.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, size_a, _calls_a, armed_a, barriers_a) = make_parkable_backing(4096);
+                let fd_a = current_task.add_file(file_a, FdFlags::empty()).expect("add file_a");
+                loop_file
+                    .ioctl(current_task, LOOP_SET_FD, (fd_a.raw() as u64).into())
+                    .expect("bind file_a");
+                size_a.store(8192, Ordering::SeqCst);
+
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                barriers_a
+                    .set((Arc::clone(&entered), Arc::clone(&resume)))
+                    .expect("install barriers");
+                armed_a.store(true, Ordering::SeqCst);
+
+                let loop_for_worker = loop_file.clone();
+                let (worker_done, worker_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |worker_task: &CurrentTask| {
+                        entered.wait();
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_CLR_FD, 0u64.into())
+                            .expect("concurrent LOOP_CLR_FD");
+                        resume.wait();
+                    })
+                    .build_with_sync_result();
+                spawner.spawn_from_request(worker_req);
+
+                assert_eq!(
+                    loop_file.ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into()),
+                    error!(ENXIO)
+                );
+                worker_done().expect("worker joined");
+                assert_eq!(device.size().expect("cleared size"), 0);
+            }
+
+            // 2. Concurrent `LOOP_CHANGE_FD` during `LOOP_SET_CAPACITY`: must reject `file_a`'s
+            //    stale `st_size`, retry `stat()` on `file_b`, and install `file_b`'s size.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, size_a, _calls_a, armed_a, barriers_a) = make_parkable_backing(4096);
+                let (file_b, _size_b, calls_b, _armed_b, _barriers_b) =
+                    make_parkable_backing(12288);
+                let fd_a = current_task.add_file(file_a, FdFlags::empty()).expect("add file_a");
+                configure_loop(current_task, &loop_file, fd_a, LO_FLAGS_READ_ONLY, 4096)
+                    .expect("configure RO loop");
+                size_a.store(8192, Ordering::SeqCst);
+
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                barriers_a
+                    .set((Arc::clone(&entered), Arc::clone(&resume)))
+                    .expect("install barriers");
+                armed_a.store(true, Ordering::SeqCst);
+
+                let loop_for_worker = loop_file.clone();
+                let file_b_for_worker = file_b.clone();
+                let (worker_done, worker_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |worker_task: &CurrentTask| {
+                        entered.wait();
+                        let fd_b = worker_task
+                            .add_file(file_b_for_worker, FdFlags::empty())
+                            .expect("add file_b");
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_CHANGE_FD, (fd_b.raw() as u64).into())
+                            .expect("concurrent LOOP_CHANGE_FD");
+                        resume.wait();
+                    })
+                    .build_with_sync_result();
+                spawner.spawn_from_request(worker_req);
+
+                loop_file
+                    .ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into())
+                    .expect("LOOP_SET_CAPACITY retries onto file_b");
+                worker_done().expect("worker joined");
+                assert_eq!(device.size().expect("updated size from file_b"), 12288);
+                assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+            }
+
+            // 3. Concurrent `LOOP_CLR_FD` + `LOOP_SET_FD` ABA rebind to the same `FileHandle`:
+            //    `backing_generation` must detect the rebind, reject the stale `8192` stat, and
+            //    retry to install the post-rebind `16384` size.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, size_a, calls_a, armed_a, barriers_a) = make_parkable_backing(4096);
+                let fd_a =
+                    current_task.add_file(file_a.clone(), FdFlags::empty()).expect("add file_a");
+                loop_file
+                    .ioctl(current_task, LOOP_SET_FD, (fd_a.raw() as u64).into())
+                    .expect("bind file_a");
+                size_a.store(8192, Ordering::SeqCst);
+
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                barriers_a
+                    .set((Arc::clone(&entered), Arc::clone(&resume)))
+                    .expect("install barriers");
+                armed_a.store(true, Ordering::SeqCst);
+
+                let loop_for_worker = loop_file.clone();
+                let file_a_for_worker = file_a.clone();
+                let size_a_for_worker = Arc::clone(&size_a);
+                let (worker_done, worker_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |worker_task: &CurrentTask| {
+                        entered.wait();
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_CLR_FD, 0u64.into())
+                            .expect("concurrent LOOP_CLR_FD");
+                        size_a_for_worker.store(16384, Ordering::SeqCst);
+                        let worker_fd_a = worker_task
+                            .add_file(file_a_for_worker, FdFlags::empty())
+                            .expect("add same file_a");
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_SET_FD, (worker_fd_a.raw() as u64).into())
+                            .expect("concurrent LOOP_SET_FD rebind");
+                        resume.wait();
+                    })
+                    .build_with_sync_result();
+                spawner.spawn_from_request(worker_req);
+
+                loop_file
+                    .ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into())
+                    .expect("LOOP_SET_CAPACITY retries after ABA rebind");
+                worker_done().expect("worker joined");
+                assert_eq!(device.size().expect("post-rebind size"), 16384);
+                // 1 initial bind + 1 stale attempt + 1 rebind stat + 1 retry stat = 4.
+                assert_eq!(calls_a.load(Ordering::SeqCst), 4);
+            }
+
+            // 4. Concurrent `LOOP_SET_CAPACITY` resize while another `LOOP_SET_CAPACITY` is parked
+            //    in `stat()` with a stale `8192` size: `update_size_limit` must increment
+            //    `backing_generation` so the slower call rejects stale `8192`, retries `stat()`,
+            //    and preserves the newer `16384` size.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, size_a, calls_a, armed_a, barriers_a) = make_parkable_backing(4096);
+                let fd_a = current_task.add_file(file_a, FdFlags::empty()).expect("add file_a");
+                loop_file
+                    .ioctl(current_task, LOOP_SET_FD, (fd_a.raw() as u64).into())
+                    .expect("bind file_a");
+                size_a.store(8192, Ordering::SeqCst);
+
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                barriers_a
+                    .set((Arc::clone(&entered), Arc::clone(&resume)))
+                    .expect("install barriers");
+                armed_a.store(true, Ordering::SeqCst);
+
+                let loop_for_worker = loop_file.clone();
+                let size_a_for_worker = Arc::clone(&size_a);
+                let (worker_done, worker_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |worker_task: &CurrentTask| {
+                        entered.wait();
+                        size_a_for_worker.store(16384, Ordering::SeqCst);
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_SET_CAPACITY, 0u64.into())
+                            .expect("concurrent LOOP_SET_CAPACITY");
+                        resume.wait();
+                    })
+                    .build_with_sync_result();
+                spawner.spawn_from_request(worker_req);
+
+                loop_file
+                    .ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into())
+                    .expect("slower LOOP_SET_CAPACITY retries after concurrent resize");
+                worker_done().expect("worker joined");
+                assert_eq!(device.size().expect("newer size preserved"), 16384);
+                // 1 initial bind + 1 stale parked stat + 1 worker resize stat + 1 retry stat = 4.
+                assert_eq!(calls_a.load(Ordering::SeqCst), 4);
+            }
+
+            // 5. Concurrent `LOOP_SET_STATUS64` while `LOOP_SET_CAPACITY` is parked in `stat()`
+            //    with a stale pre-resize `8192` size while the backing file shrinks to `4096`:
+            //    `set_info` must increment `backing_generation` so the parked call rejects stale
+            //    `8192`, retries `stat()`, and never overwrites the post-resize size with `8192`.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, size_a, calls_a, armed_a, barriers_a) = make_parkable_backing(4096);
+                let fd_a = current_task.add_file(file_a, FdFlags::empty()).expect("add file_a");
+                loop_file
+                    .ioctl(current_task, LOOP_SET_FD, (fd_a.raw() as u64).into())
+                    .expect("bind file_a");
+                size_a.store(8192, Ordering::SeqCst);
+
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                barriers_a
+                    .set((Arc::clone(&entered), Arc::clone(&resume)))
+                    .expect("install barriers");
+                armed_a.store(true, Ordering::SeqCst);
+
+                // Run `LOOP_SET_CAPACITY` on the worker kthread so `current_task` (which owns a
+                // user address space) can invoke `LOOP_SET_STATUS64` while the worker is parked.
+                let loop_for_worker = loop_file.clone();
+                let (worker_done, worker_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |worker_task: &CurrentTask| {
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_SET_CAPACITY, 0u64.into())
+                            .expect("parked LOOP_SET_CAPACITY retries after LOOP_SET_STATUS64");
+                    })
+                    .build_with_sync_result();
+                spawner.spawn_from_request(worker_req);
+
+                entered.wait();
+                size_a.store(4096, Ordering::SeqCst);
+                let info_addr = map_object_anywhere(
+                    current_task,
+                    &uapi::loop_info64 { lo_sizelimit: 4096, ..Default::default() },
+                );
+                loop_file
+                    .ioctl(current_task, LOOP_SET_STATUS64, info_addr.into())
+                    .expect("concurrent LOOP_SET_STATUS64");
+                resume.wait();
+
+                worker_done().expect("worker joined");
+                assert_eq!(device.size().expect("post-status64 size"), 4096);
+                // 1 initial bind + 1 stale parked stat + 1 retry stat after set_info = 3.
+                assert_eq!(calls_a.load(Ordering::SeqCst), 3);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn loop_set_capacity_stat_errors_respect_generation() {
+        spawn_kernel_and_run(async move |current_task| {
+            let spawner = current_task.kernel().kthreads.spawner();
+
+            // Helper creating a backing file whose `on_stat` parks once when armed and optionally
+            // returns `EIO` when `fail_next` is armed.
+            let make_failing_parkable_backing = |initial_size: usize| {
+                let armed = Arc::new(AtomicBool::new(false));
+                let fail_next = Arc::new(AtomicBool::new(false));
+                let barriers: Arc<OnceLock<(Arc<Barrier>, Arc<Barrier>)>> =
+                    Arc::new(OnceLock::new());
+                let armed_clone = Arc::clone(&armed);
+                let fail_clone = Arc::clone(&fail_next);
+                let barriers_clone = Arc::clone(&barriers);
+                let (file, size, stat_calls) = make_stat_hook_backing_file(
+                    current_task,
+                    initial_size,
+                    Arc::new(move || {
+                        if armed_clone.swap(false, Ordering::SeqCst) {
+                            let (entered, resume) =
+                                barriers_clone.get().expect("barriers installed before arming");
+                            entered.wait();
+                            resume.wait();
+                        }
+                        if fail_clone.swap(false, Ordering::SeqCst) {
+                            return error!(EIO);
+                        }
+                        Ok(())
+                    }),
+                );
+                (file, size, stat_calls, armed, fail_next, barriers)
+            };
+
+            // 1. Concurrent `LOOP_CLR_FD` detaches `backing_file` while unlocked `stat()` fails
+            //    with `EIO`: must return `ENXIO` rather than the detached file's stale error.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, _size_a, _calls_a, armed_a, fail_a, barriers_a) =
+                    make_failing_parkable_backing(4096);
+                let fd_a = current_task.add_file(file_a, FdFlags::empty()).expect("add file_a");
+                loop_file
+                    .ioctl(current_task, LOOP_SET_FD, (fd_a.raw() as u64).into())
+                    .expect("bind file_a");
+
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                barriers_a
+                    .set((Arc::clone(&entered), Arc::clone(&resume)))
+                    .expect("install barriers");
+                armed_a.store(true, Ordering::SeqCst);
+                fail_a.store(true, Ordering::SeqCst);
+
+                let loop_for_worker = loop_file.clone();
+                let (worker_done, worker_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |worker_task: &CurrentTask| {
+                        entered.wait();
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_CLR_FD, 0u64.into())
+                            .expect("concurrent LOOP_CLR_FD");
+                        resume.wait();
+                    })
+                    .build_with_sync_result();
+                spawner.spawn_from_request(worker_req);
+
+                assert_eq!(
+                    loop_file.ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into()),
+                    error!(ENXIO)
+                );
+                worker_done().expect("worker joined");
+                assert_eq!(device.size().expect("cleared size"), 0);
+            }
+
+            // 2. Concurrent `LOOP_CHANGE_FD` swaps to a healthy `file_b` while `file_a`'s unlocked
+            //    `stat()` fails with `EIO`: must retry on `file_b` and install `file_b`'s size.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, _size_a, _calls_a, armed_a, fail_a, barriers_a) =
+                    make_failing_parkable_backing(4096);
+                let (file_b, _size_b, calls_b, _armed_b, _fail_b, _barriers_b) =
+                    make_failing_parkable_backing(12288);
+                let fd_a = current_task.add_file(file_a, FdFlags::empty()).expect("add file_a");
+                configure_loop(current_task, &loop_file, fd_a, LO_FLAGS_READ_ONLY, 4096)
+                    .expect("configure RO loop");
+
+                let entered = Arc::new(Barrier::new(2));
+                let resume = Arc::new(Barrier::new(2));
+                barriers_a
+                    .set((Arc::clone(&entered), Arc::clone(&resume)))
+                    .expect("install barriers");
+                armed_a.store(true, Ordering::SeqCst);
+                fail_a.store(true, Ordering::SeqCst);
+
+                let loop_for_worker = loop_file.clone();
+                let file_b_for_worker = file_b.clone();
+                let (worker_done, worker_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |worker_task: &CurrentTask| {
+                        entered.wait();
+                        let fd_b = worker_task
+                            .add_file(file_b_for_worker, FdFlags::empty())
+                            .expect("add file_b");
+                        loop_for_worker
+                            .ioctl(worker_task, LOOP_CHANGE_FD, (fd_b.raw() as u64).into())
+                            .expect("concurrent LOOP_CHANGE_FD");
+                        resume.wait();
+                    })
+                    .build_with_sync_result();
+                spawner.spawn_from_request(worker_req);
+
+                loop_file
+                    .ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into())
+                    .expect("LOOP_SET_CAPACITY retries onto file_b after stale EIO");
+                worker_done().expect("worker joined");
+                assert_eq!(device.size().expect("updated size from file_b"), 12288);
+                assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+            }
+
+            // 3. Failing `stat()` with no concurrent generation change propagates `EIO` and leaves
+            //    `size_limit` unchanged without retrying.
+            {
+                let device = Arc::new(LoopDevice::default());
+                let loop_file =
+                    open_loop_file(current_task, device.create_file_ops(), OpenFlags::RDWR);
+                let (file_a, size_a, calls_a, _armed_a, fail_a, _barriers_a) =
+                    make_failing_parkable_backing(4096);
+                let fd_a = current_task.add_file(file_a, FdFlags::empty()).expect("add file_a");
+                loop_file
+                    .ioctl(current_task, LOOP_SET_FD, (fd_a.raw() as u64).into())
+                    .expect("bind file_a");
+                size_a.store(8192, Ordering::SeqCst);
+                fail_a.store(true, Ordering::SeqCst);
+
+                assert_eq!(
+                    loop_file.ioctl(current_task, LOOP_SET_CAPACITY, 0u64.into()),
+                    error!(EIO)
+                );
+                assert_eq!(device.size().expect("size unchanged after EIO"), 4096);
+                // 1 initial bind + 1 failing stat (no retry when generation did not change).
+                assert_eq!(calls_a.load(Ordering::SeqCst), 2);
+            }
         })
         .await;
     }

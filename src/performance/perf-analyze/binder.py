@@ -16,8 +16,7 @@ See: go/systemperf-perfetto-queries#binder for additional info.
 """
 
 import math
-from collections.abc import Set
-from typing import Sequence
+from collections.abc import Sequence, Set
 
 from plugins import (
     AnalyzePlugin,

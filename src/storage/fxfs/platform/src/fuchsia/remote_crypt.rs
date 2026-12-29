@@ -90,10 +90,11 @@ impl Crypt for RemoteCrypt {
         wrapping_key_id: WrappingKeyId,
         object_type: ObjectType,
         flags: fidl_fuchsia_io::FscryptPolicyFlags,
+        filenames_mode: fidl_fuchsia_io::FscryptFilenamesMode,
     ) -> Result<(EncryptionKey, UnwrappedKey), zx::Status> {
         let (key, unwrapped_key, key_token) = self
             .client
-            .create_key_with_id(owner, &wrapping_key_id, object_type, flags)
+            .create_key_with_id(owner, &wrapping_key_id, object_type, flags, filenames_mode)
             .await
             .map_err(|e| map_to_status(e.into()))?
             .map_err(zx::Status::err_from_raw)?;
@@ -241,6 +242,7 @@ mod tests {
                 [0xaa; 16],
                 ObjectType::File,
                 fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
             )
             .await
             .unwrap();

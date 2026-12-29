@@ -3,15 +3,18 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.hardware.bluetooth/cpp/fidl.h>
-#include <fidl/fuchsia.hardware.bluetooth/cpp/wire.h>
-#include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <lib/async/cpp/wait.h>
-#include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
-#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/component/cpp/node_properties.h>
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#include <bind/fuchsia/usb/cpp/bind.h>
 #include <gtest/gtest.h>
 
 #include "device.h"
@@ -22,6 +25,15 @@
 namespace bt_hci_intel {
 namespace {
 namespace fhbt = fuchsia_hardware_bluetooth;
+
+constexpr uint32_t kIntelVendorId = 0x8087;
+constexpr uint32_t kThunderPeakProductId = 0x0025;
+constexpr uint32_t kAx210ProductId = 0x0032;
+constexpr uint32_t kLegacyWilkinsPeakProductId = 0x07dc;
+
+constexpr std::array<uint8_t, 3> kHciResetCommand = {0x03, 0x0c, 0x00};
+constexpr std::array<uint8_t, 3> kReadVersionCommand = {0x05, 0xfc, 0x00};
+constexpr std::array<uint8_t, 4> kReadVersionTlvCommand = {0x05, 0xfc, 0x01, kVersionSupportTlv};
 
 // Firmware binaries are a sequence of HCI commands containing the firmware as payloads. For
 // testing, we use 1 HCI command with a 1 byte payload.
@@ -39,6 +51,53 @@ const std::array<uint8_t, 6> kResetCommandCompleteEvent = {
     0x00,
     0x00,  // command opcode (hardcoded for simplicity since this isn't checked by the driver)
     0x00,  // return_code (success)
+};
+
+constexpr std::array<uint8_t, 6> kErrorCommandCompleteEvent = {
+    std::to_underlying(pw::bluetooth::emboss::EventCode::COMMAND_COMPLETE),
+    0x04,  // parameter_total_size
+    0x01,  // num_hci_command_packets
+    0x00,
+    0x00,  // command opcode
+    std::to_underlying(pw::bluetooth::emboss::StatusCode::UNSPECIFIED_ERROR),
+};
+
+constexpr std::array<uint8_t, 15> kReadVersionCompleteEvent = {
+    std::to_underlying(pw::bluetooth::emboss::EventCode::COMMAND_COMPLETE),
+    0x0d,  // parameter_total_size
+    0x01,  // num_hci_command_packets
+    0x05,
+    0xfc,  // command opcode
+    std::to_underlying(pw::bluetooth::emboss::StatusCode::SUCCESS),
+    0x37,                      // hw_platform
+    0x0c,                      // hw_variant
+    0x00,                      // hw_revision
+    kFirmwareFirmwareVariant,  // fw_variant (already in operational firmware mode)
+    0x00,                      // fw_revision
+    0x00,                      // fw_build_num
+    0x00,                      // fw_build_week
+    0x00,                      // fw_build_year
+    0x00,                      // fw_patch_num
+};
+
+// Legacy (non-SFI) ReadVersion response with fw_variant == 0x00 (rejected by LoadSecureFirmware)
+// and fw_patch_num == 1 (accepted as already patched by LoadLegacyFirmware).
+constexpr std::array<uint8_t, 15> kLegacyPatchedReadVersionCompleteEvent = {
+    std::to_underlying(pw::bluetooth::emboss::EventCode::COMMAND_COMPLETE),
+    0x0d,  // parameter_total_size
+    0x01,  // num_hci_command_packets
+    0x05,
+    0xfc,  // command opcode
+    std::to_underlying(pw::bluetooth::emboss::StatusCode::SUCCESS),
+    0x37,  // hw_platform
+    0x07,  // hw_variant
+    0x00,  // hw_revision
+    0x00,  // fw_variant (non-SFI)
+    0x00,  // fw_revision
+    0x00,  // fw_build_num
+    0x00,  // fw_build_week
+    0x00,  // fw_build_year
+    0x01,  // fw_patch_num (already patched)
 };
 
 // clang-format off
@@ -62,57 +121,6 @@ const std::array<uint8_t, 109> kReadVersionTlvCompleteEvent = {
 };
 // clang-format on
 
-class FakeUsbServer : public ddk::UsbProtocol<FakeUsbServer> {
- public:
-  FakeUsbServer() = default;
-  zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                            int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
-    return ZX_OK;
-  }
-  zx_status_t UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
-                           int64_t timeout, uint8_t* out_read_buffer, size_t read_size,
-                           size_t* out_read_actual) {
-    return ZX_OK;
-  }
-  void UsbRequestQueue(usb_request_t* usb_request,
-                       const usb_request_complete_callback_t* complete_cb) {}
-  usb_speed_t UsbGetSpeed() { return 0; }
-  zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) { return ZX_OK; }
-  uint8_t UsbGetConfiguration() { return 0; }
-  zx_status_t UsbSetConfiguration(uint8_t configuration) { return 0; }
-  zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
-                                const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable) {
-    return ZX_OK;
-  }
-  zx_status_t UsbResetEndpoint(uint8_t ep_address) { return ZX_OK; }
-  zx_status_t UsbResetDevice() { return ZX_OK; }
-  size_t UsbGetMaxTransferSize(uint8_t ep_address) { return 0; }
-  uint32_t UsbGetDeviceId() { return 0; }
-  void UsbGetDeviceDescriptor(usb_device_descriptor_t* out_desc) {
-    // AX210 product id
-    out_desc->id_product = 0x0032;
-  }
-  zx_status_t UsbGetConfigurationDescriptorLength(uint8_t configuration, size_t* out_length) {
-    return ZX_OK;
-  }
-  zx_status_t UsbGetConfigurationDescriptor(uint8_t configuration, uint8_t* out_desc_buffer,
-                                            size_t desc_size, size_t* out_desc_actual) {
-    return ZX_OK;
-  }
-  size_t UsbGetDescriptorsLength() { return 0; }
-  void UsbGetDescriptors(uint8_t* out_descs_buffer, size_t descs_size, size_t* out_descs_actual) {}
-  zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
-                                     uint8_t* out_string_buffer, size_t string_size,
-                                     size_t* out_string_actual) {
-    return ZX_OK;
-  }
-  zx_status_t UsbCancelAll(uint8_t ep_address) { return ZX_OK; }
-  uint64_t UsbGetCurrentFrame() { return 0; }
-  size_t UsbGetRequestSize() { return 0; }
-
-  usb_protocol_t proto() { return {.ops = &usb_protocol_ops_, .ctx = this}; }
-};
-
 class FakeBtHciServer : public fidl::Server<fhbt::HciTransport> {
  public:
   FakeBtHciServer() = default;
@@ -124,18 +132,32 @@ class FakeBtHciServer : public fidl::Server<fhbt::HciTransport> {
     });
   }
 
+  const std::vector<std::vector<uint8_t>>& sent_commands() const { return sent_commands_; }
+
+  void set_read_version_reply(std::vector<uint8_t> reply) {
+    read_version_reply_ = std::move(reply);
+  }
+
   // fhbt::HciTransport request handler implementations:
   void Send(SendRequest& request, SendCompleter::Sync& completer) override {
     std::vector<uint8_t> reply;
-    if (!reset_) {
-      reply = std::vector<uint8_t>(
-          kResetCommandCompleteEvent.data(),
-          kResetCommandCompleteEvent.data() + kResetCommandCompleteEvent.size());
-      reset_ = true;
+    if (request.command().has_value()) {
+      const std::vector<uint8_t>& command = request.command().value();
+      sent_commands_.push_back(command);
+      if (std::ranges::equal(command, kHciResetCommand)) {
+        reply.assign(kResetCommandCompleteEvent.begin(), kResetCommandCompleteEvent.end());
+      } else if (std::ranges::equal(command, kReadVersionTlvCommand)) {
+        reply.assign(kReadVersionTlvCompleteEvent.begin(), kReadVersionTlvCompleteEvent.end());
+      } else if (std::ranges::equal(command, kReadVersionCommand)) {
+        reply = read_version_reply_;
+      } else {
+        ADD_FAILURE() << "Unexpected HCI command: " << ::testing::PrintToString(command);
+        reply.assign(kErrorCommandCompleteEvent.begin(), kErrorCommandCompleteEvent.end());
+      }
     } else {
-      reply = std::vector<uint8_t>(
-          kReadVersionTlvCompleteEvent.data(),
-          kReadVersionTlvCompleteEvent.data() + kReadVersionTlvCompleteEvent.size());
+      ADD_FAILURE() << "Expected HCI command packet, got tag="
+                    << std::to_underlying(request.Which());
+      reply.assign(kErrorCommandCompleteEvent.begin(), kErrorCommandCompleteEvent.end());
     }
 
     hci_transport_binding_.ForEachBinding(
@@ -143,7 +165,7 @@ class FakeBtHciServer : public fidl::Server<fhbt::HciTransport> {
           auto received_packet = fhbt::ReceivedPacket::WithEvent(reply);
           fit::result<fidl::OneWayError> result =
               fidl::SendEvent(binding)->OnReceive(received_packet);
-          ASSERT_FALSE(result.is_error());
+          EXPECT_FALSE(result.is_error());
         });
 
     completer.Reply();
@@ -159,9 +181,9 @@ class FakeBtHciServer : public fidl::Server<fhbt::HciTransport> {
   }
 
  private:
-  // Mark the state of driver initialization. |reset_| is true means that the driver has sent the
-  // reset command and |FakeBtHciServer| should expect a ReadVersionTlv command.
-  bool reset_{false};
+  std::vector<uint8_t> read_version_reply_{kReadVersionCompleteEvent.begin(),
+                                           kReadVersionCompleteEvent.end()};
+  std::vector<std::vector<uint8_t>> sent_commands_;
   fidl::ServerBindingGroup<fhbt::HciTransport> hci_transport_binding_;
 };
 
@@ -190,24 +212,13 @@ class TestEnvironment : public fdf_testing::Environment {
         fbl::MakeRefCounted<fs::VmoFile>(std::move(vmo), kFirmware.size());
     ZX_ASSERT(firmware_dir_->AddEntry(kFirmwarePath, firmware_file) == ZX_OK);
 
-    compat::DeviceServer::BanjoConfig banjo_config{ZX_PROTOCOL_USB};
-    banjo_config.callbacks[ZX_PROTOCOL_USB] = [this]() {
-      return compat::DeviceServer::GenericProtocol{.ops = usb_server_.proto().ops,
-                                                   .ctx = usb_server_.proto().ctx};
-    };
-
-    auto result =
+    zx::result<> result =
         to_driver_vfs.AddService<fhbt::HciService>(bt_hci_server_.GetHciInstanceHandler());
     EXPECT_TRUE(result.is_ok());
-
-    device_server_.Initialize(component::kDefaultInstance, std::nullopt, std::move(banjo_config));
-    return zx::make_result(
-        device_server_.Serve(fdf::Dispatcher::GetCurrent()->async_dispatcher(), &to_driver_vfs));
+    return result;
   }
 
-  FakeUsbServer usb_server_;
   FakeBtHciServer bt_hci_server_;
-  compat::DeviceServer device_server_;
   fbl::RefPtr<fs::PseudoDir> firmware_dir_ = fbl::MakeRefCounted<fs::PseudoDir>();
   fs::SynchronousVfs firmware_server_;
 };
@@ -218,31 +229,136 @@ class FixtureConfig {
   using EnvironmentType = TestEnvironment;
 };
 
-class BtHciIntelTest : public ::testing::Test {
- public:
-  BtHciIntelTest() = default;
-
-  void SetUp() override {
-    zx::result<> result = driver_test().StartDriver();
-    ASSERT_EQ(ZX_OK, result.status_value());
-  }
+class BtHciIntelStartTest : public ::testing::Test {
+ protected:
   void TearDown() override {
-    zx::result<> result = driver_test().StopDriver();
-    ASSERT_EQ(ZX_OK, result.status_value());
+    if (driver_started_) {
+      zx::result<> result = driver_test_.StopDriver();
+      ASSERT_EQ(ZX_OK, result.status_value());
+    }
+  }
+
+  zx::result<> StartDriver() {
+    zx::result<> result = driver_test_.StartDriver();
+    driver_started_ = result.is_ok();
+    return result;
+  }
+
+  zx::result<> StartDriverWithProperties(
+      std::vector<fuchsia_driver_framework::NodeProperty2> properties) {
+    zx::result<> result = driver_test_.StartDriverWithCustomStartArgs(
+        [properties =
+             std::move(properties)](fuchsia_driver_framework::DriverStartArgs& start_args) mutable {
+          start_args.node_properties_2(std::vector<fuchsia_driver_framework::NodePropertyEntry2>{
+              fuchsia_driver_framework::NodePropertyEntry2{{
+                  .name = "default",
+                  .properties = std::move(properties),
+              }},
+          });
+        });
+    driver_started_ = result.is_ok();
+    return result;
+  }
+
+  std::vector<std::vector<uint8_t>> SentCommands() {
+    return driver_test_.RunInEnvironmentTypeContext<std::vector<std::vector<uint8_t>>>(
+        [](TestEnvironment& env) { return env.bt_hci_server_.sent_commands(); });
+  }
+
+  void SetReadVersionReply(std::vector<uint8_t> reply) {
+    driver_test_.RunInEnvironmentTypeContext(
+        [reply = std::move(reply)](TestEnvironment& env) mutable {
+          env.bt_hci_server_.set_read_version_reply(std::move(reply));
+        });
   }
 
   fdf_testing::BackgroundDriverTest<FixtureConfig>& driver_test() { return driver_test_; }
 
  private:
   fdf_testing::BackgroundDriverTest<FixtureConfig> driver_test_;
+  bool driver_started_ = false;
 };
 
-TEST_F(BtHciIntelTest, LifecycleTest) {}
+class BtHciIntelTest : public BtHciIntelStartTest {
+ protected:
+  void SetUp() override {
+    zx::result<> result = StartDriverWithProperties({
+        fdf::MakeProperty2(bind_fuchsia_usb::PID, kAx210ProductId),
+    });
+    ASSERT_EQ(ZX_OK, result.status_value());
+  }
+};
+
+TEST_F(BtHciIntelTest, LifecycleTest) {
+  const std::vector<std::vector<uint8_t>> expected_commands = {
+      {kHciResetCommand.begin(), kHciResetCommand.end()},
+      {kReadVersionTlvCommand.begin(), kReadVersionTlvCommand.end()},
+  };
+  EXPECT_EQ(SentCommands(), expected_commands);
+}
 
 TEST_F(BtHciIntelTest, ConnectVendorService) {
   zx::result<fidl::ClientEnd<fhbt::Vendor>> client_end =
       driver_test().Connect<fhbt::Service::Vendor>();
   ASSERT_TRUE(client_end.is_ok());
+}
+
+TEST_F(BtHciIntelStartTest, StartFailsWhenUsbPidPropertyMissing) {
+  zx::result<> result = StartDriver();
+  EXPECT_EQ(ZX_ERR_NOT_FOUND, result.status_value());
+}
+
+TEST_F(BtHciIntelStartTest, StartFailsWhenUsbPidPropertyWrongType) {
+  zx::result<> result = StartDriverWithProperties({
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, "0x0032"),
+  });
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, result.status_value());
+}
+
+TEST_F(BtHciIntelStartTest, StartFailsWhenUsbPidPropertyOutOfRange) {
+  zx::result<> result = StartDriverWithProperties({
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, uint32_t{0x10000}),
+  });
+  EXPECT_EQ(ZX_ERR_OUT_OF_RANGE, result.status_value());
+}
+
+TEST_F(BtHciIntelStartTest, StartWithLegacySecurePidUsesLegacyReadVersion) {
+  zx::result<> result = StartDriverWithProperties({
+      fdf::MakeProperty2(bind_fuchsia_usb::VID, kIntelVendorId),
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, kThunderPeakProductId),
+  });
+  ASSERT_EQ(ZX_OK, result.status_value());
+
+  const std::vector<std::vector<uint8_t>> expected_commands = {
+      {kHciResetCommand.begin(), kHciResetCommand.end()},
+      {kReadVersionCommand.begin(), kReadVersionCommand.end()},
+  };
+  EXPECT_EQ(SentCommands(), expected_commands);
+}
+
+TEST_F(BtHciIntelStartTest, StartWithNonSfiPidUsesLegacyFirmware) {
+  SetReadVersionReply({kLegacyPatchedReadVersionCompleteEvent.begin(),
+                       kLegacyPatchedReadVersionCompleteEvent.end()});
+  zx::result<> result = StartDriverWithProperties({
+      fdf::MakeProperty2(bind_fuchsia_usb::VID, kIntelVendorId),
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, kLegacyWilkinsPeakProductId),
+  });
+  ASSERT_EQ(ZX_OK, result.status_value());
+
+  const std::vector<std::vector<uint8_t>> expected_commands = {
+      {kHciResetCommand.begin(), kHciResetCommand.end()},
+      {kReadVersionCommand.begin(), kReadVersionCommand.end()},
+  };
+  EXPECT_EQ(SentCommands(), expected_commands);
+}
+
+TEST_F(BtHciIntelStartTest, StartAcceptsMaxUint16Pid) {
+  SetReadVersionReply({kLegacyPatchedReadVersionCompleteEvent.begin(),
+                       kLegacyPatchedReadVersionCompleteEvent.end()});
+  zx::result<> result = StartDriverWithProperties({
+      fdf::MakeProperty2(bind_fuchsia_usb::PID, uint32_t{std::numeric_limits<uint16_t>::max()}),
+  });
+  ASSERT_EQ(ZX_OK, result.status_value());
 }
 
 }  // namespace

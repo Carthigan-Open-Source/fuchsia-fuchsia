@@ -12,6 +12,7 @@ use crate::user_copy::UserOutPtr;
 use core::mem::size_of;
 use core::pin::Pin;
 use kalloc::Box;
+use kalloc::prelude::*;
 use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
@@ -63,12 +64,7 @@ impl Diagnostics {
     pub fn print_extra(&mut self, args: core::fmt::Arguments<'_>) {
         let mut buf = fbl::StringBuffer::<ZX_MAX_NAME_LEN>::new();
         let _ = core::fmt::Write::write_fmt(&mut buf, args);
-        let valid_len = match core::str::from_utf8(&buf) {
-            Ok(s) => s.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        self.extra[..valid_len].copy_from_slice(&buf[..valid_len]);
-        self.extra[valid_len..].fill(0);
+        self.set_extra(buf.valid_utf8_prefix());
     }
 }
 
@@ -1014,7 +1010,7 @@ impl WakeEvent {
                     pending_guard.as_mut().call_unlocked(|| {
                         if entry_side_buffer_len > 0 {
                             if let Ok(buf) =
-                                Box::<[zx_wake_source_report_entry_t]>::try_new_zeroed_slice(
+                                Box::<[zx_wake_source_report_entry_t]>::try_new_zeroed_init_slice(
                                     entry_side_buffer_len,
                                 )
                             {

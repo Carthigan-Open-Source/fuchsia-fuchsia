@@ -65,6 +65,30 @@ configs: {
 # authoring-only style preferences.
 
 configs: {
+  id: "fuchsia-fidl-style-review"
+  display_name: "Fuchsia FIDL Style Review"
+  description: "Fuchsia FIDL style guide review with a focus on identifier naming semantics and conventions."
+  automatic: true
+  skills: "tools/fidl/skills/fidl-style-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*\\.fidl"
+  }
+  exclude_filters: {
+    # Kernel syscall ABI (library zx) and ZBI C-ABI binary format (library zbi)
+    # follow C/kernel ABI naming and doc conventions (exempt in fidl-lint).
+    path_regex: "zircon/vdso/.*"
+    path_regex: "sdk/fidl/zbi/.*"
+    # Legacy Banjo C-ABI driver interfaces follow Banjo naming conventions.
+    path_regex: "sdk/banjo/.*"
+    # Test/fixture FIDL files (*.test.fidl) intentionally exercise edge cases or
+    # non-API names and are also skipped by fidl-lint and comment checks in
+    # scripts/shac/fidl.star.
+    path_regex: ".*\\.test\\.fidl"
+  }
+}
+
+configs: {
   id: "fuchsia-rust-driver-best-practices"
   display_name: "Fuchsia Rust Driver Best Practices"
   description: "Idiomatic patterns and standard libraries for Rust DFv2 drivers."
@@ -700,6 +724,20 @@ configs: {
   skills: "starnix-guidelines"
   include_filters: {
     path_regex: "(.*/)?starnix/.*"
+  }
+}
+
+configs: {
+  id: "forensics-add-shutdown-reason"
+  display_name: "Fuchsia Add Shutdown Reason"
+  description: "Workflow and review checklist for adding new ShutdownReason or RebootReason values across FIDL, Cobalt, Feedback, shutdown-shim, Starnix bootreason, docs, and tests."
+  automatic: true
+  skills: "src/developer/forensics/.agents/skills/add-shutdown-reason"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "sdk/fidl/fuchsia\\.hardware\\.power\\.statecontrol/shutdown_reason\\.fidl"
+    path_regex: "sdk/fidl/fuchsia\\.feedback/last_reboot_info\\.fidl"
+    path_regex: "src/developer/forensics/feedback/reboot_log/.*"
   }
 }
 

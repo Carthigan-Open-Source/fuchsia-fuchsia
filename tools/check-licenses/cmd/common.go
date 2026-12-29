@@ -164,6 +164,43 @@ func LoadInputContext(fuchsiaDirFlag, inputPath string) (*InputContext, error) {
 	}, nil
 }
 
+// NormalizeTargetPath resolves inputPath within FuchsiaDir, verifies existence,
+// and optionally checks skip rules against the logical target path. Virtual
+// README/NOTICE files are returned verbatim so downstream stages keep them
+// scoped to their owning project; virtual directories map to their logical dir.
+func (ic *InputContext) NormalizeTargetPath(inputPath string, honorSkips bool) (string, bool, error) {
+	fuchsiaDir, relPath, err := ResolveAndValidatePath(ic.FuchsiaDir, inputPath)
+	if err != nil {
+		return "", false, err
+	}
+	absPath := filepath.Join(fuchsiaDir, relPath)
+
+	if logicalDir, isVirtual := boundary.ResolveVirtualReadmeTarget(fuchsiaDir, absPath); isVirtual {
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return "", false, fmt.Errorf("path does not exist: %s", inputPath)
+		}
+		if honorSkips && ic.Config.IsSkipped(logicalDir) {
+			return logicalDir, true, nil
+		}
+		if _, err := os.Stat(logicalDir); err != nil {
+			return "", false, fmt.Errorf("logical project directory %s does not exist for %s", logicalDir, inputPath)
+		}
+		if !info.IsDir() {
+			return absPath, false, nil
+		}
+		return logicalDir, false, nil
+	}
+
+	if honorSkips && ic.Config.IsSkipped(absPath) {
+		return absPath, true, nil
+	}
+	if _, err := os.Stat(absPath); err != nil {
+		return "", false, fmt.Errorf("path does not exist: %s", inputPath)
+	}
+	return absPath, false, nil
+}
+
 // ResolveProjectRoot resolves the governing logical project root directory for a given input path.
 func (ic *InputContext) ResolveProjectRoot(inputPath string) (string, error) {
 	fuchsiaDir, relPath, err := ResolveAndValidatePath(ic.FuchsiaDir, inputPath)
@@ -171,11 +208,18 @@ func (ic *InputContext) ResolveProjectRoot(inputPath string) (string, error) {
 		return "", err
 	}
 	absPath := filepath.Join(fuchsiaDir, relPath)
-	if _, err := os.Stat(absPath); err != nil && !strings.Contains(filepath.ToSlash(absPath), "/tools/check-licenses/assets/readmes/") {
-		return "", fmt.Errorf("path does not exist: %s", inputPath)
+	if _, isVirtual := boundary.ResolveVirtualReadmeTarget(fuchsiaDir, absPath); !isVirtual {
+		if _, err := os.Stat(absPath); err != nil {
+			return "", fmt.Errorf("path does not exist: %s", inputPath)
+		}
 	}
 	grouper := boundary.NewGrouper(fuchsiaDir, ic.Config.Boundary)
 	return grouper.ResolveProjectRoot(absPath), nil
+}
+
+func isPathWithin(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // UpdateConfigFile reads, mutates, and writes back a ConfigFile.

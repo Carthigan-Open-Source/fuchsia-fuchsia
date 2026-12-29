@@ -889,13 +889,13 @@ macro_rules! empty_static_helper_set {
 pub(crate) mod test {
     use super::*;
     use crate::api::*;
-    use crate::conformance::test::parse_asm;
     use crate::{
         CallingContext, FieldDescriptor, FieldType, FunctionSignatureBuilder, HelperDefinition,
         LinkError, MapFlags, MapLinkageError, MemoryId, NullVerifierLogger, PointerOrigin,
         ProgramArgument, StructAccess, StructDescriptor, StructMappingError, Type, VerifierError,
         VerifierErrorKind, new_memory_id, verify_program,
     };
+    use ebpf_asm::parse_asm;
     use linux_uapi::{bpf_map_type_BPF_MAP_TYPE_ARRAY, bpf_map_type_BPF_MAP_TYPE_HASH};
     use std::mem::offset_of;
     use std::sync::{Arc, LazyLock};

@@ -8,6 +8,7 @@
 #include <fuchsia/hardware/usb/composite/c/banjo.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
+#include <lib/fit/defer.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,6 +157,11 @@ UsbInterface::~UsbInterface() {
         result.is_error()) {
       fdf::warn("Failed to remove UsbService instance {}: {}", name_, result);
     }
+    if (zx::result result =
+            outgoing_->RemoveService<fuchsia_hardware_usb_composite::Service>(name_);
+        result.is_error()) {
+      fdf::warn("Failed to remove composite Service instance {}: {}", name_, result);
+    }
   }
 }
 
@@ -187,10 +193,29 @@ zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> UsbInterfa
     fdf::error("Failed to add UsbService: {}", result);
     return result.take_error();
   }
+  auto remove_usb_service = fit::defer([&] {
+    if (zx::result res = outgoing->RemoveService<fuchsia_hardware_usb::UsbService>(name_);
+        res.is_error()) {
+      fdf::warn("Failed to remove UsbService instance {}: {}", name_, res);
+    }
+  });
+
+  zx::result composite_result = outgoing->AddService<fuchsia_hardware_usb_composite::Service>(
+      fuchsia_hardware_usb_composite::Service::InstanceHandler({
+          .device =
+              composite_bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure),
+      }),
+      name_);
+  if (composite_result.is_error()) {
+    fdf::error("Failed to add composite Service: {}", composite_result);
+    return composite_result.take_error();
+  }
+  remove_usb_service.cancel();
   outgoing_ = outgoing;
 
   std::vector offers = compat_server_.CreateOffers2();
   offers.push_back(fdf::MakeOffer2<fuchsia_hardware_usb::UsbService>(name_));
+  offers.push_back(fdf::MakeOffer2<fuchsia_hardware_usb_composite::Service>(name_));
 
   fuchsia_driver_framework::NodeAddArgs args{{
       .name = name_,
@@ -339,6 +364,22 @@ void UsbInterface::GetMaxTransferSize(GetMaxTransferSizeRequest& request,
     return;
   }
   completer.Reply(fit::ok(fuchsia_hardware_usb::UsbGetMaxTransferSizeResponse{{.size = size}}));
+}
+
+void UsbInterface::ClaimInterface(ClaimInterfaceRequest& request,
+                                  ClaimInterfaceCompleter::Sync& completer) {
+  zx::result<ValidatedClaim> validated = FindClaimableInterface(request.interface_number());
+  if (validated.is_error()) {
+    completer.Reply(fit::as_error(validated.error_value()));
+    return;
+  }
+  zx_status_t status = composite_->ClaimInterface(request.interface_number(), this, validated->desc,
+                                                  validated->length);
+  if (status != ZX_OK) {
+    completer.Reply(fit::as_error(status));
+    return;
+  }
+  completer.Reply(fit::ok());
 }
 
 zx_status_t UsbInterface::Init(const void* descriptors, size_t desc_length,
@@ -733,19 +774,8 @@ uint64_t UsbInterface::UsbGetCurrentFrame() { return usb_.GetCurrentFrame(); }
 
 size_t UsbInterface::UsbGetRequestSize() { return usb_.GetRequestSize(); }
 
-zx::result<UsbInterface::ValidatedClaim> UsbInterface::ValidateClaimedDescriptors(
-    const usb_interface_descriptor_t* desc, uint32_t length) const {
-  if (desc == nullptr || length < sizeof(usb_interface_descriptor_t)) {
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-  const usb_interface_descriptor_t header = *desc;
-  if (header.b_length < sizeof(usb_interface_descriptor_t) || header.b_length > length ||
-      header.b_descriptor_type != fdescriptor::DescriptorType::kInterface ||
-      header.b_alternate_setting != 0) {
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-
-  const uint8_t target_interface = header.b_interface_number;
+zx::result<UsbInterface::ValidatedClaim> UsbInterface::FindClaimableInterface(
+    uint8_t target_interface) const {
   if (removed_.load(std::memory_order_acquire)) {
     return zx::error(ZX_ERR_IO_NOT_PRESENT);
   }
@@ -766,6 +796,9 @@ zx::result<UsbInterface::ValidatedClaim> UsbInterface::ValidateClaimedDescriptor
                                       config_bytes.size(), /*skip_alt=*/true);
   for (const auto& intf : intf_list) {
     if (intf.descriptor()->b_interface_number == target_interface) {
+      if (intf.association() != nullptr) {
+        return zx::error(ZX_ERR_ALREADY_BOUND);
+      }
       authentic_desc = intf.descriptor();
       authentic_len = intf.length(true);
       break;
@@ -779,18 +812,45 @@ zx::result<UsbInterface::ValidatedClaim> UsbInterface::ValidateClaimedDescriptor
 
   const uint8_t* authentic_bytes = reinterpret_cast<const uint8_t*>(authentic_desc);
   const size_t remaining = static_cast<size_t>(config_end - authentic_bytes);
-  if (length != authentic_len || length > remaining) {
+  if (authentic_len < sizeof(usb_interface_descriptor_t) || authentic_len > remaining) {
+    fdf::warn("ClaimInterface rejected for interface {}: invalid authentic length {}",
+              target_interface, authentic_len);
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+
+  return zx::ok(ValidatedClaim{.desc = authentic_desc, .length = authentic_len});
+}
+
+zx::result<UsbInterface::ValidatedClaim> UsbInterface::ValidateClaimedDescriptors(
+    const usb_interface_descriptor_t* desc, uint32_t length) const {
+  if (desc == nullptr || length < sizeof(usb_interface_descriptor_t)) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  const usb_interface_descriptor_t header = *desc;
+  if (header.b_length < sizeof(usb_interface_descriptor_t) || header.b_length > length ||
+      header.b_descriptor_type != fdescriptor::DescriptorType::kInterface ||
+      header.b_alternate_setting != 0) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  zx::result<ValidatedClaim> authentic = FindClaimableInterface(header.b_interface_number);
+  if (authentic.is_error()) {
+    return authentic.take_error();
+  }
+
+  const uint8_t* authentic_bytes = reinterpret_cast<const uint8_t*>(authentic->desc);
+  if (length != authentic->length) {
     fdf::warn("ClaimInterface rejected for interface {}: length {} does not match authentic {}",
-              target_interface, length, authentic_len);
+              header.b_interface_number, length, authentic->length);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
   if (memcmp(desc, authentic_bytes, length) != 0) {
     fdf::warn("ClaimInterface rejected for interface {}: descriptor bytes mismatch configuration",
-              target_interface);
+              header.b_interface_number);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  return zx::ok(ValidatedClaim{.desc = authentic_desc, .length = authentic_len});
+  return authentic;
 }
 
 UsbInterface::ActiveEndpointOffsetsArray UsbInterface::ActiveEndpointOffsets() const {

@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -16,4 +17,59 @@ fx_cc_library(
     ],
     deps = ["//sdk/fidl/fuchsia.metrics:fuchsia.metrics_hlcpp"],
     alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fuchsia_http_client",
+    srcs = ["fuchsia_http_client.cc"],
+    hdrs = ["fuchsia_http_client.h"],
+    implementation_deps = ["//src/lib/fsl"],
+    visibility = ["//src/cobalt/bin/app:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_hlcpp",
+        "//src/lib/callback",
+        "@cobalt//:http_client",
+        "@cobalt//:statusor",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "clock",
+    srcs = ["clock.cc"],
+    hdrs = ["clock.h"],
+    implementation_deps = ["//sdk/fidl/fuchsia.time:fuchsia.time_hlcpp"],
+    visibility = [
+        "//src/cobalt/bin/app:__pkg__",
+        "//src/cobalt/bin/system-metrics:__pkg__",
+        "//src/cobalt/bin/testing:__pkg__",
+    ],
+    deps = [
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/inspect",
+        "@cobalt//:clock_interfaces",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "cobalt_utils_unittests",
+    srcs = [
+        "clock_test.cc",
+        "cobalt_utils_unittests_main.cc",
+        "fuchsia_http_client_test.cc",
+    ],
+    visibility = ["//src/cobalt/bin:__pkg__"],
+    deps = [
+        ":clock",
+        ":fuchsia_http_client",
+        "//sdk/fidl/fuchsia.time:fuchsia.time_hlcpp",
+        "//sdk/lib/inspect/testing/cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//src/cobalt/bin/testing:fake_http_loader",
+        "//src/lib/fsl",
+        "//src/lib/testing/loop_fixture",
+        "@com_google_googletest//:gtest",
+    ],
 )

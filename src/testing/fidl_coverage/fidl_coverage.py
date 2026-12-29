@@ -13,7 +13,7 @@ import sys
 from dataclasses import dataclass, fields
 from io import TextIOWrapper
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 # TODO(b/379766709) (comment 21): Rewrite this in Go.
 
@@ -52,13 +52,13 @@ class CondensedMessage:
     name: str
     ordinal: str
     unstable: bool
-    calls: List[CondensedCall]
+    calls: list[CondensedCall]
 
 
 @dataclass
 class CondensedSchema:
-    endpoints: Dict[int, Endpoint]
-    messages: List[CondensedMessage]
+    endpoints: dict[int, Endpoint]
+    messages: list[CondensedMessage]
 
 
 @dataclass
@@ -73,7 +73,7 @@ class ExpandedMessage:
     name: str
     ordinal: str
     unstable: bool
-    calls: List[ExpandedCall]
+    calls: list[ExpandedCall]
 
 
 @dataclass
@@ -98,9 +98,9 @@ class CallsFlat:
 class Endpoints:
     def __init__(self) -> None:
         # This will be written to the condensed JSON file.
-        self.endpoints_by_key: Dict[int, Endpoint] = {}
+        self.endpoints_by_key: dict[int, Endpoint] = {}
         # This interns endpoints we've seen before.
-        self.keys_by_endpoint: Dict[Endpoint, int] = {}
+        self.keys_by_endpoint: dict[Endpoint, int] = {}
         self.next_key = 101
 
     def get_key(self, endpoint: Endpoint) -> int:
@@ -112,7 +112,7 @@ class Endpoints:
         self.endpoints_by_key[key] = endpoint
         return key
 
-    def data_to_write(self) -> Dict[int, Endpoint]:
+    def data_to_write(self) -> dict[int, Endpoint]:
         return self.endpoints_by_key
 
 
@@ -125,7 +125,7 @@ ENDPOINTS = Endpoints()
 ENDPOINT_FIELDS = [f.name for f in fields(Endpoint)]
 
 
-def cleanup_endpoint(endpoint: Dict[str, Any]) -> Dict[str, Any]:
+def cleanup_endpoint(endpoint: dict[str, Any]) -> dict[str, Any]:
     for key in list(endpoint.keys()):
         if key not in ENDPOINT_FIELDS:
             del endpoint[key]
@@ -141,11 +141,11 @@ class Message:
         self.name = name
         self.ordinal = ordinal
         self.unstable = unstable
-        self.condensed_calls: List[CondensedCall] = []
-        self.expanded_calls: List[ExpandedCall] = []
+        self.condensed_calls: list[CondensedCall] = []
+        self.expanded_calls: list[ExpandedCall] = []
 
     def add_calls(
-        self, calls: List[Dict[str, Any]], test_path: Path, direction: str
+        self, calls: list[dict[str, Any]], test_path: Path, direction: str
     ) -> None:
         for call in calls:
             sender = Endpoint(**cleanup_endpoint(call["sender"]))
@@ -165,8 +165,8 @@ class Message:
                 )
             )
 
-    def call_data(self) -> Dict[str, Any]:
-        data: Dict[str, Any] = {
+    def call_data(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
             "incoming": 0,
             "outgoing": 0,
             "intra": 0,
@@ -181,7 +181,7 @@ class Message:
         return CallsSummary(**data)
 
     def flat(self) -> CallsFlat:
-        data: Dict[str, Any] = self.call_data()
+        data: dict[str, Any] = self.call_data()
         data["message"] = self.name
         return CallsFlat(**data)
 
@@ -221,8 +221,8 @@ class Messages:
 
     def setup_data_structures(self, message_file: TextIOWrapper) -> None:
         self.raw_methods = json.load(message_file)
-        self.name_lookup: Dict[str, Message] = {}
-        self.ordinal_lookup: Dict[str, Message] = {}
+        self.name_lookup: dict[str, Message] = {}
+        self.ordinal_lookup: dict[str, Message] = {}
         # Schema is [{name: "fuchsia.library",
         #             methods: [{name: "fuchsia.library/Protocol.Message", ordinal: 1234}, ...]}, ...]
         for entry in self.raw_methods:
@@ -324,7 +324,7 @@ def check_coverage(args: argparse.Namespace) -> None:
         messages.write_summary_to_json(Path(args.summary_json_output))
 
 
-def main(argv: List[str]) -> None:
+def main(argv: list[str]) -> None:
     """This script takes an API file summarizing SDK FIDL methods (name <-> ordinal) and one or
     more directories containing test outputs, which should include FIDL-snoop files named
     `intra_calls.freeform.json`. It can write either of two schemas. (For soft-migration reasons,

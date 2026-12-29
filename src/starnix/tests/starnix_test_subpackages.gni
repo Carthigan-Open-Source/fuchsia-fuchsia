@@ -4,6 +4,7 @@
 
 # The subpackages a Starnix test including `starnix_test_common.shard.cml` needs
 # to boot a container.
+# LINT.IfChange(starnix_test_subpackages)
 starnix_test_subpackages = [
   "//src/connectivity/network/netstack3:package-for-tests",
   "//src/connectivity/network/tun/network-tun",
@@ -26,3 +27,4 @@ starnix_test_subpackages = [
   # Timekeeper needs.
   "//src/cobalt/bin/testing/fake_cobalt",
 ]
+# LINT.ThenChange(starnix_test_subpackages.bzl:starnix_test_subpackages)

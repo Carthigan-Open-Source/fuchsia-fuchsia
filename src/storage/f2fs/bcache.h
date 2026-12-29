@@ -38,6 +38,7 @@ class Bcache : public fs::DeviceTransactionHandler, public storage::VmoidRegistr
   Bcache& operator=(Bcache&&) = delete;
 
   uint64_t Maxblk() const { return max_blocks_; }
+  uint64_t MaxVolumeBlocks() const { return max_volume_blocks_; }
   block_t BlockSize() const { return block_size_; }
 
   zx_status_t RunRequests(
@@ -69,6 +70,7 @@ class Bcache : public fs::DeviceTransactionHandler, public storage::VmoidRegistr
   size_t current_slice_count_ = 0;
   size_t max_slice_count_ = 0;
   const uint64_t max_blocks_;
+  uint64_t max_volume_blocks_;
   const block_t block_size_;
   fuchsia_storage_block::wire::BlockInfo info_ = {};
   std::unique_ptr<block_client::BlockDevice> device_;  // The device, if owned.
@@ -90,6 +92,17 @@ class BcacheMapper : public storage::VmoidRegistry {
 
   zx_status_t Trim(size_t start, size_t num);
   uint64_t Maxblk() const { return max_blocks_; }
+  uint64_t MaxVolumeBlocks() const {
+    uint64_t total = 0;
+    for (const auto& bcache : bcaches_) {
+      auto checked = safemath::CheckAdd<uint64_t>(total, bcache->MaxVolumeBlocks());
+      if (!checked.IsValid()) {
+        return std::numeric_limits<uint64_t>::max();
+      }
+      total = checked.ValueOrDie();
+    }
+    return total;
+  }
   block_t BlockSize() const { return block_size_; }
   zx_status_t BlockGetInfo(fuchsia_storage_block::wire::BlockInfo* out_info) const;
 

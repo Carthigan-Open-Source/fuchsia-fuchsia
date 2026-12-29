@@ -42,7 +42,7 @@ func (p Phase) String() string {
 	}
 }
 
-// LINT.ThenChange(/tools/testing/tefmocheck/string_in_log_check.go:canonical_phases)
+// LINT.ThenChange(/tools/testing/tefmocheck/string_in_log_check.go:canonical_phases, /tools/testing/tefmocheck/check-configs.yaml:canonical_phases)
 
 // IsValid returns true if the phase is one of the recognized canonical phases.
 func (p Phase) IsValid() bool {

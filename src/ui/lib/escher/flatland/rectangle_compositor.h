@@ -81,20 +81,30 @@ class RectangleCompositor {
   // protected memory) to serve as the intermediate target for rendering into |target_image|.
   static bool CanShareTransientImage(const ImagePtr& transient_image, const ImagePtr& target_image);
 
-  // Draws a batch of renderables into |framebuffer|.  Whether color conversion is applied is
-  // determined by |framebuffer|, i.e. by whether CreateColorConversionFramebuffer() was used.
+  // Draws a batch of renderables into `framebuffer`. Whether color conversion is applied is
+  // determined by `framebuffer` (whether `CreateColorConversionFramebuffer()` was used).
+  //
+  // When `render_areas` is empty, executes a single full-framebuffer render pass. When
+  // `render_areas` is non-empty, clips each rect to `[0, framebuffer->extent())`, skips empty or
+  // offscreen clipped rects (so a non-empty span whose rects are all zero-extent or offscreen
+  // executes zero passes), and executes one render pass per remaining rect scissored to that rect
+  // while culling non-intersecting layers. Callers must provide pairwise-disjoint rects aligned to
+  // `vkGetRenderAreaGranularity()` and preserve the output image contents across partial updates.
   void DrawBatch(CommandBuffer* cmd_buf, std::span<const Rectangle2D> rectangles,
                  std::span<const TexturePtr> textures, std::span<const ColorData> color_data,
-                 const impl::FramebufferPtr& framebuffer);
+                 const impl::FramebufferPtr& framebuffer,
+                 std::span<const vk::Rect2D> render_areas = {});
 
   // Helper to support braced-init-lists with Framebuffer.
   void DrawBatch(CommandBuffer* cmd_buf, std::initializer_list<Rectangle2D> rectangles,
                  std::initializer_list<TexturePtr> textures,
                  std::initializer_list<ColorData> color_data,
-                 const impl::FramebufferPtr& framebuffer) {
+                 const impl::FramebufferPtr& framebuffer,
+                 std::span<const vk::Rect2D> render_areas = {}) {
     DrawBatch(cmd_buf, std::span<const Rectangle2D>(rectangles.begin(), rectangles.size()),
               std::span<const TexturePtr>(textures.begin(), textures.size()),
-              std::span<const ColorData>(color_data.begin(), color_data.size()), framebuffer);
+              std::span<const ColorData>(color_data.begin(), color_data.size()), framebuffer,
+              render_areas);
   }
 
   // This data is used to apply a color-conversion post processing effect over the entire

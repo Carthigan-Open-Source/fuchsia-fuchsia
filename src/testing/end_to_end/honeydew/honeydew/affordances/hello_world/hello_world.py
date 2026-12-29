@@ -47,12 +47,12 @@ class HelloWorld(affordance.Affordance):
             greeting's message str
 
         Raises:
-            HelloWorldAffordanceError: Failed to construct greeting's message.
+            HelloWorldError: Failed to construct greeting's message.
         """
         target_name: str = self._ffx.get_target_name()
 
         if name and name.lower() == target_name.lower():
-            raise hello_world_errors.HelloWorldAffordanceError(
+            raise hello_world_errors.HelloWorldError(
                 f"Invalid value passed in name argument: {name}"
             )
 

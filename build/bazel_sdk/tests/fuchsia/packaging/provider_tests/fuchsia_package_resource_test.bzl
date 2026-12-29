@@ -281,6 +281,91 @@ def _test_resource_collection_stops_at_package_barrier():
         expected_dests = ["data/outer/meta.far"],
     )
 
+def _validation_stamp_rule_impl(ctx):
+    default_stamp = ctx.actions.declare_file(ctx.label.name + ".default.stamp")
+    ctx.actions.write(default_stamp, content = "ok\n")
+    val_stamp = ctx.actions.declare_file(ctx.label.name + ".validation.stamp")
+    ctx.actions.write(val_stamp, content = "ok\n")
+    leaked = ctx.actions.declare_file(ctx.label.name + ".leaked.txt")
+    ctx.actions.write(leaked, content = "leaked\n")
+    return [
+        DefaultInfo(files = depset([default_stamp])),
+        OutputGroupInfo(_validation = depset([val_stamp])),
+        FuchsiaPackageResourcesInfo(
+            resources = [struct(src = leaked, dest = "data/leaked.txt")],
+        ),
+    ]
+
+_validation_stamp_rule = rule(
+    implementation = _validation_stamp_rule_impl,
+)
+
+def _resource_validations_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target_under_test = analysistest.target_under_test(env)
+
+    asserts.true(
+        env,
+        OutputGroupInfo in target_under_test and hasattr(target_under_test[OutputGroupInfo], "_validation"),
+        "Expected `_validation` output group on validated resource.",
+    )
+    actual_validations = sorted([
+        f.basename
+        for f in target_under_test[OutputGroupInfo]._validation.to_list()
+    ])
+    asserts.equals(env, sorted(ctx.attr.expected_validations), actual_validations)
+
+    actual_dests = sorted([
+        r.dest
+        for r in target_under_test[FuchsiaPackageResourcesInfo].resources
+    ])
+    asserts.equals(env, sorted(ctx.attr.expected_dests), actual_dests)
+    return analysistest.end(env)
+
+_resource_validations_test = analysistest.make(
+    _resource_validations_test_impl,
+    attrs = {
+        "expected_dests": attr.string_list(),
+        "expected_validations": attr.string_list(),
+    },
+)
+
+def _test_resource_validations():
+    _validation_stamp_rule(
+        name = "resource_validation_stamp",
+        tags = ["manual"],
+    )
+
+    fuchsia_package_resource(
+        name = "validated_resource_subject",
+        dest = "data/validated.txt",
+        src = ":text_file.txt",
+        validations = [":resource_validation_stamp"],
+        tags = ["manual"],
+    )
+
+    _resource_validations_test(
+        name = "resource_validations_test",
+        target_under_test = ":validated_resource_subject",
+        expected_dests = ["data/validated.txt"],
+        expected_validations = [
+            "resource_validation_stamp.default.stamp",
+            "resource_validation_stamp.validation.stamp",
+        ],
+    )
+
+    fuchsia_find_all_package_resources(
+        name = "find_all_resources_with_validation_barrier",
+        deps = [":validated_resource_subject"],
+        tags = ["manual"],
+    )
+
+    resource_collection_test(
+        name = "resource_collection_validation_barrier_test",
+        target_under_test = ":find_all_resources_with_validation_barrier",
+        expected_dests = ["data/validated.txt"],
+    )
+
 # Entry point from the BUILD file; macro for running each test case's macro and
 # declaring a test suite that wraps them together.
 # buildifier: disable=function-docstring
@@ -291,6 +376,7 @@ def fuchsia_package_resource_test_suite(name, **kwargs):
     _test_multiple_resources()
     _test_resource_collection_contents()
     _test_resource_collection_stops_at_package_barrier()
+    _test_resource_validations()
 
     native.test_suite(
         name = name,
@@ -300,6 +386,8 @@ def fuchsia_package_resource_test_suite(name, **kwargs):
             ":empty_dest_should_fail_test",
             ":resource_collection_test",
             ":resource_collection_package_barrier_test",
+            ":resource_validations_test",
+            ":resource_collection_validation_barrier_test",
         ],
         **kwargs
     )

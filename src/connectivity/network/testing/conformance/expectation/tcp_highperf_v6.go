@@ -27,8 +27,7 @@ var tcpHighperfV6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseN
 	{3, 18}: Pass,
 	{3, 19}: Pass,
 	{3, 20}: Pass,
-	// TODO(https://fxbug.dev/438960357): Use timestamps for RTT/RTO.
-	{3, 21}: Flaky,
+	{3, 21}: Pass,
 	{3, 22}: Pass,
 	{3, 23}: Pass,
 	{3, 24}: Pass,
@@ -36,17 +35,14 @@ var tcpHighperfV6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseN
 	{3, 26}: Pass,
 	{3, 27}: Pass,
 	{3, 28}: Pass,
-	// TODO(https://fxbug.dev/438960357): Use timestamps for RTT/RTO.
-	{3, 29}: Flaky,
+	{3, 29}: Pass,
 	// This test is incompatible with Netstack3's quick ack implementation to
 	// accelerate slow start. See https://fxbug.dev/450061853.
 	{3, 30}: Fail,
 	{3, 31}: Pass,
 	{3, 32}: Pass,
-	// TODO(https://fxbug.dev/438961717): Support TCP PAWS.
-	{4, 17}: Fail,
-	// TODO(https://fxbug.dev/438961717): Support TCP PAWS.
-	{4, 18}: Fail,
+	{4, 17}: Pass,
+	{4, 18}: Pass,
 	{4, 19}: Pass,
 	// This test verifies that TCP timestamps use a clock speed no-faster than
 	// 1 tick per millisecond. It times the difference between two TCP segments
@@ -57,8 +53,7 @@ var tcpHighperfV6Expectations map[AnvlCaseNumber]outcome.Outcome = map[AnvlCaseN
 	{4, 20}: Flaky,
 	{5, 18}: Pass,
 	{5, 19}: Pass,
-	// TODO(https://fxbug.dev/438961717): Support TCP PAWS.
-	{5, 20}: Fail,
+	{5, 20}: Pass,
 	{5, 21}: Pass,
 	{6, 17}: Pass,
 	{6, 18}: Pass,

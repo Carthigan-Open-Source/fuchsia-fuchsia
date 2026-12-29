@@ -4,9 +4,10 @@
 
 //! Generic Segmentation Offload (GSO) support.
 
+use alloc::vec::Vec;
 use core::marker::PhantomData;
 
-use net_types::ip::{IpAddress, Ipv4, Ipv6};
+use net_types::ip::{Ip, IpAddress, IpVersionMarker, Ipv4, Ipv6};
 use netstack3_base::{
     ChecksumRxOffloading, Counter, GsoInfo, Ipv4IdMode, MAX_GSO_PAYLOAD_LEN,
     MaybeSegmentableTransportSerializer, NetworkParsingContext, NetworkSerializationContext,
@@ -14,9 +15,10 @@ use netstack3_base::{
 };
 use netstack3_filter::ForwardedPacket;
 use packet::{
-    BufferMut, EmptyBuf, FragmentedBytesMut, InnerPacketBuilder, InnerSerializer,
-    NestablePacketBuilder, NestableSerializer as _, Nested, PacketBuilder, PacketConstraints,
-    ParsablePacket as _, SerializationContext, SerializeTarget,
+    Buf, BufferMut, EmptyBuf, FragmentedBytesMut, GrowBuffer as _, InnerPacketBuilder,
+    InnerSerializer, LayoutBufferAlloc, NestablePacketBuilder, NestableSerializer as _, Nested,
+    PacketBuilder, PacketConstraints, ParsablePacket as _, SerializationContext, SerializeError,
+    SerializeTarget, Serializer as _,
 };
 use packet_formats::ip::{FragmentOffset, IpExt, IpPacket as _, IpProto, Ipv4Proto, Ipv6Proto};
 use packet_formats::ipv4::{
@@ -385,6 +387,16 @@ pub enum ParsedForwardedTransport<'a, A: IpAddress> {
     Udp(UdpPacketBuilder<A>),
 }
 
+impl<A: IpAddress> ParsedForwardedTransport<'_, A> {
+    /// Returns the serialized header length shared by every segment.
+    fn header_len(&self) -> usize {
+        match self {
+            Self::Tcp(builder) => builder.constraints().header_len(),
+            Self::Udp(builder) => builder.constraints().header_len(),
+        }
+    }
+}
+
 impl<A: IpAddress> SegmentableTransportBuilder for ParsedForwardedTransport<'_, A> {
     fn segment_constraints(&self, segment: TransportSegmentInfo) -> PacketConstraints {
         match self {
@@ -613,6 +625,33 @@ impl GsoTransportProtocol {
     }
 }
 
+/// Creates a segmenter from a parsed IP packet and its body slice.
+///
+/// `ip_body` is passed separately (rather than obtained via `IpPacket::body`)
+/// so the returned segmenter borrows from `'a` instead of `packet`, allowing
+/// `packet` to be consumed by [`GsoIpExt::try_segmented_packet_builder`].
+fn segmenter_from_packet<'a, I: GsoIpExt>(
+    packet: I::Packet<&'a [u8]>,
+    ip_body: &'a [u8],
+    gso_info: GsoInfo,
+) -> Result<
+    GsoSegmenter<
+        'a,
+        I,
+        I::ForwardedSegmentBuilder<'a>,
+        ParsedForwardedTransport<'a, I::Addr>,
+        [u8],
+    >,
+    GsoError,
+> {
+    let proto = GsoTransportProtocol::try_from_ip_proto::<I>(packet.proto())?;
+    let (src_ip, dst_ip) = (packet.src_ip(), packet.dst_ip());
+    let ip_builder = I::try_segmented_packet_builder(packet)?;
+    let (transport_builder, payload) = parse_transport(proto, src_ip, dst_ip, ip_body)?;
+
+    GsoSegmenter::new(ip_builder, transport_builder, payload, gso_info)
+}
+
 /// Creates a segmenter for the IP packet serialized in `packet_bytes`.
 ///
 /// Recovers the builders by parsing the packet, which is only necessary when
@@ -633,16 +672,11 @@ fn segmenter_from_packet_bytes<I: GsoIpExt>(
 > {
     let mut buffer = packet_bytes;
     let packet = <I as IpExt>::Packet::parse(&mut buffer, ()).map_err(|_| GsoError::Parse)?;
-    let proto = GsoTransportProtocol::try_from_ip_proto::<I>(packet.proto())?;
-    let (src_ip, dst_ip) = (packet.src_ip(), packet.dst_ip());
-    // Re-slice the IP bytes from `packet_bytes` for transport parsing because
-    // `packet` is consumed by `try_segmented_packet_builder`.
-    let ip_body =
-        &packet_bytes[packet.parse_metadata().header_len()..][..packet.parse_metadata().body_len()];
-    let ip_builder = I::try_segmented_packet_builder(packet)?;
-    let (transport_builder, payload) = parse_transport(proto, src_ip, dst_ip, ip_body)?;
-
-    GsoSegmenter::new(ip_builder, transport_builder, payload, gso_info)
+    // Re-slice the IP body from `packet_bytes` for transport parsing because
+    // `packet` is consumed by `segmenter_from_packet`.
+    let meta = packet.parse_metadata();
+    let ip_body = &packet_bytes[meta.header_len()..][..meta.body_len()];
+    segmenter_from_packet(packet, ip_body, gso_info)
 }
 
 /// Parses the transport header and payload from `ip_body`.
@@ -681,6 +715,117 @@ fn parse_transport<A: IpAddress>(
             Ok((ParsedForwardedTransport::Udp(builder), body))
         }
     }
+}
+
+/// Serialized GSO segments stored contiguously in a single flat buffer.
+///
+/// Every non-final segment has identical length `segment_len` (same link
+/// prefix, IP header, transport header, and `gso_size` payload), and the final
+/// segment has length in `1..=segment_len`, so [`Self::iter`] yields each
+/// segment via [`slice::chunks`] without per-segment heap allocations.
+#[derive(Debug, Eq, PartialEq)]
+pub struct GsoSegments {
+    buf: Vec<u8>,
+    segment_len: usize,
+}
+
+impl GsoSegments {
+    /// Returns an iterator over the serialized bytes of each segment.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.buf.chunks(self.segment_len)
+    }
+}
+
+/// Prefix-free serialized IPv4 or IPv6 GSO segments produced from an
+/// [`IpExt::Packet`], carrying the IP version in its type so segments can be
+/// iterated as parsed packets without relying on caller discipline.
+#[derive(Debug, Eq, PartialEq)]
+pub struct GsoPacketSegments<I: Ip>(GsoSegments, IpVersionMarker<I>);
+
+impl<I: IpExt> GsoPacketSegments<I> {
+    /// Returns an iterator over the parsed IP packets of each segment.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = I::Packet<&[u8]>> {
+        let Self(segments, IpVersionMarker { .. }) = self;
+        segments.iter().map(|mut seg_bytes| {
+            I::Packet::parse(&mut seg_bytes, ()).expect("GSO segment must be a valid IP packet")
+        })
+    }
+}
+
+/// A [`LayoutBufferAlloc`] that appends serialized bytes into a single flat
+/// `Vec<u8>`.
+struct AppendVecAlloc<'a>(&'a mut Vec<u8>);
+
+impl<'a> LayoutBufferAlloc<Buf<&'a mut [u8]>> for AppendVecAlloc<'a> {
+    type Error = !;
+
+    fn layout_alloc(
+        self,
+        prefix: usize,
+        body: usize,
+        suffix: usize,
+    ) -> Result<Buf<&'a mut [u8]>, Self::Error> {
+        let Self(buf) = self;
+        let start = buf.len();
+        buf.resize(start + prefix + body + suffix, 0);
+        Ok(Buf::new(&mut buf[start..], prefix..(prefix + body)))
+    }
+}
+
+/// Segments a parsed coalesced IP packet into serialized buffers stored in a
+/// single flat allocation, each prefixed verbatim with `prefix`.
+///
+/// Returns an error if `packet` is not segmentable, including when its
+/// transport payload is empty.
+#[inline(never)]
+pub fn segment_packet_with_prefix<I: GsoIpExt>(
+    packet: I::Packet<&[u8]>,
+    gso_info: GsoInfo,
+    prefix: &[u8],
+) -> Result<GsoSegments, GsoError> {
+    let ip_hdr_len = packet.parse_metadata().header_len();
+    let mut segmenter = segmenter_from_packet::<I>(packet.as_ref(), packet.body(), gso_info)?;
+    if segmenter.payload_len == 0 {
+        return Err(GsoError::NotSegmentable);
+    }
+
+    let per_seg_hdr_len = prefix.len() + ip_hdr_len + segmenter.transport_builder.header_len();
+    let segment_len = per_seg_hdr_len + usize::from(gso_info.gso_size.get());
+    let total_bytes =
+        usize::from(gso_info.gso_segs.get()) * per_seg_hdr_len + usize::from(segmenter.payload_len);
+    let mut buf = Vec::with_capacity(total_bytes);
+
+    while let Some((segment, _has_more)) = segmenter.next_segment() {
+        buf.extend_from_slice(prefix);
+        let serialized = segment
+            .serialize_new_buf(
+                &mut NetworkSerializationContext::default(),
+                PacketConstraints::UNCONSTRAINED,
+                AppendVecAlloc(&mut buf),
+            )
+            .map_err(|err| match err {
+                SerializeError::SizeLimitExceeded => GsoError::PayloadTooLong,
+            })?;
+        debug_assert_eq!(serialized.prefix_len(), 0);
+        debug_assert_eq!(serialized.suffix_len(), 0);
+    }
+
+    Ok(GsoSegments { buf, segment_len })
+}
+
+/// Segments a parsed coalesced IP packet into serialized IP packets stored in a
+/// single flat allocation.
+///
+/// Returns an error if `packet` is not segmentable, including when its
+/// transport payload is empty.
+pub fn segment_packet<I: GsoIpExt>(
+    packet: I::Packet<&[u8]>,
+    gso_info: GsoInfo,
+) -> Result<GsoPacketSegments<I>, GsoError> {
+    segment_packet_with_prefix::<I>(packet, gso_info, &[])
+        .map(|segments| GsoPacketSegments(segments, IpVersionMarker::new()))
 }
 
 /// Where a packet requiring software segmentation came from.
@@ -863,12 +1008,6 @@ mod tests {
             gso_segs: NonZeroU16::new(NUM_SEGMENTS as u16).unwrap(),
             ipv4_id_mode,
         }
-    }
-
-    fn test_payload(len: usize) -> Vec<u8> {
-        // Cycle bytes until 251, the largest prime that fits in a u8, so that
-        // misaligned segmentation is unlikely to go unnoticed.
-        (0u8..251).cycle().take(len).collect()
     }
 
     /// The transport-layer serializer for the TCP packets under test.
@@ -1080,8 +1219,9 @@ mod tests {
         fin: bool,
         psh: bool,
     ) {
-        let payload =
-            test_payload((NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len);
+        let payload = netstack3_base::testutil::test_payload(
+            (NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len,
+        );
         let mut segments =
             create_and_segment_tcp_packet::<I>(source, &payload, fin, psh, gso_info::<I>(id_mode));
         let num_segments = segments.len();
@@ -1171,8 +1311,9 @@ mod tests {
         id_mode: Ipv4IdMode,
         last_segment_len: usize,
     ) {
-        let payload =
-            test_payload((NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len);
+        let payload = netstack3_base::testutil::test_payload(
+            (NUM_SEGMENTS - 1) * usize::from(GSO_SIZE.get()) + last_segment_len,
+        );
         let mut segments =
             create_and_segment_udp_packet::<I>(source, &payload, gso_info::<I>(id_mode));
         let num_segments = segments.len();
@@ -1195,7 +1336,7 @@ mod tests {
     fn segments_unchecksummed_ipv4_udp_packet() {
         let src_ip = Ipv4::TEST_ADDRS.local_ip.get();
         let dst_ip = Ipv4::TEST_ADDRS.remote_ip.get();
-        let payload = test_payload(PAYLOAD_LEN);
+        let payload = netstack3_base::testutil::test_payload(PAYLOAD_LEN);
         let ip_builder = Ipv4PacketBuilder::new(src_ip, dst_ip, TTL, IpProto::Udp.into());
         let udp_builder =
             UdpPacketBuilder::new_unchecksummed(src_ip, dst_ip, Some(SRC_PORT), DST_PORT);
@@ -1234,7 +1375,7 @@ mod tests {
     fn rejects_non_tcp_or_udp_serializer<I: TestIpExt + GsoIpExt + FilterIpExt>(
         dyn_serializer: bool,
     ) {
-        let payload = test_payload(PAYLOAD_LEN);
+        let payload = netstack3_base::testutil::test_payload(PAYLOAD_LEN);
         let src_ip = I::TEST_ADDRS.local_ip.get();
         let dst_ip = I::TEST_ADDRS.remote_ip.get();
         let mut transport = Buf::new(payload, ..).wrap_in(IcmpPacketBuilder::<I, _>::new(
@@ -1263,7 +1404,7 @@ mod tests {
     fn segments_advance_sequence_numbers<I: TestIpExt + GsoIpExt + FilterIpExt>(
         source: PacketSource,
     ) {
-        let payload = test_payload(PAYLOAD_LEN);
+        let payload = netstack3_base::testutil::test_payload(PAYLOAD_LEN);
         let fin = false;
         let psh = true;
         let seq_nums: Vec<u32> = create_and_segment_tcp_packet::<I>(
@@ -1295,7 +1436,7 @@ mod tests {
     fn rejects_non_tcp_or_udp<I: TestIpExt + GsoIpExt + IcmpIpExt>() {
         let src_ip = I::TEST_ADDRS.local_ip.get();
         let dst_ip = I::TEST_ADDRS.remote_ip.get();
-        let packet = Buf::new(test_payload(PAYLOAD_LEN), ..)
+        let packet = Buf::new(netstack3_base::testutil::test_payload(PAYLOAD_LEN), ..)
             .wrap_in(IcmpPacketBuilder::<I, _>::new(
                 src_ip,
                 dst_ip,
@@ -1328,11 +1469,29 @@ mod tests {
         );
     }
 
+    #[ip_test(I)]
+    fn rejects_truncated_udp_packet<I: TestIpExt + GsoIpExt>() {
+        let src_ip = I::TEST_ADDRS.local_ip.get();
+        let dst_ip = I::TEST_ADDRS.remote_ip.get();
+        let packet =
+            serialize_packet(Buf::new([0u8; 4].to_vec(), ..).wrap_in(I::PacketBuilder::new(
+                src_ip,
+                dst_ip,
+                TTL,
+                IpProto::Udp.into(),
+            )));
+        assert_eq!(
+            segmenter_from_packet_bytes::<I>(&packet, gso_info::<I>(Ipv4IdMode::Incrementing))
+                .err(),
+            Some(GsoError::Parse)
+        );
+    }
+
     #[test]
     fn rejects_ipv4_packet_with_options() {
         let src_ip = TEST_ADDRS_V4.local_ip.get();
         let dst_ip = TEST_ADDRS_V4.remote_ip.get();
-        let packet = Buf::new(test_payload(PAYLOAD_LEN), ..)
+        let packet = Buf::new(netstack3_base::testutil::test_payload(PAYLOAD_LEN), ..)
             .wrap_in(TcpSegmentBuilder::new(
                 src_ip,
                 dst_ip,
@@ -1364,6 +1523,30 @@ mod tests {
         );
     }
 
+    #[test_case(true, FragmentOffset::ZERO; "more_fragments")]
+    #[test_case(false, FragmentOffset::new(1).unwrap(); "nonzero_offset")]
+    fn rejects_ipv4_fragment(mf: bool, fragment_offset: FragmentOffset) {
+        let src_ip = TEST_ADDRS_V4.local_ip.get();
+        let dst_ip = TEST_ADDRS_V4.remote_ip.get();
+        let mut ip_builder = Ipv4PacketBuilder::new(src_ip, dst_ip, TTL, IpProto::Udp.into());
+        ip_builder.mf_flag(mf);
+        ip_builder.fragment_offset(fragment_offset);
+        let packet = serialize_packet(
+            new_udp_transport_serializer::<Ipv4>(&netstack3_base::testutil::test_payload(
+                PAYLOAD_LEN,
+            ))
+            .wrap_in(ip_builder),
+        );
+        assert_eq!(
+            segmenter_from_packet_bytes::<Ipv4>(
+                &packet,
+                gso_info::<Ipv4>(Ipv4IdMode::Incrementing)
+            )
+            .err(),
+            Some(GsoError::UnsupportedHeaders)
+        );
+    }
+
     /// Returns a serialized IPv6 TCP packet carrying a [`PAYLOAD_LEN`]-long
     /// payload behind the IP builder returned by `ip_builder`.
     fn new_ipv6_tcp_packet<IB>(ip_builder: impl FnOnce(Ipv6PacketBuilder) -> IB) -> Vec<u8>
@@ -1372,7 +1555,7 @@ mod tests {
     {
         let src_ip = TEST_ADDRS_V6.local_ip.get();
         let dst_ip = TEST_ADDRS_V6.remote_ip.get();
-        Buf::new(test_payload(PAYLOAD_LEN), ..)
+        Buf::new(netstack3_base::testutil::test_payload(PAYLOAD_LEN), ..)
             .wrap_in(TcpSegmentBuilder::new(
                 src_ip,
                 dst_ip,
@@ -1427,7 +1610,7 @@ mod tests {
                 .expect("parse TCP segment");
             collected.extend_from_slice(tcp.body());
         }
-        assert_eq!(collected, test_payload(PAYLOAD_LEN));
+        assert_eq!(collected, netstack3_base::testutil::test_payload(PAYLOAD_LEN));
     }
 
     #[test]
@@ -1469,7 +1652,7 @@ mod tests {
             PacketBuilder::<NetworkSerializationContext>::context_state(&dyn_segment)
         );
 
-        let payload = test_payload(10);
+        let payload = netstack3_base::testutil::test_payload(10);
         let concrete = Buf::new(payload.clone(), ..)
             .wrap_in(concrete_segment)
             .serialize_vec_outer(&mut NetworkSerializationContext::default())
@@ -1483,5 +1666,174 @@ mod tests {
             .expect("serialize segment")
             .unwrap_b();
         assert_eq!(concrete.as_ref(), dynamic.as_ref());
+    }
+
+    fn serialize_packet<S: Serializer<NetworkSerializationContext>>(serializer: S) -> Vec<u8> {
+        serializer
+            .serialize_new_buf(
+                &mut NetworkSerializationContext::default(),
+                PacketConstraints::UNCONSTRAINED,
+                packet::new_buf_vec,
+            )
+            .expect("serialize packet")
+            .into_inner()
+    }
+
+    /// Serializes a UDP IP packet carrying `payload` for IP version `I`.
+    fn new_udp_ip_packet<I: TestIpExt + GsoIpExt>(payload: &[u8]) -> Vec<u8> {
+        let src_ip = I::TEST_ADDRS.local_ip.get();
+        let dst_ip = I::TEST_ADDRS.remote_ip.get();
+        serialize_packet(new_udp_transport_serializer::<I>(payload).wrap_in(I::PacketBuilder::new(
+            src_ip,
+            dst_ip,
+            TTL,
+            IpProto::Udp.into(),
+        )))
+    }
+
+    fn new_gso_ip_packet<I: TestIpExt + GsoIpExt>(
+        proto: &GsoTransportProtocol,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        match proto {
+            GsoTransportProtocol::Tcp => new_tcp_packet::<I>(payload, true, true),
+            GsoTransportProtocol::Udp => new_udp_ip_packet::<I>(payload),
+        }
+    }
+
+    fn check_gso_segment<I: TestIpExt>(
+        proto: &GsoTransportProtocol,
+        ip_buf: &mut Buf<Vec<u8>>,
+        index: usize,
+        id_mode: Ipv4IdMode,
+        last: bool,
+    ) -> Vec<u8> {
+        let index = u16::try_from(index).unwrap();
+        match proto {
+            GsoTransportProtocol::Tcp => {
+                check_tcp_ip_packet::<I>(ip_buf, index, id_mode, last, last)
+            }
+            GsoTransportProtocol::Udp => check_udp_datagram::<I>(ip_buf, index, id_mode),
+        }
+    }
+
+    #[ip_test(I)]
+    #[test_case(
+        GsoTransportProtocol::Udp, NUM_SEGMENTS, LAST_SEGMENT_LEN, 0;
+        "udp_multi_short_last_no_prefix"
+    )]
+    #[test_case(
+        GsoTransportProtocol::Udp, NUM_SEGMENTS, usize::from(GSO_SIZE.get()), 14;
+        "udp_multi_equal_with_prefix"
+    )]
+    #[test_case(
+        GsoTransportProtocol::Udp, 1, LAST_SEGMENT_LEN, 14;
+        "udp_single_segment_with_prefix"
+    )]
+    #[test_case(
+        GsoTransportProtocol::Tcp, NUM_SEGMENTS, LAST_SEGMENT_LEN, 14;
+        "tcp_multi_short_last_with_prefix"
+    )]
+    #[test_case(
+        GsoTransportProtocol::Tcp, 1, LAST_SEGMENT_LEN, 0;
+        "tcp_single_segment_no_prefix"
+    )]
+    fn segment_with_prefix<I: TestIpExt + GsoIpExt>(
+        proto: GsoTransportProtocol,
+        expected_segs: usize,
+        last_segment_len: usize,
+        prefix_len: usize,
+    ) {
+        let id_mode = Ipv4IdMode::Incrementing;
+        let payload = netstack3_base::testutil::test_payload(
+            (expected_segs - 1) * usize::from(GSO_SIZE.get()) + last_segment_len,
+        );
+        let packet_bytes = new_gso_ip_packet::<I>(&proto, &payload);
+        let prefix: Vec<u8> = (0u8..u8::try_from(prefix_len).unwrap()).collect();
+        let info = GsoInfo {
+            gso_size: GSO_SIZE,
+            gso_segs: NonZeroU16::new(u16::try_from(expected_segs).unwrap()).unwrap(),
+            ipv4_id_mode: match I::VERSION {
+                IpVersion::V4 => Some(id_mode),
+                IpVersion::V6 => None,
+            },
+        };
+
+        let mut buf = packet_bytes.as_slice();
+        let parsed = buf.parse::<<I as IpExt>::Packet<_>>().expect("parse IP packet");
+        let segments = segment_packet_with_prefix::<I>(parsed, info, &prefix)
+            .expect("segment packet with prefix");
+        assert_eq!(segments.iter().count(), expected_segs);
+        let mut collected = Vec::new();
+        for (index, segment) in segments.iter().enumerate() {
+            assert_eq!(&segment[..prefix.len()], prefix.as_slice());
+            let mut ip_buf = Buf::new(segment[prefix.len()..].to_vec(), ..);
+            let last = index == expected_segs - 1;
+            let body = check_gso_segment::<I>(&proto, &mut ip_buf, index, id_mode, last);
+            assert_eq!(
+                body.len(),
+                if last { last_segment_len } else { usize::from(GSO_SIZE.get()) }
+            );
+            collected.extend_from_slice(&body);
+        }
+        assert_eq!(collected, payload);
+    }
+
+    #[ip_test(I)]
+    #[test_case(GsoTransportProtocol::Udp, NUM_SEGMENTS, LAST_SEGMENT_LEN; "udp_multi_short_last")]
+    #[test_case(GsoTransportProtocol::Udp, 1, LAST_SEGMENT_LEN; "udp_single_segment")]
+    #[test_case(GsoTransportProtocol::Tcp, NUM_SEGMENTS, LAST_SEGMENT_LEN; "tcp_multi_short_last")]
+    fn segment_parsed_packet<I: TestIpExt + GsoIpExt>(
+        proto: GsoTransportProtocol,
+        expected_segs: usize,
+        last_segment_len: usize,
+    ) {
+        let id_mode = Ipv4IdMode::Incrementing;
+        let payload = netstack3_base::testutil::test_payload(
+            (expected_segs - 1) * usize::from(GSO_SIZE.get()) + last_segment_len,
+        );
+        let packet_bytes = new_gso_ip_packet::<I>(&proto, &payload);
+        let info = GsoInfo {
+            gso_size: GSO_SIZE,
+            gso_segs: NonZeroU16::new(u16::try_from(expected_segs).unwrap()).unwrap(),
+            ipv4_id_mode: match I::VERSION {
+                IpVersion::V4 => Some(id_mode),
+                IpVersion::V6 => None,
+            },
+        };
+
+        let mut buf = packet_bytes.as_slice();
+        let parsed = buf.parse::<<I as IpExt>::Packet<_>>().expect("parse IP packet");
+        let segments = segment_packet::<I>(parsed, info).expect("segment parsed packet");
+        let mut collected = Vec::new();
+        let mut count = 0;
+        for (index, seg_packet) in segments.iter().enumerate() {
+            let mut ip_buf = Buf::new(seg_packet.to_vec(), ..);
+            let last = index == expected_segs - 1;
+            let body = check_gso_segment::<I>(&proto, &mut ip_buf, index, id_mode, last);
+            assert_eq!(
+                body.len(),
+                if last { last_segment_len } else { usize::from(GSO_SIZE.get()) }
+            );
+            collected.extend_from_slice(&body);
+            count += 1;
+        }
+        assert_eq!(count, expected_segs);
+        assert_eq!(collected, payload);
+    }
+
+    #[ip_test(I)]
+    #[test_case(GsoTransportProtocol::Udp; "udp")]
+    #[test_case(GsoTransportProtocol::Tcp; "tcp")]
+    fn segment_packet_rejects_empty_payload<I: TestIpExt + GsoIpExt>(proto: GsoTransportProtocol) {
+        let packet_bytes = new_gso_ip_packet::<I>(&proto, &[]);
+        let info = gso_info::<I>(Ipv4IdMode::Incrementing);
+        let mut buf = packet_bytes.as_slice();
+        let parsed = buf.parse::<<I as IpExt>::Packet<_>>().expect("parse IP packet");
+        assert_eq!(
+            segment_packet_with_prefix::<I>(parsed.as_ref(), info, &[]).as_ref(),
+            Err(&GsoError::NotSegmentable)
+        );
+        assert_eq!(segment_packet::<I>(parsed, info).as_ref(), Err(&GsoError::NotSegmentable));
     }
 }

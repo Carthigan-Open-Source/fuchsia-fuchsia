@@ -6,14 +6,15 @@ use crate::args::StartCommand;
 use discovery::gce_watcher;
 use ffx_config::EnvironmentContext;
 use ffx_gce::{
-    AttachedDisk, AttachedDiskInitializeParams, DEFAULT_GCE_DISK_SIZE, GCE_VBMETA_KEY_CONFIG,
-    GCE_VBMETA_METADATA_CONFIG, GceClient, GceContext, GceTunnel, GceTunnelConfig, GuestOsFeature,
-    Image, Instance, Metadata, MetadataItem, NetworkInterface, RawDisk, StartResult, VbmetaKeys,
-    compute_bundle_hash, gce_vm_shape, generate_instance_name, normalize_network,
-    prepare_gce_disk_archive, product_bundle_architecture, read_gce_ssh_pubkey,
+    AdvancedMachineFeatures, AttachedDisk, AttachedDiskInitializeParams, DEFAULT_GCE_DISK_SIZE,
+    GCE_VBMETA_KEY_CONFIG, GCE_VBMETA_METADATA_CONFIG, GceClient, GceContext, GceTunnel,
+    GceTunnelConfig, GuestOsFeature, Image, Instance, Metadata, MetadataItem, NetworkInterface,
+    RawDisk, StartResult, VbmetaKeys, compute_bundle_hash, gce_vm_shape, generate_instance_name,
+    normalize_machine_type, normalize_network, prepare_gce_disk_archive,
+    product_bundle_architecture, read_gce_ssh_pubkey, resolve_enable_nested_virtualization,
     resolve_instance_labels, resolve_instance_scheduling, resolve_machine_type, resolve_network,
     resolve_skip_firewall_check, resolve_ssh_ingress_source_ranges, resolve_ssh_tunnel_mode,
-    resolve_subnetwork,
+    resolve_subnetwork, validate_nested_virtualization,
 };
 use ffx_writer::{MachineWriter, ToolIO as _};
 use fho::{FfxMain, FfxTool, Result, return_user_error, user_error};
@@ -48,6 +49,11 @@ impl FfxMain for StartTool {
             .map(str::to_owned)
             .unwrap_or_else(generate_instance_name);
         gce_watcher::Instance::validate_name(&instance_name).map_err(|e| user_error!("{e}"))?;
+        let enable_nested_virtualization = resolve_enable_nested_virtualization(
+            &self.context,
+            self.cmd.enable_nested_virtualization,
+        )
+        .map_err(|e| user_error!("{e}"))?;
 
         let gce =
             GceContext::new(self.context.clone(), self.cmd.project.clone(), self.cmd.zone.clone())
@@ -64,8 +70,12 @@ impl FfxMain for StartTool {
         {
             Some(inst) => {
                 let existing_serial = extract_instance_serial(&inst);
-                match inst.status.as_deref() {
-                    Some("RUNNING") => {
+                match decide_existing_instance_action(
+                    &inst,
+                    &instance.name,
+                    enable_nested_virtualization,
+                )? {
+                    ExistingInstanceAction::ReuseRunning => {
                         writeln!(
                             writer.stderr(),
                             "Instance '{}' is already running in zone '{}'.",
@@ -74,7 +84,7 @@ impl FfxMain for StartTool {
                         )?;
                         (inst, existing_serial)
                     }
-                    Some("TERMINATED" | "STOPPED") => {
+                    ExistingInstanceAction::StartStopped => {
                         writeln!(
                             writer.stderr(),
                             "Starting existing stopped instance '{}' in zone '{}'...",
@@ -115,27 +125,12 @@ impl FfxMain for StartTool {
                             })?;
                         (updated, existing_serial)
                     }
-                    Some(other) => {
-                        return_user_error!(
-                            "Instance '{}' is in transitional state '{}'. Wait a few seconds and \
-                             run `ffx gce start` again, or run `ffx gce stop {}` to delete it and \
-                             start over.",
-                            instance.name,
-                            other,
-                            instance.name
-                        );
-                    }
-                    None => {
-                        return_user_error!(
-                            "GCE did not report a status for instance '{}'. Check it with \
-                             `ffx gce show {}`.",
-                            instance.name,
-                            instance.name
-                        );
-                    }
                 }
             }
-            None => self.create_new_instance(&gce, &instance, &mut writer).await?,
+            None => {
+                self.create_new_instance(&gce, &instance, enable_nested_virtualization, &mut writer)
+                    .await?
+            }
         };
 
         writeln!(
@@ -144,26 +139,14 @@ impl FfxMain for StartTool {
             instance.name,
             instance.zone
         )?;
-        let mut tunnel_config =
-            GceTunnelConfig::new(&self.context, &instance.project, &instance.zone, &instance.name)
-                .map_err(|e| user_error!("{e}"))?;
-        if let Some(serial) = instance_serial {
-            tunnel_config = tunnel_config.with_serial_number(serial);
-        }
+        let tunnel_config =
+            build_tunnel_config(&self.context, &instance, &running_inst, instance_serial)?;
 
         let tunnel_data = GceTunnel::start_tunnel_with_config(&self.context, tunnel_config)
             .await
             .map_err(|e| user_error!("{e}"))?;
 
-        let result = StartResult {
-            name: instance.name.clone(),
-            project: instance.project.clone(),
-            zone: instance.zone.clone(),
-            status: running_inst.status.clone().unwrap_or_else(|| "RUNNING".to_string()),
-            internal_ip: running_inst.internal_ip().map(str::to_owned),
-            external_ip: running_inst.external_ip().map(str::to_owned),
-            ssh_port: Some(tunnel_data.ssh_port),
-        };
+        let result = build_start_result(&instance, &running_inst, tunnel_data.ssh_port);
 
         output_start_result(&result, &mut writer)?;
         writer.flush()?;
@@ -194,6 +177,7 @@ impl StartTool {
         &self,
         gce: &GceContext,
         instance: &gce_watcher::Instance,
+        enable_nested_virtualization: bool,
         writer: &mut MachineWriter<StartResult>,
     ) -> Result<(Instance, Option<String>)> {
         // Resolve and validate local configuration before synthesizing/uploading any disk image so
@@ -230,6 +214,11 @@ impl StartTool {
         let shape = gce_vm_shape(arch).map_err(|e| user_error!("{e}"))?;
         let machine_type =
             resolve_machine_type(&self.context, self.cmd.machine_type.as_deref(), shape);
+        let machine_type_url = normalize_machine_type(&instance.zone, &machine_type)
+            .ok_or_else(|| user_error!("Invalid GCE machine type '{machine_type}'."))?;
+        if enable_nested_virtualization {
+            validate_nested_virtualization(arch, &machine_type).map_err(|e| user_error!("{e}"))?;
+        }
 
         // The key is baked into the image and set as instance metadata, so without it the VM
         // would boot but never be reachable over SSH.
@@ -343,7 +332,7 @@ impl StartTool {
 
         let new_instance = Instance {
             name: Some(instance.name.clone()),
-            machine_type: Some(format!("zones/{}/machineTypes/{machine_type}", instance.zone)),
+            machine_type: Some(machine_type_url),
             disks: vec![AttachedDisk {
                 boot: true,
                 auto_delete: true,
@@ -365,15 +354,28 @@ impl StartTool {
             metadata: Some(Metadata { items: metadata_items }),
             labels,
             scheduling,
+            advanced_machine_features: build_advanced_machine_features(
+                enable_nested_virtualization,
+            ),
             ..Default::default()
         };
 
-        writeln!(
-            writer.stderr(),
-            "Creating GCE instance '{}' ({machine_type}) in zone '{}'...",
-            instance.name,
-            instance.zone
-        )?;
+        if enable_nested_virtualization {
+            writeln!(
+                writer.stderr(),
+                "Creating GCE instance '{}' ({machine_type}, nested virtualization enabled) in \
+                 zone '{}'...",
+                instance.name,
+                instance.zone
+            )?;
+        } else {
+            writeln!(
+                writer.stderr(),
+                "Creating GCE instance '{}' ({machine_type}) in zone '{}'...",
+                instance.name,
+                instance.zone
+            )?;
+        }
         let insert_op = gce
             .client
             .insert_instance(&instance.project, &instance.zone, &new_instance)
@@ -500,6 +502,87 @@ impl StartTool {
 
         register_result?;
         Ok(serial)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingInstanceAction {
+    ReuseRunning,
+    StartStopped,
+}
+
+fn decide_existing_instance_action(
+    inst: &Instance,
+    instance_name: &str,
+    enable_nested_virtualization: bool,
+) -> Result<ExistingInstanceAction> {
+    let action = match inst.status.as_deref() {
+        Some("RUNNING") => ExistingInstanceAction::ReuseRunning,
+        Some("TERMINATED" | "STOPPED") => ExistingInstanceAction::StartStopped,
+        Some(other) => {
+            return_user_error!(
+                "Instance '{instance_name}' is in transitional state '{other}'. Wait a few \
+                 seconds and run `ffx gce start` again, or run `ffx gce stop {instance_name}` \
+                 to delete it and start over."
+            );
+        }
+        None => {
+            return_user_error!(
+                "GCE did not report a status for instance '{instance_name}'. Check it with \
+                 `ffx gce show {instance_name}`."
+            );
+        }
+    };
+
+    if enable_nested_virtualization && !inst.is_nested_virtualization_enabled() {
+        return_user_error!(
+            "Existing GCE instance '{instance_name}' does not have nested virtualization \
+             enabled, and `ffx gce start` does not enable it in place. Delete and recreate it \
+             with `ffx gce stop {instance_name}` and `ffx gce start --name {instance_name} \
+             --enable-nested-virtualization`, or pass another `--name`."
+        );
+    }
+
+    Ok(action)
+}
+
+fn build_advanced_machine_features(
+    enable_nested_virtualization: bool,
+) -> Option<AdvancedMachineFeatures> {
+    enable_nested_virtualization
+        .then_some(AdvancedMachineFeatures { enable_nested_virtualization: Some(true) })
+}
+
+fn build_tunnel_config(
+    context: &EnvironmentContext,
+    instance: &gce_watcher::Instance,
+    running_inst: &Instance,
+    instance_serial: Option<String>,
+) -> Result<GceTunnelConfig> {
+    let mut tunnel_config =
+        GceTunnelConfig::new(context, &instance.project, &instance.zone, &instance.name)
+            .map_err(|e| user_error!("{e}"))?
+            .with_enable_nested_virtualization(running_inst.is_nested_virtualization_enabled());
+    if let Some(serial) = instance_serial {
+        tunnel_config = tunnel_config.with_serial_number(serial);
+    }
+    Ok(tunnel_config)
+}
+
+fn build_start_result(
+    instance: &gce_watcher::Instance,
+    running_inst: &Instance,
+    ssh_port: u16,
+) -> StartResult {
+    StartResult {
+        name: instance.name.clone(),
+        project: instance.project.clone(),
+        zone: instance.zone.clone(),
+        status: running_inst.status.clone().unwrap_or_else(|| "RUNNING".to_string()),
+        internal_ip: running_inst.internal_ip().map(str::to_owned),
+        external_ip: running_inst.external_ip().map(str::to_owned),
+        ssh_port: Some(ssh_port),
+        enable_nested_virtualization: Some(running_inst.is_nested_virtualization_enabled()),
     }
 }
 
@@ -677,6 +760,12 @@ fn output_start_result(res: &StartResult, writer: &mut MachineWriter<StartResult
         if let Some(port) = res.ssh_port {
             table.add_row(row!["Local SSH Tunnel:", &format!("127.0.0.1:{port}")]);
         }
+        if let Some(enabled) = res.enable_nested_virtualization {
+            table.add_row(row![
+                "Nested Virtualization:",
+                if enabled { "enabled" } else { "disabled" }
+            ]);
+        }
         table.add_row(row!["Internal IP:", res.internal_ip.as_deref().unwrap_or("-")]);
         table.add_row(row!["External IP:", res.external_ip.as_deref().unwrap_or("-")]);
         table.print(writer).map_err(|e| user_error!("{e}"))?;
@@ -745,12 +834,14 @@ mod tests {
             internal_ip: Some("10.128.0.5".to_string()),
             external_ip: Some("35.1.2.3".to_string()),
             ssh_port: Some(41234),
+            enable_nested_virtualization: None,
         };
 
         output_start_result(&res, &mut writer).unwrap();
 
         let (stdout, stderr) = test_buffers.into_strings();
         assert!(stderr.is_empty());
+        assert!(!stdout.contains("enableNestedVirtualization"), "{stdout}");
         let parsed: StartResult = serde_json::from_str(&stdout).expect("valid json output");
         assert_eq!(parsed, res);
     }
@@ -767,6 +858,7 @@ mod tests {
             internal_ip: Some("10.128.0.5".to_string()),
             external_ip: Some("35.1.2.3".to_string()),
             ssh_port: Some(41234),
+            enable_nested_virtualization: None,
         };
 
         output_start_result(&res, &mut writer).unwrap();
@@ -781,6 +873,7 @@ mod tests {
         assert!(stdout.contains("Local SSH Tunnel:  127.0.0.1:41234"));
         assert!(stdout.contains("Internal IP:       10.128.0.5"));
         assert!(stdout.contains("External IP:       35.1.2.3"));
+        assert!(!stdout.contains("Nested Virtualization:"), "{stdout}");
     }
 
     #[fuchsia::test]
@@ -892,5 +985,187 @@ mod tests {
         let msg = String::from_utf8(warn).unwrap();
         assert!(msg.contains(&concurrent_1), "{msg}");
         assert!(!msg.contains(&concurrent_2), "{msg}");
+    }
+
+    #[fuchsia::test]
+    fn test_build_advanced_machine_features() {
+        assert_eq!(build_advanced_machine_features(false), None);
+        assert_eq!(
+            build_advanced_machine_features(true),
+            Some(AdvancedMachineFeatures { enable_nested_virtualization: Some(true) })
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_decide_existing_instance_action_nested_virtualization() {
+        let mk_inst = |status: Option<&str>, features: Option<AdvancedMachineFeatures>| Instance {
+            name: Some("session-vm".to_string()),
+            status: status.map(str::to_owned),
+            advanced_machine_features: features,
+            ..Default::default()
+        };
+        let nested_on = Some(AdvancedMachineFeatures { enable_nested_virtualization: Some(true) });
+        let nested_off =
+            Some(AdvancedMachineFeatures { enable_nested_virtualization: Some(false) });
+        let nested_unset = Some(AdvancedMachineFeatures { enable_nested_virtualization: None });
+
+        // Requesting nested virt on RUNNING/TERMINATED/STOPPED VM without it fails fast with
+        // actionable remediation.
+        for status in ["RUNNING", "TERMINATED", "STOPPED"] {
+            for features in [None, nested_off.clone(), nested_unset.clone()] {
+                let inst = mk_inst(Some(status), features);
+                let err = decide_existing_instance_action(&inst, "session-vm", true)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("ffx gce stop session-vm"), "{status}: {err}");
+                assert!(err.contains("--name"), "{status}: {err}");
+            }
+        }
+
+        // Requesting nested virt on an already-nested VM succeeds for RUNNING/TERMINATED/STOPPED.
+        assert_eq!(
+            decide_existing_instance_action(
+                &mk_inst(Some("RUNNING"), nested_on.clone()),
+                "session-vm",
+                true
+            )
+            .unwrap(),
+            ExistingInstanceAction::ReuseRunning
+        );
+        assert_eq!(
+            decide_existing_instance_action(
+                &mk_inst(Some("TERMINATED"), nested_on.clone()),
+                "session-vm",
+                true
+            )
+            .unwrap(),
+            ExistingInstanceAction::StartStopped
+        );
+        assert_eq!(
+            decide_existing_instance_action(
+                &mk_inst(Some("STOPPED"), nested_on.clone()),
+                "session-vm",
+                true
+            )
+            .unwrap(),
+            ExistingInstanceAction::StartStopped
+        );
+
+        // Reusing an already-nested VM when nested virt is not requested remains allowed.
+        assert_eq!(
+            decide_existing_instance_action(
+                &mk_inst(Some("RUNNING"), nested_on.clone()),
+                "session-vm",
+                false
+            )
+            .unwrap(),
+            ExistingInstanceAction::ReuseRunning
+        );
+        assert_eq!(
+            decide_existing_instance_action(
+                &mk_inst(Some("STOPPED"), nested_on),
+                "session-vm",
+                false
+            )
+            .unwrap(),
+            ExistingInstanceAction::StartStopped
+        );
+
+        // Non-nested request against non-nested VM remains allowed.
+        assert_eq!(
+            decide_existing_instance_action(&mk_inst(Some("RUNNING"), None), "session-vm", false)
+                .unwrap(),
+            ExistingInstanceAction::ReuseRunning
+        );
+
+        // Transitional or missing status fails with status error.
+        let staging_err =
+            decide_existing_instance_action(&mk_inst(Some("STAGING"), None), "session-vm", true)
+                .unwrap_err()
+                .to_string();
+        assert!(staging_err.contains("transitional state 'STAGING'"), "{staging_err}");
+
+        let missing_err =
+            decide_existing_instance_action(&mk_inst(None, None), "session-vm", false)
+                .unwrap_err()
+                .to_string();
+        assert!(missing_err.contains("did not report a status"), "{missing_err}");
+    }
+
+    #[fuchsia::test]
+    fn test_start_result_and_tunnel_config_propagate_nested_virtualization() {
+        let env = ffx_config::test_init().expect("test env");
+        let inst_id = gce_watcher::Instance::new("my-proj", "us-central1-a", "nested-vm").unwrap();
+
+        let nested_inst = Instance {
+            name: Some("nested-vm".to_string()),
+            status: Some("RUNNING".to_string()),
+            advanced_machine_features: Some(AdvancedMachineFeatures {
+                enable_nested_virtualization: Some(true),
+            }),
+            ..Default::default()
+        };
+        let nested_cfg =
+            build_tunnel_config(&env.context, &inst_id, &nested_inst, Some("GC-123".to_string()))
+                .unwrap();
+        assert_eq!(nested_cfg.enable_nested_virtualization, Some(true));
+        assert_eq!(nested_cfg.serial_number.as_deref(), Some("GC-123"));
+
+        let nested_res = build_start_result(&inst_id, &nested_inst, 41234);
+        assert_eq!(nested_res.enable_nested_virtualization, Some(true));
+
+        let json_bufs = TestBuffers::default();
+        let mut json_writer = MachineWriter::new_test(Some(Format::Json), &json_bufs);
+        output_start_result(&nested_res, &mut json_writer).unwrap();
+        let (json_out, _) = json_bufs.into_strings();
+        assert!(json_out.contains("\"enableNestedVirtualization\":true"), "{json_out}");
+
+        let text_bufs = TestBuffers::default();
+        let mut text_writer = MachineWriter::new_test(None, &text_bufs);
+        output_start_result(&nested_res, &mut text_writer).unwrap();
+        let (text_out, _) = text_bufs.into_strings();
+        assert!(text_out.contains("Nested Virtualization:  enabled"), "{text_out}");
+
+        let plain_inst = Instance {
+            name: Some("nested-vm".to_string()),
+            status: Some("RUNNING".to_string()),
+            ..Default::default()
+        };
+        let plain_cfg = build_tunnel_config(&env.context, &inst_id, &plain_inst, None).unwrap();
+        assert_eq!(plain_cfg.enable_nested_virtualization, Some(false));
+
+        let plain_res = build_start_result(&inst_id, &plain_inst, 41235);
+        assert_eq!(plain_res.enable_nested_virtualization, Some(false));
+
+        let plain_text_bufs = TestBuffers::default();
+        let mut plain_text_writer = MachineWriter::new_test(None, &plain_text_bufs);
+        output_start_result(&plain_res, &mut plain_text_writer).unwrap();
+        let (plain_text_out, _) = plain_text_bufs.into_strings();
+        assert!(plain_text_out.contains("Nested Virtualization:  disabled"), "{plain_text_out}");
+    }
+
+    #[fuchsia::test]
+    fn test_normalize_machine_type_avoids_double_prefix() {
+        assert_eq!(
+            normalize_machine_type("us-central1-a", "n2-standard-4").as_deref(),
+            Some("zones/us-central1-a/machineTypes/n2-standard-4")
+        );
+        assert_eq!(
+            normalize_machine_type("us-central1-a", "zones/us-east1-b/machineTypes/n2-standard-4")
+                .as_deref(),
+            Some("zones/us-east1-b/machineTypes/n2-standard-4")
+        );
+        assert_eq!(
+            normalize_machine_type(
+                "us-central1-a",
+                "projects/my-proj/zones/us-east1-b/machineTypes/n2-standard-4"
+            )
+            .as_deref(),
+            Some("projects/my-proj/zones/us-east1-b/machineTypes/n2-standard-4")
+        );
+        assert_eq!(
+            normalize_machine_type("us-central1-a", "zones/us-central1-a/machineTypes/"),
+            None
+        );
     }
 }

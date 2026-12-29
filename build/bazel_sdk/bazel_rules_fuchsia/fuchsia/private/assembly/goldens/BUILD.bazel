@@ -4,8 +4,6 @@
 
 load("//fuchsia/private/assembly:fuchsia_scrutiny_config.bzl", "fuchsia_scrutiny_config")
 
-package(default_visibility = ["//visibility:public"])
-
 fuchsia_scrutiny_config(
     name = "user",
     base_packages = "static_packages_user.txt",
@@ -19,6 +17,7 @@ fuchsia_scrutiny_config(
     pre_signing_policy = "pre_signing_user.json5",
     routes_config_golden = "verify_route_sources_user.json5",
     structured_config_policy = "structured_config_user.json5",
+    visibility = ["//fuchsia/private/assembly:__pkg__"],
 )
 
 fuchsia_scrutiny_config(
@@ -34,6 +33,7 @@ fuchsia_scrutiny_config(
     pre_signing_policy = "pre_signing_userdebug.json5",
     routes_config_golden = "verify_route_sources_userdebug.json5",
     structured_config_policy = "structured_config_userdebug.json5",
+    visibility = ["//fuchsia/private/assembly:__pkg__"],
 )
 
 fuchsia_scrutiny_config(
@@ -49,6 +49,7 @@ fuchsia_scrutiny_config(
     pre_signing_policy = "pre_signing_user.recovery.json5",
     routes_config_golden = "verify_route_sources_user.json5",
     structured_config_policy = "structured_config_user.json5",
+    visibility = ["//fuchsia/private/assembly:__pkg__"],
 )
 
 fuchsia_scrutiny_config(
@@ -64,4 +65,5 @@ fuchsia_scrutiny_config(
     pre_signing_policy = "pre_signing_userdebug.recovery.json5",
     routes_config_golden = "verify_route_sources_userdebug.json5",
     structured_config_policy = "structured_config_userdebug.json5",
+    visibility = ["//fuchsia/private/assembly:__pkg__"],
 )

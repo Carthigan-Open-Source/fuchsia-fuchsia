@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/test_base.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <lib/async-testing/test_loop.h>
 #include <lib/async/cpp/executor.h>
@@ -11,12 +12,25 @@
 #include <lib/fit/defer.h>
 #include <zircon/syscalls.h>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <latch>
+#include <memory_resource>
 #include <thread>
+#include <unordered_set>
+#include <vector>
 
+#include "src/lib/fsl/handles/object_info.h"
+#include "src/ui/lib/escher/impl/command_buffer_pool.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
+#include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
+#include "src/ui/lib/escher/vk/gpu_allocator.h"
+#include "src/ui/lib/escher/vk/impl/render_pass_cache.h"
+#include "src/ui/lib/escher/vk/render_pass_info.h"
+#include "src/ui/lib/escher/vk/vma_gpu_allocator.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
@@ -178,6 +192,154 @@ class ScopedAllocateMemoryCounterHook {
   static inline ScopedAllocateMemoryCounterHook* active_instance_ = nullptr;
 };
 
+class ScopedWaitIdleCounterHook {
+ public:
+  // Counts calls to `loader.vkQueueWaitIdle` and `loader.vkDeviceWaitIdle` for the lifetime of this
+  // guard.
+  ScopedWaitIdleCounterHook(vk::detail::DispatchLoaderDynamic& loader, uint32_t* queue_call_count,
+                            uint32_t* device_call_count)
+      : loader_(loader),
+        original_queue_wait_idle_(loader.vkQueueWaitIdle),
+        original_device_wait_idle_(loader.vkDeviceWaitIdle),
+        queue_call_count_(queue_call_count),
+        device_call_count_(device_call_count) {
+    FX_CHECK(active_instance_ == nullptr);
+    FX_CHECK(queue_call_count_ != nullptr);
+    FX_CHECK(device_call_count_ != nullptr);
+    active_instance_ = this;
+    loader_.vkQueueWaitIdle = &QueueWaitIdleTrampoline;
+    loader_.vkDeviceWaitIdle = &DeviceWaitIdleTrampoline;
+  }
+
+  ~ScopedWaitIdleCounterHook() {
+    loader_.vkQueueWaitIdle = original_queue_wait_idle_;
+    loader_.vkDeviceWaitIdle = original_device_wait_idle_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedWaitIdleCounterHook(const ScopedWaitIdleCounterHook&) = delete;
+  ScopedWaitIdleCounterHook& operator=(const ScopedWaitIdleCounterHook&) = delete;
+
+ private:
+  static VkResult VKAPI_CALL QueueWaitIdleTrampoline(VkQueue queue) {
+    ScopedWaitIdleCounterHook* self = active_instance_;
+    ++(*self->queue_call_count_);
+    return self->original_queue_wait_idle_(queue);
+  }
+
+  static VkResult VKAPI_CALL DeviceWaitIdleTrampoline(VkDevice device) {
+    ScopedWaitIdleCounterHook* self = active_instance_;
+    ++(*self->device_call_count_);
+    return self->original_device_wait_idle_(device);
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkQueueWaitIdle original_queue_wait_idle_;
+  PFN_vkDeviceWaitIdle original_device_wait_idle_;
+  uint32_t* queue_call_count_;
+  uint32_t* device_call_count_;
+  static inline ScopedWaitIdleCounterHook* active_instance_ = nullptr;
+};
+
+class ScopedImportSemaphoreZirconHandleHook {
+ public:
+  struct ImportedSemaphore {
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    zx_koid_t koid = ZX_KOID_INVALID;
+  };
+
+  // Records the `VkSemaphore` handle and Zircon event KOID of every valid Zircon handle imported
+  // through `loader.vkImportSemaphoreZirconHandleFUCHSIA` for the lifetime of this guard.
+  // Because `escher::SemaphorePool` copies `dispatch_loader()` by value at construction, install
+  // this guard before creating `escher::Escher` and keep it alive until after `escher::Escher` is
+  // destroyed.
+  ScopedImportSemaphoreZirconHandleHook(vk::detail::DispatchLoaderDynamic& loader,
+                                        std::vector<ImportedSemaphore>* imported_semaphores)
+      : loader_(loader),
+        original_(loader.vkImportSemaphoreZirconHandleFUCHSIA),
+        imported_semaphores_(imported_semaphores) {
+    FX_CHECK(active_instance_ == nullptr);
+    FX_CHECK(imported_semaphores_ != nullptr);
+    active_instance_ = this;
+    loader_.vkImportSemaphoreZirconHandleFUCHSIA = &Trampoline;
+  }
+
+  ~ScopedImportSemaphoreZirconHandleHook() {
+    loader_.vkImportSemaphoreZirconHandleFUCHSIA = original_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedImportSemaphoreZirconHandleHook(const ScopedImportSemaphoreZirconHandleHook&) = delete;
+  ScopedImportSemaphoreZirconHandleHook& operator=(const ScopedImportSemaphoreZirconHandleHook&) =
+      delete;
+
+ private:
+  static VkResult VKAPI_CALL
+  Trampoline(VkDevice device, const VkImportSemaphoreZirconHandleInfoFUCHSIA* import_info) {
+    ScopedImportSemaphoreZirconHandleHook* self = active_instance_;
+    if (import_info != nullptr && import_info->zirconHandle != ZX_HANDLE_INVALID) {
+      self->imported_semaphores_->push_back({
+          .semaphore = import_info->semaphore,
+          .koid = fsl::GetKoid(import_info->zirconHandle),
+      });
+    }
+    return self->original_(device, import_info);
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkImportSemaphoreZirconHandleFUCHSIA original_;
+  std::vector<ImportedSemaphore>* imported_semaphores_;
+  static inline ScopedImportSemaphoreZirconHandleHook* active_instance_ = nullptr;
+};
+
+class ScopedSetBufferCollectionImageConstraintsHook {
+ public:
+  ScopedSetBufferCollectionImageConstraintsHook(vk::detail::DispatchLoaderDynamic& loader,
+                                                bool or_in_protected_optional)
+      : loader_(loader),
+        original_(loader.vkSetBufferCollectionImageConstraintsFUCHSIA),
+        or_in_protected_optional_(or_in_protected_optional) {
+    FX_CHECK(active_instance_ == nullptr);
+    active_instance_ = this;
+    loader_.vkSetBufferCollectionImageConstraintsFUCHSIA = &Trampoline;
+  }
+
+  ~ScopedSetBufferCollectionImageConstraintsHook() {
+    loader_.vkSetBufferCollectionImageConstraintsFUCHSIA = original_;
+    active_instance_ = nullptr;
+  }
+
+  ScopedSetBufferCollectionImageConstraintsHook(
+      const ScopedSetBufferCollectionImageConstraintsHook&) = delete;
+  ScopedSetBufferCollectionImageConstraintsHook& operator=(
+      const ScopedSetBufferCollectionImageConstraintsHook&) = delete;
+
+  uint32_t call_count() const { return call_count_; }
+  VkImageConstraintsInfoFlagsFUCHSIA last_observed_flags() const { return last_observed_flags_; }
+
+ private:
+  static VkResult VKAPI_CALL
+  Trampoline(VkDevice device, VkBufferCollectionFUCHSIA collection,
+             const VkImageConstraintsInfoFUCHSIA* image_constraints_info) {
+    ScopedSetBufferCollectionImageConstraintsHook* self = active_instance_;
+    ++self->call_count_;
+    self->last_observed_flags_ = image_constraints_info->flags;
+    if (self->or_in_protected_optional_) {
+      VkImageConstraintsInfoFUCHSIA modified = *image_constraints_info;
+      modified.flags |= VK_IMAGE_CONSTRAINTS_INFO_PROTECTED_OPTIONAL_FUCHSIA;
+      return self->original_(device, collection, &modified);
+    }
+    return self->original_(device, collection, image_constraints_info);
+  }
+
+  vk::detail::DispatchLoaderDynamic& loader_;
+  PFN_vkSetBufferCollectionImageConstraintsFUCHSIA original_;
+  const bool or_in_protected_optional_;
+  uint32_t call_count_ = 0;
+  VkImageConstraintsInfoFlagsFUCHSIA last_observed_flags_ = 0;
+  static inline ScopedSetBufferCollectionImageConstraintsHook* active_instance_ = nullptr;
+};
+
 static constexpr float kDegreesToRadians = glm::pi<float>() / 180.f;
 
 const size_t kBytesPerRGBAPixel = 4;
@@ -247,6 +409,44 @@ allocation::GlobalBufferCollectionId SetupBufferCollection(
   }
 
   return collection_id;
+}
+
+ImageMetadata ImportRenderTarget(async::TestLoop& loop, Renderer* renderer,
+                                 fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+                                 uint32_t width = 64, uint32_t height = 32) {
+  const auto target_collection_id = allocation::GenerateUniqueBufferCollectionId();
+  auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator);
+  EXPECT_TRUE(local_token.is_valid());
+  EXPECT_TRUE(dup_token.is_valid());
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(
+                target_collection_id, sysmem_allocator, std::move(dup_token),
+                BufferCollectionUsage::kRenderTarget, fuchsia_math::SizeU{width, height})));
+
+  // Bind the client token with empty constraints so the renderer's Vulkan constraints pick the
+  // device's supported format modifier (for example, `kGoogleGoldfishOptimal` on virtual GPUs).
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  const fidl::OneWayStatus bind_result = sysmem_allocator->BindSharedCollection(
+      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+          .token(std::move(local_token))
+          .buffer_collection_request(std::move(server_end))
+          .Build());
+  EXPECT_TRUE(bind_result.ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> target_ptr(std::move(client_end));
+  EXPECT_TRUE(
+      target_ptr->SetConstraints(fuchsia_sysmem2::BufferCollectionSetConstraintsRequest{}).is_ok());
+  EXPECT_TRUE(target_ptr->WaitForAllBuffersAllocated().is_ok());
+  EXPECT_TRUE(target_ptr->Release().is_ok());
+
+  const ImageMetadata render_target = {.collection_id = target_collection_id,
+                                       .identifier = allocation::GenerateUniqueImageId(),
+                                       .vmo_index = 0,
+                                       .width = width,
+                                       .height = height};
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(render_target, BufferCollectionUsage::kRenderTarget)));
+  return render_target;
 }
 
 // RAII helper for client-image collections and images in renderer unit tests.
@@ -397,6 +597,101 @@ std::vector<ResolvedLayer> MakeLayers(const std::vector<SrcToDest>& rects,
     output.push_back(layer);
   }
   return output;
+}
+
+struct PartialDamageTestTarget {
+  uint32_t tile_w = 0;
+  uint32_t tile_h = 0;
+  uint32_t target_width = 0;
+  uint32_t target_height = 0;
+  uint32_t readback_stride_px = 0;
+  ImageMetadata render_target;
+  fuchsia_sysmem2::BufferCollectionInfo readback_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> readback_ptr;
+};
+
+vk::Extent2D ComputeMaxRenderTargetGranularity(escher::Escher* escher) {
+  const vk::Format depth_format = escher->device()->caps().GetMatchingDepthStencilFormat().value;
+  uint32_t max_w = 1;
+  uint32_t max_h = 1;
+  for (const vk::Format format : {vk::Format::eR8G8B8A8Srgb, vk::Format::eB8G8R8A8Srgb}) {
+    escher::RenderPassInfo::AttachmentInfo output_info{
+        .format = format,
+        .swapchain_layout = vk::ImageLayout::eColorAttachmentOptimal,
+        .sample_count = 1,
+        .is_transient = false,
+    };
+    escher::RenderPassInfo render_pass_info;
+    escher::RenderPassInfo::InitRenderPassInfo(&render_pass_info, output_info, depth_format,
+                                               vk::Format::eUndefined, /*sample_count=*/1,
+                                               /*use_transient_depth_and_msaa=*/false);
+    auto render_pass = escher->render_pass_cache()->ObtainRenderPass(
+        render_pass_info, /*allow_render_pass_creation=*/true);
+    FX_CHECK(render_pass);
+    const vk::Extent2D granularity = render_pass->render_area_granularity();
+    max_w = std::max(max_w, granularity.width);
+    max_h = std::max(max_h, granularity.height);
+  }
+  return vk::Extent2D{max_w, max_h};
+}
+
+void SetupPartialDamageTestTarget(async::TestLoop& loop, escher::Escher* escher,
+                                  VkRenderer* renderer,
+                                  fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+                                  PartialDamageTestTarget* out, uint32_t min_tile_size = 32u) {
+  const vk::Extent2D granularity = ComputeMaxRenderTargetGranularity(escher);
+  const uint32_t gw = std::max(1u, granularity.width);
+  const uint32_t gh = std::max(1u, granularity.height);
+  out->tile_w = ((min_tile_size + gw - 1) / gw) * gw;
+  out->tile_h = ((min_tile_size + gh - 1) / gh) * gh;
+  out->target_width = 4 * out->tile_w;
+  out->target_height = 4 * out->tile_h;
+
+  allocation::GlobalBufferCollectionId target_id = allocation::GenerateUniqueBufferCollectionId();
+  auto [local_token, dup_token] = SysmemTokens::Create(sysmem_allocator);
+  ASSERT_TRUE(RunPromise(loop, renderer->ImportBufferCollection(
+                                   target_id, sysmem_allocator, std::move(dup_token),
+                                   BufferCollectionUsage::kRenderTarget,
+                                   fuchsia_math::SizeU{out->target_width, out->target_height})));
+  auto [target_client_end, target_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::Arena arena;
+  ASSERT_TRUE(sysmem_allocator
+                  ->BindSharedCollection(
+                      fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+                          .token(std::move(local_token))
+                          .buffer_collection_request(std::move(target_server_end))
+                          .Build())
+                  .ok());
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> target_ptr(std::move(target_client_end));
+  ASSERT_TRUE(
+      target_ptr->SetConstraints(fuchsia_sysmem2::BufferCollectionSetConstraintsRequest{}).is_ok());
+  ASSERT_TRUE(target_ptr->WaitForAllBuffersAllocated().is_ok());
+  EXPECT_TRUE(target_ptr->Release().is_ok());
+
+  auto readback_id = SetupBufferCollection(
+      loop, 1, out->target_width, out->target_height, BufferCollectionUsage::kReadback, renderer,
+      sysmem_allocator, &out->readback_info, out->readback_ptr, target_id);
+  EXPECT_EQ(target_id, readback_id);
+  out->readback_stride_px =
+      utils::GetPixelsPerRow(out->readback_info.settings().value(), out->target_width);
+
+  out->render_target = {.collection_id = target_id,
+                        .identifier = allocation::GenerateUniqueImageId(),
+                        .vmo_index = 0,
+                        .width = out->target_width,
+                        .height = out->target_height};
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(out->render_target, BufferCollectionUsage::kRenderTarget)));
+  ASSERT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(out->render_target, BufferCollectionUsage::kReadback)));
+}
+
+std::pmr::vector<vk::Rect2D> ComputeAlignedDamageRenderAreasForTest(
+    std::span<const types::Rectangle> damage_rects, vk::Extent2D fb_extent,
+    vk::Extent2D granularity) {
+  return ComputeAlignedDamageRenderAreas(damage_rects, fb_extent, granularity,
+                                         std::pmr::get_default_resource());
 }
 
 }  // anonymous namespace
@@ -1115,6 +1410,119 @@ VK_TEST_F(VulkanRendererTest, SameTokenTwiceTest) {
   SameTokenTwiceTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
 }
 
+VK_TEST_F(VulkanRendererTest, ReleaseStandaloneReadbackImageAllowsReimport) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  const uint32_t kWidth = 64;
+  const uint32_t kHeight = 32;
+  fuchsia_sysmem2::BufferCollectionInfo collection_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection_ptr;
+  const auto bcid =
+      SetupBufferCollection(loop, 1, kWidth, kHeight, BufferCollectionUsage::kReadback,
+                            renderer.get(), sysmem_allocator, &collection_info, collection_ptr);
+
+  const ImageMetadata readback_metadata = {
+      .collection_id = bcid,
+      .identifier = allocation::GenerateUniqueImageId(),
+      .vmo_index = 0,
+      .width = kWidth,
+      .height = kHeight,
+  };
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(readback_metadata, BufferCollectionUsage::kReadback)));
+
+  // Re-importing the same `identifier` for `kReadback` while still registered must fail.
+  EXPECT_FALSE(RunPromise(
+      loop, renderer->ImportBufferImage(readback_metadata, BufferCollectionUsage::kReadback)));
+
+  // Releasing the standalone `kReadback` image (when no `kRenderTarget` image shares `identifier`)
+  // must erase it from `readback_image_map_` so a subsequent `kReadback` import succeeds.
+  renderer->ReleaseBufferImage(readback_metadata.identifier);
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage(readback_metadata, BufferCollectionUsage::kReadback)));
+}
+
+VK_TEST_F(VulkanRendererTest, AbandonedImportBufferCollectionAllowsReimport) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  auto [dup_token, local_token] = SysmemTokens::Create(sysmem_allocator);
+  const auto bcid = allocation::GenerateUniqueBufferCollectionId();
+
+  // Drop the promise before `DuplicateSync()` replies: `VkRenderer` must release its sysmem tokens
+  // cleanly without registering `bcid` or failing the surviving logical sysmem collection.
+  {
+    auto abandoned =
+        renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(dup_token),
+                                         BufferCollectionUsage::kRenderTarget, std::nullopt);
+  }
+  loop.RunUntilIdle();
+
+  fidl::Arena arena;
+  auto [retry_token, retry_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  ASSERT_TRUE(
+      fidl::WireCall(local_token)
+          ->Duplicate(fuchsia_sysmem2::wire::BufferCollectionTokenDuplicateRequest::Builder(arena)
+                          .rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS)
+                          .token_request(std::move(retry_server))
+                          .Build())
+          .ok());
+  ASSERT_TRUE(fidl::WireCall(local_token)->Sync().ok());
+
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(retry_token),
+                                             BufferCollectionUsage::kRenderTarget, std::nullopt)));
+
+  std::vector<fuchsia_images2::PixelFormatModifier> additional_format_modifiers;
+  if (escher::VulkanIsSupported() && escher::test::GlobalEscherUsesVirtualGpu()) {
+    additional_format_modifiers.push_back(
+        fuchsia_images2::PixelFormatModifier::kGoogleGoldfishOptimal);
+  }
+  // Wait for allocation while running `loop`. The reply to the abandoned import's
+  // `DuplicateSync()` may not have been dispatched yet, and sysmem cannot allocate until
+  // `VkRenderer` handles that reply on `loop` and releases the duplicated tokens, so blocking this
+  // thread here could deadlock.
+  EXPECT_TRUE(RunPromise(
+      loop, SetClientConstraintsAndWaitForAllocatedAsync(
+                sysmem_allocator, std::move(local_token), loop.dispatcher(), /* image_count */ 1,
+                /* width */ 64, /* height */ 32, get_none_usage(), additional_format_modifiers)));
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferImage({.collection_id = bcid,
+                                         .identifier = allocation::GenerateUniqueImageId(),
+                                         .vmo_index = 0,
+                                         .width = 64,
+                                         .height = 32},
+                                        BufferCollectionUsage::kRenderTarget)));
+}
+
+VK_TEST_F(VulkanRendererTest, AbandonedImportBufferCollectionWithClosedPeerAllowsReimport) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  const auto bcid = allocation::GenerateUniqueBufferCollectionId();
+
+  // Drop the promise, then close the token peer before `DuplicateSync()` can reply so the canceled
+  // callback takes the `!result.ok()` branch without aborting or registering `bcid`.
+  auto [token_client, token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  {
+    auto abandoned =
+        renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(token_client),
+                                         BufferCollectionUsage::kRenderTarget, std::nullopt);
+  }
+  token_server.reset();
+  loop.RunUntilIdle();
+
+  auto [dup_token, local_token] = SysmemTokens::Create(sysmem_allocator);
+  EXPECT_TRUE(RunPromise(
+      loop, renderer->ImportBufferCollection(bcid, sysmem_allocator, std::move(dup_token),
+                                             BufferCollectionUsage::kRenderTarget, std::nullopt)));
+}
+
 VK_TEST_F(VulkanRendererTest, BadImageInputTest) {
   async::TestLoop loop;
   auto [escher, renderer] = CreateEscherAndRenderer();
@@ -1238,6 +1646,277 @@ VK_TEST_F(VulkanRendererTest, AsyncEventSignalTest) {
   auto [escher, renderer] = CreateEscherAndRenderer();
   auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
   AsyncEventSignalTest(loop, renderer.get(), sysmem_allocator, /*use_vulkan*/ true);
+}
+
+VK_TEST_F(VulkanRendererTest, RenderUnsignalsPreSignaledFenceAndSkipsInvalidFences) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  const bool is_virtual_gpu = escher->device()->caps().is_virtual_gpu;
+
+  const ImageMetadata render_target = ImportRenderTarget(loop, renderer.get(), sysmem_allocator);
+
+  zx::event base_event;
+  ASSERT_EQ(zx::event::create(0, &base_event), ZX_OK);
+  zx::event fence_without_signal;
+  ASSERT_EQ(base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_SIGNAL, &fence_without_signal),
+            ZX_OK);
+  zx::event fence_without_wait;
+  ASSERT_EQ(base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_WAIT, &fence_without_wait),
+            ZX_OK);
+  zx::event fence_without_duplicate;
+  ASSERT_EQ(
+      base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_DUPLICATE, &fence_without_duplicate),
+      ZX_OK);
+  zx::event fence_without_transfer;
+  ASSERT_EQ(
+      base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_TRANSFER, &fence_without_transfer),
+      ZX_OK);
+  zx::event fence_without_inspect;
+  ASSERT_EQ(
+      base_event.duplicate(ZX_DEFAULT_EVENT_RIGHTS & ~ZX_RIGHT_INSPECT, &fence_without_inspect),
+      ZX_OK);
+
+  zx::event pre_signaled_fence;
+  ASSERT_EQ(zx::event::create(0, &pre_signaled_fence), ZX_OK);
+  zx::event pre_signaled_observer;
+  ASSERT_EQ(pre_signaled_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &pre_signaled_observer), ZX_OK);
+  ASSERT_EQ(pre_signaled_fence.signal(0, ZX_EVENT_SIGNALED), ZX_OK);
+
+  // Arm an edge-triggered wait while `pre_signaled_observer` is already signaled, so the wait fires
+  // only if `Render()` clears `ZX_EVENT_SIGNALED` and the GPU signals it again.
+  bool edge_wait_called = false;
+  zx_status_t edge_wait_status = ZX_ERR_INTERNAL;
+  async::WaitOnce pre_signaled_edge_wait(pre_signaled_observer.get(), ZX_EVENT_SIGNALED,
+                                         ZX_WAIT_ASYNC_EDGE);
+  ASSERT_EQ(pre_signaled_edge_wait.Begin(loop.dispatcher(),
+                                         [&edge_wait_called, &edge_wait_status](
+                                             async_dispatcher_t*, async::WaitOnce*,
+                                             zx_status_t status, const zx_packet_signal_t*) {
+                                           edge_wait_called = true;
+                                           edge_wait_status = status;
+                                         }),
+            ZX_OK);
+
+  zx::event trailing_valid_fence;
+  ASSERT_EQ(zx::event::create(0, &trailing_valid_fence), ZX_OK);
+
+  std::vector<zx::event> fences;
+  fences.emplace_back();
+  fences.push_back(std::move(fence_without_signal));
+  fences.push_back(std::move(fence_without_wait));
+  fences.push_back(std::move(fence_without_duplicate));
+  fences.push_back(std::move(fence_without_transfer));
+  fences.push_back(std::move(fence_without_inspect));
+  fences.push_back(std::move(pre_signaled_fence));
+  fences.push_back(std::move(trailing_valid_fence));
+
+  renderer->Render(render_target, {}, {.release_fences = fences});
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), is_virtual_gpu ? 1u : 0u);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+
+  EXPECT_TRUE(edge_wait_called);
+  EXPECT_EQ(edge_wait_status, ZX_OK);
+  EXPECT_EQ(pre_signaled_observer.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(fences.back().wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+  // `base_event` stays unsignaled because every rights-attenuated duplicate of it was skipped
+  // rather than imported as a signal semaphore.
+  EXPECT_EQ(base_event.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_ERR_TIMED_OUT);
+}
+
+VK_TEST_F(VulkanRendererTest,
+          RenderKeepsSemaphoresAliveWhenCallerClosesFenceAndCleansUpOnDestruction) {
+  async::TestLoop loop;
+  std::vector<ScopedImportSemaphoreZirconHandleHook::ImportedSemaphore> imported_semaphores;
+  auto& env_dispatch_loader = const_cast<vk::detail::DispatchLoaderDynamic&>(
+      escher::test::EscherEnvironment::GetGlobalTestEnvironment()
+          ->GetVulkanDevice()
+          ->dispatch_loader());
+  ScopedImportSemaphoreZirconHandleHook import_hook(env_dispatch_loader, &imported_semaphores);
+
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+  const bool is_virtual_gpu = escher->device()->caps().is_virtual_gpu;
+
+  const ImageMetadata render_target = ImportRenderTarget(loop, renderer.get(), sysmem_allocator);
+
+  // Enable the virtual-GPU semaphore keepalive path explicitly on non-virtual GPUs; on virtual
+  // GPUs leave the constructor default untouched so the production default is exercised directly.
+  if (!is_virtual_gpu) {
+    renderer->set_keep_release_semaphores_alive_for_testing(true);
+  }
+
+  // Keepalive waits must not be registered when there are no valid release fences to keep alive.
+  renderer->Render(render_target, {}, {});
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+
+  {
+    std::vector<zx::event> invalid_fences;
+    invalid_fences.emplace_back();
+    renderer->Render(render_target, {}, {.release_fences = invalid_fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+
+  // Frame 1: Submit two valid caller release fences - drop the first fence's sole handle
+  // immediately after `Render()` returns and keep an observer on the second. Verify that a single
+  // per-frame keepalive wait is armed on a distinct renderer-private fence imported after the
+  // caller fences, that `pending_semaphore_waits_` retains Frame 1's semaphores even after
+  // `escher->Cleanup()` retires the command buffer, and that pooled handles are reused once waits
+  // drain and `escher->Cleanup()` runs.
+  zx::event frame1_observer;
+  zx_koid_t frame1_dropped_koid = ZX_KOID_INVALID;
+  zx_koid_t frame1_observed_koid = ZX_KOID_INVALID;
+  imported_semaphores.clear();
+  {
+    zx::event dropped_fence;
+    ASSERT_EQ(zx::event::create(0, &dropped_fence), ZX_OK);
+    frame1_dropped_koid = fsl::GetKoid(dropped_fence.get());
+
+    zx::event observed_fence;
+    ASSERT_EQ(zx::event::create(0, &observed_fence), ZX_OK);
+    frame1_observed_koid = fsl::GetKoid(observed_fence.get());
+    ASSERT_EQ(observed_fence.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame1_observer), ZX_OK);
+
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(dropped_fence));
+    fences.push_back(std::move(observed_fence));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+  const std::vector<zx_koid_t> frame1_wait_koids =
+      renderer->pending_semaphore_wait_koids_for_testing();
+  ASSERT_EQ(frame1_wait_koids.size(), 1u);
+  ASSERT_EQ(imported_semaphores.size(), 3u);
+  EXPECT_EQ(imported_semaphores[0].koid, frame1_dropped_koid);
+  EXPECT_EQ(imported_semaphores[1].koid, frame1_observed_koid);
+  EXPECT_NE(imported_semaphores.back().koid, frame1_dropped_koid);
+  EXPECT_NE(imported_semaphores.back().koid, frame1_observed_koid);
+  EXPECT_EQ(imported_semaphores.back().koid, frame1_wait_koids[0]);
+
+  std::unordered_set<VkSemaphore> frame1_semaphores;
+  for (const auto& entry : imported_semaphores) {
+    ASSERT_NE(entry.semaphore, VK_NULL_HANDLE);
+    frame1_semaphores.insert(entry.semaphore);
+  }
+  ASSERT_EQ(frame1_semaphores.size(), 3u);
+
+  // Retire Frame 1's command buffer (`CommandBuffer::signal_semaphores_`) before draining the
+  // async keepalive wait. `pending_semaphore_waits_` must be the sole owner keeping Frame 1's
+  // `VkSemaphore` handles out of `SemaphorePool`, so a probe render must not reuse any of them.
+  renderer->WaitIdle();
+  EXPECT_TRUE(escher->Cleanup());
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+
+  imported_semaphores.clear();
+  {
+    zx::event probe_fence;
+    ASSERT_EQ(zx::event::create(0, &probe_fence), ZX_OK);
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(probe_fence));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 2u);
+  ASSERT_EQ(imported_semaphores.size(), 2u);
+  std::unordered_set<VkSemaphore> pooled_semaphores = frame1_semaphores;
+  for (const auto& entry : imported_semaphores) {
+    ASSERT_NE(entry.semaphore, VK_NULL_HANDLE);
+    EXPECT_FALSE(frame1_semaphores.contains(entry.semaphore));
+    pooled_semaphores.insert(entry.semaphore);
+  }
+  ASSERT_EQ(pooled_semaphores.size(), 5u);
+
+  // Drain both keepalive waits and retire the probe command buffer so all 5 handles return to
+  // `SemaphorePool`.
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  EXPECT_EQ(frame1_observer.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+  EXPECT_TRUE(escher->Cleanup());
+
+  // Frames 2 & 3: Submit a frame with two observed release fences followed by a second consecutive
+  // frame before calling `WaitIdle()` or running the loop. Verify `pending_semaphore_waits_` tracks
+  // one entry per frame (1u, then 2u), reuses all 5 pooled `VkSemaphore` handles, drains cleanly to
+  // 0u, and signals every caller observer.
+  imported_semaphores.clear();
+  zx::event frame2_observer_a;
+  zx::event frame2_observer_b;
+  zx::event frame3_observer;
+  {
+    zx::event fence_a;
+    zx::event fence_b;
+    ASSERT_EQ(zx::event::create(0, &fence_a), ZX_OK);
+    ASSERT_EQ(zx::event::create(0, &fence_b), ZX_OK);
+    ASSERT_EQ(fence_a.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame2_observer_a), ZX_OK);
+    ASSERT_EQ(fence_b.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame2_observer_b), ZX_OK);
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(fence_a));
+    fences.push_back(std::move(fence_b));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+  {
+    zx::event fence_c;
+    ASSERT_EQ(zx::event::create(0, &fence_c), ZX_OK);
+    ASSERT_EQ(fence_c.duplicate(ZX_RIGHT_SAME_RIGHTS, &frame3_observer), ZX_OK);
+    std::vector<zx::event> fences;
+    fences.push_back(std::move(fence_c));
+    renderer->Render(render_target, {}, {.release_fences = fences});
+  }
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 2u);
+  ASSERT_EQ(imported_semaphores.size(), 5u);
+  std::unordered_set<VkSemaphore> reused_semaphores;
+  for (const auto& entry : imported_semaphores) {
+    EXPECT_TRUE(pooled_semaphores.contains(entry.semaphore));
+    reused_semaphores.insert(entry.semaphore);
+  }
+  EXPECT_EQ(reused_semaphores, pooled_semaphores);
+  renderer->WaitIdle();
+  loop.RunUntilIdle();
+  EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 0u);
+  EXPECT_EQ(frame2_observer_a.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(frame2_observer_b.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr),
+            ZX_OK);
+  EXPECT_EQ(frame3_observer.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr), ZX_OK);
+
+  // Teardown: verify `~VkRenderer()` skips `WaitIdle()` when `pending_semaphore_waits_` is empty
+  // and calls `WaitIdle()` once before clearing waits when a keepalive wait is still pending.
+  auto empty_renderer = std::make_unique<VkRenderer>(escher->GetWeakPtr());
+  {
+    auto& dispatch_loader =
+        const_cast<vk::detail::DispatchLoaderDynamic&>(escher->device()->dispatch_loader());
+    uint32_t queue_wait_idle_calls = 0;
+    uint32_t device_wait_idle_calls = 0;
+    ScopedWaitIdleCounterHook wait_idle_hook(dispatch_loader, &queue_wait_idle_calls,
+                                             &device_wait_idle_calls);
+
+    EXPECT_EQ(empty_renderer->pending_semaphore_waits_for_testing(), 0u);
+    empty_renderer.reset();
+    EXPECT_EQ(queue_wait_idle_calls, 0u);
+    EXPECT_EQ(device_wait_idle_calls, 0u);
+
+    {
+      zx::event caller_fence;
+      ASSERT_EQ(zx::event::create(0, &caller_fence), ZX_OK);
+      std::vector<zx::event> fences;
+      fences.push_back(std::move(caller_fence));
+      renderer->Render(render_target, {}, {.release_fences = fences});
+    }
+    EXPECT_EQ(renderer->pending_semaphore_waits_for_testing(), 1u);
+    renderer.reset();
+    EXPECT_EQ(queue_wait_idle_calls, is_virtual_gpu ? 1u : 0u);
+    EXPECT_EQ(device_wait_idle_calls, 1u);
+  }
+  escher.reset();
+  loop.RunUntilIdle();
 }
 
 // This test actually renders a rectangle using the VKRenderer. We create a single rectangle,
@@ -2224,14 +2903,14 @@ VK_TEST_F(VulkanRendererColorTest, SolidColorTest) {
   // of the render target, with its associated texture.
   MapHostPointer(client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
                    // Make sure the pixels are in the right order give that we rotated
                    // the rectangle. Values are BGRA.
                    for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
                      for (uint32_t j = 3; j < 3 + kRenderableHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        // The sRGB conversion function provides slightly different results depending
                        // on the platform.
                        EXPECT_TRUE(pixel == glm::ivec4(255, 101, 0, 255) ||
@@ -2317,14 +2996,14 @@ VK_TEST_F(VulkanRendererColorTest, ColorCorrectionTest) {
   MapHostPointer(
       client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
       [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-        uint8_t linear_vals[num_bytes];
-        sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
         // Make sure the pixels are in the right order give that we rotated
         // the rectangle. Values are RGBA.
         for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
           for (uint32_t j = 3; j < 3 + kRenderableHeight; j++) {
-            auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+            auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
             for (uint32_t k = 0; k < 4; k++) {
               // Due to different GPU floating point implementations, and other rounding
               // issues with converting between linear and sRGB, the pixel values may be
@@ -2405,20 +3084,20 @@ VK_TEST_F(VulkanRendererColorTest, MultipleSolidColorTest) {
   MapHostPointer(
       client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
       [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-        uint8_t linear_vals[num_bytes];
-        sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
         // Make sure the pixels are in the right order give that we rotated
         // the rectangle.
         for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
           for (uint32_t j = 3; j < 3 + kRenderableHeight; j++) {
-            EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, i, j), glm::ivec4(255, 0, 0, 255));
+            EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, i, j), glm::ivec4(255, 0, 0, 255));
           }
         }
 
         for (uint32_t i = 6; i < 6 + kRenderableWidth; i++) {
           for (uint32_t j = 5; j < 5 + kRenderableHeight; j++) {
-            EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, i, j), glm::ivec4(0, 0, 255, 255));
+            EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, i, j), glm::ivec4(0, 0, 255, 255));
           }
         }
 
@@ -2480,7 +3159,7 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
   MapHostPointer(client_collection_info, renderable_image_data_2.metadata.vmo_index,
                  HostPointerAccessMode::kWriteOnly,
                  [&](uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t writeValues[num_bytes];
+                   std::vector<uint8_t> writeValues(num_bytes);
                    for (uint32_t i = 0; i < num_bytes; i += 4) {
                      writeValues[i] = 255U;
                      writeValues[i + 1] = 0;
@@ -2488,7 +3167,7 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
                      writeValues[i + 3] = 255U;
                    }
 
-                   memcpy(vmo_host, writeValues, sizeof(writeValues));
+                   memcpy(vmo_host, writeValues.data(), writeValues.size());
                  });
 
   renderable_image_data_2.image =
@@ -2517,13 +3196,13 @@ VK_TEST_F(VulkanRendererColorTest, MixSolidColorAndImageTest) {
   // side at the same size.
   MapHostPointer(client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
                    uint32_t num_red = 0, num_green = 0;
                    for (uint32_t i = 0; i < kTargetWidth; i++) {
                      for (uint32_t j = 0; j < kTargetHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        if (pixel == glm::ivec4(0, 255, 0, 255)) {
                          num_green++;
                        } else if (pixel == glm::ivec4(255, 0, 0, 255)) {
@@ -2651,21 +3330,21 @@ VK_TEST_F(VulkanRendererColorTest, TransparencyTest) {
   MapHostPointer(
       client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
       [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-        uint8_t linear_vals[num_bytes];
-        sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
         // Make sure the pixels are in the right order give that we rotated
         // the rectangle.
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 7, 3), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 7, 4), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 8, 3), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 8, 4), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 9, 3), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 9, 4), glm::ivec4(126, 255, 0, 255));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 10, 3), glm::ivec4(0, 255, 0, 128));
-        EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 10, 4), glm::ivec4(0, 255, 0, 128));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 7, 3), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 7, 4), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 8, 3), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 8, 4), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 9, 3), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 9, 4), glm::ivec4(126, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 10, 3), glm::ivec4(0, 255, 0, 128));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 10, 4), glm::ivec4(0, 255, 0, 128));
 
         // Make sure the remaining pixels are black.
         CHECK_BLACK_PIXELS(vmo_host, kTargetWidth, kTargetHeight, 10U);
@@ -2802,45 +3481,46 @@ VK_TEST_P(VulkanRendererParameterizedMultiplyColorTest, MultiplyColorTest) {
   // Get a raw pointer from the client collection's vmo that represents the render target
   // and read its values. This should show that the renderable was rendered to the center
   // of the render target, with its associated texture.
-  MapHostPointer(client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
-                 [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+  MapHostPointer(
+      client_target_info, render_target.vmo_index, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
-                   // Different platforms have slightly different sRGB<->linear conversions, so use
-                   // fuzzy matching. Offset for Intel Gen:
-                   constexpr uint32_t kLoOfs = -1;
-                   // Offset for ARM Mali:
-                   constexpr uint32_t kHiOfs = +1;
-                   auto kMultiLowVal = glm::ivec4(127 + kLoOfs, 127 + kLoOfs, 0, 255);
-                   auto kMultiHighVal = glm::ivec4(127 + kHiOfs, 127 + kHiOfs, 0, 255);
-                   auto kGreenLowVal = glm::ivec4(0, 127 + kLoOfs, 0, 128);
-                   auto kGreenHighVal = glm::ivec4(0, 127 + kHiOfs, 0, 128);
+        // Different platforms have slightly different sRGB<->linear conversions, so use
+        // fuzzy matching. Offset for Intel Gen:
+        constexpr uint32_t kLoOfs = -1;
+        // Offset for ARM Mali:
+        constexpr uint32_t kHiOfs = +1;
+        auto kMultiLowVal = glm::ivec4(127 + kLoOfs, 127 + kLoOfs, 0, 255);
+        auto kMultiHighVal = glm::ivec4(127 + kHiOfs, 127 + kHiOfs, 0, 255);
+        auto kGreenLowVal = glm::ivec4(0, 127 + kLoOfs, 0, 128);
+        auto kGreenHighVal = glm::ivec4(0, 127 + kHiOfs, 0, 128);
 
-                   // Make sure the pixels are in the right order give that we rotated
-                   // the rectangle.
-                   EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
-                   EXPECT_EQ(GetPixel(linear_vals, kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 7, 3),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 7, 4),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 8, 3),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 8, 4),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 9, 3),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 9, 4),
-                               InRange(kMultiLowVal, kMultiHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 10, 3),
-                               InRange(kGreenLowVal, kGreenHighVal));
-                   EXPECT_THAT(GetPixel(linear_vals, kTargetWidth, 10, 4),
-                               InRange(kGreenLowVal, kGreenHighVal));
+        // Make sure the pixels are in the right order give that we rotated
+        // the rectangle.
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 3), glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), kTargetWidth, 6, 4), glm::ivec4(255, 0, 0, 255));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 7, 3),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 7, 4),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 8, 3),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 8, 4),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 9, 3),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 9, 4),
+                    InRange(kMultiLowVal, kMultiHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 10, 3),
+                    InRange(kGreenLowVal, kGreenHighVal));
+        EXPECT_THAT(GetPixel(linear_vals.data(), kTargetWidth, 10, 4),
+                    InRange(kGreenLowVal, kGreenHighVal));
 
-                   // Make sure the remaining pixels are black.
-                   CHECK_BLACK_PIXELS(vmo_host, kTargetWidth, kTargetHeight, 10U);
-                 });
+        // Make sure the remaining pixels are black.
+        CHECK_BLACK_PIXELS(vmo_host, kTargetWidth, kTargetHeight, 10U);
+      });
 }
 
 INSTANTIATE_TEST_SUITE_P(BlendModes, VulkanRendererParameterizedMultiplyColorTest,
@@ -3229,14 +3909,14 @@ VK_TEST_F(VulkanRendererTest, ReadbackTest) {
   // and read its values.
   MapHostPointer(readback_info, 0, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
 
                    // Make sure the pixels are in the right order give that we rotated
                    // the rectangle. Values are BGRA.
                    for (uint32_t i = 0; i < kTargetWidth; i++) {
                      for (uint32_t j = 0; j < kTargetHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        // The sRGB conversion function provides slightly different results depending
                        // on the platform.
                        EXPECT_TRUE(pixel == glm::ivec4(255, 101, 0, 255) ||
@@ -3244,6 +3924,597 @@ VK_TEST_F(VulkanRendererTest, ReadbackTest) {
                      }
                    }
                  });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamagePreservesOutsidePixels) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+
+  // Frame 1: full-frame solid red.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  // Frame 2: full-screen green layer, but damage restricted to the top-left tile.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        // Inside damage rect: updated to green.
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        // Far outside damage rect: preserved as red from frame 1.
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 3: disjoint rects - top-left has no layer (must clear to black), bottom-right has blue,
+  // untouched outside probe `(2 * tile_w, 2 * tile_h)` must remain red from frame 1.
+  ResolvedLayer blue_corner = {
+      .geometry = SrcToDest(types::RectangleF({.x = static_cast<float>(3 * tile_w),
+                                               .y = static_cast<float>(3 * tile_h),
+                                               .width = static_cast<float>(tile_w),
+                                               .height = static_cast<float>(tile_h)})),
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 0.f, 1.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 2> disjoint_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+      types::Rectangle({.x = static_cast<int32_t>(3 * tile_w),
+                        .y = static_cast<int32_t>(3 * tile_h),
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&blue_corner, 1),
+                   {.damage_rects = disjoint_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 0, 0));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 4: initialize color conversion full-frame with R<->G swap on `green_layer`, turning the
+  // entire target solid red `(255, 0, 0, 255)` (distinct from Frame 3's top-left and bottom-right).
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 1, 0, 1, 0, 0, 0, 0, 1},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.apply_color_conversion = true});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  // Frame 5: dual-pass color conversion partial update across both disjoint rects (R<->G swap).
+  // Drawing red produces green in both damaged rects while preserving outside red.
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = disjoint_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageExceedingThresholdFallsBackToFullFrame) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+
+  // Frame 1: full-screen red to initialize the target.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  // Frame 2: damage covers 75% (> 70% threshold), forcing a full-frame render.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> large_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(4 * tile_w),
+                        .height = static_cast<int32_t>(3 * tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = large_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+      });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageUninitializedTargetFallsBackToFullFrame) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+  const std::array<types::Rectangle, 1> small_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+
+  // Frame 1: first render on an uninitialized target must ignore `damage_rects` and render full
+  // frame so outside pixels are valid on subsequent partial updates.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.damage_rects = small_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eUndefined);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 2: target is now initialized, so partial damage preserves outside pixels.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = small_damage});
+  EXPECT_EQ(renderer->last_acquire_old_layout_for_testing(), vk::ImageLayout::eGeneral);
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageDisabledWithDisplayFrameNumber) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  // `VkRenderer::Render()` blits the debug frame counter at `x_offset = (width - 28)/2 + 100`,
+  // which requires `width >= 228` so the blit stays within the render target bounds.
+  ASSERT_NO_FATAL_FAILURE(SetupPartialDamageTestTarget(
+      loop, escher.get(), renderer.get(), sysmem_allocator, &target, /*min_tile_size=*/64u));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+
+  // Frame 1: full-screen red to initialize the target.
+  ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  renderer->WaitIdle();
+
+  // Frame 2: `display_frame_number` disables partial rendering so the full target updates to green.
+  ResolvedLayer green_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 1.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> small_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.display_frame_number = 1, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  const uint32_t x_offset = (target.target_width - 28) / 2 + 100;
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   // Probe outside both `small_damage` and the debug font blit band (y = 40..68).
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 255, 0, 255));
+                   // Verify the debug frame-counter overlay actually blitted pixels outside
+                   // `small_damage`.
+                   bool found_overlay_pixel = false;
+                   for (uint32_t y = 40; y < 68; ++y) {
+                     for (uint32_t x = x_offset; x < x_offset + 28; ++x) {
+                       if (GetPixel(linear_vals.data(), target.readback_stride_px, x, y) !=
+                           glm::ivec4(0, 255, 0, 255)) {
+                         found_overlay_pixel = true;
+                       }
+                     }
+                   }
+                   EXPECT_TRUE(found_overlay_pixel);
+                 });
+
+  // Frame 3: omitting `display_frame_number` with `small_damage` must still run a full-frame render
+  // to clear the debug overlay digits blitted outside `small_damage` in Frame 2.
+  ResolvedLayer blue_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {0.f, 0.f, 1.f, 1.f}},
+  };
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&blue_layer, 1),
+                   {.damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 0, 255, 255));
+                   for (uint32_t y = 40; y < 68; ++y) {
+                     for (uint32_t x = x_offset; x < x_offset + 28; ++x) {
+                       ASSERT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px, x, y),
+                                 glm::ivec4(0, 0, 255, 255))
+                           << "at (" << x << ", " << y << ")";
+                     }
+                   }
+                 });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageInvalidatedOnColorConversionChange) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  PartialDamageTestTarget target;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target));
+  const uint32_t tile_w = target.tile_w;
+  const uint32_t tile_h = target.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target.target_width),
+                         .height = static_cast<float>(target.target_height)}));
+  const ResolvedLayer red_layer = {
+      .geometry = full_rect,
+      .multiply_color = {1.f, 1.f, 1.f, 1.f},
+      .blend_mode = BlendMode::kReplace(),
+      .content = ResolvedLayer::SolidColorContent{.color = {1.f, 0.f, 0.f, 1.f}},
+  };
+  const std::array<types::Rectangle, 1> small_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+
+  // Frame 1: full-frame solid red without color conversion.
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 1, 0, 1, 0, 0, 0, 0, 1},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = false});
+  renderer->WaitIdle();
+
+  // Frame 2: enabling `apply_color_conversion` with `small_damage` must invalidate the target and
+  // update the outside probe to green (R<->G swap).
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 255, 0, 255));
+                 });
+
+  // Frame 3: updating color conversion values with `small_damage` must invalidate the target and
+  // update the outside probe to blue (R<->B swap).
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 0, 1, 0, 1, 0, 1, 0, 0},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(0, 0, 255, 255));
+                 });
+
+  // Frame 4: disabling `apply_color_conversion` with `small_damage` must invalidate the target and
+  // update the outside probe back to red.
+  renderer->Render(target.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = false, .damage_rects = small_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(target.readback_info, 0, HostPointerAccessMode::kReadOnly,
+                 [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+                   EXPECT_EQ(GetPixel(linear_vals.data(), target.readback_stride_px,
+                                      3 * tile_w + tile_w / 2, 3 * tile_h + tile_h / 2),
+                             glm::ivec4(255, 0, 0, 255));
+                 });
+}
+
+VK_TEST_F(VulkanRendererTest, PartialDamageMultiBufferedTargets) {
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndPrewarmedRenderer();
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  // Import both targets before any `Render()` so they share matching dimensions/format for
+  // `CanShareTransientImage()`.
+  PartialDamageTestTarget target0;
+  PartialDamageTestTarget target1;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target0));
+  ASSERT_NO_FATAL_FAILURE(
+      SetupPartialDamageTestTarget(loop, escher.get(), renderer.get(), sysmem_allocator, &target1));
+  const uint32_t tile_w = target0.tile_w;
+  const uint32_t tile_h = target0.tile_h;
+  const SrcToDest full_rect(
+      types::RectangleF({.x = 0,
+                         .y = 0,
+                         .width = static_cast<float>(target0.target_width),
+                         .height = static_cast<float>(target0.target_height)}));
+  const auto make_layer = [&](std::array<float, 4> color) {
+    return ResolvedLayer{
+        .geometry = full_rect,
+        .multiply_color = {1.f, 1.f, 1.f, 1.f},
+        .blend_mode = BlendMode::kReplace(),
+        .content = ResolvedLayer::SolidColorContent{.color = color},
+    };
+  };
+  const ResolvedLayer red_layer = make_layer({1.f, 0.f, 0.f, 1.f});
+  const ResolvedLayer green_layer = make_layer({0.f, 1.f, 0.f, 1.f});
+  const ResolvedLayer blue_layer = make_layer({0.f, 0.f, 1.f, 1.f});
+  const ResolvedLayer yellow_layer = make_layer({1.f, 1.f, 0.f, 1.f});
+
+  const std::array<types::Rectangle, 1> top_left_damage = {
+      types::Rectangle({.x = 0,
+                        .y = 0,
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+  const std::array<types::Rectangle, 1> bottom_right_damage = {
+      types::Rectangle({.x = static_cast<int32_t>(3 * tile_w),
+                        .y = static_cast<int32_t>(3 * tile_h),
+                        .width = static_cast<int32_t>(tile_w),
+                        .height = static_cast<int32_t>(tile_h)}),
+  };
+
+  // Frame 1 (`target0`): full-frame solid red initializes only `target0`.
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&red_layer, 1), {});
+  renderer->WaitIdle();
+
+  // Frame 2 (`target1`): uninitialized target must fall back to full-frame despite `damage_rects`.
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&blue_layer, 1),
+                   {.damage_rects = top_left_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target1.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+      });
+
+  // Frame 3 (`target0`): partial green update in top-left preserves red outside.
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.damage_rects = top_left_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target0.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  // Frame 4 (`target1`): partial yellow update in bottom-right preserves blue elsewhere.
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&yellow_layer, 1),
+                   {.damage_rects = bottom_right_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target1.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(255, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(0, 0, 255, 255));
+      });
+
+  // Color conversion with shared `transient_image` across both targets (R<->G swap).
+  renderer->SetColorConversionValues(/*coefficients=*/{0, 1, 0, 1, 0, 0, 0, 0, 1},
+                                     /*preoffsets=*/{0, 0, 0},
+                                     /*postoffsets=*/{0, 0, 0});
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&green_layer, 1),
+                   {.apply_color_conversion = true});
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&blue_layer, 1),
+                   {.apply_color_conversion = true});
+  renderer->WaitIdle();
+
+  renderer->Render(target0.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = top_left_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target0.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target0.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(255, 0, 0, 255));
+      });
+
+  renderer->Render(target1.render_target, std::span<const ResolvedLayer>(&red_layer, 1),
+                   {.apply_color_conversion = true, .damage_rects = bottom_right_damage});
+  renderer->WaitIdle();
+
+  MapHostPointer(
+      target1.readback_info, 0, HostPointerAccessMode::kReadOnly,
+      [&](const uint8_t* vmo_host, uint32_t num_bytes) {
+        std::vector<uint8_t> linear_vals(num_bytes);
+        sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 3 * tile_w + tile_w / 2,
+                           3 * tile_h + tile_h / 2),
+                  glm::ivec4(0, 255, 0, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, tile_w / 2, tile_h / 2),
+                  glm::ivec4(0, 0, 255, 255));
+        EXPECT_EQ(GetPixel(linear_vals.data(), target1.readback_stride_px, 2 * tile_w, 2 * tile_h),
+                  glm::ivec4(0, 0, 255, 255));
+      });
 }
 
 // Check that rendering a list of layers that includes an image layer with a failed GPU import
@@ -3348,11 +4619,11 @@ VK_TEST_F(VulkanRendererTest, UnresolvableImageLayerFiltered) {
   // leaving layer1 (solid red) intact across the entire render target.
   MapHostPointer(readback_info, 0, HostPointerAccessMode::kReadOnly,
                  [&](const uint8_t* vmo_host, uint32_t num_bytes) mutable {
-                   uint8_t linear_vals[num_bytes];
-                   sRGBtoLinear(vmo_host, linear_vals, num_bytes);
+                   std::vector<uint8_t> linear_vals(num_bytes);
+                   sRGBtoLinear(vmo_host, linear_vals.data(), num_bytes);
                    for (uint32_t i = 0; i < kTargetWidth; i++) {
                      for (uint32_t j = 0; j < kTargetHeight; j++) {
-                       auto pixel = GetPixel(linear_vals, kTargetWidth, i, j);
+                       auto pixel = GetPixel(linear_vals.data(), kTargetWidth, i, j);
                        EXPECT_EQ(pixel, glm::ivec4(255, 0, 0, 255));
                      }
                    }
@@ -3528,10 +4799,398 @@ TEST(VkRendererTest, GetNormalizedUvRect) {
   }
 }
 
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasAlignmentAndClamping) {
+  // Non-unit asymmetric granularity snapping.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 5, .y = 7, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {16, 24})));
+  }
+
+  // Non-multiple non-square `fb_extent` clamps the snapped right/bottom edges to `fb_extent`.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 90, .y = 62, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 70}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({80, 56}, {20, 14})));
+  }
+
+  // Zero-component granularities are treated as 1 along the zero axis.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 5, .y = 7, .width = 10, .height = 12}),
+    };
+    EXPECT_THAT(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{0, 0}),
+        testing::ElementsAre(vk::Rect2D({5, 7}, {10, 12})));
+    EXPECT_THAT(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{0, 8}),
+        testing::ElementsAre(vk::Rect2D({5, 0}, {10, 24})));
+    EXPECT_THAT(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{8, 0}),
+        testing::ElementsAre(vk::Rect2D({0, 7}, {16, 12})));
+  }
+
+  // Zero `fb_extent` dimensions or empty `damage_rects` return empty.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 10, .height = 10}),
+    };
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{0, 0}, vk::Extent2D{1, 1})
+            .empty());
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{0, 200}, vk::Extent2D{1, 1})
+            .empty());
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 0}, vk::Extent2D{1, 1})
+            .empty());
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest({}, vk::Extent2D{200, 200}, vk::Extent2D{1, 1})
+            .empty());
+  }
+
+  // Negative origin clamped to 0 and snapped outward.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = -10, .y = -5, .width = 25, .height = 20}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{8, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {16, 16})));
+  }
+
+  // Partially-in-bounds rect extending past non-square `fb_extent` is clamped to `fb_extent`.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 190, .y = 140, .width = 30, .height = 30}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({176, 136}, {24, 14})));
+  }
+
+  // Zero extents and all-offscreen rects (including Y-only offscreen above and below) return empty.
+  {
+    const std::array<types::Rectangle, 6> damage = {
+        types::Rectangle({.x = 10, .y = 10, .width = 0, .height = 10}),
+        types::Rectangle({.x = 10, .y = 10, .width = 10, .height = 0}),
+        types::Rectangle({.x = -50, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 200, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 10, .y = 200, .width = 10, .height = 10}),
+    };
+    EXPECT_TRUE(
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{1, 1})
+            .empty());
+  }
+
+  // Invalid (zero-extent and offscreen, including Y-only offscreen) rects are skipped without
+  // aborting valid rects.
+  {
+    const std::array<types::Rectangle, 7> damage = {
+        types::Rectangle({.x = 10, .y = 10, .width = 0, .height = 10}),
+        types::Rectangle({.x = -50, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 10, .y = -50, .width = 20, .height = 20}),
+        types::Rectangle({.x = 20, .y = 12, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = 10, .width = 10, .height = 0}),
+        types::Rectangle({.x = 200, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = 150, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 150}, vk::Extent2D{16, 8});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({16, 8}, {16, 16})));
+  }
+
+  // Result vector uses the caller-provided PMR memory resource.
+  {
+    std::byte buffer[4096];
+    std::pmr::monotonic_buffer_resource stack_resource(buffer, sizeof(buffer));
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 8, .y = 8, .width = 16, .height = 16}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreas(damage, vk::Extent2D{200, 200},
+                                                       vk::Extent2D{8, 8}, &stack_resource);
+    EXPECT_EQ(areas.get_allocator().resource(), &stack_resource);
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({8, 8}, {16, 16})));
+  }
+}
+
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasOverlapAndAdjacency) {
+  // Overlapping rects merge into their union.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+        types::Rectangle({.x = 20, .y = 20, .width = 20, .height = 20}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({10, 10}, {30, 30})));
+  }
+
+  // Transitive cascading merge: `A` overlaps `B`, and `union(A, B)` overlaps `C`.
+  {
+    const std::array<types::Rectangle, 3> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 20, .height = 20}),
+        types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+        types::Rectangle({.x = 25, .y = 0, .width = 10, .height = 10}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {35, 30})));
+  }
+
+  // Exact full-edge adjacent strips merge with zero waste.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 64, .height = 32}),
+        types::Rectangle({.x = 0, .y = 32, .width = 64, .height = 32}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{256, 256}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {64, 64})));
+  }
+
+  // Corner-touching disjoint rects stay separate.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 64, .height = 64}),
+        types::Rectangle({.x = 64, .y = 64, .width = 64, .height = 64}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{256, 256}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {64, 64}),
+                                                     vk::Rect2D({64, 64}, {64, 64})));
+  }
+
+  // L-shaped partial-edge-touching rects stay separate instead of inflating to full screen.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 1080, .height = 64}),
+        types::Rectangle({.x = 0, .y = 64, .width = 64, .height = 2000}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1080, 2064},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {1080, 64}),
+                                                     vk::Rect2D({0, 64}, {64, 2000})));
+  }
+
+  // Non-unit granularity snaps disjoint rects into the same tile before merging.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 2, .y = 2, .width = 4, .height = 4}),
+        types::Rectangle({.x = 10, .y = 2, .width = 4, .height = 4}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{200, 200},
+                                                              vk::Extent2D{16, 16});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {16, 16})));
+  }
+}
+
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasCoalescingAndLargeN) {
+  // 4 disjoint rects where one pair has strictly smallest merge waste coalesce to 3 rects.
+  {
+    const std::array<types::Rectangle, 4> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 12, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 500, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 0, .y = 500, .width = 10, .height = 10}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1000, 1000},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {22, 10}),
+                                                     vk::Rect2D({500, 0}, {10, 10}),
+                                                     vk::Rect2D({0, 500}, {10, 10})));
+  }
+
+  // Post-union re-merge with `best_i == last` after popping `best_j`: merging the unique
+  // lowest-waste pair `[3]` and `[4]` (waste 40) causes their union `[0,24)x[0,10)` to overlap
+  // `[0]` (`k != last`, relocating `idx` from `last` to `0`), and that union overlaps `[1]`.
+  {
+    const std::array<types::Rectangle, 5> damage = {
+        types::Rectangle({.x = 11, .y = 2, .width = 2, .height = 100}),
+        types::Rectangle({.x = 18, .y = 90, .width = 10, .height = 10}),
+        types::Rectangle({.x = 500, .y = 500, .width = 10, .height = 10}),
+        types::Rectangle({.x = 0, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 14, .y = 0, .width = 10, .height = 10}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1000, 1000},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {28, 102}),
+                                                     vk::Rect2D({500, 500}, {10, 10})));
+  }
+
+  // Cascading incremental ingestion: the 4th rect enters at `idx == last`, absorbs `k = 0`
+  // (`k != last`, relocating `idx` to `0`), then absorbs `k = 1` on the second iteration.
+  {
+    const std::array<types::Rectangle, 4> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 20, .height = 20}),
+        types::Rectangle({.x = 25, .y = 0, .width = 10, .height = 10}),
+        types::Rectangle({.x = 500, .y = 500, .width = 10, .height = 10}),
+        types::Rectangle({.x = 10, .y = 10, .width = 20, .height = 20}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{1000, 1000},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {35, 30}),
+                                                     vk::Rect2D({500, 500}, {10, 10})));
+  }
+
+  // Incremental merge avoids overflow when > 64 input rects collapse into two disjoint clusters.
+  {
+    std::vector<types::Rectangle> damage;
+    damage.reserve(80);
+    for (int32_t i = 0; i < 40; ++i) {
+      damage.emplace_back(types::Rectangle({.x = i, .y = 0, .width = 16, .height = 16}));
+    }
+    for (int32_t i = 0; i < 40; ++i) {
+      damage.emplace_back(types::Rectangle({.x = 1000 + i, .y = 500, .width = 16, .height = 16}));
+    }
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{2560, 1440},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::UnorderedElementsAre(vk::Rect2D({0, 0}, {55, 16}),
+                                                     vk::Rect2D({1000, 500}, {55, 16})));
+  }
+
+  // Large-N (> 64) cap: 65 disjoint rects in the top-left quadrant collapse to 1 bounding box.
+  {
+    std::vector<types::Rectangle> damage;
+    damage.reserve(65);
+    for (int32_t row = 0; row < 5; ++row) {
+      for (int32_t col = 0; col < 13; ++col) {
+        damage.emplace_back(
+            types::Rectangle({.x = col * 32, .y = row * 32, .width = 16, .height = 16}));
+      }
+    }
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{2560, 1440},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {400, 144})));
+  }
+
+  // Large-N (> 64) cap with bounding box > 70% returns empty even when individual area sum < 70%.
+  {
+    std::vector<types::Rectangle> damage;
+    damage.reserve(65);
+    for (int32_t i = 0; i < 64; ++i) {
+      const int32_t row = i / 16;
+      const int32_t col = i % 16;
+      damage.emplace_back(
+          types::Rectangle({.x = col * 32, .y = row * 32, .width = 16, .height = 16}));
+    }
+    damage.emplace_back(types::Rectangle({.x = 2544, .y = 1424, .width = 16, .height = 16}));
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{2560, 1440},
+                                                              vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Large-N (> 64) allocation stays bounded regardless of input count.
+  {
+    class CountingMemoryResource : public std::pmr::memory_resource {
+     public:
+      explicit CountingMemoryResource(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
+      size_t total_allocated_bytes() const { return total_allocated_bytes_; }
+
+     private:
+      void* do_allocate(size_t bytes, size_t alignment) override {
+        total_allocated_bytes_ += bytes;
+        return upstream_->allocate(bytes, alignment);
+      }
+      void do_deallocate(void* p, size_t bytes, size_t alignment) override {
+        upstream_->deallocate(p, bytes, alignment);
+      }
+      bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+        return this == &other;
+      }
+
+      std::pmr::memory_resource* upstream_;
+      size_t total_allocated_bytes_ = 0;
+    };
+
+    std::vector<types::Rectangle> damage;
+    damage.reserve(500);
+    for (int32_t row = 0; row < 25; ++row) {
+      for (int32_t col = 0; col < 20; ++col) {
+        damage.emplace_back(
+            types::Rectangle({.x = col * 32, .y = row * 32, .width = 16, .height = 16}));
+      }
+    }
+    CountingMemoryResource counting_resource(std::pmr::get_default_resource());
+    const auto areas = ComputeAlignedDamageRenderAreas(damage, vk::Extent2D{2560, 1440},
+                                                       vk::Extent2D{1, 1}, &counting_resource);
+    EXPECT_LE(counting_resource.total_allocated_bytes(), 2048u);
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {624, 784})));
+  }
+}
+
+TEST(VkRendererTest, ComputeAlignedDamageRenderAreasAreaThreshold) {
+  // Exact 70% coverage is kept.
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 70, .height = 100}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_THAT(areas, testing::ElementsAre(vk::Rect2D({0, 0}, {70, 100})));
+  }
+
+  // Over 70% coverage falls back to full frame (empty).
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 71, .height = 100}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Multiple disjoint rects whose combined area exceeds 70% fall back to full frame.
+  {
+    const std::array<types::Rectangle, 2> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 40, .height = 100}),
+        types::Rectangle({.x = 60, .y = 0, .width = 40, .height = 100}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Post-coalescing area exceeding 70% (initial 64% -> 72% after first merge) exits to full frame.
+  {
+    const std::array<types::Rectangle, 4> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 40, .height = 40}),
+        types::Rectangle({.x = 60, .y = 0, .width = 40, .height = 40}),
+        types::Rectangle({.x = 0, .y = 60, .width = 40, .height = 40}),
+        types::Rectangle({.x = 60, .y = 60, .width = 40, .height = 40}),
+    };
+    const auto areas =
+        ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100}, vk::Extent2D{1, 1});
+    EXPECT_TRUE(areas.empty());
+  }
+
+  // Non-unit granularity alignment pushing a rect from <= 70% (65%) to > 70% (80%) falls back
+  // to full frame (empty).
+  {
+    const std::array<types::Rectangle, 1> damage = {
+        types::Rectangle({.x = 0, .y = 0, .width = 65, .height = 100}),
+    };
+    const auto areas = ComputeAlignedDamageRenderAreasForTest(damage, vk::Extent2D{100, 100},
+                                                              vk::Extent2D{16, 16});
+    EXPECT_TRUE(areas.empty());
+  }
+}
+
 class VkRendererGpuSlotTest : public RendererTest {
  protected:
   static constexpr uint32_t kDefaultTargetWidth = 32;
   static constexpr uint32_t kDefaultTargetHeight = 16;
+  // Vulkan drivers require a minimum extent (commonly 60x40) for render targets
+  // to satisfy image view and framebuffer creation constraints across all test platforms.
+  static constexpr uint32_t kMinRenderTargetWidth = 60;
+  static constexpr uint32_t kMinRenderTargetHeight = 40;
 
   struct AllocatedClientCollection {
     allocation::GlobalBufferCollectionId id = allocation::kInvalidId;
@@ -3540,6 +5199,21 @@ class VkRendererGpuSlotTest : public RendererTest {
     fuchsia_sysmem2::BufferCollectionInfo info;
     uint64_t per_buffer_bytes = 0;
   };
+
+  static fuchsia_sysmem2::BufferMemoryConstraints ProtectedMemoryConstraints() {
+    fuchsia_sysmem2::BufferMemoryConstraints c;
+    c.secure_required(true);
+    c.cpu_domain_supported(false);
+    c.ram_domain_supported(false);
+    c.inaccessible_domain_supported(true);
+    return c;
+  }
+
+  static fuchsia_sysmem2::BufferUsage ProtectedBufferUsage() {
+    fuchsia_sysmem2::BufferUsage u;
+    u.vulkan(fuchsia_sysmem2::kVulkanImageUsageTransferSrc);
+    return u;
+  }
 
   void TearDown() override {
     for (auto& img : armed_images_) {
@@ -3556,6 +5230,7 @@ class VkRendererGpuSlotTest : public RendererTest {
     armed_collections_.clear();
     renderer_.reset();
     escher_.reset();
+    extra_collections_.clear();
     RendererTest::TearDown();
   }
 
@@ -3574,10 +5249,6 @@ class VkRendererGpuSlotTest : public RendererTest {
 
   void SetupRenderTarget(uint32_t width = kDefaultTargetWidth,
                          uint32_t height = kDefaultTargetHeight) {
-    // Vulkan drivers require a minimum extent (commonly 60x40) for render targets
-    // to satisfy image view and framebuffer creation constraints across all test platforms.
-    constexpr uint32_t kMinRenderTargetWidth = 60;
-    constexpr uint32_t kMinRenderTargetHeight = 40;
     const uint32_t alloc_width = std::max(width, kMinRenderTargetWidth);
     const uint32_t alloc_height = std::max(height, kMinRenderTargetHeight);
     const auto target_id = SetupBufferCollection(
@@ -3592,6 +5263,74 @@ class VkRendererGpuSlotTest : public RendererTest {
     };
     ASSERT_TRUE(RunPromise(
         loop_, renderer_->ImportBufferImage(render_target_, BufferCollectionUsage::kRenderTarget)));
+  }
+
+  void SetupProtectedRenderTarget(uint32_t width, uint32_t height, ImageMetadata* out_rt) {
+    const uint32_t alloc_width = std::max(width, kMinRenderTargetWidth);
+    const uint32_t alloc_height = std::max(height, kMinRenderTargetHeight);
+    auto [rt_dup, rt_local] = SysmemTokens::Create(sysmem_allocator_);
+    const auto protected_rt_col_id = allocation::GenerateUniqueBufferCollectionId();
+    ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                      protected_rt_col_id, sysmem_allocator_, std::move(rt_dup),
+                                      BufferCollectionUsage::kRenderTarget, std::nullopt)));
+    auto protected_rt_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(rt_local), /*image_count=*/1, alloc_width, alloc_height,
+        ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto wait_result = protected_rt_col_ptr->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    ASSERT_TRUE(
+        wait_result->buffer_collection_info()->settings()->buffer_settings()->is_secure().value());
+    extra_collections_.push_back(std::move(protected_rt_col_ptr));
+
+    *out_rt = {.collection_id = protected_rt_col_id,
+               .identifier = allocation::GenerateUniqueImageId(),
+               .vmo_index = 0,
+               .width = width,
+               .height = height};
+    ASSERT_TRUE(RunPromise(
+        loop_, renderer_->ImportBufferImage(*out_rt, BufferCollectionUsage::kRenderTarget)));
+  }
+
+  void SetupProtectedClientImage(AllocatedClientCollection* out_col, uint32_t width,
+                                 uint32_t height, std::shared_ptr<ImportedImage>* out_image) {
+    const auto client_col_id = allocation::GenerateUniqueBufferCollectionId();
+    auto [client_dup, client_local] = SysmemTokens::Create(sysmem_allocator_);
+    auto gpu_col_res = renderer_->CreateGpuCollection(client_col_id, std::move(client_dup));
+    ASSERT_TRUE(gpu_col_res.is_ok());
+
+    auto client_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(client_local), /*image_count=*/1, width, height,
+        ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kB8G8R8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto client_wait = client_col_ptr->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(client_wait.is_ok());
+    const auto& client_info = client_wait->buffer_collection_info().value();
+    ASSERT_TRUE(client_info.settings()->buffer_settings()->is_secure().value());
+    const uint64_t per_buffer_bytes =
+        client_info.settings()->buffer_settings()->raw_vmo_size().value();
+
+    const ImageMetadata protected_meta = {.collection_id = client_col_id,
+                                          .identifier = allocation::GenerateUniqueImageId(),
+                                          .vmo_index = 0,
+                                          .width = width,
+                                          .height = height};
+    auto slot_res =
+        renderer_->CreateGpuImage(protected_meta, *gpu_col_res.value(), per_buffer_bytes);
+    ASSERT_TRUE(slot_res.is_ok());
+
+    *out_col = {
+        .id = client_col_id,
+        .gpu_collection = std::move(gpu_col_res.value()),
+        .collection_ptr = std::move(client_col_ptr),
+        .info = std::move(client_wait->buffer_collection_info().value()),
+        .per_buffer_bytes = per_buffer_bytes,
+    };
+    auto imported_collection = MakeGpuOnlyCollection(*out_col);
+    *out_image = MakeReadyImage(protected_meta, std::move(imported_collection),
+                                std::move(slot_res.value()), ImageReadinessPolicy::kOptimistic);
   }
 
   std::shared_ptr<ImportedCollection> MakeGpuOnlyCollection(AllocatedClientCollection& client_col) {
@@ -3694,6 +5433,7 @@ class VkRendererGpuSlotTest : public RendererTest {
   std::unique_ptr<VkRenderer> renderer_;
   fuchsia_sysmem2::BufferCollectionInfo target_info_;
   fidl::SyncClient<fuchsia_sysmem2::BufferCollection> target_ptr_;
+  std::vector<fidl::SyncClient<fuchsia_sysmem2::BufferCollection>> extra_collections_;
   ImageMetadata render_target_;
   std::vector<std::shared_ptr<ImportedImage>> armed_images_;
   std::vector<std::shared_ptr<ImportedCollection>> armed_collections_;
@@ -3755,8 +5495,12 @@ VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageOffMainConcurrentWithRenderWrapsA
                      static_cast<float>(kTexHeight));
   std::vector<ResolvedLayer> layers = {layer_a, layer_b};
 
+  ASSERT_TRUE(escher_->Cleanup());
   renderer_->Render(render_target_, layers, {});
   renderer_->WaitIdle();
+  const uint64_t first_seq = escher_->command_buffer_pool()->OldestPendingSequenceNumber();
+  EXPECT_GT(first_seq, 0u);
+  ASSERT_TRUE(escher_->Cleanup());
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
   ASSERT_NE(imported_image->gpu_image(), nullptr);
   EXPECT_TRUE(imported_image->gpu_image()->WasSampled());
@@ -3790,8 +5534,42 @@ VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageOffMainConcurrentWithRenderWrapsA
                                                     .height = static_cast<float>(kTexHeight)}));
   renderer_->Render(render_target_, layers, {});
   renderer_->WaitIdle();
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), first_seq + 1);
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
   expect_two_red_rects(4, 8, 14, 8);
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, RenderDoesNotTransitionUnusedRenderTarget) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  ASSERT_TRUE(InitRenderer(/*use_protected_memory=*/false, /*prewarm_pipelines=*/false));
+
+  constexpr uint32_t kDim = 32;
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
+
+  fuchsia_sysmem2::BufferCollectionInfo unused_rt_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> unused_rt_ptr;
+  const auto unused_rt_col_id = SetupBufferCollection(
+      loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kRenderTarget,
+      renderer_.get(), sysmem_allocator_, &unused_rt_info, unused_rt_ptr);
+  const ImageMetadata unused_rt = {.collection_id = unused_rt_col_id,
+                                   .identifier = allocation::GenerateUniqueImageId(),
+                                   .vmo_index = 0,
+                                   .width = kDim,
+                                   .height = kDim};
+  ASSERT_TRUE(RunPromise(
+      loop_, renderer_->ImportBufferImage(unused_rt, BufferCollectionUsage::kRenderTarget)));
+
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(render_target_.identifier),
+            vk::ImageLayout::eUndefined);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(unused_rt.identifier),
+            vk::ImageLayout::eUndefined);
+
+  renderer_->Render(render_target_, {}, {});
+  renderer_->WaitIdle();
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(render_target_.identifier),
+            vk::ImageLayout::eGeneral);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(unused_rt.identifier),
+            vk::ImageLayout::eUndefined);
 }
 
 VK_TEST_F(VkRendererGpuSlotTest, CreateGpuImageValidatesBoundsAndDestroysUnwrappedSlotCleanly) {
@@ -4137,56 +5915,9 @@ VK_TEST_F(VkRendererGpuSlotTest,
   }
 
   constexpr uint32_t kDim = 32;
-  const fuchsia_sysmem2::BufferMemoryConstraints secure_mem = [] {
-    fuchsia_sysmem2::BufferMemoryConstraints c;
-    c.secure_required(true);
-    c.cpu_domain_supported(false);
-    c.ram_domain_supported(false);
-    c.inaccessible_domain_supported(true);
-    return c;
-  }();
-  const fuchsia_sysmem2::BufferUsage secure_usage = [] {
-    fuchsia_sysmem2::BufferUsage u;
-    u.vulkan(fuchsia_sysmem2::kVulkanImageUsageTransferSrc);
-    return u;
-  }();
-
-  // Allocate a protected client collection through `CreateGpuCollection()`.
-  const auto client_col_id = allocation::GenerateUniqueBufferCollectionId();
-  auto [client_dup, client_local] = SysmemTokens::Create(sysmem_allocator_);
-  auto gpu_col_res = renderer_->CreateGpuCollection(client_col_id, std::move(client_dup));
-  ASSERT_TRUE(gpu_col_res.is_ok());
-
-  auto client_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
-      sysmem_allocator_, std::move(client_local), /*image_count=*/1, kDim, kDim, secure_usage,
-      fuchsia_images2::PixelFormat::kB8G8R8A8, std::make_optional(secure_mem),
-      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
-  auto client_wait = client_col_ptr->WaitForAllBuffersAllocated();
-  ASSERT_TRUE(client_wait.is_ok());
-  const auto& client_info = client_wait->buffer_collection_info().value();
-  ASSERT_TRUE(client_info.settings()->buffer_settings()->is_secure().value());
-  const uint64_t per_buffer_bytes =
-      client_info.settings()->buffer_settings()->raw_vmo_size().value();
-
-  const ImageMetadata protected_meta = {.collection_id = client_col_id,
-                                        .identifier = allocation::GenerateUniqueImageId(),
-                                        .vmo_index = 0,
-                                        .width = kDim,
-                                        .height = kDim};
-  auto slot_res = renderer_->CreateGpuImage(protected_meta, *gpu_col_res.value(), per_buffer_bytes);
-  ASSERT_TRUE(slot_res.is_ok());
-
-  AllocatedClientCollection protected_col = {
-      .id = client_col_id,
-      .gpu_collection = std::move(gpu_col_res.value()),
-      .collection_ptr = std::move(client_col_ptr),
-      .info = std::move(client_wait->buffer_collection_info().value()),
-      .per_buffer_bytes = per_buffer_bytes,
-  };
-  auto imported_collection = MakeGpuOnlyCollection(protected_col);
-  auto protected_image =
-      MakeReadyImage(protected_meta, imported_collection, std::move(slot_res.value()),
-                     ImageReadinessPolicy::kOptimistic);
+  AllocatedClientCollection protected_col;
+  std::shared_ptr<ImportedImage> protected_image;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedClientImage(&protected_col, kDim, kDim, &protected_image));
 
   const ResolvedLayer protected_layer = MakeImageLayer(
       protected_image.get(), 0.f, 0.f, static_cast<float>(kDim), static_cast<float>(kDim));
@@ -4205,35 +5936,439 @@ VK_TEST_F(VkRendererGpuSlotTest,
   ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
   renderer_->Render(render_target_, layers, {});
   renderer_->WaitIdle();
+  ASSERT_TRUE(escher_->Cleanup());
   EXPECT_FALSE(protected_image->gpu_image()->WasSampled());
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
   ForEachLinearTargetPixel([](uint32_t /*x*/, uint32_t /*y*/, glm::ivec4 pixel) {
     EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 255));
   });
 
-  // Protected `Render()` wraps and renders the protected slot cleanly.
-  auto [rt_dup, rt_local] = SysmemTokens::Create(sysmem_allocator_);
-  const auto protected_rt_col_id = allocation::GenerateUniqueBufferCollectionId();
-  ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
-                                    protected_rt_col_id, sysmem_allocator_, std::move(rt_dup),
-                                    BufferCollectionUsage::kRenderTarget, std::nullopt)));
-  auto protected_rt_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
-      sysmem_allocator_, std::move(rt_local), /*image_count=*/1, kDim, kDim, secure_usage,
-      fuchsia_images2::PixelFormat::kR8G8B8A8, std::make_optional(secure_mem),
-      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
-  ASSERT_TRUE(protected_rt_col_ptr->WaitForAllBuffersAllocated().is_ok());
-
-  const ImageMetadata protected_rt = {.collection_id = protected_rt_col_id,
-                                      .identifier = allocation::GenerateUniqueImageId(),
-                                      .vmo_index = 0,
-                                      .width = kDim,
-                                      .height = kDim};
-  ASSERT_TRUE(RunPromise(
-      loop_, renderer_->ImportBufferImage(protected_rt, BufferCollectionUsage::kRenderTarget)));
+  // Protected `Render()` wraps and renders the protected slot cleanly without submitting an
+  // unprotected command buffer.
+  ImageMetadata protected_rt;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedRenderTarget(kDim, kDim, &protected_rt));
   renderer_->Render(protected_rt, layers, {});
   renderer_->WaitIdle();
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_GT(escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  ASSERT_TRUE(escher_->Cleanup());
   EXPECT_TRUE(protected_image->gpu_image()->WasSampled());
   EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, ProtectedRenderTransitionsMixedSlotsWithoutCrossModeBarriers) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  if (!InitRenderer(/*use_protected_memory=*/true)) {
+    FX_LOGS(WARNING) << "Protected memory not supported. Test skipped.";
+    GTEST_SKIP();
+  }
+
+  constexpr uint32_t kDim = 32;
+
+  // Preallocate both unprotected and protected render targets before any `Render()` call, matching
+  // `DisplayCompositor::AddDisplay()`, to verify that unprotected `Render()` does not record a
+  // barrier on an unrendered protected render target (and vice versa).
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
+  ImageMetadata protected_rt;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedRenderTarget(kDim, kDim, &protected_rt));
+
+  // Render an empty unprotected frame while `protected_rt` is registered and unrendered.
+  renderer_->Render(render_target_, {}, {});
+  renderer_->WaitIdle();
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(render_target_.identifier),
+            vk::ImageLayout::eGeneral);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(protected_rt.identifier),
+            vk::ImageLayout::eUndefined);
+
+  // Import a second unprotected render target that remains unrendered during the protected frame.
+  fuchsia_sysmem2::BufferCollectionInfo unused_unprotected_rt_info;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> unused_unprotected_rt_ptr;
+  const auto unused_unprotected_rt_col_id = SetupBufferCollection(
+      loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kRenderTarget,
+      renderer_.get(), sysmem_allocator_, &unused_unprotected_rt_info, unused_unprotected_rt_ptr);
+  const ImageMetadata unused_unprotected_rt = {.collection_id = unused_unprotected_rt_col_id,
+                                               .identifier = allocation::GenerateUniqueImageId(),
+                                               .vmo_index = 0,
+                                               .width = kDim,
+                                               .height = kDim};
+  ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferImage(
+                                    unused_unprotected_rt, BufferCollectionUsage::kRenderTarget)));
+
+  // Allocate a protected client image.
+  AllocatedClientCollection protected_col;
+  std::shared_ptr<ImportedImage> protected_image;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedClientImage(&protected_col, kDim, kDim, &protected_image));
+
+  // Allocate two distinct unprotected client images that have never been sampled yet.
+  AllocatedClientCollection unprotected_col;
+  ASSERT_NO_FATAL_FAILURE(AllocateClientCollection(&unprotected_col, /*image_count=*/2,
+                                                   /*width=*/kDim, /*height=*/kDim));
+  constexpr uint32_t kOverlaySize = 4;
+  const uint8_t kGreen[] = {0u, 255u, 0u, 255u};
+  const uint8_t kBlue[] = {0u, 0u, 255u, 255u};
+  FillSolidRgbaBuffer(unprotected_col.info, /*vmo_index=*/0, kOverlaySize, kOverlaySize, kGreen);
+  FillSolidRgbaBuffer(unprotected_col.info, /*vmo_index=*/1, kOverlaySize, kOverlaySize, kBlue);
+  const ImageMetadata unprotected_meta_a = {.collection_id = unprotected_col.id,
+                                            .identifier = allocation::GenerateUniqueImageId(),
+                                            .vmo_index = 0,
+                                            .width = kOverlaySize,
+                                            .height = kOverlaySize};
+  const ImageMetadata unprotected_meta_b = {.collection_id = unprotected_col.id,
+                                            .identifier = allocation::GenerateUniqueImageId(),
+                                            .vmo_index = 1,
+                                            .width = kOverlaySize,
+                                            .height = kOverlaySize};
+  auto unprot_slot_a_res = renderer_->CreateGpuImage(
+      unprotected_meta_a, *unprotected_col.gpu_collection, unprotected_col.per_buffer_bytes);
+  ASSERT_TRUE(unprot_slot_a_res.is_ok());
+  auto unprot_slot_b_res = renderer_->CreateGpuImage(
+      unprotected_meta_b, *unprotected_col.gpu_collection, unprotected_col.per_buffer_bytes);
+  ASSERT_TRUE(unprot_slot_b_res.is_ok());
+  auto imported_unprotected_col = MakeGpuOnlyCollection(unprotected_col);
+  auto unprotected_image_a = MakeReadyImage(unprotected_meta_a, imported_unprotected_col,
+                                            std::move(unprot_slot_a_res.value()));
+  auto unprotected_image_b = MakeReadyImage(unprotected_meta_b, imported_unprotected_col,
+                                            std::move(unprot_slot_b_res.value()));
+  EXPECT_FALSE(unprotected_image_a->gpu_image()->WasSampled());
+  EXPECT_FALSE(unprotected_image_b->gpu_image()->WasSampled());
+
+  // First-sample `unprotected_image_a` across two layers and `unprotected_image_b` alongside
+  // `protected_image` during a protected frame. Both distinct unprotected slots must be batched
+  // into one shared unprotected command buffer submitted immediately before the protected frame.
+  const ResolvedLayer protected_layer = MakeImageLayer(
+      protected_image.get(), 0.f, 0.f, static_cast<float>(kDim), static_cast<float>(kDim));
+  const ResolvedLayer unprotected_layer_a1 =
+      MakeImageLayer(unprotected_image_a.get(), 2.f, 2.f, static_cast<float>(kOverlaySize),
+                     static_cast<float>(kOverlaySize));
+  const ResolvedLayer unprotected_layer_a2 =
+      MakeImageLayer(unprotected_image_a.get(), 10.f, 2.f, static_cast<float>(kOverlaySize),
+                     static_cast<float>(kOverlaySize));
+  const ResolvedLayer unprotected_layer_b =
+      MakeImageLayer(unprotected_image_b.get(), 18.f, 2.f, static_cast<float>(kOverlaySize),
+                     static_cast<float>(kOverlaySize));
+  const std::vector<ResolvedLayer> mixed_layers = {protected_layer, unprotected_layer_a1,
+                                                   unprotected_layer_a2, unprotected_layer_b};
+  EXPECT_TRUE(renderer_->RequiresRenderInProtected(mixed_layers));
+
+  // Inject a submit failure on the unprotected transition command buffer first. `Render()` must
+  // roll back `layout_transitioned` (without underflowing on the duplicated `unprotected_image_a`
+  // slot) and return before creating a protected frame. `WrapGpuImage()` already ran during
+  // display-list assembly (and `TransitionImageLayout()` registered the unprotected images with
+  // `CommandBuffer::KeepAlive()`), so `WasSampled()` stays true while `layout_transitioned` is
+  // cleared for retry on the next `Render()`.
+  renderer_->set_fail_unprotected_transition_submit_for_testing(true);
+  renderer_->Render(protected_rt, mixed_layers, {});
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+  EXPECT_EQ(escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_TRUE(protected_image->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_a->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_b->gpu_image()->WasSampled());
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  renderer_->set_fail_unprotected_transition_submit_for_testing(false);
+
+  renderer_->Render(protected_rt, mixed_layers, {});
+  renderer_->WaitIdle();
+  const uint64_t unprot_seq = escher_->command_buffer_pool()->OldestPendingSequenceNumber();
+  const uint64_t prot_seq = escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber();
+  EXPECT_GT(unprot_seq, 0u);
+  EXPECT_EQ(prot_seq, unprot_seq + 1);
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_TRUE(protected_image->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_a->gpu_image()->WasSampled());
+  EXPECT_TRUE(unprotected_image_b->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 3u);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(protected_rt.identifier),
+            vk::ImageLayout::eGeneral);
+  EXPECT_EQ(renderer_->render_target_layout_for_testing(unused_unprotected_rt.identifier),
+            vk::ImageLayout::eUndefined);
+
+  // A steady-state protected frame with the same layers performs zero additional transitions and
+  // submits no unprotected command buffer.
+  renderer_->Render(protected_rt, mixed_layers, {});
+  renderer_->WaitIdle();
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_GT(escher_->protected_command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  ASSERT_TRUE(escher_->Cleanup());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 3u);
+
+  // A subsequent unprotected frame samples both unprotected images directly without
+  // re-transitioning and produces the expected green and blue overlay pixels.
+  const std::vector<ResolvedLayer> unprotected_layers = {unprotected_layer_a1, unprotected_layer_b};
+  renderer_->Render(render_target_, unprotected_layers, {});
+  renderer_->WaitIdle();
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 3u);
+  ForEachLinearTargetPixel([&](uint32_t x, uint32_t y, glm::ivec4 pixel) {
+    if (x >= 2 && x < 2 + kOverlaySize && y >= 2 && y < 2 + kOverlaySize) {
+      EXPECT_EQ(pixel, glm::ivec4(0, 255, 0, 255));
+    } else if (x >= 18 && x < 18 + kOverlaySize && y >= 2 && y < 2 + kOverlaySize) {
+      EXPECT_EQ(pixel, glm::ivec4(0, 0, 255, 255));
+    } else {
+      EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 0));
+    }
+  });
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, ProtectedReadbackCollectionIsRejected) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  if (!InitRenderer(/*use_protected_memory=*/true, /*prewarm_pipelines=*/false)) {
+    FX_LOGS(WARNING) << "Protected memory not supported. Test skipped.";
+    GTEST_SKIP();
+  }
+
+  constexpr uint32_t kDim = 32;
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget(kDim, kDim));
+
+  auto& dispatch_loader =
+      const_cast<vk::detail::DispatchLoaderDynamic&>(escher_->device()->dispatch_loader());
+
+  // Gate 1: `SetConstraintsAndCreateVulkanBufferCollection()` must omit `eProtectedOptional` for
+  // `kReadback` so sysmem fails allocation when the client requests protected memory.
+  {
+    ScopedSetBufferCollectionImageConstraintsHook hook(dispatch_loader,
+                                                       /*or_in_protected_optional=*/false);
+    auto [rb_dup, rb_local] = SysmemTokens::Create(sysmem_allocator_);
+    const auto readback_col_id = allocation::GenerateUniqueBufferCollectionId();
+    ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                      readback_col_id, sysmem_allocator_, std::move(rb_dup),
+                                      BufferCollectionUsage::kReadback, std::nullopt)));
+    EXPECT_EQ(hook.call_count(), 1u);
+    EXPECT_EQ(hook.last_observed_flags() & VK_IMAGE_CONSTRAINTS_INFO_PROTECTED_OPTIONAL_FUCHSIA,
+              0u);
+    auto readback_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(rb_local), /*image_count=*/1, kMinRenderTargetWidth,
+        kMinRenderTargetHeight, ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto wait_result = readback_col_ptr->WaitForAllBuffersAllocated();
+    EXPECT_TRUE(wait_result.is_error());
+
+    const ImageMetadata readback_meta = {.collection_id = readback_col_id,
+                                         .identifier = render_target_.identifier,
+                                         .vmo_index = 0,
+                                         .width = kDim,
+                                         .height = kDim};
+    EXPECT_FALSE(RunPromise(
+        loop_, renderer_->ImportBufferImage(readback_meta, BufferCollectionUsage::kReadback)));
+  }
+
+  // Gate 2: Even if a protected `kReadback` buffer is allocated (simulated by OR-ing in
+  // `eProtectedOptional` in the constraints hook), `ImportReadbackImage()` must still reject it.
+  {
+    ScopedSetBufferCollectionImageConstraintsHook hook(dispatch_loader,
+                                                       /*or_in_protected_optional=*/true);
+    auto [rb_dup, rb_local] = SysmemTokens::Create(sysmem_allocator_);
+    const auto readback_col_id = allocation::GenerateUniqueBufferCollectionId();
+    ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                      readback_col_id, sysmem_allocator_, std::move(rb_dup),
+                                      BufferCollectionUsage::kReadback, std::nullopt)));
+    EXPECT_EQ(hook.call_count(), 1u);
+    auto readback_col_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+        sysmem_allocator_, std::move(rb_local), /*image_count=*/1, kMinRenderTargetWidth,
+        kMinRenderTargetHeight, ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+        std::make_optional(ProtectedMemoryConstraints()),
+        std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+    auto wait_result = readback_col_ptr->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+
+    const ImageMetadata readback_meta = {.collection_id = readback_col_id,
+                                         .identifier = render_target_.identifier,
+                                         .vmo_index = 0,
+                                         .width = kDim,
+                                         .height = kDim};
+    EXPECT_FALSE(RunPromise(
+        loop_, renderer_->ImportBufferImage(readback_meta, BufferCollectionUsage::kReadback)));
+  }
+
+  // Rendering to the unprotected render target sharing `render_target_.identifier` must succeed
+  // with zero Vulkan validation errors because no protected readback image was registered.
+  renderer_->Render(render_target_, {}, {});
+  renderer_->WaitIdle();
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, ImportBufferImageRejectsProtectedRenderTargetPairedWithReadback) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+  if (!InitRenderer(/*use_protected_memory=*/true, /*prewarm_pipelines=*/false)) {
+    FX_LOGS(WARNING) << "Protected memory not supported. Test skipped.";
+    GTEST_SKIP();
+  }
+
+  constexpr uint32_t kDim = 32;
+
+  // Order 1: protected `kRenderTarget` imported first, then unprotected `kReadback` under the same
+  // `GlobalImageId` must be rejected by `ImportReadbackImage()`.
+  ImageMetadata protected_rt;
+  ASSERT_NO_FATAL_FAILURE(SetupProtectedRenderTarget(kDim, kDim, &protected_rt));
+  {
+    fuchsia_sysmem2::BufferCollectionInfo rb_info;
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollection> rb_ptr;
+    const auto rb_col_id = SetupBufferCollection(
+        loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kReadback,
+        renderer_.get(), sysmem_allocator_, &rb_info, rb_ptr);
+    const ImageMetadata mismatched_rb = {.collection_id = rb_col_id,
+                                         .identifier = protected_rt.identifier,
+                                         .vmo_index = 0,
+                                         .width = kDim,
+                                         .height = kDim};
+    EXPECT_FALSE(RunPromise(
+        loop_, renderer_->ImportBufferImage(mismatched_rb, BufferCollectionUsage::kReadback)));
+  }
+
+  // Rendering to `protected_rt` must succeed with zero validation errors because no mismatched
+  // readback image was registered.
+  renderer_->Render(protected_rt, {}, {});
+  renderer_->WaitIdle();
+
+  // Order 2: unprotected `kReadback` imported first, then protected `kRenderTarget` under the same
+  // `GlobalImageId` must be rejected by `ImportRenderTargetImage()`.
+  const auto shared_id = allocation::GenerateUniqueImageId();
+  fuchsia_sysmem2::BufferCollectionInfo rb_info_2;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> rb_ptr_2;
+  const auto rb_col_id_2 = SetupBufferCollection(
+      loop_, 1, kMinRenderTargetWidth, kMinRenderTargetHeight, BufferCollectionUsage::kReadback,
+      renderer_.get(), sysmem_allocator_, &rb_info_2, rb_ptr_2);
+  const ImageMetadata valid_rb = {.collection_id = rb_col_id_2,
+                                  .identifier = shared_id,
+                                  .vmo_index = 0,
+                                  .width = kDim,
+                                  .height = kDim};
+  ASSERT_TRUE(
+      RunPromise(loop_, renderer_->ImportBufferImage(valid_rb, BufferCollectionUsage::kReadback)));
+
+  auto [rt_dup, rt_local] = SysmemTokens::Create(sysmem_allocator_);
+  const auto prot_rt_col_id = allocation::GenerateUniqueBufferCollectionId();
+  ASSERT_TRUE(RunPromise(loop_, renderer_->ImportBufferCollection(
+                                    prot_rt_col_id, sysmem_allocator_, std::move(rt_dup),
+                                    BufferCollectionUsage::kRenderTarget, std::nullopt)));
+  auto prot_rt_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator_, std::move(rt_local), /*image_count=*/1, kMinRenderTargetWidth,
+      kMinRenderTargetHeight, ProtectedBufferUsage(), fuchsia_images2::PixelFormat::kR8G8B8A8,
+      std::make_optional(ProtectedMemoryConstraints()),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  ASSERT_TRUE(prot_rt_ptr->WaitForAllBuffersAllocated().is_ok());
+
+  const ImageMetadata mismatched_prot_rt = {.collection_id = prot_rt_col_id,
+                                            .identifier = shared_id,
+                                            .vmo_index = 0,
+                                            .width = kDim,
+                                            .height = kDim};
+  EXPECT_FALSE(RunPromise(loop_, renderer_->ImportBufferImage(
+                                     mismatched_prot_rt, BufferCollectionUsage::kRenderTarget)));
+}
+
+VK_TEST_F(VkRendererGpuSlotTest, NullColorConversionFramebufferReturnsEarlyAndRecovers) {
+  SKIP_TEST_IF_ESCHER_USES_DEVICE(VirtualGpu);
+
+  // Delegating allocator that can independently fail `AllocateImage()` (causing
+  // `ObtainDepthTexture()` to return null) or `AllocateMemory()` (causing
+  // `RectangleCompositor::CreateColorConversionFramebuffer()` to fail when allocating its
+  // transient image).
+  class FailingMemoryGpuAllocator final : public escher::GpuAllocator {
+   public:
+    explicit FailingMemoryGpuAllocator(const escher::VulkanContext& context) : inner_(context) {}
+
+    void set_fail_allocate_image(bool fail) { fail_allocate_image_ = fail; }
+    void set_fail_allocate_memory(bool fail) { fail_allocate_memory_ = fail; }
+
+    escher::GpuMemPtr AllocateMemory(vk::MemoryRequirements reqs,
+                                     vk::MemoryPropertyFlags memory_property_flags) override {
+      if (fail_allocate_memory_) {
+        return nullptr;
+      }
+      return inner_.AllocateMemory(reqs, memory_property_flags);
+    }
+
+    escher::BufferPtr AllocateBuffer(escher::ResourceManager* manager, vk::DeviceSize size,
+                                     vk::BufferUsageFlags usage_flags,
+                                     vk::MemoryPropertyFlags memory_property_flags,
+                                     escher::GpuMemPtr* out_ptr) override {
+      return inner_.AllocateBuffer(manager, size, usage_flags, memory_property_flags, out_ptr);
+    }
+
+    escher::ImagePtr AllocateImage(escher::ResourceManager* manager, const escher::ImageInfo& info,
+                                   escher::GpuMemPtr* out_ptr) override {
+      if (fail_allocate_image_) {
+        return nullptr;
+      }
+      return inner_.AllocateImage(manager, info, out_ptr);
+    }
+
+    size_t GetTotalBytesAllocated() const override { return inner_.GetTotalBytesAllocated(); }
+    size_t GetUnusedBytesAllocated() const override { return inner_.GetUnusedBytesAllocated(); }
+
+   private:
+    escher::VmaGpuAllocator inner_;
+    bool fail_allocate_image_ = false;
+    bool fail_allocate_memory_ = false;
+  };
+
+  auto* env = escher::test::EscherEnvironment::GetGlobalTestEnvironment();
+  auto allocator =
+      std::make_shared<FailingMemoryGpuAllocator>(env->GetVulkanDevice()->GetVulkanContext());
+  escher_ =
+      std::make_unique<escher::Escher>(env->GetVulkanDevice(), env->GetFilesystem(), allocator);
+  renderer_ = std::make_unique<VkRenderer>(escher_->GetWeakPtr());
+  sysmem_allocator_ = CreateSysmemAllocatorClient(loop_.dispatcher());
+
+  ASSERT_NO_FATAL_FAILURE(SetupRenderTarget());
+
+  AllocatedClientCollection client_col;
+  ASSERT_NO_FATAL_FAILURE(AllocateClientCollection(&client_col, /*image_count=*/1,
+                                                   /*width=*/16, /*height=*/16));
+  constexpr uint32_t kTexSize = 4;
+  const uint8_t kRed[] = {255u, 0u, 0u, 255u};
+  FillSolidRgbaBuffer(client_col.info, /*vmo_index=*/0, kTexSize, kTexSize, kRed);
+  const ImageMetadata client_meta = {.collection_id = client_col.id,
+                                     .identifier = allocation::GenerateUniqueImageId(),
+                                     .vmo_index = 0,
+                                     .width = kTexSize,
+                                     .height = kTexSize};
+  auto slot_res = renderer_->CreateGpuImage(client_meta, *client_col.gpu_collection,
+                                            client_col.per_buffer_bytes);
+  ASSERT_TRUE(slot_res.is_ok());
+  auto imported_col = MakeGpuOnlyCollection(client_col);
+  auto client_image = MakeReadyImage(client_meta, imported_col, std::move(slot_res.value()));
+  const ResolvedLayer layer = MakeImageLayer(
+      client_image.get(), 2.f, 2.f, static_cast<float>(kTexSize), static_cast<float>(kTexSize));
+
+  ASSERT_TRUE(escher_->Cleanup());
+
+  // Fail depth-texture image allocation so `CreateDepthTexture()` returns null and `Render()`
+  // skips `CreateColorConversionFramebuffer()`, returning before `WrapGpuImage()`, layout
+  // transitions, and `escher_->NewFrame()`.
+  allocator->set_fail_allocate_image(true);
+  renderer_->Render(render_target_, std::span<const ResolvedLayer>(&layer, 1),
+                    {.apply_color_conversion = true});
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_FALSE(client_image->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+  allocator->set_fail_allocate_image(false);
+
+  // Fail transient-image memory allocation so `CreateColorConversionFramebuffer()` returns null.
+  // `Render()` must return before `WrapGpuImage()`, layout transitions, and `escher_->NewFrame()`.
+  allocator->set_fail_allocate_memory(true);
+  renderer_->Render(render_target_, std::span<const ResolvedLayer>(&layer, 1),
+                    {.apply_color_conversion = true});
+  EXPECT_EQ(escher_->command_buffer_pool()->OldestPendingSequenceNumber(), 0u);
+  EXPECT_FALSE(client_image->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 0u);
+
+  // Re-enable memory allocation and verify the next color-conversion `Render()` succeeds.
+  allocator->set_fail_allocate_memory(false);
+  renderer_->Render(render_target_, std::span<const ResolvedLayer>(&layer, 1),
+                    {.apply_color_conversion = true});
+  renderer_->WaitIdle();
+  EXPECT_TRUE(client_image->gpu_image()->WasSampled());
+  EXPECT_EQ(renderer_->layout_transitions_for_testing(), 1u);
+  ForEachLinearTargetPixel([&](uint32_t x, uint32_t y, glm::ivec4 pixel) {
+    if (x >= 2 && x < 2 + kTexSize && y >= 2 && y < 2 + kTexSize) {
+      EXPECT_EQ(pixel, glm::ivec4(255, 0, 0, 255));
+    } else {
+      EXPECT_EQ(pixel, glm::ivec4(0, 0, 0, 0));
+    }
+  });
 }
 
 VK_TEST_F(VkRendererGpuSlotTest, ConcurrentCreateGpuImageOnSameCollectionSucceedsAndRendersBoth) {
@@ -4898,6 +7033,182 @@ TEST(NullRendererGpuSlotTest, RenderSkipsReleasedGpuImageWithoutCounting) {
   EXPECT_THAT(null_counts, ::testing::Each(0u));
   EXPECT_TRUE(valid_image->gpu_image()->WasSampled());
   EXPECT_FALSE(released_while_ready->gpu_image()->WasSampled());
+}
+
+VK_TEST_F(VulkanRendererTest, CreateGpuCollectionOptsInToOplockAndRevokesOnDestroy) {
+  // Runs without a thread-default dispatcher (`async_get_default_dispatcher() == nullptr`),
+  // verifying that `VkRenderer::CreateGpuCollection()` does not require one for oplock opt-in.
+  ASSERT_EQ(async_get_default_dispatcher(), nullptr);
+
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  ASSERT_NE(renderer, nullptr);
+
+  class FakeOplockTokenServer final
+      : public fidl::testing::TestBase<fuchsia_sysmem2::BufferCollectionToken> {
+   public:
+    void NotImplemented_(const std::string& name, fidl::CompleterBase& /*completer*/) override {
+      ADD_FAILURE() << "Unexpected BufferCollectionToken method: " << name;
+    }
+    void handle_unknown_method(
+        fidl::UnknownMethodMetadata<fuchsia_sysmem2::BufferCollectionToken> metadata,
+        fidl::UnknownMethodCompleter::Sync& /*completer*/) override {
+      ADD_FAILURE() << "Unexpected unknown BufferCollectionToken ordinal: "
+                    << metadata.method_ordinal;
+    }
+
+    void OptInToConstraintsOplock(OptInToConstraintsOplockRequest& request,
+                                  OptInToConstraintsOplockCompleter::Sync& /*completer*/) override {
+      ++opt_in_count_;
+      if (auto& server_end = request.server_end();
+          server_end.has_value() && server_end->is_valid()) {
+        peer_ = std::move(*server_end);
+      }
+    }
+
+    size_t opt_in_count() const { return opt_in_count_; }
+    zx::eventpair TakePeer() { return std::move(peer_); }
+
+   private:
+    size_t opt_in_count_ = 0;
+    zx::eventpair peer_;
+  };
+
+  struct HookState {
+    zx::unowned_channel server_channel;
+    bool called = false;
+    bool opt_in_queued_before_vulkan = false;
+  };
+  static HookState* active_hook_state = nullptr;
+
+  struct ScopedCreateBufferCollectionHook {
+    vk::detail::DispatchLoaderDynamic& loader;
+    PFN_vkCreateBufferCollectionFUCHSIA original;
+    ScopedCreateBufferCollectionHook(vk::detail::DispatchLoaderDynamic& l,
+                                     PFN_vkCreateBufferCollectionFUCHSIA replacement)
+        : loader(l), original(l.vkCreateBufferCollectionFUCHSIA) {
+      loader.vkCreateBufferCollectionFUCHSIA = replacement;
+    }
+    ~ScopedCreateBufferCollectionHook() { loader.vkCreateBufferCollectionFUCHSIA = original; }
+  };
+
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  HookState hook_state{.server_channel = server_end.channel().borrow()};
+  {
+    active_hook_state = &hook_state;
+    auto clear_hook_state = fit::defer([] { active_hook_state = nullptr; });
+    auto& dispatch_loader =
+        const_cast<vk::detail::DispatchLoaderDynamic&>(escher->device()->dispatch_loader());
+    ScopedCreateBufferCollectionHook hook(
+        dispatch_loader,
+        [](VkDevice /*device*/, const VkBufferCollectionCreateInfoFUCHSIA* pCreateInfo,
+           const VkAllocationCallbacks* /*pAllocator*/,
+           VkBufferCollectionFUCHSIA* pCollection) -> VkResult {
+          if (active_hook_state != nullptr) {
+            active_hook_state->called = true;
+            active_hook_state->opt_in_queued_before_vulkan =
+                active_hook_state->server_channel->wait_one(
+                    ZX_CHANNEL_READABLE, zx::time::infinite_past(), nullptr) == ZX_OK;
+          }
+          if (pCreateInfo && pCreateInfo->collectionToken != ZX_HANDLE_INVALID) {
+            zx_handle_close(pCreateInfo->collectionToken);
+          }
+          if (pCollection) {
+            *pCollection = VK_NULL_HANDLE;
+          }
+          return VK_ERROR_INITIALIZATION_FAILED;
+        });
+
+    auto result = renderer->CreateGpuCollection(allocation::GenerateUniqueBufferCollectionId(),
+                                                std::move(client_end));
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error_value(), ImportImageError::kCollectionFailed);
+  }
+
+  ASSERT_TRUE(hook_state.called);
+  EXPECT_TRUE(hook_state.opt_in_queued_before_vulkan);
+
+  async::Loop server_loop(&kAsyncLoopConfigNeverAttachToThread);
+  FakeOplockTokenServer token_server;
+  fidl::ServerBinding<fuchsia_sysmem2::BufferCollectionToken> binding(
+      server_loop.dispatcher(), std::move(server_end), &token_server, fidl::kIgnoreBindingClosure);
+  ASSERT_EQ(server_loop.RunUntilIdle(), ZX_OK);
+
+  EXPECT_EQ(token_server.opt_in_count(), 1u);
+  zx::eventpair peer = token_server.TakePeer();
+  ASSERT_TRUE(peer.is_valid());
+  zx_signals_t observed = 0;
+  EXPECT_EQ(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
+            ZX_ERR_TIMED_OUT);
+
+  // Destroying `VkRenderer` closes its revocation token, signaling `ZX_EVENTPAIR_PEER_CLOSED`.
+  renderer.reset();
+  EXPECT_EQ(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed), ZX_OK);
+  EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+}
+
+VK_TEST_F(VulkanRendererTest, CreateGpuCollectionActivatesRealSysmemOplockAndRevokesOnDestroy) {
+  // TODO(https://fxbug.dev/598473589): Gate to VirtualGpu (Gfxstream) until sysmem's
+  // `has_extent_dependent_constraints()` supports Lavapipe (`min_bytes_per_row > 0`) and Turnip
+  // (`min_bytes_per_row > 0` + 32-aligned height), and hardware ICD constraints are validated.
+  if (!escher::test::GlobalEscherUsesVirtualGpu()) {
+    GTEST_SKIP() << "Real sysmem oplock activation with VkRenderer currently requires VirtualGpu "
+                    "(Gfxstream); see https://fxbug.dev/598473589.";
+  }
+
+  async::TestLoop loop;
+  auto [escher, renderer] = CreateEscherAndRenderer();
+  ASSERT_NE(renderer, nullptr);
+  auto sysmem_allocator = CreateSysmemAllocatorClient(loop.dispatcher());
+
+  auto tokens = flatland::SysmemTokens::Create(sysmem_allocator);
+  ASSERT_TRUE(tokens.local_token.is_valid());
+  ASSERT_TRUE(tokens.dup_token.is_valid());
+
+  auto [oplock_client, oplock_server] =
+      fidl::Endpoints<fuchsia_sysmem2::ConstraintsOplock>::Create();
+  {
+    fidl::Arena arena;
+    fidl::OneWayStatus attach_status =
+        fidl::WireCall(tokens.dup_token)
+            ->AttachSpeculativeOplock(
+                fuchsia_sysmem2::wire::BufferCollectionTokenAttachSpeculativeOplockRequest::Builder(
+                    arena)
+                    .oplock_request(std::move(oplock_server))
+                    .Build());
+    ASSERT_TRUE(attach_status.ok()) << attach_status.FormatDescription();
+  }
+
+  auto gpu_col = renderer->CreateGpuCollection(allocation::GenerateUniqueBufferCollectionId(),
+                                               std::move(tokens.dup_token));
+  ASSERT_TRUE(gpu_col.is_ok());
+
+  auto [buffer_usage, memory_constraints] = GetUsageAndMemoryConstraintsForCpuWriteOften();
+  auto collection_ptr = CreateBufferCollectionSyncPtrAndSetConstraints(
+      sysmem_allocator, std::move(tokens.local_token), /*image_count=*/1, /*width=*/64,
+      /*height=*/64, std::move(buffer_usage), fuchsia_images2::PixelFormat::kR8G8B8A8,
+      std::make_optional(std::move(memory_constraints)),
+      std::make_optional(fuchsia_images2::PixelFormatModifier::kLinear));
+  ASSERT_TRUE(collection_ptr.is_valid());
+
+  auto wait_result = collection_ptr->WaitForAllBuffersAllocated();
+  ASSERT_TRUE(wait_result.is_ok()) << wait_result.error_value().FormatDescription();
+
+  // Oplock stays open after allocation succeeds.
+  ASSERT_TRUE(fidl::WireCall(oplock_client)->Sync().ok());
+
+  // Destroying the GpuCollection alone must not revoke VkRenderer's oplock.
+  gpu_col.value().reset();
+  ASSERT_TRUE(fidl::WireCall(oplock_client)->Sync().ok());
+
+  // Destroying VkRenderer closes its revocation eventpair, causing sysmem to close the oplock.
+  renderer.reset();
+  zx_signals_t observed = 0;
+  EXPECT_EQ(
+      oplock_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed),
+      ZX_OK);
+  EXPECT_NE(observed & ZX_CHANNEL_PEER_CLOSED, 0u);
+
+  (void)collection_ptr->Release();
 }
 
 }  // namespace flatland

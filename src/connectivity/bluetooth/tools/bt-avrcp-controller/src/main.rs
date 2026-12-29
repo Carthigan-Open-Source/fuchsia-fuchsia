@@ -12,8 +12,8 @@ use fidl_fuchsia_bluetooth_avrcp::{
     MediaAttributeId, Notifications, PeerManagerMarker, PlayerApplicationSettingAttributeId,
 };
 use fidl_fuchsia_bluetooth_avrcp_test::{
-    BrowseControllerExtMarker, BrowseControllerExtProxy, ControllerExtMarker, ControllerExtProxy,
-    PeerManagerExtMarker,
+    AvcCommandType, BrowseControllerExtMarker, BrowseControllerExtProxy, ControllerExtMarker,
+    ControllerExtProxy, PeerManagerExtMarker,
 };
 use fuchsia_bluetooth::types::PeerId;
 use fuchsia_component::client::connect_to_protocol;
@@ -218,68 +218,98 @@ async fn send_raw_vendor<'a>(
     args: &'a [&'a str],
     controller: &'a ControllerExtProxy,
 ) -> Result<String, Error> {
-    if args.len() < 2 {
-        return Err(format_err!("usage: {}", Cmd::SendRawVendorCommand.usage()));
-    }
-
     match parse_raw_packet(args) {
-        Ok((pdu_id, buf)) => {
-            println!("Sending {:#?}", buf);
+        Ok((command_type, pdu_id, buf)) => {
+            println!("Sending {command_type:?} PDU 0x{pdu_id:02x}: {buf:#?}");
 
-            match controller.send_raw_vendor_dependent_command(pdu_id, &buf).await? {
+            match controller.send_raw_vendor_dependent_command(command_type, pdu_id, &buf).await? {
                 Ok(response) => Ok(format!("response: {:#?}", response)),
                 Err(e) => Err(format_err!("Error sending raw dependent command: {:?}", e)),
             }
         }
-        Err(message) => Err(format_err!("{:?}", message)),
+        Err(message) => Err(format_err!("{message}")),
     }
 }
 
-fn parse_raw_packet(args: &[&str]) -> Result<(u8, Vec<u8>), String> {
-    let pdu_id;
+fn parse_avc_command_type(value: &str) -> Result<AvcCommandType, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "control" => Ok(AvcCommandType::Control),
+        "status" => Ok(AvcCommandType::Status),
+        "specific-inquiry" | "specific_inquiry" => Ok(AvcCommandType::SpecificInquiry),
+        "notify" => Ok(AvcCommandType::Notify),
+        "general-inquiry" | "general_inquiry" => Ok(AvcCommandType::GeneralInquiry),
+        _ => Err(format!(
+            "invalid command type {value:?}; expected one of: \
+             control, status, notify, specific-inquiry, general-inquiry"
+        )),
+    }
+}
 
-    if args[0].starts_with("0x") || args[0].starts_with("0X") {
-        if let Ok(hex) = Vec::from_hex(&args[0][2..]) {
-            if hex.len() < 1 {
-                return Err(format!("invalid pdu_id {}", args[0]));
+fn parse_raw_packet(args: &[&str]) -> Result<(AvcCommandType, u8, Vec<u8>), String> {
+    let mut command_type: Option<AvcCommandType> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--type" || arg == "-t" {
+            if command_type.is_some() {
+                return Err("duplicate command type flag".to_string());
             }
-            pdu_id = hex[0];
+            let Some(&value) = args.get(index + 1) else {
+                return Err(format!("missing value for {arg}"));
+            };
+            command_type = Some(parse_avc_command_type(value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--type=") {
+            if command_type.is_some() {
+                return Err("duplicate command type flag".to_string());
+            }
+            command_type = Some(parse_avc_command_type(value)?);
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag {arg}"));
         } else {
-            return Err(format!("invalid pdu_id {}", args[0]));
-        }
-    } else {
-        if let Ok(b) = args[0].parse::<u8>() {
-            pdu_id = b;
-        } else {
-            return Err(format!("invalid pdu_id {}", args[0]));
+            positional.push(arg);
+            index += 1;
         }
     }
 
-    let byte_string = args[1..].join(" ").replace(",", " ");
+    let Some(&pdu_arg) = positional.first() else {
+        return Err(format!("usage: {}", Cmd::SendRawVendorCommand.usage()));
+    };
 
+    let pdu_id =
+        if let Some(hex_str) = pdu_arg.strip_prefix("0x").or_else(|| pdu_arg.strip_prefix("0X")) {
+            match Vec::from_hex(hex_str) {
+                Ok(hex) if hex.len() == 1 => hex[0],
+                _ => return Err(format!("invalid pdu_id {pdu_arg}")),
+            }
+        } else {
+            pdu_arg.parse::<u8>().map_err(|_| format!("invalid pdu_id {pdu_arg}"))?
+        };
+
+    let byte_string = positional[1..].join(" ").replace(",", " ");
     let bytes = byte_string.split(" ");
 
     let mut buf = vec![];
     for b in bytes {
         let b = b.trim();
-        if b.eq("") {
+        if b.is_empty() {
             continue;
-        } else if b.starts_with("0x") || b.starts_with("0X") {
-            if let Ok(hex) = Vec::from_hex(&b[2..]) {
-                buf.extend_from_slice(&hex[..]);
-            } else {
-                return Err(format!("invalid hex string at {}", b));
+        } else if let Some(hex_str) = b.strip_prefix("0x").or_else(|| b.strip_prefix("0X")) {
+            match Vec::from_hex(hex_str) {
+                Ok(hex) if !hex.is_empty() => buf.extend_from_slice(&hex[..]),
+                _ => return Err(format!("invalid hex string at {b}")),
             }
+        } else if let Ok(hex) = Vec::from_hex(b) {
+            buf.extend_from_slice(&hex[..]);
         } else {
-            if let Ok(hex) = Vec::from_hex(&b[..]) {
-                buf.extend_from_slice(&hex[..]);
-            } else {
-                return Err(format!("invalid hex string at {}", b));
-            }
+            return Err(format!("invalid hex string at {b}"));
         }
     }
 
-    Ok((pdu_id, buf))
+    Ok((command_type.unwrap_or(AvcCommandType::Control), pdu_id, buf))
 }
 
 async fn set_volume<'a>(
@@ -562,46 +592,56 @@ async fn main() -> Result<(), Error> {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
-    use fidl::endpoints::create_proxy;
+    use fidl::endpoints::{create_proxy, create_proxy_and_stream};
+    use fidl_fuchsia_bluetooth_avrcp_test::ControllerExtRequest;
 
     #[fuchsia::test]
     fn test_raw_packet_parsing_01() {
-        assert_eq!(parse_raw_packet(&["0x40", "0xaaaa"]), Ok((0x40, vec![0xaa, 0xaa])));
+        assert_eq!(
+            parse_raw_packet(&["0x40", "0xaaaa"]),
+            Ok((AvcCommandType::Control, 0x40, vec![0xaa, 0xaa]))
+        );
     }
     #[fuchsia::test]
     fn test_raw_packet_parsing_02() {
-        assert_eq!(parse_raw_packet(&["0x40", "0xaa", "0xaa"]), Ok((0x40, vec![0xaa, 0xaa])));
+        assert_eq!(
+            parse_raw_packet(&["0x40", "0xaa", "0xaa"]),
+            Ok((AvcCommandType::Control, 0x40, vec![0xaa, 0xaa]))
+        );
     }
     #[fuchsia::test]
     fn test_raw_packet_parsing_03() {
         assert_eq!(
             parse_raw_packet(&["0x40", "0xAa", "0XaA", "0x1234"]),
-            Ok((0x40, vec![0xaa, 0xaa, 0x12, 0x34]))
+            Ok((AvcCommandType::Control, 0x40, vec![0xaa, 0xaa, 0x12, 0x34]))
         );
     }
     #[fuchsia::test]
     fn test_raw_packet_parsing_04() {
         assert_eq!(
             parse_raw_packet(&["40", "0xaa", "0xaa", "0x1234"]),
-            Ok((40, vec![0xaa, 0xaa, 0x12, 0x34]))
+            Ok((AvcCommandType::Control, 40, vec![0xaa, 0xaa, 0x12, 0x34]))
         );
     }
     #[fuchsia::test]
     fn test_raw_packet_parsing_05() {
         assert_eq!(
             parse_raw_packet(&["40", "aa", "aa", "1234"]),
-            Ok((40, vec![0xaa, 0xaa, 0x12, 0x34]))
+            Ok((AvcCommandType::Control, 40, vec![0xaa, 0xaa, 0x12, 0x34]))
         );
     }
     #[fuchsia::test]
     fn test_raw_packet_parsing_06() {
-        assert_eq!(parse_raw_packet(&["40", "aa,aa,1234"]), Ok((40, vec![0xaa, 0xaa, 0x12, 0x34])));
+        assert_eq!(
+            parse_raw_packet(&["40", "aa,aa,1234"]),
+            Ok((AvcCommandType::Control, 40, vec![0xaa, 0xaa, 0x12, 0x34]))
+        );
     }
     #[fuchsia::test]
     fn test_raw_packet_parsing_07() {
         assert_eq!(
             parse_raw_packet(&["40", "0xaa, 0xaa,    0x1234"]),
-            Ok((40, vec![0xaa, 0xaa, 0x12, 0x34]))
+            Ok((AvcCommandType::Control, 40, vec![0xaa, 0xaa, 0x12, 0x34]))
         );
     }
     #[fuchsia::test]
@@ -631,6 +671,139 @@ mod tests {
             parse_raw_packet(&["40", "ab, 0xaa, 0xqqqq"]),
             Err("invalid hex string at 0xqqqq".to_string())
         );
+    }
+
+    #[fuchsia::test]
+    fn test_raw_packet_parsing_command_types() {
+        assert_eq!(
+            parse_raw_packet(&["-t", "control", "0x50", "0x40"]),
+            Ok((AvcCommandType::Control, 0x50, vec![0x40]))
+        );
+        assert_eq!(
+            parse_raw_packet(&["--type", "status", "0x30"]),
+            Ok((AvcCommandType::Status, 0x30, vec![]))
+        );
+        assert_eq!(
+            parse_raw_packet(&["--type=notify", "0x31", "0x01", "0x00000000"]),
+            Ok((AvcCommandType::Notify, 0x31, vec![0x01, 0x00, 0x00, 0x00, 0x00]))
+        );
+        assert_eq!(
+            parse_raw_packet(&["-t", "specific-inquiry", "0x10", "0x03"]),
+            Ok((AvcCommandType::SpecificInquiry, 0x10, vec![0x03]))
+        );
+        assert_eq!(
+            parse_raw_packet(&["--type=SPECIFIC_INQUIRY", "0x10"]),
+            Ok((AvcCommandType::SpecificInquiry, 0x10, vec![]))
+        );
+        assert_eq!(
+            parse_raw_packet(&["--type", "general-inquiry", "0x10"]),
+            Ok((AvcCommandType::GeneralInquiry, 0x10, vec![]))
+        );
+        assert_eq!(
+            parse_raw_packet(&["-t", "GENERAL_INQUIRY", "0x10", "0xab"]),
+            Ok((AvcCommandType::GeneralInquiry, 0x10, vec![0xab]))
+        );
+        // Case-insensitive values and trailing flag placement.
+        assert_eq!(
+            parse_raw_packet(&["0x30", "--type", "StAtUs"]),
+            Ok((AvcCommandType::Status, 0x30, vec![]))
+        );
+        // Empty payload with default Control command type.
+        assert_eq!(parse_raw_packet(&["0x30"]), Ok((AvcCommandType::Control, 0x30, vec![])));
+    }
+
+    #[fuchsia::test]
+    fn test_raw_packet_parsing_flag_errors() {
+        assert_matches!(parse_raw_packet(&[]), Err(msg) if msg.contains("usage:"));
+        assert_matches!(parse_raw_packet(&["-t", "status"]), Err(msg) if msg.contains("usage:"));
+        assert_eq!(parse_raw_packet(&["-t"]), Err("missing value for -t".to_string()));
+        assert_eq!(parse_raw_packet(&["--type"]), Err("missing value for --type".to_string()));
+        assert_matches!(parse_raw_packet(&["--type=", "0x30"]), Err(msg) if msg.contains("invalid command type"));
+        assert_matches!(
+            parse_raw_packet(&["-t", "bogus", "0x30"]),
+            Err(msg) if msg.contains("invalid command type")
+        );
+        assert_eq!(
+            parse_raw_packet(&["-t", "status", "--type=control", "0x30"]),
+            Err("duplicate command type flag".to_string())
+        );
+        assert_eq!(parse_raw_packet(&["--foo", "0x30"]), Err("unknown flag --foo".to_string()));
+        assert_eq!(parse_raw_packet(&["0x1234"]), Err("invalid pdu_id 0x1234".to_string()));
+        assert_eq!(parse_raw_packet(&["0x40", "0x"]), Err("invalid hex string at 0x".to_string()));
+        assert_eq!(parse_raw_packet(&["0x40", "0X"]), Err("invalid hex string at 0X".to_string()));
+    }
+
+    #[fuchsia::test]
+    async fn test_send_raw_vendor_sends_command_type_and_payload() {
+        let (proxy, mut stream) = create_proxy_and_stream::<ControllerExtMarker>();
+
+        let server_fut = async {
+            // 1. Default command type (Control) with payload.
+            let req = stream.try_next().await.expect("stream ok").expect("request");
+            assert_matches!(
+                req,
+                ControllerExtRequest::SendRawVendorDependentCommand {
+                    command_type: AvcCommandType::Control,
+                    pdu_id: 0x40,
+                    command,
+                    responder,
+                } => {
+                    assert_eq!(command, vec![0xaa, 0xaa]);
+                    responder.send(Ok(&[0x01, 0x02])).expect("send ok");
+                }
+            );
+
+            // 2. Explicit Status command type with empty payload.
+            let req = stream.try_next().await.expect("stream ok").expect("request");
+            assert_matches!(
+                req,
+                ControllerExtRequest::SendRawVendorDependentCommand {
+                    command_type: AvcCommandType::Status,
+                    pdu_id: 0x30,
+                    command,
+                    responder,
+                } => {
+                    assert!(command.is_empty());
+                    responder.send(Ok(&[0xde, 0xad])).expect("send ok");
+                }
+            );
+
+            // 3. Explicit Notify command type via --type= with payload and error response.
+            let req = stream.try_next().await.expect("stream ok").expect("request");
+            assert_matches!(
+                req,
+                ControllerExtRequest::SendRawVendorDependentCommand {
+                    command_type: AvcCommandType::Notify,
+                    pdu_id: 0x31,
+                    command,
+                    responder,
+                } => {
+                    assert_eq!(command, vec![0x01, 0x00, 0x00, 0x00, 0x00]);
+                    responder
+                        .send(Err(fidl_avrcp::ControllerError::CommandRejected))
+                        .expect("send ok");
+                }
+            );
+        };
+
+        let client_fut = async {
+            let err =
+                send_raw_vendor(&[], &proxy).await.expect_err("empty args should return usage");
+            assert!(err.to_string().contains("usage:"));
+
+            let res = send_raw_vendor(&["0x40", "0xaaaa"], &proxy).await.expect("control ok");
+            assert!(res.contains("response:"));
+
+            let res = send_raw_vendor(&["-t", "status", "0x30"], &proxy).await.expect("status ok");
+            assert!(res.contains("response:"));
+
+            let err = send_raw_vendor(&["--type=notify", "0x31", "0x01", "0x00000000"], &proxy)
+                .await
+                .expect_err("rejected command should return err");
+            assert!(err.to_string().contains("CommandRejected"));
+        };
+
+        let ((), ()) = futures::future::join(server_fut, client_fut).await;
     }
 
     #[fuchsia::test]

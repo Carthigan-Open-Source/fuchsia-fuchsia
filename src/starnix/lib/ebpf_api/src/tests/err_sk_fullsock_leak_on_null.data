@@ -1,0 +1,27 @@
+# Verify that a null result of bpf_sk_fullsock() does not release the socket that was
+# passed to it: a program that skips the release on that branch leaks the socket.
+-- asm
+# Zero-initialize a tuple on the stack.
+stdw [%r10-8], 0
+stdw [%r10-16], 0
+mov %r2, %r10
+add %r2, -16
+mov %r3, 12
+mov %r4, 0
+mov %r5, 0
+# r0 = bpf_sk_lookup_tcp(skb, tuple, sizeof(tuple->ipv4), 0, 0)
+call 84
+jeq %r0, 0, +7
+mov %r6, %r0
+# r7 = bpf_sk_fullsock(r6)
+mov %r1, %r6
+call 95
+mov %r7, %r0
+jeq %r7, 0, +2
+# bpf_sk_release(r6)
+mov %r1, %r6
+call 86
+mov %r0, 0
+exit
+-- error
+at PC 17: some resources have not been released at exit time

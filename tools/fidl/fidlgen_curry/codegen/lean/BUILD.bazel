@@ -22,6 +22,7 @@ filegroup(
 lean_library(
     name = "ast",
     src = "Ast.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
@@ -30,6 +31,7 @@ lean_library(
 lean_library(
     name = "print",
     src = "Print.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],

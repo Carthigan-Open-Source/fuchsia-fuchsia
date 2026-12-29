@@ -3,10 +3,11 @@
 # found in the LICENSE file.
 """Utilities to filter and extract events and statistics from a trace Model."""
 
+import collections
 import itertools
 import math
 import statistics
-from collections.abc import Collection, Container, Generator, Iterator
+from collections.abc import Collection, Container, Generator, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, overload
 
@@ -44,7 +45,7 @@ def filter_events[
     type: type[E],
     category: str | None = None,
     name: str | Container[str] | None = None,
-) -> Generator[E, None, None]:
+) -> Generator[E]:
     """Filter |events| based on category, name, or type.
 
     Args:
@@ -71,8 +72,8 @@ def filter_events[
 
 
 @dataclass(frozen=True)
-class EventFilter[E: trace_model.Event]:
-    """A filter for trace events."""
+class EventMatcher[E: trace_model.Event]:
+    """Matches trace events by type and optionally by category and name."""
 
     type: type[E]
     category: str | None = None
@@ -84,8 +85,8 @@ def filter_events_parallel[
     E1: trace_model.Event
 ](
     events: Iterator[trace_model.Event],
-    filters: tuple[EventFilter[E1]],
-) -> tuple[Generator[E1, None, None]]:
+    filters: tuple[EventMatcher[E1]],
+) -> tuple[Generator[E1]]:
     ...
 
 
@@ -95,8 +96,8 @@ def filter_events_parallel[
     E2: trace_model.Event,
 ](
     events: Iterator[trace_model.Event],
-    filters: tuple[EventFilter[E1], EventFilter[E2]],
-) -> tuple[Generator[E1, None, None], Generator[E2, None, None]]:
+    filters: tuple[EventMatcher[E1], EventMatcher[E2]],
+) -> tuple[Generator[E1], Generator[E2]]:
     ...
 
 
@@ -107,11 +108,11 @@ def filter_events_parallel[
     E3: trace_model.Event,
 ](
     events: Iterator[trace_model.Event],
-    filters: tuple[EventFilter[E1], EventFilter[E2], EventFilter[E3]],
+    filters: tuple[EventMatcher[E1], EventMatcher[E2], EventMatcher[E3]],
 ) -> tuple[
-    Generator[E1, None, None],
-    Generator[E2, None, None],
-    Generator[E3, None, None],
+    Generator[E1],
+    Generator[E2],
+    Generator[E3],
 ]:
     ...
 
@@ -125,13 +126,13 @@ def filter_events_parallel[
 ](
     events: Iterator[trace_model.Event],
     filters: tuple[
-        EventFilter[E1], EventFilter[E2], EventFilter[E3], EventFilter[E4]
+        EventMatcher[E1], EventMatcher[E2], EventMatcher[E3], EventMatcher[E4]
     ],
 ) -> tuple[
-    Generator[E1, None, None],
-    Generator[E2, None, None],
-    Generator[E3, None, None],
-    Generator[E4, None, None],
+    Generator[E1],
+    Generator[E2],
+    Generator[E3],
+    Generator[E4],
 ]:
     ...
 
@@ -146,26 +147,26 @@ def filter_events_parallel[
 ](
     events: Iterator[trace_model.Event],
     filters: tuple[
-        EventFilter[E1],
-        EventFilter[E2],
-        EventFilter[E3],
-        EventFilter[E4],
-        EventFilter[E5],
+        EventMatcher[E1],
+        EventMatcher[E2],
+        EventMatcher[E3],
+        EventMatcher[E4],
+        EventMatcher[E5],
     ],
 ) -> tuple[
-    Generator[E1, None, None],
-    Generator[E2, None, None],
-    Generator[E3, None, None],
-    Generator[E4, None, None],
-    Generator[E5, None, None],
+    Generator[E1],
+    Generator[E2],
+    Generator[E3],
+    Generator[E4],
+    Generator[E5],
 ]:
     ...
 
 
 def filter_events_parallel(
     events: Iterator[trace_model.Event],
-    filters: tuple[EventFilter[Any], ...],
-) -> tuple[Generator[trace_model.Event, None, None], ...]:
+    filters: tuple[EventMatcher[Any], ...],
+) -> tuple[Generator[trace_model.Event], ...]:
     """Filter |events| based on a list of filter tuples.
 
     This is more efficient than calling filter_events multiple times on the same
@@ -173,7 +174,7 @@ def filter_events_parallel(
 
     Args:
       events: The set of events to filter.
-      filters: A list of EventFilter objects.
+      filters: A list of EventMatcher objects.
 
     Returns:
       A tuple of [Generator]s of filtered events. Each generator corresponds
@@ -184,7 +185,7 @@ def filter_events_parallel(
 
     event_iters = itertools.tee(events, len(filters))
 
-    results: list[Generator[trace_model.Event, None, None]] = []
+    results: list[Generator[trace_model.Event]] = []
     for i, f in enumerate(filters):
         results.append(
             filter_events(
@@ -222,6 +223,68 @@ def cpu_counter_index(event: trace_model.CounterEvent) -> int:
     the CPU index is 0, the JSON trace importer leaves `event.id` unset.
     """
     return event.id if event.id is not None else 0
+
+
+def extract_cpu_processing_rates_from_events(
+    events: Iterable[trace_model.Event],
+) -> dict[int, list[tuple[trace_time.TimePoint, float]]]:
+    """Extracts per-CPU processing rate samples from `kernel:power` events.
+
+    Prefers per-domain `CpuMask` counter events (`Rate` argument, counter ID =
+    64-bit CPU bitmask). For CPUs not covered by any `CpuMask` rate stream (for
+    example in legacy traces or for unmanaged CPUs), falls back to legacy
+    per-CPU `Rate` counter events (`CPU` argument).
+
+    Returns:
+        A dict mapping CPU index to a list of `(timestamp, rate)` tuples, where
+        `rate` is on the kernel's normalized 0..1000 scale.
+    """
+    rates_by_cpu: dict[int, list[tuple[trace_time.TimePoint, float]]] = {}
+    legacy_rates_by_cpu: collections.defaultdict[
+        int, list[tuple[trace_time.TimePoint, float]]
+    ] = collections.defaultdict(list)
+
+    for event in events:
+        if not isinstance(event, trace_model.CounterEvent):
+            continue
+        # FXT import strips counter categories to "", whereas synthetic/JSON
+        # models preserve "kernel:power" (or "kernel" in unit tests).
+        if (
+            event.category in ("", "kernel", "kernel:power")
+            and (event.name == "CpuMask" or event.name.startswith("CpuMask:"))
+            and "Rate" in event.args
+            and event.id is not None
+            and 0 < event.id < (1 << 64)
+        ):
+            mask = event.id
+            sample = (event.start, float(event.args["Rate"]))
+            while mask:
+                lsb = mask & -mask
+                cpu_idx = lsb.bit_length() - 1
+                mask ^= lsb
+                rates_by_cpu.setdefault(cpu_idx, []).append(sample)
+        elif (
+            event.name == "Rate" or event.name.startswith("Rate:")
+        ) and "CPU" in event.args:
+            legacy_rates_by_cpu[cpu_counter_index(event)].append(
+                (event.start, float(event.args["CPU"]))
+            )
+
+    for cpu_idx, samples in legacy_rates_by_cpu.items():
+        if cpu_idx not in rates_by_cpu:
+            rates_by_cpu[cpu_idx] = samples
+
+    return rates_by_cpu
+
+
+def extract_cpu_processing_rates(
+    model: trace_model.Model,
+) -> dict[int, list[tuple[trace_time.TimePoint, float]]]:
+    """Extracts per-CPU processing rate samples from `model`.
+
+    Convenience wrapper around `extract_cpu_processing_rates_from_events`.
+    """
+    return extract_cpu_processing_rates_from_events(model.all_events())
 
 
 def total_event_duration(

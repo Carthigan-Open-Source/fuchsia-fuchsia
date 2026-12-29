@@ -73,7 +73,6 @@ type Property = table {
 @available(deprecated=26, removed=31)
 type Target = strict union {
     /// An audio stream that can have policies applied to it.
-    // TODO(https://fxbug.dev/384934089): deprecate and remove |AudioRenderUsage|
     1: stream fuchsia.media.AudioRenderUsage;
 };
 

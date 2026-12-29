@@ -15,10 +15,7 @@ vx_rust_library(
     ],
     crate_name = "vx_async",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-    ],
+    visibility = ["//sdk/vx:clients"],
     deps = [
         "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_types",

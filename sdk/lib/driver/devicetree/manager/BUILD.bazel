@@ -1,0 +1,175 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# @bazel2gn:transformer=visibility
+_VISIBILITY = [
+    "//sdk/lib/driver/devicetree:__subpackages__",
+    "//src/devices:__subpackages__",
+    "//tools/create/goldens:__subpackages__",
+]
+
+fx_cc_library(
+    name = "headers",
+    hdrs = ["manager.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = [
+        ":node",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/lib/devicetree",
+        "//zircon/system/ulib/zx",
+    ] + select({
+        "@platforms//os:fuchsia": ["//sdk/lib/driver/incoming/cpp"],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "publisher-fake",
+    testonly = True,
+    srcs = ["publisher-fake.cc"],
+    hdrs = [
+        "publisher-fake.h",
+        "test-publisher.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/component/cpp:node",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/devices/bin/driver_runtime",
+    ],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":manager",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "node",
+    srcs = ["node.cc"],
+    hdrs = [
+        "node.h",
+        "publisher.h",
+        "visitor.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+    ],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/lib/devicetree",
+        "//sdk/lib/driver/component/cpp:node",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "manager",
+    srcs = [
+        "manager.cc",
+        "publisher-dev.cc",
+    ],
+    hdrs = [
+        "manager.h",
+        "node.h",
+        "publisher.h",
+        "publisher-dev.h",
+        "visitor.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
+        "//sdk/lib/driver/incoming/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/zbi-format",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+    ],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = _VISIBILITY,
+    deps = [
+        ":headers",
+        ":node",
+    ],
+    alwayslink = True,
+)
+
+# `:manager-host` stays in GN until `//sdk/lib/fidl_driver` builds on host in Bazel.
+# @bazel2gn:raw_attribute:if (is_host) { public_deps += [ ":manager-host" ] }
+fx_cc_library(
+    name = "manager-test-helper",
+    testonly = True,
+    srcs = ["manager-test-helper.cc"],
+    hdrs = [
+        "manager-test-helper.h",
+        "test-publisher.h",
+    ],
+    implementation_deps = ["//sdk/lib/driver/logging/cpp"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = _VISIBILITY,
+    deps = [
+        ":headers",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/syslog/cpp",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            ":manager",
+            ":publisher-fake",
+            "//sdk/lib/async_patterns/cpp",
+            "//sdk/lib/driver/testing/cpp",
+            "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+            "//src/devices/bin/driver_runtime",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "devicetree-manager-test",
+    srcs = ["manager-test.cc"],
+    deps = [
+        ":manager-test-helper",
+        "//sdk/lib/driver/devicetree/manager/test-data:headers",
+        "//sdk/lib/driver/devicetree/visitors:driver-visitor",
+        "//sdk/lib/driver/devicetree/visitors:load-visitors",
+        "//sdk/lib/driver/devicetree/visitors:registry",
+        "//sdk/lib/driver/devicetree/visitors/default",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "devicetree-manager-test-package",
+    package_name = "devicetree-manager-test",
+    max_log_severity = "ERROR",
+    resources = [
+        "//sdk/lib/driver/devicetree/manager/test-data:basic-properties-dtb",
+        "//sdk/lib/driver/devicetree/manager/test-data:simple-dtb",
+        "//sdk/lib/driver/devicetree/manager/test-data:status-disabled-dtb",
+    ],
+    unit_tests = [":devicetree-manager-test"],
+)

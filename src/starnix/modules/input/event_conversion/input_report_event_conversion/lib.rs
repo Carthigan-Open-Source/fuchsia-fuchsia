@@ -155,7 +155,13 @@ impl InputReportConverter {
                     events.extend(self.keyboard.handle(keyboard, event_time));
                 }
                 if let Some(ref consumer_control) = report.consumer_control {
-                    events.extend(self.consumer_control.handle(consumer_control, event_time));
+                    if self.paused {
+                        events.extend(
+                            self.consumer_control.handle_keys_only(consumer_control, event_time),
+                        );
+                    } else {
+                        events.extend(self.consumer_control.handle(consumer_control, event_time));
+                    }
                 }
                 return events;
             }
@@ -185,11 +191,46 @@ impl InputReportConverter {
         }
 
         if let Some(ref consumer_control) = report.consumer_control {
-            events.extend(self.consumer_control.handle(consumer_control, event_time));
+            if self.paused {
+                // While paused, only release held buttons: switches (e.g. the lid) keep their
+                // state, which is resynchronized from the driver's initial report on resume.
+                events.extend(self.consumer_control.handle_keys_only(consumer_control, event_time));
+            } else {
+                events.extend(self.consumer_control.handle(consumer_control, event_time));
+            }
         }
 
         events
     }
+
+    /// Converts only the switch state (e.g. the lid) carried by `report`, ignoring all other
+    /// input, regardless of `paused`.
+    ///
+    /// Switches describe the state of the device rather than user input, so they are reported
+    /// even while direct input is paused and other input is delivered elsewhere.
+    pub fn handle_switches_only(&mut self, report: &fir::InputReport) -> Vec<uapi::input_event> {
+        let Some(ref consumer_control) = report.consumer_control else {
+            return Vec::new();
+        };
+        let event_time = report
+            .event_time
+            .filter(|&t| t > 0)
+            .map(zx::MonotonicInstant::from_nanos)
+            .unwrap_or_else(zx::MonotonicInstant::get);
+        self.consumer_control.handle_switches_only(consumer_control, event_time)
+    }
+}
+
+/// Returns whether a device described by `descriptor` reports any switch (e.g. the lid).
+pub fn descriptor_has_switches(descriptor: &fir::DeviceDescriptor) -> bool {
+    descriptor
+        .consumer_control
+        .as_ref()
+        .and_then(|cc| cc.input.as_ref())
+        .and_then(|input| input.buttons.as_ref())
+        .is_some_and(|buttons| {
+            buttons.iter().any(|&button| consumer_control_button_to_linux_switch(button).is_some())
+        })
 }
 
 #[cfg(test)]
@@ -525,5 +566,65 @@ mod tests {
             ..Default::default()
         };
         assert!(converter.handle_report(&non_empty_report).is_empty());
+    }
+
+    fn consumer_control_descriptor(
+        buttons: Vec<fir::ConsumerControlButton>,
+    ) -> fir::DeviceDescriptor {
+        fir::DeviceDescriptor {
+            consumer_control: Some(fir::ConsumerControlDescriptor {
+                input: Some(fir::ConsumerControlInputDescriptor {
+                    buttons: Some(buttons),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[::fuchsia::test]
+    fn test_descriptor_has_switches() {
+        assert!(descriptor_has_switches(&consumer_control_descriptor(vec![
+            fir::ConsumerControlButton::Power,
+            fir::ConsumerControlButton::Lid,
+        ])));
+        assert!(!descriptor_has_switches(&consumer_control_descriptor(vec![
+            fir::ConsumerControlButton::Power,
+        ])));
+        assert!(!descriptor_has_switches(&fir::DeviceDescriptor::default()));
+    }
+
+    #[::fuchsia::test]
+    fn test_handle_switches_only_ignores_paused_and_other_input() {
+        let mut converter = InputReportConverter::new();
+        converter.paused = true;
+
+        let report = fir::InputReport {
+            event_time: Some(700_000_000),
+            keyboard: Some(fir::KeyboardInputReport {
+                pressed_keys3: Some(vec![Key::Escape]),
+                ..Default::default()
+            }),
+            consumer_control: Some(fir::ConsumerControlInputReport {
+                pressed_buttons: Some(vec![
+                    fir::ConsumerControlButton::Lid,
+                    fir::ConsumerControlButton::Power,
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let events = converter.handle_switches_only(&report);
+        let summary: Vec<_> = events.iter().map(|e| (e.type_, e.code, e.value)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (uapi::EV_SW as u16, uapi::SW_LID as u16, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+        assert!(converter.handle_switches_only(&fir::InputReport::default()).is_empty());
     }
 }

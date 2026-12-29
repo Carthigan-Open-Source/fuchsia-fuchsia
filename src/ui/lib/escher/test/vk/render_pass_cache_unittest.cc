@@ -73,7 +73,8 @@ VK_TEST_F(RenderPassCacheTest, DefaultSubpass) {
   info.depth_stencil_attachment = depth_tex1;
   RenderPassInfo::InitRenderPassAttachmentInfosFromImages(&info);
 
-  CompareRenderPassWithInfo(cache.ObtainRenderPass(info, true), info);
+  auto render_pass = cache.ObtainRenderPass(info, true);
+  CompareRenderPassWithInfo(render_pass, info);
   EXPECT_EQ(cache.size(), 1U);
 
   // The same RenderPass should be obtained if a different image is provided,

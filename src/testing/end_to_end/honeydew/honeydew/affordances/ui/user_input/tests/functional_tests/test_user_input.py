@@ -4,7 +4,6 @@
 """Mobly test for UserInput affordance."""
 
 import os
-from typing import Optional
 
 import fuchsia_base_test
 from honeydew import errors
@@ -29,7 +28,7 @@ class UserInputTestCases(fuchsia_base_test.FuchsiaTestCases):
         self.screenshot_attempt_count = 0
 
     def _take_and_save_screenshot(
-        self, name_prefix: str, attempt_num: Optional[int] = None
+        self, name_prefix: str, attempt_num: int | None = None
     ) -> types.ScreenshotImage:
         """Takes a screenshot and saves it with a unique name.
         If an image is provided, it just saves it.

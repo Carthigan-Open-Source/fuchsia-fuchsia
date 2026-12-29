@@ -13,6 +13,7 @@ use fidl_fuchsia_memory_attribution as fattribution;
 use fidl_fuchsia_posix as fposix;
 use fidl_fuchsia_starnix_binder as fbinder;
 use fidl_fuchsia_starnix_container as fstarcontainer;
+use fidl_fuchsia_ui_composition_internal as fui_comp_internal;
 use fuchsia_async::{
     DurationExt, {self as fasync},
 };
@@ -25,13 +26,14 @@ use futures::{
 use starnix_core::execution::{create_init_child_process, execute_task_with_prerun_result};
 use starnix_core::fs::fuchsia::create_fuchsia_pipe;
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
-use starnix_core::task::{CurrentTask, ExitStatus, Kernel, ProcessEntryRef};
+use starnix_core::task::{
+    AbstractVsockSocketNamespace, CurrentTask, ExitStatus, Kernel, ProcessEntryRef,
+};
 use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
 use starnix_core::vfs::file_server::serve_file_at_with_flags;
-use starnix_core::vfs::socket::VsockSocket;
 use starnix_core::vfs::{FdFlags, FileHandle};
 use starnix_logging::{log_error, log_warn};
-use starnix_modules::{Framebuffer, create_main_and_replica};
+use starnix_modules::{Framebuffer, VsockSocket, create_main_and_replica};
 use starnix_task_command::TaskCommand;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::errors::Errno;
@@ -304,8 +306,9 @@ async fn connect_to_vsock(
     bridge_socket: fidl::Socket,
     system_task: &CurrentTask,
 ) -> Result<(), Error> {
+    let vsock_ns = system_task.kernel().expando.get::<AbstractVsockSocketNamespace>();
     let socket = loop {
-        if let Ok(socket) = system_task.kernel().default_abstract_vsock_namespace.lookup(&port) {
+        if let Ok(socket) = vsock_ns.lookup(&port) {
             break socket;
         };
         fasync::Timer::new(fasync::MonotonicDuration::from_millis(100).after_now()).await;
@@ -402,6 +405,43 @@ pub async fn serve_container_info(
         .await
 }
 
+#[derive(Default)]
+struct PrimaryDisplayIdCache(std::sync::OnceLock<Option<u64>>);
+
+async fn query_primary_display_id(kernel: &Kernel) -> Option<u64> {
+    let client_end = kernel
+        .connect_to_protocol_at_container_svc::<fui_comp_internal::DisplayRegistryMarker>()
+        .ok()?;
+    let proxy = client_end.into_proxy();
+    let resp = proxy.watch_displays().await.ok()?;
+    resp.displays?.into_iter().find_map(|desc| {
+        if desc.is_primary.unwrap_or(false) { desc.display_id.map(|id| id.value) } else { None }
+    })
+}
+
+async fn get_primary_display_id(kernel: &Kernel) -> Option<u64> {
+    let cache = kernel.expando.get::<PrimaryDisplayIdCache>();
+    if let Some(&cached) = cache.0.get() {
+        return cached;
+    }
+    let primary_id = query_primary_display_id(kernel).await;
+    let _ = cache.0.set(primary_id);
+    primary_id
+}
+
+/// Serves `fuchsia.element.GraphicalPresenter` for the Starnix container.
+///
+/// Routing rules for `PresentView`:
+/// - `ViewSpec.viewport_creation_token` is required; omitting it replies with
+///   `PresentViewError::InvalidArgs` while keeping the stream open.
+/// - `ViewSpec.display_id == None`, or `Some(id)` matching the primary hardware display ID
+///   discovered via the optional container `/svc/fuchsia.ui.composition.internal.DisplayRegistry`
+///   protocol, routes to `Framebuffer::present_view()` so primary-display input ownership and the
+///   container's framebuffer view hierarchy stay intact.
+/// - Any other explicit `ViewSpec.display_id` (a secondary display) sanitizes `ViewSpec` to
+///   forward only `viewport_creation_token` and `display_id` (stripping caller-supplied
+///   annotations and legacy GFX tokens, and dropping `annotation_controller`) along with
+///   `view_controller_request` to the container's incoming `fuchsia.element.GraphicalPresenter`.
 pub async fn serve_graphical_presenter(
     mut request_stream: felement::GraphicalPresenterRequestStream,
     kernel: &Kernel,
@@ -411,18 +451,62 @@ pub async fn serve_graphical_presenter(
             felement::GraphicalPresenterRequest::PresentView {
                 view_spec,
                 annotation_controller: _,
-                view_controller_request: _,
+                view_controller_request,
                 responder,
-            } => match view_spec.viewport_creation_token {
-                Some(token) => {
-                    let fb = Framebuffer::get(kernel).context("getting framebuffer from kernel")?;
-                    fb.present_view(token);
-                    let _ = responder.send(Ok(()));
-                }
-                None => {
+            } => {
+                let Some(token) = view_spec.viewport_creation_token else {
                     let _ = responder.send(Err(felement::PresentViewError::InvalidArgs));
+                    continue;
+                };
+                if let Some(display_id) = view_spec.display_id {
+                    let primary_display_id = get_primary_display_id(kernel).await;
+                    if primary_display_id != Some(display_id) {
+                        // Explicit secondary target display: forward only the viewport creation
+                        // token and display_id (stripping caller-supplied annotations/legacy
+                        // tokens) to the container's incoming GraphicalPresenter so secondary
+                        // displays attach to their own DisplayScene rather than the primary
+                        // Starnix framebuffer view.
+                        let sanitized_spec = felement::ViewSpec {
+                            viewport_creation_token: Some(token),
+                            display_id: Some(display_id),
+                            ..Default::default()
+                        };
+                        let presenter = kernel
+                            .connect_to_protocol_at_container_svc::<felement::GraphicalPresenterMarker>()
+                            .map_err(|err| {
+                                log_error!("Failed to connect to GraphicalPresenter: {err:?}");
+                                felement::PresentViewError::InvalidArgs
+                            });
+                        match presenter {
+                            Ok(client_end) => {
+                                let proxy = client_end.into_proxy();
+                                match proxy
+                                    .present_view(sanitized_spec, None, view_controller_request)
+                                    .await
+                                {
+                                    Ok(res) => {
+                                        let _ = responder.send(res);
+                                    }
+                                    Err(err) => {
+                                        log_error!(
+                                            "GraphicalPresenter::PresentView forward failed: {err:?}"
+                                        );
+                                        let _ = responder
+                                            .send(Err(felement::PresentViewError::InvalidArgs));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = responder.send(Err(err));
+                            }
+                        }
+                        continue;
+                    }
                 }
-            },
+                let fb = Framebuffer::get(kernel).context("getting framebuffer from kernel")?;
+                fb.present_view(token);
+                let _ = responder.send(Ok(()));
+            }
         }
     }
     Ok(())
@@ -628,8 +712,11 @@ pub async fn serve_lutex_controller(
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+    use fidl::endpoints::Proxy as _;
     use fidl_fuchsia_posix as fposix;
+    use starnix_core::task::container_namespace::ContainerNamespace;
     use starnix_core::testing::*;
+    use vfs::directory::helper::DirectlyMutable;
     use zx;
 
     #[fuchsia::test]
@@ -935,5 +1022,552 @@ mod tests {
             let _ = root_proxy.close().await;
         })
         .await;
+    }
+
+    #[derive(Debug)]
+    struct RecordedPresentView {
+        viewport_token_koid: Option<zx::Koid>,
+        display_id: Option<u64>,
+        has_annotations: bool,
+        has_view_holder_token: bool,
+        has_view_ref: bool,
+        has_annotation_controller: bool,
+        view_controller_koid: Option<zx::Koid>,
+    }
+
+    enum MockPresenterAction {
+        Respond(Result<(), felement::PresentViewError>),
+        DropWithoutReplying,
+    }
+
+    fn make_mock_svc_namespace(
+        presenter_actions: Option<Vec<MockPresenterAction>>,
+        display_registry_displays: Option<Vec<fui_comp_internal::DisplayDescriptor>>,
+    ) -> (
+        ContainerNamespace,
+        vfs::ExecutionScope,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<futures::lock::Mutex<Vec<RecordedPresentView>>>,
+    ) {
+        use fidl::endpoints::DiscoverableProtocolMarker;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(futures::lock::Mutex::new(Vec::new()));
+        let svc_dir = vfs::directory::immutable::simple();
+
+        if let Some(actions) = presenter_actions {
+            let actions =
+                Arc::new(futures::lock::Mutex::new(std::collections::VecDeque::from(actions)));
+            let call_count_for_svc = Arc::clone(&call_count);
+            let recorded_for_svc = Arc::clone(&recorded);
+            svc_dir
+                .add_entry(
+                    felement::GraphicalPresenterMarker::PROTOCOL_NAME,
+                    vfs::service::host(
+                        move |mut stream: felement::GraphicalPresenterRequestStream| {
+                            let actions = Arc::clone(&actions);
+                            let call_count = Arc::clone(&call_count_for_svc);
+                            let recorded = Arc::clone(&recorded_for_svc);
+                            async move {
+                                while let Ok(Some(req)) = stream.try_next().await {
+                                    let felement::GraphicalPresenterRequest::PresentView {
+                                        view_spec,
+                                        annotation_controller,
+                                        view_controller_request,
+                                        responder,
+                                    } = req;
+                                    call_count.fetch_add(1, Ordering::SeqCst);
+                                    let vc_koid = view_controller_request
+                                        .as_ref()
+                                        .and_then(|s| s.channel().koid().ok());
+                                    recorded.lock().await.push(RecordedPresentView {
+                                        viewport_token_koid: view_spec
+                                            .viewport_creation_token
+                                            .as_ref()
+                                            .and_then(|t| t.value.koid().ok()),
+                                        display_id: view_spec.display_id,
+                                        has_annotations: view_spec.annotations.is_some(),
+                                        has_view_holder_token: view_spec
+                                            .view_holder_token
+                                            .is_some(),
+                                        has_view_ref: view_spec.view_ref.is_some(),
+                                        has_annotation_controller: annotation_controller.is_some(),
+                                        view_controller_koid: vc_koid,
+                                    });
+                                    let action = actions
+                                        .lock()
+                                        .await
+                                        .pop_front()
+                                        .unwrap_or(MockPresenterAction::Respond(Ok(())));
+                                    match action {
+                                        MockPresenterAction::Respond(res) => {
+                                            if res.is_ok()
+                                                && let Some(vc_server) = view_controller_request
+                                            {
+                                                let vc_stream = vc_server.into_stream();
+                                                let _ =
+                                                    vc_stream.control_handle().send_on_presented();
+                                            }
+                                            let _ = responder.send(res);
+                                        }
+                                        MockPresenterAction::DropWithoutReplying => {
+                                            drop(responder);
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    ),
+                )
+                .expect("add GraphicalPresenter entry");
+        }
+
+        if let Some(displays) = display_registry_displays {
+            svc_dir
+                .add_entry(
+                    fui_comp_internal::DisplayRegistryMarker::PROTOCOL_NAME,
+                    vfs::service::host(
+                        move |mut stream: fui_comp_internal::DisplayRegistryRequestStream| {
+                            let displays = displays.clone();
+                            async move {
+                                while let Ok(Some(req)) = stream.try_next().await {
+                                    if let fui_comp_internal::DisplayRegistryRequest::WatchDisplays {
+                                        responder,
+                                    } = req
+                                    {
+                                        let _ = responder.send(
+                                            &fui_comp_internal::DisplayRegistryWatchDisplaysResponse {
+                                                displays: Some(displays.clone()),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                    ),
+                )
+                .expect("add DisplayRegistry entry");
+        }
+
+        let scope = vfs::ExecutionScope::new();
+        let svc_proxy = vfs::directory::serve_read_only(svc_dir, scope.clone());
+        let ns = ContainerNamespace::from(vec![frunner::ComponentNamespaceEntry {
+            path: Some("/svc".to_string()),
+            directory: Some(svc_proxy.into_client_end().expect("svc client_end")),
+            ..Default::default()
+        }]);
+        (ns, scope, call_count, recorded)
+    }
+
+    #[fuchsia::test]
+    async fn graphical_presenter_forwards_secondary_display_sanitized() {
+        use fidl_fuchsia_ui_views as fuiviews;
+        use std::sync::atomic::Ordering;
+
+        let (ns, scope, call_count, recorded) = make_mock_svc_namespace(
+            Some(vec![
+                MockPresenterAction::Respond(Ok(())),
+                MockPresenterAction::Respond(Err(felement::PresentViewError::InvalidArgs)),
+            ]),
+            None,
+        );
+
+        let recorded_clone = std::sync::Arc::clone(&recorded);
+        let call_count_clone = std::sync::Arc::clone(&call_count);
+        spawn_kernel_with_namespace_and_run(ns, async move |current_task| {
+            let (proxy, stream) =
+                fidl::endpoints::create_proxy_and_stream::<felement::GraphicalPresenterMarker>();
+            let server_fut = serve_graphical_presenter(stream, current_task.kernel());
+            let client_fut = async move {
+                // First request: explicit display_id=2 with caller-supplied annotations, legacy
+                // tokens, annotation_controller, and view_controller_request.
+                let (token_client, _token_peer) = zx::Channel::create();
+                let expected_token_koid = token_client.koid().unwrap();
+                let (vh_ep, _vh_peer) = zx::EventPair::create();
+                let (vr_ep, _vr_peer) = zx::EventPair::create();
+                let (ac_client, _ac_server) =
+                    fidl::endpoints::create_endpoints::<felement::AnnotationControllerMarker>();
+                let (vc_proxy, vc_server) =
+                    fidl::endpoints::create_proxy::<felement::ViewControllerMarker>();
+                let expected_vc_server_koid = vc_server.channel().koid().unwrap();
+
+                let spec1 = felement::ViewSpec {
+                    viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                        value: token_client,
+                    }),
+                    view_holder_token: Some(fuiviews::ViewHolderToken { value: vh_ep }),
+                    view_ref: Some(fuiviews::ViewRef { reference: vr_ep }),
+                    annotations: Some(vec![felement::Annotation {
+                        key: felement::AnnotationKey {
+                            namespace: "test".to_string(),
+                            value: "k".to_string(),
+                        },
+                        value: felement::AnnotationValue::Text("v".to_string()),
+                    }]),
+                    display_id: Some(2),
+                    ..Default::default()
+                };
+                let res1 = proxy
+                    .present_view(spec1, Some(ac_client), Some(vc_server))
+                    .await
+                    .expect("fidl call 1");
+                assert_eq!(res1, Ok(()));
+                let mut vc_events = vc_proxy.take_event_stream();
+                assert_matches!(
+                    vc_events.next().await,
+                    Some(Ok(felement::ViewControllerEvent::OnPresented {}))
+                );
+
+                // Second request: upstream returns InvalidArgs, view_controller_request is None,
+                // stream stays open.
+                let (token2_client, _token2_peer) = zx::Channel::create();
+                let expected_token2_koid = token2_client.koid().unwrap();
+                let spec2 = felement::ViewSpec {
+                    viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                        value: token2_client,
+                    }),
+                    display_id: Some(2),
+                    ..Default::default()
+                };
+                let res2 = proxy.present_view(spec2, None, None).await.expect("fidl call 2");
+                assert_eq!(res2, Err(felement::PresentViewError::InvalidArgs));
+
+                drop(proxy);
+                (expected_token_koid, expected_vc_server_koid, expected_token2_koid)
+            };
+
+            let (server_res, (koid1, vc_koid1, koid2)) = futures::join!(server_fut, client_fut);
+            server_res.expect("serve_graphical_presenter should return Ok(())");
+            assert_eq!(call_count_clone.load(Ordering::SeqCst), 2);
+
+            let recs = recorded_clone.lock().await;
+            assert_eq!(recs.len(), 2);
+            assert_eq!(recs[0].viewport_token_koid, Some(koid1));
+            assert_eq!(recs[0].display_id, Some(2));
+            assert!(!recs[0].has_annotations);
+            assert!(!recs[0].has_view_holder_token);
+            assert!(!recs[0].has_view_ref);
+            assert!(!recs[0].has_annotation_controller);
+            assert_eq!(recs[0].view_controller_koid, Some(vc_koid1));
+
+            assert_eq!(recs[1].viewport_token_koid, Some(koid2));
+            assert_eq!(recs[1].display_id, Some(2));
+            assert_eq!(recs[1].view_controller_koid, None);
+        })
+        .await;
+
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn graphical_presenter_rejects_missing_viewport_creation_token() {
+        use std::sync::atomic::Ordering;
+
+        let (ns, scope, call_count, _recorded) =
+            make_mock_svc_namespace(Some(vec![MockPresenterAction::Respond(Ok(()))]), None);
+        let call_count_clone = std::sync::Arc::clone(&call_count);
+
+        spawn_kernel_with_namespace_and_run(ns, async move |current_task| {
+            let (proxy, stream) =
+                fidl::endpoints::create_proxy_and_stream::<felement::GraphicalPresenterMarker>();
+            let server_fut = serve_graphical_presenter(stream, current_task.kernel());
+            let client_fut = async move {
+                let res_secondary = proxy
+                    .present_view(
+                        felement::ViewSpec { display_id: Some(2), ..Default::default() },
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("fidl call secondary");
+                assert_eq!(res_secondary, Err(felement::PresentViewError::InvalidArgs));
+
+                let res_none = proxy
+                    .present_view(felement::ViewSpec::default(), None, None)
+                    .await
+                    .expect("fidl call none");
+                assert_eq!(res_none, Err(felement::PresentViewError::InvalidArgs));
+
+                drop(proxy);
+            };
+            let (server_res, ()) = futures::join!(server_fut, client_fut);
+            server_res.expect("serve_graphical_presenter should stay open and return Ok(())");
+            assert_eq!(call_count_clone.load(Ordering::SeqCst), 0);
+        })
+        .await;
+
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn graphical_presenter_handles_connect_and_transport_errors() {
+        use fidl_fuchsia_ui_views as fuiviews;
+
+        // 1. No /svc namespace entry.
+        spawn_kernel_with_namespace_and_run(ContainerNamespace::new(), async move |current_task| {
+            let (proxy, stream) =
+                fidl::endpoints::create_proxy_and_stream::<felement::GraphicalPresenterMarker>();
+            let server_fut = serve_graphical_presenter(stream, current_task.kernel());
+            let client_fut = async move {
+                for _ in 0..2 {
+                    let (token, _peer) = zx::Channel::create();
+                    let res = proxy
+                        .present_view(
+                            felement::ViewSpec {
+                                viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                    value: token,
+                                }),
+                                display_id: Some(2),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("fidl reply");
+                    assert_eq!(res, Err(felement::PresentViewError::InvalidArgs));
+                }
+                drop(proxy);
+            };
+            let (server_res, ()) = futures::join!(server_fut, client_fut);
+            server_res.expect("no /svc should keep stream open and return Ok(())");
+        })
+        .await;
+
+        // 2. Empty /svc directory (no GraphicalPresenter protocol).
+        let (ns_empty, scope_empty, _, _) = make_mock_svc_namespace(None, None);
+        spawn_kernel_with_namespace_and_run(ns_empty, async move |current_task| {
+            let (proxy, stream) =
+                fidl::endpoints::create_proxy_and_stream::<felement::GraphicalPresenterMarker>();
+            let server_fut = serve_graphical_presenter(stream, current_task.kernel());
+            let client_fut = async move {
+                for _ in 0..2 {
+                    let (token, _peer) = zx::Channel::create();
+                    let res = proxy
+                        .present_view(
+                            felement::ViewSpec {
+                                viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                    value: token,
+                                }),
+                                display_id: Some(2),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("fidl reply");
+                    assert_eq!(res, Err(felement::PresentViewError::InvalidArgs));
+                }
+                drop(proxy);
+            };
+            let (server_res, ()) = futures::join!(server_fut, client_fut);
+            server_res.expect("empty /svc should keep stream open and return Ok(())");
+        })
+        .await;
+        scope_empty.shutdown();
+        scope_empty.wait().await;
+
+        // 3. Mock drops first request without replying, then replies Ok(()) on follow-up.
+        let (ns_drop, scope_drop, _, _) = make_mock_svc_namespace(
+            Some(vec![
+                MockPresenterAction::DropWithoutReplying,
+                MockPresenterAction::Respond(Ok(())),
+            ]),
+            None,
+        );
+        spawn_kernel_with_namespace_and_run(ns_drop, async move |current_task| {
+            let (proxy, stream) =
+                fidl::endpoints::create_proxy_and_stream::<felement::GraphicalPresenterMarker>();
+            let server_fut = serve_graphical_presenter(stream, current_task.kernel());
+            let client_fut = async move {
+                let (token1, _peer1) = zx::Channel::create();
+                let res1 = proxy
+                    .present_view(
+                        felement::ViewSpec {
+                            viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                value: token1,
+                            }),
+                            display_id: Some(2),
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("fidl reply 1");
+                assert_eq!(res1, Err(felement::PresentViewError::InvalidArgs));
+
+                let (token2, _peer2) = zx::Channel::create();
+                let res2 = proxy
+                    .present_view(
+                        felement::ViewSpec {
+                            viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                value: token2,
+                            }),
+                            display_id: Some(2),
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("fidl reply 2");
+                assert_eq!(res2, Ok(()));
+                drop(proxy);
+            };
+            let (server_res, ()) = futures::join!(server_fut, client_fut);
+            server_res.expect("transport error should keep stream open and return Ok(())");
+        })
+        .await;
+        scope_drop.shutdown();
+        scope_drop.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn graphical_presenter_routes_none_and_primary_display_id_to_framebuffer() {
+        use fidl_fuchsia_hardware_display_types::DisplayId;
+        use fidl_fuchsia_ui_views as fuiviews;
+        use std::sync::atomic::Ordering;
+
+        // Without Framebuffer::device_init(), display_id: None returns Err without calling mock.
+        let (ns_no_fb, scope_no_fb, call_count_no_fb, _) =
+            make_mock_svc_namespace(Some(vec![MockPresenterAction::Respond(Ok(()))]), None);
+        let call_count_no_fb_clone = std::sync::Arc::clone(&call_count_no_fb);
+        spawn_kernel_with_namespace_and_run(ns_no_fb, async move |current_task| {
+            let (proxy, stream) =
+                fidl::endpoints::create_proxy_and_stream::<felement::GraphicalPresenterMarker>();
+            let server_fut = serve_graphical_presenter(stream, current_task.kernel());
+            let client_fut = async move {
+                let (token, _peer) = zx::Channel::create();
+                let _ = proxy
+                    .present_view(
+                        felement::ViewSpec {
+                            viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                value: token,
+                            }),
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
+                drop(proxy);
+            };
+            let (server_res, ()) = futures::join!(server_fut, client_fut);
+            assert!(server_res.is_err(), "expected Err when Framebuffer is uninitialized");
+            assert_eq!(call_count_no_fb_clone.load(Ordering::SeqCst), 0);
+        })
+        .await;
+        scope_no_fb.shutdown();
+        scope_no_fb.wait().await;
+
+        // With Framebuffer::device_init() and DisplayRegistry reporting primary=1, secondary=2:
+        // - display_id: None routes to Framebuffer without calling mock upstream;
+        // - display_id: Some(1) (primary) routes to Framebuffer without calling mock upstream;
+        // - display_id: Some(2) (secondary) forwards to mock upstream.
+        let displays = vec![
+            fui_comp_internal::DisplayDescriptor {
+                display_id: Some(DisplayId { value: 1 }),
+                is_primary: Some(true),
+                ..Default::default()
+            },
+            fui_comp_internal::DisplayDescriptor {
+                display_id: Some(DisplayId { value: 2 }),
+                is_primary: Some(false),
+                ..Default::default()
+            },
+        ];
+        let (ns, scope, call_count, recorded) = make_mock_svc_namespace(
+            Some(vec![MockPresenterAction::Respond(Ok(()))]),
+            Some(displays),
+        );
+        let call_count_clone = std::sync::Arc::clone(&call_count);
+        let recorded_clone = std::sync::Arc::clone(&recorded);
+        spawn_kernel_with_namespace_and_run(ns, async move |current_task| {
+            Framebuffer::device_init(current_task.kernel(), &[], false, String::new())
+                .expect("Framebuffer::device_init");
+
+            let (proxy, stream) =
+                fidl::endpoints::create_proxy_and_stream::<felement::GraphicalPresenterMarker>();
+            let server_fut = serve_graphical_presenter(stream, current_task.kernel());
+            let client_fut = async move {
+                let (token_none, _p1) = zx::Channel::create();
+                assert_eq!(
+                    proxy
+                        .present_view(
+                            felement::ViewSpec {
+                                viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                    value: token_none,
+                                }),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("fidl none"),
+                    Ok(())
+                );
+
+                let (token_primary, _p2) = zx::Channel::create();
+                assert_eq!(
+                    proxy
+                        .present_view(
+                            felement::ViewSpec {
+                                viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                    value: token_primary,
+                                }),
+                                display_id: Some(1),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("fidl primary"),
+                    Ok(())
+                );
+
+                let (token_secondary, _p3) = zx::Channel::create();
+                let secondary_koid = token_secondary.koid().unwrap();
+                assert_eq!(
+                    proxy
+                        .present_view(
+                            felement::ViewSpec {
+                                viewport_creation_token: Some(fuiviews::ViewportCreationToken {
+                                    value: token_secondary,
+                                }),
+                                display_id: Some(2),
+                                ..Default::default()
+                            },
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("fidl secondary"),
+                    Ok(())
+                );
+
+                drop(proxy);
+                secondary_koid
+            };
+
+            let (server_res, secondary_koid) = futures::join!(server_fut, client_fut);
+            server_res.expect("serve_graphical_presenter should return Ok(())");
+            assert_eq!(call_count_clone.load(Ordering::SeqCst), 1);
+            let recs = recorded_clone.lock().await;
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].display_id, Some(2));
+            assert_eq!(recs[0].viewport_token_koid, Some(secondary_koid));
+        })
+        .await;
+        scope.shutdown();
+        scope.wait().await;
     }
 }

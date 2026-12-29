@@ -40,7 +40,7 @@ def generate_rs(
 ):
     divergences_content = '{"divergences": []}'
     if divergences_path and os.path.exists(divergences_path):
-        with open(divergences_path, "r", encoding="utf-8") as df:
+        with open(divergences_path, encoding="utf-8") as df:
             divergences_content = df.read().strip()
 
     sorted_names = sorted(names)
@@ -50,7 +50,7 @@ def generate_rs(
         if trace_dir:
             trace_path = os.path.join(trace_dir, f"{name}.json")
             if os.path.exists(trace_path):
-                with open(trace_path, "r", encoding="utf-8") as tf:
+                with open(trace_path, encoding="utf-8") as tf:
                     trace_content = tf.read().strip()
         if not trace_content:
             raise ValueError(
@@ -148,7 +148,7 @@ def generate_rs(
 def find_build_dir(fuchsia_dir: str) -> str:
     fx_build_dir_file = os.path.join(fuchsia_dir, ".fx-build-dir")
     if os.path.exists(fx_build_dir_file):
-        with open(fx_build_dir_file, "r") as f:
+        with open(fx_build_dir_file) as f:
             rel = f.read().strip()
             if rel:
                 return os.path.join(fuchsia_dir, rel)
@@ -202,7 +202,7 @@ def record_in_qemu(
     rootfs = os.path.join(debian_img_dir, "rootfs.qcow2")
 
     list_path = os.path.join(script_dir, "scenarios_list.json")
-    with open(list_path, "r") as f:
+    with open(list_path) as f:
         all_scenarios: list[str] = json.load(f)
 
     selected = scenarios_filter if scenarios_filter else all_scenarios

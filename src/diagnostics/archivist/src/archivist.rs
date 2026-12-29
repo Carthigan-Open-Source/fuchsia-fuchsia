@@ -11,6 +11,7 @@ use crate::events::types::*;
 use crate::inspect::repository::InspectRepository;
 use crate::inspect::servers::*;
 use crate::logs::debuglog::KernelDebugLog;
+use crate::logs::persist::{PersistInspect, launch_persist};
 use crate::logs::repository::{ComponentInitialInterest, LogsRepository};
 use crate::logs::serial::{SerialSink, launch_serial};
 use crate::logs::servers::*;
@@ -26,6 +27,7 @@ use fuchsia_component::server::{ServiceFs, ServiceObj};
 use fuchsia_inspect::component;
 use fuchsia_inspect::health::Reporter;
 use futures::channel::mpsc::unbounded;
+use futures::channel::oneshot;
 use futures::prelude::*;
 use log::{debug, error, info, warn};
 use std::path::PathBuf;
@@ -76,6 +78,14 @@ pub struct Archivist {
 
     /// Per-boot random salt served by `fuchsia.diagnostics.SaltProvider`.
     salt: [u8; fdiagnostics::SALT_SIZE as usize],
+
+    /// Inspect state for optional log persistence (`log_persistence`), published on system
+    /// Archivist instances (`enable_klog == true`).
+    _persist_inspect: Option<Arc<PersistInspect>>,
+
+    /// Notifies `logs::persist` when Archivist begins stopping so it cancels directory probing
+    /// and any initial timezone wait promptly instead of stalling shutdown.
+    persist_stop: Option<oneshot::Sender<()>>,
 }
 
 impl Archivist {
@@ -132,6 +142,26 @@ impl Archivist {
                 .await;
             });
         }
+        // Persistent log storage (`/logs`) is only declared on the system Archivist manifest
+        // (`archivist.cml`), not on embedded Archivist (`enable_klog == false`). Gating here also
+        // keeps embedded Archivist from emitting startup `INFO` logs that pollute integration
+        // tests asserting on exact log streams.
+        let (persist_inspect, persist_stop) = if config.enable_klog {
+            let persist_inspect = Arc::new(PersistInspect::new(
+                component::inspector().root().create_child("log_persistence"),
+            ));
+            let (persist_stop, persist_stop_rx) = oneshot::channel();
+            general_scope.spawn(launch_persist(
+                Arc::clone(&logs_repo),
+                Arc::clone(&persist_inspect),
+                async move {
+                    let _ = persist_stop_rx.await;
+                },
+            ));
+            (Some(persist_inspect), Some(persist_stop))
+        } else {
+            (None, None)
+        };
         let inspect_repo = Arc::new(InspectRepository::new(
             pipeline_manager.weak_pipelines(),
             general_scope.new_child_with_name("inspect_repository"),
@@ -218,6 +248,8 @@ impl Archivist {
             incoming_events_scope,
             sample_server,
             salt,
+            _persist_inspect: persist_inspect,
+            persist_stop,
         }
     }
 
@@ -291,6 +323,8 @@ impl Archivist {
             flush_server: _flush_server,
             sample_server: _sample_server,
             salt: _salt,
+            _persist_inspect,
+            persist_stop,
         } = self;
 
         // Start ingesting events.
@@ -308,6 +342,9 @@ impl Archivist {
             debug!("Cancel all tasks currently executing in our event router");
             servers_scope_handle.close();
             logs_repository.stop_accepting_new_log_sinks();
+            if let Some(persist_stop) = persist_stop {
+                let _ = persist_stop.send(());
+            }
             debug!("Close any new connections to FIDL servers");
             svc_task.abort().await;
             pipeline_manager.cancel().await;

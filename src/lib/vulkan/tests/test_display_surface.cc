@@ -42,7 +42,7 @@ TEST(DisplayCoordinatorListenerTest, OnVsync2AndOnConfigLatchedForwardArguments)
   std::optional<fuchsia_hardware_display::ConfigStamp> latch_stamp;
 
   DisplayCoordinatorListener listener(
-      std::move(listener_server), /*on_displays_changed=*/nullptr, /*on_vsync=*/nullptr,
+      std::move(listener_server), /*on_displays_changed=*/nullptr,
       /*on_vsync2=*/
       [&](fuchsia_hardware_display_types::DisplayId display_id, zx::time timestamp,
           fuchsia_hardware_display::VsyncAckCookie cookie) {
@@ -90,7 +90,6 @@ TEST(DisplayCoordinatorListenerTest, NullCallbacksDoNotCrash) {
 
   DisplayCoordinatorListener listener(std::move(listener_server),
                                       /*on_displays_changed=*/nullptr,
-                                      /*on_vsync=*/nullptr,
                                       /*on_vsync2=*/nullptr,
                                       /*on_config_latched=*/nullptr,
                                       /*on_client_ownership_change=*/nullptr, *loop.dispatcher());
@@ -98,11 +97,6 @@ TEST(DisplayCoordinatorListenerTest, NullCallbacksDoNotCrash) {
   fidl::SyncClient<fuchsia_hardware_display::CoordinatorListener> client(
       std::move(listener_client));
   ASSERT_TRUE(client->OnDisplaysChanged({{.added = {}, .removed = {}}}).is_ok());
-  ASSERT_TRUE(client
-                  ->OnVsync({kTestDisplayId, zx::time_monotonic(100),
-                             fuchsia_hardware_display::ConfigStamp(1),
-                             fuchsia_hardware_display::VsyncAckCookie(2)})
-                  .is_ok());
   ASSERT_TRUE(client
                   ->OnVsync2({kTestDisplayId, zx::time_monotonic(200),
                               fuchsia_hardware_display::VsyncAckCookie(3)})
@@ -143,7 +137,6 @@ class FakeCoordinator final
                        SetVsyncEnabledCompleter::Sync& completer) override {
     std::scoped_lock lock(mutex_);
     set_vsync_enabled_calls_.push_back({request.display_id(), request.enabled()});
-    set_vsync_enabled_called_.Signal();
   }
 
   void AcknowledgeVsync(AcknowledgeVsyncRequest& request,
@@ -158,8 +151,6 @@ class FakeCoordinator final
   void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
     ADD_FAILURE() << "Unexpected Coordinator call: " << name;
   }
-
-  void WaitForSetVsyncEnabled() { set_vsync_enabled_called_.Wait(); }
 
   void ExpectAckCookie(uint64_t cookie) {
     std::scoped_lock lock(mutex_);
@@ -184,7 +175,6 @@ class FakeCoordinator final
   std::vector<SetVsyncEnabledCall> set_vsync_enabled_calls_;
   std::vector<uint64_t> acked_cookies_;
   std::optional<uint64_t> expected_cookie_;
-  libsync::Completion set_vsync_enabled_called_;
   libsync::Completion expected_cookie_acked_;
 };
 
@@ -232,7 +222,7 @@ class FakeDisplayProvider final
   fidl::SyncClient<fuchsia_hardware_display::CoordinatorListener> listener_client_;
 };
 
-TEST(ImagePipeSurfaceDisplayTest, InitDisablesVsyncAndAcksNonZeroCookies) {
+TEST(ImagePipeSurfaceDisplayTest, InitAcksNonZeroVsync2CookiesWithoutEnablingVsync) {
   async::Loop server_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
   ASSERT_EQ(server_loop.StartThread("fake-display-server"), ZX_OK);
 
@@ -251,26 +241,9 @@ TEST(ImagePipeSurfaceDisplayTest, InitDisablesVsyncAndAcksNonZeroCookies) {
     ImagePipeSurfaceDisplay surface;
     ASSERT_TRUE(surface.InitWithProviders(std::move(sysmem_client), std::move(provider_client)));
 
-    // `InitWithProviders()` must opt into split events with VSync disabled.
-    fake_coordinator.WaitForSetVsyncEnabled();
-    const auto set_vsync_calls = fake_coordinator.TakeSetVsyncEnabledCalls();
-    ASSERT_EQ(set_vsync_calls.size(), 1u);
-    EXPECT_EQ(set_vsync_calls[0].display_id, kTestDisplayId);
-    EXPECT_FALSE(set_vsync_calls[0].enabled);
-
-    // Send zero and non-zero cookies on both legacy `OnVsync` and `OnVsync2`.
+    // Send zero and non-zero cookies on `OnVsync2`.
     // Wait on the last non-zero cookie so all preceding events are fenced in FIFO order.
     fake_coordinator.ExpectAckCookie(22);
-    ASSERT_TRUE(fake_provider.listener_client()
-                    ->OnVsync({kTestDisplayId, zx::time_monotonic(1000),
-                               fuchsia_hardware_display::ConfigStamp(1),
-                               fuchsia_hardware_display::VsyncAckCookie(0)})
-                    .is_ok());
-    ASSERT_TRUE(fake_provider.listener_client()
-                    ->OnVsync({kTestDisplayId, zx::time_monotonic(2000),
-                               fuchsia_hardware_display::ConfigStamp(1),
-                               fuchsia_hardware_display::VsyncAckCookie(11)})
-                    .is_ok());
     ASSERT_TRUE(fake_provider.listener_client()
                     ->OnVsync2({kTestDisplayId, zx::time_monotonic(3000),
                                 fuchsia_hardware_display::VsyncAckCookie(0)})
@@ -281,7 +254,8 @@ TEST(ImagePipeSurfaceDisplayTest, InitDisablesVsyncAndAcksNonZeroCookies) {
                     .is_ok());
 
     fake_coordinator.WaitForExpectedAckCookie();
-    EXPECT_EQ(fake_coordinator.TakeAckedCookies(), (std::vector<uint64_t>{11u, 22u}));
+    EXPECT_TRUE(fake_coordinator.TakeSetVsyncEnabledCalls().empty());
+    EXPECT_EQ(fake_coordinator.TakeAckedCookies(), (std::vector<uint64_t>{22u}));
   }
 
   server_loop.Shutdown();

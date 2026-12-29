@@ -66,4 +66,5 @@ fx_package(
     package_name = "utc-handle-vendor",
     testonly = True,
     components = [":default"],
+    visibility = ["//src/starnix/tests:starnix_test_subpackages_users"],
 )

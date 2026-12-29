@@ -96,6 +96,20 @@ _impl_wrapper = rule(
     },
 )
 
+def _find_fidl_lib_name(library):
+    """Attempts to find the FIDL library name for the given library target.
+
+    This function only works if the given library target is defined in the same package as the
+    user of this macro.
+    """
+    lib_label = native.package_relative_label(library)
+    if lib_label.repo_name != native.repo_name() or lib_label.package != native.package_name():
+        return None
+    rule = native.existing_rule(lib_label.name)
+    if not rule:
+        return None
+    return rule.get("library", None)
+
 def _fidl_cc_library(name, library, binding_level, deps = [], tags = [], **kwargs):
     """Generates cc_library() for the given fidl_library.
 
@@ -110,15 +124,35 @@ def _fidl_cc_library(name, library, binding_level, deps = [], tags = [], **kwarg
     gen_name = "%s_codegen" % name
     impl_name = "%s_impl" % name
 
+    # Make best-effort attempt to add codegen hint tags for "build_cleaner"
+    # (a Google-internal BUILD file linter). See https://fxbug.dev/600188970.
+    cc_tags = list(tags) if tags else []
+    codegen_tags = list(tags) if tags else []
+    fidl_lib_name = _find_fidl_lib_name(library)
+    if fidl_lib_name:
+        # Document the #include associated with this FIDL library.
+        # e.g. `#include <fuchsia/io/cpp/fidl.h>` for `fuchsia.io`
+        codegen_tags.append(
+            "generated_cc_hdr=%s/cpp/*" % fidl_lib_name.replace(".", "/"),
+        )
+    elif "keep_dep" not in cc_tags:
+        # If the FIDL library name cannot be determined in the loading phase
+        # by this macro (e.g. the FIDL library is defined in a different
+        # package), fall back to disabling build_cleaner from pruning the
+        # cc_library() target.
+        cc_tags.append("keep_dep")
+
     _codegen(
         name = gen_name,
         library = library,
         binding_level = binding_level,
+        tags = codegen_tags,
     )
 
     _impl_wrapper(
         name = impl_name,
         codegen = ":%s" % gen_name,
+        tags = tags,
     )
 
     cc_library(
@@ -132,7 +166,7 @@ def _fidl_cc_library(name, library, binding_level, deps = [], tags = [], **kwarg
         # This is necessary in order to locate generated headers.
         strip_include_prefix = gen_name + "." + binding_level,
         deps = deps,
-        tags = tags,
+        tags = cc_tags,
         **kwargs
     )
 

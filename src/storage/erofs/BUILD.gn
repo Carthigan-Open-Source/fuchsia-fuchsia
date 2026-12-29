@@ -54,9 +54,9 @@ rustc_library("erofs") {
   deps = [
     "//sdk/rust/zx",
     "//src/lib/fuchsia-sync",
+    "//src/starnix/lib/linux_uapi",
     "//src/storage/erofs/zmap",
     "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
-    "//third_party/lz4/rust:lz4",
     "//third_party/rust_crates:bitflags",
     "//third_party/rust_crates:crc",
     "//third_party/rust_crates:static_assertions",
@@ -76,9 +76,9 @@ rustc_test("erofs_test") {
   deps = [
            "//sdk/rust/zx",
            "//src/lib/fuchsia-sync",
+           "//src/starnix/lib/linux_uapi",
            "//src/storage/erofs/zmap",
            "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
-           "//third_party/lz4/rust:lz4",
            "//third_party/rust_crates:bitflags",
            "//third_party/rust_crates:crc",
            "//third_party/rust_crates:static_assertions",

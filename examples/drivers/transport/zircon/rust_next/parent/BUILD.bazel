@@ -56,9 +56,6 @@ driver_component(
 rustc_test(
     name = "driver_test",
     crate = ":driver_cdylib",
-    # Match the GN output_name (`zircon_transport_rust_next_parent_test`) so
-    # the generic `driver_test` target name does not collide in root_out_dir.
-    crate_name = "zircon_transport_rust_next_parent_test",
     link_deps = ["//src/devices/bin/driver_runtime"],
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],

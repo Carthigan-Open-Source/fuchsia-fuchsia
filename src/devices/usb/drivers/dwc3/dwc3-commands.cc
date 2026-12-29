@@ -285,9 +285,9 @@ bool Dwc3::CmdEpUpdateTransfer(const Endpoint& ep) {
                       "%s: ep%d has no valid transfer resource ID (rsrc_id=0x%08x)", __func__,
                       ep_num, ep.rsrc_id);
 
-  // The TRBs live in uncached (device) memory and the DEPCMD write is the doorbell that makes the
-  // controller fetch them, so the TRB writes (including HWO) must be complete before it. Update
-  // writes no DEPCMDPARn registers whose MMIO writes might otherwise sit in between.
+  // The TRBs live in uncached (device) or coherent memory and the DEPCMD write is the doorbell that
+  // makes the controller fetch them, so the TRB writes (including HWO) must be complete before it.
+  // Update writes no DEPCMDPARn registers whose MMIO writes might otherwise sit in between.
   const uint32_t cmd_val = DEPCMD::Get(ep_num)
                                .FromValue(0)
                                .set_CMDTYP(DEPCMD::DEPUPDXFER)
@@ -364,11 +364,12 @@ zx_status_t Dwc3::CmdEpClearStall(const Endpoint& ep) {
   TRACE_DURATION("dwc3", "Dwc3::CmdEpClearStall", "ep_num", ep.ep_num);
   const uint8_t ep_num = ep.ep_num;
 
-  // Per Synopsys STAR 9000614252, set ClearPendIN when clearing stall on SuperSpeed+ IN endpoints
-  // so any stale ERDY/pending IN state is cleared.
+  // Per Synopsys STAR 9000614252, set ClearPendIN on DWC_usb3 >= 2.60a and DWC_usb31 when clearing
+  // stall on SuperSpeed+ IN endpoints (including deferred DEPCSTALL latched before a bus reset or
+  // disconnect clears connection_speed_) so any stale ERDY/pending IN state is cleared. On
+  // DWC_usb3 < 2.60a, DEPCMD bit 11 is reserved and must remain 0.
   const bool clear_pend_in =
-      ep.IsInput() && (connection_speed_ == fdescriptor::UsbSpeed::kSuper ||
-                       connection_speed_ == fdescriptor::UsbSpeed::kEnhancedSuper);
+      supports_clear_pend_in_ && ep.IsInput() && (IsSuperSpeed() || ep.deferred_clear_pend_in);
 
   const uint32_t cmd_val = DEPCMD::Get(ep_num)
                                .FromValue(0)

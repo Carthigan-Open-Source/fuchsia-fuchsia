@@ -5,9 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::anonymous_page_request::AnonymousPageRequest;
-use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ArchVmICacheConsistencyManager,
-};
+use super::arch_vm_aspace::{ARCH_UNMAP_OPTION_NONE, ArchVmICacheConsistencyManager, CachePolicy};
 use super::attribution::AttributionCounts;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_source::{MultiPageRequest, PageSource};
@@ -24,10 +22,10 @@ use super::vm_cow_pages::{
     VmCowPagesOptions, VmCowRange,
 };
 use super::vm_object::{
-    CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, SupplyOptions,
-    UnmanagedVmoPtr, VmObject, VmObjectChildListLockClass, VmObjectInterface, VmObjectInterfaceExt,
-    VmObjectLockClass, VmObjectMutex, VmObjectReadWriteOptions, sealed, zx_pager_vmo_stats_t,
-    zx_vmo_lock_state_t,
+    CacheOpType, ChildType, EvictionHint, RangeChange, RangeChangeOp, Resizability, SnapshotType,
+    SupplyOptions, UnmanagedVmoPtr, VmObject, VmObjectChildListLockClass, VmObjectInterface,
+    VmObjectInterfaceExt, VmObjectLockClass, VmObjectMutex, VmObjectReadWriteOptions, sealed,
+    zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
 };
 use super::vm_page_list::{VmPageList, VmPageSpliceList};
 use super::{fault, pmm};
@@ -56,7 +54,7 @@ use pin_init::{
     PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init, stack_try_pin_init,
 };
 use zx_status::Status;
-use zx_types::{ZX_CACHE_POLICY_MASK, zx_koid_t};
+use zx_types::zx_koid_t;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -405,10 +403,6 @@ pub struct VmObjectPaged {
 }
 
 zr::static_assert!(VmObject::MAX_SIZE <= VmPageList::MAX_SIZE);
-zr::static_assert!(
-    (ARCH_MMU_FLAG_CACHED | ZX_CACHE_POLICY_MASK as ArchMmuFlags)
-        == ZX_CACHE_POLICY_MASK as ArchMmuFlags
-);
 zr::static_assert!(offset_of!(VmObjectPaged, vmo) == 0);
 // The option bits of `VmObjectPaged` do not overlap `VmObject::PAGED`, the one bit that `VmObject`
 // defines.
@@ -549,8 +543,8 @@ impl UninitVmObjectPaged {
     ///   - `options` has [`VmObjectPaged::REFERENCE`], and before the returned object is published
     ///     or dropped it is in the reference list of `cow_pages`'s paged backlink.
     /// - `cow_range` upholds [`VmObjectPaged::cow_range`]'s safety invariant.
-    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK` and upholds
-    ///   `VmObject::cache_policy`'s safety invariant for `cow_pages`'s backing memory.
+    /// - `cache_policy` upholds `VmObject::cache_policy`'s safety invariant for `cow_pages`'s
+    ///   backing memory.
     // Kept out of line so that the creation paths share one copy.
     #[inline(never)]
     unsafe fn init(
@@ -558,7 +552,7 @@ impl UninitVmObjectPaged {
         options: u32,
         cow_pages: RefPtr<VmCowPages>,
         cow_range: VmCowRange,
-        cache_policy: ArchMmuFlags,
+        cache_policy: CachePolicy,
     ) -> RefPtr<VmObjectPaged> {
         let slot = self.0.cast::<VmObjectPaged>();
         let init = pin_init!(VmObjectPaged {
@@ -566,12 +560,12 @@ impl UninitVmObjectPaged {
             // storage from `allocate_exposed` (exposing full allocation provenance) that
             // `VmObjectPaged::destroy_deferred` frees. `options | VmObject::PAGED` has `PAGED`
             // set, as the enclosing object is a `VmObjectPaged`. `RefPtr::adopt_raw` below adopts
-            // `ref_count` before any `RefPtr` exists. Per `# Safety`, `cache_policy` is within
-            // `ZX_CACHE_POLICY_MASK` and upholds `VmObject::cache_policy`'s safety invariant. The
-            // object is only dropped by `VmObjectPaged::destroy_deferred`, after its `delete_node`
-            // was unqueued and after it was removed from the global VMO list and from its parent's
-            // child list and its children were re-homed, and it has no mappings then, as each
-            // holds a reference to it.
+            // `ref_count` before any `RefPtr` exists. Per `# Safety`, `cache_policy` upholds
+            // `VmObject::cache_policy`'s safety invariant. The object is only dropped by
+            // `VmObjectPaged::destroy_deferred`, after its `delete_node` was unqueued and after it
+            // was removed from the global VMO list and from its parent's child list and its
+            // children were re-homed, and it has no mappings then, as each holds a reference to
+            // it.
             vmo <- unsafe { VmObject::init(options | VmObject::PAGED, cache_policy) },
             reference_list_node_state: DoublyLinkedListNode::new(),
             reference_list <- KCell::pin_init(DoublyLinkedList::new()),
@@ -630,41 +624,6 @@ impl VmObjectPaged {
     #[inline]
     pub(super) fn non_null_exposed(&self) -> NonNull<Self> {
         NonNull::with_exposed_provenance(NonNull::from(self).addr())
-    }
-
-    /// Domain-specific conversion: constructs a `RefPtr<VmObjectPaged>` from a raw FFI pointer.
-    ///
-    /// # Safety
-    ///
-    /// If `ptr` is non-null, the caller must ensure that:
-    ///
-    /// - `ptr` is properly aligned for `VmObjectPaged` and points to a live, fully initialized
-    ///   heap-allocated `VmObjectPaged` whose offset-0 allocation provenance was exposed at
-    ///   construction via `allocate_exposed` and that is recyclable via `VmObjectPaged::recycle`.
-    /// - Ownership of one already-adopted reference count is transferred to the returned `RefPtr`
-    ///   (the caller must not release or reuse that reference after calling `from_raw`).
-    pub unsafe fn from_raw(ptr: *mut Self) -> Option<RefPtr<Self>> {
-        if ptr.is_null() {
-            return None;
-        }
-        // Recover full allocation provenance exposed at `VmObjectPaged` construction.
-        let ptr = core::ptr::with_exposed_provenance_mut::<Self>(ptr.addr());
-        // SAFETY: Forwarded from caller: `ptr` is non-null, aligned for `VmObjectPaged`, and
-        // points to a live, fully initialized heap-allocated `VmObjectPaged` recyclable via
-        // `VmObjectPaged::recycle` with exposed allocation provenance and one transferred,
-        // already-adopted reference count.
-        Some(unsafe { RefPtr::from_raw(ptr) })
-    }
-
-    /// Consumes a `RefPtr<VmObjectPaged>` and returns a raw pointer carrying the full enclosing
-    /// allocation provenance exposed at construction, transferring ownership of one reference
-    /// count to the caller.
-    #[inline]
-    pub fn into_raw(this: RefPtr<Self>) -> *mut Self {
-        // Recover full allocation provenance exposed at `VmObjectPaged` construction in case
-        // `this` was created via `RefPtr::from_ref(&*paged)` with read-only provenance over
-        // immutable fields.
-        core::ptr::with_exposed_provenance_mut(RefPtr::into_raw(this).addr())
     }
 
     /// Domain-specific conversion: constructs a `&VmObjectPaged` from a raw pointer.
@@ -873,10 +832,9 @@ impl VmObjectPaged {
         // `VmObjectPaged` refers to it, and `(options & Self::REFERENCE) == 0`. Below, before
         // `vmo` is published or dropped, `vmo` is installed as `cow_pages`'s paged backlink and
         // `cow_pages` is transitioned to `Alive`. `VmCowRange::new(0, u64::MAX)` is the range of a
-        // non-slice VMO, and `ARCH_MMU_FLAG_CACHED` is statically asserted within
-        // `ZX_CACHE_POLICY_MASK` and is the default cache policy of a paged VMO.
+        // non-slice VMO, and `CachePolicy::Cached` is the default cache policy of a paged VMO.
         let vmo = unsafe {
-            vmo_mem.init(options, cow_pages, VmCowRange::new(0, u64::MAX), ARCH_MMU_FLAG_CACHED)
+            vmo_mem.init(options, cow_pages, VmCowRange::new(0, u64::MAX), CachePolicy::Cached)
         };
 
         // This creation has succeeded. Must wire up the cow pages and *then* place in the globals
@@ -1191,7 +1149,7 @@ impl VmObjectPaged {
             // If the setup of the kernel's address space changes so that the
             // pages are attached to a kernel VMO, this will need to change.
 
-            let start_paddr = vaddr_to_paddr(data.as_ptr().cast());
+            let start_paddr = vaddr_to_paddr(VAddr(data.addr().get()));
             assert!(start_paddr.0 != 0);
             let end_paddr = start_paddr.0.wrapping_add(size);
 
@@ -1279,7 +1237,11 @@ impl VmObjectPaged {
         Ok(vmo)
     }
 
-    /// Exposed for testing.
+    /// Returns a new reference to this VMO's `VmCowPages`, for tests and kernel console
+    /// diagnostics.
+    ///
+    /// Takes no locks and does not touch this VMO's refcount, so it may be called on a VMO yielded
+    /// by `VmObject::for_each`, even one whose refcount has already reached zero.
     pub fn debug_get_cow_pages(&self) -> Option<RefPtr<VmCowPages>> {
         Some(self.cow_pages.clone())
     }
@@ -1378,6 +1340,7 @@ impl VmObjectPaged {
     ///
     /// * The caller must ensure `token` is for the lock of this VMO.
     /// * The cow pages of this VMO must be `LifeCycle::Alive` and must not be a hidden node.
+    /// * `offset` and `max_len` must be page aligned.
     #[inline]
     pub unsafe fn get_lookup_cursor_locked<'a>(
         &'a self,
@@ -1391,7 +1354,8 @@ impl VmObjectPaged {
             let token = token;
             // SAFETY: Per the contract of `pin_init_from_closure`, `slot` is valid, pinned,
             // uninitialized storage for a `LookupCursor`. Per `# Safety` `token` is for the lock of
-            // this VMO, and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node.
+            // this VMO, `self.cow_pages` is `LifeCycle::Alive` and not a hidden node, and `offset`
+            // and `max_len` are page aligned.
             unsafe { self.init_lookup_cursor_locked(slot, token, offset, max_len) }
         };
         // SAFETY: `init` initializes `slot` when it returns `Ok`, and leaves it uninitialized when
@@ -1405,8 +1369,8 @@ impl VmObjectPaged {
     /// # Safety
     ///
     /// `slot` must be valid, pinned, uninitialized storage for a `LookupCursor`, `token` must be
-    /// for the lock of this VMO, and `self.cow_pages` must be `LifeCycle::Alive` and not a hidden
-    /// node.
+    /// for the lock of this VMO, `self.cow_pages` must be `LifeCycle::Alive` and not a hidden
+    /// node, and `offset` and `max_len` must be page aligned.
     // Out of line so that the initializer returned by `get_lookup_cursor_locked` is a single call
     // that takes its arguments in registers. Otherwise every caller keeps the captured arguments
     // on its stack for an out-of-line copy of the initializer.
@@ -1426,7 +1390,8 @@ impl VmObjectPaged {
         };
         // SAFETY: Per `# Safety`, `slot` is valid, pinned, uninitialized storage for a
         // `LookupCursor`, `token` is for the lock of this VMO (which is the lock of its cow
-        // pages), and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node.
+        // pages), and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node. Per
+        // `# Safety`, `offset` and `max_len` are page aligned, and so is `cow_range`.
         unsafe { self.cow_pages().get_lookup_cursor_locked(token, cow_range).__pinned_init(slot) }
     }
 
@@ -1480,10 +1445,6 @@ impl VmObjectPaged {
         size: u64,
         copy_name: bool,
     ) -> Result<(RefPtr<VmObject>, bool), Status> {
-        // If this VMO is contiguous then we allow creating an uncached slice. When zeroing pages
-        // that are reclaimed from having been loaned from a contiguous VMO, we will zero the pages
-        // and flush the zeroes to RAM.
-        let allow_uncached = (options & Self::CONTIGUOUS) != 0;
         options |= Self::REFERENCE;
 
         if self.can_block_on_page_requests() {
@@ -1518,8 +1479,16 @@ impl VmObjectPaged {
 
                 // SAFETY: `token` witnesses `self`'s own VMO lock.
                 let cache_policy = unsafe { self.vmo.get_mapping_cache_policy_locked(token) };
-                // We know that we are not contiguous so we should not be uncached either.
-                if cache_policy != ARCH_MMU_FLAG_CACHED && !allow_uncached {
+                // Allow creating slices of non-cached VMOs (both contiguous and non-contiguous).
+                // Every cache-sensitive `VmCowPages` path (e.g., zero-fill clean+invalidate,
+                // decompression, page replacement, data transfer, and reclaim/dedup skips) keys
+                // off the paged backlink's cache policy. A slice copies its parent's policy under
+                // the shared lock, the backlink re-homes to a surviving reference/slice with the
+                // same policy, and `set_mapping_cache_policy` rejects changes while any parent,
+                // child, or reference exists. Non-slice references stay restricted to cached VMOs
+                // to avoid unnecessarily widening the syscall contract until a use case requires
+                // it.
+                if cache_policy != CachePolicy::Cached && !is_slice {
                     break 'locked Err(Status::BAD_STATE);
                 }
 
@@ -1539,8 +1508,8 @@ impl VmObjectPaged {
                 // or dropped, its parent and child-list links are set and it is pushed onto the
                 // reference list of `self.cow_pages`'s paged backlink. `range` upholds
                 // `cow_range`'s safety invariant, as asserted above. `cache_policy` came from
-                // `get_mapping_cache_policy_locked`, so it is within `ZX_CACHE_POLICY_MASK` and is
-                // `self`'s policy, which the shared `VmCowPages` memory allows.
+                // `get_mapping_cache_policy_locked`, so it is `self`'s policy, which the shared
+                // `VmCowPages` memory allows.
                 let vmo =
                     unsafe { vmo_mem.init(options, self.cow_pages.clone(), range, cache_policy) };
 
@@ -1634,7 +1603,8 @@ impl VmObjectPaged {
     /// owner's (`VmCowPages`) offset space.
     ///
     /// `self` must be a reference (or slice, which is a reference internally). Unlike
-    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`], `offset` and `len` are not
+    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`] and
+    /// [`Self::get_attributed_memory_in_range_through_reference`], `offset` and `len` are not
     /// translated or clamped by a slice's window, nor are they trimmed to the owner's size. Both
     /// `offset` and `len` must be page-aligned (`page::SIZE`) without overflowing `u64`.
     ///
@@ -1651,6 +1621,67 @@ impl VmObjectPaged {
         ksync::lock!(let guard = self.lock_ordered());
         self.cow_pages
             .get_attributed_memory_in_range_locked(guard.token(), VmCowRange::new(offset, len))
+    }
+
+    /// Returns the memory attributed in the reference owner (`self.cow_pages`) to `self`'s
+    /// VMO-relative byte range `[offset_bytes, offset_bytes + len_bytes)`.
+    ///
+    /// `self` must be a reference (or slice, which is a reference internally). Unlike
+    /// [`Self::get_attributed_memory_range_in_reference_owner`], `offset_bytes` and `len_bytes`
+    /// are in `self`'s own offset space: they are trimmed to `self`'s current size under the VMO
+    /// lock and translated through `self.cow_range` (matching
+    /// [`VmObjectInterface::get_attributed_memory_in_reference_owner`], which is equivalent to
+    /// passing `(0, u64::MAX)`).
+    ///
+    /// Returns [`AttributionCounts::zero()`] if `offset_bytes` is past `self`'s size or if
+    /// `offset_bytes + len_bytes` overflows `u64`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `!self.is_reference()`, or if after trimming to `self`'s size
+    /// `offset_bytes` or the trimmed length is not page-aligned.
+    pub fn get_attributed_memory_in_range_through_reference(
+        &self,
+        offset_bytes: u64,
+        len_bytes: u64,
+    ) -> AttributionCounts {
+        debug_assert!(self.is_reference());
+        ksync::lock!(let guard = self.lock_ordered());
+        // SAFETY: `guard` holds `self`'s own VMO lock.
+        unsafe {
+            self.get_attributed_memory_in_vmo_range_locked(guard.token(), offset_bytes, len_bytes)
+        }
+    }
+
+    /// Returns the memory attributed in `self.cow_pages` to `self`'s VMO-relative range
+    /// `[offset_bytes, offset_bytes + len_bytes)`, trimmed to `self.size_locked(token)` and
+    /// translated through `self.cow_range`.
+    ///
+    /// Unlike [`Self::get_attributed_memory_in_range_locked`], this does not return zero for
+    /// references and does not increment `VMO_ATTRIBUTION_QUERIES`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `token` witnesses ownership of `self`'s own VMO lock (not another
+    /// VMO's).
+    unsafe fn get_attributed_memory_in_vmo_range_locked(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+        offset_bytes: u64,
+        len_bytes: u64,
+    ) -> AttributionCounts {
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
+        let size = unsafe { self.size_locked(token) };
+        let Some(new_len_bytes) =
+            ::range_check::trim_range_offset_len(offset_bytes, len_bytes, size)
+        else {
+            return AttributionCounts::zero();
+        };
+
+        let cow_range = self
+            .get_cow_range(offset_bytes, new_len_bytes)
+            .expect("trimmed range must fit in cow_range");
+        self.cow_pages.get_attributed_memory_in_range_locked(token, cow_range)
     }
 
     /// See `VmObjectInterface::get_attributed_memory_in_range`.
@@ -1677,17 +1708,7 @@ impl VmObjectPaged {
         }
         assert!(self.cow_range.offset == 0);
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
-        let size = unsafe { self.size_locked(token) };
-        let Some(new_len_bytes) =
-            ::range_check::trim_range_offset_len(offset_bytes, len_bytes, size)
-        else {
-            return AttributionCounts::zero();
-        };
-
-        let cow_range = self
-            .get_cow_range(offset_bytes, new_len_bytes)
-            .expect("trimmed range must fit in cow_range");
-        self.cow_pages.get_attributed_memory_in_range_locked(token, cow_range)
+        unsafe { self.get_attributed_memory_in_vmo_range_locked(token, offset_bytes, len_bytes) }
     }
 
     /// Tears down `self` after its last reference was released and before its fields are
@@ -1976,7 +1997,7 @@ impl VmObjectPaged {
         token: &LockToken<'_, VmObjectLockClass>,
     ) -> Result<(), Status> {
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
-        if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED {
+        if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != CachePolicy::Cached {
             core::hint::cold_path();
             return Err(Status::BAD_STATE);
         }
@@ -2839,6 +2860,7 @@ impl VmObjectPaged {
                                 max_waitable_pages,
                                 deferred.as_mut(),
                                 page_request.as_ref(),
+                                None,
                             )
                         };
 
@@ -3187,17 +3209,18 @@ impl VmObjectPaged {
     /// - `range` must be page-aligned and satisfy `VmObject::range_change_update_mappings_locked`'s
     ///   safety preconditions for `self` and for every reference child in `self.reference_list`
     ///   (applied recursively with the same `range`; in particular, it may not include pages
-    ///   mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   mapped in the kernel address space without
+    ///   `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
     /// Does not call `RefPtr::from_ref` or `RefPtr::add_ref` on `self` (or any reference child),
     /// and does not modify `VmCowPages` page lists, remove pages from `pmm_page_queues()`, or
     /// release `self`'s lock.
-    pub unsafe fn range_change_update_locked(
+    pub(super) unsafe fn range_change_update_locked(
         &self,
         range: VmCowRange,
-        op: RangeChangeOp,
+        change: RangeChange<'_>,
         token: &LockToken<'_, VmCowPagesLockClass>,
     ) {
         self.vmo.assert_canary();
@@ -3222,7 +3245,7 @@ impl VmObjectPaged {
                     token,
                     aligned_offset,
                     aligned_len,
-                    op,
+                    change,
                 );
             }
         }
@@ -3241,7 +3264,7 @@ impl VmObjectPaged {
             // lock is held; we never call `RefPtr::from_ref` or `RefPtr::add_ref` on `ref_vmo`,
             // and `range` satisfies `range_change_update_locked`'s preconditions per `# Safety`.
             unsafe {
-                ref_vmo.range_change_update_locked(range, op, token);
+                ref_vmo.range_change_update_locked(range, change, token);
             }
         }
     }
@@ -3303,9 +3326,9 @@ impl VmObjectPaged {
         // SAFETY: `guard` holds the singleton `VmObject::ChildListLock`, which guards
         // `self.parent`.
         if unsafe { self.parent.get(guard.token()) }.is_some() {
-            ChildType::kCowClone
+            ChildType::CowClone
         } else {
-            ChildType::kNotChild
+            ChildType::NotChild
         }
     }
 
@@ -3316,9 +3339,9 @@ impl VmObjectPaged {
     ///
     /// # Safety
     ///
-    /// `page_request` must be `Some` and satisfy `VmObjectInterface::get_page`'s `# Safety`
-    /// contract (either holding no active request or holding a request being batched by successive
-    /// `get_page` calls).
+    /// `offset` must be page aligned. `page_request` must be `Some` and satisfy
+    /// `VmObjectInterface::get_page`'s `# Safety` contract (either holding no active request or
+    /// holding a request being batched by successive `get_page` calls).
     #[inline(never)]
     unsafe fn get_page_fault(
         &self,
@@ -3333,7 +3356,8 @@ impl VmObjectPaged {
             ksync::lock!(let mut guard = self.lock_ordered());
             // SAFETY: `guard` holds `self`'s own VMO lock via `lock_ordered()`, `self.cow_pages`
             // is `LifeCycle::Alive` and not a hidden node by `self.cow_pages`'s safety invariant,
-            // and `page::SIZE` is page-aligned and non-zero.
+            // and `page::SIZE` is page-aligned and non-zero. Per `# Safety`, `offset` is page
+            // aligned.
             stack_try_pin_init!(let cursor = unsafe {
                 self.get_lookup_cursor_locked(
                     guard.as_mut().token_mut(),
@@ -3364,6 +3388,7 @@ impl VmObjectPaged {
                     /*max_request_pages=*/ 1,
                     deferred.as_mut(),
                     page_request,
+                    None,
                 )
             } {
                 Ok(result) => {
@@ -3376,6 +3401,59 @@ impl VmObjectPaged {
                     Err(err)
                 }
             }
+        }
+    }
+
+    /// Prints the header and name lines of `VmObjectInterface::dump`.
+    ///
+    /// This does not assert the canary of `self.vmo`: the caller is expected to have asserted it.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own VMO lock (not another VMO's).
+    // Kept out of line so that the printers and format arguments of the two lines do not grow the
+    // stack frame of `dump`, which stays live across `VmCowPages::dump_locked`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn dump_header_locked(&self, token: &LockToken<'_, VmObjectLockClass>, depth: u32) {
+        let mut parent_id = 0;
+        // Cache the parent value as a raw pointer as it's not safe to dereference once the
+        // ChildListLock is dropped, but we can still print out its value.
+        let parent_ptr: *const VmObjectPaged = {
+            ksync::lock!(let child_guard = self.vmo.child_list_lock().lock());
+            let child_token = child_guard.token();
+            // SAFETY: `child_token` witnesses `VmObject::ChildListLock` guarding `self.parent`.
+            if let Some(parent) = *unsafe { self.parent.get(child_token) } {
+                // SAFETY: By `VmObjectPaged::parent`'s safety invariant, while
+                // `VmObject::ChildListLock` is held, `parent` points to a live, pinned, fully
+                // initialized `VmObjectPaged` whose `vmo` base subobject and `user_id` atomic
+                // remain valid, with no conflicting mutable borrows.
+                parent_id = unsafe { parent.as_ref() }.vmo.user_id();
+                parent.as_ptr().cast_const()
+            } else {
+                core::ptr::null()
+            }
+        };
+
+        {
+            let mut printer = dump::DepthPrinter::console(depth as usize);
+            dump::emit!(
+                printer,
+                "vmo {:p}/k{} ref {} parent {:p}/k{}",
+                self,
+                self.vmo.user_id_unchecked(),
+                self.ref_count().ref_count_debug(),
+                parent_ptr,
+                parent_id,
+            );
+        }
+
+        // SAFETY: Per `# Safety`, `token` witnesses `self`'s own VMO lock, which is `self.vmo`'s
+        // object lock.
+        let name = unsafe { self.vmo.get_name_locked_unchecked(token) };
+        if !name.as_bytes().is_empty() {
+            let mut printer = dump::DepthPrinter::console(depth as usize + 1);
+            dump::emit!(printer, "name {}", name);
         }
     }
 }
@@ -4172,44 +4250,8 @@ impl VmObjectInterface for VmObjectPaged {
         ksync::lock!(let guard = self.lock());
         let token = guard.token();
 
-        let mut parent_id = 0;
-        // Cache the parent value as a raw pointer as it's not safe to dereference once the
-        // ChildListLock is dropped, but we can still print out its value.
-        let parent_ptr: *const VmObjectPaged = {
-            ksync::lock!(let child_guard = self.vmo.child_list_lock().lock());
-            let child_token = child_guard.token();
-            // SAFETY: `child_token` witnesses `VmObject::ChildListLock` guarding `self.parent`.
-            if let Some(parent) = *unsafe { self.parent.get(child_token) } {
-                // SAFETY: By `VmObjectPaged::parent`'s safety invariant, while
-                // `VmObject::ChildListLock` is held, `parent` points to a live, pinned, fully
-                // initialized `VmObjectPaged` whose `vmo` base subobject and `user_id` atomic
-                // remain valid, with no conflicting mutable borrows.
-                parent_id = unsafe { parent.as_ref() }.vmo.user_id();
-                parent.as_ptr().cast_const()
-            } else {
-                core::ptr::null()
-            }
-        };
-
-        {
-            let mut printer = dump::DepthPrinter::console(depth as usize);
-            dump::emit!(
-                printer,
-                "vmo {:p}/k{} ref {} parent {:p}/k{}",
-                self,
-                self.vmo.user_id(),
-                self.ref_count().ref_count_debug(),
-                parent_ptr,
-                parent_id,
-            );
-        }
-
         // SAFETY: `token` witnesses `self`'s own VMO lock.
-        let name = unsafe { self.vmo.get_name_locked(token) };
-        if !name.as_bytes().is_empty() {
-            let mut printer = dump::DepthPrinter::console(depth as usize + 1);
-            dump::emit!(printer, "name {}", name);
-        }
+        unsafe { self.dump_header_locked(token, depth) };
 
         // SAFETY: `token` witnesses `self`'s own VMO lock, which is `self.cow_pages`'s lock.
         unsafe { self.cow_pages().dump_locked(token, depth, verbose) };
@@ -4283,13 +4325,7 @@ impl VmObjectInterface for VmObjectPaged {
         self.cow_pages.lookup_readable_locked(guard.token(), cow_range, lookup_fn)
     }
 
-    unsafe fn set_mapping_cache_policy(&self, cache_policy: ArchMmuFlags) -> Result<(), Status> {
-        // Is it a valid cache flag?
-        if (cache_policy as u32) & !ZX_CACHE_POLICY_MASK != 0 {
-            core::hint::cold_path();
-            return Err(Status::INVALID_ARGS);
-        }
-
+    unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status> {
         'locked: {
             ksync::lock!(let mut guard = self.lock());
             let token = guard.as_mut().token_mut();
@@ -4364,9 +4400,9 @@ impl VmObjectInterface for VmObjectPaged {
                 // SAFETY: `token` witnesses `self`'s own VMO lock.
                 debug_assert!(
                     unsafe { self.vmo.get_mapping_cache_policy_locked(token) }
-                        == ARCH_MMU_FLAG_CACHED
+                        == CachePolicy::Cached
                 );
-                if cache_policy == ARCH_MMU_FLAG_CACHED {
+                if cache_policy == CachePolicy::Cached {
                     break 'locked Ok(());
                 }
                 core::hint::cold_path();
@@ -4376,7 +4412,6 @@ impl VmObjectInterface for VmObjectPaged {
             // Set the cache policy before informing the `VmCowPages`, as it may make decisions
             // based on the final cache policy.
             // SAFETY: `token` witnesses exclusive ownership of `self`'s own VMO lock,
-            // `cache_policy` was verified above to contain only bits within `ZX_CACHE_POLICY_MASK`,
             // `self` was verified above to have no active mappings, children, or parent, and
             // cache-policy soundness for future mappings is forwarded from
             // `VmObjectInterface::set_mapping_cache_policy`'s `# Safety` contract.
@@ -4459,7 +4494,7 @@ impl VmObjectInterface for VmObjectPaged {
             let token = guard.as_mut().token_mut();
             // check that we're not uncached in some way
             // SAFETY: `token` witnesses `self`'s own VMO lock.
-            if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED {
+            if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != CachePolicy::Cached {
                 core::hint::cold_path();
                 Err(Status::BAD_STATE)
             } else {
@@ -4485,14 +4520,13 @@ impl VmObjectInterface for VmObjectPaged {
                         // `REFERENCE`. Below, before `vmo` is published or dropped, `vmo` is
                         // installed as `child`'s backlink and `child` is transitioned to `Alive`.
                         // `VmCowRange::new(0, u64::MAX)` is the range of a non-slice VMO, and
-                        // `ARCH_MMU_FLAG_CACHED` is statically asserted within
-                        // `ZX_CACHE_POLICY_MASK` and is the default cache policy of a paged VMO.
+                        // `CachePolicy::Cached` is the default cache policy of a paged VMO.
                         let vmo = unsafe {
                             vmo_mem.init(
                                 options,
                                 child,
                                 VmCowRange::new(0, u64::MAX),
-                                ARCH_MMU_FLAG_CACHED,
+                                CachePolicy::Cached,
                             )
                         };
 
@@ -4657,10 +4691,10 @@ impl VmObjectInterface for VmObjectPaged {
         // expected type back to the user the slice check must be done before the plain reference
         // check.
         if self.is_slice() {
-            return ChildType::kSlice;
+            return ChildType::Slice;
         }
         if self.is_reference() {
-            return ChildType::kReference;
+            return ChildType::Reference;
         }
         self.cow_clone_or_not_child()
     }
@@ -4682,8 +4716,9 @@ impl VmObjectInterface for VmObjectPaged {
         page_request: Option<Pin<&MultiPageRequest>>,
     ) -> Result<(VmPagePtr, PAddr), Status> {
         if (pf_flags & fault::flag::FAULT_MASK) != 0 {
-            // SAFETY: `pf_flags` has `FAULT_MASK` set, so the caller guarantees `page_request`
-            // satisfies `VmObjectInterface::get_page`'s `# Safety` contract.
+            // SAFETY: Per `# Safety`, `offset` is page aligned. `pf_flags` has `FAULT_MASK` set, so
+            // the caller guarantees `page_request` satisfies `VmObjectInterface::get_page`'s
+            // `# Safety` contract.
             return unsafe { self.get_page_fault(offset, pf_flags, page_request) };
         }
 
@@ -4694,7 +4729,8 @@ impl VmObjectInterface for VmObjectPaged {
             ksync::lock!(let mut guard = self.lock_ordered());
             // SAFETY: `guard` holds `self`'s own VMO lock via `lock_ordered()`, `self.cow_pages`
             // is `LifeCycle::Alive` and not a hidden node by `self.cow_pages`'s safety invariant,
-            // and `page::SIZE` is page-aligned and non-zero.
+            // and `page::SIZE` is page-aligned and non-zero. Per `# Safety`, `offset` is page
+            // aligned.
             stack_try_pin_init!(let cursor = unsafe {
                 self.get_lookup_cursor_locked(
                     guard.as_mut().token_mut(),
@@ -4729,9 +4765,11 @@ impl VmObjectInterface for VmObjectPaged {
     fn get_page_blocking(&self, offset: u64, pf_flags: u32) -> Result<(VmPagePtr, PAddr), Status> {
         // TODO(https://fxbug.dev/42175933): Enforce no locks held as this might wait whilst
         // holding a lock.
+        assert!(::page::is_aligned(offset as usize));
         stack_pin_init!(let page_request = MultiPageRequest::new());
         loop {
-            // SAFETY: `page_request` is unconditionally `Some` and points to a stack-pinned
+            // SAFETY: `offset` is page aligned, as asserted above.
+            // `page_request` is unconditionally `Some` and points to a stack-pinned
             // `MultiPageRequest` constructed with `early_wake = false` and no active request. The
             // loop only repeats after `Err(Status::SHOULD_WAIT)` and a successful `wait(true)`,
             // which completes and clears the active request when `early_wake` is false. Any other
@@ -4769,15 +4807,7 @@ impl VmObjectInterface for VmObjectPaged {
     }
 
     fn get_attributed_memory_in_reference_owner(&self) -> AttributionCounts {
-        debug_assert!(self.is_reference());
-        ksync::lock!(let guard = self.lock_ordered());
-        // SAFETY: `guard` holds `self`'s own VMO lock.
-        let size = unsafe { self.size_locked(guard.token()) };
-        let cow_range = self.get_cow_range(0, size);
-        self.cow_pages.get_attributed_memory_in_range_locked(
-            guard.token(),
-            cow_range.expect("0..size_locked must fit in cow_range"),
-        )
+        self.get_attributed_memory_in_range_through_reference(0, u64::MAX)
     }
 
     fn get_attributed_memory(&self) -> AttributionCounts {
@@ -4882,196 +4912,15 @@ unsafe impl Recyclable for VmObjectPaged {
     }
 }
 
-/// Writes `vmo`'s attributed memory counts for `[offset_bytes, offset_bytes + len_bytes)` into
-/// `*out` (`VmObjectPaged::get_attributed_memory_in_range`).
-///
-/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
-/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_get_attributed_memory_in_range(
-    vmo: &VmObjectPaged,
-    offset_bytes: u64,
-    len_bytes: u64,
-    out: &mut MaybeUninit<AttributionCounts>,
-) {
-    out.write(vmo.get_attributed_memory_in_range(offset_bytes, len_bytes));
-}
-
-/// Writes the attributed memory counts in `vmo`'s reference owner for `[offset, offset + len)` into
-/// `*out` (`VmObjectPaged::get_attributed_memory_range_in_reference_owner`).
-///
-/// `vmo` may have a zero refcount (C++ callers iterate the global VMO list under its lock), so this
-/// never calls `RefPtr::from_ref` or `RefPtr::add_ref`. `*out` is only written, never read.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
-    vmo: &VmObjectPaged,
-    offset: u64,
-    len: u64,
-    out: &mut MaybeUninit<AttributionCounts>,
-) {
-    out.write(vmo.get_attributed_memory_range_in_reference_owner(offset, len));
-}
-
-// `rust_vm_object_paged_child_type` returns `ChildType` (bindgen `VmObject_ChildType`, backed by
-// C++ `enum ChildType : uint8_t`) directly across FFI.
-zr::static_assert!(core::mem::size_of::<ChildType>() == core::mem::size_of::<u8>());
-
-// TODO(https://github.com/rust-lang/rust/issues/163911): The three predicate exports below return
-// `u8` rather than `bool`: rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64,
-// so a bit-0 flag test can reach C++ with bits 1..7 of %al set and read as true. Return `bool` once
-// that is fixed.
-
-/// Returns `1` if `vmo` is a reference child, `0` otherwise (`VmObjectPaged::is_reference`).
-///
-/// Returns `u8` rather than `bool`; see the TODO above.
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_is_reference(vmo: &VmObjectPaged) -> u8 {
-    u8::from(vmo.is_reference())
-}
-
-/// Returns `vmo`'s parent user ID, or `0` if it has no parent (`VmObjectPaged::parent_user_id`).
-/// Takes `VmObject::ChildListLock`.
-///
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_parent_user_id(vmo: &VmObjectPaged) -> u64 {
-    vmo.parent_user_id()
-}
-
-/// Returns `1` if no children can access `vmo`'s pages, `0` otherwise
-/// (`VmObjectPaged::children_cannot_access_pages`). Takes `vmo`'s lock.
-///
-/// Returns `u8` rather than `bool`; see the TODO above `rust_vm_object_paged_is_reference`.
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_children_cannot_access_pages(vmo: &VmObjectPaged) -> u8 {
-    u8::from(vmo.children_cannot_access_pages())
-}
-
-/// Returns `vmo`'s `ChildType` (`VmObjectPaged::child_type`). Takes `VmObject::ChildListLock`
-/// unless `vmo` is a slice or a reference.
-///
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_child_type(vmo: &VmObjectPaged) -> ChildType {
-    vmo.child_type()
-}
-
-/// Returns `1` if `vmo` is backed by a user pager, `0` otherwise
-/// (`VmObjectPaged::is_user_pager_backed`).
-///
-/// Returns `u8` rather than `bool`; see the TODO above `rust_vm_object_paged_is_reference`.
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_is_user_pager_backed(vmo: &VmObjectPaged) -> u8 {
-    u8::from(vmo.is_user_pager_backed())
-}
-
-/// Returns `vmo`'s size in bytes (`VmObjectPaged::size`). Takes `vmo`'s lock.
-///
-/// `vmo` may have a zero refcount, so this never calls `RefPtr::from_ref` or `RefPtr::add_ref`.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_size(vmo: &VmObjectPaged) -> u64 {
-    vmo.size()
-}
-
-/// Returns an owned raw pointer to `vmo`'s backing `VmCowPages`, transferring one `RefPtr`
-/// reference to the caller. The pointer is never null today: `debug_get_cow_pages` always returns
-/// `Some`, and null stands for `None`.
-///
-/// Ownership contract: the caller must eventually pass a non-null returned pointer to
-/// `rust_vm_cow_pages_debug_dump_tree_from` (which consumes and releases the reference). Does not
-/// acquire `vmo`'s lock or `cow_pages`'s lock, and does not touch `vmo`'s refcount, so it may be
-/// called while iterating the global VMO list under its lock: `VmObjectPaged::destroy` removes
-/// the VMO from that list before its fields are dropped, so a VMO found in the list still owns
-/// its `cow_pages`, even with a zero refcount.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_vm_object_paged_debug_get_cow_pages(vmo: &VmObjectPaged) -> *const VmCowPages {
-    vmo.debug_get_cow_pages().map_or(core::ptr::null(), RefPtr::into_raw)
-}
-
-/// Creates an anonymous VMO of `size` bytes for `vm_object_deferred_delete_tests.cc`.
-///
-/// Returns a pointer that owns one reference, for the caller to adopt with
-/// `fbl::ImportFromRawPtr`, or null on failure.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object_deferred_delete_tests.cc`.
-#[cfg(ktest)]
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_paged_test_create(size: u64) -> *mut vm_object_bindings::VmObject {
-    VmObjectPaged::create(0, 0, size)
-        .map_or(core::ptr::null_mut(), |vmo| VmObject::into_raw(VmObjectPaged::into_vm_object(vmo)))
-}
-
-/// Creates a full snapshot clone of the first `size` bytes of `parent` for
-/// `vm_object_deferred_delete_tests.cc`.
-///
-/// Returns a pointer that owns one reference, for the caller to adopt with
-/// `fbl::ImportFromRawPtr`, or null on failure (including if `parent` is not paged).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/vm/vm_object_deferred_delete_tests.cc`.
-#[cfg(ktest)]
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_object_paged_test_create_clone(
-    parent: &VmObject,
-    size: u64,
-) -> *mut vm_object_bindings::VmObject {
-    parent
-        .as_paged()
-        .and_then(|paged| {
-            paged.create_clone(Resizability::NonResizable, SnapshotType::Full, 0, size, false).ok()
-        })
-        .map_or(core::ptr::null_mut(), VmObject::into_raw)
-}
-
 /// Kernel unit tests for native `VmObjectPaged` fields and accessors.
 #[cfg(ktest)]
 #[unittest::suite(name = "vm_object_paged_tests")]
 mod tests {
     use super::{
-        AttributionCounts, ChildType, PageSource, Resizability, SnapshotType, StreamSizeManager,
-        VmCowRange, VmObject, VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
-        rust_vm_object_paged_get_attributed_memory_in_range,
-        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner,
+        ChildType, PageSource, Resizability, SnapshotType, StreamSizeManager, VmCowRange, VmObject,
+        VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
     };
-    use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_UNCACHED_DEVICE;
+    use crate::vm::arch_vm_aspace::CachePolicy;
     use crate::vm::pmm::ALLOC_FLAG_ANY;
     use crate::vm::scanner::AutoVmScannerDisable;
     use core::mem::{DropGuard, MaybeUninit};
@@ -5094,7 +4943,7 @@ mod tests {
         parent.vmo().set_user_id(0x1111_2222);
         expect_false!(parent.is_slice());
         expect_false!(parent.is_reference());
-        expect_eq!(parent.child_type(), ChildType::kNotChild);
+        expect_eq!(parent.child_type(), ChildType::NotChild);
         expect_eq!(parent.parent_user_id(), 0);
         expect_true!(parent.children_cannot_access_pages());
         expect_true!(parent.cow_range == VmCowRange::new(0, u64::MAX));
@@ -5134,7 +4983,7 @@ mod tests {
         clone.vmo().set_user_id(0x3333_4444);
         expect_false!(clone.is_slice());
         expect_false!(clone.is_reference());
-        expect_eq!(clone.child_type(), ChildType::kCowClone);
+        expect_eq!(clone.child_type(), ChildType::CowClone);
         expect_eq!(clone.parent_user_id(), 0x1111_2222);
         // `SnapshotType::Full` inserts a hidden parent above `parent` and `clone`, so `parent`
         // remains a leaf in the `VmCowPages` tree and `clone` cannot access `parent`'s own pages.
@@ -5154,7 +5003,7 @@ mod tests {
         slice.vmo().set_user_id(0x5555_6666);
         expect_true!(slice.is_slice());
         expect_true!(slice.is_reference());
-        expect_eq!(slice.child_type(), ChildType::kSlice);
+        expect_eq!(slice.child_type(), ChildType::Slice);
         expect_eq!(slice.parent_user_id(), 0x1111_2222);
         expect_false!(parent.children_cannot_access_pages());
         expect_true!(slice.cow_range == VmCowRange::new(PAGE_SIZE, 2 * PAGE_SIZE));
@@ -5182,7 +5031,7 @@ mod tests {
             expect_eq!(count, 1);
         }
 
-        // Plain reference child: verify `child_type` reports `kReference` (not `kSlice`) and that
+        // Plain reference child: verify `child_type` reports `Reference` (not `Slice`) and that
         // both slice and reference appear in `parent.reference_list`.
         let (ref_base, first_child) =
             unwrap_ok!(parent.create_child_reference(Resizability::NonResizable, 0, 0, false));
@@ -5191,7 +5040,7 @@ mod tests {
         reference.vmo().set_user_id(0x7777_8888);
         expect_false!(reference.is_slice());
         expect_true!(reference.is_reference());
-        expect_eq!(reference.child_type(), ChildType::kReference);
+        expect_eq!(reference.child_type(), ChildType::Reference);
         expect_eq!(reference.parent_user_id(), 0x1111_2222);
         {
             ksync::lock!(let guard = parent.lock());
@@ -5236,7 +5085,7 @@ mod tests {
             expect_true!(pager_vmo.children_cannot_access_pages());
         }
 
-        // Verify parent teardown updates `clone.parent` to `None` (`kNotChild`, `parent_user_id ==
+        // Verify parent teardown updates `clone.parent` to `None` (`NotChild`, `parent_user_id ==
         // 0`), and verify `StreamSizeManager` refcount round-trip across `set_user_stream_size` and
         // the drop of the `VmObjectPaged`.
         expect_true!(parent.user_stream_size().is_none());
@@ -5293,7 +5142,7 @@ mod tests {
 
         // Dropping `parent` released `ssm` and cleared `clone.parent`.
         expect_eq!(ssm.ref_count().ref_count_debug(), 1);
-        expect_eq!(clone.child_type(), ChildType::kNotChild);
+        expect_eq!(clone.child_type(), ChildType::NotChild);
         expect_eq!(clone.parent_user_id(), 0);
         expect_true!(clone.children_cannot_access_pages());
         drop(clone);
@@ -5301,7 +5150,7 @@ mod tests {
         drop(parent_cow);
     }
 
-    /// Tests ported `VmObjectPaged` helpers and FFI trampolines.
+    /// Tests ported `VmObjectPaged` helpers.
     #[test]
     fn vm_object_paged_ported_methods_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -5317,49 +5166,38 @@ mod tests {
         let mut out_buf = [MaybeUninit::<u8>::uninit(); 16];
         expect_true!(unwrap_ok!(rw_vmo.read(PAGE_SIZE + 8, &mut out_buf)) == payload.as_slice());
 
-        // Verify attribution queries and their FFI trampolines on owner vs reference child.
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_in_range(&rw_vmo, 0, 3 * PAGE_SIZE, &mut counts);
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
+        // Verify attribution queries on owner vs reference child.
+        expect_eq!(
+            rw_vmo.get_attributed_memory_in_range(0, 3 * PAGE_SIZE).uncompressed_bytes,
+            PAGE_SIZE as usize
+        );
         expect_eq!(rw_vmo.get_attributed_memory_in_range(u64::MAX, 1).uncompressed_bytes, 0);
 
         let (ref_base, _) =
             unwrap_ok!(rw_vmo.create_child_reference(Resizability::NonResizable, 0, 0, false));
         let reference = unwrap_some!(VmObject::downcast_paged(ref_base));
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_in_range(
-            &reference,
-            0,
-            3 * PAGE_SIZE,
-            &mut counts,
+        expect_eq!(
+            reference.get_attributed_memory_in_range(0, 3 * PAGE_SIZE).uncompressed_bytes,
+            0
         );
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, 0);
 
         expect_eq!(
             reference.get_attributed_memory_in_reference_owner().uncompressed_bytes,
             PAGE_SIZE as usize
         );
 
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
-            &reference,
-            PAGE_SIZE,
-            PAGE_SIZE,
-            &mut counts,
+        expect_eq!(
+            reference
+                .get_attributed_memory_range_in_reference_owner(PAGE_SIZE, PAGE_SIZE)
+                .uncompressed_bytes,
+            PAGE_SIZE as usize
         );
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, PAGE_SIZE as usize);
-        let mut counts = MaybeUninit::<AttributionCounts>::uninit();
-        rust_vm_object_paged_get_attributed_memory_range_in_reference_owner(
-            &reference,
-            0,
-            PAGE_SIZE,
-            &mut counts,
+        expect_eq!(
+            reference
+                .get_attributed_memory_range_in_reference_owner(0, PAGE_SIZE)
+                .uncompressed_bytes,
+            0
         );
-        // SAFETY: The trampoline unconditionally initializes `counts`.
-        expect_eq!(unsafe { counts.assume_init() }.uncompressed_bytes, 0);
 
         // Verify sub-page `zero_range` zeroes the previously written bytes.
         expect_ok!(rw_vmo.zero_range(PAGE_SIZE + 8, 16));
@@ -5630,7 +5468,7 @@ mod tests {
         let uncached = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         expect_ok!({
             // SAFETY: `uncached` has no mappings, pins, or children (and drops before mapping).
-            unsafe { uncached.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE) }
+            unsafe { uncached.set_mapping_cache_policy(CachePolicy::UncachedDevice) }
         });
         expect_err!(
             uncached.create_clone(

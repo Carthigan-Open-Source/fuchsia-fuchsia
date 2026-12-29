@@ -7,18 +7,18 @@
 load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 
-package(default_visibility = ["//visibility:public"])
-
 py_binary(
     name = "unbuffer",
     srcs = ["unbuffer.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "publish_packages",
     srcs = ["publish_packages.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -26,12 +26,14 @@ py_binary(
     name = "create_package_manifest_list",
     srcs = ["create_package_manifest_list.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "create_platform_aibs_file",
     srcs = ["create_platform_aibs_file.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_library(
@@ -44,6 +46,7 @@ py_binary(
     name = "run_workflow",
     srcs = ["run_workflow.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -51,6 +54,7 @@ py_binary(
     name = "fuchsia_shell_task",
     srcs = ["fuchsia_shell_task.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -58,6 +62,7 @@ py_binary(
     name = "run_ffx",
     srcs = ["run_ffx.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -65,6 +70,7 @@ py_binary(
     name = "register_debug_symbols",
     srcs = ["register_debug_symbols.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -72,6 +78,7 @@ py_binary(
     name = "register_driver",
     srcs = ["register_driver.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -79,6 +86,7 @@ py_binary(
     name = "run_test_component",
     srcs = ["run_test_component.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -86,18 +94,21 @@ py_binary(
     name = "run_component",
     srcs = ["run_component.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "run_lacewing_test",
     srcs = ["run_lacewing_test.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "test_enumerated_components",
     srcs = ["test_enumerated_components.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [":fuchsia_task_lib"],
 )
 
@@ -105,6 +116,7 @@ py_binary(
     name = "development_status",
     srcs = ["development_status.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
     deps = [
         ":fuchsia_task_lib",
     ],
@@ -114,40 +126,47 @@ py_binary(
     name = "json_comparator",
     srcs = ["json_comparator.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "size_report_merger",
     srcs = ["size_report_merger.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "convert_size_limits",
     srcs = ["convert_size_limits.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "construct_budgets_file",
     srcs = ["construct_budgets_file.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "elf_sizes",
     srcs = ["elf_sizes.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "ensure_build_config",
     srcs = ["ensure_build_config.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )
 
 py_binary(
     name = "check_restricted_symbols",
     srcs = ["check_restricted_symbols.py"],
     target_compatible_with = HOST_CONSTRAINTS,
+    visibility = ["//visibility:public"],
 )

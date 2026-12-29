@@ -16,13 +16,31 @@
 namespace minfs {
 namespace {
 
-constexpr uint64_t kBlockCount = (1u << 17);
+// 16 MiB (2048 * 8 KiB) provides ample free blocks for up to kMaxOpenFiles concurrent 64 KiB
+// operations while keeping the fake VMO and per-iteration Fsck bitmap scans small.
+constexpr uint64_t kBlockCount = 2048;
 constexpr size_t kMaxOpenFiles = 10u;
 constexpr size_t kMaxReadWriteBytes = (1u << 16);
 constexpr uint32_t kExpectedAllocBlockCount = 2u;
 constexpr uint32_t kExpectedAllocInodeCount = 2u;
 
 using ::block_client::FakeBlockDevice;
+
+const FakeBlockDevice& GetBaseFormattedDevice() {
+  static const FakeBlockDevice* const kBaseDevice = [] {
+    auto device = std::make_unique<FakeBlockDevice>(kBlockCount, kMinfsBlockSize);
+    FakeBlockDevice* raw = device.get();
+    zx::result bcache_or = Bcache::Create(std::move(device), kBlockCount);
+    ZX_ASSERT_MSG(bcache_or.is_ok(), "Failed to create Bcache: %s", bcache_or.status_string());
+    zx::result mkfs_result = Mkfs(bcache_or.value().get());
+    ZX_ASSERT_MSG(mkfs_result.is_ok(), "Mkfs failure: %s", mkfs_result.status_string());
+    // Intentionally leaked for the lifetime of the fuzzer process.
+    block_client::BlockDevice* owned = Bcache::Destroy(std::move(bcache_or.value())).release();
+    ZX_ASSERT(owned == raw);
+    return raw;
+  }();
+  return *kBaseDevice;
+}
 
 enum class Operation {
   kFinished,  // Must be first to ensure each case finishes.
@@ -34,16 +52,21 @@ enum class Operation {
 
 }  // namespace
 
+extern "C" __attribute__((visibility("default"))) int LLVMFuzzerInitialize(int* argc,
+                                                                           char*** argv) {
+  GetBaseFormattedDevice();
+  return 0;
+}
+
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
 
   std::unique_ptr<Runner> runner;
   {
-    std::unique_ptr device = std::make_unique<FakeBlockDevice>(kBlockCount, kMinfsBlockSize);
-    zx::result bcache_or = Bcache::Create(std::move(device), kBlockCount);
+    zx::result device = GetBaseFormattedDevice().Snapshot();
+    ZX_ASSERT_MSG(device.is_ok(), "Failed to clone base device: %s", device.status_string());
+    zx::result bcache_or = Bcache::Create(std::move(*device), kBlockCount);
     ZX_ASSERT_MSG(bcache_or.is_ok(), "Failed to create Bcache: %s", bcache_or.status_string());
-    zx::result mkfs_result = Mkfs(bcache_or.value().get());
-    ZX_ASSERT_MSG(mkfs_result.is_ok(), "Mkfs failure: %s", mkfs_result.status_string());
     MountOptions options = {};
     zx::result fs_or = Runner::Create(loop.dispatcher(), std::move(bcache_or.value()), options);
     ZX_ASSERT_MSG(fs_or.is_ok(), "Failed to create Runner: %s", fs_or.status_string());
@@ -62,7 +85,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   std::vector<fbl::RefPtr<fs::Vnode>> open_files;
   open_files.reserve(kMaxOpenFiles);
   std::vector<std::string> created_files;
-  std::vector<uint8_t> buffer(kMaxReadWriteBytes);
+  static constexpr uint8_t kWriteBuffer[kMaxReadWriteBytes] = {};
+  thread_local uint8_t read_buffer[kMaxReadWriteBytes];
 
   FuzzedDataProvider fuzzed_data(data, size);
   for (;;) {
@@ -124,18 +148,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (open_files.empty())
           break;
         size_t file_index = fuzzed_data.ConsumeIntegralInRange<size_t>(0, open_files.size() - 1);
-        size_t read_len = fuzzed_data.ConsumeIntegralInRange<size_t>(0, buffer.size());
+        size_t read_len = fuzzed_data.ConsumeIntegralInRange<size_t>(0, sizeof(read_buffer));
         size_t offset = fuzzed_data.ConsumeIntegral<size_t>();
-        open_files[file_index]->Read(buffer.data(), read_len, offset, &read_len);
+        open_files[file_index]->Read(read_buffer, read_len, offset, &read_len);
         break;
       }
       case Operation::kWrite: {
         if (open_files.empty())
           break;
         size_t file_index = fuzzed_data.ConsumeIntegralInRange<size_t>(0, open_files.size() - 1);
-        size_t write_len = fuzzed_data.ConsumeIntegralInRange<size_t>(0, buffer.size());
+        size_t write_len = fuzzed_data.ConsumeIntegralInRange<size_t>(0, sizeof(kWriteBuffer));
         size_t offset = fuzzed_data.ConsumeIntegral<size_t>();
-        open_files[file_index]->Write(buffer.data(), write_len, offset, &write_len);
+        open_files[file_index]->Write(kWriteBuffer, write_len, offset, &write_len);
         break;
       }
     }

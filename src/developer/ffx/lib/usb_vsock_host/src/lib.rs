@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use thiserror::Error;
 use usb_vsock::{
-    Address, CID_ANY, CID_HOST, CID_LOOPBACK, Header, Packet, PacketType, ProtocolVersion,
-    SyncMagic, UsbPacketBuilder, VsockPacketIterator,
+    Address, CID_ANY, CID_HOST, CID_LOOPBACK, DEFAULT_MTU, Header, MAX_MTU, Packet, PacketType,
+    ProtocolVersion, SyncMagic, UsbPacketBuilder, VsockPacketIterator,
 };
 
 /// How long to wait for the USB protocol to synchronize.
@@ -37,8 +37,8 @@ const SCAN_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_se
 /// Factor by which scan retry backoff grows after each transient failure.
 const SCAN_RETRY_BACKOFF_MULTIPLIER: u32 = 2;
 
-/// How much data to send in a single USB bulk transfer frame.
-const MTU: usize = 1024;
+/// Maximum USB transfer MTU proposed by the host during protocol V3 handshake.
+const HOST_MAX_MTU: usize = MAX_MTU;
 
 /// Range from which we allocate random ports when making a connection.
 /// Deliberately non-inclusive as (u32)-1 is a reserved value in the VSOCK spec.
@@ -315,6 +315,7 @@ struct ConnectionInfo {
     protocol_version: ProtocolVersion,
     sync_magic: SyncMagic,
     requested_cid: u32,
+    mtu: usize,
 }
 
 trait SyncTransport {
@@ -347,7 +348,7 @@ async fn wait_for_magic(
     out_ep: &usb_rs::BulkOutEndpoint,
     in_ep: &usb_rs::BulkInEndpoint,
 ) -> Result<ConnectionInfo, SyncError> {
-    let sent_magic = SyncMagic::latest(random_nonce());
+    let sent_magic = SyncMagic::latest(random_nonce(), HOST_MAX_MTU as u32);
     wait_for_magic_inner(debug_name, &(out_ep, in_ep), &sync_packet(sent_magic), sent_magic).await
 }
 
@@ -358,7 +359,7 @@ async fn wait_for_magic_inner(
     mut sent_magic: SyncMagic,
 ) -> Result<ConnectionInfo, SyncError> {
     let mut magic_timer = fasync::Timer::new(MAGIC_TIMEOUT);
-    let mut buf = [0u8; MTU];
+    let mut buf = vec![0u8; sent_magic.mtu()];
     let mut current_version = sent_magic.version();
     transport.write_sync(initial_packet).await.map_err(SyncError::Send)?;
     loop {
@@ -390,15 +391,19 @@ async fn wait_for_magic_inner(
                     if let Some(reply_magic) = SyncMagic::from_magic(packet.payload) {
                         if reply_magic.is_reset() {
                             let target_version = reply_magic.version();
-                            // Guard against a target requesting a higher version than we offered
-                            // (relevant once versions > V2 exist).
+                            // Guard against a target requesting a higher version than we offered.
                             if target_version <= current_version {
                                 log::info!(
                                     device:? = debug_name;
                                     "Target requested sync reset to protocol version {target_version}"
                                 );
                                 current_version = target_version;
-                                sent_magic = SyncMagic::v2(random_nonce());
+                                sent_magic = match current_version {
+                                    ProtocolVersion::V3 => {
+                                        SyncMagic::v3(random_nonce(), HOST_MAX_MTU as u32)
+                                    }
+                                    _ => SyncMagic::v2(random_nonce()),
+                                };
                                 transport
                                     .write_sync(&sync_packet(sent_magic))
                                     .await
@@ -411,17 +416,42 @@ async fn wait_for_magic_inner(
                             }
                             continue;
                         }
+                        if reply_magic.version() == ProtocolVersion::V3
+                            && sent_magic.version() == ProtocolVersion::V3
+                            && reply_magic.nonce() == sent_magic.nonce()
+                        {
+                            if reply_magic.mtu() <= sent_magic.mtu() {
+                                return Ok(ConnectionInfo {
+                                    protocol_version: ProtocolVersion::V3,
+                                    sync_magic: reply_magic,
+                                    requested_cid: packet.header.device_cid.get(),
+                                    mtu: reply_magic.mtu(),
+                                });
+                            }
+                            log::warn!(
+                                device:? = debug_name;
+                                "Target replied with MTU {} exceeding host limit {}, ignoring.",
+                                reply_magic.mtu(),
+                                sent_magic.mtu()
+                            );
+                            continue;
+                        }
                         if reply_magic == sent_magic {
                             return Ok(ConnectionInfo {
                                 protocol_version: current_version,
                                 sync_magic: reply_magic,
                                 requested_cid: packet.header.device_cid.get(),
+                                mtu: reply_magic.mtu(),
                             });
                         }
                         let protocol_version = reply_magic.version();
-                        if matches!(protocol_version, ProtocolVersion::V0 | ProtocolVersion::V1)
-                            && protocol_version < current_version
-                        {
+                        let valid_downgrade = protocol_version < current_version
+                            && (matches!(
+                                protocol_version,
+                                ProtocolVersion::V0 | ProtocolVersion::V1
+                            ) || (protocol_version == ProtocolVersion::V2
+                                && reply_magic.nonce() == sent_magic.nonce()));
+                        if valid_downgrade {
                             log::info!(
                                 device:? = debug_name;
                                 "Target requested downgrade to protocol version {protocol_version}"
@@ -430,6 +460,7 @@ async fn wait_for_magic_inner(
                                 protocol_version,
                                 sync_magic: reply_magic,
                                 requested_cid: packet.header.device_cid.get(),
+                                mtu: DEFAULT_MTU,
                             });
                         }
                         log::warn!(
@@ -465,6 +496,23 @@ async fn wait_for_magic_inner(
                 }
             }
         }
+    }
+}
+
+/// Chooses whether to request a trailing zero-length packet for an outbound USB bulk transfer.
+///
+/// When protocol V3 negotiated an MTU strictly below [`HOST_MAX_MTU`], the negotiated MTU equals
+/// the target endpoint's bulk OUT request size, so a full-MTU transfer completes the target
+/// transfer without a trailing zero-length packet.
+fn tx_zero_packet(
+    protocol_version: ProtocolVersion,
+    mtu: usize,
+    packet_len: usize,
+) -> usb_rs::ZeroPacket {
+    if protocol_version >= ProtocolVersion::V3 && mtu < HOST_MAX_MTU && packet_len == mtu {
+        usb_rs::ZeroPacket::DoNotSend
+    } else {
+        usb_rs::ZeroPacket::Send
     }
 }
 
@@ -525,10 +573,11 @@ async fn run_usb_link<S: AsyncRead + AsyncWrite + Send + 'static>(
     let in_ep = in_ep.ok_or(LinkError::InMissing)?;
     let out_ep = out_ep.ok_or(LinkError::OutMissing)?;
 
-    let ConnectionInfo { protocol_version, sync_magic, requested_cid } =
+    let ConnectionInfo { protocol_version, sync_magic, requested_cid, mtu } =
         wait_for_magic(debug_name, &out_ep, &in_ep).await?;
 
-    let (conn_state, incoming_requests) = ConnectionState::new(protocol_version, serial.clone());
+    let (conn_state, incoming_requests) =
+        ConnectionState::new(protocol_version, mtu, serial.clone());
     let connection = Arc::clone(&conn_state.connection);
     let cid = if let Some(host) = host.upgrade() {
         let cid = {
@@ -554,7 +603,9 @@ async fn run_usb_link<S: AsyncRead + AsyncWrite + Send + 'static>(
             let _ = sender.send(UsbVsockHostEvent::AddedCid { cid, serial: serial.clone() }).await;
         });
 
-        log::info!("USB link established for {debug_name} now usb:cid:{cid}");
+        log::info!(
+            "USB link established for {debug_name} now usb:cid:{cid} (protocol v{protocol_version}, mtu={mtu})"
+        );
         cid
     } else {
         log::warn!(device:? = debug_name; "Host object disappeared before connection established");
@@ -573,13 +624,13 @@ async fn run_usb_link<S: AsyncRead + AsyncWrite + Send + 'static>(
         let (tx_err_sender, tx_errs) = mpsc::unbounded();
 
         let tx_main = pin!(async {
-            let mut builder = UsbPacketBuilder::new(vec![0u8; MTU]);
+            let mut builder = UsbPacketBuilder::new(vec![0u8; mtu]);
             while let Ok(got) = tx_conn.fill_usb_packet(builder).await {
                 builder = got;
-                let err_fut = out_ep
-                    .write_defer_wait(builder.take_usb_packet().unwrap(), usb_rs::ZeroPacket::Send)
-                    .await
-                    .map_err(LinkError::Send)?;
+                let packet = builder.take_usb_packet().unwrap();
+                let zero_packet = tx_zero_packet(protocol_version, mtu, packet.len());
+                let err_fut =
+                    out_ep.write_defer_wait(packet, zero_packet).await.map_err(LinkError::Send)?;
                 if tx_err_sender.unbounded_send(err_fut).is_err() {
                     break;
                 }
@@ -598,7 +649,7 @@ async fn run_usb_link<S: AsyncRead + AsyncWrite + Send + 'static>(
     };
     let rx_conn = connection.clone();
     let rx = async move {
-        let mut stream = in_ep.to_stream(MTU, URB_POOL_SIZE / 2);
+        let mut stream = in_ep.to_stream(mtu, URB_POOL_SIZE / 2);
         while let Some(res) = stream.next().await {
             let data = res.map_err(LinkError::Recv)?;
 
@@ -686,11 +737,16 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> ConnectionState<S> {
     /// Create a new connection state.
     fn new(
         protocol_version: ProtocolVersion,
+        mtu: usize,
         serial: Option<String>,
     ) -> (Self, mpsc::Receiver<usb_vsock::ConnectionRequest>) {
         let (incoming_requests_tx, incoming_requests) = mpsc::channel(1);
-        let connection =
-            Arc::new(usb_vsock::Connection::new(protocol_version, None, incoming_requests_tx));
+        let connection = Arc::new(usb_vsock::Connection::new_with_mtu(
+            protocol_version,
+            mtu,
+            None,
+            incoming_requests_tx,
+        ));
 
         (ConnectionState { connection: Arc::clone(&connection), serial }, incoming_requests)
     }
@@ -1363,7 +1419,7 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> TestConnection<S> {
             scope.spawn(
                 Abortable::new(
                     async move {
-                        let mut builder = UsbPacketBuilder::new(vec![0u8; MTU]);
+                        let mut builder = UsbPacketBuilder::new(vec![0u8; DEFAULT_MTU]);
                         while let Ok(got) = from.fill_usb_packet(builder).await {
                             builder = got;
                             let packets =
@@ -2061,7 +2117,7 @@ mod test {
             magic2
         });
 
-        let initial_magic = SyncMagic::latest(random_nonce());
+        let initial_magic = SyncMagic::v2(random_nonce());
         let info =
             wait_for_magic_inner("test", &transport, &sync_packet(initial_magic), initial_magic)
                 .await
@@ -2070,6 +2126,276 @@ mod test {
         assert_eq!(info.protocol_version, ProtocolVersion::V2);
         assert_eq!(info.sync_magic, expected_magic);
         assert_eq!(info.requested_cid, 3);
+        assert_eq!(info.mtu, DEFAULT_MTU);
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_magic_v3_mtu_negotiation() {
+        let (host_to_target_tx, mut host_to_target_rx) = mpsc::unbounded();
+        let (target_to_host_tx, target_to_host_rx) = mpsc::unbounded();
+        let transport = MockSyncTransport {
+            tx: host_to_target_tx,
+            rx: futures::lock::Mutex::new(target_to_host_rx),
+        };
+
+        let target_task = fasync::Task::spawn(async move {
+            let first = host_to_target_rx.next().await.unwrap();
+            let pkt = VsockPacketIterator::new(&first).next().unwrap().unwrap();
+            let host_magic = SyncMagic::from_magic(pkt.payload).unwrap();
+            assert_eq!(host_magic.version(), ProtocolVersion::V3);
+            assert_eq!(host_magic.mtu(), HOST_MAX_MTU);
+
+            // Target caps MTU to 32768 and preserves the host's nonce.
+            let (_, reply_magic) = host_magic.negotiate(ProtocolVersion::V3, 32768).unwrap();
+            target_to_host_tx.unbounded_send(target_sync_reply(7, &reply_magic.magic())).unwrap();
+            reply_magic
+        });
+
+        let initial_magic = SyncMagic::latest(random_nonce(), HOST_MAX_MTU as u32);
+        let info =
+            wait_for_magic_inner("test", &transport, &sync_packet(initial_magic), initial_magic)
+                .await
+                .unwrap();
+        let expected_magic = target_task.await;
+        assert_eq!(info.protocol_version, ProtocolVersion::V3);
+        assert_eq!(info.sync_magic, expected_magic);
+        assert_eq!(info.requested_cid, 7);
+        assert_eq!(info.mtu, 32768);
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_magic_v3_downgrade_to_v2_via_reset() {
+        let (host_to_target_tx, mut host_to_target_rx) = mpsc::unbounded();
+        let (target_to_host_tx, target_to_host_rx) = mpsc::unbounded();
+        let transport = MockSyncTransport {
+            tx: host_to_target_tx,
+            rx: futures::lock::Mutex::new(target_to_host_rx),
+        };
+
+        let target_task = fasync::Task::spawn(async move {
+            // 1. Legacy V2 target receives V3 magic and does not recognize it.
+            let first = host_to_target_rx.next().await.unwrap();
+            let pkt1 = VsockPacketIterator::new(&first).next().unwrap().unwrap();
+            let magic1 = SyncMagic::from_magic(pkt1.payload).unwrap();
+            assert_eq!(magic1.version(), ProtocolVersion::V3);
+
+            // 2. Legacy V2 target replies with V2 reset (`vsock:2:0`).
+            target_to_host_tx
+                .unbounded_send(target_sync_reply(3, &SyncMagic::v2_reset().magic()))
+                .unwrap();
+
+            // 3. Host downgrades to V2 with a fresh non-zero nonce.
+            let second = host_to_target_rx.next().await.unwrap();
+            let pkt2 = VsockPacketIterator::new(&second).next().unwrap().unwrap();
+            let magic2 = SyncMagic::from_magic(pkt2.payload).unwrap();
+            assert_eq!(magic2.version(), ProtocolVersion::V2);
+            assert!(magic2.nonce().is_some());
+            assert!(!magic2.is_reset());
+
+            // A stale pre-reset V3 reply carrying the original nonce must be ignored.
+            let stale_v3_reply = SyncMagic::v3(magic1.nonce().unwrap(), 32768);
+            target_to_host_tx
+                .unbounded_send(target_sync_reply(3, &stale_v3_reply.magic()))
+                .unwrap();
+
+            target_to_host_tx.unbounded_send(target_sync_reply(3, pkt2.payload)).unwrap();
+            magic2
+        });
+
+        let initial_magic = SyncMagic::latest(random_nonce(), HOST_MAX_MTU as u32);
+        let info =
+            wait_for_magic_inner("test", &transport, &sync_packet(initial_magic), initial_magic)
+                .await
+                .unwrap();
+        let expected_magic = target_task.await;
+        assert_eq!(info.protocol_version, ProtocolVersion::V2);
+        assert_eq!(info.sync_magic, expected_magic);
+        assert_eq!(info.requested_cid, 3);
+        assert_eq!(info.mtu, DEFAULT_MTU);
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_magic_v3_ignores_oversized_target_mtu() {
+        let (host_to_target_tx, mut host_to_target_rx) = mpsc::unbounded();
+        let (target_to_host_tx, target_to_host_rx) = mpsc::unbounded();
+        let transport = MockSyncTransport {
+            tx: host_to_target_tx,
+            rx: futures::lock::Mutex::new(target_to_host_rx),
+        };
+
+        let target_task = fasync::Task::spawn(async move {
+            let first = host_to_target_rx.next().await.unwrap();
+            let pkt = VsockPacketIterator::new(&first).next().unwrap().unwrap();
+            let host_magic = SyncMagic::from_magic(pkt.payload).unwrap();
+            let nonce = host_magic.nonce().unwrap();
+
+            // First send an oversized MTU reply (exceeding host's 16384 limit); host must ignore it.
+            let bad_reply = SyncMagic::v3(nonce, 65536);
+            target_to_host_tx.unbounded_send(target_sync_reply(3, &bad_reply.magic())).unwrap();
+
+            // Then send a valid MTU reply within host's limit.
+            let good_reply = SyncMagic::v3(nonce, 8192);
+            target_to_host_tx.unbounded_send(target_sync_reply(3, &good_reply.magic())).unwrap();
+            good_reply
+        });
+
+        let initial_magic = SyncMagic::v3(random_nonce(), 16384);
+        let info =
+            wait_for_magic_inner("test", &transport, &sync_packet(initial_magic), initial_magic)
+                .await
+                .unwrap();
+        let expected_magic = target_task.await;
+        assert_eq!(info.protocol_version, ProtocolVersion::V3);
+        assert_eq!(info.sync_magic, expected_magic);
+        assert_eq!(info.mtu, 8192);
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_magic_reset_at_v3() {
+        let (host_to_target_tx, mut host_to_target_rx) = mpsc::unbounded();
+        let (target_to_host_tx, target_to_host_rx) = mpsc::unbounded();
+        let transport = MockSyncTransport {
+            tx: host_to_target_tx,
+            rx: futures::lock::Mutex::new(target_to_host_rx),
+        };
+
+        let target_task = fasync::Task::spawn(async move {
+            let first = host_to_target_rx.next().await.unwrap();
+            let pkt1 = VsockPacketIterator::new(&first).next().unwrap().unwrap();
+            let magic1 = SyncMagic::from_magic(pkt1.payload).unwrap();
+            assert_eq!(magic1.version(), ProtocolVersion::V3);
+
+            // Target sends V3 reset (`vsock:3:0`).
+            target_to_host_tx
+                .unbounded_send(target_sync_reply(3, &SyncMagic::v3_reset().magic()))
+                .unwrap();
+
+            // Host must retry with a fresh V3 nonce and HOST_MAX_MTU.
+            let second = host_to_target_rx.next().await.unwrap();
+            let pkt2 = VsockPacketIterator::new(&second).next().unwrap().unwrap();
+            let magic2 = SyncMagic::from_magic(pkt2.payload).unwrap();
+            assert_eq!(magic2.version(), ProtocolVersion::V3);
+            assert!(magic2.nonce().is_some());
+            assert_eq!(magic2.mtu(), HOST_MAX_MTU);
+
+            let (_, reply) = magic2.negotiate(ProtocolVersion::V3, 16384).unwrap();
+            target_to_host_tx.unbounded_send(target_sync_reply(3, &reply.magic())).unwrap();
+            reply
+        });
+
+        let initial_magic = SyncMagic::latest(random_nonce(), HOST_MAX_MTU as u32);
+        let info =
+            wait_for_magic_inner("test", &transport, &sync_packet(initial_magic), initial_magic)
+                .await
+                .unwrap();
+        let expected_magic = target_task.await;
+        assert_eq!(info.protocol_version, ProtocolVersion::V3);
+        assert_eq!(info.sync_magic, expected_magic);
+        assert_eq!(info.mtu, 16384);
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_magic_v3_downgrade_to_v2_without_reset() {
+        let (host_to_target_tx, mut host_to_target_rx) = mpsc::unbounded();
+        let (target_to_host_tx, target_to_host_rx) = mpsc::unbounded();
+        let transport = MockSyncTransport {
+            tx: host_to_target_tx,
+            rx: futures::lock::Mutex::new(target_to_host_rx),
+        };
+
+        let target_task = fasync::Task::spawn(async move {
+            let first = host_to_target_rx.next().await.unwrap();
+            let pkt = VsockPacketIterator::new(&first).next().unwrap().unwrap();
+            let host_magic = SyncMagic::from_magic(pkt.payload).unwrap();
+            assert_eq!(host_magic.version(), ProtocolVersion::V3);
+            let nonce = host_magic.nonce().unwrap();
+
+            // Target directly replies with V2 using the same nonce (no reset round-trip).
+            let reply_magic = SyncMagic::v2(nonce);
+            target_to_host_tx.unbounded_send(target_sync_reply(5, &reply_magic.magic())).unwrap();
+            reply_magic
+        });
+
+        let initial_magic = SyncMagic::latest(random_nonce(), HOST_MAX_MTU as u32);
+        let info =
+            wait_for_magic_inner("test", &transport, &sync_packet(initial_magic), initial_magic)
+                .await
+                .unwrap();
+        let expected_magic = target_task.await;
+        assert_eq!(info.protocol_version, ProtocolVersion::V2);
+        assert_eq!(info.sync_magic, expected_magic);
+        assert_eq!(info.requested_cid, 5);
+        assert_eq!(info.mtu, DEFAULT_MTU);
+    }
+
+    #[fuchsia::test]
+    async fn test_wait_for_magic_v3_ignores_stale_pre_reset_reply() {
+        let (host_to_target_tx, mut host_to_target_rx) = mpsc::unbounded();
+        let (target_to_host_tx, target_to_host_rx) = mpsc::unbounded();
+        let transport = MockSyncTransport {
+            tx: host_to_target_tx,
+            rx: futures::lock::Mutex::new(target_to_host_rx),
+        };
+
+        let target_task = fasync::Task::spawn(async move {
+            // Queue a stale 32 KiB transfer from a prior session to verify it drains in one read.
+            target_to_host_tx.unbounded_send(vec![0u8; 32768]).unwrap();
+
+            let first = host_to_target_rx.next().await.unwrap();
+            let pkt1 = VsockPacketIterator::new(&first).next().unwrap().unwrap();
+            let magic1 = SyncMagic::from_magic(pkt1.payload).unwrap();
+            let nonce1 = magic1.nonce().unwrap();
+
+            // Target requests a V3 reset, then a stale reply carrying nonce1 arrives before the
+            // reply for nonce2.
+            target_to_host_tx
+                .unbounded_send(target_sync_reply(3, &SyncMagic::v3_reset().magic()))
+                .unwrap();
+
+            let second = host_to_target_rx.next().await.unwrap();
+            let pkt2 = VsockPacketIterator::new(&second).next().unwrap().unwrap();
+            let magic2 = SyncMagic::from_magic(pkt2.payload).unwrap();
+            let nonce2 = magic2.nonce().unwrap();
+
+            let stale_reply = SyncMagic::v3(nonce1, 32768);
+            if nonce1 != nonce2 {
+                target_to_host_tx
+                    .unbounded_send(target_sync_reply(3, &stale_reply.magic()))
+                    .unwrap();
+            }
+
+            let fresh_reply = SyncMagic::v3(nonce2, 16384);
+            target_to_host_tx.unbounded_send(target_sync_reply(7, &fresh_reply.magic())).unwrap();
+            fresh_reply
+        });
+
+        let initial_magic = SyncMagic::latest(random_nonce(), HOST_MAX_MTU as u32);
+        let info =
+            wait_for_magic_inner("test", &transport, &sync_packet(initial_magic), initial_magic)
+                .await
+                .unwrap();
+        let expected_magic = target_task.await;
+        assert_eq!(info.protocol_version, ProtocolVersion::V3);
+        assert_eq!(info.sync_magic, expected_magic);
+        assert_eq!(info.requested_cid, 7);
+        assert_eq!(info.mtu, 16384);
+    }
+
+    #[fuchsia::test]
+    fn test_tx_zero_packet() {
+        assert_eq!(
+            tx_zero_packet(ProtocolVersion::V3, 32768, 32768),
+            usb_rs::ZeroPacket::DoNotSend
+        );
+        assert_eq!(tx_zero_packet(ProtocolVersion::V3, 32768, 512), usb_rs::ZeroPacket::Send);
+        assert_eq!(
+            tx_zero_packet(ProtocolVersion::V3, HOST_MAX_MTU, HOST_MAX_MTU),
+            usb_rs::ZeroPacket::Send
+        );
+        assert_eq!(
+            tx_zero_packet(ProtocolVersion::V2, DEFAULT_MTU, DEFAULT_MTU),
+            usb_rs::ZeroPacket::Send
+        );
     }
 
     #[fuchsia::test]

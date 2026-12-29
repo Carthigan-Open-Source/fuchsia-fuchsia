@@ -117,6 +117,7 @@ impl<'a, BC: BindingsContext> CounterContext<SlaacCounters> for SlaacAddrs<'a, B
             .core_ctx
             .core_ctx
             .unlocked_access::<crate::lock_ordering::UnlockedState>()
+            .ip
             .ipv6
             .slaac_counters
     }
@@ -341,7 +342,7 @@ impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::IpState<Ipv4>>>
     IpDeviceEgressStateContext<Ipv4> for CoreCtx<'_, BC, L>
 {
     fn with_next_packet_id<O, F: FnOnce(&AtomicU16) -> O>(&self, cb: F) -> O {
-        cb(&self.unlocked_access::<crate::lock_ordering::UnlockedState>().ipv4.next_packet_id)
+        cb(&self.unlocked_access::<crate::lock_ordering::UnlockedState>().ip.ipv4.next_packet_id)
     }
 
     fn get_local_addr_for_remote(
@@ -679,7 +680,7 @@ impl<'a, Config: Borrow<Ipv6DeviceConfiguration>, BC: BindingsContext> SlaacCont
                 },
         } = *config;
 
-        let ipv6_state = &core_ctx.unlocked_access::<crate::lock_ordering::UnlockedState>().ipv6;
+        let ipv6_state = &core_ctx.unlocked_access::<crate::lock_ordering::UnlockedState>().ip.ipv6;
         let stable_secret_key = ipv6_state.slaac_stable_secret_key;
         let temp_secret_key = ipv6_state.slaac_temp_secret_key;
         let mut core_ctx_and_resource =
@@ -1749,6 +1750,6 @@ impl<BT: IpDeviceStateBindingsTypes> LockLevelFor<IpAddressEntry<Ipv6, BT>>
 
 impl<BT: BindingsTypes, L> CounterContext<SlaacCounters> for CoreCtx<'_, BT, L> {
     fn counters(&self) -> &SlaacCounters {
-        &self.unlocked_access::<crate::lock_ordering::UnlockedState>().ipv6.slaac_counters
+        &self.unlocked_access::<crate::lock_ordering::UnlockedState>().ip.ipv6.slaac_counters
     }
 }

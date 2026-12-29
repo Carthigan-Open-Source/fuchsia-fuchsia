@@ -79,6 +79,7 @@ template("_fidl_rust_crate") {
     }
     not_needed(invoker,
                [
+                 "aliased_deps",
                  "deps",
                  "public_deps",
                  "visibility",
@@ -98,6 +99,7 @@ template("_fidl_rust_crate") {
     rustc_library(target_name) {
       forward_variables_from(invoker,
                              [
+                               "aliased_deps",
                                "applicable_licenses",
                                "testonly",
                                "visibility",
@@ -265,6 +267,21 @@ template("fidl_rust") {
     shared_deps += invoker.deps
   }
 
+  # Avoid E0464 when a library `foo` depends on `foo.common`, whose primary Rust
+  # crate shares the `fidl_foo_common` name with `foo`'s own common crate. Alias
+  # the self-common crate locally instead of renaming the exported
+  # `fidl_<lib>_common` crate (which preserves existing callers). Keep in sync
+  # with //build/bazel/rules/fidl/fidl_rust_library.bzl.
+  _common_crate_collides = false
+  if (defined(invoker.public_deps)) {
+    foreach(dep, invoker.public_deps) {
+      _dep_base = string_replace(get_label_info(dep, "name"), ".", "_")
+      if ("fidl_${_dep_base}" == common_crate_name) {
+        _common_crate_collides = true
+      }
+    }
+  }
+
   # Standard "original flavour" Rust bindings.
   _fidl_rust_crate(fidl_target_name) {
     forward_variables_from(invoker,
@@ -282,7 +299,17 @@ template("fidl_rust") {
     features = shared_features
     fidl_dep_suffix = "rust"
     deps = shared_deps + [ ":${common_target_name}" ]
-    fidlgen_args = shared_fidlgen_args + [ "--use_common=${common_crate_name}" ]
+    if (_common_crate_collides) {
+      # GN `aliased_deps` must point to the underlying `rust_library` target
+      # (`.actual`) produced by `rustc_library`.
+      aliased_deps = {
+        self_common = ":${common_target_name}.actual"
+      }
+      fidlgen_args = shared_fidlgen_args + [ "--use_common=self_common" ]
+    } else {
+      fidlgen_args =
+          shared_fidlgen_args + [ "--use_common=${common_crate_name}" ]
+    }
   }
 
   _flex_crate("${target_name}_flex") {

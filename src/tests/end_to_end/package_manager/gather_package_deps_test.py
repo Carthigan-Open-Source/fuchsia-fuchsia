@@ -255,7 +255,7 @@ class GatherPackageDepsTests(unittest.TestCase):
                         )
         self.assertEqual(observed_files, expected_files)
 
-        with open(self.depfile, "r") as f:
+        with open(self.depfile) as f:
             observed_depfile = f.read()
             expected_depfile = (
                 f"{self.output_tar}: fileA sub/fileB another/dir/fileC\n"

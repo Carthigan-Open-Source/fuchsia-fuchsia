@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Test fixtures for `fx_cc_library(include_prefix = ...)`."""
+
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc/private:forwarding_headers.bzl", "forwarding_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+_HDRS = [
+    "include/checked_in.h",
+    "include/neighbor.h",
+    ":generated_header",
+]
+
+write_file(
+    name = "generated_header",
+    testonly = True,
+    out = "include/generated.h",
+    content = [
+        "#pragma once",
+        "#define GENERATED_VALUE 1",
+        "",
+    ],
+)
+
+fx_cc_library(
+    name = "include_prefix_only",
+    testonly = True,
+    hdrs = _HDRS,
+    include_prefix = "test_prefix",
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)
+
+fx_cc_library(
+    name = "include_prefix_and_strip",
+    testonly = True,
+    hdrs = _HDRS,
+    include_prefix = "test_prefix",
+    strip_include_prefix = "include",
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)
+
+fx_cc_library(
+    name = "consumer",
+    testonly = True,
+    srcs = ["consumer.cc"],
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+    deps = [
+        ":include_prefix_and_strip",
+        ":include_prefix_only",
+    ],
+)
+
+forwarding_headers(
+    name = "forwarding_headers",
+    testonly = True,
+    hdrs = _HDRS,
+    include_prefix = "test_prefix",
+    strip_include_prefix = "include",
+    visibility = ["//build/bazel/rules/cc/tests:__pkg__"],
+)

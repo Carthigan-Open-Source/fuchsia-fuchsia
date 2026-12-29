@@ -11,38 +11,29 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use debug::dprintf;
-use percpu_bindings as bindings;
+use kalloc::prelude::*;
 use pin_init::{PinInit, pin_data, pin_init};
 
 use crate::arch_rs::MAX_CACHE_LINE;
 use crate::counters::CounterArena;
-pub use crate::kconcurrent::ChainLockTransaction;
+use crate::kconcurrent::ChainLockTransaction;
 use crate::kernel::cpu_distance_map::CpuDistanceMap;
-pub use crate::kernel::cpu_search_set::CpuSearchSet;
-pub use crate::kernel::dpc::DpcRunner;
+use crate::kernel::cpu_search_set::CpuSearchSet;
+use crate::kernel::dpc::DpcRunner;
 use crate::kernel::idle_power_thread::IdlePowerThread;
-pub use crate::kernel::scheduler::Scheduler;
-use crate::kernel::scheduler::{CpuIdleStateSlot, SchedProcessingRate};
-pub use crate::kernel::stats::{CpuStats, GuestStats};
+use crate::kernel::scheduler::{CpuIdleStateSlot, SchedProcessingRate, Scheduler};
+use crate::kernel::stats::{CpuStats, GuestStats};
 use crate::kernel::thread::{AutoPreemptDisabler, Linebuffer};
-pub use crate::kernel::timer::TimerQueue;
-use crate::kernel::timer::{Timer, ZX_CLOCK_BOOT, ZX_CLOCK_MONOTONIC};
+use crate::kernel::timer::{Timer, TimerQueue, ZX_CLOCK_BOOT, ZX_CLOCK_MONOTONIC};
 use crate::kernel::types::{SMP_MAX_CPUS, cpu_num_t};
 #[cfg(with_lock_dep)]
-pub use crate::lockdep_rs::ThreadLockState;
-#[cfg(with_lock_dep)]
-use crate::lockdep_rs::system_init_thread_lock_state;
+use crate::lockdep_rs::{ThreadLockState, system_init_thread_lock_state};
 use crate::stall::StallAccumulator;
 use crate::topology::get_performance_class;
 use crate::vm::page_state::VmPageCounts;
 
-/// C-style type alias for [`GuestStats`].
-#[allow(non_camel_case_types)]
-pub type guest_stats = GuestStats;
-
 /// Holds platform-specific, per-cpu state used to suspend/resume a CPU.
 #[cfg(target_arch = "aarch64")]
-#[repr(C)]
 pub struct PlatformCpuResumeState {
     /// CNTKCTL_EL1 saved by `platform_suspend_timer_curr_cpu` and restored on resume.
     pub cntkctl_el1: AtomicU64,
@@ -56,7 +47,6 @@ impl PlatformCpuResumeState {
 }
 
 /// Per-CPU line and flush staging state for kernel stdout (`lib/io`).
-#[repr(C)]
 pub struct PerCpuStdoutState {
     /// Line buffer for stdout writes when blocking is disallowed (e.g. IRQ context).
     pub irq_linebuffer: UnsafeCell<Linebuffer>,
@@ -119,7 +109,11 @@ impl PerCpuStdoutState {
 
 zr::static_assert!(PerCpuStdoutState::NUM_FLUSH_BUFFERS <= PerCpuStdoutState::MAX_FLUSH_DEPTH);
 
-/// Rust representation of the C++ `struct percpu`.
+/// Per-CPU state.
+///
+/// `#[repr(C)]` preserves field order so `_align` aligns `PerCpu` to `MAX_CACHE_LINE` and
+/// `_cl_align` starts `active_cl_transaction` and `chain_lock_conflict_id` on a fresh cache line
+/// after `scheduler`.
 #[pin_data]
 #[repr(C)]
 pub struct PerCpu {
@@ -138,18 +132,17 @@ pub struct PerCpu {
     /// state for runtime lock validation when in irq context
     #[pin]
     pub lock_state: ThreadLockState,
-    /// ZST that starts a new cache line for the chain-lock fields below, mirroring
-    /// `__CPU_ALIGN` on C++ `percpu::active_cl_transaction`.
+    /// ZST that starts a new cache line for the chain-lock fields below.
     ///
     /// `active_cl_transaction` and `chain_lock_conflict_id` are written by this CPU on every
-    /// chain-lock transaction, while other CPUs take `scheduler.queue_lock_` and touch the rest
-    /// of `scheduler` under it. Keep none of `scheduler` on a line with them.
-    // TODO(https://fxbug.dev/581980797): replace with a padded type once PerCpu is Rust-owned.
+    /// chain-lock transaction, while other CPUs take `scheduler.queue_lock` and touch the rest of
+    /// `scheduler` under it. Keep none of `scheduler` on a line with them.
     _cl_align: crate::arch_rs::CpuAlignMarker,
     /// The state of the currently active chain-lock transaction if any, null
     /// otherwise.
-    // Safety invariant: Either null or points to a live, stack-pinned `ChainLockTransaction`
-    // registered on this CPU with interrupts disabled and no mutable aliases.
+    // Safety invariant: Either null or properly aligned, dereferenceable, and points to a live,
+    // initialized, stack-pinned `ChainLockTransaction` registered on this CPU with interrupts
+    // disabled and no mutable aliases.
     active_cl_transaction: AtomicPtr<ChainLockTransaction>,
     /// The chainlock conflict ID generator for this CPU.  This field is used by
     /// threads to know when to retry a ChainLockTransaction when a conflict is
@@ -195,9 +188,11 @@ pub struct PerCpu {
     pub vm_page_counts: VmPageCounts,
     /// lockup_detector state.
     ///
-    /// Every active CPU wakes up periodically (even during periods of suspend-to-idle) to record a
-    /// heartbeat, as well as to check to see if any of its peers are showing signs of problems.
-    /// The lockup detector timer is the timer used for this.
+    /// Every active CPU periodically records a heartbeat and checks its peers for lockups using
+    /// this timer. Initialized as a deferrable boot-clock timer so runtime deep idle can suppress
+    /// 1 Hz heartbeat wakeups while the CPU is legitimately sleeping; overdue heartbeats fire
+    /// immediately upon waking and re-enabling interrupts. On boards without a hardware watchdog
+    /// waking a checker CPU, peer checks wait until some CPU wakes when all peers are deeply idle.
     ///
     /// This field is not a member of LockupDetectorState because Timer depends on
     /// SpinLock, which depends on lockup_detector.  By pulling it out of
@@ -257,80 +252,32 @@ static BOOT_INDEX: BootIndexStorage = BootIndexStorage(UnsafeCell::new(BOOT_PROC
 ///
 /// `Ordering::Relaxed` suffices for reads and writes because `PROCESSOR_INDEX` is updated once on
 /// CPU 0 before secondary CPUs are started, so SMP bring-up establishes cross-CPU happens-before.
-// TODO(https://fxbug.dev/575987745): Remove `export_name` once all C++ callers of `percpu::Get`
-// are migrated to Rust.
-// SAFETY: `rust_percpu_processor_index` is uniquely defined here with pointer layout and alignment
-// matching `extern "C" percpu** rust_percpu_processor_index` accessed via `ktl::atomic_ref` in
-// `<kernel/percpu.h>`.
-#[unsafe(export_name = "rust_percpu_processor_index")]
 static PROCESSOR_INDEX: AtomicPtr<*mut PerCpu> = AtomicPtr::new(BOOT_INDEX.0.get());
 
 /// Number of percpu entries.
 ///
 /// `Ordering::Relaxed` suffices for reads and writes because `PROCESSOR_COUNT` is updated once on
 /// CPU 0 before secondary CPUs are started, so SMP bring-up establishes cross-CPU happens-before.
-// TODO(https://fxbug.dev/575987745): Remove `export_name` once all C++ callers of
-// `percpu::processor_count` are migrated to Rust.
-// SAFETY: `rust_percpu_processor_count` is uniquely defined here with `usize` layout and alignment
-// matching `extern "C" size_t rust_percpu_processor_count` accessed via `ktl::atomic_ref` in
-// `<kernel/percpu.h>`.
-#[unsafe(export_name = "rust_percpu_processor_count")]
 static PROCESSOR_COUNT: AtomicUsize = AtomicUsize::new(1);
 
 zr::static_assert!(
     align_of::<lazy_init::LazyInit<PerCpu, lazy_init::BasicCheck>>() == MAX_CACHE_LINE
 );
 
-const fn field_size<T>(_: fn(&bindings::percpu) -> &T) -> usize {
-    size_of::<T>()
-}
-
-const fn field_align<T>(_: fn(&bindings::percpu) -> &T) -> usize {
-    align_of::<T>()
-}
-
-macro_rules! assert_percpu_field {
-    ($field:ident, $ty:ty) => {
-        zr::static_assert!(offset_of!(PerCpu, $field) == offset_of!(bindings::percpu, $field));
-        zr::static_assert!(field_size(|p| &p.$field) == size_of::<$ty>());
-        zr::static_assert!(field_align(|p| &p.$field) == align_of::<$ty>());
-    };
-}
-
-// Compile-time layout assertions against C++ `struct percpu` via bindgen.
-zr::static_assert!(size_of::<PerCpu>() == size_of::<bindings::percpu>());
-zr::static_assert!(align_of::<PerCpu>() == align_of::<bindings::percpu>());
-
-assert_percpu_field!(timer_queue, TimerQueue);
-assert_percpu_field!(search_set, CpuSearchSet);
-assert_percpu_field!(scheduler, Scheduler);
-#[cfg(with_lock_dep)]
-assert_percpu_field!(lock_state, ThreadLockState);
-assert_percpu_field!(active_cl_transaction, AtomicPtr<ChainLockTransaction>);
-assert_percpu_field!(chain_lock_conflict_id, AtomicU64);
-// Other CPUs take `scheduler.queue_lock_` to wake threads onto this CPU and to steal work from it,
-// while this CPU writes `active_cl_transaction` and `chain_lock_conflict_id` on every chain-lock
-// transaction. If they share a cache line, every cross-CPU wake bounces that line away from this
-// CPU. A change that moved `queue_lock_` onto that line cost FutexWakeOne 15% on x64. C++
-// `percpu::AssertLayout` checks the same thing, including the full extent of `queue_lock_`.
-const QUEUE_LOCK_LINE: usize =
-    (offset_of!(PerCpu, scheduler) + Scheduler::QUEUE_LOCK_OFFSET) / MAX_CACHE_LINE;
+/// Other CPUs take `scheduler.queue_lock` to wake threads onto this CPU and to steal work from it,
+/// while this CPU writes `active_cl_transaction` and `chain_lock_conflict_id` on every chain-lock
+/// transaction. If they share a cache line, every cross-CPU wake bounces that line away from this
+/// CPU. A change that moved `queue_lock` onto that line cost FutexWakeOne 15% on x64.
+const QUEUE_LOCK_LAST_LINE: usize =
+    (offset_of!(PerCpu, scheduler) + Scheduler::QUEUE_LOCK_OFFSET + Scheduler::QUEUE_LOCK_SIZE - 1)
+        / MAX_CACHE_LINE;
 zr::static_assert!(offset_of!(PerCpu, active_cl_transaction) % MAX_CACHE_LINE == 0);
-zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, active_cl_transaction) / MAX_CACHE_LINE);
-zr::static_assert!(QUEUE_LOCK_LINE < offset_of!(PerCpu, chain_lock_conflict_id) / MAX_CACHE_LINE);
-assert_percpu_field!(gstats, GuestStats);
-assert_percpu_field!(stats, UnsafeCell<CpuStats>);
-assert_percpu_field!(idle_power_thread, IdlePowerThread);
-assert_percpu_field!(counters, *mut i64);
-assert_percpu_field!(dpc_runner, DpcRunner);
-assert_percpu_field!(vm_page_counts, VmPageCounts);
-assert_percpu_field!(lockup_detector_timer, Timer);
-assert_percpu_field!(sampling_timer, Timer);
-assert_percpu_field!(memory_stall_accumulator, StallAccumulator);
-#[cfg(target_arch = "aarch64")]
-assert_percpu_field!(resume_state, PlatformCpuResumeState);
-assert_percpu_field!(cpu_idle_state, CpuIdleStateSlot);
-assert_percpu_field!(stdout_state, PerCpuStdoutState);
+zr::static_assert!(
+    QUEUE_LOCK_LAST_LINE < offset_of!(PerCpu, active_cl_transaction) / MAX_CACHE_LINE
+);
+zr::static_assert!(
+    QUEUE_LOCK_LAST_LINE < offset_of!(PerCpu, chain_lock_conflict_id) / MAX_CACHE_LINE
+);
 
 impl PerCpu {
     /// Returns an in-place initializer for the [`PerCpu`] instance of `cpu_num`.
@@ -358,7 +305,7 @@ impl PerCpu {
             counters: CounterArena::new().cpu_data(cpu_num as usize),
             dpc_runner <- DpcRunner::new(),
             vm_page_counts: VmPageCounts::default(),
-            lockup_detector_timer <- Timer::init(ZX_CLOCK_BOOT),
+            lockup_detector_timer <- Timer::init_deferrable(ZX_CLOCK_BOOT),
             sampling_timer <- Timer::init(ZX_CLOCK_MONOTONIC),
             memory_stall_accumulator <- StallAccumulator::init(),
             #[cfg(target_arch = "aarch64")]
@@ -516,7 +463,7 @@ impl PerCpu {
         // Compute the processing rate of each CPU.
         {
             if let Ok(mut performance_class) =
-                kalloc::Box::<[u8]>::try_new_zeroed_slice(processor_count)
+                kalloc::Box::<[u8]>::try_new_zeroed_init_slice(processor_count)
             {
                 let mut max_performance_class: u8 = 0;
                 for i in 0..(processor_count as cpu_num_t) {
@@ -619,10 +566,10 @@ impl PerCpu {
     /// # Safety-usable invariant
     ///
     /// When `self` is the current CPU's [`PerCpu`] instance and interrupts are disabled on the
-    /// current CPU, a non-null return value points to a valid, initialized, stack-pinned
-    /// [`ChainLockTransaction`] owned by the current execution context that remains live and free
-    /// of mutable aliases while interrupts remain disabled and until unregistered (via
-    /// [`Self::set_active_cl_transaction`] or C++ `ChainLockTransaction::SetActive`).
+    /// current CPU, a non-null return value is properly aligned, dereferenceable, and points to a
+    /// valid, initialized, stack-pinned [`ChainLockTransaction`] owned by the current execution
+    /// context that remains live and free of mutable aliases while interrupts remain disabled and
+    /// until unregistered via [`Self::set_active_cl_transaction`].
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]
@@ -641,10 +588,10 @@ impl PerCpu {
     ///
     /// - `self` is the current CPU's [`PerCpu`] instance and interrupts are disabled on the
     ///   current CPU.
-    /// - `ptr` is either null or points to a valid, initialized, stack-pinned
-    ///   [`ChainLockTransaction`] owned by the current execution context that remains valid,
-    ///   pinned, and not mutably aliased (with interrupts disabled) until cleared or replaced by a
-    ///   subsequent call to `set_active_cl_transaction`.
+    /// - `ptr` is either null or properly aligned, dereferenceable, and points to a valid,
+    ///   initialized, stack-pinned [`ChainLockTransaction`] owned by the current execution context
+    ///   that remains valid, pinned, and not mutably aliased (with interrupts disabled) until
+    ///   cleared or replaced by a subsequent call to `set_active_cl_transaction`.
     // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can
     // control atomic coverage counter updates.
     #[coverage(off)]

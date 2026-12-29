@@ -17,6 +17,24 @@ license(
 )
 
 license(
+    name = "core_license",
+    package_name = "android_core",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "core/libcutils/NOTICE",
+)
+
+license(
+    name = "libsync_license",
+    package_name = "android_libsync",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "core/libsync/NOTICE",
+)
+
+license(
     name = "liblog_license",
     package_name = "android_liblog",
     license_kinds = [
@@ -33,6 +51,15 @@ license(
         "@rules_license//licenses/spdx:BSD-3-Clause",
     ],
     license_text = "libbase/NOTICE",
+)
+
+license(
+    name = "aidl_license",
+    package_name = "android_aidl",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "tools/aidl/NOTICE",
 )
 
 # Keep BUILD.gn manual: sdk_source_set("sparse_format") uses
@@ -53,6 +80,143 @@ fx_cc_library(
         "//src/firmware:__subpackages__",
         "//src/storage/lib/sparse:__subpackages__",
     ],
+)
+
+# Android core headers and sources used by //src/lib/android/core.
+# third_party/android/platform/system/core is an external repository with no
+# BUILD.bazel file, so its headers and sources are exposed here.
+fx_cc_library(
+    name = "android_core_headers",
+    hdrs = [
+        # RefBase.cpp includes "../../include/utils/CallStack.h" on Linux hosts.
+        "core/include/utils/CallStack.h",
+        "core/libcutils/include/cutils/android_filesystem_config.h",
+        "core/libcutils/include/cutils/android_get_control_file.h",
+        "core/libcutils/include/cutils/android_reboot.h",
+        "core/libcutils/include/cutils/ashmem.h",
+        # cutils/atomic.h is intentionally omitted because
+        # //src/lib/android/core/include/cutils/atomic.h overrides it.
+        "core/libcutils/include/cutils/bitops.h",
+        "core/libcutils/include/cutils/compiler.h",
+        "core/libcutils/include/cutils/config_utils.h",
+        "core/libcutils/include/cutils/fs.h",
+        "core/libcutils/include/cutils/hashmap.h",
+        "core/libcutils/include/cutils/iosched_policy.h",
+        "core/libcutils/include/cutils/klog.h",
+        "core/libcutils/include/cutils/list.h",
+        "core/libcutils/include/cutils/log.h",
+        "core/libcutils/include/cutils/memory.h",
+        "core/libcutils/include/cutils/misc.h",
+        "core/libcutils/include/cutils/multiuser.h",
+        "core/libcutils/include/cutils/native_handle.h",
+        "core/libcutils/include/cutils/partition_utils.h",
+        "core/libcutils/include/cutils/properties.h",
+        "core/libcutils/include/cutils/qtaguid.h",
+        "core/libcutils/include/cutils/record_stream.h",
+        "core/libcutils/include/cutils/sched_policy.h",
+        "core/libcutils/include/cutils/sockets.h",
+        "core/libcutils/include/cutils/str_parms.h",
+        "core/libcutils/include/cutils/trace.h",
+        "core/libcutils/include/cutils/uevent.h",
+        "core/libcutils/include/private/android_filesystem_config.h",
+        "core/libcutils/include/private/android_projectid_config.h",
+        "core/libcutils/include/private/canned_fs_config.h",
+        "core/libcutils/include/private/fs_config.h",
+        "core/libprocessgroup/include/processgroup/processgroup.h",
+        "core/libprocessgroup/include/processgroup/sched_policy.h",
+        "core/libsystem/include/system/camera.h",
+        "core/libsystem/include/system/graphics-base-v1.0.h",
+        "core/libsystem/include/system/graphics-base-v1.1.h",
+        "core/libsystem/include/system/graphics-base-v1.2.h",
+        "core/libsystem/include/system/graphics-base.h",
+        "core/libsystem/include/system/graphics-sw.h",
+        "core/libsystem/include/system/graphics.h",
+        "core/libsystem/include/system/radio.h",
+        "core/libsystem/include/system/thread_defs.h",
+        "core/libsync/include/android/sync.h",
+        "core/libsync/include/ndk/sync.h",
+        "core/libsync/include/sync/sync.h",
+        "core/libutils/include/utils/AndroidThreads.h",
+        "core/libutils/include/utils/Atomic.h",
+        "core/libutils/include/utils/BitSet.h",
+        "core/libutils/include/utils/ByteOrder.h",
+        "core/libutils/include/utils/CallStack.h",
+        "core/libutils/include/utils/Compat.h",
+        "core/libutils/include/utils/Condition.h",
+        "core/libutils/include/utils/Debug.h",
+        "core/libutils/include/utils/Endian.h",
+        "core/libutils/include/utils/Errors.h",
+        "core/libutils/include/utils/ErrorsMacros.h",
+        "core/libutils/include/utils/FastStrcmp.h",
+        "core/libutils/include/utils/FileMap.h",
+        "core/libutils/include/utils/Flattenable.h",
+        "core/libutils/include/utils/Functor.h",
+        "core/libutils/include/utils/JenkinsHash.h",
+        "core/libutils/include/utils/KeyedVector.h",
+        "core/libutils/include/utils/LightRefBase.h",
+        "core/libutils/include/utils/List.h",
+        "core/libutils/include/utils/Log.h",
+        "core/libutils/include/utils/Looper.h",
+        "core/libutils/include/utils/LruCache.h",
+        "core/libutils/include/utils/Mutex.h",
+        "core/libutils/include/utils/NativeHandle.h",
+        "core/libutils/include/utils/Printer.h",
+        "core/libutils/include/utils/ProcessCallStack.h",
+        "core/libutils/include/utils/RWLock.h",
+        "core/libutils/include/utils/RefBase.h",
+        "core/libutils/include/utils/Singleton.h",
+        "core/libutils/include/utils/SortedVector.h",
+        "core/libutils/include/utils/StopWatch.h",
+        "core/libutils/include/utils/String16.h",
+        "core/libutils/include/utils/String8.h",
+        "core/libutils/include/utils/StrongPointer.h",
+        "core/libutils/include/utils/SystemClock.h",
+        "core/libutils/include/utils/Thread.h",
+        "core/libutils/include/utils/ThreadDefs.h",
+        "core/libutils/include/utils/Timers.h",
+        "core/libutils/include/utils/Tokenizer.h",
+        "core/libutils/include/utils/Trace.h",
+        "core/libutils/include/utils/TypeHelpers.h",
+        "core/libutils/include/utils/Unicode.h",
+        "core/libutils/include/utils/Vector.h",
+        "core/libutils/include/utils/VectorImpl.h",
+        "core/libutils/include/utils/misc.h",
+        "core/libutils/include/utils/threads.h",
+    ],
+    includes = [
+        "core/libcutils/include",
+        "core/libprocessgroup/include",
+        "core/libsystem/include",
+        "core/libsync/include",
+        "core/libutils/include",
+    ],
+    package_metadata = [
+        ":core_license",
+        ":libsync_license",
+    ],
+    visibility = ["//src/lib/android/core:__pkg__"],
+)
+
+exports_files(
+    [
+        "core/libcutils/multiuser.cpp",
+        "core/libcutils/native_handle.cpp",
+        "core/libcutils/trace-host.cpp",
+        "core/libutils/SystemClock.cpp",
+        "core/libutils/Threads.cpp",
+        "core/libutils/Timers.cpp",
+        "core/libutils/binder/Errors.cpp",
+        "core/libutils/binder/RefBase.cpp",
+        "core/libutils/binder/SharedBuffer.cpp",
+        "core/libutils/binder/SharedBuffer.h",
+        "core/libutils/binder/String16.cpp",
+        "core/libutils/binder/String8.cpp",
+        "core/libutils/binder/StrongPointer.cpp",
+        "core/libutils/binder/Unicode.cpp",
+        "core/libutils/binder/VectorImpl.cpp",
+        "core/libutils/misc.cpp",
+    ],
+    visibility = ["//src/lib/android/core:__pkg__"],
 )
 
 # Android liblog headers used by //src/lib/android/logging.
@@ -183,4 +347,180 @@ filegroup(
     srcs = ["libbase/threads.cpp"],
     package_metadata = [":libbase_license"],
     visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+# AIDL Rust glue script and aidl_gen sources used by //src/lib/android/aidl.
+# third_party/android/platform/system/tools/aidl is an external repository with
+# no BUILD.bazel file, so they are exposed here.
+filegroup(
+    name = "aidl_rust_glue_py",
+    srcs = ["tools/aidl/build/aidl_rust_glue.py"],
+    package_metadata = [":aidl_license"],
+    visibility = ["//src/lib/android/aidl:__pkg__"],
+)
+
+# LINT.IfChange(aidl_gen_sources)
+fx_cc_library(
+    name = "android_aidl_headers",
+    hdrs = [
+        "tools/aidl/aidl.h",
+        "tools/aidl/aidl_checkapi.h",
+        "tools/aidl/aidl_dumpapi.h",
+        "tools/aidl/aidl_language.h",
+        "tools/aidl/aidl_to_common.h",
+        "tools/aidl/aidl_to_cpp.h",
+        "tools/aidl/aidl_to_cpp_common.h",
+        "tools/aidl/aidl_to_java.h",
+        "tools/aidl/aidl_to_ndk.h",
+        "tools/aidl/aidl_to_rust.h",
+        "tools/aidl/aidl_typenames.h",
+        "tools/aidl/ast_java.h",
+        "tools/aidl/check_valid.h",
+        "tools/aidl/code_writer.h",
+        "tools/aidl/comments.h",
+        "tools/aidl/diagnostics.h",
+        "tools/aidl/generate_aidl_mappings.h",
+        "tools/aidl/generate_cpp.h",
+        "tools/aidl/generate_cpp_analyzer.h",
+        "tools/aidl/generate_java.h",
+        "tools/aidl/generate_ndk.h",
+        "tools/aidl/generate_rust.h",
+        "tools/aidl/import_resolver.h",
+        "tools/aidl/include/aidl/transaction_ids.h",
+        "tools/aidl/io_delegate.h",
+        "tools/aidl/location.h",
+        "tools/aidl/logging.h",
+        "tools/aidl/options.h",
+        "tools/aidl/os.h",
+        "tools/aidl/parser.h",
+        "tools/aidl/permission.h",
+        "tools/aidl/preprocess.h",
+    ],
+    includes = [
+        "tools/aidl",
+        "tools/aidl/include",
+    ],
+    package_metadata = [":aidl_license"],
+    textual_hdrs = [
+        "tools/aidl/diagnostics.inc",
+        "tools/aidl/hiddenapi-greylist",
+    ],
+    visibility = ["//src/lib/android/aidl:__pkg__"],
+)
+
+filegroup(
+    name = "android_aidl_srcs",
+    srcs = [
+        "tools/aidl/aidl.cpp",
+        "tools/aidl/aidl_checkapi.cpp",
+        "tools/aidl/aidl_const_expressions.cpp",
+        "tools/aidl/aidl_dumpapi.cpp",
+        "tools/aidl/aidl_language.cpp",
+        "tools/aidl/aidl_to_common.cpp",
+        "tools/aidl/aidl_to_cpp.cpp",
+        "tools/aidl/aidl_to_cpp_common.cpp",
+        "tools/aidl/aidl_to_java.cpp",
+        "tools/aidl/aidl_to_ndk.cpp",
+        "tools/aidl/aidl_to_rust.cpp",
+        "tools/aidl/aidl_typenames.cpp",
+        "tools/aidl/ast_java.cpp",
+        "tools/aidl/check_valid.cpp",
+        "tools/aidl/code_writer.cpp",
+        "tools/aidl/comments.cpp",
+        "tools/aidl/diagnostics.cpp",
+        "tools/aidl/generate_aidl_mappings.cpp",
+        "tools/aidl/generate_cpp.cpp",
+        "tools/aidl/generate_cpp_analyzer.cpp",
+        "tools/aidl/generate_java.cpp",
+        "tools/aidl/generate_java_binder.cpp",
+        "tools/aidl/generate_ndk.cpp",
+        "tools/aidl/generate_rust.cpp",
+        "tools/aidl/import_resolver.cpp",
+        "tools/aidl/io_delegate.cpp",
+        "tools/aidl/location.cpp",
+        "tools/aidl/logging.cpp",
+        "tools/aidl/main.cpp",
+        "tools/aidl/options.cpp",
+        "tools/aidl/parser.cpp",
+        "tools/aidl/permission.cpp",
+        "tools/aidl/preprocess.cpp",
+    ],
+    package_metadata = [":aidl_license"],
+    visibility = ["//src/lib/android/aidl:__pkg__"],
+)
+# LINT.ThenChange(//src/lib/android/aidl/BUILD.gn:aidl_gen)
+
+# Android system hardware interface AIDL files for
+# android.media.audio.common.types v2.
+# third_party/android/platform/system/hardware/interfaces is an external
+# repository with no BUILD.bazel file and is absent in public checkouts, so
+# these files are exposed here without a local license() target referencing
+# hardware/interfaces/NOTICE. Because exports_files() does not accept
+# package_metadata, downstream consumers must supply applicable Apache-2.0
+# license metadata (e.g. via package(default_applicable_licenses = ...)).
+exports_files(
+    [
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/.hash",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioAttributes.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioChannelLayout.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioConfigBase.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioContentType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDevice.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDeviceAddress.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDeviceDescription.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDeviceType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioDualMonoMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioEncapsulationMetadataType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioEncapsulationMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioEncapsulationType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioFlag.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioFormatDescription.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioFormatType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioGain.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioGainConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioGainMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalAttributesGroup.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalCapCriterion.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalCapCriterionType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalEngineConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalProductStrategy.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalVolumeCurve.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioHalVolumeGroup.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioInputFlags.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioIoFlags.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioLatencyMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMMapPolicy.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMMapPolicyInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMMapPolicyType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioMode.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioOffloadInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioOutputFlags.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPlaybackRate.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPort.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortConfig.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortDeviceExt.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortExt.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortMixExt.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioPortMixExtUseCase.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioProductStrategyType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioProfile.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioSource.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioStandard.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioStreamType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioUsage.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/AudioUuid.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Boolean.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Byte.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Double.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/ExtraAudioDescriptor.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Float.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Int.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Long.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/MicrophoneDynamicInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/MicrophoneInfo.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/PcmType.aidl",
+        "hardware/interfaces/media/aidl_api/android.media.audio.common.types/2/android/media/audio/common/Void.aidl",
+    ],
+    visibility = ["//vendor/google:__subpackages__"],
 )

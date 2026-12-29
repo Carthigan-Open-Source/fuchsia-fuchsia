@@ -53,6 +53,20 @@ type PlatformInfo = struct {
     parent_bdfs ParentBdfs:optional;
 };
 
+/// A memory-mapped configuration access region covering buses
+/// `start_bus`..=`end_bus`. Offset 0 of `vmo` is function `start_bus`:00.0,
+/// laid out as an ECAM (4 KiB per function) when `is_extended` is true and a
+/// legacy CAM (256 bytes per function) otherwise. Functions whose config space
+/// would fall beyond the end of `vmo` don't exist.
+type Cam = resource struct {
+    vmo zx.Handle:<VMO, zx.Rights.READ | zx.Rights.WRITE | zx.Rights.MAP | zx.Rights.DUPLICATE | zx.Rights.TRANSFER>;
+    start_bus uint8;
+    end_bus uint8;
+    is_extended bool;
+};
+
+const MAX_CAMS uint32 = 16;
+
 /// Everything a PCI root provider exposes except config-space access. Every
 /// provider serves this.
 closed protocol Root {
@@ -67,14 +81,14 @@ closed protocol Root {
         info PlatformInfo;
     }) error zx.Status;
 
-    /// Returns the MMIO configuration access mechanism for this root.
-    /// `is_extended` is true for an ECAM (4 KiB of config space per function)
-    /// and false for a legacy CAM (256 bytes per function). Returns
-    /// ZX_ERR_NOT_SUPPORTED when the root has no MMIO config space, in which
-    /// case config space is reached through the `Config` protocol.
+    /// Returns the MMIO configuration access regions for this root. `cams`
+    /// must be non-empty and ordered by ascending bus number. Regions cover
+    /// non-overlapping bus ranges within `PlatformInfo.start_bus_num`..=`end_bus_num`;
+    /// buses no region covers have no functions. Returns ZX_ERR_NOT_SUPPORTED
+    /// when the root has no MMIO config space, in which case config space is
+    /// reached through the `Config` protocol.
     strict GetCam() -> (resource struct {
-        vmo zx.Handle:<VMO, zx.Rights.READ | zx.Rights.WRITE | zx.Rights.MAP | zx.Rights.DUPLICATE | zx.Rights.TRANSFER>;
-        is_extended bool;
+        cams vector<Cam>:MAX_CAMS;
     }) error zx.Status;
 
     /// Returns the interrupt for a legacy vector named in

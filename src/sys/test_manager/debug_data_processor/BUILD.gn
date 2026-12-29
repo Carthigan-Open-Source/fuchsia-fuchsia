@@ -33,7 +33,6 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 source_set("lib") {
-  testonly = true
   sources = [
     "data_processor.cc",
     "data_processor_fidl.cc",
@@ -60,7 +59,6 @@ source_set("lib") {
 }
 
 executable("debug_data_processor_bin") {
-  testonly = true
   sources = [ "processor_main.cc" ]
   output_name = "debug_data_processor"
   deps = [
@@ -75,13 +73,11 @@ executable("debug_data_processor_bin") {
 }
 
 fuchsia_component_manifest("debug_data_processor_manifest") {
-  testonly = true
   component_name = "debug_data_processor"
   manifest = "meta/debug_data_processor.cml"
 }
 
 fuchsia_component("debug_data_processor") {
-  testonly = true
   cm_label = ":debug_data_processor_manifest"
   visibility = [
     ":*",

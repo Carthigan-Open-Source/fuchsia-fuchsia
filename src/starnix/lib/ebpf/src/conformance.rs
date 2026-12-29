@@ -3,550 +3,22 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
-pub mod test {
+mod test {
     #![allow(
         clippy::undocumented_unsafe_blocks,
         reason = "Force documented unsafe blocks in Starnix"
     )]
     use crate::{
-        BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_AND, BPF_ARSH, BPF_ATOMIC, BPF_B, BPF_CALL,
-        BPF_CMPXCHG, BPF_DIV, BPF_DW, BPF_END, BPF_EXIT, BPF_FETCH, BPF_H, BPF_IMM, BPF_IND,
-        BPF_JA, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JLE, BPF_JLT, BPF_JMP, BPF_JMP32, BPF_JNE, BPF_JSET,
-        BPF_JSGE, BPF_JSGT, BPF_JSLE, BPF_JSLT, BPF_LD, BPF_LDX, BPF_LSH, BPF_MEM, BPF_MOD,
-        BPF_MOV, BPF_MUL, BPF_NEG, BPF_OR, BPF_RSH, BPF_SRC_IMM, BPF_SRC_REG, BPF_ST, BPF_STX,
-        BPF_SUB, BPF_TO_BE, BPF_TO_LE, BPF_W, BPF_XCHG, BPF_XOR, BpfValue, CallingContext,
-        DataWidth, EbpfHelperImpl, EbpfInstruction, EbpfProgramContext, FieldDescriptor, FieldType,
-        FromBpfValue, FunctionSignatureBuilder, HelperDefinition, MapFlags, MapReference,
-        MapSchema, MapTypeFilter, MemoryId, MemoryParameterSize, NullVerifierLogger, Packet,
-        PointerOrigin, ProgramArgument, StructDescriptor, Type, link_program_dynamic,
+        BpfValue, CallingContext, DataWidth, EbpfHelperImpl, EbpfProgramContext, FieldDescriptor,
+        FieldType, FromBpfValue, FunctionSignatureBuilder, HelperDefinition, MapFlags,
+        MapReference, MapSchema, MapTypeFilter, MemoryId, MemoryParameterSize, NullVerifierLogger,
+        Packet, PointerOrigin, ProgramArgument, StructDescriptor, Type, link_program_dynamic,
         new_memory_id, static_helper_set, verify_program,
     };
-    use pest::Parser;
-    use pest::iterators::Pair;
-    use pest_derive::Parser;
+    use ebpf_asm::{Expected, TestCase};
     use std::collections::HashMap;
-    use std::str::FromStr;
     use std::sync::LazyLock;
     use test_case::test_case;
-
-    #[derive(Parser)]
-    #[grammar_inline = r##"
-rules = { SOI ~
-          ( ASM | MEMORY | RAW | ( RESULT | ERROR ) | IGNORED_SECTIONS | EOL )* ~
-          EOI }
-
-WHITESPACE = _{ " " }
-_COMMENT   = _{ "#" ~ (!NEWLINE ~ ANY)* ~ NEWLINE }
-EOL = _{ NEWLINE | _COMMENT }
-SECTION_MARKER = _{ "-- " }
-
-HEXPREFIX = _{ "0x" }
-HEXSUFFIX = { ASCII_HEX_DIGIT+ }
-HEXNUM = _{ HEXPREFIX ~ HEXSUFFIX }
-DECNUM = @{ ASCII_DIGIT+ }
-NUM = { HEXNUM | DECNUM }
-SIGN = { "+" | "-" }
-IMM = { SIGN? ~ NUM }
-OFFSET = { SIGN ~ NUM }
-EXIT = { "exit" }
-
-REG_PREFIX = _{ "%r" }
-REG_NUMBER = @{ ASCII_DIGIT{1, 2} }
-REG = _{ REG_PREFIX ~ REG_NUMBER }
-DEREF = { "[" ~ REG ~ OFFSET? ~ "]" }
-
-BASE_BINARY_OP = @{ "add" | "sub" | "mul" | "div" | "or" | "and" | "lsh" | "rsh" | "mod" |
-                    "xor" | "mov" | "arsh" }
-BINARY_OP = @{ BASE_BINARY_OP ~ ( "32" )? }
-UNARY_OP = @{ ( "neg" ~ ( "32" )? ) | "le16" | "le32" | "le64" | "be16" | "be32" | "be64" }
-
-ALU_INSTRUCTION = { ( UNARY_OP ~ REG ) |
-                    ( BINARY_OP  ~ REG ~ "," ~ (REG | IMM) ) }
-
-BASE_ATOMIC_OP = @{ "add" | "and" | "or" | "xor" | "cmpxchg" | "xchg" }
-ATOMIC_OP = @{ BASE_ATOMIC_OP ~ ( "32" )? }
-
-FETCH = { "fetch" }
-ATOMIC_INSTRUCTION = { "lock" ~ FETCH ? ~ ATOMIC_OP ~ DEREF ~ "," ~ REG }
-
-STORE_REG_OP = @{ "stxb" | "stxh" | "stxw" | "stxdw" }
-STORE_IMM_OP = @{ "stb" | "sth" | "stw" | "stdw" }
-LOAD_OP = @{ "ldxb" | "ldxh" | "ldxw" | "ldxdw" }
-LOAD_PACKET_OP = @{ "ldpb" | "ldph" | "ldpw" | "ldpdw" }
-LDDW_OP = @{ "lddw" }
-MAP_INDEX = { "map" ~ "[" ~ IMM ~ "]" }
-MAP_VALUE = { "map_val" ~ "[" ~ IMM ~ "]" ~ OFFSET? }
-
-MEM_INSTRUCTION = { ( STORE_REG_OP ~ DEREF ~ "," ~ REG ) |
-                    ( STORE_IMM_OP ~ DEREF ~ "," ~ IMM ) |
-                    ( LOAD_OP ~ REG ~ "," ~ DEREF ) |
-                    ( LDDW_OP ~ REG ~ "," ~ MAP_VALUE ) |
-                    ( LDDW_OP ~ REG ~ "," ~ MAP_INDEX ) |
-                    ( LDDW_OP ~ REG ~ "," ~ IMM ) |
-                    ( LOAD_PACKET_OP ~ REG? ~ OFFSET? ) }
-
-BASE_JMP_OP = @{ "jeq" | "jgt" | "jge" | "jlt" | "jle" | "jset" | "jne" | "jsgt" |
-                 "jsge" | "jslt" | "jsle" }
-JMP_OP = @{ BASE_JMP_OP ~ ( "32" )? }
-
-JMP_CONDITIONAL = { JMP_OP ~ REG ~ "," ~ (REG | IMM) ~ "," ~ ( OFFSET | EXIT ) }
-JMP = { "ja" ~ OFFSET }
-CALL = { "call" ~ IMM }
-JMP_INSTRUCTION = { JMP_CONDITIONAL |
-                    JMP |
-                    CALL |
-                    EXIT }
-
-ASM_INSTRUCTION = { (   ALU_INSTRUCTION |
-                        MEM_INSTRUCTION |
-                        JMP_INSTRUCTION |
-                        ATOMIC_INSTRUCTION |
-                        ""
-                    ) ~ EOL }
-
-ASM_INSTRUCTIONS = { ASM_INSTRUCTION+ }
-
-ASM = _{ "-- asm" ~ EOL ~
-         ASM_INSTRUCTIONS }
-
-IGNORED_SECTION_MARKS = _{ "-- c" | "-- no register offset" | "-- no jit" }
-IGNORED_SECTIONS = _{ EOL* ~ IGNORED_SECTION_MARKS ~ EOL ~
-                      ((!(SECTION_MARKER | NEWLINE) ~ ANY)* ~ EOL)* }
-
-MEMORY_DATA = { ASCII_HEX_DIGIT{2} }
-MEMORY = { "-- mem" ~ EOL ~
-           (MEMORY_DATA* ~ EOL)* }
-
-RESULT = { "-- result" ~ EOL ~
-           IMM ~  EOL }
-
-ERROR = { ( "-- error pattern" | "-- error" ) ~ EOL ~
-          (!NEWLINE ~ ANY)* ~ EOL }
-
-RAW_VALUE = { ASCII_HEX_DIGIT{16} }
-RAW_LINE = _{ "0x" ~ RAW_VALUE }
-RAW = { "-- raw" ~ EOL ~
-        (RAW_LINE ~  EOL)* }
-"##]
-    struct TestGrammar {}
-
-    const HEXADECIMAL_BASE: u32 = 16;
-
-    enum Value {
-        Plus(u64),
-        Minus(u64),
-    }
-
-    impl Value {
-        fn as_u64(&self) -> u64 {
-            match self {
-                Self::Plus(v) => *v,
-                Self::Minus(v) => -(*v as i64) as u64,
-            }
-        }
-
-        fn as_i32(&self) -> i32 {
-            match self {
-                Self::Plus(v) => (*v as u32) as i32,
-                Self::Minus(v) => i32::try_from(-i64::try_from(*v).unwrap()).unwrap(),
-            }
-        }
-
-        fn as_i16(&self) -> i16 {
-            match self {
-                Self::Plus(v) => u16::try_from(*v).unwrap() as i16,
-                Self::Minus(v) => i16::try_from(-i64::try_from(*v).unwrap()).unwrap(),
-            }
-        }
-
-        fn as_i32_pair(&self) -> (i32, i32) {
-            let v = self.as_u64();
-            let (low, high) = (v as i32, (v >> 32) as i32);
-            (low, high)
-        }
-    }
-
-    struct ConformanceParser {}
-
-    impl ConformanceParser {
-        fn parse_result(pair: Pair<'_, Rule>) -> u64 {
-            assert_eq!(pair.as_rule(), Rule::RESULT);
-            Self::parse_value(pair.into_inner().next().unwrap()).as_u64()
-        }
-
-        fn parse_asm(pair: Pair<'_, Rule>) -> Vec<EbpfInstruction> {
-            assert_eq!(pair.as_rule(), Rule::ASM_INSTRUCTIONS);
-            let mut result: Vec<EbpfInstruction> = vec![];
-            for entry in pair.into_inner() {
-                match entry.as_rule() {
-                    Rule::ASM_INSTRUCTION => {
-                        for instruction in Self::parse_asm_instruction(entry) {
-                            result.push(instruction);
-                        }
-                    }
-                    r @ _ => unreachable!("unexpected rule {r:?}"),
-                }
-            }
-            result
-        }
-
-        fn parse_deref(pair: Pair<'_, Rule>) -> (u8, i16) {
-            assert_eq!(pair.as_rule(), Rule::DEREF);
-            let mut inner = pair.into_inner();
-            let reg = Self::parse_reg(inner.next().unwrap());
-            let offset =
-                if let Some(token) = inner.next() { Self::parse_offset_or_exit(token) } else { 0 };
-            (reg, offset)
-        }
-
-        fn parse_memory_size(value: &str) -> u8 {
-            match value {
-                "b" => BPF_B,
-                "h" => BPF_H,
-                "w" => BPF_W,
-                "dw" => BPF_DW,
-                r @ _ => unreachable!("unexpected memory size {r:?}"),
-            }
-        }
-
-        fn parse_mem_instruction(pair: Pair<'_, Rule>) -> Vec<EbpfInstruction> {
-            assert_eq!(pair.as_rule(), Rule::MEM_INSTRUCTION);
-            let mut inner = pair.into_inner();
-            let op = inner.next().unwrap();
-            match op.as_rule() {
-                Rule::STORE_REG_OP => {
-                    let (dst_reg, offset) = Self::parse_deref(inner.next().unwrap());
-                    let src_reg = Self::parse_reg(inner.next().unwrap());
-                    vec![EbpfInstruction::new(
-                        BPF_MEM | BPF_STX | Self::parse_memory_size(&op.as_str()[3..]),
-                        dst_reg,
-                        src_reg,
-                        offset,
-                        0,
-                    )]
-                }
-                Rule::STORE_IMM_OP => {
-                    let (dst_reg, offset) = Self::parse_deref(inner.next().unwrap());
-                    let imm = Self::parse_value(inner.next().unwrap()).as_i32();
-                    vec![EbpfInstruction::new(
-                        BPF_MEM | BPF_ST | Self::parse_memory_size(&op.as_str()[2..]),
-                        dst_reg,
-                        0,
-                        offset,
-                        imm,
-                    )]
-                }
-                Rule::LOAD_OP => {
-                    let dst_reg = Self::parse_reg(inner.next().unwrap());
-                    let (src_reg, offset) = Self::parse_deref(inner.next().unwrap());
-                    vec![EbpfInstruction::new(
-                        BPF_MEM | BPF_LDX | Self::parse_memory_size(&op.as_str()[3..]),
-                        dst_reg,
-                        src_reg,
-                        offset,
-                        0,
-                    )]
-                }
-                Rule::LDDW_OP => {
-                    let dst_reg = Self::parse_reg(inner.next().unwrap());
-                    let next = inner.next().unwrap();
-                    match next.as_rule() {
-                        Rule::MAP_INDEX => {
-                            let imm = Self::parse_value(next.into_inner().next().unwrap()).as_i32();
-                            let code = BPF_IMM | BPF_LD | BPF_DW;
-                            vec![
-                                EbpfInstruction::new(
-                                    code,
-                                    dst_reg,
-                                    crate::api::BPF_PSEUDO_MAP_IDX,
-                                    0,
-                                    imm,
-                                ),
-                                EbpfInstruction::new(0, 0, 0, 0, 0),
-                            ]
-                        }
-                        Rule::MAP_VALUE => {
-                            let mut map_inner = next.into_inner();
-                            let map_idx = Self::parse_value(map_inner.next().unwrap()).as_i32();
-                            let offset =
-                                map_inner.next().map_or(0, |pair| Self::parse_value(pair).as_i32());
-                            let code = BPF_IMM | BPF_LD | BPF_DW;
-                            vec![
-                                EbpfInstruction::new(
-                                    code,
-                                    dst_reg,
-                                    crate::api::BPF_PSEUDO_MAP_IDX_VALUE,
-                                    0,
-                                    map_idx,
-                                ),
-                                EbpfInstruction::new(0, 0, 0, 0, offset),
-                            ]
-                        }
-                        Rule::IMM => {
-                            let value = Self::parse_value(next);
-                            let (low, high) = value.as_i32_pair();
-                            let code = BPF_IMM | BPF_LD | BPF_DW;
-                            vec![
-                                EbpfInstruction::new(code, dst_reg, 0, 0, low),
-                                EbpfInstruction::new(0, 0, 0, 0, high),
-                            ]
-                        }
-                        r @ _ => unreachable!("unexpected rule {r:?}"),
-                    }
-                }
-                Rule::LOAD_PACKET_OP => {
-                    let code = BPF_LD | Self::parse_memory_size(&op.as_str()[3..]);
-                    let mut instruction = EbpfInstruction::new(code, 0, 0, 0, 0);
-                    let mut is_ind = false;
-                    while let Some(inner) = inner.next() {
-                        match inner.as_rule() {
-                            Rule::REG_NUMBER => {
-                                instruction.set_src_reg(Self::parse_reg(inner));
-                                is_ind = true;
-                            }
-                            Rule::OFFSET => {
-                                instruction.set_imm(Self::parse_value(inner).as_i32());
-                            }
-                            r @ _ => unreachable!("unexpected rule {r:?}"),
-                        }
-                    }
-                    if is_ind {
-                        instruction.set_code(code | BPF_IND);
-                    } else {
-                        instruction.set_code(code | BPF_ABS);
-                    }
-                    vec![instruction]
-                }
-                r @ _ => unreachable!("unexpected rule {r:?}"),
-            }
-        }
-
-        fn parse_asm_instruction(pair: Pair<'_, Rule>) -> Vec<EbpfInstruction> {
-            assert_eq!(pair.as_rule(), Rule::ASM_INSTRUCTION);
-            if let Some(entry) = pair.into_inner().next() {
-                match entry.as_rule() {
-                    Rule::ALU_INSTRUCTION => {
-                        vec![Self::parse_alu_instruction(entry)]
-                    }
-                    Rule::ATOMIC_INSTRUCTION => {
-                        vec![Self::parse_atomic_instruction(entry)]
-                    }
-                    Rule::JMP_INSTRUCTION => {
-                        vec![Self::parse_jmp_instruction(entry)]
-                    }
-                    Rule::MEM_INSTRUCTION => Self::parse_mem_instruction(entry),
-                    r @ _ => unreachable!("unexpected rule {r:?}"),
-                }
-            } else {
-                vec![]
-            }
-        }
-
-        fn parse_alu_binary_op(value: &str) -> u8 {
-            let mut code: u8 = 0;
-            let op = if &value[value.len() - 2..] == "32" {
-                code |= BPF_ALU;
-                &value[..value.len() - 2]
-            } else {
-                code |= BPF_ALU64;
-                value
-            };
-            code |= match op {
-                "add" => BPF_ADD,
-                "sub" => BPF_SUB,
-                "mul" => BPF_MUL,
-                "div" => BPF_DIV,
-                "or" => BPF_OR,
-                "and" => BPF_AND,
-                "lsh" => BPF_LSH,
-                "rsh" => BPF_RSH,
-                "mod" => BPF_MOD,
-                "xor" => BPF_XOR,
-                "mov" => BPF_MOV,
-                "arsh" => BPF_ARSH,
-                _ => unreachable!("unexpected operation {op}"),
-            };
-            code
-        }
-
-        fn parse_alu_unary_op(value: &str) -> (u8, i32) {
-            let (code, imm) = match value {
-                "neg" => (BPF_ALU64 | BPF_NEG, 0),
-                "neg32" => (BPF_ALU | BPF_NEG, 0),
-                "be16" => (BPF_ALU | BPF_END | BPF_TO_BE, 16),
-                "be32" => (BPF_ALU | BPF_END | BPF_TO_BE, 32),
-                "be64" => (BPF_ALU | BPF_END | BPF_TO_BE, 64),
-                "le16" => (BPF_ALU | BPF_END | BPF_TO_LE, 16),
-                "le32" => (BPF_ALU | BPF_END | BPF_TO_LE, 32),
-                "le64" => (BPF_ALU | BPF_END | BPF_TO_LE, 64),
-                _ => unreachable!("unexpected operation {value}"),
-            };
-            (code, imm)
-        }
-
-        fn parse_reg(pair: Pair<'_, Rule>) -> u8 {
-            assert_eq!(pair.as_rule(), Rule::REG_NUMBER);
-            u8::from_str(&pair.as_str()).expect("parse register")
-        }
-
-        fn parse_num(pair: Pair<'_, Rule>) -> u64 {
-            assert_eq!(pair.as_rule(), Rule::NUM);
-            let num = pair.into_inner().next().unwrap();
-            match num.as_rule() {
-                Rule::DECNUM => num.as_str().parse().unwrap(),
-                Rule::HEXSUFFIX => u64::from_str_radix(num.as_str(), HEXADECIMAL_BASE).unwrap(),
-                r @ _ => unreachable!("unexpected rule {r:?}"),
-            }
-        }
-
-        fn parse_value(pair: Pair<'_, Rule>) -> Value {
-            assert!(pair.as_rule() == Rule::IMM || pair.as_rule() == Rule::OFFSET);
-            let mut inner = pair.into_inner();
-            let mut negative = false;
-            let maybe_sign = inner.next().unwrap();
-            let num = {
-                match maybe_sign.as_rule() {
-                    Rule::SIGN => {
-                        negative = maybe_sign.as_str() == "-";
-                        inner.next().unwrap()
-                    }
-                    Rule::NUM => maybe_sign,
-                    r @ _ => unreachable!("unexpected rule {r:?}"),
-                }
-            };
-            let num = Self::parse_num(num);
-            if negative { Value::Minus(num) } else { Value::Plus(num) }
-        }
-
-        fn parse_src(pair: Pair<'_, Rule>, instruction: &mut EbpfInstruction) {
-            match pair.as_rule() {
-                Rule::REG_NUMBER => {
-                    instruction.set_src_reg(Self::parse_reg(pair));
-                    instruction.set_code(instruction.code() | BPF_SRC_REG);
-                }
-                Rule::IMM => {
-                    instruction.set_imm(Self::parse_value(pair).as_i32());
-                    instruction.set_code(instruction.code() | BPF_SRC_IMM);
-                }
-                r @ _ => unreachable!("unexpected rule {r:?}"),
-            }
-        }
-
-        fn parse_alu_instruction(pair: Pair<'_, Rule>) -> EbpfInstruction {
-            let mut inner = pair.into_inner();
-            let op = inner.next().unwrap();
-            match op.as_rule() {
-                Rule::BINARY_OP => {
-                    let code = Self::parse_alu_binary_op(op.as_str());
-                    let dst_reg = Self::parse_reg(inner.next().unwrap());
-                    let mut instruction = EbpfInstruction::new(code, dst_reg, 0, 0, 0);
-                    Self::parse_src(inner.next().unwrap(), &mut instruction);
-                    instruction
-                }
-                Rule::UNARY_OP => {
-                    let (code, imm) = Self::parse_alu_unary_op(op.as_str());
-                    let dst_reg = Self::parse_reg(inner.next().unwrap());
-                    EbpfInstruction::new(code, dst_reg, 0, 0, imm)
-                }
-                r @ _ => unreachable!("unexpected rule {r:?}"),
-            }
-        }
-
-        fn parse_atomic_instruction(pair: Pair<'_, Rule>) -> EbpfInstruction {
-            let mut inner = pair.into_inner();
-            let (op, fetch) = {
-                let next = inner.next().unwrap();
-                let fetch = next.as_rule() == Rule::FETCH;
-                if fetch { (inner.next().unwrap(), fetch) } else { (next, false) }
-            };
-            assert_eq!(op.as_rule(), Rule::ATOMIC_OP);
-            let (op, is_32) = {
-                let op = op.as_str();
-                if op.ends_with("32") { (&op[0..op.len() - 2], true) } else { (&op[..], false) }
-            };
-            let code = BPF_ATOMIC | BPF_STX | (if is_32 { BPF_W } else { BPF_DW });
-            let mut imm = match op {
-                "add" => BPF_ADD,
-                "and" => BPF_AND,
-                "or" => BPF_OR,
-                "xor" => BPF_XOR,
-                "xchg" => BPF_XCHG,
-                "cmpxchg" => BPF_CMPXCHG,
-                _ => unreachable!("unexpected operation {op}"),
-            };
-            if fetch {
-                imm |= BPF_FETCH;
-            }
-            let (dst_reg, offset) = Self::parse_deref(inner.next().unwrap());
-            let src_reg = Self::parse_reg(inner.next().unwrap());
-
-            EbpfInstruction::new(code, dst_reg, src_reg, offset, imm as i32)
-        }
-
-        fn parse_offset_or_exit(pair: Pair<'_, Rule>) -> i16 {
-            match pair.as_rule() {
-                Rule::OFFSET => Self::parse_value(pair).as_i16(),
-                // This has no equivalent in ebpf. Ensure the verification fails if it takes
-                // branch.
-                Rule::EXIT => -1,
-                r @ _ => unreachable!("unexpected rule {r:?}"),
-            }
-        }
-
-        fn parse_jmp_op(value: &str) -> u8 {
-            let mut code: u8 = 0;
-            // Special case for operation ending by 32 but not being BPF_ALU necessarily
-            let op = if &value[value.len() - 2..] == "32" {
-                code |= BPF_JMP32;
-                &value[..value.len() - 2]
-            } else {
-                code |= BPF_JMP;
-                value
-            };
-            code |= match op {
-                "jeq" => BPF_JEQ,
-                "jgt" => BPF_JGT,
-                "jge" => BPF_JGE,
-                "jlt" => BPF_JLT,
-                "jle" => BPF_JLE,
-                "jset" => BPF_JSET,
-                "jne" => BPF_JNE,
-                "jsgt" => BPF_JSGT,
-                "jsge" => BPF_JSGE,
-                "jslt" => BPF_JSLT,
-                "jsle" => BPF_JSLE,
-                _ => unreachable!("unexpected operation {op}"),
-            };
-            code
-        }
-        fn parse_jmp_instruction(pair: Pair<'_, Rule>) -> EbpfInstruction {
-            let mut inner = pair.into_inner();
-            let op = inner.next().unwrap();
-            match op.as_rule() {
-                Rule::JMP_CONDITIONAL => {
-                    let mut inner = op.into_inner();
-                    let code = Self::parse_jmp_op(inner.next().unwrap().as_str());
-                    let dst_reg = Self::parse_reg(inner.next().unwrap());
-                    let mut instruction = EbpfInstruction::new(code, dst_reg, 0, 0, 0);
-                    Self::parse_src(inner.next().unwrap(), &mut instruction);
-                    instruction.set_offset(Self::parse_offset_or_exit(inner.next().unwrap()));
-                    instruction
-                }
-                Rule::JMP => {
-                    let mut inner = op.into_inner();
-                    let offset = Self::parse_offset_or_exit(inner.next().unwrap());
-                    EbpfInstruction::new(BPF_JMP | BPF_JA, 0, 0, offset, 0)
-                }
-                Rule::CALL => {
-                    let mut inner = op.into_inner();
-                    let imm = Self::parse_value(inner.next().unwrap()).as_i32();
-                    EbpfInstruction::new(BPF_JMP | BPF_CALL, 0, 0, 0, imm)
-                }
-                Rule::EXIT => EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-                r @ _ => unreachable!("unexpected rule {r:?}"),
-            }
-        }
-    }
 
     /// Index of the test map whose value can be obtained with the
     /// `map_lookup_value` helper. Must match the position of the map in the
@@ -1130,79 +602,6 @@ RAW = { "-- raw" ~ EOL ~
             ]
         });
 
-    struct TestCase {
-        code: Vec<EbpfInstruction>,
-        result: Option<u64>,
-        memory: Option<Vec<u8>>,
-    }
-
-    impl TestCase {
-        fn parse(content: &str) -> Option<Self> {
-            let mut pairs =
-                TestGrammar::parse(Rule::rules, content).expect("Parsing must be successful");
-            let mut code: Option<Vec<EbpfInstruction>> = None;
-            let mut result: Option<Option<u64>> = None;
-            let mut memory: Option<Vec<u8>> = None;
-            let mut raw: Option<Vec<EbpfInstruction>> = None;
-            for entry in pairs.next().unwrap().into_inner() {
-                match entry.as_rule() {
-                    Rule::ASM_INSTRUCTIONS => {
-                        assert!(code.is_none());
-                        code = Some(ConformanceParser::parse_asm(entry));
-                    }
-                    Rule::RESULT => {
-                        if result.is_none() {
-                            result = Some(Some(ConformanceParser::parse_result(entry)));
-                        }
-                    }
-                    Rule::ERROR => {
-                        result = Some(None);
-                    }
-                    Rule::MEMORY => {
-                        assert!(memory.is_none());
-                        let mut bytes = vec![];
-                        for byte_pair in entry.into_inner() {
-                            assert_eq!(byte_pair.as_rule(), Rule::MEMORY_DATA);
-                            bytes.push(
-                                u8::from_str_radix(byte_pair.as_str(), HEXADECIMAL_BASE).unwrap(),
-                            );
-                        }
-                        memory = Some(bytes);
-                    }
-                    Rule::RAW => {
-                        assert!(raw.is_none());
-                        let mut instructions = vec![];
-                        for byte_str in entry.into_inner() {
-                            assert_eq!(byte_str.as_rule(), Rule::RAW_VALUE);
-                            let value =
-                                u64::from_str_radix(byte_str.as_str(), HEXADECIMAL_BASE).unwrap();
-                            instructions.push(EbpfInstruction::from(value));
-                        }
-                        raw = Some(instructions);
-                    }
-                    Rule::EOI => (),
-                    r @ _ => unreachable!("unexpected rule {r:?}"),
-                }
-            }
-            assert!(raw.is_some() || code.is_some());
-            if raw.is_some() && code.is_some() {
-                // Check equality
-                let raw = raw.as_ref().unwrap();
-                let code = code.as_ref().unwrap();
-                assert_eq!(raw.len(), code.len());
-                for (raw, code) in raw.iter().zip(code.iter()) {
-                    assert_eq!(raw, code);
-                }
-                if result.is_none() {
-                    // Special case that only tests the assembler.
-                    return None;
-                }
-            }
-            let code = if let Some(code) = code { code } else { raw.unwrap() };
-            Some(TestCase { code, result: result.unwrap(), memory })
-        }
-    }
-
     extern "C" fn gather_bytes(
         _context: &mut TestEbpfRunContext,
         a: BpfValue,
@@ -1391,27 +790,30 @@ RAW = { "-- raw" ~ EOL ~
         arg1
     }
 
-    pub fn parse_asm(data: &str) -> Vec<EbpfInstruction> {
-        let mut pairs =
-            TestGrammar::parse(Rule::ASM_INSTRUCTIONS, data).expect("Parsing must be successful");
-        ConformanceParser::parse_asm(pairs.next().unwrap())
-    }
-
-    #[test]
-    fn test_parse_asm() {
-        let code = "exit\n";
-        assert_eq!(parse_asm(code).len(), 1);
+    struct TestData {
+        content: &'static str,
+        check_error_message: bool,
     }
 
     macro_rules! ubpf_test_data {
         ($file_name:tt) => {
-            include_str!(concat!("../../../../../third_party/ubpf/src/tests/", $file_name))
+            TestData {
+                content: include_str!(concat!(
+                    "../../../../../third_party/ubpf/src/tests/",
+                    $file_name
+                )),
+                // Upstream uBPF test files expect uBPF-specific error strings.
+                check_error_message: false,
+            }
         };
     }
 
     macro_rules! local_test_data {
         ($file_name:tt) => {
-            include_str!(concat!("tests/", $file_name))
+            TestData {
+                content: include_str!(concat!("tests/", $file_name)),
+                check_error_message: true,
+            }
         };
     }
 
@@ -1592,6 +994,7 @@ RAW = { "-- raw" ~ EOL ~
     #[test_case(local_test_data!("err_context_parameter_releasable_alias.data"))]
     #[test_case(local_test_data!("err_infinite_loop_counter.data"))]
     #[test_case(local_test_data!("err_infinite_loop_same_state.data"))]
+    #[test_case(local_test_data!("err_jump_before_pc_zero.data"))]
     #[test_case(local_test_data!("err_lddw_punning.data"))]
     #[test_case(local_test_data!("err_loop_jmp_seq_limit.data"))]
     #[test_case(local_test_data!("err_loop_path_depth_limit.data"))]
@@ -1637,6 +1040,7 @@ RAW = { "-- raw" ~ EOL ~
     #[test_case(local_test_data!("jeq32_disjoint_known_bits.data"))]
     #[test_case(local_test_data!("jeq64_disjoint_known_bits.data"))]
     #[test_case(local_test_data!("jeq64_known_bits_above_umax.data"))]
+    #[test_case(local_test_data!("jump_to_pc_zero.data"))]
     #[test_case(local_test_data!("malloc_double_free.data"))]
     #[test_case(local_test_data!("malloc_multiple_use_free.data"))]
     #[test_case(local_test_data!("malloc_null_check_jeq.data"))]
@@ -1677,9 +1081,11 @@ RAW = { "-- raw" ~ EOL ~
     #[test_case(local_test_data!("stack_oob_off_by_one.data"))]
     #[test_case(local_test_data!("subtract_distinct_pointers.data"))]
     #[test_case(local_test_data!("write_only_helper.data"))]
-    fn test_ebpf_conformance(content: &str) {
-        let Some(mut test_case) = TestCase::parse(content) else {
-            // Special case that only test the test framework.
+    fn test_ebpf_conformance(test_data: TestData) {
+        let mut test_case = TestCase::parse(test_data.content);
+        let Some(expected) = test_case.expected.take() else {
+            // Special case that only tests the assembler.
+            assert!(test_case.has_asm_and_raw, "missing `-- result` or `-- error` section");
             return;
         };
 
@@ -1722,20 +1128,28 @@ RAW = { "-- raw" ~ EOL ~
             &mut NullVerifierLogger,
         );
 
-        if let Some(value) = test_case.result {
-            let verified_program = verified_program.expect("program must be loadable");
-            let make_maps = || {
-                verified_program
-                    .maps()
-                    .iter()
-                    .map(|schema| TestMap { schema: *schema })
-                    .collect::<Vec<_>>()
-            };
-            let run_program = |program: &crate::EbpfProgram<
-                TestEbpfProgramContext,
-                crate::DynamicTypeChecker,
-            >,
-                               buffer: TestBuffer| {
+        let value = match expected {
+            Expected::Result(value) => value,
+            Expected::Error(expected_error) => {
+                let err = verified_program.expect_err("program must be rejected by verifier");
+                if test_data.check_error_message {
+                    assert_eq!(err.to_string(), expected_error);
+                }
+                return;
+            }
+        };
+
+        let verified_program = verified_program.expect("program must be loadable");
+        let make_maps = || {
+            verified_program
+                .maps()
+                .iter()
+                .map(|schema| TestMap { schema: *schema })
+                .collect::<Vec<_>>()
+        };
+        let run_program =
+            |program: &crate::EbpfProgram<TestEbpfProgramContext, crate::DynamicTypeChecker>,
+             buffer: TestBuffer| {
                 let data = if buffer.ptr.is_null() {
                     std::ptr::NonNull::<u8>::dangling().as_ptr() as u64
                 } else {
@@ -1751,29 +1165,26 @@ RAW = { "-- raw" ~ EOL ~
                 (result, context.map_value, context.test_struct.mutable_field)
             };
 
-            let program =
-                link_program_dynamic::<TestEbpfProgramContext>(&verified_program, make_maps())
-                    .expect("failed to link a test program");
-            let (result, map_value, mutable_field) = run_program(&program, test_memory);
-            assert_eq!(result, value);
+        let program =
+            link_program_dynamic::<TestEbpfProgramContext>(&verified_program, make_maps())
+                .expect("failed to link a test program");
+        let (result, map_value, mutable_field) = run_program(&program, test_memory);
+        assert_eq!(result, value);
 
-            if crate::jit::IS_SUPPORTED {
-                let jit_test_memory = TestBuffer::new(&mut jit_memory);
-                let jit_program = crate::program::test::link_program_jit_for_test::<
-                    TestEbpfProgramContext,
-                    crate::DynamicTypeChecker,
-                >(&verified_program, make_maps())
-                .expect("failed to JIT-link test program");
+        if crate::jit::IS_SUPPORTED {
+            let jit_test_memory = TestBuffer::new(&mut jit_memory);
+            let jit_program = crate::program::test::link_program_jit_for_test::<
+                TestEbpfProgramContext,
+                crate::DynamicTypeChecker,
+            >(&verified_program, make_maps())
+            .expect("failed to JIT-link test program");
 
-                let (jit_result, jit_map_value, jit_mutable_field) =
-                    run_program(&jit_program, jit_test_memory);
-                assert_eq!(jit_result, value);
-                assert_eq!(jit_map_value, map_value);
-                assert_eq!(jit_mutable_field, mutable_field);
-                assert_eq!(jit_memory, test_case.memory);
-            }
-        } else {
-            assert!(verified_program.is_err());
+            let (jit_result, jit_map_value, jit_mutable_field) =
+                run_program(&jit_program, jit_test_memory);
+            assert_eq!(jit_result, value);
+            assert_eq!(jit_map_value, map_value);
+            assert_eq!(jit_mutable_field, mutable_field);
+            assert_eq!(jit_memory, test_case.memory);
         }
     }
 }

@@ -1,0 +1,94 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "sysmem_fuzz_common",
+    testonly = True,
+    srcs = ["src/common.rs"],
+    crate_root = "src/common.rs",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
+        "//src/sysmem/server/rust:sysmem_server",
+        "//third_party/rust_crates/vendor:arbitrary",
+        "//zircon/system/ulib/sysmem-version/rust:sysmem-version",
+    ],
+)
+
+# Match //build/config/fuchsia:large_rust_stack (2 MiB): rustc_fuzzer links
+# via C++ fuchsia_library_fuzzer (256 KiB default stack), which overflows in
+# unoptimized debug builds when decoding large flat V1 FIDL structs.
+# Both Bazel and GN `rustc_fuzzer()` pass `-Wl,-zstack-size=0x200000` by default.
+rustc_fuzzer(
+    name = "sysmem_fuzzer",
+    srcs = ["src/sysmem_fuzzer.rs"],
+    crate_root = "src/sysmem_fuzzer.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    deps = [
+        ":sysmem_fuzz_common",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//third_party/rust_crates/vendor:arbitrary",
+    ],
+)
+
+fuzzer_component(
+    name = "sysmem-fuzzer-component",
+    manifest = "meta/sysmem_fuzzer.cml",
+    deps = [
+        ":sysmem_fuzzer",
+        "//src/sysmem/tests/sysmem/fuzz/corpus",
+    ],
+)
+
+# Match //build/config/fuchsia:large_rust_stack (2 MiB) for debug builds.
+# Both Bazel and GN `rustc_fuzzer()` pass `-Wl,-zstack-size=0x200000` by default.
+rustc_fuzzer(
+    name = "sysmem_fuzzer_multi",
+    srcs = ["src/sysmem_fuzzer_multi.rs"],
+    crate_root = "src/sysmem_fuzzer_multi.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    deps = [
+        ":sysmem_fuzz_common",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//third_party/rust_crates/vendor:arbitrary",
+    ],
+)
+
+fuzzer_component(
+    name = "sysmem-fuzzer-multi-component",
+    manifest = "meta/sysmem_fuzzer_multi.cml",
+    deps = [
+        ":sysmem_fuzzer_multi",
+        "//src/sysmem/tests/sysmem/fuzz/corpus_multi",
+    ],
+)
+
+# Stays private while GN dual-builds sysmem-fuzz-gn via bazel2gn (see
+# //build/bazel/rules/fuzzing/README.md).
+fuzzer_package(
+    name = "sysmem-fuzz",
+    rust_fuzzer_components = [
+        ":sysmem-fuzzer-component",
+        ":sysmem-fuzzer-multi-component",
+    ],
+)

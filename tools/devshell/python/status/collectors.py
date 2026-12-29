@@ -157,9 +157,7 @@ async def args_gn_collector() -> list[data.Result]:
     # This dict provides titles and optionally notes for variables
     # retrieved from args.gn. If a variable is not in this list,
     # it is not included in the command output.
-    ARGS_TITLE_MAP: OrderedDict[
-        str, typing.Tuple[str, str | None]
-    ] = OrderedDict(
+    ARGS_TITLE_MAP: OrderedDict[str, tuple[str, str | None]] = OrderedDict(
         boards=("Board", None),
         products=("Product", None),
         main_pb_label=("Product bundle", "set with `fx set-main-pb`"),

@@ -42,10 +42,12 @@ section.
 ### DFv2 driver development
 
 - [Overview][dfv2-overview]
+- [Fuchsia driver development][fuchsia-driver-development]
 
 - How-to
 
   - [Write a minimal DFv2 driver][write-a-minimal-driver]
+  - [Handle interrupts in a driver][handle-interrupts]
   - [Driver examples][driver-examples]
 
 - Tutorials
@@ -82,13 +84,11 @@ section.
 - Concepts
 
   - [DMA (Direct Memory Access)][dma]
+  - [Platform Bus][platform-bus]
 
 ### Fuchsia driver development
 
-- [Fuchsia driver development][fuchsia-driver-development]
 - [Building drivers][bulding-drivers]
-- [Interrupts][interrupts]
-- [Platform Bus][platform-bus]
 
 - Testing
 
@@ -200,7 +200,7 @@ section.
 [input-report-reader-library]: concepts/driver_architectures/input_drivers/input_report_reader.md
 [sdmmc-drivers-architecture]: concepts/driver_architectures/sdmmc_drivers/sdmmc.md
 [configuration]: concepts/driver_development/bar.md
-[interrupts]: concepts/driver_development/interrupts.md
+[handle-interrupts]: developer_guide/handle-interrupts-in-a-driver.md
 [dma]: concepts/driver_development/dma.md
 [gpio-init]: concepts/driver_development/gpio-initialization.md
 [set-up-compat-device-server]: migration/set-up-compat-device-server.md

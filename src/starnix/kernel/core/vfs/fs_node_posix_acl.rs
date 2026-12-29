@@ -11,12 +11,12 @@
 
 use crate::security;
 use crate::task::CurrentTask;
-use crate::vfs::posix_acl::UnvalidatedPosixAcl;
 use crate::vfs::{
     FsNode, FsNodeFlags, FsNodeInfo, FsStr, FsString, PosixAcl, ValueOrSize, XattrOp,
 };
 use fuchsia_runtime::UtcInstant;
 use linux_uapi::{XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT};
+use posix_acl::UnvalidatedPosixAcl;
 use starnix_sync::{FsNodePosixAclLock, LockDepGuard, LockDepMutex, WriteProofToken};
 use starnix_uapi::auth::{CAP_FOWNER, CAP_FSETID};
 use starnix_uapi::errors::{EINVAL, ENODATA, ENOTSUP, Errno};
@@ -398,6 +398,17 @@ impl From<&FsNodeInfo> for AccessCheckSnapshot {
             mode: info.mode,
             time_status_change: info.time_status_change,
         }
+    }
+}
+
+impl AccessCheckSnapshot {
+    /// Returns `true` if discretionary access for `fsuid` may depend on an extended access ACL.
+    ///
+    /// Matches Linux `acl_permission_check()` (`IS_POSIXACL && (mode & S_IRWXG)`): owners always
+    /// bypass `check_acl()`, and when `S_IRWXG` (`ACL_MASK`) is clear, Linux skips `check_acl()`
+    /// and evaluates owner, empty group, and other mode bits.
+    pub(super) fn needs_access_acl(&self, fsuid: uid_t) -> bool {
+        fsuid != self.uid && self.mode.intersects(FileMode::IRWXG)
     }
 }
 

@@ -4,7 +4,7 @@
 """Factory for initializing environment-specific MoblyDriver implementations."""
 
 import os
-from typing import Any, Optional
+from typing import Any
 
 from mobly_driver.api import api_infra
 from mobly_driver.driver import base, common, infra, local
@@ -23,14 +23,14 @@ class DriverFactory:
         self,
         honeydew_config: dict[str, Any],
         multi_device: bool = False,
-        config_path: Optional[str] = None,
-        params_path: Optional[str] = None,
-        ssh_path: Optional[str] = None,
-        target_address_type: Optional[str] = None,
-        ap_ip: Optional[str] = None,
-        ap_ssh_port: Optional[int] = None,
-        ap_ssh_key: Optional[str] = None,
-        ssh_key: Optional[str] = None,
+        config_path: str | None = None,
+        params_path: str | None = None,
+        ssh_path: str | None = None,
+        target_address_type: str | None = None,
+        ap_ip: str | None = None,
+        ap_ssh_port: int | None = None,
+        ap_ssh_key: str | None = None,
+        ssh_key: str | None = None,
     ) -> None:
         """Initializes the instance.
         Args:

@@ -20,6 +20,7 @@ package(default_applicable_licenses = ["//:license"])
 test_suite(
     name = "analysis_tests",
     tests = [
+        ":host_test_device_environments_without_e2e_tag_test",
         ":host_test_product_bundle_with_host_environment_test",
         ":host_test_product_bundle_without_environments_test",
         ":host_test_required_environments_empty_test",
@@ -76,7 +77,24 @@ host_test(
         ":astro_copy_env",
     ],
     product_bundle = "fake.product_bundle",
+    tags = [
+        "fuchsia:e2e",
+        "manual",
+    ],
+)
+
+host_test(
+    name = "host_test_device_environments_without_e2e_tag",
+    binary = ":fake_test",
+    environments = ["//build/testing/environments:astro_env"],
     tags = ["manual"],
+)
+
+analysis_failure_test(
+    name = "host_test_device_environments_without_e2e_tag_test",
+    expected_message = "Host tests with device environments must include the `fuchsia:e2e` tag",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":host_test_device_environments_without_e2e_tag",
 )
 
 verify_host_test_info(

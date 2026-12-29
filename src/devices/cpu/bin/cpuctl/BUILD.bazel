@@ -4,12 +4,11 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-# performance-domain.h is an internal header in srcs.
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "cpuctl",
     srcs = [
@@ -17,7 +16,6 @@ fx_cc_binary(
         "performance-domain.cc",
         "performance-domain.h",
     ],
-    visibility = ["//visibility:private"],
     deps = [
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
         "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_cpp",
@@ -30,8 +28,13 @@ fx_cc_binary(
     ],
 )
 
-# performance-domain.h is an internal header in srcs.
-# @bazel2gn:raw_attribute:public = []
+fx_packaged_binary(
+    name = "cpuctl_packaged",
+    binary = ":cpuctl",
+    binary_name = "cpuctl",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_cc_test_binary(
     name = "cpuctl-test-bin",
     srcs = [
@@ -39,7 +42,6 @@ fx_cc_test_binary(
         "performance-domain.cc",
         "performance-domain.h",
     ],
-    gn_output_name = "cpuctl-test",
     deps = [
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp_testing",

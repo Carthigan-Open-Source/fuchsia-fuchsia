@@ -1,0 +1,38 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Helper host interaction fixture that will:
+#
+# (1) Launches an emulator with the provided images.
+# (2) Waits for netstack to come up.
+# (3) Establishes a SSH Session to run the provided test.
+# (4) Collects test artifacts.
+# (5) Generates an indexed profile (profdata) from the available llvm-profile
+#     sink (expected profraw) and generates a json report, to be validated with
+#     the provided expectations.
+go_library(
+    name = "lib",
+    testonly = True,
+    srcs = ["coverage_verifier_test.go"],
+    importpath = "go.fuchsia.dev/fuchsia/src/tests/early-boot-coverage/host-test",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/tests/early-boot-coverage/standalone-test:__pkg__"],
+    deps = [
+        "//tools/build",
+        "//tools/debug/covargs:llvm_api",
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+        "//tools/integration/testsharder:testsharder_lib",
+        "//tools/lib/ffxutil",
+        "//tools/testing/runtests",
+        "//tools/testing/tap",
+        "//tools/testing/testrunner:lib",
+        "//tools/virtual_device:proto",
+    ],
+)

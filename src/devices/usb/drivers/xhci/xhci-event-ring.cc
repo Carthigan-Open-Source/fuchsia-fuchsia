@@ -6,6 +6,7 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/executor.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/fpromise/promise.h>
 #include <lib/zx/clock.h>
@@ -16,6 +17,8 @@
 #include <array>
 #include <limits>
 #include <optional>
+
+#include <fbl/ref_ptr.h>
 
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
 #include "src/devices/usb/drivers/xhci/xhci-enumeration.h"
@@ -731,7 +734,8 @@ void EventRing::ClearPendingPortStatusChanges() {
   executor_.run_until_idle();
 }
 
-bool EventRing::StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& context) {
+bool EventRing::StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& context,
+                                                const fbl::RefPtr<DeviceState>& device_state) {
   if (!context->request.has_value() || !std::holds_alternative<Request>(*context->request)) {
     return false;
   }
@@ -751,7 +755,7 @@ bool EventRing::StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& con
       desc->b_device_protocol =
           0;  // Don't support multi-TT unless we're sure the device supports it.
       ScheduleTask(
-          hci_->UsbHciResetEndpointAsync(request->header.device_id, 0)
+          hci_->UsbHciResetEndpointAsync(request->header.device_id, 0, device_state)
               .then([ctx = std::move(context)](fpromise::result<void, zx_status_t>& result) {
                 if (result.is_ok()) {
                   std::get<Request>(*ctx->request).Complete(ZX_OK, sizeof(*desc));
@@ -1161,7 +1165,17 @@ void EventRing::HandleTransferInterrupt() {
   if (unlikely(endpoint_id == 0)) {
     ep = &device_state->GetEndpoint();
   } else {
-    ep = &device_state->GetEndpoint(endpoint_id - 1);
+    ep = device_state->TryGetEndpoint(endpoint_id - 1);
+    if (!ep) {
+      fdf::warn("Transfer event for uninitialized endpoint {} on slot {}",
+                transfer_event->EndpointID(), transfer_event->SlotID());
+      return;
+    }
+  }
+  if (!ep->transfer_ring().active()) {
+    fdf::warn("Transfer event for inactive endpoint {} on slot {}", transfer_event->EndpointID(),
+              transfer_event->SlotID());
+    return;
   }
 
   if (transfer_event->CompletionCode() == CommandCompletionEvent::RingOverrun) {
@@ -1182,11 +1196,35 @@ void EventRing::HandleTransferInterrupt() {
   }
 
   auto& ring = ep->transfer_ring();
+  // Stop Endpoint may emit Stopped (26/27/28) for any endpoint type (xHCI 1.2
+  // §§4.6.9, 6.4.2.1, 6.4.5). Return early without reading the TRB pointer or
+  // clearing resynchronize_ so UsbHciCancelAllAsync() drains pending TDs
+  // outside HandleTransferInterrupt() (after StopEndpoint completes), keeping
+  // resync tracking if that drain is skipped (e.g. canceled promise or
+  // ring-token mismatch).
+  const uint32_t completion_code = transfer_event->CompletionCode();
+  if (completion_code == CommandCompletionEvent::Stopped ||
+      completion_code == CommandCompletionEvent::StoppedLengthInvalid ||
+      completion_code == CommandCompletionEvent::StoppedShortPacket) {
+    fdf::debug("Ignoring stopped transfer event (code {}) on slot {} endpoint {}", completion_code,
+               transfer_event->SlotID(), transfer_event->EndpointID());
+    return;
+  }
+
+  // Hold a transfer-completion scope from before CompleteTRB()/l.release()
+  // through out-of-lock ep->GetMapped() and ep->RequestComplete() calls so
+  // Endpoint::OnUnbound() waits before usb::EndpointServer::OnUnbound()
+  // flushes deferred completions and releases registered VMOs.
+  Endpoint::ScopedTransferCompletion completion_guard = ep->BeginTransferCompletion();
   if (transfer_event->CompletionCode() == CommandCompletionEvent::MissedServiceError) {
     fdf::debug("Missed service error on slot {} endpoint {}", transfer_event->SlotID(),
                transfer_event->EndpointID());
     std::unique_ptr<TRBContext> context;
     ring.CompleteTRB(nullptr, &context);
+    if (context) {
+      // Resynchronize pending TDs on the next event reaching CompleteTRB().
+      ring.set_resynchronize(true);
+    }
     l.release();
     if (!context) {
       fdf::warn("Missed service error on slot {} endpoint {} with no pending TRB",
@@ -1196,9 +1234,6 @@ void EventRing::HandleTransferInterrupt() {
     if (context->request.has_value()) {
       ep->RequestComplete(ZX_ERR_IO_MISSED_DEADLINE, 0, std::move(*context->request));
     }
-
-    // set resynchronize_ to wait for next successful transfer.
-    resynchronize_ = true;
     return;
   }
 
@@ -1218,12 +1253,14 @@ void EventRing::HandleTransferInterrupt() {
       TRB* trb = ring.PhysToVirt(erdp_virt_->ptr);
       ring.CompleteTRB(trb, &context);
     }
-    auto completions = ring.TakePendingTRBs();
+    // set_stall(true) blocks queueing until ResetEndpoint and
+    // SetTRDequeuePointer succeed.
+    auto completions = ring.TakePendingTRBs(/*advance_dequeue=*/true);
     l.release();
 
     if (context) {
       if (completions.is_empty()) {
-        bool handled = StallWorkaroundForDefectiveHubs(context);
+        bool handled = StallWorkaroundForDefectiveHubs(context, device_state);
         if (handled) {
           fdf::debug("Handled stall with workaround for defective hubs");
           return;
@@ -1289,26 +1326,9 @@ void EventRing::HandleTransferInterrupt() {
       }
     }
   });
-  if (resynchronize_) {
-    resynchronize_ = false;
+  if (ring.TakeResynchronize()) {
     // Resynchronize (4.11.2.5.2). Just find the next successful TRB.
     resynchronize_completions = ring.TakePendingTRBsUntil(trb);
-  }
-
-  // TODO(https://fxbug.dev/578577141): Handle Stopped completions on bulk and interrupt
-  // endpoints too. They are currently left to the catch-all below, which completes them
-  // with ZX_ERR_IO_INVALID and a warning instead of ZX_ERR_CANCELED.
-  if ((transfer_event->CompletionCode() == CommandCompletionEvent::Stopped ||
-       transfer_event->CompletionCode() == CommandCompletionEvent::StoppedLengthInvalid ||
-       transfer_event->CompletionCode() == CommandCompletionEvent::StoppedShortPacket) &&
-      ring.IsIsochronous()) {
-    // Stopped (codes 26/27/28) are the normal result of Stop Endpoint cancelling in-flight
-    // isochronous TRBs during ring buffer teardown. Leave the TRB in the pending list so that
-    // UsbHciCancelAllAsync drains and completes all pending requests after the Stop Endpoint
-    // command completes, avoiding RequestComplete calls (and resulting FIDL callbacks) from
-    // within the event ring handler.
-    l.release();
-    return;
   }
 
   // Read while the ring lock is still held; the error path below runs after it is released.
@@ -1333,7 +1353,7 @@ void EventRing::HandleTransferInterrupt() {
     }
     fdf::error("Lost a TRB! Completion code is {}", transfer_event->CompletionCode());
 
-    auto completions = ring.TakePendingTRBs();
+    auto completions = ring.TakePendingTRBs(/*advance_dequeue=*/false);
     l.release();
 
     // CompleteTRB already popped the head off the list, so complete it first.

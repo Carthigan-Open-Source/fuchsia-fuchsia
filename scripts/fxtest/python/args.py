@@ -155,6 +155,7 @@ class Flags:
     temporary_target_backend: TemporaryTargetBackend
     temporary_target_lifetime: TemporaryTargetLifetime
     temporary_gce_name: str | None
+    temporary_gce_nested_virtualization: bool | None
     preflight: bool
     ffx_usb_socket_path: str | None
 
@@ -855,7 +856,12 @@ def parse_args(
         "--min-severity-logs",
         nargs="*",
         metavar="LEVEL",
-        help="Minimum log severity (<selector>#<level> or <level>: FATAL|ERROR|WARN|INFO|DEBUG|TRACE).",
+        help=(
+            "Minimum log severity (<selector>#<level>, e.g. foo/bar#ERROR, "
+            "or <level>: FATAL|ERROR|WARN|INFO|DEBUG|TRACE). Selectors are "
+            "relative to the test, which is <root> itself. The first entry "
+            "that matches a component applies, so put a plain <level> last."
+        ),
         default=[],
     )
     execution.add_argument(
@@ -1017,6 +1023,19 @@ def parse_args(
         help=adv_help(
             "Explicit GCE instance name (RFC 1035 label, 1-63 chars) to start or reuse when "
             "--temporary-target-backend=gce."
+        ),
+    )
+    execution.add_argument(
+        "--temporary-gce-nested-virtualization",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=adv_help(
+            "Request hardware nested virtualization when starting or reusing a temporary GCE "
+            "target. Pass --temporary-gce-nested-virtualization to forward "
+            "--enable-nested-virtualization to `ffx gce start` and enforce the active-VM "
+            "mismatch guard, --no-temporary-gce-nested-virtualization to override "
+            "`gce.enable_nested_virtualization=true` in ffx config and skip the guard, or "
+            "omit to follow `gce.enable_nested_virtualization` in ffx config."
         ),
     )
 

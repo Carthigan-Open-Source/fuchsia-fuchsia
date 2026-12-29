@@ -10,9 +10,10 @@
  *      inflation) and injecting unbacked reserving writes.
  *
  * Out-of-model assumptions (explicit):
- *   - Sequential consistency (Acquire/Release/AcqRel memory ordering fidelity is
- *     audited separately and verified under C11 weak-memory semantics in follow-up
- *     Loom tests).
+ *   - Sequential consistency (load-bearing slot-payload and metadata-credit
+ *     Acquire/Release/AcqRel happens-before edges in Rust atomics are verified
+ *     under C11 weak-memory semantics by
+ *     `//src/storage/fxfs/transaction_fifo:transaction_fifo_loom_test`).
  *   - Infallible vmo.signal() on valid open VMO handles; atomic header updates and
  *     their trailing vmo.signal() syscalls are modeled as fused steps, while
  *     wait_for_room / wait_for_data clear(signal) and recheck sequences are

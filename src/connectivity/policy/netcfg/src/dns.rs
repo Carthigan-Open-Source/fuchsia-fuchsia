@@ -92,7 +92,7 @@ pub(super) async fn create_rdnss_stream(
 > {
     let watcher = fnet_ndp_ext::create_watcher_stream(
         &watcher_provider,
-        &fnet_ndp::RouterAdvertisementOptionWatcherParams {
+        fnet_ndp::RouterAdvertisementOptionWatcherParams {
             interest_types: Some(vec![
                 packet_formats_ndp::options::NdpOptionType::RecursiveDnsServer.into(),
             ]),

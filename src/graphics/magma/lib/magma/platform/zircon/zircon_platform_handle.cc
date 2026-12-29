@@ -52,6 +52,9 @@ std::string ZirconPlatformHandle::GetName() {
 
 // static
 bool PlatformHandle::duplicate_handle(uint32_t handle_in, uint32_t* handle_out) {
+  if (handle_in == ZX_HANDLE_INVALID)
+    return DRETF(false, "Invalid handle");
+
   zx_status_t status = zx_handle_duplicate(handle_in, ZX_RIGHT_SAME_RIGHTS, handle_out);
   if (status != ZX_OK)
     return DRETF(false, "zx_handle_duplicate failed: %d", status);

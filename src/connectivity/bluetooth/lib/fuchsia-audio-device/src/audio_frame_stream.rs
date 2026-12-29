@@ -215,8 +215,11 @@ mod tests {
             Poll::Ready(Ok(v)) => v,
             x => panic!("expected Ready Ok from get_properties, got {:?}", x),
         };
+        // Frames * bytes per sample * channels per sample.
+        let bytes_per_second: usize = 44100 * 2 * 2;
+        let expected_transfer_frames: u32 = 4410;
         assert_eq!(props2.needs_cache_flush_or_invalidate, Some(false));
-        assert!(props2.driver_transfer_bytes.unwrap() > 0);
+        assert_eq!(props2.driver_transfer_bytes, Some((bytes_per_second / 10) as u32));
 
         let result = exec.run_until_stalled(&mut ring_buffer.get_vmo(88200, 0)); // 2 seconds.
         assert!(result.is_ready());
@@ -224,12 +227,11 @@ mod tests {
             Poll::Ready(Ok(Ok(v))) => v,
             _ => panic!("ring buffer get vmo error"),
         };
+        assert_eq!(reply.0, 88200 + expected_transfer_frames);
         let audio_vmo = reply.1;
 
-        // Frames * bytes per sample * channels per sample.
-        let bytes_per_second: usize = 44100 * 2 * 2;
         let vmo_size = audio_vmo.get_size().expect("size after getbuffer");
-        assert!(bytes_per_second <= vmo_size as usize);
+        assert!(vmo_size as usize >= (reply.0 as usize) * 4);
 
         // Put "audio" in buffer.
         let mut sent_audio = Vec::new();

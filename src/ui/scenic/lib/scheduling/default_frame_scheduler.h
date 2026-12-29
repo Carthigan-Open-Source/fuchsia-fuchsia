@@ -80,6 +80,30 @@ class DefaultFrameScheduler final : public FrameScheduler {
                   RenderScheduledFrame render_scheduled_frame, SchedulingMode scheduling_mode,
                   NotifyExpectedPresentCallback notify_expected_present = nullptr);
 
+  // Notifies the scheduler that a real hardware VSync edge occurred at `edge_time`.
+  //
+  // Contracts:
+  // - Main thread only (must run on the owning dispatcher thread).
+  // - Must be invoked after `VsyncTiming` has been updated for `edge_time` and after any
+  //   `FramePresentedCallback` for the same VSync has been delivered. For GPU-composited frames,
+  //   deferred callbacks in `ReleaseFenceManager` rely on `render_finished_fence` signaling before
+  //   scanout so `HandleFramePresented()` runs before `OnHardwareVsyncEdge()`.
+  //
+  // Handles both future-target and VRR in-flight-paced VSync-edge barriers: if a pending wakeup is
+  // waiting on a barrier satisfied by `edge_time >= barrier - vsync_interval / 2`, clears the
+  // barrier (including `is_in_flight_paced`) via
+  // `FrameSchedulingPolicy::ResolveHardwareVsyncEdge()`, extends `next_target_presentation_time_`
+  // to `edge_time + vsync_interval` if `edge_time` arrived late, clamps `wakeup_time_` to `min(now,
+  // next_target_presentation_time_)`, and reposts `frame_render_task_`.
+  void OnHardwareVsyncEdge(zx::time edge_time);
+
+  // Switches the active VSync timing source (and optionally `SchedulingMode`) used for frame
+  // scheduling (e.g. when switching the active display on a foldable device).
+  // Preconditions: must be called after `Initialize()`, on the main thread, with
+  // `vsync_timing != nullptr`.
+  void SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing,
+                      std::optional<SchedulingMode> scheduling_mode = std::nullopt);
+
   // `FrameScheduler`
   void SetRenderContinuously(bool render_continuously) override;
 
@@ -103,13 +127,24 @@ class DefaultFrameScheduler final : public FrameScheduler {
       zx::duration requested_prediction_span) override;
 
   // `FrameScheduler`
+  void SetSessionSkipsOnFramePresented(SessionId session_id) override;
+
+  // `FrameScheduler`
   void RemoveSession(SessionId session_id) override;
 
-  // Returns the scheduled frame wakeup time while `frame_render_task_` is pending, or
-  // `std::nullopt` when no frame wakeup is scheduled. Main thread only.
+  // Returns the scheduled frame wakeup time while `frame_render_task_` is pending (or the target
+  // hardware edge when waiting on a VSync-edge barrier), or `std::nullopt` when idle. Main thread
+  // only.
   std::optional<zx::time> next_wakeup() const {
-    return frame_render_task_.is_pending() ? std::optional<zx::time>(wakeup_time_) : std::nullopt;
+    if (!frame_render_task_.is_pending()) {
+      return std::nullopt;
+    }
+    return pending_vsync_edge_barrier_.has_value() ? pending_vsync_edge_barrier_->edge_time
+                                                   : wakeup_time_;
   }
+
+  // Test-only: returns the number of `presents_` entries currently tracked for `session_id`.
+  size_t GetPresentCountForTest(SessionId session_id) const;
 
   constexpr static zx::duration kMinPredictedFrameDuration = zx::msec(0);
   constexpr static zx::duration kInitialRenderDuration = zx::msec(5);
@@ -119,12 +154,15 @@ class DefaultFrameScheduler final : public FrameScheduler {
   void LogPeriodicDebugInfo();
 
  private:
+  bool SkipsOnFramePresented(SessionId session_id) const;
+
   void HandleFramePresented(uint64_t frame_number, zx::time render_start_time,
                             zx::time target_presentation_time, const Timestamps& timestamps);
 
-  // Requests a new frame to be drawn for `candidates`, which schedules the next wake up time for
-  // rendering. If we've already scheduled a wake up time, it checks if it needs rescheduling and
-  // replaces it if the new `(wakeup_time, target_presentation_time)` is earlier.
+  // Requests a new frame to be drawn for `candidates`, delegating target/wakeup calculation to
+  // `FrameSchedulingPolicy::ComputeNextWakeup()`. Replaces a pending wakeup when
+  // `next.ShouldPreempt(current, now)` holds, or tightens a pending non-paced barrier's fallback
+  // `wakeup_time_` when an arriving candidate needs an earlier deterministic wakeup.
   void RequestFrame(const WakeupCandidates& candidates);
 
   // Collects the earliest ready `schedule_asap` and predicted requests across all updatable
@@ -134,6 +172,10 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // Check if there are pending updates across updatable sessions, and if so request a frame for
   // whichever session's next update requires the earliest wakeup.
   void HandleNextFrameRequest();
+
+  // Re-arms `frame_render_task_` for any pending session updates, `force_render_next_frame_`,
+  // `deferred_render_`, or `render_continuously_`.
+  void ReschedulePendingWakeup();
 
   // Update the global scene and then draw it... maybe.  There are multiple reasons why this might
   // not happen.  For example, the swapchain might apply back-pressure if we can't hit our target
@@ -173,11 +215,16 @@ class DefaultFrameScheduler final : public FrameScheduler {
   // minimum `requested_presentation_time` across any collected `schedule_asap` presents.
   CollectedUpdates CollectUpdatesForThisFrame(zx::time target_presentation_time);
 
-  // Prepares all per-present data for later `OnFrameRendered` and `OnFramePresented` events.
+  // Records latch times for sessions that receive `OnFramePresented` and queues the frame's
+  // updates for `SignalPresentedUpTo()`.
   void PrepareUpdates(const std::unordered_map<SessionId, PresentId>& updates,
                       zx::time latched_time, uint64_t frame_number);
 
   struct PresentRequest {
+    // Unsnapped requested presentation time from `ScheduleUpdateForSession()`. Snapped against
+    // current `vsync_timing_` at scheduling time and against `target_presentation_time` at
+    // collection time so VSync jitter or `vsync_interval` updates do not stale-snap queued
+    // requests.
     zx::time requested_presentation_time;
     trace_flow_id_t flow_id;
     // Determines if this Present can be combined with following Presents, or must be displayed for
@@ -191,14 +238,49 @@ class DefaultFrameScheduler final : public FrameScheduler {
   std::unordered_set<SessionId> sessions_with_unsquashable_updates_pending_presentation_;
 
   struct FrameUpdate {
-    uint64_t frame_number;
-    std::unordered_map<SessionId, PresentId> updated_sessions;
-    zx::time latched_time;
+    uint64_t frame_number = 0;
+    zx::time latched_time = zx::time(0);
+    // Inline storage for the common single-session frame to avoid a per-frame heap allocation.
+    std::optional<SchedulingIdPair> first_session;
+    std::vector<SchedulingIdPair> extra_sessions;
+
+    bool empty() const { return !first_session.has_value() && extra_sessions.empty(); }
+
+    void AddSession(SchedulingIdPair id_pair) {
+      if (!first_session.has_value()) {
+        first_session = id_pair;
+      } else {
+        extra_sessions.push_back(id_pair);
+      }
+    }
+
+    template <typename Fn>
+    void ForEachSession(Fn&& fn) const {
+      if (first_session.has_value()) {
+        fn(first_session->session_id, first_session->present_id);
+      }
+      for (const SchedulingIdPair& pair : extra_sessions) {
+        fn(pair.session_id, pair.present_id);
+      }
+    }
   };
-  // Queue of session updates mapped to frame numbers. Used in `OnFramePresented`.
+  // Queue of per-frame session updates consumed by `SignalPresentedUpTo()`. A frame gets an entry
+  // only if it has a session to report or trace: opted-out sessions are included only if "gfx"
+  // tracing was on at latch time, for their flow steps, and `SignalPresentedUpTo()` must drop them
+  // before building `latched_times`.
   std::queue<FrameUpdate> latched_updates_;
 
-  // Map of all presents to their latched presentation time.
+  // Sessions that opted out of `OnFramePresented` callbacks (every `FlatlandFactory` session with
+  // `use_flatland2`, plus trusted sessions that set `skips_on_frame_presented`). Kept as a flat
+  // vector because live Scenic session counts are small (typically single-digit to low tens), so a
+  // cache-friendly linear scan avoids hash-table overhead.
+  std::vector<SessionId> sessions_skipping_on_frame_presented_;
+
+  // Reusable scratch buffer for multi-session `SignalPresentedUpTo()` calls.
+  std::vector<SchedulingIdPair> reusable_last_updates_;
+
+  // Map of presents to their latched presentation time, holding presents only of sessions that
+  // receive `OnFramePresented`.
   std::map<SchedulingIdPair, std::optional<zx::time>> presents_;
 
   // State for a frame whose updates were latched while a previous frame was still in flight
@@ -238,26 +320,29 @@ class DefaultFrameScheduler final : public FrameScheduler {
   bool force_render_next_frame_ = false;
   zx::time wakeup_time_;
   zx::time next_target_presentation_time_;
+  // When set while `frame_render_task_` is pending, `frame_render_task_` holds a fallback timer
+  // (`wakeup_time_`, either the barrier's fallback or tightened to a competing predicted session's
+  // wakeup for non-paced barriers) while waiting for a real hardware edge at or after
+  // `pending_vsync_edge_barrier_->edge_time - (vsync_interval / 2)`. Cleared on cancel, task fire,
+  // hardware-edge promotion, or replacement by a non-barrier wakeup.
+  std::optional<VsyncEdgeBarrier> pending_vsync_edge_barrier_;
   // Moved into `scheduling_policy_` when `Initialize()` selects fixed-rate vs. VRR scheduling.
   std::unique_ptr<FramePredictor> frame_predictor_;
   std::unique_ptr<FrameSchedulingPolicy> scheduling_policy_;
+  SchedulingMode scheduling_mode_ = SchedulingMode::kFixedRate;
+  std::optional<zx::time> in_flight_target_presentation_time_;
 
   // The async task that wakes up to start rendering.
   async::TaskMethod<DefaultFrameScheduler, &DefaultFrameScheduler::MaybeRenderFrame>
       frame_render_task_{this};
 
   uint64_t wakeups_without_render_ = 0;
+  zx::time last_successful_update_start_time_ = zx::time(0);
+  zx::time last_successful_target_presentation_time_ = zx::time(0);
 
   inspect::Node inspect_node_;
   inspect::UintProperty inspect_frame_number_;
-  inspect::UintProperty inspect_wakeups_without_render_;
-  inspect::UintProperty inspect_last_successful_update_start_time_;
-  inspect::UintProperty inspect_last_successful_target_presentation_time_;
-
-  // These mirror the inspect properties above, which are write-only.  They are used only for
-  // logging, not for the frame-scheduling algorithm.
-  zx::time last_successful_update_start_time_ = zx::time(0);
-  zx::time last_successful_target_presentation_time_ = zx::time(0);
+  inspect::LazyNode inspect_lazy_values_;
 
   FrameStats stats_;
 

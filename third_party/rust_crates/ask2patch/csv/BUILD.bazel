@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -73,10 +72,11 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "1.4.0",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/ask2patch/csv-core:csv_core",
         "//third_party/rust_crates/vendor/itoa-1.0.19:itoa",
         "//third_party/rust_crates/vendor/ryu-1.0.23:ryu",
-        "//third_party/rust_crates/vendor/serde_core-1.0.229:serde_core",
+        "//third_party/rust_crates/vendor/serde_core-1.0.230:serde_core",
     ],
 )

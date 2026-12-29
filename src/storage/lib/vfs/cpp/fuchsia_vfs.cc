@@ -229,10 +229,7 @@ zx_status_t FuchsiaVfs::Rename(zx::event token, fbl::RefPtr<Vnode> oldparent,
       return result.status_value();
     }
     old_must_be_dir = result.value();
-    if (oldStr == ".") {
-      return ZX_ERR_UNAVAILABLE;
-    }
-    if (oldStr == "..") {
+    if (oldStr == "." || oldStr == "..") {
       return ZX_ERR_INVALID_ARGS;
     }
   }
@@ -297,10 +294,7 @@ zx_status_t FuchsiaVfs::Link(zx::event token, fbl::RefPtr<Vnode> oldparent, std:
     if (result.value()) {
       return ZX_ERR_NOT_DIR;
     }
-    if (oldStr == ".") {
-      return ZX_ERR_UNAVAILABLE;
-    }
-    if (oldStr == "..") {
+    if (oldStr == "." || oldStr == "..") {
       return ZX_ERR_INVALID_ARGS;
     }
   }
@@ -334,8 +328,11 @@ zx_status_t FuchsiaVfs::ServeDeprecated(const fbl::RefPtr<Vnode>& vnode, zx::cha
   zx_status_t status = ServeDeprecatedImpl(vnode, server_end, options);
   if (status != ZX_OK) {
     FS_PRETTY_TRACE_DEBUG("[FuchsiaVfs::Serve] Error: ", zx_status_get_string(status));
-    if (!(options.flags & fuchsia_io::OpenFlags::kNodeReference)) {
-      vnode->Close();  // Balance open count for non-node reference connections.
+    // Balance the open count taken before calling ServeDeprecated().
+    if (options.flags & fuchsia_io::OpenFlags::kNodeReference) {
+      vnode->CloseNodeReference();
+    } else {
+      vnode->Close();
     }
     // If |server_end| wasn't consumed, send an event if required and close it with an epitaph.
     if (server_end.is_valid()) {

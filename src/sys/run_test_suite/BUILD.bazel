@@ -189,6 +189,14 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+fx_package(
+    name = "package",
+    package_name = "run-test-suite",
+    package_repository_name = "fuchsia.com",
+    resources = [":bin_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "bin_test",
     build_flags = ["//build/config/rust:bootfs"],

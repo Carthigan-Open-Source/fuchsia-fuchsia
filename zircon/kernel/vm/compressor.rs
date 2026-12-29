@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::vm::compression::VmCompression;
+use crate::vm::compression::{CompressionEffort, VmCompression};
 use crate::vm::page::VmPagePtr;
 use crate::vm::vm_page_list::ReferenceValue;
 use crate::vm::{physmap, pmm};
@@ -24,11 +24,29 @@ pub struct PageAndMetadata {
 /// details.
 pub type CompressedRef = ReferenceValue;
 
+/// Reason a page compression attempt failed to produce a stored compressed reference.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CompressFailReason {
+    /// The compression strategy could not compress the page within the configured threshold.
+    Incompressible,
+    /// Allocating the compression buffer page or storing the compressed data failed.
+    AllocationFailed,
+}
+
 /// Result tag indicating that an input page could not be compressed or stored, containing the
-/// original source page and its most up-to-date metadata.
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+/// original source page, its most up-to-date metadata, and the failure reason.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct FailTag {
     pub src_page: PageAndMetadata,
+    pub reason: CompressFailReason,
+}
+
+impl FailTag {
+    /// Creates a `FailTag` with the given `reason` and an empty `src_page` to be populated once
+    /// the owning VMO lock is reacquired in [`VmCompressor::take_compression_result`].
+    pub(super) const fn with_reason(reason: CompressFailReason) -> Self {
+        Self { src_page: PageAndMetadata { page: None, metadata: 0 }, reason }
+    }
 }
 
 /// Result of a page compression attempt returned by [`VmCompressor::take_compression_result`].
@@ -272,6 +290,16 @@ impl VmCompressor {
     /// duration of this call, and that no chain lock transaction is active and the current
     /// thread's lock is not held.
     pub unsafe fn compress(&self) {
+        // SAFETY: Preconditions are identical to `compress_with_effort`.
+        unsafe { self.compress_with_effort(CompressionEffort::Fast) };
+    }
+
+    /// Variant of [`compress`][Self::compress] accepting an explicit [`CompressionEffort`].
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`compress`][Self::compress].
+    pub unsafe fn compress_with_effort(&self, effort: CompressionEffort) {
         // SAFETY: By the `state` and `page` safety invariants, `state` is exclusively accessed by
         // the compressor owner and `page` is read-only in the `Started` state.
         let page = unsafe {
@@ -284,14 +312,15 @@ impl VmCompressor {
 
         // SAFETY: `addr` is a non-null physmap address for `page`, which by this function's
         // `# Safety` precondition is valid for reads of `page::SIZE` unmodified bytes for the
-        // duration of `self.compressor().compress(...)`, and is owned by this compressor so does
-        // not overlap the compression buffer or storage. The caller also guarantees that no chain
-        // lock transaction is active and the current thread's lock is not held. By the field
-        // safety invariants, `compression_result` and `state` are exclusively accessed by the
-        // compressor owner.
+        // duration of `self.compressor().compress_with_effort(...)`, and is owned by this
+        // compressor so does not overlap the compression buffer or storage. The caller also
+        // guarantees that no chain lock transaction is active and the current thread's lock is not
+        // held. By the field safety invariants, `compression_result` and `state` are exclusively
+        // accessed by the compressor owner.
         unsafe {
-            let result =
-                self.compressor().compress(core::ptr::with_exposed_provenance::<u8>(addr.0));
+            let result = self
+                .compressor()
+                .compress_with_effort(core::ptr::with_exposed_provenance::<u8>(addr.0), effort);
             *self.compression_result.get() = Some(result);
             *self.state.get() = State::Compressed;
         }
@@ -311,15 +340,15 @@ impl VmCompressor {
     ///    detect zero pages, and the absence of this value should not be used to assume the input
     ///    was not zero.
     ///  - [`CompressResult::Fail`] - Input could not be compressed or stored. The [`FailTag`]
-    ///    contains the original source page provided to [`start`][Self::start] along with the most
+    ///    contains the original source page provided to [`start`][Self::start], the most
     ///    up-to-date metadata for that page (as the metadata may have been altered while
-    ///    compression was in-progress).
+    ///    compression was in-progress), and the [`CompressFailReason`].
     ///
     /// If compression succeeded, the returned [`CompressedRef`] will refer to the metadata for the
     /// compressed page, including any metadata updates the caller made after calling
     /// [`start`][Self::start] but before calling `take_compression_result`.
-    /// If compression failed, the returned [`FailTag`] will contain the original source page and
-    /// the up-to-date metadata.
+    /// If compression failed, the returned [`FailTag`] will contain the original source page, the
+    /// up-to-date metadata, and the failure reason.
     ///
     /// # Safety
     ///

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"go.fuchsia.dev/fuchsia/src/sys/pkg/lib/repo"
@@ -884,6 +885,12 @@ type Options struct {
 	// for emulators that aren't configured as a serial device that we can read from/write to.
 	// Instead, we'll just copy the emulator output to a file in this dir within the Start() method.
 	SerialLogDir string
+
+	// ProductBundles is the path to product_bundles.json.
+	ProductBundles string
+
+	// ProductBundleName is the name of the product bundle to use.
+	ProductBundleName string
 }
 
 // FromJSON parses a Base target from JSON config.
@@ -947,12 +954,22 @@ type StartOptions struct {
 	BootupTimeout time.Duration
 }
 
+func hasNonCancelStartErr(errs []error) bool {
+	for _, err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return true
+		}
+	}
+	return false
+}
+
 // StartTargets starts all the targets given the opts.
 func StartTargets(ctx context.Context, opts StartOptions, targets []FuchsiaTarget) error {
 	// We wait until targets have started before running testrunner against the zeroth one.
 	eg, startCtx := errgroup.WithContext(ctx)
-	for _, t := range targets {
-		t := t
+	startErrs := make([]error, len(targets))
+	for i, t := range targets {
+		i, t := i, t
 		if opts.BootupTimeout > 0 {
 			t.SetConnectionTimeout(opts.BootupTimeout)
 		}
@@ -968,10 +985,40 @@ func StartTargets(ctx context.Context, opts StartOptions, targets []FuchsiaTarge
 				pbPath = build.GetPbPathByName(productBundles, opts.ProductBundleName)
 			}
 
-			return t.Start(startCtx, opts.ZirconArgs, pbPath, opts.IsBootTest)
+			err := t.Start(startCtx, opts.ZirconArgs, pbPath, opts.IsBootTest)
+			startErrs[i] = err
+			return err
 		})
 	}
-	return eg.Wait()
+	err := eg.Wait()
+	if err != nil {
+		// Only run usb-diag on targets whose Start() failed, skipping
+		// healthy targets, siblings canceled solely by startCtx when
+		// ctx is valid, and Devices already diagnosed in
+		// placeInFastboot. Run concurrently so multi-target timeouts stay
+		// within Swarming's <30s cleanup grace period.
+		hasNonCancelErr := ctx.Err() == nil && (!errors.Is(err, context.Canceled) || hasNonCancelStartErr(startErrs))
+		var diagWG sync.WaitGroup
+		for i, t := range targets {
+			if startErrs[i] == nil {
+				continue
+			}
+			if hasNonCancelErr && errors.Is(startErrs[i], context.Canceled) {
+				continue
+			}
+			if dev, ok := t.(*Device); ok && dev.ConsumeFastbootUSBDiag() {
+				continue
+			}
+			nodename := t.Nodename()
+			diagWG.Add(1)
+			go func() {
+				defer diagWG.Done()
+				RunDMCUsbDiag(ctx, nodename)
+			}()
+		}
+		diagWG.Wait()
+	}
+	return err
 }
 
 // StopTargets stop all the targets.

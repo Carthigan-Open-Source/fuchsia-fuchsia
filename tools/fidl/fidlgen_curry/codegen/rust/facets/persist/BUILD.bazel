@@ -27,6 +27,7 @@ filegroup(
 lean_library(
     name = "persist",
     src = "Persist.lean",
+    is_module = False,
     role = "proof",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],

@@ -7,7 +7,6 @@ group("tests") {
 
   deps = [
     "dwc2:tests",
-    "dwc3:tests",
     "usb-bus:tests",
     "usb-composite:tests",
     "usb-hub:tests",

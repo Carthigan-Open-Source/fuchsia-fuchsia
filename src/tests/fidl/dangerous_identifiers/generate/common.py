@@ -4,15 +4,16 @@
 
 __all__ = ["Deny", "Identifier", "ScopedIdentifier", "Style", "Use"]
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import IO, Callable, List, Tuple
+from typing import IO
 
 
 @dataclass
 class Deny:
-    styles: List[str] = field(default_factory=list)
-    uses: List[str] = field(default_factory=list)
-    bindings: List[str] = field(default_factory=list)
+    styles: list[str] = field(default_factory=list)
+    uses: list[str] = field(default_factory=list)
+    bindings: list[str] = field(default_factory=list)
 
     def matches(self, style: Style, use: Use) -> bool:
         return not (
@@ -26,10 +27,10 @@ class Deny:
 @dataclass
 class Identifier:
     name: str
-    deny: List[Deny] = field(default_factory=list)
+    deny: list[Deny] = field(default_factory=list)
 
     @property
-    def parts(self) -> List[str]:
+    def parts(self) -> list[str]:
         return self.name.split("_")
 
     def scoped(self, style: Style, use: Use) -> ScopedIdentifier:
@@ -72,16 +73,16 @@ class ScopedIdentifier:
 @dataclass
 class Style:
     name: str
-    func: Tuple[Callable[[List[str]], str]]
+    func: tuple[Callable[[list[str]], str]]
 
-    def __call__(self, parts: List[str]) -> str:
+    def __call__(self, parts: list[str]) -> str:
         return self.func[0](parts)
 
 
 @dataclass
 class Use:
     name: str
-    func: Tuple[Callable[[IO[str], List[ScopedIdentifier]], None]]
+    func: tuple[Callable[[IO[str], list[ScopedIdentifier]], None]]
 
-    def __call__(self, f: IO[str], idents: List[ScopedIdentifier]):
+    def __call__(self, f: IO[str], idents: list[ScopedIdentifier]):
         return self.func[0](f, idents)

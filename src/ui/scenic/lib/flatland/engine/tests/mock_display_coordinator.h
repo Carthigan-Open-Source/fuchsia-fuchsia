@@ -47,6 +47,11 @@ class MockDisplayCoordinator
                ImportEventCompleter::Sync&),
               (override));
 
+  MOCK_METHOD(void, ReleaseEvent,
+              (fuchsia_hardware_display::wire::CoordinatorReleaseEventRequest*,
+               ReleaseEventCompleter::Sync&),
+              (override));
+
   MOCK_METHOD(
       void, SetLayerColorConfig,
       (fidl::WireServer<fuchsia_hardware_display::Coordinator>::SetLayerColorConfigRequestView,

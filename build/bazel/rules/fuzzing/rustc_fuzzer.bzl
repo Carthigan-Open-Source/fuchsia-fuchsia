@@ -66,7 +66,13 @@ def _rustc_fuzzer_impl(
         expect_includes_deps = expect_includes_deps,
         is_rust = True,
         deps = [":" + lib_name],
-        linkopts = None,
+        # Match //build/config/fuchsia:large_rust_stack (2 MiB main-thread stack):
+        # rustc_staticlib drops rustc link args, and the final binary is linked as
+        # a C++ executable whose default Zircon main-thread stack is only 256 KiB.
+        linkopts = select({
+            "@platforms//os:fuchsia": ["-Wl,-zstack-size=0x200000"],
+            "//conditions:default": [],
+        }),
         tags = tags,
         target_compatible_with = target_compatible_with,
         testonly = True,

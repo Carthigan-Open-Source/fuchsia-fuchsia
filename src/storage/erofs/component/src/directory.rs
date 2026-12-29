@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::file::ErofsFile;
+use crate::file::{ErofsFile, ErofsSpecialFile};
 use crate::symlink::ErofsSymlink;
 use crate::volume::ErofsVolume;
 use erofs::{DirectoryNode, FileType, Node};
@@ -184,6 +184,13 @@ impl Directory for ErofsDirectory {
                     return Err(zx::Status::NOT_DIR);
                 }
                 let child_file = ErofsFile::new(self.volume.clone(), file_node)?;
+                vfs::file::serve(child_file, scope, &flags, object_request)
+            }
+            Node::Special(special_node) => {
+                if !path.is_empty() {
+                    return Err(zx::Status::NOT_DIR);
+                }
+                let child_file = ErofsSpecialFile::new(self.volume.clone(), special_node);
                 vfs::file::serve(child_file, scope, &flags, object_request)
             }
             Node::Symlink(symlink_node) => {

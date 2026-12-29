@@ -14,4 +14,4 @@ exit
 -- mem
 00 00 00 00 00 00 00 00
 -- error
-helper expects program argument 0
+at PC 5: helper expects program argument 0

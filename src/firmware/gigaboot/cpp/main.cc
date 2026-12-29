@@ -11,15 +11,20 @@
 #include <optional>
 #include <string_view>
 
+#include "abr_ops.h"
 #include "backends.h"
-#include "fastboot_tcp.h"
-#include "gbl_loader.h"
-#include "gigaboot/src/netifc.h"
 #include "input.h"
-#include "lib/zircon_boot/zircon_boot.h"
 #include "utils.h"
 #include "xefi.h"
+
+#ifdef GIGABOOT_BOOT_GBL
+#include "gbl_loader.h"
+#else
+#include "fastboot_tcp.h"
+#include "gigaboot/src/netifc.h"
+#include "lib/zircon_boot/zircon_boot.h"
 #include "zircon_boot_ops.h"
+#endif
 
 #if defined(__x86_64__)
 #include <cpuid.h>
@@ -125,6 +130,26 @@ bool CheckFastbootKey() {
 
 }  // namespace
 
+#ifdef GIGABOOT_BOOT_GBL
+// Main routine for booting embedded GBL.
+int gbl_main(bool is_installer) {
+  printf("Preparing to boot Generic Bootloader(GBL)...\n");
+  gigaboot::RebootMode mode = gigaboot::RebootMode::kNormal;
+  if (is_installer) {
+    printf("Image is for bootstrap/installer use. Always stops in Fastboot...\n");
+    mode = gigaboot::RebootMode::kBootloader;
+  } else {
+    mode = gigaboot::LoadRebootMode(gigaboot::GetAbrOps(), IsQemu());
+    if (mode == gigaboot::RebootMode::kNormal && CheckFastbootKey()) {
+      mode = gigaboot::RebootMode::kBootloader;
+    }
+  }
+  if (gigaboot::LaunchGbl(mode).is_error()) {
+    printf("Failed to boot GBL\n");
+  }
+  return 1;
+}
+#else
 // Main routine for gigaboot.
 int gigaboot_main() {
   printf("Gigaboot main\n");
@@ -147,8 +172,7 @@ int gigaboot_main() {
            gigaboot::EfiStatusToString(res));
   }
 
-  gigaboot::RebootMode reboot_mode =
-      gigaboot::LoadRebootMode(gigaboot::GetZirconBootOps(), IsQemu());
+  gigaboot::RebootMode reboot_mode = gigaboot::LoadRebootMode(gigaboot::GetAbrOps(), IsQemu());
 
   bool enter_fastboot = reboot_mode == gigaboot::RebootMode::kBootloader;
   if (enter_fastboot) {
@@ -181,25 +205,7 @@ int gigaboot_main() {
 
   return 0;
 }
-
-// Main routine for booting embedded GBL.
-int gbl_main(bool is_installer) {
-  printf("Preparing to boot Generic Bootloader(GBL)...\n");
-  gigaboot::RebootMode mode = gigaboot::RebootMode::kNormal;
-  if (is_installer) {
-    printf("Image is for bootstrap/installer use. Always stops in Fastboot...\n");
-    mode = gigaboot::RebootMode::kBootloader;
-  } else {
-    mode = gigaboot::LoadRebootMode(gigaboot::GetZirconBootOps(), IsQemu());
-    if (mode == gigaboot::RebootMode::kNormal && CheckFastbootKey()) {
-      mode = gigaboot::RebootMode::kBootloader;
-    }
-  }
-  if (gigaboot::LaunchGbl(mode).is_error()) {
-    printf("Failed to boot GBL\n");
-  }
-  return 1;
-}
+#endif
 
 #ifndef GBL_STOP_IN_FASTBOOT
 #define GBL_STOP_IN_FASTBOOT 0

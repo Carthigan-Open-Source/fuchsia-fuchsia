@@ -23,7 +23,8 @@ use linux_uapi::{
     bpf_func_id_BPF_FUNC_sk_fullsock, bpf_func_id_BPF_FUNC_sk_lookup_tcp,
     bpf_func_id_BPF_FUNC_sk_lookup_udp, bpf_func_id_BPF_FUNC_sk_release,
     bpf_func_id_BPF_FUNC_sk_storage_get, bpf_func_id_BPF_FUNC_skb_load_bytes,
-    bpf_func_id_BPF_FUNC_skb_load_bytes_relative, bpf_func_id_BPF_FUNC_trace_printk,
+    bpf_func_id_BPF_FUNC_skb_load_bytes_relative, bpf_func_id_BPF_FUNC_spin_lock,
+    bpf_func_id_BPF_FUNC_spin_unlock, bpf_func_id_BPF_FUNC_trace_printk,
     bpf_map_type_BPF_MAP_TYPE_RINGBUF, bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
     bpf_sock_tuple__bindgen_ty_1__bindgen_ty_1, bpf_sock_tuple__bindgen_ty_1__bindgen_ty_2, gid_t,
     pid_t, uid_t,
@@ -823,6 +824,30 @@ extern "C" fn bpf_get_netns_cookie<C: EbpfProgramContext>(
     DEFAULT_NETWORK_NAMESPACE_COOKIE.into()
 }
 
+extern "C" fn bpf_spin_lock<C: EbpfProgramContext>(
+    _context: &mut C::RunContext<'_>,
+    _lock: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+) -> BpfValue {
+    track_stub!(TODO("https://fxbug.dev/598215716"), "bpf_spin_lock");
+    0.into()
+}
+
+extern "C" fn bpf_spin_unlock<C: EbpfProgramContext>(
+    _context: &mut C::RunContext<'_>,
+    _lock: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+    _: BpfValue,
+) -> BpfValue {
+    track_stub!(TODO("https://fxbug.dev/598215716"), "bpf_spin_unlock");
+    0.into()
+}
+
 fn get_common_helpers<C: MapsProgramContext>() -> impl Iterator<Item = (u32, EbpfHelperImpl<C>)> {
     [
         (bpf_func_id_BPF_FUNC_ktime_get_boot_ns, EbpfHelperImpl(bpf_ktime_get_boot_ns::<C>)),
@@ -837,6 +862,8 @@ fn get_common_helpers<C: MapsProgramContext>() -> impl Iterator<Item = (u32, Ebp
         (bpf_func_id_BPF_FUNC_ringbuf_discard, EbpfHelperImpl(bpf_ringbuf_discard::<C>)),
         (bpf_func_id_BPF_FUNC_ringbuf_reserve, EbpfHelperImpl(bpf_ringbuf_reserve::<C>)),
         (bpf_func_id_BPF_FUNC_ringbuf_submit, EbpfHelperImpl(bpf_ringbuf_submit::<C>)),
+        (bpf_func_id_BPF_FUNC_spin_lock, EbpfHelperImpl(bpf_spin_lock::<C>)),
+        (bpf_func_id_BPF_FUNC_spin_unlock, EbpfHelperImpl(bpf_spin_unlock::<C>)),
         (bpf_func_id_BPF_FUNC_trace_printk, EbpfHelperImpl(bpf_trace_printk::<C>)),
         (bpf_func_id_BPF_FUNC_get_smp_processor_id, EbpfHelperImpl(bpf_get_smp_processor_id::<C>)),
     ]

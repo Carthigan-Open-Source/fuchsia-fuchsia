@@ -227,7 +227,7 @@
                                         },
                                         "filter_time_constant_s": {
                                             "type": "number",
-                                            "exclusiveMinimum": 0
+                                            "minimum": 0
                                         }
                                     },
                                     "additionalProperties": false,

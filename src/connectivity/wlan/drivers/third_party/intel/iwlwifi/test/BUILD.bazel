@@ -10,6 +10,7 @@ load(
     "fuchsia_test_component",
     "fuchsia_test_package",
 )
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 # List to hold the list of tests.
 iwlwifi_tests = []
@@ -22,7 +23,7 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-cc_library(
+fx_cc_library(
     name = "sim_library",
     srcs = [
         "fake-ucode-test.cc",
@@ -75,7 +76,7 @@ cc_library(
     ],
 )
 
-cc_library(
+fx_cc_library(
     name = "mock_function",
     hdrs = ["mock-function.h"],
     include_prefix = "third_party/iwlwifi/test",
@@ -184,7 +185,7 @@ fuchsia_cc_test(
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:iwlwifi_device",
         "//src/devices/pci/testing:pci-protocol-fake",
         "@com_google_googletest//:gtest_main",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp_driver",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
         "@fuchsia_sdk//pkg/async",
         "@fuchsia_sdk//pkg/async_patterns_testing_cpp",
         "@fuchsia_sdk//pkg/driver_runtime",
@@ -313,7 +314,7 @@ fuchsia_cc_test(
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/mvm",
         "//src/connectivity/wlan/drivers/third_party/intel/iwlwifi/platform:iwlwifi_device",
         "@com_google_googletest//:gtest_main",
-        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp_wire",
+        "@fuchsia_sdk//fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
     ],
 )
 

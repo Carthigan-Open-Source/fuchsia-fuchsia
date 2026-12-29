@@ -27,6 +27,7 @@ load(
     "fuzzer_assert_no_deps_failure_test",
     "fuzzer_binary_info_test",
     "fuzzer_component_info_test",
+    "fuzzer_link_flags_test",
     "fuzzer_package_info_test",
     "fuzzer_sdk_platform_failure_test",
 )
@@ -41,6 +42,7 @@ test_suite(
     tests = [
         ":cc_fuzzer_binary_info_test",
         ":cc_fuzzer_component_info_test",
+        ":cc_fuzzer_link_flags_test",
         ":fuzzer_component_sdk_platform_failure_test",
         ":fuzzer_component_two_fuzzers_failure_test",
         ":fuzzer_component_zero_fuzzers_failure_test",
@@ -52,6 +54,7 @@ test_suite(
         ":fuzzer_package_sdk_platform_failure_test",
         ":rust_fuzzer_binary_info_test",
         ":rust_fuzzer_component_info_test",
+        ":rust_fuzzer_link_flags_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -189,6 +192,20 @@ fuzzer_binary_info_test(
     expected_binary_name = "test-rust-fuzzer",
     expected_is_rust = True,
     target_under_test = ":test-rust-fuzzer",
+)
+
+fuzzer_link_flags_test(
+    name = "cc_fuzzer_link_flags_test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_cc_fuzzer_bin",
+    unexpected_link_flags = ["-Wl,-zstack-size=0x200000"],
+)
+
+fuzzer_link_flags_test(
+    name = "rust_fuzzer_link_flags_test",
+    expected_link_flags = ["-Wl,-zstack-size=0x200000"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test-rust-fuzzer_bin",
 )
 
 fuzzer_component_info_test(

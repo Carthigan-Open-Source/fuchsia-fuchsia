@@ -58,7 +58,7 @@ class HelloFuchsiaUsingFc(hello_fuchsia.HelloFuchsia):
             greeting's message str
 
         Raises:
-            HelloFuchsiaAffordanceError: Failed to construct greeting's message.
+            HelloFuchsiaError: Failed to construct greeting's message.
         """
         try:
             rcs_proxy = fd_remotecontrol.RemoteControlClient(
@@ -71,17 +71,17 @@ class HelloFuchsiaUsingFc(hello_fuchsia.HelloFuchsia):
             AssertionError,
             errors.HoneydewError,
         ) as err:
-            raise hello_fuchsia_errors.HelloFuchsiaAffordanceError(
+            raise hello_fuchsia_errors.HelloFuchsiaError(
                 f"Failed to get nodename from {self._device_name}"
             ) from err
 
         if target_name is None:
-            raise hello_fuchsia_errors.HelloFuchsiaAffordanceError(
+            raise hello_fuchsia_errors.HelloFuchsiaError(
                 f"Nodename not populated in IdentifyHost response for {self._device_name}"
             )
 
         if name and name.lower() == target_name.lower():
-            raise hello_fuchsia_errors.HelloFuchsiaAffordanceError(
+            raise hello_fuchsia_errors.HelloFuchsiaError(
                 f"Invalid value passed in name argument: {name}"
             )
 

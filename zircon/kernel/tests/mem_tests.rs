@@ -13,11 +13,10 @@ use kprint::kprintln;
 use zx_status::Status;
 
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
-};
+use crate::kernel::types::VAddr;
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm::vaddr_to_paddr;
-use crate::vm::vm_aspace::{VmAspace, vmm_flag};
+use crate::vm::vm_aspace::{Commit, VmAspace};
 
 /// # Safety
 ///
@@ -276,8 +275,13 @@ unsafe extern "C" fn mem_test(argc: c_int, argv: *const CmdArgs, _flags: u32) ->
                 len,
                 None,
                 0,
-                vmm_flag::COMMIT,
-                ARCH_MMU_FLAG_UNCACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                Commit::Yes,
+                ArchMmuFlags {
+                    cache: CachePolicy::Uncached,
+                    read: true,
+                    write: true,
+                    ..Default::default()
+                },
             )
         };
         let ptr: *mut c_void = match status {
@@ -288,7 +292,7 @@ unsafe extern "C" fn mem_test(argc: c_int, argv: *const CmdArgs, _flags: u32) ->
             }
         };
 
-        let pa = vaddr_to_paddr(ptr);
+        let pa = vaddr_to_paddr(VAddr(ptr.addr()));
         kprintln!("physical address {:#x}", pa.0);
 
         kprintln!("got buffer at {:p} of length {:#x}", ptr, len);

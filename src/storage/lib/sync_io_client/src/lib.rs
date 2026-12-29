@@ -41,10 +41,6 @@ pub trait SyncIoDirectory: Send + Sync + 'static {
 
     /// Flushes pending directory updates to underlying storage.
     fn sync(&self) -> Result<(), zx::Status>;
-
-    /// Clones the underlying FIDL directory connection if backed by one, or returns `Ok(None)` for
-    /// in-process implementations. The cloned connection resets the position to zero.
-    fn clone_proxy(&self) -> Result<Option<fio::DirectorySynchronousProxy>, zx::Status>;
 }
 
 /// This trait is used so that clients can create their own wrappers around types exposed here.
@@ -273,17 +269,6 @@ impl RemoteIo {
 
     pub fn with_stream(proxy: fio::NodeSynchronousProxy, stream: zx::Stream) -> Self {
         Self { proxy, stream: RwLock::new(stream) }
-    }
-
-    pub fn into_proxy(self) -> fio::NodeSynchronousProxy {
-        self.proxy
-    }
-
-    /// Clones (in the fuchsia.unknown.Clonable sense) the underlying proxy.
-    pub fn clone_proxy(&self) -> Result<fio::NodeSynchronousProxy, zx::Status> {
-        let (client_end, server_end) = zx::Channel::create();
-        self.proxy.clone(server_end.into()).map_err(|_| zx::Status::IO)?;
-        Ok(client_end.into())
     }
 
     fn cast_proxy<T: From<zx::Channel> + Into<zx::NullableHandle>>(&self) -> zx::Unowned<'_, T> {
@@ -742,8 +727,9 @@ impl SyncIo for RemoteIo {
     }
 
     fn open_directory(&self) -> Result<Self::Directory, zx::Status> {
-        let proxy = self.clone_proxy()?;
-        Ok(RemoteDirectory::new(proxy.into_channel().into()))
+        let (client_end, server_end) = zx::Channel::create();
+        self.proxy.clone(server_end.into()).map_err(|_| zx::Status::IO)?;
+        Ok(RemoteDirectory::new(client_end.into()))
     }
 }
 
@@ -946,13 +932,6 @@ impl SyncIoDirectory for RemoteDirectory {
             .sync(zx::MonotonicInstant::INFINITE)
             .map_err(|_| zx::Status::IO)?
             .map_err(zx::Status::err_from_raw)
-    }
-
-    /// Clones (in the fuchsia.unknown.Clonable sense) the underlying proxy.
-    fn clone_proxy(&self) -> Result<Option<fio::DirectorySynchronousProxy>, zx::Status> {
-        let (client_end, server_end) = zx::Channel::create();
-        self.proxy.clone(server_end.into()).map_err(|_| zx::Status::IO)?;
-        Ok(Some(client_end.into()))
     }
 }
 
@@ -1460,26 +1439,35 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_open_directory_and_clone() {
+    async fn test_open_directory() {
         let (client, mut stream) = fidl::endpoints::create_request_stream::<fio::DirectoryMarker>();
-        let _server_task = fasync::Task::spawn(async move {
+        let server_fut = async move {
+            let mut served_sync = false;
             while let Some(Ok(request)) = stream.next().await {
-                match request {
-                    fio::DirectoryRequest::Clone { request, .. } => {
-                        let _stream = request.into_stream();
+                if let fio::DirectoryRequest::Clone { request, .. } = request {
+                    let mut cloned_stream =
+                        fidl::endpoints::ServerEnd::<fio::DirectoryMarker>::new(
+                            request.into_channel(),
+                        )
+                        .into_stream();
+                    while let Some(Ok(req)) = cloned_stream.next().await {
+                        if let fio::DirectoryRequest::Sync { responder } = req {
+                            served_sync = true;
+                            responder.send(Ok(())).unwrap();
+                        }
                     }
-                    _ => {}
                 }
             }
-        });
+            assert!(served_sync);
+        };
 
         let io = RemoteIo::new(client.into_channel().into());
-        fasync::unblock(move || {
+        let client_fut = fasync::unblock(move || {
             let dir = io.open_directory().expect("open_directory failed");
-            let cloned = dir.clone_proxy().expect("clone_proxy failed");
-            assert!(cloned.is_some());
-        })
-        .await;
+            assert_eq!(dir.sync(), Ok(()));
+        });
+
+        futures::join!(server_fut, client_fut);
     }
 
     #[fuchsia::test]

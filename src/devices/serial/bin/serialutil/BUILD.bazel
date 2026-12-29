@@ -5,6 +5,7 @@
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
     "fx_unittest_package",
@@ -31,24 +32,25 @@ fx_cc_library(
 fx_cc_binary(
     name = "serialutil",
     srcs = ["main.cc"],
-    visibility = ["//visibility:private"],
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
     ],
 )
 
+fx_packaged_binary(
+    name = "serialutil_packaged",
+    binary = ":serialutil",
+    binary_name = "serialutil",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 # Tests for the `serialutil` program.
-# Preserve GN `include_dirs = [ "../../drivers/serial" ]` for `#include "serial.h"`
-# since bazel2gn cannot convert Bazel `copts = ["-Isrc/..."]` into GN `include_dirs`.
-# @bazel2gn:raw_attribute:include_dirs = [ "../../drivers/serial" ]
 fx_cc_test_binary(
     name = "serialutil-test-bin",
     srcs = ["serialutil-test.cc"],
-    # Required in Bazel for `#include "serial.h"` from `//src/devices/serial/drivers/serial`.
-    # @bazel2gn:skip
+    # Required for `#include "serial.h"` from `//src/devices/serial/drivers/serial`.
     copts = ["-Isrc/devices/serial/drivers/serial"],
-    gn_output_name = "serialutil-test",
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",

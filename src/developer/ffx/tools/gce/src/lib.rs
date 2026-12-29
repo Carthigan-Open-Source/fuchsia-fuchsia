@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fho::subtool_suite::{FfxSubtoolSuite, Subtool, SubtoolBox, SubtoolSuite};
+use fho::{Subtool, SubtoolSuite};
 
 mod args;
 mod subtools;
@@ -12,23 +12,17 @@ pub use args::{
 };
 pub use subtools::{ListTool, SerialTool, ShowTool, StartTool, StopTool};
 
-pub struct GceSuite;
-
-impl SubtoolSuite for GceSuite {
-    type Command = GceCommand;
-
-    fn new_subtool(cmd: GceCommand) -> Box<dyn SubtoolBox> {
-        match cmd.subcommand {
-            GceSubCommand::Start(cmd) => Subtool::<StartTool>::new(cmd),
-            GceSubCommand::List(cmd) => Subtool::<ListTool>::new(cmd),
-            GceSubCommand::Show(cmd) => Subtool::<ShowTool>::new(cmd),
-            GceSubCommand::Serial(cmd) => Subtool::<SerialTool>::new(cmd),
-            GceSubCommand::Stop(cmd) => Subtool::<StopTool>::new(cmd),
+impl SubtoolSuite for GceCommand {
+    fn into_subtool(self) -> Subtool {
+        match self.subcommand {
+            GceSubCommand::Start(cmd) => Subtool::new::<StartTool>(cmd),
+            GceSubCommand::List(cmd) => Subtool::new::<ListTool>(cmd),
+            GceSubCommand::Show(cmd) => Subtool::new::<ShowTool>(cmd),
+            GceSubCommand::Serial(cmd) => Subtool::new::<SerialTool>(cmd),
+            GceSubCommand::Stop(cmd) => Subtool::new::<StopTool>(cmd),
         }
     }
 }
-
-pub type GceSuiteTool = FfxSubtoolSuite<GceSuite>;
 
 #[cfg(test)]
 mod tests {
@@ -52,6 +46,7 @@ mod tests {
                 assert!(!s.skip_firewall_check);
                 assert!(s.label.is_empty());
                 assert_eq!(s.max_run_duration_seconds, None);
+                assert!(!s.enable_nested_virtualization);
             }
             _ => panic!("expected Start subcommand"),
         }
@@ -76,6 +71,7 @@ mod tests {
                 "env=ci",
                 "--max-run-duration-seconds",
                 "7200",
+                "--enable-nested-virtualization",
             ],
         )
         .expect("parsed start with headless options");
@@ -87,6 +83,7 @@ mod tests {
                 assert!(s.skip_firewall_check);
                 assert_eq!(s.label, vec!["managed-by=ffx".to_string(), "env=ci".to_string()]);
                 assert_eq!(s.max_run_duration_seconds, Some(7200));
+                assert!(s.enable_nested_virtualization);
             }
             _ => panic!("expected Start subcommand"),
         }

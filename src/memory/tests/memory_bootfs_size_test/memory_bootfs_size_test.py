@@ -11,8 +11,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Self
+from typing import Any, Self
 
 import test_data
 from perf_publish import publish
@@ -176,7 +177,7 @@ class PackageEntry(object):
     hash: str
 
 
-def parse_package_manifest(content: str) -> List[PackageEntry]:
+def parse_package_manifest(content: str) -> list[PackageEntry]:
     """Returns element of a package manifest in the form of:
 
     name=hash
@@ -207,7 +208,7 @@ class PyHostTestWithLibTests(unittest.TestCase):
             # It turns `blob/<hash>` into `blob/[pkg:<package_name>]/<file_path>`
             # `*`` is used as package name for blobs shared by multiple packages.
             # The package's manifest shown as `blob/[pkg=<package_name>].manifest`
-            blob_path_rewrite: Dict[str, str] = {}
+            blob_path_rewrite: dict[str, str] = {}
 
             # Enumerate the packages stored as blob.
             for package in parse_package_manifest(
@@ -247,10 +248,10 @@ class PyHostTestWithLibTests(unittest.TestCase):
 
             output_path = test_outdir() / "bootfs_file_size.freeform.json"
             print("Publish freeform metrics:", output_path)
-            with open(output_path, "wt") as file:
+            with open(output_path, "w") as file:
                 json.dump(bootfs_file_size, file, indent=4)
 
-            group_sizes: Dict[str, int] = {
+            group_sizes: dict[str, int] = {
                 group: 0 for group in (*EXPORTED_GROUPS, OTHER_GROUP)
             }
             total_size = 0
@@ -284,7 +285,7 @@ class PyHostTestWithLibTests(unittest.TestCase):
                 test_outdir() / "bootfs_file_size.fuchsiaperf.json"
             )
             print("Publish structured metrics:", fuchsiaperf_path)
-            with open(fuchsiaperf_path, "wt") as file:
+            with open(fuchsiaperf_path, "w") as file:
                 json.dump(fuchsiaperf_data, file, indent=4)
 
             publish.publish_fuchsiaperf(

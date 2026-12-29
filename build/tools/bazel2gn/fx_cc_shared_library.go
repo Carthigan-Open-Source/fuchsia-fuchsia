@@ -117,3 +117,50 @@ func fxCcSharedLibraryFileName(name string, call *syntax.CallExpr, rawOut string
 	}
 	return "lib" + name + ".so"
 }
+
+// fxCcSharedLibraryVersionScriptToGN returns the GN `inputs` and `ldflags`
+// statements corresponding to `version_script` on `fx_cc_shared_library()` or
+// `fx_cc_shared_library_zx()`.
+//
+// When `hasUserLinkFlags` is true, `ldflags` uses `+=` so it appends to the
+// `ldflags` emitted for `user_link_flags` (the caller must initialize
+// `ldflags = []` beforehand if `user_link_flags` does not unconditionally do
+// so).
+func fxCcSharedLibraryVersionScriptToGN(bazelRule string, versionScriptArg *syntax.BinaryExpr, hasUserLinkFlags bool, rawAttrs []string) ([]string, error) {
+	expr := unwrapParenExpr(versionScriptArg.Y)
+	if _, ok := overwrittenRawOnAny(versionScriptArg, expr); ok {
+		return nil, fmt.Errorf("%q is not supported on version_script of %s", rawOverwriteAnnotationPrefix, bazelRule)
+	}
+	if _, ok := overwrittenPathOnAny(versionScriptArg, expr); ok {
+		return nil, fmt.Errorf("%q is not supported on version_script of %s", pathOverwriteAnnotationPrefix, bazelRule)
+	}
+	if isNoneIdent(expr) {
+		return nil, nil
+	}
+	rawLabel, err := stringLiteralValue(versionScriptArg.Y)
+	if err != nil {
+		return nil, fmt.Errorf("version_script of %s must be a string literal: %v", bazelRule, err)
+	}
+	if rawLabel == "" {
+		return nil, fmt.Errorf("version_script of %s must not be empty", bazelRule)
+	}
+	if rawAttrsAssign(rawAttrs, "inputs") {
+		return nil, fmt.Errorf("%s sets both version_script and a `# @bazel2gn:raw_attribute:inputs` annotation; use `inputs +=` or remove the annotation", bazelRule)
+	}
+	if rawAttrsAssign(rawAttrs, "ldflags") {
+		return nil, fmt.Errorf("%s sets both version_script and a `# @bazel2gn:raw_attribute:ldflags` annotation; use `ldflags +=` or remove the annotation", bazelRule)
+	}
+	gnPath, err := bazelFileLabelToGNPath(rawLabel)
+	if err != nil {
+		return nil, fmt.Errorf("converting version_script of %s: %v", bazelRule, err)
+	}
+	quoted := gnQuote(gnPath)
+	ldflagsOp := "="
+	if hasUserLinkFlags {
+		ldflagsOp = "+="
+	}
+	return []string{
+		fmt.Sprintf("inputs = [ %s ]", quoted),
+		fmt.Sprintf(`ldflags %s [ "-Wl,--version-script=" + rebase_path(%s, root_build_dir) ]`, ldflagsOp, quoted),
+	}, nil
+}

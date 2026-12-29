@@ -40,12 +40,9 @@ rustc_library(
     ],
 )
 
-# @bazel2gn:skip
 rustc_test(
     name = "forced-fdr_test",
     crate = ":forced-fdr",
-    crate_name = "forced_fdr_lib_test",
-    edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
         "//src/lib/fidl/rust/fidl",
@@ -57,7 +54,6 @@ rustc_test(
     ],
 )
 
-# @bazel2gn:skip
 fx_packaged_binary(
     name = "forced-fdr_test_packaged_bin",
     testonly = True,
@@ -65,7 +61,6 @@ fx_packaged_binary(
     binary_name = "forced_fdr_lib_test",
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "forced-fdr-tests-manifest",
     testonly = True,
@@ -78,21 +73,18 @@ fx_component_manifest(
     manifest = "meta/forced-fdr-lib-test.cml",
 )
 
-# @bazel2gn:skip
 fx_test_component(
     name = "forced-fdr-tests-component",
     compiled_manifest = ":forced-fdr-tests-manifest",
     deps = [":forced-fdr_test_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "forced-fdr-tests-package",
     package_name = "forced-fdr-tests",
     test_components = [":forced-fdr-tests-component"],
 )
 
-# @bazel2gn:skip
 fx_test(
     name = "forced-fdr-tests",
     package = ":forced-fdr-tests-package",

@@ -29,7 +29,8 @@ class FlatlandPresenter {
   // Flatland should not call this function until it has reached the acquire fences and queued an
   // UberStruct for the associated |id_pair|.
   //
-  // This function should be called from Flatland instance worker threads.
+  // May be called from any thread. Runs inline when called on the main dispatcher, or posts a task
+  // to it in FIFO order with NotifyExpectedPresent().
   virtual void ScheduleUpdateForSession(zx::time requested_presentation_time,
                                         scheduling::SchedulingIdPair id_pair, bool squashable,
                                         std::vector<zx::event> release_fences,
@@ -50,6 +51,11 @@ class FlatlandPresenter {
   //
   // The callback is guaranteed to run on the calling thread.
   virtual std::vector<scheduling::FuturePresentationInfo> GetFuturePresentationInfos() = 0;
+
+  // From scheduling::FrameScheduler::SetSessionSkipsOnFramePresented():
+  // Marks `session_id` as opting out of `OnFramePresented` callbacks. Must be called before the
+  // session schedules updates. Main thread only.
+  virtual void SetSessionSkipsOnFramePresented(scheduling::SessionId session_id) = 0;
 
   // From scheduling::FrameScheduler::RemoveSession():
   //

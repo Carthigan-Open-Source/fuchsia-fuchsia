@@ -7,6 +7,7 @@
 #include <lib/syslog/cpp/macros.h>
 
 #include <array>
+#include <memory_resource>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -536,6 +537,592 @@ TEST(TransformGraphTest, ReplaceChildren) {
   EXPECT_FALSE(graph.AddChild(transforms[3], transforms[4]));
   EXPECT_FALSE(graph.AddChild(transforms[3], transforms[5]));
 }
+
+namespace {
+
+TEST(TransformGraphTest, CacheHitReturnsSameTopologyAndUsesOutputResource) {
+  class CountingMemoryResource : public std::pmr::memory_resource {
+   public:
+    explicit CountingMemoryResource(
+        std::pmr::memory_resource* upstream = std::pmr::get_default_resource())
+        : upstream_(upstream) {}
+
+    size_t allocation_count() const { return allocation_count_; }
+
+   private:
+    void* do_allocate(size_t bytes, size_t alignment) override {
+      ++allocation_count_;
+      return upstream_->allocate(bytes, alignment);
+    }
+
+    void do_deallocate(void* p, size_t bytes, size_t alignment) override {
+      upstream_->deallocate(p, bytes, alignment);
+    }
+
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+      return this == &other;
+    }
+
+    std::pmr::memory_resource* upstream_;
+    size_t allocation_count_ = 0;
+  };
+
+  TransformGraph graph;
+  auto tree = CreateTree(graph);
+  auto released = graph.CreateTransform();
+  EXPECT_TRUE(graph.ReleaseTransform(released));
+  EXPECT_EQ(graph.slow_path_count_for_test(), 0u);
+
+  // First traversal populates the cache and reports the dead transform.
+  CountingMemoryResource miss_resource;
+  auto first = graph.ComputeAndCleanup(tree[kTreeRootIndex], kLongIterationLength, &miss_resource);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_TRUE(IsValidTopologicalSort(tree, first.sorted_transforms));
+  EXPECT_EQ(first.iterations, kNumTreeTransforms);
+  EXPECT_EQ(first.dead_transforms.size(), 1u);
+  EXPECT_TRUE(first.dead_transforms.contains(released));
+  EXPECT_TRUE(first.cyclical_edges.empty());
+  EXPECT_EQ(first.sorted_transforms.get_allocator().resource(), &miss_resource);
+  EXPECT_GT(miss_resource.allocation_count(), 0u);
+
+  // Repeat call without mutations hits the cache, allocates into the new output_resource, and
+  // returns empty dead_transforms.
+  {
+    CountingMemoryResource hit_resource;
+    auto second =
+        graph.ComputeAndCleanup(tree[kTreeRootIndex], kLongIterationLength, &hit_resource);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+    EXPECT_EQ(second.sorted_transforms, first.sorted_transforms);
+    EXPECT_EQ(second.iterations, first.iterations);
+    EXPECT_TRUE(second.dead_transforms.empty());
+    EXPECT_TRUE(second.cyclical_edges.empty());
+    EXPECT_EQ(second.sorted_transforms.get_allocator().resource(), &hit_resource);
+    EXPECT_GT(hit_resource.allocation_count(), 0u);
+  }
+
+  // Subsequent cache hit after the previous output_resource is destroyed still works with another
+  // PMR allocator.
+  std::pmr::monotonic_buffer_resource monotonic_resource;
+  auto third =
+      graph.ComputeAndCleanup(tree[kTreeRootIndex], kLongIterationLength, &monotonic_resource);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_EQ(third.sorted_transforms, first.sorted_transforms);
+  EXPECT_EQ(third.iterations, first.iterations);
+  EXPECT_TRUE(third.dead_transforms.empty());
+  EXPECT_TRUE(third.cyclical_edges.empty());
+  EXPECT_EQ(third.sorted_transforms.get_allocator().resource(), &monotonic_resource);
+}
+
+TEST(TransformGraphTest, CacheInvalidatedByAllMutators) {
+  TransformGraph graph;
+  auto root = graph.CreateTransform();
+
+  // Warm the cache.
+  auto data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+  EXPECT_EQ(data.iterations, 1u);
+
+  // CreateTransform invalidates the cache (iterations reflects the new working-set transform).
+  auto t1 = graph.CreateTransform();
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+  EXPECT_EQ(data.iterations, 2u);
+
+  // AddChild invalidates the cache.
+  EXPECT_TRUE(graph.AddChild(root, t1));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                                           TransformGraph::TopologyEntry{t1, 0}));
+  EXPECT_EQ(data.iterations, 2u);
+
+  // Warm the cache with an extra transform before testing SetPriorityChild in isolation.
+  auto priority = graph.CreateTransform();
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 4u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                                           TransformGraph::TopologyEntry{t1, 0}));
+  EXPECT_EQ(data.iterations, 3u);
+
+  // SetPriorityChild invalidates the cache.
+  graph.SetPriorityChild(root, priority);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 5u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 2},
+                                   TransformGraph::TopologyEntry{priority, 0},
+                                   TransformGraph::TopologyEntry{t1, 0}));
+  EXPECT_EQ(data.iterations, 3u);
+
+  // ClearPriorityChild invalidates the cache.
+  graph.ClearPriorityChild(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 6u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                                           TransformGraph::TopologyEntry{t1, 0}));
+  EXPECT_EQ(data.iterations, 3u);
+
+  // Warm the cache with t2 before testing ReplaceChildren in isolation.
+  auto t2 = graph.CreateTransform();
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 7u);
+  EXPECT_EQ(data.iterations, 4u);
+
+  // ReplaceChildren (non-empty) invalidates the cache.
+  const std::array<TransformHandle, 1> replacement = {t2};
+  EXPECT_TRUE(graph.ReplaceChildren(root, replacement));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 8u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                                           TransformGraph::TopologyEntry{t2, 0}));
+  EXPECT_EQ(data.iterations, 4u);
+
+  // ReplaceChildren (empty) invalidates the cache.
+  EXPECT_TRUE(graph.ReplaceChildren(root, {}));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 9u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+  EXPECT_EQ(data.iterations, 4u);
+
+  // Re-add t2 and warm the cache before testing RemoveChild in isolation.
+  EXPECT_TRUE(graph.AddChild(root, t2));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 10u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                                           TransformGraph::TopologyEntry{t2, 0}));
+
+  // RemoveChild invalidates the cache.
+  EXPECT_TRUE(graph.RemoveChild(root, t2));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 11u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  // Add children and warm the cache before testing ClearChildren in isolation.
+  EXPECT_TRUE(graph.AddChild(root, t1));
+  EXPECT_TRUE(graph.AddChild(root, t2));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 12u);
+  EXPECT_EQ(data.sorted_transforms.size(), 3u);
+
+  // ClearChildren invalidates the cache.
+  graph.ClearChildren(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 13u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  // ReleaseTransform invalidates the cache, produces dead_transforms once, and subsequent call
+  // hits the cache with empty dead_transforms.
+  EXPECT_TRUE(graph.ReleaseTransform(t1));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 14u);
+  EXPECT_THAT(data.dead_transforms, testing::UnorderedElementsAre(t1));
+  EXPECT_EQ(data.iterations, 3u);
+
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 14u);
+  EXPECT_TRUE(data.dead_transforms.empty());
+  EXPECT_EQ(data.iterations, 3u);
+
+  // ResetGraph invalidates and clears the cache, reporting remaining handles as dead once;
+  // slow_path_count_for_test() remains monotonic across ResetGraph.
+  graph.ResetGraph(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 15u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+  EXPECT_THAT(data.dead_transforms, testing::UnorderedElementsAre(priority, t2));
+  EXPECT_EQ(data.iterations, 1u);
+
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 15u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+  EXPECT_TRUE(data.dead_transforms.empty());
+  EXPECT_EQ(data.iterations, 1u);
+}
+
+TEST(TransformGraphTest, NoOpMutatorsPreserveCache) {
+  TransformGraph graph;
+  auto root = graph.CreateTransform();
+  auto child = graph.CreateTransform();
+  auto priority = graph.CreateTransform();
+
+  // Warm the cache on a root with no normal or priority children.
+  auto data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+  EXPECT_EQ(data.iterations, 3u);
+
+  // No-op ClearChildren, empty ReplaceChildren, and ClearPriorityChild on an empty node hit the
+  // cache.
+  graph.ClearChildren(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  EXPECT_TRUE(graph.ReplaceChildren(root, {}));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  graph.ClearPriorityChild(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  EXPECT_FALSE(graph.RemoveChild(root, child));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+
+  // Add a normal child and warm the cache.
+  EXPECT_TRUE(graph.AddChild(root, child));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                   TransformGraph::TopologyEntry{child, 0}));
+
+  // No-op ClearPriorityChild on a node with normal children (no priority child) hits the cache.
+  graph.ClearPriorityChild(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                   TransformGraph::TopologyEntry{child, 0}));
+
+  // Duplicate AddChild and missing RemoveChild also preserve the cache.
+  EXPECT_FALSE(graph.AddChild(root, child));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+
+  EXPECT_FALSE(graph.RemoveChild(root, priority));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+
+  // Clear normal children (dirtying once), then verify repeat ClearChildren / empty ReplaceChildren
+  // hit the cache.
+  graph.ClearChildren(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  graph.ClearChildren(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  EXPECT_TRUE(graph.ReplaceChildren(root, {}));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  // Set priority child and warm the cache.
+  graph.SetPriorityChild(root, priority);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 4u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                   TransformGraph::TopologyEntry{priority, 0}));
+
+  // Re-setting the same priority child and calling ClearChildren / empty ReplaceChildren on a node
+  // with only a priority child hit the cache.
+  graph.SetPriorityChild(root, priority);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 4u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                   TransformGraph::TopologyEntry{priority, 0}));
+
+  graph.ClearChildren(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 4u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                   TransformGraph::TopologyEntry{priority, 0}));
+
+  EXPECT_TRUE(graph.ReplaceChildren(root, {}));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 4u);
+
+  // Re-setting the same priority child when normal children are also present hits the cache.
+  EXPECT_TRUE(graph.AddChild(root, child));
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 5u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 2},
+                                   TransformGraph::TopologyEntry{priority, 0},
+                                   TransformGraph::TopologyEntry{child, 0}));
+
+  graph.SetPriorityChild(root, priority);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 5u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 2},
+                                   TransformGraph::TopologyEntry{priority, 0},
+                                   TransformGraph::TopologyEntry{child, 0}));
+
+  // Clear normal children while priority child remains, then verify repeat ClearChildren hits the
+  // cache.
+  graph.ClearChildren(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 6u);
+  EXPECT_THAT(data.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{root, 1},
+                                   TransformGraph::TopologyEntry{priority, 0}));
+
+  graph.ClearChildren(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 6u);
+
+  // Clear priority child, then verify repeat ClearPriorityChild hits the cache.
+  graph.ClearPriorityChild(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 7u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+
+  graph.ClearPriorityChild(root);
+  data = graph.ComputeAndCleanup(root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 7u);
+  EXPECT_THAT(data.sorted_transforms, testing::ElementsAre(TransformGraph::TopologyEntry{root, 0}));
+}
+
+TEST(TransformGraphTest, CacheMissOnChangedStartUpdatesCache) {
+  TransformGraph graph;
+  auto tree1 = CreateTree(graph);
+  auto tree2 = CreateTree(graph);
+  // Release non-root nodes so each tree has a single working-set entry point and a deterministic
+  // iteration count independent of unordered_set bucket order.
+  for (uint64_t i = 1; i < kNumTreeTransforms; ++i) {
+    EXPECT_TRUE(graph.ReleaseTransform(tree1[i]));
+    EXPECT_TRUE(graph.ReleaseTransform(tree2[i]));
+  }
+
+  // Populate cache rooted at tree1.
+  auto data1 = graph.ComputeAndCleanup(tree1[kTreeRootIndex], kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  EXPECT_TRUE(IsValidTopologicalSort(tree1, data1.sorted_transforms));
+  EXPECT_TRUE(data1.dead_transforms.empty());
+  EXPECT_EQ(data1.iterations, 2 * kNumTreeTransforms);
+
+  // Switching start to tree2 must miss the cache and update it to tree2.
+  auto data2 = graph.ComputeAndCleanup(tree2[kTreeRootIndex], kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+  EXPECT_TRUE(IsValidTopologicalSort(tree2, data2.sorted_transforms));
+  EXPECT_TRUE(data2.dead_transforms.empty());
+  EXPECT_EQ(data2.iterations, 2 * kNumTreeTransforms);
+
+  // Repeat call for tree2 hits the updated cache.
+  auto data2_repeat = graph.ComputeAndCleanup(tree2[kTreeRootIndex], kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+  EXPECT_EQ(data2_repeat.sorted_transforms, data2.sorted_transforms);
+  EXPECT_EQ(data2_repeat.iterations, data2.iterations);
+  EXPECT_TRUE(data2_repeat.dead_transforms.empty());
+
+  // Switching back to tree1 misses the tree2 cache and recomputes tree1.
+  auto data1_again = graph.ComputeAndCleanup(tree1[kTreeRootIndex], kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+  EXPECT_EQ(data1_again.sorted_transforms, data1.sorted_transforms);
+  EXPECT_EQ(data1_again.iterations, data1.iterations);
+  EXPECT_TRUE(data1_again.dead_transforms.empty());
+
+  // Repeat call for tree1 hits the updated cache.
+  auto data1_repeat = graph.ComputeAndCleanup(tree1[kTreeRootIndex], kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+  EXPECT_EQ(data1_repeat.sorted_transforms, data1.sorted_transforms);
+  EXPECT_EQ(data1_repeat.iterations, data1.iterations);
+  EXPECT_TRUE(data1_repeat.dead_transforms.empty());
+}
+
+TEST(TransformGraphTest, CacheMissWhenMaxIterationsNotGreaterThanCached) {
+  static constexpr uint64_t kChainLength = 5;
+
+  // Case 1: max_iterations == cached_iterations_ must miss cache and invalidate the graph.
+  {
+    TransformGraph graph;
+    auto transforms = CreateTransforms<kChainLength>(graph);
+    for (uint64_t i = 0; i < kChainLength - 1; ++i) {
+      EXPECT_TRUE(graph.AddChild(transforms[i], transforms[i + 1]));
+    }
+
+    auto cached = graph.ComputeAndCleanup(transforms[0], kLongIterationLength);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+    EXPECT_EQ(cached.iterations, kChainLength);
+    EXPECT_EQ(cached.sorted_transforms.size(), kChainLength);
+
+    // Strictly greater max_iterations hits the cache and keeps the graph valid.
+    auto hit = graph.ComputeAndCleanup(transforms[0], kChainLength + 1);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+    EXPECT_EQ(hit.iterations, kChainLength);
+    EXPECT_EQ(hit.sorted_transforms, cached.sorted_transforms);
+
+    // Equal max_iterations misses the cache and marks the graph invalid.
+    auto equal = graph.ComputeAndCleanup(transforms[0], kChainLength);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+    EXPECT_EQ(equal.iterations, kChainLength);
+    EXPECT_EQ(equal.sorted_transforms.size(), kChainLength);
+#ifndef NDEBUG
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
+    EXPECT_DEATH(graph.ComputeAndCleanup(transforms[0], kLongIterationLength), "");
+#endif
+
+    // ResetGraph restores validity and clears the cache.
+    graph.ResetGraph(transforms[0]);
+    auto after_reset = graph.ComputeAndCleanup(transforms[0], kChainLength);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+    EXPECT_EQ(after_reset.iterations, 1u);
+    EXPECT_EQ(after_reset.sorted_transforms.size(), 1u);
+  }
+
+  // Case 2: max_iterations < cached_iterations_ must miss cache, return partial traversal, and
+  // mark the graph invalid.
+  {
+    TransformGraph graph;
+    auto transforms = CreateTransforms<kChainLength>(graph);
+    for (uint64_t i = 0; i < kChainLength - 1; ++i) {
+      EXPECT_TRUE(graph.AddChild(transforms[i], transforms[i + 1]));
+    }
+
+    auto cached = graph.ComputeAndCleanup(transforms[0], kLongIterationLength);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+    EXPECT_EQ(cached.iterations, kChainLength);
+
+    static constexpr uint64_t kPartialLimit = 3;
+    auto partial = graph.ComputeAndCleanup(transforms[0], kPartialLimit);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+    EXPECT_GE(partial.iterations, kPartialLimit);
+    ASSERT_EQ(partial.sorted_transforms.size(), kPartialLimit);
+    for (uint64_t i = 0; i < kPartialLimit; ++i) {
+      EXPECT_EQ(partial.sorted_transforms[i].handle, transforms[i]);
+    }
+#ifndef NDEBUG
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
+    EXPECT_DEATH(graph.ComputeAndCleanup(transforms[0], kLongIterationLength), "");
+#endif
+
+    graph.ResetGraph(transforms[0]);
+    auto after_reset = graph.ComputeAndCleanup(transforms[0], kPartialLimit);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+    EXPECT_EQ(after_reset.iterations, 1u);
+    EXPECT_EQ(after_reset.sorted_transforms.size(), 1u);
+  }
+
+  // Case 3: Detached transforms make total iterations exceed sorted_transforms.size();
+  // max_iterations == total_iterations must still miss cache (even though it exceeds
+  // sorted_transforms.size()) and traverse/count the detached transforms.
+  {
+    static constexpr uint64_t kMainChainLength = 3;
+    static constexpr uint64_t kDetachedChainLength = 4;
+    static constexpr uint64_t kTotalIterations = kMainChainLength + kDetachedChainLength;
+
+    TransformGraph graph;
+    auto main_chain = CreateTransforms<kMainChainLength>(graph);
+    for (uint64_t i = 0; i < kMainChainLength - 1; ++i) {
+      EXPECT_TRUE(graph.AddChild(main_chain[i], main_chain[i + 1]));
+    }
+    auto detached_chain = CreateTransforms<kDetachedChainLength>(graph);
+    for (uint64_t i = 0; i < kDetachedChainLength - 1; ++i) {
+      EXPECT_TRUE(graph.AddChild(detached_chain[i], detached_chain[i + 1]));
+    }
+    // Release non-root nodes so working_set_ contains only the two chain roots and total
+    // iterations is deterministically kMainChainLength + kDetachedChainLength.
+    for (uint64_t i = 1; i < kMainChainLength; ++i) {
+      EXPECT_TRUE(graph.ReleaseTransform(main_chain[i]));
+    }
+    for (uint64_t i = 1; i < kDetachedChainLength; ++i) {
+      EXPECT_TRUE(graph.ReleaseTransform(detached_chain[i]));
+    }
+
+    auto cached = graph.ComputeAndCleanup(main_chain[0], kLongIterationLength);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+    EXPECT_EQ(cached.sorted_transforms.size(), kMainChainLength);
+    EXPECT_EQ(cached.iterations, kTotalIterations);
+    EXPECT_LT(cached.sorted_transforms.size(), cached.iterations);
+    EXPECT_TRUE(cached.dead_transforms.empty());
+
+    // Strictly greater than total iterations hits the cache.
+    auto hit = graph.ComputeAndCleanup(main_chain[0], kTotalIterations + 1);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+    EXPECT_EQ(hit.iterations, kTotalIterations);
+    EXPECT_EQ(hit.sorted_transforms, cached.sorted_transforms);
+    EXPECT_TRUE(hit.dead_transforms.empty());
+
+    // Equal to total iterations (> sorted_transforms.size()) misses the cache, counts the detached
+    // transforms, and marks the graph invalid.
+    auto equal = graph.ComputeAndCleanup(main_chain[0], kTotalIterations);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+    EXPECT_EQ(equal.sorted_transforms.size(), kMainChainLength);
+    EXPECT_EQ(equal.iterations, kTotalIterations);
+    EXPECT_TRUE(equal.dead_transforms.empty());
+#ifndef NDEBUG
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
+    EXPECT_DEATH(graph.ComputeAndCleanup(main_chain[0], kLongIterationLength), "");
+#endif
+
+    // ResetGraph restores validity and reports the detached chain and old main children as dead.
+    graph.ResetGraph(main_chain[0]);
+    auto after_reset = graph.ComputeAndCleanup(main_chain[0], kTotalIterations);
+    EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+    EXPECT_EQ(after_reset.iterations, 1u);
+    EXPECT_EQ(after_reset.sorted_transforms.size(), 1u);
+    EXPECT_EQ(after_reset.dead_transforms.size(), (kMainChainLength - 1) + kDetachedChainLength);
+    for (auto handle : detached_chain) {
+      EXPECT_TRUE(after_reset.dead_transforms.contains(handle));
+    }
+  }
+}
+
+TEST(TransformGraphTest, CyclesAreNotCached) {
+  TransformGraph graph;
+  auto t0 = graph.CreateTransform();
+  auto t1 = graph.CreateTransform();
+  auto t2 = graph.CreateTransform();
+  auto other_root = graph.CreateTransform();
+
+  EXPECT_TRUE(graph.AddChild(t0, t1));
+  EXPECT_TRUE(graph.AddChild(t1, t2));
+  EXPECT_TRUE(graph.AddChild(t2, t1));
+
+  // First call detects the cycle and must not cache a clean result.
+  auto first = graph.ComputeAndCleanup(t0, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 1u);
+  ASSERT_EQ(first.cyclical_edges.size(), 1u);
+  EXPECT_EQ(first.cyclical_edges.find(t2)->second, t1);
+
+  // Repeat call without mutations still detects the cycle.
+  auto second = graph.ComputeAndCleanup(t0, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 2u);
+  ASSERT_EQ(second.cyclical_edges.size(), 1u);
+  EXPECT_EQ(second.cyclical_edges.find(t2)->second, t1);
+
+  // Calling from an unrelated root also detects the working-set cycle on repeat calls.
+  auto other_first = graph.ComputeAndCleanup(other_root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 3u);
+  EXPECT_EQ(other_first.cyclical_edges.size(), 1u);
+
+  auto other_second = graph.ComputeAndCleanup(other_root, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 4u);
+  EXPECT_EQ(other_second.cyclical_edges.size(), 1u);
+  EXPECT_EQ(other_second.cyclical_edges, other_first.cyclical_edges);
+
+  // Once the cycle is broken, subsequent calls are clean and cacheable.
+  EXPECT_TRUE(graph.RemoveChild(t2, t1));
+  auto clean_first = graph.ComputeAndCleanup(t0, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 5u);
+  EXPECT_TRUE(clean_first.cyclical_edges.empty());
+  EXPECT_THAT(clean_first.sorted_transforms,
+              testing::ElementsAre(TransformGraph::TopologyEntry{t0, 1},
+                                   TransformGraph::TopologyEntry{t1, 1},
+                                   TransformGraph::TopologyEntry{t2, 0}));
+
+  auto clean_second = graph.ComputeAndCleanup(t0, kLongIterationLength);
+  EXPECT_EQ(graph.slow_path_count_for_test(), 5u);
+  EXPECT_TRUE(clean_second.cyclical_edges.empty());
+  EXPECT_TRUE(clean_second.dead_transforms.empty());
+  EXPECT_EQ(clean_second.sorted_transforms, clean_first.sorted_transforms);
+  EXPECT_EQ(clean_second.iterations, clean_first.iterations);
+}
+
+}  // namespace
 
 }  // namespace test
 }  // namespace flatland

@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "system_monitor_integration_test_bin",
+    srcs = ["system_monitor_integration_test.cc"],
+    deps = [
+        "//sdk/lib/async",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/ui/bin/system_monitor:lib",
+    ],
+)
+
+fx_packaged_binary(
+    name = "system_monitor_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":system_monitor_integration_test_bin",
+    binary_name = "system_monitor_integration_test",
+)
+
+fx_component_manifest(
+    name = "system_monitor_integration_test_manifest",
+    testonly = True,
+    component_name = "system_monitor_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default",
+    ],
+    manifest = "meta/system_monitor_integration_test.cml",
+)
+
+fx_test_component(
+    name = "system_monitor_integration_test_component",
+    compiled_manifest = ":system_monitor_integration_test_manifest",
+    test_type = "system",
+    deps = [":system_monitor_integration_test_packaged_bin"],
+)
+
+fx_package(
+    name = "system_monitor_integration_test_package",
+    package_name = "system_monitor_integration_test",
+    components = ["//src/cobalt/bin/system-metrics:cobalt_system_metrics_component"],
+    test_components = [":system_monitor_integration_test_component"],
+)
+
+fx_test(
+    name = "system_monitor_integration_test",
+    max_log_severity = "ERROR",
+    package = ":system_monitor_integration_test_package",
+)
+
+fx_cc_test_binary(
+    name = "system_monitor_unittest_bin",
+    srcs = ["system_monitor_unittest.cc"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/bin/system_monitor:lib",
+    ],
+)
+
+fx_packaged_binary(
+    name = "system_monitor_unittest_packaged_bin",
+    testonly = True,
+    binary = ":system_monitor_unittest_bin",
+    binary_name = "system_monitor_unittest_bin",
+)
+
+fx_component_manifest(
+    name = "system_monitor_unittest_manifest",
+    testonly = True,
+    component_name = "system_monitor_unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default",
+    ],
+    manifest = "meta/system_monitor_unittest.cml",
+)
+
+fx_test_component(
+    name = "system_monitor_unittest_component",
+    compiled_manifest = ":system_monitor_unittest_manifest",
+    deps = [":system_monitor_unittest_packaged_bin"],
+)
+
+fx_package(
+    name = "system_monitor_unittest_package",
+    package_name = "system_monitor_unittest",
+    test_components = [":system_monitor_unittest_component"],
+)
+
+fx_test(
+    name = "system_monitor_unittest",
+    package = ":system_monitor_unittest_package",
+)

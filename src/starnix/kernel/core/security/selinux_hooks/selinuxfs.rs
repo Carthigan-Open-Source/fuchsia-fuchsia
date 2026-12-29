@@ -4,7 +4,7 @@
 
 use super::{
     NonPrivateFsNode, PolicyCapSupport, build_permission_check, check_permission,
-    current_task_state, fs_node_ensure_class, policycap_support, set_cached_sid, superblock,
+    current_task_state, policycap_support, set_cached_sid, superblock,
 };
 
 use crate::task::CurrentTask;
@@ -24,7 +24,6 @@ pub(in crate::security) fn selinuxfs_init_null(
     // Apply the "devnull" initial SID to the node.
     let null_node = NonPrivateFsNode::new(null_file_handle.node())
         .expect("selinuxfs null file must not be kernel-private");
-    fs_node_ensure_class(null_node).unwrap();
     set_cached_sid(null_node, InitialSid::Devnull.into());
 
     let kernel_state = current_task
@@ -133,9 +132,8 @@ mod tests {
     use diagnostics_assertions::assert_data_tree;
     use starnix_uapi::error;
 
-    const BOUNDED_TRANSITION_BINARY_POLICY: &[u8] = include_bytes!(
-        "../../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-    );
+    const BOUNDED_TRANSITION_BINARY_POLICY: &[u8] =
+        selinux_test_policies::BOUNDED_TRANSITION_POLICY;
 
     async fn assert_policy_bytes(inspector: &fuchsia_inspect::Inspector, expected: usize) {
         let expected = expected as u64;

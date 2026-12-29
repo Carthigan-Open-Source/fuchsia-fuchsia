@@ -210,6 +210,8 @@ std::string_view AddressAssignmentStateToString(
       return "tentative";
     case fuchsia_net_interfaces::AddressAssignmentState::kAssigned:
       return "assigned";
+    case fuchsia_net_interfaces::AddressAssignmentState::kOptimistic:
+      return "optimistic";
     case fuchsia_net_interfaces::AddressAssignmentState::kUnavailable:
       return "unavailable";
     default:

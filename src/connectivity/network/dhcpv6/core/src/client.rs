@@ -3399,7 +3399,7 @@ impl<I: Instant> Requesting<I> {
                 collected_advertise,
                 first_request_time,
                 retrans_timeout,
-                transmission_count: transmission_count + 1,
+                transmission_count: transmission_count.saturating_add(1),
                 solicit_max_rt,
             }),
             actions: initial_actions
@@ -3529,9 +3529,39 @@ impl<I: Instant> Requesting<I> {
                                 //    reissue the message without specifying any addresses or
                                 //    restart the DHCP server discovery process (see Section 18).
                                 //
-                                // The client reissues the message without specifying addresses,
-                                // leaving it up to the server to assign addresses appropriate
-                                // for the client's link.
+                                // Reissue the Request without hints if any IA still specifies
+                                // addresses or prefixes and the retransmission limit has not been
+                                // reached; otherwise select an alternate server or restart server
+                                // discovery.
+                                let has_ia_values = current_non_temporary_addresses
+                                    .values()
+                                    .any(|entry| entry.value().next().is_some())
+                                    || current_delegated_prefixes
+                                        .values()
+                                        .any(|entry| entry.value().next().is_some());
+                                if !has_ia_values || transmission_count > REQUEST_MAX_RC {
+                                    warn!(
+                                        "Reply to Request: trying alternate server or restarting \
+                                        server discovery due to NotOnLink error status code with \
+                                        message '{message}'",
+                                    );
+                                    return Requesting {
+                                        client_id,
+                                        non_temporary_addresses: current_non_temporary_addresses,
+                                        delegated_prefixes: current_delegated_prefixes,
+                                        server_id,
+                                        collected_advertise,
+                                        first_request_time,
+                                        retrans_timeout,
+                                        transmission_count,
+                                        solicit_max_rt,
+                                    }
+                                    .request_from_alternate_server_or_restart_server_discovery(
+                                        options_to_request,
+                                        rng,
+                                        now,
+                                    );
+                                }
 
                                 fn get_updates_and_reset_to_empty_request<V: IaValue, I>(
                                     current: &mut HashMap<v6::IAID, IaEntry<V, I>>,
@@ -3598,7 +3628,7 @@ impl<I: Instant> Requesting<I> {
                                     solicit_max_rt,
                                 }
                                 .send_and_reschedule_retransmission(
-                                    *msg.transaction_id(),
+                                    transaction_id(rng),
                                     options_to_request,
                                     rng,
                                     now,
@@ -7750,6 +7780,245 @@ mod tests {
             }
         );
         assert!(transaction_id.is_some());
+    }
+
+    // Regression test for https://fxbug.dev/587976944.
+    // Top-level NotOnLink replies clear hints once with a fresh transaction ID,
+    // ignore replayed replies using the old transaction ID, and fall back to an
+    // alternate server or server discovery instead of looping when hints are
+    // already cleared.
+    #[test_case(true; "with_alternate_server")]
+    #[test_case(false; "without_alternate_server")]
+    fn requesting_repeated_not_on_link_stops_retrying(has_alternate_server: bool) {
+        let configured_non_temporary_addresses = testutil::to_configured_addresses(1, vec![]);
+        let configured_delegated_prefixes = HashMap::new();
+        let mut collected_advertise = BinaryHeap::new();
+        if has_alternate_server {
+            collected_advertise.push(AdvertiseMessage::new_default(
+                SERVER_ID[1],
+                &CONFIGURED_NON_TEMPORARY_ADDRESSES[1..=1],
+                &[],
+                &[],
+                &configured_non_temporary_addresses,
+                &configured_delegated_prefixes,
+            ));
+        }
+        let mut rng = StepRng::new(1, 1);
+        let time = Instant::now();
+        let Transition { state, actions: _, transaction_id } = Requesting::start(
+            CLIENT_ID.into(),
+            SERVER_ID[0].to_vec(),
+            advertise_to_ia_entries(
+                testutil::to_default_ias_map(&CONFIGURED_NON_TEMPORARY_ADDRESSES[0..1]),
+                configured_non_temporary_addresses,
+            ),
+            Default::default(), /* delegated_prefixes */
+            &[],
+            collected_advertise,
+            MAX_SOLICIT_TIMEOUT,
+            &mut rng,
+            time,
+            std::iter::empty(),
+        );
+        let first_transaction_id = transaction_id.unwrap();
+        let mut client = ClientStateMachine {
+            transaction_id: first_transaction_id,
+            options_to_request: Vec::new(),
+            state: Some(state),
+            rng,
+        };
+
+        let send_not_on_link = |client: &mut ClientStateMachine<Instant, StepRng>,
+                                transaction_id: [u8; 3]| {
+            let options = [
+                v6::DhcpOption::ServerId(&SERVER_ID[0]),
+                v6::DhcpOption::ClientId(&CLIENT_ID),
+                v6::DhcpOption::StatusCode(v6::ErrorStatusCode::NotOnLink.into(), ""),
+            ];
+            let builder = v6::MessageBuilder::new(v6::MessageType::Reply, transaction_id, &options);
+            let mut buf = vec![0; builder.bytes_len()];
+            builder.serialize(&mut buf);
+            let mut buf = &buf[..];
+            let msg = v6::Message::parse(&mut buf, ()).expect("failed to parse test buffer");
+            client.handle_message_receive(msg, time)
+        };
+
+        let empty_non_temporary_addresses = HashMap::from([(v6::IAID::new(0), HashSet::new())]);
+        let empty_delegated_prefixes = HashMap::new();
+
+        // First NotOnLink clears hints and reissues the Request with a new transaction ID.
+        let actions = send_not_on_link(&mut client, first_transaction_id);
+        assert_matches!(
+            &actions[..],
+            [
+                Action::CancelTimer(ClientTimerType::Retransmission),
+                Action::SendMessage(buf),
+                Action::ScheduleTimer(ClientTimerType::Retransmission, _instant),
+            ] => {
+                testutil::assert_outgoing_stateful_message(
+                    buf,
+                    v6::MessageType::Request,
+                    &CLIENT_ID,
+                    Some(&SERVER_ID[0]),
+                    &[],
+                    &empty_non_temporary_addresses,
+                    &empty_delegated_prefixes,
+                );
+            }
+        );
+        let second_transaction_id = client.transaction_id;
+        assert_ne!(second_transaction_id, first_transaction_id);
+        let ClientStateMachine { transaction_id: _, options_to_request: _, state, rng: _ } =
+            &client;
+        let Requesting {
+            client_id: _,
+            non_temporary_addresses,
+            delegated_prefixes: _,
+            server_id,
+            collected_advertise: _,
+            first_request_time: _,
+            retrans_timeout: _,
+            transmission_count,
+            solicit_max_rt: _,
+        } = assert_matches!(state, Some(ClientState::Requesting(requesting)) => requesting);
+        assert_eq!(server_id[..], SERVER_ID[0]);
+        assert_eq!(*transmission_count, 2);
+        assert_eq!(
+            *non_temporary_addresses,
+            HashMap::from([(v6::IAID::new(0), AddressEntry::ToRequest(Default::default()))])
+        );
+
+        // Replaying the first NotOnLink reply with the old transaction ID is ignored.
+        assert_eq!(send_not_on_link(&mut client, first_transaction_id)[..], []);
+
+        // A second NotOnLink matching the new transaction ID has no hints left to clear, so the
+        // client switches to an alternate server or restarts server discovery.
+        let actions = send_not_on_link(&mut client, second_transaction_id);
+        let third_transaction_id = client.transaction_id;
+        assert_ne!(third_transaction_id, second_transaction_id);
+        let ClientStateMachine { transaction_id: _, options_to_request: _, state, rng: _ } =
+            &client;
+        if has_alternate_server {
+            assert_matches!(
+                &actions[..],
+                [
+                    Action::CancelTimer(ClientTimerType::Retransmission),
+                    Action::SendMessage(buf),
+                    Action::ScheduleTimer(ClientTimerType::Retransmission, _instant),
+                ] => {
+                    testutil::assert_outgoing_stateful_message(
+                        buf,
+                        v6::MessageType::Request,
+                        &CLIENT_ID,
+                        Some(&SERVER_ID[1]),
+                        &[],
+                        &HashMap::from([(
+                            v6::IAID::new(0),
+                            HashSet::from([CONFIGURED_NON_TEMPORARY_ADDRESSES[1]]),
+                        )]),
+                        &empty_delegated_prefixes,
+                    );
+                }
+            );
+            let Requesting {
+                client_id: _,
+                non_temporary_addresses: _,
+                delegated_prefixes: _,
+                server_id,
+                collected_advertise,
+                first_request_time: _,
+                retrans_timeout: _,
+                transmission_count,
+                solicit_max_rt: _,
+            } = assert_matches!(state, Some(ClientState::Requesting(requesting)) => requesting);
+            assert_eq!(server_id[..], SERVER_ID[1]);
+            assert_eq!(*transmission_count, 1);
+            assert!(collected_advertise.is_empty(), "{collected_advertise:?}");
+        } else {
+            assert_matches!(
+                &actions[..],
+                [
+                    Action::CancelTimer(ClientTimerType::Retransmission),
+                    Action::CancelTimer(ClientTimerType::Refresh),
+                    Action::CancelTimer(ClientTimerType::Renew),
+                    Action::CancelTimer(ClientTimerType::Rebind),
+                    Action::CancelTimer(ClientTimerType::RestartServerDiscovery),
+                    Action::SendMessage(buf),
+                    Action::ScheduleTimer(ClientTimerType::Retransmission, _instant),
+                ] => {
+                    testutil::assert_outgoing_stateful_message(
+                        buf,
+                        v6::MessageType::Solicit,
+                        &CLIENT_ID,
+                        None,
+                        &[],
+                        &empty_non_temporary_addresses,
+                        &empty_delegated_prefixes,
+                    );
+                }
+            );
+            assert_matches!(state, Some(ClientState::ServerDiscovery(_)));
+        }
+    }
+
+    // Regression test for https://fxbug.dev/587976944.
+    // A NotOnLink reply received after reaching REQUEST_MAX_RC retransmissions
+    // restarts server discovery instead of exceeding the retransmission limit.
+    #[test]
+    fn requesting_not_on_link_at_max_rc_restarts_server_discovery() {
+        let time = Instant::now();
+        let (mut client, transaction_id) = testutil::request_and_assert(
+            &(CLIENT_ID.into()),
+            SERVER_ID[0],
+            vec![TestIaNa::new_default(CONFIGURED_NON_TEMPORARY_ADDRESSES[0])],
+            vec![],
+            &[],
+            StepRng::new(u64::MAX / 2, 0),
+            time,
+        );
+
+        for _ in 0..REQUEST_MAX_RC {
+            let _: Actions<Instant> = client.handle_timeout(ClientTimerType::Retransmission, time);
+        }
+
+        let options = [
+            v6::DhcpOption::ServerId(&SERVER_ID[0]),
+            v6::DhcpOption::ClientId(&CLIENT_ID),
+            v6::DhcpOption::StatusCode(v6::ErrorStatusCode::NotOnLink.into(), ""),
+        ];
+        let builder = v6::MessageBuilder::new(v6::MessageType::Reply, transaction_id, &options);
+        let mut buf = vec![0; builder.bytes_len()];
+        builder.serialize(&mut buf);
+        let mut buf = &buf[..];
+        let msg = v6::Message::parse(&mut buf, ()).expect("failed to parse test buffer");
+        let actions = client.handle_message_receive(msg, time);
+        let ClientStateMachine { transaction_id: _, options_to_request: _, state, rng: _ } =
+            &client;
+        assert_matches!(
+            &actions[..],
+            [
+                Action::CancelTimer(ClientTimerType::Retransmission),
+                Action::CancelTimer(ClientTimerType::Refresh),
+                Action::CancelTimer(ClientTimerType::Renew),
+                Action::CancelTimer(ClientTimerType::Rebind),
+                Action::CancelTimer(ClientTimerType::RestartServerDiscovery),
+                Action::SendMessage(buf),
+                Action::ScheduleTimer(ClientTimerType::Retransmission, _instant),
+            ] => {
+                testutil::assert_server_discovery(
+                    state,
+                    &CLIENT_ID,
+                    HashMap::from([(
+                        v6::IAID::new(0),
+                        HashSet::from([CONFIGURED_NON_TEMPORARY_ADDRESSES[0]]),
+                    )]),
+                    HashMap::new(),
+                    time,
+                    buf,
+                    &[],
+                );
+            }
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/devicetree:devicetree.bzl", "devicetree")
 load("//build/bazel/rules/devicetree:devicetree_fragment.bzl", "devicetree_fragment")
 load("//build/bazel/rules/devicetree:dtb.bzl", "dtb")
@@ -26,6 +27,7 @@ resource(
     name = "simple-dtb",
     srcs = [":simple"],
     outputs = ["test-data/{{source_file_part}}"],
+    visibility = ["//sdk/lib/driver/devicetree/manager:__pkg__"],
 )
 
 devicetree(
@@ -40,6 +42,7 @@ resource(
     name = "basic-properties-dtb",
     srcs = [":basic-properties"],
     outputs = ["test-data/{{source_file_part}}"],
+    visibility = ["//sdk/lib/driver/devicetree/manager:__pkg__"],
 )
 
 dtb(
@@ -51,4 +54,16 @@ resource(
     name = "status-disabled-dtb",
     srcs = [":status-disabled"],
     outputs = ["test-data/{{source_file_part}}"],
+    visibility = ["//sdk/lib/driver/devicetree/manager:__pkg__"],
+)
+
+fx_cc_library(
+    name = "headers",
+    testonly = True,
+    hdrs = [
+        "basic-properties.h",
+        "simple.h",
+    ],
+    visibility = ["//sdk/lib/driver/devicetree/manager:__pkg__"],
+    alwayslink = True,
 )

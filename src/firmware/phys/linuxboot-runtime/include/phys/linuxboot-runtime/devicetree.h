@@ -195,12 +195,11 @@ class BootShimHelper {
   // initialized.
   explicit BootShimHelper(const char* shim_name, void* boot_payload)
       : symbolize_(shim_name), shim_(shim_name, [this, boot_payload]() {
-          ArchSetUpCpu();
           // Will initialize `gDevicetreeBoot`.
-          InitMemory(boot_payload, {}, maybe_aspace_.Get());
+          InitMemory(boot_payload, {}, {}, maybe_aspace_.Get());
           EarlyBootZbiBytes early_zbi_bytes{gDevicetreeBoot.ramdisk};
           EarlyBootZbi early_zbi{&early_zbi_bytes};
-          ArchSetUpZbi(early_zbi);
+          ArchInitFromZbi(early_zbi);
           return devicetree::Devicetree(devicetree::ByteView(
               static_cast<const uint8_t*>(boot_payload), ktl::numeric_limits<uintptr_t>::max()));
         }()) {

@@ -4,6 +4,7 @@
 
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::file::FxFile;
+use crate::fuchsia::volume::PurgeAction;
 use fuchsia_sync::Mutex;
 use futures::future::poll_fn;
 use fxfs::object_store::{KeyManager, ObjectDescriptor};
@@ -17,6 +18,31 @@ use std::sync::{Arc, Weak};
 use std::task::{Poll, Waker};
 use vfs::common::IntoAny;
 
+/// Result of attempting to open an existing [`FxNode`] via [`OpenedNode::try_new`].
+pub enum TryOpenResult<N: FxNode + ?Sized> {
+    /// Open count incremented; caller owns the returned [`OpenedNode`].
+    Opened(OpenedNode<N>),
+
+    /// The node is an `FxFile` currently transitioning to fs-verity (or already replaced by an
+    /// `FxFsVerityFile`). Callers should drop locks, await
+    /// [`crate::fuchsia::volume::FxVolume::wait_for_verity_transition`], and retry the lookup.
+    VerityTransition(Arc<N>),
+}
+
+/// Result of attempting to open an existing [`FxNode`] as a file via [`FxNode::open_as_file`].
+pub enum TryOpenFileResult {
+    /// Open count incremented; caller owns the returned [`OpenedNode`].
+    Opened(OpenedNode<dyn FxNode>),
+
+    /// The node is an `FxFile` currently transitioning to fs-verity (or already replaced by an
+    /// `FxFsVerityFile`). Callers should drop locks, await
+    /// [`crate::fuchsia::volume::FxVolume::wait_for_verity_transition`], and retry the lookup.
+    VerityTransition(Arc<dyn FxNode>),
+
+    /// The node is not an openable file or has already been tombstoned.
+    NotOpenable,
+}
+
 /// FxNode is a node in the filesystem hierarchy (either a file or directory).
 pub trait FxNode: IntoAny + ToWeakNode + Send + Sync + 'static {
     fn object_id(&self) -> u64;
@@ -27,10 +53,13 @@ pub trait FxNode: IntoAny + ToWeakNode + Send + Sync + 'static {
     /// Atomically check if this brought the count to zero while the node is
     /// marked for purge. If so, this *must* queue the node for tombstone the node.
     fn open_count_sub_one(self: Arc<Self>);
+
     fn object_descriptor(&self) -> ObjectDescriptor;
 
-    /// Marks the object to be purged. Queues the node for tombstone if open count is zero.
-    fn mark_to_be_purged(self: Arc<Self>) {
+    /// Marks the object to be purged. Returns [`PurgeAction::PurgeNow`] if the open count is
+    /// already zero; the node then queues nothing, so the caller must purge or tombstone the
+    /// object. Returns [`PurgeAction::Defer`] if open connections still exist.
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         panic!("Unexpected call to mark_to_be_purged");
     }
 
@@ -43,10 +72,30 @@ pub trait FxNode: IntoAny + ToWeakNode + Send + Sync + 'static {
         None
     }
 
+    /// Returns `true` if this node is an `FxFile` transitioning to (or already replaced by) an
+    /// `FxFsVerityFile`.
+    ///
+    /// Checked under `DirentCache`'s lock so a transitioning or replaced `FxFile` cannot be
+    /// re-inserted after `remove_by_object_id`, and by `FxVolume::wait_for_verity_transition`
+    /// to avoid waiting on nodes whose transition has ended (including tombstoned nodes).
+    fn is_verity_transition(&self) -> bool {
+        false
+    }
+
+    /// Attempts to increment this node's open count for a directory lookup. Returns `false` if
+    /// this node is an `FxFile` transitioning to `FxFsVerityFile`, in which case callers should
+    /// drop locks, await any active transition waiter for `object_id`, and retry the lookup.
+    fn try_open_count_add_one(&self) -> bool {
+        self.open_count_add_one();
+        true
+    }
+
     /// If this node is an openable file that has not been purged, increments its open count and
-    /// returns an [`OpenedNode`].
-    fn open_as_file(self: Arc<Self>) -> Option<OpenedNode<dyn FxNode>> {
-        None
+    /// returns [`TryOpenFileResult::Opened`]. Returns [`TryOpenFileResult::VerityTransition`] if
+    /// the file is transitioning to `FxFsVerityFile`, or [`TryOpenFileResult::NotOpenable`]
+    /// otherwise.
+    fn open_as_file(self: Arc<Self>) -> TryOpenFileResult {
+        TryOpenFileResult::NotOpenable
     }
 }
 
@@ -345,6 +394,14 @@ impl NodeCache {
         }
     }
 
+    /// Returns true if `node` is currently the cached entry for `node.object_id()`.
+    pub fn is_cached(&self, node: &dyn FxNode) -> bool {
+        let this = self.inner.lock();
+        this.map
+            .get(&node.object_id())
+            .is_some_and(|weak| weak.node == node as *const dyn FxNode as *const ())
+    }
+
     /// Returns the given node if present in the cache. This call should be handled with care. If it
     /// is being used to check if there is no live node version, then there should be precautions
     /// taken to ensure one will not be created in a race with this call or any of the resulting
@@ -411,6 +468,16 @@ impl<N: FxNode + ?Sized> OpenedNode<N> {
     pub fn new(node: Arc<N>) -> Self {
         node.open_count_add_one();
         OpenedNode(node)
+    }
+
+    /// Like [`Self::new`], but returns [`TryOpenResult::VerityTransition`] if `node` is currently
+    /// transitioning to fs-verity.
+    pub fn try_new(node: Arc<N>) -> TryOpenResult<N> {
+        if node.try_open_count_add_one() {
+            TryOpenResult::Opened(OpenedNode(node))
+        } else {
+            TryOpenResult::VerityTransition(node)
+        }
     }
 
     /// Downcasts to something that implements FxNode.

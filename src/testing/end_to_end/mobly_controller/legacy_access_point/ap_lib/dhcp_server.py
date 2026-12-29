@@ -60,10 +60,10 @@ class DhcpServer(object):
         self._config_file = f"{working_dir}/dhcpd_{interface}.conf"
         self._lease_file = f"{working_dir}/dhcpd_{interface}.leases"
         self._pid_file = f"{working_dir}/dhcpd_{interface}.pid"
-        # Identify the daemon process by command pattern rather than the
-        # subshell PID returned by run_async, allowing ShellCommand to track and
-        # terminate it via ps.
+        # Fallback pattern for stopping a pre-existing dhcpd instance before
+        # this object has launched one and captured its PID.
         self._identifier = f"{self.PROGRAM_FILE}.*{self._config_file}"
+        self._pid: int | None = None
 
     # There is a slight timing issue where if the proc filesystem in Linux
     # doesn't get updated in time as when this is called, the NoInterfaceError
@@ -102,12 +102,22 @@ class DhcpServer(object):
             "-f -d"
         )
 
-        base_command = f'cd "{self._working_dir}"; {dhcpd_command}'
+        # Use `exec` so the backgrounded subshell PID returned by run_async is
+        # replaced in-place by dhcpd (which stays in the foreground with -f -d).
+        # Tracking by PID (kill -0) avoids ps aux cmdline races during cold-boot
+        # execve when the process temporarily appears as "[dhcpd]".
+        base_command = f'cd "{self._working_dir}" && exec {dhcpd_command}'
         job_str = f'{base_command} > "{self._stdio_log_file}" 2>&1'
-        self._runner.run_async(job_str)
+        result = self._runner.run_async(job_str)
+        pid_str = result.stdout.decode("utf-8").strip()
+        if not pid_str.isdigit():
+            raise Error(
+                f"Failed to parse dhcpd PID from run_async output: {pid_str!r}",
+                self,
+            )
+        self._pid = int(pid_str)
 
         try:
-            self._wait_for_process(timeout=timeout_sec)
             self._wait_for_server(timeout=timeout_sec)
         except:
             self._log.warning("Failed to start DHCP server.")
@@ -121,14 +131,19 @@ class DhcpServer(object):
     def stop(self) -> None:
         """Kills the daemon if it is running."""
         if self.is_alive():
-            self._shell.kill(self._identifier)
+            self._shell.kill(
+                self._pid if self._pid is not None else self._identifier
+            )
+        self._pid = None
 
     def is_alive(self) -> bool:
         """
         Returns:
             True if the daemon is running.
         """
-        return self._shell.is_alive(self._identifier)
+        return self._shell.is_alive(
+            self._pid if self._pid is not None else self._identifier
+        )
 
     def get_logs(self) -> str:
         """Pulls the log files from where dhcp server is running.
@@ -137,22 +152,6 @@ class DhcpServer(object):
             A string of the dhcp server logs.
         """
         return self._shell.read_file(self._stdio_log_file)
-
-    def _wait_for_process(self, timeout: float = 60) -> None:
-        """Waits for the process to come up.
-
-        Waits until the dhcp server process is found running, or there is
-        a timeout. If the program never comes up then the log file
-        will be scanned for errors.
-
-        Raises: See _scan_for_errors
-        """
-        start_time = time.time()
-        while time.time() - start_time < timeout and not self.is_alive():
-            self._scan_for_errors(False)
-            time.sleep(0.1)
-
-        self._scan_for_errors(True)
 
     def _wait_for_server(self, timeout: float = 60) -> None:
         """Waits for dhcp server to report that the server is up.
@@ -170,18 +169,17 @@ class DhcpServer(object):
             if success:
                 return
 
-            self._scan_for_errors(True)
+            self._scan_for_errors()
+            time.sleep(0.1)
 
-    def _scan_for_errors(self, should_be_up: bool) -> None:
+        raise Error(f"Dhcp server failed to start within {timeout}s.", self)
+
+    def _scan_for_errors(self) -> None:
         """Scans the dhcp server log for any errors.
 
-        Args:
-            should_be_up: If true then dhcp server is expected to be alive.
-                          If it is found not alive while this is true an error
-                          is thrown.
-
         Raises:
-            Error: Raised when a dhcp server error is found.
+            NoInterfaceError: Raised when dhcpd has no interfaces on any subnet.
+            Error: Raised when the dhcp server process has exited.
         """
         # If this is checked last we can run into a race condition where while
         # scanning the log the process has not died, but after scanning it
@@ -200,7 +198,7 @@ class DhcpServer(object):
                 " current interfaces are on."
             )
 
-        if should_be_up and is_dead:
+        if is_dead:
             raise Error("Dhcp server failed to start.", self)
 
     def _write_configs(self, config: DhcpConfig) -> None:

@@ -51,11 +51,8 @@ if (is_fuchsia) {
   # The Bazel device tests.
   bazel_test_suite("bazel_target_tests") {
     tests = [ "//examples/..." ]
+    test_kinds = [ "device" ]
     exclude_tests = [
-      # Host tests, run by the :host_tests suite instead.
-      "//examples/fuzzers/cpp/...",
-      "//examples/fuzzers/rust/...",
-
       # Not hermetic, so it runs from :tests through intl:tests instead.
       "//examples/intl/tz_version_parrot/...",
     ]
@@ -65,9 +62,7 @@ if (is_fuchsia) {
 if (is_host) {
   # The Bazel host tests.
   bazel_test_suite("host_tests") {
-    tests = [
-      "//examples/fuzzers/cpp/...",
-      "//examples/fuzzers/rust/...",
-    ]
+    tests = [ "//examples/..." ]
+    test_kinds = [ "host" ]
   }
 }

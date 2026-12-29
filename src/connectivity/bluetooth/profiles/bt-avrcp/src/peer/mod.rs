@@ -63,6 +63,14 @@ pub(crate) const MAX_CONNECTION_EST_TIME: zx::MonotonicDuration =
 /// to account for radio delay and other factors that impede connection establishment.
 const CONNECTION_THRESHOLD: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(750);
 
+/// Initial exponential back-off delay after a failed outbound AVCTP control connection attempt.
+const INITIAL_CONTROL_RECONNECT_BACKOFF: zx::MonotonicDuration =
+    zx::MonotonicDuration::from_seconds(1);
+
+/// Maximum exponential back-off delay between failed outbound AVCTP control connection attempts.
+const MAX_CONTROL_RECONNECT_BACKOFF: zx::MonotonicDuration =
+    zx::MonotonicDuration::from_seconds(60);
+
 /// Minimum outbound SDU size for the AVCTP Browsing Channel, per AVRCP 1.6.2
 /// Section 9.3.4.1, which requires a 335-byte minimum browsing MTU.
 ///
@@ -166,6 +174,54 @@ impl<T> Inspect for &mut PeerChannel<T> {
     }
 }
 
+/// Tracks per-peer exponential back-off for outbound AVCTP control channel connections.
+#[derive(Debug, Default)]
+struct ControlConnectBackoff {
+    consecutive_failures: u32,
+    next_allowed_connect: Option<fasync::MonotonicInstant>,
+}
+
+impl ControlConnectBackoff {
+    /// Base (pre-jitter) back-off delay for `consecutive_failures`:
+    /// `1s, 2s, 4s, 8s, 16s, 32s, 60s, ...`.
+    fn base_delay(consecutive_failures: u32) -> zx::MonotonicDuration {
+        if consecutive_failures == 0 {
+            return zx::MonotonicDuration::ZERO;
+        }
+        let shift = (consecutive_failures - 1).min(i64::BITS - 2);
+        let multiplier = 1i64 << shift;
+        let nanos = INITIAL_CONTROL_RECONNECT_BACKOFF
+            .into_nanos()
+            .saturating_mul(multiplier)
+            .min(MAX_CONTROL_RECONNECT_BACKOFF.into_nanos());
+        zx::MonotonicDuration::from_nanos(nanos)
+    }
+
+    /// Records a failed outbound control connection attempt at `now` and schedules the next
+    /// allowed attempt with equal jitter in `[base/2, base]`.
+    fn record_failure(&mut self, now: fasync::MonotonicInstant) -> zx::MonotonicDuration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let base_nanos = Self::base_delay(self.consecutive_failures).into_nanos();
+        let min_nanos = base_nanos / 2;
+        let delay = zx::MonotonicDuration::from_nanos(rand::random_range(min_nanos..=base_nanos));
+        self.next_allowed_connect = Some(now + delay);
+        delay
+    }
+
+    /// Returns the remaining back-off duration at `now`, or `None` if an outbound attempt is
+    /// allowed.
+    fn remaining(&self, now: fasync::MonotonicInstant) -> Option<zx::MonotonicDuration> {
+        self.next_allowed_connect.filter(|&deadline| now < deadline).map(|deadline| deadline - now)
+    }
+
+    /// Clears back-off state after a control connection is established, the peer is rediscovered,
+    /// or an explicit client session requests a connection.
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_allowed_connect = None;
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub enum AVCTPConnectionType {
     Control,
@@ -254,6 +310,16 @@ enum ConnectError {
     Protocol,
 }
 
+/// Behavior when scheduling an outbound connection while reconnect back-off may be active.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum BackoffBehavior {
+    /// Wait out any active back-off window before reconnecting (command-driven paths).
+    Wait,
+    /// Reset any stale back-off and attempt to connect immediately (explicit client session
+    /// setup).
+    Reset,
+}
+
 /// Internal object to manage a remote peer
 #[derive(Derivative)]
 #[derivative(Debug)]
@@ -325,6 +391,9 @@ struct RemotePeer {
     /// channel connections.
     last_browse_connected_time: Option<fasync::MonotonicInstant>,
 
+    /// Per-peer exponential back-off for failed outbound AVCTP control connections.
+    control_connect_backoff: ControlConnectBackoff,
+
     /// Most recent notification values from the peer. Used to notify new controller listeners to
     /// the current state of the peer.
     notification_cache: HashMap<Discriminant<ControllerEvent>, ControllerEvent>,
@@ -388,6 +457,7 @@ impl RemotePeer {
             cancel_browse_task: false,
             last_control_connected_time: None,
             last_browse_connected_time: None,
+            control_connect_backoff: ControlConnectBackoff::default(),
             notification_cache: HashMap::new(),
             position_change_subscriptions: HashMap::new(),
             next_position_change_subscriber_id: 0,
@@ -621,6 +691,31 @@ impl RemotePeer {
         }
     }
 
+    /// Schedules an outbound control connection if the control channel is disconnected, applying
+    /// `backoff_behavior` to any active exponential back-off.
+    fn schedule_control_connection(&mut self, backoff_behavior: BackoffBehavior) {
+        if !self.control_channel.is_disconnected() {
+            return;
+        }
+        match backoff_behavior {
+            BackoffBehavior::Wait => {
+                let now = fasync::MonotonicInstant::now();
+                if let Some(remaining) = self.control_connect_backoff.remaining(now) {
+                    debug!(
+                        peer_id:% = self.peer_id,
+                        remaining_ms = remaining.into_millis(),
+                        consecutive_failures = self.control_connect_backoff.consecutive_failures;
+                        "Suppressing outbound AVRCP control reconnect during back-off"
+                    );
+                    return;
+                }
+            }
+            BackoffBehavior::Reset => self.control_connect_backoff.reset(),
+        }
+        self.attempt_control_connection = true;
+        self.wake_state_watcher();
+    }
+
     /// Called when outgoing L2CAP connection was not established successfully.
     /// `ConnectError::Fatal` resets connections unconditionally; `ConnectError::Protocol`
     /// only resets if the channel is still in `Connecting` state.
@@ -630,6 +725,15 @@ impl RemotePeer {
         match conn_type {
             AVCTPConnectionType::Control => {
                 if always_reset || self.control_channel.is_connecting() {
+                    let delay = self
+                        .control_connect_backoff
+                        .record_failure(fasync::MonotonicInstant::now());
+                    info!(
+                        peer_id:% = self.peer_id,
+                        consecutive_failures = self.control_connect_backoff.consecutive_failures,
+                        backoff_ms = delay.into_millis();
+                        "Backing off outbound AVRCP control reconnects after failure"
+                    );
                     self.reset_connections(false)
                 }
             }
@@ -642,10 +746,9 @@ impl RemotePeer {
     }
 
     fn control_connection(&mut self) -> Result<Arc<AvcPeer>, Error> {
-        // if we are not connected, try to reconnect the next time we want to send a command.
+        // If we are not connected, try to reconnect unless currently in back-off.
         if !self.control_connected() {
-            self.attempt_control_connection = true;
-            self.wake_state_watcher();
+            self.schedule_control_connection(BackoffBehavior::Wait);
         }
 
         match self.control_channel.connection() {
@@ -685,6 +788,7 @@ impl RemotePeer {
         }
 
         info!("{} connected new control channel", self.peer_id);
+        self.control_connect_backoff.reset();
         self.attempt_control_connection = false;
         self.last_control_connected_time = Some(current_time);
         self.control_channel.connected(Arc::new(peer));
@@ -694,14 +798,18 @@ impl RemotePeer {
         self.wake_state_watcher();
     }
 
-    fn schedule_browse_connection(&mut self) {
-        if !self.control_connected() && !self.control_channel.is_connecting() {
-            self.attempt_control_connection = true;
+    fn schedule_browse_connection(&mut self, backoff_behavior: BackoffBehavior) {
+        if !self.control_connected() {
+            self.schedule_control_connection(backoff_behavior);
         }
-        if !self.browse_channel.is_connecting() {
+        if (self.control_connected()
+            || self.control_channel.is_connecting()
+            || self.attempt_control_connection)
+            && !self.browse_channel.is_connecting()
+        {
             self.attempt_browse_connection = true;
+            self.wake_state_watcher();
         }
-        self.wake_state_watcher();
     }
 
     fn browse_connection(&mut self) -> Result<Arc<AvctpPeer>, Error> {
@@ -710,7 +818,7 @@ impl RemotePeer {
             None => {
                 // If we are not connected, schedule a browse connection attempt so a subsequent
                 // command can succeed once established.
-                self.schedule_browse_connection();
+                self.schedule_browse_connection(BackoffBehavior::Wait);
                 Err(Error::RemoteNotFound)
             }
         }
@@ -780,6 +888,8 @@ impl RemotePeer {
         self.target_descriptor = Some(service);
         // Record inspect target features.
         self.inspect.record_target_features(service);
+        // Clear stale backoff behavior for a rediscovered peer.
+        self.control_connect_backoff.reset();
         if !supports_browsing && !self.browse_connected() {
             self.handle_new_connection_event(AVCTPConnectionType::Browse, false);
         }
@@ -792,6 +902,8 @@ impl RemotePeer {
         self.control_command_handler.set_controller_descriptor(service);
         // Record inspect controller features.
         self.inspect.record_controller_features(service);
+        // Clear stale backoff behavior for a rediscovered peer.
+        self.control_connect_backoff.reset();
         self.wake_state_watcher();
     }
 
@@ -878,16 +990,24 @@ async fn send_vendor_dependent_command_internal(
                 .next()
                 .on_timeout(deadline, || Some(Err(AvctpError::Timeout)))
                 .await
-                .ok_or(Error::CommandFailed)??;
+                .unwrap_or(Err(AvctpError::PeerDisconnected))?;
             trace!("vendor response {:?}", response);
-            match (response.response_type(), command.command_type()) {
-                (AvcResponseType::Interim, _) => continue,
+            match (response.response_type(), command_type) {
+                (AvcResponseType::Interim, AvcCommandType::Notify) => break response.1,
+                (AvcResponseType::Interim, AvcCommandType::Control | AvcCommandType::Status) => {
+                    continue;
+                }
                 (AvcResponseType::NotImplemented, _) => return Err(Error::CommandNotSupported),
                 (AvcResponseType::Rejected, _) => return Err(Error::CommandFailed),
                 (AvcResponseType::InTransition, _) => return Err(Error::UnexpectedResponse),
                 (AvcResponseType::Changed, _) => return Err(Error::UnexpectedResponse),
                 (AvcResponseType::Accepted, AvcCommandType::Control) => break response.1,
-                (AvcResponseType::ImplementedStable, AvcCommandType::Status) => break response.1,
+                (
+                    AvcResponseType::ImplementedStable,
+                    AvcCommandType::Status
+                    | AvcCommandType::SpecificInquiry
+                    | AvcCommandType::GeneralInquiry,
+                ) => break response.1,
                 _ => return Err(Error::UnexpectedResponse),
             }
         };
@@ -942,12 +1062,11 @@ async fn send_browse_command_internal(
         .record_command_sent(LoggedCommand::browse_from_raw(pdu_id), fasync::BootInstant::now());
 
     // Wait for result.
-    let result = stream
+    let response = stream
         .next()
         .on_timeout(COMMAND_RESPONSE_TIMEOUT, || Some(Err(AvctpError::Timeout)))
         .await
-        .ok_or(Error::CommandFailed)?;
-    let response = result.map_err(Error::AvctpError)?;
+        .unwrap_or(Err(AvctpError::PeerDisconnected))?;
     trace!("AVRCP response {:?}", response);
 
     match BrowsePreamble::decode(response.body()) {
@@ -989,6 +1108,7 @@ async fn get_supported_events_internal(
 #[derive(Debug, Clone)]
 pub struct RemotePeerHandle {
     peer: Arc<RwLock<RemotePeer>>,
+    _state_watcher: Arc<fasync::Task<()>>,
 }
 
 impl Inspect for &mut RemotePeerHandle {
@@ -1012,9 +1132,9 @@ impl RemotePeerHandle {
         let remote_peer =
             Arc::new(RwLock::new(RemotePeer::new(peer_id, target_delegate, profile_proxy)));
 
-        fasync::Task::spawn(tasks::state_watcher(remote_peer.clone())).detach();
+        let state_watcher = fasync::Task::spawn(tasks::state_watcher(remote_peer.clone()));
 
-        RemotePeerHandle { peer: remote_peer }
+        RemotePeerHandle { peer: remote_peer, _state_watcher: Arc::new(state_watcher) }
     }
 
     pub fn set_control_connection(&self, peer: AvcPeer) {
@@ -1083,28 +1203,28 @@ impl RemotePeerHandle {
         async move {
             let avc_peer = avc_peer_result?;
             let response_fut = avc_peer.start_avc_passthrough_command(payload).map_err(|e| {
-                warn!("Error sending avc command to {:?}: {:?}", peer_id, e);
-                Error::CommandFailed
+                warn!(peer_id:%; "Error sending avc passthrough command: {e:?}");
+                Error::AvctpError(e)
             })?;
             peer.write().inspect.record_command_sent(logged_command, fasync::BootInstant::now());
             let response = response_fut.await;
             match response {
                 Ok(AvcCommandResponse(AvcResponseType::Accepted, _)) => Ok(()),
-                Ok(AvcCommandResponse(AvcResponseType::Rejected, _)) => {
-                    info!("Command rejected for {:?}: {:?}", peer_id, response);
+                Ok(AvcCommandResponse(AvcResponseType::NotImplemented, _)) => {
+                    info!(peer_id:%; "Passthrough command not implemented: {response:?}");
                     Err(Error::CommandNotSupported)
                 }
-                Err(AvctpError::Timeout) => {
-                    warn!("Timeout sending avc command to {:?}", peer_id);
-                    Err(Error::AvctpError(AvctpError::Timeout))
+                Ok(AvcCommandResponse(AvcResponseType::Rejected, _)) => {
+                    info!(peer_id:%; "Passthrough command rejected: {response:?}");
+                    Err(Error::CommandFailed)
+                }
+                Ok(other) => {
+                    warn!(peer_id:%; "Unhandled passthrough response: {other:?}");
+                    Err(Error::UnexpectedResponse)
                 }
                 Err(e) => {
-                    warn!("Error sending avc command to {:?}: {:?}", peer_id, e);
-                    Err(Error::CommandFailed)
-                }
-                _ => {
-                    warn!("Unhandled response for {:?}: {:?}", peer_id, response);
-                    Err(Error::CommandFailed)
+                    warn!(peer_id:%; "Error sending avc passthrough command: {e:?}");
+                    Err(Error::AvctpError(e))
                 }
             }
         }
@@ -1190,21 +1310,24 @@ impl RemotePeerHandle {
         Controller::new(self.clone())
     }
 
-    /// Sets the `attempt_control_connection` flag to true and wakes up the state watcher to
-    /// initiate a connection request if not already connected.
+    /// Requests an outbound control connection for an explicit client session, clearing any stale
+    /// reconnect back-off.
     pub fn request_control_connection(&self) {
-        let mut peer = self.peer.write();
-        peer.attempt_control_connection = true;
-        peer.wake_state_watcher();
+        self.peer.write().schedule_control_connection(BackoffBehavior::Reset);
     }
 
-    /// Sets the `attempt_browse_connection` flag to true (and `attempt_control_connection` if
-    /// control is not already connected or connecting) and wakes up the state watcher to initiate
-    /// a browse connection request if not already connected.
+    /// Requests an outbound browse connection for an explicit client session, clearing any stale
+    /// control reconnect back-off if control is disconnected.
     pub fn request_browse_connection(&self) {
+        self.schedule_browse_connection(BackoffBehavior::Reset);
+    }
+
+    /// Schedules an outbound browse connection if not already connected, applying `backoff_behavior`
+    /// when the control channel is disconnected.
+    fn schedule_browse_connection(&self, backoff_behavior: BackoffBehavior) {
         let mut lock = self.peer.write();
         if !lock.browse_connected() {
-            lock.schedule_browse_connection();
+            lock.schedule_browse_connection(backoff_behavior);
         }
     }
 }
@@ -1215,7 +1338,7 @@ pub(crate) mod tests {
     use crate::packets::Error as PacketError;
     use assert_matches::assert_matches;
     use async_utils::PollExt;
-    use bt_avctp::{AvcCommand, AvcCommandStream, AvctpCommand, AvctpCommandStream};
+    use bt_avctp::{AvcCommand, AvcCommandStream, AvcPacketType, AvctpCommand, AvctpCommandStream};
     use bt_channel_test_support::{
         Transport, create_test_channels, create_test_channels_with_max_tx,
     };
@@ -3163,7 +3286,7 @@ pub(crate) mod tests {
         drop(cmd);
         assert_matches!(
             exec.run_until_stalled(&mut play_release_fut),
-            Poll::Ready(Err(Error::CommandNotSupported))
+            Poll::Ready(Err(Error::CommandFailed))
         );
 
         // 3. Unknown passthrough key that times out; still recorded at send time.
@@ -3253,7 +3376,7 @@ pub(crate) mod tests {
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(12_000_000_000));
         assert_matches!(
             exec.run_until_stalled(&mut pin!(peer_handle.send_avc_passthrough(&passthrough_play))),
-            Poll::Ready(Err(Error::CommandFailed))
+            Poll::Ready(Err(Error::AvctpError(AvctpError::PeerWrite(zx::Status::PEER_CLOSED))))
         );
         assert_matches!(
             exec.run_until_stalled(&mut pin!(peer_handle.send_vendor_dependent_command(&vol_cmd))),
@@ -3360,13 +3483,13 @@ pub(crate) mod tests {
             pending.push(fut);
         }
 
-        // Next passthrough command fails immediately with TX label exhaustion (`OutOfRange`) and
-        // must NOT be recorded in `commands`.
+        // Next passthrough command fails immediately with TX label exhaustion
+        // (`OutOfTransactionLabels`) and must NOT be recorded in `commands`.
         exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_000_000_000));
         let pause_payload = [AvcPanelCommand::Pause.into_primitive(), 0x00];
         assert_matches!(
             exec.run_until_stalled(&mut pin!(peer_handle.send_avc_passthrough(&pause_payload))),
-            Poll::Ready(Err(Error::CommandFailed))
+            Poll::Ready(Err(Error::AvctpError(AvctpError::OutOfTransactionLabels)))
         );
 
         assert_data_tree!(@executor exec, inspect, root: {
@@ -5039,5 +5162,964 @@ pub(crate) mod tests {
         exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
         let _ = exec.wake_expired_timers();
         expect_no_connect(&mut exec, &mut profile_server);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn send_avc_passthrough_responses(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(1));
+        let (local_avc, remote_avc) = create_test_channels(transport);
+        let remote_avc_peer = AvcPeer::new(remote_avc);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        peer_handle.set_control_connection(AvcPeer::new(local_avc));
+
+        let payload = [AvcPanelCommand::Play.into_primitive(), 0x00];
+
+        // Accepted -> Ok(())
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::Accepted, &[]).expect("send response");
+            assert_matches!(exec.run_until_stalled(&mut fut).expect("ready"), Ok(()));
+        }
+
+        // NotImplemented -> Err(Error::CommandNotSupported)
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::NotImplemented, &[]).expect("send response");
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::CommandNotSupported)
+            );
+        }
+
+        // Rejected -> Err(Error::CommandFailed)
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::Rejected, &[]).expect("send response");
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::CommandFailed)
+            );
+        }
+
+        // Unhandled response -> Err(Error::UnexpectedResponse)
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(cmd.body(), &payload);
+            cmd.send_response(AvcResponseType::ImplementedStable, &[]).expect("send response");
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::UnexpectedResponse)
+            );
+        }
+
+        // Timeout -> Err(Error::AvctpError(bt_avctp::Error::Timeout))
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let _cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            exec.set_fake_time(zx::MonotonicDuration::from_seconds(2).after_now());
+            let _ = exec.wake_expired_timers();
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::AvctpError(bt_avctp::Error::Timeout))
+            );
+        }
+
+        // PeerDisconnected -> Err(Error::AvctpError(bt_avctp::Error::PeerDisconnected))
+        {
+            let mut fut = pin!(peer_handle.send_avc_passthrough(&payload));
+            exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+            let cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            drop(cmd);
+            drop(avc_cmd_stream);
+            drop(remote_avc_peer);
+            assert_matches!(
+                exec.run_until_stalled(&mut fut).expect("ready"),
+                Err(Error::AvctpError(bt_avctp::Error::PeerDisconnected))
+            );
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn vendor_dependent_command_peer_disconnect_returns_peer_disconnected(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(2));
+        let (local_avc, remote_avc) = create_test_channels(transport);
+        let remote_avc_peer = AvcPeer::new(remote_avc);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        peer_handle.set_control_connection(AvcPeer::new(local_avc));
+
+        let cmd = GetPlayStatusCommand::new();
+        let mut fut = pin!(peer_handle.send_vendor_dependent_command(&cmd));
+        exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+        let received = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        drop(received);
+        drop(avc_cmd_stream);
+        drop(remote_avc_peer);
+        assert_matches!(
+            exec.run_until_stalled(&mut fut).expect("ready"),
+            Err(Error::AvctpError(AvctpError::PeerDisconnected))
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn browse_command_peer_disconnect_returns_peer_disconnected(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(3));
+        let (local_avc, _remote_avc) = create_test_channels(transport);
+        peer_handle.set_control_connection(AvcPeer::new(local_avc));
+        let (local_browse, remote_browse) = create_test_channels(transport);
+        let remote_avctp_peer = AvctpPeer::new(remote_browse);
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        peer_handle.set_browse_connection(local_browse);
+
+        let mut fut = pin!(peer_handle.send_browse_command(u8::from(&PduId::GetFolderItems), &[]));
+        exec.run_until_stalled(&mut fut).expect_pending("should wait for response");
+        let received = get_next_avctp_command(&mut exec, &mut avctp_cmd_stream);
+
+        drop(received);
+        drop(avctp_cmd_stream);
+        drop(remote_avctp_peer);
+        assert_matches!(
+            exec.run_until_stalled(&mut fut).expect("ready"),
+            Err(Error::AvctpError(AvctpError::PeerDisconnected))
+        );
+    }
+
+    #[test_case(AvcCommandType::Control, AvcResponseType::Accepted ; "control_accepted")]
+    #[test_case(AvcCommandType::Status, AvcResponseType::ImplementedStable ; "status_stable")]
+    #[test_case(AvcCommandType::Notify, AvcResponseType::Interim ; "notify_interim")]
+    #[test_case(AvcCommandType::SpecificInquiry, AvcResponseType::ImplementedStable ; "specific_inquiry_stable")]
+    #[test_case(AvcCommandType::GeneralInquiry, AvcResponseType::ImplementedStable ; "general_inquiry_stable")]
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_types(
+        command_type: AvcCommandType,
+        response_type: AvcResponseType,
+    ) {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(78));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        let request_payload = [0x11, 0x22];
+        let raw_cmd =
+            RawVendorDependentPacket::new(command_type, PduId::GetPlayStatus, &request_payload);
+        let mut send_fut = pin!(peer_handle.send_vendor_dependent_command(&raw_cmd));
+        exec.run_until_stalled(&mut send_fut).expect_pending("awaiting peer response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(received.avc_header().packet_type(), AvcPacketType::Command(command_type));
+        let (pdu_id, body) = decode_avc_vendor_command(&received).expect("valid vendor command");
+        assert_eq!(pdu_id, PduId::GetPlayStatus);
+        assert_eq!(body, &request_payload);
+
+        let response_payload = [0xaa, 0xbb, 0xcc];
+        let resp_packet =
+            RawVendorDependentPacket::new(command_type, PduId::GetPlayStatus, &response_payload)
+                .encode_packet()
+                .expect("encode response");
+        received.send_response(response_type, &resp_packet).expect("send response");
+
+        let result = exec.run_until_stalled(&mut send_fut).expect("response ready");
+        assert_matches!(result, Ok(bytes) if bytes == response_payload);
+    }
+
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_control_skips_interim_and_rejects_mismatched_response() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(79));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        // Control command ignores Interim and resolves on Accepted.
+        let control_cmd = RawVendorDependentPacket::new(
+            AvcCommandType::Control,
+            PduId::SetAbsoluteVolume,
+            &[0x40],
+        );
+        let mut control_fut = pin!(peer_handle.send_vendor_dependent_command(&control_cmd));
+        exec.run_until_stalled(&mut control_fut).expect_pending("awaiting response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(
+            received.avc_header().packet_type(),
+            AvcPacketType::Command(AvcCommandType::Control)
+        );
+        let interim_packet = RawVendorDependentPacket::new(
+            AvcCommandType::Control,
+            PduId::SetAbsoluteVolume,
+            &[0x00],
+        )
+        .encode_packet()
+        .expect("encode interim");
+        received.send_response(AvcResponseType::Interim, &interim_packet).expect("send interim");
+        exec.run_until_stalled(&mut control_fut)
+            .expect_pending("control should continue waiting after interim");
+
+        let accepted_packet = RawVendorDependentPacket::new(
+            AvcCommandType::Control,
+            PduId::SetAbsoluteVolume,
+            &[0x40],
+        )
+        .encode_packet()
+        .expect("encode accepted");
+        received.send_response(AvcResponseType::Accepted, &accepted_packet).expect("send accepted");
+        let result = exec.run_until_stalled(&mut control_fut).expect("should complete");
+        assert_matches!(result, Ok(bytes) if bytes == [0x40]);
+
+        // Status command rejects Accepted as UnexpectedResponse.
+        let status_cmd =
+            RawVendorDependentPacket::new(AvcCommandType::Status, PduId::GetPlayStatus, &[]);
+        let mut status_fut = pin!(peer_handle.send_vendor_dependent_command(&status_cmd));
+        exec.run_until_stalled(&mut status_fut).expect_pending("awaiting response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        let resp_packet =
+            RawVendorDependentPacket::new(AvcCommandType::Status, PduId::GetPlayStatus, &[0x01])
+                .encode_packet()
+                .expect("encode response");
+        received.send_response(AvcResponseType::Accepted, &resp_packet).expect("send response");
+        let result = exec.run_until_stalled(&mut status_fut).expect("should complete");
+        assert_matches!(result, Err(Error::UnexpectedResponse));
+    }
+
+    #[test_case(AvcCommandType::SpecificInquiry ; "specific_inquiry")]
+    #[test_case(AvcCommandType::GeneralInquiry ; "general_inquiry")]
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_inquiry_rejects_interim(command_type: AvcCommandType) {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(80));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        let inquiry_cmd = RawVendorDependentPacket::new(command_type, PduId::GetCapabilities, &[]);
+        let mut inquiry_fut = pin!(peer_handle.send_vendor_dependent_command(&inquiry_cmd));
+        exec.run_until_stalled(&mut inquiry_fut).expect_pending("awaiting response");
+
+        let received = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(received.avc_header().packet_type(), AvcPacketType::Command(command_type));
+        let interim_packet =
+            RawVendorDependentPacket::new(command_type, PduId::GetCapabilities, &[0x01])
+                .encode_packet()
+                .expect("encode interim");
+        received.send_response(AvcResponseType::Interim, &interim_packet).expect("send interim");
+
+        let result = exec.run_until_stalled(&mut inquiry_fut).expect("should fail on interim");
+        assert_matches!(result, Err(Error::UnexpectedResponse));
+    }
+
+    #[fuchsia::test]
+    fn send_vendor_dependent_command_notify_releases_transaction_after_interim() {
+        let mut exec = fasync::TestExecutor::new();
+        let (peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(81));
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_stream = remote_avc.take_command_stream();
+
+        let received_notify = {
+            let notify_cmd = RawVendorDependentPacket::new(
+                AvcCommandType::Notify,
+                PduId::RegisterNotification,
+                &[0x01, 0x00, 0x00, 0x00, 0x00],
+            );
+            let mut notify_fut = pin!(peer_handle.send_vendor_dependent_command(&notify_cmd));
+            exec.run_until_stalled(&mut notify_fut).expect_pending("awaiting interim response");
+
+            let received_notify = get_next_avc_command(&mut exec, &mut avc_stream);
+            assert_eq!(
+                received_notify.avc_header().packet_type(),
+                AvcPacketType::Command(AvcCommandType::Notify)
+            );
+            let interim_payload = [0x01, 0x02];
+            let interim_packet = RawVendorDependentPacket::new(
+                AvcCommandType::Notify,
+                PduId::RegisterNotification,
+                &interim_payload,
+            )
+            .encode_packet()
+            .expect("encode interim");
+            received_notify
+                .send_response(AvcResponseType::Interim, &interim_packet)
+                .expect("send interim");
+
+            let result = exec.run_until_stalled(&mut notify_fut).expect("interim ready");
+            assert_matches!(result, Ok(bytes) if bytes == interim_payload);
+            received_notify
+        };
+
+        // Start a subsequent command before the remote delivers a deferred CHANGED response for
+        // the released Notify transaction. The late CHANGED response should be ignored without
+        // disrupting the in-flight command.
+        let status_cmd =
+            RawVendorDependentPacket::new(AvcCommandType::Status, PduId::GetPlayStatus, &[]);
+        let mut status_fut = pin!(peer_handle.send_vendor_dependent_command(&status_cmd));
+        exec.run_until_stalled(&mut status_fut).expect_pending("awaiting status response");
+
+        let received_status = get_next_avc_command(&mut exec, &mut avc_stream);
+        assert_eq!(
+            received_status.avc_header().packet_type(),
+            AvcPacketType::Command(AvcCommandType::Status)
+        );
+
+        let changed_packet = RawVendorDependentPacket::new(
+            AvcCommandType::Notify,
+            PduId::RegisterNotification,
+            &[0x01, 0x03],
+        )
+        .encode_packet()
+        .expect("encode changed");
+        received_notify
+            .send_response(AvcResponseType::Changed, &changed_packet)
+            .expect("send changed");
+        exec.run_until_stalled(&mut status_fut)
+            .expect_pending("late changed response should be ignored");
+
+        let status_payload = [0xaa, 0xbb];
+        let status_resp = RawVendorDependentPacket::new(
+            AvcCommandType::Status,
+            PduId::GetPlayStatus,
+            &status_payload,
+        )
+        .encode_packet()
+        .expect("encode status response");
+        received_status
+            .send_response(AvcResponseType::ImplementedStable, &status_resp)
+            .expect("send status response");
+
+        let result = exec.run_until_stalled(&mut status_fut).expect("status response ready");
+        assert_matches!(result, Ok(bytes) if bytes == status_payload);
+    }
+
+    /// Verifies that base back-off doubles from 1 s to 32 s, caps at 60 s, and stays positive at
+    /// the `i64::BITS - 2` shift boundary (failure counts 63, 64, and `u32::MAX`).
+    #[fuchsia::test]
+    fn control_connect_backoff_base_delay_doubles_and_caps() {
+        assert_eq!(ControlConnectBackoff::base_delay(0), zx::MonotonicDuration::ZERO);
+        assert_eq!(ControlConnectBackoff::base_delay(1), zx::MonotonicDuration::from_seconds(1));
+        assert_eq!(ControlConnectBackoff::base_delay(2), zx::MonotonicDuration::from_seconds(2));
+        assert_eq!(ControlConnectBackoff::base_delay(3), zx::MonotonicDuration::from_seconds(4));
+        assert_eq!(ControlConnectBackoff::base_delay(4), zx::MonotonicDuration::from_seconds(8));
+        assert_eq!(ControlConnectBackoff::base_delay(5), zx::MonotonicDuration::from_seconds(16));
+        assert_eq!(ControlConnectBackoff::base_delay(6), zx::MonotonicDuration::from_seconds(32));
+        assert_eq!(ControlConnectBackoff::base_delay(7), zx::MonotonicDuration::from_seconds(60));
+        assert_eq!(ControlConnectBackoff::base_delay(20), zx::MonotonicDuration::from_seconds(60));
+        // 63 yields shift 62 (`i64::BITS - 2`); 64 would shift into the sign bit without clamping.
+        assert_eq!(ControlConnectBackoff::base_delay(63), zx::MonotonicDuration::from_seconds(60));
+        assert_eq!(ControlConnectBackoff::base_delay(64), zx::MonotonicDuration::from_seconds(60));
+        assert_eq!(
+            ControlConnectBackoff::base_delay(u32::MAX),
+            zx::MonotonicDuration::from_seconds(60)
+        );
+    }
+
+    /// Verifies that repeated rejected control reconnects triggered by commands back off
+    /// exponentially up to 60 s with equal jitter in `[base/2, base]`, suppress vendor-dependent
+    /// and passthrough commands during the cooldown window, and retry once it expires.
+    #[fuchsia::test]
+    fn control_reconnect_backs_off_exponentially_and_caps_at_60s() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(901));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+
+        let expected_base_secs = [1i64, 2, 4, 8, 16, 32, 60, 60];
+        let play_status_cmd = GetPlayStatusCommand::new();
+        let passthrough_play = [AvcPanelCommand::Play.into_primitive(), 0x00];
+
+        for (failure_count, base_secs) in (1u32..).zip(expected_base_secs) {
+            // Trigger an outbound control reconnect via a command while disconnected.
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(
+                    peer_handle.send_vendor_dependent_command(&play_status_cmd)
+                )),
+                Poll::Ready(Err(Error::RemoteNotFound))
+            );
+            expect_no_connect(&mut exec, &mut profile_server);
+
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+
+            expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert!(!peer_handle.is_control_connected());
+
+            let failure_time = exec.now();
+            let base = zx::MonotonicDuration::from_seconds(base_secs);
+            let min_expected = zx::MonotonicDuration::from_nanos(base.into_nanos() / 2);
+            {
+                let peer = peer_handle.peer.read();
+                assert_eq!(peer.control_connect_backoff.consecutive_failures, failure_count);
+                let remaining = peer
+                    .control_connect_backoff
+                    .remaining(failure_time)
+                    .expect("back-off should be active immediately after failure");
+                assert!(
+                    remaining >= min_expected && remaining <= base,
+                    "tier {} remaining {:?} outside [{:?}, {:?}]",
+                    failure_count,
+                    remaining,
+                    min_expected,
+                    base
+                );
+            }
+
+            // Within the guaranteed minimum jittered window (`base / 2`), repeated command-driven
+            // reconnects must be suppressed and spawn no L2CAP connect task.
+            let inside_cooldown =
+                failure_time + min_expected - zx::MonotonicDuration::from_millis(1);
+            exec.set_fake_time(inside_cooldown);
+            let _ = exec.wake_expired_timers();
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(
+                    peer_handle.send_vendor_dependent_command(&play_status_cmd)
+                )),
+                Poll::Ready(Err(Error::RemoteNotFound))
+            );
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(
+                    peer_handle.send_avc_passthrough(&passthrough_play)
+                )),
+                Poll::Ready(Err(Error::RemoteNotFound))
+            );
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+            // Even after advancing past MAX_CONNECTION_EST_TIME, no connect request should arrive
+            // because the calls inside the cooldown window did not schedule `make_connection`.
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            expect_no_connect(&mut exec, &mut profile_server);
+
+            // Advance past the full base back-off window so the next iteration is guaranteed
+            // eligible to retry.
+            let after_cooldown = failure_time + base;
+            if exec.now() < after_cooldown {
+                exec.set_fake_time(after_cooldown);
+                let _ = exec.wake_expired_timers();
+            }
+        }
+    }
+
+    /// Verifies that an incoming control connection clears active back-off so a later disconnect
+    /// allows an immediate command-driven reconnect without waiting for the prior cooldown.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn control_reconnect_backoff_resets_on_incoming_connection(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(902));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let play_status_cmd = GetPlayStatusCommand::new();
+
+        // Drive 3 consecutive command-driven failures so back-off reaches the [2s, 4s] window.
+        for base_secs in [1i64, 2, 4] {
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(
+                    peer_handle.send_vendor_dependent_command(&play_status_cmd)
+                )),
+                Poll::Ready(Err(Error::RemoteNotFound))
+            );
+            expect_no_connect(&mut exec, &mut profile_server);
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+            if base_secs < 4 {
+                exec.set_fake_time(zx::MonotonicDuration::from_seconds(base_secs).after_now());
+                let _ = exec.wake_expired_timers();
+            }
+        }
+
+        // Immediately after failure #3, command-driven reconnect attempts are suppressed for at
+        // least 2s.
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        // Peer initiates an incoming control connection while we are still in back-off.
+        let remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 0);
+
+        // When that connection later closes, back-off has been reset so a new command-driven
+        // reconnect attempt is allowed immediately without waiting for the prior back-off window.
+        drop(remote);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _remote2 =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+    }
+
+    /// Verifies that a successful outbound control connection resets back-off so a subsequent
+    /// failure restarts at the initial 1 s tier instead of escalating to tier 2.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn control_reconnect_backoff_resets_on_outbound_success(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(903));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let play_status_cmd = GetPlayStatusCommand::new();
+
+        // First attempt fails -> enters [0.5s, 1s] back-off.
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // Wait past the 1s back-off window, then succeed on the outbound attempt.
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
+        let _ = exec.wake_expired_timers();
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let remote =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 0);
+
+        // Drop the connection and verify the next failure starts back at the 1s tier (not 2s).
+        drop(remote);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // Advancing 1s (tier 1 cap) is sufficient to retry again; if back-off had not reset,
+        // tier 2 would have required up to 2s and could still suppress at 1s.
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 1);
+        exec.set_fake_time(zx::MonotonicDuration::from_seconds(1).after_now());
+        let _ = exec.wake_expired_timers();
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _remote2 =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+    }
+
+    /// Verifies that SDP rediscovery of either a Target or Controller descriptor resets stale
+    /// back-off so a reconnecting peer can establish a control channel without waiting out an old
+    /// cooldown window.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn control_reconnect_backoff_resets_on_sdp_rediscovery(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(904));
+        let target_desc = AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        };
+        let controller_desc = AvrcpService::Controller {
+            features: AvrcpControllerFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        };
+        peer_handle.set_target_descriptor(target_desc);
+        let play_status_cmd = GetPlayStatusCommand::new();
+
+        // Drive 4 consecutive failures so back-off enters the [4s, 8s] window.
+        for base_secs in [1i64, 2, 4, 8] {
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(
+                    peer_handle.send_vendor_dependent_command(&play_status_cmd)
+                )),
+                Poll::Ready(Err(Error::RemoteNotFound))
+            );
+            expect_no_connect(&mut exec, &mut profile_server);
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+            if base_secs < 8 {
+                exec.set_fake_time(zx::MonotonicDuration::from_seconds(base_secs).after_now());
+                let _ = exec.wake_expired_timers();
+            }
+        }
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 4);
+
+        // Confirm command-driven reconnect is currently suppressed during back-off.
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        // Simulate SDP target rediscovery after BR/EDR reconnect -> clears back-off immediately.
+        peer_handle.set_target_descriptor(target_desc);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 0);
+        assert!(peer_handle.peer.read().control_connect_backoff.remaining(exec.now()).is_none());
+
+        // Subsequent command-driven reconnect now fires without waiting out the old cooldown.
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 1);
+
+        // Simulate SDP controller rediscovery -> also clears back-off immediately.
+        peer_handle.set_controller_descriptor(controller_desc);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 0);
+        assert!(peer_handle.peer.read().control_connect_backoff.remaining(exec.now()).is_none());
+
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _remote =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+    }
+
+    /// Verifies that explicit `request_control_connection` and `request_browse_connection` session
+    /// setup calls bypass stale back-off (even beyond the 5 s FIDL timeout) and initiate an
+    /// outbound control connect right away.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn explicit_control_and_browse_connection_requests_bypass_backoff(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(905));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let play_status_cmd = GetPlayStatusCommand::new();
+
+        // Drive 4 consecutive failures so back-off reaches [4s, 8s] (exceeding the 5s FIDL setup
+        // timeout in service.rs).
+        for base_secs in [1i64, 2, 4, 8] {
+            assert_matches!(
+                exec.run_until_stalled(&mut pin!(
+                    peer_handle.send_vendor_dependent_command(&play_status_cmd)
+                )),
+                Poll::Ready(Err(Error::RemoteNotFound))
+            );
+            expect_no_connect(&mut exec, &mut profile_server);
+            exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+            let _ = exec.wake_expired_timers();
+            expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+            if base_secs < 8 {
+                exec.set_fake_time(zx::MonotonicDuration::from_seconds(base_secs).after_now());
+                let _ = exec.wake_expired_timers();
+            }
+        }
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 4);
+
+        // An explicit GetControllerForTarget request must bypass stale back-off immediately.
+        peer_handle.request_control_connection();
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 0);
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let remote =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Disconnect and trigger a failure to enter back-off again, then verify an explicit
+        // GetBrowseControllerForTarget request also bypasses stale back-off for control setup.
+        drop(remote);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 1);
+
+        peer_handle.request_browse_connection();
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 0);
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _remote2 = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_browse_connected());
+    }
+
+    /// Verifies that browse commands sent while disconnected respect active control back-off
+    /// instead of triggering outbound control connects during cooldown, and schedule a connect
+    /// once the back-off window expires.
+    #[fuchsia::test]
+    fn browse_command_suppresses_control_reconnect_during_backoff() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(906));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let play_status_cmd = GetPlayStatusCommand::new();
+
+        // Fail one outbound control connect to enter the [0.5 s, 1 s] back-off window.
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_connect_request(&mut exec, &mut profile_server).reject(ErrorCode::Failed);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        let failure_time = exec.now();
+
+        // A browse command inside the minimum cooldown (499 ms < 500 ms) must not schedule a new
+        // outbound control connect or leave a pending browse connect queued.
+        exec.set_fake_time(failure_time + zx::MonotonicDuration::from_millis(499));
+        let _ = exec.wake_expired_timers();
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_browse_command(u8::from(&PduId::GetFolderItems), &[])
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.peer.read().attempt_browse_connection);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        expect_no_connect(&mut exec, &mut profile_server);
+
+        // Once the full 1 s back-off expires, a browse command may trigger an outbound control
+        // connect again.
+        let after_cooldown = failure_time + zx::MonotonicDuration::from_seconds(1);
+        if exec.now() < after_cooldown {
+            exec.set_fake_time(after_cooldown);
+            let _ = exec.wake_expired_timers();
+        }
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_browse_command(u8::from(&PduId::GetFolderItems), &[])
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP.into()))
+            .accept_with_transport(Transport::Socket);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _browse_remote = expect_connect_request(&mut exec, &mut profile_server)
+            .assert_channel(ConnectChannel::L2CapPsm(Psm::AVCTP_BROWSE.into()))
+            .accept_with_transport(Transport::Socket);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_browse_connected());
+    }
+
+    /// Verifies that a stale outbound `ConnectError::Protocol` failing after an incoming control
+    /// connection has already succeeded leaves the incoming channel connected and does not arm
+    /// reconnect back-off.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn stale_outbound_connect_failure_does_not_arm_backoff(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, mut profile_server) = setup_remote_peer(PeerId(907));
+        peer_handle.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let play_status_cmd = GetPlayStatusCommand::new();
+
+        // Start an outbound control connect and hold its FIDL request open in `Connecting` state.
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let pending_connect = expect_connect_request(&mut exec, &mut profile_server);
+
+        // An incoming control connection completes before the outbound attempt fails.
+        let remote = set_incoming_control_connection(&peer_handle, transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+
+        // Rejecting the now-stale outbound attempt must not drop the active channel or record a
+        // back-off failure.
+        pending_connect.reject(ErrorCode::Failed);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
+        assert_eq!(peer_handle.peer.read().control_connect_backoff.consecutive_failures, 0);
+        assert!(peer_handle.peer.read().control_connect_backoff.remaining(exec.now()).is_none());
+
+        // Dropping the incoming channel lets the next command reconnect immediately with no
+        // cooldown delay.
+        drop(remote);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!peer_handle.is_control_connected());
+
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(
+                peer_handle.send_vendor_dependent_command(&play_status_cmd)
+            )),
+            Poll::Ready(Err(Error::RemoteNotFound))
+        );
+        expect_no_connect(&mut exec, &mut profile_server);
+        exec.set_fake_time(MAX_CONNECTION_EST_TIME.after_now());
+        let _ = exec.wake_expired_timers();
+        let _remote2 =
+            expect_connect_request(&mut exec, &mut profile_server).accept_with_transport(transport);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(peer_handle.is_control_connected());
     }
 }

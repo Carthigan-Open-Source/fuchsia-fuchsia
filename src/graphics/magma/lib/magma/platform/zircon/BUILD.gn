@@ -136,6 +136,7 @@ if (is_fuchsia) {
     visibility = [
       ":*",
       "//src/graphics/magma/lib/magma/platform:*",
+      "//src/graphics/magma/lib/magma_service/sys_driver/tests:*",
     ]
     public_deps = [
       ":handle",

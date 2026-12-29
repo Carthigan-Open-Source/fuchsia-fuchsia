@@ -27,12 +27,12 @@ use crate::logging::create_unique_name;
 use crate::node::{
     GroupServerEnd, IsAlternateOutcome, NodeCommon, NodeOwner, NodeState, RequestOutcome,
     SharedStream, TokenServerEnd, common_get_node_ref, common_is_alternate_for, emplace_orphaned,
-    fail_sync, handle_attach_node_tracking_v2, handle_get_buffer_collection_id_v2, handle_release,
-    handle_set_debug_client_info_v1, handle_set_debug_client_info_v2,
-    handle_set_debug_timeout_log_deadline_v1, handle_set_debug_timeout_log_deadline_v2,
-    handle_set_name_v1, handle_set_name_v2, handle_set_verbose_logging, handle_set_weak_ok_v2,
-    handle_set_weak_v2, handle_sync, is_node_done, log_and_fail_down_from, log_and_fail_node,
-    run_node_stream, token,
+    fail_sync, handle_attach_node_tracking_v2, handle_get_buffer_collection_id_v2,
+    handle_opt_in_to_constraints_oplock_v2, handle_release, handle_set_debug_client_info_v1,
+    handle_set_debug_client_info_v2, handle_set_debug_timeout_log_deadline_v1,
+    handle_set_debug_timeout_log_deadline_v2, handle_set_name_v1, handle_set_name_v2,
+    handle_set_verbose_logging, handle_set_weak_ok_v2, handle_set_weak_v2, handle_sync,
+    is_node_done, log_and_fail_down_from, log_and_fail_node, run_node_stream, token,
 };
 use crate::node_properties::{ConnectionVersion, NodeId, NodeTree};
 
@@ -567,6 +567,14 @@ fn handle_group_request_v2<O: NodeOwner>(
         ),
         GroupReqV2::AttachNodeTracking { payload, control_handle } => {
             handle_attach_node_tracking_v2(
+                &mut *owner.borrow_mut(),
+                node_id,
+                payload.server_end,
+                &control_handle,
+            )
+        }
+        GroupReqV2::OptInToConstraintsOplock { payload, control_handle } => {
+            handle_opt_in_to_constraints_oplock_v2(
                 &mut *owner.borrow_mut(),
                 node_id,
                 payload.server_end,

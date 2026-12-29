@@ -14,4 +14,4 @@ ja -7
 -- mem
 0001
 -- error
-out of bound
+at PC 6: out of bounds memory access

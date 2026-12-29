@@ -30,7 +30,6 @@ group("tests") {
     "fidl_fuchsia_ui_views_ext:tests",
     "flatland-frame-scheduling:tests",
     "fuchsia-framebuffer:fuchsia-framebuffer-tests",
-    "fuchsia-vulkan:fuchsia_vulkan_tests",
     "input-synthesis:tests",
     "keymaps:tests",
     "terminal:tests",

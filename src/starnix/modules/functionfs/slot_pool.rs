@@ -12,27 +12,20 @@ use starnix_logging::log_warn;
 use std::collections::HashSet;
 use std::sync::Once;
 
-// TODO(https://fxbug.dev/548750576): Remove dead_code allowances once direct endpoint paths wire up
-// `RxSlotPool`, `TxSlotPool`, and their helpers.
-#[allow(dead_code)]
 pub(crate) const BULK_PIPELINE_DEPTH: usize = 8;
 const _: () = assert!(BULK_PIPELINE_DEPTH <= u16::BITS as usize);
 
-#[allow(dead_code)]
 pub(crate) const BULK_RX_SG_SLOT_SIZE: usize = 65536;
-#[allow(dead_code)]
 pub(crate) const BULK_TX_SG_SLOT_SIZE: usize = 16384;
 
 /// Slot size for bulk endpoints without scatter-gather support.
 ///
 /// `EndpointServer` allocates paged VMOs, so non-SG endpoints require each request buffer to fit
 /// within a single physical page (`<= zx::system_get_page_size()`).
-#[allow(dead_code)]
 pub(crate) const BULK_NON_SG_SLOT_SIZE: usize = 4096;
 
 const ENDPOINT_CONTROL_RPC_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
 
-#[allow(dead_code)]
 pub(crate) fn is_shutdown_status(status: zx::Status) -> bool {
     matches!(
         status,
@@ -59,7 +52,6 @@ unsafe fn flush_cache(addr: usize, len: usize, flags: u32, context: &str) {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) async fn probe_slot_size(
     ep: &fendpoint::EndpointProxy,
     counter: Option<&zx::Counter>,
@@ -118,7 +110,6 @@ struct MappedSlotPool {
     slot_size: usize,
 }
 
-#[allow(dead_code)]
 impl MappedSlotPool {
     async fn new(
         ep: &fendpoint::EndpointProxy,
@@ -346,11 +337,9 @@ impl MappedSlotPool {
 /// completion arrives, then read bytes via [`Self::slice`] before re-queuing the slot.
 ///
 /// All VMAR mappings remain valid until the `RxSlotPool` is dropped.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct RxSlotPool(MappedSlotPool);
 
-#[allow(dead_code)]
 impl RxSlotPool {
     pub(crate) async fn new(
         ep: &fendpoint::EndpointProxy,
@@ -432,11 +421,9 @@ impl RxSlotPool {
 /// [`Self::write_and_flush`] before queuing the slot.
 ///
 /// All VMAR mappings remain valid until the `TxSlotPool` is dropped.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct TxSlotPool(MappedSlotPool);
 
-#[allow(dead_code)]
 impl TxSlotPool {
     pub(crate) async fn new(
         ep: &fendpoint::EndpointProxy,
@@ -482,7 +469,6 @@ impl TxSlotPool {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn make_slot_request(
     slot_id: usize,
     size: usize,
@@ -503,7 +489,6 @@ pub(crate) fn make_slot_request(
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn completion_slot_id(completion: &fendpoint::Completion) -> Option<usize> {
     let region = completion.request.as_ref()?.data.as_ref()?.first()?;
     usize::try_from(region.vmo_id?).ok().filter(|&slot_id| slot_id < BULK_PIPELINE_DEPTH)

@@ -1,0 +1,99 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "echo_server_test",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//examples/components/routing/fidl:echo_rust",
+        "//examples/testing/realm_proxy/testing/fidl:test.echoserver_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/testing/realm_client/rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "echo_server_test_packaged",
+    testonly = True,
+    binary = ":echo_server_test",
+    binary_name = "echo_server_test",
+)
+
+fx_component_manifest(
+    name = "test-suite_manifest",
+    testonly = True,
+    component_name = "test-suite",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+        "//src/testing/realm_client:meta/realm_client.shard.cml",
+    ],
+    manifest = "meta/test-suite.cml",
+)
+
+fx_component(
+    name = "test-suite-component",
+    testonly = True,
+    compiled_manifest = ":test-suite_manifest",
+    deps = [":echo_server_test_packaged"],
+)
+
+fx_package(
+    name = "test-suite",
+    testonly = True,
+    components = [":test-suite-component"],
+)
+
+fx_component_manifest(
+    name = "test-root_manifest",
+    testonly = True,
+    component_name = "test-root",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/test-root.cml",
+)
+
+fx_test_component(
+    name = "test-root",
+    compiled_manifest = ":test-root_manifest",
+)
+
+fx_package(
+    name = "echo_server-test",
+    testonly = True,
+    subpackages = [
+        ":test-suite",
+        "//examples/testing/realm_proxy/testing/realm-factory",
+    ],
+    test_components = [":test-root"],
+)
+
+fx_test(
+    name = "echo_server-test_test",
+    package = ":echo_server-test",
+)

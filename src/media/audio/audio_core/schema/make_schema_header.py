@@ -40,7 +40,7 @@ def main():
         print("Usage: %s <input_file> <output_file>" % (sys.argv[0],))
         exit(-1)
 
-    lines = open(sys.argv[1], "r").readlines()
+    lines = open(sys.argv[1]).readlines()
     out = open(sys.argv[2], "w")
     varname = re.sub(
         "_([a-zA-Z0-9])",

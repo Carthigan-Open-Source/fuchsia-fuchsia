@@ -15,6 +15,7 @@ rustc_library(
     crate_name = "storage_ptr_slice",
     edition = "2024",
     visibility = [
+        "//src/storage/f2fs_reader:__pkg__",
         "//src/storage/fvm:__pkg__",
         "//src/storage/fxfs:__subpackages__",
         "//src/storage/lib:__subpackages__",

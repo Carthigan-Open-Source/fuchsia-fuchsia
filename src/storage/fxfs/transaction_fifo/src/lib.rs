@@ -107,114 +107,127 @@
 //! `formal/README.md` for the Rust-to-TLA+ mapping table and optional instructions for running TLC
 //! locally.
 
+#[cfg(all(test, loom))]
+compile_error!("Loom tests live in tests/loom.rs and must link against the non-test loom library");
+
 mod errors;
 mod header;
+mod platform;
 mod reader;
 mod writer;
 
-use bitflags::bitflags;
 pub use errors::FifoError;
-pub use fxfs::object_store::AttributeId;
-use fxfs::object_store::transaction::{Mutation, Transaction};
 pub use header::{
     FIFO_STATE_CLOSED, FIFO_STATE_OFFSET, HEADER_SIZE, MAX_CAPACITY_SLOTS, METADATA_SPACE_OFFSET,
     ReservationBacked, SharedStateWord, TRANSACTION_METADATA_MAX_AMOUNT,
 };
+pub(crate) use platform::MappedFifoVmo;
+#[cfg(loom)]
+pub use platform::{Mutex, Signals, Vmo};
 pub use reader::{FifoReader, ReadBatch};
-use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
 pub use writer::{CommitResult, FifoWriter};
 
 /// Signal asserted when the FIFO has data available to read.
-pub const FIFO_READABLE_SIGNAL: zx::Signals = zx::Signals::USER_0;
+pub const FIFO_READABLE_SIGNAL: platform::Signals = platform::Signals::USER_0;
 /// Signal asserted when the FIFO has room for writes.
-pub const FIFO_WRITABLE_SIGNAL: zx::Signals = zx::Signals::USER_1;
+pub const FIFO_WRITABLE_SIGNAL: platform::Signals = platform::Signals::USER_1;
 /// Signal asserted when the FIFO is closed due to shutdown or an unrecoverable error.
-pub const FIFO_CLOSED_SIGNAL: zx::Signals = zx::Signals::USER_4;
+pub const FIFO_CLOSED_SIGNAL: platform::Signals = platform::Signals::USER_4;
 
-bitflags! {
-    /// Bitmask of flags for [`WireTransaction`].
-    #[derive(
-        Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-    )]
-    #[serde(transparent)]
-    pub struct WireTransactionFlags: u32 {
-        /// Indicates that this transaction borrows metadata space directly from Fxfs's
-        /// global metadata reservation (for operations like unlink or truncate/shrink
-        /// that do not increase net space usage after compaction).
-        const BORROW_METADATA = 1 << 0;
-    }
-}
+#[cfg(not(loom))]
+mod wire {
+    use crate::header::ReservationBacked;
+    use bitflags::bitflags;
+    pub use fxfs::object_store::AttributeId;
+    use fxfs::object_store::transaction::{Mutation, Transaction};
+    use serde::{Deserialize, Serialize};
 
-/// `WireTransaction` is the concrete, serializable transaction structure passed over `FifoWriter`.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct WireTransaction {
-    /// Bitmask of transaction flags (e.g. [`WireTransactionFlags::BORROW_METADATA`]).
-    pub flags: WireTransactionFlags,
-    /// Ordered mutations to apply in this transaction.
-    pub mutations: Vec<Mutation>,
-}
-
-impl WireTransaction {
-    /// Returns `true` if this transaction borrows metadata space from the global metadata
-    /// reservation (corresponding to Fxfs `MetadataReservation::Borrowed`) rather than consuming
-    /// a new per-transaction metadata reservation.
-    // TODO(https://fxbug.dev/578104735): Think about preventing misuse of borrowing.
-    pub fn borrow_metadata_space(&self) -> bool {
-        self.flags.contains(WireTransactionFlags::BORROW_METADATA)
-    }
-}
-
-impl ReservationBacked for WireTransaction {
-    fn needs_reservation(&self) -> bool {
-        !self.borrow_metadata_space()
-    }
-}
-
-impl From<&Transaction<'_>> for WireTransaction {
-    fn from(transaction: &Transaction<'_>) -> Self {
-        let mut flags = WireTransactionFlags::empty();
-        if transaction.metadata_reservation.is_borrowed() {
-            flags |= WireTransactionFlags::BORROW_METADATA;
-        }
-        let mutations = transaction.mutations().iter().map(|m| m.mutation.clone()).collect();
-        Self { flags, mutations }
-    }
-}
-
-/// A command sent over the remote-volume transaction FIFO.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum WireCommand {
-    /// A metadata transaction to validate and commit to the object store.
-    Transaction(WireTransaction),
-    /// Queues a graveyarded object or out-of-line extended attribute to be purged asynchronously
-    /// once all active VMO children and in-flight operations have completed.
-    Purge {
-        object_id: u64,
-        /// When `None`, tombstones the entire object (`GraveyardEntry`).
-        /// When `Some(attribute_id)`, tombstones a single out-of-line extended attribute
-        /// (`GraveyardAttributeEntry`).
-        attribute_id: Option<AttributeId>,
-    },
-}
-
-impl ReservationBacked for WireCommand {
-    fn needs_reservation(&self) -> bool {
-        match self {
-            Self::Transaction(tx) => tx.needs_reservation(),
-            Self::Purge { .. } => false,
+    bitflags! {
+        /// Bitmask of flags for [`WireTransaction`].
+        #[derive(
+            Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize,
+            Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct WireTransactionFlags: u32 {
+            /// Indicates that this transaction borrows metadata space directly from Fxfs's
+            /// global metadata reservation (for operations like unlink or truncate/shrink
+            /// that do not increase net space usage after compaction).
+            const BORROW_METADATA = 1 << 0;
         }
     }
-}
 
-impl From<WireTransaction> for WireCommand {
-    fn from(tx: WireTransaction) -> Self {
-        Self::Transaction(tx)
+    /// `WireTransaction` is the concrete, serializable transaction structure passed over
+    /// `FifoWriter`.
+    #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct WireTransaction {
+        /// Bitmask of transaction flags (e.g. [`WireTransactionFlags::BORROW_METADATA`]).
+        pub flags: WireTransactionFlags,
+        /// Ordered mutations to apply in this transaction.
+        pub mutations: Vec<Mutation>,
+    }
+
+    impl WireTransaction {
+        /// Returns `true` if this transaction borrows metadata space from the global metadata
+        /// reservation (corresponding to Fxfs `MetadataReservation::Borrowed`) rather than
+        /// consuming a new per-transaction metadata reservation.
+        // TODO(https://fxbug.dev/578104735): Think about preventing misuse of borrowing.
+        pub fn borrow_metadata_space(&self) -> bool {
+            self.flags.contains(WireTransactionFlags::BORROW_METADATA)
+        }
+    }
+
+    impl ReservationBacked for WireTransaction {
+        fn needs_reservation(&self) -> bool {
+            !self.borrow_metadata_space()
+        }
+    }
+
+    impl From<&Transaction<'_>> for WireTransaction {
+        fn from(transaction: &Transaction<'_>) -> Self {
+            let mut flags = WireTransactionFlags::empty();
+            if transaction.metadata_reservation.is_borrowed() {
+                flags |= WireTransactionFlags::BORROW_METADATA;
+            }
+            let mutations = transaction.mutations().iter().map(|m| m.mutation.clone()).collect();
+            Self { flags, mutations }
+        }
+    }
+
+    /// A command sent over the remote-volume transaction FIFO.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub enum WireCommand {
+        /// A metadata transaction to validate and commit to the object store.
+        Transaction(WireTransaction),
+        /// Queues a graveyarded object or out-of-line extended attribute to be purged
+        /// asynchronously once all active VMO children and in-flight operations have completed.
+        Purge {
+            object_id: u64,
+            /// When `None`, tombstones the entire object (`GraveyardEntry`).
+            /// When `Some(attribute_id)`, tombstones a single out-of-line extended attribute
+            /// (`GraveyardAttributeEntry`).
+            attribute_id: Option<AttributeId>,
+        },
+    }
+
+    impl ReservationBacked for WireCommand {
+        fn needs_reservation(&self) -> bool {
+            match self {
+                Self::Transaction(tx) => tx.needs_reservation(),
+                Self::Purge { .. } => false,
+            }
+        }
+    }
+
+    impl From<WireTransaction> for WireCommand {
+        fn from(tx: WireTransaction) -> Self {
+            Self::Transaction(tx)
+        }
     }
 }
+
+#[cfg(not(loom))]
+pub use wire::*;
 
 /// Returns the canonical bincode configuration shared by [`FifoWriter`] and [`FifoReader`]
 /// (fixed-width integer encoding, rejecting trailing bytes).
@@ -222,138 +235,6 @@ impl From<WireTransaction> for WireCommand {
 pub(crate) fn bincode_options() -> impl bincode::Options {
     use bincode::Options;
     bincode::DefaultOptions::new().with_fixint_encoding()
-}
-
-/// Shared RAII wrapper around the VMAR-mapped FIFO VMO, header atomics, and slot byte slices.
-pub(crate) struct MappedFifoVmo {
-    vmo: Arc<zx::Vmo>,
-    mapped_addr: usize,
-    mapped_size: usize,
-    capacity_slots: usize,
-    slot_size_bytes: usize,
-}
-
-impl fmt::Debug for MappedFifoVmo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MappedFifoVmo")
-            .field("vmo", &self.vmo)
-            .field("mapped_addr", &self.mapped_addr)
-            .field("mapped_size", &self.mapped_size)
-            .field("capacity_slots", &self.capacity_slots)
-            .field("slot_size_bytes", &self.slot_size_bytes)
-            .finish()
-    }
-}
-
-impl MappedFifoVmo {
-    pub(crate) fn new(vmo: zx::Vmo, capacity_slots: u32) -> Result<Self, FifoError> {
-        if !capacity_slots.is_power_of_two()
-            || capacity_slots == 0
-            || capacity_slots > MAX_CAPACITY_SLOTS
-        {
-            return Err(FifoError::InvalidConfiguration);
-        }
-        let capacity_slots = capacity_slots as usize;
-        let vmo_size = vmo.get_size()? as usize;
-        if vmo_size <= HEADER_SIZE {
-            return Err(FifoError::InvalidConfiguration);
-        }
-        let slot_size_bytes = (vmo_size - HEADER_SIZE) / capacity_slots;
-        if slot_size_bytes < 4 {
-            return Err(FifoError::InvalidConfiguration);
-        }
-        let mapped_addr = fuchsia_runtime::vmar_root_self().map(
-            0,
-            &vmo,
-            0,
-            vmo_size,
-            zx::VmarFlags::PERM_READ
-                | zx::VmarFlags::PERM_WRITE
-                | zx::VmarFlags::REQUIRE_NON_RESIZABLE,
-        )?;
-        Ok(Self {
-            vmo: Arc::new(vmo),
-            mapped_addr,
-            mapped_size: vmo_size,
-            capacity_slots,
-            slot_size_bytes,
-        })
-    }
-
-    #[inline]
-    pub(crate) fn vmo(&self) -> &zx::Vmo {
-        &self.vmo
-    }
-
-    #[inline]
-    pub(crate) fn vmo_arc(&self) -> Arc<zx::Vmo> {
-        Arc::clone(&self.vmo)
-    }
-
-    #[inline]
-    pub(crate) fn capacity_slots(&self) -> usize {
-        self.capacity_slots
-    }
-
-    #[inline]
-    pub(crate) fn slot_size_bytes(&self) -> usize {
-        self.slot_size_bytes
-    }
-
-    #[inline]
-    pub(crate) fn shared_state_atomic(&self) -> &AtomicU64 {
-        // SAFETY: `mapped_addr` is page-aligned and points to offset 0 of a valid RW VMAR mapping
-        // of size `mapped_size > HEADER_SIZE` that outlives `&self`.
-        unsafe { AtomicU64::from_ptr(self.mapped_addr as *mut u64) }
-    }
-
-    #[inline]
-    pub(crate) fn available_metadata_space_atomic(&self) -> &AtomicU64 {
-        // SAFETY: `mapped_addr + METADATA_SPACE_OFFSET` (offset 8) is 8-byte aligned and within
-        // the `HEADER_SIZE` (64-byte) header of our valid RW VMAR mapping.
-        unsafe { AtomicU64::from_ptr((self.mapped_addr + METADATA_SPACE_OFFSET) as *mut u64) }
-    }
-
-    #[inline]
-    pub(crate) fn fifo_state_atomic(&self) -> &AtomicU64 {
-        // SAFETY: `mapped_addr + FIFO_STATE_OFFSET` (offset 16) is 8-byte aligned and within
-        // the `HEADER_SIZE` (64-byte) header of our valid RW VMAR mapping.
-        unsafe { AtomicU64::from_ptr((self.mapped_addr + FIFO_STATE_OFFSET) as *mut u64) }
-    }
-
-    #[inline]
-    pub(crate) fn slot_slice(&self, slot_idx: usize) -> PtrByteSlice<'_> {
-        assert!(slot_idx < self.capacity_slots);
-        let slot_offset = HEADER_SIZE + slot_idx * self.slot_size_bytes;
-        let ptr = (self.mapped_addr + slot_offset) as *const u8;
-        let raw_slice = std::ptr::slice_from_raw_parts(ptr, self.slot_size_bytes);
-        // SAFETY: `raw_slice` covers `self.slot_size_bytes` bytes at `slot_offset`, which is
-        // in-bounds of our mapped VMAR range for `slot_idx < self.capacity_slots` (enforced above).
-        unsafe { PtrByteSlice::new(raw_slice) }
-    }
-
-    #[inline]
-    pub(crate) fn slot_mut_slice(&mut self, slot_idx: usize) -> MutPtrByteSlice<'_> {
-        assert!(slot_idx < self.capacity_slots);
-        let slot_offset = HEADER_SIZE + slot_idx * self.slot_size_bytes;
-        let ptr = (self.mapped_addr + slot_offset) as *mut u8;
-        let raw_slice = std::ptr::slice_from_raw_parts_mut(ptr, self.slot_size_bytes);
-        // SAFETY: `raw_slice` covers `self.slot_size_bytes` bytes at `slot_offset`, which is
-        // in-bounds of our mapped VMAR range for `slot_idx < self.capacity_slots` (enforced above).
-        unsafe { MutPtrByteSlice::new(raw_slice) }
-    }
-}
-
-impl Drop for MappedFifoVmo {
-    fn drop(&mut self) {
-        if self.mapped_addr != 0 {
-            // SAFETY: We do not retain any references or slices to this mapping since all accesses
-            // go through lifetime-bounded `storage_ptr_slice` views and header `AtomicU64` refs.
-            let _ = unsafe {
-                fuchsia_runtime::vmar_root_self().unmap(self.mapped_addr, self.mapped_size)
-            };
-        }
-    }
 }
 
 #[cfg(test)]
@@ -364,7 +245,9 @@ mod tests {
     use fxfs::filesystem::FxFilesystem;
     use fxfs::object_handle::ObjectHandle;
     use fxfs::object_store::object_record::{ObjectAttributes, ObjectKey, ObjectKind, ObjectValue};
-    use fxfs::object_store::transaction::{LockKey, Options, ReservationOptions, lock_keys};
+    use fxfs::object_store::transaction::{
+        LockKey, Mutation, Options, ReservationOptions, lock_keys,
+    };
     use fxfs::object_store::volume::root_volume;
     use fxfs::object_store::{HandleOptions, NewChildStoreOptions, ObjectStore};
     use serde::{Deserialize, Serialize};

@@ -204,9 +204,7 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_fs_registry_singleton_weak_cache() {
-        const TEST_SELINUX_POLICY: &[u8] = include_bytes!(
-            "../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-        );
+        const TEST_SELINUX_POLICY: &[u8] = selinux_test_policies::BOUNDED_TRANSITION_POLICY;
 
         spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
             security::selinuxfs_load_policy(current_task, TEST_SELINUX_POLICY.to_vec())
@@ -357,9 +355,7 @@ mod tests {
 
     #[::fuchsia::test]
     async fn test_fs_registry_validates_selinux_options_for_cached_fs() {
-        const TEST_SELINUX_POLICY: &[u8] = include_bytes!(
-            "../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
-        );
+        const TEST_SELINUX_POLICY: &[u8] = selinux_test_policies::BOUNDED_TRANSITION_POLICY;
 
         spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
             security::selinuxfs_load_policy(current_task, TEST_SELINUX_POLICY.to_vec())

@@ -175,7 +175,7 @@ config("kernel") {
     # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
     "//zircon/system/ulib/page_tables/include",
 
-    # <arch/x86/mp.h> has #include <ktl/atomic.h>.
+    # <arch/arch_interrupt.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl/include",
   ]
 }
@@ -186,7 +186,6 @@ source_set("x86") {
     "exceptions.S",
     "gdt.S",
     "ops.S",
-    "start.S",
     "start16.S",
     "uspace_entry.S",
   ]
@@ -198,16 +197,13 @@ source_set("x86") {
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/code-patching:headers",
     "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/debuglog",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/init",
-    "//zircon/kernel/lib/instrumentation",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/root_resource_filter",
     "//zircon/kernel/object",
-    "//zircon/kernel/phys/handoff",
     "//zircon/kernel/platform:headers",
   ]
   public_deps = [ ":headers" ]
@@ -216,7 +212,7 @@ source_set("x86") {
 library_headers("headers") {
   headers = []
   public_deps = [
-    # <arch/x86/mp.h> has #include <ktl/atomic.h>.
+    # <arch/arch_interrupt.h> has #include <ktl/atomic.h>.
     "//zircon/kernel/lib/ktl:headers",
 
     # <arch/x86/mmu.h> has #include <page_tables/x86/constants.h>.
@@ -257,7 +253,6 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
     "kX86Ept.*",
     "kX86FlagsMask",
     "kX86HugePageFrame",
-    "kX86KernelKasan.*",
     "kX86LargeFlagsMask",
     "kX86LargePageFrame",
     "kX86Mmu.*",
@@ -274,12 +269,39 @@ kernel_bindgen_crate("arch-x86-aspace-bindings") {
   notice_year = 2026
 }
 
-kernel_bindgen_crate("x86-registers-bindings") {
+kernel_bindgen_crate("x86-asm-bindings") {
   visibility = [ ":*" ]
   headers = [
     "include/arch/arch_thread.h",
-    "include/arch/x86.h",
+    "include/arch/regs.h",
+    "include/arch/x86/bootstrap16.h",
+    "include/arch/x86/descriptor.h",
+    "include/arch/x86/mp.h",
     "include/arch/x86/registers.h",
+  ]
+  cpp = true
+  non_rust_deps = [ ":headers" ]
+  raw_lines = [ "#![no_std]" ]
+  var_allowlist = [
+    "ARCH_THREAD_.*",
+    "BCD_.*",
+    "CODE_64_SELECTOR",
+    "INTERRUPT_STACK_SIZE",
+    "PERCPU_.*",
+    "X86_CR0_.*",
+    "X86_CR4_.*",
+    "X86_EFER_.*",
+    "X86_FLAGS_IF",
+    "X86_IFRAME_.*",
+    "X86_MSR_IA32_EFER",
+  ]
+  notice_year = 2026
+}
+
+kernel_bindgen_crate("x86-types-bindings") {
+  visibility = [ ":*" ]
+  headers = [
+    "include/arch/x86.h",
     "//zircon/system/public/zircon/syscalls/debug.h",
   ]
   cpp = true
@@ -287,22 +309,13 @@ kernel_bindgen_crate("x86-registers-bindings") {
     ":headers",
     "//zircon/system/public",
   ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use arch_types_bindings::GeneralRegsSource;",
-  ]
-  deps = [ "//zircon/kernel/arch:arch-types-bindings" ]
+  raw_lines = [ "#![no_std]" ]
   type_allowlist = [
     "arch_exception_context",
-    "arch_thread",
-    "x86_debug_state",
-    "x86_xsave_legacy_area",
-    "x86_xsave_area",
     "zx_thread_state_debug_regs_t",
     "zx_thread_state_fp_regs_t",
     "zx_thread_state_vector_regs_t",
   ]
-  type_blocklist = [ "GeneralRegsSource" ]
   explicit_padding = false
   std_derives = [
     "default",
@@ -326,7 +339,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/bootstrap16.rs",
     "src/bootstrap16_ffi.rs",
     "src/cache.rs",
-    "src/cache_ffi.rs",
     "src/cpuid.rs",
     "src/crashlog.rs",
     "src/debugger.rs",
@@ -336,7 +348,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/exceptions_ffi.rs",
     "src/fake_msr_access.rs",
     "src/feature.rs",
-    "src/feature_ffi.rs",
     "src/handoff.rs",
     "src/handoff_ffi.rs",
     "src/hwp.rs",
@@ -364,6 +375,7 @@ kernel_rust_mod("arch-x86-rs") {
     "src/smp.rs",
     "src/smp_ffi.rs",
     "src/spinlock.rs",
+    "src/start.rs",
     "src/system_topology.rs",
     "src/thread.rs",
     "src/thread_ffi.rs",
@@ -374,7 +386,8 @@ kernel_rust_mod("arch-x86-rs") {
   ]
   deps = [
     ":arch-x86-aspace-bindings",
-    ":x86-registers-bindings",
+    ":x86-asm-bindings",
+    ":x86-types-bindings",
     "hypervisor:hypervisor-rs",
     "//sdk/rust/zbi",
     "//sdk/rust/zx-status",
@@ -388,17 +401,19 @@ kernel_rust_mod("arch-x86-rs") {
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//third_party/rust_crates:zerocopy",
-    "//zircon/kernel/arch:arch-types-bindings",
     "//zircon/kernel/lib/acpi_lite/rust:acpi_lite",
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",
+    "//zircon/kernel/lib/counters:counters-rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/id_allocator:id-allocator-rs",
     "//zircon/kernel/lib/init:init_rust",
+    "//zircon/kernel/lib/instrumentation/asan:asan-rs",
     "//zircon/kernel/lib/libc:rust",
     "//zircon/kernel/lib/page:page-rs",
     "//zircon/kernel/lib/root_resource_filter:root_resource_filter_rs",
     "//zircon/kernel/lib/topology:topology_rs",
+    "//zircon/kernel/phys/handoff:handoff-rs",
     "//zircon/system/ulib/affine/rust:affine",
     "//zircon/system/ulib/bitmap/rust:bitmap",
     "//zircon/system/ulib/fbl/rust:fbl",

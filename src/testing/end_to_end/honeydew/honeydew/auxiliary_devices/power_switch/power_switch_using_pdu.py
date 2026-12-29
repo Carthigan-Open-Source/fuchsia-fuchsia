@@ -9,14 +9,15 @@ import os
 import shlex
 
 from honeydew import errors
-from honeydew.auxiliary_devices.power_switch import power_switch
+from honeydew.auxiliary_devices.power_switch import (
+    errors as power_switch_errors,
+)
+from honeydew.auxiliary_devices.power_switch import (
+    power_switch,
+)
 from honeydew.utils import host_shell
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
-
-
-class PowerSwitchPduError(power_switch.PowerSwitchError):
-    """Custom exception class for raising PDU related errors."""
 
 
 class PowerStatePdu(enum.StrEnum):
@@ -58,7 +59,7 @@ class PowerSwitchUsingPdu(power_switch.PowerSwitch):
         self._outlet: int = outlet
 
         if not os.path.exists(self._priv_key_path):
-            raise PowerSwitchPduError(
+            raise power_switch_errors.PowerSwitchError(
                 f"SSH private key not found at path: {self._priv_key_path}"
             )
 
@@ -135,9 +136,9 @@ class PowerSwitchUsingPdu(power_switch.PowerSwitch):
             command: Command to run (list of strings).
 
         Raises:
-            PowerSwitchPduError: In case of failure.
+            PowerSwitchError: In case of failure.
         """
         try:
             host_shell.run(cmd=command)
         except errors.HostCmdError as err:
-            raise PowerSwitchPduError(err) from err
+            raise power_switch_errors.PowerSwitchError(err) from err

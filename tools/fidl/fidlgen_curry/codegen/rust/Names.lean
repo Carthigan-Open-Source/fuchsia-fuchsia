@@ -225,6 +225,33 @@ def responseInlineBytesConstName (proto method : String) : String :=
 def eventInlineBytesConstName (proto method : String) : String :=
   s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_EVENT_INLINE_BYTES"
 
+/-- Canonical bounded request max wire-size constant name `<PROTOCOL>_<METHOD>_REQUEST_MAX_BYTES`. -/
+def requestMaxBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_REQUEST_MAX_BYTES"
+
+/-- Canonical bounded response max wire-size constant name `<PROTOCOL>_<METHOD>_RESPONSE_MAX_BYTES`. -/
+def responseMaxBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_RESPONSE_MAX_BYTES"
+
+/-- Canonical bounded event max wire-size constant name `<PROTOCOL>_<METHOD>_EVENT_MAX_BYTES`. -/
+def eventMaxBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_EVENT_MAX_BYTES"
+
+/-- Canonical bounded request max known wire-size constant name
+    `<PROTOCOL>_<METHOD>_REQUEST_MAX_KNOWN_BYTES` (for payloads with flexible envelopes). -/
+def requestMaxKnownBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_REQUEST_MAX_KNOWN_BYTES"
+
+/-- Canonical bounded response max known wire-size constant name
+    `<PROTOCOL>_<METHOD>_RESPONSE_MAX_KNOWN_BYTES` (for payloads with flexible envelopes). -/
+def responseMaxKnownBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_RESPONSE_MAX_KNOWN_BYTES"
+
+/-- Canonical bounded event max known wire-size constant name
+    `<PROTOCOL>_<METHOD>_EVENT_MAX_KNOWN_BYTES` (for payloads with flexible envelopes). -/
+def eventMaxKnownBytesConstName (proto method : String) : String :=
+  s!"{toScreamingSnakeCase (shortName proto)}_{toScreamingSnakeCase method}_EVENT_MAX_KNOWN_BYTES"
+
 /-- Canonical unified Rust crate name for a FIDL library (`"fuchsia.io"` ↦ `"fidl_fuchsia_io"`). -/
 def fidlCrateName (libName : String) : String :=
   "fidl_" ++ toSnakeCase libName

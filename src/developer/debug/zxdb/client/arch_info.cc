@@ -15,6 +15,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/TargetSelect.h"
+#include "src/developer/debug/ipc/records.h"
 #include "src/developer/debug/zxdb/expr/abi_arm64.h"
 #include "src/developer/debug/zxdb/expr/abi_riscv64.h"
 #include "src/developer/debug/zxdb/expr/abi_x64.h"
@@ -97,6 +98,21 @@ Err ArchInfo::Init(debug::Arch arch, uint64_t page_size) {
     return Err("Error initializing LLVM.");
 
   return Err();
+}
+
+std::string FormatRegionMmuFlags(const debug_ipc::AddressRegion& region, bool has_shared) {
+  std::string str;
+  str += region.read ? 'r' : '-';
+  str += region.write ? 'w' : '-';
+  str += region.execute ? 'x' : '-';
+  if (has_shared) {
+    str += region.shared ? 's' : 'p';
+  }
+  return str;
+}
+
+uint64_t GetRegionCommittedPages(const debug_ipc::AddressRegion& region, uint64_t page_size) {
+  return page_size > 0 ? region.committed_bytes / page_size : 0;
 }
 
 }  // namespace zxdb

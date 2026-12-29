@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/build:starnix_linux_executable.bzl", "starnix_linux_executable")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "starnix_coredump_test",
+    edition = "2024",
+    deps = [
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/starnix/tests/diagnostics/lib/parse_starnix_inspect",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+starnix_linux_executable(
+    name = "generate_linux_coredump",
+    testonly = True,
+    srcs = ["src/coredump.cc"],
+)

@@ -37,7 +37,7 @@ def main() -> int:
     )
     try:
         package_names = set()
-        with open(args.path, "r") as f:
+        with open(args.path) as f:
             package_manifest_list = json.load(f)
             manifest_paths = package_manifest_list["content"].get(
                 "manifests", []

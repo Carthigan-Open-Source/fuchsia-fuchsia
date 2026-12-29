@@ -2,19 +2,39 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <termios.h>
+#include <unistd.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -172,45 +192,53 @@ TEST_F(Pty, SIGWINCH) {
   });
 }
 
-ssize_t FullRead(int fd, char* buf, size_t count) {
-  ssize_t result = 0;
-  while (count > 0) {
-    ssize_t read_result = read(fd, buf, count);
-    if (read_result == -1) {
-      if (errno == EAGAIN) {
-        break;
-      }
-      return -1;
-    }
-    buf += read_result;
-    count -= read_result;
-    result += read_result;
+void ReadExact(int fd, char* buf, size_t count) {
+  size_t total = 0;
+  while (total < count) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 5000)), SyscallSucceedsWithValue(1));
+    ssize_t n = HANDLE_EINTR(read(fd, buf + total, count - total));
+    ASSERT_THAT(n, SyscallSucceeds());
+    ASSERT_GT(n, 0);
+    total += static_cast<size_t>(n);
   }
-  return result;
 }
 
 TEST_F(Pty, OpenDevTTY) {
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
     // Create a new session here, and associate it with the new terminal.
     SAFE_SYSCALL(setsid());
 
-    int main_terminal = OpenMainTerminal(O_NONBLOCK);
-    SAFE_SYSCALL(ioctl(main_terminal, TIOCSCTTY, 0));
+    fbl::unique_fd main_terminal(OpenMainTerminal(O_NONBLOCK));
+    SAFE_SYSCALL(ioctl(main_terminal.get(), TIOCSCTTY, 0));
 
-    SAFE_SYSCALL(open("/dev/tty", O_RDWR));
-    int other_terminal = SAFE_SYSCALL(open("/dev/tty", O_RDWR));
+    fbl::unique_fd first_tty(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+    fbl::unique_fd other_terminal(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
     struct stat stats;
-    SAFE_SYSCALL(fstat(other_terminal, &stats));
+    SAFE_SYSCALL(fstat(other_terminal.get(), &stats));
 
     ASSERT_EQ(major(stats.st_rdev), 5u);
     ASSERT_EQ(minor(stats.st_rdev), 0u);
 
-    ASSERT_EQ(write(other_terminal, "h\n", 2), 2);
-    char buf[20];
-    ASSERT_EQ(FullRead(main_terminal, buf, 20), 3);
+    // TIOCSCTTY on the main side selects the replica side as the controlling
+    // terminal, so /dev/tty is a replica fd (TIOCGPTN fails with ENOTTY).
+    unsigned int ptn = 0;
+    EXPECT_THAT(ioctl(other_terminal.get(), TIOCGPTN, &ptn), SyscallFailsWithErrno(ENOTTY));
+
+    // Writes to /dev/tty (replica) are readable from main_terminal.
+    ASSERT_EQ(write(other_terminal.get(), "h\n", 2), 2);
+    char buf[20] = {};
+    ASSERT_NO_FATAL_FAILURE(ReadExact(main_terminal.get(), buf, 3));
     ASSERT_EQ(strncmp(buf, "h\r\n", 3), 0);
+
+    // Writes to main_terminal are readable from /dev/tty (replica).
+    ASSERT_EQ(write(main_terminal.get(), "in\n", 3), 3);
+    char replica_buf[20] = {};
+    ASSERT_NO_FATAL_FAILURE(ReadExact(other_terminal.get(), replica_buf, 3));
+    ASSERT_EQ(strncmp(replica_buf, "in\n", 3), 0);
   });
 }
 
@@ -218,15 +246,123 @@ TEST_F(Pty, RedundantTIOCSCTTY) {
   test_helper::ForkHelper helper;
 
   helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
     // Create a new session here, and associate it with the new terminal.
     SAFE_SYSCALL(setsid());
-    int main_terminal = OpenMainTerminal();
+    fbl::unique_fd main_terminal(OpenMainTerminal());
+    fbl::unique_fd replica_terminal(
+        SAFE_SYSCALL(open(ptsname(main_terminal.get()), O_RDWR | O_NOCTTY)));
 
-    // First call to TIOCSCTTY should succeed.
-    SAFE_SYSCALL(ioctl(main_terminal, TIOCSCTTY, 0));
+    // First call to TIOCSCTTY on main should succeed.
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
 
-    // Second call to TIOCSCTTY on the same terminal should also succeed (noop).
-    SAFE_SYSCALL(ioctl(main_terminal, TIOCSCTTY, 0));
+    // Redundant TIOCSCTTY on main and replica should succeed (no-op).
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    // Detach via replica and verify the reverse order (replica -> main).
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCNOTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  });
+}
+
+TEST_F(Pty, MainCloseWithDevTtyOpen) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    SAFE_SYSCALL(setsid());
+
+    fbl::unique_fd main_terminal(OpenMainTerminal());
+    std::string replica_path = ptsname(main_terminal.get());
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    fbl::unique_fd tty_fd(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+    unsigned int ptn = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPTN, &ptn), SyscallFailsWithErrno(ENOTTY));
+
+    // Closing the main PTY while /dev/tty remains open must release the main
+    // side: /dev/pts/<id> disappears, /dev/tty observes hangup/EIO, and
+    // subsequent opens of /dev/tty fail with ENXIO.
+    main_terminal.reset();
+
+    struct stat st = {};
+    EXPECT_THAT(stat(replica_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(open(replica_path.c_str(), O_RDWR | O_NOCTTY), SyscallFailsWithErrno(ENOENT));
+
+    struct pollfd pfd = {.fd = tty_fd.get(), .events = POLLIN | POLLOUT};
+    ASSERT_EQ(SAFE_SYSCALL(poll(&pfd, 1, 0)), 1);
+    EXPECT_NE(static_cast<unsigned int>(pfd.revents) & static_cast<unsigned int>(POLLHUP), 0u);
+
+    pid_t pgid = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPGRP, &pgid), SyscallFailsWithErrno(EIO));
+    pid_t sid = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGSID, &sid), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCNOTTY, 0), SyscallFailsWithErrno(EIO));
+    pgid = getpid();
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCSPGRP, &pgid), SyscallFailsWithErrno(ENOTTY));
+    int available = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), FIONREAD, &available), SyscallFailsWithErrno(EIO));
+    struct termios termios = {};
+    EXPECT_THAT(ioctl(tty_fd.get(), TCGETS, &termios), SyscallFailsWithErrno(EIO));
+    struct winsize ws = {};
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGWINSZ, &ws), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
+  });
+}
+
+TEST_F(Pty, TIOCNOTTYRejectsMainFd) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    SAFE_SYSCALL(setsid());
+
+    fbl::unique_fd main_terminal(OpenMainTerminal());
+    fbl::unique_fd replica_terminal(
+        SAFE_SYSCALL(open(ptsname(main_terminal.get()), O_RDWR | O_NOCTTY)));
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    // TIOCNOTTY on the main side fails with ENOTTY even when TIOCSCTTY was
+    // invoked on main_terminal.
+    EXPECT_THAT(ioctl(main_terminal.get(), TIOCNOTTY, 0), SyscallFailsWithErrno(ENOTTY));
+
+    // Controlling terminal remains attached and can be detached via /dev/tty.
+    fbl::unique_fd tty_fd(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+    ASSERT_THAT(ioctl(tty_fd.get(), TIOCNOTTY, 0), SyscallSucceeds());
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
+    tty_fd.reset();
+
+    // Re-attach via replica; TIOCNOTTY still fails on main and succeeds on replica.
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    EXPECT_THAT(ioctl(main_terminal.get(), TIOCNOTTY, 0), SyscallFailsWithErrno(ENOTTY));
+    ASSERT_THAT(ioctl(replica_terminal.get(), TIOCNOTTY, 0), SyscallSucceeds());
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
+  });
+}
+
+TEST_F(Pty, LockedPtyDevTtyReturnsEIO) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([&] {
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    SAFE_SYSCALL(setsid());
+
+    fbl::unique_fd main_terminal(SAFE_SYSCALL(posix_openpt(O_RDWR | O_NOCTTY)));
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSCTTY, 0), SyscallSucceeds());
+
+    // Opening /dev/tty on a locked PTY fails with EIO until unlocked.
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(EIO));
+
+    int unlock = 0;
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    fbl::unique_fd tty_fd(SAFE_SYSCALL(open("/dev/tty", O_RDWR)));
+
+    int lock = 1;
+    ASSERT_THAT(ioctl(main_terminal.get(), TIOCSPTLCK, &lock), SyscallSucceeds());
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(EIO));
   });
 }
 
@@ -684,6 +820,660 @@ TEST_F(Pty, NewInstance) {
 
     ASSERT_EQ(0, stat(pts2_0_path.c_str(), &stat_buf));
   });
+}
+
+class DevPtsCredsTest : public testing::Test {
+ protected:
+  struct MountedDevPts {
+    // Declared so destruction closes dir_fd before unmounting, and unmounts
+    // before removing mount_point.
+    test_helper::ScopedTempDir mount_point;
+    test_helper::ScopedMount mount;
+    fbl::unique_fd dir_fd;
+
+    const std::string& path() const { return mount_point.path(); }
+    int fd() const { return dir_fd.get(); }
+  };
+
+  void SetUp() override {
+    SKIP_UNLESS_PRIVILEGED(test_helper::HasSysAdmin());
+    SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids());
+  }
+
+  static void MountDevPts(MountedDevPts* out, const char* options = "newinstance,ptmxmode=0666") {
+    ASSERT_NE(out, nullptr);
+    out->mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount("devpts", out->mount_point.path(), "devpts", 0, options));
+    out->dir_fd.reset(open(out->mount_point.path().c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_THAT(out->dir_fd.get(), SyscallSucceeds());
+  }
+
+  static void OpenMainAndUnlock(int dir_fd, fbl::unique_fd* main_fd_out, int* pty_id_out) {
+    fbl::unique_fd main_fd(openat(dir_fd, "ptmx", O_RDWR | O_NOCTTY));
+    ASSERT_THAT(main_fd.get(), SyscallSucceeds());
+
+    int unlock = 0;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+
+    int pty_id = -1;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+
+    *main_fd_out = std::move(main_fd);
+    *pty_id_out = pty_id;
+  }
+
+  static void OpenMainAndStatReplica(int dir_fd, fbl::unique_fd* main_fd_out,
+                                     std::string* replica_name_out, struct stat* stat_out) {
+    fbl::unique_fd main_fd(openat(dir_fd, "ptmx", O_RDWR | O_NOCTTY));
+    ASSERT_THAT(main_fd.get(), SyscallSucceeds());
+
+    int pty_id = -1;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCGPTN, &pty_id), SyscallSucceeds());
+    std::string replica_name = std::to_string(pty_id);
+    ASSERT_THAT(fstatat(dir_fd, replica_name.c_str(), stat_out, 0), SyscallSucceeds());
+
+    *main_fd_out = std::move(main_fd);
+    *replica_name_out = std::move(replica_name);
+  }
+
+  static void StatNewReplica(int dir_fd, struct stat* stat_out) {
+    fbl::unique_fd main_fd;
+    std::string replica_name;
+    OpenMainAndStatReplica(dir_fd, &main_fd, &replica_name, stat_out);
+  }
+};
+
+// Verifies that a root caller creates a 0:0, mode 0600 replica.
+TEST_F(DevPtsCredsTest, RootCreatesRootOwnedReplica) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_TRUE(S_ISCHR(st.st_mode));
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+    EXPECT_EQ(st.st_mode & 07777u, 0600u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that explicit uid= and gid= mount options override task fsuid and
+// fsgid, while unset options fall back to fsuid or fsgid.
+TEST_F(DevPtsCredsTest, ExplicitUidGidMountOptionsOverrideCreds) {
+  constexpr uid_t kFsUid = 2000;
+  constexpr gid_t kFsGid = 2001;
+  constexpr uid_t kMountUid = 1234;
+  constexpr gid_t kMountGid = 5678;
+  struct MountCase {
+    const char* options;
+    uid_t expected_uid;
+    gid_t expected_gid;
+  };
+  constexpr MountCase kCases[] = {
+      {
+          .options = "newinstance,ptmxmode=0666,uid=1234,gid=5678",
+          .expected_uid = kMountUid,
+          .expected_gid = kMountGid,
+      },
+      {
+          .options = "newinstance,ptmxmode=0666,uid=1234",
+          .expected_uid = kMountUid,
+          .expected_gid = kFsGid,
+      },
+      {
+          .options = "newinstance,ptmxmode=0666,gid=5678",
+          .expected_uid = kFsUid,
+          .expected_gid = kMountGid,
+      },
+  };
+
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.options);
+    MountedDevPts pts;
+    ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts, tc.options));
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+      ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+      ASSERT_EQ(setfsgid(kFsGid), 0);
+      ASSERT_EQ(setfsgid(-1), static_cast<int>(kFsGid));
+      ASSERT_EQ(setfsuid(kFsUid), 0);
+      ASSERT_EQ(setfsuid(-1), static_cast<int>(kFsUid));
+
+      struct stat st = {};
+      ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+      EXPECT_EQ(st.st_uid, tc.expected_uid);
+      EXPECT_EQ(st.st_gid, tc.expected_gid);
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+// Verifies that a privileged caller with non-root real IDs and root filesystem
+// IDs creates a replica owned by fsuid:fsgid (0:0), not ruid:rgid (1000:1001).
+TEST_F(DevPtsCredsTest, ReplicaOwnerUsesFsuidNotRuidWhenPrivileged) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(1001, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(1000, 0, 0), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::CheckResGid(1001, 0, 0));
+    ASSERT_TRUE(test_helper::CheckResUid(1000, 0, 0));
+    ASSERT_EQ(setfsgid(-1), 0);
+    ASSERT_EQ(setfsuid(-1), 0);
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that a root caller with non-root fsuid/fsgid creates a replica owned
+// by fsuid:fsgid (2000:2001), not 0:0.
+TEST_F(DevPtsCredsTest, ReplicaOwnerUsesSetfsuidWhenRoot) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+    ASSERT_EQ(setfsgid(2001), 0);
+    ASSERT_EQ(setfsgid(-1), 2001);
+    ASSERT_EQ(setfsuid(2000), 0);
+    ASSERT_EQ(setfsuid(-1), 2000);
+
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(StatNewReplica(pts.fd(), &st));
+    EXPECT_EQ(st.st_uid, 2000u);
+    EXPECT_EQ(st.st_gid, 2001u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that chmod and chown on a devpts replica persist across repeated
+// lookups while the main file descriptor stays open.
+TEST_F(DevPtsCredsTest, ReplicaChmodAndChownPersistAcrossLookups) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  fbl::unique_fd main_fd;
+  std::string replica_name;
+  struct stat st = {};
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts.fd(), &main_fd, &replica_name, &st));
+
+  ASSERT_THAT(fchmodat(pts.fd(), replica_name.c_str(), 0620, 0), SyscallSucceeds());
+  ASSERT_THAT(fchownat(pts.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
+
+  struct stat updated = {};
+  ASSERT_THAT(fstatat(pts.fd(), replica_name.c_str(), &updated, 0), SyscallSucceeds());
+  EXPECT_EQ(updated.st_uid, 1000u);
+  EXPECT_EQ(updated.st_gid, 2001u);
+  EXPECT_EQ(updated.st_mode & 07777u, 0620u);
+
+  const std::string replica_path = pts.path() + "/" + replica_name;
+  struct stat updated_by_path = {};
+  ASSERT_THAT(stat(replica_path.c_str(), &updated_by_path), SyscallSucceeds());
+  EXPECT_EQ(updated_by_path.st_uid, 1000u);
+  EXPECT_EQ(updated_by_path.st_gid, 2001u);
+  EXPECT_EQ(updated_by_path.st_mode & 07777u, 0620u);
+}
+
+// Verifies that chmod and chown on devpts's ptmx node persist across repeated
+// lookups without keeping an open file descriptor to ptmx.
+TEST_F(DevPtsCredsTest, PtmxChmodAndChownPersistAcrossLookups) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  ASSERT_THAT(fchmodat(pts.fd(), "ptmx", 0620, 0), SyscallSucceeds());
+  ASSERT_THAT(fchownat(pts.fd(), "ptmx", 1000, 2001, 0), SyscallSucceeds());
+
+  struct stat st = {};
+  ASSERT_THAT(fstatat(pts.fd(), "ptmx", &st, 0), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 07777u, 0620u);
+  EXPECT_EQ(st.st_uid, 1000u);
+  EXPECT_EQ(st.st_gid, 2001u);
+
+  const std::string ptmx_path = pts.path() + "/ptmx";
+  struct stat st_reopened = {};
+  ASSERT_THAT(stat(ptmx_path.c_str(), &st_reopened), SyscallSucceeds());
+  EXPECT_EQ(st_reopened.st_mode & 07777u, 0620u);
+  EXPECT_EQ(st_reopened.st_uid, 1000u);
+  EXPECT_EQ(st_reopened.st_gid, 2001u);
+}
+
+// Verifies that mounting a second devpts instance without `newinstance` stays
+// isolated: it allocates PTY index 0 independently with default metadata, does
+// not expose an existing replica with reset metadata, and closing its PTY
+// leaves the primary mount's replica intact.
+TEST_F(DevPtsCredsTest, SecondaryMountDoesNotResetReplicaPermissions) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  MountedDevPts pts1;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts1, "ptmxmode=0666"));
+  MountedDevPts pts2;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts2, "ptmxmode=0666"));
+
+  fbl::unique_fd main_fd;
+  std::string replica_name;
+  struct stat st = {};
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts1.fd(), &main_fd, &replica_name, &st));
+  ASSERT_EQ(replica_name, "0");
+
+  ASSERT_THAT(fchmodat(pts1.fd(), replica_name.c_str(), 0640, 0), SyscallSucceeds());
+  ASSERT_THAT(fchownat(pts1.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
+
+  struct stat secondary_st = {};
+  EXPECT_THAT(fstatat(pts2.fd(), replica_name.c_str(), &secondary_st, 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  {
+    fbl::unique_fd secondary_main_fd;
+    std::string secondary_name;
+    struct stat secondary_new_st = {};
+    ASSERT_NO_FATAL_FAILURE(
+        OpenMainAndStatReplica(pts2.fd(), &secondary_main_fd, &secondary_name, &secondary_new_st));
+    EXPECT_EQ(secondary_name, "0");
+    EXPECT_TRUE(S_ISCHR(secondary_new_st.st_mode));
+    EXPECT_EQ(secondary_new_st.st_mode & 07777u, st.st_mode & 07777u);
+    EXPECT_EQ(secondary_new_st.st_uid, st.st_uid);
+    EXPECT_EQ(secondary_new_st.st_gid, st.st_gid);
+  }
+  EXPECT_THAT(fstatat(pts2.fd(), replica_name.c_str(), &secondary_st, 0),
+              SyscallFailsWithErrno(ENOENT));
+
+  struct stat primary_st = {};
+  ASSERT_THAT(fstatat(pts1.fd(), replica_name.c_str(), &primary_st, 0), SyscallSucceeds());
+  EXPECT_EQ(primary_st.st_mode & 07777u, 0640u);
+  EXPECT_EQ(primary_st.st_uid, 1000u);
+  EXPECT_EQ(primary_st.st_gid, 2001u);
+}
+
+// Verifies canonical PTY I/O works and that a stale canonical O_PATH handle
+// cannot reopen a reused PTY index via /proc/self/fd/<fd>.
+TEST_F(DevPtsCredsTest, CanonicalPtyIoAndStaleOPathReopenRejected) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  fbl::unique_fd main_fd;
+  int pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+  ASSERT_EQ(pty_id, 0);
+
+  fbl::unique_fd replica_fd(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+  ASSERT_THAT(replica_fd.get(), SyscallSucceeds());
+
+  struct termios tio = {};
+  ASSERT_THAT(tcgetattr(replica_fd.get(), &tio), SyscallSucceeds());
+  cfmakeraw(&tio);
+  ASSERT_THAT(tcsetattr(replica_fd.get(), TCSANOW, &tio), SyscallSucceeds());
+
+  constexpr char kMainToReplica[] = "ping";
+  ASSERT_THAT(write(main_fd.get(), kMainToReplica, sizeof(kMainToReplica) - 1),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kMainToReplica) - 1)));
+  char replica_buf[sizeof(kMainToReplica) - 1] = {};
+  ASSERT_NO_FATAL_FAILURE(ReadExact(replica_fd.get(), replica_buf, sizeof(replica_buf)));
+  EXPECT_EQ(memcmp(replica_buf, kMainToReplica, sizeof(replica_buf)), 0);
+
+  constexpr char kReplicaToMain[] = "pong";
+  ASSERT_THAT(write(replica_fd.get(), kReplicaToMain, sizeof(kReplicaToMain) - 1),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kReplicaToMain) - 1)));
+  char main_buf[sizeof(kReplicaToMain) - 1] = {};
+  ASSERT_NO_FATAL_FAILURE(ReadExact(main_fd.get(), main_buf, sizeof(main_buf)));
+  EXPECT_EQ(memcmp(main_buf, kReplicaToMain, sizeof(main_buf)), 0);
+
+  fbl::unique_fd stale_opath(openat(pts.fd(), "0", O_PATH | O_NOCTTY));
+  ASSERT_THAT(stale_opath.get(), SyscallSucceeds());
+  const std::string reopen_path = "/proc/self/fd/" + std::to_string(stale_opath.get());
+  {
+    fbl::unique_fd live_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+    ASSERT_THAT(live_reopen.get(), SyscallSucceeds());
+  }
+
+  replica_fd.reset();
+  main_fd.reset();
+
+  fbl::unique_fd reused_main_fd;
+  int reused_pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &reused_main_fd, &reused_pty_id));
+  ASSERT_EQ(reused_pty_id, 0);
+
+  fbl::unique_fd stale_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+  EXPECT_THAT(stale_reopen.get(), SyscallFailsWithErrno(EIO));
+
+  fbl::unique_fd fresh_replica_fd(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+  EXPECT_THAT(fresh_replica_fd.get(), SyscallSucceeds());
+}
+
+// Verifies that non-canonical PTY replica names return ENOENT for stat/fstatat
+// and openat (both O_PATH and O_RDWR) while live and after close and reuse.
+TEST_F(DevPtsCredsTest, NonCanonicalReplicaAliasesReturnEnoent) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  auto expect_enoent = [&](const char* name) {
+    SCOPED_TRACE(name);
+    struct stat st = {};
+    EXPECT_THAT(fstatat(pts.fd(), name, &st, 0), SyscallFailsWithErrno(ENOENT));
+
+    std::string full_path = pts.path() + "/" + name;
+    EXPECT_THAT(stat(full_path.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd opath_fd(openat(pts.fd(), name, O_PATH | O_NOCTTY));
+    EXPECT_THAT(opath_fd.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd rdwr_fd(openat(pts.fd(), name, O_RDWR | O_NOCTTY));
+    EXPECT_THAT(rdwr_fd.get(), SyscallFailsWithErrno(ENOENT));
+  };
+
+  auto assert_aliases_enoent = [&] {
+    constexpr const char* kAliases[] = {"00", "000", "+0", "-0", " 0"};
+    for (const char* alias : kAliases) {
+      expect_enoent(alias);
+    }
+  };
+
+  auto assert_canonical_live = [&] {
+    struct stat st = {};
+    ASSERT_THAT(fstatat(pts.fd(), "0", &st, 0), SyscallSucceeds());
+    EXPECT_TRUE(S_ISCHR(st.st_mode));
+
+    std::string full_path = pts.path() + "/0";
+    ASSERT_THAT(stat(full_path.c_str(), &st), SyscallSucceeds());
+
+    fbl::unique_fd opath_fd(openat(pts.fd(), "0", O_PATH | O_NOCTTY));
+    ASSERT_THAT(opath_fd.get(), SyscallSucceeds());
+
+    fbl::unique_fd rdwr_fd(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    ASSERT_THAT(rdwr_fd.get(), SyscallSucceeds());
+  };
+
+  fbl::unique_fd main_fd;
+  int pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+  ASSERT_EQ(pty_id, 0);
+
+  ASSERT_NO_FATAL_FAILURE(assert_canonical_live());
+  assert_aliases_enoent();
+
+  main_fd.reset();
+
+  expect_enoent("0");
+  assert_aliases_enoent();
+
+  fbl::unique_fd reused_main_fd;
+  int reused_pty_id = -1;
+  ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &reused_main_fd, &reused_pty_id));
+  ASSERT_EQ(reused_pty_id, 0);
+
+  ASSERT_NO_FATAL_FAILURE(assert_canonical_live());
+  assert_aliases_enoent();
+}
+
+// Verifies that an unprivileged user cannot open a non-canonical O_PATH alias
+// or reuse an O_PATH handle to hijack another UID's reused 0600 PTY 0.
+TEST_F(DevPtsCredsTest, UnprivilegedCrossUidOPathHijackPrevented) {
+  constexpr uid_t kAttackerUid = 10001;
+  constexpr gid_t kAttackerGid = 10001;
+  constexpr uid_t kVictimUid = 10002;
+  constexpr gid_t kVictimGid = 10002;
+  constexpr auto kSyncTimeout = std::chrono::seconds(10);
+
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts, "newinstance,ptmxmode=0666,mode=0600"));
+
+  test_helper::ForkHelper helper;
+  test_helper::Rendezvous attacker_closed = test_helper::MakeRendezvous();
+  test_helper::Rendezvous victim_ready = test_helper::MakeRendezvous();
+  test_helper::Rendezvous attacker_done = test_helper::MakeRendezvous();
+
+  helper.RunInForkedProcess([&] {
+    attacker_closed.holder = {};
+    victim_ready.poker = {};
+    attacker_done.holder = {};
+
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kAttackerUid, kAttackerGid));
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1, 0, 0, 0), SyscallSucceeds());
+
+    fbl::unique_fd main_fd;
+    int pty_id = -1;
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+    ASSERT_EQ(pty_id, 0);
+
+    fbl::unique_fd alias_opath(openat(pts.fd(), "00", O_PATH | O_NOCTTY));
+    EXPECT_THAT(alias_opath.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd canonical_opath(openat(pts.fd(), "0", O_PATH | O_NOCTTY));
+    ASSERT_THAT(canonical_opath.get(), SyscallSucceeds());
+    const std::string reopen_path = "/proc/self/fd/" + std::to_string(canonical_opath.get());
+    {
+      fbl::unique_fd own_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+      ASSERT_THAT(own_reopen.get(), SyscallSucceeds());
+    }
+
+    main_fd.reset();
+    attacker_closed.poker.poke();
+
+    ASSERT_TRUE(victim_ready.holder.hold(kSyncTimeout));
+
+    fbl::unique_fd reused_alias_opath(openat(pts.fd(), "00", O_PATH | O_NOCTTY));
+    EXPECT_THAT(reused_alias_opath.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd reused_alias_rdwr(openat(pts.fd(), "00", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(reused_alias_rdwr.get(), SyscallFailsWithErrno(ENOENT));
+
+    fbl::unique_fd victim_canonical_rdwr(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(victim_canonical_rdwr.get(), SyscallFailsWithErrno(EACCES));
+
+    fbl::unique_fd hijack_reopen(open(reopen_path.c_str(), O_RDWR | O_NOCTTY));
+    EXPECT_THAT(hijack_reopen.get(), SyscallFailsWithErrno(EIO));
+
+    attacker_done.poker.poke();
+  });
+
+  attacker_closed.poker = {};
+  attacker_done.poker = {};
+
+  ASSERT_TRUE(attacker_closed.holder.hold(kSyncTimeout));
+
+  helper.RunInForkedProcess([&] {
+    victim_ready.holder = {};
+
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kVictimUid, kVictimGid));
+
+    fbl::unique_fd main_fd;
+    int pty_id = -1;
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+    ASSERT_EQ(pty_id, 0);
+
+    struct stat st = {};
+    ASSERT_THAT(fstatat(pts.fd(), "0", &st, 0), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, kVictimUid);
+    EXPECT_EQ(st.st_gid, kVictimGid);
+    EXPECT_EQ(st.st_mode & 07777u, 0600u);
+
+    victim_ready.poker.poke();
+    ASSERT_TRUE(attacker_done.holder.hold(kSyncTimeout));
+
+    fbl::unique_fd victim_replica(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(victim_replica.get(), SyscallSucceeds());
+  });
+
+  victim_ready.poker = {};
+  victim_ready.holder = {};
+  attacker_done.holder = {};
+
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that chmod(0000) on canonical "0" blocks canonical open with EACCES
+// and cannot be bypassed via non-canonical aliases such as "+0".
+TEST_F(DevPtsCredsTest, LiveChmodZeroNotBypassedByNonCanonicalAlias) {
+  constexpr uid_t kOwnerUid = 10001;
+  constexpr gid_t kOwnerGid = 10001;
+
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts, "newinstance,ptmxmode=0666,mode=0600"));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kOwnerUid, kOwnerGid));
+
+    fbl::unique_fd main_fd;
+    int pty_id = -1;
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndUnlock(pts.fd(), &main_fd, &pty_id));
+    ASSERT_EQ(pty_id, 0);
+
+    {
+      fbl::unique_fd initial_replica(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+      ASSERT_THAT(initial_replica.get(), SyscallSucceeds());
+    }
+
+    ASSERT_THAT(fchmodat(pts.fd(), "0", 0000, 0), SyscallSucceeds());
+    struct stat st = {};
+    ASSERT_THAT(fstatat(pts.fd(), "0", &st, 0), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & 07777u, 0000u);
+
+    fbl::unique_fd canonical_denied(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(canonical_denied.get(), SyscallFailsWithErrno(EACCES));
+
+    constexpr const char* kAliases[] = {"+0", "00", "000", "-0", " 0"};
+    for (const char* alias : kAliases) {
+      SCOPED_TRACE(alias);
+      fbl::unique_fd alias_open(openat(pts.fd(), alias, O_RDWR | O_NOCTTY));
+      EXPECT_THAT(alias_open.get(), SyscallFailsWithErrno(ENOENT));
+    }
+
+    ASSERT_THAT(fchmodat(pts.fd(), "0", 0600, 0), SyscallSucceeds());
+    fbl::unique_fd restored_replica(openat(pts.fd(), "0", O_RDWR | O_NOCTTY));
+    EXPECT_THAT(restored_replica.get(), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that after unlocking the PTY, calling TIOCSCTTY on the main fd, and
+// opening /dev/tty (which opens the replica side), modifying replica metadata
+// persists while the main fd is open, closing the main fd removes the replica
+// entry (ENOENT) and hangs up /dev/tty, and reusing the PTY index starts with
+// fresh default metadata.
+TEST_F(DevPtsCredsTest, ReplicaMetadataAndCleanupWithDevTtyOpen) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::HasCapabilities({CAP_CHOWN}));
+  if (!test_helper::IsStarnix() && access("/dev/tty", F_OK) == -1) {
+    GTEST_SKIP() << "/dev/tty not available, skipping...";
+  }
+
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setresgid(0, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(setresuid(0, 0, 0), SyscallSucceeds());
+    test_helper::ScopedSigAction ignore_sighup(SIGHUP, SIG_IGN);
+    ASSERT_THAT(setsid(), SyscallSucceeds());
+
+    fbl::unique_fd main_fd;
+    std::string replica_name;
+    struct stat initial_st = {};
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts.fd(), &main_fd, &replica_name, &initial_st));
+
+    int unlock = 0;
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+    ASSERT_THAT(ioctl(main_fd.get(), TIOCSCTTY, 0), SyscallSucceeds());
+    fbl::unique_fd tty_fd(open("/dev/tty", O_RDWR));
+    ASSERT_THAT(tty_fd.get(), SyscallSucceeds());
+    unsigned int ptn = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPTN, &ptn), SyscallFailsWithErrno(ENOTTY));
+
+    ASSERT_THAT(fchmodat(pts.fd(), replica_name.c_str(), 0640, 0), SyscallSucceeds());
+    ASSERT_THAT(fchownat(pts.fd(), replica_name.c_str(), 1000, 2001, 0), SyscallSucceeds());
+
+    struct stat updated_st = {};
+    ASSERT_THAT(fstatat(pts.fd(), replica_name.c_str(), &updated_st, 0), SyscallSucceeds());
+    EXPECT_EQ(updated_st.st_mode & 07777u, 0640u);
+    EXPECT_EQ(updated_st.st_uid, 1000u);
+    EXPECT_EQ(updated_st.st_gid, 2001u);
+
+    // Close the main fd while /dev/tty remains open. Because /dev/tty opens
+    // the replica side, closing the main fd removes the replica entry, hangs up
+    // /dev/tty, and disassociates the controlling terminal.
+    main_fd.reset();
+    struct stat after_main_close = {};
+    EXPECT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_main_close, 0),
+                SyscallFailsWithErrno(ENOENT));
+    struct pollfd pfd = {.fd = tty_fd.get(), .events = POLLIN | POLLOUT};
+    ASSERT_EQ(SAFE_SYSCALL(poll(&pfd, 1, 0)), 1);
+    EXPECT_NE(static_cast<unsigned int>(pfd.revents) & static_cast<unsigned int>(POLLHUP), 0u);
+    pid_t pgid = 0;
+    EXPECT_THAT(ioctl(tty_fd.get(), TIOCGPGRP, &pgid), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(open("/dev/tty", O_RDWR), SyscallFailsWithErrno(ENXIO));
+
+    // Close /dev/tty; replica entry remains absent.
+    tty_fd.reset();
+    struct stat after_tty_close = {};
+    EXPECT_THAT(fstatat(pts.fd(), replica_name.c_str(), &after_tty_close, 0),
+                SyscallFailsWithErrno(ENOENT));
+
+    // Reallocate on the same mount and confirm reused index gets fresh metadata.
+    struct stat reused_st = {};
+    std::string reused_name;
+    fbl::unique_fd reused_main_fd;
+    ASSERT_NO_FATAL_FAILURE(
+        OpenMainAndStatReplica(pts.fd(), &reused_main_fd, &reused_name, &reused_st));
+    EXPECT_EQ(reused_name, replica_name);
+    EXPECT_EQ(reused_st.st_mode & 07777u, 0600u);
+    EXPECT_EQ(reused_st.st_uid, 0u);
+    EXPECT_EQ(reused_st.st_gid, 0u);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+// Verifies that directory enumeration on a devpts mount lists ptmx immediately
+// after mount, includes new replicas while their main fd is open, and drops
+// closed replicas once the main fd closes.
+TEST_F(DevPtsCredsTest, ReaddirListsPtmxAndLiveReplicas) {
+  MountedDevPts pts;
+  ASSERT_NO_FATAL_FAILURE(MountDevPts(&pts));
+
+  auto list_entries = [&] {
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(pts.path().c_str()), &closedir);
+    EXPECT_NE(dir, nullptr);
+    std::set<std::string> entries;
+    if (!dir) {
+      return entries;
+    }
+    errno = 0;
+    while (struct dirent* entry = readdir(dir.get())) {
+      entries.emplace(entry->d_name);
+    }
+    EXPECT_EQ(errno, 0);
+    return entries;
+  };
+
+  EXPECT_EQ(list_entries(), (std::set<std::string>{".", "..", "ptmx"}));
+
+  {
+    fbl::unique_fd main_fd;
+    std::string replica_name;
+    struct stat st = {};
+    ASSERT_NO_FATAL_FAILURE(OpenMainAndStatReplica(pts.fd(), &main_fd, &replica_name, &st));
+    ASSERT_EQ(replica_name, "0");
+    EXPECT_EQ(list_entries(), (std::set<std::string>{".", "..", "ptmx", "0"}));
+  }
+
+  EXPECT_EQ(list_entries(), (std::set<std::string>{".", "..", "ptmx"}));
 }
 
 TEST_F(Pty, SessionLeaderExitSendsSighup) {
@@ -1383,6 +2173,184 @@ TEST(JobControl, OrphanedMultiProcessGroupSignalsBothStoppedAndRunning) {
 
     ASSERT_TRUE(helper.WaitForChildren());
   });
+}
+
+// Verifies that concurrently opening `/dev/pts` while opening and closing `/dev/ptmx` batches
+// across threads does not deadlock devpts terminal tracking.
+TEST_F(Pty, ConcurrentDevPtsOpenAndPtmxClose) {
+  test_helper::ForkHelper helper;
+
+  helper.RunInForkedProcess([] {
+    constexpr int kPtmxThreads = 2;
+    constexpr int kPtsThreads = 2;
+    constexpr int kTotalThreads = kPtmxThreads + kPtsThreads;
+    constexpr int kPtmxBatchSize = 8;
+    constexpr int kPtmxIterationsPerThread = 200;
+    constexpr auto kStallTimeout = std::chrono::seconds(5);
+    constexpr auto kPollInterval = std::chrono::milliseconds(10);
+    constexpr int kPtsOpenFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+
+    std::mutex start_mutex;
+    std::condition_variable start_cv;
+    int ready_threads = 0;
+    bool go = false;
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ptmx_finished{0};
+    std::atomic<int> pts_finished{0};
+    std::atomic<uint64_t> ptmx_progress{0};
+    std::atomic<uint64_t> pts_progress{0};
+    std::atomic<int> worker_error{0};
+
+    auto record_error = [&](int err) {
+      int expected = 0;
+      worker_error.compare_exchange_strong(expected, err, std::memory_order_acq_rel);
+      stop.store(true, std::memory_order_release);
+    };
+
+    auto wait_for_start = [&] {
+      std::unique_lock<std::mutex> lock(start_mutex);
+      ++ready_threads;
+      if (ready_threads == kTotalThreads) {
+        start_cv.notify_all();
+      }
+      start_cv.wait(lock, [&] { return go; });
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kTotalThreads);
+
+    for (int i = 0; i < kPtmxThreads; ++i) {
+      threads.emplace_back([&] {
+        wait_for_start();
+        for (int iter = 0; iter < kPtmxIterationsPerThread && !stop.load(std::memory_order_acquire);
+             ++iter) {
+          std::array<fbl::unique_fd, kPtmxBatchSize> fds;
+          for (fbl::unique_fd& fd : fds) {
+            fd.reset(open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC));
+            if (!fd.is_valid()) {
+              record_error(errno);
+              break;
+            }
+          }
+          for (fbl::unique_fd& fd : fds) {
+            fd.reset();
+          }
+          ptmx_progress.fetch_add(1, std::memory_order_release);
+        }
+        ptmx_finished.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    for (int i = 0; i < kPtsThreads; ++i) {
+      threads.emplace_back([&] {
+        wait_for_start();
+        do {
+          fbl::unique_fd pts_fd(open("/dev/pts", kPtsOpenFlags));
+          if (!pts_fd.is_valid()) {
+            record_error(errno);
+            break;
+          }
+          pts_progress.fetch_add(1, std::memory_order_release);
+        } while (!stop.load(std::memory_order_acquire));
+        pts_finished.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    {
+      std::unique_lock<std::mutex> lock(start_mutex);
+      start_cv.wait(lock, [&] { return ready_threads == kTotalThreads; });
+      go = true;
+      start_cv.notify_all();
+    }
+
+    bool stalled = false;
+    uint64_t last_ptmx = ptmx_progress.load(std::memory_order_acquire);
+    uint64_t last_pts = pts_progress.load(std::memory_order_acquire);
+    auto last_ptmx_time = std::chrono::steady_clock::now();
+    auto last_pts_time = last_ptmx_time;
+
+    while (ptmx_finished.load(std::memory_order_acquire) < kPtmxThreads) {
+      std::this_thread::sleep_for(kPollInterval);
+      const auto now = std::chrono::steady_clock::now();
+      const uint64_t cur_ptmx = ptmx_progress.load(std::memory_order_acquire);
+      const uint64_t cur_pts = pts_progress.load(std::memory_order_acquire);
+
+      if (cur_ptmx != last_ptmx) {
+        last_ptmx = cur_ptmx;
+        last_ptmx_time = now;
+      }
+      if (cur_pts != last_pts) {
+        last_pts = cur_pts;
+        last_pts_time = now;
+      }
+      if (now - last_ptmx_time > kStallTimeout || now - last_pts_time > kStallTimeout) {
+        stop.store(true, std::memory_order_release);
+        stalled = true;
+        break;
+      }
+    }
+
+    stop.store(true, std::memory_order_release);
+    if (!stalled) {
+      const auto drain_deadline = std::chrono::steady_clock::now() + kStallTimeout;
+      while (pts_finished.load(std::memory_order_acquire) < kPtsThreads &&
+             std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::sleep_for(kPollInterval);
+      }
+      if (pts_finished.load(std::memory_order_acquire) < kPtsThreads) {
+        stalled = true;
+      }
+    }
+
+    if (stalled) {
+      ADD_FAILURE() << "Concurrent /dev/pts open and /dev/ptmx close stalled (ptmx_progress="
+                    << ptmx_progress.load(std::memory_order_acquire)
+                    << ", pts_progress=" << pts_progress.load(std::memory_order_acquire)
+                    << ", ptmx_finished=" << ptmx_finished.load(std::memory_order_acquire)
+                    << ", pts_finished=" << pts_finished.load(std::memory_order_acquire) << ")";
+      fflush(nullptr);
+      _exit(1);
+    }
+
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+
+    const int err = worker_error.load(std::memory_order_acquire);
+    ASSERT_EQ(err, 0) << "Worker syscall failed: " << strerror(err) << " (" << err << ")";
+    EXPECT_GT(pts_progress.load(std::memory_order_acquire), 0u);
+
+    // Probe `/dev/ptmx` open responsiveness afterward with a bounded timeout so a post-race
+    // deadlock fails cleanly instead of hanging indefinitely.
+    std::atomic<bool> probe_done{false};
+    std::atomic<int> probe_err{0};
+    std::thread probe_thread([&] {
+      fbl::unique_fd ptmx_fd(open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC));
+      if (!ptmx_fd.is_valid()) {
+        probe_err.store(errno, std::memory_order_release);
+      }
+      probe_done.store(true, std::memory_order_release);
+    });
+
+    const auto probe_deadline = std::chrono::steady_clock::now() + kStallTimeout;
+    while (!probe_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < probe_deadline) {
+      std::this_thread::sleep_for(kPollInterval);
+    }
+    if (!probe_done.load(std::memory_order_acquire)) {
+      ADD_FAILURE() << "Post-race open(/dev/ptmx) probe timed out";
+      fflush(nullptr);
+      _exit(1);
+    }
+    probe_thread.join();
+
+    const int post_err = probe_err.load(std::memory_order_acquire);
+    ASSERT_EQ(post_err, 0) << "Post-race open(/dev/ptmx) failed: " << strerror(post_err) << " ("
+                           << post_err << ")";
+  });
+
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

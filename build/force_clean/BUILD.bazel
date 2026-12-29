@@ -11,5 +11,8 @@ py_library(
     name = "force_clean_if_needed",
     srcs = ["force_clean_if_needed.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools/devshell:__pkg__"],
+    visibility = [
+        "//tools/devshell:__pkg__",
+        "//tools/integration/fint:__pkg__",
+    ],
 )

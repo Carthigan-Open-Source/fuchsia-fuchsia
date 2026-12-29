@@ -30,9 +30,6 @@ properties into Fuchsia driver metadata and bind rules. Once the walk is
 completed, the board driver invokes the `PublishDevices` method to publish all
 the device nodes to the driver framework.
 
-For reference implementation, see the [`examples`][devicetree-examples]
-directory.
-
 ## Devicetree bindings and visitors {:#devicetree-bindings-and-visitors}
 
 Devicetree bindings describes the requirements on the content of a devicetree
@@ -83,7 +80,6 @@ A typical test would be to enumerate the nodes created.
 
 [devicetree-spec]: https://devicetree-specification.readthedocs.io/en/v0.3/index.html
 [nodes]: /docs/concepts/drivers/drivers_and_nodes.md
-[devicetree-examples]: /sdk/lib/driver/devicetree/examples/
 [smc-yaml]: /sdk/lib/driver/devicetree/visitors/default/smc/smc.yaml
 [dt-schema]: https://github.com/devicetree-org/dt-schema
 [standard-properties]: https://devicetree-specification.readthedocs.io/en/v0.3/devicetree-basics.html#standard-properties

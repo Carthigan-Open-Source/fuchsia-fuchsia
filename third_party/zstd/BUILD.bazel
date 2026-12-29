@@ -6,7 +6,6 @@
 # configs, standalone kernel decompressor, and multiple targets).
 # Keep these files manually synchronized.
 
-load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -92,7 +91,7 @@ ZSTD_DECOMPRESS_SOURCES = [
     "src/lib/decompress/zstd_decompress_internal.h",
 ]
 
-cc_library(
+fx_cc_library(
     name = "zstd",
     srcs = ZSTD_COMMON_SOURCES + ZSTD_COMPRESS_SOURCES + ZSTD_DECOMPRESS_SOURCES,
     hdrs = [
@@ -102,32 +101,59 @@ cc_library(
         "src/lib/zstd.h",
         "src/lib/zstd_errors.h",
     ],
+    build_flags = [
+        "//build/config:Wno-unused-but-set-variable",
+        "//build/config:optimize_speed",
+        "//build/config/profile:no-coverage",
+    ],
     copts = [
-        "-O3",
-        "-fno-profile-instr-generate",
-        "-fno-coverage-mapping",
+        # These warning suppressions have no Bazel build_flags targets yet.
         "-Wno-conversion",
-        "-Wno-unused-but-set-variable",
         "-Wno-bitwise-instead-of-logical",
         "-Wno-implicit-fallthrough",
-        "-Isrc/lib",
-        "-Isrc/lib/common",
-        "-Isrc/lib/compress",
-        "-Isrc/lib/dictBuilder",
     ],
-    defines = [
+    disable_build_flags = ["//build/config:default_optimize"],
+    # Optimize :zstd for speed rather than size on compression/decompression
+    # hot paths. In Bazel, `-mllvm -enable-ml-inliner=release` is injected by
+    # the C++ toolchain `ml_inliner` feature rather than
+    # //build/config:optimize_size (see //build/config/BUILD.bazel), and
+    # build_flags() targets cannot disable toolchain features, so
+    # disable_build_flags and optimize_speed alone do not drop it.
+    # :zstd-decompress-standalone omits this because it intentionally keeps
+    # default_optimize for size (matching BUILD.gn).
+    features = ["-ml_inliner"],
+    includes = [
+        "include",
+    ],
+    # Match BUILD.gn: non-Fuchsia hosts enable ZSTD_MULTITHREAD and need
+    # -lpthread; Fuchsia builds single-threaded (and provides pthreads in libc).
+    linkopts = select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["-lpthread"],
+    }),
+    local_defines = [
+        # Namespace bundled xxHash symbols to avoid collisions.
         "XXH_NAMESPACE=ZSTD_",
+        # Clear upstream visibility attributes so -fvisibility=hidden applies.
         "ZDICTLIB_VISIBILITY=",
         "ZSTDERRORLIB_VISIBILITY=",
         "ZSTDLIB_HIDDEN=",
         "ZSTDLIB_VISIBILITY=",
         "ZSTDLIB_VISIBLE=",
-        "ZSTD_MULTITHREAD",
-    ],
-    includes = [
-        "include",
-    ],
-    linkopts = ["-lpthread"],
+    ] + select({
+        # Match internal.config in BUILD.gn (used by upstream POSIX feature
+        # detection and to disable setpriority() in src/programs/ and
+        # src/contrib/seekable_format/; unused by src/lib/ itself).
+        "@platforms//os:fuchsia": [
+            "PLATFORM_POSIX_VERSION=200112L",
+            "ZSTD_SETPRIORITY_SUPPORT=0",
+        ],
+        # Match internal.config in BUILD.gn: enable POSIX-threads
+        # multi-threaded compression on non-Fuchsia host builds only.
+        "//conditions:default": [
+            "ZSTD_MULTITHREAD",
+        ],
+    }),
     visibility = ["//visibility:public"],
 )
 
@@ -150,15 +176,14 @@ fx_cc_library(
         "-Wno-unused-but-set-variable",
         "-Wno-bitwise-instead-of-logical",
         "-Wno-implicit-fallthrough",
-        "-Isrc/lib",
-        "-Isrc/lib/common",
-        "-Isrc/lib/compress",
-        "-Isrc/lib/dictBuilder",
     ],
     includes = [
         "include",
     ],
     local_defines = [
+        # Namespace bundled xxHash symbols and clear upstream visibility
+        # attributes so -fvisibility=hidden applies (matching internal.config
+        # in BUILD.gn).
         "XXH_NAMESPACE=ZSTD_",
         "ZDICTLIB_VISIBILITY=",
         "ZSTDERRORLIB_VISIBILITY=",
@@ -172,10 +197,15 @@ fx_cc_library(
         "ZSTD_free(p)=(void)(p)",
         "ZSTD_NO_TRACE",
     ] + select({
+        # Match internal.config in BUILD.gn (used by upstream POSIX feature
+        # detection and to disable setpriority() in src/programs/ and
+        # src/contrib/seekable_format/; unused by src/lib/ itself).
         "@platforms//os:fuchsia": [
             "PLATFORM_POSIX_VERSION=200112L",
             "ZSTD_SETPRIORITY_SUPPORT=0",
         ],
+        # Match internal.config in BUILD.gn: enable POSIX-threads
+        # multi-threaded support on non-Fuchsia host builds only.
         "//conditions:default": [
             "ZSTD_MULTITHREAD",
         ],

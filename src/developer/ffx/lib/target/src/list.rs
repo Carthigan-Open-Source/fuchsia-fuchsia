@@ -1,7 +1,7 @@
 // Copyright 2025 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-pub use crate::fidl_pipe::{FidlPipe, create_overnet_socket};
+pub use crate::fidl_pipe::FidlPipe;
 use crate::info::{self, TargetInfo};
 pub use crate::resolve::{
     DefaultTargetResolver, Resolution, TargetResolver, get_discovery_stream, resolve_target_address,

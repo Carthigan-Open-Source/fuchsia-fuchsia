@@ -100,6 +100,7 @@ def _devicetree_impl(ctx):
         ),
     ]
 
+# LINT.IfChange(devicetree_rule)
 devicetree = rule(
     doc = """Compiles a devicetree source into `<name>.dtb` and verifies its decompiled `.dts` against a golden.
 
@@ -115,6 +116,7 @@ devicetree = rule(
             allow_single_file = True,
             mandatory = True,
         ),
+        # LINT.ThenChange(//tools/devshell/contrib/check-goldens.py:bazel_golden_rules)
         "gn_release_output": attr.bool(
             doc = "Unused in Bazel. `bazel2gn` converts it to GN `release_output` (`exported_files` build API).",
             default = False,

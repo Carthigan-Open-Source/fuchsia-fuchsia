@@ -858,17 +858,6 @@ def _generate_component_manifest_rules(
                 )
                 process_context.files_to_copy[meta["_meta_sdk_root"]].append(f)
 
-# A list of copt overrides to provide to an individual library. Care should be used
-# when adding anythying to this list as it adds copts for a library in a way that is
-# hard to find for users.
-_CC_LIBRARY_COPTS_OVERRIDES = {
-    "zxtest": [
-        # TODO(https://fxbug.dev/42085293): zxtest headers use VLA, rather than suppressing
-        # every use of zxtest headers of which there are many, we suppress it here.
-        "-Wno-vla-cxx-extension",
-    ],
-}
-
 # alwayslink attr provide to an individual library. This should mostly be
 # used in tests when we don't care about unused symbol getting linked.
 # This is a workaround for driver testing before Bazel 7 is used in-tree.
@@ -918,7 +907,6 @@ def _generate_cc_source_library_build_rules(
         parent_sdk_contents,
     )
     target_name = _get_target_name(meta["name"])
-    copts = _CC_LIBRARY_COPTS_OVERRIDES.get(target_name, [])
     alwayslink = target_name in _ALWAYSLINK_LIBS
 
     # Note: srcs = meta["sources"] does not copy the contents so we need to make
@@ -949,7 +937,6 @@ def _generate_cc_source_library_build_rules(
                 remove_prefix = lib_base_path,
             ),
             "{{relative_include_dir}}": meta["include_dir"][len(lib_base_path):],
-            "{{copts}}": _get_starlark_list(runtime, copts),
             "{{alwayslink}}": str(alwayslink),
             "{{verify_cc_head_api_level_name}}": verify_cc_head_api_level_name,
         },

@@ -34,7 +34,7 @@ def main(args):
         if relpath.endswith("goodformat.test.fidl"):
             continue
 
-        with open(path, "r") as f:
+        with open(path) as f:
             lines = f.readlines()
             # already converted from a previous run; skip
             if any(line.startswith("deprecated_syntax;") for line in lines):

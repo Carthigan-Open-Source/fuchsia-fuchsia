@@ -353,7 +353,7 @@ template("bazel_input_directory") {
   }
   assert(defined(invoker.output_directory),
          "Missing output_directory argument.")
-  assert("${invoker.output_directory}" == invoker.output_directory,
+  assert(type(invoker.output_directory) == "string",
          "output_directory argument must be a path string.")
 
   _bazel_input_entry(target_name) {

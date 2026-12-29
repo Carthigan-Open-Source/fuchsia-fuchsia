@@ -42,7 +42,7 @@ rustc_library(
         "//src/graphics:__subpackages__",
         "//src/ui:__subpackages__",
         "//tools/create/goldens/my-driver-rust:__pkg__",
-        "//vendor/google:__subpackages__",
+        "//vendor:__subpackages__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust_next",

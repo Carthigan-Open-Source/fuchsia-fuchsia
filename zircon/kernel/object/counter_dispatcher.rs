@@ -11,29 +11,17 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_COUNTER_NON_POSITIVE, ZX_COUNTER_POSITIVE, ZX_DEFAULT_COUNTER_RIGHTS, ZX_OBJ_TYPE_COUNTER,
-    zx_rights_t,
+    ZX_COUNTER_NON_POSITIVE, ZX_COUNTER_POSITIVE, ZX_DEFAULT_COUNTER_RIGHTS, zx_rights_t,
 };
 
-use super::counter_dispatcher_ffi::cpp_counter_dispatcher_create;
-
-use super::{DispatcherOps, KernelHandle};
-
-use object_constants_rs as object_constants;
-
-// Ensure size and alignment match the constants in object-constants.
-zr::static_assert_size_and_align!(
-    CounterDispatcherState,
-    object_constants::kCounterDispatcherStateSize,
-    object_constants::kCounterDispatcherStateAlign,
-);
+use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 
 define_kcounter!(DISPATCHER_COUNTER_CREATE_COUNT, "dispatcher.counter.create", Sum);
 define_kcounter!(DISPATCHER_COUNTER_DESTROY_COUNT, "dispatcher.counter.destroy", Sum);
 
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct CounterDispatcherState {
     canary: Canary<{ fbl::magic(b"CNTR") }>,
 
@@ -45,9 +33,8 @@ pub struct CounterDispatcherState {
 }
 
 impl CounterDispatcherState {
-    pub fn init(
-        _dispatcher: *const CounterDispatcher,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    #[inline]
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_COUNTER_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -64,36 +51,25 @@ impl PinnedDrop for CounterDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-    pub struct CounterDispatcher,
-    CounterDispatcherState,
-    ZX_OBJ_TYPE_COUNTER,
-    object_constants::kCounterDispatcherStateOffset
-);
+pub type CounterDispatcher = TypedDispatcher<CounterDispatcherState>;
 
-impl CounterDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_COUNTER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `CounterDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_COUNTER` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for CounterDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Counter;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_COUNTER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = CounterDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for CounterDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), zx_status::Status> {
-        crate::object::dispatcher::user_signal_self_solo(
-            self,
-            clear_mask,
-            set_mask,
-            zx_types::ZX_COUNTER_SIGNALED,
-        )
+    fn extra_user_signals(&self) -> zx_types::zx_signals_t {
+        zx_types::ZX_COUNTER_SIGNALED
     }
 }
 
@@ -147,10 +123,10 @@ impl CounterDispatcher {
         }
     }
 
-    /// Creates a new CounterDispatcher via C++ and returns its kernel handle and rights.
+    /// Creates a new `CounterDispatcher` and returns its kernel handle and rights.
     pub fn create() -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
-        // SAFETY: `cpp_counter_dispatcher_create` initializes the handle on success.
-        let handle = unsafe { KernelHandle::create(|out| cpp_counter_dispatcher_create(out)) }?;
-        Ok((handle, ZX_DEFAULT_COUNTER_RIGHTS))
+        let disp =
+            Self::alloc_with_state(ZX_COUNTER_NON_POSITIVE, |_, _| CounterDispatcherState::init())?;
+        Ok((KernelHandle::new(disp), ZX_DEFAULT_COUNTER_RIGHTS))
     }
 }

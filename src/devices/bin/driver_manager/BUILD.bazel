@@ -145,6 +145,7 @@ fx_cc_library(
         "shutdown/node_remover.h",
         "shutdown/node_shutdown_coordinator.h",
         "shutdown/shutdown_manager.h",
+        "testing/fake_driver_index.h",
     ],
     implementation_deps = [
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",

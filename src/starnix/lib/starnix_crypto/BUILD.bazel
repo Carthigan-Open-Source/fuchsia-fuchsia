@@ -14,13 +14,7 @@ rustc_library(
     crate_name = "starnix_crypto",
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
-    visibility = [
-        "//src/starnix/kernel/core:__pkg__",
-        "//src/starnix/lib:__pkg__",
-        "//src/starnix/modules/magma:__pkg__",
-        "//src/starnix/modules/syscalls:__pkg__",
-        "//src/starnix/modules/tun:__pkg__",
-    ],
+    visibility = ["//src/starnix:__subpackages__"],
     deps = [
         "//third_party/rust_crates/vendor:rand",
     ],

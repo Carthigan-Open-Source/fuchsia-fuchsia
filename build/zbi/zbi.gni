@@ -158,12 +158,18 @@ template("zbi") {
     # This comes last to affect the output despite any earlier
     # "-c" or "-u" from metadata.zbi_input_args meant to affect
     # a particular input (e.g. for "--type=ramdisk").
-    if (!defined(compress) || compress == true) {
-      compress = "zstd"
+    if (!defined(compress)) {
+      compress = true
     }
-    if (compress == false) {
-      args += [ "--uncompressed" ]
+    if (type(compress) == "boolean") {
+      if (compress) {
+        args += [ "--compressed=zstd" ]
+      } else {
+        args += [ "--uncompressed" ]
+      }
     } else {
+      assert(type(compress) == "string",
+             "zbi() `compress` must be a boolean or string: $compress")
       args += [ "--compressed=$compress" ]
     }
 

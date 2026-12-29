@@ -31,8 +31,6 @@ from typing import Any, TypeVar
 
 import fuchsia_base_test
 from honeydew import errors
-from honeydew.auxiliary_devices.power_switch import power_switch
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from honeydew.utils import common, control_flows
 from mobly import signals
 
@@ -65,8 +63,6 @@ _MAX_RETRY_DELAY_SECS = 16.0
 _RETRIABLE_ERRORS: tuple[type[Exception], ...] = errors.FIDL_ERRORS + (
     errors.HoneydewError,
     control_flows.RetriableError,
-    power_switch.PowerSwitchError,
-    usb_power_hub.UsbPowerHubError,
     OSError,
     RuntimeError,
 )

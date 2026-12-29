@@ -179,12 +179,8 @@ const std::unordered_set<std::string> kClassesThatAllowTopologicalPath({
 // LINT.IfChange(devfs_transition_allowlist)
 const std::unordered_set<std::string_view> kTransitionAllowlist = {
     "acpi",
-    "audio-input",
-    "audio-output",
-    "codec",
     "cpu-ctrl",
     "ctap",
-    "dai",
     "driver_runner_test",
     "ethernet-impl",
     "goldfish-address-space",

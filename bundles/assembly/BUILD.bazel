@@ -12,6 +12,7 @@ load("//build/bazel/rules/assembly:platform_artifacts.bzl", "platform_artifacts"
 load("//build/bazel/rules/icu:icu_assembly_input_bundle.bzl", "icu_assembly_input_bundle")
 load("//build/bazel/rules/icu:icu_names.bzl", "icu_flavored_name")
 load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//third_party/sbase:binaries.bzl", "sbase_binaries")
 load(
     ":platform_aibs.bzl",
@@ -111,13 +112,27 @@ assembly_input_bundle(
 # WARNING:  The only way to remove items from this AIB for a given product is to
 # move them to other AIBs that are included by all other products.
 #
+resource(
+    name = "minimum_utc_stamp",
+    src = "//build/info:minimum_utc_stamp",
+    dest = "config/build_info/minimum_utc_stamp",
+)
+
+fx_bootfs_files_package(
+    name = "embeddable.bootfs_files_package",
+    resources = [
+        ":minimum_utc_stamp",
+        "//src/bringup:bringup-config",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "embeddable",
     auto_include_in = [
         "everything",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:embeddable.bootfs_files_package",
+    bootfs_files_package = ":embeddable.bootfs_files_package",
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/bringup/bin/critical-services:package",
         "//src/diagnostics/archivist:package",
@@ -203,8 +218,8 @@ assembly_input_bundle(
 _BOOTSTRAP_AIB_BOOTSTRAP_PKGS = [
     "//src/bringup/bin/device-name-provider:package",
     "//bundles/assembly/bazel_inputs/src/bringup/bin/sysinfo:package",
-    "//bundles/assembly/bazel_inputs/src/sysmem/server:pkg",
     "//bundles/assembly/bazel_inputs/src/zircon/bin/role_manager:package",
+    "//src/sysmem/server:pkg",
 ]
 
 _BOOTSTRAP_AIB_BOOTSTRAP_SHARDS = [
@@ -343,7 +358,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/registers/drivers/registers:package",
+            "package_target": "//src/devices/registers/drivers/registers:package",
             "driver_components": ["meta/registers.cm"],
         },
     ],
@@ -387,7 +402,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/usb-zero-function:package",
+            "package_target": "//src/devices/usb/drivers/usb-zero-function:package",
             "driver_components": ["meta/usb-zero-function.cm"],
         },
     ],
@@ -673,7 +688,20 @@ assembly_input_bundle(
         "userdebug",
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
+    bootfs_files_package = "//src/sys/bin/psutils:bootfs",
+)
+
+fx_bootfs_files_package(
+    name = "bootstrap_userdebug.bootfs_files_package",
+    resources = [
+        "//src/connectivity/network/bin/ping:ping_packaged",
+        "//src/devices/block/bin/fvm-check:fvm-check_packaged",
+        "//src/storage/bin/dd:dd_packaged",
+        "//src/storage/bin/df:df_packaged",
+        "//src/zircon/bin/kstress:kstress_packaged",
+        "//src/zircon/bin/ktrace:ktrace_packaged",
+        "//src/zircon/bin/loadgen:loadgen_packaged",
+    ],
 )
 
 # The most minimal AIB that is included in userdebug and eng assembled systems
@@ -690,7 +718,7 @@ assembly_input_bundle(
         "utility::userdebug",
         "utility::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_userdebug.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_userdebug.bootfs_files_package",
 )
 
 # The most-common, most-basic, AIB that is included in all eng systems.
@@ -741,7 +769,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/hci/transport/uart/cpp:uart",
+            "package_target": "//src/connectivity/bluetooth/hci/transport/uart/cpp:package",
             "driver_components": ["meta/bt-transport-uart.cm"],
         },
     ],
@@ -754,7 +782,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/pci/drivers/pci:bus-pci-package",
+            "package_target": "//src/devices/pci/drivers/pci:bus-pci-package",
             "driver_components": [
                 "meta/bus-pci.cm",
                 "meta/pciroot-banjo-adapter.cm",
@@ -830,7 +858,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/testing/fake-powersensor:fake_power_sensor_package",
+        "//src/power/testing/fake-powersensor:fake_power_sensor_package",
     ],
     core_shards = [
         "//src/power/testing/fake-powersensor:meta/fake-power-sensor.core_shard.cml",
@@ -907,7 +935,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pci-package",
+            "package_target": "//src/devices/block/drivers/ufs:ufs-pci-package",
             "driver_components": ["meta/ufs-pci.cm"],
         },
     ],
@@ -922,7 +950,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/block/drivers/ufs:ufs-pdev-package",
+            "package_target": "//src/devices/block/drivers/ufs:ufs-pdev-package",
             "driver_components": ["meta/ufs-pdev.cm"],
         },
     ],
@@ -940,7 +968,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/interconnect/drivers/interconnect:package",
+            "package_target": "//src/devices/interconnect/drivers/interconnect:package",
             "driver_components": ["meta/interconnect.cm"],
         },
     ],
@@ -991,6 +1019,34 @@ assembly_input_bundle(
     ],
 )
 
+fx_bootfs_files_package(
+    name = "bootstrap_eng.bootfs_files_package",
+    resources = [
+        "//src/devices/acpi/bin/acpidump:acpidump_packaged",
+        "//src/devices/block/bin/sdio:sdio_packaged",
+        "//src/devices/cpu/bin/cpuctl:cpuctl_packaged",
+        "//src/devices/gpio/bin/gpioutil:gpioutil_packaged",
+        "//src/devices/i2c/bin:i2cutil2_packaged",
+        "//src/devices/i2c/bin:i2cutil_packaged",
+        "//src/devices/power/bin/lspwr:lspwr_packaged",
+        "//src/devices/ram/bin/ram-info:ram-info_packaged",
+        "//src/devices/registers/bin/register-util:register-util_packaged",
+        "//src/devices/serial/bin/serialutil:serialutil_packaged",
+        "//src/devices/spi/bin/spiutil:spiutil_packaged",
+        "//src/devices/suspend/bin/suspendctl:suspendctl_packaged",
+        "//src/devices/tee/bin:tee-test_packaged",
+        "//src/devices/thermal/bin/temperature-cli:temperature-cli_packaged",
+        "//src/devices/thermal/bin/thermal-cli:thermal-cli_packaged",
+        "//src/devices/usb/bin/lsusb:lsusb_packaged",
+        "//src/devices/usb/bin/usb-cli:wrapper_script",
+        "//src/security/bin/syscall-check:syscall-check_packaged",
+        "//src/ui/backlight/bin/backlight:backlight_packaged",
+        "//src/ui/input/bin/hid:hid_packaged",
+        "//src/ui/tools/print-input-report:print-input-report_packaged",
+        "//src/zircon/tests/evil:evil-tests_packaged",
+    ],
+)
+
 # The most minimal AIB that is included in eng assembled systems that are meant
 # to be standalone.
 #
@@ -1002,7 +1058,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_eng.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_eng.bootfs_files_package",
     bootfs_packages = [
         "//src/devices/power/bin/vreg-ctl:vreg_ctl_pkg",
         "//src/power/thermal-sensor-manager-cli:thermal-sensor-manager-cli",
@@ -1044,7 +1100,7 @@ assembly_input_bundle(
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:lspci.bootfs_files_package",
+    bootfs_files_package = "//src/devices/pci/bin/lspci:bootfs",
 )
 
 # spmi-ctl shell utility. Used in products that use SPMI and have shell commands enabled.
@@ -1057,7 +1113,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:spmi-ctl.bootfs_files_package",
+    bootfs_files_package = "//src/devices/spmi/bin/spmi-ctl:bootfs",
 )
 
 # batteryutil shell utility. Used in products with battery support on eng builds.
@@ -1070,7 +1126,7 @@ assembly_input_bundle(
         "utility::eng",
         "standard::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:batteryutil.bootfs_files_package",
+    bootfs_files_package = "//src/devices/power/bin/batteryutil:bootfs",
 )
 
 # The kernel_debug_broker AIB is included by all eng and userdebug products.
@@ -1207,7 +1263,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "virtcon",
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/virtcon:package",
+        "//src/bringup/bin/virtcon:package",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/virtcon:meta/virtual-console.shard.cml",
@@ -1260,7 +1316,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/netsvc:package",
+        "//src/bringup/bin/netsvc:package",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/netsvc:meta/netsvc.shard.cml",
@@ -1402,13 +1458,23 @@ assembly_input_bundle(
 )
 
 # Includes the CLIs necessary for the Fuchsia installer.
+fx_bootfs_files_package(
+    name = "partitioning_tools.bootfs_files_package",
+    resources = [
+        "//src/storage/bin:mount",
+        "//src/storage/bin:umount",
+        "//src/storage/bin/disk-pave:install-disk-image_packaged",
+        "//src/storage/tools/logs/run-with-logs:run-with-logs_packaged",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "partitioning_tools",
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:partitioning_tools.bootfs_files_package",
+    bootfs_files_package = ":partitioning_tools.bootfs_files_package",
 )
 
 ########
@@ -1441,8 +1507,6 @@ assembly_input_bundle(
     base_packages = [
         # Software Delivery.
         "//src/sys/pkg/bin/pkg-resolver",
-        # Build-Information
-        "//src/developer/build_info:build-info-service",
         # Developer.
         "//bundles/assembly/bazel_inputs/src/developer/forensics:pkg",
     ],
@@ -1552,6 +1616,46 @@ assembly_input_bundle(
     core_shards = [
         "//src/sys/core:meta/heapdump.core_shard.cml",
     ],
+)
+
+# Default C++ build-info service providing `fuchsia.buildinfo.Provider`.
+# Mutually exclusive with `build_info_vx`; selected by `BuildInfoSubsystem`
+# for all `standard` and `utility` assemblies (matching `core_realm`).
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "build_info",
+    allowed_in = [
+        "standard",
+        "utility",
+    ],
+    scrutiny_required = [
+        "standard::user",
+        "standard::userdebug",
+        "utility::user",
+        "utility::userdebug",
+    ],
+    base_packages = [
+        "//src/developer/build_info:build-info-service",
+    ],
+)
+
+# Experimental VX `#![no_std]` static-PIE build-info service (arm64-only).
+# Mutually exclusive with `build_info`; selected by `BuildInfoSubsystem` when
+# `USE_VX` is enabled in
+# `//src/lib/assembly/platform_configuration/src/subsystems/build_info.rs`.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "build_info_vx",
+    allowed_in = [
+        "standard::eng",
+        "utility::eng",
+    ],
+    base_packages = select({
+        "//build/bazel/platforms:is_fuchsia_arm64": [
+            "//src/developer/build_info/vx:build-info-service",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # core_realm_networking
@@ -2113,6 +2217,20 @@ assembly_input_bundle(
     ],
 )
 
+resource(
+    name = "vsock_sshd_config",
+    src = "//third_party/openssh-portable:sshd_config",
+    dest = "config/sshd_config",
+)
+
+fx_bootfs_files_package(
+    name = "bootstrap_realm_vsock_development_access.bootfs_files_package",
+    resources = [
+        ":vsock_sshd_config",
+        "//src/developer/remote-control/runner:remote_control_runner_packaged",
+    ],
+)
+
 # buildifier: leave-alone
 assembly_input_bundle(
     name = "bootstrap_realm_vsock_development_access",
@@ -2121,7 +2239,7 @@ assembly_input_bundle(
         "embeddable::userdebug",
         "embeddable::eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:bootstrap_realm_vsock_development_access.bootfs_files_package",
+    bootfs_files_package = ":bootstrap_realm_vsock_development_access.bootfs_files_package",
     bootfs_packages = [
         # SSH is necessary for remote access for development
         "//bundles/assembly/bazel_inputs/src/developer/vsock-sshd-host",
@@ -2375,14 +2493,14 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/system-metrics:cobalt_system_metrics",
         # Diagnostics
-        "//bundles/assembly/bazel_inputs/src/diagnostics/persistence:diagnostics-persistence",
-        "//bundles/assembly/bazel_inputs/src/diagnostics/sampler",
+        "//src/diagnostics/persistence:diagnostics-persistence",
+        "//src/diagnostics/sampler:sampler",
         # Internationalization
         "//bundles/assembly/bazel_inputs/src/intl/tzdata_provider:tzdata_provider_pkg",
         # Activity
         "//src/sys/activity:activity",
         # Memory pressure monitoring
-        "//bundles/assembly/bazel_inputs/src/memory/pressure_signaler",
+        "//src/memory/pressure_signaler:pressure_signaler",
         # Security
         "//src/security/bin/root_ssl_certificates",
         "//src/security/bin/google_root_ssl_certificates",
@@ -2517,7 +2635,7 @@ assembly_input_bundle(
         "standard::eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/diagnostics/detect:triage-detect",
+        "//src/diagnostics/detect:triage-detect",
         "//src/sys/pkg/bin/pkgctl",
         "//src/sys/pkg/bin/update",
     ],
@@ -2638,6 +2756,31 @@ assembly_input_bundle(
     name = "detect_user",
     root_shards = [
         "//src/diagnostics/detect:meta/detect_user.root_shard.cml",
+    ],
+)
+
+# Dedicated cache-backed directory capability for Archivist persistent logs.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "archivist_log_storage",
+    allowed_in = [
+        "standard",
+    ],
+    base_packages = [
+        "//src/diagnostics/log_storage:log-storage",
+    ],
+    compiled_packages = [
+        {
+            "name": "diagnostics",
+            "components": [
+                {
+                    "component_name": "diagnostics",
+                    "shards": [
+                        "//src/diagnostics/log_storage:meta/log-storage.realm_shard.cml",
+                    ],
+                },
+            ],
+        },
     ],
 )
 
@@ -2806,7 +2949,7 @@ assembly_input_bundle(
         "eng",
     ],
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server",
+        "//src/connectivity/bluetooth/testing/bt-affordances:bt-affordances-server",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/testing/bt-affordances:meta/bt-affordances-server.core_shard.cml",
@@ -3133,7 +3276,7 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         # The test runner command.
-        "//bundles/assembly/bazel_inputs/src/sys/run_test_suite:package",
+        "//src/sys/run_test_suite:package",
         # test-manager and all of its runners, dependencies, and testing realms
         # are in the same package and loaded using relative urls.
         "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg_for_bootstrap",
@@ -3367,6 +3510,7 @@ assembly_input_bundle(
             "package": "block_tools",
             "components": [
                 "biotime",
+                "blktest",
                 "gpt",
                 "iochk",
                 "iotime",
@@ -3493,7 +3637,7 @@ assembly_input_bundle(
     memory_buckets = ["//src/memory/buckets:fxfs_buckets.json5"],
     bootfs_packages = [
         "//src/storage/gpt/component:package",
-        "//bundles/assembly/bazel_inputs/src/storage/fxfs:package",
+        "//src/storage/fxfs:package",
         "//src/storage/crypt/fxfs:package",
     ],
 )
@@ -3873,7 +4017,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "vsock_service",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service",
+        "//src/paravirtualization/vsock:vsock_service",
     ],
     core_shards = [
         "//src/paravirtualization/vsock:meta/vsock_service.core_shard.cml",
@@ -3889,7 +4033,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/paravirtualization/vsock:vsock_service",
+        "//src/paravirtualization/vsock:vsock_service",
     ],
     bootstrap_shards = [
         "//src/paravirtualization/vsock:meta/vsock_service.bootstrap_shard.cml",
@@ -4036,7 +4180,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlansoftmac:wlansoftmac",
+            "package_target": "//src/connectivity/wlan/drivers/wlansoftmac:wlansoftmac",
             "driver_components": ["meta/wlansoftmac.cm"],
         },
     ],
@@ -4122,7 +4266,7 @@ assembly_input_bundle(
         "standard::eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/media/audio/services/ffxdaemon:audio_ffx_daemon",
+        "//src/media/audio/services/ffxdaemon:audio_ffx_daemon",
     ],
     core_shards = [
         "//src/media/audio/services/ffxdaemon:meta/audio_ffx_daemon.core_shard.cml",
@@ -4367,7 +4511,7 @@ assembly_input_bundle(
         "eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/graphics/display/bin/display-tool",
+        "//src/graphics/display/bin/display-tool:display-tool",
         "//src/graphics/display/bin/display-tweak:display-tweak",
     ],
     shell_commands = [
@@ -4404,7 +4548,7 @@ assembly_input_bundle(
         "eng",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/media/codec/examples:encode-file",
+        "//src/media/codec/examples:encode-file",
     ],
     shell_commands = [
         {
@@ -4588,10 +4732,10 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "battery_manager",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/battery-manager",
+        "//src/power/battery-manager:battery-manager",
     ],
     core_shards = [
-        "//src/power/battery-manager:meta/battery_manager.core_shard.cml",
+        "//src/power/battery-manager:battery_manager_core_shard",
     ],
 )
 
@@ -4656,7 +4800,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "brightness_manager",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/ui/bin/brightness_manager:brightness_manager_pkg",
+        "//src/ui/bin/brightness_manager:brightness_manager_pkg",
     ],
     core_shards = [
         "//src/ui/bin/brightness_manager:meta/brightness_manager.core_shard.cml",
@@ -4742,8 +4886,8 @@ assembly_input_bundle(
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-use-suspender",
         "//bundles/assembly/bazel_inputs/src/power/system-activity-governor:config-wait-for-token",
-        "//bundles/assembly/bazel_inputs/src/power/system-activity-governor/fake:package",
         "//bundles/assembly/bazel_inputs/src/power/testing/fake-shutdown-shim:package",
+        "//src/power/system-activity-governor/fake:package",
         "//src/power/testing/fake-suspend:fake-suspend-pkg",
     ],
 )
@@ -4774,7 +4918,7 @@ assembly_input_bundle(
         "eng",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/tools/cli:package",
+        "//src/power/tools/cli:package",
     ],
     base_packages = [
         "//src/power/system-activity-governor-controller:package",

@@ -7,7 +7,7 @@ use fuchsia_component::server::MissingStartupHandle;
 use fuchsia_runtime::HandleType;
 use gpt_component::service::GptService;
 
-#[fuchsia::main(threads = 6, logging = false)]
+#[fuchsia::main(threads = 6, logging = false, tracing = true)]
 async fn main() -> Result<(), Error> {
     diagnostics_log::initialize(diagnostics_log::PublishOptions::default())?;
     let _inspect_server_task = inspect_runtime::publish(
@@ -18,8 +18,6 @@ async fn main() -> Result<(), Error> {
             ),
         ),
     );
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-
     log::info!("Starting up");
     GptService::new()
         .run(

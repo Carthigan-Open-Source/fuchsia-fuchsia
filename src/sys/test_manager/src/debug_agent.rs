@@ -14,6 +14,9 @@ use futures::channel::mpsc;
 use futures::future::RemoteHandle;
 use futures::prelude::*;
 
+/// Symbolizer markup that starts a backtrace; written on its own line.
+const RESET_BEGIN: &str = "{{{reset:begin}}}";
+
 pub(crate) struct ThreadBacktraceInfo {
     pub thread: u64,
     pub backtrace: String,
@@ -214,10 +217,10 @@ impl DebugAgent {
         socket_server_end: &mut fidl::Socket,
     ) {
         for line in backtrace_info.backtrace.split('\n') {
-            if line.starts_with("{{{reset:begin}}}") {
-                let _ = socket_server_end.write(line[..17].as_bytes());
+            if let Some(rest) = line.strip_prefix(RESET_BEGIN) {
+                let _ = socket_server_end.write(RESET_BEGIN.as_bytes());
                 let _ = socket_server_end.write(b"\n");
-                let _ = socket_server_end.write(line[17..].as_bytes());
+                let _ = socket_server_end.write(rest.as_bytes());
             } else {
                 let _ = socket_server_end.write(line.as_bytes());
             }

@@ -3,14 +3,21 @@
 // found in the LICENSE file.
 
 use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
-use log::trace;
+use log::{trace, warn};
 use packet_encoding::{Decodable, Encodable, decodable_enum};
 use uuid::Uuid;
 
+pub use self::auth::{
+    AuthenticationChallenge, AuthenticationResponse, ChallengeOptions, DIGEST_LEN,
+    MAX_REALM_DATA_LEN, MAX_USER_ID_LEN, NONCE_LEN, Realm, RealmCharset,
+};
 pub use self::header_set::HeaderSet;
 use self::obex_string::ObexString;
-use crate::error::PacketError;
+use crate::error::{Error, PacketError};
+use crate::operation::OpCode;
 
+/// Typed OBEX authentication headers and digest helpers.
+mod auth;
 /// A collection of Headers sent & received in an OBEX packet.
 pub mod header_set;
 /// Definition of an OBEX-specific String type used in Headers.
@@ -90,6 +97,10 @@ impl TryFrom<u8> for ActionIdentifier {
 pub struct MimeType(String);
 
 impl MimeType {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     pub fn len(&self) -> usize {
         // The encoded format for the MimeType includes a 1 byte null terminator.
         self.0.len() + 1
@@ -468,6 +479,111 @@ impl From<SingleResponseModeParameters> for Header {
     }
 }
 
+/// Tracks Single Response Mode Parameters (SRMP) `Wait` state for a single direction of packets
+/// within an OBEX operation.
+///
+/// Per GOEP v2.1.1 Section 4.6.2, SRMP `Wait` (`0x01`) may only be introduced on the first packet
+/// in the direction and kept active across consecutive packets. Once a packet omits SRMP `Wait`,
+/// it cannot be re-enabled for the remainder of the operation.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SrmpState {
+    /// No packet has been sent or received in this direction yet.
+    #[default]
+    Initial,
+    /// The previous packet in this direction included `SingleResponseModeParameters::Wait`.
+    Waiting,
+    /// A previous packet omitted SRMP `Wait` (or SRM is disabled / SRMP was unsupported).
+    Inactive,
+}
+
+impl SrmpState {
+    /// Returns `true` if the peer or local sender must wait for one more packet due to SRMP `Wait`.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, Self::Waiting)
+    }
+
+    /// Transitions the state to [`Self::Inactive`], disallowing future SRMP `Wait` headers.
+    pub fn mark_inactive(&mut self) {
+        *self = Self::Inactive;
+    }
+
+    /// Updates this state based on an incoming peer packet's optional SRMP header.
+    ///
+    /// Per GOEP v2.1.1 Section 4.6, if SRM is disabled, the header holds an unsupported value, or
+    /// `Wait` arrives after a prior packet omitted it, the header is ignored and the state moves to
+    /// (or remains) [`Self::Inactive`].
+    pub fn update_from_peer(
+        &mut self,
+        srm: SingleResponseMode,
+        header: Option<SingleResponseModeParameters>,
+    ) {
+        if srm != SingleResponseMode::Enable {
+            if let Some(srmp) = header {
+                trace!(srmp:?; "Ignoring peer SRMP header while SRM is disabled");
+            }
+            *self = Self::Inactive;
+            return;
+        }
+        match (*self, header) {
+            (Self::Initial | Self::Waiting, Some(SingleResponseModeParameters::Wait)) => {
+                *self = Self::Waiting;
+            }
+            (Self::Inactive, Some(SingleResponseModeParameters::Wait)) => {
+                warn!("Ignoring late peer SRMP Wait header sent after SRMP was omitted");
+            }
+            (_, Some(SingleResponseModeParameters::Unsupported(raw))) => {
+                warn!(raw:%; "Ignoring unsupported peer SRMP header value");
+                *self = Self::Inactive;
+            }
+            (_, None) => {
+                *self = Self::Inactive;
+            }
+        }
+    }
+
+    /// Validates and updates this state for an outgoing local packet's optional SRMP header.
+    ///
+    /// If validation fails, `self` is left unchanged.
+    ///
+    /// # Errors
+    /// - Returns [`Error::OperationError`] if an unsupported SRMP value is supplied (GOEP v2.1.1
+    ///   Section 4.6.1), or if `Wait` is supplied after a prior packet omitted it (GOEP v2.1.1
+    ///   Section 4.6.2).
+    /// - Returns [`Error::SrmNotSupported`] if `Wait` is supplied while SRM is disabled.
+    pub fn update_for_send(
+        &mut self,
+        op: OpCode,
+        srm: SingleResponseMode,
+        header: Option<SingleResponseModeParameters>,
+    ) -> Result<(), Error> {
+        match header {
+            None => {
+                *self = Self::Inactive;
+                Ok(())
+            }
+            Some(SingleResponseModeParameters::Unsupported(raw)) => Err(Error::operation(
+                op,
+                format!("unsupported SRMP value {raw:#x}; only Wait (0x01) is supported"),
+            )),
+            Some(SingleResponseModeParameters::Wait) => {
+                if srm != SingleResponseMode::Enable {
+                    return Err(Error::SrmNotSupported);
+                }
+                match *self {
+                    Self::Initial | Self::Waiting => {
+                        *self = Self::Waiting;
+                        Ok(())
+                    }
+                    Self::Inactive => Err(Error::operation(
+                        op,
+                        "SRMP Wait cannot be sent after omitting it in a previous packet",
+                    )),
+                }
+            }
+        }
+    }
+}
+
 decodable_enum! {
     /// The Header Encoding is the upper 2 bits of the Header Identifier (HI) and describes the type
     /// of payload included in the Header.
@@ -672,8 +788,8 @@ pub enum Header {
     Who(Vec<u8>),
     ConnectionId(ConnectionIdentifier),
     ApplicationParameters(TagLengthValue),
-    AuthenticationChallenge(Vec<u8>),
-    AuthenticationResponse(Vec<u8>),
+    AuthenticationChallenge(AuthenticationChallenge),
+    AuthenticationResponse(AuthenticationResponse),
     CreatorId(u32),
     /// 16-byte UUID identifying the network client. See OBEX 1.5 Section 2.2.16.
     WanUuid(Uuid),
@@ -698,6 +814,10 @@ impl Header {
     /// A Unicode or Byte Sequence Header must be at least 3 bytes - 1 byte for the HI and 2 bytes
     /// for the encoded data length.
     const MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES: usize = 3;
+
+    /// All Body and EndOfBody headers have 3 bytes (1 byte HI, 2 bytes Length) preceding the
+    /// payload.
+    pub(crate) const BODY_PREFIX_LENGTH_BYTES: usize = 3;
 
     pub fn identifier(&self) -> HeaderIdentifier {
         match &self {
@@ -743,15 +863,10 @@ impl Header {
             | Time4Byte(_) => 4,
             Name(option_str) => option_str.as_ref().map_or(0, |s| s.len()),
             Description(s) | DestName(s) => s.len(),
-            Target(b)
-            | Http(b)
-            | Body(b)
-            | EndOfBody(b)
-            | Who(b)
-            | AuthenticationChallenge(b)
-            | AuthenticationResponse(b)
-            | ObjectClass(b)
+            Target(b) | Http(b) | Body(b) | EndOfBody(b) | Who(b) | ObjectClass(b)
             | SessionParameters(b) => b.len(),
+            AuthenticationChallenge(challenge) => challenge.encoded_len(),
+            AuthenticationResponse(response) => response.encoded_len(),
             ApplicationParameters(params) => params.0.iter().fold(0, |acc, param| {
                 acc + TagLengthValue::MIN_TRIPLET_LENGTH_BYTES + param.1.len()
             }),
@@ -824,13 +939,17 @@ impl Encodable for Header {
             | Body(src)
             | EndOfBody(src)
             | Who(src)
-            | AuthenticationChallenge(src)
-            | AuthenticationResponse(src)
             | ObjectClass(src)
             | SessionParameters(src) => {
                 // Encode all byte buffer headers.
                 let n = src.len();
                 buf[start_index..start_index + n].copy_from_slice(&src[..]);
+            }
+            AuthenticationChallenge(challenge) => {
+                challenge.encode(&mut buf[start_index..])?;
+            }
+            AuthenticationResponse(response) => {
+                response.encode(&mut buf[start_index..])?;
             }
             ApplicationParameters(params) => {
                 params.encode(&mut buf[start_index..])?;
@@ -873,10 +992,10 @@ impl Encodable for Header {
     }
 }
 
-impl Decodable for Header {
-    type Error = PacketError;
-
-    fn decode(buf: &[u8]) -> Result<Self, Self::Error> {
+impl Header {
+    /// Decodes a single `Header` from the start of `buf`, returning the decoded header and the
+    /// number of raw wire bytes consumed.
+    pub(crate) fn decode_with_len(buf: &[u8]) -> Result<(Self, usize), PacketError> {
         // The buffer should contain at least the Header Identifier.
         if buf.len() < Self::MIN_HEADER_LENGTH_BYTES {
             return Err(PacketError::BufferTooSmall);
@@ -907,13 +1026,14 @@ impl Decodable for Header {
         };
         trace!(id:?, data_length:%; "Parsed OBEX packet");
 
-        if buf.len() < start_idx + data_length {
+        let decoded_len = start_idx + data_length;
+        if buf.len() < decoded_len {
             return Err(PacketError::BufferTooSmall);
         }
 
-        let data = &buf[start_idx..start_idx + data_length];
+        let data = &buf[start_idx..decoded_len];
         let mut out_buf = vec![0; data_length];
-        match id {
+        let header: Result<Self, PacketError> = match id {
             HeaderIdentifier::Count => {
                 Ok(Header::Count(u32::from_be_bytes(data[..].try_into().unwrap())))
             }
@@ -963,12 +1083,10 @@ impl Decodable for Header {
                 Ok(Header::ApplicationParameters(TagLengthValue::try_from(&data[..])?))
             }
             HeaderIdentifier::AuthenticationChallenge => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::AuthenticationChallenge(out_buf))
+                Ok(Header::AuthenticationChallenge(AuthenticationChallenge::try_from(data)?))
             }
             HeaderIdentifier::AuthenticationResponse => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::AuthenticationResponse(out_buf))
+                Ok(Header::AuthenticationResponse(AuthenticationResponse::try_from(data)?))
             }
             HeaderIdentifier::CreatorId => {
                 Ok(Header::CreatorId(u32::from_be_bytes(data[..].try_into().unwrap())))
@@ -1006,7 +1124,16 @@ impl Decodable for Header {
                 out_buf.copy_from_slice(&data[..]);
                 Ok(Header::User(UserDefinedHeader { identifier, value: out_buf }))
             }
-        }
+        };
+        Ok((header?, decoded_len))
+    }
+}
+
+impl Decodable for Header {
+    type Error = PacketError;
+
+    fn decode(buf: &[u8]) -> Result<Self, Self::Error> {
+        Self::decode_with_len(buf).map(|(header, _len)| header)
     }
 }
 
@@ -1412,16 +1539,22 @@ mod tests {
             0x74, 0x65, 0x78, 0x74, 0x2f, 0x78, 0x2d, 0x76, 0x43, 0x61, 0x72, 0x64,
             0x00, // 'text/x-vCard'
         ];
-        let result = Header::decode(&type_buf).expect("can decode type header");
-        assert_eq!(result, Header::Type("text/x-vCard".into()));
+        let Header::Type(mime) = Header::decode(&type_buf).expect("can decode type header") else {
+            panic!("expected Header::Type");
+        };
+        assert_eq!(mime.as_str(), "text/x-vCard");
 
         let empty_type_buf = [
             0x42, // HI = Type
             0x00, 0x04, // Total length = 4
             0x00, // Text = empty string with null terminator.
         ];
-        let result = Header::decode(&empty_type_buf).expect("can decode type header");
-        assert_eq!(result, Header::Type("".into()));
+        let Header::Type(empty_mime) =
+            Header::decode(&empty_type_buf).expect("can decode type header")
+        else {
+            panic!("expected Header::Type");
+        };
+        assert_eq!(empty_mime.as_str(), "");
     }
 
     #[fuchsia::test]
@@ -1760,14 +1893,14 @@ mod tests {
         assert_eq!(buf, expected_buf);
 
         // Encoding a Bytes Header should succeed.
-        let auth_response = Header::AuthenticationResponse(vec![0x11, 0x22]);
-        assert_eq!(auth_response.encoded_len(), 5);
-        let mut buf = vec![0; auth_response.encoded_len()];
-        auth_response.encode(&mut buf).expect("can encode");
+        let target = Header::Target(vec![0x11, 0x22]);
+        assert_eq!(target.encoded_len(), 5);
+        let mut buf = vec![0; target.encoded_len()];
+        target.encode(&mut buf).expect("can encode");
         let expected_buf = [
-            0x4e, // Header ID = Authentication Response
+            0x46, // Header ID = Target
             0x00, 0x05, // Total Length = 5 bytes
-            0x11, 0x22, // Response = [0x11, 0x22]
+            0x11, 0x22, // Target = [0x11, 0x22]
         ];
         assert_eq!(buf, expected_buf);
     }
@@ -1899,7 +2032,6 @@ mod tests {
             );
         }
     }
-
     #[fuchsia::test]
     fn convert_srm_values() {
         assert_eq!(SingleResponseMode::from(0x00), SingleResponseMode::Disable);
@@ -1931,5 +2063,172 @@ mod tests {
                 unsupported
             );
         }
+    }
+
+    #[fuchsia::test]
+    fn srmp_state_update_from_peer() {
+        // Starts Initial -> Waiting on consecutive Wait headers -> Inactive when omitted.
+        let mut state = SrmpState::default();
+        assert!(!state.is_waiting());
+        state
+            .update_from_peer(SingleResponseMode::Enable, Some(SingleResponseModeParameters::Wait));
+        assert_eq!(state, SrmpState::Waiting);
+        assert!(state.is_waiting());
+        state
+            .update_from_peer(SingleResponseMode::Enable, Some(SingleResponseModeParameters::Wait));
+        assert_eq!(state, SrmpState::Waiting);
+        state.update_from_peer(SingleResponseMode::Enable, None);
+        assert_eq!(state, SrmpState::Inactive);
+        assert!(!state.is_waiting());
+
+        // Late Wait after omission is ignored and stays Inactive.
+        state
+            .update_from_peer(SingleResponseMode::Enable, Some(SingleResponseModeParameters::Wait));
+        assert_eq!(state, SrmpState::Inactive);
+
+        // Unsupported peer SRMP transitions to Inactive and is ignored.
+        for raw in [0x00, 0x02, 0xff] {
+            let mut state = SrmpState::Initial;
+            state.update_from_peer(
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Unsupported(raw)),
+            );
+            assert_eq!(state, SrmpState::Inactive);
+
+            let mut waiting = SrmpState::Waiting;
+            waiting.update_from_peer(
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Unsupported(raw)),
+            );
+            assert_eq!(waiting, SrmpState::Inactive);
+        }
+
+        // Wait is ignored when SRM is disabled.
+        let mut disabled = SrmpState::Initial;
+        disabled.update_from_peer(
+            SingleResponseMode::Disable,
+            Some(SingleResponseModeParameters::Wait),
+        );
+        assert_eq!(disabled, SrmpState::Inactive);
+    }
+
+    #[fuchsia::test]
+    fn srmp_state_update_for_send() {
+        let mut state = SrmpState::default();
+        state
+            .update_for_send(
+                OpCode::Get,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Wait),
+            )
+            .expect("first Wait succeeds");
+        assert_eq!(state, SrmpState::Waiting);
+
+        state
+            .update_for_send(
+                OpCode::Get,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Wait),
+            )
+            .expect("consecutive Wait succeeds");
+        assert_eq!(state, SrmpState::Waiting);
+
+        // Unsupported value is rejected without mutating state.
+        assert_matches!(
+            state.update_for_send(
+                OpCode::Get,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Unsupported(0x00))
+            ),
+            Err(Error::OperationError { operation: OpCode::Get, .. })
+        );
+        assert_eq!(state, SrmpState::Waiting);
+
+        // Omitting SRMP transitions to Inactive.
+        state
+            .update_for_send(OpCode::Get, SingleResponseMode::Enable, None)
+            .expect("omission succeeds");
+        assert_eq!(state, SrmpState::Inactive);
+
+        // Sending Wait after omission is rejected.
+        assert_matches!(
+            state.update_for_send(
+                OpCode::GetFinal,
+                SingleResponseMode::Enable,
+                Some(SingleResponseModeParameters::Wait)
+            ),
+            Err(Error::OperationError { operation: OpCode::GetFinal, .. })
+        );
+        assert_eq!(state, SrmpState::Inactive);
+
+        // Sending Wait when SRM is disabled returns SrmNotSupported without mutating state.
+        let mut initial = SrmpState::Initial;
+        assert_matches!(
+            initial.update_for_send(
+                OpCode::Put,
+                SingleResponseMode::Disable,
+                Some(SingleResponseModeParameters::Wait)
+            ),
+            Err(Error::SrmNotSupported)
+        );
+        assert_eq!(initial, SrmpState::Initial);
+
+        // Sending Unsupported when SRM is disabled is still OperationError.
+        assert_matches!(
+            initial.update_for_send(
+                OpCode::Put,
+                SingleResponseMode::Disable,
+                Some(SingleResponseModeParameters::Unsupported(0x02))
+            ),
+            Err(Error::OperationError { operation: OpCode::Put, .. })
+        );
+        assert_eq!(initial, SrmpState::Initial);
+    }
+
+    #[fuchsia::test]
+    fn encode_decode_auth_challenge_header_success() {
+        let nonce = [0x42; NONCE_LEN];
+        let challenge = AuthenticationChallenge::new(nonce)
+            .with_options(ChallengeOptions::USER_ID_REQUIRED)
+            .with_realm(Realm::from_ascii("obex").expect("valid realm"));
+        let header = Header::AuthenticationChallenge(challenge.clone());
+        // 3 (HI + 2-byte length) + 18 (nonce TLV) + 3 (options TLV) + 7 (realm TLV) = 31 bytes.
+        assert_eq!(header.encoded_len(), 31);
+        let mut buf = vec![0; header.encoded_len()];
+        header.encode(&mut buf).expect("can encode challenge header");
+        assert_eq!(buf[0], 0x4D);
+        assert_eq!(&buf[1..3], &[0x00, 0x1f]);
+        let decoded = Header::decode(&buf).expect("can decode challenge header");
+        assert_eq!(decoded, Header::AuthenticationChallenge(challenge));
+    }
+
+    #[fuchsia::test]
+    fn encode_decode_auth_response_header_success() {
+        let digest = [0x99; DIGEST_LEN];
+        let nonce = [0x11; NONCE_LEN];
+        let response = AuthenticationResponse::new(digest)
+            .with_user_id(b"alice".to_vec())
+            .expect("valid user id")
+            .with_nonce(nonce);
+        let header = Header::AuthenticationResponse(response.clone());
+        // 3 (HI + 2-byte length) + 18 (digest) + 7 (user id) + 18 (nonce) = 46 bytes.
+        assert_eq!(header.encoded_len(), 46);
+        let mut buf = vec![0; header.encoded_len()];
+        header.encode(&mut buf).expect("can encode response header");
+        assert_eq!(buf[0], 0x4E);
+        assert_eq!(&buf[1..3], &[0x00, 0x2e]);
+        let decoded = Header::decode(&buf).expect("can decode response header");
+        assert_eq!(decoded, Header::AuthenticationResponse(response));
+    }
+
+    #[fuchsia::test]
+    fn decode_invalid_auth_headers_fail() {
+        // Empty challenge body (missing mandatory nonce).
+        let buf = [0x4D, 0x00, 0x03];
+        assert_matches!(Header::decode(&buf), Err(PacketError::Data(_)));
+
+        // Truncated response body.
+        let buf = [0x4E, 0x00, 0x05, 0x11, 0x22];
+        assert_matches!(Header::decode(&buf), Err(PacketError::DataLength));
     }
 }

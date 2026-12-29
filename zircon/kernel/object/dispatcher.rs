@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::event_dispatcher::MemoryStallEventDispatcher;
 use super::handle::HandleRef;
 use super::signal_observer::SignalObserver;
 use super::{
@@ -19,9 +20,11 @@ use crate::counters::define_kcounter;
 use crate::kernel::deferred_deleter::{self, DeferredDeleteNode};
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::ksync_kernel::TrackedCriticalMutex;
+use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -29,13 +32,8 @@ use fbl::{
     DoublyLinkedList, HasRefCount, HasRefCountUpgradeable, Recyclable, RefCounted, RefPtr,
     pin_make_ref_counted, ref_counted,
 };
-use kalloc::AllocError;
+use kalloc::{AllocError, Allocator, DefaultAllocator};
 use ksync::{KMutex, LockToken, guarded};
-use object_constants_rs::{
-    kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask, kDispatcherKindCanaryOffset,
-    kDispatcherKindObjTypeMask, kDispatcherKindVariantMemoryStallEvent,
-    kDispatcherKindVariantShift, kDispatcherStorageAlign, kDispatcherStorageSize,
-};
 use pin_init::{PinInit, Wrapper, pin_data, pin_init, pinned_drop};
 use relaxed_atomic::RelaxedAtomicU64;
 use zx_status::Status;
@@ -51,82 +49,437 @@ use zx_types::{
     ZX_USER_SIGNAL_ALL, ZX_WAIT_ASYNC_EDGE, zx_koid_t, zx_obj_type_t, zx_rights_t, zx_signals_t,
 };
 
-/// Seals [`DispatcherOps`] to `crate::object`: only [`Dispatcher`] and the facade macros of this
-/// module implement it.
-pub(in crate::object) mod sealed {
+/// `fbl::magic(b"DIS\0")`: the canary reads `"DIS"` followed by the [`DispatcherKind`] byte.
+const DISPATCHER_KIND_CANARY_MAGIC: u32 = fbl::magic(b"DIS\0");
+const DISPATCHER_KIND_CANARY_MAGIC_MASK: u32 = 0xffff_ff00;
+
+/// Bit shift of the variant tag inside a [`DispatcherKind`].
+///
+/// The low bits are the `zx_obj_type_t` (every object type is below `ZX_OBJ_TYPE_UPPER_BOUND`, 64),
+/// and the upper bits distinguish concrete classes sharing an object type.
+const DISPATCHER_KIND_VARIANT_SHIFT: u32 = 6;
+const DISPATCHER_KIND_OBJ_TYPE_MASK: u8 = (1u8 << DISPATCHER_KIND_VARIANT_SHIFT) - 1;
+/// Variant tag of [`MemoryStallEventDispatcher`], which shares `ZX_OBJ_TYPE_EVENT` with
+/// [`EventDispatcher`].
+const DISPATCHER_KIND_VARIANT_MEMORY_STALL_EVENT: u8 = 1;
+
+/// Allocates uninitialized kernel heap storage for `T` and exposes its full-allocation provenance
+/// so [`Dispatcher`] downcasts and deferred deletion can recover full provenance from an offset-0
+/// `Dispatcher` pointer or reference.
+pub(super) fn allocate_exposed<T>() -> Result<NonNull<MaybeUninit<T>>, AllocError> {
+    use kalloc::prelude::*;
+
+    let ptr = kalloc::Box::into_non_null(kalloc::Box::try_new_uninit()?);
+    ptr.as_ptr().expose_provenance();
+    Ok(ptr)
+}
+
+/// Drops and frees `T` at `ptr` through the full-allocation provenance exposed by
+/// [`allocate_exposed`].
+///
+/// # Safety
+///
+/// - `ptr` must point to an initialized `T` in storage returned by `allocate_exposed::<T>()`.
+/// - No reference to `T` may remain (in particular, any concurrent list walkers or callbacks must
+///   already be unlinked), and no pointer to it may be used afterwards.
+/// - If dropping `T` can transitively drop deferred-deletion `RefPtr`s (such as `Dispatcher` or
+///   `VmObject`) or acquire locks, the calling CPU's current `Thread` pointer must be initialized
+///   (after `construct_first_thread` / `create_idle_thread`) in blockable thread context
+///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+///   calling CPU, no spinlocks, `ChainLockTransaction`, or locks conflicting with `T`'s
+///   destructor held, and no aliasing Rust references (`&` or `&mut`) to any
+///   `DeferredDeleteScope` installed on the calling thread.
+#[inline]
+pub(super) unsafe fn free_exposed<T>(ptr: NonNull<T>) {
+    let ptr = NonNull::<T>::with_exposed_provenance(ptr.addr());
+    // SAFETY: `ptr` has the address and exposed full-allocation provenance of storage returned by
+    // `allocate_exposed::<T>()`, holds an initialized `T` with no remaining references, and is
+    // dropped once in place before deallocation; per `# Safety`, the caller satisfies the
+    // execution-context, lock, and unaliased-`DeferredDeleteScope` preconditions if dropping `T`
+    // drops deferred-deletion `RefPtr`s or acquires locks.
+    unsafe { ptr.drop_in_place() };
+    // SAFETY: `allocate_exposed::<T>()` allocated `MaybeUninit<T>` with `DefaultAllocator` and
+    // `Layout::new::<T>()`, `ptr` carries that allocation's exposed provenance, the `T` was
+    // dropped above, and the storage is not accessed afterwards.
+    unsafe { DefaultAllocator.deallocate(ptr.cast(), Layout::new::<T>()) };
+}
+
+/// Destroys and frees a concrete dispatcher `T` whose offset-0 [`Dispatcher`] is at `ptr`.
+///
+/// Outlined so [`Dispatcher::destroy_deferred`] tail-calls each arm cleanly without inlining
+/// concrete drop glue or leaking SafeStack frames across arms.
+///
+/// # Safety
+///
+/// - `ptr` must be the offset-0 [`Dispatcher`] pointer of a uniquely owned (`refcount == 0`),
+///   unqueued, heap-allocated `T` created via `allocate_exposed::<T>()` with no remaining
+///   references or concurrent walkers/callbacks, and is consumed by this call.
+/// - The calling CPU's current `Thread` pointer must be initialized (after
+///   `construct_first_thread` / `create_idle_thread`) in blockable thread context
+///   (`!blocking_disallowed()`), with interrupts enabled once the scheduler is active on the
+///   calling CPU, and holding no spinlocks, `ChainLockTransaction`, or locks conflicting with
+///   `T`'s destructor.
+/// - Any `DeferredDeleteScope` installed on the calling thread must have no aliasing Rust
+///   references (`&` or `&mut`), since dropping `T` may transitively drop deferred-deletion
+///   `RefPtr`s (such as `Dispatcher` or `VmObject`) and enqueue them via [`Recyclable::recycle`].
+#[inline(never)]
+unsafe fn destroy_concrete_default<T: DispatcherOps>(ptr: NonNull<Dispatcher>) {
+    // SAFETY: Caller guarantees `ptr` is the offset-0 `Dispatcher` of a uniquely owned `T`
+    // allocated via `allocate_exposed::<T>()` with no remaining references, and satisfies the
+    // deferred-deletion execution-context, lock, and unaliased-`DeferredDeleteScope`
+    // preconditions required when dropping `T`.
+    unsafe { free_exposed(ptr.cast::<T>()) };
+}
+
+/// Seals [`DispatcherOps`] to this module: only [`Dispatcher`] and [`TypedDispatcher`] implement
+/// it.
+mod sealed {
     pub trait Sealed {}
 }
 
-/// Common trait defining ops for kernel [`Dispatcher`] facades.
+/// Common trait defining ops for kernel [`Dispatcher`] types.
 ///
-/// Safe casts between [`Dispatcher`] and a facade `T` (in [`Dispatcher::downcast`],
-/// [`HandleTable`](super::HandleTable) lookups, and [`KernelHandle`](super::KernelHandle)) and the
-/// default methods below rely on this trait's layout, type-tag, and lock invariants. It is both
-/// `unsafe` to implement and sealed to `crate::object`: only [`Dispatcher`] and the facade macros
-/// of this module implement it.
+/// Safe casts between [`Dispatcher`] and a concrete dispatcher `T` (in [`Dispatcher::downcast`],
+/// [`HandleTable`](super::HandleTable) lookups, and [`KernelHandle`](super::KernelHandle)) rely on
+/// this trait's layout and type-tag invariants. It is both `unsafe` to implement and sealed to
+/// this module: only [`Dispatcher`] and [`TypedDispatcher`] implement it.
 ///
 /// # Safety
 ///
 /// Implementors must uphold all of the following invariants:
 ///
-/// - `Self` must be a `#[repr(C, align(8))]` struct with the exact same size and alignment as
-///   [`Dispatcher`], starting with [`Dispatcher`] at offset 0 (either [`Dispatcher`] itself or a
-///   concrete facade struct wrapping `_base: Dispatcher`), so pointer and [`RefPtr`] casts between
-///   `Self` and [`Dispatcher`] are layout- and provenance-compatible.
+/// - `Self` must be a `#[repr(C, align(8))]` struct with `align_of::<Self>() >=
+///   align_of::<Dispatcher>()` and an embedded [`Dispatcher`] base subobject at offset 0 (either
+///   [`Dispatcher`] itself or a concrete dispatcher struct embedding `base: Dispatcher` at offset
+///   0), allocated via [`allocate_exposed`] so pointer and [`RefPtr`] casts between `Self` and
+///   [`Dispatcher`] are layout- and provenance-compatible.
+/// - `HasRefCount` and `Recyclable` must delegate to the offset-0 [`Dispatcher`] base so
+///   `RefPtr<Self>` and `RefPtr<Dispatcher>` share the same reference count and deferred
+///   destruction lifecycle.
 /// - `Self::TYPE` may be `None` only when `Self` is [`Dispatcher`].
 /// - When `Self::TYPE` is `Some(obj_type)`, `obj_type` must equal the `zx_obj_type_t` reported by
-///   [`Dispatcher::get_type`] for the concrete C++ dispatcher class(es) embedding the Rust
-///   `Dispatcher` at offset 0 and fronted by `Self`, and every live `Dispatcher` with that object
-///   type must be a valid instance of the C++ class fronted by `Self`.
-/// - `Self::LockClass` must be the `ksync` lock class of the mutex returned by
-///   [`DispatcherImpl::get_lock`] on `Self` (or `()` when `Self` exposes no lock of that class in
-///   Rust).
-/// - `self.dispatcher()` must return a valid, non-null `*const Dispatcher` pointing to `self`'s
-///   initialized `Dispatcher` base subobject at the same address
-///   (`core::ptr::from_ref(self).cast()`), and default trait methods must not be overridden in
-///   ways that violate their contracts.
-pub unsafe trait DispatcherOps: sealed::Sealed {
-    type LockClass;
-    /// The object type of the dispatchers this facade describes, or `None` for the base
-    /// `Dispatcher` facade (which matches every dispatcher).
+///   [`Dispatcher::get_type`] for the concrete dispatcher struct(s) fronted by `Self`, and every
+///   live `Dispatcher` with that object type must be the offset-0 base of a valid `Self` prefix.
+/// - `self.as_dispatcher()` must return a reference to `self`'s initialized `Dispatcher` base
+///   subobject at offset 0 (`core::ptr::addr_eq(self, self.as_dispatcher())`), and default trait
+///   methods must not be overridden in ways that violate their contracts.
+pub unsafe trait DispatcherOps:
+    sealed::Sealed + HasRefCount + Recyclable + Send + Sync
+{
+    /// The object type of this concrete dispatcher, or `None` for the base [`Dispatcher`] (which
+    /// matches every dispatcher).
     const TYPE: Option<zx_types::zx_obj_type_t>;
 
-    fn dispatcher(&self) -> *const Dispatcher;
+    /// Returns a reference to this object's offset-0 [`Dispatcher`] base.
+    fn as_dispatcher(&self) -> &Dispatcher;
 
     #[inline]
     fn current_handle_count(&self) -> u32 {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`.
-        unsafe { &*self.dispatcher() }.current_handle_count()
+        self.as_dispatcher().current_handle_count()
     }
 
-    /// Called when the last handle to this dispatcher goes away. Runs the
-    /// [`DispatcherImpl::on_zero_handles`] of the dispatcher's concrete class.
+    /// Called when the last handle to this dispatcher goes away. Runs the concrete dispatcher's
+    /// [`DispatcherState::on_zero_handles`] hook.
     #[inline]
     fn on_zero_handles(&self) {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`.
-        let dispatcher = unsafe { &*self.dispatcher() };
-        dispatcher.visit(visitors::OnZeroHandles);
+        self.as_dispatcher().on_zero_handles_dynamic();
+    }
+}
+
+/// Concrete state and behavior of a kernel [`Dispatcher`] class.
+///
+/// Every concrete base dispatcher type is a type alias for [`TypedDispatcher<S>`] where `S`
+/// implements this trait.
+///
+/// Hook overrides that forward to inherent methods on the concrete dispatcher alias must use
+/// path-qualified calls (e.g., `ConcreteDispatcher::get_name(disp, out_name)`) rather than
+/// dot-call syntax (`disp.get_name(out_name)`). Because [`TypedDispatcher<S>`] implements
+/// `Deref<Target = Dispatcher>`, dot-call syntax silently falls back to `Dispatcher`'s inherent
+/// dispatch method if the concrete method is renamed or removed, causing infinite recursion that
+/// `unconditional_recursion` does not catch.
+///
+/// # Safety
+///
+/// Implementors must uphold all of the following invariants:
+///
+/// - `Self::KIND` must be a variant-0 [`DispatcherKind`]
+///   (`(Self::KIND as u8) < (1u8 << DISPATCHER_KIND_VARIANT_SHIFT)`).
+/// - [`TypedDispatcher<Self>`] must be the unique concrete dispatcher type registered for
+///   `Self::KIND.obj_type()` in `define_dispatcher_kinds!`, so every live [`Dispatcher`] with
+///   `get_type() == Self::KIND.obj_type()` has a valid [`TypedDispatcher<Self>`] prefix at
+///   offset 0 (including any subclass such as `MemoryStallEventDispatcher` that embeds
+///   `TypedDispatcher<Self>` at offset 0).
+/// - `self.lock()` must consistently return the single [`KMutex<Self::LockClass,
+///   TrackedCriticalMutex>`] that exclusively guards [`TypedDispatcher<Self>`]'s signal/observer
+///   state (matching the mutex acquired by `Self`'s own locked state operations and any shared
+///   `PeerHolder`) without acquiring locks or blocking.
+pub unsafe trait DispatcherState: Send + Sync + Sized {
+    /// The variant-0 kind of this concrete dispatcher class.
+    const KIND: DispatcherKind;
+
+    /// Whether dispatchers of this class support waiting on signals.
+    const IS_WAITABLE: bool;
+
+    /// The `ksync` lock class of the mutex returned by [`Self::lock`].
+    type LockClass: lockdep::LockClass;
+
+    /// Returns the mutex guarding this dispatcher's signal/observer state and subtype state.
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex>;
+
+    /// Returns the koid of the object this one is related to, such as the peer of a peered
+    /// dispatcher or the process of a thread, or `ZX_KOID_INVALID`.
+    #[inline]
+    fn get_related_koid(_disp: &TypedDispatcher<Self>) -> zx_koid_t {
+        ZX_KOID_INVALID
     }
 
+    /// Returns any object-specific signals beyond `ZX_USER_SIGNAL_ALL` that userspace may clear
+    /// or assert via `zx_object_signal`.
+    ///
+    /// Consulted only by the default non-peered [`DispatcherState::user_signal_self`]
+    /// implementation; dispatchers that override `user_signal_self` (such as peered dispatchers)
+    /// enforce their own allowed signal mask and ignore this method.
     #[inline]
-    fn clear_signals(&self, signals: zx_types::zx_signals_t) {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`.
-        unsafe { &*self.dispatcher() }.clear_signals_inner(signals);
+    fn extra_user_signals(&self) -> zx_signals_t {
+        0
     }
 
+    /// Signals this dispatcher directly from user space (`zx_object_signal`).
+    ///
+    /// The default implementation handles non-peered dispatchers, permitting
+    /// `ZX_USER_SIGNAL_ALL | disp.state().extra_user_signals()`. Fails with
+    /// `Status::NOT_SUPPORTED` if `Self::IS_WAITABLE` is false, and with `Status::INVALID_ARGS`
+    /// if either mask holds any other signal.
     #[inline]
-    fn update_state(&self, clear_mask: u32, set_mask: u32) {
+    fn user_signal_self(
+        disp: &TypedDispatcher<Self>,
+        clear_mask: u32,
+        set_mask: u32,
+    ) -> Result<(), Status> {
+        if !Self::IS_WAITABLE {
+            core::hint::cold_path();
+            return Err(Status::NOT_SUPPORTED);
+        }
+        // Generic objects can set all USER_SIGNALs. Particular object types (events, counters,
+        // virtual interrupts, and eventpairs) may be able to set more.
+        let allowed_signals = ZX_USER_SIGNAL_ALL | disp.state().extra_user_signals();
+        if (set_mask & !allowed_signals) != 0 || (clear_mask & !allowed_signals) != 0 {
+            core::hint::cold_path();
+            return Err(Status::INVALID_ARGS);
+        }
+        // Avoid re-checking `kind_canary` on the `Dispatcher::user_signal_self` dispatch path,
+        // where `dispatch_kind!` already validated it.
+
+        // SAFETY: By `TypedDispatcher::get_lock`'s `# Safety-usable invariant` (from
+        // `DispatcherState`'s `# Safety` contract), `disp.get_lock()` returns the single mutex
+        // exclusively guarding `disp`'s signal/observer state.
+        unsafe {
+            disp.base.update_state_with_lock_inner(|| disp.get_lock(), clear_mask, set_mask, 0);
+        }
+        Ok(())
+    }
+
+    /// Signals this dispatcher's peer from user space (`zx_object_signal_peer`).
+    ///
+    /// Fails with `Status::NOT_SUPPORTED` for dispatchers that have no peer.
+    #[inline]
+    fn user_signal_peer(
+        _disp: &TypedDispatcher<Self>,
+        _clear_mask: u32,
+        _set_mask: u32,
+    ) -> Result<(), Status> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    /// Called when the last handle to this dispatcher goes away.
+    #[inline]
+    fn on_zero_handles(_disp: &TypedDispatcher<Self>) {}
+
+    /// Writes a null-terminated name of `ZX_MAX_NAME_LEN - 1` or fewer characters to `out_name`.
+    ///
+    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
+    #[inline]
+    fn get_name(
+        _disp: &TypedDispatcher<Self>,
+        _out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        Err(Status::WRONG_TYPE)
+    }
+
+    /// Sets the name, truncated to `ZX_MAX_NAME_LEN - 1` characters and null-terminated.
+    ///
+    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
+    #[inline]
+    fn set_name(_disp: &TypedDispatcher<Self>, _name: &[u8]) -> Result<(), Status> {
+        Err(Status::WRONG_TYPE)
+    }
+}
+
+/// Concrete kernel [`Dispatcher`] wrapper embedding [`Dispatcher`] at offset 0 alongside its
+/// state `S`.
+#[pin_data(PinnedDrop)]
+#[repr(C, align(8))]
+pub struct TypedDispatcher<S> {
+    /// Embedded `Dispatcher` base at offset 0.
+    #[pin]
+    base: Dispatcher,
+    /// Concrete dispatcher state, dropped before `base` in `PinnedDrop` so `base` (`kind_canary`,
+    /// `koid`, etc.) stays valid while `S::drop` runs.
+    #[pin]
+    state: core::mem::ManuallyDrop<S>,
+}
+
+#[pinned_drop]
+impl<S> PinnedDrop for TypedDispatcher<S> {
+    fn drop(self: Pin<&mut Self>) {
+        let this = self.project();
+        // Drop `state` before `base` (`Dispatcher`) so `kind_canary` and base fields remain valid
+        // while `S::drop` runs, matching reverse-member teardown order.
+        // SAFETY: `ManuallyDrop::drop` drops `S` in place without moving out of `this.state`
+        // (upholding `Pin::get_unchecked_mut`), and `state` was initialized in place and is never
+        // accessed again after this drop.
+        unsafe { core::mem::ManuallyDrop::drop(this.state.get_unchecked_mut()) };
+    }
+}
+
+impl<S> core::ops::Deref for TypedDispatcher<S> {
+    type Target = Dispatcher;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl<S> HasRefCount for TypedDispatcher<S> {
+    #[inline]
+    fn ref_count(&self) -> &RefCounted {
+        self.base.ref_count()
+    }
+}
+
+impl<S> HasRefCountUpgradeable for TypedDispatcher<S> {}
+
+// SAFETY: `base` is at offset 0 of `TypedDispatcher<S>` and shares its `RefCounted` and deferred
+// deletion lifecycle, so forwarding `recycle` to `<Dispatcher as Recyclable>::recycle` enqueues
+// `TypedDispatcher<S>` for deferred teardown via `Dispatcher::destroy_deferred`.
+unsafe impl<S: DispatcherState> Recyclable for TypedDispatcher<S> {
+    /// # Safety
+    ///
+    /// Per [`fbl::Recyclable::recycle`], `ptr` must point to a uniquely owned (`refcount == 0`)
+    /// `Self` allocation with full-allocation provenance whose reference count has reached zero,
+    /// and must not be used after this call.
+    #[inline]
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        const {
+            assert!(core::mem::offset_of!(Self, base) == 0);
+        }
+        // SAFETY: Caller guarantees `ptr` points to a uniquely owned (`refcount == 0`)
+        // `TypedDispatcher<S>`, whose offset-0 `base` is its `Dispatcher`.
+        unsafe {
+            <Dispatcher as Recyclable>::recycle(ptr.cast());
+        }
+    }
+}
+
+// SAFETY: `allocate_uninit` allocates via `allocate_exposed::<Self>()` and `recycle_uninit` frees
+// the uninitialized `kalloc::Box<MaybeUninit<Self>>` if initialization fails before adoption.
+unsafe impl<S: DispatcherState> fbl::UninitRecyclable for TypedDispatcher<S> {
+    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, AllocError> {
+        allocate_exposed::<Self>()
+    }
+
+    /// # Safety
+    ///
+    /// Per [`fbl::UninitRecyclable::recycle_uninit`], `ptr` must point to a uniquely owned
+    /// uninitialized allocation returned by [`Self::allocate_uninit`] that was never adopted, and
+    /// must not be used after this call.
+    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
+        // SAFETY: `ptr` came from `allocate_exposed::<Self>()` (`kalloc::Box::into_non_null`) and
+        // was not adopted.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+    }
+}
+
+impl<S: DispatcherState> sealed::Sealed for TypedDispatcher<S> {}
+
+// SAFETY: `TypedDispatcher<S>` is a `#[repr(C, align(8))]` struct embedding `Dispatcher` at
+// offset 0 with alignment `>= align_of::<Dispatcher>()` (asserted in `TYPE`), allocated via
+// `allocate_exposed`, delegates `HasRefCount` and `Recyclable` to `base`, and `S: DispatcherState`
+// guarantees `S::KIND` is variant 0 and `TypedDispatcher<S>` is the unique concrete dispatcher
+// type registered for `S::KIND.obj_type()`.
+unsafe impl<S: DispatcherState> DispatcherOps for TypedDispatcher<S> {
+    const TYPE: Option<zx_types::zx_obj_type_t> = {
+        assert!((S::KIND as u8) < (1u8 << DISPATCHER_KIND_VARIANT_SHIFT));
+        assert!(core::mem::offset_of!(Self, base) == 0);
+        assert!(core::mem::align_of::<Self>() >= core::mem::align_of::<Dispatcher>());
+        Some(S::KIND.obj_type())
+    };
+
+    #[inline]
+    fn as_dispatcher(&self) -> &Dispatcher {
+        &self.base
+    }
+
+    // `Self` is the concrete type of every kind of dispatcher it can refer to, so there is no need
+    // to dispatch on the kind.
+    #[inline]
+    fn on_zero_handles(&self) {
+        S::on_zero_handles(self);
+    }
+}
+
+impl<S> TypedDispatcher<S> {
+    /// Byte offset of the embedded `state` field within `TypedDispatcher<S>`.
+    pub(super) const STATE_OFFSET: usize = core::mem::offset_of!(Self, state);
+
+    /// Returns a reference to the underlying state object.
+    #[inline]
+    pub(super) fn state(&self) -> &S {
+        &self.state
+    }
+}
+
+impl<S: DispatcherState> TypedDispatcher<S> {
+    /// The variant-0 kind of this concrete dispatcher class.
+    const KIND: DispatcherKind = S::KIND;
+
+    /// Whether dispatchers of this class support waiting on signals.
+    const IS_WAITABLE: bool = S::IS_WAITABLE;
+
+    /// Returns the lock guarding this dispatcher's state.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// By [`DispatcherState`]'s `# Safety` contract, always returns the single
+    /// [`TrackedCriticalMutex`] exclusively guarding `self`'s signal/observer state (matching the
+    /// mutex acquired by `S`'s own locked state operations and any shared `PeerHolder`) without
+    /// acquiring locks or blocking.
+    #[inline]
+    fn get_lock(&self) -> &TrackedCriticalMutex {
+        self.state.lock().raw_mutex()
+    }
+
+    /// Updates signal state and notifies matching observers.
+    #[inline]
+    pub(super) fn update_state(&self, clear_mask: u32, set_mask: u32) {
         self.update_state_with_strobe(clear_mask, set_mask, 0);
     }
 
+    /// Updates signal state (including strobed signals) and notifies matching observers, using
+    /// `self`'s statically known lock when setting or strobing signals.
     #[inline]
-    fn update_state_with_strobe(&self, clear_mask: u32, set_mask: u32, strobe_mask: u32) {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`.
-        unsafe { &*self.dispatcher() }.update_state_with_strobe_dynamic(
-            clear_mask,
-            set_mask,
-            strobe_mask,
-        );
+    pub(super) fn update_state_with_strobe(
+        &self,
+        clear_mask: u32,
+        set_mask: u32,
+        strobe_mask: u32,
+    ) {
+        // SAFETY: By `TypedDispatcher::get_lock`'s `# Safety-usable invariant`, `self.get_lock()`
+        // returns the single mutex exclusively guarding `self`'s signal/observer state.
+        unsafe {
+            self.base.update_state_with_lock(|| self.get_lock(), clear_mask, set_mask, strobe_mask);
+        }
     }
 
     /// Updates signal state and notifies matching observers while holding `self`'s state lock.
@@ -135,11 +488,11 @@ pub unsafe trait DispatcherOps: sealed::Sealed {
     ///
     /// `token` must have been obtained by locking `self`'s own state lock (or the shared
     /// `PeerHolder` mutex for a peered dispatcher), not another instance's lock of the same
-    /// `Self::LockClass`.
+    /// `S::LockClass`.
     #[inline]
-    unsafe fn update_state_locked(
+    pub(super) unsafe fn update_state_locked(
         &self,
-        token: &LockToken<'_, Self::LockClass>,
+        token: &LockToken<'_, S::LockClass>,
         clear_mask: u32,
         set_mask: u32,
     ) {
@@ -157,19 +510,21 @@ pub unsafe trait DispatcherOps: sealed::Sealed {
     ///
     /// `token` must have been obtained by locking `self`'s own state lock (or the shared
     /// `PeerHolder` mutex for a peered dispatcher), not another instance's lock of the same
-    /// `Self::LockClass`.
+    /// `S::LockClass`.
     #[inline]
-    unsafe fn update_state_with_strobe_locked(
+    pub(super) unsafe fn update_state_with_strobe_locked(
         &self,
-        _token: &LockToken<'_, Self::LockClass>,
+        _token: &LockToken<'_, S::LockClass>,
         clear_mask: u32,
         set_mask: u32,
         strobe_mask: u32,
     ) {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`, and
-        // the caller guarantees `self`'s own state lock (or shared `PeerHolder` mutex) is held.
+        // SAFETY: By `DispatcherState`'s `# Safety` contract, `self.state.lock()` (class
+        // `S::LockClass`) is the single mutex exclusively guarding `self.base`'s signal/observer
+        // state, and per `# Safety` the caller guarantees `self`'s own state lock (or shared
+        // `PeerHolder` mutex) is held.
         unsafe {
-            (*self.dispatcher()).update_state_locked_raw(clear_mask, set_mask, strobe_mask);
+            self.base.update_state_locked_raw(clear_mask, set_mask, strobe_mask);
         }
     }
 
@@ -178,13 +533,12 @@ pub unsafe trait DispatcherOps: sealed::Sealed {
     /// Callers should hold `self`'s state lock (or the shared `PeerHolder` mutex for a peered
     /// dispatcher) to serialize signal transitions with observer registration and notification.
     #[inline]
-    fn raise_signals_locked(
+    pub(super) fn raise_signals_locked(
         &self,
-        _token: &LockToken<'_, Self::LockClass>,
-        signals: zx_types::zx_signals_t,
-    ) -> zx_types::zx_signals_t {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`.
-        unsafe { &*self.dispatcher() }.raise_signals_locked_raw(signals)
+        _token: &LockToken<'_, S::LockClass>,
+        signals: zx_signals_t,
+    ) -> zx_signals_t {
+        self.base.raise_signals_locked_raw(signals)
     }
 
     /// Notifies all observers watching one or more signals in `signals`, optionally associating
@@ -194,18 +548,20 @@ pub unsafe trait DispatcherOps: sealed::Sealed {
     ///
     /// `token` must have been obtained by locking `self`'s own state lock (or the shared
     /// `PeerHolder` mutex for a peered dispatcher), not another instance's lock of the same
-    /// `Self::LockClass`.
+    /// `S::LockClass`.
     #[inline]
-    unsafe fn notify_observers_locked_with_queue(
+    pub(super) unsafe fn notify_observers_locked_with_queue(
         &self,
-        _token: &LockToken<'_, Self::LockClass>,
-        signals: zx_types::zx_signals_t,
+        _token: &LockToken<'_, S::LockClass>,
+        signals: zx_signals_t,
         queue_to_own: Option<&OwnedWaitQueue>,
     ) {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`, and
-        // the caller guarantees `self`'s own state lock (or shared `PeerHolder` mutex) is held.
+        // SAFETY: By `DispatcherState`'s `# Safety` contract, `self.state.lock()` (class
+        // `S::LockClass`) is the single mutex exclusively guarding `self.base`'s signal/observer
+        // state, and per `# Safety` the caller guarantees `self`'s own state lock (or shared
+        // `PeerHolder` mutex) is held.
         unsafe {
-            (*self.dispatcher()).notify_observers_locked_raw(signals, queue_to_own);
+            self.base.notify_observers_locked_raw(signals, queue_to_own);
         }
     }
 
@@ -214,262 +570,179 @@ pub unsafe trait DispatcherOps: sealed::Sealed {
     /// Callers should hold `self`'s state lock (or the shared `PeerHolder` mutex for a peered
     /// dispatcher) when a signal snapshot must be synchronized with locked state transitions.
     #[inline]
-    fn signals_state_locked(
+    pub(super) fn signals_state_locked(
         &self,
-        _token: &LockToken<'_, Self::LockClass>,
-    ) -> zx_types::zx_signals_t {
-        // SAFETY: `self.dispatcher()` returns a valid pointer to an initialized `Dispatcher`.
-        unsafe { &*self.dispatcher() }.signals_state_locked_raw()
+        _token: &LockToken<'_, S::LockClass>,
+    ) -> zx_signals_t {
+        self.base.signals_state_locked_raw()
+    }
+
+    #[inline]
+    fn waitable_lock_impl(&self) -> Option<&TrackedCriticalMutex> {
+        S::IS_WAITABLE.then(|| self.get_lock())
+    }
+
+    #[inline]
+    fn get_related_koid_impl(&self) -> zx_koid_t {
+        S::get_related_koid(self)
+    }
+
+    #[inline]
+    fn user_signal_self_impl(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
+        S::user_signal_self(self, clear_mask, set_mask)
+    }
+
+    #[inline]
+    fn user_signal_peer_impl(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
+        S::user_signal_peer(self, clear_mask, set_mask)
+    }
+
+    #[inline]
+    fn on_zero_handles_impl(&self) {
+        S::on_zero_handles(self);
+    }
+
+    #[inline]
+    fn get_name_impl(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+        S::get_name(self, out_name)
+    }
+
+    #[inline]
+    fn set_name_impl(&self, name: &[u8]) -> Result<(), Status> {
+        S::set_name(self, name)
+    }
+
+    /// Allocates and pin-initializes a new `TypedDispatcher<S>` on the kernel heap with initial
+    /// `signals` and state initializer built by `state_init`, passing the slot's raw pointer and
+    /// newly assigned KOID.
+    pub(super) fn alloc_with_state<I>(
+        signals: zx_signals_t,
+        state_init: impl FnOnce(*const Self, zx_koid_t) -> I,
+    ) -> Result<RefPtr<Self>, Status>
+    where
+        I: PinInit<S, Infallible>,
+    {
+        // SAFETY: `RefPtr::pin_init` allocates `slot` via `allocate_exposed::<Self>()`, exposing
+        // full-allocation provenance. `init_in_place` initializes `base` with `S::KIND` and then
+        // pin-initializes `state` in place; both initializers are infallible.
+        let init = unsafe { Self::init_in_place(S::KIND, signals, state_init) };
+        RefPtr::pin_init(init).map_err(|_| Status::NO_MEMORY)
+    }
+
+    /// Returns a `PinInit` that initializes `base` (with `kind` and `signals`) and then
+    /// pin-initializes `state` in place using `state_init` (passing the slot's raw pointer and
+    /// newly assigned KOID).
+    ///
+    /// # Safety
+    ///
+    /// The caller must apply the returned [`PinInit`] only to offset-0 storage of a pinned
+    /// concrete dispatcher allocation (`Self`, or a `#[repr(C)]` subtype embedding `Self` at
+    /// offset 0 such as `MemoryStallEventDispatcher`) matching `kind` and created via
+    /// [`allocate_exposed`].
+    pub(super) unsafe fn init_in_place<I>(
+        kind: DispatcherKind,
+        signals: zx_signals_t,
+        state_init: impl FnOnce(*const Self, zx_koid_t) -> I,
+    ) -> impl PinInit<Self, Infallible>
+    where
+        I: PinInit<S, Infallible>,
+    {
+        const {
+            assert!(cfg!(panic = "abort"));
+        }
+        // SAFETY:
+        // - `pin_init_from_closure`: `slot` is valid for writes and pinned per `PinInit`. Both
+        //   `base` and `state` are initialized infallibly before returning `Ok(())`, and kernel
+        //   builds compile with `panic = "abort"` (asserted above), so a panic in `state_init` or
+        //   its initializer cannot unwind and skip dropping `base` before `recycle_uninit` frees
+        //   `slot`.
+        // - `Dispatcher::init`: caller guarantees the returned `PinInit` initializes offset-0
+        //   storage of a pinned `allocate_exposed` allocation matching `kind`. No `&Dispatcher` is
+        //   exposed to `state_init` before `state` is initialized.
+        // - `UnsafeCell::raw_get`: `base` was initialized on the preceding line with exclusive
+        //   access, so reading its `koid` field is valid and disjoint from `state_ptr`.
+        // - `state_ptr`: `ManuallyDrop<S>` is `#[repr(transparent)]` over `S`, so
+        //   `(&raw mut (*slot).state).cast::<S>()` is valid and properly aligned for `S`.
+        unsafe {
+            pin_init::pin_init_from_closure(move |slot: *mut Self| {
+                let base_ptr = &raw mut (*slot).base;
+                let Ok(()) = Dispatcher::init(kind, signals).__pinned_init(base_ptr);
+                let koid = *UnsafeCell::raw_get(&raw const (*base_ptr).koid);
+                let state_ptr = (&raw mut (*slot).state).cast::<S>();
+                let Ok(()) = state_init(slot.cast_const(), koid).__pinned_init(state_ptr);
+                Ok::<(), Infallible>(())
+            })
+        }
     }
 }
 
-/// Helper macro to declare facade structs and implement common facade traits for [`Dispatcher`]
-/// subtypes.
+/// Helper macro to declare concrete peered [`Dispatcher`] type aliases and implement
+/// [`DispatcherState`] plus peered operations (`init_peer`, `get_related_koid`,
+/// `user_signal_self`, `user_signal_peer`, `on_zero_handles`).
 ///
-/// `DispatcherSubtype::KIND` is derived from `$obj_type` via [`DispatcherKind::from_obj_type`]
-/// (variant 0). Because [`Dispatcher::is`] matches facades by `zx_obj_type_t`, this macro must
-/// only be used for the base facade of a given `$obj_type`, not for a narrower subclass that
-/// shares an object type with a distinct sibling or base class.
-///
-/// # Safety
-///
-/// This macro emits `unsafe impl fbl::IsOpaqueRefCounted` and `unsafe impl DispatcherOps` for
-/// `$type`. Callers must ensure:
-///
-/// - `$type` fronts a concrete C++ dispatcher class embedding the Rust `Dispatcher` at offset 0.
-/// - Every live `Dispatcher` whose [`Dispatcher::get_type`] equals `$obj_type` is a valid
-///   instance of the C++ class fronted by `$type`.
-/// - `$lock_class` is the `ksync` lock class of the mutex returned by [`DispatcherImpl::get_lock`]
-///   on `$type` (or `()` when `$type` exposes no lock of that class in Rust).
-/// - Any forwarded attributes (`$(#[$meta:meta])*`) do not alter the `#[repr(C, align(8))]`
-///   layout wrapping `Dispatcher` (checked by static assertions on size and alignment).
-macro_rules! impl_dispatcher_facade {
-    ($(#[$meta:meta])* $vis:vis struct $type:ident, $obj_type:expr, $lock_class:ty) => {
-        $(#[$meta])*
-        #[repr(C, align(8))]
-        $vis struct $type {
-            _base: $crate::object::Dispatcher,
-        }
-
-        ::zr::static_assert!(
-            core::mem::size_of::<$type>() == core::mem::size_of::<$crate::object::Dispatcher>()
-        );
-        ::zr::static_assert!(
-            core::mem::align_of::<$type>() == core::mem::align_of::<$crate::object::Dispatcher>()
-        );
-
-        impl core::ops::Deref for $type {
-            type Target = $crate::object::Dispatcher;
-            #[inline]
-            fn deref(&self) -> &Self::Target {
-                &self._base
-            }
-        }
-
-        // SAFETY: `$type` is a `#[repr(C, align(8))]` facade struct that contains `Dispatcher` at
-        // offset 0 and derefs directly to `Dispatcher`.
-        unsafe impl fbl::IsOpaqueRefCounted for $type {
-            type TargetBase = $crate::object::Dispatcher;
-        }
-
-        impl $crate::object::dispatcher::sealed::Sealed for $type {}
-
-        // SAFETY: `$type` is a `#[repr(C, align(8))]` struct wrapping `Dispatcher` at offset 0
-        // (same size and alignment as `Dispatcher`), `TYPE` is `Some($obj_type)`, `LockClass` is
-        // the `DispatcherImpl::get_lock()` lock class (or `()`) for the C++ dispatcher class
-        // fronted by `$type`, and `dispatcher(&self)` returns `core::ptr::from_ref(&self._base)`.
-        unsafe impl $crate::object::DispatcherOps for $type {
-            const TYPE: Option<zx_types::zx_obj_type_t> = Some($obj_type);
-            type LockClass = $lock_class;
-
-            #[inline]
-            fn dispatcher(&self) -> *const $crate::object::Dispatcher {
-                core::ptr::from_ref(&self._base)
-            }
-
-            // `$type` is the facade of every kind of dispatcher it can refer to, so there is no
-            // need to dispatch on the kind.
-            #[inline]
-            fn on_zero_handles(&self) {
-                <Self as $crate::object::DispatcherImpl>::on_zero_handles(self);
-            }
-
-            #[inline]
-            fn update_state_with_strobe(&self, clear_mask: u32, set_mask: u32, strobe_mask: u32) {
-                // SAFETY: `<Self as DispatcherImpl>::get_lock(self)` returns `self`'s own lock.
-                unsafe {
-                    self._base.update_state_with_lock(
-                        || <Self as $crate::object::DispatcherImpl>::get_lock(self),
-                        clear_mask,
-                        set_mask,
-                        strobe_mask,
-                    );
-                }
-            }
-        }
-
-        impl $crate::object::DispatcherSubtype for $type {
-            const KIND: $crate::object::DispatcherKind =
-                $crate::object::DispatcherKind::from_obj_type($obj_type);
-        }
-    };
-    ($(#[$meta:meta])* $vis:vis struct $type:ident, $obj_type:expr) => {
-        $crate::object::dispatcher::impl_dispatcher_facade!(
-            $(#[$meta])* $vis struct $type, $obj_type, ()
-        );
-    };
-}
-pub(crate) use impl_dispatcher_facade;
-
-/// Helper macro to declare facade structs and implement common facade traits and state access
-/// methods for Dispatcher subtypes with state.
-macro_rules! impl_dispatcher_facade_with_state {
-    (
-        @base
-        $(#[$meta:meta])* $vis:vis struct $type:ident,
-        $state:ident,
-        $obj_type:expr,
-        $offset_const:expr,
-        $lock_class:ty,
-        $($lock_field:tt)+
-    ) => {
-        paste::paste! {
-            $crate::object::dispatcher::impl_dispatcher_facade!($(#[$meta])* $vis struct $type, $obj_type, $lock_class);
-
-            impl $type {
-                /// Returns a reference to the underlying state object.
-                #[inline]
-                pub fn state(&self) -> &$state {
-                    // `self` only grants provenance over the 40-byte `Dispatcher` base subobject;
-                    // recover provenance over the enclosing C++ subclass allocation exposed in
-                    // `rust_dispatcher_init`.
-                    let ptr = core::ptr::with_exposed_provenance::<$state>(
-                        core::ptr::from_ref(self).addr().wrapping_add($offset_const as usize),
-                    );
-                    // SAFETY: Every live `$type` embeds an initialized `$state` at `$offset_const`
-                    // (verified by `DISPATCHER_VERIFY_OFFSET` in its C++ constructor) within the
-                    // same allocation whose provenance was exposed by `rust_dispatcher_init`.
-                    unsafe { &*ptr }
-                }
-
-                /// Returns the lock guarding this dispatcher's state.
-                #[inline]
-                pub(super) fn get_lock(&self) -> &$crate::ksync_kernel::TrackedCriticalMutex {
-                    let lock_ref: &ksync::KMutex<
-                        $lock_class,
-                        $crate::ksync_kernel::TrackedCriticalMutex,
-                    > = &self.state().$($lock_field)+;
-                    lock_ref.raw_mutex()
-                }
-            }
-
-            /// Destroys a `$state` in-place.
-            ///
-            /// # Safety
-            ///
-            /// `state` must be a valid, aligned, non-null pointer with exclusive access to an
-            /// initialized and pinned `$state`. Neither `state` nor the enclosing dispatcher's
-            /// Rust state may be accessed again after this call.
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<rust_ $type:snake _state_destroy>](
-                state: *mut $state,
-            ) {
-                // SAFETY: Guaranteed by the caller; drops the pinned `$state` in place.
-                unsafe {
-                    core::ptr::drop_in_place(state);
-                }
-            }
-        }
-    };
-    ($(#[$meta:meta])* $vis:vis struct $type:ident, $state:ident, $obj_type:expr, $offset_const:expr) => {
-        paste::paste! {
-            $crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-                @base
-                $(#[$meta])* $vis struct $type,
-                $state,
-                $obj_type,
-                $offset_const,
-                [<$state LockClass>],
-                lock
-            );
-        }
-    };
-}
-pub(crate) use impl_dispatcher_facade_with_state;
-
-/// Helper macro to declare facade structs and implement common facade traits, state access methods,
-/// and peered dispatcher operations (init_peer, get_related_koid, user_signal_self,
-/// user_signal_peer, on_zero_handles) for PeeredDispatcher subtypes with state.
-///
-/// It also implements `DispatcherImpl` with those operations, and with the methods given in
-/// `dispatcher_impl`, if any. If `on_zero_handles_unlocked` is given, it is invoked at the end of
-/// `on_zero_handles` after the peer mutex has been released. Peered dispatchers are waitable.
-macro_rules! impl_peered_dispatcher_facade_with_state {
+/// If `on_zero_handles_unlocked` is given, it is invoked at the end of `on_zero_handles` after the
+/// peer mutex has been released. Peered dispatchers are waitable.
+macro_rules! define_peered_dispatcher {
     (
         $(#[$meta:meta])* $vis:vis struct $type:ident,
         $state:ident,
         $obj_type:expr,
-        $offset_const:expr,
         allowed_signals: $allowed_signals:expr
         $(, on_zero_handles_unlocked: $on_zero_handles_unlocked:expr)?
         $(, dispatcher_impl: { $($dispatcher_impl:tt)* })? $(,)?
     ) => {
-        $crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-            @base
-            $(#[$meta])* $vis struct $type,
-            $state,
-            $obj_type,
-            $offset_const,
-            $crate::object::dispatcher::PeerHolderMuClass<$type>,
-            peered.holder.mu
-        );
+        $(#[$meta])*
+        $vis type $type = $crate::object::dispatcher::TypedDispatcher<$state>;
 
-        impl $crate::object::DispatcherImpl for $type {
+        // SAFETY: `$type` is the unique concrete dispatcher type registered for `$obj_type`
+        // (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently returns
+        // `&self.peered.holder.mu`, the single shared `PeerHolder` mutex exclusively guarding
+        // signal/observer state, without acquiring locks or blocking.
+        unsafe impl $crate::object::dispatcher::DispatcherState for $state {
+            const KIND: $crate::object::DispatcherKind =
+                $crate::object::DispatcherKind::from_obj_type($obj_type);
+            const IS_WAITABLE: bool = true;
+            type LockClass = $crate::object::dispatcher::PeerHolderMuClass<$type>;
+
             #[inline]
-            fn get_lock(&self) -> &$crate::ksync_kernel::TrackedCriticalMutex {
-                $type::get_lock(self)
+            fn lock(
+                &self,
+            ) -> &ksync::KMutex<Self::LockClass, $crate::ksync_kernel::TrackedCriticalMutex> {
+                &self.peered.holder.mu
             }
 
             #[inline]
-            fn get_related_koid(&self) -> zx_types::zx_koid_t {
-                $type::get_related_koid(self)
-            }
-
-            #[inline]
-            fn is_waitable(&self) -> bool {
-                Self::IS_WAITABLE
+            fn get_related_koid(disp: &$type) -> zx_types::zx_koid_t {
+                $type::get_related_koid(disp)
             }
 
             #[inline]
             fn user_signal_self(
-                &self,
+                disp: &$type,
                 clear_mask: u32,
                 set_mask: u32,
             ) -> Result<(), zx_status::Status> {
-                $type::user_signal_self(self, clear_mask, set_mask)
+                $type::user_signal_self(disp, clear_mask, set_mask)
             }
 
             #[inline]
             fn user_signal_peer(
-                &self,
+                disp: &$type,
                 clear_mask: u32,
                 set_mask: u32,
             ) -> Result<(), zx_status::Status> {
-                $type::user_signal_peer(self, clear_mask, set_mask)
+                $type::user_signal_peer(disp, clear_mask, set_mask)
             }
 
             #[inline]
-            fn on_zero_handles(&self) {
-                $type::on_zero_handles(self);
+            fn on_zero_handles(disp: &$type) {
+                $type::on_zero_handles(disp);
             }
 
             $($($dispatcher_impl)*)?
         }
 
         impl $type {
-            /// Peered dispatchers support waiting on signals.
-            pub(crate) const IS_WAITABLE: bool = true;
-
             /// Initializes the peer reference and peer KOID.
             pub(crate) fn init_peer(&self, peer: fbl::RefPtr<Self>) {
                 let peer_koid = peer.get_koid();
@@ -486,7 +759,7 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
 
             /// Signals this dispatcher endpoint.
             // Not inlined: acquiring the peer mutex would otherwise inline into
-            // `Dispatcher::visit<UserSignalSelf>`, adding a stack frame and callee-saved spills
+            // `Dispatcher::user_signal_self`, adding a stack frame and callee-saved spills
             // to every `zx_object_signal` call regardless of object type.
             #[inline(never)]
             pub fn user_signal_self(
@@ -507,7 +780,7 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
 
             /// Signals the peer dispatcher endpoint.
             // Not inlined: acquiring the peer mutex would otherwise inline into
-            // `Dispatcher::visit<UserSignalPeer>`, adding a stack frame and callee-saved spills
+            // `Dispatcher::user_signal_peer`, adding a stack frame and callee-saved spills
             // to every `zx_object_signal_peer` call regardless of object type.
             #[inline(never)]
             pub fn user_signal_peer(
@@ -531,7 +804,8 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
             /// Handles zero handles condition by clearing the peer reference and calling
             /// `on_zero_handles_locked` on self and `on_peer_zero_handles_locked` on peer.
             // Not inlined: acquiring the peer mutex would otherwise inline into
-            // `Dispatcher::visit<OnZeroHandles>`, adding a stack frame to every last-handle close.
+            // `Dispatcher::on_zero_handles_dynamic`, adding a stack frame to every last-handle
+            // close.
             #[inline(never)]
             pub fn on_zero_handles(&self) {
                 let peer = {
@@ -559,72 +833,10 @@ macro_rules! impl_peered_dispatcher_facade_with_state {
         }
     };
 }
-pub(crate) use impl_peered_dispatcher_facade_with_state;
-
-/// Helper macro to generate the standard `rust_<type>_state_init` FFI trampoline of a peered
-/// dispatcher.
-macro_rules! impl_peered_dispatcher_state_init {
-    ($type:ident, $state:ident $(, $arg:ident : $arg_ty:ty)* $(,)?) => {
-        paste::paste! {
-            /// Initializes a `$state` in-place using `$state::init(holder, ...)`.
-            ///
-            /// # Safety
-            ///
-            /// `ptr` must point to uninitialized memory of at least `size_of::<$state>()` bytes,
-            /// and the other arguments must satisfy the requirements of `$state::init`.
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<rust_ $type:snake _state_init>](
-                ptr: *mut $state,
-                holder: fbl::RefPtr<$crate::object::dispatcher::PeerHolder<$type>>,
-                $( $arg : $arg_ty ),*
-            ) {
-                // SAFETY: `ptr` points to uninitialized memory allocated for `$state`, and the
-                // other arguments satisfy the requirements of `$state::init`.
-                unsafe {
-                    let _ = pin_init::PinInit::__pinned_init(
-                        $state::init(holder, $( $arg ),*),
-                        ptr,
-                    );
-                }
-            }
-        }
-    };
-}
-pub(crate) use impl_peered_dispatcher_state_init;
-
-/// Helper macro to generate standard `rust_<type>_state_init` FFI trampolines.
-macro_rules! impl_dispatcher_state_init {
-    ($type:ident, $state:ident $(, $arg:ident : $arg_ty:ty)* $(,)?) => {
-        paste::paste! {
-            /// Initializes a `$state` in-place using `$state::init(dispatcher, ...)`.
-            ///
-            /// # Safety
-            ///
-            /// `ptr` must point to uninitialized memory of at least `size_of::<$state>()` bytes,
-            /// `dispatcher` must point to the enclosing `$type`, and the other arguments must
-            /// satisfy the requirements of `$state::init`.
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<rust_ $type:snake _state_init>](
-                ptr: *mut $state,
-                dispatcher: *const $type,
-                $( $arg : $arg_ty ),*
-            ) {
-                // SAFETY: `ptr` points to uninitialized memory allocated for `$state`, and the
-                // other arguments satisfy the requirements of `$state::init`.
-                unsafe {
-                    let _ = pin_init::PinInit::__pinned_init(
-                        $state::init(dispatcher, $( $arg ),*),
-                        ptr,
-                    );
-                }
-            }
-        }
-    };
-}
-pub(crate) use impl_dispatcher_state_init;
+pub(crate) use define_peered_dispatcher;
 
 /// Type-erased lock class used by [`Dispatcher`] when locking through
-/// [`DispatcherImpl::get_lock`].
+/// [`Dispatcher::get_lock`].
 ///
 /// The concrete subclass's runtime lockdep `LockClassId` is stored inside its
 /// [`TrackedCriticalMutex`] when initialized by `KMutex::init`, so locking through this
@@ -651,22 +863,20 @@ define_kcounter!(DISPATCHER_DESTROY_COUNT, "dispatcher.destroy", Sum);
 /// current thread's [`deferred_deleter`](crate::kernel::deferred_deleter) queue to unwind
 /// recursive destruction iteratively without overflowing the kernel stack.
 ///
-/// Every concrete C++ dispatcher class embeds 40-byte `OpaqueStorage` at offset 0 for this struct
-/// via `DECLARE_DISPATCHER(Class)`.
+/// Every concrete dispatcher type is a [`TypedDispatcher<S>`] embedding this struct at offset 0.
 #[pin_data(PinnedDrop)]
 #[repr(C, align(8))]
 pub struct Dispatcher {
-    /// Intrusive reference count shared across Rust `RefPtr` and C++ `fbl::RefPtr`.
+    /// Intrusive reference count shared across `RefPtr<Dispatcher>` and concrete `RefPtr<T>`.
     ref_count: RefCounted,
-    /// Holds the kind of this dispatcher in the low byte and `kDispatcherKindCanaryMagic` in the
+    /// Holds the kind of this dispatcher in the low byte and `DISPATCHER_KIND_CANARY_MAGIC` in the
     /// upper three bytes, guarding against using a corrupt or destroyed dispatcher. Wrapped in
     /// [`UnsafeCell`] alongside every other field so [`Dispatcher`] carries zero `Freeze` bytes;
     /// initialized by `Dispatcher::init` and zeroed in `PinnedDrop`.
     kind_canary: UnsafeCell<u32>,
     /// Immutable kernel object ID. Wrapped in [`UnsafeCell`] alongside every other field so
-    /// [`Dispatcher`] and its concrete facades carry zero `Freeze` bytes (required when
-    /// `JobDispatcher` traverses raw child lists whose elements may concurrently have entered
-    /// their C++ subclass destructor while blocked on the parent's lock).
+    /// [`Dispatcher`] carries zero `Freeze` bytes (required when `JobDispatcher` traverses raw
+    /// child lists whose elements may concurrently be entering deferred teardown).
     koid: UnsafeCell<zx_koid_t>,
     /// Number of live handles referring to this dispatcher.
     handle_count: AtomicU32,
@@ -689,14 +899,14 @@ pub struct Dispatcher {
     // Safety invariant: Initialized to `UNQUEUED` in `Dispatcher::init`, stays `UNQUEUED` while
     // `ref_count > 0`, is enqueued at most once on the `1 -> 0` transition under unique ownership
     // in `<Dispatcher as Recyclable>::recycle`, and is unlinked back to `UNQUEUED` before
-    // `Dispatcher::destroy_deferred` runs `PinnedDrop`.
+    // `Dispatcher::destroy_deferred` runs concrete teardown.
     #[pin]
     delete_node: DeferredDeleteNode,
 }
 
-zr::static_assert_size_and_align!(Dispatcher, kDispatcherStorageSize, kDispatcherStorageAlign);
+zr::static_assert_size_and_align!(Dispatcher, 40, 8);
 zr::static_assert!(core::mem::offset_of!(Dispatcher, ref_count) == 0);
-zr::static_assert!(core::mem::offset_of!(Dispatcher, kind_canary) == kDispatcherKindCanaryOffset);
+zr::static_assert!(core::mem::offset_of!(Dispatcher, kind_canary) == 4);
 // SAFETY: Every mutable field of `Dispatcher` is either atomic (`ref_count`, `handle_count`,
 // `signals`), synchronized by `self.get_lock()` (`observers`), or mutated only under exclusive
 // construction/destruction (`kind_canary`, `delete_node`), while `koid` is immutable after
@@ -722,9 +932,11 @@ impl HasRefCountUpgradeable for Dispatcher {}
 
 // The refcount of this object has reached zero: enqueue self onto the current thread's deferred
 // deletion queue to avoid deep destructor recursion on the small kernel stack.
-// SAFETY: `Dispatcher::recycle` enqueues `ptr` onto the current thread's `DeferredDeleteScope` via
-// `deferred_deleter::enqueue_dispatcher`, which later dispatches concrete teardown via
-// `Dispatcher::destroy_deferred` after recovering whole-allocation provenance.
+// SAFETY: `Dispatcher::recycle` enqueues `ptr` (an offset-0 `Dispatcher` pointer of a concrete
+// dispatcher allocation created via `allocate_exposed`) onto the current thread's
+// `DeferredDeleteScope` via `deferred_deleter::enqueue_dispatcher`, which later dispatches
+// concrete teardown via `Dispatcher::destroy_deferred` after recovering whole-allocation
+// provenance.
 unsafe impl Recyclable for Dispatcher {
     /// Enqueues the `Dispatcher` whose final reference has been released onto the current thread's
     /// `DeferredDeleteScope` (or drains iteratively if no scope is active). Kept out of line so
@@ -732,7 +944,9 @@ unsafe impl Recyclable for Dispatcher {
     ///
     /// # Safety
     ///
-    /// See [`Recyclable::recycle`].
+    /// See [`Recyclable::recycle`]: `ptr` must be non-null, properly aligned for `Dispatcher`,
+    /// point to a live, initialized `Dispatcher` allocated for `Self::recycle` whose final strong
+    /// reference has been released, and have no active aliasing `&mut` references to `*ptr`.
     ///
     /// # Panics
     ///
@@ -747,7 +961,7 @@ unsafe impl Recyclable for Dispatcher {
     #[inline(never)]
     unsafe fn recycle(ptr: NonNull<Self>) {
         // SAFETY: By `Recyclable::recycle`, `ptr` points to a live, initialized `Dispatcher` at
-        // offset 0 of its concrete C++ dispatcher allocation whose final strong reference was just
+        // offset 0 of its concrete dispatcher allocation whose final strong reference was just
         // released, and `kind_canary` is immutable while live (so any concurrent zero-refcount
         // raw-list walker only forms shared references). The short-lived shared borrow ends before
         // enqueuing.
@@ -756,13 +970,13 @@ unsafe impl Recyclable for Dispatcher {
         let node = unsafe { Self::delete_node_raw(ptr) };
         // SAFETY: By `Recyclable::recycle` and `Dispatcher`'s type invariants, `ptr` is a valid,
         // 8-byte-aligned, uniquely owned (`refcount == 0`) offset-0 `Dispatcher` pointer of a
-        // live, initialized heap-allocated concrete C++ dispatcher (whose whole-allocation
-        // provenance was exposed by `rust_dispatcher_init`), with any concurrent zero-refcount
-        // walkers (such as `JobDispatcher` raw child list traversals) restricted to shared
-        // references and synchronized interior-mutable fields (`Dispatcher` has zero `Freeze`
-        // bytes) without mutating immutable fields or calling `AddRef`, and `node` is its embedded
-        // `UNQUEUED` `DeferredDeleteNode` whose ownership transfers to the deferred deletion
-        // queue. Live `RefPtr<Dispatcher>` drops run on an initialized `Thread` (after
+        // live, initialized heap-allocated concrete dispatcher (whose whole-allocation provenance
+        // was exposed by `allocate_exposed`), with any concurrent zero-refcount walkers (such as
+        // `JobDispatcher` raw child list traversals) restricted to shared references and
+        // synchronized interior-mutable fields (`Dispatcher` has zero `Freeze` bytes) without
+        // mutating immutable fields or calling `AddRef`, and `node` is its embedded `UNQUEUED`
+        // `DeferredDeleteNode` whose ownership transfers to the deferred deletion queue. Live
+        // `RefPtr<Dispatcher>` drops run on an initialized `Thread` (after
         // `construct_first_thread` / `create_idle_thread`), `enqueue_dispatcher` panics in all
         // build configurations if `blocking_disallowed()`, any active `DeferredDeleteScope` has no
         // aliasing Rust references (upheld by scope-entry contracts), and no-scope drops run in
@@ -792,250 +1006,11 @@ impl PinnedDrop for Dispatcher {
     }
 }
 
-/// A facade for a concrete dispatcher class, which unlike the `Dispatcher` facade has a kind of
-/// its own. Implemented by the facade macros.
-pub trait DispatcherSubtype: DispatcherOps {
-    /// The kind of the concrete class this facade describes.
-    const KIND: DispatcherKind;
-}
-
-/// Gives access to the `Dispatcher` base of a dispatcher facade, including through a
-/// `&dyn DispatcherImpl`.
-pub trait DispatcherBase {
-    /// Returns the `Dispatcher` base of `self`.
-    fn base(&self) -> &Dispatcher;
-}
-
-impl<T: core::ops::Deref<Target = Dispatcher>> DispatcherBase for T {
-    #[inline]
-    fn base(&self) -> &Dispatcher {
-        self
-    }
-}
-
-/// The behavior of a concrete dispatcher class. Every dispatcher facade implements it.
-///
-/// Within `crate::object`, `Dispatcher::as_dyn` returns a `&dyn DispatcherImpl` for any
-/// dispatcher, and `Dispatcher::visit` calls into it with static dispatch. The `Dispatcher`
-/// methods of the same names (except `Dispatcher::is_waitable`, which checks a compile-time
-/// bitmask derived from each facade's `IS_WAITABLE` constant) and `DispatcherOps::on_zero_handles`
-/// dispatch to this trait through `Dispatcher::visit`.
-///
-/// An implementation that forwards to an inherent method of its facade must name that method by
-/// path (`Self::get_name(self, out_name)`), never call it as `self.get_name(out_name)`. If the
-/// facade has no inherent method of that name, the method call finds the `Dispatcher` one through
-/// `Deref`, which dispatches back to the implementation and recurses without end.
-pub trait DispatcherImpl: DispatcherBase {
-    /// Returns the lock protecting this dispatcher's signal/observer state and subtype state.
-    fn get_lock(&self) -> &TrackedCriticalMutex;
-
-    /// Returns the koid of the object this one is related to, such as the peer of a peered
-    /// dispatcher or the process of a thread, or `ZX_KOID_INVALID`.
-    #[inline]
-    fn get_related_koid(&self) -> zx_koid_t {
-        ZX_KOID_INVALID
-    }
-
-    /// Returns whether this dispatcher supports waiting on signals.
-    ///
-    /// Callers invoke this both before acquiring the dispatcher's `CriticalMutex` (for example, in
-    /// `waitable_lock()`) and while holding it (for example, in `update_state_locked_raw`) or the
-    /// handle table read lock (for example, in `sys_port_cancel`), so implementations must not
-    /// acquire locks, block, or access lock-guarded state.
-    fn is_waitable(&self) -> bool;
-
-    /// Signals this dispatcher directly from user space (`zx_object_signal`).
-    #[inline]
-    fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
-        user_signal_self_solo(self, clear_mask, set_mask, 0)
-    }
-
-    /// Signals this dispatcher's peer from user space (`zx_object_signal_peer`).
-    ///
-    /// Fails with `Status::NOT_SUPPORTED` for dispatchers that have no peer.
-    #[inline]
-    fn user_signal_peer(&self, _clear_mask: u32, _set_mask: u32) -> Result<(), Status> {
-        Err(Status::NOT_SUPPORTED)
-    }
-
-    /// Called when the last handle to this dispatcher goes away.
-    #[inline]
-    fn on_zero_handles(&self) {}
-
-    /// Writes a null-terminated name of `ZX_MAX_NAME_LEN - 1` or fewer characters to `out_name`.
-    ///
-    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
-    #[inline]
-    fn get_name(&self, _out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
-        Err(Status::WRONG_TYPE)
-    }
-
-    /// Sets the name, truncated to `ZX_MAX_NAME_LEN - 1` characters and null-terminated.
-    ///
-    /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
-    #[inline]
-    fn set_name(&self, _name: &[u8]) -> Result<(), Status> {
-        Err(Status::WRONG_TYPE)
-    }
-}
-
-/// Signals `disp` on behalf of [`DispatcherImpl::user_signal_self`], for dispatchers that have no
-/// peer. User space may clear and set the signals in `ZX_USER_SIGNAL_ALL` and `extra_signals`.
-///
-/// Fails with `Status::NOT_SUPPORTED` if `disp` is not waitable, and with `Status::INVALID_ARGS`
-/// if either mask holds any other signal.
-#[inline]
-pub(super) fn user_signal_self_solo<T: DispatcherImpl + ?Sized>(
-    disp: &T,
-    clear_mask: u32,
-    set_mask: u32,
-    extra_signals: zx_signals_t,
-) -> Result<(), Status> {
-    if !disp.is_waitable() {
-        core::hint::cold_path();
-        return Err(Status::NOT_SUPPORTED);
-    }
-    // Generic objects can set all USER_SIGNALs. Particular object types (events and
-    // eventpairs) may be able to set more.
-    let allowed_signals = ZX_USER_SIGNAL_ALL | extra_signals;
-    if (set_mask & !allowed_signals) != 0 || (clear_mask & !allowed_signals) != 0 {
-        core::hint::cold_path();
-        return Err(Status::INVALID_ARGS);
-    }
-    // SAFETY: `disp.get_lock()` returns `disp`'s own lock for `disp`'s concrete class.
-    unsafe {
-        disp.base().update_state_with_lock(|| disp.get_lock(), clear_mask, set_mask, 0);
-    }
-    Ok(())
-}
-
-/// An operation that [`Dispatcher::visit`] applies to the facade of a dispatcher's concrete
-/// class.
-pub(super) trait DispatcherVisitor<'a> {
-    /// The result of the operation.
-    type Output;
-
-    /// Applies the operation to `disp`, the facade of a dispatcher whose concrete class `T`
-    /// describes.
-    fn visit<T: DispatcherImpl + 'a>(self, disp: &'a T) -> Self::Output;
-}
-
-/// The visitors that dispatch the methods of [`Dispatcher`] and
-/// [`DispatcherOps::on_zero_handles`] to the [`DispatcherImpl`] of a dispatcher's concrete class.
-mod visitors {
-    use super::{DispatcherImpl, DispatcherVisitor};
-    use crate::ksync_kernel::TrackedCriticalMutex;
-    use zx_status::Status;
-    use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
-
-    /// Calls [`DispatcherImpl::get_lock`].
-    pub(super) struct GetLock;
-
-    impl<'a> DispatcherVisitor<'a> for GetLock {
-        type Output = &'a TrackedCriticalMutex;
-
-        #[inline]
-        fn visit<T: DispatcherImpl + 'a>(self, disp: &'a T) -> &'a TrackedCriticalMutex {
-            disp.get_lock()
-        }
-    }
-
-    /// Calls [`DispatcherImpl::get_lock`] if [`DispatcherImpl::is_waitable`] is true.
-    pub(super) struct GetWaitableLock;
-
-    impl<'a> DispatcherVisitor<'a> for GetWaitableLock {
-        type Output = Option<&'a TrackedCriticalMutex>;
-
-        #[inline]
-        fn visit<T: DispatcherImpl + 'a>(self, disp: &'a T) -> Option<&'a TrackedCriticalMutex> {
-            disp.is_waitable().then(|| disp.get_lock())
-        }
-    }
-
-    /// Calls [`DispatcherImpl::get_related_koid`].
-    pub(super) struct GetRelatedKoid;
-
-    impl DispatcherVisitor<'_> for GetRelatedKoid {
-        type Output = zx_koid_t;
-
-        #[inline]
-        fn visit<T: DispatcherImpl>(self, disp: &T) -> zx_koid_t {
-            disp.get_related_koid()
-        }
-    }
-
-    /// Calls [`DispatcherImpl::user_signal_self`].
-    pub(super) struct UserSignalSelf {
-        pub(super) clear_mask: u32,
-        pub(super) set_mask: u32,
-    }
-
-    impl DispatcherVisitor<'_> for UserSignalSelf {
-        type Output = Result<(), Status>;
-
-        #[inline]
-        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
-            disp.user_signal_self(self.clear_mask, self.set_mask)
-        }
-    }
-
-    /// Calls [`DispatcherImpl::user_signal_peer`].
-    pub(super) struct UserSignalPeer {
-        pub(super) clear_mask: u32,
-        pub(super) set_mask: u32,
-    }
-
-    impl DispatcherVisitor<'_> for UserSignalPeer {
-        type Output = Result<(), Status>;
-
-        #[inline]
-        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
-            disp.user_signal_peer(self.clear_mask, self.set_mask)
-        }
-    }
-
-    /// Calls [`DispatcherImpl::on_zero_handles`].
-    pub(super) struct OnZeroHandles;
-
-    impl DispatcherVisitor<'_> for OnZeroHandles {
-        type Output = ();
-
-        #[inline]
-        fn visit<T: DispatcherImpl>(self, disp: &T) {
-            disp.on_zero_handles();
-        }
-    }
-
-    /// Calls [`DispatcherImpl::get_name`].
-    pub(super) struct GetName<'a>(pub(super) &'a mut [u8; ZX_MAX_NAME_LEN]);
-
-    impl DispatcherVisitor<'_> for GetName<'_> {
-        type Output = Result<(), Status>;
-
-        #[inline]
-        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
-            disp.get_name(self.0)
-        }
-    }
-
-    /// Calls [`DispatcherImpl::set_name`].
-    pub(super) struct SetName<'a>(pub(super) &'a [u8]);
-
-    impl DispatcherVisitor<'_> for SetName<'_> {
-        type Output = Result<(), Status>;
-
-        #[inline]
-        fn visit<T: DispatcherImpl>(self, disp: &T) -> Result<(), Status> {
-            disp.set_name(self.0)
-        }
-    }
-}
-
 /// Returns the value of the `DispatcherKind` with object type `obj_type` and variant `variant`.
 const fn kind_value(obj_type: zx_obj_type_t, variant: u8) -> u8 {
-    assert!(obj_type & !(kDispatcherKindObjTypeMask as zx_obj_type_t) == 0);
-    assert!(variant <= u8::MAX >> kDispatcherKindVariantShift);
-    (obj_type as u8) | (variant << kDispatcherKindVariantShift)
+    assert!(obj_type & !(DISPATCHER_KIND_OBJ_TYPE_MASK as zx_obj_type_t) == 0);
+    assert!(variant <= u8::MAX >> DISPATCHER_KIND_VARIANT_SHIFT);
+    (obj_type as u8) | (variant << DISPATCHER_KIND_VARIANT_SHIFT)
 }
 
 /// Expands to the variant of a `define_dispatcher_kinds!` entry, which defaults to 0.
@@ -1048,23 +1023,38 @@ macro_rules! kind_variant {
     };
 }
 
+/// Expands to the deferred destructor call for a `define_dispatcher_kinds!` entry.
+macro_rules! kind_destroy_call {
+    ($concrete:ident, $ptr:expr,) => {
+        destroy_concrete_default::<$concrete>($ptr)
+    };
+    ($concrete:ident, $ptr:expr, $destroy:path) => {
+        $destroy($ptr)
+    };
+}
+
 /// Defines `DispatcherKind`, and everything else that depends on the set of kinds, from one list.
 ///
-/// Each entry names a concrete C++ dispatcher class without its `Dispatcher` suffix, its object
-/// type, its variant if another class has the same object type, and the facade that implements
-/// its behavior in Rust.
+/// Each entry names a concrete dispatcher class without its `Dispatcher` suffix, its object type,
+/// its variant if another class has the same object type, the concrete type that implements its
+/// behavior, and an optional custom `[destroy: path]` function run before freeing.
 macro_rules! define_dispatcher_kinds {
-    ($($kind:ident($obj_type:expr $(, $variant:expr)?) => $facade:ident,)+) => {
-        /// Names the concrete class of a [`Dispatcher`], like the C++ `DispatcherKind`.
+    (
+        $(
+            $kind:ident($obj_type:expr $(, $variant:expr)?) => $concrete:ident
+                $([destroy: $destroy:path])?,
+        )+
+    ) => {
+        /// Names the concrete class of a [`Dispatcher`].
         ///
         /// The low bits of a kind are the object type of its class, and the bits from
-        /// `kDispatcherKindVariantShift` up tell apart classes that share an object type. Every
+        /// `DISPATCHER_KIND_VARIANT_SHIFT` up tell apart classes that share an object type. Every
         /// `Dispatcher` stores its kind in a canary, where [`Dispatcher::kind`] reads it.
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum DispatcherKind {
             $(
-                #[doc = concat!("A C++ `", stringify!($kind), "Dispatcher`.")]
+                #[doc = concat!("A concrete `", stringify!($kind), "Dispatcher`.")]
                 $kind = kind_value($obj_type, kind_variant!($($variant)?)),
             )+
         }
@@ -1082,8 +1072,8 @@ macro_rules! define_dispatcher_kinds {
 
             /// Number of kind values covered by each 64-bit word of the kind bitmasks.
             ///
-            /// Because `kDispatcherKindVariantShift == 6`, all variant-0 kinds (the 31 base object
-            /// types) have values in `0..64` and occupy the low word, while variant-1 kinds
+            /// Because `DISPATCHER_KIND_VARIANT_SHIFT == 6`, all variant-0 kinds (the 31 base
+            /// object types) have values in `0..64` and occupy the low word, while variant-1 kinds
             /// (currently only `MemoryStallEvent = 0x45`) have values in `64..128` and occupy the
             /// high word.
             const MASK_WORD_BITS: u8 = u64::BITS as u8;
@@ -1112,7 +1102,7 @@ macro_rules! define_dispatcher_kinds {
             const VALID_MASK_HI: u64 = (Self::VALID_MASK >> Self::MASK_WORD_BITS) as u64;
 
             /// Bitmask of waitable [`DispatcherKind`] values (`0..128`), derived from each
-            /// facade's `IS_WAITABLE` constant.
+            /// concrete dispatcher's `IS_WAITABLE` constant.
             const WAITABLE_MASK: u128 = {
                 let mut mask = 0u128;
                 $(
@@ -1120,7 +1110,7 @@ macro_rules! define_dispatcher_kinds {
                         (Self::$kind as u32) < Self::MASK_MAX_KIND as u32,
                         "DispatcherKind value exceeds 128-bit mask capacity",
                     );
-                    if $facade::IS_WAITABLE {
+                    if $concrete::IS_WAITABLE {
                         mask |= 1u128 << (Self::$kind as u8);
                     }
                 )+
@@ -1137,7 +1127,7 @@ macro_rules! define_dispatcher_kinds {
             const fn is_waitable(self) -> bool {
                 match self {
                     $(
-                        Self::$kind => $facade::IS_WAITABLE,
+                        Self::$kind => $concrete::IS_WAITABLE,
                     )+
                 }
             }
@@ -1149,96 +1139,55 @@ macro_rules! define_dispatcher_kinds {
             }
         }
 
-        /// A reference to a dispatcher as the facade of its concrete class, for code that
-        /// handles each kind. Returned by [`Dispatcher::classify`].
-        // Giving each variant its `DispatcherKind` discriminant lets `Dispatcher::classify` return
-        // `(kind, self)` directly without a tag-remapping branch tree.
-        #[repr(u8)]
-        #[derive(Clone, Copy)]
-        pub enum DispatcherRef<'a> {
-            $(
-                #[doc = concat!("A C++ `", stringify!($kind), "Dispatcher`.")]
-                $kind(&'a $facade) = DispatcherKind::$kind as u8,
-            )+
+        mod kind_raw {
+            use super::DispatcherKind;
+            paste::paste! {
+                $(
+                    pub(super) const [<$kind:snake:upper>]: u8 =
+                        DispatcherKind::$kind as u8;
+                )+
+            }
         }
 
-        impl Dispatcher {
-            /// Returns this dispatcher as a trait object for the facade of its concrete class.
-            ///
-            /// The result is a two-word reference, for short-lived uses such as on the stack.
-            /// References that other objects hold, like the one in `Handle`, stay thin
-            /// `RefPtr<Dispatcher>`s.
-            // TODO(https://fxbug.dev/591874786): Under x64 `-Zretpoline` (jump tables disabled),
-            // LLVM cannot lower a 32-arm `match` returning PIC `.data.rel.ro` vtable pointers into
-            // a lookup table, producing a binary-search branch tree on x64 and an indirect jump
-            // table on arm64. Revisit with a kind-indexed table once `ptr_metadata` is stabilized
-            // or if `as_dyn()` becomes hot.
-            pub(super) fn as_dyn(&self) -> &dyn DispatcherImpl {
-                match self.kind() {
-                    $(
-                        DispatcherKind::$kind => {
-                            // SAFETY: `$facade` is the facade of objects of this kind.
-                            let facade: &$facade = unsafe { self.as_facade_unchecked() };
-                            facade as &dyn DispatcherImpl
-                        }
-                    )+
-                }
-            }
-
-            /// Applies `visitor` to the facade of this dispatcher's concrete class.
-            ///
-            /// The call to `visitor.visit()` is statically dispatched: each kind calls its own
-            /// monomorphization.
-            pub(super) fn visit<'a, V: DispatcherVisitor<'a>>(&'a self, visitor: V) -> V::Output {
-                mod kind_raw {
-                    use super::DispatcherKind;
-                    paste::paste! {
-                        $(
-                            pub(super) const [<$kind:snake:upper>]: u8 =
-                                DispatcherKind::$kind as u8;
-                        )+
-                    }
-                }
-                let value = self.read_kind_canary();
-                let Some(raw) = DispatcherKind::raw_from_canary(value) else {
-                    kind_canary_failed(value);
-                };
-                paste::paste! {
+        paste::paste! {
+            /// Statically dispatches an operation on `&Dispatcher` to its concrete class, matching
+            /// directly on the validated raw kind byte without consulting `FROM_RAW`.
+            macro_rules! dispatch_kind {
+                ($disp:expr, |$concrete_var:ident| $body:expr) => {{
+                    let disp: &Dispatcher = $disp;
+                    let value = disp.read_kind_canary();
+                    let Some(raw) = DispatcherKind::raw_from_canary(value) else {
+                        kind_canary_failed(value);
+                    };
                     match raw {
                         $(
                             kind_raw::[<$kind:snake:upper>] => {
-                                // SAFETY: `$facade` is the facade of objects of this kind.
-                                let facade: &'a $facade = unsafe { self.as_facade_unchecked() };
-                                visitor.visit(facade)
+                                // SAFETY: `raw_from_canary` and this match arm validated `disp`'s
+                                // kind as `DispatcherKind::$kind`, whose concrete (or offset-0
+                                // base) class is `$concrete`, and `Dispatcher::init`'s `# Safety`
+                                // contract guarantees `disp` is the offset-0 base of a live
+                                // `allocate_exposed` allocation of that class.
+                                let $concrete_var: &$concrete =
+                                    unsafe { disp.as_concrete_unchecked() };
+                                $body
                             }
                         )+
                         _ => kind_canary_failed(value),
                     }
-                }
+                }};
             }
+        }
 
-            /// Returns this dispatcher as the facade of its concrete class.
-            #[inline]
-            pub fn classify(&self) -> DispatcherRef<'_> {
-                match self.kind() {
-                    $(
-                        DispatcherKind::$kind => {
-                            // SAFETY: `$facade` is the facade of objects of this kind.
-                            DispatcherRef::$kind(unsafe { self.as_facade_unchecked() })
-                        }
-                    )+
-                }
-            }
-
-            /// Destroys and frees `disp` (dispatching concrete C++ `delete` by `DispatcherKind`)
+        impl Dispatcher {
+            /// Destroys and frees `disp` (dispatching concrete destruction by `DispatcherKind`)
             /// after it has been unlinked from the deferred deletion queue.
             ///
             /// # Safety
             ///
             /// The caller must ensure:
             ///
-            /// * `disp` is the offset-0 `Dispatcher` pointer of a concrete C++ dispatcher
-            ///   allocation (whose provenance was exposed by `rust_dispatcher_init`).
+            /// * `disp` is the offset-0 `Dispatcher` pointer of a concrete dispatcher allocation
+            ///   created via [`allocate_exposed`].
             /// * The object's reference count has reached zero, the caller owns it exclusively,
             ///   and its embedded [`DeferredDeleteNode`] is unqueued.
             /// * Ownership is consumed: neither `disp` nor any pointer or reference derived from
@@ -1253,59 +1202,63 @@ macro_rules! define_dispatcher_kinds {
             ///   other `Dispatcher`s (or `VmObject`s) and enqueue them via [`Recyclable::recycle`].
             pub(crate) unsafe fn destroy_deferred(disp: NonNull<Self>) {
                 // Read `kind` while `*disp` is still alive, and drop the temporary `&Dispatcher`
-                // before passing the pointer to C++ `delete`.
+                // before invoking the concrete destructor.
                 // SAFETY: `disp` points to a live, uniquely owned `Dispatcher`.
                 let kind = unsafe { disp.as_ref().kind() };
-                // Recover whole-allocation provenance exposed by `rust_dispatcher_init` so C++
-                // `delete` has provenance over the enclosing concrete subclass allocation.
-                let raw = core::ptr::with_exposed_provenance_mut::<Self>(disp.as_ptr().addr());
-                paste::paste! {
-                    match kind {
-                        $(
-                            DispatcherKind::$kind => {
-                                // SAFETY: `kind` matches the concrete C++ subclass of `raw`, which
-                                // is uniquely owned at refcount 0 and will not be accessed again.
-                                unsafe {
-                                    super::dispatcher_ffi::[<cpp_ $kind:snake _dispatcher_delete>](
-                                        raw,
-                                    );
-                                }
+                // Recover whole-allocation provenance exposed by `allocate_exposed` so the
+                // concrete destructor has provenance over the enclosing concrete allocation.
+                let raw = NonNull::<Self>::with_exposed_provenance(disp.addr());
+                match kind {
+                    $(
+                        DispatcherKind::$kind => {
+                            // SAFETY: `kind` matches the concrete dispatcher class of `raw`, which
+                            // was allocated via `allocate_exposed`, is uniquely owned at refcount
+                            // 0, is unqueued, and will not be accessed again. Per `# Safety`, the
+                            // caller guarantees an initialized current `Thread` in blockable
+                            // thread context with interrupts enabled (once the scheduler is active
+                            // on the calling CPU), no spinlocks, `ChainLockTransaction`, or
+                            // conflicting locks held, and no aliasing Rust references (`&` or
+                            // `&mut`) to any installed `DeferredDeleteScope`.
+                            unsafe {
+                                kind_destroy_call!($concrete, raw, $($destroy)?);
                             }
-                        )+
-                    }
+                        }
+                    )+
                 }
             }
         }
 
-        // The facade of each kind describes objects of the kind's object type, and is the facade
-        // of a kind with that object type.
+        // Each concrete dispatcher describes objects of its kind's object type.
         $(
             zr::static_assert!(matches!(
-                <$facade as DispatcherOps>::TYPE,
+                <$concrete as DispatcherOps>::TYPE,
                 Some(obj_type) if obj_type == DispatcherKind::$kind.obj_type()
             ));
-            zr::static_assert!(matches!(
-                <$facade as DispatcherOps>::TYPE,
-                Some(obj_type) if obj_type == <$facade as DispatcherSubtype>::KIND.obj_type()
-            ));
+            zr::static_assert!(
+                $concrete::KIND as u8 == DispatcherKind::$kind as u8
+                    || (DispatcherKind::$kind as u8 >> DISPATCHER_KIND_VARIANT_SHIFT) != 0
+            );
         )+
     };
 }
 
-// LINT.IfChange(DispatcherKind)
 define_dispatcher_kinds! {
-    Process(ZX_OBJ_TYPE_PROCESS) => ProcessDispatcher,
+    Process(ZX_OBJ_TYPE_PROCESS) => ProcessDispatcher
+        [destroy: ProcessDispatcher::destroy_deferred],
     Thread(ZX_OBJ_TYPE_THREAD) => ThreadDispatcher,
-    VmObject(ZX_OBJ_TYPE_VMO) => VmObjectDispatcher,
+    VmObject(ZX_OBJ_TYPE_VMO) => VmObjectDispatcher
+        [destroy: VmObjectDispatcher::destroy_deferred],
     Channel(ZX_OBJ_TYPE_CHANNEL) => ChannelDispatcher,
     Event(ZX_OBJ_TYPE_EVENT) => EventDispatcher,
     Port(ZX_OBJ_TYPE_PORT) => PortDispatcher,
-    Interrupt(ZX_OBJ_TYPE_INTERRUPT) => InterruptDispatcher,
-    Log(ZX_OBJ_TYPE_DEBUGLOG) => LogDispatcher,
+    Interrupt(ZX_OBJ_TYPE_INTERRUPT) => InterruptDispatcher
+        [destroy: InterruptDispatcher::destroy_deferred],
+    Log(ZX_OBJ_TYPE_DEBUGLOG) => LogDispatcher [destroy: LogDispatcher::destroy_deferred],
     Socket(ZX_OBJ_TYPE_SOCKET) => SocketDispatcher,
-    Resource(ZX_OBJ_TYPE_RESOURCE) => ResourceDispatcher,
+    Resource(ZX_OBJ_TYPE_RESOURCE) => ResourceDispatcher
+        [destroy: ResourceDispatcher::destroy_deferred],
     EventPair(ZX_OBJ_TYPE_EVENTPAIR) => EventPairDispatcher,
-    Job(ZX_OBJ_TYPE_JOB) => JobDispatcher,
+    Job(ZX_OBJ_TYPE_JOB) => JobDispatcher [destroy: JobDispatcher::destroy_deferred],
     VmAddressRegion(ZX_OBJ_TYPE_VMAR) => VmAddressRegionDispatcher,
     Fifo(ZX_OBJ_TYPE_FIFO) => FifoDispatcher,
     Guest(ZX_OBJ_TYPE_GUEST) => GuestDispatcher,
@@ -1321,20 +1274,21 @@ define_dispatcher_kinds! {
     Clock(ZX_OBJ_TYPE_CLOCK) => ClockDispatcher,
     Stream(ZX_OBJ_TYPE_STREAM) => StreamDispatcher,
     Msi(ZX_OBJ_TYPE_MSI) => MsiDispatcher,
-    IoBuffer(ZX_OBJ_TYPE_IOB) => IoBufferDispatcher,
+    IoBuffer(ZX_OBJ_TYPE_IOB) => IoBufferDispatcher
+        [destroy: IoBufferDispatcher::destroy_deferred],
     Counter(ZX_OBJ_TYPE_COUNTER) => CounterDispatcher,
     IoBufferSharedRegion(ZX_OBJ_TYPE_IOB_SHARED_REGION) => IoBufferSharedRegionDispatcher,
     Sampler(ZX_OBJ_TYPE_SAMPLER) => SamplerDispatcher,
-    // A `MemoryStallEventDispatcher` is an `EventDispatcher`.
-    MemoryStallEvent(ZX_OBJ_TYPE_EVENT, kDispatcherKindVariantMemoryStallEvent) => EventDispatcher,
+    // A `MemoryStallEventDispatcher` embeds `EventDispatcher` at offset 0.
+    MemoryStallEvent(ZX_OBJ_TYPE_EVENT, DISPATCHER_KIND_VARIANT_MEMORY_STALL_EVENT) =>
+        EventDispatcher [destroy: MemoryStallEventDispatcher::destroy_deferred],
 }
-// LINT.ThenChange(//zircon/kernel/object/include/object/dispatcher.h:DispatcherKind)
 
 impl DispatcherKind {
     /// Returns the object type of dispatchers of this kind.
     #[inline]
     pub const fn obj_type(self) -> zx_obj_type_t {
-        (self as u8 & kDispatcherKindObjTypeMask) as zx_obj_type_t
+        (self as u8 & DISPATCHER_KIND_OBJ_TYPE_MASK) as zx_obj_type_t
     }
 
     /// Returns the kind of the class that is the only one with object type `obj_type`, that is,
@@ -1342,7 +1296,7 @@ impl DispatcherKind {
     ///
     /// # Panics
     ///
-    /// Panics if there is no such kind. The facade macros call this in constant context, where
+    /// Panics if there is no such kind. The dispatcher macros call this in constant context, where
     /// that is a compile error.
     pub(super) const fn from_obj_type(obj_type: zx_obj_type_t) -> Self {
         match Self::from_raw(kind_value(obj_type, 0)) {
@@ -1355,10 +1309,10 @@ impl DispatcherKind {
     /// `None` if the magic prefix does not match.
     #[inline]
     const fn raw_from_canary(value: u32) -> Option<u8> {
-        if value & kDispatcherKindCanaryMagicMask != kDispatcherKindCanaryMagic {
+        if value & DISPATCHER_KIND_CANARY_MAGIC_MASK != DISPATCHER_KIND_CANARY_MAGIC {
             return None;
         }
-        Some((value & !kDispatcherKindCanaryMagicMask) as u8)
+        Some((value & !DISPATCHER_KIND_CANARY_MAGIC_MASK) as u8)
     }
 
     /// Returns the kind held in `value`, the value of a kind canary, or `None` if the magic part
@@ -1393,7 +1347,7 @@ impl DispatcherKind {
     /// signals, or `None` if `raw_kind` is not a defined kind.
     ///
     /// Uses two 64-bit compile-time bitmasks (`VALID_MASK_{LO,HI}` and `WAITABLE_MASK_{LO,HI}`)
-    /// rather than dispatching through [`Dispatcher::visit`] or matching on `DispatcherKind`.
+    /// rather than dispatching through `dispatch_kind!` or matching on `DispatcherKind`.
     /// Because `MemoryStallEvent` has raw kind `0x45` (`>= 64`), a 32-arm switch misses LLVM's
     /// 64-bit switch bitmask optimization and lowers to a `.rodata` jump table on arm64 or a
     /// branch tree under x64 `-Zretpoline`. Splitting the 128-bit masks at `MASK_WORD_BITS` (64)
@@ -1420,18 +1374,18 @@ impl DispatcherKind {
 
 zr::static_assert!(core::mem::size_of::<DispatcherKind>() == 1);
 zr::static_assert!(core::mem::size_of::<Option<DispatcherKind>>() == 1);
-zr::static_assert!(kDispatcherKindVariantShift < u8::BITS);
-zr::static_assert!(ZX_OBJ_TYPE_UPPER_BOUND <= 1 << kDispatcherKindVariantShift);
+zr::static_assert!(DISPATCHER_KIND_VARIANT_SHIFT < u8::BITS);
+zr::static_assert!(ZX_OBJ_TYPE_UPPER_BOUND <= 1 << DISPATCHER_KIND_VARIANT_SHIFT);
 zr::static_assert!(
-    kDispatcherKindVariantMemoryStallEvent <= u8::MAX >> kDispatcherKindVariantShift
+    DISPATCHER_KIND_VARIANT_MEMORY_STALL_EVENT <= u8::MAX >> DISPATCHER_KIND_VARIANT_SHIFT
 );
 zr::static_assert!(
-    kDispatcherKindCanaryMagic == fbl::magic(b"DISP") & kDispatcherKindCanaryMagicMask
+    DISPATCHER_KIND_CANARY_MAGIC == fbl::magic(b"DISP") & DISPATCHER_KIND_CANARY_MAGIC_MASK
 );
-zr::static_assert!(!kDispatcherKindCanaryMagicMask == u8::MAX as u32);
+zr::static_assert!(!DISPATCHER_KIND_CANARY_MAGIC_MASK == u8::MAX as u32);
 // The 64-bit bitmask word boundary matches the variant bit, so all variant-0 kinds fit in the
 // low 64-bit word and variant-1 kinds fit in the high 64-bit word.
-zr::static_assert!(1u32 << kDispatcherKindVariantShift == DispatcherKind::MASK_WORD_BITS as u32);
+zr::static_assert!(1u32 << DISPATCHER_KIND_VARIANT_SHIFT == DispatcherKind::MASK_WORD_BITS as u32);
 // Every waitable kind must also be a valid kind.
 zr::static_assert!(DispatcherKind::WAITABLE_MASK & !DispatcherKind::VALID_MASK == 0);
 // Exhaustively verify that `is_waitable_raw` agrees with `from_raw` and `is_waitable` for every
@@ -1457,15 +1411,8 @@ zr::static_assert!({
     }
     all_match
 });
-// References that other objects hold, like the one in `Handle`, stay one word; references to the
-// facade of the concrete class take two.
+// References that other objects hold, like the one in `Handle`, stay one word.
 zr::static_assert!(core::mem::size_of::<RefPtr<Dispatcher>>() == core::mem::size_of::<usize>());
-zr::static_assert!(
-    core::mem::size_of::<&dyn DispatcherImpl>() == 2 * core::mem::size_of::<usize>()
-);
-zr::static_assert!(
-    core::mem::size_of::<DispatcherRef<'static>>() == 2 * core::mem::size_of::<usize>()
-);
 
 /// Panics with the message of a failed `fbl::Canary` check.
 #[cold]
@@ -1473,7 +1420,7 @@ zr::static_assert!(
 fn kind_canary_failed(observed: u32) -> ! {
     panic!(
         "Invalid canary (expt: {:06x}xx, got: {:08x})",
-        kDispatcherKindCanaryMagic >> 8,
+        DISPATCHER_KIND_CANARY_MAGIC >> 8,
         observed
     );
 }
@@ -1483,23 +1430,19 @@ impl Dispatcher {
     ///
     /// # Safety
     ///
-    /// Safe [`Dispatcher`] methods (such as `classify`, `downcast`, `get_lock`,
-    /// `get_related_koid`, `user_signal_self`, and `get_name`) and [`Recyclable::recycle`]
-    /// dispatch on `kind` to cast `&Dispatcher` to the concrete subclass facade or C++ deletion
-    /// routine. The caller must ensure either:
+    /// Safe [`Dispatcher`] methods (such as `downcast`, `get_lock`, `get_related_koid`,
+    /// `user_signal_self`, and `get_name`) and [`Recyclable::recycle`]
+    /// dispatch on `kind` to cast `&Dispatcher` to the concrete subclass or destructor. The caller
+    /// must ensure either:
     ///
-    /// - The returned [`PinInit`] initializes offset-0 storage of a pinned, live concrete C++
-    ///   dispatcher allocation matching `kind` whose whole-allocation provenance has been exposed
-    ///   (for example via `expose_provenance`); or
+    /// - The returned [`PinInit`] initializes offset-0 storage of a pinned, live concrete
+    ///   dispatcher allocation matching `kind` created via [`allocate_exposed`]; or
     /// - When used in tests on standalone `Dispatcher` storage without an enclosing concrete
-    ///   subclass allocation, no concrete facade/state-accessing methods or
-    ///   [`Recyclable::recycle`] are ever invoked on the initialized [`Dispatcher`].
+    ///   subclass allocation, no concrete state-accessing methods or [`Recyclable::recycle`] are
+    ///   ever invoked on the initialized [`Dispatcher`].
     #[inline]
-    pub(super) unsafe fn init(
-        kind: DispatcherKind,
-        signals: zx_signals_t,
-    ) -> impl PinInit<Self, Infallible> {
-        let canary = kDispatcherKindCanaryMagic | kind as u32;
+    unsafe fn init(kind: DispatcherKind, signals: zx_signals_t) -> impl PinInit<Self, Infallible> {
+        let canary = DISPATCHER_KIND_CANARY_MAGIC | kind as u32;
         pin_init!(Self {
             ref_count: RefCounted::new(),
             kind_canary: UnsafeCell::new(canary),
@@ -1553,14 +1496,31 @@ impl Dispatcher {
     }
 
     /// Returns the lock guarding this dispatcher's signal/observer state and subtype state.
-    pub(super) fn get_lock(&self) -> &TrackedCriticalMutex {
-        self.visit(visitors::GetLock)
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Always returns the single [`TrackedCriticalMutex`] exclusively guarding `self`'s
+    /// signal/observer state (the lock returned by [`TypedDispatcher::get_lock`] for `self`'s
+    /// concrete class).
+    fn get_lock(&self) -> &TrackedCriticalMutex {
+        dispatch_kind!(self, |d| d.get_lock())
     }
 
     /// Returns this dispatcher's lock if it is waitable, or `None` otherwise, in a single kind
     /// dispatch.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When `Some(lock)` is returned, `lock` is the single [`TrackedCriticalMutex`] exclusively
+    /// guarding `self`'s signal/observer state (the lock returned by
+    /// [`TypedDispatcher::get_lock`] for `self`'s concrete class).
     fn waitable_lock(&self) -> Option<&TrackedCriticalMutex> {
-        self.visit(visitors::GetWaitableLock)
+        dispatch_kind!(self, |d| d.waitable_lock_impl())
+    }
+
+    /// Dispatches `on_zero_handles` to this dispatcher's concrete class.
+    fn on_zero_handles_dynamic(&self) {
+        dispatch_kind!(self, |d| d.on_zero_handles_impl())
     }
 
     /// Returns the kind of this Dispatcher, which names its concrete class.
@@ -1578,18 +1538,46 @@ impl Dispatcher {
         }
     }
 
-    /// Returns `self` as a reference to the facade type `T`.
+    /// Returns `self` as a reference to the concrete dispatcher type `T`.
     ///
     /// # Safety
     ///
-    /// `T` must describe the object `self` is the base of: it is the facade of `self.kind()`, or
-    /// a facade of a base class of that kind's class.
+    /// `T` must describe the concrete object `self` is the offset-0 base of: either `Dispatcher`
+    /// itself, the concrete class of `self.kind()`, or an offset-0 base class (such as
+    /// `EventDispatcher` for `MemoryStallEventDispatcher`) allocated via [`allocate_exposed`].
     #[inline]
-    unsafe fn as_facade_unchecked<T: DispatcherOps>(&self) -> &T {
-        // SAFETY: By `DispatcherOps`'s contract, `T` is a `#[repr(C, align(8))]` struct with the
-        // exact same size and alignment as `Dispatcher` starting with `Dispatcher` at offset 0,
-        // and the caller guarantees that `T` describes this object.
-        unsafe { &*core::ptr::from_ref(self).cast::<T>() }
+    unsafe fn as_concrete_unchecked<T: DispatcherOps>(&self) -> &T {
+        // Recover whole-allocation provenance exposed by `allocate_exposed` because `&Dispatcher`
+        // only carries provenance over `size_of::<Dispatcher>()` bytes, whereas `T` includes its
+        // concrete state after `Dispatcher`.
+        let ptr = core::ptr::with_exposed_provenance::<T>(core::ptr::from_ref(self).addr());
+        // SAFETY: By `DispatcherOps`'s contract and the caller's precondition, `T` is a
+        // `#[repr(C, align(8))]` struct embedding `Dispatcher` at offset 0 that describes this
+        // live concrete dispatcher allocation, and `ptr` carries its exposed provenance.
+        unsafe { &*ptr }
+    }
+
+    /// Downcasts an owned `RefPtr<Dispatcher>` to `RefPtr<T>`, recovering exposed full-allocation
+    /// provenance over `T`.
+    ///
+    /// # Safety
+    ///
+    /// `disp.is::<T>()` must hold: `T` must be `Dispatcher` or the concrete dispatcher type (or
+    /// offset-0 base class such as `EventDispatcher` for `MemoryStallEventDispatcher`) matching
+    /// `disp.get_type()`, allocated via [`allocate_exposed`].
+    #[inline]
+    pub(super) unsafe fn downcast_ref_ptr_unchecked<T: DispatcherOps>(
+        disp: RefPtr<Self>,
+    ) -> RefPtr<T> {
+        let raw = RefPtr::into_raw(disp);
+        // Recover whole-allocation provenance exposed by `allocate_exposed` so the returned
+        // `RefPtr<T>` has provenance over all of `T` even if `disp` was cloned from `&Dispatcher`.
+        let typed = core::ptr::with_exposed_provenance::<T>(raw.addr());
+        // SAFETY: Caller guarantees `disp.is::<T>()`, so `typed` points to a live, refcounted `T`
+        // embedding `Dispatcher` at offset 0 with the same `HasRefCount` and `Recyclable`
+        // semantics and exposed full-allocation provenance. Ownership of `disp`'s reference is
+        // transferred to the returned `RefPtr<T>`.
+        unsafe { RefPtr::from_raw(typed) }
     }
 
     /// Decrements the intrusive reference count of `disp` through a raw pointer, returning `true`
@@ -1607,9 +1595,10 @@ impl Dispatcher {
     ///   must not access `disp` through that reference afterwards unless this call returns `true`,
     ///   in which case the caller now holds unique ownership and is responsible for recycling
     ///   `disp`.
+    #[cfg(ktest)]
     #[must_use = "Release must be checked to determine if the object should be recycled"]
     #[inline]
-    pub(super) unsafe fn release_raw(disp: *const Self) -> bool {
+    unsafe fn release_raw(disp: *const Self) -> bool {
         // SAFETY: Caller guarantees `disp` is non-null, properly aligned, and points to a live,
         // initialized `Dispatcher` until the atomic decrement completes, and transfers ownership
         // of one logical reference into this call.
@@ -1637,13 +1626,12 @@ impl Dispatcher {
     #[inline]
     pub fn get_type(&self) -> zx_types::zx_obj_type_t {
         // In debug builds, `self.kind()` validates both the 24-bit canary magic and that the low
-        // byte is a known `DispatcherKind` (catching corruption or C++/Rust enum drift). In
-        // release builds, `get_type()` sits on hot handle-lookup paths, so we check only the magic
-        // prefix and mask the low byte directly to avoid the `FROM_RAW` table lookup and extra
-        // branch. Both branches produce the same `zx_obj_type_t` for any valid `Dispatcher`
-        // because every `DispatcherKind` stores its object type in the
-        // `kDispatcherKindObjTypeMask` bits and `DispatcherKind::obj_type()` extracts those exact
-        // bits.
+        // byte is a known `DispatcherKind` (catching corruption). In release builds, `get_type()`
+        // sits on hot handle-lookup paths, so we check only the magic prefix and mask the low byte
+        // directly to avoid the `FROM_RAW` table lookup and extra branch. Both branches produce
+        // the same `zx_obj_type_t` for any valid `Dispatcher` because every `DispatcherKind`
+        // stores its object type in the `DISPATCHER_KIND_OBJ_TYPE_MASK` bits and
+        // `DispatcherKind::obj_type()` extracts those exact bits.
         if cfg!(debug_assertions) {
             self.kind().obj_type()
         } else {
@@ -1651,7 +1639,7 @@ impl Dispatcher {
             let Some(raw) = DispatcherKind::raw_from_canary(value) else {
                 kind_canary_failed(value);
             };
-            (raw & kDispatcherKindObjTypeMask) as zx_obj_type_t
+            (raw & DISPATCHER_KIND_OBJ_TYPE_MASK) as zx_obj_type_t
         }
     }
 
@@ -1664,17 +1652,40 @@ impl Dispatcher {
 
     /// Returns the koid of the object this Dispatcher is related to, such as the peer of a peered
     /// dispatcher or the process of a thread, or `ZX_KOID_INVALID`.
-    #[inline]
     pub fn get_related_koid(&self) -> zx_types::zx_koid_t {
-        self.visit(visitors::GetRelatedKoid)
+        dispatch_kind!(self, |d| d.get_related_koid_impl())
     }
 
     /// Clears `signals` without acquiring `self`'s lock.
     #[inline]
-    fn clear_signals_inner(&self, signals: zx_signals_t) {
+    pub(super) fn clear_signals(&self, signals: zx_signals_t) {
         // Ordering: `AcqRel` preserves the acquire/release invariant on `signals` across
         // concurrent observers, pollers, and locked signal updates.
         self.signals.fetch_and(!signals, Ordering::AcqRel);
+    }
+
+    /// Updates signal state and notifies matching observers.
+    #[cfg(ktest)]
+    #[inline]
+    fn update_state(&self, clear_mask: u32, set_mask: u32) {
+        self.update_state_with_strobe(clear_mask, set_mask, 0);
+    }
+
+    /// Updates signal state (including strobed signals) and notifies matching observers, looking
+    /// up `self`'s lock dynamically only when setting or strobing signals.
+    #[cfg(ktest)]
+    fn update_state_with_strobe(&self, clear_mask: u32, set_mask: u32, strobe_mask: u32) {
+        if set_mask == 0 && strobe_mask == 0 {
+            self.assert_kind_canary();
+            self.clear_signals(clear_mask);
+            return;
+        }
+        let lock = self.get_lock();
+        // SAFETY: By `Dispatcher::get_lock`'s `# Safety-usable invariant`, `lock` is `self`'s own
+        // state lock.
+        unsafe {
+            self.update_state_with_mutex(lock, clear_mask, set_mask, strobe_mask);
+        }
     }
 
     /// Raises `signals` without notifying observers.
@@ -1785,10 +1796,10 @@ impl Dispatcher {
     ///
     /// # Safety
     ///
-    /// `get_lock` must return `self`'s own lock (the one returned by [`DispatcherImpl::get_lock`]
-    /// for `self`'s concrete class).
+    /// `get_lock` must return `self`'s own lock (the one returned by
+    /// [`TypedDispatcher::get_lock`] for `self`'s concrete class).
     #[inline]
-    pub(super) unsafe fn update_state_with_lock<'a>(
+    unsafe fn update_state_with_lock<'a>(
         &'a self,
         get_lock: impl FnOnce() -> &'a TrackedCriticalMutex,
         clear_mask: zx_signals_t,
@@ -1796,9 +1807,32 @@ impl Dispatcher {
         strobe_mask: zx_signals_t,
     ) {
         self.assert_kind_canary();
+        // SAFETY: Caller guarantees `get_lock` returns `self`'s own lock.
+        unsafe {
+            self.update_state_with_lock_inner(get_lock, clear_mask, set_mask, strobe_mask);
+        }
+    }
 
+    /// Updates signal state and notifies matching observers without re-checking `kind_canary`,
+    /// invoking `get_lock` only when setting or strobing signals.
+    ///
+    /// Callers that have not already validated `self`'s canary (for example via `dispatch_kind!`)
+    /// should call [`Self::update_state_with_lock`] instead.
+    ///
+    /// # Safety
+    ///
+    /// `get_lock` must return `self`'s own lock (the one returned by
+    /// [`TypedDispatcher::get_lock`] for `self`'s concrete class).
+    #[inline]
+    unsafe fn update_state_with_lock_inner<'a>(
+        &'a self,
+        get_lock: impl FnOnce() -> &'a TrackedCriticalMutex,
+        clear_mask: zx_signals_t,
+        set_mask: zx_signals_t,
+        strobe_mask: zx_signals_t,
+    ) {
         if set_mask == 0 && strobe_mask == 0 {
-            self.clear_signals_inner(clear_mask);
+            self.clear_signals(clear_mask);
             return;
         }
 
@@ -1811,12 +1845,12 @@ impl Dispatcher {
 
     /// Acquires `lock` and updates signal state, notifying matching observers.
     ///
-    /// Outlined so multi-arm static-dispatch callers such as `Dispatcher::visit::<UserSignalSelf>`
+    /// Outlined so multi-arm static-dispatch callers such as `Dispatcher::user_signal_self`
     /// share one locked update implementation rather than inlining `ksync::lock!` into every arm.
     ///
     /// # Safety
     ///
-    /// `lock` must be `self`'s own lock (the one returned by [`DispatcherImpl::get_lock`] for
+    /// `lock` must be `self`'s own lock (the one returned by [`TypedDispatcher::get_lock`] for
     /// `self`'s concrete class).
     #[inline(never)]
     unsafe fn update_state_with_mutex(
@@ -1833,20 +1867,6 @@ impl Dispatcher {
         }
     }
 
-    /// Updates signal state and notifies matching observers, looking up `self`'s lock dynamically
-    /// only when setting or strobing signals.
-    fn update_state_with_strobe_dynamic(
-        &self,
-        clear_mask: zx_signals_t,
-        set_mask: zx_signals_t,
-        strobe_mask: zx_signals_t,
-    ) {
-        // SAFETY: `self.get_lock()` returns `self`'s own lock.
-        unsafe {
-            self.update_state_with_lock(|| self.get_lock(), clear_mask, set_mask, strobe_mask);
-        }
-    }
-
     /// Adds an observer to this dispatcher.
     ///
     /// # Safety
@@ -1858,9 +1878,8 @@ impl Dispatcher {
     ///   `on_match` callback, `observer` must remain live, pinned, and not mutably aliased while
     ///   registered (until unlinked via [`Self::remove_observer`] or notified via `on_match` /
     ///   `on_cancel`), and must be unregistered before `self` is destroyed.
-    /// - All preconditions of the concrete observer's `on_match`, `on_cancel`, and `matches_key`
-    ///   callbacks must hold while registered (including synchronous `on_match` dispatch inside
-    ///   `add_observer`).
+    /// - All preconditions of the concrete observer's `on_match` and `on_cancel` callbacks must
+    ///   hold while registered (including synchronous `on_match` dispatch inside `add_observer`).
     /// - The calling thread must not already hold `self`'s lock.
     pub(super) unsafe fn add_observer(
         &self,
@@ -1886,17 +1905,19 @@ impl Dispatcher {
             if (active_signals & signals) != 0 {
                 // SAFETY: Caller upholds all `SignalObserver::on_match` preconditions (`observer`
                 // is valid, unlinked, has whole-allocation provenance, and satisfies the concrete
-                // handler's preconditions), `_guard` holds `self`'s lock, and `observer` is not
-                // accessed again after this call.
+                // handler's preconditions), `_guard` holds `self`'s own state lock (by
+                // `Dispatcher::waitable_lock`'s `# Safety-usable invariant`), and `observer` is
+                // not accessed again after this call.
                 unsafe {
                     SignalObserver::on_match(observer, active_signals, None);
                 }
             } else {
                 // Otherwise, enqueue this observer.
-                // SAFETY: `observer` is valid and unlinked per caller contract, `_guard`
-                // exclusively guards `self.observers` and the observer's dispatcher-owned
-                // registration fields, and `self.observers` is pinned in place for the lifetime of
-                // `self`.
+                // SAFETY: `observer` is valid and unlinked per caller contract, `_guard` holds
+                // `self`'s own state lock (by `Dispatcher::waitable_lock`'s
+                // `# Safety-usable invariant`) and thus exclusively guards `self.observers` and
+                // the observer's dispatcher-owned registration fields, and `self.observers` is
+                // pinned in place for the lifetime of `self`.
                 unsafe {
                     SignalObserver::set_registration(observer, handle, signals);
                     Pin::new_unchecked(&mut *self.observers.get()).push_front_raw(observer);
@@ -1938,35 +1959,37 @@ impl Dispatcher {
         // `raise_signals_locked`, `update_state_locked`).
         let signals = self.signals.load(Ordering::Acquire);
 
-        // SAFETY: `_guard` exclusively guards `self.observers`, `self.observers` is pinned in
-        // place for the lifetime of `self`, and caller guarantees `observer` is valid, not mutably
-        // aliased, and either unlinked or linked in `self.observers` (never another `Dispatcher`).
+        // SAFETY: By `Dispatcher::get_lock`'s `# Safety-usable invariant`, `_guard` holds `self`'s
+        // own state lock and thus exclusively guards `self.observers`; `self.observers` is pinned
+        // in place for the lifetime of `self`, and caller guarantees `observer` is valid, not
+        // mutably aliased, and either unlinked or linked in `self.observers` (never another
+        // `Dispatcher`).
         let removed =
             unsafe { Pin::new_unchecked(&mut *self.observers.get()).erase_raw(observer).is_some() };
         (removed, signals)
     }
 
-    /// Returns whether this dispatcher can be viewed as the facade `T`: every dispatcher is a
-    /// `Dispatcher` (`T::TYPE` is `None`), and a dispatcher is any other facade `T` if its object
-    /// type matches `T::TYPE`. So a memory stall event is an `EventDispatcher`.
+    /// Returns whether this dispatcher can be viewed as the concrete dispatcher `T`: every
+    /// dispatcher is a `Dispatcher` (`T::TYPE` is `None`), and a dispatcher is any other type `T`
+    /// if its object type matches `T::TYPE`. So a memory stall event is an `EventDispatcher`.
     ///
-    /// Every safe cast of a `Dispatcher` to a facade, in [`Dispatcher::downcast`] and the handle
-    /// table lookups, checks this.
+    /// Every safe cast of a `Dispatcher` to a concrete dispatcher, in [`Dispatcher::downcast`] and
+    /// the handle table lookups, checks this.
     #[inline]
     pub fn is<T: DispatcherOps>(&self) -> bool {
         T::TYPE.is_none_or(|t| self.get_type() == t)
     }
 
-    /// Safely downcasts a `&Dispatcher` reference to a specific facade reference `&T` if this
-    /// dispatcher is an instance of `T` (see [`Dispatcher::is`]).
+    /// Safely downcasts a `&Dispatcher` reference to a specific concrete dispatcher reference `&T`
+    /// if this dispatcher is an instance of `T` (see [`Dispatcher::is`]).
     #[inline]
     pub fn downcast<T: DispatcherOps>(&self) -> Option<&T> {
         if self.is::<T>() {
             // SAFETY: By `DispatcherOps`'s safety contract and `self.is::<T>()`, `T` is either
-            // `Dispatcher` (`T::TYPE` is `None`) or a `#[repr(C, align(8))]` facade wrapping
-            // `Dispatcher` whose `T::TYPE` matches `Some(self.get_type())` and describes this C++
-            // dispatcher object.
-            unsafe { Some(self.as_facade_unchecked()) }
+            // `Dispatcher` (`T::TYPE` is `None`) or a `#[repr(C, align(8))]` concrete dispatcher
+            // embedding `Dispatcher` at offset 0 whose `T::TYPE` matches `Some(self.get_type())`
+            // and describes this concrete dispatcher object.
+            unsafe { Some(self.as_concrete_unchecked()) }
         } else {
             None
         }
@@ -1977,7 +2000,7 @@ impl Dispatcher {
     ///
     /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
     pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
-        self.visit(visitors::GetName(out_name))
+        dispatch_kind!(self, |d| d.get_name_impl(out_name))
     }
 
     /// Sets the name of the dispatcher, truncated to `ZX_MAX_NAME_LEN - 1` characters and
@@ -1985,7 +2008,7 @@ impl Dispatcher {
     ///
     /// Fails with `Status::WRONG_TYPE` for object types that don't have `ZX_PROP_NAME`.
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
-        self.visit(visitors::SetName(name))
+        dispatch_kind!(self, |d| d.set_name_impl(name))
     }
 
     /// Returns the current number of handles pointing to this dispatcher.
@@ -2087,12 +2110,15 @@ impl Dispatcher {
         let signals = self.signals.load(Ordering::Acquire);
 
         // Cancel all observers that registered on `handle`.
-        // SAFETY: `_guard` exclusively guards `self.observers`, and `self.observers` is pinned in
-        // place for the lifetime of `self`.
+        // SAFETY: By `Dispatcher::waitable_lock`'s `# Safety-usable invariant`, `_guard` holds
+        // `self`'s own state lock and thus exclusively guards `self.observers`, and
+        // `self.observers` is pinned in place for the lifetime of `self`.
         let observers = unsafe { Pin::new_unchecked(&mut *self.observers.get()) };
         let mut cursor = observers.cursor_front_mut();
         while let Some(observer) = cursor.as_ptr() {
-            // SAFETY: `observer` is linked in `self.observers` and `_guard` holds `self`'s lock.
+            // SAFETY: `observer` is linked in `self.observers`, and by
+            // `Dispatcher::waitable_lock`'s `# Safety-usable invariant`, `_guard` holds `self`'s
+            // own state lock.
             if unsafe { SignalObserver::handle(observer) } != handle {
                 cursor.move_next();
                 continue;
@@ -2103,7 +2129,8 @@ impl Dispatcher {
             let removed = cursor.erase();
             debug_assert!(removed == Some(observer));
             // SAFETY: `observer` came directly from `self.observers` with its original
-            // whole-allocation provenance, was just unlinked above, `_guard` holds `self`'s lock,
+            // whole-allocation provenance, was just unlinked above, `_guard` holds `self`'s own
+            // state lock (by `Dispatcher::waitable_lock`'s `# Safety-usable invariant`),
             // `add_observer`/`make_port_observer` guarantee the concrete handler's preconditions
             // hold, and `observer` is not accessed again after this call.
             unsafe {
@@ -2114,105 +2141,14 @@ impl Dispatcher {
         true
     }
 
-    /// Like [`Self::cancel_if_waitable`], but issued via `zx_port_cancel()`.
-    ///
-    /// Returns `Ok(true)` if an observer was canceled, `Ok(false)` if this dispatcher is waitable
-    /// and no matching observer was found, or `Err(Status::NOT_SUPPORTED)` if this dispatcher is
-    /// not waitable.
-    #[inline]
-    pub fn try_cancel_by_key(
-        &self,
-        handle: HandleRef<'_>,
-        port: &super::port_dispatcher::PortDispatcher,
-        key: u64,
-    ) -> Result<bool, Status> {
-        self.try_cancel_by_key_inner(handle.as_ptr().cast(), core::ptr::from_ref(port).cast(), key)
-    }
-
-    /// Like [`Self::cancel_if_waitable`], but issued via `zx_port_cancel()`.
-    ///
-    /// Returns `true` if an observer was canceled.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `self.is_waitable()` is false.
-    #[cfg(ktest)]
-    #[inline]
-    pub fn cancel_by_key(
-        &self,
-        handle: HandleRef<'_>,
-        port: &super::port_dispatcher::PortDispatcher,
-        key: u64,
-    ) -> bool {
-        self.try_cancel_by_key(handle, port, key)
-            .expect("cancel_by_key called on non-waitable dispatcher")
-    }
-
-    /// Shared implementation of [`Self::try_cancel_by_key`] and test cancel-by-key helpers.
-    fn try_cancel_by_key_inner(
-        &self,
-        handle: *const core::ffi::c_void,
-        port: *const core::ffi::c_void,
-        key: u64,
-    ) -> Result<bool, Status> {
-        let Some(lock) = self.waitable_lock() else {
-            core::hint::cold_path();
-            return Err(Status::NOT_SUPPORTED);
-        };
-
-        ksync::lock!(let _guard = Self::as_kmutex(lock).lock());
-
-        // Ordering: `Acquire` synchronizes with `AcqRel` signal updates (`clear_signals`,
-        // `raise_signals_locked`, `update_state_locked`).
-        let signals = self.signals.load(Ordering::Acquire);
-
-        // Cancel all observers that registered on `handle` matching `(port, key)`.
-        // SAFETY: `_guard` exclusively guards `self.observers`, and `self.observers` is pinned in
-        // place for the lifetime of `self`.
-        let observers = unsafe { Pin::new_unchecked(&mut *self.observers.get()) };
-        let mut cursor = observers.cursor_front_mut();
-        let mut remove_performed = false;
-        while let Some(observer) = cursor.as_ptr() {
-            // SAFETY: `observer` is linked in `self.observers` with its original whole-allocation
-            // provenance (matching its packed `SignalObserverType`), `_guard` holds `self`'s lock,
-            // and `add_observer`/`make_port_observer` guarantee the concrete observer's
-            // `matches_key` preconditions (including `CallbackSignalObserver`'s callback context)
-            // hold while registered.
-            if unsafe {
-                SignalObserver::handle(observer) != handle
-                    || !SignalObserver::matches_key(observer.cast_const(), port, key)
-            } {
-                cursor.move_next();
-                continue;
-            }
-
-            // Unlink and advance the cursor before calling `on_cancel` because handlers such as
-            // `PortObserver::on_cancel` may destroy the observer before returning.
-            let removed = cursor.erase();
-            debug_assert!(removed == Some(observer));
-            // SAFETY: `observer` came directly from `self.observers` with its original
-            // whole-allocation provenance, was just unlinked above, `_guard` holds `self`'s lock,
-            // `add_observer`/`make_port_observer` guarantee the concrete handler's preconditions
-            // hold, and `observer` is not accessed again after this call.
-            unsafe {
-                SignalObserver::on_cancel(observer, signals);
-            }
-            remove_performed = true;
-        }
-
-        Ok(remove_performed)
-    }
-
     /// Signals this dispatcher directly from user space (`zx_object_signal`).
-    #[inline]
     pub fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
-        self.visit(visitors::UserSignalSelf { clear_mask, set_mask })
+        dispatch_kind!(self, |d| d.user_signal_self_impl(clear_mask, set_mask))
     }
 
     /// Signals this dispatcher's peer from user space (`zx_object_signal_peer`).
-    #[inline]
     pub fn user_signal_peer(&self, clear_mask: u32, set_mask: u32) -> Result<(), Status> {
-        self.visit(visitors::UserSignalPeer { clear_mask, set_mask })
+        dispatch_kind!(self, |d| d.user_signal_peer_impl(clear_mask, set_mask))
     }
 
     /// Makes a port observer on `handle`'s dispatcher which will be triggered when any `signals`
@@ -2257,7 +2193,9 @@ impl Dispatcher {
                     if (active_signals & signals) != 0 {
                         // SAFETY: `observer` points to the freshly allocated, unlinked
                         // `PortObserver` with whole-allocation provenance, `_guard` holds `this`'s
-                        // lock, and `observer` is not accessed again after this call.
+                        // own state lock (by `Dispatcher::waitable_lock`'s
+                        // `# Safety-usable invariant`), and `observer` is not accessed again after
+                        // this call.
                         unsafe {
                             super::port_dispatcher::PortObserver::on_match(
                                 observer.as_ptr(),
@@ -2273,9 +2211,10 @@ impl Dispatcher {
                         let observer_ptr = observer.as_ptr().cast::<SignalObserver>();
                         // SAFETY: `observer_ptr` points to the offset-0 `SignalObserver` base of
                         // the freshly allocated, unlinked `PortObserver` with whole-allocation
-                        // provenance, `_guard` exclusively guards `this.observers` and its
-                        // registration fields, and `this.observers` is pinned in place for the
-                        // lifetime of `this`.
+                        // provenance, `_guard` holds `this`'s own state lock (by
+                        // `Dispatcher::waitable_lock`'s `# Safety-usable invariant`) and thus
+                        // exclusively guards `this.observers` and its registration fields, and
+                        // `this.observers` is pinned in place for the lifetime of `this`.
                         unsafe {
                             SignalObserver::set_registration(
                                 observer_ptr,
@@ -2314,34 +2253,20 @@ impl Dispatcher {
         ksync::lock!(let _guard = Self::as_kmutex(lock).lock());
         self.signals_state_locked_raw()
     }
-
-    /// Cancels observers matching `handle`, `port`, and `key`.
-    #[cfg(ktest)]
-    #[inline]
-    pub fn cancel_by_key_raw(
-        &self,
-        handle: *const core::ffi::c_void,
-        port: *const core::ffi::c_void,
-        key: u64,
-    ) -> bool {
-        self.try_cancel_by_key_inner(handle, port, key)
-            .expect("cancel_by_key called on non-waitable dispatcher")
-    }
 }
 
 impl sealed::Sealed for Dispatcher {}
 
 // SAFETY: `Dispatcher` is the `#[repr(C, align(8))]` base struct embedded at offset 0 of every
-// concrete C++ dispatcher, `TYPE` is `None` (allowed only for `Dispatcher`), `LockClass` is `()`
-// (no lock token is exposed on the base type), and `dispatcher(&self)` returns
-// `core::ptr::from_ref(self)`.
+// concrete dispatcher, implements `HasRefCount` and `Recyclable` directly, sets `TYPE` to `None`
+// (allowed only for `Dispatcher`), and `as_dispatcher(&self)` returns `self`.
 unsafe impl DispatcherOps for Dispatcher {
-    type LockClass = ();
     // Every dispatcher is a `Dispatcher`, whatever its object type.
     const TYPE: Option<zx_types::zx_obj_type_t> = None;
 
-    fn dispatcher(&self) -> *const Dispatcher {
-        core::ptr::from_ref(self)
+    #[inline]
+    fn as_dispatcher(&self) -> &Dispatcher {
+        self
     }
 }
 
@@ -2374,8 +2299,7 @@ impl<Endpoint> PeerHolder<Endpoint> {
 /// Peered dispatchers have opposing endpoints to coordinate state with (such as peer KOID, the peer
 /// reference, and the shared `PeerHolder` mutex).
 #[guarded]
-#[repr(C)]
-pub struct PeeredState<T: fbl::IsOpaqueRefCounted> {
+pub struct PeeredState<T: HasRefCount + Recyclable> {
     peer_koid: RelaxedAtomicU64,
     pub holder: RefPtr<PeerHolder<T>>,
     #[guarded_by(mu)]
@@ -2384,7 +2308,7 @@ pub struct PeeredState<T: fbl::IsOpaqueRefCounted> {
     pub mu: KMutex<ksync::PhantomMutex>,
 }
 
-impl<T: fbl::IsOpaqueRefCounted> PeeredState<T> {
+impl<T: HasRefCount + Recyclable> PeeredState<T> {
     /// Initializes a `PeeredState` with the given `PeerHolder`.
     pub fn init(holder: RefPtr<PeerHolder<T>>) -> impl pin_init::PinInit<Self, Infallible> {
         pin_init::pin_init!(Self {
@@ -2422,13 +2346,14 @@ impl<T: fbl::IsOpaqueRefCounted> PeeredState<T> {
 #[cfg(ktest)]
 #[unittest::suite(name = "statetracker")]
 mod tests {
-    use super::{Dispatcher, DispatcherOps};
+    use super::Dispatcher;
     use crate::object::signal_observer::{CallbackSignalObserver, SignalObserver};
-    use crate::object::{EventDispatcher, HandleOwner, PortDispatcher};
+    use crate::object::{EventDispatcher, EventPairDispatcher, HandleOwner, PortDispatcher};
     use core::cell::Cell;
     use core::ffi::c_void;
     use core::ptr::{self, NonNull};
     use kalloc::Box;
+    use kalloc::prelude::*;
     use unittest::{
         expect_eq, expect_err, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some,
     };
@@ -2442,8 +2367,6 @@ mod tests {
         signals: Cell<zx_signals_t>,
         cancel_called: Cell<bool>,
         match_called: Cell<bool>,
-        port: *const c_void,
-        key: u64,
     }
 
     #[repr(C)]
@@ -2464,14 +2387,6 @@ mod tests {
 
     impl<'a> TestSignalObserver<'a> {
         fn new(dispatcher: &'a Dispatcher) -> Result<Self, Status> {
-            Self::new_with_key(dispatcher, ptr::null(), 0)
-        }
-
-        fn new_with_key(
-            dispatcher: &'a Dispatcher,
-            port: *const c_void,
-            key: u64,
-        ) -> Result<Self, Status> {
             /// # Safety
             ///
             /// `ctx` must point to a valid `TestSignalObserverState`.
@@ -2492,23 +2407,13 @@ mod tests {
                 state.signals.set(signals);
                 state.cancel_called.set(true);
             }
-            /// # Safety
-            ///
-            /// `ctx` must point to a valid `TestSignalObserverState`.
-            unsafe fn matches_key(ctx: *const c_void, port: *const c_void, key: u64) -> bool {
-                // SAFETY: `ctx` points to a valid `TestSignalObserverState`.
-                let state = unsafe { &*ctx.cast::<TestSignalObserverState>() };
-                !state.port.is_null() && port == state.port && key == state.key
-            }
 
             let boxed = Box::try_new(TestSignalObserverInner {
-                observer: CallbackSignalObserver::new(on_match, on_cancel, matches_key),
+                observer: CallbackSignalObserver::new(on_match, on_cancel),
                 state: TestSignalObserverState {
                     signals: Cell::new(ZX_SIGNAL_NONE),
                     cancel_called: Cell::new(false),
                     match_called: Cell::new(false),
-                    port,
-                    key,
                 },
             })
             .map_err(|_| Status::NO_MEMORY)?;
@@ -2542,9 +2447,9 @@ mod tests {
             //   `self.dispatcher` borrows `&'a Dispatcher`, `TestSignalObserver::drop` is
             //   guaranteed to run and unlink `obs_ptr` before `*self.inner` or `self.dispatcher`
             //   is destroyed.
-            // - `set_ctx` in `new_with_key` pointed the callback context at the heap-pinned
-            //   `state` field, which lives until `Drop` reclaims `*self.inner` after unlinking,
-            //   satisfying `on_match`, `on_cancel`, and `matches_key`.
+            // - `set_ctx` in `new` pointed the callback context at the heap-pinned `state` field,
+            //   which lives until `Drop` reclaims `*self.inner` after unlinking, satisfying
+            //   `on_match` and `on_cancel`.
             // - `TestSignalObserver` is private to `mod tests`, whose single-threaded test
             //   functions never hold `self.dispatcher`'s lock.
             let res = unsafe { self.dispatcher.add_observer(obs_ptr, handle, signals) };
@@ -2758,46 +2663,6 @@ mod tests {
         expect_false!(observer.cancel_called());
     }
 
-    /// TestRemoveByKey
-    #[test]
-    fn test_remove_by_key() {
-        let (handle, _rights) = unwrap_ok!(EventDispatcher::create());
-        let tracker = handle.dispatcher();
-        let dummy_handle: usize = 0;
-        let handle_ptr = ptr::from_ref(&dummy_handle).cast::<c_void>();
-        let dummy_handle2: usize = 0;
-        let handle2_ptr = ptr::from_ref(&dummy_handle2).cast::<c_void>();
-        let dummy_port: usize = 0;
-        let port_ptr = ptr::from_ref(&dummy_port).cast::<c_void>();
-        let dummy_port2: usize = 0;
-        let port2_ptr = ptr::from_ref(&dummy_port2).cast::<c_void>();
-        const KEY1: u64 = 1;
-        const KEY2: u64 = 2;
-
-        // Add two observers with different keys.
-        let observer1 = unwrap_ok!(TestSignalObserver::new_with_key(tracker, port_ptr, KEY1));
-        let observer2 = unwrap_ok!(TestSignalObserver::new_with_key(tracker, port_ptr, KEY2));
-        expect_ok!(observer1.add(handle_ptr, TEST_SIGNAL1));
-        expect_ok!(observer2.add(handle_ptr, TEST_SIGNAL2));
-
-        // Cancelling with wrong handle, wrong port, or wrong key does not match.
-        expect_false!(tracker.cancel_by_key_raw(handle2_ptr, port_ptr, KEY1));
-        expect_false!(tracker.cancel_by_key_raw(handle_ptr, port2_ptr, KEY1));
-        expect_false!(tracker.cancel_by_key_raw(handle_ptr, port_ptr, 0x321));
-
-        // Cancel observer 1 by key.
-        expect_true!(tracker.cancel_by_key_raw(handle_ptr, port_ptr, KEY1));
-        expect_false!(observer1.match_called());
-        expect_true!(observer1.cancel_called());
-        expect_false!(observer2.match_called());
-        expect_false!(observer2.cancel_called());
-
-        // Ensure observer 2 still works.
-        tracker.update_state(0, TEST_SIGNAL1 | TEST_SIGNAL2);
-        expect_false!(observer1.match_called());
-        expect_true!(observer2.match_called());
-    }
-
     /// Tests `poll_signals`, `clear_signals`, and lock-free clear via `update_state`.
     #[test]
     fn test_clear_and_poll_signals() {
@@ -2848,6 +2713,69 @@ mod tests {
         expect_eq!(TEST_SIGNAL2, tracker.poll_signals());
     }
 
+    /// Tests dynamic `update_state` and `update_state_with_strobe` through a base `&Dispatcher`.
+    #[test]
+    fn test_update_state_dynamic_through_base_dispatcher() {
+        let (handle, _rights) = unwrap_ok!(EventDispatcher::create());
+        let tracker: &Dispatcher = handle.dispatcher();
+        expect_eq!(ZX_SIGNAL_NONE, tracker.poll_signals());
+
+        let observer = unwrap_ok!(TestSignalObserver::new(tracker));
+        expect_ok!(observer.add(ptr::null(), TEST_SIGNAL1));
+
+        // Locked set branch (`set_mask != 0`) updates signals and notifies matching observers.
+        tracker.update_state(0, TEST_SIGNAL2);
+        expect_eq!(TEST_SIGNAL2, tracker.poll_signals());
+        expect_false!(observer.match_called());
+
+        tracker.update_state(0, TEST_SIGNAL1);
+        expect_eq!(TEST_SIGNAL1 | TEST_SIGNAL2, tracker.poll_signals());
+        expect_true!(observer.match_called());
+        expect_false!(observer.cancel_called());
+        expect_eq!(TEST_SIGNAL1 | TEST_SIGNAL2, observer.signals());
+
+        // Lock-free clear branch (`set_mask == 0 && strobe_mask == 0`) clears bits without
+        // notifying observers.
+        tracker.update_state(TEST_SIGNAL1, 0);
+        expect_eq!(TEST_SIGNAL2, tracker.poll_signals());
+
+        let observer2 = unwrap_ok!(TestSignalObserver::new(tracker));
+        expect_ok!(observer2.add(ptr::null(), TEST_SIGNAL1));
+        tracker.update_state_with_strobe(TEST_SIGNAL2, 0, 0);
+        expect_eq!(ZX_SIGNAL_NONE, tracker.poll_signals());
+        expect_false!(observer2.match_called());
+        expect_false!(observer2.cancel_called());
+
+        // Locked strobe branch (`set_mask == 0 && strobe_mask != 0`) notifies matching observers
+        // without keeping the strobed signal asserted.
+        tracker.update_state_with_strobe(0, 0, TEST_SIGNAL1);
+        expect_true!(observer2.match_called());
+        expect_false!(observer2.cancel_called());
+        expect_eq!(TEST_SIGNAL1, observer2.signals());
+        expect_eq!(ZX_SIGNAL_NONE, tracker.poll_signals());
+
+        // Combined clear + strobe through a base `&Dispatcher`.
+        tracker.update_state(0, TEST_SIGNAL2);
+        let observer3 = unwrap_ok!(TestSignalObserver::new(tracker));
+        expect_ok!(observer3.add(ptr::null(), TEST_SIGNAL1));
+        tracker.update_state_with_strobe(TEST_SIGNAL2, 0, TEST_SIGNAL1);
+        expect_true!(observer3.match_called());
+        expect_eq!(TEST_SIGNAL1, observer3.signals());
+        expect_eq!(ZX_SIGNAL_NONE, tracker.poll_signals());
+
+        // Also exercise dynamic lock lookup through a base `&Dispatcher` on a peered dispatcher
+        // whose lock lives in a shared `PeerHolder`.
+        let (ep0, _ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
+        let peer_tracker: &Dispatcher = ep0.dispatcher();
+        let peer_observer = unwrap_ok!(TestSignalObserver::new(peer_tracker));
+        expect_ok!(peer_observer.add(ptr::null(), TEST_SIGNAL1));
+        peer_tracker.update_state(0, TEST_SIGNAL1);
+        expect_true!(peer_observer.match_called());
+        expect_eq!(TEST_SIGNAL1, peer_tracker.poll_signals());
+        peer_tracker.update_state(TEST_SIGNAL1, 0);
+        expect_eq!(ZX_SIGNAL_NONE, peer_tracker.poll_signals());
+    }
+
     /// Tests multiple observers on one dispatcher with selective match and handle cancellation.
     #[test]
     fn test_multiple_observers() {
@@ -2883,7 +2811,7 @@ mod tests {
         expect_eq!(TEST_SIGNAL1, obs2.signals());
     }
 
-    /// Tests `make_port_observer` (non-waitable, level, edge, and `cancel_by_key`).
+    /// Tests `make_port_observer` (non-waitable, level, edge, and cancellation).
     #[test]
     fn test_make_port_observer() {
         const KEY_LEVEL: u64 = 10;
@@ -2894,21 +2822,18 @@ mod tests {
         let port = port_kh.dispatcher().clone();
         let port_handle = unwrap_some!(HandleOwner::make(port_kh, port_rights));
 
-        // Non-waitable dispatcher rejects `make_port_observer`, `cancel_if_waitable`, and
-        // `try_cancel_by_key`.
+        // Non-waitable dispatcher rejects `make_port_observer` and `cancel_if_waitable`.
         expect_err!(
             Dispatcher::make_port_observer(0, port_handle.as_ref(), TEST_SIGNAL1, KEY_LEVEL, &port),
             Status::NOT_SUPPORTED
         );
         expect_false!(port.cancel_if_waitable(port_handle.as_ref()));
-        expect_err!(
-            port.try_cancel_by_key(port_handle.as_ref(), &port, KEY_LEVEL),
-            Status::NOT_SUPPORTED
-        );
 
         let (event_kh, event_rights) = unwrap_ok!(EventDispatcher::create());
         let event = event_kh.dispatcher().clone();
         let event_handle = unwrap_some!(HandleOwner::make(event_kh, event_rights));
+        let event_token =
+            unwrap_some!(NonNull::new(event_handle.as_ref().as_ptr().cast_mut())).cast::<c_void>();
 
         // Set `TEST_SIGNAL1` before registering observers.
         event.update_state(0, TEST_SIGNAL1);
@@ -2921,8 +2846,8 @@ mod tests {
             KEY_LEVEL,
             &port
         ));
-        expect_false!(event.cancel_by_key(event_handle.as_ref(), &port, KEY_LEVEL));
-        expect_true!(port.cancel_queued(event_handle.as_ref(), KEY_LEVEL));
+        expect_true!(port.cancel_queued_handle(event_token, KEY_LEVEL));
+        expect_err!(port.cancel_key(KEY_LEVEL), Status::NOT_FOUND);
 
         // Edge-triggered registration does not match immediately even though `TEST_SIGNAL1` is set;
         // it queues only once `TEST_SIGNAL1` is strobed.
@@ -2933,11 +2858,12 @@ mod tests {
             KEY_EDGE,
             &port
         ));
-        expect_false!(port.cancel_queued(event_handle.as_ref(), KEY_EDGE));
+        expect_false!(port.cancel_queued_handle(event_token, KEY_EDGE));
         event.update_state_with_strobe(0, 0, TEST_SIGNAL1);
-        expect_true!(port.cancel_queued(event_handle.as_ref(), KEY_EDGE));
+        expect_true!(port.cancel_queued_handle(event_token, KEY_EDGE));
+        expect_err!(port.cancel_key(KEY_EDGE), Status::NOT_FOUND);
 
-        // An unmatched port observer can be canceled via `try_cancel_by_key` / `cancel_by_key`.
+        // An unmatched port observer can be canceled via `PortDispatcher::cancel_key`.
         expect_ok!(Dispatcher::make_port_observer(
             0,
             event_handle.as_ref(),
@@ -2945,14 +2871,9 @@ mod tests {
             KEY_CANCEL,
             &port
         ));
-        expect_true!(unwrap_ok!(event.try_cancel_by_key(event_handle.as_ref(), &port, KEY_CANCEL)));
-        expect_false!(unwrap_ok!(event.try_cancel_by_key(
-            event_handle.as_ref(),
-            &port,
-            KEY_CANCEL
-        )));
-        expect_false!(event.cancel_by_key(event_handle.as_ref(), &port, KEY_CANCEL));
-        expect_false!(port.cancel_queued(event_handle.as_ref(), KEY_CANCEL));
+        expect_ok!(port.cancel_key(KEY_CANCEL));
+        expect_err!(port.cancel_key(KEY_CANCEL), Status::NOT_FOUND);
+        expect_false!(port.cancel_queued_handle(event_token, KEY_CANCEL));
 
         // `cancel_if_waitable` returns `true` on waitable dispatchers and cancels matching
         // observers.
@@ -2964,8 +2885,8 @@ mod tests {
             &port
         ));
         expect_true!(event.cancel_if_waitable(event_handle.as_ref()));
-        expect_false!(event.cancel_by_key(event_handle.as_ref(), &port, KEY_CANCEL));
-        expect_false!(port.cancel_queued(event_handle.as_ref(), KEY_CANCEL));
+        expect_err!(port.cancel_key(KEY_CANCEL), Status::NOT_FOUND);
+        expect_false!(port.cancel_queued_handle(event_token, KEY_CANCEL));
     }
 }
 
@@ -2973,9 +2894,11 @@ mod tests {
 #[cfg(ktest)]
 #[unittest::suite(name = "dispatcher")]
 mod kind_tests {
-    use super::{Dispatcher, DispatcherImpl, DispatcherKind, DispatcherRef, DispatcherVisitor};
+    use super::{
+        DISPATCHER_KIND_CANARY_MAGIC, DISPATCHER_KIND_CANARY_MAGIC_MASK, Dispatcher,
+        DispatcherKind, DispatcherOps,
+    };
     use crate::kernel::deferred_deleter::{self, DeferredDeleteGuard, DeferredDeleteScope};
-    use crate::object::dispatcher_ffi::rust_dispatcher_on_zero_handles;
     use crate::object::resource_dispatcher::ResourceStorage;
     use crate::object::virtual_interrupt_dispatcher::VirtualInterruptDispatcher;
     use crate::object::{
@@ -2987,57 +2910,31 @@ mod kind_tests {
     use core::mem::MaybeUninit;
     use core::ptr::NonNull;
     use fbl::{HasRefCount, Recyclable, RefPtr};
-    use object_constants_rs::{
-        kDispatcherKindCanaryMagic, kDispatcherKindCanaryMagicMask, kDispatcherKindCanaryOffset,
-    };
     use pin_init::{PinInit, stack_pin_init};
     use unittest::{
         assert_eq, assert_false, assert_true, expect_eq, expect_err, expect_false, expect_ok,
-        expect_true, subtest, unwrap_ok,
+        expect_true, test_helper, unwrap_ok,
     };
     use zerocopy::FromZeros;
     use zx_status::Status;
     use zx_types::{
-        ZX_COUNTER_SIGNALED, ZX_EVENT_SIGNALED, ZX_EVENTPAIR_PEER_CLOSED, ZX_INTERRUPT_VIRTUAL,
+        ZX_CHANNEL_PEER_CLOSED, ZX_CHANNEL_READABLE, ZX_CHANNEL_WRITABLE, ZX_COUNTER_SIGNALED,
+        ZX_EVENT_SIGNALED, ZX_EVENTPAIR_PEER_CLOSED, ZX_INTERRUPT_VIRTUAL,
         ZX_IOB_ACCESS_EP0_CAN_MAP_READ, ZX_IOB_ACCESS_EP0_CAN_MAP_WRITE,
         ZX_IOB_DISCIPLINE_TYPE_NONE, ZX_IOB_REGION_TYPE_PRIVATE, ZX_KOID_INVALID, ZX_MAX_NAME_LEN,
         ZX_OBJ_TYPE_CHANNEL, ZX_OBJ_TYPE_COUNTER, ZX_OBJ_TYPE_EVENT, ZX_OBJ_TYPE_EVENTPAIR,
         ZX_OBJ_TYPE_FIFO, ZX_OBJ_TYPE_NONE, ZX_OBJ_TYPE_SOCKET, ZX_OBJECT_SIGNAL_3,
         ZX_OBJECT_SIGNAL_4, ZX_RSRC_KIND_MMIO, ZX_SYSTEM_MEMORY_STALL_SOME, ZX_USER_SIGNAL_0,
         ZX_USER_SIGNAL_1, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, zx_clock_create_args_v1_t,
-        zx_iob_region_t, zx_koid_t, zx_obj_type_t, zx_signals_t,
+        zx_iob_region_t, zx_obj_type_t, zx_signals_t,
     };
 
-    struct VisitObjType;
-
-    impl DispatcherVisitor<'_> for VisitObjType {
-        type Output = zx_obj_type_t;
-
-        fn visit<T: DispatcherImpl>(self, disp: &T) -> zx_obj_type_t {
-            disp.base().get_type()
-        }
-    }
-
-    struct VisitRelatedKoid;
-
-    impl DispatcherVisitor<'_> for VisitRelatedKoid {
-        type Output = zx_koid_t;
-
-        fn visit<T: DispatcherImpl>(self, disp: &T) -> zx_koid_t {
-            disp.get_related_koid()
-        }
-    }
-
     /// Checks that `disp` has kind `kind`, and that every path reports object type `obj_type`.
+    #[test_helper]
     fn check_kind(disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t) -> bool {
-        let check = subtest!(|disp: &Dispatcher, kind: DispatcherKind, obj_type: zx_obj_type_t| {
-            expect_eq!(kind, disp.kind());
-            expect_eq!(obj_type, kind.obj_type());
-            expect_eq!(obj_type, disp.get_type());
-            expect_eq!(obj_type, disp.as_dyn().base().get_type());
-            expect_eq!(obj_type, disp.visit(VisitObjType));
-        });
-        check(disp, kind, obj_type)
+        expect_eq!(kind, disp.kind());
+        expect_eq!(obj_type, kind.obj_type());
+        expect_eq!(obj_type, disp.get_type());
     }
 
     /// Tests the kinds and object types of dispatchers of several classes.
@@ -3045,36 +2942,28 @@ mod kind_tests {
     fn kind_and_type() {
         let (event, _rights) = unwrap_ok!(EventDispatcher::create());
         expect_true!(check_kind(event.dispatcher(), DispatcherKind::Event, ZX_OBJ_TYPE_EVENT));
-        expect_true!(matches!(event.dispatcher().classify(), DispatcherRef::Event(_)));
-        expect_eq!(ZX_KOID_INVALID, event.dispatcher().as_dyn().get_related_koid());
-        expect_eq!(ZX_KOID_INVALID, event.dispatcher().visit(VisitRelatedKoid));
+        expect_eq!(ZX_KOID_INVALID, event.dispatcher().get_related_koid());
 
         let (counter, _rights) = unwrap_ok!(CounterDispatcher::create());
         let kind = DispatcherKind::Counter;
         expect_true!(check_kind(counter.dispatcher(), kind, ZX_OBJ_TYPE_COUNTER));
-        expect_true!(matches!(counter.dispatcher().classify(), DispatcherRef::Counter(_)));
 
         let (eventpair, peer, _rights) = unwrap_ok!(EventPairDispatcher::create());
         let kind = DispatcherKind::EventPair;
         expect_true!(check_kind(eventpair.dispatcher(), kind, ZX_OBJ_TYPE_EVENTPAIR));
-        expect_true!(matches!(eventpair.dispatcher().classify(), DispatcherRef::EventPair(_)));
         let peer_koid = peer.dispatcher().get_koid();
-        expect_eq!(peer_koid, eventpair.dispatcher().as_dyn().get_related_koid());
-        expect_eq!(peer_koid, eventpair.dispatcher().visit(VisitRelatedKoid));
+        expect_eq!(peer_koid, eventpair.dispatcher().get_related_koid());
 
         let (channel, _peer, _rights) = unwrap_ok!(ChannelDispatcher::create());
         let kind = DispatcherKind::Channel;
         expect_true!(check_kind(channel.dispatcher(), kind, ZX_OBJ_TYPE_CHANNEL));
-        expect_true!(matches!(channel.dispatcher().classify(), DispatcherRef::Channel(_)));
 
         let (socket, _peer, _rights) = unwrap_ok!(SocketDispatcher::create(0));
         let kind = DispatcherKind::Socket;
         expect_true!(check_kind(socket.dispatcher(), kind, ZX_OBJ_TYPE_SOCKET));
-        expect_true!(matches!(socket.dispatcher().classify(), DispatcherRef::Socket(_)));
 
         let (fifo, _peer, _rights) = unwrap_ok!(FifoDispatcher::create(4, 8));
         expect_true!(check_kind(fifo.dispatcher(), DispatcherKind::Fifo, ZX_OBJ_TYPE_FIFO));
-        expect_true!(matches!(fifo.dispatcher().classify(), DispatcherRef::Fifo(_)));
     }
 
     /// Tests that a memory stall event has a kind of its own, but is an event.
@@ -3088,7 +2977,6 @@ mod kind_tests {
         ));
         let disp: &Dispatcher = event.dispatcher();
         expect_true!(check_kind(disp, DispatcherKind::MemoryStallEvent, ZX_OBJ_TYPE_EVENT));
-        expect_true!(matches!(disp.classify(), DispatcherRef::MemoryStallEvent(_)));
         // Downcasts go by object type, so a memory stall event is an `EventDispatcher`.
         expect_true!(disp.downcast::<EventDispatcher>().is_some());
     }
@@ -3125,7 +3013,6 @@ mod kind_tests {
         let (event, _rights) = unwrap_ok!(EventDispatcher::create());
         let disp: &Dispatcher = event.dispatcher();
         expect_eq!(ZX_KOID_INVALID, disp.get_related_koid());
-        expect_eq!(ZX_KOID_INVALID, disp.as_dyn().get_related_koid());
 
         // The endpoints of a peered dispatcher are related to each other.
         let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
@@ -3134,7 +3021,6 @@ mod kind_tests {
         expect_true!(disp0.get_koid() != disp1.get_koid());
         expect_eq!(disp1.get_koid(), disp0.get_related_koid());
         expect_eq!(disp0.get_koid(), disp1.get_related_koid());
-        expect_eq!(disp1.get_koid(), disp0.as_dyn().get_related_koid());
 
         // A job is related to its parent, a process to its job and a thread to its process.
         let root_job = get_root_job_dispatcher();
@@ -3160,7 +3046,6 @@ mod kind_tests {
         let (event, _rights) = unwrap_ok!(EventDispatcher::create());
         let disp: &Dispatcher = event.dispatcher();
         expect_true!(disp.is_waitable());
-        expect_true!(disp.as_dyn().is_waitable());
 
         // A memory stall event has kind >= 64 (`0x45`), exercising the high bitmask word.
         let (stall_event, _rights) = unwrap_ok!(EventDispatcher::create_memory_stall(
@@ -3170,7 +3055,6 @@ mod kind_tests {
         ));
         let disp: &Dispatcher = stall_event.dispatcher();
         expect_true!(disp.is_waitable());
-        expect_true!(disp.as_dyn().is_waitable());
 
         // Peered dispatchers and interrupts are waitable.
         let (ep0, _ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
@@ -3185,7 +3069,6 @@ mod kind_tests {
         let (port, _rights) = unwrap_ok!(PortDispatcher::create(0));
         let disp: &Dispatcher = port.dispatcher();
         expect_false!(disp.is_waitable());
-        expect_false!(disp.as_dyn().is_waitable());
 
         // Pagers are not waitable.
         let (pager, _rights) = unwrap_ok!(PagerDispatcher::create());
@@ -3227,7 +3110,7 @@ mod kind_tests {
         );
         expect_eq!(ZX_USER_SIGNAL_1 | ZX_EVENT_SIGNALED, disp.poll_signals());
 
-        expect_ok!(disp.as_dyn().user_signal_self(ZX_USER_SIGNAL_1 | ZX_EVENT_SIGNALED, 0));
+        expect_ok!(disp.user_signal_self(ZX_USER_SIGNAL_1 | ZX_EVENT_SIGNALED, 0));
         expect_eq!(0, disp.poll_signals());
     }
 
@@ -3279,6 +3162,20 @@ mod kind_tests {
         expect_true!(has_signals(disp0, ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
         expect_eq!(0, disp1.poll_signals() & (ZX_USER_SIGNAL_0 | ZX_EVENT_SIGNALED));
         expect_err!(disp0.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
+
+        // A channel takes the user signals only, rejecting kernel-owned channel signals.
+        let (ch0, ch1, _rights) = unwrap_ok!(ChannelDispatcher::create());
+        let disp0: &Dispatcher = ch0.dispatcher();
+        let disp1: &Dispatcher = ch1.dispatcher();
+        expect_eq!(ZX_CHANNEL_WRITABLE, disp0.poll_signals());
+        expect_ok!(disp0.user_signal_self(0, ZX_USER_SIGNAL_0));
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp0.poll_signals());
+        expect_eq!(ZX_CHANNEL_WRITABLE, disp1.poll_signals());
+        for sig in [ZX_CHANNEL_READABLE, ZX_CHANNEL_WRITABLE, ZX_CHANNEL_PEER_CLOSED] {
+            expect_err!(disp0.user_signal_self(0, sig), Status::INVALID_ARGS);
+            expect_err!(disp0.user_signal_self(sig, 0), Status::INVALID_ARGS);
+        }
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp0.poll_signals());
     }
 
     /// Tests that `user_signal_self` is not supported on non-waitable kinds.
@@ -3289,7 +3186,6 @@ mod kind_tests {
         let disp: &Dispatcher = port.dispatcher();
         expect_err!(disp.user_signal_self(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
         expect_err!(disp.user_signal_self(0, ZX_OBJECT_SIGNAL_4), Status::NOT_SUPPORTED);
-        expect_err!(disp.as_dyn().user_signal_self(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
         expect_eq!(0, disp.poll_signals() & ZX_USER_SIGNAL_0);
 
         stack_pin_init!(let storage = ResourceStorage::init());
@@ -3319,7 +3215,6 @@ mod kind_tests {
         let (event, _rights) = unwrap_ok!(EventDispatcher::create());
         let disp: &Dispatcher = event.dispatcher();
         expect_err!(disp.user_signal_peer(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
-        expect_err!(disp.as_dyn().user_signal_peer(0, ZX_USER_SIGNAL_0), Status::NOT_SUPPORTED);
         expect_eq!(0, disp.poll_signals());
 
         let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
@@ -3328,20 +3223,33 @@ mod kind_tests {
         expect_ok!(disp0.user_signal_peer(0, ZX_USER_SIGNAL_0));
         expect_true!(has_signals(disp1, ZX_USER_SIGNAL_0));
         expect_eq!(0, disp0.poll_signals() & ZX_USER_SIGNAL_0);
-        expect_ok!(disp0.as_dyn().user_signal_peer(ZX_USER_SIGNAL_0, ZX_USER_SIGNAL_1));
+        expect_ok!(disp0.user_signal_peer(ZX_USER_SIGNAL_0, ZX_USER_SIGNAL_1));
         expect_eq!(ZX_USER_SIGNAL_1, disp1.poll_signals() & (ZX_USER_SIGNAL_0 | ZX_USER_SIGNAL_1));
         expect_err!(disp0.user_signal_peer(0, ZX_OBJECT_SIGNAL_4), Status::INVALID_ARGS);
 
         // Once the last handle to the peer has gone away, there is no peer to signal.
         drop(ep1);
         expect_err!(disp0.user_signal_peer(0, ZX_USER_SIGNAL_0), Status::PEER_CLOSED);
+
+        // A channel lets `user_signal_peer` change user signals only.
+        let (ch0, ch1, _rights) = unwrap_ok!(ChannelDispatcher::create());
+        let disp0: &Dispatcher = ch0.dispatcher();
+        let disp1: &Dispatcher = ch1.dispatcher();
+        expect_ok!(disp0.user_signal_peer(0, ZX_USER_SIGNAL_0));
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp1.poll_signals());
+        for sig in [ZX_CHANNEL_READABLE, ZX_CHANNEL_WRITABLE, ZX_CHANNEL_PEER_CLOSED] {
+            expect_err!(disp0.user_signal_peer(0, sig), Status::INVALID_ARGS);
+            expect_err!(disp0.user_signal_peer(sig, 0), Status::INVALID_ARGS);
+        }
+        expect_eq!(ZX_CHANNEL_WRITABLE | ZX_USER_SIGNAL_0, disp1.poll_signals());
+        expect_eq!(ZX_CHANNEL_WRITABLE, disp0.poll_signals());
     }
 
     /// Tests that `on_zero_handles` reaches the concrete class however the last handle goes away.
     #[test]
     fn on_zero_handles() {
         // An eventpair endpoint with no handles left tells its peer that it has closed.
-        // A `KernelHandle` to the facade of the concrete class.
+        // A `KernelHandle` to the concrete class.
         let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
         let disp1: &Dispatcher = ep1.dispatcher();
         expect_false!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
@@ -3365,12 +3273,12 @@ mod kind_tests {
         drop(handle);
         expect_true!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
 
-        // A C++ `KernelHandle`, which calls `Dispatcher::on_zero_handles()`.
+        // Calling `Dispatcher::on_zero_handles()` directly through the base `&Dispatcher`.
         let (ep0, ep1, _rights) = unwrap_ok!(EventPairDispatcher::create());
         let disp1: &Dispatcher = ep1.dispatcher();
         let ep0 = ep0.release();
         expect_false!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
-        rust_dispatcher_on_zero_handles(&ep0);
+        Dispatcher::on_zero_handles(&ep0);
         expect_true!(has_signals(disp1, ZX_EVENTPAIR_PEER_CLOSED));
     }
 
@@ -3384,8 +3292,6 @@ mod kind_tests {
         let disp: &Dispatcher = event.dispatcher();
         expect_err!(disp.get_name(&mut name), Status::WRONG_TYPE);
         expect_err!(disp.set_name(b"test-event"), Status::WRONG_TYPE);
-        expect_err!(disp.as_dyn().get_name(&mut name), Status::WRONG_TYPE);
-        expect_err!(disp.as_dyn().set_name(b"test-event"), Status::WRONG_TYPE);
 
         let args = zx_clock_create_args_v1_t { backstop_time: 0 };
         let (clock, _rights) = unwrap_ok!(ClockDispatcher::create(0, &args));
@@ -3393,9 +3299,6 @@ mod kind_tests {
         expect_ok!(disp.set_name(b"test-clock"));
         expect_ok!(disp.get_name(&mut name));
         expect_true!(name_in(&name) == b"test-clock");
-        expect_ok!(disp.as_dyn().set_name(b"dyn-clock"));
-        expect_ok!(disp.as_dyn().get_name(&mut name));
-        expect_true!(name_in(&name) == b"dyn-clock");
 
         // An IOBuffer is a peered dispatcher with a name, that of its regions' VMOs.
         let mut region = zx_iob_region_t::new_zeroed();
@@ -3466,12 +3369,12 @@ mod kind_tests {
     /// Tests decoding the values of kind canaries.
     #[test]
     fn kind_from_canary() {
-        let value = kDispatcherKindCanaryMagic | DispatcherKind::MemoryStallEvent as u32;
+        let value = DISPATCHER_KIND_CANARY_MAGIC | DispatcherKind::MemoryStallEvent as u32;
         expect_true!(DispatcherKind::from_canary(value) == Some(DispatcherKind::MemoryStallEvent));
         // A destroyed canary, a missing kind and a wrong magic are rejected.
         expect_true!(DispatcherKind::from_canary(0).is_none());
-        expect_true!(DispatcherKind::from_canary(kDispatcherKindCanaryMagic).is_none());
-        let wrong_magic = value ^ kDispatcherKindCanaryMagicMask;
+        expect_true!(DispatcherKind::from_canary(DISPATCHER_KIND_CANARY_MAGIC).is_none());
+        let wrong_magic = value ^ DISPATCHER_KIND_CANARY_MAGIC_MASK;
         expect_true!(DispatcherKind::from_canary(wrong_magic).is_none());
         // No concrete class has the `Dispatcher` base's object type, ZX_OBJ_TYPE_NONE.
         expect_true!(DispatcherKind::from_raw(ZX_OBJ_TYPE_NONE as u8).is_none());
@@ -3587,7 +3490,7 @@ mod kind_tests {
     fn refcount_and_canary_lifecycle() {
         // SAFETY: This test exercises only `Dispatcher` base methods (`kind`, `get_type`,
         // `get_koid`, `current_handle_count`, `read_kind_canary`, and `RefCounted` operations) on
-        // standalone stack storage and never invokes concrete facade/state-accessing methods or
+        // standalone stack storage and never invokes concrete state-accessing methods or
         // `Recyclable::recycle`.
         let disp_init = unsafe { Dispatcher::init(DispatcherKind::Event, ZX_USER_SIGNAL_0) };
         stack_pin_init!(let disp_pin = disp_init);
@@ -3598,7 +3501,7 @@ mod kind_tests {
         expect_true!(disp.get_koid() != ZX_KOID_INVALID);
         expect_eq!(0, disp.current_handle_count());
         expect_eq!(
-            kDispatcherKindCanaryMagic | DispatcherKind::Event as u32,
+            DISPATCHER_KIND_CANARY_MAGIC | DispatcherKind::Event as u32,
             disp.read_kind_canary()
         );
 
@@ -3672,7 +3575,7 @@ mod kind_tests {
         let mut storage = MaybeUninit::<Dispatcher>::uninit();
         // SAFETY:
         // - This test drops `storage` directly via `assume_init_drop` without ever invoking
-        //   concrete facade/state-accessing methods or `Recyclable::recycle`, satisfying
+        //   concrete state-accessing methods or `Recyclable::recycle`, satisfying
         //   `Dispatcher::init`.
         // - `__pinned_init` is used directly because `InPlaceWrite::write_pin_init` requires
         //   `&'static mut MaybeUninit<T>`. `storage` stays pinned on this stack frame until
@@ -3683,8 +3586,11 @@ mod kind_tests {
         // SAFETY: `storage` was initialized above, has no observers or list links, and is not
         // accessed as an initialized `Dispatcher` again.
         unsafe { storage.assume_init_drop() };
-        let canary_ptr =
-            storage.as_ptr().cast::<u8>().wrapping_add(kDispatcherKindCanaryOffset).cast::<u32>();
+        let canary_ptr = storage
+            .as_ptr()
+            .cast::<u8>()
+            .wrapping_add(core::mem::offset_of!(Dispatcher, kind_canary))
+            .cast::<u32>();
         // SAFETY: `storage` is still live on the stack and `Dispatcher::drop` wrote `0` to the
         // 4-byte `kind_canary` field with `write_volatile`.
         expect_eq!(0, unsafe { canary_ptr.read_volatile() });
@@ -3697,5 +3603,118 @@ mod kind_tests {
         ));
         let stall_base: KernelHandle<Dispatcher> = stall.cast();
         drop(stall_base);
+    }
+}
+
+/// Tests deferred deletion of concrete `Dispatcher` subclasses through typed `RefPtr<T>`s.
+#[cfg(ktest)]
+#[unittest::suite(name = "dispatcher_deferred_delete")]
+mod deferred_delete_tests {
+    use super::DispatcherKind;
+    use crate::kernel::deferred_deleter::{self, DeferredDeleteGuard, DeferredDeleteScope};
+    use crate::object::event_dispatcher::MemoryStallEventDispatcher;
+    use crate::object::vm_object_dispatcher::InitialMutability;
+    use crate::object::{
+        EventDispatcher, KernelHandle, PortDispatcher, VirtualInterruptDispatcher,
+        VmObjectDispatcher,
+    };
+    use crate::vm::pmm::ALLOC_FLAG_ANY;
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use core::mem::MaybeUninit;
+    use fbl::{HasRefCount, RefPtr};
+    use unittest::{assert_eq, assert_false, expect_eq, expect_false, expect_true, unwrap_ok};
+    use zx_status::Status;
+    use zx_types::{ZX_INTERRUPT_VIRTUAL, ZX_PORT_BIND_TO_INTERRUPT, ZX_SYSTEM_MEMORY_STALL_SOME};
+
+    fn create_observed_vmo_dispatcher()
+    -> Result<(RefPtr<VmObjectPaged>, KernelHandle<VmObjectDispatcher>), Status> {
+        let vmo = VmObjectPaged::create(ALLOC_FLAG_ANY, 0, page::SIZE as u64)?;
+        let (handle, _rights) =
+            VmObjectDispatcher::create(vmo.vmo(), 0, InitialMutability::Mutable)?;
+        Ok((vmo, handle))
+    }
+
+    /// Dropping the last VMO dispatcher ref in an active scope defers teardown until scope exit.
+    #[test]
+    fn drop_vmo_in_scope_defers_to_scope_exit() {
+        assert_false!(deferred_deleter::tests::has_active_scope());
+
+        let (vmo, mut handle) = unwrap_ok!(create_observed_vmo_dispatcher());
+        assert_eq!(2, vmo.ref_count().ref_count_debug());
+
+        {
+            let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+            // SAFETY: `scope` is a fresh stack slot not active on any thread, this kernel unit
+            // test runs on an initialized `Thread` in blockable thread context with interrupts
+            // enabled and no locks held, and `_guard` is dropped before `scope` goes out of scope.
+            let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+            expect_true!(deferred_deleter::tests::has_active_scope());
+
+            handle.reset();
+            expect_eq!(2, vmo.ref_count().ref_count_debug());
+        }
+
+        expect_false!(deferred_deleter::tests::has_active_scope());
+        expect_eq!(1, vmo.ref_count().ref_count_debug());
+    }
+
+    /// Dropping the last VMO dispatcher ref without a scope destroys it synchronously.
+    #[test]
+    fn drop_vmo_without_scope_destroys_synchronously() {
+        assert_false!(deferred_deleter::tests::has_active_scope());
+
+        let (vmo, mut handle) = unwrap_ok!(create_observed_vmo_dispatcher());
+        assert_eq!(2, vmo.ref_count().ref_count_debug());
+
+        handle.reset();
+        expect_eq!(1, vmo.ref_count().ref_count_debug());
+    }
+
+    /// Exercises typed `EventDispatcher` and `MemoryStallEventDispatcher` drops in a scope.
+    #[test]
+    fn drop_event_and_memory_stall_event_in_scope() {
+        assert_false!(deferred_deleter::tests::has_active_scope());
+
+        let (event_kh, _rights) = unwrap_ok!(EventDispatcher::create());
+        let event_ref: RefPtr<EventDispatcher> = event_kh.release();
+
+        let stall_ref: RefPtr<MemoryStallEventDispatcher> =
+            unwrap_ok!(MemoryStallEventDispatcher::alloc_for_test(
+                ZX_SYSTEM_MEMORY_STALL_SOME,
+                1_000_000,
+                1_000_000_000,
+            ));
+        assert_eq!(DispatcherKind::MemoryStallEvent, stall_ref.kind());
+
+        {
+            let mut scope = MaybeUninit::<DeferredDeleteScope>::uninit();
+            // SAFETY: `scope` is a fresh stack slot not active on any thread, this kernel unit
+            // test runs on an initialized `Thread` in blockable thread context with interrupts
+            // enabled and no locks held, and `_guard` is dropped before `scope` goes out of scope.
+            let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
+            expect_true!(deferred_deleter::tests::has_active_scope());
+
+            drop(event_ref);
+            drop(stall_ref);
+        }
+
+        expect_false!(deferred_deleter::tests::has_active_scope());
+    }
+
+    /// Verifies releasing a port-bound interrupt still removes its queued packet in teardown.
+    #[test]
+    fn drop_port_bound_interrupt_after_release_removes_packet() {
+        let (port, _rights) = unwrap_ok!(PortDispatcher::create(ZX_PORT_BIND_TO_INTERRUPT));
+        let (interrupt, _rights) =
+            unwrap_ok!(VirtualInterruptDispatcher::create(ZX_INTERRUPT_VIRTUAL));
+        unwrap_ok!(interrupt.dispatcher().bind(port.dispatcher().clone(), 0x1234));
+        unwrap_ok!(interrupt.dispatcher().trigger(42));
+
+        // Release `KernelHandle` without calling `on_zero_handles` and drop the final `RefPtr`.
+        expect_true!(port.dispatcher().has_queued_interrupt_packets());
+        drop(interrupt.release());
+
+        // The queued `PortInterruptPacket` must have been removed by `teardown` -> `destroy()`.
+        expect_false!(port.dispatcher().has_queued_interrupt_packets());
     }
 }

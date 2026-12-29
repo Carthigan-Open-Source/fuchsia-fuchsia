@@ -22,6 +22,11 @@ enum ResolveTargetError {
     #[error("No registered targets in '{}' matched query", path.display())]
     NoMatchingRegisteredTargets { path: PathBuf },
     #[error(
+        "No target registry is configured or present in strict mode (set '{}' or provide targets.json in 'shared_data')",
+        ffx_config::keys::REGISTERED_TARGETS_CONFIG
+    )]
+    NoTargetRegistry,
+    #[error(
         "Too many targets. You may need to be more specific in the device you are checking. Found: {targets:?}"
     )]
     TooManyMatchingTargets { targets: Vec<TargetHandle> },
@@ -44,12 +49,44 @@ where
     }
 }
 
+fn select_registered_target(
+    input: &TargetInfoQuery,
+    path: PathBuf,
+    infos: Vec<TargetInfo>,
+) -> Result<TargetHandle, (ResolveTargetError, ffx_target::analytics::PointOfFailure<'static>)> {
+    let mut targets: Vec<TargetHandle> = infos
+        .into_iter()
+        .filter(|ti| ti.match_query(input))
+        .filter_map(TargetInfo::into_product_target_handle)
+        .collect();
+    if targets.is_empty() {
+        return Err((
+            ResolveTargetError::NoMatchingRegisteredTargets { path },
+            ffx_target::analytics::PointOfFailure::NoMatchingTargets {
+                query: Some(input.to_analytics_tag()),
+                discovery_sources: DiscoverySources::empty(),
+            },
+        ));
+    }
+    if targets.len() > 1 {
+        return Err((
+            ResolveTargetError::TooManyMatchingTargets { targets },
+            ffx_target::analytics::PointOfFailure::TooManyMatchingTargets {
+                query: Some(input.to_analytics_tag()),
+                discovery_sources: DiscoverySources::empty(),
+            },
+        ));
+    }
+    Ok(targets.pop().unwrap())
+}
+
 // Filters base query discovery sources according to enabled connectivity settings and strict mode.
 fn sources_from_query(query: &TargetInfoQuery, ctx: &EnvironmentContext) -> DiscoverySources {
     let sources = match query {
-        TargetInfoQuery::NodenameOrId(_) | TargetInfoQuery::First | TargetInfoQuery::Id(_) => {
-            DiscoverySources::all()
-        }
+        TargetInfoQuery::NodenameOrId(_)
+        | TargetInfoQuery::Nodename(_)
+        | TargetInfoQuery::First
+        | TargetInfoQuery::Id(_) => DiscoverySources::all(),
         TargetInfoQuery::VSock(_) => {
             DiscoverySources::USB_FASTBOOT
                 | DiscoverySources::EMULATOR
@@ -171,40 +208,6 @@ where
     type Output = TargetHandle;
     type Notifier = N;
 
-    fn write_preamble(
-        &self,
-        input: &Self::Input,
-        notifier: &mut Self::Notifier,
-    ) -> anyhow::Result<()> {
-        if self.ctx.is_strict()
-            && let Some(addr) = input.get_target_addr()
-        {
-            return notifier.info(format!(
-                "Using explicit target address \"{}\" in strict mode...",
-                TermSafe::from_str_escaped(&addr.optional_port_str())
-            ));
-        }
-
-        let sources = sources_from_query(input, self.ctx);
-        let sources_string = if sources.is_empty() {
-            "no enabled discovery sources".to_owned()
-        } else {
-            sources.iter_names().map(|(n, _)| n.to_owned()).collect::<Vec<_>>().join(", ")
-        };
-        let nodename = match input {
-            TargetInfoQuery::NodenameOrId(v) => Some(v),
-            _ => None,
-        };
-        if let Some(nodename) = nodename {
-            let safe_nodename = TermSafe::from_str_escaped(nodename);
-            notifier.info(format!(
-                "Attempting to find device \"{safe_nodename}\" via {sources_string}..."
-            ))
-        } else {
-            notifier.info(format!("Attempting to find device via {sources_string}..."))
-        }
-    }
-
     fn on_success(
         &self,
         output: &Self::Output,
@@ -234,6 +237,10 @@ where
             if self.ctx.is_strict()
                 && let Some(addr) = input.get_target_addr()
             {
+                notifier.info(format!(
+                    "Using explicit target address \"{}\" in strict mode...",
+                    TermSafe::from_str_escaped(&addr.optional_port_str())
+                ))?;
                 return Ok(TargetHandle {
                     node_name: None,
                     state: TargetState::Product { addrs: vec![addr], serial: None },
@@ -241,43 +248,34 @@ where
                 });
             }
 
-            let sources = sources_from_query(&input, self.ctx);
-
             if self.ctx.is_strict() {
                 match ffx_target::registered_targets(self.ctx) {
                     Ok(Some((path, infos))) => {
                         notifier
                             .info(format!("Checking registered targets at {}", path.display()))?;
-                        let mut targets: Vec<TargetHandle> = infos
-                            .into_iter()
-                            .filter(|ti| ti.match_query(&input))
-                            .filter_map(TargetInfo::into_product_target_handle)
-                            .collect();
-                        if targets.is_empty() {
-                            ffx_diagnostics_analytics::mark_point_of_failure(
-                                ffx_target::analytics::PointOfFailure::NoMatchingTargets {
-                                    query: Some(input.to_analytics_tag()),
-                                    discovery_sources: sources,
-                                },
-                            )
-                            .await;
-                            return Err(
-                                ResolveTargetError::NoMatchingRegisteredTargets { path }.into()
-                            );
-                        }
-                        if targets.len() > 1 {
-                            ffx_diagnostics_analytics::mark_point_of_failure(
-                                ffx_target::analytics::PointOfFailure::TooManyMatchingTargets {
-                                    query: Some(input.to_analytics_tag()),
-                                    discovery_sources: sources,
-                                },
-                            )
-                            .await;
-                            return Err(
-                                ResolveTargetError::TooManyMatchingTargets { targets }.into()
-                            );
-                        }
-                        return Ok(targets.pop().unwrap());
+                        return match select_registered_target(&input, path, infos) {
+                            Ok(handle) => Ok(handle),
+                            Err((err, pof)) => {
+                                ffx_diagnostics_analytics::mark_point_of_failure(pof).await;
+                                Err(err.into())
+                            }
+                        };
+                    }
+                    Ok(None) if matches!(input, TargetInfoQuery::Nodename(_)) => {
+                        // Allowing `name:<nodename>` in strict mode must still preserve the
+                        // no-active-discovery guarantee, so return `NoTargetRegistry` instead of
+                        // falling through to discovery when the registry is missing or
+                        // unconfigured. Other queries (including `id:` and internal callers
+                        // passing `NodenameOrId`) retain the existing transitional fallback here;
+                        // CLI `--strict` rejects bare `NodenameOrId` upfront.
+                        ffx_diagnostics_analytics::mark_point_of_failure(
+                            ffx_target::analytics::PointOfFailure::NoMatchingTargets {
+                                query: Some(input.to_analytics_tag()),
+                                discovery_sources: DiscoverySources::empty(),
+                            },
+                        )
+                        .await;
+                        return Err(ResolveTargetError::NoTargetRegistry.into());
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -287,6 +285,24 @@ where
                 }
             }
 
+            let sources = sources_from_query(&input, self.ctx);
+            let sources_string = if sources.is_empty() {
+                "no enabled discovery sources".to_owned()
+            } else {
+                sources.iter_names().map(|(n, _)| n.to_owned()).collect::<Vec<_>>().join(", ")
+            };
+            let nodename = match &input {
+                TargetInfoQuery::NodenameOrId(v) | TargetInfoQuery::Nodename(v) => Some(v),
+                _ => None,
+            };
+            if let Some(nodename) = nodename {
+                let safe_nodename = TermSafe::from_str_escaped(nodename);
+                notifier.info(format!(
+                    "Attempting to find device \"{safe_nodename}\" via {sources_string}..."
+                ))?;
+            } else {
+                notifier.info(format!("Attempting to find device via {sources_string}..."))?;
+            }
             notify_for_discovery_sources(self.ctx, sources, notifier)?;
             let mut targets = if sources.is_empty() {
                 Vec::new()
@@ -652,6 +668,7 @@ mod test {
         );
         let output: String = notifier.into();
         assert!(output.contains("Using explicit target address \"usb:cid:7\" in strict mode"));
+        assert!(!output.contains("Attempting to find device"));
         assert!(!output.contains('\x1b'));
     }
 
@@ -686,6 +703,7 @@ mod test {
         );
         let output: String = notifier.into();
         assert!(output.contains("Checking registered targets at"));
+        assert!(!output.contains("Attempting to find device"));
 
         // Non-matching query must fail authoritatively without falling back to MockResolver.
         let mut err_notifier = ffx_diagnostics::StringNotifier::new();
@@ -695,6 +713,9 @@ mod test {
             .await
             .expect_err("expected authoritative failure from targets.json");
         assert!(err.to_string().contains("No registered targets"), "Got: {err}");
+        let err_output: String = err_notifier.into();
+        assert!(err_output.contains("Checking registered targets at"));
+        assert!(!err_output.contains("Attempting to find device"));
 
         // Duplicate matching entries in targets.json must fail as ambiguous instead of merging.
         std::fs::write(
@@ -709,6 +730,108 @@ mod test {
             .await
             .expect_err("expected duplicate registered targets to be ambiguous");
         assert!(dup_err.to_string().contains("Too many targets"), "Got: {dup_err}");
+    }
+
+    #[fuchsia::test]
+    fn test_select_registered_target_reports_empty_discovery_sources() {
+        let query = TargetInfoQuery::Nodename("my-node".to_string());
+        let path = PathBuf::from("/tmp/targets.json");
+        let (err, pof) = select_registered_target(&query, path.clone(), vec![]).unwrap_err();
+        assert!(matches!(err, ResolveTargetError::NoMatchingRegisteredTargets { .. }));
+        assert!(matches!(
+            pof,
+            ffx_target::analytics::PointOfFailure::NoMatchingTargets {
+                discovery_sources,
+                ..
+            } if discovery_sources == DiscoverySources::empty()
+        ));
+
+        let make_info = |cid: u32| TargetInfo {
+            nodename: Some("my-node".to_string()),
+            target_state: ffx_target::info::TargetState::Product,
+            addresses: vec![TargetAddr::UsbCtx(cid)],
+            ..Default::default()
+        };
+        let (err, pof) =
+            select_registered_target(&query, path, vec![make_info(1), make_info(2)]).unwrap_err();
+        assert!(matches!(err, ResolveTargetError::TooManyMatchingTargets { .. }));
+        assert!(matches!(
+            pof,
+            ffx_target::analytics::PointOfFailure::TooManyMatchingTargets {
+                discovery_sources,
+                ..
+            } if discovery_sources == DiscoverySources::empty()
+        ));
+    }
+
+    #[fuchsia::test]
+    async fn test_resolve_target_strict_nodename_never_discovers_without_registry() {
+        struct PanicResolver;
+
+        impl DiagnosticsResolver for PanicResolver {
+            fn from_sources_and_notifier_sender(
+                _source: DiscoverySources,
+                _notifier_sender: UnboundedSender<NotifierMessage>,
+            ) -> Self {
+                panic!("strict nodename resolution must not start discovery");
+            }
+
+            async fn discovered_targets(
+                self,
+                _query: TargetInfoQuery,
+                _ctx: &EnvironmentContext,
+            ) -> fho::Result<Vec<TargetHandle>> {
+                panic!("strict nodename resolution must not call discovered_targets");
+            }
+        }
+
+        let _guard = MOCK_HANDLES_LOCK.lock().await;
+        let expected_handle = TargetHandle {
+            node_name: Some("my-node".to_string()),
+            state: TargetState::Unknown,
+            manual: false,
+        };
+        *MOCK_HANDLES.lock().unwrap() = vec![expected_handle.clone()];
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_config =
+            [("shared_data".to_owned(), serde_json::json!(dir.path()))].into_iter().collect();
+        for config_map in [ffx_config::ConfigMap::new(), missing_config] {
+            let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, config_map).unwrap();
+            let mut notifier = ffx_diagnostics::StringNotifier::new();
+            let check = ResolveTarget::<_, PanicResolver>::new(&strict_ctx);
+            let err = check
+                .check_with_notifier(
+                    TargetInfoQuery::Nodename("my-node".to_string()),
+                    &mut notifier,
+                )
+                .await
+                .expect_err("expected failure without targets.json");
+            assert!(err.to_string().contains("No target registry"), "Got: {err}");
+            let output: String = notifier.into();
+            assert!(!output.contains("Attempting to find device"), "Got: {output}");
+            for forbidden in ["MDNS", "USB_FASTBOOT", "USB_VSOCK", "discovery sources"] {
+                assert!(!output.contains(forbidden), "unexpected {forbidden} in output: {output}");
+            }
+
+            // Internal bare `NodenameOrId` callers retain the existing transitional fallback when
+            // no registry is configured or present.
+            let mut fallback_notifier = ffx_diagnostics::StringNotifier::new();
+            let fallback_check = ResolveTarget::<_, MockResolver>::new(&strict_ctx);
+            let (resolved, _) = fallback_check
+                .check_with_notifier(
+                    TargetInfoQuery::NodenameOrId("my-node".to_string()),
+                    &mut fallback_notifier,
+                )
+                .await
+                .expect("expected NodenameOrId fallback without targets.json");
+            assert_eq!(resolved, expected_handle);
+            let fallback_output: String = fallback_notifier.into();
+            assert!(
+                fallback_output.contains("Attempting to find device \"my-node\" via"),
+                "Got: {fallback_output}"
+            );
+        }
     }
 
     #[fuchsia::test]

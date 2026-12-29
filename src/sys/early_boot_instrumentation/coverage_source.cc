@@ -8,7 +8,7 @@
 #include <fcntl.h>
 #include <fidl/fuchsia.boot/cpp/wire.h>
 #include <fidl/fuchsia.debugdata/cpp/wire.h>
-#include <fidl/fuchsia.io/cpp/wire_test_base.h>
+#include <fidl/fuchsia.io/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/fdio/io.h>
 #include <lib/fidl/cpp/wire/channel.h>
@@ -41,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 
@@ -203,42 +204,12 @@ namespace {
 
 constexpr const char* kPublisherPath = fidl::DiscoverableProtocolName<fuchsia_debugdata::Publisher>;
 
-/// Server which forwards requests for the debugdata.Publisher service to the Connect function.
-class StashPublisherBridge : public fidl::testing::WireTestBase<fuchsia_io::Directory> {
+class StashedPublisherServer final : public fidl::WireServer<fuchsia_debugdata::Publisher> {
  public:
-  virtual void Connect(fidl::ServerEnd<fuchsia_debugdata::Publisher> server_end) = 0;
+  StashedPublisherServer(int svc_id, SinkDirMap& sink_to_dir)
+      : svc_id_(svc_id), sink_to_dir_(sink_to_dir) {}
 
- private:
-  void HandleOpenRequest(std::string_view path, zx::channel channel) {
-    if (path == kPublisherPath) {
-      Connect(fidl::ServerEnd<fuchsia_debugdata::Publisher>{std::move(channel)});
-    } else {
-      FX_LOGS(WARNING) << "Encountered open request to unhandled path: " << path;
-    }
-  }
-
-  void Open(OpenRequestView request, OpenCompleter::Sync& completer) final {
-    HandleOpenRequest(request->path.get(), std::move(request->object));
-  }
-
-  // We use wire test base to avoid churn when new directory methods are added/removed. These
-  // methods should never be called, since we only support opening a specific path.
-  void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) final {
-    FX_LOGS(ERROR) << "Unsupported method: " << name;
-    completer.Close(ZX_ERR_NOT_SUPPORTED);
-  }
-};
-
-class Server : public StashPublisherBridge,
-               public fidl::WireServer<fuchsia_boot::SvcStash>,
-               public fidl::WireServer<fuchsia_debugdata::Publisher> {
- public:
-  explicit Server(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
-
-  SinkDirMap TakeSinkToDir() { return std::move(sink_to_dir_); }
-
- private:
-  void Publish(PublishRequestView request, PublishCompleter::Sync& completer) override {
+  void Publish(PublishRequestView request, PublishCompleter::Sync& completer) final {
     DataType published_data_type = IsSignalled(request->vmo_token, ZX_EVENTPAIR_PEER_CLOSED)
                                        ? DataType::kStatic
                                        : DataType::kDynamic;
@@ -268,29 +239,49 @@ class Server : public StashPublisherBridge,
     ++req_id_;
   }
 
-  void Connect(fidl::ServerEnd<fuchsia_debugdata::Publisher> server_end) override {
-    FX_LOGS(INFO) << "Encountered open request to " << kPublisherPath;
-    publisher_bindings_.AddBinding(dispatcher_, std::move(server_end), this,
-                                   fidl::kIgnoreBindingClosure);
-  }
+ private:
+  const int svc_id_;
+  SinkDirMap& sink_to_dir_;
+  int req_id_ = 0;
+};
 
-  void Store(StoreRequestView request, StoreCompleter::Sync& completer) override {
+class Server final : public fidl::WireServer<fuchsia_boot::SvcStash> {
+ public:
+  explicit Server(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+
+  SinkDirMap TakeSinkToDir() { return std::move(sink_to_dir_); }
+
+ private:
+  struct StashedSvc {
+    StashedSvc(int svc_id, SinkDirMap& sink_to_dir) : publisher(svc_id, sink_to_dir) {}
+
+    StashedPublisherServer publisher;
+    vfs::PseudoDir svc_dir;
+  };
+
+  void Store(StoreRequestView request, StoreCompleter::Sync& completer) final {
     FX_LOGS(INFO) << "Encountered stashed svc handle";
-    directory_bindings_.AddBinding(dispatcher_, std::move(request->svc_endpoint), this,
-                                   [](Server* impl, fidl::UnbindInfo) {
-                                     impl->req_id_ = 0;
-                                     impl->svc_id_++;
-                                   });
+    int svc_id = static_cast<int>(stashed_svcs_.size());
+    auto& stashed = stashed_svcs_.emplace_back(std::make_unique<StashedSvc>(svc_id, sink_to_dir_));
+    ZX_ASSERT(stashed->svc_dir.AddEntry(
+                  kPublisherPath,
+                  std::make_unique<vfs::Service>(
+                      [this, publisher = &stashed->publisher](
+                          fidl::ServerEnd<fuchsia_debugdata::Publisher> server_end) {
+                        FX_LOGS(INFO) << "Encountered open request to " << kPublisherPath;
+                        publisher_bindings_.AddBinding(dispatcher_, std::move(server_end),
+                                                       publisher, fidl::kIgnoreBindingClosure);
+                      })) == ZX_OK);
+    if (zx_status_t status = stashed->svc_dir.Serve(fuchsia_io::wire::kPermReadable,
+                                                    std::move(request->svc_endpoint), dispatcher_);
+        status != ZX_OK) {
+      FX_PLOGS(ERROR, status) << "Failed to serve stashed svc handle";
+    }
   }
 
   async_dispatcher_t* const dispatcher_;
   SinkDirMap sink_to_dir_;
-
-  // used for name generation.
-  int svc_id_ = 0;
-  int req_id_ = 0;
-
-  fidl::ServerBindingGroup<fuchsia_io::Directory> directory_bindings_;
+  std::vector<std::unique_ptr<StashedSvc>> stashed_svcs_;
   fidl::ServerBindingGroup<fuchsia_debugdata::Publisher> publisher_bindings_;
 };
 

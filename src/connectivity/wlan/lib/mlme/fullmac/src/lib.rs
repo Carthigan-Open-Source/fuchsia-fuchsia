@@ -353,7 +353,7 @@ async fn start<D: DeviceOps + Send + 'static>(
         spectrum_management_support,
         inspector,
         generic_sme_stream,
-        power_manager,
+        Arc::clone(&power_manager),
     )
     .map_err(FullmacMlmeError::FailedToCreateSme)?;
 
@@ -365,6 +365,7 @@ async fn start<D: DeviceOps + Send + 'static>(
         driver_event_stream,
         driver_event_sink,
         fullmac_ifc_request_stream,
+        power_manager,
     );
 
     Ok(StartedDriver { mlme_main_loop_fut, sme_fut })
@@ -386,7 +387,7 @@ mod tests {
     use wlan_common::fake_fidl_bss_description;
     use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
     use wlan_power_manager_testing::{
-        FakeSyncPowerManager, assert_lease_alive, assert_lease_closed, assert_sole_lease_handle,
+        FakeSyncPowerManager, assert_lease_alive, assert_sole_lease_handle,
     };
 
     #[test]
@@ -545,6 +546,7 @@ mod tests {
 
     const SME_CONNECTING_WAKE_LEASE: &str = "sme-connecting";
     const SME_ROAMING_WAKE_LEASE: &str = "sme-roaming";
+    const LINK_STATE_WAKE_LEASE: &str = "wlan-link-state-changed";
 
     struct WakeLeaseTestFixture<F> {
         power_manager: Arc<FakeSyncPowerManager>,
@@ -607,6 +609,16 @@ mod tests {
     }
 
     impl<F: Future<Output = Result<(), zx::Status>>> WakeLeaseTestFixture<F> {
+        fn expect_link_state_changed(&mut self, expected_online: bool) -> zx::EventPair {
+            while let Ok(call) = self.h.driver_calls.try_recv() {
+                if let DriverCall::OnLinkStateChanged { req } = call {
+                    assert_eq!(req.online, Some(expected_online));
+                    return req.wake_lease.expect("OnLinkStateChanged should carry a wake_lease");
+                }
+            }
+            panic!("expected DriverCall::OnLinkStateChanged(online={expected_online})");
+        }
+
         fn connect_open_bss(&mut self) -> fidl_sme::ConnectTransactionEventStream {
             let (connect_txn, connect_txn_server) =
                 fidl::endpoints::create_proxy::<fidl_sme::ConnectTransactionMarker>();
@@ -627,7 +639,8 @@ mod tests {
             assert_eq!(self.power_manager.active_leases.lock().len(), 1);
             assert_eq!(self.power_manager.active_leases.lock()[0].0, SME_CONNECTING_WAKE_LEASE);
 
-            // Confirm association and verify the lease remains held while OnConnectResult is queued.
+            // Confirm association and verify the lease remains held while OnConnectResult is queued
+            // and MLME acquires a fresh lease for OnLinkStateChanged(online=true).
             let mut connect_conf_fut = self.fullmac_ifc_proxy.connect_conf(
                 &fidl_fullmac::WlanFullmacImplIfcConnectConfRequest {
                     peer_sta_address: Some(self.bss.bssid),
@@ -642,6 +655,10 @@ mod tests {
                 self.h.exec.run_until_stalled(&mut connect_conf_fut),
                 Poll::Ready(Ok(()))
             );
+            assert_eq!(self.power_manager.active_leases.lock().len(), 2);
+            assert_eq!(self.power_manager.active_leases.lock()[1].0, LINK_STATE_WAKE_LEASE);
+            let link_up_lease = self.expect_link_state_changed(true);
+            assert_sole_lease_handle(link_up_lease, &self.power_manager.active_leases.lock()[1].1);
             assert_lease_alive(&self.power_manager.active_leases.lock()[0].1);
 
             // Receive OnConnectResult, match its token to "sme-connecting", and verify dropping it
@@ -672,9 +689,10 @@ mod tests {
         let _ = f.connect_open_bss();
     }
 
-    // Verifies RoamStartInd holds the driver wake_lease while SME acquires "sme-roaming", then
-    // immediately releases the driver lease (one-hop handoff) and forwards a duplicate of
-    // "sme-roaming" on OnRoamResult when RoamResultInd completes.
+    // Verifies RoamStartInd holds the driver wake_lease while SME acquires "sme-roaming", forwards
+    // a duplicate on OnLinkStateChanged(online=false), then immediately releases SME's handle
+    // (one-hop handoff) and forwards a duplicate of "sme-roaming" on OnRoamResult when
+    // RoamResultInd completes.
     #[test]
     fn test_wake_lease_roam_handoff() {
         let mut f = set_up_wake_lease_test();
@@ -686,7 +704,8 @@ mod tests {
         f.power_manager
             .watch_driver_lease(roam_start_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap());
 
-        // Deliver RoamStartInd and verify the driver lease is dropped once "sme-roaming" is held.
+        // Deliver RoamStartInd and verify the driver lease is forwarded on OnLinkStateChanged and
+        // released by SME once "sme-roaming" is held.
         let mut roam_start_fut = f.fullmac_ifc_proxy.roam_start_ind(
             fidl_fullmac::WlanFullmacImplIfcRoamStartIndRequest {
                 selected_bss: Some(f.bss.clone()),
@@ -698,13 +717,15 @@ mod tests {
         );
         assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
         assert_matches!(f.h.exec.run_until_stalled(&mut roam_start_fut), Poll::Ready(Ok(())));
-        assert_eq!(f.power_manager.active_leases.lock().len(), 2);
-        assert_eq!(f.power_manager.active_leases.lock()[1].0, SME_ROAMING_WAKE_LEASE);
+        assert_eq!(f.power_manager.active_leases.lock().len(), 3);
+        assert_eq!(f.power_manager.active_leases.lock()[2].0, SME_ROAMING_WAKE_LEASE);
         assert!(f.power_manager.was_driver_lease_alive_at_take(SME_ROAMING_WAKE_LEASE));
-        assert_lease_closed(&roam_start_peer);
-        assert_lease_alive(&f.power_manager.active_leases.lock()[1].1);
+        let link_down_lease = f.expect_link_state_changed(false);
+        assert_sole_lease_handle(link_down_lease, &roam_start_peer);
+        assert_lease_alive(&f.power_manager.active_leases.lock()[2].1);
 
-        // Complete the roam with a separate driver lease; SME drops it immediately because
+        // Complete the roam with a separate driver lease; MLME forwards a duplicate on
+        // OnLinkStateChanged(online=true), while SME drops its handle immediately because
         // "sme-roaming" already covers the transition and stays queued on OnRoamResult.
         let (roam_result_lease, roam_result_peer) = zx::EventPair::create();
         let mut roam_result_fut = f.fullmac_ifc_proxy.roam_result_ind(
@@ -721,8 +742,9 @@ mod tests {
         );
         assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
         assert_matches!(f.h.exec.run_until_stalled(&mut roam_result_fut), Poll::Ready(Ok(())));
-        assert_lease_closed(&roam_result_peer);
-        assert_lease_alive(&f.power_manager.active_leases.lock()[1].1);
+        let link_up_lease = f.expect_link_state_changed(true);
+        assert_sole_lease_handle(link_up_lease, &roam_result_peer);
+        assert_lease_alive(&f.power_manager.active_leases.lock()[2].1);
 
         // Receive OnRoamResult, verify it duplicates "sme-roaming", and confirm drop closes it.
         let received_roam_result_lease = assert_matches!(
@@ -737,13 +759,14 @@ mod tests {
         );
         assert_sole_lease_handle(
             received_roam_result_lease,
-            &f.power_manager.active_leases.lock()[1].1,
+            &f.power_manager.active_leases.lock()[2].1,
         );
     }
 
     // Verifies DisassocInd holds the driver wake_lease while SME acquires its reconnect
-    // "sme-connecting" lease, releases the driver lease, and duplicates "sme-connecting" onto
-    // both OnDisconnect { is_sme_reconnecting: true } and OnConnectResult { is_reconnect: true }.
+    // "sme-connecting" lease, forwards a duplicate on OnLinkStateChanged(online=false), releases
+    // SME's handle, and duplicates "sme-connecting" onto both
+    // OnDisconnect { is_sme_reconnecting: true } and OnConnectResult { is_reconnect: true }.
     #[test]
     fn test_wake_lease_disassoc_reconnect_handoff() {
         let mut f = set_up_wake_lease_test();
@@ -754,7 +777,8 @@ mod tests {
         f.power_manager
             .watch_driver_lease(disassoc_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap());
 
-        // Send DisassocInd and verify the driver lease closes after handoff to "sme-connecting".
+        // Send DisassocInd and verify the driver lease is forwarded on OnLinkStateChanged and
+        // released by SME after handoff to "sme-connecting".
         let mut disassoc_fut =
             f.fullmac_ifc_proxy.disassoc_ind(fidl_fullmac::WlanFullmacImplIfcDisassocIndRequest {
                 peer_sta_address: Some(f.bss.bssid),
@@ -765,11 +789,12 @@ mod tests {
             });
         assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
         assert_matches!(f.h.exec.run_until_stalled(&mut disassoc_fut), Poll::Ready(Ok(())));
-        assert_eq!(f.power_manager.active_leases.lock().len(), 2);
-        assert_eq!(f.power_manager.active_leases.lock()[1].0, SME_CONNECTING_WAKE_LEASE);
+        assert_eq!(f.power_manager.active_leases.lock().len(), 3);
+        assert_eq!(f.power_manager.active_leases.lock()[2].0, SME_CONNECTING_WAKE_LEASE);
         assert!(f.power_manager.was_driver_lease_alive_at_take(SME_CONNECTING_WAKE_LEASE));
-        assert_lease_closed(&disassoc_peer);
-        let sme_reconnect_server_koid = f.power_manager.active_leases.lock()[1].1.koid().unwrap();
+        let link_down_lease = f.expect_link_state_changed(false);
+        assert_sole_lease_handle(link_down_lease, &disassoc_peer);
+        let sme_reconnect_server_koid = f.power_manager.active_leases.lock()[2].1.koid().unwrap();
 
         // Confirm OnDisconnect carries a duplicate of the reconnect "sme-connecting" lease.
         let received_disassoc_lease = assert_matches!(
@@ -785,10 +810,11 @@ mod tests {
         );
         drop(received_disassoc_lease);
         // SME's own "sme-connecting" lease remains alive across the ongoing reconnect attempt.
-        assert_lease_alive(&f.power_manager.active_leases.lock()[1].1);
+        assert_lease_alive(&f.power_manager.active_leases.lock()[2].1);
 
-        // Finish reconnecting and verify OnConnectResult carries a duplicate of that same reconnect
-        // lease, which closes once the receiver drops it.
+        // Finish reconnecting and verify OnLinkStateChanged(online=true) carries a fresh link-state
+        // lease while OnConnectResult carries a duplicate of that same reconnect lease, which
+        // closes once the receiver drops it.
         let mut reconnect_conf_fut =
             f.fullmac_ifc_proxy.connect_conf(&fidl_fullmac::WlanFullmacImplIfcConnectConfRequest {
                 peer_sta_address: Some(f.bss.bssid),
@@ -799,6 +825,10 @@ mod tests {
             });
         assert_matches!(f.h.exec.run_until_stalled(&mut f.test_fut), Poll::Pending);
         assert_matches!(f.h.exec.run_until_stalled(&mut reconnect_conf_fut), Poll::Ready(Ok(())));
+        assert_eq!(f.power_manager.active_leases.lock().len(), 4);
+        assert_eq!(f.power_manager.active_leases.lock()[3].0, LINK_STATE_WAKE_LEASE);
+        let link_up_lease = f.expect_link_state_changed(true);
+        assert_sole_lease_handle(link_up_lease, &f.power_manager.active_leases.lock()[3].1);
         let received_reconnect_lease = assert_matches!(
             f.h.exec.run_until_stalled(&mut connect_txn_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult {
@@ -812,7 +842,7 @@ mod tests {
         );
         assert_sole_lease_handle(
             received_reconnect_lease,
-            &f.power_manager.active_leases.lock()[1].1,
+            &f.power_manager.active_leases.lock()[2].1,
         );
     }
 
@@ -823,7 +853,7 @@ mod tests {
         _usme_bootstrap_result: Option<fidl::client::QueryResponseFut<zx::Vmo>>,
         generic_sme_proxy: Option<fidl_sme::GenericSmeProxy>,
         startup_receiver: oneshot::Receiver<Result<(), FullmacMlmeError>>,
-        _driver_calls: mpsc::UnboundedReceiver<DriverCall>,
+        driver_calls: mpsc::UnboundedReceiver<DriverCall>,
         exec: fasync::TestExecutor,
     }
 
@@ -845,7 +875,7 @@ mod tests {
         ) -> (Self, Pin<Box<impl Future<Output = Result<(), zx::Status>>>>) {
             let exec = fasync::TestExecutor::new();
 
-            let (mut fake_device, _driver_calls) = FakeFullmacDevice::new();
+            let (mut fake_device, driver_calls) = FakeFullmacDevice::new();
             let usme_bootstrap_proxy =
                 fake_device.usme_bootstrap_client_end.take().unwrap().into_proxy();
 
@@ -883,7 +913,7 @@ mod tests {
                 _usme_bootstrap_result: usme_bootstrap_result,
                 generic_sme_proxy: Some(generic_sme_proxy),
                 startup_receiver,
-                _driver_calls,
+                driver_calls,
                 exec,
             };
             (test_helper, test_fut)

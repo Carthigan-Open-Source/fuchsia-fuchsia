@@ -59,6 +59,9 @@ class FlatlandPresenterImpl final : public FlatlandPresenter,
   // |FlatlandPresenter|.
   std::vector<scheduling::FuturePresentationInfo> GetFuturePresentationInfos() override;
 
+  // |FlatlandPresenter|.
+  void SetSessionSkipsOnFramePresented(scheduling::SessionId session_id) override;
+
   // |FlatlandPresenter|
   void RemoveSession(scheduling::SessionId session_id, std::vector<zx::event> release_fences,
                      std::vector<zx::counter> release_counters) override;
@@ -77,6 +80,12 @@ class FlatlandPresenterImpl final : public FlatlandPresenter,
   Fences TakeFences();
 
  private:
+  void ScheduleUpdateForSessionOnMain(zx::time requested_presentation_time,
+                                      scheduling::SchedulingIdPair id_pair, bool unsquashable,
+                                      std::vector<zx::event> release_fences,
+                                      std::vector<zx::counter> release_counters,
+                                      std::vector<zx::counter> present_fences, bool schedule_asap);
+
   async_dispatcher_t* const main_dispatcher_;
   scheduling::FrameScheduler& frame_scheduler_;
 

@@ -10,6 +10,8 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -433,7 +435,8 @@ TEST_F(FsverityTest, EnableVerity) {
         .length = sizeof(descriptor),
         .buf_ptr = reinterpret_cast<__u64>(&descriptor),
     };
-    ASSERT_EQ(ioctl(fd, FS_IOC_READ_VERITY_METADATA, &arg), 0);
+    ASSERT_THAT(ioctl(fd, FS_IOC_READ_VERITY_METADATA, &arg),
+                SyscallSucceedsWithValue(static_cast<int>(sizeof(descriptor))));
     // Obtained via:
     // ```
     // $ echo -ne "foo" > /tmp/foo.txt
@@ -815,6 +818,223 @@ TEST_F(FsverityPrivilegedAccessTest, UnprivilegedAccessMode3FdRejectedWithEacces
   ASSERT_TRUE(helper.WaitForChildren());
 
   ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
+}
+
+class FsverityReadMetadataTest : public FsverityAccessTest {
+ protected:
+  void SetUp() override {
+    FsverityAccessTest::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+    if (!supports_fsverity()) {
+      GTEST_SKIP() << "Filesystem does not support fs-verity";
+    }
+
+    std::string file_path = dir() + "/verity_file";
+    ASSERT_NO_FATAL_FAILURE(CreateRegularFile(file_path));
+    fd_.reset(open(file_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd_.is_valid()) << "open(" << file_path << ") failed: " << strerror(errno);
+
+    fsverity_enable_arg enable_arg = DefaultEnableArg();
+    ASSERT_THAT(ioctl(fd_.get(), FS_IOC_ENABLE_VERITY, &enable_arg), SyscallSucceeds());
+  }
+
+  static constexpr size_t kDescriptorSize = sizeof(fsverity_descriptor);
+  static constexpr uint8_t kSentinel = 0xaa;
+
+  int fd() const { return fd_.get(); }
+
+  void ReadBaselineDescriptor(std::array<uint8_t, kDescriptorSize> *out) const {
+    fsverity_read_metadata_arg arg = {
+        .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+        .offset = 0,
+        .length = out->size(),
+        .buf_ptr = reinterpret_cast<uint64_t>(out->data()),
+    };
+    ASSERT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &arg),
+                SyscallSucceedsWithValue(static_cast<int>(kDescriptorSize)));
+  }
+
+  template <size_t N>
+  void ExpectDescriptorSlice(const std::array<uint8_t, kDescriptorSize> &baseline, uint64_t offset,
+                             uint64_t length, size_t expected_len) const {
+    std::array<uint8_t, N> buf = {};
+    buf.fill(kSentinel);
+    fsverity_read_metadata_arg arg = {
+        .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+        .offset = offset,
+        .length = length,
+        .buf_ptr = reinterpret_cast<uint64_t>(buf.data()),
+    };
+    ASSERT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &arg),
+                SyscallSucceedsWithValue(static_cast<int>(expected_len)));
+    if (expected_len > 0) {
+      EXPECT_EQ(std::memcmp(buf.data(), baseline.data() + offset, expected_len), 0);
+    }
+    EXPECT_TRUE(std::all_of(buf.begin() + expected_len, buf.end(),
+                            [](uint8_t b) { return b == kSentinel; }));
+  }
+
+ private:
+  fbl::unique_fd fd_;
+};
+
+TEST_F(FsverityReadMetadataTest, ControlDescriptorRead) {
+  static_assert(sizeof(fsverity_descriptor) == 256);
+  fsverity_descriptor descriptor = {};
+  fsverity_read_metadata_arg arg = {
+      .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+      .offset = 0,
+      .length = sizeof(descriptor),
+      .buf_ptr = reinterpret_cast<uint64_t>(&descriptor),
+  };
+  ASSERT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &arg),
+              SyscallSucceedsWithValue(static_cast<int>(sizeof(descriptor))));
+  EXPECT_EQ(descriptor.version, 1u);
+  EXPECT_EQ(descriptor.hash_algorithm, static_cast<uint8_t>(FS_VERITY_HASH_ALG_SHA256));
+  EXPECT_EQ(descriptor.log_blocksize, 12u);
+  EXPECT_EQ(descriptor.data_size, 3u);
+}
+
+TEST_F(FsverityReadMetadataTest, NonVerityFileReturnsEnodataFirst) {
+  std::string plain_path = dir() + "/plain_file";
+  ASSERT_NO_FATAL_FAILURE(CreateRegularFile(plain_path));
+  fbl::unique_fd plain_fd(open(plain_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(plain_fd.is_valid()) << "open(" << plain_path << ") failed: " << strerror(errno);
+
+  fsverity_descriptor descriptor = {};
+  fsverity_read_metadata_arg valid_arg = {
+      .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+      .offset = 0,
+      .length = sizeof(descriptor),
+      .buf_ptr = reinterpret_cast<uint64_t>(&descriptor),
+  };
+  EXPECT_THAT(ioctl(plain_fd.get(), FS_IOC_READ_VERITY_METADATA, &valid_arg),
+              SyscallFailsWithErrno(ENODATA));
+
+  fsverity_read_metadata_arg reserved_arg = valid_arg;
+  reserved_arg.__reserved = 1;
+  EXPECT_THAT(ioctl(plain_fd.get(), FS_IOC_READ_VERITY_METADATA, &reserved_arg),
+              SyscallFailsWithErrno(ENODATA));
+
+  EXPECT_THAT(ioctl(plain_fd.get(), FS_IOC_READ_VERITY_METADATA, static_cast<void *>(nullptr)),
+              SyscallFailsWithErrno(ENODATA));
+}
+
+TEST_F(FsverityReadMetadataTest, NullBufferAndUnknownMetadataType) {
+  EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, static_cast<void *>(nullptr)),
+              SyscallFailsWithErrno(EFAULT));
+
+  fsverity_read_metadata_arg null_nonzero = {
+      .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+      .offset = 0,
+      .length = kDescriptorSize,
+      .buf_ptr = 0,
+  };
+  EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &null_nonzero),
+              SyscallFailsWithErrno(EFAULT));
+
+  fsverity_read_metadata_arg null_zero = {
+      .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+      .offset = 0,
+      .length = 0,
+      .buf_ptr = 0,
+  };
+  EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &null_zero), SyscallSucceedsWithValue(0));
+
+  fsverity_read_metadata_arg null_past_end = {
+      .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+      .offset = kDescriptorSize,
+      .length = 64,
+      .buf_ptr = 0,
+  };
+  EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &null_past_end),
+              SyscallSucceedsWithValue(0));
+
+  fsverity_descriptor descriptor = {};
+  fsverity_read_metadata_arg unknown_type = {
+      .metadata_type = 99,
+      .offset = 0,
+      .length = sizeof(descriptor),
+      .buf_ptr = reinterpret_cast<uint64_t>(&descriptor),
+  };
+  EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &unknown_type),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(FsverityReadMetadataTest, NonZeroReservedReturnsEinval) {
+  fsverity_descriptor descriptor = {};
+  for (uint64_t reserved : {uint64_t{1}, uint64_t{1} << 63u, UINT64_MAX}) {
+    fsverity_read_metadata_arg arg = {
+        .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+        .offset = 0,
+        .length = sizeof(descriptor),
+        .buf_ptr = reinterpret_cast<uint64_t>(&descriptor),
+        .__reserved = reserved,
+    };
+    EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &arg), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST_F(FsverityReadMetadataTest, LargeBufferClampsToDescriptorSize) {
+  std::array<uint8_t, kDescriptorSize> expected = {};
+  ASSERT_NO_FATAL_FAILURE(ReadBaselineDescriptor(&expected));
+
+  for (uint64_t length : {uint64_t{4096}, UINT64_MAX}) {
+    ASSERT_NO_FATAL_FAILURE(ExpectDescriptorSlice<4096>(expected, 0, length, kDescriptorSize));
+  }
+}
+
+TEST_F(FsverityReadMetadataTest, PartialReadAndZeroLength) {
+  std::array<uint8_t, kDescriptorSize> full = {};
+  ASSERT_NO_FATAL_FAILURE(ReadBaselineDescriptor(&full));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectDescriptorSlice<64>(full, 8, 32, 32));
+  ASSERT_NO_FATAL_FAILURE(ExpectDescriptorSlice<64>(full, kDescriptorSize - 16, 64, 16));
+  ASSERT_NO_FATAL_FAILURE(ExpectDescriptorSlice<64>(full, 0, 0, 0));
+}
+
+TEST_F(FsverityReadMetadataTest, PastEndAndOverflowOffset) {
+  constexpr uint8_t kSentinel = 0xaa;
+  std::array<uint8_t, 64> buf = {};
+  const std::array<std::pair<uint64_t, uint64_t>, 3> past_end_cases = {
+      {
+          {sizeof(fsverity_descriptor), buf.size()},
+          {sizeof(fsverity_descriptor) + 128, buf.size()},
+          {UINT64_MAX, 0},
+      },
+  };
+  for (const auto &[offset, length] : past_end_cases) {
+    buf.fill(kSentinel);
+    fsverity_read_metadata_arg arg = {
+        .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+        .offset = offset,
+        .length = length,
+        .buf_ptr = reinterpret_cast<uint64_t>(buf.data()),
+    };
+    EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &arg), SyscallSucceedsWithValue(0));
+    EXPECT_TRUE(std::ranges::all_of(buf, [](uint8_t b) { return b == kSentinel; }));
+  }
+
+  const std::array<std::pair<uint64_t, uint64_t>, 3> overflow_cases = {
+      {
+          {UINT64_MAX - 8, 16},
+          {64, UINT64_MAX},
+          {UINT64_MAX, UINT64_MAX},
+      },
+  };
+  for (const auto &[offset, length] : overflow_cases) {
+    buf.fill(kSentinel);
+    fsverity_read_metadata_arg arg = {
+        .metadata_type = FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+        .offset = offset,
+        .length = length,
+        .buf_ptr = reinterpret_cast<uint64_t>(buf.data()),
+    };
+    EXPECT_THAT(ioctl(fd(), FS_IOC_READ_VERITY_METADATA, &arg), SyscallFailsWithErrno(EINVAL));
+    EXPECT_TRUE(std::ranges::all_of(buf, [](uint8_t b) { return b == kSentinel; }));
+  }
 }
 //
 // TODO(https://fxbug.dev/302604990): Test statx.

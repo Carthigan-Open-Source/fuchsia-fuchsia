@@ -9,7 +9,6 @@ from abc import ABCMeta
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Optional
 
 import fuchsia_controller_py as fc
 
@@ -118,8 +117,8 @@ class EpitaphError(fc.ZxStatus):
 @dataclass
 class GenericResult:
     fidl_type: str
-    response: Optional[object] = None
-    err: Optional[object] = None
+    response: object | None = None
+    err: object | None = None
     framework_err: FrameworkError | None = None
 
     @property

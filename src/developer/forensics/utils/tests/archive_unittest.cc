@@ -113,7 +113,7 @@ TEST(ArchiveTest, UncompressedFilesUseZipStoreMode) {
 
   fsl::SizedVmo archive;
   std::map<std::string, ArchiveFileStats> stats;
-  ASSERT_TRUE(Archive(files, &archive, &stats, /*uncompressed_files=*/{"stored.zst"}));
+  ASSERT_TRUE(Archive(files, &archive, &stats, /*allowed_uncompressed_files=*/{"stored.zst"}));
 
   EXPECT_EQ(stats.at("compressed.txt").raw_bytes, compressible_text.size());
   EXPECT_LT(stats.at("compressed.txt").compressed_bytes, compressible_text.size() / 2);

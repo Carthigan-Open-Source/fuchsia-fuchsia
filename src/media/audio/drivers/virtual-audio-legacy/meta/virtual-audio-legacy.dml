@@ -8,4 +8,14 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: { compat: "fuchsia,virtual-audio-legacy" },
     },
+    capabilities: [
+        {
+            devfs_class: [
+                "audio-input",
+                "audio-output",
+                "codec",
+                "dai",
+            ],
+        },
+    ],
 }

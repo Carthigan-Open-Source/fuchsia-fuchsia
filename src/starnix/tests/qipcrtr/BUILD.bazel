@@ -1,0 +1,67 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "qipcrtr_integration_test_bin",
+    testonly = True,
+    srcs = [
+        "src/fake_qrtr_connector.rs",
+        "src/main.rs",
+    ],
+    binary_name = "qipcrtr_integration_test",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.qualcomm.router:fuchsia.hardware.qualcomm.router_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_cc_binary(
+    name = "qipcrtr_client_bin_bin",
+    testonly = True,
+    srcs = ["src/qipcrtr_client.cc"],
+    disable_instrumentation = True,
+    gn_output_name = "qipcrtr_client",
+    tags = ["manual"],
+    deps = ["@com_google_googletest//:gtest"],
+)
+
+linux_resource(
+    name = "qipcrtr_client_bin",
+    testonly = True,
+    src = ":qipcrtr_client_bin_bin",
+    dest = "data/tests/qipcrtr_client",
+)
+
+fx_component_manifest(
+    name = "qipcrtr_container_manifest",
+    component_name = "qipcrtr_container",
+    includes = ["//src/starnix/containers:container.shard"],
+    manifest = "meta/qipcrtr_container.cml",
+)
+
+fx_component(
+    name = "qipcrtr_container",
+    compiled_manifest = ":qipcrtr_container_manifest",
+)

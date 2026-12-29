@@ -65,6 +65,12 @@ pub trait Interface: Send + Sync + Unpin + 'static {
     /// Returns the BlockService implementation for this interface.
     ///
     /// By default, returns the fallback [`DefaultCallbackBlockService`].
+    ///
+    /// # Panics
+    ///
+    /// The default implementation panics under the same conditions as
+    /// [`DefaultCallbackBlockService::new`] (for example, outside an active `fuchsia_async`
+    /// executor).
     fn into_block_service(
         self: Arc<Self>,
         orchestrator: &Arc<Self::Orchestrator>,
@@ -198,11 +204,17 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         mut stream: fblock::SessionRequestStream,
         offset_map: OffsetMap,
         block_size: u32,
+        read_only: bool,
     ) -> Result<(), Error> {
         let sm: &SessionManager<I> = orchestrator.as_ref().borrow();
         let max_blocks = sm.get_info().max_transfer_blocks();
-        let (helper, fifo) =
-            SessionHelper::new(orchestrator.clone(), offset_map, max_blocks, block_size)?;
+        let (helper, fifo) = SessionHelper::new(
+            orchestrator.clone(),
+            offset_map,
+            max_blocks,
+            block_size,
+            read_only,
+        )?;
         let (abort_handle, registration) = AbortHandle::new_pair();
         let (dropped_tx, dropped_rx) = async_oneshot::channel();
         let session = Arc::new(Session {
@@ -320,6 +332,12 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
 
 impl<I: Interface + ?Sized> SessionManager<I> {
     /// Returns the memoized [`BlockService`] for this session manager.
+    ///
+    /// # Panics
+    ///
+    /// Panics on first initialization if [`Interface::into_block_service`] panics (for example,
+    /// when using the default [`DefaultCallbackBlockService`] outside an active `fuchsia_async`
+    /// executor).
     pub fn into_block_service(&self, orchestrator: &Arc<I::Orchestrator>) -> Arc<dyn BlockService> {
         self.block_service
             .get_or_init(|| self.interface.clone().into_block_service(orchestrator))
@@ -593,7 +611,7 @@ impl<I: Interface + ?Sized> Session<I> {
 
         loop {
             // Send queued responses.
-            let is_queue_empty = {
+            let queued_responses = {
                 let mut queue = self.queue.lock();
                 while !queue.responses.is_empty() {
                     let (front, _) = queue.responses.as_slices();
@@ -609,20 +627,31 @@ impl<I: Interface + ?Sized> Session<I> {
                         Err(_) => return,
                     }
                 }
-                queue.responses.is_empty()
+                queue.responses.len()
             };
 
             if self.terminated.load(Ordering::Acquire) {
                 return;
             }
 
+            // Apply backpressure once `MAX_REQUESTS` responses are queued so a client that stops
+            // draining responses cannot grow `queue.responses` without bound.
+            let read_budget = MAX_REQUESTS.saturating_sub(queued_responses);
+            let read_result = if read_budget > 0 {
+                self.fifo.read_uninit(&mut requests[..read_budget])
+            } else {
+                Err(zx::Status::SHOULD_WAIT)
+            };
+
             // Process pending reads.
-            match self.fifo.read_uninit(&mut requests) {
+            match read_result {
                 Ok(valid_requests) => self.handle_requests(valid_requests.iter_mut()),
                 Err(zx::Status::SHOULD_WAIT) => {
-                    let mut signals =
-                        zx::Signals::OBJECT_READABLE | SHUTDOWN_SIGNAL | FIFO_WAKE_SIGNAL;
-                    if !is_queue_empty {
+                    let mut signals = SHUTDOWN_SIGNAL | FIFO_WAKE_SIGNAL;
+                    if read_budget > 0 {
+                        signals |= zx::Signals::OBJECT_READABLE;
+                    }
+                    if queued_responses > 0 {
                         signals |= zx::Signals::OBJECT_WRITABLE;
                     }
                     let Ok(signals) =
@@ -633,6 +662,7 @@ impl<I: Interface + ?Sized> Session<I> {
                     if signals.contains(SHUTDOWN_SIGNAL) {
                         return;
                     }
+
                     // Clear FIFO_WAKE_SIGNAL if it's set.
                     if signals.contains(FIFO_WAKE_SIGNAL) {
                         let _ = self.fifo.signal(FIFO_WAKE_SIGNAL, zx::Signals::empty());
@@ -1008,12 +1038,14 @@ impl<I: Interface<Orchestrator = SessionManager<I>>> IntoOrchestrator for Arc<Se
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BlockInfo;
     use crate::testing::{MockInterface, open_mapped_vmo};
     use block_protocol::{BlockFifoCommand, BlockFifoRequest, BlockFifoResponse};
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_storage_block as fblock;
     use fuchsia_async as fasync;
     use futures::FutureExt as _;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::time::Duration;
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
@@ -2327,6 +2359,7 @@ mod tests {
             fifo_stream,
             OffsetMap::empty(),
             BLOCK_SIZE,
+            false,
         )
         .await;
         assert_eq!(
@@ -2611,6 +2644,7 @@ mod tests {
             fifo_stream,
             OffsetMap::empty(),
             BLOCK_SIZE,
+            false,
         )
         .await;
         assert_eq!(
@@ -2724,6 +2758,265 @@ mod tests {
         .unwrap();
         assert!(signals.contains(zx::Signals::FIFO_PEER_CLOSED));
 
+        scope.cancel().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_requests_read_only_rejects_write_and_trim() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+        let server = Arc::new(crate::BlockServer::new(BLOCK_SIZE, session_manager.clone()));
+
+        let (proxy, stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let scope = fasync::Scope::new();
+        let server_clone = server.clone();
+        scope.spawn(async move {
+            let _ = server_clone.handle_requests_read_only(stream).await;
+        });
+
+        let info = proxy.get_info().await.unwrap().unwrap();
+        assert!(info.flags.contains(fblock::DeviceFlag::READONLY));
+
+        let (session_proxy, session_server) = create_proxy::<fblock::SessionMarker>();
+        proxy.open_session(session_server).unwrap();
+        let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+            zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+        let vmo = zx::Vmo::create(BLOCK_SIZE as u64).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let requests = [
+            BlockFifoRequest {
+                command: BlockFifoCommand {
+                    opcode: fblock::BlockOpcode::Write.into_primitive(),
+                    ..Default::default()
+                },
+                reqid: 1,
+                vmoid: vmo_id.id,
+                length: 1,
+                dev_offset: 0,
+                ..Default::default()
+            },
+            BlockFifoRequest {
+                command: BlockFifoCommand {
+                    opcode: fblock::BlockOpcode::Trim.into_primitive(),
+                    ..Default::default()
+                },
+                reqid: 2,
+                vmoid: vmo_id.id,
+                length: 1,
+                dev_offset: 0,
+                ..Default::default()
+            },
+        ];
+        fifo.write(&requests).unwrap();
+
+        let mut responses = [BlockFifoResponse::default(); 2];
+        let mut received = 0;
+        while received < 2 {
+            fifo.wait_one(zx::Signals::FIFO_READABLE, zx::MonotonicInstant::INFINITE)
+                .to_result()
+                .unwrap();
+            received += fifo.read(&mut responses[received..]).unwrap().get();
+        }
+        assert_eq!(zx::Status::ok(responses[0].status), Err(zx::Status::ACCESS_DENIED));
+        assert_eq!(zx::Status::ok(responses[1].status), Err(zx::Status::ACCESS_DENIED));
+        assert!(rx.try_recv().is_err(), "write/trim should not reach callback interface");
+
+        // Reads must still be dispatched to the interface.
+        let read_req = BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Read.into_primitive(),
+                ..Default::default()
+            },
+            reqid: 3,
+            vmoid: vmo_id.id,
+            length: 1,
+            dev_offset: 0,
+            ..Default::default()
+        };
+        fifo.write(&[read_req]).unwrap();
+        let dispatched = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(dispatched.operation, Operation::Read { device_block_offset: 0, .. }));
+        session_manager.complete_request(dispatched.request_id, Ok(()));
+        fifo.wait_one(zx::Signals::FIFO_READABLE, zx::MonotonicInstant::INFINITE)
+            .to_result()
+            .unwrap();
+        let mut read_resp = BlockFifoResponse::default();
+        assert_eq!(fifo.read(std::slice::from_mut(&mut read_resp)).unwrap().get(), 1);
+        assert_eq!(read_resp.reqid, 3);
+        assert_eq!(zx::Status::ok(read_resp.status), Ok(()));
+
+        drop(proxy);
+        drop(session_proxy);
+        let sm_for_term = session_manager.clone();
+        fasync::unblock(move || sm_for_term.terminate()).await;
+        scope.cancel().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fifo_loop_applies_response_queue_backpressure() {
+        const KERNEL_FIFO_CAPACITY: usize = 16;
+        const BACKPRESSURE_LIMIT: usize = KERNEL_FIFO_CAPACITY + MAX_REQUESTS;
+
+        struct SyncCompleteInterface {
+            session_manager: OnceLock<Weak<SessionManager<Self>>>,
+            session: OnceLock<Weak<Session<Self>>>,
+            dispatched: AtomicUsize,
+            session_done: Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl Interface for SyncCompleteInterface {
+            type Orchestrator = SessionManager<Self>;
+
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Block(BlockInfo { block_count: 1024, ..Default::default() }))
+            }
+
+            fn spawn_session(&self, session: Arc<Session<Self>>) {
+                let _ = self.session.set(Arc::downgrade(&session));
+                let done = self.session_done.lock().take();
+                std::thread::spawn(move || {
+                    session.run();
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                });
+            }
+
+            fn on_requests(&self, requests: &[Request]) {
+                let sm = self.session_manager.get().unwrap().upgrade().unwrap();
+                for req in requests {
+                    sm.complete_request(req.request_id, Ok(()));
+                }
+
+                // Publish completion count after `complete_request` so observers immediately see
+                // the updated `SessionQueue::responses` length.
+                self.dispatched.fetch_add(requests.len(), Ordering::Release);
+            }
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let interface = Arc::new(SyncCompleteInterface {
+            session_manager: OnceLock::new(),
+            session: OnceLock::new(),
+            dispatched: AtomicUsize::new(0),
+            session_done: Mutex::new(Some(done_tx)),
+        });
+        let session_manager = Arc::new(SessionManager::new(interface.clone(), BLOCK_SIZE));
+        interface.session_manager.set(Arc::downgrade(&session_manager)).ok().unwrap();
+
+        let scope = fasync::Scope::new();
+        let (proxy, stream) = create_proxy_and_stream::<fblock::BlockMarker>();
+        let sm_clone = session_manager.clone();
+        scope.spawn(async move {
+            let server = crate::BlockServer::new(BLOCK_SIZE, sm_clone);
+            let _ = server.handle_requests(stream).await;
+        });
+
+        let (session_proxy, session_server_end) = create_proxy::<fblock::SessionMarker>();
+        proxy.open_session(session_server_end).unwrap();
+        let fifo: zx::Fifo<BlockFifoResponse, BlockFifoRequest> =
+            zx::Fifo::from(session_proxy.get_fifo().await.unwrap().unwrap());
+        let vmo = zx::Vmo::create(8192).unwrap();
+        let vmo_id = session_proxy
+            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let make_read = |reqid: u32| BlockFifoRequest {
+            command: BlockFifoCommand {
+                opcode: fblock::BlockOpcode::Read.into_primitive(),
+                ..Default::default()
+            },
+            reqid,
+            vmoid: vmo_id.id,
+            length: 1,
+            ..Default::default()
+        };
+
+        let write_blocking = |fifo: &zx::Fifo<BlockFifoResponse, BlockFifoRequest>, reqid: u32| {
+            let req = make_read(reqid);
+            loop {
+                match fifo.write_one(&req) {
+                    Ok(()) => return,
+                    Err(zx::Status::SHOULD_WAIT) => {
+                        fifo.wait_one(
+                            zx::Signals::FIFO_WRITABLE | zx::Signals::FIFO_PEER_CLOSED,
+                            zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)),
+                        )
+                        .to_result()
+                        .unwrap();
+                    }
+                    Err(status) => panic!("unexpected write error: {status}"),
+                }
+            }
+        };
+
+        // Fill the 16-entry kernel response FIFO and all `MAX_REQUESTS` queued response slots
+        // without reading any responses.
+        for reqid in 0..BACKPRESSURE_LIMIT as u32 {
+            write_blocking(&fifo, reqid);
+        }
+        while interface.dispatched.load(Ordering::Acquire) < BACKPRESSURE_LIMIT {
+            fasync::Timer::new(Duration::from_millis(1)).await;
+        }
+        let session = interface.session.get().unwrap().upgrade().unwrap();
+        assert_eq!(interface.dispatched.load(Ordering::Acquire), BACKPRESSURE_LIMIT);
+        assert_eq!(session.queue.lock().responses.len(), MAX_REQUESTS);
+
+        // Filling the 16-entry request FIFO must now stall because `fifo_loop` stopped reading.
+        let total = BACKPRESSURE_LIMIT + KERNEL_FIFO_CAPACITY;
+        for reqid in BACKPRESSURE_LIMIT..total {
+            fifo.write_one(&make_read(reqid as u32)).unwrap();
+        }
+        assert_eq!(fifo.write_one(&make_read(total as u32)), Err(zx::Status::SHOULD_WAIT));
+        fasync::Timer::new(Duration::from_millis(50)).await;
+        assert_eq!(interface.dispatched.load(Ordering::Acquire), BACKPRESSURE_LIMIT);
+        assert_eq!(session.queue.lock().responses.len(), MAX_REQUESTS);
+        assert_eq!(fifo.write_one(&make_read(total as u32)), Err(zx::Status::SHOULD_WAIT));
+
+        // Draining responses releases backpressure and processes the remaining 16 queued requests.
+        let mut received = Vec::with_capacity(total);
+        while received.len() < total {
+            let signals = fifo
+                .wait_one(
+                    zx::Signals::FIFO_READABLE | zx::Signals::FIFO_PEER_CLOSED,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5)),
+                )
+                .to_result()
+                .unwrap();
+            assert!(signals.contains(zx::Signals::FIFO_READABLE));
+            let resp = fifo.read_one().unwrap();
+            assert_eq!(zx::Status::ok(resp.status), Ok(()));
+            received.push(resp.reqid);
+        }
+        received.sort();
+        assert_eq!(received, (0..total as u32).collect::<Vec<_>>());
+        while interface.dispatched.load(Ordering::Acquire) < total {
+            fasync::Timer::new(Duration::from_millis(1)).await;
+        }
+        assert_eq!(interface.dispatched.load(Ordering::Acquire), total);
+        assert_eq!(session.queue.lock().responses.len(), 0);
+
+        // Refill until backpressured again, then close the session without draining responses:
+        // `fifo_loop` must exit promptly via `SHUTDOWN_SIGNAL`.
+        for i in 0..BACKPRESSURE_LIMIT {
+            write_blocking(&fifo, (total + i) as u32);
+        }
+        while interface.dispatched.load(Ordering::Acquire) < total + BACKPRESSURE_LIMIT {
+            fasync::Timer::new(Duration::from_millis(1)).await;
+        }
+        drop(session);
+        drop(session_proxy);
+        fasync::unblock(move || done_rx.recv_timeout(Duration::from_secs(5))).await.unwrap();
+
+        drop(fifo);
         scope.cancel().await;
     }
 }

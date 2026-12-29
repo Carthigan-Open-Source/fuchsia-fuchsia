@@ -4,6 +4,8 @@
 
 #include <lib/fit/defer.h>
 
+#include <limits>
+
 #include "../test/unittest.h"
 #include "vmar.h"
 
@@ -42,6 +44,38 @@ TEST(LibcVmarTests, PageRoundedSize) {
   std::optional<PageRoundedSize> incr = std::optional{min} + std::optional{min};
   ASSERT_TRUE(incr);
   EXPECT_EQ(incr->get(), 2 * zx_system_get_page_size());
+
+  constexpr std::optional<PageRoundedSize> kZeroScaled = kConstexprZero * 2;
+  ASSERT_TRUE(kZeroScaled);
+  EXPECT_EQ(kZeroScaled->get(), 0u);
+
+  constexpr std::optional<PageRoundedSize> kZeroProd =
+      std::optional{kConstexprZero} * std::optional{kConstexprZero};
+  ASSERT_TRUE(kZeroProd);
+  EXPECT_EQ(kZeroProd->get(), 0u);
+
+  std::optional<PageRoundedSize> scaled = two_page * 3;
+  ASSERT_TRUE(scaled);
+  EXPECT_EQ(scaled->get(), 6 * zx_system_get_page_size());
+
+  std::optional<PageRoundedSize> zero_scaled = two_page * 0;
+  ASSERT_TRUE(zero_scaled);
+  EXPECT_EQ(zero_scaled->get(), 0u);
+
+  const size_t max_pages = std::numeric_limits<size_t>::max() / zx_system_get_page_size();
+  std::optional<PageRoundedSize> max_size = PageRoundedSize::Pages(max_pages);
+  ASSERT_TRUE(max_size);
+  EXPECT_EQ(max_size->get(), max_pages * zx_system_get_page_size());
+  EXPECT_FALSE(PageRoundedSize::Pages(max_pages + 1));
+  EXPECT_FALSE(min * (max_pages + 1));
+
+  std::optional<PageRoundedSize> prod = std::optional{min} * std::optional{two_page};
+  ASSERT_TRUE(prod);
+  EXPECT_EQ(prod->get(), min.get() * two_page.get());
+
+  EXPECT_FALSE(std::optional{*max_size} * std::optional{min});
+  EXPECT_FALSE(std::optional<PageRoundedSize>{std::nullopt} * std::optional{min});
+  EXPECT_FALSE(std::optional{min} * std::optional<PageRoundedSize>{std::nullopt});
 }
 
 TEST(LibcVmarTests, GuardedPageBlock) {

@@ -462,7 +462,6 @@ cc_library(
            }),
     copts = CRASHPAD_COMMON_COPTS + [
         "-DZLIB_CONST",
-        "-Wno-vla",
     ],
     features = ["-use_header_modules"],
     includes = ["src"],

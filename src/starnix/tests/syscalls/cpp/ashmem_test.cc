@@ -24,11 +24,13 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/aio_abi.h>
 #include <linux/capability.h>
+#include <linux/falloc.h>
 
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -39,6 +41,21 @@
 #endif
 #ifndef PR_SET_VMA_ANON_NAME
 #define PR_SET_VMA_ANON_NAME 0
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
 #endif
 
 namespace {
@@ -1867,6 +1884,81 @@ TEST_F(AshmemTest, UnsharedMapPrivateCannotBypassProtMask) {
               SyscallFailsWithErrno(EACCES));
   EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
               SyscallFailsWithErrno(EACCES));
+}
+
+void ExpectAshmemSetSizeRejected(int fd, size_t size) {
+  int probe = ioctl(fd, ASHMEM_GET_SIZE);
+  int probe_errno = errno;
+  if (probe == -1 && probe_errno == ENOTTY && !test_helper::IsStarnix()) {
+    EXPECT_THAT(ioctl(fd, ASHMEM_SET_SIZE, size), SyscallFailsWithErrno(ENOTTY));
+    return;
+  }
+  EXPECT_THAT(ioctl(fd, ASHMEM_SET_SIZE, size), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(AshmemMemfdTest, SetSizeRejected) {
+  fbl::unique_fd fd(test_helper::MemFdCreate("memfd_ashmem_set_size", MFD_ALLOW_SEALING));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  std::vector<uint8_t> payload(PAGE_SIZE, 0x42);
+  ASSERT_THAT(write(fd.get(), payload.data(), payload.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(payload.size())));
+
+  auto expect_unchanged = [&] {
+    ExpectAshmemSetSizeRejected(fd.get(), 0);
+    ExpectAshmemSetSizeRejected(fd.get(), size_t{2} * PAGE_SIZE);
+
+    struct stat st = {};
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, static_cast<off_t>(PAGE_SIZE));
+
+    std::vector<uint8_t> buf(PAGE_SIZE, 0);
+    ASSERT_THAT(pread(fd.get(), buf.data(), buf.size(), 0),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(buf.size())));
+    EXPECT_EQ(buf, payload);
+  };
+
+  expect_unchanged();
+
+  ASSERT_THAT(fcntl(fd.get(), F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE),
+              SyscallSucceeds());
+  expect_unchanged();
+}
+
+TEST(AshmemMemfdTest, GetSizeReturnsLogicalSize) {
+  fbl::unique_fd fd(test_helper::MemFdCreate("memfd_ashmem_ctrl", 0));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  int initial = ioctl(fd.get(), ASHMEM_GET_SIZE);
+  int initial_errno = errno;
+  if (initial == -1 && initial_errno == ENOTTY && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "ASHMEM_GET_SIZE is not supported on memfd on this kernel.";
+  }
+  errno = initial_errno;
+  ASSERT_THAT(initial, SyscallSucceedsWithValue(0));
+
+  constexpr size_t kUnalignedSize = 100;
+  std::vector<uint8_t> payload(kUnalignedSize, 0x77);
+  ASSERT_THAT(write(fd.get(), payload.data(), payload.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kUnalignedSize)));
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(kUnalignedSize));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_GET_SIZE),
+              SyscallSucceedsWithValue(static_cast<int>(st.st_size)));
+
+  ASSERT_THAT(fallocate(fd.get(), FALLOC_FL_KEEP_SIZE, 0, off_t{2} * PAGE_SIZE), SyscallSucceeds());
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(kUnalignedSize));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_GET_SIZE),
+              SyscallSucceedsWithValue(static_cast<int>(st.st_size)));
+
+  ASSERT_THAT(ftruncate(fd.get(), PAGE_SIZE), SyscallSucceeds());
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(PAGE_SIZE));
+  EXPECT_THAT(ioctl(fd.get(), ASHMEM_GET_SIZE),
+              SyscallSucceedsWithValue(static_cast<int>(st.st_size)));
 }
 
 }  // namespace

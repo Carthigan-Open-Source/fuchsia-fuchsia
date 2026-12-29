@@ -16,4 +16,4 @@ exit
 -- mem
 0001
 -- error
-out of bounds memory access
+at PC 10: out of bounds memory access

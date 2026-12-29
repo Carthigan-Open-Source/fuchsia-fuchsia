@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Demonstrates hard power cycling via auxiliary hardware (DMC or PDU). Requires
+# a hardware testbed with a power switch and a custom Mobly config YAML.
+python_mobly_test(
+    name = "power_cycle_test",
+    environments = [
+        "//build/testing/environments:vim3_env",
+        "//build/testing/environments:nuc11_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+    ],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    local_config_source = "PowerCycleTestbed.yaml",
+    main = "power_cycle_test.py",
+    params = {
+        "num_power_cycles": 1,
+    },
+)

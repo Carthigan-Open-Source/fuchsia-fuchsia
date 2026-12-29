@@ -319,6 +319,10 @@ impl FsNodeOps for NetworkDirectoryNode {
     }
 }
 
+// `NetworkMessage` is serialized as JSON and may exceed a single page when carrying many DNS
+// entries or capabilities.
+const MAX_NETWORK_FILE_WRITE_BYTES: usize = 64 * 1024;
+
 pub struct NetworkFile {
     network_id: u32,
 }
@@ -330,6 +334,10 @@ impl NetworkFile {
 }
 
 impl BytesFileOps for NetworkFile {
+    fn max_write_bytes(&self) -> usize {
+        MAX_NETWORK_FILE_WRITE_BYTES
+    }
+
     fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         check_task_capable(current_task, CAP_NET_ADMIN)?;
         let network: NetworkMessage = serde_json::from_slice(&data).map_err(|e| {
@@ -599,7 +607,11 @@ mod tests {
     use super::*;
     use fs_args::MountParams;
     use net_declare::{std_ip_v4, std_ip_v6};
-    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::mm::{MemoryAccessor as _, PAGE_SIZE};
+    use starnix_core::testing::{map_memory, spawn_kernel_and_run};
+    use starnix_core::vfs::buffers::{InputBuffer as _, UserBuffersInputBuffer, VecInputBuffer};
+    use starnix_core::vfs::{MountInfo, NamespaceNode};
+    use starnix_uapi::user_address::UserAddress;
     use test_case::test_case;
 
     #[::fuchsia::test]
@@ -959,7 +971,6 @@ mod tests {
     async fn test_singleton_remount_preserves_network_files() {
         use starnix_core::vfs::buffers::VecOutputBuffer;
         use starnix_core::vfs::fs_registry::FsRegistry;
-        use starnix_core::vfs::{MountInfo, NamespaceNode};
         use starnix_uapi::fs_type::FileSystemTypeFlags;
 
         spawn_kernel_and_run(async |current_task| {
@@ -1037,6 +1048,87 @@ mod tests {
             let mut default_buf = VecOutputBuffer::new(16);
             let n = default_file.read(current_task, &mut default_buf).expect("read default");
             assert_eq!(&default_buf.data()[..n], b"1");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn network_file_write_bounds() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let (client, server) =
+                fidl::endpoints::create_sync_proxy::<fnp_properties::NetworkRegistryMarker>();
+            drop(server);
+            let _manager = kernel
+                .expando
+                .get_or_init(|| NetworkManager::new_with_proxy(client, &kernel.inspect_node));
+            let fs = FuchsiaNetworkMonitorFs::new_fs(current_task, Default::default())
+                .expect("create nmfs");
+
+            let open_network_file = |id: &str| {
+                let entry = fs
+                    .root()
+                    .create_entry(
+                        current_task,
+                        &MountInfo::detached(),
+                        id.into(),
+                        |dir, mount, name| {
+                            dir.create_node(
+                                current_task,
+                                mount,
+                                name,
+                                mode!(IFREG, 0o644),
+                                DeviceId::NONE,
+                            )
+                        },
+                    )
+                    .expect("create network entry");
+                NamespaceNode::new_anonymous(entry)
+                    .open(current_task, OpenFlags::RDWR)
+                    .expect("open network file")
+            };
+
+            let page_size = *PAGE_SIZE as usize;
+
+            // Valid JSON payload larger than `PAGE_SIZE` succeeds.
+            let file1 = open_network_file("1");
+            let mut large_json = serde_json::to_vec(&NetworkMessage {
+                netid: 1,
+                name: "eth0".to_string(),
+                ..Default::default()
+            })
+            .expect("serialize network message");
+            assert!(large_json.len() < page_size);
+            large_json.resize(page_size + 128, b' ');
+            let mut input = VecInputBuffer::new(&large_json);
+            assert_eq!(file1.write(current_task, &mut input), Ok(large_json.len()));
+
+            // Exact `MAX_NETWORK_FILE_WRITE_BYTES` succeeds.
+            let file2 = open_network_file("2");
+            let mut max_json = serde_json::to_vec(&NetworkMessage {
+                netid: 2,
+                name: "eth1".to_string(),
+                ..Default::default()
+            })
+            .expect("serialize network message");
+            max_json.resize(MAX_NETWORK_FILE_WRITE_BYTES, b' ');
+            let mut max_input = VecInputBuffer::new(&max_json);
+            assert_eq!(file2.write(current_task, &mut max_input), Ok(MAX_NETWORK_FILE_WRITE_BYTES));
+
+            // `MAX_NETWORK_FILE_WRITE_BYTES + 1` spanning an unmapped guard page fails with
+            // `EINVAL` before reading user memory.
+            let addr = map_memory(current_task, UserAddress::default(), 2 * *PAGE_SIZE);
+            let guard = (addr + page_size).expect("guard address");
+            current_task.mm().unwrap().unmap(guard, page_size).expect("unmap guard page");
+            current_task.write_memory(addr, b"{}").expect("write page 0");
+            let mut oversized = UserBuffersInputBuffer::unified_new_at(
+                current_task,
+                addr,
+                MAX_NETWORK_FILE_WRITE_BYTES + 1,
+            )
+            .expect("UserBuffersInputBuffer");
+            assert_eq!(file2.write(current_task, &mut oversized), Err(errno!(EINVAL)));
+            assert_eq!(oversized.bytes_read(), 0);
         })
         .await;
     }

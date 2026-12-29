@@ -229,16 +229,60 @@ display::WireConfigStamp DisplayCompositor::NextConfigStamp() {
 
 void DisplayCompositor::RecordPendingConfig(const display::WireConfigStamp config_stamp,
                                             const uint64_t frame_number,
-                                            const uint64_t trace_flow_id) {
+                                            const uint64_t trace_flow_id,
+                                            std::vector<display::DisplayId> rendered_displays) {
   pending_apply_configs_.push_back({
       .config_stamp = config_stamp,
       .frame_number = frame_number,
       .trace_flow_id = trace_flow_id,
+      .remaining_displays = std::move(rendered_displays),
   });
 }
 
-zx::result<display::WireConfigStamp> DisplayCompositor::ApplyConfig(uint64_t frame_number,
-                                                                    uint64_t trace_flow_id) {
+void DisplayCompositor::RetirePendingConfigsForDisplay(
+    display::DisplayId display_id, zx::time_monotonic timestamp,
+    std::optional<display::WireConfigStamp> up_to_stamp) {
+  auto end = pending_apply_configs_.end();
+  if (up_to_stamp.has_value()) {
+    end = std::ranges::find_if(pending_apply_configs_,
+                               [stamp = *up_to_stamp](const ApplyConfigInfo& info) {
+                                 return info.config_stamp.value > stamp.value;
+                               });
+  }
+
+  for (auto it = pending_apply_configs_.begin(); it != end; ++it) {
+    std::erase(it->remaining_displays, display_id);
+  }
+
+  // Retire every prefix entry whose target displays have all acknowledged (or gone dark/removed).
+  auto retire_end = pending_apply_configs_.begin();
+  while (retire_end != pending_apply_configs_.end() && retire_end->remaining_displays.empty()) {
+    ++retire_end;
+  }
+  if (retire_end == pending_apply_configs_.begin()) {
+    return;
+  }
+
+  if (TRACE_CATEGORY_ENABLED("gfx")) {
+    // TODO(https://fxbug.dev/594860215): emit all `render_frame_to_vsync` flow ends before calling
+    // `release_fence_manager_.OnDisplayConfigLatched()` so child duration slices emitted by
+    // frame-presented callbacks cannot steal flow attachment from subsequent entries in a
+    // coalesced latch.
+    for (auto it = pending_apply_configs_.begin(); it != retire_end; ++it) {
+      if (it->trace_flow_id) {
+        TRACE_FLOW_END("gfx", "render_frame_to_vsync", it->trace_flow_id);
+      }
+    }
+  }
+  for (auto it = pending_apply_configs_.begin(); it != retire_end; ++it) {
+    release_fence_manager_.OnDisplayConfigLatched(it->frame_number, timestamp);
+  }
+  pending_apply_configs_.erase(pending_apply_configs_.begin(), retire_end);
+}
+
+zx::result<display::WireConfigStamp> DisplayCompositor::ApplyConfig(
+    uint64_t frame_number, uint64_t trace_flow_id,
+    std::vector<display::DisplayId> rendered_displays) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   FX_DCHECK(display_coordinator_.is_valid());
 
@@ -252,7 +296,8 @@ zx::result<display::WireConfigStamp> DisplayCompositor::ApplyConfig(uint64_t fra
     return result.take_error();
   }
 
-  RecordPendingConfig(config_stamp, frame_number, trace_flow_id);
+  last_committed_config_stamp_ = config_stamp;
+  RecordPendingConfig(config_stamp, frame_number, trace_flow_id, std::move(rendered_displays));
   return zx::ok(config_stamp);
 }
 
@@ -264,25 +309,56 @@ std::optional<display::WireConfigStamp> DisplayCompositor::PerformGpuComposition
     OmittedLayerTracker::ReasonCounts* out_omitted_counts) {
   TRACE_DURATION("gfx", "flatland::DisplayCompositor::PerformGpuComposition");
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
-  // Create an event that will be signaled when the final display's content has finished
-  // rendering; it will be passed into `release_fence_manager_.OnGpuCompositedFrame()`. If there
-  // are multiple displays which require GPU-composited content, we pass this event to be signaled
-  // when the final display's content has finished rendering (thus guaranteeing that all previous
-  // content has also finished rendering).
-  // TODO(https://fxbug.dev/42157678): we might want to reuse events, instead of creating a new one
-  // every frame.
-  zx::event render_finished_fence = utils::CreateEvent();
 
-  bool applied_display_mode = false;
+  if (render_data_list.empty()) {
+    return std::nullopt;
+  }
+
+#ifndef NDEBUG
   for (size_t i = 0; i < render_data_list.size(); ++i) {
-    const bool is_final_display = i == (render_data_list.size() - 1);
+    for (size_t j = i + 1; j < render_data_list.size(); ++j) {
+      FX_DCHECK(render_data_list[i].display_id != render_data_list[j].display_id)
+          << "Duplicate display_id " << render_data_list[i].display_id.value()
+          << " in render_data_list";
+    }
+  }
+#endif
+
+  // Disallow zero-damage render skipping while an earlier GPU render is in flight: reusing a
+  // target with `kInvalidEventId` could scan out before Vulkan finishes writing it, and recording
+  // a reused frame would let the next frame's release fences fire while Vulkan is still sampling
+  // the earlier frame's client buffers.
+  const bool allow_skip_render = !release_fence_manager_.HasInFlightGpuRender();
+
+  struct PreparedDisplay {
+    DisplayEngineData* display_engine_data = nullptr;
+    bool render_in_protected = false;
+    bool apply_color_conversion = false;
+    std::vector<ResolvedLayer> tinted_layers;
+    DisplayDamageTracker::FramePlan damage_plan;
+  };
+
+  utils::PmrStackArena<1024> arena;
+  std::pmr::vector<PreparedDisplay> prepared_displays(arena.resource());
+  prepared_displays.reserve(render_data_list.size());
+  std::optional<size_t> last_rendered_display_index;
+
+  auto reset_prepared_trackers = [&prepared_displays]() {
+    for (PreparedDisplay& entry : prepared_displays) {
+      if (!std::holds_alternative<DisplayDamageTracker::SkipRender>(entry.damage_plan)) {
+        entry.display_engine_data->damage_tracker.Reset();
+      }
+    }
+  };
+
+  for (size_t i = 0; i < render_data_list.size(); ++i) {
     const auto& render_data = render_data_list[i];
     const auto display_engine_data_it = display_engine_data_map_.find(render_data.display_id);
     FX_DCHECK(display_engine_data_it != display_engine_data_map_.end());
     auto& display_engine_data = display_engine_data_it->second;
 
     // Clear any past CC state here, before applying GPU CC.
-    if (cc_state_machine_.GpuRequiresDisplayClearing()) {
+    if (display_engine_data.cc_state_machine.GpuRequiresDisplayClearing()) {
       TRACE_DURATION("gfx", "flatland::DisplayCompositor::PerformGpuComposition[cc]");
       display_coordinator_.SetDisplayColorConversion(
           render_data.display_id, kDefaultColorConversionOffsets,
@@ -290,78 +366,166 @@ std::optional<display::WireConfigStamp> DisplayCompositor::PerformGpuComposition
       // TODO(https://fxbug.dev/449801667): investigate whether making this call here can cause
       // problems when GPU composition fails. This is not a high priority issue, because we
       // generally rely on GPU composition succeeding.
-      cc_state_machine_.DisplayCleared();
+      display_engine_data.cc_state_machine.DisplayCleared();
     }
 
     if (display_engine_data.vmo_count == 0) {
       FX_LOGS(WARNING) << "No VMOs were created when creating display "
                        << render_data.display_id.value() << ".";
+      reset_prepared_trackers();
       return std::nullopt;
     }
 
-    const uint32_t curr_vmo = display_engine_data.curr_vmo;
-    display_engine_data.curr_vmo =
-        (display_engine_data.curr_vmo + 1) % display_engine_data.vmo_count;
-    const bool render_in_protected = renderer_->RequiresRenderInProtected(render_data.layers);
-    const auto& render_targets = render_in_protected ? display_engine_data.protected_render_targets
-                                                     : display_engine_data.render_targets;
-    const uint32_t render_target_tiling_type =
-        render_in_protected ? display_engine_data.protected_render_target_tiling_type
-                            : display_engine_data.render_target_tiling_type;
-    FX_DCHECK(curr_vmo < render_targets.size()) << curr_vmo << "/" << render_targets.size();
-    FX_DCHECK(curr_vmo < display_engine_data.frame_event_datas.size())
-        << curr_vmo << "/" << display_engine_data.frame_event_datas.size();
-    const auto& render_target = render_targets[curr_vmo];
+    if (display_engine_data.layers.empty()) {
+      FLATLAND_VERBOSE_LOG << "PerformGpuComposition() failed: no layers available for display "
+                           << render_data.display_id.value();
+      reset_prepared_trackers();
+      return std::nullopt;
+    }
 
-    auto& event_data = display_engine_data.frame_event_datas[curr_vmo];
-    event_data.wait_event.signal(ZX_EVENT_SIGNALED, 0);
+    PreparedDisplay entry;
+    entry.display_engine_data = &display_engine_data;
+    entry.render_in_protected = renderer_->RequiresRenderInProtected(render_data.layers);
+    entry.apply_color_conversion =
+        display_engine_data.cc_state_machine.GetDataToApply().has_value();
 
-    std::vector<ResolvedLayer> tinted_layers;
     if (config_.tint_gpu_fallback_images) {
-      tinted_layers.assign(render_data.layers.begin(), render_data.layers.end());
-      for (auto& layer : tinted_layers) {
+      entry.tinted_layers.assign(render_data.layers.begin(), render_data.layers.end());
+      for (auto& layer : entry.tinted_layers) {
         layer.multiply_color[0] *= kGpuRenderingDebugColor[0];
         layer.multiply_color[1] *= kGpuRenderingDebugColor[1];
         layer.multiply_color[2] *= kGpuRenderingDebugColor[2];
         layer.multiply_color[3] *= kGpuRenderingDebugColor[3];
       }
     }
-    const std::span layers = config_.tint_gpu_fallback_images ? tinted_layers : render_data.layers;
 
-    std::array<zx::event, 2> render_fences;
-    size_t num_render_fences = 1;
-    render_fences[0] = std::move(event_data.wait_event);
-    if (is_final_display) {
-      render_fences[num_render_fences++] = std::move(render_finished_fence);
+    const auto& render_targets = entry.render_in_protected
+                                     ? display_engine_data.protected_render_targets
+                                     : display_engine_data.render_targets;
+    const uint32_t curr_vmo = display_engine_data.curr_vmo;
+    FX_DCHECK(curr_vmo < render_targets.size()) << curr_vmo << "/" << render_targets.size();
+    FX_DCHECK(curr_vmo < display_engine_data.frame_event_datas.size())
+        << curr_vmo << "/" << display_engine_data.frame_event_datas.size();
+
+    const std::span<const ResolvedLayer> layers =
+        config_.tint_gpu_fallback_images ? std::span<const ResolvedLayer>(entry.tinted_layers)
+                                         : render_data.layers;
+    entry.damage_plan = display_engine_data.damage_tracker.PrepareGpuFrame({
+        .vmo_count = display_engine_data.vmo_count,
+        .curr_vmo = curr_vmo,
+        .display_width = render_targets[curr_vmo].width,
+        .display_height = render_targets[curr_vmo].height,
+        .layers = layers,
+        .render_in_protected = entry.render_in_protected,
+        .apply_color_conversion = entry.apply_color_conversion,
+        .color_conversion_version = color_conversion_version_,
+        .has_debug_overlay = config_.enable_frame_counter_overlay,
+        .allow_skip_render = allow_skip_render,
+    });
+    if (!std::holds_alternative<DisplayDamageTracker::SkipRender>(entry.damage_plan)) {
+      last_rendered_display_index = i;
     }
 
-    OmittedLayerTracker::ReasonCounts display_omitted_counts{};
-    Renderer::RenderArgs render_args{
-        .release_fences = std::span<zx::event>(render_fences.data(), num_render_fences),
-        .apply_color_conversion = cc_state_machine_.GetDataToApply().has_value(),
-        .omitted_layer_counts = &display_omitted_counts,
-    };
-    if (config_.enable_frame_counter_overlay) {
-      render_args.display_frame_number = frame_number;
-    }
-    renderer_->Render(render_target, layers, render_args);
-    if (out_omitted_counts != nullptr) {
-      for (size_t r = 0; r < out_omitted_counts->size(); ++r) {
-        (*out_omitted_counts)[r] += display_omitted_counts[r];
+    prepared_displays.push_back(std::move(entry));
+  }
+
+  // Create `render_finished_fence` lazily only when at least one display actually renders.
+  // Attaching it to the last rendered display guarantees all earlier displays have finished.
+  // TODO(https://fxbug.dev/42157678): we might want to reuse events, instead of creating a new one
+  // every frame.
+  zx::event render_finished_fence;
+  if (last_rendered_display_index.has_value()) {
+    render_finished_fence = utils::CreateEvent();
+  }
+
+  bool applied_display_mode = false;
+  for (size_t i = 0; i < render_data_list.size(); ++i) {
+    const auto& render_data = render_data_list[i];
+    PreparedDisplay& prepared = prepared_displays[i];
+    DisplayEngineData& display_engine_data = *prepared.display_engine_data;
+
+    const auto& render_targets = prepared.render_in_protected
+                                     ? display_engine_data.protected_render_targets
+                                     : display_engine_data.render_targets;
+    const uint32_t render_target_tiling_type =
+        prepared.render_in_protected ? display_engine_data.protected_render_target_tiling_type
+                                     : display_engine_data.render_target_tiling_type;
+    const uint32_t curr_vmo = display_engine_data.curr_vmo;
+    FX_DCHECK(curr_vmo < render_targets.size()) << curr_vmo << "/" << render_targets.size();
+    FX_DCHECK(curr_vmo < display_engine_data.frame_event_datas.size())
+        << curr_vmo << "/" << display_engine_data.frame_event_datas.size();
+
+    const std::span<const ResolvedLayer> layers =
+        config_.tint_gpu_fallback_images ? std::span<const ResolvedLayer>(prepared.tinted_layers)
+                                         : render_data.layers;
+
+    const DisplayDamageTracker::FramePlan& damage_plan = prepared.damage_plan;
+
+    const bool is_last_rendered_display =
+        last_rendered_display_index.has_value() && i == *last_rendered_display_index;
+    uint32_t target_vmo = curr_vmo;
+    display::EventId wait_id = display::kInvalidEventId;
+
+    if (const auto* skip = std::get_if<DisplayDamageTracker::SkipRender>(&damage_plan)) {
+      TRACE_INSTANT("gfx", "flatland::DisplayCompositor::SkipGpuRenderZeroDamage",
+                    TRACE_SCOPE_THREAD);
+      target_vmo = skip->reuse_vmo;
+      // The coordinator cleared `frame_event_datas[target_vmo].wait_event` when the prior GPU
+      // frame finished, and `allow_skip_render` guarantees no GPU render is still in flight. Pass
+      // `kInvalidEventId` so the coordinator does not wait forever on an unsignaled event.
+      wait_id = display::kInvalidEventId;
+    } else {
+      display_engine_data.curr_vmo =
+          (display_engine_data.curr_vmo + 1) % display_engine_data.vmo_count;
+      auto& event_data = display_engine_data.frame_event_datas[target_vmo];
+      event_data.wait_event.signal(ZX_EVENT_SIGNALED, 0);
+
+      std::array<zx::event, 2> render_fences;
+      size_t num_render_fences = 1;
+      render_fences[0] = std::move(event_data.wait_event);
+      if (is_last_rendered_display) {
+        render_fences[num_render_fences++] = std::move(render_finished_fence);
       }
+
+      OmittedLayerTracker::ReasonCounts display_omitted_counts{};
+      Renderer::RenderArgs render_args{
+          .release_fences = std::span<zx::event>(render_fences.data(), num_render_fences),
+          .apply_color_conversion = prepared.apply_color_conversion,
+          .omitted_layer_counts = &display_omitted_counts,
+      };
+      if (const auto* partial = std::get_if<DisplayDamageTracker::PartialDamage>(&damage_plan)) {
+        render_args.damage_rects = partial->damage_rects;
+      }
+      if (config_.enable_frame_counter_overlay) {
+        render_args.display_frame_number = frame_number;
+      }
+      renderer_->Render(render_targets[target_vmo], layers, render_args);
+
+      bool any_omitted = false;
+      for (size_t r = 0; r < display_omitted_counts.size(); ++r) {
+        if (display_omitted_counts[r] > 0) {
+          any_omitted = true;
+        }
+        if (out_omitted_counts != nullptr) {
+          (*out_omitted_counts)[r] += display_omitted_counts[r];
+        }
+      }
+      if (any_omitted) {
+        // An omitted layer means the render target does not match the full scene; invalidate so
+        // subsequent frames re-render cleanly once the layer recovers.
+        display_engine_data.damage_tracker.Reset();
+      } else {
+        display_engine_data.damage_tracker.OnGpuFrameRendered(target_vmo);
+      }
+
+      event_data.wait_event = std::move(render_args.release_fences[0]);
+      if (is_last_rendered_display) {
+        render_finished_fence = std::move(render_args.release_fences[1]);
+      }
+      wait_id = event_data.wait_id;
     }
 
-    event_data.wait_event = std::move(render_args.release_fences[0]);
-    if (is_final_display) {
-      render_finished_fence = std::move(render_args.release_fences[1]);
-    }
-
-    if (display_engine_data.layers.empty()) {
-      FLATLAND_VERBOSE_LOG << "PerformGpuComposition() failed: no layers available for display "
-                           << render_data.display_id.value();
-      return std::nullopt;
-    }
-
+    const auto& render_target = render_targets[target_vmo];
     const display::LayerId layer_id = display_engine_data.layers[0];
     SetDisplayLayers(render_data.display_id, std::span<const display::LayerId>{&layer_id, 1});
 
@@ -384,16 +548,26 @@ std::optional<display::WireConfigStamp> DisplayCompositor::PerformGpuComposition
         },
     };
 
-    ApplyLayerImage(layer_id, gpu_layer, render_target_tiling_type, event_data.wait_id);
+    ApplyLayerImage(layer_id, gpu_layer, render_target_tiling_type, wait_id);
 
-    applied_display_mode =
-        applied_display_mode || MaybeSetPendingDisplayMode(render_data.display_id);
+    if (MaybeSetPendingDisplayMode(render_data.display_id)) {
+      applied_display_mode = true;
+    }
   }
 
-  auto result = ApplyConfig(frame_number, trace_flow_id);
+  std::vector<display::DisplayId> rendered_displays;
+  rendered_displays.reserve(render_data_list.size());
+  for (const auto& data : render_data_list) {
+    rendered_displays.push_back(data.display_id);
+  }
+
+  auto result = ApplyConfig(frame_number, trace_flow_id, std::move(rendered_displays));
   if (result.is_error()) {
     FX_LOGS(ERROR) << "Both display hardware composition and GPU rendering have failed: "
                    << result.status_string();
+    for (PreparedDisplay& entry : prepared_displays) {
+      entry.display_engine_data->damage_tracker.Reset();
+    }
     return std::nullopt;
   }
 
@@ -402,11 +576,22 @@ std::optional<display::WireConfigStamp> DisplayCompositor::PerformGpuComposition
     // them again.
     ClearAllPendingDisplayModes(render_data_list);
   }
+  for (const auto& data : render_data_list) {
+    display_engine_data_map_.at(data.display_id).has_direct_scanout_content = false;
+  }
 
-  FX_DCHECK(render_finished_fence);
-  release_fence_manager_.OnGpuCompositedFrame(
-      frame_number, std::move(render_finished_fence), std::move(release_fences),
-      std::move(release_counters), std::move(present_fences), std::move(callback));
+  if (last_rendered_display_index.has_value()) {
+    FX_DCHECK(render_finished_fence);
+    release_fence_manager_.OnGpuCompositedFrame(
+        frame_number, std::move(render_finished_fence), std::move(release_fences),
+        std::move(release_counters), std::move(present_fences), std::move(callback));
+  } else {
+    FX_DCHECK(!render_finished_fence);
+    FX_DCHECK(!release_fence_manager_.HasInFlightGpuRender());
+    release_fence_manager_.OnReusedGpuFrame(frame_number, std::move(release_fences),
+                                            std::move(release_counters), std::move(present_fences),
+                                            std::move(callback));
+  }
   return result.value();
 }
 
@@ -417,6 +602,15 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
     scheduling::FramePresentedCallback callback, RenderFrameTestArgs test_args) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "flatland::DisplayCompositor::RenderFrame");
+#ifndef NDEBUG
+  for (size_t i = 0; i < render_data_list.size(); ++i) {
+    for (size_t j = i + 1; j < render_data_list.size(); ++j) {
+      FX_DCHECK(render_data_list[i].display_id != render_data_list[j].display_id)
+          << "Duplicate display_id " << render_data_list[i].display_id.value()
+          << " in render_data_list";
+    }
+  }
+#endif
 
   // Reset wait accumulators at the entry of the frame. Clearing accumulators here ensures
   // accurate per-frame stats gathering despite prior off-frame
@@ -430,8 +624,10 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
   }
   last_frame_number_ = frame_number;
 
-  const uint64_t trace_flow_id = TRACE_NONCE();
-  TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
+  const uint64_t trace_flow_id = TRACE_CATEGORY_ENABLED("gfx") ? TRACE_NONCE() : 0;
+  if (trace_flow_id) {
+    TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
+  }
 
   // Drop layers whose image was released by `ReleaseImageImmediately2()` before choosing between
   // direct-to-display and GPU composition so a released image neither forces GPU fallback nor
@@ -515,6 +711,10 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
     outcome = d2d_result.outcome;
     if (outcome == FrameOutcome::kDirect) {
       for (const auto& data : active_render_data) {
+        if (auto it = display_engine_data_map_.find(data.display_id);
+            it != display_engine_data_map_.end()) {
+          it->second.damage_tracker.Reset();
+        }
         const int32_t num_render_data = static_cast<int32_t>(data.layers.size());
         const uint64_t display_id = data.display_id.value();
         TRACE_COUNTER("gfx", "Scenic D2D images", display_id, "count", TA_INT32(num_render_data));
@@ -530,7 +730,9 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
           .vsync_interval = vsync_interval,
       });
 
-      cc_state_machine_.SetApplyConfigSucceeded();
+      for (const auto& data : active_render_data) {
+        display_engine_data_map_.at(data.display_id).cc_state_machine.SetApplyConfigSucceeded();
+      }
       release_fence_manager_.OnDirectScanoutFrame(frame_number, std::move(release_fences),
                                                   std::move(release_counters),
                                                   std::move(present_fences), std::move(callback));
@@ -570,7 +772,9 @@ DisplayCompositor::RenderFrameResult DisplayCompositor::RenderFrame(
     TRACE_COUNTER("gfx", "Scenic GPU images", display_id, "count", TA_INT32(0));
   }
 
-  TRACE_FLOW_END("gfx", "render_frame_to_vsync", trace_flow_id);
+  if (trace_flow_id) {
+    TRACE_FLOW_END("gfx", "render_frame_to_vsync", trace_flow_id);
+  }
   TRACE_FLOW_END("gfx", "scenic_frame", frame_number);
   return RenderFrameResult::kFailure;
 }
@@ -674,12 +878,14 @@ DisplayCompositor::DirectToDisplayResult DisplayCompositor::TryDirectToDisplay(
       }
     }
 
-    if (const auto cc_data = cc_state_machine_.GetDataToApply()) {
+    if (const auto cc_data = display_engine_data.cc_state_machine.GetDataToApply()) {
       display_coordinator_.SetDisplayColorConversion(display_id, cc_data->preoffsets,
                                                      cc_data->coefficients, cc_data->postoffsets);
     }
 
-    applied_display_mode = applied_display_mode || MaybeSetPendingDisplayMode(display_id);
+    if (MaybeSetPendingDisplayMode(display_id)) {
+      applied_display_mode = true;
+    }
   }
 
   if (display_coordinator_.ValidateDraftLayout().is_error()) {
@@ -714,8 +920,18 @@ DisplayCompositor::DirectToDisplayResult DisplayCompositor::TryDirectToDisplay(
     TRACE_DURATION("gfx", "flatland::DisplayCompositor::ApplyConfig");
     display_coordinator_.CommitValidatedConfig(config_stamp);
   }
+  last_committed_config_stamp_ = config_stamp;
 
-  RecordPendingConfig(config_stamp, frame_number, trace_flow_id);
+  std::vector<display::DisplayId> rendered_displays;
+  rendered_displays.reserve(render_data_list.size());
+  for (const auto& data : render_data_list) {
+    rendered_displays.push_back(data.display_id);
+    display_engine_data_map_.at(data.display_id).has_direct_scanout_content =
+        std::ranges::any_of(data.layers, [](const ResolvedLayer& layer) {
+          return std::holds_alternative<ResolvedLayer::ImageContent>(layer.content);
+        });
+  }
+  RecordPendingConfig(config_stamp, frame_number, trace_flow_id, std::move(rendered_displays));
 
   if (applied_display_mode) {
     // We set one or more display modes, and they passed `ValidateDraftLayout()` so we won't need
@@ -725,69 +941,62 @@ DisplayCompositor::DirectToDisplayResult DisplayCompositor::TryDirectToDisplay(
   return {.outcome = FrameOutcome::kDirect, .config_stamp = config_stamp};
 }
 
-void DisplayCompositor::OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                                display::WireConfigStamp displayed_config_stamp) {
+void DisplayCompositor::OnConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                        display::WireConfigStamp latched_config_stamp) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  // TODO(https://fxbug.dev/589034720): Rename trace slice to
+  // "Flatland::DisplayCompositor::OnConfigLatched" after updating
+  // screen_on_latency and input-to-photon trace processors.
   TRACE_DURATION("gfx", "Flatland::DisplayCompositor::OnVsync");
 
-  // Forward every vsync to `image_importer_` (including repeated-stamp and dark-display early
-  // returns) so `EngineImageImporter` observes idle time when the scene stops changing
-  // (image_import/DESIGN.md#config).
-  // TODO(https://fxbug.dev/594860215): this is deferred until after all `TRACE_FLOW_END` calls
-  // due to a Perfetto bug that associates the flow with the most recently started slice (even if
-  // that slice has ended), which would break FPS trace metrics.
-  auto notify_importer = fit::defer([this, displayed_config_stamp, timestamp] {
-    image_importer_->OnVsync(displayed_config_stamp, timestamp);
-  });
-
-  // We might receive multiple `OnVsync()` callbacks with the same `displayed_config_stamp` if the
-  // scene doesn't change. Early exit for these cases.
-  if (last_presented_config_stamp_.has_value() &&
-      displayed_config_stamp.value == last_presented_config_stamp_->value) {
+  auto display_it = display_engine_data_map_.find(display_id);
+  if (display_it == display_engine_data_map_.end() && !display_engine_data_map_.empty()) {
+    FLATLAND_VERBOSE_LOG << "DisplayCompositor::OnConfigLatched() ignoring unknown display_id="
+                         << display_id.value();
     return;
   }
 
-  // Verify that the configuration from Vsync is in the `pending_apply_configs_` queue.
-  const auto vsync_frame_it =
-      std::find_if(pending_apply_configs_.begin(), pending_apply_configs_.end(),
-                   [displayed_config_stamp](const ApplyConfigInfo& info) {
-                     return info.config_stamp.value == displayed_config_stamp.value;
-                   });
-
-  // While the display is dark this is expected: the `SetDisplayPowerMode()` docs in
-  // `fuchsia.hardware.display/Coordinator` say a vsync generated before the power-off
-  // reached the hardware may still arrive, and `SetDisplayPowerMode(kOff)` has already
-  // dropped the configs it could refer to. Otherwise it should not be possible.
-  if (vsync_frame_it == pending_apply_configs_.end()) {
+  // Reject invalid or uncommitted future stamps.
+  if (latched_config_stamp.value == fuchsia_hardware_display::wire::kInvalidConfigStampValue ||
+      latched_config_stamp.value > last_committed_config_stamp_.value) {
     if (IsDisplayDark(display_id)) {
-      FX_LOGS(INFO) << "DisplayCompositor::OnVsync() config_stamp=" << displayed_config_stamp.value
+      FX_LOGS(INFO) << "DisplayCompositor::OnConfigLatched() config_stamp="
+                    << latched_config_stamp.value
                     << "  ... skipping: stamp received while display is dark";
     } else {
-      FX_LOGS(ERROR) << "DisplayCompositor::OnVsync() config_stamp=" << displayed_config_stamp.value
+      FX_LOGS(ERROR) << "DisplayCompositor::OnConfigLatched() config_stamp="
+                     << latched_config_stamp.value
                      << "  ... skipping: stamp was not generated by current DisplayCompositor";
     }
     return;
   }
 
-  FLATLAND_VERBOSE_LOG << "DisplayCompositor::OnVsync() config_stamp="
-                       << displayed_config_stamp.value << "  timestamp=" << timestamp.get();
+  // Forward every validated latch before the repeated-stamp early return so `EngineImageImporter`
+  // clears frame-blocked counters and undisplayed-frame deferrals (image_import/DESIGN.md#frame).
+  // TODO(https://fxbug.dev/594860215): this is deferred until after all `TRACE_FLOW_END` calls
+  // due to a Perfetto bug that associates the flow with the most recently started slice (even if
+  // that slice has ended), which would break FPS trace metrics.
+  auto notify_importer = fit::defer([this, latched_config_stamp] {
+    image_importer_->OnDisplayConfigLatched(latched_config_stamp);
+  });
 
-  // Handle the presented committed configuration (`CommitValidatedConfig()` / `ApplyConfig()`), as
-  // well as the skipped ones.
-  const auto end = std::next(vsync_frame_it);
-  if (TRACE_CATEGORY_ENABLED("gfx")) {
-    // TODO(https://fxbug.dev/594860215): emit all `render_frame_to_vsync` flow ends before calling
-    // `release_fence_manager_.OnVsync()` so child duration slices emitted by frame-presented
-    // callbacks cannot steal flow attachment from subsequent entries in a coalesced vsync.
-    for (auto it = pending_apply_configs_.begin(); it != end; ++it) {
-      TRACE_FLOW_END("gfx", "render_frame_to_vsync", it->trace_flow_id);
-    }
+  // `OnConfigLatched()` may repeat a client stamp (e.g. after a re-submit or ownership regain) or
+  // deliver an older stamp late after power-off. Early exit so `last_presented_config_stamp`
+  // advances monotonically.
+  if (display_it != display_engine_data_map_.end() &&
+      display_it->second.last_presented_config_stamp.has_value() &&
+      latched_config_stamp.value <= display_it->second.last_presented_config_stamp->value) {
+    return;
   }
-  for (auto it = pending_apply_configs_.begin(); it != end; ++it) {
-    release_fence_manager_.OnVsync(it->frame_number, timestamp);
+
+  FLATLAND_VERBOSE_LOG << "DisplayCompositor::OnConfigLatched() display_id=" << display_id.value()
+                       << " config_stamp=" << latched_config_stamp.value
+                       << " timestamp=" << timestamp.get();
+
+  RetirePendingConfigsForDisplay(display_id, timestamp, latched_config_stamp);
+  if (display_it != display_engine_data_map_.end()) {
+    display_it->second.last_presented_config_stamp = latched_config_stamp;
   }
-  pending_apply_configs_.erase(pending_apply_configs_.begin(), end);
-  last_presented_config_stamp_ = displayed_config_stamp;
 }
 
 DisplayCompositor::FrameEventData DisplayCompositor::NewFrameEventData() {
@@ -826,9 +1035,15 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
   FX_DCHECK(!display_engine_data_map_.contains(display_id))
       << "DisplayCompositor::AddDisplay(): display already exists: " << display_id.value();
 
+  const uint64_t add_generation = next_display_add_generation_++;
   DisplayEngineData& display_engine_data = display_engine_data_map_[display_id];
+  display_engine_data.add_generation = add_generation;
   display_engine_data.max_layer_count = info.max_layer_count;
   display_engine_data.vsync_timing = display->vsync_timing();
+  display_engine_data.display = display->GetWeakPtr();
+  if (color_conversion_data_.has_value()) {
+    display_engine_data.cc_state_machine.SetData(*color_conversion_data_);
+  }
 
   // Used to set mode before the next committed configuration (`CommitValidatedConfig()` /
   // `ApplyConfig()`).
@@ -851,11 +1066,11 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
     display_engine_data.layers.push_back(display_coordinator_.CreateLayer());
   }
 
-  display->AddVsyncCallback(
-      [weak_ref = weak_from_this()](display::DisplayId display_id, zx::time timestamp,
-                                    display::WireConfigStamp displayed_config_stamp) {
+  display_engine_data.config_latched_callback_id = display->AddConfigLatchedCallback(
+      [weak_ref = weak_from_this()](display::DisplayId display_id, zx::time_monotonic timestamp,
+                                    display::WireConfigStamp latched_config_stamp) {
         if (auto ref = weak_ref.lock()) {
-          ref->OnVsync(display_id, timestamp, displayed_config_stamp);
+          ref->OnConfigLatched(display_id, timestamp, latched_config_stamp);
         }
       });
 
@@ -869,15 +1084,26 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
       AllocateDisplayRenderTargets(
           /*use_protected_memory=*/false, num_render_targets, size, pixel_format,
           out_collection_info)
-          .and_then([this, num_render_targets,
-                     &display_engine_data](AllocatedRenderTargets& allocated) mutable {
-            display_engine_data.render_targets = std::move(allocated.targets);
-            display_engine_data.render_target_tiling_type = allocated.tiling_type;
-            for (uint32_t i = 0; i < num_render_targets; i++) {
-              display_engine_data.frame_event_datas.push_back(NewFrameEventData());
+          .and_then([weak_ref = weak_from_this(), display_id, add_generation,
+                     num_render_targets](AllocatedRenderTargets& allocated) mutable {
+            auto ref = weak_ref.lock();
+            if (!ref) {
+              return;
             }
-            display_engine_data.vmo_count = num_render_targets;
-            display_engine_data.curr_vmo = 0;
+            auto it = ref->display_engine_data_map_.find(display_id);
+            if (it == ref->display_engine_data_map_.end() ||
+                it->second.add_generation != add_generation) {
+              ref->ReleaseRenderTargets(allocated.targets);
+              return;
+            }
+            DisplayEngineData& data = it->second;
+            data.render_targets = std::move(allocated.targets);
+            data.render_target_tiling_type = allocated.tiling_type;
+            for (uint32_t i = 0; i < num_render_targets; i++) {
+              data.frame_event_datas.push_back(ref->NewFrameEventData());
+            }
+            data.vmo_count = num_render_targets;
+            data.curr_vmo = 0;
           });
 
   // Create another set of tokens and allocate a protected render target. Protected memory buffer
@@ -887,9 +1113,21 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
     fpromise::promise<> protected_render_targets_promise =
         AllocateDisplayRenderTargets(
             /*use_protected_memory=*/true, num_render_targets, size, pixel_format)
-            .and_then([&display_engine_data](AllocatedRenderTargets& allocated) mutable {
-              display_engine_data.protected_render_targets = std::move(allocated.targets);
-              display_engine_data.protected_render_target_tiling_type = allocated.tiling_type;
+            .and_then([weak_ref = weak_from_this(), display_id,
+                       add_generation](AllocatedRenderTargets& allocated) mutable {
+              auto ref = weak_ref.lock();
+              if (!ref) {
+                return;
+              }
+              auto it = ref->display_engine_data_map_.find(display_id);
+              if (it == ref->display_engine_data_map_.end() ||
+                  it->second.add_generation != add_generation) {
+                ref->ReleaseRenderTargets(allocated.targets);
+                return;
+              }
+              DisplayEngineData& data = it->second;
+              data.protected_render_targets = std::move(allocated.targets);
+              data.protected_render_target_tiling_type = allocated.tiling_type;
             });
     render_targets_promise =
         fpromise::join_promises(std::move(render_targets_promise),
@@ -910,14 +1148,90 @@ fpromise::promise<> DisplayCompositor::AddDisplay(
   });
 }
 
+void DisplayCompositor::ReleaseRenderTargets(
+    const std::vector<allocation::ImageMetadata>& targets) {
+  std::optional<allocation::GlobalBufferCollectionId> collection_id;
+  for (const auto& target : targets) {
+    display_coordinator_.ReleaseImage(display::ImageId(target.identifier));
+    renderer_->ReleaseBufferImage(target.identifier);
+    collection_id = target.collection_id;
+  }
+  if (collection_id.has_value()) {
+    display_coordinator_.ReleaseBufferCollection(
+        display::ToDisplayFidlBufferCollectionId(*collection_id));
+    renderer_->ReleaseBufferCollection(*collection_id, BufferCollectionUsage::kRenderTarget);
+  }
+}
+
+void DisplayCompositor::RemoveDisplay(display::DisplayId display_id) {
+  FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
+  auto it = display_engine_data_map_.find(display_id);
+  if (it == display_engine_data_map_.end()) {
+    return;
+  }
+
+  const zx::time_monotonic now(async_now(main_dispatcher_));
+  RetirePendingConfigsForDisplay(display_id, now, /*up_to_stamp=*/std::nullopt);
+
+  display_coordinator_.RemoveDisplay(display_id);
+
+  DisplayEngineData& data = it->second;
+  if (data.display && data.config_latched_callback_id.has_value()) {
+    data.display->RemoveConfigLatchedCallback(*data.config_latched_callback_id);
+  }
+  if (data.empty_scene_layer != display::kInvalidLayerId) {
+    display_coordinator_.DestroyLayer(data.empty_scene_layer);
+  }
+  for (const auto& layer_id : data.layers) {
+    if (layer_id != display::kInvalidLayerId) {
+      display_coordinator_.DestroyLayer(layer_id);
+    }
+  }
+  for (const auto& event_data : data.frame_event_datas) {
+    if (event_data.wait_id != display::kInvalidEventId) {
+      display_coordinator_.ReleaseEvent(event_data.wait_id);
+    }
+  }
+  ReleaseRenderTargets(data.render_targets);
+  ReleaseRenderTargets(data.protected_render_targets);
+
+  display_engine_data_map_.erase(it);
+
+  const bool any_active_display = std::ranges::any_of(
+      display_engine_data_map_, [](const auto& entry) { return !entry.second.is_dark; });
+  if (!any_active_display) {
+    for (const auto& entry : pending_apply_configs_) {
+      if (entry.trace_flow_id) {
+        TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+      }
+    }
+    pending_apply_configs_.clear();
+    release_fence_manager_.MarkAllFramesPresented(now);
+  } else {
+    const bool any_direct_scanout_active =
+        std::ranges::any_of(display_engine_data_map_, [](const auto& entry) {
+          return !entry.second.is_dark && entry.second.has_direct_scanout_content;
+        });
+    if (!any_direct_scanout_active) {
+      release_fence_manager_.ClearDirectScanoutOnScreen(now);
+    }
+  }
+}
+
 void DisplayCompositor::SetColorConversionValues(const fidl::Array<float, 9>& coefficients,
                                                  const fidl::Array<float, 3>& preoffsets,
                                                  const fidl::Array<float, 3>& postoffsets) {
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
 
-  cc_state_machine_.SetData({.coefficients = utils::ReinterpretFidlArrayAsStdArray(coefficients),
-                             .preoffsets = utils::ReinterpretFidlArrayAsStdArray(preoffsets),
-                             .postoffsets = utils::ReinterpretFidlArrayAsStdArray(postoffsets)});
+  color_conversion_data_ = ColorConversionData{
+      .coefficients = utils::ReinterpretFidlArrayAsStdArray(coefficients),
+      .preoffsets = utils::ReinterpretFidlArrayAsStdArray(preoffsets),
+      .postoffsets = utils::ReinterpretFidlArrayAsStdArray(postoffsets),
+  };
+  for (auto& [_, data] : display_engine_data_map_) {
+    data.cc_state_machine.SetData(*color_conversion_data_);
+  }
+  ++color_conversion_version_;
 
   renderer_->SetColorConversionValues(coefficients, preoffsets, postoffsets);
 }
@@ -978,30 +1292,58 @@ zx_status_t DisplayCompositor::SetDisplayPowerMode(
   if (!going_dark) {
     return ZX_OK;
   }
+  data.has_direct_scanout_content = false;
 
-  // These configs will never be acknowledged by a vsync.
-  for (const auto& entry : pending_apply_configs_) {
-    TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+  const zx::time_monotonic now(async_now(main_dispatcher_));
+  const bool all_displays_dark = std::ranges::all_of(
+      display_engine_data_map_, [](const auto& entry) { return entry.second.is_dark; });
+
+  if (all_displays_dark) {
+    // All displays are now dark: these configs will never be acknowledged by a vsync.
+    for (const auto& entry : pending_apply_configs_) {
+      if (entry.trace_flow_id) {
+        TRACE_FLOW_END("gfx", "render_frame_to_vsync", entry.trace_flow_id);
+      }
+    }
+    pending_apply_configs_.clear();
+  } else {
+    // Retire only `display_id` from pending configs so another active display's in-flight frames
+    // and release fences are not disturbed.
+    RetirePendingConfigsForDisplay(display_id, now, /*up_to_stamp=*/std::nullopt);
   }
-  pending_apply_configs_.clear();
 
   SetEmptySceneDisplayLayers(display_id, data);
+  data.damage_tracker.Reset();
   const bool applied_display_mode = MaybeSetPendingDisplayMode(display_id);
 
-  const uint64_t trace_flow_id = TRACE_NONCE();
-  TRACE_FLOW_BEGIN("gfx", "render_frame_to_vsync", trace_flow_id);
-
-  auto apply_result = ApplyConfig(last_frame_number_.value_or(0), trace_flow_id);
+  // Commit the black config directly without enqueueing `display_id` into
+  // `pending_apply_configs_`, since a dark display will not emit a VSync for it and must not
+  // head-of-line block another display if one later wakes while this display stays dark.
+  const display::WireConfigStamp config_stamp = NextConfigStamp();
+  auto apply_result = display_coordinator_.ApplyConfig(config_stamp);
   if (apply_result.is_error()) {
     // The power mode did change; the black config only affects what power-on shows.
     FX_LOGS(ERROR) << "DisplayCompositor::SetDisplayPowerMode() failed to commit the black config: "
                    << apply_result.status_string();
-  } else if (applied_display_mode) {
-    data.updated_display_mode.reset();
+  } else {
+    last_committed_config_stamp_ = config_stamp;
+    data.last_presented_config_stamp = config_stamp;
+    if (applied_display_mode) {
+      data.updated_display_mode.reset();
+    }
   }
 
-  release_fence_manager_.MarkAllFramesPresented(
-      zx::time_monotonic(async_now(async_get_default_dispatcher())));
+  if (all_displays_dark) {
+    release_fence_manager_.MarkAllFramesPresented(now);
+  } else {
+    const bool any_direct_scanout_active =
+        std::ranges::any_of(display_engine_data_map_, [](const auto& entry) {
+          return !entry.second.is_dark && entry.second.has_direct_scanout_content;
+        });
+    if (!any_direct_scanout_active) {
+      release_fence_manager_.ClearDirectScanoutOnScreen(now);
+    }
+  }
   return ZX_OK;
 }
 

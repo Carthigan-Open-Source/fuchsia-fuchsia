@@ -15,9 +15,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use debug::dprintf;
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
+    NameArray, Recyclable, RefPtr, StringBuffer, TrackingSize, pin_make_ref_counted,
 };
 use kalloc::Box;
+use kalloc::prelude::*;
 #[cfg(is_kernel)]
 use ksync::KMutexGuard;
 use ksync::{KCell, KMutex, LockToken};
@@ -238,12 +239,12 @@ impl FaultBufferLock {
 #[cfg(not(is_kernel))]
 ksync::declare_singleton_lock!(FaultBufferLock, SmmuRawMutex);
 
-/// Size in bytes of the global buffer used to render context fault reports.
+/// Maximum length in bytes of a context fault report. A longer one is truncated.
 const FAULT_BUFFER_LEN: usize = 1024;
 
-/// Global buffer used to render a context fault report before printing it in one piece.
+/// Global buffer used to render a context fault report before printing it.
 struct FaultBuffer {
-    buf: core::cell::UnsafeCell<[u8; FAULT_BUFFER_LEN]>,
+    buf: core::cell::UnsafeCell<StringBuffer<{ FAULT_BUFFER_LEN + 1 }>>,
 }
 
 // SAFETY: Access to `FaultBuffer` is synchronized via `FaultBufferLock`.
@@ -251,13 +252,13 @@ unsafe impl Sync for FaultBuffer {}
 
 impl FaultBuffer {
     const fn new() -> Self {
-        Self { buf: core::cell::UnsafeCell::new([0u8; FAULT_BUFFER_LEN]) }
+        Self { buf: core::cell::UnsafeCell::new(StringBuffer::new()) }
     }
 
     fn get_mut<'a>(
         &'a self,
         _token: &'a mut LockToken<'_, FaultBufferLock>,
-    ) -> &'a mut [u8; FAULT_BUFFER_LEN] {
+    ) -> &'a mut StringBuffer<{ FAULT_BUFFER_LEN + 1 }> {
         // SAFETY: Synchronized by the mutable `LockToken` for `FaultBufferLock`, which is borrowed
         // for as long as the returned reference is live.
         unsafe { &mut *self.buf.get() }
@@ -265,38 +266,6 @@ impl FaultBuffer {
 }
 
 static FAULT_BUFFER: FaultBuffer = FaultBuffer::new();
-
-/// `core::fmt::Write` adapter which renders into a fixed byte buffer, silently truncating (on a
-/// character boundary) once the buffer is full.
-struct FaultReportWriter<'a> {
-    buf: &'a mut [u8],
-    len: usize,
-}
-
-impl<'a> FaultReportWriter<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, len: 0 }
-    }
-
-    fn as_str(&self) -> &str {
-        // SAFETY: `write_str` only ever appends whole UTF-8 characters to `self.buf[..self.len]`.
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
-    }
-}
-
-impl core::fmt::Write for FaultReportWriter<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let avail = self.buf.len() - self.len;
-        let mut to_copy = s.len().min(avail);
-        // Never split a multi-byte character when truncating.
-        while !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
 
 /// The cookie registered with the interrupt controller for one global or context interrupt
 /// vector: which SMMU the vector belongs to, and its index in that SMMU's vector table.
@@ -1164,7 +1133,7 @@ impl SmmuV2 {
             irq_lock <- KMutex::init(),
             global_irqs: KCell::new(Box::empty_slice()),
             context_irqs: KCell::new(Box::empty_slice()),
-            irq_live: KCell::new(true),
+            irq_live: KCell::new(false),
             in_flight_event <- SmmuWaitEvent::init(),
             context_irq_without_fault_logged: AtomicBool::new(false),
             global_irq_without_fault_logged: AtomicBool::new(false),
@@ -1206,7 +1175,7 @@ impl SmmuV2 {
         const UNIT_TEST_FAKE_REG_WORDS: usize =
             TEST_REG_PAGES * (PAGE_SIZE_USIZE / core::mem::size_of::<u64>());
 
-        let fake_regs = Box::<[u64]>::try_new_zeroed_slice(UNIT_TEST_FAKE_REG_WORDS)
+        let fake_regs = Box::<[u64]>::try_new_zeroed_init_slice(UNIT_TEST_FAKE_REG_WORDS)
             .map_err(|_| Status::NO_MEMORY)?;
         let raw_regs = Box::into_non_null(fake_regs);
         let mut free_raw_regs = zr::defer(|| {
@@ -2089,9 +2058,12 @@ impl SmmuV2 {
         *power_guard.as_mut().known_ids_mut() = (!off_at_boot)
             .then(|| [idr0.reg_value(), idr1.reg_value(), idr2.reg_value(), idr7.reg_value()]);
         {
-            // The lines of an instance without power stay masked until it has some.
-            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
-            *irq_guard.as_mut().irq_live_mut() = !off_at_boot;
+            // Keep `irq_live` false while registering interrupt handlers so any line left unmasked
+            // by firmware that fires before `mask_interrupt` runs is immediately masked without
+            // touching SMMU MMIO or scheduling `fault_worker`. Enabled below once IRQ registration
+            // finishes.
+            ksync::lock!(let irq_guard = self.lock_irq_lock());
+            debug_assert!(!*irq_guard.irq_live());
         }
 
         if off_at_boot {
@@ -2137,6 +2109,13 @@ impl SmmuV2 {
             self.fault_worker.start(fault_worker_thunk, core::ptr::from_ref(self).cast());
         }
         self.register_context_irqs()?;
+        {
+            // All IRQ lines are now registered and masked; allow handlers to service faults once
+            // lines are unmasked below (by `adopt_smrg` for adopted banks, or at the end of `init`
+            // for global IRQs). Instances off at boot keep `irq_live == false` until powered on.
+            ksync::lock!(let mut irq_guard = self.lock_irq_lock());
+            *irq_guard.as_mut().irq_live_mut() = !off_at_boot;
+        }
 
         // Reserve our registers so that they cannot be accessed by user mode.
         SmmuEnv::root_resource_filter_add_deny_region(
@@ -2474,8 +2453,11 @@ impl SmmuV2 {
         let base_ptr = unsafe { (&mut *cookies.get()).as_mut_ptr() };
 
         for i in 0..len {
-            // Validate, configure, and mask the interrupt with `irq_lock` held (interrupts off),
-            // dropping `irq_lock` only around `register_int_handler` below.
+            // Validate the IRQ definition, establish ownership with `register_int_handler`
+            // (`irq_lock` dropped) before mutating interrupt state, then mask and configure the
+            // interrupt with `irq_lock` held (interrupts off). Registering first ensures an
+            // `ALREADY_BOUND` collision leaves an existing owner's mask and trigger/polarity
+            // configuration untouched.
             let def = V::slice(&irq_guard)[i].irq_def();
             // SAFETY: `i < len` matches the `cookies` allocation length from `allocate_*_irqs`.
             let v_ptr = unsafe { base_ptr.add(i).cast::<c_void>() };
@@ -2490,6 +2472,55 @@ impl SmmuV2 {
                     def.num
                 );
                 return Err(Status::INVALID_ARGS);
+            }
+
+            // `irq_lock` is dropped before registering our interrupt handler.
+            //
+            // The interrupt drivers have a central lock (call it `A`) which is held during calls
+            // to register/unregister, and also during dispatch before calling the registered
+            // callback, which acquires `irq_lock` (after `A`). Registering with `irq_lock` held
+            // would acquire them in the opposite order and risk an AB-BA deadlock if the line was
+            // left unmasked before we mask it below.
+            //
+            // SAFETY: `v_ptr` points to `cookies[i]`, which remains valid until
+            // `unregister_interrupts` completes.
+            if let Err(status) = irq_guard.as_mut().call_unlocked(|| unsafe {
+                SmmuEnv::register_int_handler(def.num, v_ptr, V::THUNK)
+            }) {
+                let hint = if status == Status::ALREADY_BOUND {
+                    " The boot data names the same interrupt line more than once (or another \
+                     driver holds it); this driver needs a line of its own for each interrupt."
+                } else {
+                    ""
+                };
+                dprintf!(
+                    INFO,
+                    "{} : Failed to register {} IRQ num {:#04x} (flags {:#04x}, err {}).{}\n",
+                    self.name(),
+                    V::KIND,
+                    def.num,
+                    def.flags.bits(),
+                    status.into_raw(),
+                    hint
+                );
+                return Err(status);
+            }
+
+            // Mark registered immediately so `unregister_interrupts` cleans up this handler if
+            // `mask_interrupt` or `configure_interrupt` fails below.
+            V::slice_mut(irq_guard.as_mut())[i].set_registered(true);
+
+            if let Err(status) = SmmuEnv::mask_interrupt(def.num) {
+                dprintf!(
+                    INFO,
+                    "{} : Failed to mask {} IRQ num {:#04x} (flags {:#04x}, err {}).\n",
+                    self.name(),
+                    V::KIND,
+                    def.num,
+                    def.flags.bits(),
+                    status.into_raw()
+                );
+                return Err(status);
             }
 
             if let Err(status) =
@@ -2507,47 +2538,6 @@ impl SmmuV2 {
                 );
                 return Err(status);
             }
-
-            if let Err(status) = SmmuEnv::mask_interrupt(def.num) {
-                dprintf!(
-                    INFO,
-                    "{} : Failed to mask {} IRQ num {:#04x} (flags {:#04x}, err {}).\n",
-                    self.name(),
-                    V::KIND,
-                    def.num,
-                    def.flags.bits(),
-                    status.into_raw()
-                );
-                return Err(status);
-            }
-
-            // `irq_lock` is dropped before registering our interrupt handler.
-            //
-            // The interrupt drivers have a central lock (call it `A`) which is held during calls
-            // to register/unregister, and also during dispatch before calling the registered
-            // callback, which acquires `irq_lock` (after `A`). Registering with `irq_lock` held
-            // would acquire them in the opposite order. This cannot actually deadlock, since the
-            // interrupt was masked above and cannot fire, but tools like lockdep would see the
-            // potential for it.
-            //
-            // SAFETY: `v_ptr` points to `cookies[i]`, which remains valid until
-            // `unregister_interrupts` completes.
-            if let Err(status) = irq_guard.as_mut().call_unlocked(|| unsafe {
-                SmmuEnv::register_int_handler(def.num, v_ptr, V::THUNK)
-            }) {
-                dprintf!(
-                    INFO,
-                    "{} : Failed to register {} IRQ num {:#04x} (flags {:#04x}, err {}).\n",
-                    self.name(),
-                    V::KIND,
-                    def.num,
-                    def.flags.bits(),
-                    status.into_raw()
-                );
-                return Err(status);
-            }
-
-            V::slice_mut(irq_guard.as_mut())[i].set_registered(true);
         }
 
         Ok(())
@@ -2869,6 +2859,7 @@ impl SmmuV2 {
             if wake_waiter {
                 self.in_flight_event.signal();
             }
+            SmmuEnv::test_point("v2.fault_worker.next");
 
             let Some((idx, irq_num, target)) = found else {
                 *fault_guard.as_mut().fault_scan_cursor_mut() = new_cursor;
@@ -2902,6 +2893,14 @@ impl SmmuV2 {
                 );
             }
 
+            // The delivery is done. `in_flight` says "an interrupt of this bank has been taken
+            // and not yet dealt with", which a BTI being shut down waits out. It is one flag
+            // for however many interrupts that is, so it is only cleared on the next iteration's
+            // `irq_lock` critical section when none is waiting: another may have been taken while
+            // this one was being dealt with (the line can be re-enabled meanwhile, by a quarantine
+            // being released), and that one is still to come round this loop (or the next
+            // scheduled pass).
+            SmmuEnv::test_point("v2.fault_worker.delivered");
             prev_idx = Some(idx);
         }
     }
@@ -3053,16 +3052,15 @@ impl SmmuV2 {
 
         {
             // Render our report into the global fault buffer while holding the global fault buffer
-            // lock, then emit it with a single console write so that the lines of one report
-            // cannot be interleaved with other output. Sharing a global fault buffer allows us to
-            // render the string without needing a large stack allocation.
+            // lock, then print it. Sharing a global fault buffer allows us to render the string
+            // without needing a large stack allocation.
             //
             // It is assumed that systems will not be taking large numbers of concurrent SMMU
             // faults, meaning that this lock should never be anything resembling a significant
             // choke point.
             ksync::lock!(let mut fault_guard = FaultBufferLock::lock());
-            let mut f =
-                FaultReportWriter::new(FAULT_BUFFER.get_mut(fault_guard.as_mut().token_mut()));
+            let f = FAULT_BUFFER.get_mut(fault_guard.as_mut().token_mut());
+            f.clear();
 
             let yes_no = |flag: u32| if flag != 0 { "yes" } else { "no" };
             let _ = writeln!(
@@ -3106,7 +3104,7 @@ impl SmmuV2 {
                 );
             }
 
-            SmmuEnv::print_driver_oops_report(f.as_str());
+            SmmuEnv::print_driver_oops_report(f.valid_utf8_prefix());
         }
     }
 
@@ -3851,6 +3849,14 @@ impl SmmuV2 {
         }
     }
 
+    /// Returns whether a fault interrupt of context bank `cb_ndx` has been taken and not yet
+    /// dealt with, which is what a BTI being shut down waits out. For the host tests.
+    #[cfg(not(is_kernel))]
+    pub(crate) fn host_context_irq_in_flight(&self, cb_ndx: u32) -> bool {
+        ksync::lock!(let irq_guard = self.lock_irq_lock());
+        irq_guard.context_irqs().get(cb_ndx as usize).is_some_and(|irq| irq.in_flight)
+    }
+
     /// Re-enables the context bank fault interrupt of `bti` under `bti`'s lock according to
     /// `reason`.
     pub(super) fn reenable_context_bank_irq_locked(
@@ -4090,37 +4096,5 @@ impl SmmuV2 {
     }
 }
 
-/// Stack-allocated buffer for formatting register dump tags and fault lines in `no_std`.
-pub(crate) struct TagBuf {
-    buf: [u8; 160],
-    len: usize,
-}
-
-impl TagBuf {
-    pub(crate) const fn new() -> Self {
-        Self { buf: [0u8; 160], len: 0 }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        // SAFETY: `write_str` only appends valid UTF-8 bytes into `self.buf[..self.len]`.
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
-    }
-}
-
-impl core::fmt::Write for TagBuf {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = self.buf.len().saturating_sub(self.len);
-        let mut to_copy = bytes.len().min(avail);
-        while !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
+/// Buffer for formatting register dump tags and fault lines, of up to 160 bytes.
+pub(crate) type TagBuf = StringBuffer<161>;

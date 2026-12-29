@@ -153,7 +153,7 @@ def main():
         usage()
         return 2
     try:
-        with open(sys.argv[1], "r") as file:
+        with open(sys.argv[1]) as file:
             with open(sys.argv[2], "w") as dest:
                 magma = json.load(file)["magma-interface"]
                 lines = [

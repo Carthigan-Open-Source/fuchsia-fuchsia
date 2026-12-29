@@ -84,7 +84,10 @@ is_balanced = compilation_mode == "balanced"
 is_release = compilation_mode == "release"
 is_sanitizer = compilation_mode == "sanitizer"
 
-# LINT.ThenChange(//build/bazel/config/derived/compilation_modes.bzl:compilation_mode_predicates)
+# LINT.ThenChange(
+#   //build/bazel/config/derived/compilation_modes.bzl:compilation_mode_predicates,
+#   //tools/integration/fint/set_lib.py:compilation_mode,
+# )
 
 compilation_settings = {
   # Set the compilation settings to use based on the chosen compilation mode

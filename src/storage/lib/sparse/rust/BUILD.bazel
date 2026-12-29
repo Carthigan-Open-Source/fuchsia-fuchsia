@@ -23,6 +23,7 @@ package(default_applicable_licenses = ["//:license"])
 # The prebuilt is only available on linux-x64 hosts, which
 # `target_compatible_with` enforces. Depend on these targets behind an
 # `is_linux_x64` select() so that dependents stay compatible elsewhere.
+# @bazel2gn:skip
 host_test_data_files(
     name = "simg2img_files",
     testonly = True,

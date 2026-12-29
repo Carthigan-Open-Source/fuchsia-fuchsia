@@ -5,6 +5,7 @@
 library fuchsia.net.http;
 
 using fuchsia.mem;
+using fuchsia.net.resources;
 using fuchsia.url;
 using zx;
 
@@ -165,4 +166,53 @@ closed protocol LoaderClient {
     strict OnResponse(resource struct {
         response Response;
     }) -> ();
+};
+
+/// Options for requesting a [`Loader`] from [`LoaderConnector`].
+@available(added=HEAD)
+type LoaderOptions = resource table {
+    /// The network over which requests issued by the [`Loader`] are routed.
+    /// When absent, requests follow the default network.
+    ///
+    /// A token obtained from `fuchsia.net.policy.properties/Networks.WatchDefault`
+    /// is invalidated if the default network changes or is unset, closing the
+    /// [`Loader`] with `ZX_ERR_CANCELED`. A token obtained from a network lookup
+    /// remains valid until that network is removed.
+    // TODO(https://fxbug.dev/428712735): Use per-network DNS resolution instead
+    // of the component's default `fuchsia.net.name/Lookup`. Until then,
+    // requests pipelined on `loader` before `Connect` finishes validating
+    // `options` may initiate DNS resolution before `loader` closes with an
+    // epitaph.
+    1: network_token fuchsia.net.resources.NetworkToken;
+};
+
+/// Protocol to obtain a [`Loader`] instance configured with
+/// [`LoaderOptions`].
+@available(added=HEAD)
+@discoverable(server="platform")
+open protocol LoaderConnector {
+    /// Connects `loader` configured with `options`.
+    ///
+    /// Each `loader` channel maintains an isolated HTTP connection pool while
+    /// active (cleared when the channel or component becomes idle). Established
+    /// keep-alive connections retain their creation-time socket marks across
+    /// unbound default-network switches and dynamic socket-mark updates; new
+    /// connections pick up the updated policy.
+    ///
+    /// Epitaphs on `loader`:
+    /// - `ZX_ERR_NOT_FOUND`: `options` refer to an invalid or unknown resource
+    ///   (e.g. `options.network_token` is invalid, unknown, or out of date).
+    /// - `ZX_ERR_NOT_SUPPORTED`: the system does not support the requested
+    ///   `options` (e.g. `options.network_token` is not supported).
+    /// - `ZX_ERR_CANCELED`: an option's backing resource became invalid after
+    ///   `Connect` (e.g. the bound network was removed, a `WatchDefault` token
+    ///   ceased to be default, or the backing socket provider closed). The
+    ///   caller must obtain fresh options and reconnect.
+    /// - `ZX_ERR_INTERNAL` or other statuses may be sent on unexpected
+    ///   failures, including statuses forwarded from the network policy
+    ///   service.
+    strict Connect(resource struct {
+        options LoaderOptions;
+        loader server_end:Loader;
+    });
 };

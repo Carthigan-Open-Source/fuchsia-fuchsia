@@ -43,7 +43,9 @@ impl Inspectable for BindingsCounters {
 /// Holder for power-related counters.
 #[derive(Debug, Default)]
 pub(crate) struct PowerCounters {
+    pub(crate) delegated_rx_leases: Counter,
     pub(crate) dropped_rx_leases: Counter,
+    pub(crate) wake_groups: WakeGroupCounters,
 }
 
 impl CounterContext<PowerCounters> for BindingsCtx {
@@ -54,8 +56,32 @@ impl CounterContext<PowerCounters> for BindingsCtx {
 
 impl Inspectable for PowerCounters {
     fn record<I: Inspector>(&self, inspector: &mut I) {
-        let Self { dropped_rx_leases } = self;
+        let Self { delegated_rx_leases, dropped_rx_leases, wake_groups } = self;
+        inspector.record_counter("DelegatedRxLeases", delegated_rx_leases);
         inspector.record_counter("DroppedRxLeases", dropped_rx_leases);
+        inspector.record_inspectable("WakeGroups", wake_groups);
+    }
+}
+
+/// Counters for wake group wakeups and lease retentions.
+#[derive(Debug, Default)]
+pub(crate) struct WakeGroupCounters {
+    /// Number of times a waking group retained a delegated RX lease.
+    ///
+    /// Because a single delegated lease is offered to every wake group, the
+    /// aggregate count can exceed `PowerCounters::delegated_rx_leases`.
+    pub(crate) rx_leases_retained: Counter,
+    pub(crate) data_wakeups: Counter,
+    pub(crate) spontaneous_wakeups: Counter,
+}
+
+impl Inspectable for WakeGroupCounters {
+    fn record<I: Inspector>(&self, inspector: &mut I) {
+        let Self { rx_leases_retained, data_wakeups, spontaneous_wakeups } = self;
+
+        inspector.record_counter("RxLeasesRetained", rx_leases_retained);
+        inspector.record_counter("DataWakeups", data_wakeups);
+        inspector.record_counter("SpontaneousWakeups", spontaneous_wakeups);
     }
 }
 

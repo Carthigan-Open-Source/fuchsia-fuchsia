@@ -1,0 +1,91 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "magma-conformance-vendor-helper-arm",
+    testonly = True,
+    srcs = ["vendor_helper_arm.cc"],
+    # Uses component/outgoing/cpp and FIDL headers via vendor_helper_interface.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/graphics/drivers/msd-arm-mali/include",
+        "//src/graphics/magma/tests/integration:vendor_helper_interface",
+    ],
+)
+
+fx_packaged_binary(
+    name = "magma-conformance-vendor-helper-arm_packaged_bin",
+    testonly = True,
+    binary = ":magma-conformance-vendor-helper-arm",
+    binary_name = "magma-conformance-vendor-helper-arm",
+)
+
+fx_component_manifest(
+    name = "vendor-helper-arm-component-manifest",
+    testonly = True,
+    component_name = "vendor-helper",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/vendor-helper.cml",
+)
+
+fx_component(
+    name = "vendor-helper-arm-component",
+    testonly = True,
+    compiled_manifest = ":vendor-helper-arm-component-manifest",
+    deps = [":magma-conformance-vendor-helper-arm_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "magma-conformance-tests-arm-component-manifest",
+    testonly = True,
+    component_name = "magma-conformance-tests",
+    includes = ["//src/graphics/magma/tests/integration:meta/magma_conformance_tests.shard"],
+    manifest = "meta/magma-conformance-tests-arm.cml",
+)
+
+fx_test_component(
+    name = "magma-conformance-tests-arm-component",
+    compiled_manifest = ":magma-conformance-tests-arm-component-manifest",
+    test_type = "system",
+)
+
+fx_package(
+    name = "magma-conformance-tests-arm",
+    testonly = True,
+    components = [":vendor-helper-arm-component"],
+    subpackages = ["//src/graphics/magma/tests/integration:magma-conformance-tests-child"],
+    test_components = [":magma-conformance-tests-arm-component"],
+)
+
+fx_test(
+    name = "magma-conformance-tests-arm_test",
+    # Mirrors `magma_arm_gpu_envs` in //src/graphics/lib/magma/gnbuild/magma.gni.
+    environments = [
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:vim3_env",
+    ],
+    max_log_severity = "ERROR",
+    package = ":magma-conformance-tests-arm",
+)

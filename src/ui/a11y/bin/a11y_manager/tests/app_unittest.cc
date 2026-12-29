@@ -87,15 +87,17 @@ class UnitTest : public LoopFixture {
     // screen reader announces it's on. In order to verify that the screen reader
     // correctly vocalizes, we need to expicitly connect the speaker and engine.
     fuchsia::accessibility::tts::EnginePtr engine_ptr;
-    tts_manager_.OpenEngine(
-        engine_ptr.NewRequest(),
-        [](fuchsia::accessibility::tts::TtsManager_OpenEngine_Result result) {});
+    EXPECT_TRUE(tts_manager_
+                    .OpenEngine(fidl::ServerEnd<fuchsia_accessibility_tts::Engine>(
+                        engine_ptr.NewRequest().TakeChannel()))
+                    .is_ok());
     LoopFixture::RunLoopUntilIdle();
 
     MockTtsEngine mock_tts_engine;
-    tts_manager_.RegisterEngine(
-        mock_tts_engine.GetHandle(),
-        [](fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Result result) {});
+    EXPECT_TRUE(tts_manager_
+                    .RegisterEngineForTesting(fidl::ClientEnd<fuchsia_accessibility_tts::Engine>(
+                        mock_tts_engine.GetHandle().TakeChannel()))
+                    .is_ok());
     LoopFixture::RunLoopUntilIdle();
   }
 

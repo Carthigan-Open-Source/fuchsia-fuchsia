@@ -66,12 +66,35 @@ class VsockUsbTestHelper {
   static bool CancelAllCompleted(VsockUsb& driver) {
     return driver.bulk_out_cancelled_ && driver.bulk_in_cancelled_ && !driver.HasPendingRequests();
   }
+
+  static size_t SocketTxThreshold(VsockUsb& driver) {
+    auto* state = std::get_if<VsockUsb::Running>(&driver.state_);
+    ZX_ASSERT(state != nullptr);
+    size_t threshold = 0;
+    ZX_ASSERT(state->socket()->get_property(ZX_PROP_SOCKET_TX_THRESHOLD, &threshold,
+                                            sizeof(threshold)) == ZX_OK);
+    return threshold;
+  }
+
+  static bool WritesWaitingAndParked(VsockUsb& driver) {
+    auto* state = std::get_if<VsockUsb::Running>(&driver.state_);
+    return state != nullptr && state->WritesWaiting() && state->write_waiter()->is_pending();
+  }
+
+  static zx_signals_t SocketSignals(VsockUsb& driver) {
+    auto* state = std::get_if<VsockUsb::Running>(&driver.state_);
+    ZX_ASSERT(state != nullptr);
+    zx_signals_t observed = 0;
+    zx_status_t status = state->socket()->wait_one(ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_THRESHOLD,
+                                                   zx::time::infinite_past(), &observed);
+    ZX_ASSERT(status == ZX_OK || status == ZX_ERR_TIMED_OUT);
+    return observed;
+  }
 };
 
 static constexpr uint8_t kBulkOutEndpoint = 1;
 static constexpr uint8_t kBulkInEndpoint = 2;
 static constexpr uint8_t kInterfaceNum = 1;
-static constexpr size_t kMtu = 1024;
 
 // A fake endpoint that allows for more complex behaviour in responding to completion requests
 // by requiring that there be outstanding requests when you attempt to fulfill them.
@@ -91,6 +114,32 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
   void SetEnabled(bool enabled) {
     fbl::AutoLock _(&lock_);
     enabled_ = enabled;
+  }
+
+  void set_supports_scatter_gather(bool supports) {
+    fbl::AutoLock _(&lock_);
+    supports_scatter_gather_ = supports;
+  }
+
+  void set_get_info_error(std::optional<zx_status_t> status) {
+    fbl::AutoLock _(&lock_);
+    get_info_error_ = status;
+  }
+
+  void GetInfo(GetInfoCompleter::Sync& completer) override {
+    fbl::AutoLock _(&lock_);
+    if (get_info_error_.has_value()) {
+      completer.Reply(fit::error(*get_info_error_));
+      return;
+    }
+    fuchsia_hardware_usb_endpoint::BulkEndpointInfo bulk;
+    bulk.supports_scatter_gather(supports_scatter_gather_);
+    completer.Reply(fit::ok(fuchsia_hardware_usb_endpoint::EndpointInfo::WithBulk(bulk)));
+  }
+
+  std::vector<uint64_t> registered_vmo_sizes() {
+    fbl::AutoLock _(&lock_);
+    return registered_vmo_sizes_;
   }
 
   // QueueRequests: adds requests to a queue, which will be replied to when RequestComplete() is
@@ -135,6 +184,39 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
   }
 
   void CancelAll(CancelAllCompleter::Sync& completer) override {
+    {
+      fbl::AutoLock _(&lock_);
+      if (defer_cancel_all_) {
+        deferred_cancel_completers_.push_back(completer.ToAsync());
+        return;
+      }
+    }
+    CompleteCancelAll(completer.ToAsync());
+  }
+
+  void set_defer_cancel_all(bool defer) {
+    fbl::AutoLock _(&lock_);
+    defer_cancel_all_ = defer;
+  }
+
+  bool has_deferred_cancel_all() {
+    fbl::AutoLock _(&lock_);
+    return !deferred_cancel_completers_.empty();
+  }
+
+  void ReleaseDeferredCancelAll() {
+    std::vector<CancelAllCompleter::Async> completers;
+    {
+      fbl::AutoLock _(&lock_);
+      defer_cancel_all_ = false;
+      completers.swap(deferred_cancel_completers_);
+    }
+    for (auto& completer : completers) {
+      CompleteCancelAll(std::move(completer));
+    }
+  }
+
+  void CompleteCancelAll(CancelAllCompleter::Async completer) {
     std::optional<zx_status_t> cancel_status;
     std::deque<fuchsia_hardware_usb_request::Request> reqs_to_cancel;
     std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>> binding;
@@ -180,6 +262,20 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
   size_t pending_request_count() {
     fbl::AutoLock _(&lock_);
     return requests_.size();
+  }
+
+  std::vector<size_t> pending_request_sizes() {
+    fbl::AutoLock _(&lock_);
+    std::vector<size_t> sizes;
+    sizes.reserve(requests_.size());
+    for (const auto& req : requests_) {
+      if (req.data().has_value() && !req.data()->empty()) {
+        sizes.push_back(req.data()->front().size().value_or(0));
+      } else {
+        sizes.push_back(0);
+      }
+    }
+    return sizes;
   }
 
   // Non-blocking atomic request poll for assertions.
@@ -244,6 +340,7 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
         continue;
       }
       vmos_.emplace(*vmo_id.id(), std::move(dup_vmo));
+      registered_vmo_sizes_.push_back(*vmo_id.size());
       ret.emplace_back(std::move(
           fuchsia_hardware_usb_endpoint::VmoHandle().id(*vmo_id.id()).vmo(std::move(vmo))));
     }
@@ -288,8 +385,13 @@ class FakeEndpoint : public fake_usb_endpoint::FakeEndpoint {
   bool enabled_ __TA_GUARDED(lock_) = true;
   std::deque<fuchsia_hardware_usb_request::Request> requests_ __TA_GUARDED(lock_);
   std::unordered_map<uint64_t, zx::vmo> vmos_ __TA_GUARDED(lock_);
+  std::vector<uint64_t> registered_vmo_sizes_ __TA_GUARDED(lock_);
   std::optional<zx_status_t> cancel_all_status_ __TA_GUARDED(lock_);
+  bool defer_cancel_all_ __TA_GUARDED(lock_) = false;
+  std::vector<CancelAllCompleter::Async> deferred_cancel_completers_ __TA_GUARDED(lock_);
   std::optional<size_t> register_vmo_limit_ __TA_GUARDED(lock_);
+  bool supports_scatter_gather_ __TA_GUARDED(lock_) = false;
+  std::optional<zx_status_t> get_info_error_ __TA_GUARDED(lock_);
 };
 
 class TestCallback : public fidl::WireServer<fuchsia_hardware_vsockbridge::Callback> {
@@ -322,10 +424,23 @@ class TestCallback : public fidl::WireServer<fuchsia_hardware_vsockbridge::Callb
       fbl::AutoLock _(&lock_);
       actual_calls_++;
       calls = actual_calls_;
+      last_mtu_ = request->mtu;
+      last_link_id_ = request->link_id;
       sockets_.push_back(std::move(request->socket));
     }
-    FDF_LOG(DEBUG, "calling callback %zu", calls);
+    FDF_LOG(DEBUG, "calling callback %zu (link_id=%lu, mtu=%u)", calls, request->link_id,
+            request->mtu);
     completer.Reply();
+  }
+
+  uint32_t last_mtu() {
+    fbl::AutoLock _(&lock_);
+    return last_mtu_;
+  }
+
+  uint64_t last_link_id() {
+    fbl::AutoLock _(&lock_);
+    return last_link_id_;
   }
 
   // Non-blocking atomic socket poll.
@@ -353,6 +468,8 @@ class TestCallback : public fidl::WireServer<fuchsia_hardware_vsockbridge::Callb
   fbl::Mutex lock_;
   size_t expected_calls_;
   size_t actual_calls_ __TA_GUARDED(lock_) = 0;
+  uint32_t last_mtu_ __TA_GUARDED(lock_) = 0;
+  uint64_t last_link_id_ __TA_GUARDED(lock_) = 0;
   std::deque<zx::socket> sockets_ __TA_GUARDED(lock_);
   std::optional<fidl::ServerBinding<fuchsia_hardware_vsockbridge::Callback>> binding_;
 
@@ -518,6 +635,10 @@ class VsockUsbEnvironment : public fdf_testing::Environment {
       return zx::error(res);
     }
     fake_usb_ = std::make_unique<FakeUsb>(dispatcher_);
+    fake_usb_->fake_endpoint(kBulkOutEndpoint).set_supports_scatter_gather(out_supports_sg_);
+    fake_usb_->fake_endpoint(kBulkInEndpoint).set_supports_scatter_gather(in_supports_sg_);
+    fake_usb_->fake_endpoint(kBulkOutEndpoint).set_get_info_error(out_get_info_error_);
+    fake_usb_->fake_endpoint(kBulkInEndpoint).set_get_info_error(in_get_info_error_);
     fuchsia_hardware_usb_function::UsbFunctionService::InstanceHandler handler({
         .device = usb_function_bindings_.CreateHandler(
             fake_usb_.get(), fdf::Dispatcher::GetCurrent()->async_dispatcher(),
@@ -536,6 +657,10 @@ class VsockUsbEnvironment : public fdf_testing::Environment {
   compat::DeviceServer device_server_;
   std::unique_ptr<FakeUsb> fake_usb_;
   fidl::ServerBindingGroup<fuchsia_hardware_usb_function::UsbFunction> usb_function_bindings_;
+  bool out_supports_sg_ = false;
+  bool in_supports_sg_ = false;
+  std::optional<zx_status_t> out_get_info_error_;
+  std::optional<zx_status_t> in_get_info_error_;
 };
 
 class VsockUsbTestConfig final {
@@ -604,7 +729,7 @@ class VsockUsbTest : public ::testing::Test {
         return;
       }
       if (status == ZX_OK) {
-        data->front().size(size);
+        EXPECT_LE(size, data->front().size().value_or(0));
       }
       out_ep.SendRequestComplete(std::move(request), status, size);
     });
@@ -651,7 +776,7 @@ class VsockUsbTest : public ::testing::Test {
       }
       uint64_t vmo_id = data->front().vmo_id().value();
       out_data->resize(data->front().size().value());
-      EXPECT_EQ(request->short_().value_or(false), out_data->size() < kMtu);
+      EXPECT_EQ(request->short_().value_or(false), out_data->size() < expected_mtu_);
       size_t offset = data->front().offset().value_or(0);
       if (!in_ep.WithVmo(vmo_id, [&](zx::vmo& vmo) {
             zx_status_t read_status = vmo.read(out_data->data(), offset, out_data->size());
@@ -780,7 +905,10 @@ class VsockUsbTest : public ::testing::Test {
     return true;
   }
 
-  void SetUp() override {
+  void StartDriverWithSetup(fit::function<void(VsockUsbEnvironment&)> configure_env = nullptr) {
+    if (configure_env) {
+      driver_test().RunInEnvironmentTypeContext(std::move(configure_env));
+    }
     ASSERT_TRUE(driver_test().StartDriver().is_ok());
     driver_test().RunInEnvironmentTypeContext([this](VsockUsbEnvironment& env) {
       function_client_.Bind(env.fake_usb_->TakeInterface());
@@ -788,12 +916,15 @@ class VsockUsbTest : public ::testing::Test {
     auto device = driver_test().Connect<fuchsia_hardware_vsockbridge::UsbService::Device>();
     ASSERT_TRUE(device.is_ok());
     client_.Bind(std::move(device.value()));
-    driver_test().RunInDriverContext([](VsockUsb& driver) {
+    driver_test().RunInDriverContext([this](VsockUsb& driver) {
       EXPECT_EQ(driver.BulkInAddress(), kBulkInEndpoint);
       EXPECT_EQ(driver.BulkOutAddress(), kBulkOutEndpoint);
+      expected_mtu_ = VsockUsb::kDefaultMtu;
     });
     driver_stopped_ = false;
   }
+
+  void SetUp() override { StartDriverWithSetup(); }
 
   void TearDown() override {
     FDF_LOG(DEBUG, "TearDown start");
@@ -813,6 +944,20 @@ class VsockUsbTest : public ::testing::Test {
         .speed = fdescriptor::UsbSpeed::kHigh,
     }});
     ASSERT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+    expected_mtu_ = VsockUsb::kDefaultMtu;
+  }
+
+  void SetTransferMtu(uint64_t link_id, size_t mtu) {
+    auto res = client_->SetTransferMtu(link_id, static_cast<uint32_t>(mtu));
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok()) << zx_status_get_string(res->error_value());
+    expected_mtu_ = mtu;
+  }
+
+  void SetTransferMtu(size_t mtu) {
+    uint64_t link_id = 0;
+    driver_test().RunInDriverContext([&](VsockUsb& driver) { link_id = driver.CurrentLinkId(); });
+    SetTransferMtu(link_id, mtu);
   }
 
   void UnconfigureDevice() {
@@ -871,7 +1016,13 @@ class VsockUsbTest : public ::testing::Test {
   fdf_testing::BackgroundDriverTest<VsockUsbTestConfig> driver_test_;
   fidl::SyncClient<fuchsia_hardware_usb_function::UsbFunctionInterface> function_client_;
   fidl::WireSyncClient<fuchsia_hardware_vsockbridge::Usb> client_;
+  size_t expected_mtu_ = VsockUsb::kDefaultMtu;
   bool driver_stopped_ = false;
+};
+
+class VsockUsbDeferredStartTest : public VsockUsbTest {
+ public:
+  void SetUp() override {}
 };
 
 TEST_F(VsockUsbTest, SocketGet) {
@@ -1123,12 +1274,23 @@ TEST_F(VsockUsbTest, ShortFlagOnTxRequest) {
   auto callback = SetupCallback(1);
   zx::socket socket = WaitForSocket(*callback);
   ASSERT_TRUE(socket.is_valid());
+  EXPECT_EQ(callback->last_mtu(), VsockUsb::kFallbackMtu);
 
+  // At default active MTU (1024 B), 500 B is short and 1024 B is full-MTU.
   std::vector<uint8_t> short_data(500, 0xAB);
   ASSERT_TRUE(SocketWriteAll(&socket, short_data.data(), short_data.size()));
   ASSERT_TRUE(GetRxConcatExpect(short_data.data(), short_data.size()));
 
-  std::vector<uint8_t> mtu_data(1024, 0xCD);
+  std::vector<uint8_t> default_mtu_data(VsockUsb::kDefaultMtu, 0xBC);
+  ASSERT_TRUE(SocketWriteAll(&socket, default_mtu_data.data(), default_mtu_data.size()));
+  ASSERT_TRUE(GetRxConcatExpect(default_mtu_data.data(), default_mtu_data.size()));
+
+  // After raising active MTU to kFallbackMtu (4096 B), 1024 B is short and 4096 B is full-MTU.
+  SetTransferMtu(VsockUsb::kFallbackMtu);
+  ASSERT_TRUE(SocketWriteAll(&socket, default_mtu_data.data(), default_mtu_data.size()));
+  ASSERT_TRUE(GetRxConcatExpect(default_mtu_data.data(), default_mtu_data.size()));
+
+  std::vector<uint8_t> mtu_data(VsockUsb::kFallbackMtu, 0xCD);
   ASSERT_TRUE(SocketWriteAll(&socket, mtu_data.data(), mtu_data.size()));
   ASSERT_TRUE(GetRxConcatExpect(mtu_data.data(), mtu_data.size()));
 
@@ -1735,6 +1897,396 @@ TEST_F(VsockUsbTest, IoNotPresentCompletingUnconfigurePreservesDeferredConfigure
       });
   driver_test().runtime().RunUntil([&]() { return final_unconfig_done.load(); });
   shutdown_loop.call();
+}
+
+TEST_F(VsockUsbDeferredStartTest, NonScatterGatherFallsBackTo4KiB) {
+  StartDriverWithSetup([](VsockUsbEnvironment& env) {
+    env.out_supports_sg_ = false;
+    env.in_supports_sg_ = false;
+  });
+
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_EQ(driver.Mtu(), VsockUsb::kFallbackMtu); });
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    for (uint8_t ep : {kBulkOutEndpoint, kBulkInEndpoint}) {
+      EXPECT_TRUE(env.fake_usb_->fake_endpoint(ep).registered_vmo_sizes().empty());
+    }
+  });
+
+  ConfigureDevice();
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    for (uint8_t ep : {kBulkOutEndpoint, kBulkInEndpoint}) {
+      auto sizes = env.fake_usb_->fake_endpoint(ep).registered_vmo_sizes();
+      ASSERT_EQ(sizes.size(), 8u);
+      for (uint64_t size : sizes) {
+        EXPECT_EQ(size, VsockUsb::kFallbackMtu);
+      }
+    }
+  });
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+  EXPECT_EQ(callback->last_mtu(), VsockUsb::kFallbackMtu);
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbDeferredStartTest, GetInfoErrorFallsBackTo4KiB) {
+  StartDriverWithSetup([](VsockUsbEnvironment& env) {
+    env.out_get_info_error_ = ZX_ERR_NOT_SUPPORTED;
+    env.in_supports_sg_ = true;
+  });
+
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_EQ(driver.Mtu(), VsockUsb::kFallbackMtu); });
+}
+
+TEST_F(VsockUsbDeferredStartTest, AsymmetricScatterGatherFallsBackTo4KiB) {
+  StartDriverWithSetup([](VsockUsbEnvironment& env) {
+    env.out_supports_sg_ = true;
+    env.in_supports_sg_ = false;
+  });
+
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_EQ(driver.Mtu(), VsockUsb::kFallbackMtu); });
+}
+
+TEST_F(VsockUsbDeferredStartTest, ScatterGatherMultiPageTransfers) {
+  StartDriverWithSetup([](VsockUsbEnvironment& env) {
+    env.out_supports_sg_ = true;
+    env.in_supports_sg_ = true;
+  });
+
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_EQ(driver.Mtu(), VsockUsb::kScatterGatherMtu); });
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    for (uint8_t ep : {kBulkOutEndpoint, kBulkInEndpoint}) {
+      EXPECT_TRUE(env.fake_usb_->fake_endpoint(ep).registered_vmo_sizes().empty());
+    }
+  });
+
+  ConfigureDevice();
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    for (uint8_t ep : {kBulkOutEndpoint, kBulkInEndpoint}) {
+      auto sizes = env.fake_usb_->fake_endpoint(ep).registered_vmo_sizes();
+      ASSERT_EQ(sizes.size(), 8u);
+      for (uint64_t size : sizes) {
+        EXPECT_EQ(size, VsockUsb::kScatterGatherMtu);
+      }
+    }
+  });
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+  EXPECT_EQ(callback->last_mtu(), VsockUsb::kScatterGatherMtu);
+
+  // Bulk OUT starts queued at kDefaultMtu (1024 B) for V0-V2 compatibility until SetTransferMtu.
+  driver_test().runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
+      pending = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count();
+    });
+    return pending == 8u;
+  });
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    auto sizes = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_sizes();
+    ASSERT_EQ(sizes.size(), 8u);
+    for (size_t size : sizes) {
+      EXPECT_EQ(size, VsockUsb::kDefaultMtu);
+    }
+  });
+
+  SetTransferMtu(VsockUsb::kScatterGatherMtu);
+  driver_test().runtime().RunUntil([&] {
+    size_t pending = 0;
+    driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
+      pending = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_count();
+    });
+    return pending == 8u;
+  });
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    auto sizes = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_sizes();
+    ASSERT_EQ(sizes.size(), 8u);
+    for (size_t size : sizes) {
+      EXPECT_EQ(size, VsockUsb::kScatterGatherMtu);
+    }
+  });
+
+  // Multi-page host -> target (RX) datagram at full scatter-gather MTU.
+  std::vector<uint8_t> rx_full(VsockUsb::kScatterGatherMtu);
+  for (size_t i = 0; i < rx_full.size(); ++i) {
+    rx_full[i] = static_cast<uint8_t>((i * 31u) & 0xFFu);
+  }
+  ASSERT_TRUE(SendTx(rx_full.data(), rx_full.size()));
+  ASSERT_TRUE(SocketReadExpect(&socket, rx_full.data(), rx_full.size()));
+
+  // Multi-page target -> host (TX) datagram at full MTU (`short_ == false`) and short packet
+  // (`short_ == true`).
+  std::vector<uint8_t> tx_full(VsockUsb::kScatterGatherMtu);
+  for (size_t i = 0; i < tx_full.size(); ++i) {
+    tx_full[i] = static_cast<uint8_t>(((i * 17u) + 5u) & 0xFFu);
+  }
+  ASSERT_TRUE(SocketWriteAll(&socket, tx_full.data(), tx_full.size()));
+  ASSERT_TRUE(GetRxConcatExpect(tx_full.data(), tx_full.size()));
+
+  std::vector<uint8_t> tx_short(5120, 0x5A);
+  ASSERT_TRUE(SocketWriteAll(&socket, tx_short.data(), tx_short.size()));
+  ASSERT_TRUE(GetRxConcatExpect(tx_short.data(), tx_short.size()));
+
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbDeferredStartTest, ScatterGatherFullSocketBackpressureWaitsOnThreshold) {
+  StartDriverWithSetup([](VsockUsbEnvironment& env) {
+    env.out_supports_sg_ = true;
+    env.in_supports_sg_ = true;
+  });
+
+  ConfigureDevice();
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+
+  driver_test().RunInDriverContext([](VsockUsb& driver) {
+    EXPECT_EQ(VsockUsbTestHelper::SocketTxThreshold(driver), VsockUsb::kDefaultMtu);
+  });
+
+  SetTransferMtu(VsockUsb::kScatterGatherMtu);
+
+  driver_test().RunInDriverContext([](VsockUsb& driver) {
+    EXPECT_EQ(VsockUsbTestHelper::SocketTxThreshold(driver), VsockUsb::kScatterGatherMtu);
+  });
+
+  // Push 9 x 32 KiB RX datagrams without reading from the peer socket. Eight datagrams fill
+  // 262,144 of the 264,160-byte Zircon datagram socket (leaving 2,016 bytes free, so
+  // ZX_SOCKET_WRITABLE remains asserted while ZX_SOCKET_WRITE_THRESHOLD clears). The 9th datagram
+  // must park on write_waiter_ without busy-spinning and drain once the peer reads.
+  constexpr size_t kDatagramCount = 9;
+  std::vector<std::vector<uint8_t>> payloads;
+  payloads.reserve(kDatagramCount);
+  for (size_t i = 0; i < kDatagramCount; ++i) {
+    std::vector<uint8_t> payload(VsockUsb::kScatterGatherMtu, static_cast<uint8_t>(0x10 + i));
+    ASSERT_TRUE(SendTx(payload.data(), payload.size()));
+    payloads.push_back(std::move(payload));
+  }
+
+  driver_test().runtime().RunUntil([&] {
+    bool parked = false;
+    driver_test().RunInDriverContext(
+        [&](VsockUsb& driver) { parked = VsockUsbTestHelper::WritesWaitingAndParked(driver); });
+    return parked;
+  });
+
+  driver_test().RunInDriverContext([](VsockUsb& driver) {
+    const zx_signals_t signals = VsockUsbTestHelper::SocketSignals(driver);
+    EXPECT_NE(signals & ZX_SOCKET_WRITABLE, 0u);
+    EXPECT_EQ(signals & ZX_SOCKET_WRITE_THRESHOLD, 0u);
+  });
+
+  for (const auto& payload : payloads) {
+    ASSERT_TRUE(SocketReadExpect(&socket, payload.data(), payload.size()));
+  }
+
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbDeferredStartTest, SetTransferMtuResizesAndValidates) {
+  StartDriverWithSetup([](VsockUsbEnvironment& env) {
+    env.out_supports_sg_ = true;
+    env.in_supports_sg_ = true;
+  });
+
+  // Unconfigured link rejects SetTransferMtu with ZX_ERR_BAD_STATE.
+  {
+    auto res = client_->SetTransferMtu(0, VsockUsb::kFallbackMtu);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
+  }
+
+  ConfigureDevice();
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+  const uint64_t link_id_1 = callback->last_link_id();
+  EXPECT_GT(link_id_1, 0u);
+
+  // Out-of-range values fail with ZX_ERR_INVALID_ARGS.
+  for (uint32_t bad_mtu :
+       {uint32_t{VsockUsb::kDefaultMtu - 1}, uint32_t{VsockUsb::kScatterGatherMtu + 1}}) {
+    auto res = client_->SetTransferMtu(link_id_1, bad_mtu);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Mismatched link_id fails with ZX_ERR_BAD_STATE without resizing.
+  {
+    auto res = client_->SetTransferMtu(link_id_1 + 1, VsockUsb::kScatterGatherMtu);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
+  }
+
+  auto wait_bulk_out_sizes = [&](size_t expected_size) {
+    driver_test().runtime().RunUntil([&] {
+      bool match = false;
+      driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
+        auto sizes = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).pending_request_sizes();
+        match = sizes.size() == 8u && std::ranges::all_of(sizes, [expected_size](size_t s) {
+                  return s == expected_size;
+                });
+      });
+      return match;
+    });
+  };
+
+  wait_bulk_out_sizes(VsockUsb::kDefaultMtu);
+
+  // Same-size SetTransferMtu is a no-op success.
+  SetTransferMtu(link_id_1, VsockUsb::kDefaultMtu);
+  wait_bulk_out_sizes(VsockUsb::kDefaultMtu);
+
+  // Resize up to 32 KiB, then to an unaligned 1500 B MTU (Bulk OUT rounds up to 1536 B MPS
+  // multiple), then back down to 1024 B.
+  SetTransferMtu(link_id_1, VsockUsb::kScatterGatherMtu);
+  wait_bulk_out_sizes(VsockUsb::kScatterGatherMtu);
+
+  SetTransferMtu(link_id_1, 1500);
+  driver_test().RunInDriverContext([](VsockUsb& driver) { EXPECT_EQ(driver.ActiveMtu(), 1500u); });
+  wait_bulk_out_sizes(1536);
+
+  SetTransferMtu(link_id_1, VsockUsb::kDefaultMtu);
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_EQ(driver.ActiveMtu(), VsockUsb::kDefaultMtu); });
+  wait_bulk_out_sizes(VsockUsb::kDefaultMtu);
+
+  // Resize back up to 32 KiB, then simulate a client socket disconnect and SetCallback reconnect
+  // while USB remains configured: NewLink must be deferred until Bulk OUT reset completes at
+  // kDefaultMtu (1024 B), and stale link_id_1 must be rejected on the new link.
+  SetTransferMtu(link_id_1, VsockUsb::kScatterGatherMtu);
+  wait_bulk_out_sizes(VsockUsb::kScatterGatherMtu);
+
+  socket.reset();
+  driver_test().runtime().RunUntil([&] {
+    bool online = true;
+    driver_test().RunInDriverContext(
+        [&](VsockUsb& driver) { online = VsockUsbTestHelper::Online(driver); });
+    return !online;
+  });
+
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).set_defer_cancel_all(true);
+  });
+
+  auto callback1 = SetupCallback(2);
+  driver_test().runtime().RunUntil([&] {
+    bool deferred = false;
+    driver_test().RunInEnvironmentTypeContext([&](VsockUsbEnvironment& env) {
+      deferred = env.fake_usb_->fake_endpoint(kBulkOutEndpoint).has_deferred_cancel_all();
+    });
+    return deferred;
+  });
+  driver_test().runtime().RunUntilIdle();
+  EXPECT_FALSE(callback1->PopSocket().has_value());
+
+  driver_test().RunInEnvironmentTypeContext([](VsockUsbEnvironment& env) {
+    env.fake_usb_->fake_endpoint(kBulkOutEndpoint).ReleaseDeferredCancelAll();
+  });
+
+  zx::socket socket1 = WaitForSocket(*callback1);
+  ASSERT_TRUE(socket1.is_valid());
+  const uint64_t link_id_2 = callback1->last_link_id();
+  EXPECT_GT(link_id_2, link_id_1);
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_EQ(driver.ActiveMtu(), VsockUsb::kDefaultMtu); });
+  wait_bulk_out_sizes(VsockUsb::kDefaultMtu);
+
+  // Stale Link 1 SetTransferMtu must not resize Link 2.
+  {
+    auto res = client_->SetTransferMtu(link_id_1, VsockUsb::kScatterGatherMtu);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
+  }
+  driver_test().RunInDriverContext(
+      [](VsockUsb& driver) { EXPECT_EQ(driver.ActiveMtu(), VsockUsb::kDefaultMtu); });
+  wait_bulk_out_sizes(VsockUsb::kDefaultMtu);
+
+  // Reconfiguring USB also invalidates Link 2's ID for Link 3 on the same callback.
+  UnconfigureDevice();
+  ConfigureDevice();
+  zx::socket socket2 = WaitForSocket(*callback1);
+  ASSERT_TRUE(socket2.is_valid());
+  const uint64_t link_id_3 = callback1->last_link_id();
+  EXPECT_GT(link_id_3, link_id_2);
+  {
+    auto res = client_->SetTransferMtu(link_id_2, VsockUsb::kScatterGatherMtu);
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
+  }
+  SetTransferMtu(link_id_3, VsockUsb::kScatterGatherMtu);
+  wait_bulk_out_sizes(VsockUsb::kScatterGatherMtu);
+
+  UnconfigureDevice();
+}
+
+TEST_F(VsockUsbDeferredStartTest, ShrinkMtuClampsTxThresholdToPendingPacket) {
+  StartDriverWithSetup([](VsockUsbEnvironment& env) {
+    env.out_supports_sg_ = true;
+    env.in_supports_sg_ = true;
+  });
+
+  ConfigureDevice();
+  auto callback = SetupCallback(1);
+  zx::socket socket = WaitForSocket(*callback);
+  ASSERT_TRUE(socket.is_valid());
+  const uint64_t link_id = callback->last_link_id();
+
+  SetTransferMtu(link_id, VsockUsb::kScatterGatherMtu);
+
+  // Fill the datagram socket with 8 x 32 KiB packets and park a 9th 32 KiB packet in
+  // socket_out_queue_.
+  constexpr size_t kDatagramCount = 9;
+  std::vector<std::vector<uint8_t>> payloads;
+  payloads.reserve(kDatagramCount);
+  for (size_t i = 0; i < kDatagramCount; ++i) {
+    std::vector<uint8_t> payload(VsockUsb::kScatterGatherMtu, static_cast<uint8_t>(0x30 + i));
+    ASSERT_TRUE(SendTx(payload.data(), payload.size()));
+    payloads.push_back(std::move(payload));
+  }
+
+  driver_test().runtime().RunUntil([&] {
+    bool parked = false;
+    driver_test().RunInDriverContext(
+        [&](VsockUsb& driver) { parked = VsockUsbTestHelper::WritesWaitingAndParked(driver); });
+    return parked;
+  });
+
+  // Shrinking active_mtu_ to 1024 B while a 32 KiB packet is queued must keep tx_threshold clamped
+  // at 32 KiB so ZX_SOCKET_WRITE_THRESHOLD stays deasserted and does not busy-spin.
+  SetTransferMtu(link_id, VsockUsb::kDefaultMtu);
+  driver_test().RunInDriverContext([](VsockUsb& driver) {
+    EXPECT_EQ(driver.ActiveMtu(), VsockUsb::kDefaultMtu);
+    EXPECT_EQ(VsockUsbTestHelper::SocketTxThreshold(driver), VsockUsb::kScatterGatherMtu);
+    const zx_signals_t signals = VsockUsbTestHelper::SocketSignals(driver);
+    EXPECT_NE(signals & ZX_SOCKET_WRITABLE, 0u);
+    EXPECT_EQ(signals & ZX_SOCKET_WRITE_THRESHOLD, 0u);
+    EXPECT_TRUE(VsockUsbTestHelper::WritesWaitingAndParked(driver));
+  });
+
+  // Draining all queued 32 KiB datagrams must lower tx_threshold back to active_mtu_ (1024 B).
+  for (const auto& payload : payloads) {
+    ASSERT_TRUE(SocketReadExpect(&socket, payload.data(), payload.size()));
+  }
+  driver_test().runtime().RunUntil([&] {
+    size_t threshold = 0;
+    driver_test().RunInDriverContext(
+        [&](VsockUsb& driver) { threshold = VsockUsbTestHelper::SocketTxThreshold(driver); });
+    return threshold == VsockUsb::kDefaultMtu;
+  });
+
+  UnconfigureDevice();
 }
 // NOLINTEND(readability-container-data-pointer)
 // NOLINTEND(readability-convert-member-functions-to-static)

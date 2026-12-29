@@ -270,6 +270,7 @@
             protocol: [
                 "fuchsia.power.broker.Topology",
                 "fuchsia.power.cpu.DomainController",
+                "fuchsia.power.cpu.IdleStats",
                 "fuchsia.power.cpu.manager.Boost",
                 "fuchsia.storage.blobfs.OverwriteConfiguration",
             ],
@@ -719,6 +720,7 @@
                 "fuchsia.ui.composition.Allocator",
                 "fuchsia.ui.composition.Flatland",
                 "fuchsia.ui.composition.FlatlandFactory",
+                "fuchsia.ui.composition.internal.DisplayRegistry",
                 "fuchsia.ui.composition.internal.ScreenCapture",
                 "fuchsia.ui.composition.ScreenCapture",
                 "fuchsia.ui.composition.Screenshot",

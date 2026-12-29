@@ -76,10 +76,16 @@ rust_driver(
         "src/cdc.rs",
         "src/cdc/descriptors.rs",
         "src/cdc/protocol.rs",
+        "src/control.rs",
+        "src/endpoint.rs",
         "src/lib.rs",
         "src/mac.rs",
+        "src/tests.rs",
     ],
-    build_flags = ["//build/config/lto:lto-if-compatible"],
+    build_flags = [
+        "//build/config/lto:lto-if-compatible",
+        "//build/config/rust/lints:deny_unused_results",
+    ],
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     output_name = "usb-ncm-function",
@@ -89,7 +95,9 @@ rust_driver(
         "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_rust",
         "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_next",
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_rust",
         "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/lib/driver/component/rust",
         "//sdk/rust/zx",
@@ -99,6 +107,7 @@ rust_driver(
         "//src/lib/fidl/rust_next/fidl_next",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
@@ -121,13 +130,16 @@ fx_package(
 
 rustc_test(
     name = "usb-ncm-function-driver_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":usb-ncm-function-driver_cdylib",
     link_deps = ["//src/devices/bin/driver_runtime"],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
         "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//src/connectivity/lib/net-declare",
         "//src/lib/fuchsia",
-        "//third_party/rust_crates/vendor:futures",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:test-case",
     ],
 )
 

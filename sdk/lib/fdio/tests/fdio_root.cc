@@ -20,15 +20,12 @@
 // to utest/fs.
 
 TEST(RootTest, Stat) {
-  struct stat buf;
-  ASSERT_SUCCESS(stat("/", &buf));
-  ASSERT_SUCCESS(stat("//", &buf));
-  ASSERT_SUCCESS(stat("///", &buf));
-  ASSERT_SUCCESS(stat("/tmp", &buf));
-  ASSERT_SUCCESS(stat("//tmp", &buf));
-  ASSERT_SUCCESS(stat("./", &buf));
-  ASSERT_SUCCESS(stat("./", &buf));
-  ASSERT_SUCCESS(stat(".", &buf));
+  for (const char* path : {"/", "//", "///", "/tmp", "//tmp", "./", "."}) {
+    SCOPED_TRACE(path);
+    struct stat buf = {};
+    ASSERT_SUCCESS(stat(path, &buf));
+    EXPECT_TRUE(S_ISDIR(buf.st_mode));
+  }
 }
 
 TEST(RootTest, Remove) {

@@ -7,8 +7,7 @@
 
 import argparse
 import sys
-from collections.abc import Sequence
-from typing import Callable
+from collections.abc import Callable, Sequence
 
 from agents.commands import setup
 

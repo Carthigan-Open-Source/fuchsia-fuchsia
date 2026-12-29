@@ -2,4 +2,4 @@
 stb [%r10], 0
 exit
 -- error
-Invalid stack offset
+at PC 0: stack access out of bounds

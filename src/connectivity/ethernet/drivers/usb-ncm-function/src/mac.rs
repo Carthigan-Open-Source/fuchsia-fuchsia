@@ -140,13 +140,13 @@ mod tests {
         fn metadata(&self, server_end: fidl_next::ServerEnd<fdf_metadata::Metadata>) {
             match self.behavior.clone() {
                 FakeMetadataBehavior::Respond(response) => {
-                    self.scope.spawn_local(async move {
+                    drop(self.scope.spawn_local(async move {
                         let dispatcher = fidl_next::ServerDispatcher::new(server_end);
                         let _: FakeMetadataServer = dispatcher
                             .run_local(FakeMetadataServer { response })
                             .await
                             .expect("metadata server run");
-                    });
+                    }));
                 }
                 FakeMetadataBehavior::CloseWithEpitaph(status) => {
                     fidl::epitaph::ChannelEpitaphExt::close_with_epitaph(
@@ -195,8 +195,8 @@ mod tests {
             );
         }
         let (client, server) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
-        fs.serve_connection(server).expect("serve_connection");
-        scope.spawn_local(fs.collect());
+        let _: &mut ServiceFs<_> = fs.serve_connection(server).expect("serve_connection");
+        drop(scope.spawn_local(fs.collect()));
         Incoming::from(client)
     }
 

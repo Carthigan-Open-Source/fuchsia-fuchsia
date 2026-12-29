@@ -50,6 +50,9 @@ class FakeBlockDevice : public BlockDevice {
   /// Returns a VMO child reference of the block device.
   zx::result<zx::vmo> VmoChildReference() const;
 
+  /// Creates a new FakeBlockDevice backed by a copy-on-write snapshot of this device's VMO.
+  zx::result<std::unique_ptr<FakeBlockDevice>> Snapshot() const;
+
   // Sets a callback which will be invoked for each FIFO request that is received by the block
   // device. (If the FIFO request targets a VMO, |vmo| will be set as well.)
   // Note that if any request in a FIFO transaction fails, the transaction is immediately aborted.
@@ -122,6 +125,8 @@ class FakeBlockDevice : public BlockDevice {
   void ResizeDeviceToAtLeast(uint64_t new_size);
 
  private:
+  FakeBlockDevice(const Config& config, zx::vmo vmo,
+                  fuchsia_storage_block::wire::DeviceFlag block_info_flags);
   void AdjustBlockDeviceSizeLocked(uint64_t new_size) __TA_REQUIRES(lock_);
 
   mutable std::mutex lock_;

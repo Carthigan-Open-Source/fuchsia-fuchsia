@@ -1352,7 +1352,7 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(props["internal"]["value"], 1)
         self.assertEqual(props["is_abfs"]["value"], 1)
         self.assertEqual(props["metrics_level"]["value"], 1)
-        self.assertEqual(props["metrics_version"]["value"], 14)
+        self.assertEqual(props["metrics_version"]["value"], 15)
         self.assertEqual(props["nproc"]["value"], -1)
         self.assertIs(type(props["internal"]["value"]), int)
         self.assertIs(type(props["metrics_version"]["value"]), int)
@@ -1682,6 +1682,9 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(bp["env_flags"], "+iterative-test+multi-quiet")
         self.assertEqual(bp["target_count"], 0)
         self.assertEqual(bp["is_clean_build"], 0)
+        self.assertEqual(bp["is_prewarm"], 0)
+        self.assertEqual(bp["prewarm_quality"], "")
+        self.assertEqual(bp["prewarm_exact_rev"], 0)
         self.assertIn('"b":"x64"', bp["args_json1"])
         self.assertGreater(bp["args_json_size"], 0)
 
@@ -1763,6 +1766,74 @@ class MetricsTest(unittest.TestCase):
         )
         self.assertEqual(ev_actions["params"]["target_count"], 7)
         self.assertEqual(ev_actions["params"]["is_clean_build"], 0)
+
+        # Pre-warmed build metadata from `.remote_build.json`.
+        remote_meta = build_dir / ".remote_build.json"
+        for name, raw_meta, cfg, expected in (
+            (
+                "exact_omitted_checkout_rev",
+                json.dumps({"rev": "abc123", "quality": "EXACT"}),
+                cfg_lvl1,
+                (1, "EXACT", 1),
+            ),
+            (
+                "lagging_compatible",
+                json.dumps(
+                    {
+                        "rev": "abc123",
+                        "checkout_rev": "def456",
+                        "quality": "COMPATIBLE",
+                    }
+                ),
+                cfg_lvl2,
+                (1, "COMPATIBLE", 0),
+            ),
+            (
+                "matching_explicit_checkout_rev_degraded",
+                json.dumps(
+                    {
+                        "rev": "abc123",
+                        "checkout_rev": "abc123",
+                        "quality": "DEGRADED",
+                    }
+                ),
+                cfg_lvl2,
+                (1, "DEGRADED", 1),
+            ),
+            (
+                "unknown_quality_missing_rev",
+                json.dumps({"quality": "CUSTOM_PATH/secret"}),
+                cfg_lvl2,
+                (1, "", 0),
+            ),
+            ("corrupt_json", "{broken", cfg_lvl2, (0, "", 0)),
+            ("non_object_json", '["not-a-dict"]', cfg_lvl2, (0, "", 0)),
+        ):
+            with self.subTest(prewarm=name):
+                remote_meta.write_text(raw_meta, encoding="utf-8")
+                ev_pw = metrics.build_build_event(
+                    self.fuchsia_dir,
+                    cfg,
+                    10_000,
+                    25_000,
+                    0,
+                    "",
+                    "",
+                    build_dir,
+                    1,
+                    0,
+                    "false",
+                    env=env_map,
+                )
+                self.assertEqual(
+                    (
+                        ev_pw["params"]["is_prewarm"],
+                        ev_pw["params"]["prewarm_quality"],
+                        ev_pw["params"]["prewarm_exact_rev"],
+                    ),
+                    expected,
+                )
+        remote_meta.unlink()
 
         # CLI parser accepts boolean strings for --is-clean-build (matching jq --argjson).
         parser = metrics._build_parser()

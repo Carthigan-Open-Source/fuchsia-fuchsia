@@ -2,189 +2,81 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_host_test.gni")
-import("//build/python/python_library.gni")
-
-python_library("usb_lib") {
-  testonly = true
-  library_name = "usb_lib"
-  source_root = "usb_lib"
-  sources = [
-    "__init__.py",
-    "battery_metrics.py",
-    "cdc_ssh.py",
-    "dmc_virtual_usb_hub.py",
-    "driver_restart_hooks.py",
-    "dwc3_irq_metrics.py",
-    "fastboot_utils.py",
-    "irq_storm.py",
-    "kernel_memory.py",
-    "link_speed.py",
-    "linux_virtual_usb_hub.py",
-    "sysfs_usb.py",
-    "usb_cli_diag.py",
-    "usb_config.py",
-    "usb_power_hub_base_test.py",
-    "usb_reset.py",
-    "usb_traffic.py",
-    "virtual_usb_hub.py",
-  ]
-
-  # Shared with //src/tests/end_to_end/usb/lib/disconnect/udev.sh. Read by
-  # usb_lib/linux_virtual_usb_hub.py via `from . import data`.
-  data_sources = [ "fuchsia_usb_pids.json" ]
-  data_package_name = "data"
-  library_deps = [
-    "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_python",
-    "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_python",
-    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_python",
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_python",
-    "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_python",
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-    "//src/tests/end_to_end/usb/lib/testusb",
-  ]
-}
-
-if (is_host) {
-  python_host_test("battery_metrics_test") {
-    main_source = "battery_metrics_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-      "//third_party/mobly",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("cdc_ssh_test") {
-    main_source = "cdc_ssh_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("dmc_virtual_usb_hub_test") {
-    main_source = "dmc_virtual_usb_hub_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("driver_restart_hooks_test") {
-    main_source = "driver_restart_hooks_test.py"
-    libraries = [
-      ":usb_lib",
-      "//third_party/mobly",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("dwc3_irq_metrics_test") {
-    main_source = "dwc3_irq_metrics_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-      "//third_party/mobly",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("fastboot_utils_test") {
-    main_source = "fastboot_utils_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("irq_storm_test") {
-    main_source = "irq_storm_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-      "//third_party/mobly",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("kernel_memory_test") {
-    main_source = "kernel_memory_test.py"
-    libraries = [ ":usb_lib" ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("linux_virtual_usb_hub_test") {
-    main_source = "linux_virtual_usb_hub_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("usb_cli_diag_test") {
-    main_source = "usb_cli_diag_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("usb_config_test") {
-    main_source = "usb_config_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-
-  python_host_test("usb_traffic_test") {
-    main_source = "usb_traffic_test.py"
-    libraries = [
-      ":usb_lib",
-      "//src/testing/end_to_end/honeydew",
-      "//third_party/mobly",
-    ]
-    main_callable = "unittest.main"
-    extra_args = [ "-v" ]
-  }
-}
-
 group("tests") {
   testonly = true
   public_deps = [
-    ":battery_metrics_test($host_toolchain)",
-    ":cdc_ssh_test($host_toolchain)",
-    ":dmc_virtual_usb_hub_test($host_toolchain)",
-    ":driver_restart_hooks_test($host_toolchain)",
-    ":dwc3_irq_metrics_test($host_toolchain)",
-    ":fastboot_utils_test($host_toolchain)",
-    ":irq_storm_test($host_toolchain)",
-    ":kernel_memory_test($host_toolchain)",
-    ":linux_virtual_usb_hub_test($host_toolchain)",
-    ":usb_cli_diag_test($host_toolchain)",
-    ":usb_config_test($host_toolchain)",
-    ":usb_traffic_test($host_toolchain)",
     "testusb:tests",
     "zero_function:tests",
   ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+if (is_host) {
+  python_library("usb_lib") {
+    testonly = true
+    sources = [
+      "usb_lib/__init__.py",
+      "usb_lib/battery_metrics.py",
+      "usb_lib/cdc_ssh.py",
+      "usb_lib/dmc_virtual_usb_hub.py",
+      "usb_lib/driver_restart_hooks.py",
+      "usb_lib/dwc3_irq_metrics.py",
+      "usb_lib/fastboot_utils.py",
+      "usb_lib/honeydew_ring_buffer.py",
+      "usb_lib/irq_storm.py",
+      "usb_lib/kernel_memory.py",
+      "usb_lib/link_speed.py",
+      "usb_lib/linux_virtual_usb_hub.py",
+      "usb_lib/sysfs_usb.py",
+      "usb_lib/usb_cli_diag.py",
+      "usb_lib/usb_config.py",
+      "usb_lib/usb_power_hub_base_test.py",
+      "usb_lib/usb_reset.py",
+      "usb_lib/usb_traffic.py",
+      "usb_lib/virtual_usb_hub.py",
+    ]
+    imports = [ "." ]
+    visibility = [
+      ":*",
+      "//src/tests/end_to_end/usb/*",
+      "//vendor/google/*",
+    ]
+    deps = [
+      "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_python",
+      "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_python",
+      "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_python",
+      "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_python",
+      "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_python",
+      "//src/testing/end_to_end/honeydew",
+      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+      "//src/tests/end_to_end/usb/lib/testusb",
+    ]
+    enable_mypy = true
+    data_package_name = "data"
+    data_sources = [ "fuchsia_usb_pids.json" ]
+  }
 }

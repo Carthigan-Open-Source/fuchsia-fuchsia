@@ -15,8 +15,6 @@ License File: src/third-party/fuchsia/LICENSE
 License File: src/third-party/renderdoc/LICENSE
 License File: src/third-party/stb/include/stb/LICENSE
 Generated Notice File: NOTICE.fuchsia
-Non-License File: src/MODULE_LICENSE_APACHE2
-Non-License File: src/guest/include/MODULE_LICENSE_MIT
 
 Description:
   Graphics Streaming Kit is a code generator that makes it easier to serialize and forward graphics API calls from one place to another.

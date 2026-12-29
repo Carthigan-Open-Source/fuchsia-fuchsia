@@ -18,6 +18,7 @@ rustc_library(
         "//:__subpackages__",
     ],
     deps = [
+        "//src/starnix/lib/linux_uapi",
         "//src/storage/erofs",
         "//third_party/rust_crates/vendor:zerocopy",
     ],

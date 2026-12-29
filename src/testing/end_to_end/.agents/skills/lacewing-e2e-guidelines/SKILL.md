@@ -2,10 +2,10 @@
 name: lacewing-e2e-guidelines
 description: >
   Guides and reviews Fuchsia end-to-end Python tests written with the Lacewing
-  framework for test structure, base-class conventions, and Lacewing best
-  practices. Use when authoring or code-reviewing Lacewing E2E test suites
-  under tests/end_to_end/, functional_tests/, or WLAN E2E tests. Do NOT use
-  for Honeydew framework library internals (use lacewing-framework-
+  framework for test structure, base-class conventions, lifecycle hooks, and
+  Lacewing best practices. Use when authoring or code-reviewing Lacewing E2E
+  test suites under tests/end_to_end/, functional_tests/, or WLAN E2E tests.
+  Do NOT use for Honeydew framework library internals (use lacewing-framework-
   guidelines), as a standalone review orchestrator (use /review instead), or
   for general Python style rules.
 ---
@@ -22,10 +22,11 @@ checks to the global Python best-practices skill.
 
 - **Suggestions only:** Report every finding from this skill as a non-blocking
   `suggestion`. Report nothing when no guideline in this skill applies.
-- **Changed code only:** Review only test classes and base classes added or
-  modified by the CL. Do not ask to refactor untouched or pre-existing class
-  hierarchies unless the CL introduces a new subclass or adds another
-  inheritance layer.
+- **Changed code only:** Review only test classes, base classes, and lifecycle
+  methods added or modified by the CL. Do not ask to refactor untouched or
+  pre-existing class hierarchies or lifecycle overrides unless the CL introduces
+  a new subclass, adds another inheritance layer, or modifies that lifecycle
+  method.
 
 ## Base class inheritance hierarchy
 
@@ -51,6 +52,55 @@ checks to the global Python best-practices skill.
   deep inheritance hierarchies make setup, teardown, and debugging hard for
   humans to follow; suggest flattening the hierarchy or using composition
   helpers instead.
+
+## Lifecycle hooks (setup, teardown, and callbacks)
+
+These rules apply to Mobly lifecycle methods overridden in E2E test classes
+(such as subclasses of `FuchsiaBaseTest`, `TestCaseRevive`, or a domain base
+class) as well as in intermediate domain base classes. They also apply to
+`FuchsiaTestCases` subclasses, which only define and invoke `setup_test` and
+`teardown_test` (not `setup_class`, `teardown_class`, `pre_run`, or `on_*`):
+
+- **Call `super()` first in `setup_class` and `setup_test`:** Always call the
+  matching `await super().setup_class()` or `await super().setup_test()` as the
+  first step before subclass setup logic so parent state (such as `self.dut`,
+  `self.test_case_path`, and `@requires(...)`) is initialized first. Prefer
+  initializing class-level default attributes in `__init__` rather than before
+  `await super().setup_class()`. If non-trivial work must run before `super()`
+  or `super()` must be skipped entirely, add a clear comment explaining why.
+- **Call `super()` last in `teardown_test` and `teardown_class` (inside
+  `finally:`):** Always call the matching `await super().teardown_test()` or
+  `await super().teardown_class()` as the last step so subclass resources are
+  cleaned up before parent health checks, snapshots/bugreports, requirement
+  release, and auxiliary-device power recovery. Whenever subclass teardown runs
+  before `super()`, wrap it in `try ... finally:` so a subclass cleanup failure
+  never skips parent teardown:
+
+  ```python
+  async def teardown_test(self) -> None:
+      try:
+          await self._cleanup_test_state()
+      finally:
+          await super().teardown_test()
+  ```
+
+  If `super()` must be called earlier (for example, post-processing or masking
+  artifacts produced by `super().teardown_class()`) or skipped entirely, add a
+  clear comment explaining why.
+
+- **Call `super()` in `on_fail`, `on_pass`, `on_skip`, and `pre_run`:** Whenever
+  a subclass overrides any of these hooks, always call the matching `await
+  super().<hook>(...)` unless omitted intentionally with a clear comment
+  explaining why. Unlike `setup_*` and `teardown_*`, ordering is flexible and
+  depends on the hook (for example, generating tests before or after
+  `TestCaseRevive.pre_run()`, or masking artifacts after
+  `super().on_fail(record)`). For `on_fail`, wrap any fallible subclass
+  diagnostics that run before `await super().on_fail(record)` in `try ...
+  finally:` so parent failure handling (`_any_test_failed`, snapshots, and
+  `FatalDeviceError` aborting) still runs.
+- **Call the exact matching parent hook:** Ensure every override delegates to
+  the same lifecycle method on `super()` (for example, `teardown_test` calls
+  `await super().teardown_test()`, not `await super().teardown_class()`).
 
 ## Infra staging and promotion
 
@@ -101,6 +151,17 @@ checks to the global Python best-practices skill.
   (for example, `MyWlanTest -> FuchsiaWlanBaseTest -> FuchsiaBaseTest`).
 - Pre-existing multi-layer hierarchies when the CL only adds or modifies test
   methods inside an existing class without introducing a new base class layer.
+- Trivial local default-attribute initialization (for teardown safety if
+  `super()` fails) or fail-fast `user_params` validation before `await
+  super().setup_class()` or `await super().setup_test()` (use `self.user_params`
+  on `FuchsiaBaseTest` / `TestCaseRevive` subclasses; on `FuchsiaTestCases`
+  subclasses, use `self.test.user_params` or validate after `await
+  super().setup_test()`, since `self.user_params` is populated in
+  `FuchsiaTestCases.setup_test()`).
+- Lifecycle overrides that intentionally skip `super()` or deviate from
+  first/last ordering with an explicit comment or docstring explaining why.
+- Untouched pre-existing lifecycle overrides in files modified only in unrelated
+  test methods.
 - Edits to an already-existing `python_mobly_test` target (such as updating test
   logic, `timeout_secs`, or `libraries`) where no new test target is added.
 - New test targets already wired into a team-owned staging/FYI group (such as

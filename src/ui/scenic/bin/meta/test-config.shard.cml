@@ -158,6 +158,13 @@
             availability: "transitional",
             default: false,
         },
+        {
+            config: "fuchsia.scenic.EnableMultiDisplay",
+            key: "enable_multi_display",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
 
         // LINT.ThenChange(//src/ui/scenic/bin/meta/config.shard.cml)
     ],

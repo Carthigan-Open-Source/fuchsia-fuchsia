@@ -17,8 +17,8 @@ import typing
 import unittest
 import warnings
 import weakref
-from collections.abc import Awaitable, Iterator, Sequence
-from typing import Any, Callable
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from typing import Any
 from unittest import mock
 
 import agents.agents as agents_lib

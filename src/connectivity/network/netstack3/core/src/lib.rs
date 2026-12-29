@@ -139,6 +139,7 @@ pub mod ip {
     pub(crate) mod integration {
         mod base;
         mod device;
+        mod ipsec;
         mod multicast_forwarding;
         mod raw;
 
@@ -164,6 +165,7 @@ pub mod ip {
         TemporarySlaacAddressConfiguration, UpdateIpConfigurationError,
     };
     pub use netstack3_ip::gmp::{IgmpConfigMode, MldConfigMode};
+    pub use netstack3_ip::ipsec::{InboundSa, InboundSaKey, SaAddr};
     pub use netstack3_ip::multicast_forwarding::{
         ForwardMulticastRouteError, MulticastForwardingDisabledError, MulticastForwardingEvent,
         MulticastRoute, MulticastRouteKey, MulticastRouteStats, MulticastRouteTarget,

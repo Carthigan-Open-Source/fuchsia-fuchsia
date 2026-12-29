@@ -130,6 +130,13 @@ group("boot_tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/lib/..." ]
+
+  # Exclude bootfs tests, which are exported by :bazel_bootfs_tests instead,
+  # only in builds that install them in BootFS.
+  test_kinds = [
+    "device",
+    "host",
+  ]
   exclude_tests = [
     # Run by //build:tests instead.
     "//src/lib/fostr/build/tests/...",
@@ -151,4 +158,13 @@ bazel_test_suite("bazel_tests") {
   if (is_hwasan) {
     exclude_tests += [ "//src/lib/vulkan/tests:image-pipe-swapchain-tests" ]
   }
+}
+
+# Exports migrated Bazel `fx_bootfs_test()` targets under //src/lib to
+# `tests.json`, only in builds whose product includes the bringup BootFS test
+# files package.
+bazel_test_suite("bazel_bootfs_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [ "//src/lib/..." ]
+  test_kinds = [ "bootfs" ]
 }

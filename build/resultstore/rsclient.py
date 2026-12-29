@@ -14,6 +14,7 @@ BESPROXY_WRAP_SH = "besproxy-wrap.sh"
 RS_BAZEL_SH = "rs-bazel.sh"
 BUILDMINDER_BIN = "buildminder"
 BUILDMINDER_WRAP_SH = "buildminder-wrap.sh"
+BUILDSNAPSHOT_BIN = "buildsnapshot"
 RSPROXY_BIN = "rsproxy"
 RSPROXY_WRAP_SH = "rsproxy-wrap.sh"
 
@@ -24,6 +25,10 @@ ENV_FX_INTERNAL_BAZEL_BESPROXY = "FX_INTERNAL_BAZEL_BESPROXY"
 # Environment variable exported by upstream rsproxy-wrap.sh pointing to the
 # active FIFO pipe used to stream build events to rsproxy.
 ENV_RSPROXY_FIFO = "RSPROXY_FIFO"
+
+# Environment variable exported by upstream buildminder-wrap.sh / buildminder
+# pointing to the local JobStatus gRPC socket (e.g. unix:///tmp/.../jobstatus.sock).
+ENV_JOBSTATUS_ADDR = "JOBSTATUS_ADDR"
 
 
 def bin_dir(fuchsia_dir: pathlib.Path, host_tag: str) -> pathlib.Path:

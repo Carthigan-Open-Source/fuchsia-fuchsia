@@ -203,5 +203,58 @@ TEST(DisplayEquivalence, HashingAndEquality) {
   EXPECT_EQ(hasher(spec1), hasher(spec2));
 }
 
+TEST(ConfigEquivalence, HashingAndEquality) {
+  std::hash<ConfigEquivalence> hasher;
+
+  const DisplayEquivalence d1{
+      .layers = {LayerEquivalence{ColorLayerEquivalence{
+          .color = {.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
+                    .bytes = {1, 2, 3, 255}},
+          .display_destination = Rectangle({.x = 0, .y = 0, .width = 100, .height = 100}),
+      }}},
+      .display_mode = DisplayMode({.active_area = Extent2({.width = 100, .height = 100}),
+                                   .refresh_rate_millihertz = 60'000}),
+  };
+  const DisplayEquivalence d2{
+      .layers = {LayerEquivalence{ColorLayerEquivalence{
+          .color = {.format = fuchsia_images2::wire::PixelFormat::kB8G8R8A8,
+                    .bytes = {4, 5, 6, 255}},
+          .display_destination = Rectangle({.x = 0, .y = 0, .width = 200, .height = 200}),
+      }}},
+      .display_mode = DisplayMode({.active_area = Extent2({.width = 200, .height = 200}),
+                                   .refresh_rate_millihertz = 120'000}),
+  };
+
+  // Empty vs non-empty.
+  const ConfigEquivalence empty{};
+  const ConfigEquivalence single_id1{.displays = {{DisplayId(1), d1}}};
+  EXPECT_NE(empty, single_id1);
+  EXPECT_NE(hasher(empty), hasher(single_id1));
+
+  // Identical DisplayEquivalence paired with different DisplayIds.
+  const ConfigEquivalence single_id2{.displays = {{DisplayId(2), d1}}};
+  EXPECT_NE(single_id1, single_id2);
+  EXPECT_NE(hasher(single_id1), hasher(single_id2));
+
+  // Changes in a second display's DisplayEquivalence.
+  const ConfigEquivalence two_a{.displays = {{DisplayId(1), d1}, {DisplayId(2), d2}}};
+  DisplayEquivalence d2_modified = d2;
+  d2_modified.display_mode = DisplayMode(
+      {.active_area = Extent2({.width = 200, .height = 200}), .refresh_rate_millihertz = 90'000});
+  const ConfigEquivalence two_b{.displays = {{DisplayId(1), d1}, {DisplayId(2), d2_modified}}};
+  EXPECT_NE(two_a, two_b);
+  EXPECT_NE(hasher(two_a), hasher(two_b));
+
+  // Swapped entry order.
+  const ConfigEquivalence two_swapped{.displays = {{DisplayId(2), d2}, {DisplayId(1), d1}}};
+  EXPECT_NE(two_a, two_swapped);
+  EXPECT_NE(hasher(two_a), hasher(two_swapped));
+
+  // Exact equality reproduces the same hash.
+  const ConfigEquivalence two_a_copy = two_a;
+  EXPECT_EQ(two_a, two_a_copy);
+  EXPECT_EQ(hasher(two_a), hasher(two_a_copy));
+}
+
 }  // namespace
 }  // namespace display::internal::test

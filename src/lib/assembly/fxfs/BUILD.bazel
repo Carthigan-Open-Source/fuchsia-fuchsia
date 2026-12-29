@@ -23,6 +23,7 @@ rustc_library(
         "//src/lib/assembly/blobfs",
         "//src/lib/assembly/util",
         "//src/storage/fxfs/make-blob-image",
+        "//src/sys/pkg/lib/fuchsia-hash",
         "//src/sys/pkg/lib/fuchsia-pkg",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:camino",

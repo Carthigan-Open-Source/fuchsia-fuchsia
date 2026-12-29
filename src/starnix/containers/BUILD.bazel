@@ -32,7 +32,6 @@ cml_shard(
     ],
 )
 
-# LINT.IfChange
 # The default init executable. Used if the starnix kernel configuration has no
 # init.
 linux_resource(
@@ -56,4 +55,3 @@ resource(
     dest = "data/tmp/.placeholder",
     visibility = ["//src/starnix/containers/debian:__pkg__"],
 )
-# LINT.ThenChange(BUILD.gn)

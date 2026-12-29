@@ -276,9 +276,9 @@ class SummarizeTest(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as temporary_directory:
             file_path = os.path.join(temporary_directory, "fuchsiaperf.json")
-            with open(file_path, mode="wt", encoding="utf-8") as written_file:
+            with open(file_path, mode="w", encoding="utf-8") as written_file:
                 summarize.write_fuchsiaperf_json(written_file, json_data)
-            with open(file_path, mode="rt", encoding="utf-8") as read_file:
+            with open(file_path, encoding="utf-8") as read_file:
                 self.assertEqual(json.load(read_file), json_data)
 
     def test_write_fuchsia_perf_json_newlines(self) -> None:
@@ -288,11 +288,11 @@ class SummarizeTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as temporary_directory:
             file_path = os.path.join(temporary_directory, "fuchsiaperf.json")
-            with open(file_path, mode="wt", encoding="utf-8") as written_file:
+            with open(file_path, mode="w", encoding="utf-8") as written_file:
                 summarize.write_fuchsiaperf_json(
                     written_file, ["foo", "bar", "qux"]
                 )
-            with open(file_path, mode="rt", encoding="utf-8") as read_file:
+            with open(file_path, encoding="utf-8") as read_file:
                 self.assertEqual(read_file.read(), '["foo",\n"bar",\n"qux"]\n')
 
     def test_summarize_results_with_no_summarize_metrics(self) -> None:

@@ -23,6 +23,9 @@ use crate::types::Uuid;
 /// BR/EDR types for the AVRCP profile.
 pub mod avrcp;
 
+/// The Attribute ID associated with the GoepL2capPsm attribute per GOEP v2.1.1 Section 6.2.
+pub const GOEP_L2CAP_PSM_ATTRIBUTE: u16 = 0x0200;
+
 /// The Protocol and Service Multiplexer (PSM) for L2cap connections.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Psm(u16);
@@ -651,7 +654,6 @@ impl ServiceDefinition {
 
     /// Returns the PSM in the GOEP L2CAP Attribute, if provided.
     pub fn goep_l2cap_psm(&self) -> Option<Psm> {
-        const GOEP_L2CAP_PSM_ATTRIBUTE: u16 = 0x0200;
         let Some(attribute) =
             self.additional_attributes.iter().find(|attr| attr.id == GOEP_L2CAP_PSM_ATTRIBUTE)
         else {
@@ -1206,8 +1208,10 @@ mod tests {
         assert_eq!(def.psm_set(), HashSet::from([psm1, psm2]));
 
         // Additional attributes contain one PSM.
-        def.additional_attributes =
-            vec![Attribute { id: 0x0200, element: DataElement::Uint16(psm3.into()) }];
+        def.additional_attributes = vec![Attribute {
+            id: GOEP_L2CAP_PSM_ATTRIBUTE,
+            element: DataElement::Uint16(psm3.into()),
+        }];
         assert_eq!(def.primary_psm(), Some(psm1));
         assert_eq!(def.additional_psms(), HashSet::from([psm2]));
         assert_eq!(def.goep_l2cap_psm(), Some(psm3));

@@ -2,15 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
 # Preserve the hyphenated GN binary output_name for the fuchsia_package.
-# @bazel2gn:raw_attribute:output_name = "dai-info"
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
+    binary_name = "dai-info",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     edition = "2024",
     deps = [
@@ -18,4 +23,15 @@ rustc_binary(
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:anyhow",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    binary = ":bin",
+    binary_name = "dai-info",
+)
+
+fx_package(
+    name = "dai-info",
+    resources = [":bin_packaged_bin"],
 )

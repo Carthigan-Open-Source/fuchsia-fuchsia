@@ -10,6 +10,8 @@ toc:
   path: /docs/concepts/filesystems/filesystems.md
 - title: "Fshost"
   path: /docs/concepts/filesystems/fshost.md
+- title: "Fxfs"
+  path: /docs/concepts/filesystems/fxfs.md
 - title: "MinFS"
   path: /docs/concepts/filesystems/minfs.md
 - title: "BlobFS"

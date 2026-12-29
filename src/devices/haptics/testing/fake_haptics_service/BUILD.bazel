@@ -57,4 +57,5 @@ fx_package(
     name = "package",
     package_name = "fake_haptics_service",
     components = [":component"],
+    visibility = ["//src/starnix/tests:starnix_test_subpackages_users"],
 )

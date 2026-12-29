@@ -19,6 +19,7 @@
 #include <gmock/gmock.h>
 
 #include "gtest/gtest.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/fweh.h"
 
 namespace {
 
@@ -95,6 +96,40 @@ TEST(Cfg80211, ScanStatusReport) {
                                   (1 << static_cast<size_t>(brcmf_scan_status_bit_t::SUPPRESS)),
                               &scan_status_report));
   EXPECT_EQ(scan_status_report, "BUSY+ABORT+SUPPRESS (0x7)");
+}
+
+TEST(Cfg80211, EventStatusStrings) {
+  EXPECT_STREQ(brcmf_fweh_get_event_status_str(BRCMF_E_STATUS_NO_NETWORKS),
+               "BRCMF_E_STATUS_NO_NETWORKS");
+  EXPECT_STREQ(brcmf_fweh_get_event_status_str(BRCMF_E_STATUS_NOCHANS), "BRCMF_E_STATUS_NOCHANS");
+  // Status value 14 is unmapped between NOCHANS (13) and CS_ABORT (15) in Broadcom firmware.
+  EXPECT_STREQ(brcmf_fweh_get_event_status_str(static_cast<brcmf_fweh_event_status_t>(14)),
+               "(unknown)");
+  EXPECT_EQ(static_cast<uint32_t>(BRCMF_E_STATUS_CS_ABORT), 15u);
+  EXPECT_STREQ(brcmf_fweh_get_event_status_str(BRCMF_E_STATUS_CS_ABORT), "BRCMF_E_STATUS_CS_ABORT");
+  EXPECT_EQ(static_cast<uint32_t>(BRCMF_E_STATUS_ERROR), 16u);
+  EXPECT_STREQ(brcmf_fweh_get_event_status_str(BRCMF_E_STATUS_ERROR), "BRCMF_E_STATUS_ERROR");
+  EXPECT_STREQ(brcmf_fweh_get_event_status_str(static_cast<brcmf_fweh_event_status_t>(99)),
+               "(unknown)");
+}
+
+TEST(Cfg80211, PruneReasonStrings) {
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(0), "(unknown)");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(1), "BRCMF_E_PRUNE_ENCR_MISMATCH");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(5), "BRCMF_E_PRUNE_REG_PASSV");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(7), "BRCMF_E_PRUNE_RADAR");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(8), "BRCMF_E_PRUNE_RSN_MISMATCH");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(10), "BRCMF_E_PRUNE_BASIC_RATES");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(11), "(unknown)");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(12), "BRCMF_E_PRUNE_CIPHER_NA");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(13), "BRCMF_E_PRUNE_KNOWN_STA");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(14), "(unknown)");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(15), "BRCMF_E_PRUNE_WDS_PEER");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(17), "BRCMF_E_PRUNE_HOME_AP");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(18), "(unknown)");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(19), "(unknown)");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(20), "BRCMF_E_PRUNE_AUTH_RESP_MAC");
+  EXPECT_STREQ(brcmf_fweh_get_prune_reason_str(27), "(unknown)");
 }
 
 }  // namespace

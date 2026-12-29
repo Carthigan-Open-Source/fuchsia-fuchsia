@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 
 #include "src/ui/lib/escher/geometry/types.h"
 #include "src/ui/scenic/lib/allocation/buffer_collection_importer.h"
@@ -98,7 +99,13 @@ class Renderer {
   // dimensions on `token`.
   //
   // Registrations are keyed by `(collection_id, usage)`. The promise resolves to an error if that
-  // pair is already registered.
+  // pair is already registered. Destroying the returned promise before the renderer resolves it
+  // cancels the import so no registration is left behind; callers dropping a promise that may have
+  // already resolved `ok()` must poll it and call `ReleaseBufferCollection()` if it succeeded.
+  // Callers may poll the promise with a custom `fpromise::context` that is not an `async::Context`,
+  // whose `executor()` may be `nullptr`, and whose `suspend_task()` may return empty (used for
+  // synchronous cancellation checks and abandonment tracking), so implementations must not call
+  // `context.executor()` or `context.as<async::Context>()`.
   virtual fpromise::promise<> ImportBufferCollection(
       allocation::GlobalBufferCollectionId collection_id,
       fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
@@ -129,8 +136,13 @@ class Renderer {
 
   // Optional arguments passed to Renderer::Render().
   struct RenderArgs {
-    // Fences that will be signaled once rendering has completed. Clients can use these fences to
-    // coordinate with other work that cannot be executed until rendering is completed.
+    // Fences that will be signaled once rendering has completed. Each fence must be a valid
+    // `zx::event` with `ZX_DEFAULT_EVENT_RIGHTS` (invalid or rights-attenuated fences are logged
+    // and skipped by `VkRenderer`). Each fence must not be pending from an earlier render, and no
+    // other holder with `ZX_RIGHT_SIGNAL` may signal or clear it until rendering completes; callers
+    // accepting untrusted events must pass a private fence and forward completion.
+    // `ZX_EVENT_SIGNALED` is cleared before submission, and callers may close their fence handles
+    // immediately after `Render()` returns.
     std::span<zx::event> release_fences;
 
     // If true, instructs the renderer to apply color conversion using the values specified by
@@ -144,6 +156,23 @@ class Renderer {
     // layers skipped due to import failure (such as a GPU `kFailed` image);
     // layers skipped because `released` is set or `kReleased` are not counted.
     OmittedLayerTracker::ReasonCounts* omitted_layer_counts = nullptr;
+
+    // Screen-space damage rectangles (in render-target pixel coordinates) specifying the regions
+    // that must be re-rendered. An empty span means the entire render target is damaged.
+    //
+    // Caller invariants:
+    // - Per-target buffer-age accumulation: rects must cover all changes since the last `Render()`
+    //   into this specific `render_target` (for multi-buffered swapchains, the union of damage
+    //   over the buffer's age).
+    // - Full-target invalidation: pass an empty span whenever external writes invalidate
+    //   `render_target`.
+    // - Lower-bound hint and full-scene `layers`: `damage_rects` is a lower-bound hint.
+    //   Implementations may expand rects for tile alignment, coalesce them, or fall back to a
+    //   full-frame render (such as on the target's first render, when `display_frame_number` is
+    //   set, when all rects are empty or offscreen, or when aligned damage exceeds 70% of the
+    //   framebuffer), so `layers` must always describe the complete scene rather than pre-culled
+    //   layers.
+    std::span<const types::Rectangle> damage_rects;
   };
 
   // Renders `layers` into `render_target`. Main thread only. Behavior may differ across subclass

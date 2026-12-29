@@ -305,6 +305,7 @@ source_set("util") {
   visibility = [
     ":*",
     "//sdk/lib/fdio/tests:*",
+    "//src/connectivity/network/tests/tproxy:*",
   ]
   public_deps = [
     "//sdk/lib/fit",
@@ -350,7 +351,6 @@ cc_test_executable("netstack_bsdsocket_test") {
 
 cc_test_executable("netstack_dgramsocket_test") {
   sources = [ "dgramsocket_test.cc" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = []
   deps += [
     ":util",

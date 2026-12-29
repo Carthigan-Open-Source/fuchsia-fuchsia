@@ -85,7 +85,6 @@ rust_proto_library(
     ],
 )
 
-# @bazel2gn:skip
 host_py_test(
     name = "merge_extension_test",
     srcs = [

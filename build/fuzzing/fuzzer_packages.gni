@@ -32,6 +32,8 @@ core_common_fuzzer_base_packages = [
   "//src/graphics/display:display-fuzzers_package",
   "//src/lib/chunked-compression:chunked-compression-fuzzers_package",
   "//src/lib/cmdline/test:cmdline-fuzzers_package",
+  "//src/lib/diagnostics/inspect/ringbuffer/reader/rust:inspect-ringbuffer-reader-fuzzers_package",
+  "//src/lib/diagnostics/inspect/ringbuffer/rust:inspect-ringbuffer-fuzzers_package",
   "//src/lib/diagnostics/log/encoding/rust:diagnostics-log-encoding-fuzzers_package",
   "//src/lib/digest/test:digest-fuzzers_package",
   "//src/lib/elfldltl/test:elfldltl-fuzzers_package",
@@ -47,8 +49,11 @@ core_common_fuzzer_base_packages = [
   "//src/storage/blobfs/test:blobfs-fuzzers_package",
   "//src/storage/f2fs_reader/fuzzers:f2fs_reader-fuzzers_package",
   "//src/storage/fuchsia-fatfs:fuchsia-fatfs-fuzzer_package",
+  "//src/storage/fvm/fuzzers:fvm-rust-fuzzers_package",
   "//src/storage/fuzzers:ftl-fuzzers_package",
   "//src/storage/fxfs:fxfs-fuzzers_package",
+  "//src/storage/gpt/rust/fuzzers:gpt-rust-fuzzers_package",
+  "//src/storage/lib/super_parser/fuzzers:super_parser-fuzzers_package",
   "//src/storage/lib/vfs/cpp:fs-fuzzers_package",
   "//src/storage/lib/vfs/cpp/journal:journal-fuzzers_package",
   "//src/storage/minfs/test:minfs-fuzzers_package",
@@ -65,7 +70,6 @@ core_common_fuzzer_base_packages = [
   "//zircon/system/ulib/affine/test:affine-fuzzers-pkg_package",
   "//zircon/system/ulib/bitmap/rust:bitmap-rust-fuzzers_package",
   "//zircon/system/ulib/bitmap/test:bitmap-fuzzers_package",
-  "//zircon/system/ulib/ldmsg/test:ldmsg-fuzzers_package",
   "//zircon/system/ulib/trace-reader/test:trace-reader-fuzzer_package",
 ]
 

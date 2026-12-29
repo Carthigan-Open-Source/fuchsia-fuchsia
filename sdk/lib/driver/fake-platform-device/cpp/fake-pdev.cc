@@ -15,7 +15,7 @@ zx::result<fuchsia_hardware_platform_device::wire::Mmio> FakePDev::GetMmioById(
     uint32_t index, fidl::AnyArena& arena) {
   auto mmio = config_.mmios.find(index);
   if (mmio == config_.mmios.end()) {
-    return zx::error(ZX_ERR_NOT_FOUND);
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
   }
   auto builder = fuchsia_hardware_platform_device::wire::Mmio::Builder(arena);
   if (auto* mmio_info = std::get_if<fdf::PDev::MmioInfo>(&mmio->second); mmio_info) {
@@ -45,9 +45,13 @@ void FakePDev::GetMmioById(GetMmioByIdRequestView request, GetMmioByIdCompleter:
 
 void FakePDev::GetMmioByName(GetMmioByNameRequestView request,
                              GetMmioByNameCompleter::Sync& completer) {
+  if (request->name.empty()) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
   auto index = config_.mmio_names.find(request->name.get());
   if (index == config_.mmio_names.end()) {
-    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     return;
   }
   fidl::Arena arena;
@@ -62,7 +66,7 @@ zx::result<zx::interrupt> FakePDev::GetInterruptById(uint32_t index) {
   auto itr = config_.irqs.find(index);
   if (itr == config_.irqs.end()) {
     if (!config_.use_fake_irq) {
-      return zx::error(ZX_ERR_NOT_FOUND);
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
     zx::interrupt irq;
     if (zx_status_t status = zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &irq);
@@ -80,7 +84,7 @@ zx::result<zx::bti> FakePDev::GetBtiById(uint32_t index) {
   auto itr = config_.btis.find(index);
   if (itr == config_.btis.end()) {
     if (!config_.use_fake_bti) {
-      return zx::error(ZX_ERR_NOT_FOUND);
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
 
     return fake_bti::CreateFakeBti();
@@ -101,9 +105,13 @@ void FakePDev::GetInterruptById(GetInterruptByIdRequestView request,
 
 void FakePDev::GetInterruptByName(GetInterruptByNameRequestView request,
                                   GetInterruptByNameCompleter::Sync& completer) {
+  if (request->name.empty()) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
   auto index = config_.irq_names.find(request->name.get());
   if (index == config_.irq_names.end()) {
-    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     return;
   }
   if (zx::result irq = GetInterruptById(index->second); irq.is_ok()) {
@@ -123,9 +131,13 @@ void FakePDev::GetBtiById(GetBtiByIdRequestView request, GetBtiByIdCompleter::Sy
 
 void FakePDev::GetBtiByName(GetBtiByNameRequestView request,
                             GetBtiByNameCompleter::Sync& completer) {
+  if (request->name.empty()) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
   auto index = config_.bti_names.find(request->name.get());
   if (index == config_.bti_names.end()) {
-    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
     return;
   }
   if (zx::result bti = GetBtiById(index->second); bti.is_ok()) {
@@ -135,33 +147,56 @@ void FakePDev::GetBtiByName(GetBtiByNameRequestView request,
   }
 }
 
-void FakePDev::GetSmcById(GetSmcByIdRequestView request, GetSmcByIdCompleter::Sync& completer) {
-  zx::resource smc;
-  auto itr = config_.smcs.find(request->index);
+zx::result<zx::resource> FakePDev::GetSmcById(uint32_t index) {
+  auto itr = config_.smcs.find(index);
   if (itr == config_.smcs.end()) {
     if (!config_.use_fake_smc) {
-      completer.ReplyError(ZX_ERR_NOT_FOUND);
-      return;
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
-    zx_status_t status = fake_resource_create(ZX_RSRC_KIND_SMC, smc.reset_and_get_address());
-    if (status != ZX_OK) {
-      return;
+    zx::resource smc;
+    if (zx_status_t status = fake_resource_create(ZX_RSRC_KIND_SMC, smc.reset_and_get_address());
+        status != ZX_OK) {
+      return zx::error(status);
     }
-  } else {
-    itr->second.duplicate(ZX_RIGHT_SAME_RIGHTS, &smc);
+    return zx::ok(std::move(smc));
   }
-  completer.ReplySuccess(std::move(smc));
+  zx::resource smc;
+  if (zx_status_t status = itr->second.duplicate(ZX_RIGHT_SAME_RIGHTS, &smc); status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(std::move(smc));
+}
+
+void FakePDev::GetSmcById(GetSmcByIdRequestView request, GetSmcByIdCompleter::Sync& completer) {
+  if (zx::result smc = GetSmcById(request->index); smc.is_ok()) {
+    completer.ReplySuccess(std::move(smc.value()));
+  } else {
+    completer.ReplyError(smc.status_value());
+  }
 }
 
 void FakePDev::GetSmcByName(GetSmcByNameRequestView request,
                             GetSmcByNameCompleter::Sync& completer) {
-  completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  if (request->name.empty()) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  auto index = config_.smc_names.find(request->name.get());
+  if (index == config_.smc_names.end()) {
+    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+    return;
+  }
+  if (zx::result smc = GetSmcById(index->second); smc.is_ok()) {
+    completer.ReplySuccess(std::move(smc.value()));
+  } else {
+    completer.ReplyError(smc.status_value());
+  }
 }
 
 zx::result<zx::iommu> FakePDev::GetIommuById(uint32_t index) {
   auto itr = config_.iommus.find(index);
   if (itr == config_.iommus.end()) {
-    return zx::error(ZX_ERR_NOT_FOUND);
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
   }
   zx::iommu iommu;
   zx_status_t status = itr->second.duplicate(ZX_RIGHT_SAME_RIGHTS, &iommu);
@@ -182,6 +217,10 @@ void FakePDev::GetIommuById(GetIommuByIdRequestView request,
 
 void FakePDev::GetIommuByName(GetIommuByNameRequestView request,
                               GetIommuByNameCompleter::Sync& completer) {
+  if (request->name.empty()) {
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
   auto index = config_.iommu_names.find(request->name.get());
   if (index == config_.iommu_names.end()) {
     completer.ReplyError(ZX_ERR_NOT_FOUND);
@@ -189,6 +228,8 @@ void FakePDev::GetIommuByName(GetIommuByNameRequestView request,
   }
   if (zx::result iommu = GetIommuById(index->second); iommu.is_ok()) {
     completer.ReplySuccess(std::move(iommu.value()));
+  } else if (iommu.status_value() == ZX_ERR_OUT_OF_RANGE) {
+    completer.ReplyError(ZX_ERR_NOT_FOUND);
   } else {
     completer.ReplyError(iommu.status_value());
   }

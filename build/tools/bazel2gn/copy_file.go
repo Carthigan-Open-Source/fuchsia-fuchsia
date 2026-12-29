@@ -79,6 +79,8 @@ var ccBinaryAndSharedRules = map[string]bool{
 	"idk_cc_binary_host_tool": true,
 	"vulkan_executable":       true,
 	"vulkan_test":             true,
+	// The GN template forwards `deps` to its Linux executable.
+	"starnix_linux_executable": true,
 }
 
 // validateCopyFile validates a Bazel `copy_file()` call before conversion to

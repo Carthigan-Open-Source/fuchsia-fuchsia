@@ -24,6 +24,7 @@ if (is_host) {
 
   host_test_data("ffx_product_tool_test_data") {
     visibility = [
+      "//src/developer/ffx/tests/e2e/python:*",
       "//src/sys/pkg/tests/system-tests:*",
       "//src/testing/end_to_end/honeydew:*",
     ]

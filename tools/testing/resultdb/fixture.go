@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"html"
 	"log"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -79,42 +78,26 @@ func classifyFixture(t *runtests.TestDetails) (resultpb.TestResult_Status, *resu
 	return resultpb.TestResult_STATUS_UNSPECIFIED, nil
 }
 
-// hasFixture reports whether results already contain a *fixture under
-// fineName, e.g. the top-level result of a test without test cases, which
-// testDetailsToResultSink reports with the *fixture case name.
-func hasFixture(results []*sinkpb.TestResult, fineName string) bool {
-	for _, r := range results {
-		id := r.GetTestIdStructured()
-		if id.GetFineName() == fineName && slices.Equal(id.GetCaseNameComponents(), []string{FixtureCaseName}) {
-			return true
-		}
-	}
-	return false
-}
-
 // appendFixtureResult appends the *fixture result synthesized for test to
 // results (and a matching TestExoneration to exonerations if the *fixture failed
-// on an exonerated test), or its test ID to skipped if the ID exceeds
-// MaxTestIDLength. results must already hold all of test's other results, so
-// that the *fixture shares their fine_name and is not reported twice under the
-// same fine_name.
-func appendFixtureResult(results []*sinkpb.TestResult, exonerations []*sinkpb.TestExoneration, skipped []string, test *runtests.TestDetails) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
-	fixture, testID := synthesizeFixtureResult(results, test)
+// on an exonerated test), or its test ID to skipped if the ID exceeds ResultDB
+// limits. results must already hold all of test's case results, so that the
+// *fixture shares their fine_name.
+func appendFixtureResult(results []*sinkpb.TestResult, exonerations []*sinkpb.TestExoneration, skipped []string, test *runtests.TestDetails, target SubInvocationTarget, scheme string) ([]*sinkpb.TestResult, []*sinkpb.TestExoneration, []string) {
+	fixture, testID := synthesizeFixtureResult(results, test, target, scheme)
 	switch {
 	case fixture != nil:
-		if !hasFixture(results, fixture.TestIdStructured.GetFineName()) {
-			results = append(results, fixture)
-			if fixture.StatusV2 == resultpb.TestResult_FAILED && test.Status == runtests.TestExonerated {
-				exonerations = append(exonerations, &sinkpb.TestExoneration{
-					TestId:           fixture.TestId,
-					TestIdStructured: fixture.TestIdStructured,
-					ExplanationHtml: truncateEscapedHTML(
-						cmp.Or(test.ExonerationExplanation, fmt.Sprintf("Test target %s was exonerated in the test summary.", test.Name)),
-						MaxExplanationHTMLLength,
-					),
-					Reason: resultpb.ExonerationReason_OCCURS_ON_OTHER_CLS,
-				})
-			}
+		results = append(results, fixture)
+		if fixture.StatusV2 == resultpb.TestResult_FAILED && test.Status == runtests.TestExonerated {
+			exonerations = append(exonerations, &sinkpb.TestExoneration{
+				TestId:           fixture.TestId,
+				TestIdStructured: fixture.TestIdStructured,
+				ExplanationHtml: truncateEscapedHTML(
+					cmp.Or(test.ExonerationExplanation, fmt.Sprintf("Test target %s was exonerated in the test summary.", test.Name)),
+					MaxExplanationHTMLLength,
+				),
+				Reason: resultpb.ExonerationReason_OCCURS_ON_OTHER_CLS,
+			})
 		}
 	case testID != "":
 		skipped = append(skipped, testID)
@@ -122,20 +105,7 @@ func appendFixtureResult(results []*sinkpb.TestResult, exonerations []*sinkpb.Te
 	return results, exonerations, skipped
 }
 
-// fixtureFineName returns the fine_name of the *fixture result of a test under
-// the given scheme, given the test's other results.
-//
-// ResultDB defines *fixture as the setup and teardown common to the tests in
-// the same fine_name, so if all of results share a non-empty fine_name, the
-// *fixture is reported under it. Otherwise, e.g. when the test cases span
-// multiple fine_names, it falls back to a fine_name that only depends on the
-// scheme. Returns "" for schemes without a fine_name ("single" and "flat").
-func fixtureFineName(scheme string, results []*sinkpb.TestResult) string {
-	switch scheme {
-	case "single", "flat":
-		return ""
-	}
-
+func sharedCaseFineName(results []*sinkpb.TestResult) string {
 	shared, found := "", false
 	for _, r := range results {
 		id := r.GetTestIdStructured()
@@ -147,12 +117,29 @@ func fixtureFineName(scheme string, results []*sinkpb.TestResult) string {
 		if !found {
 			shared, found = id.GetFineName(), true
 		} else if id.GetFineName() != shared {
-			shared = ""
-			break
+			return ""
 		}
 	}
-	if shared != "" {
-		return shared
+	return shared
+}
+
+// fixtureFineName returns the legacy fine_name of the *fixture result of a
+// test under the given scheme, given the shared concrete fine_name across the
+// test's other results (if any).
+//
+// ResultDB defines *fixture as the setup and teardown common to the tests in
+// the same fine_name, so if all of results share a concrete fine_name (excluding
+// the structured fallback "undefined"), the *fixture uses it. Otherwise it
+// falls back to a scheme-dependent default. Returns "" for schemes without a
+// fine_name ("single" and "flat").
+func fixtureFineName(scheme, sharedFineName string) string {
+	switch scheme {
+	case "single", "flat":
+		return ""
+	}
+
+	if sharedFineName != "" && sharedFineName != "undefined" {
+		return sharedFineName
 	}
 
 	if scheme == "rust" {
@@ -163,17 +150,19 @@ func fixtureFineName(scheme string, results []*sinkpb.TestResult) string {
 
 // synthesizeFixtureResult builds the <fine_name>/*fixture TestResult for a
 // test suite execution that reports its setup and teardown outcomes (see
-// classifyFixture), or nil if no fixture should be reported. If the fixture's test ID exceeds MaxTestIDLength, it
-// returns nil and the test ID so that the caller can report it as skipped.
+// classifyFixture), or nil if no fixture should be reported. All callers pass
+// suites with test cases (len(testDetail.Cases) > 0). If the fixture's test ID
+// exceeds ResultDB limits, it returns nil and the test ID so that the caller can
+// report it as skipped.
 //
 // SetupSucceeded and TeardownSucceeded describe the suite execution as a
 // whole, so at most one *fixture is synthesized per execution. It is reported
 // under the fine_name shared by the test's other results if there is one, so
 // it is grouped with the tests whose setup and teardown it reports, and under
-// a scheme-dependent fine_name otherwise (see fixtureFineName). Callers must
-// not report it if another result already reports a *fixture under the same
-// fine_name (see hasFixture).
-func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.TestDetails) (*sinkpb.TestResult, string) {
+// a scheme-dependent fine_name otherwise (see fixtureFineName), or "undefined"
+// when structured under fuchsia. Legacy TestId preserves pre-bundling names
+// without inserting "undefined".
+func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.TestDetails, target SubInvocationTarget, scheme string) (*sinkpb.TestResult, string) {
 	if testDetail.IsTestingFailureMode {
 		return nil, ""
 	}
@@ -183,22 +172,29 @@ func synthesizeFixtureResult(results []*sinkpb.TestResult, testDetail *runtests.
 		return nil, ""
 	}
 
-	fineName := fixtureFineName(DetermineScheme(testDetail), results)
-	testID := fmt.Sprintf("%s/%s:%s", testDetail.Name, fineName, FixtureCaseName)
-	if len(testID) > MaxTestIDLength {
+	shared := sharedCaseFineName(results)
+	legacyFineName := fixtureFineName(scheme, shared)
+	baseName, _ := splitProductBundleName(testDetail.Name)
+	coarseName := sanitizeIdentifier(baseName)
+	fineName := cmp.Or(shared, legacyFineName, "undefined")
+
+	testID := fmt.Sprintf("%s/%s:%s", testDetail.Name, legacyFineName, FixtureCaseName)
+	testIDStructured, ok := normalizeStructuredTestID(target, &sinkpb.TestIdentifier{
+		CoarseName:         coarseName,
+		FineName:           fineName,
+		CaseNameComponents: []string{FixtureCaseName},
+	}, testID)
+	if !ok {
 		log.Printf("[ERROR] Skip uploading *fixture to ResultDB due to test_id exceeding %d bytes max limit: %q", MaxTestIDLength, testID)
 		return nil, testID
 	}
 
 	r := &sinkpb.TestResult{
-		TestIdStructured: &sinkpb.TestIdentifier{
-			FineName:           fineName,
-			CaseNameComponents: []string{FixtureCaseName},
-		},
-		TestId:        testID,
-		StatusV2:      status,
-		FailureReason: failureReason,
-		StartTime:     timestamppb.New(testDetail.StartTime),
+		TestIdStructured: testIDStructured,
+		TestId:           testID,
+		StatusV2:         status,
+		FailureReason:    failureReason,
+		StartTime:        timestamppb.New(testDetail.StartTime),
 	}
 	if status == resultpb.TestResult_EXECUTION_ERRORED {
 		r.SummaryHtml = fixtureSummaryHTML(testDetail)

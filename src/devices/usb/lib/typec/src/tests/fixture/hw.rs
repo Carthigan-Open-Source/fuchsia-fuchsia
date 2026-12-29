@@ -15,6 +15,9 @@ pub(in crate::tests) enum HwWrite {
     Sink(bool),
     Discharge(bool),
     Source(bool),
+    Vconn(Option<fconnector::Orientation>),
+    ConfigureAttached(PowerRole, fconnector::Orientation),
+    ClearAttached,
 }
 
 /// Fault injection schedule for a [`super::FakeTcpc`] operation.
@@ -25,11 +28,11 @@ pub(in crate::tests) enum Fault {
     Ok,
     /// Fails the next check and automatically resets to [`Self::Ok`].
     Once,
-    /// Fails every check until overwritten, cleared by `reset_to_disconnected`, or cleared by the
-    /// matching register setter (`set_cc`, `set_vsafe0v`, `set_vbus_present`, `set_vbus_level` for
-    /// `cc_read`, `vsafe0v`, and `vbus_present`).
+    /// Fails every check until overwritten or cleared by the matching register setter (`set_cc`,
+    /// `set_vsafe0v`, `set_vbus_present`, `set_vbus_level` for `cc_read`, `vsafe0v`, and
+    /// `vbus_present`).
     Always,
-    /// Fails every check until cleared by `on_port_reset` or `reset_to_disconnected`.
+    /// Fails every check until cleared by `on_port_reset`.
     UntilReset,
 }
 
@@ -75,6 +78,10 @@ pub(in crate::tests) struct Faults {
     pub(in crate::tests) sink: Fault,
     pub(in crate::tests) source_enable: Fault,
     pub(in crate::tests) source_disable: Fault,
+    pub(in crate::tests) vconn_enable: Fault,
+    pub(in crate::tests) vconn_disable: Fault,
+    pub(in crate::tests) configure_attached: Fault,
+    pub(in crate::tests) clear_attached: Fault,
     pub(in crate::tests) attach: Fault,
 }
 
@@ -91,6 +98,10 @@ impl Faults {
             sink,
             source_enable,
             source_disable,
+            vconn_enable,
+            vconn_disable,
+            configure_attached,
+            clear_attached,
             attach,
         } = self;
         for fault in [
@@ -104,6 +115,10 @@ impl Faults {
             sink,
             source_enable,
             source_disable,
+            vconn_enable,
+            vconn_disable,
+            configure_attached,
+            clear_attached,
             attach,
         ] {
             fault.clear_on_reset();
@@ -121,6 +136,7 @@ pub(super) struct WriteLog {
     sink_since: usize,
     discharge_since: usize,
     source_since: usize,
+    vconn_since: usize,
 }
 
 impl WriteLog {
@@ -184,15 +200,15 @@ impl WriteLog {
         self.source_since = self.entries.len();
     }
 
-    pub(super) fn clear_all(&mut self) {
-        let Self { entries, all_since, role_since, sink_since, discharge_since, source_since } =
-            self;
-        entries.clear();
-        *all_since = 0;
-        *role_since = 0;
-        *sink_since = 0;
-        *discharge_since = 0;
-        *source_since = 0;
+    pub(super) fn vconn_writes(&self) -> Vec<Option<fconnector::Orientation>> {
+        self.collect_writes(self.vconn_since, |w| match w {
+            HwWrite::Vconn(orientation) => Some(*orientation),
+            _ => None,
+        })
+    }
+
+    pub(super) fn clear_vconn_writes(&mut self) {
+        self.vconn_since = self.entries.len();
     }
 }
 
@@ -210,6 +226,10 @@ pub(super) struct HwHooks {
         Option<Box<dyn FnMut(RoleControl, &mut HwState) -> Option<Result<()>> + Send>>,
     pub(super) write_vbus_source:
         Option<Box<dyn FnMut(bool, &mut HwState) -> Option<Result<()>> + Send>>,
+    pub(super) write_vconn: Option<
+        Box<dyn FnMut(Option<fconnector::Orientation>, &mut HwState) -> Option<Result<()>> + Send>,
+    >,
+    pub(super) on_partner_attached: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl HwHooks {
@@ -257,6 +277,7 @@ pub(in crate::tests) enum CallbackEvent {
 /// [`super::FakeTcpc`].
 pub(in crate::tests) struct HwState {
     pub(in crate::tests) raw_cc: CcStatus,
+    pub(in crate::tests) reset_role: RoleControl,
     pub(in crate::tests) presented_role: RoleControl,
     pub(in crate::tests) toggling: bool,
     pub(in crate::tests) vbus: FakeVbus,
@@ -266,7 +287,11 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) hw_role: Option<RoleControl>,
     pub(in crate::tests) hw_sink: Option<bool>,
     pub(in crate::tests) hw_discharge: Option<bool>,
+    pub(in crate::tests) hw_vconn: Option<bool>,
     pub(in crate::tests) hw_discharge_bleeding: bool,
+    pub(in crate::tests) hw_attached_configured: bool,
+    pub(in crate::tests) vbus_cut_failed: bool,
+    pub(in crate::tests) vconn_cut_failed: bool,
     pub(super) writes: WriteLog,
     pub(super) events: Vec<CallbackEvent>,
     pub(in crate::tests) cc_read_count: usize,
@@ -274,18 +299,22 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) unattached_count: usize,
     pub(in crate::tests) toggle_count: usize,
     pub(in crate::tests) discharge_write_attempts: usize,
+    pub(in crate::tests) configure_attached_attempts: usize,
+    pub(in crate::tests) clear_attached_attempts: usize,
     pub(in crate::tests) source_enabled_at_attach: Option<bool>,
     pub(in crate::tests) source_enabled_at_detach: Option<bool>,
-    pub(in crate::tests) reentrant_query_in_callbacks: bool,
+    pub(in crate::tests) last_attach_info: Option<crate::AttachInfo>,
+    pub(in crate::tests) last_reset_disabled: Option<bool>,
     pub(in crate::tests) yield_in_callbacks: bool,
 }
 
 impl HwState {
-    pub(super) fn new(initial_cc: CcStatus, initial_role: RoleControl) -> Self {
+    pub(super) fn new(initial_cc: CcStatus, reset_role: RoleControl) -> Self {
         Self {
             raw_cc: initial_cc,
-            presented_role: initial_role,
-            toggling: initial_role.drp,
+            reset_role,
+            presented_role: reset_role,
+            toggling: reset_role.drp,
             vbus: FakeVbus::new(),
             faults: Faults::default(),
             discharge_mode: PowerRailMode::Normal,
@@ -293,7 +322,11 @@ impl HwState {
             hw_role: None,
             hw_sink: None,
             hw_discharge: None,
+            hw_vconn: None,
             hw_discharge_bleeding: false,
+            hw_attached_configured: false,
+            vbus_cut_failed: false,
+            vconn_cut_failed: false,
             writes: WriteLog::default(),
             events: Vec::new(),
             cc_read_count: 0,
@@ -301,9 +334,12 @@ impl HwState {
             unattached_count: 0,
             toggle_count: 0,
             discharge_write_attempts: 0,
+            configure_attached_attempts: 0,
+            clear_attached_attempts: 0,
             source_enabled_at_attach: None,
             source_enabled_at_detach: None,
-            reentrant_query_in_callbacks: false,
+            last_attach_info: None,
+            last_reset_disabled: None,
             yield_in_callbacks: false,
         }
     }
@@ -312,55 +348,59 @@ impl HwState {
         let partner_rp = has_partner_rp(self.raw_cc);
         self.vbus.level(partner_rp)
     }
-
-    pub(super) fn reset_hw(&mut self, role: RoleControl) {
-        self.presented_role = role;
-        self.toggling = role.drp;
-        self.vbus.local_sourced = false;
-        self.vbus.lingering_local_vbus = false;
-        self.vbus.override_level = None;
-        self.discharge_mode = PowerRailMode::Normal;
-        self.sink_mode = PowerRailMode::Normal;
-        self.faults = Faults::default();
-        self.hw_discharge = None;
-        self.hw_discharge_bleeding = false;
-        self.hw_sink = None;
-        self.hw_role = None;
-        self.writes.clear_all();
-        self.events.clear();
-        self.discharge_write_attempts = 0;
-    }
 }
 
-/// Shared hardware state, callback concurrency guard, and blocking gates for [`super::FakeTcpc`].
-pub(super) struct FakeTcpcHw {
+/// Shared hardware state and blocking gates for [`super::FakeTcpc`].
+pub(in crate::tests) struct FakeTcpcHw {
     pub(super) state: Mutex<HwState>,
     pub(super) hooks: Mutex<HwHooks>,
-    pub(super) active_callbacks: Arc<AtomicUsize>,
-    pub(super) cc_read: Gate,
-    pub(super) attach: Gate,
-    pub(super) detach: Gate,
-    pub(super) vsafe0v_read: Gate,
+    pub(in crate::tests) cc_read: Gate,
+    pub(in crate::tests) attach: Gate,
+    pub(in crate::tests) detach: Gate,
+    pub(in crate::tests) vsafe0v_read: Gate,
 }
 
 impl FakeTcpcHw {
-    pub(super) fn new(initial_cc: CcStatus, initial_role: RoleControl) -> Self {
-        Self {
-            state: Mutex::new(HwState::new(initial_cc, initial_role)),
+    pub(in crate::tests) fn new(config: &TypecConfig, initial_cc: CcStatus) -> Arc<Self> {
+        let reset_role = config.port_type.role_control();
+        Arc::new(Self {
+            state: Mutex::new(HwState::new(initial_cc, reset_role)),
             hooks: Mutex::new(HwHooks::default()),
-            active_callbacks: Arc::new(AtomicUsize::new(0)),
             cc_read: Gate::new(),
             attach: Gate::new(),
             detach: Gate::new(),
             vsafe0v_read: Gate::new(),
-        }
+        })
+    }
+
+    pub(in crate::tests) fn hw(&self) -> fuchsia_sync::MutexGuard<'_, HwState> {
+        self.state.try_lock().expect("HwState already locked")
+    }
+
+    pub(super) fn hooks(&self) -> fuchsia_sync::MutexGuard<'_, HwHooks> {
+        self.hooks.try_lock().expect("HwHooks already locked")
+    }
+
+    pub(in crate::tests) fn on_partner_attached(&self, hook: impl FnMut() + Send + 'static) {
+        self.hooks().on_partner_attached = Some(Box::new(hook));
+    }
+
+    pub(in crate::tests) fn hw_writes(&self) -> Vec<HwWrite> {
+        self.hw().writes.hw_writes().to_vec()
+    }
+
+    pub(in crate::tests) fn clear_hw_writes(&self) {
+        self.hw().writes.clear_hw_writes();
+    }
+
+    pub(in crate::tests) fn events(&self) -> Vec<CallbackEvent> {
+        self.hw().events.clone()
     }
 }
 
-/// Verifies that clearing one `WriteLog` projection does not erase other projections and that
-/// `clear_all` empties stored entries and resets all cursors.
+/// Verifies that clearing one `WriteLog` projection does not erase other projections.
 #[fuchsia::test]
-fn test_write_log_per_kind_cursors_and_clear_all() {
+fn test_write_log_per_kind_cursors() {
     let mut log = WriteLog::default();
     log.push(HwWrite::Role(RoleControl::STATIC_RD));
     log.push(HwWrite::Sink(true));
@@ -377,12 +417,4 @@ fn test_write_log_per_kind_cursors_and_clear_all() {
     log.clear_hw_writes();
     assert!(log.hw_writes().is_empty());
     assert_eq!(log.sink_writes(), vec![true]);
-
-    log.clear_all();
-    assert!(log.entries.is_empty());
-    assert!(log.hw_writes().is_empty());
-    assert!(log.role_writes().is_empty());
-    assert!(log.sink_writes().is_empty());
-    assert!(log.discharge_writes().is_empty());
-    assert!(log.source_writes().is_empty());
 }

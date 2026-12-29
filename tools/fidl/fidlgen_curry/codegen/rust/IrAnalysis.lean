@@ -16,7 +16,8 @@ Canonical FIDL IR graph queries, wire sizing, `FidlPrimType` → Rust scalar/cod
 and `RustHandleKind` classification shared across all Rust facets (`Types`, `Server`,
 `AsyncClient`, `SyncClient`):
 
-* **Wire alignment & message bounds:** `al8`, `maxMsgBytesOfShape`, `irAnalysisFuel`.
+* **Wire alignment & message bounds:** `al8`, `maxChannelMsgBytes`, `maxMsgBytesOfShape?`,
+  `maxMsgBytesOfShape`, `irAnalysisFuel`.
 * **Declaration lookup, reachability & cycle detection:** `dedupBy`, `dedupStrings`,
   `lookupFullDecl`, `allStructs`, `allTables`, `allUnions`, `payloadWrapperNames`
   (deduplicated), `reachableDeclsFrom`, `isSizeCyclic`, `computeCyclicDecls`,
@@ -51,11 +52,22 @@ def irAnalysisFuel : Nat := 32
 def al8 (n : Nat) : Nat :=
   alignUp n 8
 
+/-- Maximum Zircon channel message size (`ZX_CHANNEL_MAX_MSG_BYTES`). -/
+def maxChannelMsgBytes : Nat := 65536
+
+/-- Exact FIDL v2 transactional message wire byte size
+    `16 + al8(inline) + al8(maxOutOfLine)` when the finite bound fits within
+    `maxChannelMsgBytes` (`65536` bytes), or `none` when unbounded or larger. -/
+def maxMsgBytesOfShape? (sh : IrTypeShapeV2) : Option Nat :=
+  if sh.maxOutOfLine < maxChannelMsgBytes then
+    let total := 16 + al8 sh.inlineSize + al8 sh.maxOutOfLine
+    if total ≤ maxChannelMsgBytes then some total else none
+  else none
+
 /-- Bounded FIDL v2 transactional message wire byte size `16 + al8(inline) + al8(maxOutOfLine)`,
     capped at Zircon's 64 KiB channel message limit (`ZX_CHANNEL_MAX_MSG_BYTES = 65536`). -/
 def maxMsgBytesOfShape (sh : IrTypeShapeV2) : Nat :=
-  let ool := if sh.maxOutOfLine ≥ 65536 then 65536 else al8 sh.maxOutOfLine
-  Nat.min 65536 (16 + al8 sh.inlineSize + ool)
+  (maxMsgBytesOfShape? sh).getD maxChannelMsgBytes
 
 /-! ### 2. Unified `FidlPrimType` → Rust Scalar & Codec Helpers -/
 
@@ -151,6 +163,35 @@ def readPrimResultFromCursor (curVar : String) (p : FidlPrimType) (offExpr : Rus
   | .int64 => .cast (rd "u64_at") RustTy.i64
   | .float32 => callPath (RustPath.plainAssoc "f32" ["from_bits"]) [rd "u32_at"]
   | .float64 => callPath (RustPath.plainAssoc "f64" ["from_bits"]) [rd "u64_at"]
+
+/-- Return `Err(Status::INVALID_ARGS)` if `rawExpr` sets any unknown bit of a strict `bits` type.
+    Returns `[]` for flexible `bits` or when every bit of `p` is valid, and omits the vacuous
+    `!0uN` mask for empty (`mask == 0`) strict `bits`. -/
+def strictBitsCheckStmts (strict : Bool) (p : FidlPrimType) (mask : Nat)
+    (rawExpr : RustExpr) : List RustStmt :=
+  if !strict then []
+  else
+    let modulus := 2 ^ (8 * p.inlineSize)
+    let maskedBits := mask % modulus
+    if maskedBits + 1 == modulus then []
+    else if maskedBits == 0 then
+      [retErrIf (.binary .ne rawExpr (intLit 0)) "INVALID_ARGS"]
+    else
+      [retErrIf (.binary .ne
+        (.binary .bitAnd rawExpr (.unary .not (intLit maskedBits (some (primRsName p)))))
+        (intLit 0)) "INVALID_ARGS"]
+
+/-- Emit a zero-allocation loop verifying every element of a slice or `ScalarVec` `vecExpr`
+    against `strictBitsCheckStmts` (reading each element's raw value via `.bits()`). -/
+def strictBitsVecCheckStmts (strict : Bool) (p : FidlPrimType) (mask : Nat)
+    (idxVar elemVar : String) (vecExpr : RustExpr) : List RustStmt :=
+  let elemCheck := strictBitsCheckStmts strict p mask (.method (.var elemVar) "bits")
+  if elemCheck.isEmpty then []
+  else
+    [ letVar idxVar (intLit 0) true (some RustTy.usize),
+      .while_ (.binary .lt (.var idxVar) (.method vecExpr "len"))
+        (.mk [ ifLetSomeStmt elemVar (.method vecExpr "get" [.var idxVar]) elemCheck,
+               .assign .addAssign (.var idxVar) (intLit 1) ] none) ]
 
 /-! ### 3. Declaration Lookup, Deduplication, Reachability & Cycle Analysis -/
 

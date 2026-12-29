@@ -9,7 +9,7 @@ use std::future::Future;
 pub mod resolvers;
 
 pub trait FileResolver {
-    fn get_file(&mut self, file: &str) -> impl Future<Output = Result<String>>;
+    fn get_file(&mut self, file: &str) -> impl Future<Output = Result<String>> + Send;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

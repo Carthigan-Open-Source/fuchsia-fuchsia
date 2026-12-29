@@ -16,6 +16,7 @@
 
 #include <array>
 #include <future>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -546,17 +547,17 @@ TEST_P(SocketPair, SelfWriteBeforeSend) {
 
 TEST_P(SocketPair, RecvMsgFlags) {
   static const size_t page_size = sysconf(_SC_PAGE_SIZE);
-  char buffer[page_size];
-  write(fds()[1].get(), buffer, 1);
+  std::vector<char> buffer(page_size, 0);
+  write(fds()[1].get(), buffer.data(), 1);
 
-  char data[page_size];
-  iovec iov = {.iov_base = buffer, .iov_len = page_size};
+  std::vector<char> data(page_size);
+  iovec iov = {.iov_base = buffer.data(), .iov_len = page_size};
   msghdr msg = {
       .msg_name = nullptr,
       .msg_namelen = 0,
       .msg_iov = &iov,
       .msg_iovlen = 1,
-      .msg_control = data,
+      .msg_control = data.data(),
       .msg_controllen = static_cast<unsigned int>(page_size),
       .msg_flags = 0,
   };

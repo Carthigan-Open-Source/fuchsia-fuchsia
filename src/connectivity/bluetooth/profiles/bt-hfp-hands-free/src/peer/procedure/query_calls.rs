@@ -145,3 +145,89 @@ fn i64_to_call_state(n: i64) -> Result<CallState> {
         n => Err(format_err!("Call state value expected; got {n}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use assert_matches::assert_matches;
+
+    use super::*;
+    use crate::config::HandsFreeFeatureSupport;
+
+    fn clcc_response(number: Option<&str>) -> ProcedureInput {
+        at_resp!(Clcc {
+            index: 1,
+            direction: 1,
+            status: 4,
+            mode: 0,
+            multiparty: 0,
+            number: number.map(String::from),
+            ty: Some(145),
+            alpha: None,
+            priority: None,
+        })
+    }
+
+    #[fuchsia::test]
+    fn accepts_valid_and_omitted_numbers() {
+        let mut procedure = QueryCallsProcedure::new();
+        let mut state = ProcedureManipulatedState::new(HandsFreeFeatureSupport::default());
+
+        let start_outputs = procedure
+            .transition(&mut state, ProcedureInput::CommandFromHf(CommandFromHf::QueryCalls))
+            .expect("query calls starts");
+        assert_eq!(start_outputs, vec![at_cmd!(Clcc {})]);
+        assert_eq!(procedure, QueryCallsProcedure::WaitingForClccOrOk);
+
+        let valid_outputs = procedure
+            .transition(&mut state, clcc_response(Some("\"+15551234567\"")))
+            .expect("valid number accepted");
+        assert_eq!(
+            valid_outputs,
+            vec![ProcedureOutput::CommandToHf(CommandToHf::QueryCallsResponse {
+                index: 1,
+                direction: Direction::MobileTerminated,
+                state: CallState::IncomingRinging,
+                multiparty: false,
+                number: Some(Number::from_at_string("\"+15551234567\"").expect("valid number")),
+            })]
+        );
+
+        let omitted_outputs =
+            procedure.transition(&mut state, clcc_response(None)).expect("omitted number accepted");
+        assert_eq!(
+            omitted_outputs,
+            vec![ProcedureOutput::CommandToHf(CommandToHf::QueryCallsResponse {
+                index: 1,
+                direction: Direction::MobileTerminated,
+                state: CallState::IncomingRinging,
+                multiparty: false,
+                number: None,
+            })]
+        );
+
+        let ok_outputs = procedure.transition(&mut state, at_ok!()).expect("ok terminates");
+        assert!(ok_outputs.is_empty());
+        assert!(procedure.is_terminated());
+    }
+
+    #[fuchsia::test]
+    fn rejects_control_characters_in_clcc_number() {
+        let mut procedure = QueryCallsProcedure::new();
+        let mut state = ProcedureManipulatedState::new(HandsFreeFeatureSupport::default());
+
+        let _ = procedure
+            .transition(&mut state, ProcedureInput::CommandFromHf(CommandFromHf::QueryCalls))
+            .expect("query calls starts");
+
+        for payload in ["\"+1\x1b[2J555\"", "\"+1\u{009b}31m555\"", "\"+1\u{009d}0;title\u{009c}\""]
+        {
+            let result = procedure.transition(&mut state, clcc_response(Some(payload)));
+            assert_matches!(result, Err(_));
+            assert_eq!(procedure, QueryCallsProcedure::WaitingForClccOrOk);
+        }
+
+        let ok_outputs = procedure.transition(&mut state, at_ok!()).expect("ok terminates");
+        assert!(ok_outputs.is_empty());
+        assert!(procedure.is_terminated());
+    }
+}

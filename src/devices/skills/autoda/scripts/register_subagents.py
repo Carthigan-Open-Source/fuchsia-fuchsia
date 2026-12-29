@@ -17,9 +17,9 @@ configurations as JSON.
 import argparse
 import json
 import sys
-from typing import Any, Dict
+from typing import Any
 
-ROLES: Dict[str, Dict[str, Any]] = {
+ROLES: dict[str, dict[str, Any]] = {
     "bug-investigator": {
         "description": (
             "Executes Phase 0 reconnaissance (`issues readonly render"
@@ -490,7 +490,7 @@ ROLES: Dict[str, Dict[str, Any]] = {
 # recon while `audit_session.py --repo-root` enforces a clean checkout). An
 # addendum, when present, is appended after the banner for roles that need
 # extra workflow-specific instructions.
-WORKFLOWS: Dict[str, Dict[str, Any]] = {
+WORKFLOWS: dict[str, dict[str, Any]] = {
     "fix": {
         "skill": "autoda-fix",
         "roles": [
@@ -576,7 +576,7 @@ WORKFLOWS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def subagents_for(workflow: str) -> Dict[str, Dict[str, Any]]:
+def subagents_for(workflow: str) -> dict[str, dict[str, Any]]:
     """Returns the merged subagent configurations for an entry-point workflow."""
     if workflow not in WORKFLOWS:
         raise KeyError(
@@ -585,7 +585,7 @@ def subagents_for(workflow: str) -> Dict[str, Dict[str, Any]]:
         )
     spec = WORKFLOWS[workflow]
     overrides = spec.get("overrides", {})
-    merged: Dict[str, Dict[str, Any]] = {}
+    merged: dict[str, dict[str, Any]] = {}
     for role in spec["roles"]:
         config = dict(ROLES[role])
         if role in overrides:

@@ -9,4 +9,4 @@ ja -2
 -- mem
 00000000000000000000000000000000
 -- error
-bpf byte code does not terminate
+verification complexity limit exceeded

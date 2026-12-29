@@ -53,6 +53,9 @@ class FramebufferDisplay final : public display::DisplayEngineInterface {
                      fidl::WireSyncClient<fuchsia_sysmem2::Allocator> sysmem_client,
                      fdf::MmioBuffer framebuffer_mmio, const DisplayProperties& properties,
                      async_dispatcher_t* dispatcher);
+  // Must only be destroyed after `Deinitialize()` has completed on
+  // `dispatcher`'s thread, after `dispatcher` has been shut down, or when
+  // `dispatcher` is not running on another thread.
   ~FramebufferDisplay();
 
   // Initialization logic not suitable in the constructor.
@@ -61,6 +64,10 @@ class FramebufferDisplay final : public display::DisplayEngineInterface {
   zx::result<> Initialize();
 
   // Tears down resources initialized in `Initialize()`.
+  //
+  // Must only be called on `dispatcher`'s thread, after `dispatcher` has been
+  // shut down, or when `dispatcher` is not running on another thread (as
+  // required by `async::TaskBase::Cancel()`).
   //
   // Safe to call multiple times or when `Initialize()` has not been called (in
   // which case this is a no-op).

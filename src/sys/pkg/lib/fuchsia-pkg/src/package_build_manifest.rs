@@ -55,7 +55,7 @@ impl PackageBuildManifest {
         far_contents: BTreeMap<String, String>,
     ) -> Result<Self, PackageBuildManifestError> {
         for (resource_path, _) in external_contents.iter().chain(far_contents.iter()) {
-            fuchsia_url::Resource::validate_str(resource_path).map_err(|e| {
+            fuchsia_url::Resource::validate(resource_path).map_err(|e| {
                 PackageBuildManifestError::ResourcePath {
                     cause: e,
                     path: resource_path.to_string(),
@@ -120,7 +120,7 @@ impl PackageBuildManifest {
         // Validate package resource paths in far contents before "meta/" is prepended
         // for better error messages.
         for (resource_path, host_path) in v1.far_contents.into_iter() {
-            fuchsia_url::Resource::validate_str(&resource_path).map_err(|e| {
+            fuchsia_url::Resource::validate(&resource_path).map_err(|e| {
                 PackageBuildManifestError::ResourcePath {
                     cause: e,
                     path: resource_path.to_string(),

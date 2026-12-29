@@ -9,7 +9,7 @@ Test that asserts that we can read logs and Inspect.
 
 import json
 import logging
-from typing import Any, Dict, List
+from typing import Any
 
 import fuchsia_base_test
 from mobly import asserts, test_runner
@@ -31,7 +31,7 @@ _BLOCK_IO_METRICS: tuple[str, ...] = (
 
 # Maps block driver Inspect tree name (metadata.name) to
 # (allowed_component_urls, root_child_node_name).
-_BLOCK_DRIVERS: Dict[str, tuple[frozenset[str], str]] = {
+_BLOCK_DRIVERS: dict[str, tuple[frozenset[str], str]] = {
     "ahci": (frozenset({"fuchsia-boot:///ahci#meta/ahci.cm"}), "ahci"),
     "ftl": (frozenset({"fuchsia-boot:///ftl#meta/ftl.cm"}), "ftl"),
     "nvme": (frozenset({"fuchsia-boot:///nvme#meta/nvme.cm"}), "nvme"),
@@ -95,10 +95,10 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
                 self._check_fxfs_metrics_data(inspect_data)
 
     def _get_single_payload(
-        self, inspect_data: List[Dict[str, Any]], moniker: str
-    ) -> Dict[str, Any]:
+        self, inspect_data: list[dict[str, Any]], moniker: str
+    ) -> dict[str, Any]:
         """Finds the Inspect payload for a moniker, asserting exactly one match exists."""
-        matching: List[Dict[str, Any]] = [
+        matching: list[dict[str, Any]] = [
             data for data in inspect_data if data.get("moniker") == moniker
         ]
         asserts.assert_equal(
@@ -121,8 +121,8 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
         return root
 
     def _find_payload(
-        self, inspect_data: List[Dict[str, Any]], moniker: str
-    ) -> Dict[str, Any] | None:
+        self, inspect_data: list[dict[str, Any]], moniker: str
+    ) -> dict[str, Any] | None:
         """Finds the Inspect root payload for a moniker if present."""
         matching = [
             data for data in inspect_data if data.get("moniker") == moniker
@@ -146,7 +146,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
         assert isinstance(root, dict)
         return root
 
-    def _check_archivist_data(self, inspect_data: List[Dict[str, Any]]) -> None:
+    def _check_archivist_data(self, inspect_data: list[dict[str, Any]]) -> None:
         """Verify Archivist Inspect data and stats."""
         root = self._get_single_payload(inspect_data, "bootstrap/archivist")
         health = root.get("fuchsia.inspect.Health", {})
@@ -184,7 +184,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
         )
 
     def _check_component_manager_data(
-        self, inspect_data: List[Dict[str, Any]]
+        self, inspect_data: list[dict[str, Any]]
     ) -> None:
         """Verify Component Manager Inspect health, buffer size limits, and task stats."""
         root = self._get_single_payload(inspect_data, "<component_manager>")
@@ -265,7 +265,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
         )
 
     def _check_kernel_debug_broker_data(
-        self, inspect_data: List[Dict[str, Any]]
+        self, inspect_data: list[dict[str, Any]]
     ) -> None:
         """Verify kernel debug broker Inspect data contains handles."""
         root = self._get_single_payload(
@@ -277,7 +277,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
             "kernel_debug_broker root inspect does not contain handles",
         )
 
-    def _check_drivers_data(self, inspect_data: List[Dict[str, Any]]) -> None:
+    def _check_drivers_data(self, inspect_data: list[dict[str, Any]]) -> None:
         """Verify boot drivers Inspect data."""
         driver_entries = [
             data
@@ -302,7 +302,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
                 f"Boot driver {driver.get('moniker')} payload missing 'root'",
             )
 
-    def _check_netstack_data(self, inspect_data: List[Dict[str, Any]]) -> None:
+    def _check_netstack_data(self, inspect_data: list[dict[str, Any]]) -> None:
         """Verify Netstack health Inspect data if present."""
         root = self._find_payload(inspect_data, "core/network/netstack")
         if root is not None:
@@ -314,7 +314,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
             )
 
     def _check_persistence_data(
-        self, inspect_data: List[Dict[str, Any]]
+        self, inspect_data: list[dict[str, Any]]
     ) -> None:
         """Verify persistence health Inspect data if present."""
         root = self._find_payload(inspect_data, "core/diagnostics/persistence")
@@ -327,7 +327,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
                 f"Unexpected persistence health status: {status}",
             )
 
-    def _check_fshost_data(self, inspect_data: List[Dict[str, Any]]) -> None:
+    def _check_fshost_data(self, inspect_data: list[dict[str, Any]]) -> None:
         """Verify fshost filesystem stats."""
         root = self._get_single_payload(inspect_data, "bootstrap/fshost")
         asserts.assert_in(
@@ -349,11 +349,11 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
         asserts.assert_greater_equal(stats.get("used_inodes", -1), 0)
 
     def _check_block_metrics_data(
-        self, inspect_data: List[Dict[str, Any]]
+        self, inspect_data: list[dict[str, Any]]
     ) -> None:
         """Verify that a known block driver publishes block I/O counters."""
-        matched_nodes: List[tuple[str, str, Dict[str, Any]]] = []
-        allowlisted_drivers: List[str] = []
+        matched_nodes: list[tuple[str, str, dict[str, Any]]] = []
+        allowlisted_drivers: list[str] = []
         for data in inspect_data:
             moniker = data.get("moniker", "")
             if not moniker.startswith(
@@ -417,7 +417,7 @@ class DiagnosticsTest(fuchsia_base_test.FuchsiaBaseTest):
         )
 
     def _check_fxfs_metrics_data(
-        self, inspect_data: List[Dict[str, Any]]
+        self, inspect_data: list[dict[str, Any]]
     ) -> None:
         """Verify Fxfs per-store device I/O metrics when Fxfs is active."""
         root = self._find_payload(inspect_data, "bootstrap/fshost/fxfs")

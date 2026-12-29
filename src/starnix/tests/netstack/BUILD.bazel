@@ -1,0 +1,28 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "bin",
+    srcs = ["src/lib.rs"],
+    crate_name = "starnix_netstack_suspend_test",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_rust",
+        "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/network/fidl_fuchsia_posix_socket_ext",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:socket2",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)

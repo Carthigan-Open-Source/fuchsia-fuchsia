@@ -29,7 +29,7 @@ def load_tests_from_file(file_path: str) -> list[str]:
             runfiles_dir
         ), f"Test runfiles directory not found: {runfiles_dir}"
 
-        with open(bazel_host_py_test_info_file, "r") as f:
+        with open(bazel_host_py_test_info_file) as f:
             test_info = json.load(f)
 
         import_paths = test_info["imports"]

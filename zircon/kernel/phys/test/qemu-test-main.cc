@@ -16,18 +16,16 @@
 #include <ktl/enforce.h>
 
 void CppPhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
-  ArchSetUpCpu();
-
   gPhysStdout.set_uart(uart::qemu::kConfig);
 
-  BootOptions::GetMut().serial = uart::qemu::kConfig;
+  *rust_boot_options_serial_mut(&BootOptions::GetMut()) = uart::qemu::kConfig;
 
   // Early boot may have filled the screen with logs. Add a newline to
   // terminate any previous line, and another newline to leave a blank.
   printf("\n\n");
 
   // Run the test.
-  int status = TestMain(bootloader_data, {}, ticks);
+  int status = TestMain(bootloader_data, {}, ticks, {});
   if (status == 0) {
     printf("\n*** Test succeeded ***\n%s\n\n", BOOT_TEST_SUCCESS_STRING);
   } else {

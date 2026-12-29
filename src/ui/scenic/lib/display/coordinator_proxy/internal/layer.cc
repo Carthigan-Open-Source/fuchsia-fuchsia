@@ -54,6 +54,7 @@ void Layer::SetLayerImage(const ImageId& image_id, const EventId& wait_event_id)
   FX_CHECK(image_id != kInvalidImageId);
   draft_image_ = image_id;
   draft_wait_event_ = wait_event_id;
+  draft_image_dirty_ = true;
 }
 
 void Layer::SetColorConfig(const WireColor& color, const Rectangle& display_destination) {
@@ -137,13 +138,18 @@ void Layer::ResetDraftState() {
   draft_values_ = applied_values_;
   draft_image_ = applied_image_;
   draft_wait_event_ = applied_wait_event_;
+  draft_image_dirty_ = false;
 }
 
 void Layer::AcceptDraftState() {
   applied_equiv_ = draft_equiv_;
   applied_values_ = draft_values_;
   applied_image_ = draft_image_;
-  applied_wait_event_ = draft_wait_event_;
+  // Wait events are consumed by the display coordinator when committed; clear both draft and
+  // applied wait events so a subsequent resend never re-queues a consumed GPU fence.
+  draft_wait_event_ = kInvalidEventId;
+  applied_wait_event_ = kInvalidEventId;
+  draft_image_dirty_ = false;
 }
 
 size_t Layer::SendImageLayerLayoutDiffsToCoordinator(

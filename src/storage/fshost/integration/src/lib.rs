@@ -20,6 +20,7 @@ use fidl_fuchsia_hardware_inlineencryption as finline;
 use fidl_fuchsia_hardware_ramdisk as framdisk;
 use fidl_fuchsia_hardware_tee as fhardware_tee;
 use fidl_fuchsia_io as fio;
+use fidl_fuchsia_power_battery as fpower;
 use fidl_fuchsia_security_keymint as fkeymint;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping as fmapping;
@@ -44,6 +45,7 @@ mod mocks;
 
 pub use disk_builder::write_blob;
 pub use fshost_assembly_config::{BlockDeviceConfig, BlockDeviceIdentifiers, BlockDeviceParent};
+pub use mocks::{FakeTee, TEEC_ERROR_NOT_SUPPORTED};
 
 pub const VFS_TYPE_BLOBFS: u32 = 0x9e694d21;
 pub const VFS_TYPE_MINFS: u32 = 0x6e694d21;
@@ -82,8 +84,10 @@ pub struct TestFixtureBuilder {
     zbi_ramdisk: Option<disk_builder::DiskBuilder>,
     force_fxfs_provisioner_failure: bool,
     keymint: std::sync::Arc<FakeKeymint>,
+    tee: Arc<FakeTee>,
     crypt_policy: crypt_policy::Policy,
     simulated_gpt: Option<Arc<VmoBackedServer>>,
+    ramdisk_device_flags: Option<fblock::DeviceFlag>,
 }
 
 impl TestFixtureBuilder {
@@ -99,8 +103,10 @@ impl TestFixtureBuilder {
             zbi_ramdisk: None,
             force_fxfs_provisioner_failure: false,
             keymint: std::sync::Arc::new(FakeKeymint::default()),
+            tee: Arc::new(FakeTee::default()),
             crypt_policy: crypt_policy::Policy::Null,
             simulated_gpt: None,
+            ramdisk_device_flags: None,
         }
     }
 
@@ -110,6 +116,15 @@ impl TestFixtureBuilder {
 
     pub fn keymint(&mut self) -> std::sync::Arc<FakeKeymint> {
         self.keymint.clone()
+    }
+
+    pub fn tee(&self) -> Arc<FakeTee> {
+        self.tee.clone()
+    }
+
+    pub fn with_tee_instance(mut self, tee: Arc<FakeTee>) -> Self {
+        self.tee = tee;
+        self
     }
 
     pub fn with_keymint_instance(mut self, keymint: std::sync::Arc<FakeKeymint>) -> Self {
@@ -159,6 +174,13 @@ impl TestFixtureBuilder {
 
     pub fn with_simulated_gpt(mut self, server: Arc<VmoBackedServer>) -> Self {
         self.simulated_gpt = Some(server);
+        self
+    }
+
+    /// Sets reported `DeviceFlag` bits on non-ZBI ramdisks. The ramdisk driver still rejects
+    /// `Operation::Trim` with `NOT_SUPPORTED`.
+    pub fn with_ramdisk_device_flags(mut self, device_flags: fblock::DeviceFlag) -> Self {
+        self.ramdisk_device_flags = Some(device_flags);
         self
     }
 
@@ -235,11 +257,14 @@ impl TestFixtureBuilder {
             None => None,
         };
         let (tx, crash_reports) = mpsc::channel(32);
+        let (power_source_tx, power_source_requests) = mpsc::channel(32);
         let mocks = mocks::new_mocks(
             maybe_zbi_vmo,
             tx,
+            power_source_tx,
             self.force_fxfs_provisioner_failure,
             self.keymint.clone(),
+            self.tee.clone(),
             self.simulated_gpt.clone(),
         );
 
@@ -262,6 +287,7 @@ impl TestFixtureBuilder {
                 Route::new()
                     .capability(Capability::protocol::<ffeedback::CrashReporterMarker>())
                     .capability(Capability::protocol::<ffxfsprovisioner::FxfsProvisionerMarker>())
+                    .capability(Capability::protocol::<fpower::PowerSourceWaiterMarker>())
                     .capability(Capability::protocol::<ftoken::NodeBusTopologyMarker>())
                     .from(&mocks)
                     .to(&fshost),
@@ -376,8 +402,10 @@ impl TestFixtureBuilder {
             ramdisks: Vec::new(),
             main_disk: None,
             crash_reports,
+            power_source_requests,
             execution_controller,
             fxfs_blob: self.fxfs_blob,
+            ramdisk_device_flags: self.ramdisk_device_flags,
             blob_pager: AsyncMutex::new(None),
             torn_down: TornDown(false),
         };
@@ -435,8 +463,10 @@ pub struct TestFixture {
     pub ramdisks: Vec<RamdiskClient>,
     pub main_disk: Option<Disk>,
     pub crash_reports: mpsc::Receiver<ffeedback::CrashReport>,
+    pub power_source_requests: mpsc::Receiver<fpower::PowerSourceWaiterWaitForPowerSourceRequest>,
     pub execution_controller: fidl_fuchsia_component::ExecutionControllerProxy,
     fxfs_blob: bool,
+    ramdisk_device_flags: Option<fblock::DeviceFlag>,
     blob_pager: AsyncMutex<Option<Arc<BlobPagerAndVerifier>>>,
     torn_down: TornDown,
 }
@@ -633,6 +663,9 @@ impl TestFixture {
             .ramdisk_service(self.dir(framdisk::ServiceMarker::SERVICE_NAME, fio::PERM_READABLE));
         if let Some(guid) = type_guid {
             ramdisk_builder = ramdisk_builder.guid(guid);
+        }
+        if let Some(device_flags) = self.ramdisk_device_flags {
+            ramdisk_builder = ramdisk_builder.device_flags(device_flags);
         }
         let mut ramdisk = pin!(ramdisk_builder.build().fuse());
 

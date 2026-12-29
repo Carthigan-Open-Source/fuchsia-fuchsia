@@ -15,10 +15,8 @@ use crate::pdev_interrupt::{
     InterruptVector, MAX_INTERRUPTS, MsiBlock, pdev_invoke_int_if_present,
     register_interrupt_controller,
 };
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-};
-use crate::vm::vm_aspace::VmAspace;
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
+use crate::vm::vm_aspace::{Commit, VmAspace};
 use debug::{ltrace_entry, ltrace_exit, ltracef, ltracef_level};
 use fbl::NameArray;
 use lazy_init::LazyInit;
@@ -286,8 +284,13 @@ pub fn plic_init_post_vm(config: &DcfgRiscvPlicDriver) {
                 None,
                 page::SHIFT as u8,
                 PAddr(config.mmio_phys as usize),
-                0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+                Commit::No,
+                ArchMmuFlags {
+                    read: true,
+                    write: true,
+                    cache: CachePolicy::UncachedDevice,
+                    ..Default::default()
+                },
             )
             .expect("Could not allocate PLIC mmio region")
     };

@@ -2,16 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/poll.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -22,6 +25,7 @@
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
 #include "src/lib/fxl/strings/string_number_conversions.h"
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -59,6 +63,9 @@ pid_t ForkUsingClone3(const clone_args* cl_args, size_t size) {
 // Our Linux sysroot doesn't seem to have pidfd_open() and gettid().
 fbl::unique_fd DoPidFdOpen(pid_t pid, unsigned int flags = 0u) {
   return fbl::unique_fd(test_helper::PidFdOpen(pid, flags));
+}
+fbl::unique_fd DoPidFdGetFd(int pidfd, int targetfd, unsigned int flags = 0u) {
+  return fbl::unique_fd(test_helper::PidFdGetFd(pidfd, targetfd, flags));
 }
 pid_t DoGetTid() { return static_cast<pid_t>(syscall(SYS_gettid)); }
 
@@ -528,6 +535,193 @@ TEST(PidFdTest, ConcurrentExitAndPidFdOpenRace) {
                                   << " time(s) with an unreachable error, last: "
                                   << strerror(unexpected_errno.load()) << " ("
                                   << unexpected_errno.load() << ")";
+}
+
+TEST(PidFdTest, PidFdGetFdSelfAndValidation) {
+  constexpr char kPayload[] = "pidfd-getfd-self";
+  constexpr int kUnusedFd = 9999;
+
+  fbl::unique_fd memfd(test_helper::MemFdCreate("pidfd_getfd_self", 0));
+  ASSERT_TRUE(memfd.is_valid()) << strerror(errno);
+  ASSERT_THAT(HANDLE_EINTR(write(memfd.get(), kPayload, sizeof(kPayload) - 1)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+  ASSERT_THAT(fcntl(memfd.get(), F_GETFD), SyscallSucceedsWithValue(0));
+
+  fbl::unique_fd opath_fd(open("/", O_PATH));
+  ASSERT_TRUE(opath_fd.is_valid()) << strerror(errno);
+
+  fbl::unique_fd closed_fd(test_helper::MemFdCreate("pidfd_getfd_closed", 0));
+  ASSERT_TRUE(closed_fd.is_valid()) << strerror(errno);
+
+  // Open `pidfd` before closing `closed_fd` so `pidfd_open()` does not reuse `closed_raw_fd`.
+  fbl::unique_fd pidfd = DoPidFdOpen(getpid());
+  ASSERT_TRUE(pidfd.is_valid()) << strerror(errno);
+
+  int closed_raw_fd = closed_fd.release();
+  ASSERT_THAT(close(closed_raw_fd), SyscallSucceeds());
+
+  // Non-zero flags return EINVAL.
+  EXPECT_THAT(test_helper::PidFdGetFd(pidfd.get(), memfd.get(), 1), SyscallFailsWithErrno(EINVAL));
+
+  // Passing a non-pidfd as `pidfd`, or an invalid/closed `targetfd`, returns EBADF.
+  EXPECT_THAT(test_helper::PidFdGetFd(memfd.get(), memfd.get(), 0), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(test_helper::PidFdGetFd(pidfd.get(), kUnusedFd, 0), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(test_helper::PidFdGetFd(pidfd.get(), closed_raw_fd, 0), SyscallFailsWithErrno(EBADF));
+
+  // `O_PATH` descriptors can be duplicated, preserving `O_PATH` and setting `FD_CLOEXEC`.
+  fbl::unique_fd dup_opath = DoPidFdGetFd(pidfd.get(), opath_fd.get());
+  ASSERT_TRUE(dup_opath.is_valid()) << strerror(errno);
+  EXPECT_NE(dup_opath.get(), opath_fd.get());
+  EXPECT_THAT(fcntl(dup_opath.get(), F_GETFD), SyscallSucceedsWithValue(FD_CLOEXEC));
+  int dup_opath_flags = fcntl(dup_opath.get(), F_GETFL);
+  ASSERT_THAT(dup_opath_flags, SyscallSucceeds());
+  EXPECT_EQ(static_cast<unsigned int>(dup_opath_flags) & static_cast<unsigned int>(O_PATH),
+            static_cast<unsigned int>(O_PATH));
+  char opath_byte = 0;
+  EXPECT_THAT(read(dup_opath.get(), &opath_byte, 1), SyscallFailsWithErrno(EBADF));
+
+  // Self-process duplication succeeds, sets FD_CLOEXEC only on the duplicate, and shares contents.
+  fbl::unique_fd dup_fd = DoPidFdGetFd(pidfd.get(), memfd.get());
+  ASSERT_TRUE(dup_fd.is_valid()) << strerror(errno);
+  EXPECT_NE(dup_fd.get(), memfd.get());
+  EXPECT_THAT(fcntl(dup_fd.get(), F_GETFD), SyscallSucceedsWithValue(FD_CLOEXEC));
+  EXPECT_THAT(fcntl(memfd.get(), F_GETFD), SyscallSucceedsWithValue(0));
+
+  char buf[sizeof(kPayload)] = {};
+  ASSERT_THAT(HANDLE_EINTR(pread(dup_fd.get(), buf, sizeof(kPayload) - 1, 0)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+  EXPECT_STREQ(buf, kPayload);
+}
+
+TEST(PidFdTest, PidFdGetFdDumpableEnforcement) {
+  if (!test_helper::IsStarnix() && !test_helper::CanSwitchUids()) {
+    GTEST_SKIP() << "Requires ability to switch to an unprivileged UID/GID.";
+  }
+
+  constexpr uid_t kUid = 65533;
+  constexpr gid_t kGid = 65534;
+  constexpr char kPayload[] = "pidfd-getfd-child";
+  constexpr int kUnusedFd = 9999;
+
+  test_helper::ForkHelper outer_helper;
+  outer_helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUid, kGid));
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceeds());
+
+    test_helper::ScopedPipe fd_pipe;
+    test_helper::Rendezvous make_nondumpable = test_helper::MakeRendezvous();
+    test_helper::Rendezvous nondumpable_ready = test_helper::MakeRendezvous();
+    test_helper::Rendezvous exit_gate = test_helper::MakeRendezvous();
+
+    test_helper::ForkHelper child_helper;
+    child_helper.KillChildrenOnDestroy();
+    pid_t child_pid = child_helper.RunInForkedProcess([&] {
+      fd_pipe.ReadSide().reset();
+      make_nondumpable.poker = {};
+      nondumpable_ready.holder = {};
+      exit_gate.poker = {};
+      fbl::unique_fd memfd(test_helper::MemFdCreate("pidfd_getfd_child", 0));
+      ASSERT_TRUE(memfd.is_valid()) << strerror(errno);
+      ASSERT_THAT(HANDLE_EINTR(write(memfd.get(), kPayload, sizeof(kPayload) - 1)),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+
+      int target_fd = memfd.get();
+      ASSERT_THAT(HANDLE_EINTR(write(fd_pipe.WriteSide().get(), &target_fd, sizeof(target_fd))),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(target_fd))));
+      fd_pipe.WriteSide().reset();
+
+      make_nondumpable.holder.hold();
+      ASSERT_THAT(prctl(PR_SET_DUMPABLE, 0), SyscallSucceeds());
+      nondumpable_ready.poker.poke();
+      exit_gate.holder.hold();
+    });
+    fd_pipe.WriteSide().reset();
+    make_nondumpable.holder = {};
+    nondumpable_ready.poker = {};
+    exit_gate.holder = {};
+
+    int target_fd = -1;
+    ASSERT_THAT(HANDLE_EINTR(read(fd_pipe.ReadSide().get(), &target_fd, sizeof(target_fd))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(target_fd))));
+    ASSERT_GE(target_fd, 0);
+
+    fbl::unique_fd pidfd = DoPidFdOpen(child_pid);
+    ASSERT_TRUE(pidfd.is_valid()) << strerror(errno);
+
+    // Same-UID dumpable child: duplication succeeds with FD_CLOEXEC.
+    fbl::unique_fd dup_fd = DoPidFdGetFd(pidfd.get(), target_fd);
+    ASSERT_TRUE(dup_fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(fcntl(dup_fd.get(), F_GETFD), SyscallSucceedsWithValue(FD_CLOEXEC));
+    char buf[sizeof(kPayload)] = {};
+    ASSERT_THAT(HANDLE_EINTR(pread(dup_fd.get(), buf, sizeof(kPayload) - 1, 0)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kPayload) - 1)));
+    EXPECT_STREQ(buf, kPayload);
+    dup_fd.reset();
+
+    // Once the child sets PR_SET_DUMPABLE=0, pidfd_getfd fails with EPERM for both open and
+    // unopened descriptors.
+    make_nondumpable.poker.poke();
+    nondumpable_ready.holder.hold();
+    EXPECT_THAT(test_helper::PidFdGetFd(pidfd.get(), target_fd, 0), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(test_helper::PidFdGetFd(pidfd.get(), kUnusedFd, 0), SyscallFailsWithErrno(EPERM));
+
+    exit_gate.poker.poke();
+    ASSERT_TRUE(child_helper.WaitForChildren());
+  });
+  ASSERT_TRUE(outer_helper.WaitForChildren());
+}
+
+TEST(PidFdTest, PidFdGetFdCrossUidDenied) {
+  if (!test_helper::IsStarnix() && !test_helper::CanSwitchUids()) {
+    GTEST_SKIP() << "Requires ability to switch to distinct unprivileged UIDs/GIDs.";
+  }
+
+  constexpr uid_t kTargetUid = 65532;
+  constexpr gid_t kTargetGid = 65532;
+  constexpr uid_t kCallerUid = 65533;
+  constexpr gid_t kCallerGid = 65533;
+
+  test_helper::ScopedPipe fd_pipe;
+  test_helper::Rendezvous exit_gate = test_helper::MakeRendezvous();
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  pid_t target_pid = helper.RunInForkedProcess([&] {
+    fd_pipe.ReadSide().reset();
+    exit_gate.poker = {};
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kTargetUid, kTargetGid));
+    ASSERT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceeds());
+
+    fbl::unique_fd memfd(test_helper::MemFdCreate("pidfd_getfd_other_uid", 0));
+    ASSERT_TRUE(memfd.is_valid()) << strerror(errno);
+    int target_fd = memfd.get();
+    ASSERT_THAT(HANDLE_EINTR(write(fd_pipe.WriteSide().get(), &target_fd, sizeof(target_fd))),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(target_fd))));
+    fd_pipe.WriteSide().reset();
+    exit_gate.holder.hold();
+  });
+  fd_pipe.WriteSide().reset();
+  exit_gate.holder = {};
+
+  int target_fd = -1;
+  ASSERT_THAT(HANDLE_EINTR(read(fd_pipe.ReadSide().get(), &target_fd, sizeof(target_fd))),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(target_fd))));
+  ASSERT_GE(target_fd, 0);
+
+  test_helper::ForkHelper caller_helper;
+  caller_helper.OnlyWaitForForkedChildren();
+  caller_helper.RunInForkedProcess([&] {
+    exit_gate.poker = {};
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kCallerUid, kCallerGid));
+
+    fbl::unique_fd pidfd = DoPidFdOpen(target_pid);
+    ASSERT_TRUE(pidfd.is_valid()) << strerror(errno);
+    EXPECT_THAT(test_helper::PidFdGetFd(pidfd.get(), target_fd, 0), SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(caller_helper.WaitForChildren());
+
+  exit_gate.poker.poke();
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

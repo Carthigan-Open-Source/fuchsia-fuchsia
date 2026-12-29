@@ -6,13 +6,10 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
-# TODO(https://fxbug.dev/376105715): Promote to "partner" with devicetree.
-# Uses fx_cc_library because idk_cc_source_library only supports
-# category = "partner". In Bazel, `aspect_hints` enforces the manifest shard
-# instead of GN's non_sdk_public_deps on //sdk/lib/driver_test_realm; Bazel
-# packages must include the driver_test_realm components (or subpackage)
-# explicitly.
+# In Bazel, `aspect_hints` enforces the manifest shard instead of GN's
+# public_deps on //sdk/lib/driver_test_realm; Bazel packages must include the
+# driver_test_realm components (or subpackage) explicitly.
+# @bazel2gn:raw_attribute:public_deps += [ "//sdk/lib/driver_test_realm" ]
 fx_cc_library(
     name = "cpp",
     srcs = ["builder.cc"],
@@ -39,4 +36,3 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
-# LINT.ThenChange(BUILD.gn)

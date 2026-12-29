@@ -32,6 +32,7 @@ use starnix_uapi::{
 use static_assertions::const_assert;
 use std::ffi::CStr;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// The size of a buffer suitable to carry netlink route messages.
@@ -102,6 +103,10 @@ impl IfReq {
     pub fn ifru_ivalue(&self) -> i32 {
         // SAFETY: The union is read with zerocopy, so all bytes are set.
         unsafe { self.ifreq().ifr_ifru.ifru_ivalue }
+    }
+
+    fn interface_index(&self) -> Option<NonZeroU32> {
+        u32::try_from(self.ifru_ivalue()).ok().and_then(NonZeroU32::new)
     }
 }
 
@@ -256,13 +261,17 @@ pub fn netlink_ioctl(
         }
         SIOCGIFNAME => {
             let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
-            let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             // SIOCGIFNAME calls provide the interface index and expect to
-            // retrieve the interface name.
+            // retrieve the interface name. Valid interface indices are strictly
+            // positive; non-positive indices cannot match any device.
+            let Some(if_index) = in_ifreq.interface_index() else {
+                return error!(ENODEV, "no device available for provided id");
+            };
+            let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             let link_msg = get_netlink_interface_info_with_index(
                 current_task,
                 &socket,
-                &in_ifreq,
+                if_index,
                 &mut read_buf,
             )?;
 
@@ -586,22 +595,15 @@ fn get_netlink_interface_info_with_name(
     get_netlink_interface_info(current_task, socket, read_buf, msg)
 }
 
-/// Performs an `RTM_GETLINK` request on `socket` for the interface requested in `in_ifreq`
-/// using the iface index.
+/// Performs an `RTM_GETLINK` request on `socket` for the interface with the given `index`.
 ///
 /// Returns the interface's information, or an [`Errno`] if the operation failed.
 fn get_netlink_interface_info_with_index(
     current_task: &CurrentTask,
     socket: &FileHandle,
-    in_ifreq: &IfReq,
+    index: NonZeroU32,
     read_buf: &mut VecOutputBuffer,
 ) -> Result<LinkMessage, Errno> {
-    // Get the if_index which is stored in the "ivalue" field.
-    let index: i32 = in_ifreq.ifru_ivalue();
-    // Perform an `as` cast rather than `try_into` because:
-    //   - index must reflect a positive integer
-    let index: u32 = index as u32;
-
     // Send the request to get the link details with the requested
     // interface index.
     let msg = NetlinkMessage::new(
@@ -612,7 +614,7 @@ fn get_netlink_interface_info_with_index(
         },
         NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink({
             let mut msg = LinkMessage::default();
-            msg.header.index = index;
+            msg.header.index = index.get();
             msg
         })),
     );
@@ -799,4 +801,21 @@ fn send_netlink_msg_and_wait_response(
         .expect("netlink should always send well-formed messages");
         Ok(msg)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::fuchsia::test]
+    fn ifreq_interface_index_requires_positive_value() {
+        for invalid in [i32::MIN, -1, 0] {
+            let ifreq = IfReq::new_with_i32([0; 16], invalid);
+            assert_eq!(ifreq.interface_index(), None, "expected None for index {invalid}");
+        }
+        for (input, expected) in [(1, 1), (42, 42), (i32::MAX, 0x7fff_ffff)] {
+            let ifreq = IfReq::new_with_i32([0; 16], input);
+            assert_eq!(ifreq.interface_index(), NonZeroU32::new(expected));
+        }
+    }
 }

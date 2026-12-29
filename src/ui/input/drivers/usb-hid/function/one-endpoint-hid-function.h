@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
+#include <usb/descriptors.h>
 #include <usb/hid.h>
-#include <usb/usb.h>
 
 namespace one_endpoint_hid_function {
 
@@ -51,8 +51,8 @@ class FakeUsbHidFunction
   std::vector<uint8_t> report_;
 
   struct fake_usb_hid_descriptor_t {
-    usb_interface_descriptor_t interface;
-    usb_endpoint_descriptor_t interrupt;
+    usb_interface_info_descriptor_t interface;
+    usb_endpoint_info_descriptor_t interrupt;
     usb_hid_descriptor_t hid_descriptor;
   } __PACKED;
 

@@ -65,7 +65,7 @@ class StatusWatcher : public fbl::DoublyLinkedListable<std::unique_ptr<StatusWat
   std::queue<QueuedStatus> queue_ __TA_GUARDED(lock_);
   std::optional<WatchStatusCompleter::Async> pending_txn_ __TA_GUARDED(lock_);
   std::optional<fidl::ServerBindingRef<netdev::StatusWatcher>> binding_ __TA_GUARDED(lock_);
-  fit::callback<void(StatusWatcher*)> closed_cb_;
+  fit::callback<void(StatusWatcher*)> closed_cb_ __TA_GUARDED(lock_);
 };
 
 using StatusWatcherList = fbl::DoublyLinkedList<std::unique_ptr<StatusWatcher>>;

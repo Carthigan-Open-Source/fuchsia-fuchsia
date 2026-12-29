@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -178,6 +180,16 @@ class UsbPeripheral : public fdf::DriverBase2,
     kStoppingDriver,
   };
 
+  // Records why an EP0 session ended so late FIDL replies can choose log severity after teardown
+  // has already returned to an idle state.
+  enum class Ep0EndReason : uint8_t {
+    kActive,
+    kReconfigured,
+    kDisconnected,
+    kUnexpectedUnbind,
+    kIntentionalTeardown,
+  };
+
   static constexpr std::string_view kDriverName = "usb_device";
   static constexpr std::string_view kChildNodeName = "usb-peripheral";
 
@@ -229,11 +241,14 @@ class UsbPeripheral : public fdf::DriverBase2,
   void StopController(fit::callback<void(zx_status_t)> callback);
   // Handles unregistration of a single USB function (`Deconfigure` or channel closure).
   //
+  // `intentional` is true only when triggered by an explicit `UsbFunction::Deconfigure()` call.
+  //
   // Callback Semantics (`on_complete`, optional):
   // - Invocation: If non-null, invoked on `dispatcher()` exactly once after remaining functions
   //   have finished unconfiguring and the DCI controller has stopped (or synchronously if the
   //   controller was not active).
-  void FunctionUnregistered(fit::callback<void()> on_complete = nullptr);
+  void FunctionUnregistered(size_t function_index, bool intentional,
+                            fit::callback<void()> on_complete = nullptr);
   void FunctionCleared(size_t function_index, uint64_t config_generation);
 
   DeviceState SnapshotState() const { return state_; }
@@ -257,6 +272,22 @@ class UsbPeripheral : public fdf::DriverBase2,
   }
 
   bool IsPeripheralStopping() const;
+  // Returns true while an intentional teardown (`Deconfigure()`, `ClearFunctions()`, or `Stop()`)
+  // is active or deferred behind `AddFunctionDevices()`.
+  bool IsIntentionalTeardown() const {
+    return state_ == DeviceState::kClearingFunctions || state_ == DeviceState::kStoppingDriver ||
+           (state_ == DeviceState::kUnregisteringFunction && intentional_unregister_) ||
+           pending_clear_after_add_.has_value();
+  }
+  // Returns the current EP0 session's end-reason token for late-reply log-severity checks only.
+  std::shared_ptr<const Ep0EndReason> ep0_session_end_reason() const {
+    return ep0_session_.end_reason();
+  }
+  // Returns true if intentional teardown is currently active or `end_reason` is
+  // `kIntentionalTeardown`. Used only to select log severity for late replies.
+  bool IsIntentionalTeardownFor(Ep0EndReason end_reason) const {
+    return IsIntentionalTeardown() || end_reason == Ep0EndReason::kIntentionalTeardown;
+  }
 
   void SetState(DeviceState state);
 
@@ -330,15 +361,88 @@ class UsbPeripheral : public fdf::DriverBase2,
   // Considered part of the private impl.
   friend class UsbDciInterfaceServer;
 
+  // Owns in-flight EP0 control completers for one active session on the driver's synchronized
+  // dispatcher. Uses tracked handles instead of `fpromise::scope` because raw FIDL `.Then()`
+  // callbacks are not `fpromise` promises and `SetConfiguration()` resets the session from inside
+  // its own join continuation, where `fpromise::scope::exit()` is non-reentrant.
+  class Ep0Session {
+    struct State;
+
+   public:
+    using EndReason = Ep0EndReason;
+    using Completer = fit::callback<void(zx::result<std::vector<uint8_t>>)>;
+
+    class Handle {
+     public:
+      Handle() = default;
+      Handle(Handle&&) = default;
+      Handle& operator=(Handle&&) = default;
+      Handle(const Handle&) = delete;
+      Handle& operator=(const Handle&) = delete;
+
+      // Returns true while the tracked completer is still pending in its originating session.
+      bool is_active() const;
+      // Removes and returns the tracked completer, or an empty callback if already completed or
+      // aborted by `Reset()`.
+      Completer Take();
+      // Completes the tracked request if it is still pending; otherwise does nothing.
+      void Complete(zx::result<std::vector<uint8_t>> result);
+      void Complete(zx_status_t status);
+
+      EndReason end_reason() const;
+
+     private:
+      friend class Ep0Session;
+      Handle(std::shared_ptr<State> state, uint64_t id) : state_(std::move(state)), id_(id) {}
+
+      // `Reset()` drains `State::pending` immediately (and `~UsbPeripheral()` resets before
+      // destruction), so retaining `State` keeps only the empty map and `end_reason` alive.
+      std::shared_ptr<State> state_;
+      uint64_t id_ = 0;
+    };
+
+    Ep0Session() = default;
+    ~Ep0Session();
+    Ep0Session(const Ep0Session&) = delete;
+    Ep0Session& operator=(const Ep0Session&) = delete;
+    Ep0Session(Ep0Session&&) = delete;
+    Ep0Session& operator=(Ep0Session&&) = delete;
+
+    Handle Track(Completer completer);
+    Handle Track(fit::callback<void(zx_status_t)> completer);
+
+    // Marks the current session with `reason`, swaps in a fresh active session (expiring all
+    // existing `Handle`s), and returns pending completers ordered by monotonic insertion ID.
+    std::map<uint64_t, Completer> Reset(EndReason reason);
+
+    std::shared_ptr<const EndReason> end_reason() const { return {state_, &state_->end_reason}; }
+
+   private:
+    struct State {
+      EndReason end_reason = EndReason::kActive;
+      uint64_t next_id = 0;
+      std::map<uint64_t, Completer> pending;
+    };
+
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+  };
+
+  // Resets `ep0_session_` with `reason` and synchronously aborts all pending EP0 completers with
+  // `ZX_ERR_NOT_SUPPORTED` for `kIntentionalTeardown` or `ZX_ERR_CANCELED` otherwise. Does not
+  // clear `pending_set_configuration_`.
+  void ResetEp0Session(Ep0EndReason reason);
+
+  // Clears tracked stall and enabled state (advancing per-endpoint sequence fences) for all
+  // endpoints currently mapped to `function_index`.
+  void ClearFunctionEndpoints(size_t function_index);
+
   // Sequentially dispatches a control request to `functions` starting at `index`. When
-  // `is_device_recipient` is true, advances to the next function if the current function does not
-  // handle the request. `completer` is invoked once with the response data or an error status
-  // (synchronously if no functions remain, or on `dispatcher()` otherwise).
+  // `is_device_recipient` is true, advances to the next function if the current function fails
+  // without a fatal FIDL transport error. Completes `handle` once unless the session resets first.
   void DispatchControlToFunctions(const fdescriptor::wire::UsbSetup& setup,
                                   std::vector<uint8_t> write_data,
-                                  std::vector<std::shared_ptr<UsbFunction>> functions, size_t index,
-                                  bool is_device_recipient,
-                                  fit::callback<void(zx::result<std::vector<uint8_t>>)> completer);
+                                  std::vector<std::weak_ptr<UsbFunction>> functions, size_t index,
+                                  bool is_device_recipient, Ep0Session::Handle handle);
 
   // Handles a USB control transfer from the DCI driver. `completer` is invoked exactly once
   // (synchronously for immediate descriptor/status replies, or asynchronously on `dispatcher()`
@@ -447,13 +551,15 @@ class UsbPeripheral : public fdf::DriverBase2,
   zx_status_t GetStringDescriptor(uint8_t string_index, uint16_t lang_id, void* buffer,
                                   size_t length, size_t* out_actual) const;
   zx_status_t GetDeviceQualifierDescriptor(void* buffer, size_t length, size_t* out_actual) const;
-  // Selects `alt_setting` for `interface`. `completer` is invoked exactly once on `dispatcher()`
-  // with ZX_OK or an error status once the target function's SetInterface() completes.
+  // Selects `alt_setting` for `interface`. `completer` is invoked exactly once on `dispatcher()`:
+  // on completion, on rejection, or immediately when the EP0 session resets.
   void SetInterface(uint8_t interface, uint8_t alt_setting,
                     fit::callback<void(zx_status_t)> completer);
   // Applies `configuration` across all functions. `completer` is invoked exactly once (on
-  // `dispatcher()`, or synchronously if rejected/canceled) with ZX_OK, ZX_ERR_CANCELED if
-  // superseded or interrupted by disconnect/teardown, or the first function error encountered.
+  // `dispatcher()`, or synchronously if rejected/canceled) with ZX_OK, ZX_ERR_NOT_SUPPORTED if
+  // rejected or aborted by intentional teardown (`Deconfigure`, `ClearFunctions`, or `Stop`),
+  // ZX_ERR_CANCELED if superseded or interrupted by host disconnect or unexpected function
+  // unbind, or the first function error encountered.
   void SetConfiguration(uint8_t configuration, fit::callback<void(zx_status_t)> completer);
   void SetDefaultConfig(const std::vector<FunctionDescriptor>& functions,
                         fit::callback<void(zx_status_t)> on_complete);
@@ -609,9 +715,22 @@ class UsbPeripheral : public fdf::DriverBase2,
   // decommissioning endpoints and must reject incoming `SetConfiguration()` or `SetInterface()`
   // requests from the host.
   bool IsStoppingOrClearing() const {
-    return state_ == DeviceState::kUnregisteringFunction ||
-           state_ == DeviceState::kClearingFunctions || state_ == DeviceState::kStoppingDriver ||
-           pending_clear_after_add_.has_value();
+    return IsIntentionalTeardown() || state_ == DeviceState::kUnregisteringFunction;
+  }
+
+  // Returns true if `status` is a DCI cancellation or endpoint-disabled error expected when
+  // intentional teardown interrupts an in-flight DCI command (such as `CancelAll`,
+  // `EndpointSetStall`, or `EndpointClearStall`).
+  static bool IsDciTeardownError(zx_status_t status) {
+    return status == ZX_ERR_CANCELED || status == ZX_ERR_IO_NOT_PRESENT ||
+           status == ZX_ERR_BAD_STATE;
+  }
+
+  // Returns ZX_ERR_NOT_SUPPORTED when an EP0 control request is aborted by intentional teardown
+  // (Deconfigure, ClearFunctions, or Stop), or ZX_ERR_CANCELED for host disconnects and unexpected
+  // runtime failures.
+  zx_status_t TeardownCancelStatus() const {
+    return IsIntentionalTeardown() ? ZX_ERR_NOT_SUPPORTED : ZX_ERR_CANCELED;
   }
 
   // Registers `on_complete` with the active or newly-started unconfigure batch.
@@ -709,6 +828,9 @@ class UsbPeripheral : public fdf::DriverBase2,
     bool stopping_driver = false;
   };
   std::optional<PendingClearFunctions> pending_clear_after_add_;
+  // True while `state_ == kUnregisteringFunction` was entered or joined by `Deconfigure()`.
+  // Cleared automatically in `SetState()` when leaving `kUnregisteringFunction`.
+  bool intentional_unregister_ = false;
 
   // Declare Inspect members after all driver state fields so lazy callbacks unregister during
   // destruction before any state member is destroyed.
@@ -721,6 +843,10 @@ class UsbPeripheral : public fdf::DriverBase2,
 
   std::optional<fdf::StartCompleter> start_completer_;
   std::optional<fdf::StopCompleter> stop_completer_;
+
+  // Declared after `intf_srv_` and `dci_inspect_` and before `functions_` and the async clients.
+  // Explicitly reset in `~UsbPeripheral()` while `intf_srv_` and `dci_inspect_` are still alive.
+  Ep0Session ep0_session_;
 
   // `UsbFunction` is wrapped in `shared_ptr` so weak pointers can guard callbacks from its FIDL
   // clients. Declared after Inspect and state members, and before `dci_`, `executor_`, and

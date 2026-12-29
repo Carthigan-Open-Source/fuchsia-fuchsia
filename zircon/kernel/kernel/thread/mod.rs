@@ -4,12 +4,14 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use crate::arch_rs::ArchThread;
 pub use crate::backtrace::Backtrace;
 use crate::flow_id;
+#[cfg(with_lock_dep)]
+use crate::lockdep_rs::ThreadLockState;
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_void};
-use core::marker::PhantomData;
+use core::ffi::c_void;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, offset_of, size_of};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
@@ -18,26 +20,22 @@ use fbl::{
     DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, NameArray, RefPtr,
     SinglyLinkedListContainable, SinglyLinkedListNode,
 };
+use kalloc::prelude::*;
 use ksync::{KCell, LockToken};
 use lazy_init::LazyInit;
-use pin_init::{PinInit, pin_data, pinned_drop};
-use thread_layout_bindings as layout;
-use zr::{Opaque, static_assert};
+use pin_init::{PinInit, Wrapper as _, pin_data, pinned_drop};
+use zr::static_assert;
 use zx_status::Status;
-use zx_types::{
-    ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_koid_t, zx_rseq_t, zx_status_t,
-};
+use zx_types::{ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_THREAD, zx_koid_t, zx_rseq_t};
 
 use crate::kconcurrent::ChainLock;
 use crate::kernel::deadline::Deadline;
 use crate::kernel::deferred_deleter::DeferredDeleteScope;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
-use crate::kernel::relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64};
+use crate::kernel::relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64, RelaxedAtomicUsize};
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
-use crate::kernel::scheduler_state::{
-    SchedulerState, SchedulerStateBaseProfile, ThreadStateKind, WaitQueueEffectiveProfile,
-};
+use crate::kernel::scheduler_state::{SchedulerState, ThreadStateKind, WaitQueueEffectiveProfile};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::kernel::wait_queue::{
     ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase, WaitQueueLockClass,
@@ -48,12 +46,13 @@ use crate::vm::vm_aspace::VmAspace;
 
 pub use crate::kconcurrent::CallsiteInfo as CltTag;
 use crate::kconcurrent::{
-    ChainLockProof, ChainLockTransaction, ChainLockTransactionToken, ChainLocked, ClassedChainLock,
-    IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION, OwnerGuard, clt_tag, single_chain_lock_guard,
+    ChainLockProof, ChainLockTransactionToken, ChainLocked, ClassedChainLock, IRQ_SAVE_OPTION,
+    NO_IRQ_SAVE_OPTION, OwnerGuard, clt_tag, single_chain_lock_guard,
 };
 
 mod current;
 mod dump;
+mod handle;
 mod init;
 mod lifecycle;
 mod locked;
@@ -71,6 +70,9 @@ pub use dump::{
     current_dump_during_panic, current_get_backtrace, current_get_backtrace_with_fp,
     dump_current_stack,
 };
+use handle::assert_no_queue_lock_held;
+pub(in crate::kernel) use handle::assert_scheduler_op_context;
+pub use handle::{NewThreadHandle, ThreadBuilder, ThreadHandle, TimedOut};
 pub use init::{
     create_idle_thread, current_become_idle, init_early, secondary_cpu_entry,
     secondary_cpu_init_early,
@@ -104,27 +106,22 @@ mod tests;
 /// owner, never via `KMutex`.
 pub enum ThreadLockClass {}
 
-/// Stage at which a migration function may be executed (`Thread::MigrateStage`).
-// LINT.IfChange(ThreadMigrateStage)
-#[repr(u8)]
+/// Stage at which a migration function may be executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrateStage {
     /// Before the thread has migrated between CPUs. Called from the old CPU.
-    Save = 0,
+    Save,
     /// After the thread has migrated between CPUs. Called from the new CPU.
-    Restore = 1,
+    Restore,
     /// The thread is exiting. May be called from any CPU.
-    Exiting = 2,
+    Exiting,
 }
-// LINT.ThenChange(//zircon/kernel/kernel/thread_ffi.cc:ThreadMigrateStage)
-
-zr::static_assert_size_and_align!(MigrateStage, 1, 1);
 
 /// Inline capture capacity (in bytes) for [`MigrateFn`] and [`ContextSwitchFn`].
 ///
-/// Two pointer-sized words suffice for both Rust closures and the C++ `(func, ctx)` FFI shim,
-/// keeping `Option<MigrateFn>` and `Option<ContextSwitchFn>` to 3 words (24 bytes on 64-bit)
-/// via `zr::SendInlineFnMut`'s static-vtable niche optimization.
+/// Two pointer-sized words suffice for the kernel's callbacks, keeping `Option<MigrateFn>` and
+/// `Option<ContextSwitchFn>` to 3 words (24 bytes on 64-bit) via `zr::SendInlineFnMut`'s
+/// static-vtable niche optimization.
 pub const THREAD_CALLBACK_INLINE_SIZE: usize = 2 * size_of::<usize>();
 
 /// Owned inline migration callback stored in [`Thread`] (`Thread::SetMigrateFn`).
@@ -136,104 +133,6 @@ pub type MigrateFn = zr::SendInlineFnMut<
 
 /// Owned inline context-switch callback stored in [`Thread`] (`Thread::SetContextSwitchFn`).
 pub type ContextSwitchFn = zr::SendInlineFnMut<'static, fn(), THREAD_CALLBACK_INLINE_SIZE>;
-
-/// Raw C callback signature passed across FFI from `Thread::SetMigrateFn[Locked]`.
-pub type RawMigrateFn =
-    unsafe extern "C" fn(ctx: *mut c_void, thread: *mut Thread, stage: MigrateStage);
-
-/// FFI-safe inline storage for a Rust-owned [`Option<T>`] callback inside `#[repr(C)] struct
-/// Thread`.
-///
-/// Wrapping `Option<T>` in `MaybeUninit<layout::ThreadCallbackStorage>` keeps `#[repr(C)]
-/// struct Thread` FFI-safe across `extern "C"` boundaries without `#[allow(improper_ctypes)]`,
-/// while still owning and dropping the `Option<T>` value in Rust.
-///
-/// # Safety Invariant
-///
-/// Every live `CallbackSlot<T>` holds a valid, initialized `Option<T>` in `storage`.
-#[repr(C)]
-struct CallbackSlot<T> {
-    storage: MaybeUninit<layout::ThreadCallbackStorage>,
-    _marker: PhantomData<Option<T>>,
-}
-
-impl<T> CallbackSlot<T> {
-    #[inline]
-    const fn assert_layout() {
-        const {
-            assert!(size_of::<Option<T>>() == size_of::<layout::ThreadCallbackStorage>());
-            assert!(align_of::<Option<T>>() == align_of::<layout::ThreadCallbackStorage>());
-        }
-    }
-
-    /// Creates a new `CallbackSlot<T>` initialized to `None`.
-    #[inline]
-    fn none() -> Self {
-        Self::assert_layout();
-        let mut storage = MaybeUninit::<layout::ThreadCallbackStorage>::uninit();
-        // SAFETY: `Self` and `ThreadCallbackStorage` have the exact size and alignment of
-        // `Option<T>` (`assert_layout`), and `storage` is local writable storage.
-        unsafe { storage.as_mut_ptr().cast::<Option<T>>().write(None) };
-        Self { storage, _marker: PhantomData }
-    }
-
-    #[inline]
-    fn as_option(&self) -> &Option<T> {
-        Self::assert_layout();
-        // SAFETY: By the type invariant, `self.storage` holds an initialized `Option<T>` with
-        // matching size and alignment.
-        unsafe { &*self.storage.as_ptr().cast::<Option<T>>() }
-    }
-
-    #[inline]
-    fn as_option_mut(&mut self) -> &mut Option<T> {
-        Self::assert_layout();
-        // SAFETY: By the type invariant, `self.storage` holds an initialized `Option<T>` with
-        // matching size and alignment, and `&mut self` grants exclusive access.
-        unsafe { &mut *self.storage.as_mut_ptr().cast::<Option<T>>() }
-    }
-}
-
-impl<T> Drop for CallbackSlot<T> {
-    fn drop(&mut self) {
-        Self::assert_layout();
-        // SAFETY: By the type invariant, `self.storage` holds an initialized `Option<T>`, and
-        // `drop` runs at most once.
-        unsafe { ptr::drop_in_place(self.storage.as_mut_ptr().cast::<Option<T>>()) };
-    }
-}
-
-/// Wrapper around a raw `*mut c_void` context pointer passed from C++ callback shims.
-struct CppCallbackCtx(*mut c_void);
-
-impl CppCallbackCtx {
-    #[inline]
-    fn as_ptr(&self) -> *mut c_void {
-        self.0
-    }
-}
-
-// SAFETY: C++ callers of `rust_thread_set_migrate_fn[_locked]` guarantee that
-// the packed context value is safe to send across CPUs and invoke under the owning `Thread`'s lock.
-unsafe impl Send for CppCallbackCtx {}
-
-/// Wraps a C++ `(func, ctx)` migration callback pair into an owned [`MigrateFn`].
-///
-/// # Safety
-///
-/// If `func` is `Some(f)`, `f(ctx, thread, stage)` must be sound to invoke whenever the scheduler
-/// calls the migration callback with `thread`'s lock held and interrupts disabled, and `ctx` must
-/// remain valid until the callback is cleared or the thread is destroyed.
-#[inline]
-unsafe fn wrap_cpp_migrate_fn(func: Option<RawMigrateFn>, ctx: *mut c_void) -> Option<MigrateFn> {
-    func.map(|f| {
-        let ctx = CppCallbackCtx(ctx);
-        MigrateFn::new(move |thread: &Thread, stage: MigrateStage| {
-            // SAFETY: Upheld by the C++ caller of `rust_thread_set_migrate_fn[_locked]`.
-            unsafe { f(ctx.as_ptr(), ptr::from_ref(thread).cast_mut(), stage) };
-        })
-    })
-}
 
 /// Stall accounting state of a thread.
 ///
@@ -252,8 +151,6 @@ unsafe fn wrap_cpp_migrate_fn(func: Option<RawMigrateFn>, ctx: *mut c_void) -> O
 /// ([`ScopedMemoryStall`] on the current thread), so a `Stalling` thread's `last_cpu` is a
 /// valid CPU number (`< PerCpu::processor_count()`); `last_cpu` is only written at context
 /// switch and idle init and never reset.
-// LINT.IfChange(ThreadStallState)
-#[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadStallState {
     IgnoredKernelOnly = 0,
@@ -261,11 +158,6 @@ pub enum ThreadStallState {
     Progressing = 2,
     Stalling = 3,
 }
-// LINT.ThenChange(//zircon/kernel/kernel/thread_ffi.cc:ThreadStallState)
-
-// `enum class ThreadStallState` has no fixed underlying type, so it is `int`.
-zr::static_assert!(core::mem::size_of::<ThreadStallState>() == 4);
-zr::static_assert!(core::mem::align_of::<ThreadStallState>() == 4);
 
 // A thread's `memory_stall_state` is guarded by `preempt_disabled_token`. The accessors below do
 // not take a `PreemptDisabledToken` because the scheduler, their only caller, does not formally
@@ -321,7 +213,6 @@ pub unsafe fn scheduler_state<'a>(thread: *const Thread) -> &'a SchedulerState {
     unsafe { (*thread).scheduler_state_unchecked() }
 }
 
-// LINT.IfChange(thread_flags_and_signals)
 /// Thread is detached and will not be joined.
 pub const THREAD_FLAG_DETACHED: u32 = 1 << 0;
 /// `Thread` struct is heap-allocated and should be freed on exit.
@@ -332,6 +223,8 @@ pub const THREAD_FLAG_IDLE: u32 = 1 << 2;
 pub const THREAD_FLAG_VCPU: u32 = 1 << 3;
 /// A restricted-mode kick is pending on this thread.
 pub const THREAD_FLAG_RESTRICTED_KICK_PENDING: u32 = 1 << 4;
+/// Thread has a migration callback registered (`migrate_fn` is `Some`).
+pub const THREAD_FLAG_HAS_MIGRATE_FN: u32 = 1 << 5;
 
 /// Thread has been signaled to terminate.
 pub const THREAD_SIGNAL_KILL: u32 = 1 << 0;
@@ -349,10 +242,6 @@ pub const THREAD_SIGNAL_CHECK_RSEQ: u32 = 1 << 5;
 pub const THREAD_SIGNAL_POLICY_KILL: u32 = 1 << 6;
 /// Thread has a pending `ZX_EXCP_USER` exception to deliver on syscall exit.
 pub const THREAD_SIGNAL_USER_EXCEPTION: u32 = 1 << 7;
-// LINT.ThenChange(
-//   //zircon/kernel/include/kernel/thread.h:thread_flags_and_signals,
-//   //zircon/kernel/kernel/thread_ffi.cc:thread_flags_and_signals,
-// )
 
 /// `ZX_ERR_INTERNAL_INTR_KILLED`; `zx_status::Status` has no named constant for it.
 pub const ZX_ERR_INTERNAL_INTR_KILLED: Status =
@@ -400,8 +289,7 @@ pub type OwnedWaitQueueList = DoublyLinkedList<NonNull<OwnedWaitQueue>>;
 
 // `OwnedWaitQueueList`, `ThreadList`, and `MigrateList` are `fbl::DoublyLinkedList`s whose only
 // non-ZST field is their `head` pointer (relied upon by `for_each_thread_raw` and
-// `call_migrate_fn_for_cpu` for raw-pointer traversal, and matched by `Thread::owned_wait_queues_`
-// `OpaqueStorage` in `thread.h`).
+// `call_migrate_fn_for_cpu` for raw-pointer traversal).
 static_assert!(size_of::<OwnedWaitQueueList>() == size_of::<*mut c_void>());
 static_assert!(align_of::<OwnedWaitQueueList>() == align_of::<*mut c_void>());
 static_assert!(size_of::<ThreadList>() == size_of::<*mut c_void>());
@@ -433,7 +321,6 @@ crate::counters::define_kcounter!(RSEQ_BAD_IP, "rseq.bad_ip", Sum);
 ///
 /// TODO: the detached state in `Thread::flags` probably belongs here.
 #[pin_data]
-#[repr(C)]
 pub struct TaskState {
     // Safety invariant: written once by `TaskState::init` before the owning `Thread` is published;
     // never mutated afterwards.
@@ -520,8 +407,7 @@ impl TaskState {
     /// Blocks `current_thread` in this thread's `retcode_wait_queue` until that thread exits or
     /// `deadline` passes.
     ///
-    /// The queue's lock is released by this call because the C++ is `TA_REL(get_lock())`;
-    /// `current_thread`'s lock stays held on return (`TA_REQ`).
+    /// The queue's lock is released by this call; `current_thread`'s lock stays held on return.
     ///
     /// There is deliberately no `&self`: the target thread (and so its `TaskState`) may be torn
     /// down while the joiner is blocked (`Detach` wakes joiners with `BAD_STATE` and a detached
@@ -644,21 +530,10 @@ impl TaskState {
     }
 }
 
-// Compile-time layout assertions against <kernel/thread_layout.h>.
-static_assert!(size_of::<TaskState>() == size_of::<layout::TaskStateStorage>());
-static_assert!(align_of::<TaskState>() == align_of::<layout::TaskStateStorage>());
-static_assert!(offset_of!(TaskState, entry) == layout::TaskStateLayout_kEntryOffset);
-static_assert!(offset_of!(TaskState, arg) == layout::TaskStateLayout_kArgOffset);
-static_assert!(offset_of!(TaskState, retcode) == layout::TaskStateLayout_kRetcodeOffset);
-static_assert!(
-    offset_of!(TaskState, retcode_wait_queue) == layout::TaskStateLayout_kRetcodeWaitQueueOffset
-);
-
 /// Keeps track of whether a thread is allowed to allocate memory.
 ///
 /// A thread's |MemoryAllocationState| should only be accessed by that thread itself or interrupt
 /// handlers running in the thread's context.
-#[repr(C)]
 pub struct MemoryAllocationState {
     /// Notice that we aren't using atomic operations to access the field.  We don't need atomic
     /// operations here as long as...
@@ -673,18 +548,6 @@ pub struct MemoryAllocationState {
     // Accessed only by the owning thread and its interrupt handlers.
     disable_count: UnsafeCell<u32>,
 }
-
-// Compile-time layout assertions against <kernel/thread_layout.h>.
-static_assert!(
-    size_of::<MemoryAllocationState>() == size_of::<layout::MemoryAllocationStateStorage>()
-);
-static_assert!(
-    align_of::<MemoryAllocationState>() == align_of::<layout::MemoryAllocationStateStorage>()
-);
-static_assert!(
-    offset_of!(MemoryAllocationState, disable_count)
-        == layout::MemoryAllocationStateLayout_kDisableCountOffset
-);
 
 impl MemoryAllocationState {
     /// Creates a new [`MemoryAllocationState`] with allocations enabled (`disable_count == 0`).
@@ -740,8 +603,7 @@ impl MemoryAllocationState {
     }
 }
 
-/// Buffering for Debuglog output (C++ `Thread::Linebuffer`).
-#[repr(C)]
+/// Buffering for Debuglog output.
 #[derive(Debug)]
 pub struct Linebuffer {
     /// Number of bytes of `buffer` in use.
@@ -766,35 +628,26 @@ impl Default for Linebuffer {
     }
 }
 
-// Compile-time layout assertions against <kernel/thread_layout.h>.
-static_assert!(Linebuffer::BUFFER_SIZE == layout::ThreadLinebufferLayout_kBufferSize);
-static_assert!(size_of::<Linebuffer>() == size_of::<layout::ThreadLinebufferStorage>());
-static_assert!(align_of::<Linebuffer>() == align_of::<layout::ThreadLinebufferStorage>());
-static_assert!(offset_of!(Linebuffer, pos) == layout::ThreadLinebufferLayout_kPosOffset);
-static_assert!(offset_of!(Linebuffer, buffer) == layout::ThreadLinebufferLayout_kBufferOffset);
-
 /// A Zircon kernel thread.
 ///
-/// Its layout is shared with `<kernel/thread.h>` and checked against `<kernel/thread_layout.h>`.
 /// `Thread` is always constructed and destroyed in place in Rust (via `pin_init` /
-/// `kalloc::Box::try_pin_init` / [`Thread::init_in_place`]) and is never moved by value. Members
-/// Rust does not access directly are `zr::Opaque` storage of the corresponding size and alignment.
+/// `kalloc::Box::try_pin_init` / [`Thread::init_in_place`]) and is never moved by value.
 ///
 /// `KCell<_, ThreadLockClass>` marks members guarded by the thread's `ChainLock`; they are
 /// reached only through accessors on `ChainLockProof<'_, Thread>`. Comments on the remaining
 /// interior-mutable members state their synchronization rules.
 ///
+/// `#[repr(C)]` keeps the members in declaration order, so the most active ones stay grouped near
+/// the front for cache locality.
+///
 /// # Safety Invariant
 ///
 /// Any `&Thread` or `&mut Thread` reference must point to a valid, initialized `Thread`.
-// LINT.IfChange(ThreadLayout)
 #[derive(DoublyLinkedListContainable, SinglyLinkedListContainable)]
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct Thread {
-    // The `ChainLockable` base: the lock guarding the `KCell<_, ThreadLockClass>` members.
-    // `ClassedChainLock` is `repr(transparent)` over `ChainLock`, so a plain `ChainLock` sits at
-    // offset 0.
+    // The lock guarding the `KCell<_, ThreadLockClass>` members.
     lock: ClassedChainLock<ThreadLockClass>,
 
     canary: fbl::Canary<{ fbl::magic(b"thrd") }>,
@@ -806,8 +659,10 @@ pub struct Thread {
     //
     // Relaxed atomic. Each flag is an independent bit: the owning thread mutates
     // `THREAD_FLAG_RESTRICTED_KICK_PENDING` lock-free, `THREAD_FLAG_IDLE`/`THREAD_FLAG_VCPU` are
-    // set during setup, and `THREAD_FLAG_DETACHED`/`THREAD_FLAG_FREE_STRUCT` are set at creation
-    // or under `get_lock()`.
+    // set during setup, `THREAD_FLAG_DETACHED`/`THREAD_FLAG_FREE_STRUCT` are set at creation or
+    // under `get_lock()`, and `THREAD_FLAG_HAS_MIGRATE_FN` is maintained in lockstep with
+    // `migrate_fn.is_some()` by `ChainLockProof::set_migrate_fn_locked` under `get_lock()` (plus
+    // the owning scheduler's `queue_lock_` when `curr_cpu != INVALID_CPU`).
     flags: RelaxedAtomicU32,
     signals: RelaxedAtomicU32,
     // Guard: split (see `scheduler::SchedulerState`). `base_profile`, `inherited_profile_values`,
@@ -823,14 +678,16 @@ pub struct Thread {
     // `ChainLockProof::<Thread>::scheduler_state`; the `effective_profile` of a thread blocked in
     // a wait queue may also be read under that queue's lock (`effective_profile_in_wait_queue`).
     #[pin]
-    scheduler_state: Opaque<layout::ThreadSchedulerStateStorage>,
+    scheduler_state: UnsafeCell<scheduler::SchedulerState>,
     // Guard: `scheduler_variable_lock_` (a `fbl::NullLock`), i.e. the scheduler's own discipline.
+    // Wrapped in `ManuallyDrop` so `PinnedDrop::drop` destroys it in reverse declaration order
+    // before Rust's automatic field drop glue runs `canary`.
     #[pin]
-    scheduler_queue_state: Opaque<layout::ThreadSchedulerQueueStateStorage>,
+    scheduler_queue_state: UnsafeCell<ManuallyDrop<scheduler::SchedulerQueueState>>,
     // Guard: `get_lock()`; each member of `ThreadState` carries its own cell type.
     #[pin]
     pub(super) wait_queue_state: ThreadState,
-    // Guard: `get_lock()`. Matches `Thread::owned_wait_queues_` `OpaqueStorage` in `thread.h`.
+    // Guard: `get_lock()`.
     #[pin]
     owned_wait_queues: KCell<OwnedWaitQueueList, ThreadLockClass>,
     #[pin]
@@ -840,21 +697,21 @@ pub struct Thread {
 
     /// Must only be accessed by "this" thread.
     // Owned `RestrictedState` pointer; reached through `current_restricted_state`.
-    restricted_state: UnsafeCell<*mut c_void>,
+    restricted_state: UnsafeCell<*mut RestrictedState>,
 
     /// state for runtime lock validation when in thread context
+    // Wrapped in `ManuallyDrop` so `PinnedDrop::drop` destroys it in reverse declaration order
+    // before `restricted_state`, `scheduler_queue_state`, and `canary`.
     #[cfg(with_lock_dep)]
     #[pin]
-    lock_state: Opaque<layout::ThreadLockStateStorage>,
+    lock_state: ManuallyDrop<ThreadLockState>,
 
     /// The current address space this thread is associated with.
     /// This can be null if this is a kernel thread.
     /// See the comments near active_aspace() for more details.
-    // Stored as `AtomicPtr<c_void>` so `Thread` remains FFI-safe (`improper_ctypes`-clean)
-    // without requiring `VmAspace`'s embedded per-arch `ArchVmAspace` to be `#[repr(C)]`.
     // Safety invariant: always null or a `*mut VmAspace` stored by `switch_aspace` /
     // `switch_aspace_raw`.
-    aspace: AtomicPtr<c_void>,
+    aspace: AtomicPtr<VmAspace>,
 
     /// Saved by SignalPolicyException() to store the type of policy error, and
     /// passed to exception dispatch in ProcessPendingSignals().
@@ -882,19 +739,28 @@ pub struct Thread {
     tid: RelaxedAtomicU64,
     pid: RelaxedAtomicU64,
 
+    /// The process's vDSO code address, cached by the syscall dispatcher on this thread's first
+    /// syscall (zero until then) so that syscall entry need not walk to the process. Only
+    /// accessed by the thread itself, through [`Self::syscall_vdso_code_address_ptr`] and
+    /// [`Self::set_syscall_vdso_code_address_ptr`].
+    syscall_vdso_code_address: RelaxedAtomicUsize,
+
     /// Architecture-specific stuff.
+    // Interior-mutable via `UnsafeCell`: mutated through raw pointers (`get_arch`) and assembly
+    // context-switch/exception paths even while `&Thread` references exist.
     #[pin]
-    arch: Opaque<layout::ThreadArchStorage>,
+    arch: UnsafeCell<ArchThread>,
 
     /// `KernelStack` storage. Constructed in place by Rust (`Thread::init`), initialized via
     /// `stack_init` / `KernelStack::init`, read through `stack`, and torn down on `Thread` drop.
-    #[pin]
-    stack: Opaque<layout::ThreadStackStorage>,
+    // Wrapped in `ManuallyDrop` so `PinnedDrop::drop` tears it down before `user_thread`,
+    // `lock_state`, `restricted_state`, `scheduler_queue_state`, and `canary`.
+    stack: UnsafeCell<ManuallyDrop<KernelStack>>,
 
     /// Active `DeferredDeleteScope` for unified deferred object destruction: either a
     /// stack-allocated scope or `syscall_deferred_delete_scope` below.
     // Guard: the owning thread.
-    recursive_object_deletion_list: UnsafeCell<*mut c_void>,
+    recursive_object_deletion_list: UnsafeCell<Option<NonNull<DeferredDeleteScope>>>,
 
     /// Root `DeferredDeleteScope` that the syscall path (`do_syscall_pre` / `do_syscall_post`)
     /// installs in `recursive_object_deletion_list` for the duration of every syscall. A thread
@@ -908,10 +774,9 @@ pub struct Thread {
     syscall_deferred_delete_scope: UnsafeCell<MaybeUninit<DeferredDeleteScope>>,
 
     /// This always includes the trailing NUL.
-    // NUL-terminated name buffer, byte-wise relaxed atomics: `set_name` (and C++
-    // `Thread::Current::SetName`, which forwards to it) writes it without a lock and readers
-    // (`name_bytes`, `name_bytes_ptr`, C++ `name()`) copy or read it lock-free, tolerating a torn
-    // name. Same layout as `char[ZX_MAX_NAME_LEN]`.
+    // NUL-terminated name buffer, byte-wise relaxed atomics: `set_name` writes it without a lock
+    // and readers (`name_bytes`, `name_bytes_ptr`) copy or read it lock-free, tolerating a torn
+    // name.
     #[pin]
     name: [AtomicU8; ZX_MAX_NAME_LEN],
 
@@ -942,11 +807,11 @@ pub struct Thread {
     /// Provides a way to execute custom logic when a thread must be migrated between CPUs.
     // Wrapped in `ManuallyDrop` so `PinnedDrop::drop` tears down callbacks before `rseq_accessor`
     // and `canary`, and Rust's automatic field drop glue skips them.
-    migrate_fn: KCell<ManuallyDrop<CallbackSlot<MigrateFn>>, ThreadLockClass>,
+    migrate_fn: KCell<ManuallyDrop<Option<MigrateFn>>, ThreadLockClass>,
 
     /// Provides a way to execute custom logic when a thread is context switched to or away from.
     // Wrapped in `ManuallyDrop` (see `migrate_fn`).
-    context_switch_fn: KCell<ManuallyDrop<CallbackSlot<ContextSwitchFn>>, ThreadLockClass>,
+    context_switch_fn: KCell<ManuallyDrop<Option<ContextSwitchFn>>, ThreadLockClass>,
 
     /// An Accessor for the thread's restartable sequence structure, if any.
     ///
@@ -1000,140 +865,17 @@ pub struct Thread {
     // Guard: `preempt_disabled_token`; see `memory_stall_state` / `set_memory_stall_state` above.
     memory_stall_state: UnsafeCell<ThreadStallState>,
 }
-// LINT.ThenChange(
-//   //zircon/kernel/include/kernel/thread.h:ThreadLayout,
-//   //zircon/kernel/include/kernel/thread_layout.h:ThreadLayout,
-// )
 
-// Compile-time layout assertions against <kernel/thread_layout.h>.
-static_assert!(size_of::<Thread>() == size_of::<layout::ThreadStorage>());
-static_assert!(align_of::<Thread>() == align_of::<layout::ThreadStorage>());
-static_assert!(offset_of!(Thread, lock) == 0);
-static_assert!(offset_of!(Thread, lock) == layout::ThreadLayout_kLockOffset);
-static_assert!(offset_of!(Thread, canary) == layout::ThreadLayout_kCanaryOffset);
-static_assert!(offset_of!(Thread, flags) == layout::ThreadLayout_kFlagsOffset);
-static_assert!(offset_of!(Thread, signals) == layout::ThreadLayout_kSignalsOffset);
-static_assert!(offset_of!(Thread, scheduler_state) == layout::ThreadLayout_kSchedulerStateOffset);
-static_assert!(
-    size_of::<scheduler::SchedulerState>() == size_of::<layout::ThreadSchedulerStateStorage>()
-);
-static_assert!(
-    align_of::<scheduler::SchedulerState>() == align_of::<layout::ThreadSchedulerStateStorage>()
-);
 // `PinnedDrop for Thread` skips `scheduler_state` and `Scheduler::initialize_thread` overwrites it
 // via `ptr::write`, so `SchedulerState` must remain trivially destructible and must stay free of
 // self-references (or intrusive links).
 static_assert!(!core::mem::needs_drop::<scheduler::SchedulerState>());
-static_assert!(
-    offset_of!(Thread, scheduler_queue_state) == layout::ThreadLayout_kSchedulerQueueStateOffset
-);
-static_assert!(
-    size_of::<scheduler::SchedulerQueueState>()
-        == size_of::<layout::ThreadSchedulerQueueStateStorage>()
-);
-static_assert!(
-    align_of::<scheduler::SchedulerQueueState>()
-        == align_of::<layout::ThreadSchedulerQueueStateStorage>()
-);
-static_assert!(offset_of!(Thread, wait_queue_state) == layout::ThreadLayout_kWaitQueueStateOffset);
-static_assert!(
-    offset_of!(Thread, owned_wait_queues) == layout::ThreadLayout_kOwnedWaitQueuesOffset
-);
-static_assert!(offset_of!(Thread, task_state) == layout::ThreadLayout_kTaskStateOffset);
-static_assert!(offset_of!(Thread, preemption_state) == layout::ThreadLayout_kPreemptionStateOffset);
-static_assert!(
-    offset_of!(Thread, memory_allocation_state)
-        == layout::ThreadLayout_kMemoryAllocationStateOffset
-);
-static_assert!(offset_of!(Thread, restricted_state) == layout::ThreadLayout_kRestrictedStateOffset);
-#[cfg(with_lock_dep)]
-static_assert!(offset_of!(Thread, lock_state) == layout::ThreadLayout_kLockStateOffset);
-#[cfg(with_lock_dep)]
-static_assert!(
-    size_of::<crate::lockdep_rs::ThreadLockState>() == size_of::<layout::ThreadLockStateStorage>()
-);
-#[cfg(with_lock_dep)]
-static_assert!(
-    align_of::<crate::lockdep_rs::ThreadLockState>()
-        == align_of::<layout::ThreadLockStateStorage>()
-);
-static_assert!(offset_of!(Thread, aspace) == layout::ThreadLayout_kAspaceOffset);
-static_assert!(
-    offset_of!(Thread, extra_policy_exception_code)
-        == layout::ThreadLayout_kExtraPolicyExceptionCodeOffset
-);
-static_assert!(
-    offset_of!(Thread, extra_policy_exception_data)
-        == layout::ThreadLayout_kExtraPolicyExceptionDataOffset
-);
-static_assert!(
-    offset_of!(Thread, can_own_wait_queues) == layout::ThreadLayout_kCanOwnWaitQueuesOffset
-);
-static_assert!(offset_of!(Thread, user_thread) == layout::ThreadLayout_kUserThreadOffset);
-static_assert!(offset_of!(Thread, tid) == layout::ThreadLayout_kTidOffset);
-static_assert!(offset_of!(Thread, pid) == layout::ThreadLayout_kPidOffset);
-static_assert!(offset_of!(Thread, arch) == layout::ThreadLayout_kArchOffset);
-static_assert!(offset_of!(Thread, stack) == layout::ThreadLayout_kStackOffset);
-static_assert!(size_of::<KernelStack>() == size_of::<layout::ThreadStackStorage>());
-static_assert!(align_of::<KernelStack>() == align_of::<layout::ThreadStackStorage>());
-static_assert!(
-    offset_of!(Thread, recursive_object_deletion_list)
-        == layout::ThreadLayout_kRecursiveObjectDeletionListOffset
-);
-static_assert!(
-    offset_of!(Thread, syscall_deferred_delete_scope)
-        == layout::ThreadLayout_kSyscallDeferredDeleteScopeOffset
-);
-static_assert!(offset_of!(Thread, name) == layout::ThreadLayout_kNameOffset);
-static_assert!(size_of::<[AtomicU8; ZX_MAX_NAME_LEN]>() == size_of::<[c_char; ZX_MAX_NAME_LEN]>());
-static_assert!(
-    align_of::<[AtomicU8; ZX_MAX_NAME_LEN]>() == align_of::<[c_char; ZX_MAX_NAME_LEN]>()
-);
-static_assert!(offset_of!(Thread, linebuffer) == layout::ThreadLayout_kLinebufferOffset);
-static_assert!(offset_of!(Thread, lock_flow_id) == layout::ThreadLayout_kLockFlowIdOffset);
-static_assert!(offset_of!(Thread, user_state_saved) == layout::ThreadLayout_kUserStateSavedOffset);
-static_assert!(offset_of!(Thread, migrate_pending) == layout::ThreadLayout_kMigratePendingOffset);
-static_assert!(offset_of!(Thread, migrate_fn) == layout::ThreadLayout_kMigrateFnOffset);
-static_assert!(size_of::<CallbackSlot<MigrateFn>>() == size_of::<layout::ThreadCallbackStorage>());
-static_assert!(
-    align_of::<CallbackSlot<MigrateFn>>() == align_of::<layout::ThreadCallbackStorage>()
-);
-static_assert!(size_of::<Option<MigrateFn>>() == size_of::<layout::ThreadCallbackStorage>());
-static_assert!(align_of::<Option<MigrateFn>>() == align_of::<layout::ThreadCallbackStorage>());
-static_assert!(
-    offset_of!(Thread, context_switch_fn) == layout::ThreadLayout_kContextSwitchFnOffset
-);
-static_assert!(
-    size_of::<CallbackSlot<ContextSwitchFn>>() == size_of::<layout::ThreadCallbackStorage>()
-);
-static_assert!(
-    align_of::<CallbackSlot<ContextSwitchFn>>() == align_of::<layout::ThreadCallbackStorage>()
-);
-static_assert!(size_of::<Option<ContextSwitchFn>>() == size_of::<layout::ThreadCallbackStorage>());
-static_assert!(
-    align_of::<Option<ContextSwitchFn>>() == align_of::<layout::ThreadCallbackStorage>()
-);
-static_assert!(offset_of!(Thread, rseq_accessor) == layout::ThreadLayout_kRseqAccessorOffset);
-static_assert!(offset_of!(Thread, sampling_session) == layout::ThreadLayout_kSamplingSessionOffset);
-static_assert!(
-    offset_of!(Thread, migrate_list_node) == layout::ThreadLayout_kMigrateListNodeOffset
-);
-static_assert!(offset_of!(Thread, thread_list_node) == layout::ThreadLayout_kThreadListNodeOffset);
-static_assert!(
-    offset_of!(Thread, unblock_list_node) == layout::ThreadLayout_kUnblockListNodeOffset
-);
-static_assert!(
-    offset_of!(Thread, save_state_list_node) == layout::ThreadLayout_kSaveStateListNodeOffset
-);
-static_assert!(
-    offset_of!(Thread, memory_stall_state) == layout::ThreadLayout_kMemoryStallStateOffset
-);
 
 // SAFETY: Every interior mutation Rust performs through `&Thread` is either on an atomic, on a
 // `KCell<_, ThreadLockClass>` reached through a `ChainLockProof<'_, Thread>` (which proves `lock`
 // is held), or on `wait_queue_state`'s tree bookkeeping from WAVL tree hooks that run under the
-// containing wait queue's lock. The remaining `UnsafeCell` and `Opaque` members are accessed only
-// under the synchronization rules on each field.
+// containing wait queue's lock. The remaining `UnsafeCell` and `ThreadLockState` members are
+// accessed only under the synchronization rules on each field.
 unsafe impl Sync for Thread {}
 
 // SAFETY: `lock` guards every `KCell<_, ThreadLockClass>` member of `Thread` (including those of
@@ -1189,8 +931,8 @@ impl PinnedDrop for Thread {
         debug_assert!(!self.thread_list_node.in_container());
         debug_assert!(!self.migrate_list_node.in_container());
 
-        // Explicitly tear down callbacks, `rseq_accessor`, and `Opaque`/raw-owned resources in
-        // reverse declaration order before Rust's automatic forward field drops run `canary`
+        // Explicitly tear down callbacks, `rseq_accessor`, and `ManuallyDrop`/raw-owned resources
+        // in reverse declaration order before Rust's automatic forward field drops run `canary`
         // (ensuring `canary` remains valid while callbacks, `rseq_accessor`, `stack`,
         // `user_thread`, and `restricted_state` drop).
         let this = self.project();
@@ -1199,13 +941,12 @@ impl PinnedDrop for Thread {
         // else would catch a `Thread` destroyed with a scope still installed (and objects possibly
         // still queued on it).
         debug_assert!(
-            this.recursive_object_deletion_list.get_mut().is_null(),
+            this.recursive_object_deletion_list.get_mut().is_none(),
             "Thread dropped with active DeferredDeleteScope",
         );
 
         // Drop registered migration and context-switch callbacks before `rseq_accessor` and other
-        // fields (both are wrapped in `ManuallyDrop`, so field drop glue skips them), matching C++
-        // `rust_thread_callbacks_drop(&migrate_fn_, &context_switch_fn_)`.
+        // fields (both are wrapped in `ManuallyDrop`, so field drop glue skips them).
         // SAFETY: `migrate_fn` and `context_switch_fn` are initialized and wrapped in
         // `ManuallyDrop`; this is their sole destruction.
         unsafe {
@@ -1219,10 +960,9 @@ impl PinnedDrop for Thread {
         // destruction.
         unsafe { ManuallyDrop::drop(this.rseq_accessor.get_mut()) };
 
-        // SAFETY: `stack` was initialized in place by `Thread::init_raw` as a `KernelStack`
-        // (matching size and alignment asserted above), and `Opaque` does not drop its contents
-        // automatically, so this is its sole destruction (calling `KernelStack::teardown()`).
-        unsafe { ptr::drop_in_place(this.stack.get().cast::<KernelStack>()) };
+        // SAFETY: `stack` was initialized in place by `Thread::init_raw` and is wrapped in
+        // `ManuallyDrop`, so this is its sole destruction (calling `KernelStack::teardown()`).
+        unsafe { ManuallyDrop::drop(this.stack.get_mut()) };
 
         // Drop the strong reference to `ThreadDispatcher`, if any. `PinnedDrop::drop` holds
         // exclusive `Pin<&mut Self>`, and the thread join / `free_dpc` handoff already provides
@@ -1236,12 +976,12 @@ impl PinnedDrop for Thread {
 
         // Destroy `lock_state` (asserting `acquired_locks` is empty).
         #[cfg(with_lock_dep)]
-        // SAFETY: `lock_state` was initialized in place by `ThreadLockState::init()` (matching
-        // size and alignment asserted above), and `Opaque` does not drop its contents
-        // automatically, so this is its sole destruction.
+        // SAFETY: `lock_state` was initialized in place by `ThreadLockState::init()` and is
+        // wrapped in `ManuallyDrop`, so this is its sole destruction; `PinnedDrop::drop` holds
+        // exclusive `Pin<&mut Self>` and never moves `lock_state` out of place.
         unsafe {
-            ptr::drop_in_place(this.lock_state.get().cast::<crate::lockdep_rs::ThreadLockState>());
-        }
+            ManuallyDrop::drop(this.lock_state.get_unchecked_mut())
+        };
 
         // Destroy `RestrictedState`, if any.
         let rs = core::mem::take(this.restricted_state.get_mut());
@@ -1249,18 +989,15 @@ impl PinnedDrop for Thread {
             core::hint::cold_path();
             // SAFETY: `rs` was allocated via `kalloc::Box` in `RestrictedState::create` and
             // installed via `current_set_restricted_state`.
-            drop(unsafe { kalloc::Box::from_raw(rs.cast::<RestrictedState>()) });
+            drop(unsafe { kalloc::Box::from_raw(rs) });
         }
 
         // Destroy `scheduler_queue_state` (`WavlTreeNode::drop` debug-asserts `!in_container()`).
-        // SAFETY: `scheduler_queue_state` was initialized in place by `SchedulerQueueState::init()`
-        // (matching size and alignment asserted above), and `Opaque` does not drop its contents
-        // automatically, so this is its sole destruction.
-        unsafe {
-            ptr::drop_in_place(
-                this.scheduler_queue_state.get().cast::<scheduler::SchedulerQueueState>(),
-            );
-        }
+        // SAFETY: `scheduler_queue_state` was initialized in place by
+        // `SchedulerQueueState::init()` and is wrapped in `ManuallyDrop`, so this is its sole
+        // destruction; `PinnedDrop::drop` holds exclusive `Pin<&mut Self>` and never moves
+        // `scheduler_queue_state` out of place.
+        unsafe { ManuallyDrop::drop(this.scheduler_queue_state.get_unchecked_mut().get_mut()) };
 
         // `owned_wait_queues` is a `DoublyLinkedList` of unmanaged pointers. Its `PinnedDrop`
         // impl debug-asserts if it is not empty when it destructs; we do not need to do so here.
@@ -1273,50 +1010,23 @@ impl Thread {
     /// The sampling session value of a thread not associated with any session.
     pub const INVALID_SAMPLING_SESSION: u64 = u64::MAX;
 
-    /// Returns an in-place initializer for an `Opaque<T>` whose valid default representation is
-    /// all-zero bytes, avoiding materializing a stack temporary.
+    /// Returns an in-place initializer for a `ManuallyDrop<T>` backed by a `PinInit<T,
+    /// Infallible>`.
     ///
     /// # Safety
     ///
-    /// All-zero bytes must be a valid initialized representation of the underlying type stored in
-    /// `Opaque<T>`.
+    /// If `T` is `!Unpin` and needs drop, the owner must keep the `ManuallyDrop<T>` pinned and
+    /// explicitly drop `T` in place before deallocating or reusing its storage (in particular, the
+    /// initializer must not precede a fallible sibling initializer whose failure would drop
+    /// `ManuallyDrop<T>` without dropping `T`).
     #[inline]
-    unsafe fn init_zeroed_opaque<T>() -> impl PinInit<Opaque<T>, core::convert::Infallible> {
-        // SAFETY: `pin_init_from_closure` guarantees `slot` is non-null, aligned, and valid for
-        // writes of `Opaque<T>`, and the caller guarantees all-zero bytes are valid for `T`.
-        unsafe {
-            pin_init::pin_init_from_closure(|slot: *mut Opaque<T>| {
-                ptr::write_bytes(slot, 0, 1);
-                Ok(())
-            })
-        }
-    }
-
-    /// Returns an in-place initializer for an `Opaque<S>` backed by a `PinInit<T, Infallible>`.
-    ///
-    /// # Safety
-    ///
-    /// `T` must have the exact size and alignment of `Opaque<S>`, and if `T` needs drop, the owner
-    /// of the `Opaque<S>` must explicitly drop it in place.
-    #[inline]
-    unsafe fn init_opaque_pin_init<S, T>(
+    unsafe fn init_manually_drop<T>(
         init: impl PinInit<T, core::convert::Infallible>,
-    ) -> impl PinInit<Opaque<S>, core::convert::Infallible> {
-        const {
-            assert!(size_of::<T>() == size_of::<Opaque<S>>());
-            assert!(align_of::<T>() == align_of::<Opaque<S>>());
-        }
-        // SAFETY: `pin_init_from_closure` guarantees `slot` is non-null, aligned, and valid for
-        // writes of `Opaque<S>`. `Opaque<S>` is `#[repr(transparent)]` over
-        // `MaybeUninit<UnsafeCell<S>>` with the exact size and alignment of `T` (asserted above),
-        // so `PinInit::__pinned_init` on `slot.cast::<T>()` initializes `slot` in place without
-        // fabricating an intermediate `&'static mut MaybeUninit<T>`.
-        unsafe {
-            pin_init::pin_init_from_closure(move |slot: *mut Opaque<S>| {
-                let Ok(()) = init.__pinned_init(slot.cast::<T>());
-                Ok(())
-            })
-        }
+    ) -> impl PinInit<ManuallyDrop<T>, core::convert::Infallible> {
+        // SAFETY: `ManuallyDrop<T>` is `#[repr(transparent)]` over `T`, so `*mut ManuallyDrop<T>`
+        // is castable to `*mut T` and initializing `T` in place produces a valid
+        // `ManuallyDrop<T>`. The caller upholds `Pin`'s drop and pinning obligations for `T`.
+        unsafe { pin_init::cast_pin_init(init) }
     }
 
     /// Returns an in-place initializer for `Thread::name`, zero-initializing the buffer and
@@ -1348,7 +1058,7 @@ impl Thread {
     /// `system_init_thread_lock_state` when lockdep is enabled.
     ///
     /// Note that this overwrites every field in `slot` in place without running any prior field
-    /// destructors (in particular, `stack` is overwritten with `KernelStack::default()`).
+    /// destructors (in particular, `stack` is overwritten with `KernelStack::new()`).
     ///
     /// # Safety
     ///
@@ -1371,21 +1081,12 @@ impl Thread {
             canary: fbl::Canary::new(),
             flags: RelaxedAtomicU32::new(0),
             signals: RelaxedAtomicU32::new(0),
-            // SAFETY: `SchedulerState` has the exact size and alignment of
-            // `ThreadSchedulerStateStorage` (statically asserted above) and needs no drop.
-            scheduler_state <- unsafe {
-                Self::init_opaque_pin_init::<_, scheduler::SchedulerState>(
-                    scheduler::SchedulerState::init(),
-                )
-            },
-            // SAFETY: `SchedulerQueueState` has the exact size and alignment of
-            // `ThreadSchedulerQueueStateStorage` (statically asserted above), and `Thread::drop`
-            // drops it in place.
-            scheduler_queue_state <- unsafe {
-                Self::init_opaque_pin_init::<_, scheduler::SchedulerQueueState>(
-                    scheduler::SchedulerQueueState::init(),
-                )
-            },
+            scheduler_state <- UnsafeCell::pin_init(scheduler::SchedulerState::init()),
+            // SAFETY: `scheduler_queue_state` is structurally `#[pin]`, `init_raw` is infallible,
+            // and `Thread::drop` explicitly drops `scheduler_queue_state` in place.
+            scheduler_queue_state <- UnsafeCell::pin_init(unsafe {
+                Self::init_manually_drop(scheduler::SchedulerQueueState::init())
+            }),
             wait_queue_state <- ThreadState::init(),
             owned_wait_queues <- KCell::pin_init(OwnedWaitQueueList::new()),
             task_state <- TaskState::init_default(),
@@ -1393,24 +1094,15 @@ impl Thread {
             memory_allocation_state: MemoryAllocationState::new(),
             restricted_state: UnsafeCell::new(ptr::null_mut()),
             #[cfg(with_lock_dep)]
-            // SAFETY: `Opaque<ThreadLockStateStorage>` is `#[repr(transparent)]` over
-            // `MaybeUninit<UnsafeCell<ThreadLockStateStorage>>` with the exact size and alignment
-            // of `ThreadLockState` (statically asserted above). `PinInit::__pinned_init`
-            // initializes `slot` in place via raw pointers without fabricating `&'static mut`,
-            // after which `&*lock_state_ptr` is valid for `system_init_thread_lock_state`, and
-            // `Thread::drop` later drops it in place.
+            // SAFETY: `lock_state` is structurally `#[pin]`, `init_raw` is infallible, and
+            // `Thread::drop` explicitly drops `lock_state` in place.
             lock_state <- unsafe {
-                pin_init::pin_init_from_closure(
-                    move |slot: *mut Opaque<layout::ThreadLockStateStorage>| {
-                        let lock_state_ptr = slot.cast::<crate::lockdep_rs::ThreadLockState>();
-                        let Ok(()) = crate::lockdep_rs::ThreadLockState::init()
-                            .__pinned_init(lock_state_ptr);
-                        if init_lock_state {
-                            crate::lockdep_rs::system_init_thread_lock_state(&*lock_state_ptr);
-                        }
-                        Ok::<(), core::convert::Infallible>(())
-                    },
-                )
+                Self::init_manually_drop(ThreadLockState::init().pin_chain(move |state| {
+                    if init_lock_state {
+                        crate::lockdep_rs::system_init_thread_lock_state(&state);
+                    }
+                    Ok(())
+                }))
             },
             aspace: AtomicPtr::new(ptr::null_mut()),
             extra_policy_exception_code: KCell::new(0),
@@ -1419,29 +1111,18 @@ impl Thread {
             user_thread: AtomicPtr::new(ptr::null_mut()),
             tid: RelaxedAtomicU64::new(crate::kernel::koid::generate()),
             pid: RelaxedAtomicU64::new(ZX_KOID_INVALID),
-            // SAFETY: `arch_thread` is a POD struct whose valid default representation is
-            // all-zero bytes.
-            arch <- unsafe { Self::init_zeroed_opaque::<layout::ThreadArchStorage>() },
-            // SAFETY: `Opaque<ThreadStackStorage>` is `#[repr(transparent)]` over
-            // `MaybeUninit<UnsafeCell<ThreadStackStorage>>` with the exact size and alignment of
-            // `KernelStack` (statically asserted above), and `Thread::drop` drops it in place.
-            stack <- unsafe {
-                pin_init::pin_init_from_closure(
-                    |slot: *mut Opaque<layout::ThreadStackStorage>| {
-                        slot.cast::<KernelStack>().write(KernelStack::default());
-                        Ok::<(), core::convert::Infallible>(())
-                    },
-                )
-            },
-            recursive_object_deletion_list: UnsafeCell::new(ptr::null_mut()),
+            syscall_vdso_code_address: RelaxedAtomicUsize::new(0),
+            arch <- pin_init::init_zeroed(),
+            stack: UnsafeCell::new(ManuallyDrop::new(KernelStack::new())),
+            recursive_object_deletion_list: UnsafeCell::new(None),
             syscall_deferred_delete_scope: UnsafeCell::new(MaybeUninit::uninit()),
             name <- Self::init_name(name),
             linebuffer: UnsafeCell::new(Linebuffer::new()),
             lock_flow_id: RelaxedAtomicU64::new(0),
             user_state_saved: KCell::new(false),
             migrate_pending: KCell::new(false),
-            migrate_fn: KCell::new(ManuallyDrop::new(CallbackSlot::none())),
-            context_switch_fn: KCell::new(ManuallyDrop::new(CallbackSlot::none())),
+            migrate_fn: KCell::new(ManuallyDrop::new(None)),
+            context_switch_fn: KCell::new(ManuallyDrop::new(None)),
             rseq_accessor: UnsafeCell::new(ManuallyDrop::new(crate::page_map::Accessor::default())),
             sampling_session: RelaxedAtomicU64::new(Self::INVALID_SAMPLING_SESSION),
             migrate_list_node: DoublyLinkedListNode::new(),
@@ -1491,7 +1172,7 @@ impl Thread {
     /// Constructs a named `Thread` directly in place in `storage`.
     ///
     /// Overwrites every field in `storage` in place without running any prior field destructors
-    /// (in particular, `stack` is overwritten with `KernelStack::default()`).
+    /// (in particular, `stack` is overwritten with `KernelStack::new()`).
     ///
     /// # Safety
     ///
@@ -1513,11 +1194,14 @@ impl Thread {
 
     /// Allocates and constructs a `Thread` in place on the kernel heap using fallible allocation.
     fn try_alloc_with(name: &[u8], init_lock_state: bool) -> Option<NonNull<Self>> {
-        let mut storage = kalloc::Box::<Self>::try_new_uninit().ok()?;
+        let storage = kalloc::Box::<Self>::try_new_uninit().ok()?;
+        // Take the pointer out of the `Box` before initializing, so initializing never goes
+        // through a `Box` that is still live.
+        let storage = kalloc::Box::into_non_null(storage).cast::<Self>();
         // SAFETY: `storage` is freshly heap-allocated, aligned, exclusively owned, uninitialized,
         // and stays pinned at its heap address until destroyed in place and freed.
-        unsafe { Self::init_raw(storage.as_mut_ptr(), name, init_lock_state) };
-        Some(kalloc::Box::into_non_null(storage).cast::<Self>())
+        unsafe { Self::init_raw(storage.as_ptr(), name, init_lock_state) };
+        Some(storage)
     }
 
     /// Allocates and constructs a named `Thread` in place on the kernel heap using fallible
@@ -1578,13 +1262,15 @@ impl Thread {
     #[inline]
     pub unsafe fn stack_init(thread: *mut Self) -> Result<(), Status> {
         debug_assert!(!thread.is_null());
-        // SAFETY: `thread` points to a valid `Thread` per the caller, and `&raw const` projects the
-        // `stack` field place without forming a reference to the whole `Thread`.
-        let stack = unsafe { &raw const (*thread).stack };
+        // SAFETY: `thread` points to a valid `Thread` per the caller, `&raw const` projects the
+        // `stack` field place without forming a reference to the whole `Thread`, and
+        // `ManuallyDrop<KernelStack>` is `#[repr(transparent)]` over `KernelStack`.
+        let stack =
+            UnsafeCell::raw_get(unsafe { &raw const (*thread).stack }).cast::<KernelStack>();
         // SAFETY: `stack` holds the thread's `KernelStack`, constructed in place by
-        // `Thread::init_raw`, and its size and alignment are asserted above. The caller guarantees
-        // exclusive access to the uninitialized `KernelStack`.
-        unsafe { (*(*stack).get().cast::<KernelStack>()).init() }
+        // `Thread::init_raw`. The caller guarantees exclusive access to the uninitialized
+        // `KernelStack`.
+        unsafe { (*stack).init() }
     }
 
     /// Deletes a heap-allocated `Thread` instance previously allocated with [`Self::create_empty`],
@@ -1644,10 +1330,7 @@ impl Thread {
     pub unsafe fn scheduler_state_raw(this: *const Self) -> *mut scheduler::SchedulerState {
         // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
         // `scheduler_state` field place without forming a reference to the whole `Thread`.
-        let storage = unsafe { &raw const (*this).scheduler_state };
-        // SAFETY: `storage` is the live `Thread`'s `scheduler_state` field (see above); `get` only
-        // yields the pointer to its interior.
-        unsafe { (*storage).get().cast::<scheduler::SchedulerState>() }
+        UnsafeCell::raw_get(unsafe { &raw const (*this).scheduler_state })
     }
 
     /// Raw place of the [`scheduler::SchedulerQueueState`] embedded in `this`, without forming a
@@ -1662,12 +1345,12 @@ impl Thread {
     pub unsafe fn scheduler_queue_state_raw(
         this: *const Self,
     ) -> *mut scheduler::SchedulerQueueState {
-        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
-        // `scheduler_queue_state` field place without forming a reference to the whole `Thread`.
-        let storage = unsafe { &raw const (*this).scheduler_queue_state };
-        // SAFETY: `storage` is the live `Thread`'s `scheduler_queue_state` field (see above);
-        // `get` only yields the pointer to its interior.
-        unsafe { (*storage).get().cast::<scheduler::SchedulerQueueState>() }
+        // SAFETY: `this` points to a valid `Thread` per the caller, `&raw const` projects the
+        // `scheduler_queue_state` field place without forming a reference to the whole `Thread`,
+        // and `ManuallyDrop<SchedulerQueueState>` is `#[repr(transparent)]` over
+        // `SchedulerQueueState`.
+        UnsafeCell::raw_get(unsafe { &raw const (*this).scheduler_queue_state })
+            .cast::<scheduler::SchedulerQueueState>()
     }
 
     /// Asserts that `self`'s canary magic value is valid.
@@ -1988,7 +1671,7 @@ impl Thread {
     /// Copies the name buffer (always NUL-terminated) into `out`.
     #[inline]
     pub fn name_bytes(&self, out: &mut [u8; ZX_MAX_NAME_LEN]) {
-        // Like the C++ lock-free readers (ktrace, `DumpLocked`), the copy may observe a
+        // Like the other lock-free readers (ktrace, thread dumps), the copy may observe a
         // concurrent `set_name` of another thread renaming itself; byte-wise relaxed loads make
         // that a torn name rather than a data race.
         for i in 0..ZX_MAX_NAME_LEN {
@@ -2041,10 +1724,10 @@ impl Thread {
     /// `this` must point to a valid, live [`Thread`].
     #[cfg(with_lock_dep)]
     #[inline]
-    pub unsafe fn lock_state_ptr(this: *mut Self) -> *mut crate::lockdep_rs::ThreadLockState {
+    pub unsafe fn lock_state_ptr(this: *mut Self) -> *mut ThreadLockState {
         // SAFETY: `this` points to a valid `Thread` per the caller, `&raw mut` projects the
         // `lock_state` field place without forming a reference to `Thread` or `lock_state`, and
-        // `ThreadLockState` has the same size and alignment as `ThreadLockStateStorage`.
+        // `ManuallyDrop<ThreadLockState>` is `#[repr(transparent)]` over `ThreadLockState`.
         unsafe { (&raw mut (*this).lock_state).cast() }
     }
 
@@ -2067,7 +1750,9 @@ impl Thread {
     ///
     /// `this` must point to a valid, live [`Thread`].
     #[inline]
-    pub unsafe fn recursive_object_deletion_list_ptr(this: *mut Self) -> *mut *mut c_void {
+    pub unsafe fn recursive_object_deletion_list_ptr(
+        this: *mut Self,
+    ) -> *mut Option<NonNull<DeferredDeleteScope>> {
         // SAFETY: `this` points to a valid, live `Thread` per the caller, and `&raw const` projects
         // the `recursive_object_deletion_list` field place without forming a reference to the whole
         // `Thread`.
@@ -2113,7 +1798,7 @@ impl Thread {
     ///
     /// This may truncate `name`, so that it (including a trailing NUL byte) fits in
     /// `ZX_MAX_NAME_LEN` bytes. Writes to `name` are unsynchronized: concurrent `set_name` calls
-    /// may interleave, and readers (`name_bytes`, C++ `name()`) tolerate a torn name.
+    /// may interleave, and readers (`name_bytes`) tolerate a torn name.
     pub fn set_name(&self, name: &[u8]) {
         Self::write_name_bytes(&self.name, name);
     }
@@ -2144,7 +1829,7 @@ impl Thread {
     /// has been removed under the queue's lock, so the queue lock alone makes this read race-free.
     #[inline]
     pub(super) unsafe fn state_in_wait_queue(&self) -> ThreadStateKind {
-        let p = self.scheduler_state.get().cast::<scheduler::SchedulerState>();
+        let p = self.scheduler_state.get();
         // SAFETY: `p` points at the live storage of the thread's `scheduler::SchedulerState`;
         // only the `state` place is read (the caller excludes concurrent writers of it) and no
         // reference to the surrounding struct is formed.
@@ -2163,11 +1848,11 @@ impl Thread {
     /// to the threads in it (see [`WaitQueueEffectiveProfile`]'s safety invariant).
     #[inline]
     pub(super) unsafe fn effective_profile_in_wait_queue(&self) -> &WaitQueueEffectiveProfile {
-        // SAFETY: `scheduler_state` is the storage of the thread's `SchedulerState`, which is
-        // live for as long as `self` is. `WaitQueueEffectiveProfile` is a `#[repr(transparent)]`
-        // `Opaque<scheduler::SchedulerState>`, with the same size and alignment as
-        // `scheduler::SchedulerState`, asserted against the storage above, so the reference stays
-        // in bounds. The caller upholds `WaitQueueEffectiveProfile`'s safety invariant.
+        // SAFETY: `scheduler_state` holds the thread's `scheduler::SchedulerState` inside an
+        // `UnsafeCell`, live for as long as `self` is. `WaitQueueEffectiveProfile` is a
+        // `#[repr(transparent)]` `Opaque<scheduler::SchedulerState>`, with the exact size and
+        // alignment of `scheduler::SchedulerState`, so the reference stays in bounds. The caller
+        // upholds `WaitQueueEffectiveProfile`'s safety invariant.
         unsafe { &*self.scheduler_state.get().cast::<WaitQueueEffectiveProfile>() }
     }
 
@@ -2179,11 +1864,12 @@ impl Thread {
     /// [`SchedulerState`]'s safety invariant).
     #[inline]
     pub(super) unsafe fn scheduler_state_unchecked(&self) -> &SchedulerState {
-        // SAFETY: `scheduler_state` is the storage of the thread's `SchedulerState`, which is
-        // live for as long as `self` is. `SchedulerState` is a `#[repr(transparent)]`
-        // `Opaque<scheduler::SchedulerState>` with the same size as that storage (asserted above),
-        // so the reference stays in bounds and covers every field. The caller holds this
-        // thread's lock, as `SchedulerState`'s safety invariant requires.
+        // SAFETY: `scheduler_state` holds the thread's `scheduler::SchedulerState` inside an
+        // `UnsafeCell`, live for as long as `self` is. `SchedulerState` is a
+        // `#[repr(transparent)]` `Opaque<scheduler::SchedulerState>`, with the exact size and
+        // alignment of `scheduler::SchedulerState`, so the reference stays in bounds and covers
+        // every field. The caller holds this thread's lock, as `SchedulerState`'s safety
+        // invariant requires.
         unsafe { &*self.scheduler_state.get().cast::<SchedulerState>() }
     }
 
@@ -2191,20 +1877,20 @@ impl Thread {
     ///
     /// # Safety
     ///
-    /// `this` must point to suitably aligned `Thread`-sized storage whose `stack` field holds an
-    /// initialized [`KernelStack`], and nothing may mutate that `KernelStack` while the returned
-    /// reference is live.
+    /// `this` must point to suitably aligned `Thread`-sized storage that remains live for `'a` and
+    /// whose `stack` field holds an initialized [`KernelStack`], and nothing may mutate that
+    /// `KernelStack` while the returned reference is live.
     #[inline(always)]
     unsafe fn stack<'a>(this: *const Self) -> &'a KernelStack {
         debug_assert!(!this.is_null() && this.is_aligned());
-        // SAFETY: `this` points to aligned `Thread`-sized storage per the caller, and `&raw const`
-        // projects the `stack` field place without forming a reference to the whole `Thread`.
-        let stack = unsafe { &raw const (*this).stack };
-        // SAFETY: `Opaque` is `#[repr(transparent)]` over `UnsafeCell<ThreadStackStorage>`, and
-        // `stack` holds an initialized `KernelStack` (with size and alignment asserted after the
-        // struct definition). Casting `stack` directly avoids forming an intermediate `&Opaque`.
-        // The caller ensures it is not mutated while the reference is live.
-        unsafe { &*stack.cast::<KernelStack>() }
+        // SAFETY: `this` points to aligned `Thread`-sized storage per the caller, `&raw const`
+        // projects the `stack` field place without forming a reference to the whole `Thread`,
+        // `UnsafeCell::raw_get` unwraps `UnsafeCell`, and `ManuallyDrop<KernelStack>` is
+        // `#[repr(transparent)]` over `KernelStack`.
+        let stack = UnsafeCell::raw_get(unsafe { &raw const (*this).stack }).cast::<KernelStack>();
+        // SAFETY: `this`'s storage remains live for `'a`, `stack` holds an initialized
+        // `KernelStack`, and the caller ensures it is not mutated while the reference is live.
+        unsafe { &*stack }
     }
 
     /// Allocates a default-constructed, unscheduled test-only [`Thread`] on the heap, returning
@@ -2252,7 +1938,7 @@ impl Thread {
     #[cfg(ktest)]
     #[inline]
     pub fn scheduler_state_ptr(&self) -> *mut scheduler::SchedulerState {
-        self.scheduler_state.get().cast::<scheduler::SchedulerState>()
+        self.scheduler_state.get()
     }
 
     /// Returns `true` if the thread at `this` has its wait-queue tree node currently linked into
@@ -2289,7 +1975,9 @@ impl Thread {
 
     /// Acquires the thread's lock and returns a snapshot of its base profile
     /// (`Thread::SnapshotBaseProfile`).
+    #[inline(never)]
     pub fn snapshot_base_profile(&self) -> scheduler::BaseProfile {
+        assert_no_queue_lock_held("Thread::snapshot_base_profile");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2301,7 +1989,9 @@ impl Thread {
 
     /// Acquires the thread's lock and returns a snapshot of its effective profile
     /// (`Thread::SnapshotEffectiveProfile`).
+    #[inline(never)]
     pub fn snapshot_effective_profile(&self) -> scheduler::EffectiveProfile {
+        assert_no_queue_lock_held("Thread::snapshot_effective_profile");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2315,8 +2005,10 @@ impl Thread {
     ///
     /// Hard affinity will always be respected by the scheduler; the scheduler will panic if it
     /// cannot satisfy this affinity.
+    #[inline(never)]
     pub fn get_cpu_affinity(&self) -> cpu_mask_t {
         self.assert_canary();
+        assert_no_queue_lock_held("Thread::get_cpu_affinity");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2331,8 +2023,10 @@ impl Thread {
     /// Soft affinity indicates where the thread should ideally be scheduled. The scheduler will
     /// respect the mask unless there are no other options (e.g., the soft affinity and hard
     /// affinity don't contain any common CPUs). If the two masks conflict, the hard affinity wins.
+    #[inline(never)]
     pub fn get_soft_cpu_affinity(&self) -> cpu_mask_t {
         self.assert_canary();
+        assert_no_queue_lock_held("Thread::get_soft_cpu_affinity");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2346,7 +2040,9 @@ impl Thread {
     ///
     /// This takes the thread's lock to ensure there are no races while calculating
     /// the runtime of the thread.
+    #[inline(never)]
     pub fn runtime(&self) -> DurationMono {
+        assert_no_queue_lock_held("Thread::runtime");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2358,7 +2054,9 @@ impl Thread {
 
     /// Returns the last CPU the given thread was run on, or `INVALID_CPU` if the
     /// thread has never run (`Thread::LastCpu`).
+    #[inline(never)]
     pub fn last_cpu(&self) -> cpu_num_t {
+        assert_no_queue_lock_held("Thread::last_cpu");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2370,7 +2068,9 @@ impl Thread {
 
     /// Returns both the thread's total runtime and the last CPU it was run on under a single
     /// acquisition of the thread's lock.
+    #[inline(never)]
     pub fn runtime_and_last_cpu(&self) -> (DurationMono, cpu_num_t) {
+        assert_no_queue_lock_held("Thread::runtime_and_last_cpu");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2379,6 +2079,19 @@ impl Thread {
         );
         let proof = guard.proof();
         (proof.runtime(), proof.last_cpu())
+    }
+
+    /// Returns `true` if this thread is currently blocked in a wait queue.
+    #[inline(never)]
+    pub fn is_blocked(&self) -> bool {
+        assert_no_queue_lock_held("Thread::is_blocked");
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::IsBlocked")
+        );
+        matches!(guard.proof().state(), ThreadStateKind::Blocked | ThreadStateKind::BlockedReadLock)
     }
 
     /// Set the pointer to the user-mode thread, this will receive callbacks:
@@ -2462,6 +2175,36 @@ impl Thread {
         unsafe { (*user_thread).load(Ordering::Relaxed) }
     }
 
+    /// Returns the vDSO code address cached by [`Self::set_syscall_vdso_code_address_ptr`], or
+    /// zero if none has been cached yet, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    pub(crate) unsafe fn syscall_vdso_code_address_ptr(this: *const Self) -> usize {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // field place without forming a reference to the whole `Thread`.
+        let field = unsafe { &raw const (*this).syscall_vdso_code_address };
+        // SAFETY: `field` is the live `Thread`'s `syscall_vdso_code_address` field (see above).
+        unsafe { (*field).load() }
+    }
+
+    /// Caches the vDSO code address of the thread's process for
+    /// [`Self::syscall_vdso_code_address_ptr`], without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    pub(crate) unsafe fn set_syscall_vdso_code_address_ptr(this: *const Self, address: usize) {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // field place without forming a reference to the whole `Thread`.
+        let field = unsafe { &raw const (*this).syscall_vdso_code_address };
+        // SAFETY: `field` is the live `Thread`'s `syscall_vdso_code_address` field (see above).
+        unsafe { (*field).store(address) }
+    }
+
     /// Called by the scheduler to update runtime stats for a raw pointer, without forming a
     /// `&Thread`.
     ///
@@ -2515,8 +2258,9 @@ impl Thread {
     ///    (see #1). Note; it is possible that the old thread involved in a context switch is in
     ///    the process of dying, but we know that its process cannot exit (destroying its aspace in
     ///    the process) until after it has context switched for the last time.
-    #[inline]
+    #[inline(never)]
     pub fn get_aspace_ref(&self) -> Option<fbl::RefPtr<VmAspace>> {
+        assert_no_queue_lock_held("Thread::get_aspace_ref");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2524,6 +2268,17 @@ impl Thread {
             clt_tag!("Thread::GetAspaceRef")
         );
         guard.proof().get_aspace_ref_locked()
+    }
+
+    /// Returns `true` if this thread has a non-null address space attached.
+    ///
+    /// Unlocked `Relaxed` snapshot: meaningful only while the caller excludes concurrent address
+    /// space switches (for example, on a uniquely owned unstarted thread).
+    #[inline]
+    fn has_aspace(&self) -> bool {
+        // `Ordering::Relaxed` suffices because only nullness is inspected without dereferencing
+        // the pointer, and callers exclude concurrent `switch_aspace` calls.
+        !self.aspace.load(Ordering::Relaxed).is_null()
     }
 
     /// Returns the last flow id allocated by [`Self::take_next_lock_flow_id_ptr`] for `this`
@@ -2562,20 +2317,29 @@ impl Thread {
     }
 
     /// Returns `true` if `this` has a migration callback registered (`Thread::has_migrate_fn`),
-    /// without forming a `&Thread`.
+    /// without forming a `&Thread` or accessing `(*this).migrate_fn`.
+    ///
+    /// Reads [`THREAD_FLAG_HAS_MIGRATE_FN`] from `(*this).flags` rather than touching
+    /// `(*this).migrate_fn`, so work stealing under only `queue_lock_` never aliases an active
+    /// `&mut` borrow of `(*this).migrate_fn` in [`Self::call_migrate_fn_locked_slow`].
     ///
     /// # Safety
     ///
     /// `this` must point to a valid, live [`Thread`], and the caller must hold either
-    /// `(*this).lock()` or the owning scheduler's `queue_lock_` (which [`Self::set_migrate_fn`]
-    /// acquires when mutating `migrate_fn`).
+    /// `(*this).lock()` or the owning scheduler's `queue_lock_` (which
+    /// [`ChainLockProof::set_migrate_fn_locked`] acquires when updating `migrate_fn` and
+    /// [`THREAD_FLAG_HAS_MIGRATE_FN`]).
     #[inline]
     pub unsafe fn has_migrate_fn_ptr(this: *const Self) -> bool {
-        // SAFETY: `this` points to a valid `Thread` and the caller holds `(*this).lock()` or the
-        // owning scheduler's `queue_lock_`. `KCell` is `#[repr(transparent)]` over
-        // `UnsafeCell<CallbackSlot<MigrateFn>>`, whose `storage` holds an initialized
-        // `Option<MigrateFn>` at offset 0.
-        unsafe { (*(&raw const (*this).migrate_fn).cast::<Option<MigrateFn>>()).is_some() }
+        // SAFETY: `this` points to a valid, live `Thread` per the caller, and `&raw const`
+        // projects the atomic `flags` field without forming `&Thread` or touching `migrate_fn`.
+        // `flags` is a `RelaxedAtomicU32` (`UnsafeCell`-backed `AtomicU32`) and is never
+        // `&mut`-borrowed while the `Thread` is live; holding `(*this).lock()` or the owning
+        // scheduler's `queue_lock_` synchronizes `THREAD_FLAG_HAS_MIGRATE_FN` with
+        // `ChainLockProof::set_migrate_fn_locked`.
+        let flags = unsafe { &raw const (*this).flags };
+        // SAFETY: `flags` is the live `Thread`'s atomic `flags` field (see above).
+        unsafe { ((*flags).load() & THREAD_FLAG_HAS_MIGRATE_FN) != 0 }
     }
 
     /// Returns `true` if a migration is currently in progress for `this`
@@ -2591,6 +2355,60 @@ impl Thread {
         unsafe { *(&raw const (*this).migrate_pending).cast::<bool>() }
     }
 
+    /// Replaces this thread's migration callback under `Thread::get_list_lock()` and `self`'s
+    /// chain lock, dropping any previously registered callback outside the locks.
+    ///
+    /// When `reject_active` is `true` and `migrate_fn.is_some()`, panics (after releasing locks)
+    /// if a migration callback is already registered or a migration is pending.
+    ///
+    /// # Safety
+    ///
+    /// - [`thread_lists_init`] must have completed.
+    /// - `self` must not have been erased via [`Self::erase_from_lists_locked`] and must stay
+    ///   linked in `THREAD_LIST` until this call returns.
+    /// - The caller must not hold `self`'s lock, `Thread::get_list_lock()`, any scheduler
+    ///   `queue_lock_`, or have an active `ChainLockTransaction` on the current CPU
+    ///   (`TA_EXCL(get_list_lock(), get_lock())`).
+    ///
+    /// If these preconditions hold and the current CPU is in blockable context on entry
+    /// (`!ints_disabled()`, `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return whenever no existing
+    /// callback is replaced (for example, on a newly created thread) or the replaced callback's
+    /// `Drop` preserves blockable context.
+    #[inline(never)]
+    unsafe fn set_migrate_fn_inner(&self, migrate_fn: Option<MigrateFn>, reject_active: bool) {
+        let mut already_active = false;
+        let old = {
+            ksync::lock!(let mut list_guard = Self::get_list_lock().lock_policy::<IrqSavePolicy>());
+            crate::kconcurrent::single_chain_lock_guard_owned!(
+                thread_guard,
+                self,
+                NO_IRQ_SAVE_OPTION,
+                clt_tag!("Thread::SetMigrateFn")
+            );
+            let proof = thread_guard.proof();
+            if reject_active
+                && migrate_fn.is_some()
+                && (proof.has_migrate_fn() || proof.migrate_pending())
+            {
+                already_active = true;
+                None
+            } else {
+                // SAFETY: `self` stays linked in `THREAD_LIST` (`thread_lists_init()` completed,
+                // not erased via `erase_from_lists_locked`), the caller holds no scheduler
+                // `queue_lock_` (all per this function's `# Safety` contract), and `list_guard` +
+                // `thread_guard` hold `Thread::get_list_lock()` and `self`'s lock.
+                unsafe { proof.set_migrate_fn_locked(migrate_fn, list_guard.as_mut().token_mut()) }
+            }
+        };
+        assert!(
+            !already_active,
+            "set_migrate_fn cannot replace an active migration callback while running; \
+             clear it with None first"
+        );
+        drop(old);
+    }
+
     /// Sets or clears the migration callback for this thread (`Thread::SetMigrateFn`).
     ///
     /// The migrate function will be invoked twice when a thread is migrated between CPUs: first
@@ -2602,27 +2420,14 @@ impl Thread {
     /// # Safety
     ///
     /// - [`thread_lists_init`] must have completed.
-    /// - `self` must not have been erased via [`Self::erase_from_lists_locked`].
+    /// - `self` must not have been erased via [`Self::erase_from_lists_locked`] and must stay
+    ///   linked in `THREAD_LIST` until this call returns.
     /// - The caller must not hold `self`'s lock, `Thread::get_list_lock()`, any scheduler
     ///   `queue_lock_`, or have an active `ChainLockTransaction` on the current CPU
     ///   (`TA_EXCL(get_list_lock(), get_lock())`).
     pub unsafe fn set_migrate_fn(&self, migrate_fn: Option<MigrateFn>) {
-        let old = {
-            ksync::lock!(let mut list_guard = Self::get_list_lock().lock_policy::<IrqSavePolicy>());
-            crate::kconcurrent::single_chain_lock_guard_owned!(
-                thread_guard,
-                self,
-                NO_IRQ_SAVE_OPTION,
-                clt_tag!("Thread::SetMigrateFn")
-            );
-            // SAFETY: Forwarded from the caller's safety preconditions.
-            unsafe {
-                thread_guard
-                    .proof()
-                    .set_migrate_fn_locked(migrate_fn, list_guard.as_mut().token_mut())
-            }
-        };
-        drop(old);
+        // SAFETY: Forwarded from the caller's `# Safety` preconditions.
+        unsafe { self.set_migrate_fn_inner(migrate_fn, false) };
     }
 
     /// Invokes the thread's migrate callback (if set) for `stage`, without forming a `&Thread`.
@@ -2631,8 +2436,8 @@ impl Thread {
     ///
     /// - `this` must point to a valid, live [`Thread`].
     /// - The caller must hold `(*this).lock()` exclusively (`TA_REQ(get_lock())`) with no live
-    ///   `&mut` references to `(*this).migrate_fn` or `(*this).migrate_pending` or any reference
-    ///   that the callback would alias.
+    ///   references (`&` or `&mut`) to `(*this).migrate_fn` or `(*this).migrate_pending` or any
+    ///   reference that the callback would alias.
     /// - Interrupts must be disabled, and the stage ordering invariants must hold (`Save` on
     ///   `last_cpu`, `Restore` on `curr_cpu` after `Save`, `Exiting` while exiting with
     ///   `Thread::get_list_lock()` held).
@@ -2670,8 +2475,7 @@ impl Thread {
                         // We are leaving our last CPU and calling our migration function as we
                         // go.  Assert that we are running on the proper CPU, and clear our last
                         // cpu bookkeeping to indicate that the migration has started.
-                        let ss =
-                            thread_ref.scheduler_state.get().cast::<scheduler::SchedulerState>();
+                        let ss = thread_ref.scheduler_state.get();
                         let last_cpu = (*ss).last_cpu;
                         let curr_cpu = crate::arch_rs::curr_cpu_num();
                         debug_assert!(
@@ -2698,9 +2502,7 @@ impl Thread {
                 }
                 MigrateStage::Exiting => true,
             };
-            if should_call
-                && let Some(cb) = thread_ref.migrate_fn.get_mut(&mut token).as_option_mut()
-            {
+            if should_call && let Some(cb) = thread_ref.migrate_fn.get_mut(&mut token).as_mut() {
                 cb.call(thread_ref, stage);
             }
         }
@@ -2761,7 +2563,7 @@ impl Thread {
             // SAFETY: `_thread_guard` holds `(*cur).lock()` exclusively, guarding
             // `scheduler_state`'s `state` and `last_cpu` fields.
             let should_save = unsafe {
-                let ss = (*cur).scheduler_state.get().cast::<scheduler::SchedulerState>();
+                let ss = Self::scheduler_state_raw(cur);
                 (*ss).state != ThreadStateKind::Running && (*ss).last_cpu == cpu
             };
             if should_save {
@@ -2780,6 +2582,22 @@ impl Thread {
     /// from. This will be called when a thread is about to be run on a CPU, after it's stopped
     /// from running on a CPU, or about to exit. Any previously registered callback is dropped
     /// after releasing the thread lock and restoring interrupts.
+    ///
+    /// Callers replacing an existing callback should be in blockable context, because the replaced
+    /// callback's destructor runs after the lock is released.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a `ChainLockTransaction` is active on the current CPU.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If the current CPU is in blockable context on entry (`!ints_disabled()`,
+    /// `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return whenever no existing
+    /// callback is replaced (for example, on a newly created thread) or the replaced callback's
+    /// `Drop` preserves blockable context.
+    #[inline(never)]
     pub fn set_context_switch_fn(&self, context_switch_fn: Option<ContextSwitchFn>) {
         self.assert_canary();
         let old = {
@@ -2800,19 +2618,24 @@ impl Thread {
     /// # Safety
     ///
     /// - `this` must point to a valid, live [`Thread`].
-    /// - The caller must hold `(*this).lock()` (`TA_REQ(get_lock())`) with no live `&mut`
-    ///   reference to `(*this).context_switch_fn` or any reference that the callback would alias.
+    /// - The caller must hold `(*this).lock()` exclusively (`TA_REQ(get_lock())`) with no live
+    ///   references (`&` or `&mut`) to `(*this).context_switch_fn` or any reference that the
+    ///   callback would alias.
+    /// - The registered callback must not access `(*this).context_switch_fn` re-entrantly.
     #[inline]
     pub unsafe fn call_context_switch_fn_locked_ptr(this: *mut Self) {
-        // SAFETY: `this` points to a valid `Thread` and the caller holds `(*this).lock()`. `KCell`
-        // is `#[repr(transparent)]` over `UnsafeCell<CallbackSlot<ContextSwitchFn>>`, whose
-        // `storage` holds an initialized `Option<ContextSwitchFn>` at offset 0.
-        unsafe {
-            let slot = &mut *(&raw mut (*this).context_switch_fn).cast::<Option<ContextSwitchFn>>();
-            if let Some(cb) = slot.as_mut() {
-                core::hint::cold_path();
-                cb.call();
-            }
+        // SAFETY: The caller holds `(*this).lock()` exclusively for the duration of this call, and
+        // `token` stays bounded to this call's lock hold without escaping.
+        let mut token = unsafe { LockToken::<ThreadLockClass>::new() };
+        // SAFETY: `this` points to a valid `Thread`, and the caller holds `(*this).lock()`, which
+        // guards `context_switch_fn`, exclusively with no live `&` or `&mut` references to
+        // `(*this).context_switch_fn` (and the callback does not access it re-entrantly), so the
+        // `&mut` that `KCell::get_mut` returns is exclusive. Only the field is borrowed, never the
+        // whole `Thread`.
+        let slot = unsafe { (*this).context_switch_fn.get_mut(&mut token) };
+        if let Some(cb) = slot.as_mut() {
+            core::hint::cold_path();
+            cb.call();
         }
     }
 }
@@ -2993,7 +2816,7 @@ pub unsafe fn ktrace_report_live_threads() {
 ///   (`&` or `&mut`) to any active [`DeferredDeleteScope`] on the calling thread.
 /// * If a [`RestrictedState`] is bound, the calling thread must belong to a user process
 ///   ([`crate::object::ProcessDispatcher::get_current`]) with interrupts enabled and no locks or
-///   active [`ChainLockTransaction`] held.
+///   active [`ChainLockTransaction`](crate::kconcurrent::ChainLockTransaction) held.
 pub unsafe fn restricted_enter(vector_table_ptr: usize, context: usize) -> Result<(), Status> {
     // SAFETY: The caller upholds the `restricted::restricted_enter` preconditions, which this
     // function's `# Safety` section repeats.
@@ -3084,16 +2907,10 @@ impl ThreadPtr {
     ///   has not been destroyed or joined.
     /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
     ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn is_blocked(self) -> bool {
-        // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
-        let thread = unsafe { self.as_ref() };
-        crate::kconcurrent::single_chain_lock_guard_owned!(
-            guard,
-            thread,
-            IRQ_SAVE_OPTION,
-            clt_tag!("ThreadPtr::is_blocked")
-        );
-        matches!(guard.proof().state(), ThreadStateKind::Blocked | ThreadStateKind::BlockedReadLock)
+        // SAFETY: The caller guarantees `self` points to a valid, live `Thread` for this call.
+        unsafe { self.as_ref() }.is_blocked()
     }
 
     /// Returns a snapshot of the thread's name (`Thread::name`), which is at most
@@ -3156,7 +2973,7 @@ impl ThreadPtr {
     /// - This function is called from normal thread context with no spinlocks, `self`'s lock, or
     ///   active `ChainLockTransaction` held on the current CPU.
     #[inline]
-    pub unsafe fn set_base_profile(self, profile: &SchedulerStateBaseProfile) {
+    pub unsafe fn set_base_profile(self, profile: &scheduler::BaseProfile) {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread` and that the calling
         // context is a normal thread context with no active `ChainLockTransaction` or spinlocks
         // held.
@@ -3201,6 +3018,12 @@ impl ThreadPtr {
     /// - The caller must not hold `self`'s lock, any scheduler queue lock, or have an active
     ///   `ChainLockTransaction` on the current CPU
     ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    ///
+    /// If these preconditions hold and the current CPU is in blockable context on entry
+    /// (`!ints_disabled()`, `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return, provided the thread
+    /// has no migration callback registered (or its migration callback preserves blockable
+    /// context).
     #[inline]
     pub unsafe fn set_cpu_affinity(self, affinity: cpu_mask_t) -> cpu_mask_t {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`; `assert_canary_ptr`
@@ -3249,6 +3072,12 @@ impl ThreadPtr {
     /// - The caller must not hold `self`'s lock, any scheduler queue lock, or have an active
     ///   `ChainLockTransaction` on the current CPU
     ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    ///
+    /// If these preconditions hold and the current CPU is in blockable context on entry
+    /// (`!ints_disabled()`, `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return, provided the thread
+    /// has no migration callback registered (or its migration callback preserves blockable
+    /// context).
     #[inline]
     pub unsafe fn set_soft_cpu_affinity(self, affinity: cpu_mask_t) -> cpu_mask_t {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`; `assert_canary_ptr`
@@ -3472,12 +3301,6 @@ impl ThreadPtr {
     }
 }
 
-// C++ `Thread::rseq_accessor_` is `OpaqueStorage<2 * sizeof(void*), alignof(void*)>`.
-static_assert!(
-    size_of::<crate::page_map::Accessor<'static, zx_rseq_t>>() == 2 * size_of::<usize>()
-);
-static_assert!(align_of::<crate::page_map::Accessor<'static, zx_rseq_t>>() == align_of::<usize>());
-
 pub use super::auto_preempt_disabler::{
     AnnotatedAutoEagerReschedDisabler, AnnotatedAutoPreemptDisabler, AutoEagerReschedDisabler,
     AutoExpiringPreemptDisabler, AutoPreemptDisabler,
@@ -3488,7 +3311,7 @@ pub use crate::kernel::wait_queue::Interruptible;
 /// Byte offset of the architecture-specific state (`arch`) within [`Thread`].
 pub const ARCH_OFFSET: usize = offset_of!(Thread, arch);
 
-/// Returns a pointer to the architecture-specific state (`arch_thread`) of `thread`.
+/// Returns a pointer to the architecture-specific state ([`ArchThread`]) of `thread`.
 ///
 /// The returned pointer is derived by wrapping byte-offset arithmetic ([`ARCH_OFFSET`]) without
 /// dereferencing `thread` or requiring `thread` itself to be in-bounds of an allocation, so this is
@@ -3497,10 +3320,10 @@ pub const ARCH_OFFSET: usize = offset_of!(Thread, arch);
 ///
 /// # Safety
 /// Caller must ensure `thread` is a `Thread` pointer (or base-shifted early-boot pointer) whose
-/// offset by [`ARCH_OFFSET`] yields the target `arch_thread`.
+/// offset by [`ARCH_OFFSET`] yields the target [`ArchThread`].
 #[inline(always)]
-pub unsafe fn get_arch(thread: *mut Thread) -> *mut c_void {
-    thread.wrapping_byte_add(ARCH_OFFSET).cast::<c_void>()
+pub unsafe fn get_arch(thread: *mut Thread) -> *mut ArchThread {
+    thread.wrapping_byte_add(ARCH_OFFSET).cast::<ArchThread>()
 }
 
 /// Returns the top of the stack for `thread`.
@@ -3516,7 +3339,7 @@ pub unsafe fn get_stack_top(thread: *const Thread) -> usize {
     unsafe { Thread::stack(thread) }.top()
 }
 
-/// Returns the base of the stack for `thread` (`Thread::stack().base()`).
+/// Returns the base of the stack for `thread`.
 ///
 /// # Safety
 ///
@@ -3586,8 +3409,7 @@ pub unsafe fn get_unsafe_stack_top(thread: *const Thread) -> usize {
     }
 }
 
-/// Returns the unsafe stack base for `thread`, or 0 if safe-stack is disabled
-/// (`Thread::stack().unsafe_base()`).
+/// Returns the unsafe stack base for `thread`, or 0 if safe-stack is disabled.
 ///
 /// # Safety
 ///
@@ -3633,7 +3455,7 @@ pub unsafe fn is_running(thread: *const Thread) -> bool {
     // through raw pointers as a `u8` avoids forming a `&SchedulerState` reference or materializing
     // an invalid enum discriminant if inspected during a panic dump.
     let raw_state = unsafe {
-        let ss = (*thread).scheduler_state.get().cast::<scheduler::SchedulerState>();
+        let ss = Thread::scheduler_state_raw(thread);
         (&raw const (*ss).state).cast::<u8>().read()
     };
     raw_state == ThreadStateKind::Running as u8
@@ -3650,7 +3472,7 @@ pub unsafe fn in_restricted(thread: *mut Thread) -> bool {
     debug_assert!(!thread.is_null());
     // SAFETY: Caller guarantees `thread` points to a valid `Thread` with no concurrent mutation of
     // `restricted_state`.
-    let rs = unsafe { (*(*thread).restricted_state.get()).cast::<RestrictedState>() };
+    let rs = unsafe { *(*thread).restricted_state.get() };
     // SAFETY: If non-null, `rs` points to the valid `RestrictedState` owned by `thread`, and
     // `in_restricted_ptr` reads `in_restricted` without forming a `&RestrictedState` reference that
     // could alias a live `&mut RestrictedState` during a restricted exception report user copy.
@@ -3700,80 +3522,7 @@ pub unsafe fn active_aspace(thread: *mut Thread) -> *mut VmAspace {
     // thread or one of the two threads of a context switch in progress. Relaxed ordering suffices
     // because only the thread itself mutates `aspace` (`switch_aspace_raw`), or the thread lock is
     // held during context switch.
-    unsafe { (*thread).aspace.load(Ordering::Relaxed).cast::<VmAspace>() }
-}
-
-/// Forwards C++ `Thread::vcpu`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_vcpu(thread: &Thread) -> bool {
-    thread.vcpu()
-}
-
-/// Forwards C++ `Thread::set_vcpu`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_set_vcpu(thread: &Thread, value: bool) {
-    thread.set_vcpu(value);
-}
-
-/// Forwards C++ `Thread::CheckKillOrSuspendSignal`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_check_kill_or_suspend_signal(thread: &Thread) -> zx_status_t {
-    Status::result_into_raw(thread.check_kill_or_suspend_signal())
-}
-
-/// Forwards C++ `Thread::LastCpu`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_last_cpu(thread: &Thread) -> cpu_num_t {
-    thread.last_cpu()
-}
-
-/// Forwards C++ `Thread::LastCpuLocked`.
-///
-/// # Safety
-///
-/// The caller must hold shared or exclusive synchronization satisfying
-/// `TA_REQ_SHARED(get_lock())` for the duration of the call, such that no concurrent writes or
-/// live mutable references to `thread`'s `SchedulerState` exist.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_last_cpu_locked(thread: &Thread) -> cpu_num_t {
-    // SAFETY: The caller guarantees read-only synchronization with no concurrent writes or live
-    // mutable references to `thread`'s `SchedulerState`, and the temporary proof does not escape
-    // this call.
-    unsafe { ChainLockProof::assume_synchronized_read_only(thread) }.last_cpu()
-}
-
-/// Forwards C++ `Thread::Current::SoftFaultInRange`.
-///
-/// # Safety
-///
-/// Same requirements as [`soft_fault_in_range`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_current_soft_fault_in_range(
-    va: usize,
-    flags: u32,
-    len: usize,
-) -> zx_status_t {
-    // SAFETY: Upheld by the caller.
-    Status::result_into_raw(unsafe { soft_fault_in_range(va, flags, len) })
-}
-
-/// Forwards C++ `Thread::Current::Yield`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_current_yield() {
-    r#yield();
-}
-
-/// Forwards C++ `Thread::Current::SleepRelative`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_current_sleep_relative(delay: DurationMono) -> zx_status_t {
-    Status::result_into_raw(sleep_relative(delay))
-}
-
-/// Forwards C++ `Thread::get_list_lock()`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_thread_get_list_lock()
--> *mut crate::ksync_kernel::KSpinlock<ThreadListLockClass> {
-    core::ptr::from_ref(ThreadListLockClass::get()).cast_mut()
+    unsafe { (*thread).aspace.load(Ordering::Relaxed) }
 }
 
 /// Initializes the global `THREAD_LIST` and `MIGRATE_LIST` during early boot ([`init_early`]).
@@ -3791,60 +3540,5 @@ unsafe fn thread_lists_init() {
         Pin::static_ref(&MIGRATE_LIST).init_pin(KCell::pin_init(pin_init::pin_init!(SyncList {
             list <- MigrateList::new(),
         })));
-    }
-}
-
-/// Forwards C++ `Thread::SetMigrateFn`.
-///
-/// # Safety
-///
-/// - Same requirements as [`Thread::set_migrate_fn`].
-/// - If `func` is `Some(f)`, `f(ctx, thread, stage)` must be sound to invoke whenever the
-///   scheduler calls the migration callback with `thread`'s lock held and interrupts disabled, and
-///   `ctx` must remain valid until the callback is cleared or the thread is joined/destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_migrate_fn(
-    thread: &Thread,
-    func: Option<RawMigrateFn>,
-    ctx: *mut c_void,
-) {
-    // SAFETY: Forwarded from C++ `Thread::SetMigrateFn` caller.
-    let cb = unsafe { wrap_cpp_migrate_fn(func, ctx) };
-    // SAFETY: Forwarded from C++ `Thread::SetMigrateFn` caller.
-    unsafe { thread.set_migrate_fn(cb) };
-}
-
-/// Forwards C++ `Thread::SetMigrateFnLocked`.
-///
-/// # Safety
-///
-/// - The caller must hold `Thread::get_list_lock()` and `thread`'s lock (`TA_REQ(get_list_lock(),
-///   get_lock())`) in an active `ChainLockTransaction`, with no conflicting [`ChainLockProof`] for
-///   `thread` or [`LockToken<ThreadListLockClass>`] live across this call.
-/// - Same remaining requirements as [`ChainLockProof::set_migrate_fn_locked`].
-/// - Any previously installed migration callback on `thread` must be safe to drop while holding
-///   `get_list_lock()` and `thread`'s lock with interrupts disabled (trivially satisfied for `None`
-///   or C++-registered callbacks).
-/// - If `func` is `Some(f)`, `f(ctx, thread, stage)` must be sound to invoke whenever the
-///   scheduler calls the migration callback with `thread`'s lock held and interrupts disabled, and
-///   `ctx` must remain valid until the callback is cleared or the thread is joined/destroyed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_thread_set_migrate_fn_locked(
-    thread: &Thread,
-    func: Option<RawMigrateFn>,
-    ctx: *mut c_void,
-) {
-    // SAFETY: The caller holds `Thread::get_list_lock()` and `thread`'s lock (`TA_REQ`) in an
-    // active `ChainLockTransaction` (debug-asserted below), no conflicting `ChainLockProof` or
-    // `LockToken<ThreadListLockClass>` is live, any replaced callback is safe to drop while
-    // locked, and the caller upholds `set_migrate_fn_locked`'s remaining preconditions.
-    unsafe {
-        let token = ChainLockTransaction::assert_active();
-        thread.lock().assert_held(&token);
-        let mut list_token = Thread::get_list_lock().assert_held();
-        let cb = wrap_cpp_migrate_fn(func, ctx);
-        let old = ChainLockProof::assume_held_unchecked(thread)
-            .set_migrate_fn_locked(cb, &mut list_token);
-        drop(old);
     }
 }

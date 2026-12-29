@@ -11,7 +11,12 @@ import time
 from typing import Any
 
 from honeydew import errors
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub,
+)
 from honeydew.transports.ffx import ffx as ffx_transport
 from honeydew.transports.serial import serial as serial_transport
 from honeydew.typing import custom_types
@@ -98,7 +103,7 @@ def _format_duration_arg(duration: float) -> str:
     """Formats a positive duration in seconds for `usb-cli --duration`."""
     nanos: int = round(duration * 1_000_000_000)
     if nanos <= 0:
-        raise usb_power_hub.UsbPowerHubError(
+        raise usb_power_hub_errors.UsbPowerHubError(
             f"Invalid disconnect duration '{duration}': too small for usb-cli."
         )
     if nanos % 1_000_000_000 == 0:
@@ -148,12 +153,12 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
             or not isinstance(reconnect_duration_sec, int)
             or reconnect_duration_sec <= 0
         ):
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Invalid reconnect_duration_sec '{reconnect_duration_sec}': "
                 "expected a positive integer."
             )
         if serial is None and ffx is None:
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Cannot configure cable-breaker USB power hub for "
                 f"'{device_name}': either serial or ffx transport must be "
                 "provided."
@@ -276,7 +281,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
                 inactivity_timeout_sec=timeout_sec,
             )
         except errors.HoneydewError as err:
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Failed to execute '{command}' over serial on '{self._name}'"
             ) from err
 
@@ -284,7 +289,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
             any(token in output for token in _USB_CLI_ERROR_TOKENS)
             or _USB_CLI_DONE_TOKEN not in output
         ):
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Command '{command}' failed over serial on '{self._name}': "
                 f"{output!r}"
             )
@@ -314,7 +319,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
         # vsock stream within milliseconds so FFX does not stall across
         # `_FFX_ERROR_WINDOW_SECS`.
         if isinstance(target_addr, custom_types.IpPort):
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Invalid {duration_label} '{duration}' for IP/CDC-Ether FFX "
                 f"target '{self._name}' ({target_addr}): must be at least "
                 f"{min_duration_secs:g} seconds so {reason}."
@@ -339,7 +344,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
         assert self._ffx is not None
         if duration is None:
             if self._reconnect_duration_sec is None:
-                raise usb_power_hub.UsbPowerHubError(
+                raise usb_power_hub_errors.UsbPowerHubError(
                     f"Cannot power off cable-breaker USB power hub for "
                     f"'{self._name}' over FFX: serial transport is not "
                     "configured, so 'reconnect_duration_sec' (positive int "
@@ -393,7 +398,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
                 errors="replace",
             )
         except (OSError, errors.HoneydewError) as err:
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Failed to start '{' '.join(cmd)}' over FFX on '{self._name}'"
             ) from err
 
@@ -412,7 +417,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
             raise
 
         if any(token in output for token in _USB_CLI_ERROR_TOKENS):
-            raise usb_power_hub.UsbPowerHubError(
+            raise usb_power_hub_errors.UsbPowerHubError(
                 f"Command '{' '.join(cmd)}' failed over FFX on '{self._name}': "
                 f"{output!r}"
             )
@@ -422,7 +427,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
             # link dropped so a stalled ffx/ssh warning is not mistaken for a
             # successful disconnect.
             if _USB_CLI_BREAKING_BANNER not in output:
-                raise usb_power_hub.UsbPowerHubError(
+                raise usb_power_hub_errors.UsbPowerHubError(
                     f"Command '{' '.join(cmd)}' over FFX timed out after "
                     f"{error_window:.1f}s without usb-cli startup banner on "
                     f"'{self._name}' (output={output!r}); ffx likely stalled "
@@ -448,7 +453,7 @@ class UsbPowerHubUsingCableBreaker(usb_power_hub.UsbPowerHub):
                     self._name,
                 )
             else:
-                raise usb_power_hub.UsbPowerHubError(
+                raise usb_power_hub_errors.UsbPowerHubError(
                     f"Command '{' '.join(cmd)}' failed over FFX on "
                     f"'{self._name}' with returncode={proc.returncode}: "
                     f"{output!r}"

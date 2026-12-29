@@ -62,23 +62,6 @@ func buildHandleValues(handles []ir.Handle) string {
 	return builder.String()
 }
 
-func buildRawHandleDispositions(handleDispositions []ir.HandleDisposition) string {
-	var builder strings.Builder
-	builder.WriteString("[")
-	for _, hd := range handleDispositions {
-		fmt.Fprintf(&builder, `
-zx_types::zx_handle_disposition_t {
-   operation: zx_types::ZX_HANDLE_OP_MOVE,
-   handle: handle_defs[%d].handle,
-   type_: %d,
-   rights: %d,
-   result: zx_types::ZX_OK,
-},`, hd.Handle, hd.Type, hd.Rights)
-	}
-	builder.WriteString("]")
-	return builder.String()
-}
-
 func buildRawHandles(handleDispositions []ir.HandleDisposition) string {
 	var builder strings.Builder
 	builder.WriteString("[")

@@ -5,6 +5,7 @@
 #include "usb-audio-units.h"
 
 #include <math.h>
+#include <string.h>
 
 #include <algorithm>
 #include <limits>
@@ -78,19 +79,14 @@ fbl::RefPtr<AudioUnit> AudioUnit::Create(const DescriptorListMemory::Iterator& i
   }
 }
 
-zx_status_t AudioUnit::CtrlReq(const usb_protocol_t& proto, uint8_t code, uint16_t val,
-                               uint16_t len, void* data) {
-  if (!len || (data == nullptr)) {
+zx_status_t AudioUnit::CtrlReq(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, uint8_t code,
+                               uint16_t val, uint16_t len, void* data) {
+  if (!len || (data == nullptr) || len > fuchsia_hardware_usb::kMaxControlRequestLen) {
     return ZX_ERR_INVALID_ARGS;
   }
 
   // For audio class specific control codes, get control codes all have their MSB set.
   uint8_t req_type = (code & 0x80) ? kClassInterfaceIn : kClassInterfaceOut;
-
-  // TODO(johngro) : See about fixing the use of const in the C API for the
-  // USB bus protocol.  There is no good reason why a usb_protocol structure
-  // should need to be mutable when performing operations such as usb_control.
-  auto proto_ptr = const_cast<usb_protocol_t*>(&proto);
 
   // TODO(johngro) : Do better than this if we can.
   //
@@ -106,19 +102,39 @@ zx_status_t AudioUnit::CtrlReq(const usb_protocol_t& proto, uint8_t code, uint16
   // one of these operations, but at time this code was written, that would
   // kill the entire USB bus driver.  So, for now, we eat the timeout and rely
   // on the code above us taking some action to shut this device down.
-  constexpr uint64_t kRelativeTimeout = ZX_MSEC(500);
+  constexpr zx_duration_t kRelativeTimeout = ZX_MSEC(500);
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = req_type,
+      .b_request = code,
+      .w_value = val,
+      .w_index = index(),
+      .w_length = len,
+  };
+  const bool is_out = usb_request_is_out(req_type);
+  const fidl::VectorView<uint8_t> write_data =
+      is_out ? fidl::VectorView<uint8_t>::FromExternal(reinterpret_cast<uint8_t*>(data), len)
+             : fidl::VectorView<uint8_t>{};
+  const fidl::WireResult result =
+      fidl::WireCall(usb)->ControlTransfer(setup, kRelativeTimeout, write_data);
   size_t done = 0;
   zx_status_t status;
-  if (usb_request_is_out(req_type)) {
-    status = usb_control_out(proto_ptr, req_type, code, val, index(), kRelativeTimeout,
-                             reinterpret_cast<uint8_t*>(data), len);
+  if (!result.ok()) {
+    status = result.status();
+  } else if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    status = err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  } else if (is_out) {
+    status = ZX_OK;
     done = len;
   } else {
-    status = usb_control_in(proto_ptr, req_type, code, val, index(), kRelativeTimeout,
-                            reinterpret_cast<uint8_t*>(data), len, &done);
-  }
-  if ((status == ZX_OK) && (done != len)) {
-    status = ZX_ERR_BUFFER_TOO_SMALL;
+    const fidl::VectorView<uint8_t>& read_data = result->value()->read_data;
+    done = read_data.size();
+    if (done != len) {
+      status = ZX_ERR_BUFFER_TOO_SMALL;
+    } else {
+      ::memcpy(data, read_data.data(), len);
+      status = ZX_OK;
+    }
   }
 
   if (status != ZX_OK) {
@@ -223,7 +239,8 @@ fbl::RefPtr<SelectorUnit> SelectorUnit::Create(const DescriptorListMemory::Itera
   return nullptr;
 }
 
-zx_status_t SelectorUnit::Select(const usb_protocol_t& proto, uint8_t upstream_id) {
+zx_status_t SelectorUnit::Select(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb,
+                                 uint8_t upstream_id) {
   // Section 5.2.2.3.3. defines the selector index as being 1s indexed, so
   // zero is an easy to use "invalid" value.
   uint8_t ndx = 0;
@@ -242,7 +259,7 @@ zx_status_t SelectorUnit::Select(const usb_protocol_t& proto, uint8_t upstream_i
   }
 
   // Now go ahead and set the value;
-  return CtrlReq(proto, static_cast<uint8_t>(fdescriptor::AudioRequest::kSetCur), 0, &ndx);
+  return CtrlReq(usb, static_cast<uint8_t>(fdescriptor::AudioRequest::kSetCur), 0, &ndx);
 }
 
 fbl::RefPtr<FeatureUnit> FeatureUnit::Create(const DescriptorListMemory::Iterator& iter,
@@ -300,7 +317,7 @@ fbl::RefPtr<FeatureUnit> FeatureUnit::Create(const DescriptorListMemory::Iterato
   return nullptr;
 }
 
-zx_status_t FeatureUnit::Probe(const usb_protocol_t& proto) {
+zx_status_t FeatureUnit::Probe(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb) {
   zx_status_t res;
 
   // Start by going over our channel feature bitmap and extracting the actual
@@ -380,21 +397,21 @@ zx_status_t FeatureUnit::Probe(const usb_protocol_t& proto) {
 
       uint8_t ch = static_cast<uint8_t>(i);
 
-      res = FeatCtrlReq(proto, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetMin),
+      res = FeatCtrlReq(usb, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetMin),
                         static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
                         ch, &f.vol_min_);
       if (res != ZX_OK) {
         return res;
       }
 
-      res = FeatCtrlReq(proto, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetMax),
+      res = FeatCtrlReq(usb, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetMax),
                         static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
                         ch, &f.vol_max_);
       if (res != ZX_OK) {
         return res;
       }
 
-      res = FeatCtrlReq(proto, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetRes),
+      res = FeatCtrlReq(usb, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetRes),
                         static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
                         ch, &f.vol_res_);
       if (res != ZX_OK) {
@@ -443,7 +460,7 @@ zx_status_t FeatureUnit::Probe(const usb_protocol_t& proto) {
     // master control knob.
     bool master_control = (master_feat_ & fdescriptor::kAudioFuBmaVolume);
     uint8_t ch = master_control ? 0 : 1;
-    res = FeatCtrlReq(proto, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetCur),
+    res = FeatCtrlReq(usb, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetCur),
                       static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
                       ch, &vol_cur_);
     if (res != ZX_OK) {
@@ -451,14 +468,14 @@ zx_status_t FeatureUnit::Probe(const usb_protocol_t& proto) {
     }
 
     if (!master_control) {
-      SetFeature(proto, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
+      SetFeature(usb, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
                  vol_cur_);
     }
   }
 
   // If we have mute controls, figure out the current setting.
   if (has_mute()) {
-    res = FeatCtrlReq(proto, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetCur),
+    res = FeatCtrlReq(usb, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetCur),
                       static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kMute), 0,
                       &mute_cur_);
     if (res != ZX_OK) {
@@ -469,7 +486,7 @@ zx_status_t FeatureUnit::Probe(const usb_protocol_t& proto) {
   // If we have agc controls, figure out the current setting.
   if (has_agc()) {
     res = FeatCtrlReq(
-        proto, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetCur),
+        usb, static_cast<uint8_t>(fdescriptor::AudioRequest::kGetCur),
         static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kAutomaticGain), 0,
         &agc_cur_);
     if (res != ZX_OK) {
@@ -522,7 +539,7 @@ float FeatureUnit::GetDefaultVolume() const {
   return NormalizedVolumeFromDb(default_db) * kDbPerTick;
 }
 
-float FeatureUnit::SetVol(const usb_protocol_t& proto, float db) {
+float FeatureUnit::SetVol(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, float db) {
   // If we have no volume control, then our gain is fixed at 0.0 dB no matter
   // what the user asks for.
   if (!has_vol()) {
@@ -537,36 +554,36 @@ float FeatureUnit::SetVol(const usb_protocol_t& proto, float db) {
   // volume control to simulate mute to the best of our abilities; we will
   // restore vol_cur_ when the unit finally becomes un-muted.
   if (!(mute_cur_ && !has_mute())) {
-    SetFeature(proto, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
+    SetFeature(usb, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
                vol_cur_);
   }
 
   return vol_cur_ * kDbPerTick;
 }
 
-bool FeatureUnit::SetMute(const usb_protocol_t& proto, bool mute) {
+bool FeatureUnit::SetMute(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, bool mute) {
   mute_cur_ = mute;
 
   // If we have an explicit mute control, use that.  Otherwise, do the best we
   // can using the volume control (if present).
   if (has_mute()) {
-    SetFeature(proto, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kMute),
+    SetFeature(usb, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kMute),
                mute_cur_);
   } else {
     // Section 5.2.2.4.3.2 of the USB Audio 1.0 spec defines int16::min as
     // -inf dB for the purpose of setting gain.
     int16_t tgt = mute ? std::numeric_limits<int16_t>::min() : vol_cur_;
-    SetFeature(proto, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
+    SetFeature(usb, static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kVolume),
                tgt);
   }
 
   return !!mute_cur_;
 }
 
-bool FeatureUnit::SetAgc(const usb_protocol_t& proto, bool agc) {
+bool FeatureUnit::SetAgc(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb, bool agc) {
   if (has_agc()) {
     agc_cur_ = agc;
-    SetFeature(proto,
+    SetFeature(usb,
                static_cast<uint8_t>(fdescriptor::AudioFeatureUnitControlSelector::kAutomaticGain),
                static_cast<uint8_t>(agc));
   }

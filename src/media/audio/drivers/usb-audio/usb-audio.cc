@@ -6,31 +6,30 @@
 
 #include <string.h>
 
-#include <algorithm>
 #include <memory>
 
-#include <fbl/algorithm.h>
 #include <fbl/alloc_checker.h>
 
 namespace audio {
 namespace usb {
 
-fbl::Array<uint8_t> FetchStringDescriptor(const usb_protocol_t& usb, uint8_t desc_id,
-                                          uint16_t lang_id, uint16_t* out_lang_id) {
-  uint8_t str_buf[512];
-  size_t buflen = sizeof(str_buf);
-  zx_status_t res =
-      usb_get_string_descriptor(&usb, desc_id, lang_id, &lang_id, str_buf, buflen, &buflen);
-
-  if (out_lang_id) {
-    *out_lang_id = lang_id;
-  }
-
-  if (res != ZX_OK) {
+fbl::Array<uint8_t> FetchStringDescriptor(fidl::UnownedClientEnd<fuchsia_hardware_usb::Usb> usb,
+                                          uint8_t desc_id, uint16_t lang_id,
+                                          uint16_t* out_lang_id) {
+  const fidl::WireResult res = fidl::WireCall(usb)->GetStringDescriptor(desc_id, lang_id);
+  if (!res.ok() || res->is_error()) {
+    if (out_lang_id) {
+      *out_lang_id = lang_id;
+    }
     return fbl::Array<uint8_t>();
   }
 
-  buflen = std::min(buflen, sizeof(str_buf));
+  if (out_lang_id) {
+    *out_lang_id = res->value()->actual_lang_id;
+  }
+
+  const fidl::StringView& str = res->value()->descriptor;
+  const size_t buflen = str.size();
 
   fbl::AllocChecker ac;
   std::unique_ptr<uint8_t[]> mem(new (&ac) uint8_t[buflen + 1]);
@@ -38,7 +37,9 @@ fbl::Array<uint8_t> FetchStringDescriptor(const usb_protocol_t& usb, uint8_t des
     return fbl::Array<uint8_t>();
   }
 
-  ::memcpy(mem.get(), str_buf, buflen);
+  if (buflen > 0) {
+    ::memcpy(mem.get(), str.data(), buflen);
+  }
   mem[buflen] = 0;
 
   return fbl::Array<uint8_t>(mem.release(), buflen);

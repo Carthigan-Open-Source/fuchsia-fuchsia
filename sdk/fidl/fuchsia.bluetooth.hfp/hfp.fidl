@@ -29,19 +29,25 @@ type SignalStrength = strict enum : int8 {
 
 /// Network information for the Audio Gateway. Typically this represents
 /// information regarding the state of connectivity to a telephony network.
+///
+/// All fields are optional. When returned from
+/// `PeerHandler.WatchNetworkInformation`, omitted fields leave previously
+/// reported values unchanged.
 type NetworkInformation = table {
     /// Report the status of registration with the network. See HFP v1.8,
-    /// Section 4.4
+    /// Section 4.4.
     1: service_available bool;
     /// Report the signal strength of the connection to the network. See
-    /// the HFP v1.8, Section 4.5.
+    /// HFP v1.8, Section 4.5.
     2: signal_strength SignalStrength;
     /// Report the roaming status of the connection to the network. See
-    /// HFP v1.8, Section 4.6
+    /// HFP v1.8, Section 4.6.
     3: roaming bool;
 };
 
-/// A command from the HF with a value representing what number to dial.
+/// A request to initiate an outgoing call (by number, phone book memory
+/// location, or redialing the last number) or to transfer an active call to the
+/// Hands-Free device.
 @strict_audit(bug="https://fxbug.dev/467127725", state="PENDING_REVIEW")
 type CallAction = strict union {
     /// A complete number to be dialed by the call handler service. See HFP v1.8
@@ -86,8 +92,19 @@ closed protocol CallManager {
     ///
     /// `id` is the unique identifier associated with the peer.
     /// `handle` is the channel that the call manager should use to manage
-    /// a the peer. If the call manager does not intend to handle a given peer,
+    /// the peer. If the call manager does not intend to handle a given peer,
     /// it must close the handle with a `ZX_ERR_UNAVAILABLE` epitaph.
+    ///
+    /// Only one active `PeerHandler` channel is used for a given `id` at a
+    /// time. If the same peer connects again (for example, after reconnecting
+    /// or when a new connection replaces an existing one), the client closes
+    /// the previous `PeerHandler` channel before sending the new
+    /// `PeerConnected` request. Because `PeerConnected` and `PeerHandler`
+    /// operate on separate channels, the call manager may receive the new
+    /// `PeerConnected` request before observing `ZX_ERR_PEER_CLOSED` on the
+    /// previous `PeerHandler`. In that case, the call manager should replace
+    /// the existing `PeerHandler` for `id` with `handle` and close the previous
+    /// channel if it is still open.
     ///
     /// Multiple concurrent PeerConnected requests can be made by the client.
     /// The empty response is used as a flow control mechanism to allow the
@@ -186,8 +203,10 @@ closed protocol PeerHandler {
         enabled bool;
     }) -> () error zx.Status;
 
-    /// Headset battery level from 0 ~ 100
-    /// See https://www.bluetooth.com/specifications/assigned-numbers/hands-free-profile/
+    /// Report the headset battery level as a percentage in the range 0 to 100
+    /// inclusive. See HFP v1.8, Section 4.36.1.5 and the HFP HF Indicators
+    /// section of Bluetooth Assigned Numbers
+    /// (https://www.bluetooth.com/specifications/assigned-numbers/).
     strict ReportHeadsetBatteryLevel(struct {
         level uint8;
     });
@@ -381,8 +400,16 @@ closed protocol Call {
     /// transmit to its network connection. The request returns after the code
     /// has been transmitted to the network.
     ///
-    /// Can return an error if the call manager or peer failed to transmit the
-    /// code to the network.
+    /// Returns an error if the call manager or peer failed to transmit the code
+    /// to the network. Returning an error does not close the `Call` channel.
+    /// Possible errors include:
+    ///
+    /// - `ZX_ERR_NOT_SUPPORTED`: DTMF transmission is not supported.
+    /// - `ZX_ERR_BAD_STATE`: The call is not in a state that can transmit DTMF
+    ///   codes (for example, the call is not active).
+    /// - `ZX_ERR_UNAVAILABLE`: The network or peer is unavailable.
+    /// - `ZX_ERR_TIMED_OUT`: Transmitting the code timed out.
+    /// - `ZX_ERR_INTERNAL`: An internal error prevented transmitting the code.
     strict SendDtmfCode(struct {
         code DtmfCode;
     }) -> () error zx.Status;

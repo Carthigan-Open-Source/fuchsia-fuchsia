@@ -8,16 +8,18 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_python//python:defs.bzl", "py_runtime", "py_runtime_pair")
 load("@rules_python//python:py_exec_tools_toolchain.bzl", "py_exec_tools_toolchain")
 
-package(default_visibility = ["//visibility:public"])
-
 exports_files(
-    ["python{python_version}-real"],
+    [
+        "python{python_version}-real",
+        "{python_launcher}",
+    ],
     visibility = ["//visibility:public"],
 )
 
 alias(
     name = "python_exe",
     actual = "python{python_version}-real",
+    visibility = ["//visibility:public"],
 )
 
 cc_library(
@@ -27,6 +29,7 @@ cc_library(
         allow_empty = True,
     ),
     includes = ["include/python{python_version}"],
+    visibility = ["//visibility:public"],
 )
 
 filegroup(
@@ -35,6 +38,7 @@ filegroup(
         ["lib/python{python_version}/lib-dynload/**"],
         allow_empty = True,
     ),
+    visibility = ["//visibility:public"],
 )
 
 py_runtime(
@@ -99,6 +103,7 @@ toolchain(
     ],
     toolchain = ":runtime_pair",
     toolchain_type = "@rules_python//python:toolchain_type",
+    visibility = ["//visibility:public"],
 )
 
 # rules_python will try to resolve
@@ -122,4 +127,5 @@ toolchain(
     ],
     toolchain = ":py_exec_tools_toolchain",
     toolchain_type = "@rules_python//python:exec_tools_toolchain_type",
+    visibility = ["//visibility:public"],
 )

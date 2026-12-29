@@ -25,14 +25,14 @@ def _parse_str_enum(  # noqa: UP047
 ) -> _StrEnumT:
     lines = parse_response(command, raw_output)
     if not lines:
-        raise errors.HoneydewThreadError(
+        raise errors.ThreadError(
             f"Empty response for '{command}': {raw_output!r}"
         )
     value_str = lines[-1].strip().lower()
     try:
         return enum_cls(value_str)
     except ValueError as err:
-        raise errors.HoneydewThreadError(
+        raise errors.ThreadError(
             f"Unknown {label} '{value_str}' from '{command}'"
         ) from err
 
@@ -46,7 +46,7 @@ def _parse_optional_ipv6_prefix(
     try:
         network = ipaddress.IPv6Network(token, strict=True)
     except ValueError as err:
-        raise errors.HoneydewThreadError(
+        raise errors.ThreadError(
             f"Invalid IPv6 prefix '{token}' from '{command}'"
         ) from err
     if network.prefixlen == 0:
@@ -123,7 +123,7 @@ def parse_br_prefixes(
                 command, text.split(":", 1)[1].strip()
             )
         else:
-            raise errors.HoneydewThreadError(
+            raise errors.ThreadError(
                 f"Unexpected border routing prefix line '{text}' from '{command}'"
             )
     return types.BorderRoutingPrefixes(local=local, favored=favored)

@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
@@ -85,6 +86,13 @@ fx_component(
     compiled_manifest = ":manifest",
     visibility = ["//src/paravirtualization/testing:__pkg__"],
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "vsock_service",
+    components = [":vsock_service_component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

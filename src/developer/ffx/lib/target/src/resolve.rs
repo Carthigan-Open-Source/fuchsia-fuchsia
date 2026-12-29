@@ -11,7 +11,6 @@ use ffx_command_error::user_error;
 use ffx_config::{EnvironmentContext, TryFromEnvContext, keys};
 use ffx_diagnostics_analytics::ResultExt;
 use ffx_diagnostics_formatting::TargetInfoQueryExt;
-use fidl_fuchsia_developer_ffx_common::{self as ffx};
 use fuchsia_async::TimeoutExt;
 use futures::future::{BoxFuture, LocalBoxFuture};
 use futures::{FutureExt, Stream, StreamExt, pin_mut};
@@ -22,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use target_errors::{FfxTargetError, TargetSource};
+use target_errors::{FfxTargetError, OpenTargetError, TargetSource};
 use tokio::sync::Mutex;
 
 use crate::analytics::PointOfFailure;
@@ -52,31 +51,28 @@ fn replace_default_port(sa: SocketAddr) -> SocketAddr {
 
 fn target_error_to_analytics<'a>(
     err: &'a FfxTargetError,
+    discovery_sources: DiscoverySources,
 ) -> Option<crate::analytics::PointOfFailure<'a>> {
     match err {
         FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
-            target,
-            ..
+            err: OpenTargetError::TargetNotFound, target, ..
         } => Some(crate::analytics::PointOfFailure::NoMatchingTargets {
             query: target.as_ref().map(|s| {
                 TargetInfoQuery::try_from(s.clone())
                     .map(|q| q.to_analytics_tag())
                     .unwrap_or_else(|_| "invalid".to_owned())
             }),
-            discovery_sources: DiscoverySources::all(),
+            discovery_sources,
         }),
         FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
-            target,
-            ..
+            err: OpenTargetError::QueryAmbiguous, target, ..
         } => Some(crate::analytics::PointOfFailure::TooManyMatchingTargets {
             query: target.as_ref().map(|s| {
                 TargetInfoQuery::try_from(s.clone())
                     .map(|q| q.to_analytics_tag())
                     .unwrap_or_else(|_| "invalid".to_owned())
             }),
-            discovery_sources: DiscoverySources::all(),
+            discovery_sources,
         }),
         _ => None,
     }
@@ -92,7 +88,7 @@ where
 {
     match targets.len() {
         0 => Err(FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
+            err: OpenTargetError::TargetNotFound,
             target: Some(query.into()),
             targets: vec![],
             target_source: source,
@@ -100,7 +96,7 @@ where
         .into(),
         1 => Ok(targets.into_iter().next().unwrap()),
         _ => Err(FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
+            err: OpenTargetError::QueryAmbiguous,
             target: Some(query.into()),
             targets: targets.iter().map(|f| format!("{}", f)).collect(),
             target_source: source,
@@ -109,19 +105,116 @@ where
     }
 }
 
+fn non_default_serial(serial: Option<&str>) -> Option<&str> {
+    serial.filter(|s| !s.is_empty() && *s != DEFAULT_SERIAL_NUMBER)
+}
+
+/// Borrows the non-default serial number directly from a discovered [`TargetHandle`] without
+/// cloning its addresses or nodename.
+fn handle_serial(handle: &TargetHandle) -> Option<&str> {
+    let raw = match &handle.state {
+        discovery::TargetState::Product { serial, .. } => serial.as_deref(),
+        discovery::TargetState::Fastboot(fb) => Some(fb.serial_number.as_str()),
+        discovery::TargetState::Unknown | discovery::TargetState::Zedboot => None,
+    };
+    non_default_serial(raw)
+}
+
+/// Pre-discovery agent target ownership gate: validates explicit `id:<serial>` / `serial:<serial>`
+/// queries before discovery and rejects direct IP/transport specifiers (which bypass discovery).
+fn verify_query_pre_discovery(
+    env: &EnvironmentContext,
+    query: &TargetInfoQuery,
+) -> std::result::Result<(), ffx_agent::AgentLockError> {
+    match query {
+        TargetInfoQuery::Id(serial) => {
+            let valid = non_default_serial(Some(serial.as_str()));
+            let display = String::from(query);
+            ffx_agent::enforce_target_serial_ownership(env, valid, Some(&display))
+        }
+        _ if query.get_target_addr().is_some() => {
+            let spec = String::from(query);
+            ffx_agent::enforce_target_serial_ownership(env, None, Some(&spec))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Post-resolution agent target ownership gate for a resolved [`Resolution`].
+fn verify_resolution_ownership(
+    env: &EnvironmentContext,
+    resolution: &Resolution,
+    query: &TargetInfoQuery,
+) -> std::result::Result<(), ffx_agent::AgentLockError> {
+    let display = resolution
+        .discovered
+        .as_ref()
+        .and_then(|h| h.node_name.as_deref())
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .or_else(|| Option::<String>::from(query.clone()));
+    ffx_agent::enforce_target_serial_ownership(
+        env,
+        resolution.resolved_serial.as_deref(),
+        display.as_deref(),
+    )
+}
+
+/// Post-discovery agent target ownership gate for a discovered [`TargetHandle`].
+fn verify_handle_ownership(
+    env: &EnvironmentContext,
+    handle: &TargetHandle,
+    query: &TargetInfoQuery,
+) -> std::result::Result<(), ffx_agent::AgentLockError> {
+    let serial = handle_serial(handle);
+    let display = handle
+        .node_name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .or_else(|| Option::<String>::from(query.clone()));
+    ffx_agent::enforce_target_serial_ownership(env, serial, display.as_deref())
+}
+
 /// Discover a target; useful when we don't necessarily want to make a connection,
 /// but we _do_ want to get the information available when discovering (TargetState,
 /// etc).
+///
+/// Enforces `agent.target_ownership` against the target's serial number.
 pub async fn discover_single_default_target(
     ctx: &EnvironmentContext,
 ) -> std::result::Result<TargetHandle, crate::FfxTargetCrateError> {
+    discover_single_default_target_with(ctx, |query| get_discovered_targets(query, true, true, ctx))
+        .await
+}
+
+async fn discover_single_default_target_with<F, Fut>(
+    ctx: &EnvironmentContext,
+    discover: F,
+) -> std::result::Result<TargetHandle, crate::FfxTargetCrateError>
+where
+    F: FnOnce(TargetInfoQuery) -> Fut,
+    Fut: Future<Output = std::result::Result<Vec<TargetHandle>, crate::FfxTargetCrateError>>,
+{
     let (query_s, source) = get_target_specifier_with_source(ctx)?;
     let query = TargetInfoQuery::try_from(query_s)?;
+    verify_query_pre_discovery(ctx, &query)?;
 
-    let handles = get_discovered_targets(query.clone(), true, true, ctx).await?;
+    let registry_handles = if ctx.is_strict() && is_strict_registry_only_query(&query) {
+        lookup_registered_target_handles(&query, ctx, source.clone())?
+    } else {
+        None
+    };
+    let (handles, analytics_sources) = match registry_handles {
+        Some(handles) => (handles, DiscoverySources::empty()),
+        None => (discover(query.clone()).await?, DiscoverySources::all()),
+    };
     let res = expect_single_target(&query, handles, source)
-        .or_else_maybe_analytics(|e| target_error_to_analytics(e).map(Into::into))
+        .or_else_maybe_analytics(|e| {
+            target_error_to_analytics(e, analytics_sources).map(Into::into)
+        })
         .await?;
+    verify_handle_ownership(ctx, &res, &query)?;
     Ok(res)
 }
 
@@ -194,7 +287,9 @@ pub trait TargetResolver {
             let mut discovered: Option<Vec<TargetHandle>> = None;
 
             // If the query is not specified, we won't even bother with trying to resolve a manual target.
-            if let TargetInfoQuery::NodenameOrId(s) = &target_spec {
+            if let TargetInfoQuery::NodenameOrId(s) | TargetInfoQuery::Nodename(s) = &target_spec
+                && !s.is_empty()
+            {
                 // We want to query both the manual targets and the discoverable handles concurrently.
                 let manual_target_fut = self.try_resolve_manual_target(s, env_context).fuse();
                 pin_mut!(manual_target_fut);
@@ -225,7 +320,7 @@ pub trait TargetResolver {
                         Err(e) => {
                             log::warn!("Target discovery failed: {e:?}");
                             return Err(FfxTargetError::OpenTargetError {
-                                err: ffx::OpenTargetError::FailedDiscovery,
+                                err: OpenTargetError::FailedDiscovery,
                                 target: Some(target_spec.into()),
                                 targets: vec![],
                                 target_source: source.clone(),
@@ -243,7 +338,7 @@ pub trait TargetResolver {
                 None => handles_fut.await.map_err(|e| {
                     log::warn!("Target discovery failed: {e:?}");
                     FfxTargetError::OpenTargetError {
-                        err: ffx::OpenTargetError::FailedDiscovery,
+                        err: OpenTargetError::FailedDiscovery,
                         target: Some(target_spec.into()),
                         targets: vec![],
                         target_source: source.clone(),
@@ -256,7 +351,7 @@ pub trait TargetResolver {
                     Resolution::from_target_handle(th).map_err(|e| {
                         log::warn!("Conversion to Resolution failed: {e:?}");
                         FfxTargetError::OpenTargetError {
-                            err: ffx::OpenTargetError::FailedDiscovery,
+                            err: OpenTargetError::FailedDiscovery,
                             target: Some(target_spec.into()),
                             targets: vec![],
                             target_source: source.clone(),
@@ -272,10 +367,12 @@ pub trait TargetResolver {
     /// Note: Explicit address specifiers (`-t <addr>`) are short-circuited in
     /// `resolve_target_address()` before this method is called.
     ///
-    /// In strict mode, symbolic queries (`id:<serial>` or `<nodename>`) resolve from the
-    /// registered targets file (`target.registered_targets`, defaulting to
+    /// In strict mode, symbolic queries (`id:<serial>`, `name:<nodename>`, or `<nodename>`)
+    /// resolve from the registered targets file (`target.registered_targets`, defaulting to
     /// `$SHARED_DATA/targets.json`) without consulting the interactive cache or performing
-    /// active discovery.
+    /// active discovery. When no registry is configured or present, `name:<nodename>` always fails
+    /// instead, while `id:` and internal callers using other variants (such as `NodenameOrId` in
+    /// `ffx emu start`) retain the existing transitional fallback to discovery.
     ///
     /// In non-strict mode, it tries the discovery cache (when `use_cache` is true) and falls
     /// back to active discovery (`discover_matching_targets()`).
@@ -288,19 +385,30 @@ pub trait TargetResolver {
     ) -> impl Future<Output = Result<Resolution, FfxTargetError>> {
         async move {
             let cached = if env_context.is_strict() {
-                lookup_registered_targets(target_spec, env_context)
+                lookup_registered_targets(target_spec, env_context, source.clone())?
             } else {
                 lookup_discovery_cache(target_spec, use_cache, env_context).await
             };
-            let resolutions = match cached {
-                Some(resolutions) => resolutions,
-                None => {
-                    self.discover_matching_targets(target_spec, env_context, source.clone()).await?
-                }
+            let (resolutions, analytics_sources) = match cached {
+                Some(resolutions) => (
+                    resolutions,
+                    if env_context.is_strict() {
+                        DiscoverySources::empty()
+                    } else {
+                        DiscoverySources::all()
+                    },
+                ),
+                None => (
+                    self.discover_matching_targets(target_spec, env_context, source.clone())
+                        .await?,
+                    DiscoverySources::all(),
+                ),
             };
 
             let mut resolution = expect_single_target(target_spec, resolutions, source)
-                .or_else_maybe_analytics(|e| target_error_to_analytics(e).map(Into::into))
+                .or_else_maybe_analytics(|e| {
+                    target_error_to_analytics(e, analytics_sources).map(Into::into)
+                })
                 .await?;
             if resolution.expected_query.is_none() {
                 let desc = resolution.discovered.as_ref().map(discovery::Description::from);
@@ -321,25 +429,28 @@ pub trait TargetResolver {
 // - Narrows an unannotated `NodenameOrId(s)` query to `Id(s)` when the resolved target matched `s`
 //   by serial number rather than nodename, so `identity_matches` treats an absent system serial as
 //   consistent instead of rejecting the target's different nodename.
-// - Retains an authoritative `serial` from the discovered/cached target when a `NodenameOrId(s)`
-//   query matched `nodename`, so `identity_matches` accepts targets whose host-side advertised name
-//   differs from the guest's runtime nodename (such as GCE instances) provided their serial matches.
+// - Retains an authoritative `serial` from the discovered/cached target when a `Nodename` query
+//   resolved or a `NodenameOrId(s)` query matched `nodename`, so `identity_matches` accepts
+//   targets whose host-side advertised name differs from the guest's runtime nodename (such as
+//   GCE instances) provided their serial matches.
 fn expected_identity_for_match(
     query: &TargetInfoQuery,
     nodename: Option<&str>,
     serial: Option<&str>,
 ) -> (Option<TargetInfoQuery>, Option<String>) {
+    let authoritative_serial = || non_default_serial(serial).map(str::to_owned);
     match query {
         TargetInfoQuery::Id(_) => (Some(query.clone()), None),
+        TargetInfoQuery::Nodename(s) => (
+            Some(query.clone()),
+            (nodename == Some(s.as_str())).then(authoritative_serial).flatten(),
+        ),
         TargetInfoQuery::NodenameOrId(s) => {
             if nodename != Some(s.as_str()) && serial == Some(s.as_str()) {
                 (Some(TargetInfoQuery::Id(s.clone())), None)
             } else {
-                let expected_serial = (nodename == Some(s.as_str()))
-                    .then_some(serial)
-                    .flatten()
-                    .filter(|sn| !sn.is_empty() && *sn != DEFAULT_SERIAL_NUMBER)
-                    .map(str::to_owned);
+                let expected_serial =
+                    (nodename == Some(s.as_str())).then(authoritative_serial).flatten();
                 (Some(query.clone()), expected_serial)
             }
         }
@@ -364,25 +475,83 @@ fn match_target_infos_to_resolutions(
             );
             res.expected_query = expected_query;
             res.expected_serial = expected_serial;
+            res.resolved_serial =
+                non_default_serial(ti.serial_number.as_deref()).map(str::to_owned);
             Some(res)
         })
         .collect()
 }
 
-// Looks up `target_spec` in `$SHARED_DATA/targets.json`, returning `None` if unconfigured or missing.
-// TODO(b/571246542): Stop returning `None` once `botanist` (`force_ffx_usb`) populates `targets.json`.
+// Returns whether `query` must resolve exclusively from the target registry in strict mode
+// (never falling back to active discovery when the registry is missing or unconfigured).
+// Scoped to `TargetInfoQuery::Nodename` so internal callers that construct bare `NodenameOrId`
+// queries under `--strict` (such as `ffx emu start` polling a newly launched emulator before any
+// registry exists) keep their existing fallback. CLI `--strict` already rejects bare
+// `NodenameOrId` and unset targets upfront via `VALID_STRICT_PREFIXES`.
+pub(crate) fn is_strict_registry_only_query(query: &TargetInfoQuery) -> bool {
+    matches!(query, TargetInfoQuery::Nodename(_))
+}
+
+fn no_target_registry_error(
+    target_spec: &TargetInfoQuery,
+    source: Option<TargetSource>,
+) -> FfxTargetError {
+    FfxTargetError::OpenTargetError {
+        err: OpenTargetError::NoTargetRegistry,
+        target: Some(target_spec.into()),
+        targets: vec![],
+        target_source: source,
+    }
+}
+
+// Loads all records from `target.registered_targets` (defaulting to `$SHARED_DATA/targets.json`).
+// Returning `Ok(None)` tells callers to fall back to active discovery. For `name:<nodename>`
+// (`TargetInfoQuery::Nodename`), return `OpenTargetError::NoTargetRegistry` instead so callers
+// fail immediately rather than running active discovery or retrying until timeout. Other query
+// variants (including `Id` and internal `NodenameOrId` callers such as `ffx emu start`) retain the
+// existing transitional `Ok(None)` fallback when the registry is unconfigured or missing; CLI
+// `--strict` rejects bare `NodenameOrId` upfront via `VALID_STRICT_PREFIXES`.
+// TODO(b/571246542): Stop returning `Ok(None)` once `botanist` (`force_ffx_usb`) and internal
+// strict callers populate `targets.json`.
+fn lookup_registered_target_infos(
+    target_spec: &TargetInfoQuery,
+    env_context: &EnvironmentContext,
+    source: Option<TargetSource>,
+) -> Result<Option<Vec<TargetInfo>>, FfxTargetError> {
+    match crate::registry::registered_targets(env_context) {
+        Ok(Some((_path, targets))) => Ok(Some(targets)),
+        Ok(None) if is_strict_registry_only_query(target_spec) => {
+            Err(no_target_registry_error(target_spec, source))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            log::warn!("Loading registered targets failed: {e:?}");
+            Ok(Some(Vec::new()))
+        }
+    }
+}
+
+pub(crate) fn lookup_registered_target_handles(
+    target_spec: &TargetInfoQuery,
+    env_context: &EnvironmentContext,
+    source: Option<TargetSource>,
+) -> Result<Option<Vec<TargetHandle>>, FfxTargetError> {
+    Ok(lookup_registered_target_infos(target_spec, env_context, source)?.map(|targets| {
+        targets
+            .into_iter()
+            .filter(|ti| ti.match_query(target_spec))
+            .filter_map(TargetInfo::into_product_target_handle)
+            .collect()
+    }))
+}
+
 fn lookup_registered_targets(
     target_spec: &TargetInfoQuery,
     env_context: &EnvironmentContext,
-) -> Option<Vec<Resolution>> {
-    match crate::registry::registered_targets(env_context) {
-        Ok(Some((_path, targets))) => Some(match_target_infos_to_resolutions(targets, target_spec)),
-        Ok(None) => None,
-        Err(e) => {
-            log::warn!("Loading registered targets failed: {e:?}");
-            Some(Vec::new())
-        }
-    }
+    source: Option<TargetSource>,
+) -> Result<Option<Vec<Resolution>>, FfxTargetError> {
+    Ok(lookup_registered_target_infos(target_spec, env_context, source)?
+        .map(|targets| match_target_infos_to_resolutions(targets, target_spec)))
 }
 
 // Looks up `target_spec` in the non-strict discovery cache when `use_cache` is true.
@@ -627,7 +796,7 @@ pub fn build_discovery(sources: DiscoverySources, ctx: &EnvironmentContext) -> D
 }
 
 pub fn build_discovery_from_config(ctx: &EnvironmentContext) -> Discovery {
-    build_discovery_builder_common(ctx).build(ctx)
+    build_discovery_builder_common(ctx).with_stop_on_initial_scan(true).build(ctx)
 }
 
 pub fn build_discovery_builder_common(ctx: &EnvironmentContext) -> DiscoveryBuilder {
@@ -640,7 +809,7 @@ pub fn build_discovery_builder_common(ctx: &EnvironmentContext) -> DiscoveryBuil
         sources.remove(DiscoverySources::USB_VSOCK);
     }
     if !transport.network {
-        sources.remove(DiscoverySources::MDNS);
+        sources.remove(DiscoverySources::MDNS | DiscoverySources::MANUAL | DiscoverySources::GCE);
     }
     if !transport.uart_discovery_enabled() {
         sources.remove(DiscoverySources::UART);
@@ -689,8 +858,10 @@ pub fn short_circuit_events_by_sources(
 ) -> impl Stream<Item = TargetEvent> {
     let expected_transports =
         sources & (DiscoverySources::MDNS | DiscoverySources::USB_VSOCK | DiscoverySources::UART);
-    let wait_for_all_transports =
-        matches!(query, TargetInfoQuery::NodenameOrId(_) | TargetInfoQuery::Id(_));
+    let wait_for_all_transports = matches!(
+        query,
+        TargetInfoQuery::NodenameOrId(_) | TargetInfoQuery::Nodename(_) | TargetInfoQuery::Id(_)
+    );
     let is_first = matches!(query, TargetInfoQuery::First);
     let (single_target_tx, single_target_rx) = futures::channel::oneshot::channel();
     stream
@@ -742,6 +913,7 @@ fn get_discovery_stream_with_sources(
     let paths = DiscoveryPaths::from_context(sources, ctx);
     let discovery = build_discovery_builder_with_paths(sources, &paths, ctx)
         .with_short_circuit(false)
+        .with_stop_on_initial_scan(true)
         .build(ctx);
     let stream = discovery.discovery_stream(query.clone())?;
     let vsock_enabled = TransportConfig::from_context(ctx).vsock;
@@ -757,12 +929,19 @@ async fn get_discovered_targets_with_sources(
     sources: DiscoverySources,
     ctx: &EnvironmentContext,
 ) -> Result<Vec<TargetHandle>> {
-    let discovery = build_discovery(sources, ctx);
+    let discovery =
+        build_discovery_builder(sources, ctx).with_stop_on_initial_scan(true).build(ctx);
     discovery.discover_devices(query.clone()).await.map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Attempts to resolve the query into a target's ssh-able address. It is an error
-/// if it the query doesn't match exactly one target.
+/// if the query doesn't match exactly one target.
+///
+/// Note: This low-level helper does **not** enforce `agent.target_ownership`. It is intended only
+/// for read-only discovery/listing, target registration, and callers that explicitly manage target
+/// selection outside `ffx`'s cooperative ownership checks. Callers resolving the active tool
+/// target should use [`Resolution::try_from_env_context_with_resolver`] or
+/// [`crate::TargetConnector`].
 // Perhaps refactor as connect_to_target() -> Result<Connection>, since that seems
 // to be the only way this function is used?
 pub async fn resolve_target_address(
@@ -812,6 +991,11 @@ fn discovery_sources_for_flags(
     }
     if mdns && transport.network {
         sources = sources | DiscoverySources::MDNS;
+    }
+    if !transport.network {
+        sources.remove(
+            DiscoverySources::MANUAL | DiscoverySources::FASTBOOT_FILE | DiscoverySources::GCE,
+        );
     }
     if transport.uart_discovery_enabled() {
         sources = sources | DiscoverySources::UART;
@@ -889,6 +1073,9 @@ impl TargetResolver for DefaultTargetResolver {
                 .await?;
 
             if identify.nodename == Some(String::from(name)) {
+                let mut resolution = resolution;
+                resolution.resolved_serial =
+                    non_default_serial(identify.serial_number.as_deref()).map(str::to_owned);
                 res = Some(resolution);
             }
         }
@@ -1023,9 +1210,9 @@ const DEFAULT_SERIAL_NUMBER: &str = "fuchsia-default-serial-number";
 // does not report what the query asks about (e.g. one booted without a serial number) cannot
 // contradict the query, so it is consistent with it.
 //
-// When a symbolic name query (`NodenameOrId`) resolved via a target that also carried an
-// authoritative serial number (`expected_serial`), a matching reported serial confirms the
-// target's identity even when its runtime nodename differs from the host-side advertised name
+// When a symbolic name query (`NodenameOrId` or `Nodename`) resolved via a target that also
+// carried an authoritative serial number (`expected_serial`), a matching reported serial confirms
+// the target's identity even when its runtime nodename differs from the host-side advertised name
 // (for example, a GCE VM whose advertised instance name differs from its MAC-derived nodename).
 fn identity_matches(
     query: &TargetInfoQuery,
@@ -1033,15 +1220,14 @@ fn identity_matches(
     identify: &IdentifyHostResponse,
 ) -> bool {
     let nodename = identify.nodename.clone().filter(|n| !n.is_empty() && n != DEFAULT_NODENAME);
-    let serial =
-        identify.serial_number.clone().filter(|s| !s.is_empty() && s != DEFAULT_SERIAL_NUMBER);
+    let serial = non_default_serial(identify.serial_number.as_deref()).map(str::to_owned);
+    let expected_serial = non_default_serial(expected_serial);
     match query {
         TargetInfoQuery::Id(_) if serial.is_none() => true,
+        TargetInfoQuery::Nodename(_) if nodename.is_none() && expected_serial.is_none() => true,
         _ if nodename.is_none() && serial.is_none() => true,
-        TargetInfoQuery::NodenameOrId(_)
-            if expected_serial
-                .filter(|s| !s.is_empty() && *s != DEFAULT_SERIAL_NUMBER)
-                .is_some_and(|expected| serial.as_deref() == Some(expected)) =>
+        TargetInfoQuery::NodenameOrId(_) | TargetInfoQuery::Nodename(_)
+            if expected_serial.is_some_and(|expected| serial.as_deref() == Some(expected)) =>
         {
             true
         }
@@ -1072,6 +1258,9 @@ pub struct Resolution {
     // query matched its advertised `node_name`. Used by `verify_identity` when the host-side
     // advertised name differs from the guest's runtime nodename (such as GCE instances).
     expected_serial: Option<String>,
+    // Non-default serial number reported by discovery, cache, or manual-target identification,
+    // used for cooperative `agent.target_ownership` checks before connecting.
+    resolved_serial: Option<String>,
     connection: Mutex<ConnectionState>,
     identify_host_response: Mutex<Option<IdentifyHostResponse>>,
 }
@@ -1094,6 +1283,7 @@ impl Resolution {
             from_cache: AtomicBool::new(false),
             expected_query: None,
             expected_serial: None,
+            resolved_serial: None,
             connection: Mutex::new(ConnectionState::Uninitialized),
             identify_host_response: Mutex::new(None),
         }
@@ -1145,7 +1335,8 @@ impl Resolution {
                 node_name: th.node_name.clone(),
             }
         })?;
-        Ok(Self { discovered: Some(th), ..Self::from_target(target) })
+        let resolved_serial = handle_serial(&th).map(str::to_owned);
+        Ok(Self { discovered: Some(th), resolved_serial, ..Self::from_target(target) })
     }
 
     pub fn addr(&self) -> std::result::Result<SocketAddr, crate::FfxTargetCrateError> {
@@ -1319,7 +1510,7 @@ impl Resolution {
         let target_spec = self.target_spec();
         let timeout_ms = context.get(CONFIG_TARGET_SSH_TIMEOUT).unwrap_or(DEFAULT_SSH_TIMEOUT_MS);
         let answer = async {
-            let rcs_proxy = conn.rcs_proxy_fdomain().await.map_err(|e| e.to_string())?;
+            let rcs_proxy = conn.rcs_proxy().await.map_err(|e| e.to_string())?;
             let res = rcs_proxy.identify_host().await.map_err(|e| e.to_string())?;
             Ok::<_, String>((rcs_proxy, res))
         }
@@ -1329,7 +1520,7 @@ impl Resolution {
             Ok((rcs_proxy, Ok(identify))) => (rcs_proxy, identify),
             Ok((rcs_proxy, Err(e))) => {
                 log::warn!("Cannot verify that {target_spec} is '{query}': IdentifyHost: {e:?}");
-                conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+                conn.stash_rcs_proxy(rcs_proxy).await;
                 return Ok(());
             }
             // The target did not answer, so report a failed connection, which callers may retry.
@@ -1351,7 +1542,7 @@ impl Resolution {
             }
             .into());
         }
-        conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+        conn.stash_rcs_proxy(rcs_proxy).await;
         // Save `identify()` a second IdentifyHost call. `identify()` does not hold this lock
         // while it connects, so this only fails if another `identify()` is asking right now.
         if let Ok(mut cached) = self.identify_host_response.try_lock() {
@@ -1434,9 +1625,9 @@ impl Resolution {
         // await points.
         let mut identify_guard = self.identify_host_response.lock().await;
         if identify_guard.is_none() {
-            let rcs_proxy = conn.rcs_proxy_fdomain().await?;
+            let rcs_proxy = conn.rcs_proxy().await?;
             let res = rcs_proxy.identify_host().await?;
-            conn.stash_rcs_proxy_fdomain(rcs_proxy).await;
+            conn.stash_rcs_proxy(rcs_proxy).await;
             let identify = res.map_err(crate::FfxTargetCrateError::IdentifyHost)?;
             *identify_guard = Some(identify);
         }
@@ -1503,11 +1694,16 @@ impl Resolution {
         }
         let spec: TargetInfoQuery = TargetInfoQuery::try_from(target_spec)
             .map_err(|e| user_error!("Invalid target specifier: {}", e))?;
+        // Note: `EnvironmentContext::strict` leaves `env_vars` empty by design, so cooperative
+        // agent detection is inactive under `--strict`.
+        verify_query_pre_discovery(env, &spec)?;
 
+        let use_cache = use_cache && !ffx_agent::is_target_ownership_active(env);
         let resolution = resolver
             .resolve_target_address(&spec, use_cache, env, source)
             .await
             .map_err(|e| crate::FfxTargetCrateError::from(e).into_command_error())?;
+        verify_resolution_ownership(env, &resolution, &spec)?;
         Ok(resolution)
     }
 
@@ -1661,7 +1857,7 @@ pub(crate) mod test {
         let err = res.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
@@ -1686,7 +1882,7 @@ pub(crate) mod test {
         let err = res.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::QueryAmbiguous, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::QueryAmbiguous, .. }
         ));
     }
 
@@ -1838,6 +2034,16 @@ pub(crate) mod test {
         assert!(!sources.contains(DiscoverySources::USB_FASTBOOT));
         assert!(!sources.contains(DiscoverySources::FASTBOOT_FILE));
         assert_eq!(discovery.timeout(), Some(Duration::from_millis(2500)));
+
+        let no_net_env = ffx_config::test_env()
+            .runtime_config(keys::NETWORK_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let no_net_sources = build_discovery_from_config(&no_net_env.context).sources();
+        assert!(!no_net_sources.contains(DiscoverySources::MDNS));
+        assert!(!no_net_sources.contains(DiscoverySources::MANUAL));
+        assert!(!no_net_sources.contains(DiscoverySources::GCE));
+        assert!(no_net_sources.contains(DiscoverySources::USB_VSOCK));
     }
 
     // Tests that `build_discovery_from_config_with_timeout` overrides any timeout configured
@@ -1997,7 +2203,7 @@ pub(crate) mod test {
             UartConnector::new("./my-relative-port".to_string(), &test_env.context).unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
 
         // 2. Non-existent absolute path
@@ -2005,7 +2211,7 @@ pub(crate) mod test {
             UartConnector::new("/non/existent/port".to_string(), &test_env.context).unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
 
         // 3. Regular file (invalid type)
@@ -2015,11 +2221,15 @@ pub(crate) mod test {
                 .unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
-    fn assert_open_target_error(err: ffx_command_error::Error, expected: ffx::OpenTargetError) {
+    pub(crate) fn assert_open_target_error(
+        err: ffx_command_error::Error,
+        expected: OpenTargetError,
+    ) {
+        assert_eq!(err.exit_code(), expected as i32, "unexpected exit code for {err:?}");
         let ffx_command_error::Error::User(e) = err else {
             panic!("Expected Error::User, got {err:?}");
         };
@@ -2037,6 +2247,43 @@ pub(crate) mod test {
     }
 
     #[fuchsia::test]
+    fn test_target_error_to_analytics_preserves_discovery_sources() {
+        for sources in [DiscoverySources::empty(), DiscoverySources::all()] {
+            let not_found = FfxTargetError::OpenTargetError {
+                err: OpenTargetError::TargetNotFound,
+                target: Some("name:my-node".to_string()),
+                targets: vec![],
+                target_source: None,
+            };
+            assert!(matches!(
+                target_error_to_analytics(&not_found, sources),
+                Some(PointOfFailure::NoMatchingTargets { discovery_sources, .. })
+                    if discovery_sources == sources
+            ));
+
+            let ambiguous = FfxTargetError::OpenTargetError {
+                err: OpenTargetError::QueryAmbiguous,
+                target: Some("name:my-node".to_string()),
+                targets: vec!["a".to_string(), "b".to_string()],
+                target_source: None,
+            };
+            assert!(matches!(
+                target_error_to_analytics(&ambiguous, sources),
+                Some(PointOfFailure::TooManyMatchingTargets { discovery_sources, .. })
+                    if discovery_sources == sources
+            ));
+        }
+
+        let no_registry = FfxTargetError::OpenTargetError {
+            err: OpenTargetError::NoTargetRegistry,
+            target: Some("name:my-node".to_string()),
+            targets: vec![],
+            target_source: None,
+        };
+        assert!(target_error_to_analytics(&no_registry, DiscoverySources::empty()).is_none());
+    }
+
+    #[fuchsia::test]
     async fn test_try_from_env_context_target_not_found() {
         let mut env = ffx_config::test_init().unwrap();
         let mut resolver = MockTargetResolver::new();
@@ -2048,7 +2295,7 @@ pub(crate) mod test {
         let err = Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
             .await
             .unwrap_err();
-        assert_open_target_error(err, ffx::OpenTargetError::TargetNotFound);
+        assert_open_target_error(err, OpenTargetError::TargetNotFound);
     }
 
     #[fuchsia::test]
@@ -2068,7 +2315,7 @@ pub(crate) mod test {
         let err = Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
             .await
             .unwrap_err();
-        assert_open_target_error(err, ffx::OpenTargetError::QueryAmbiguous);
+        assert_open_target_error(err, OpenTargetError::QueryAmbiguous);
     }
 
     #[fuchsia::test]
@@ -2117,6 +2364,155 @@ pub(crate) mod test {
         let res_name =
             resolver.resolve_single_target(&name_query, false, &strict_ctx, None).await.unwrap();
         assert_eq!(res_name.addr().unwrap(), sa);
+
+        // 3. Resolve by explicit `name:<nodename>` in strict mode (matches nodename only, not id).
+        let explicit_name_query = TargetInfoQuery::try_from("name:fuchsia-node").unwrap();
+        let res_explicit_name = resolver
+            .resolve_single_target(&explicit_name_query, false, &strict_ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(res_explicit_name.addr().unwrap(), sa);
+        assert_eq!(res_explicit_name.expected_query, Some(explicit_name_query));
+        assert_eq!(res_explicit_name.expected_serial.as_deref(), Some("04012C12D45E"));
+
+        let id_as_name_query = TargetInfoQuery::try_from("name:04012C12D45E").unwrap();
+        let err = resolver
+            .resolve_single_target(&id_as_name_query, false, &strict_ctx, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
+        ));
+    }
+
+    #[fuchsia::test]
+    async fn test_strict_nodename_without_registry_never_discovers() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache_dir = temp_dir.path().join("cache");
+        let shared_dir = temp_dir.path().join("shared");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&shared_dir).unwrap();
+
+        let missing_file_config = [
+            ("shared_data".to_owned(), serde_json::json!(shared_dir.to_str().unwrap())),
+            (
+                "target".to_owned(),
+                serde_json::json!({"discovery_cache_dir": cache_dir.to_str().unwrap()}),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let missing_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, missing_file_config).unwrap();
+
+        let cache_file = crate::cache::get_discovery_cache_file(&missing_ctx).unwrap();
+        let (sa, _) = get_addr_and_spec();
+        let mut cached_info = crate::TargetInfo::default();
+        cached_info.nodename = Some("cached-only-node".to_string());
+        cached_info.target_state = info::TargetState::Product;
+        cached_info.addresses = vec![sa.into()];
+        crate::cache::Cache::new(vec![cached_info]).save(&cache_file).unwrap();
+
+        let unconfigured_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+
+        // MockTargetResolver has no expectations: calling `discovered_targets()` or
+        // `try_resolve_manual_target()` panics.
+        for ctx in [&missing_ctx, &unconfigured_ctx] {
+            let resolver = MockTargetResolver::new();
+            let query = TargetInfoQuery::try_from("name:cached-only-node").unwrap();
+            let err = resolver.resolve_single_target(&query, true, ctx, None).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    FfxTargetError::OpenTargetError { err: OpenTargetError::NoTargetRegistry, .. }
+                ),
+                "query {query:?} returned unexpected error: {err:?}"
+            );
+            let cmd_err = crate::FfxTargetCrateError::from(err).into_command_error();
+            assert_open_target_error(cmd_err, OpenTargetError::NoTargetRegistry);
+
+            // Bare `NodenameOrId` is rejected on the CLI in strict mode, but internal callers such
+            // as `ffx emu start` still pass it before any registry exists and retain the existing
+            // discovery fallback without consulting the interactive cache.
+            let discovered_sa = SocketAddr::new(sa.ip(), sa.port().wrapping_add(1).max(1));
+            let mut fallback_resolver = MockTargetResolver::new();
+            fallback_resolver.expect_try_resolve_manual_target().returning(|_, _| Ok(None));
+            fallback_resolver.expect_discovered_targets().times(1).return_once(move |_| {
+                Ok(vec![make_target_handle_for_product("cached-only-node", discovered_sa)])
+            });
+            let bare_query = TargetInfoQuery::try_from("cached-only-node").unwrap();
+            let resolved = fallback_resolver
+                .resolve_single_target(&bare_query, true, ctx, None)
+                .await
+                .unwrap();
+            assert_eq!(resolved.addr().unwrap(), discovered_sa);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_discover_single_default_target_strict_registry_only() {
+        let make_strict_ctx = |shared_data: Option<&std::path::Path>, target: &str| {
+            let mut map = ffx_config::ConfigMap::new();
+            if let Some(dir) = shared_data {
+                map.insert("shared_data".to_owned(), serde_json::json!(dir));
+            }
+            map.insert("target".to_owned(), serde_json::json!({ "default": target }));
+            EnvironmentContext::strict(ExecutableKind::Test, map).unwrap()
+        };
+        let panic_discover =
+            |q: TargetInfoQuery| async move { panic!("must not run active discovery for {q:?}") };
+
+        // Missing or unconfigured registry fails with `NoTargetRegistry` without calling discovery
+        // for explicit `name:<nodename>` queries.
+        let dir = tempfile::tempdir().unwrap();
+        for shared in [None, Some(dir.path())] {
+            let ctx = make_strict_ctx(shared, "name:fuchsia-node");
+            let err = discover_single_default_target_with(&ctx, panic_discover)
+                .await
+                .expect_err("expected NoTargetRegistry");
+            assert_open_target_error(err.into_command_error(), OpenTargetError::NoTargetRegistry);
+        }
+
+        // With `targets.json` present, matching `name:` resolves without discovery, and a miss
+        // returns `TargetNotFound` without discovery.
+        let sa: SocketAddr = "192.168.1.50:8022".parse().unwrap();
+        let mut info = TargetInfo::default();
+        info.nodename = Some("fuchsia-node".to_string());
+        info.serial_number = Some("SER123".to_string());
+        info.target_state = info::TargetState::Product;
+        info.addresses = vec![sa.into()];
+        let reg_ctx = make_strict_ctx(Some(dir.path()), "name:fuchsia-node");
+        crate::registry::register_targets(&reg_ctx, &[info]).unwrap();
+
+        let handle = discover_single_default_target_with(&reg_ctx, panic_discover).await.unwrap();
+        assert_eq!(handle.node_name.as_deref(), Some("fuchsia-node"));
+
+        let miss_ctx = make_strict_ctx(Some(dir.path()), "name:other-node");
+        let err = discover_single_default_target_with(&miss_ctx, panic_discover)
+            .await
+            .expect_err("expected TargetNotFound");
+        assert_open_target_error(err.into_command_error(), OpenTargetError::TargetNotFound);
+
+        // Transitional `id:` queries, internal bare `NodenameOrId` callers, and explicit transport
+        // addresses still reach `discover`.
+        for target in ["id:SER123", "fuchsia-node", "127.0.0.1:5554"] {
+            let ctx = make_strict_ctx(None, target);
+            let called = Arc::new(AtomicBool::new(false));
+            let called_clone = Arc::clone(&called);
+            let handle = discover_single_default_target_with(&ctx, move |_| async move {
+                called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(vec![make_target_handle_for_product("discovered-node", sa)])
+            })
+            .await
+            .unwrap();
+            assert!(
+                called.load(std::sync::atomic::Ordering::SeqCst),
+                "expected discover call for {target}"
+            );
+            assert_eq!(handle.node_name.as_deref(), Some("discovered-node"));
+        }
     }
 
     #[fuchsia::test]
@@ -2155,7 +2551,7 @@ pub(crate) mod test {
             resolver.resolve_single_target(&query, true, &strict_ctx, None).await.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::TargetNotFound, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
         ));
     }
 
@@ -2228,7 +2624,7 @@ pub(crate) mod test {
             resolver.resolve_single_target(&query, true, &strict_ctx, None).await.unwrap_err();
         assert!(matches!(
             err,
-            FfxTargetError::OpenTargetError { err: ffx::OpenTargetError::QueryAmbiguous, .. }
+            FfxTargetError::OpenTargetError { err: OpenTargetError::QueryAmbiguous, .. }
         ));
     }
 
@@ -2397,6 +2793,21 @@ pub(crate) mod test {
         let res =
             resolver.resolve_single_target(&query, false, &test_env.context, None).await.unwrap();
         assert_eq!(res.addr().unwrap(), sa);
+    }
+
+    #[fuchsia::test]
+    async fn test_discover_matching_targets_skips_manual_probe_for_empty_nodename() {
+        let test_env = ffx_config::test_env().build().unwrap();
+        for query in
+            [TargetInfoQuery::Nodename(String::new()), TargetInfoQuery::NodenameOrId(String::new())]
+        {
+            let mut resolver = MockTargetResolver::new();
+            resolver.expect_try_resolve_manual_target().times(0);
+            resolver.expect_discovered_targets().times(1).returning(|_| Ok(vec![]));
+            let results =
+                resolver.discover_matching_targets(&query, &test_env.context, None).await.unwrap();
+            assert!(results.is_empty(), "query={query:?}");
+        }
     }
 
     impl Resolution {
@@ -2587,6 +2998,57 @@ pub(crate) mod test {
                 identify(Some("my-node"), Some(DEFAULT_SERIAL_NUMBER)),
                 true,
             ),
+            // Explicit `name:<nodename>` queries check nodename only (not serial), treat a missing
+            // or default live nodename as consistent when no authoritative `expected_serial`
+            // conflicts, and accept a matching authoritative `expected_serial` when the live
+            // nodename differs.
+            ("name:my-node", None, identify(Some("my-node"), Some("SER123")), true),
+            ("name:my-node", None, identify(Some("other-node"), None), false),
+            ("name:SER123", None, identify(Some("my-node"), Some("SER123")), false),
+            ("name:my-node", None, identify(None, Some("SER123")), true),
+            ("name:my-node", None, identify(Some(""), Some("SER123")), true),
+            ("name:my-node", None, identify(Some(DEFAULT_NODENAME), Some("SER123")), true),
+            ("name:my-node", None, defaults.clone(), true),
+            ("name:my-node", None, empty.clone(), true),
+            (
+                "name:gce-vm-1",
+                Some("GC-12345"),
+                identify(Some("fuchsia-4201-0a80-0002"), Some("GC-12345")),
+                true,
+            ),
+            (
+                "name:gce-vm-1",
+                Some("GC-12345"),
+                identify(Some("fuchsia-4201-0a80-0002"), Some("GC-99999")),
+                false,
+            ),
+            (
+                "name:gce-vm-1",
+                Some("GC-12345"),
+                identify(Some("fuchsia-4201-0a80-0002"), None),
+                false,
+            ),
+            ("name:gce-vm-1", Some(""), identify(Some("other-node"), Some("")), false),
+            (
+                "name:gce-vm-1",
+                Some(DEFAULT_SERIAL_NUMBER),
+                identify(Some("other-node"), Some(DEFAULT_SERIAL_NUMBER)),
+                false,
+            ),
+            ("name:gce-vm-1", Some("GC-12345"), identify(None, Some("GC-99999")), false),
+            ("name:gce-vm-1", Some("GC-12345"), identify(Some(""), Some("GC-99999")), false),
+            (
+                "name:gce-vm-1",
+                Some("GC-12345"),
+                identify(Some(DEFAULT_NODENAME), Some("GC-99999")),
+                false,
+            ),
+            ("name:gce-vm-1", Some("GC-12345"), identify(None, Some("GC-12345")), true),
+            ("name:gce-vm-1", Some("GC-12345"), identify(None, None), true),
+            ("name:gce-vm-1", Some("GC-12345"), empty.clone(), true),
+            ("name:gce-vm-1", Some("GC-12345"), defaults.clone(), true),
+            ("name:my-node", Some(""), identify(None, Some("SER123")), true),
+            ("name:my-node", Some(DEFAULT_SERIAL_NUMBER), identify(None, Some("SER123")), true),
         ] {
             let matches = identity_matches(
                 &TargetInfoQuery::try_from(query).unwrap(),
@@ -2598,6 +3060,39 @@ pub(crate) mod test {
                 "query {query:?}, expected_serial {expected_serial:?}, target reports {identify:?}"
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_get_connection_nodename_identity_verification() {
+        let env = ffx_config::test_init().unwrap();
+
+        let (mut resolution, _) = fake_rcs_resolution(
+            Some("name:gce-vm-1"),
+            fake_identity("fuchsia-4201-0a80-0002", "GC-12345"),
+        );
+        resolution.expected_serial = Some("GC-12345".into());
+        resolution.get_connection(&env.context).await.unwrap();
+        assert!(resolution.is_usable().await);
+
+        let (mut resolution, _) = fake_rcs_resolution(
+            Some("name:gce-vm-1"),
+            fake_identity("fuchsia-4201-0a80-0002", "GC-WRONG"),
+        );
+        resolution.expected_serial = Some("GC-12345".into());
+        let err = resolution.get_connection(&env.context).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::FfxTargetCrateError::Resolution(
+                    crate::error::TargetResolutionError::IdentityMismatch {
+                        ref expected_query,
+                        ..
+                    }
+                ) if expected_query == "name:gce-vm-1"
+            ),
+            "got {err:?}"
+        );
+        assert!(!resolution.is_usable().await);
     }
 
     #[fuchsia::test]
@@ -2615,7 +3110,7 @@ pub(crate) mod test {
         assert_eq!(identity.nodename.as_deref(), Some("fuchsia-4201-0a80-0002"));
         assert_eq!(identity.serial_number.as_deref(), Some("GC-12345"));
         assert_eq!(counts.identify_calls(), 1);
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.into_channel().is_ok());
         assert_eq!(counts.opens(), 1);
     }
@@ -2691,7 +3186,7 @@ pub(crate) mod test {
         assert_eq!(counts.identify_calls(), 1);
         // Subsequent callers (such as RemoteControlProxyHolder or fuchsia-controller) reuse the
         // RCS proxy opened during identity verification with exclusive ownership.
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -2719,10 +3214,10 @@ pub(crate) mod test {
         assert_eq!(identity.serial_number.as_deref(), Some("SER123"));
         assert_eq!(counts.identify_calls(), 1);
 
-        // Subsequent `rcs_proxy_fdomain()` reuses the proxy opened by `identify()` with exclusive
+        // Subsequent `rcs_proxy()` reuses the proxy opened by `identify()` with exclusive
         // ownership.
         let conn = resolution.get_connection(&env.context).await.unwrap();
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert_eq!(
             rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
             Some("SER123")
@@ -2745,7 +3240,7 @@ pub(crate) mod test {
         ));
 
         let conn = resolution.get_connection(&env.context).await.unwrap();
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.identify_host().await.unwrap().is_err());
         assert!(rcs.into_channel().is_ok());
         assert_eq!(counts.opens(), 1);
@@ -2771,7 +3266,7 @@ pub(crate) mod test {
         assert!(resolution.is_usable().await);
         // Even when IdentifyHost fails with a domain error, the opened RCS proxy is still handed
         // off to the next caller without opening a second one.
-        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        let rcs = conn.rcs_proxy().await.unwrap();
         assert!(rcs.identify_host().await.unwrap().is_err());
         assert_eq!(counts.opens(), 1);
     }
@@ -2892,6 +3387,37 @@ pub(crate) mod test {
                 TargetInfoQuery::NodenameOrId("SER123".into()),
                 Some("SER123"),
                 Some(TargetInfoQuery::Id("SER123".into())),
+                None,
+            ),
+            (
+                TargetInfoQuery::Nodename("foo".into()),
+                Some("SER123"),
+                Some(TargetInfoQuery::Nodename("foo".into())),
+                Some("SER123".to_string()),
+            ),
+            (
+                TargetInfoQuery::Nodename("foo".into()),
+                None,
+                Some(TargetInfoQuery::Nodename("foo".into())),
+                None,
+            ),
+            (
+                TargetInfoQuery::Nodename("foo".into()),
+                Some(""),
+                Some(TargetInfoQuery::Nodename("foo".into())),
+                None,
+            ),
+            (
+                TargetInfoQuery::Nodename("foo".into()),
+                Some(DEFAULT_SERIAL_NUMBER),
+                Some(TargetInfoQuery::Nodename("foo".into())),
+                None,
+            ),
+            // A handle whose nodename does not match `Nodename` must not promote its serial.
+            (
+                TargetInfoQuery::Nodename("other".into()),
+                Some("SER123"),
+                Some(TargetInfoQuery::Nodename("other".into())),
                 None,
             ),
             (TargetInfoQuery::First, Some("SER123"), None, None),
@@ -3123,5 +3649,273 @@ pub(crate) mod test {
         let events_enabled: Vec<TargetEvent> =
             short_circuit_events_by_sources(stream_enabled, query, sources, true).collect().await;
         assert_eq!(events_enabled, vec![TargetEvent::Added(vsock_handle)]);
+    }
+
+    fn build_agent_ownership_env(
+        lock_dir: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> ffx_config::TestEnv {
+        let mut builder = ffx_config::test_env()
+            .runtime_config(keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(keys::AGENT_LOCK_DIR, lock_dir.to_str().unwrap())
+            .env_var("ANTIGRAVITY_AGENT", "1");
+        if let Some(id) = session_id {
+            builder = builder.env_var("ANTIGRAVITY_CONVERSATION_ID", id);
+        }
+        builder.build().unwrap()
+    }
+
+    #[fuchsia::test]
+    async fn test_try_from_env_context_enforces_agent_ownership() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let mut env = build_agent_ownership_env(lock_dir.path(), Some("session-a"));
+
+        // Explicit `id:<unclaimed>`, empty/default `id:`, and direct addresses fail before
+        // discovery is invoked.
+        for spec in [
+            "id:",
+            "serial:",
+            "id:fuchsia-default-serial-number",
+            "id:SER123",
+            "127.0.0.1:8022",
+            "usb:cid:3",
+            "vsock:cid:7",
+            "uart:/dev/ttyUSB0",
+        ] {
+            env.context.override_target_specifier(&Some(spec.to_string()));
+            let mut uncalled_resolver = MockTargetResolver::new();
+            uncalled_resolver.expect_discovered_targets().times(0);
+            uncalled_resolver.expect_try_resolve_manual_target().times(0);
+            let err = Resolution::try_from_env_context_with_resolver(
+                &uncalled_resolver,
+                &env.context,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, ffx_command_error::Error::User(_)), "spec={spec}: {err:?}");
+        }
+
+        // Default (`None`) or nodename queries resolve via discovery and check the resolved serial.
+        for spec in [None, Some("node-a".to_string())] {
+            env.context.override_target_specifier(&spec);
+            let mut resolver = MockTargetResolver::new();
+            if spec.is_some() {
+                resolver.expect_try_resolve_manual_target().returning(|_, _| Ok(None));
+            }
+            resolver.expect_discovered_targets().times(1).return_once(|_| {
+                Ok(vec![TargetHandle {
+                    node_name: Some("node-a".to_string()),
+                    state: discovery::TargetState::Product {
+                        addrs: vec!["127.0.0.1:8080".parse().unwrap()],
+                        serial: Some("SER123".to_string()),
+                    },
+                    manual: false,
+                }])
+            });
+            let err =
+                Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
+                    .await
+                    .unwrap_err();
+            assert!(matches!(err, ffx_command_error::Error::User(_)), "spec={spec:?}: {err:?}");
+            assert!(err.to_string().contains("ffx agent claim id:SER123"), "{err}");
+        }
+
+        // Serial-less and default-serial discovered targets are rejected.
+        for serial in [None, Some(DEFAULT_SERIAL_NUMBER.to_string())] {
+            env.context.override_target_specifier(&None);
+            let mut serial_less_resolver = MockTargetResolver::new();
+            serial_less_resolver.expect_discovered_targets().times(1).return_once(move |_| {
+                Ok(vec![TargetHandle {
+                    node_name: Some("node-no-serial".to_string()),
+                    state: discovery::TargetState::Product {
+                        addrs: vec!["127.0.0.1:8080".parse().unwrap()],
+                        serial,
+                    },
+                    manual: false,
+                }])
+            });
+            let err = Resolution::try_from_env_context_with_resolver(
+                &serial_less_resolver,
+                &env.context,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("no verifiable serial number"), "{err}");
+        }
+
+        // Claiming the target allows resolution by default, nodename, or `id:<serial>`.
+        ffx_agent::claim_target(&env.context, "SER123", "session-a").unwrap();
+        for spec in [None, Some("node-a".to_string()), Some("id:SER123".to_string())] {
+            env.context.override_target_specifier(&spec);
+            let mut resolver = MockTargetResolver::new();
+            if matches!(spec.as_deref(), Some("node-a")) {
+                resolver.expect_try_resolve_manual_target().returning(|_, _| Ok(None));
+            }
+            resolver.expect_discovered_targets().times(1).return_once(|_| {
+                Ok(vec![TargetHandle {
+                    node_name: Some("node-a".to_string()),
+                    state: discovery::TargetState::Product {
+                        addrs: vec!["127.0.0.1:8080".parse().unwrap()],
+                        serial: Some("SER123".to_string()),
+                    },
+                    manual: false,
+                }])
+            });
+            let resolution =
+                Resolution::try_from_env_context_with_resolver(&resolver, &env.context, false)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("claimed target should resolve for {spec:?}: {e:?}")
+                    });
+            assert_eq!(resolution.target_spec(), "127.0.0.1:8080");
+        }
+
+        // Another session is blocked with `ClaimedByOther`.
+        let mut env_b = build_agent_ownership_env(lock_dir.path(), Some("session-b"));
+        env_b.context.override_target_specifier(&None);
+        let mut resolver_b = MockTargetResolver::new();
+        resolver_b.expect_discovered_targets().times(1).return_once(|_| {
+            Ok(vec![TargetHandle {
+                node_name: Some("node-a".to_string()),
+                state: discovery::TargetState::Product {
+                    addrs: vec!["127.0.0.1:8080".parse().unwrap()],
+                    serial: Some("SER123".to_string()),
+                },
+                manual: false,
+            }])
+        });
+        let err =
+            Resolution::try_from_env_context_with_resolver(&resolver_b, &env_b.context, false)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("claimed by agent session 'session-a'"), "{err}");
+    }
+
+    #[fuchsia::test]
+    async fn test_try_from_env_context_bypasses_cache_when_agent_ownership_active() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let mut env = ffx_config::test_env()
+            .runtime_config(keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(keys::AGENT_LOCK_DIR, lock_dir.path().to_str().unwrap())
+            .runtime_config(keys::DISCOVERY_CACHE_DIR_CONFIG, cache_dir.path().to_str().unwrap())
+            .env_var("ANTIGRAVITY_AGENT", "1")
+            .env_var("ANTIGRAVITY_CONVERSATION_ID", "session-a")
+            .build()
+            .unwrap();
+        let mut cached = TargetInfo::default();
+        cached.nodename = Some("cached-node".to_string());
+        cached.serial_number = Some("STALE-OLD".to_string());
+        cached.addresses = vec!["127.0.0.1:8022".parse().unwrap()];
+        cached.target_state = info::TargetState::Product;
+        let cache_file = crate::cache::get_discovery_cache_file(&env.context).unwrap();
+        crate::cache::Cache::new(vec![cached]).save(&cache_file).unwrap();
+
+        // Even when the stale cached serial is claimed, an active agent bypasses the discovery
+        // cache and checks ownership against the freshly discovered target.
+        ffx_agent::claim_target(&env.context, "STALE-OLD", "session-a").unwrap();
+        env.context.override_target_specifier(&Some("cached-node".to_string()));
+        let mut live_resolver = MockTargetResolver::new();
+        live_resolver.expect_try_resolve_manual_target().returning(|_, _| Ok(None));
+        live_resolver.expect_discovered_targets().times(1).return_once(|_| {
+            Ok(vec![TargetHandle {
+                node_name: Some("cached-node".to_string()),
+                state: discovery::TargetState::Product {
+                    addrs: vec!["127.0.0.1:9022".parse().unwrap()],
+                    serial: Some("LIVE-NEW".to_string()),
+                },
+                manual: false,
+            }])
+        });
+        let err =
+            Resolution::try_from_env_context_with_resolver(&live_resolver, &env.context, true)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("ffx agent claim id:LIVE-NEW"), "{err}");
+
+        ffx_agent::claim_target(&env.context, "LIVE-NEW", "session-a").unwrap();
+        let mut live_resolver_ok = MockTargetResolver::new();
+        live_resolver_ok.expect_try_resolve_manual_target().returning(|_, _| Ok(None));
+        live_resolver_ok.expect_discovered_targets().times(1).return_once(|_| {
+            Ok(vec![TargetHandle {
+                node_name: Some("cached-node".to_string()),
+                state: discovery::TargetState::Product {
+                    addrs: vec!["127.0.0.1:9022".parse().unwrap()],
+                    serial: Some("LIVE-NEW".to_string()),
+                },
+                manual: false,
+            }])
+        });
+        let resolution =
+            Resolution::try_from_env_context_with_resolver(&live_resolver_ok, &env.context, true)
+                .await
+                .expect("claimed freshly discovered target should resolve");
+        assert_eq!(resolution.target_spec(), "127.0.0.1:9022");
+
+        // Non-agent (human) invocations still hit the discovery cache as usual.
+        let mut human_env = ffx_config::test_env()
+            .runtime_config(keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(keys::AGENT_LOCK_DIR, lock_dir.path().to_str().unwrap())
+            .runtime_config(keys::DISCOVERY_CACHE_DIR_CONFIG, cache_dir.path().to_str().unwrap())
+            .build()
+            .unwrap();
+        human_env.context.override_target_specifier(&Some("cached-node".to_string()));
+        let mut uncalled_resolver = MockTargetResolver::new();
+        uncalled_resolver.expect_discovered_targets().times(0);
+        uncalled_resolver.expect_try_resolve_manual_target().times(0);
+        let cached_res = Resolution::try_from_env_context_with_resolver(
+            &uncalled_resolver,
+            &human_env.context,
+            true,
+        )
+        .await
+        .expect("human caller should still resolve from discovery cache");
+        assert_eq!(cached_res.target_spec(), "127.0.0.1:8022");
+    }
+
+    #[fuchsia::test]
+    async fn test_discover_single_default_target_and_handle_ownership() {
+        let lock_dir = tempfile::tempdir().unwrap();
+        let mut env = build_agent_ownership_env(lock_dir.path(), Some("session-a"));
+
+        env.context.override_target_specifier(&Some("127.0.0.1:8022".to_string()));
+        let err = discover_single_default_target(&env.context).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::FfxTargetCrateError::AgentLock(
+                    ffx_agent::AgentLockError::TargetSerialRequired { .. }
+                )
+            ),
+            "{err:?}"
+        );
+
+        env.context.override_target_specifier(&Some("id:SER999".to_string()));
+        let err = discover_single_default_target(&env.context).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::FfxTargetCrateError::AgentLock(ffx_agent::AgentLockError::NotClaimed(ref s))
+                    if s == "SER999"
+            ),
+            "{err:?}"
+        );
+
+        let fastboot_handle = TargetHandle {
+            node_name: Some("fb-node".to_string()),
+            state: discovery::TargetState::Fastboot(discovery::FastbootTargetState {
+                serial_number: "FB123".to_string(),
+                connection_state: discovery::FastbootConnectionState::Usb,
+            }),
+            manual: false,
+        };
+        assert!(matches!(
+            verify_handle_ownership(&env.context, &fastboot_handle, &TargetInfoQuery::First),
+            Err(ffx_agent::AgentLockError::NotClaimed(ref s)) if s == "FB123"
+        ));
+        ffx_agent::claim_target(&env.context, "FB123", "session-a").unwrap();
+        verify_handle_ownership(&env.context, &fastboot_handle, &TargetInfoQuery::First).unwrap();
     }
 }

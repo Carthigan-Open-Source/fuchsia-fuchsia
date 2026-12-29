@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::kernel::types::PAddr;
-use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_READ;
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::vm_address_region as vmar;
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
@@ -97,7 +97,7 @@ impl PhysMemReader for ZirconPhysmemReader {
             vmar::flag::CAN_MAP_READ,
             vmo,
             0,
-            ARCH_MMU_FLAG_PERM_READ,
+            ArchMmuFlags { read: true, ..Default::default() },
         )?;
 
         if let Err(err) = map_result.mapping.map_range(0, size, true, false) {
@@ -158,8 +158,9 @@ mod acpi_lite_zircon_tests {
         expect_true!(reader.phys_to_slice(1, 0).is_err());
 
         static TEST_TOKEN: u64 = 0xabcd_1234_dead_beef;
-        let paddr =
-            crate::vm::vm::vaddr_to_paddr(&TEST_TOKEN as *const u64 as *const core::ffi::c_void);
+        let paddr = crate::vm::vm::vaddr_to_paddr(crate::kernel::types::VAddr(
+            core::ptr::from_ref(&TEST_TOKEN).addr(),
+        ));
         if paddr.0 != 0 {
             let res = reader.phys_to_slice(paddr.0, core::mem::size_of::<u64>());
             assert_true!(res.is_ok());

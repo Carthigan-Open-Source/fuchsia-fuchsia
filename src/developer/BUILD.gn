@@ -55,6 +55,11 @@ bazel_test_suite("bazel_tests") {
   }
 }
 
+bazel_test_suite("ffx_log_e2e_tests") {
+  tests = [ "//src/developer/ffx/plugins/log/tests/e2e:ffx_log_e2e_test" ]
+  test_kinds = [ "e2e" ]
+}
+
 group("e2e_tests") {
   testonly = true
   deps = [ "ffx:e2e_tests" ]

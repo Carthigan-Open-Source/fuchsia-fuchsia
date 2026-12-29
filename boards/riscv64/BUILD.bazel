@@ -22,6 +22,7 @@ fuchsia_board_configuration(
         ":main_bundle",
         ":platform_drivers",
         ":virtio",
+        "//boards/emulation/virtio:virtio_platform_drivers",
     ],
     board_name = "riscv64",
     filesystems = {
@@ -41,6 +42,7 @@ fuchsia_board_configuration(
         # keep-sorted start
         "fuchsia::bus_pci",
         "fuchsia::driver_framework_v2_support",
+        "fuchsia::no_driver_manager_gn_libvfs",
         "fuchsia::real_time_clock",
         # TODO: b/299320231 - Remove when ring is supported on riscv64.
         "fuchsia::soft_crypto",

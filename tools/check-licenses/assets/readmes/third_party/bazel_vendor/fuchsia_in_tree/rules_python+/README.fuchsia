@@ -6,7 +6,6 @@ Security Critical: no
 
 License: Apache-2.0
 License File: LICENSE
-Non-License File: addlicense.sh
 Non-License File: examples/wheel/NOTICE
 
 Description:

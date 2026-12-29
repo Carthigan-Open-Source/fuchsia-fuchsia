@@ -12,6 +12,7 @@ exports_files(
         "coverage.shard.cml",
         "elf_test_runner.shard.cml",
         "gunit_runner.shard.cml",
+        "profile.shard.cml",
     ],
     visibility = [
         "//build/bazel/rules/components:__pkg__",
@@ -40,6 +41,7 @@ cml_shard(
     shard = "gtest_runner.shard.cml",
     visibility = [
         "//src/devices/block/tests/rpmb-integration-test:__pkg__",
+        "//src/graphics/drivers/msd-arm-mali/tests/integration:__pkg__",
         "//src/memory/thrasher:__pkg__",
     ],
 )
@@ -47,11 +49,5 @@ cml_shard(
 cml_shard(
     name = "rust_test_runner.shard",
     shard = "rust_test_runner.shard.cml",
-    visibility = [
-        "//src/devices/usb/usb-policy:__pkg__",
-        "//src/diagnostics/persistence:__pkg__",
-        "//src/media/haptics:__pkg__",
-        "//src/sys/runners/dso:__pkg__",
-        "//src/sys/runners/dso/tests:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
 )

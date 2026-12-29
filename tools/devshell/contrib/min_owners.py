@@ -43,7 +43,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import AbstractSet, Any, Callable, Mapping, TypeVar
+from collections.abc import Callable, Mapping, Set
+from typing import Any, TypeVar
 
 # Gerrit prefixes JSON responses with this to prevent XSSI.
 XSSI_PREFIX = ")]}'"
@@ -529,7 +530,7 @@ def owners_to_cover(
     root_owners: set[str],
     author: str,
     include_root: bool,
-    unavailable: AbstractSet[str] = frozenset(),
+    unavailable: Set[str] = frozenset(),
 ) -> dict[str, dict[str, int]]:
     """Drops files that need no extra approval, and owners we'd rather skip.
 

@@ -62,11 +62,7 @@ if (is_host) {
 
   group("host_tests") {
     testonly = true
-    deps = [
-      "package:host_tests",
-      "shell:host_tests",
-      "ssh:host_tests",
-    ]
+    deps = [ "package:host_tests" ]
   }
 }
 

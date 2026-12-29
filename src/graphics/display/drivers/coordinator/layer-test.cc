@@ -10,10 +10,17 @@
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/zx/event.h>
 #include <lib/zx/result.h>
+#include <zircon/assert.h>
+#include <zircon/errors.h>
+#include <zircon/rights.h>
+#include <zircon/syscalls/object.h>
+#include <zircon/types.h>
 
 #include <cstdint>
 #include <format>
+#include <utility>
 
 #include <fbl/intrusive_double_list.h>
 #include <fbl/ref_ptr.h>
@@ -62,7 +69,12 @@ class StubFenceListener : public FenceListener {
   StubFenceListener& operator=(const StubFenceListener&) = delete;
 
   // `FenceListener`:
-  void OnFenceSignaled(Fence& fence) override {}
+  void OnFenceSignaled(Fence& fence) override { ++signaled_count_; }
+
+  uint64_t signaled_count() const { return signaled_count_; }
+
+ private:
+  uint64_t signaled_count_ = 0;
 };
 
 }  // namespace
@@ -127,7 +139,7 @@ TEST_F(LayerTest, PrimaryBasic) {
                            display_area);
   layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
   fbl::RefPtr<Image> image = CreateReadyImage();
-  layer.SetImage(image, display::kInvalidEventId);
+  layer.SetImage(image, /*wait_fence=*/nullptr);
   layer.CommitChanges();
 }
 
@@ -284,10 +296,10 @@ TEST_F(LayerTest, CleanUpImage) {
   layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
 
   auto displayed_image = CreateReadyImage();
-  layer.SetImage(displayed_image, display::kInvalidEventId);
+  layer.SetImage(displayed_image, /*wait_fence=*/nullptr);
   layer.CommitChanges();
 
-  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(1)));
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
 
   zx::event event;
   ASSERT_OK(zx::event::create(0, &event));
@@ -296,11 +308,11 @@ TEST_F(LayerTest, CleanUpImage) {
   auto fence_release = fit::defer([&] { fences_.ReleaseEvent(kWaitFenceId); });
 
   auto waiting_image = CreateReadyImage();
-  layer.SetImage(waiting_image, kWaitFenceId);
-  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(2)));
+  layer.SetImage(waiting_image, fences_.GetFence(kWaitFenceId));
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(2)));
 
   auto draft_image = CreateReadyImage();
-  layer.SetImage(draft_image, display::kInvalidEventId);
+  layer.SetImage(draft_image, /*wait_fence=*/nullptr);
 
   ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
@@ -345,9 +357,9 @@ TEST_F(LayerTest, CleanUpImage_CheckConfigChange) {
   // Clean up images, which doesn't change the committed config.
   {
     fbl::RefPtr<Image> image = CreateReadyImage();
-    layer.SetImage(image, display::kInvalidEventId);
+    layer.SetImage(image, /*wait_fence=*/nullptr);
     layer.CommitChanges();
-    ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(1)));
+    ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
     ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
     EXPECT_TRUE(layer.committed_image());
@@ -362,9 +374,9 @@ TEST_F(LayerTest, CleanUpImage_CheckConfigChange) {
     MakeLayerCommitted(layer, applied_layers);
 
     fbl::RefPtr<Image> image = CreateReadyImage();
-    layer.SetImage(image, display::kInvalidEventId);
+    layer.SetImage(image, /*wait_fence=*/nullptr);
     layer.CommitChanges();
-    ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(2)));
+    ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(2)));
     ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
     EXPECT_TRUE(layer.committed_image());
@@ -392,9 +404,9 @@ TEST_F(LayerTest, CleanUpAllImages) {
   layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
 
   auto displayed_image = CreateReadyImage();
-  layer.SetImage(displayed_image, display::kInvalidEventId);
+  layer.SetImage(displayed_image, /*wait_fence=*/nullptr);
   layer.CommitChanges();
-  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(1)));
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
 
   zx::event event;
   ASSERT_OK(zx::event::create(0, &event));
@@ -403,11 +415,11 @@ TEST_F(LayerTest, CleanUpAllImages) {
   auto fence_release = fit::defer([&] { fences_.ReleaseEvent(kWaitFenceId); });
 
   auto waiting_image = CreateReadyImage();
-  layer.SetImage(waiting_image, kWaitFenceId);
-  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(2)));
+  layer.SetImage(waiting_image, fences_.GetFence(kWaitFenceId));
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(2)));
 
   auto draft_image = CreateReadyImage();
-  layer.SetImage(draft_image, display::kInvalidEventId);
+  layer.SetImage(draft_image, /*wait_fence=*/nullptr);
 
   ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
@@ -435,9 +447,9 @@ TEST_F(LayerTest, CleanUpAllImages_CheckConfigChange) {
   // Clean up all images, which doesn't change the committed config.
   {
     fbl::RefPtr<Image> image = CreateReadyImage();
-    layer.SetImage(image, display::kInvalidEventId);
+    layer.SetImage(image, /*wait_fence=*/nullptr);
     layer.CommitChanges();
-    ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(1)));
+    ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
     ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
     EXPECT_TRUE(layer.committed_image());
@@ -452,9 +464,9 @@ TEST_F(LayerTest, CleanUpAllImages_CheckConfigChange) {
     MakeLayerCommitted(layer, applied_layers);
 
     fbl::RefPtr<Image> image = CreateReadyImage();
-    layer.SetImage(image, display::kInvalidEventId);
+    layer.SetImage(image, /*wait_fence=*/nullptr);
     layer.CommitChanges();
-    ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(2)));
+    ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(2)));
     ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
     EXPECT_TRUE(layer.committed_image());
@@ -481,21 +493,231 @@ TEST_F(LayerTest, ReuseImageInDifferentConfigs) {
   layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
 
   fbl::RefPtr<Image> image = CreateReadyImage();
-  layer.SetImage(image, display::kInvalidEventId);
+  layer.SetImage(image, /*wait_fence=*/nullptr);
   layer.CommitChanges();
-  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(1)));
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
   ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
   EXPECT_TRUE(layer.committed_image());
   EXPECT_EQ(layer.committed_image()->id(), image->id());
 
-  layer.SetImage(image, display::kInvalidEventId);
+  layer.SetImage(image, /*wait_fence=*/nullptr);
   layer.CommitChanges();
-  ASSERT_TRUE(layer.ResolveDraftImage(&fences_, display::ConfigStamp(2)));
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(2)));
   ASSERT_TRUE(layer.ActivateLatestReadyImage());
 
   EXPECT_TRUE(layer.committed_image());
   EXPECT_EQ(layer.committed_image()->id(), image->id());
+}
+
+TEST_F(LayerTest, ReusedCommittedImageWithPendingFenceDoesNotRegressStamp) {
+  Layer layer(display::LayerId(1));
+
+  const display::ImageMetadata image_metadata({.width = kDisplayWidth,
+                                               .height = kDisplayHeight,
+                                               .tiling_type = display::ImageTilingType::kLinear});
+  const display::Rectangle display_area(
+      {.x = 0, .y = 0, .width = kDisplayWidth, .height = kDisplayHeight});
+  layer.SetPrimaryConfig(image_metadata);
+  layer.SetPrimaryPosition(display::CoordinateTransformation::kIdentity, display_area,
+                           display_area);
+  layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
+
+  fbl::RefPtr<Image> image1 = CreateReadyImage();
+  fbl::RefPtr<Image> image2 = CreateReadyImage();
+
+  // Config 1: activate image1 immediately.
+  layer.SetImage(image1, /*wait_fence=*/nullptr);
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+
+  zx::event event;
+  constexpr display::EventId kWaitFenceId_2(2);
+  constexpr display::EventId kWaitFenceId_3(3);
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences_.ImportEvent(std::move(event), kWaitFenceId_2));
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences_.ImportEvent(std::move(event), kWaitFenceId_3));
+  auto fence_release = fit::defer([&] {
+    fences_.ReleaseEvent(kWaitFenceId_2);
+    fences_.ReleaseEvent(kWaitFenceId_3);
+  });
+
+  // Config 2: submit image2 behind unsignaled fence 2.
+  layer.SetImage(image2, fences_.GetFence(kWaitFenceId_2));
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(2)));
+  EXPECT_FALSE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+
+  // Config 3: re-submit the currently committed image1 behind unsignaled fence 3.
+  layer.SetImage(image1, fences_.GetFence(kWaitFenceId_3));
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(3)));
+  EXPECT_FALSE(layer.ActivateLatestReadyImage());
+  // The currently displayed image is still from config 1.
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+
+  // Fence 2 becomes ready before fence 3: activating image2 (stamp 2) must succeed.
+  EXPECT_TRUE(layer.MarkFenceReady(*fences_.GetFence(kWaitFenceId_2)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image2);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(2));
+
+  // Fence 3 becomes ready: activating image1 (stamp 3) advances the stamp to 3.
+  EXPECT_TRUE(layer.MarkFenceReady(*fences_.GetFence(kWaitFenceId_3)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(3));
+}
+
+TEST_F(LayerTest, ClearWaitingImagesPreservesCommittedImage) {
+  Layer layer(display::LayerId(1));
+
+  const display::ImageMetadata image_metadata({.width = kDisplayWidth,
+                                               .height = kDisplayHeight,
+                                               .tiling_type = display::ImageTilingType::kLinear});
+  const display::Rectangle display_area(
+      {.x = 0, .y = 0, .width = kDisplayWidth, .height = kDisplayHeight});
+  layer.SetPrimaryConfig(image_metadata);
+  layer.SetPrimaryPosition(display::CoordinateTransformation::kIdentity, display_area,
+                           display_area);
+  layer.SetPrimaryAlpha(display::AlphaMode::kDisable, 0);
+
+  fbl::RefPtr<Image> image1 = CreateReadyImage();
+  fbl::RefPtr<Image> image2 = CreateReadyImage();
+
+  layer.SetImage(image1, /*wait_fence=*/nullptr);
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
+  ASSERT_TRUE(layer.ActivateLatestReadyImage());
+
+  zx::event event;
+  constexpr display::EventId kWaitFenceId(1);
+  ASSERT_OK(zx::event::create(0, &event));
+  ASSERT_OK(fences_.ImportEvent(std::move(event), kWaitFenceId));
+  auto fence_release = fit::defer([&] { fences_.ReleaseEvent(kWaitFenceId); });
+
+  layer.SetImage(image2, fences_.GetFence(kWaitFenceId));
+  layer.CommitChanges();
+  ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(2)));
+  ASSERT_TRUE(layer.HasWaitingImages());
+
+  layer.ClearWaitingImages();
+  EXPECT_FALSE(layer.HasWaitingImages());
+  EXPECT_EQ(layer.committed_image(), image1);
+  EXPECT_EQ(layer.GetCurrentClientConfigStamp(), display::ConfigStamp(1));
+  EXPECT_FALSE(layer.MarkFenceReady(*fences_.GetFence(kWaitFenceId)));
+}
+
+TEST_F(LayerTest, DraftWaitFenceReleasedOnDiscardAndReconfig) {
+  Layer layer(display::LayerId(1));
+
+  const display::ImageMetadata image_metadata({
+      .width = kDisplayWidth,
+      .height = kDisplayHeight,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+  const display::Rectangle display_area({
+      .x = 0,
+      .y = 0,
+      .width = kDisplayWidth,
+      .height = kDisplayHeight,
+  });
+  const display::Color opaque_color({
+      .format = display::PixelFormat::kR8G8B8A8,
+      .bytes = {{0x00, 0x00, 0x00, 0xff, 0, 0, 0, 0}},
+  });
+
+  auto handle_count = [](const zx::event& event) -> uint32_t {
+    zx_info_handle_count_t info{};
+    ZX_ASSERT(event.get_info(ZX_INFO_HANDLE_COUNT, &info, sizeof(info), nullptr, nullptr) == ZX_OK);
+    return info.handle_count;
+  };
+
+  auto set_draft_image_with_fence = [&](zx::event& out_event,
+                                        fbl::RefPtr<Image>* out_image = nullptr) {
+    ASSERT_OK(zx::event::create(/*options=*/0, &out_event));
+    zx::event wait_only_event;
+    ASSERT_OK(out_event.duplicate(ZX_RIGHT_WAIT, &wait_only_event));
+    zx::result<fbl::RefPtr<Fence>> fence_result =
+        Fence::CreateOneShot(&fence_listener_, driver_runtime_.GetForegroundDispatcher()->borrow(),
+                             std::move(wait_only_event), ZX_EVENT_SIGNALED);
+    ASSERT_OK(fence_result);
+    ASSERT_NE(fence_result.value(), nullptr);
+    fbl::RefPtr<Image> image = CreateReadyImage();
+    if (out_image != nullptr) {
+      *out_image = image;
+    }
+    layer.SetImage(std::move(image), std::move(fence_result).value());
+    EXPECT_EQ(handle_count(out_event), 2u);
+  };
+
+  layer.SetPrimaryConfig(image_metadata);
+
+  // `DiscardChanges()` releases the draft wait fence.
+  {
+    zx::event event;
+    ASSERT_NO_FATAL_FAILURE(set_draft_image_with_fence(event));
+    layer.DiscardChanges();
+    EXPECT_EQ(handle_count(event), 1u);
+  }
+
+  // `SetPrimaryConfig()` releases the draft wait fence.
+  {
+    zx::event event;
+    ASSERT_NO_FATAL_FAILURE(set_draft_image_with_fence(event));
+    layer.SetPrimaryConfig(image_metadata);
+    EXPECT_EQ(handle_count(event), 1u);
+  }
+
+  // `SetColorConfig()` releases the draft wait fence.
+  {
+    zx::event event;
+    ASSERT_NO_FATAL_FAILURE(set_draft_image_with_fence(event));
+    layer.SetColorConfig(opaque_color, display_area);
+    EXPECT_EQ(handle_count(event), 1u);
+  }
+
+  layer.SetPrimaryConfig(image_metadata);
+
+  // Overwriting the draft image with `SetImage()` releases the previous draft
+  // wait fence.
+  {
+    zx::event event;
+    ASSERT_NO_FATAL_FAILURE(set_draft_image_with_fence(event));
+    layer.SetImage(CreateReadyImage(), /*wait_fence=*/nullptr);
+    EXPECT_EQ(handle_count(event), 1u);
+  }
+
+  // `CleanUpImage()` releases a draft image's wait fence.
+  {
+    zx::event event;
+    fbl::RefPtr<Image> draft_image;
+    ASSERT_NO_FATAL_FAILURE(set_draft_image_with_fence(event, &draft_image));
+    EXPECT_FALSE(layer.CleanUpImage(*draft_image));
+    EXPECT_EQ(handle_count(event), 1u);
+  }
+
+  // `CleanUpImage()` releases a waiting image's wait fence and cancels its
+  // async wait.
+  {
+    zx::event event;
+    fbl::RefPtr<Image> waiting_image;
+    ASSERT_NO_FATAL_FAILURE(set_draft_image_with_fence(event, &waiting_image));
+    ASSERT_TRUE(layer.ResolveDraftImage(display::ConfigStamp(1)));
+    EXPECT_EQ(handle_count(event), 2u);
+    EXPECT_FALSE(layer.CleanUpImage(*waiting_image));
+    EXPECT_EQ(handle_count(event), 1u);
+    ASSERT_OK(event.signal(/*clear_mask=*/0, /*set_mask=*/ZX_EVENT_SIGNALED));
+    driver_runtime_.RunUntilIdle();
+    EXPECT_EQ(fence_listener_.signaled_count(), 0u);
+  }
 }
 
 }  // namespace display_coordinator

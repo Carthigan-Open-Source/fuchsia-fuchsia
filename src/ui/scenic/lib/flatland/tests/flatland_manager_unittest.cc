@@ -905,57 +905,89 @@ TEST_F(FlatlandManagerTest, OnFramePresentedEvent) {
 }
 
 TEST_F(FlatlandManagerTest, SkipsOnFramePresentedComparison) {
-  // Client 1: skips_on_frame_presented = true
-  flatland::FlatlandConfig config1;
-  config1.skips_on_frame_presented = true;
-  FlatlandClient flatland1 = CreateFlatland(config1);
-  const scheduling::SessionId id1 = uber_struct_system_->GetLatestInstanceId();
+  auto run_comparison = [this](bool use_trusted_flatland_api) {
+    // Client 1: skips_on_frame_presented = true
+    flatland::FlatlandConfig config1;
+    config1.skips_on_frame_presented = true;
+    config1.use_trusted_flatland_api = use_trusted_flatland_api;
 
-  std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info1;
-  flatland1.events().on_frame_presented =
-      [&info1](fuchsia_scenic_scheduling::FramePresentedInfo info) { info1 = std::move(info); };
+    scheduling::SessionId skipped_session_id = scheduling::kInvalidSessionId;
+    EXPECT_CALL(*mock_flatland_presenter_, SetSessionSkipsOnFramePresented(_))
+        .WillOnce(::testing::SaveArg<0>(&skipped_session_id));
 
-  // Client 2: skips_on_frame_presented = false
-  flatland::FlatlandConfig config2;
-  config2.skips_on_frame_presented = false;
-  FlatlandClient flatland2 = CreateFlatland(config2);
-  const scheduling::SessionId id2 = uber_struct_system_->GetLatestInstanceId();
+    FlatlandClient flatland1 = CreateFlatland(config1);
+    const scheduling::SessionId id1 = uber_struct_system_->GetLatestInstanceId();
+    EXPECT_EQ(skipped_session_id, id1);
 
-  std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info2;
-  flatland2.events().on_frame_presented =
-      [&info2](fuchsia_scenic_scheduling::FramePresentedInfo info) { info2 = std::move(info); };
+    std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info1;
+    flatland1.events().on_frame_presented =
+        [&info1](fuchsia_scenic_scheduling::FramePresentedInfo info) { info1 = std::move(info); };
 
-  RunLoopUntilIdle();
+    // Client 2: skips_on_frame_presented = false
+    flatland::FlatlandConfig config2;
+    config2.skips_on_frame_presented = false;
+    config2.use_trusted_flatland_api = use_trusted_flatland_api;
+    FlatlandClient flatland2 = CreateFlatland(config2);
+    const scheduling::SessionId id2 = uber_struct_system_->GetLatestInstanceId();
 
-  // Present both instances.
-  PRESENT(flatland1, id1, true);
-  PRESENT(flatland2, id2, true);
+    std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info2;
+    flatland2.events().on_frame_presented =
+        [&info2](fuchsia_scenic_scheduling::FramePresentedInfo info) { info2 = std::move(info); };
 
-  // Call OnFramePresented() with PresentIds for both sessions.
-  scheduling::PresentTimestamps timestamps{
-      .presented_time = zx::time(111),
-      .vsync_interval = zx::duration(11),
+    RunLoopUntilIdle();
+
+    // Present both instances.
+    PRESENT(flatland1, id1, true);
+    PRESENT(flatland2, id2, true);
+
+    // Call OnFramePresented() with PresentIds for both sessions.
+    scheduling::PresentTimestamps timestamps{
+        .presented_time = zx::time(111),
+        .vsync_interval = zx::duration(11),
+    };
+
+    auto next_present_id1 = PopPendingPresent(id1);
+    auto next_present_id2 = PopPendingPresent(id2);
+
+    std::unordered_map<scheduling::SessionId,
+                       std::map<scheduling::PresentId, /*latched_time*/ zx::time>>
+        latch_times;
+    latch_times[id1] = {{next_present_id1, zx::time(123)}};
+    latch_times[id2] = {{next_present_id2, zx::time(456)}};
+
+    manager_->OnFramePresented(latch_times, timestamps);
+
+    // Wait until the event has fired for client 2.
+    RunLoopUntil([&info2] { return info2.has_value(); });
+    RunLoopUntilIdle();
+
+    // Verify that client 1 did NOT receive OnFramePresented.
+    EXPECT_FALSE(info1.has_value());
+
+    // Verify that client 2 DID receive OnFramePresented.
+    EXPECT_TRUE(info2.has_value());
+
+    // Verify expectations before the next iteration.
+    ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(2);
+    flatland1.reset();
+    flatland2.reset();
+    RunLoopUntil([this, id1, id2] {
+      std::scoped_lock lock(removed_session_thread_checker_);
+      return manager_->GetSessionCount() == 0 && removed_sessions_.contains(id1) &&
+             removed_sessions_.contains(id2);
+    });
+    ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
   };
 
-  auto next_present_id1 = PopPendingPresent(id1);
-  auto next_present_id2 = PopPendingPresent(id2);
-
-  std::unordered_map<scheduling::SessionId,
-                     std::map<scheduling::PresentId, /*latched_time*/ zx::time>>
-      latch_times;
-  latch_times[id1] = {{next_present_id1, zx::time(123)}};
-  latch_times[id2] = {{next_present_id2, zx::time(456)}};
-
-  manager_->OnFramePresented(latch_times, timestamps);
-
-  // Wait until the event has fired for client 2.
-  RunLoopUntil([&info2] { return info2.has_value(); });
-
-  // Verify that client 1 did NOT receive OnFramePresented.
-  EXPECT_FALSE(info1.has_value());
-
-  // Verify that client 2 DID receive OnFramePresented.
-  EXPECT_TRUE(info2.has_value());
+  {
+    SCOPED_TRACE("untrusted");
+    run_comparison(/*use_trusted_flatland_api=*/false);
+  }
+  {
+    SCOPED_TRACE("trusted");
+    run_comparison(/*use_trusted_flatland_api=*/true);
+  }
 }
 
 TEST_F(FlatlandManagerTest, OnNextFrameBeginRespectsSkipsOnNextFrameBeginAndSkipsPresentCredits) {
@@ -1074,8 +1106,10 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
 
   // While only opted-out sessions update, `SendHintsToStartRendering()` skips
   // `GetFuturePresentationInfos()`.
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
   PRESENT(flatland1, id1, true);
   manager_->UpdateInstances({{id1, PopPendingPresent(id1)}});
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
   manager_->SendHintsToStartRendering();
   RunLoopUntilIdle();
@@ -1098,8 +1132,10 @@ TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
   PRESENT(flatland1, id1, true);
   PRESENT(flatland2, id2, true);
   manager_->UpdateInstances({{id1, PopPendingPresent(id1)}, {id2, PopPendingPresent(id2)}});
+  EXPECT_TRUE(manager_->HasPendingHintsToStartRendering());
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(1);
   manager_->SendHintsToStartRendering();
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
 
   RunLoopUntil([&began2] { return began2; });
   RunLoopUntilIdle();
@@ -1196,6 +1232,7 @@ TEST_F(FlatlandManagerTest,
     return manager_->GetSessionCount() == 0ul && removed_sessions_.contains(id);
   });
 
+  EXPECT_FALSE(manager_->HasPendingHintsToStartRendering());
   EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
   manager_->SendHintsToStartRendering();
 }
@@ -1365,6 +1402,123 @@ TEST_F(FlatlandManagerTest, OnFramePresentedWithVerboseLogging) {
   ASSERT_TRUE(info->presentation_infos()[0].latched_time().has_value());
   EXPECT_EQ(zx::time(info->presentation_infos()[0].latched_time().value()), latch_time);
 #endif
+}
+
+TEST_F(FlatlandManagerTest, MultiDisplayCreateLookupOrderingAndErrors) {
+  auto display1 =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = 10}, 1080, 2342, 2);
+  auto display2 =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = 20}, 2152, 2076, 2);
+  auto display3 =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = 30}, 800, 600, 2);
+  std::shared_ptr<display::Display> default_display = display1;
+
+  // Before SetDisplayLookup(), primary_display_ (DisplayId 1) fallback works and unknown IDs fail.
+  {
+    auto [c_unknown, s_unknown] =
+        fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(999), std::move(s_unknown)),
+              ZX_ERR_NOT_FOUND);
+
+    auto [c_primary, s_primary] =
+        fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(1), std::move(s_primary)), ZX_OK);
+    ASSERT_NE(manager_->GetFlatlandDisplayForRendering(display::DisplayId(1)), nullptr);
+    EXPECT_EQ(manager_->GetFlatlandDisplayForRendering(display::DisplayId(999)), nullptr);
+
+    // Already claimed returns ZX_ERR_ALREADY_BOUND.
+    auto [c_dup, s_dup] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(1), std::move(s_dup)),
+              ZX_ERR_ALREADY_BOUND);
+
+    EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(AtLeast(1));
+    manager_->OnDisplayRemoved(display::DisplayId(1));
+    EXPECT_EQ(manager_->GetFlatlandDisplayForRendering(display::DisplayId(1)), nullptr);
+    RunLoopUntil([this] { return manager_->GetAliveSessionCount() == 0; });
+  }
+
+  // With null primary_display_ (just removed) and no lookup, one-arg CreateFlatlandDisplay() is a
+  // safe no-op.
+  {
+    auto [c_noop, s_noop] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+    manager_->CreateFlatlandDisplay(std::move(s_noop));
+    EXPECT_TRUE(manager_->GetFlatlandDisplaysForRendering().empty());
+  }
+
+  // Register multi-display lookup and bind display 30 then display 20 (reverse order).
+  std::unordered_map<uint64_t, std::shared_ptr<display::Display>> displays = {
+      {10, display1},
+      {20, display2},
+      {30, display3},
+  };
+  manager_->SetDisplayLookup(
+      [&](display::DisplayId id) -> std::shared_ptr<display::Display> {
+        auto it = displays.find(id.value());
+        return it == displays.end() ? nullptr : it->second;
+      },
+      [&]() { return default_display; });
+
+  auto [c30, s30] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(30), std::move(s30)), ZX_OK);
+  auto [c20, s20] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  EXPECT_EQ(manager_->CreateFlatlandDisplay(display::DisplayId(20), std::move(s20)), ZX_OK);
+
+  // GetFlatlandDisplaysForRendering() is deterministically sorted by DisplayId.
+  {
+    auto ordered = manager_->GetFlatlandDisplaysForRendering();
+    ASSERT_EQ(ordered.size(), 2u);
+    EXPECT_EQ(ordered[0]->display()->display_id(), display::DisplayId(20));
+    EXPECT_EQ(ordered[1]->display()->display_id(), display::DisplayId(30));
+  }
+
+  // Default display (10) is unbound -> GetPrimaryFlatlandDisplayForRendering() falls back to the
+  // lowest bound DisplayId (20).
+  {
+    auto primary_fallback = manager_->GetPrimaryFlatlandDisplayForRendering();
+    ASSERT_NE(primary_fallback, nullptr);
+    EXPECT_EQ(primary_fallback->display()->display_id(), display::DisplayId(20));
+  }
+
+  // One-arg CreateFlatlandDisplay() binds default_display (10), which then wins primary lookup.
+  auto [c10, s10] = fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  manager_->CreateFlatlandDisplay(std::move(s10));
+  {
+    auto primary_bound = manager_->GetPrimaryFlatlandDisplayForRendering();
+    ASSERT_NE(primary_bound, nullptr);
+    EXPECT_EQ(primary_bound->display()->display_id(), display::DisplayId(10));
+  }
+
+  // Remove unknown ID is a no-op.
+  manager_->OnDisplayRemoved(display::DisplayId(999));
+  EXPECT_EQ(manager_->GetFlatlandDisplaysForRendering().size(), 3u);
+
+  // Removing display 10 unclaims only display 10 and promotes default_display to 20.
+  EXPECT_CALL(*mock_flatland_presenter_, RemoveSession(_, _, _)).Times(AtLeast(3));
+  displays.erase(10);
+  default_display = display2;
+  manager_->OnDisplayRemoved(display::DisplayId(10));
+  EXPECT_FALSE(display1->is_claimed());
+  EXPECT_TRUE(display2->is_claimed());
+  EXPECT_TRUE(display3->is_claimed());
+  EXPECT_EQ(manager_->GetFlatlandDisplayForRendering(display::DisplayId(10)), nullptr);
+  EXPECT_EQ(manager_->GetPrimaryFlatlandDisplayForRendering()->display()->display_id(),
+            display::DisplayId(20));
+
+  // Removing display 20 and promoting display 30 lets one-arg CreateFlatlandDisplay() bind a newly
+  // promoted default display after unclaiming it.
+  manager_->OnDisplayRemoved(display::DisplayId(20));
+  manager_->OnDisplayRemoved(display::DisplayId(30));
+  EXPECT_FALSE(display3->is_claimed());
+  default_display = display3;
+  auto [c30_rebind, s30_rebind] =
+      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  manager_->CreateFlatlandDisplay(std::move(s30_rebind));
+  ASSERT_NE(manager_->GetFlatlandDisplayForRendering(display::DisplayId(30)), nullptr);
+
+  // Concurrent peer close + OnDisplayRemoved() must not trip FX_DCHECK(found) or double-remove.
+  c30_rebind.reset();
+  manager_->OnDisplayRemoved(display::DisplayId(30));
+  RunLoopUntil([this] { return manager_->GetAliveSessionCount() == 0; });
 }
 
 #undef PRESENT

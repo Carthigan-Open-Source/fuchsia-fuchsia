@@ -15,6 +15,9 @@ battery-manager                         run_governor
 
 ## Usage
 
+Use `load_product_config` to read and parse `/config/config.json` (falling back to
+`/pkg/config/config.json` when absent).
+
 ```rust
 use fidl_fuchsia_hardware_power_charger as fcharger;
 use governor::{Evaluation, Governor, Telemetry, run_governor};
@@ -95,7 +98,7 @@ suspend.
 
 | Failure | Behavior |
 |---|---|
-| `SetControl` or `ClearControl` returns an error (`INVALID_ARGS`, `NOT_SUPPORTED`) | Logs a warning, keeps the session and the accepted votes, and retries on the next evaluation. |
+| `SetControl` or `ClearControl` returns an error (`INVALID_ARGS`, `NOT_SUPPORTED`, `IO`) | Logs a warning, keeps the session and the accepted votes, preserves active sampling while transient `IO` failures await retry (letting permanent rejections relax), and retries on the next evaluation. |
 | A channel closes or has a transport error | Drops the session, waits 2 s (`RECONNECT_DELAY`), and reconnects. |
 | The governor exits or crashes | battery-manager's `ChargeLimitArbiter` withdraws its votes. |
 

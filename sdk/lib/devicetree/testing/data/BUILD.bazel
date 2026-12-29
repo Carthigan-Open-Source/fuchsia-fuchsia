@@ -363,6 +363,7 @@ dtb(
     srcs = ["synthetic/qcom_msm_watchdog_multiple_regs.dts"],
 )
 
+# @bazel2gn:skip
 host_test_data_files(
     name = "host_data",
     testonly = True,

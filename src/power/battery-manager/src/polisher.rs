@@ -21,13 +21,16 @@ use std::collections::VecDeque;
 ///             +--------------------+--------------------+
 ///             |                                         |
 ///             V                                         |
-///     Battery Spoofing                                  |
+///      Battery Spoofing                                 |
 ///             |                                         |
-///             V                                         V
-///       Rate Limiter                      Time-to-Full (TTF) Calculation
+///             V                                         |
+///       Rate Limiter                                    |
 ///             |                                         |
 ///             V                                         |
 ///      Output Rounding                                  |
+///             |                                         |
+///             V                                         V
+///        Full Latch                       Time-to-Full (TTF) Calculation
 ///             |                                         |
 ///             +--------------------+--------------------+
 ///                                  |
@@ -435,35 +438,45 @@ pub enum PlugTransition {
 
 struct CurveMapper {
     current_curve: [CurvePoint; CurveMapper::UICURVE_MAX],
+    ssoc_spoof: f32,
 }
 
 impl CurveMapper {
     const UICURVE_MAX: usize = 3;
 
     // SSOC_TRUE: the point below which all "spoofing" is disabled.
-    // SSOC_SPOOF: default threshold where real SOC starts mapping towards 100% UI.
     const SSOC_TRUE: f32 = 15.0;
-    const SSOC_SPOOF: f32 = 95.0;
     const SSOC_FULL: f32 = 100.0;
     // This is now the default value of ssoc_delta if not provided by the config.
     const SSOC_DELTA_DEFAULT: f32 = 3.0;
 
-    const CHG_CURVE_DEFAULT: [CurvePoint; Self::UICURVE_MAX] = [
-        CurvePoint { real: Self::SSOC_TRUE, ui: Self::SSOC_TRUE },
-        CurvePoint { real: Self::SSOC_SPOOF, ui: Self::SSOC_SPOOF },
-        CurvePoint { real: Self::SSOC_FULL, ui: Self::SSOC_FULL },
-    ];
+    #[cfg(test)]
+    fn default_for_test() -> CurveMapper {
+        Self::new_with_spoof(f32::from(crate::config::DEFAULT_FULL_SOC_THRESHOLD_PERCENT))
+    }
 
-    const DISCHARGE_CURVE_DEFAULT: [CurvePoint; Self::UICURVE_MAX] = [
-        CurvePoint { real: Self::SSOC_TRUE, ui: Self::SSOC_TRUE },
-        CurvePoint { real: Self::SSOC_SPOOF, ui: Self::SSOC_FULL },
-        CurvePoint { real: Self::SSOC_FULL, ui: Self::SSOC_FULL },
-    ];
+    fn new_with_spoof(ssoc_spoof: f32) -> CurveMapper {
+        CurveMapper { current_curve: Self::chg_curve(ssoc_spoof), ssoc_spoof }
+    }
 
-    pub fn new() -> CurveMapper {
-        CurveMapper {
-            current_curve: Self::CHG_CURVE_DEFAULT, // Start with CHG curve as default
-        }
+    fn chg_curve(ssoc_spoof: f32) -> [CurvePoint; Self::UICURVE_MAX] {
+        [
+            CurvePoint { real: Self::SSOC_TRUE, ui: Self::SSOC_TRUE },
+            CurvePoint { real: ssoc_spoof, ui: ssoc_spoof },
+            CurvePoint { real: Self::SSOC_FULL, ui: Self::SSOC_FULL },
+        ]
+    }
+
+    fn chg_curve_default(&self) -> [CurvePoint; Self::UICURVE_MAX] {
+        Self::chg_curve(self.ssoc_spoof)
+    }
+
+    fn discharge_curve_default(&self) -> [CurvePoint; Self::UICURVE_MAX] {
+        [
+            CurvePoint { real: Self::SSOC_TRUE, ui: Self::SSOC_TRUE },
+            CurvePoint { real: self.ssoc_spoof, ui: Self::SSOC_FULL },
+            CurvePoint { real: Self::SSOC_FULL, ui: Self::SSOC_FULL },
+        ]
     }
 
     /// Maps the real battery level (scaled real SoC) to the UI level using the current curve.
@@ -520,14 +533,13 @@ impl CurveMapper {
 
         match transition {
             PlugTransition::Unplugged => {
-                new_curve = Self::DISCHARGE_CURVE_DEFAULT;
+                new_curve = self.discharge_curve_default();
                 curve_changed = true;
 
                 let (new_midpoint, ui) = if Polisher::round_reported_level(current_ui_soc)
                     >= Self::SSOC_FULL
                 {
-                    let new_midpoint =
-                        (scaled_real_soc.max(Self::SSOC_SPOOF) - ssoc_delta).max(0.0);
+                    let new_midpoint = (scaled_real_soc.max(self.ssoc_spoof) - ssoc_delta).max(0.0);
                     info!(
                         "CurveMapper: Splicing discharge curve at real={:.2} due to disconnect while FULL",
                         new_midpoint
@@ -542,7 +554,7 @@ impl CurveMapper {
             }
             PlugTransition::PluggedIn => {
                 info!("CurveMapper: Detected Connect");
-                new_curve = Self::CHG_CURVE_DEFAULT;
+                new_curve = self.chg_curve_default();
                 Self::set_midpoint(&mut new_curve, scaled_real_soc, current_ui_soc);
                 curve_changed = true;
             }
@@ -815,12 +827,12 @@ pub(crate) struct Polisher {
     estimator: ChargeTimeEstimator,
     rate_limiter: RateLimiter,
     last_is_plugged_in: Option<bool>,
-    /// Whether the curve was spliced to FULL on the previous update, so that only entering FULL is
-    /// logged.
-    spliced_to_full: bool,
     flap_detector: ChargerFlapDetector,
     /// What `flap_detector` saw on the last `polish_info`.
     charger_flap_event: ChargerFlapEvent,
+    /// Whether `ChargeStatus::Full` is latched on the discharge curve while external power
+    /// remains attached.
+    full_latched: bool,
 }
 
 impl Polisher {
@@ -830,6 +842,7 @@ impl Polisher {
     }
 
     pub fn new_with_battery_manager_config(config: crate::BatteryManagerConfig) -> Polisher {
+        let ssoc_spoof = f32::from(config.full_soc_threshold_percent());
         let rate_limiter = RateLimiter::new_with_config(&config);
         let estimator = ChargeTimeEstimator::new_with_config(
             /*use_actual_capacity*/ false,
@@ -837,15 +850,15 @@ impl Polisher {
         );
         Polisher {
             config,
-            curve_mapper: CurveMapper::new(),
+            curve_mapper: CurveMapper::new_with_spoof(ssoc_spoof),
             last_rate_limited_level: None,
             last_post_curve: None,
             estimator,
             rate_limiter,
             last_is_plugged_in: None,
-            spliced_to_full: false,
             flap_detector: ChargerFlapDetector::default(),
             charger_flap_event: ChargerFlapEvent::default(),
+            full_latched: false,
         }
     }
 
@@ -869,11 +882,13 @@ impl Polisher {
     /// # Arguments
     /// * `scaled_real_soc` - The current scaled real SoC.
     /// * `reported_soc` - The current reported (rounded) UI level.
+    /// * `raw_charge_status` - Pre-latch raw charger status used for current averaging and gating.
     /// * `info` - The BatteryInfo to update with the TTF result.
     fn calculate_time_to_full(
         &mut self,
         scaled_real_soc: Option<f32>,
         reported_soc: Option<f32>,
+        raw_charge_status: Option<fpower::ChargeStatus>,
         info: &mut fpower::BatteryInfo,
     ) {
         let Some(real_level) = scaled_real_soc else {
@@ -906,15 +921,11 @@ impl Polisher {
             real_level,
             actual_current,
             info.timestamp,
-            info.charge_status,
+            raw_charge_status,
         );
 
-        if info.charge_status != Some(fpower::ChargeStatus::Charging) {
-            if info.charge_status == Some(fpower::ChargeStatus::Full) {
-                info.time_remaining = Some(fpower::TimeRemaining::FullCharge(0));
-            } else {
-                info.time_remaining = Some(fpower::TimeRemaining::Indeterminate(0));
-            }
+        if raw_charge_status != Some(fpower::ChargeStatus::Charging) {
+            info.time_remaining = Some(fpower::TimeRemaining::Indeterminate(0));
             return;
         }
 
@@ -986,28 +997,47 @@ impl Polisher {
             warn!("Missing timestamp for rate limiter");
             return;
         };
-        let is_charging_or_full = info.charge_status == Some(fpower::ChargeStatus::Charging)
-            || info.charge_status == Some(fpower::ChargeStatus::Full);
+        // Keep ramping upward once full is latched even while resting in passthrough.
+        let allow_increase = self.full_latched
+            || matches!(
+                info.charge_status,
+                Some(fpower::ChargeStatus::Charging | fpower::ChargeStatus::Full)
+            );
 
         // The curve-mapped level becomes the *target* for the rate limiter.
         let rate_limited_soc =
-            self.rate_limiter.apply_rate_limit(level, is_charging_or_full, timestamp_ns);
+            self.rate_limiter.apply_rate_limit(level, allow_increase, timestamp_ns);
 
         info.level_percent = Some(rate_limited_soc);
     }
 
-    /// Applies battery level spoofing by updating the curve and mapping the level.
-    /// Returns the mapped level (post-curve).
+    /// Returns true while the charger remains connected and the battery is still reporting normally.
+    fn can_hold_full_charge(info: &fpower::BatteryInfo) -> bool {
+        matches!(
+            info.charge_status,
+            Some(fpower::ChargeStatus::NotCharging | fpower::ChargeStatus::Charging)
+        ) && !matches!(
+            info.charge_source,
+            None | Some(fpower::ChargeSource::None | fpower::ChargeSource::Unknown)
+        ) && !matches!(
+            info.status,
+            Some(fpower::BatteryStatus::NotAvailable | fpower::BatteryStatus::NotPresent)
+        )
+    }
+
+    /// Updates `full_latched` (latching on full charge and releasing when full can no longer be
+    /// held), switches to the discharge curve on full, and returns the mapped post-curve level.
     fn apply_spoofing(
         &mut self,
         info: &fpower::BatteryInfo,
         scaled_real_soc: Option<f32>,
     ) -> Option<f32> {
+        let was_full_latched = self.full_latched;
         let is_plugged_in = Self::is_plugged_in(info);
 
         // Initialization on first run
         if self.last_is_plugged_in.is_none() {
-            self.curve_mapper.current_curve = CurveMapper::CHG_CURVE_DEFAULT;
+            self.curve_mapper.current_curve = self.curve_mapper.chg_curve_default();
             if let Some(level) = scaled_real_soc {
                 CurveMapper::set_midpoint(
                     &mut self.curve_mapper.current_curve,
@@ -1044,33 +1074,73 @@ impl Polisher {
                 prev_rate_limited_level,
                 self.config.ssoc_delta,
             );
+        }
 
-            // Handle Full state spoofing. While FULL, the midpoint follows the real level.
-            let full = info.charge_status == Some(fpower::ChargeStatus::Full);
-            if full {
-                if self.spliced_to_full {
-                    debug!("CurveMapper: Splicing curve to FULL at real={level:.2}");
-                } else {
-                    info!(
-                        "CurveMapper: Splicing curve to FULL at real={:.2} due to FULL status",
-                        level
+        if info.charge_status == Some(fpower::ChargeStatus::Full) {
+            self.full_latched = true;
+            self.curve_mapper.current_curve = self.curve_mapper.discharge_curve_default();
+            if let Some(level) = scaled_real_soc {
+                // Done below the curve threshold (e.g. under a large shutdown offset) must still
+                // map to 100%.
+                if level < self.curve_mapper.ssoc_spoof {
+                    CurveMapper::set_midpoint(
+                        &mut self.curve_mapper.current_curve,
+                        level,
+                        CurveMapper::SSOC_FULL,
                     );
                 }
-                CurveMapper::set_midpoint(
-                    &mut self.curve_mapper.current_curve,
-                    level,
-                    CurveMapper::SSOC_FULL,
-                );
+                if was_full_latched {
+                    debug!("CurveMapper: Holding FULL on discharge curve at real={level:.2}");
+                } else {
+                    info!("CurveMapper: Entering FULL on discharge curve at real={level:.2}");
+                }
             }
-            self.spliced_to_full = full;
+        } else if was_full_latched && !Self::can_hold_full_charge(info) {
+            self.full_latched = false;
+            if let Some(level) = scaled_real_soc {
+                info!("CurveMapper: Releasing FULL at real={level:.2}");
+            }
         }
 
         // Return the curve-mapped level (UIC equivalent)
         scaled_real_soc.map(|level| self.curve_mapper.ssoc_uicurve_map(level))
     }
 
+    /// Resolves `ChargeStatus::Full` after rate limiting and rounding so `Full` matches a 100% UI
+    /// level while staying latched through online rest and recharge until the rounded UI drops.
+    fn resolve_full_charge_status(
+        &mut self,
+        post_curve: Option<f32>,
+        reported_soc: Option<f32>,
+        info: &mut fpower::BatteryInfo,
+    ) {
+        if !self.full_latched {
+            return;
+        }
+        match reported_soc {
+            None => info.charge_status = Some(fpower::ChargeStatus::Full),
+            Some(reported) if reported >= CurveMapper::SSOC_FULL => {
+                info.charge_status = Some(fpower::ChargeStatus::Full);
+            }
+            Some(reported) => {
+                let target_is_full = post_curve
+                    .is_some_and(|u| Self::round_reported_level(u) >= CurveMapper::SSOC_FULL);
+                if target_is_full {
+                    info.charge_status = Some(fpower::ChargeStatus::Charging);
+                } else {
+                    self.full_latched = false;
+                    if info.charge_status == Some(fpower::ChargeStatus::Full) {
+                        info.charge_status = Some(fpower::ChargeStatus::Charging);
+                    }
+                    info!("CurveMapper: Releasing FULL at reported={reported:.0}");
+                }
+            }
+        }
+    }
+
     pub fn polish_info(&mut self, info: fpower::BatteryInfo) -> fpower::BatteryInfo {
         let original_level = info.level_percent;
+        let raw_charge_status = info.charge_status;
         let mut info = info;
         self.charger_flap_event = ChargerFlapEvent::default();
 
@@ -1091,10 +1161,13 @@ impl Polisher {
         let reported_soc = rate_limited_soc.map(Self::round_reported_level);
         info.level_percent = reported_soc;
 
-        // 5. Time to Full Calculation (Uses scaled_real_soc for core, reported level for "is full")
-        self.calculate_time_to_full(scaled_real_soc, reported_soc, &mut info);
+        // 5. Gate Full on post-rate-limiter UI level
+        self.resolve_full_charge_status(post_curve, reported_soc, &mut info);
 
-        // 6. Set Level Status (Uses the reported level so that it matches what is displayed)
+        // 6. Time to Full Calculation (Uses scaled_real_soc for core, raw status for averaging)
+        self.calculate_time_to_full(scaled_real_soc, reported_soc, raw_charge_status, &mut info);
+
+        // 7. Set Level Status (Uses the reported level so that it matches what is displayed)
         self.set_level_status(reported_soc, &mut info);
 
         // Log when the polished level changes, not on every change of the raw level.
@@ -1134,6 +1207,11 @@ impl Polisher {
 
     pub fn reset_average_current(&mut self) {
         self.estimator.reset_average_current();
+    }
+
+    /// Whether `ChargeStatus::Full` is currently latched on the discharge curve.
+    pub(crate) fn is_full_latched(&self) -> bool {
+        self.full_latched
     }
 
     /// Whether the update given to the last `polish_info` was a charger flap, and whether that
@@ -1314,7 +1392,10 @@ mod tests {
         let mut polisher = Polisher::new();
         // Establish that we are in a charging state.
         let _ = polisher.polish_info(new_info(95.0, fpower::ChargeStatus::Charging));
-        assert_eq!(polisher.curve_mapper.current_curve, CurveMapper::CHG_CURVE_DEFAULT);
+        assert_eq!(
+            polisher.curve_mapper.current_curve,
+            CurveMapper::default_for_test().chg_curve_default()
+        );
 
         // Unplug at 96%.
         let _ = polisher.polish_info(new_info(96.0, fpower::ChargeStatus::Charging));
@@ -1329,8 +1410,8 @@ mod tests {
 
     #[fuchsia::test]
     fn test_discharge_curve_spoofing_hold() {
-        let mut mapper = CurveMapper::new();
-        mapper.current_curve = CurveMapper::DISCHARGE_CURVE_DEFAULT;
+        let mut mapper = CurveMapper::default_for_test();
+        mapper.current_curve = mapper.discharge_curve_default();
 
         // 97 real should be > 95 so it interpolates between (95, 100) and (100, 100), yielding 100.
         let mapped = mapper.ssoc_uicurve_map(97.0);
@@ -1703,13 +1784,23 @@ mod tests {
             charge_source: Some(fpower::ChargeSource::Usb),
             ..Default::default()
         };
-        polisher.calculate_time_to_full(info.level_percent, info.level_percent, &mut info);
+        polisher.calculate_time_to_full(
+            info.level_percent,
+            info.level_percent,
+            info.charge_status,
+            &mut info,
+        );
         assert_eq!(info.time_remaining, Some(fpower::TimeRemaining::Indeterminate(0)),);
 
         // Test glitched negative current
         info = new_info(50.0, fpower::ChargeStatus::Charging);
         info.average_charging_current_ua = Some(-1);
-        polisher.calculate_time_to_full(info.level_percent, info.level_percent, &mut info);
+        polisher.calculate_time_to_full(
+            info.level_percent,
+            info.level_percent,
+            info.charge_status,
+            &mut info,
+        );
         assert_eq!(info.time_remaining, Some(fpower::TimeRemaining::Indeterminate(0)));
 
         // Test 50%
@@ -1717,7 +1808,12 @@ mod tests {
         info = new_info(50.0, fpower::ChargeStatus::Charging);
         info.average_charging_current_ua =
             Some(ChargeTimeEstimator::get_static_reference_current_ua(50.0, None).unwrap());
-        polisher.calculate_time_to_full(info.level_percent, info.level_percent, &mut info);
+        polisher.calculate_time_to_full(
+            info.level_percent,
+            info.level_percent,
+            info.charge_status,
+            &mut info,
+        );
         assert_eq!(
             info.time_remaining,
             Some(fpower::TimeRemaining::FullCharge(expected_50_nanos)),
@@ -1727,7 +1823,12 @@ mod tests {
         // Test 100%
         info = new_info(100.0, fpower::ChargeStatus::Charging);
         info.average_charging_current_ua = None;
-        polisher.calculate_time_to_full(info.level_percent, info.level_percent, &mut info);
+        polisher.calculate_time_to_full(
+            info.level_percent,
+            info.level_percent,
+            info.charge_status,
+            &mut info,
+        );
         assert_eq!(
             info.time_remaining,
             Some(fpower::TimeRemaining::FullCharge(0)),
@@ -1753,7 +1854,12 @@ mod tests {
         info.temperature_mc = Some(25_000);
         info.average_charging_current_ua = Some(actual_current_ua);
 
-        polisher.calculate_time_to_full(info.level_percent, info.level_percent, &mut info);
+        polisher.calculate_time_to_full(
+            info.level_percent,
+            info.level_percent,
+            info.charge_status,
+            &mut info,
+        );
 
         // At 50% with an actual current of 250,000uA:
         // - 50-78% (32 seconds): implied_cc=472.5mA, ratio=1.89. Total: 29 * 32s * 1.89 = 1753.92s
@@ -1773,7 +1879,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_uicurve_map_and_set_midpoint() {
-        let mut curve = CurveMapper::CHG_CURVE_DEFAULT;
+        let mut curve = CurveMapper::default_for_test().chg_curve_default();
         CurveMapper::set_midpoint(&mut curve, 98.0, 100.0);
 
         assert_eq!(curve[1].real, 98.0);
@@ -1807,14 +1913,15 @@ mod tests {
 
     #[fuchsia::test]
     fn test_update_curve_state() {
-        let mut mapper = CurveMapper::new();
+        let mut mapper = CurveMapper::default_for_test();
+        let chg_curve_default = mapper.chg_curve_default();
 
         // Initially CHG curve
-        assert_eq!(mapper.current_curve, CurveMapper::CHG_CURVE_DEFAULT);
+        assert_eq!(mapper.current_curve, chg_curve_default);
 
         // No state change when transition is None
         mapper.update_curve_state(PlugTransition::None, 50.0, 50.0, None);
-        assert_eq!(mapper.current_curve, CurveMapper::CHG_CURVE_DEFAULT);
+        assert_eq!(mapper.current_curve, chg_curve_default);
 
         // Connect (PluggedIn)
         // It should set the midpoint of the curve at real=50.0, ui=50.0
@@ -1844,7 +1951,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_set_midpoint_guard() {
-        let mut curve = CurveMapper::CHG_CURVE_DEFAULT;
+        let mut curve = CurveMapper::default_for_test().chg_curve_default();
         let original_mid_point = curve[1].real;
 
         // Force curve[2].real to 90.0
@@ -1862,7 +1969,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_set_midpoint_valid() {
-        let mut curve = CurveMapper::CHG_CURVE_DEFAULT;
+        let mut curve = CurveMapper::default_for_test().chg_curve_default();
 
         // Set midpoint at a valid point (within 15.0 and 100.0)
         CurveMapper::set_midpoint(&mut curve, 77.0, 77.0);
@@ -2053,7 +2160,10 @@ mod tests {
         });
         // Establish that we are charging.
         let info = polisher.polish_info(new_info(95.0, fpower::ChargeStatus::Charging));
-        assert_eq!(polisher.curve_mapper.current_curve, CurveMapper::CHG_CURVE_DEFAULT);
+        assert_eq!(
+            polisher.curve_mapper.current_curve,
+            CurveMapper::default_for_test().chg_curve_default()
+        );
         let expected_real = InitialScaler::scale_level_with_offset(95.0, 3.0);
         assert_matches!(info.level_percent, Some(p) if (p - expected_real).abs() < f32::EPSILON);
 
@@ -2089,27 +2199,169 @@ mod tests {
         assert_matches!(info.level_percent, Some(p) if (p - 12.0).abs() < f32::EPSILON);
     }
 
-    /// Verifies that the curve midpoint follows the real level on every update while FULL.
+    /// Verifies that `Full` stays latched on the discharge curve through `NotCharging` (rest)
+    /// and `Charging` (recharge) while external power remains attached and the curve output
+    /// rounds to 100%, and releases when unpowered, unknown, or degraded battery status occurs.
     #[fuchsia::test]
-    fn test_polish_info_full_splice_tracks_real_level() {
-        const OFFSET: f32 = 3.0;
-        let mut polisher = Polisher::new_with_battery_manager_config(crate::BatteryManagerConfig {
-            shutdown_offset_percent: OFFSET,
-            ..crate::BatteryManagerConfig::default_for_test()
-        });
-        let _ = polisher.polish_info(new_info(95.0, fpower::ChargeStatus::Charging));
-        assert!(!polisher.spliced_to_full);
+    fn test_curve_driven_full_latch_release_conditions() {
+        const FULL_LEVEL: f32 = 100.0;
+        const RESTING_LEVEL: f32 = 96.0;
 
-        for level in [100.0, 99.0] {
-            let _ = polisher.polish_info(new_info(level, fpower::ChargeStatus::Full));
-            assert!(polisher.spliced_to_full);
-            let midpoint = polisher.curve_mapper.current_curve[1];
-            assert_eq!(midpoint.real, InitialScaler::scale_level_with_offset(level, OFFSET));
-            assert_eq!(midpoint.ui, CurveMapper::SSOC_FULL);
+        let mut polisher = Polisher::new();
+        let online_info = |level: f32, status: fpower::ChargeStatus| {
+            let mut info = new_info(level, status);
+            info.charge_source = Some(fpower::ChargeSource::Usb);
+            info
+        };
+
+        // Not latched initially: statuses pass through.
+        let info =
+            polisher.polish_info(online_info(RESTING_LEVEL, fpower::ChargeStatus::NotCharging));
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::NotCharging));
+        assert!(!polisher.full_latched);
+
+        // Entering Full latches on the discharge curve.
+        let info = polisher.polish_info(new_info(FULL_LEVEL, fpower::ChargeStatus::Full));
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Full));
+        assert!(polisher.full_latched);
+        assert_eq!(
+            polisher.curve_mapper.current_curve,
+            CurveMapper::default_for_test().discharge_curve_default()
+        );
+
+        // Held through rest (NotCharging) and recharge (Charging) while level rounds to 100%.
+        let info =
+            polisher.polish_info(online_info(RESTING_LEVEL, fpower::ChargeStatus::NotCharging));
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Full));
+        assert!(polisher.full_latched);
+
+        let info = polisher.polish_info(new_info(RESTING_LEVEL, fpower::ChargeStatus::Charging));
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Full));
+        assert!(polisher.full_latched);
+
+        // Released by removing power (Discharging).
+        let _ = polisher.polish_info(new_info(FULL_LEVEL, fpower::ChargeStatus::Full));
+        assert!(polisher.full_latched);
+        let info = polisher.polish_info(new_info(RESTING_LEVEL, fpower::ChargeStatus::Discharging));
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Discharging));
+        assert!(!polisher.full_latched);
+
+        // Released by unknown status while online.
+        let _ = polisher.polish_info(new_info(FULL_LEVEL, fpower::ChargeStatus::Full));
+        assert!(polisher.full_latched);
+        let info = polisher.polish_info(online_info(RESTING_LEVEL, fpower::ChargeStatus::Unknown));
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Unknown));
+        assert!(!polisher.full_latched);
+
+        // Released by invalid charge source (None or Unknown).
+        for invalid_source in [fpower::ChargeSource::None, fpower::ChargeSource::Unknown] {
+            let _ = polisher.polish_info(new_info(FULL_LEVEL, fpower::ChargeStatus::Full));
+            assert!(polisher.full_latched);
+            let mut info = new_info(RESTING_LEVEL, fpower::ChargeStatus::NotCharging);
+            info.charge_source = Some(invalid_source);
+            let polished = polisher.polish_info(info);
+            assert_eq!(polished.charge_status, Some(fpower::ChargeStatus::NotCharging));
+            assert!(!polisher.full_latched);
         }
 
-        let _ = polisher.polish_info(new_info(98.0, fpower::ChargeStatus::Charging));
-        assert!(!polisher.spliced_to_full);
+        // Released by invalid battery status (NotPresent or NotAvailable).
+        for invalid_status in
+            [fpower::BatteryStatus::NotPresent, fpower::BatteryStatus::NotAvailable]
+        {
+            let _ = polisher.polish_info(new_info(FULL_LEVEL, fpower::ChargeStatus::Full));
+            assert!(polisher.full_latched);
+            let mut info = online_info(RESTING_LEVEL, fpower::ChargeStatus::NotCharging);
+            info.status = Some(invalid_status);
+            let polished = polisher.polish_info(info);
+            assert_eq!(polished.charge_status, Some(fpower::ChargeStatus::NotCharging));
+            assert!(!polisher.full_latched);
+        }
+    }
+
+    /// Verifies that entering `Full` switches to the discharge curve, holds 100% UI level across
+    /// rest and recharge cycles, and drops smoothly via the rate limiter when SOC drifts below
+    /// the discharge curve's 100% rounding threshold while still plugged in.
+    #[fuchsia::test]
+    fn test_polish_info_full_latch_tracks_discharge_curve() {
+        const OFFSET: f32 = 3.0;
+        const PRE_FULL_LEVEL: f32 = 95.0;
+        const FULL_LEVEL: f32 = 100.0;
+        const DRIFT_LEVEL_1: f32 = 99.0;
+        const RESTING_LEVEL: f32 = 96.0;
+        const RECHARGE_LEVEL: f32 = 96.0;
+        const BELOW_ROUNDING_LEVEL: f32 = 85.0;
+        const STEP_S: TimeStampNs = 60;
+
+        let config = crate::BatteryManagerConfig {
+            shutdown_offset_percent: OFFSET,
+            ..crate::BatteryManagerConfig::default_for_test()
+        };
+        let rate_limit_step =
+            config.rl_max_delta_soc.unwrap() / config.rl_max_time_s.unwrap() * STEP_S as f32;
+        let mut polisher = Polisher::new_with_battery_manager_config(config);
+        let mut timestamp = 0;
+        let mut polish = |polisher: &mut Polisher, level: f32, status: fpower::ChargeStatus| {
+            timestamp += seconds_to_nanoseconds(STEP_S);
+            let mut info = new_info(level, status);
+            info.timestamp = Some(timestamp);
+            if status != fpower::ChargeStatus::Discharging {
+                info.charge_source = Some(fpower::ChargeSource::Usb);
+            }
+            polisher.polish_info(info)
+        };
+
+        let _ = polish(&mut polisher, PRE_FULL_LEVEL, fpower::ChargeStatus::Charging);
+        assert!(!polisher.full_latched);
+
+        for (level, status) in [
+            (FULL_LEVEL, fpower::ChargeStatus::Full),
+            (DRIFT_LEVEL_1, fpower::ChargeStatus::Full),
+            (RESTING_LEVEL, fpower::ChargeStatus::NotCharging),
+            (RECHARGE_LEVEL, fpower::ChargeStatus::Charging),
+        ] {
+            let info = polish(&mut polisher, level, status);
+            assert!(polisher.full_latched);
+            assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Full));
+            assert_eq!(info.level_percent, Some(FULL_LEVEL));
+            assert_eq!(info.time_remaining, Some(fpower::TimeRemaining::FullCharge(0)));
+            assert_eq!(
+                polisher.curve_mapper.current_curve,
+                CurveMapper::default_for_test().discharge_curve_default()
+            );
+        }
+
+        // Dropping below the discharge curve's 100% rounding threshold while still plugged in
+        // releases the latch and the UI level drops by one rate-limiter step.
+        let post_curve = polisher
+            .curve_mapper
+            .ssoc_uicurve_map(InitialScaler::scale_level_with_offset(BELOW_ROUNDING_LEVEL, OFFSET));
+        assert!(FULL_LEVEL - post_curve > rate_limit_step, "release must be rate limited");
+        let info = polish(&mut polisher, BELOW_ROUNDING_LEVEL, fpower::ChargeStatus::Charging);
+        assert!(!polisher.full_latched);
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Charging));
+        assert_eq!(
+            info.level_percent,
+            Some(Polisher::round_reported_level(FULL_LEVEL - rate_limit_step))
+        );
+    }
+
+    /// Verifies that `Full` without a charge source (a provider that reports no source) still
+    /// splices the UI curve to 100%, and the latch clears on the next status without a source.
+    #[fuchsia::test]
+    fn test_full_without_source_still_splices_to_full() {
+        const FULL_LEVEL: f32 = 97.0;
+        let mut polisher = Polisher::new();
+        let mut info = new_info(FULL_LEVEL, fpower::ChargeStatus::Full);
+        info.charge_source = Some(fpower::ChargeSource::None);
+        let info = polisher.polish_info(info);
+        assert!(polisher.full_latched);
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(info.level_percent, Some(CurveMapper::SSOC_FULL));
+        assert_eq!(polisher.curve_mapper.current_curve[1].ui, CurveMapper::SSOC_FULL);
+
+        let info = polisher.polish_info(new_info(FULL_LEVEL, fpower::ChargeStatus::NotCharging));
+        assert!(!polisher.full_latched);
+        assert_eq!(info.charge_status, Some(fpower::ChargeStatus::NotCharging));
     }
 
     #[fuchsia::test]
@@ -2328,7 +2580,12 @@ mod tests {
             Polisher::new_with_battery_manager_config(crate::BatteryManagerConfig::default());
         let mut info = new_info(50.0, fpower::ChargeStatus::Charging);
         info.average_charging_current_ua = Some(500_000);
-        polisher.calculate_time_to_full(info.level_percent, info.level_percent, &mut info);
+        polisher.calculate_time_to_full(
+            info.level_percent,
+            info.level_percent,
+            info.charge_status,
+            &mut info,
+        );
         assert_eq!(info.time_remaining, Some(fpower::TimeRemaining::Indeterminate(0)));
     }
 
@@ -2685,5 +2942,285 @@ mod tests {
         });
         assert_eq!(polisher.charger_flap_event(), ChargerFlapEvent::default());
         assert!(polisher.flap_detector.flapping);
+    }
+
+    /// Verifies that a custom `full_soc_threshold_percent` drives the discharge curve full
+    /// latch and unplug splicing around the configured threshold instead of the 95% default.
+    #[fuchsia::test]
+    fn test_custom_full_soc_threshold_drives_discharge_curve_and_latch() {
+        const CUSTOM_THRESHOLD: u8 = 90;
+        const CUSTOM_SSOC_DELTA: f32 = 2.0;
+        const ZERO_SHUTDOWN_OFFSET: f32 = 0.0;
+        const ONLINE_FULL_SOC: f32 = 91.0;
+        const BELOW_CUSTOM_THRESHOLD_SOC: f32 = 89.0;
+        const PRE_UNPLUG_FULL_SOC: f32 = 92.0;
+        const WITHIN_SPLICE_HOLD_SOC: f32 = 88.5;
+        const RELEASED_LEVEL: f32 = 99.0;
+
+        let custom_threshold_f32 = f32::from(CUSTOM_THRESHOLD);
+        let make_custom_polisher = || {
+            Polisher::new_with_battery_manager_config(crate::BatteryManagerConfig {
+                shutdown_offset_percent: ZERO_SHUTDOWN_OFFSET,
+                full_soc_threshold_percent: Some(CUSTOM_THRESHOLD),
+                ssoc_delta: Some(CUSTOM_SSOC_DELTA),
+                ..Default::default()
+            })
+        };
+
+        // Verify online Full latch uses the custom discharge curve midpoint (90%).
+        let mut polisher = make_custom_polisher();
+        let mut full = new_info(ONLINE_FULL_SOC, fpower::ChargeStatus::Full);
+        full.timestamp = Some(NANOS_PER_SEC);
+        let full = polisher.polish_info(full);
+        assert_eq!(full.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(full.level_percent, Some(CurveMapper::SSOC_FULL));
+        assert_eq!(polisher.curve_mapper.current_curve[1].real, custom_threshold_f32);
+        assert_eq!(polisher.curve_mapper.current_curve[1].ui, CurveMapper::SSOC_FULL);
+
+        // Holding at the 90% threshold retains Full and 100%, then dropping below 100% UI releases.
+        let mut hold = new_info(custom_threshold_f32, fpower::ChargeStatus::NotCharging);
+        hold.charge_source = Some(fpower::ChargeSource::Usb);
+        hold.timestamp = Some(2 * NANOS_PER_SEC);
+        let hold = polisher.polish_info(hold);
+        assert_eq!(hold.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(hold.level_percent, Some(CurveMapper::SSOC_FULL));
+
+        let mut released = new_info(BELOW_CUSTOM_THRESHOLD_SOC, fpower::ChargeStatus::NotCharging);
+        released.charge_source = Some(fpower::ChargeSource::Usb);
+        released.timestamp = Some(3 * NANOS_PER_SEC);
+        let released = polisher.polish_info(released);
+        assert!(!polisher.full_latched);
+        assert_eq!(released.charge_status, Some(fpower::ChargeStatus::NotCharging));
+        assert_eq!(released.level_percent, Some(RELEASED_LEVEL));
+
+        // Verify unplug while Full splices around custom threshold (90 - ssoc_delta = 88).
+        let mut unplug_polisher = make_custom_polisher();
+        let mut full_before_unplug = new_info(PRE_UNPLUG_FULL_SOC, fpower::ChargeStatus::Full);
+        full_before_unplug.timestamp = Some(NANOS_PER_SEC);
+        assert_eq!(
+            unplug_polisher.polish_info(full_before_unplug).level_percent,
+            Some(CurveMapper::SSOC_FULL)
+        );
+
+        let mut unplugged = new_info(custom_threshold_f32, fpower::ChargeStatus::Discharging);
+        unplugged.timestamp = Some(2 * NANOS_PER_SEC);
+        assert_eq!(
+            unplug_polisher.polish_info(unplugged).level_percent,
+            Some(CurveMapper::SSOC_FULL)
+        );
+        assert_eq!(
+            unplug_polisher.curve_mapper.current_curve[1].real,
+            custom_threshold_f32 - CUSTOM_SSOC_DELTA
+        );
+
+        let mut discharging_at_hold =
+            new_info(WITHIN_SPLICE_HOLD_SOC, fpower::ChargeStatus::Discharging);
+        discharging_at_hold.timestamp = Some(3 * NANOS_PER_SEC);
+        assert_eq!(
+            unplug_polisher.polish_info(discharging_at_hold).level_percent,
+            Some(CurveMapper::SSOC_FULL)
+        );
+    }
+
+    /// Verifies that when `level_percent` is `None`, `Full` still latches on the discharge curve,
+    /// holds across online `NotCharging`, and releases when unplugged (`ChargeSource::None`).
+    #[fuchsia::test]
+    fn test_full_latch_with_missing_battery_level() {
+        let mut polisher = Polisher::new();
+        let missing_level_info =
+            |status: fpower::ChargeStatus, source: fpower::ChargeSource| fpower::BatteryInfo {
+                status: Some(fpower::BatteryStatus::Ok),
+                charge_status: Some(status),
+                charge_source: Some(source),
+                level_percent: None,
+                ..Default::default()
+            };
+
+        let unlatched = polisher.polish_info(missing_level_info(
+            fpower::ChargeStatus::NotCharging,
+            fpower::ChargeSource::Usb,
+        ));
+        assert_eq!(unlatched.charge_status, Some(fpower::ChargeStatus::NotCharging));
+        assert_eq!(unlatched.level_percent, None);
+        assert!(!polisher.full_latched);
+
+        let entered = polisher
+            .polish_info(missing_level_info(fpower::ChargeStatus::Full, fpower::ChargeSource::Usb));
+        assert_eq!(entered.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(entered.level_percent, None);
+        assert!(polisher.full_latched);
+        assert_eq!(
+            polisher.curve_mapper.current_curve,
+            polisher.curve_mapper.discharge_curve_default()
+        );
+
+        let held = polisher.polish_info(missing_level_info(
+            fpower::ChargeStatus::NotCharging,
+            fpower::ChargeSource::Usb,
+        ));
+        assert_eq!(held.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(held.level_percent, None);
+        assert!(polisher.full_latched);
+
+        let released = polisher.polish_info(missing_level_info(
+            fpower::ChargeStatus::Discharging,
+            fpower::ChargeSource::None,
+        ));
+        assert_eq!(released.charge_status, Some(fpower::ChargeStatus::Discharging));
+        assert_eq!(released.level_percent, None);
+        assert!(!polisher.full_latched);
+    }
+
+    /// Verifies that when `Full` arrives while the rate-limited UI level is still below 100%,
+    /// `Polisher` keeps reporting `Charging` (without poisoning TTF current averaging during
+    /// `Done`/`NotCharging` rest) until rounded UI reaches 100%, and releases if the target drops
+    /// out of the 100% band before the ramp finishes.
+    #[fuchsia::test]
+    fn test_full_latch_ramps_as_charging_until_reported_100() {
+        const RAW_DONE_LEVEL: f32 = 96.0;
+        const HEAVY_LOAD_DIP_LEVEL: f32 = 90.0;
+        const RAMP_STEP_S: TimeStampNs = 15;
+        const DIP_STEP_S: TimeStampNs = 45;
+        const INITIAL_CHARGING_CURRENT_UA: i32 = 500_000;
+        const RAMP_PASSTHROUGH_CURRENT_UA: i32 = -50_000;
+
+        let default_cfg = crate::BatteryManagerConfig::default_for_test();
+        let ramp_step_delta = default_cfg.rl_max_delta_soc.unwrap()
+            / default_cfg.rl_max_time_s.unwrap()
+            * RAMP_STEP_S as f32;
+        let expected_ramp_level = Polisher::round_reported_level(RAW_DONE_LEVEL + ramp_step_delta);
+
+        let mut timestamp = 0;
+        let step = |polisher: &mut Polisher,
+                    ts: &mut TimeStampNs,
+                    dt_s: TimeStampNs,
+                    level: f32,
+                    status: fpower::ChargeStatus,
+                    current_ua: Option<i32>| {
+            *ts += seconds_to_nanoseconds(dt_s);
+            let mut info = new_info(level, status);
+            info.timestamp = Some(*ts);
+            info.charge_source = Some(fpower::ChargeSource::Usb);
+            info.present_charging_current_ua = current_ua;
+            info.average_charging_current_ua = current_ua;
+            polisher.polish_info(info)
+        };
+
+        let mut polisher = Polisher::new();
+        let initial = step(
+            &mut polisher,
+            &mut timestamp,
+            RAMP_STEP_S,
+            RAW_DONE_LEVEL,
+            fpower::ChargeStatus::Charging,
+            Some(INITIAL_CHARGING_CURRENT_UA),
+        );
+        assert_eq!(initial.level_percent, Some(RAW_DONE_LEVEL));
+
+        // Done at 96% latches the 100% discharge target and reports Charging while ramping, but
+        // non-positive current on Done must not poison TTF averaging or emit TTF estimates.
+        let done_ramp = step(
+            &mut polisher,
+            &mut timestamp,
+            RAMP_STEP_S,
+            RAW_DONE_LEVEL,
+            fpower::ChargeStatus::Full,
+            Some(RAMP_PASSTHROUGH_CURRENT_UA),
+        );
+        assert!(polisher.is_full_latched());
+        assert_eq!(done_ramp.charge_status, Some(fpower::ChargeStatus::Charging));
+        assert_eq!(done_ramp.level_percent, Some(expected_ramp_level));
+        assert_eq!(done_ramp.time_remaining, Some(fpower::TimeRemaining::Indeterminate(0)));
+        assert_eq!(polisher.estimator.tier_accumulated_time_ms, 0);
+
+        // Passthrough rest (NotCharging) with negative current continues ramping to 100% without
+        // accumulating into TTF.
+        let rest_reach_100 = step(
+            &mut polisher,
+            &mut timestamp,
+            RAMP_STEP_S,
+            RAW_DONE_LEVEL,
+            fpower::ChargeStatus::NotCharging,
+            Some(RAMP_PASSTHROUGH_CURRENT_UA),
+        );
+        assert!(polisher.is_full_latched());
+        assert_eq!(rest_reach_100.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(rest_reach_100.level_percent, Some(CurveMapper::SSOC_FULL));
+        assert_eq!(rest_reach_100.time_remaining, Some(fpower::TimeRemaining::FullCharge(0)));
+        assert_eq!(polisher.estimator.tier_accumulated_time_ms, 0);
+
+        // If load drops the curve target out of 100% before ramp finishes, release while < 100%.
+        let mut abort_ts = 0;
+        let mut abort_polisher = Polisher::new();
+        let _ = step(
+            &mut abort_polisher,
+            &mut abort_ts,
+            RAMP_STEP_S,
+            RAW_DONE_LEVEL,
+            fpower::ChargeStatus::Charging,
+            Some(INITIAL_CHARGING_CURRENT_UA),
+        );
+        let ramp_1 = step(
+            &mut abort_polisher,
+            &mut abort_ts,
+            RAMP_STEP_S,
+            RAW_DONE_LEVEL,
+            fpower::ChargeStatus::Full,
+            Some(RAMP_PASSTHROUGH_CURRENT_UA),
+        );
+        assert!(abort_polisher.is_full_latched());
+        assert_eq!(ramp_1.charge_status, Some(fpower::ChargeStatus::Charging));
+        let dipped = step(
+            &mut abort_polisher,
+            &mut abort_ts,
+            DIP_STEP_S,
+            HEAVY_LOAD_DIP_LEVEL,
+            fpower::ChargeStatus::NotCharging,
+            Some(RAMP_PASSTHROUGH_CURRENT_UA),
+        );
+        assert!(!abort_polisher.is_full_latched());
+        assert_eq!(dipped.charge_status, Some(fpower::ChargeStatus::NotCharging));
+        assert!(dipped.level_percent.unwrap() < CurveMapper::SSOC_FULL);
+    }
+
+    /// Verifies that once latched at 100% UI, a raw SOC dip keeps `Full` latched as long as the
+    /// rate-limited output still rounds to 100%, and releases once `reported_soc` drops below 100%.
+    #[fuchsia::test]
+    fn test_full_latch_holds_until_rate_limited_level_drops_below_100() {
+        const FULL_LEVEL: f32 = 100.0;
+        const DIP_LEVEL: f32 = 90.0;
+        const RELEASED_LEVEL: f32 = 99.0;
+        const SHORT_STEP_S: TimeStampNs = 3;
+        const LONG_STEP_S: TimeStampNs = 60;
+
+        let mut polisher = Polisher::new();
+        let mut timestamp = 0;
+        let mut step = |polisher: &mut Polisher,
+                        dt_s: TimeStampNs,
+                        level: f32,
+                        status: fpower::ChargeStatus| {
+            timestamp += seconds_to_nanoseconds(dt_s);
+            let mut info = new_info(level, status);
+            info.timestamp = Some(timestamp);
+            info.charge_source = Some(fpower::ChargeSource::Usb);
+            polisher.polish_info(info)
+        };
+
+        let at_full = step(&mut polisher, LONG_STEP_S, FULL_LEVEL, fpower::ChargeStatus::Full);
+        assert_eq!(at_full.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(at_full.level_percent, Some(CurveMapper::SSOC_FULL));
+
+        // 3s step with default rate (2%/15s) drops RL by 0.4% to 99.6%, still rounding to 100%.
+        let held = step(&mut polisher, SHORT_STEP_S, DIP_LEVEL, fpower::ChargeStatus::NotCharging);
+        assert!(polisher.is_full_latched());
+        assert_eq!(held.charge_status, Some(fpower::ChargeStatus::Full));
+        assert_eq!(held.level_percent, Some(CurveMapper::SSOC_FULL));
+
+        // Next 3s step drops RL to 99.2%, rounding to 99% -> latch releases.
+        let released =
+            step(&mut polisher, SHORT_STEP_S, DIP_LEVEL, fpower::ChargeStatus::NotCharging);
+        assert!(!polisher.is_full_latched());
+        assert_eq!(released.charge_status, Some(fpower::ChargeStatus::NotCharging));
+        assert_eq!(released.level_percent, Some(RELEASED_LEVEL));
     }
 }

@@ -20,6 +20,8 @@ struct MockEngineListener::Expectation {
   OnDisplayAddedChecker on_display_added_checker;
   OnDisplayRemovedChecker on_display_removed_checker;
   OnDisplayVsyncChecker on_display_vsync_checker;
+  OnDisplayVsync2Checker on_display_vsync2_checker;
+  OnDisplayConfigLatchedChecker on_display_config_latched_checker;
   OnCaptureCompleteChecker on_capture_complete_checker;
 };
 
@@ -42,6 +44,16 @@ void MockEngineListener::ExpectOnDisplayRemoved(OnDisplayRemovedChecker checker)
 void MockEngineListener::ExpectOnDisplayVsync(OnDisplayVsyncChecker checker) {
   std::lock_guard<std::mutex> lock(mutex_);
   expectations_.push_back({.on_display_vsync_checker = std::move(checker)});
+}
+
+void MockEngineListener::ExpectOnDisplayVsync2(OnDisplayVsync2Checker checker) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  expectations_.push_back({.on_display_vsync2_checker = std::move(checker)});
+}
+
+void MockEngineListener::ExpectOnDisplayConfigLatched(OnDisplayConfigLatchedChecker checker) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  expectations_.push_back({.on_display_config_latched_checker = std::move(checker)});
 }
 
 void MockEngineListener::ExpectOnCaptureComplete(OnCaptureCompleteChecker checker) {
@@ -88,6 +100,31 @@ void MockEngineListener::OnDisplayVsync(display::DisplayId display_id, zx::time_
   ZX_ASSERT_MSG(call_expectation.on_display_vsync_checker != nullptr,
                 "Received call type does not match expected call type");
   call_expectation.on_display_vsync_checker(display_id, timestamp, driver_config_stamp);
+}
+
+void MockEngineListener::OnDisplayVsync2(display::DisplayId display_id,
+                                         zx::time_monotonic timestamp) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ZX_ASSERT_MSG(call_index_ < expectations_.size(), "All expected calls were already received");
+  Expectation& call_expectation = expectations_[call_index_];
+  ++call_index_;
+
+  ZX_ASSERT_MSG(call_expectation.on_display_vsync2_checker != nullptr,
+                "Received call type does not match expected call type");
+  call_expectation.on_display_vsync2_checker(display_id, timestamp);
+}
+
+void MockEngineListener::OnDisplayConfigLatched(display::DisplayId display_id,
+                                                zx::time_monotonic timestamp,
+                                                display::DriverConfigStamp driver_config_stamp) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ZX_ASSERT_MSG(call_index_ < expectations_.size(), "All expected calls were already received");
+  Expectation& call_expectation = expectations_[call_index_];
+  ++call_index_;
+
+  ZX_ASSERT_MSG(call_expectation.on_display_config_latched_checker != nullptr,
+                "Received call type does not match expected call type");
+  call_expectation.on_display_config_latched_checker(display_id, timestamp, driver_config_stamp);
 }
 
 void MockEngineListener::OnCaptureComplete() {

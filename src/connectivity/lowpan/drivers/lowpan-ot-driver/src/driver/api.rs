@@ -15,6 +15,7 @@ use lowpan_driver_common::lowpan_fidl::*;
 use lowpan_driver_common::{AsyncConditionWait, Driver as LowpanDriver};
 use openthread::ot::SrpServerLeaseInfo;
 use otsys::OT_BORDER_AGENT_MAX_EPHEMERAL_KEY_TIMEOUT;
+use std::ffi::{CStr, CString};
 use std::net::Ipv6Addr;
 use zx::IoErrorKindExt;
 
@@ -638,6 +639,180 @@ where
             .collect::<Vec<_>>())
     }
 
+    async fn set_srp_server_enabled(&self, enabled: bool) -> ZxResult<()> {
+        self.driver_state.lock().ot_instance.srp_server_set_enabled(enabled);
+        Ok(())
+    }
+
+    async fn set_srp_server_lease_config(
+        &self,
+        config: DeviceTestSetSrpServerLeaseConfigRequest,
+    ) -> ZxResult<()> {
+        let ot_config = ot::SrpServerLeaseConfig::new(
+            config.min_lease_secs,
+            config.max_lease_secs,
+            config.min_key_lease_secs,
+            config.max_key_lease_secs,
+        );
+        self.driver_state
+            .lock()
+            .ot_instance
+            .srp_server_set_lease_config(&ot_config)
+            .map_err(|err| ZxStatus::from(ErrorAdapter(err)))
+    }
+
+    async fn set_srp_client_auto_start_mode(&self, enabled: bool) -> ZxResult<()> {
+        self.driver_state.lock().ot_instance.srp_client_set_auto_start_mode(enabled);
+        Ok(())
+    }
+
+    async fn stop_srp_client(&self) -> ZxResult<()> {
+        self.driver_state.lock().ot_instance.srp_client_stop();
+        Ok(())
+    }
+
+    async fn set_srp_client_lease_config(
+        &self,
+        config: DeviceTestSetSrpClientLeaseConfigRequest,
+    ) -> ZxResult<()> {
+        let driver_state = self.driver_state.lock();
+        if let Some(lease_secs) = config.lease_secs {
+            driver_state.ot_instance.srp_client_set_lease_interval(lease_secs);
+        }
+        if let Some(key_lease_secs) = config.key_lease_secs {
+            driver_state.ot_instance.srp_client_set_key_lease_interval(key_lease_secs);
+        }
+        Ok(())
+    }
+
+    async fn set_srp_client_host(
+        &self,
+        name: String,
+        addresses: Vec<fidl_fuchsia_net::Ipv6Address>,
+    ) -> ZxResult<()> {
+        let c_name = CString::new(name).map_err(|_| ZxStatus::INVALID_ARGS)?;
+        let ot_addrs: Vec<ot::Ip6Address> =
+            addresses.into_iter().map(|addr| ot::Ip6Address::from(addr.addr)).collect();
+        self.driver_state
+            .lock()
+            .ot_instance
+            .srp_client_set_host(&c_name, &ot_addrs)
+            .map_err(|err| ZxStatus::from(ErrorAdapter(err)))
+    }
+
+    async fn add_srp_client_service(
+        &self,
+        service: DeviceTestAddSrpClientServiceRequest,
+    ) -> ZxResult<()> {
+        let instance_name = service.instance_name.ok_or(ZxStatus::INVALID_ARGS)?;
+        let service_name = service.service_name.ok_or(ZxStatus::INVALID_ARGS)?;
+        let port = service.port.ok_or(ZxStatus::INVALID_ARGS)?;
+        let c_instance = CString::new(instance_name).map_err(|_| ZxStatus::INVALID_ARGS)?;
+        let c_service = CString::new(service_name).map_err(|_| ZxStatus::INVALID_ARGS)?;
+        let c_subtypes: Vec<CString> = service
+            .subtypes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sub| CString::new(sub).map_err(|_| ZxStatus::INVALID_ARGS))
+            .collect::<ZxResult<Vec<_>>>()?;
+        let subtype_refs: Vec<&CStr> = c_subtypes.iter().map(CString::as_c_str).collect();
+        self.driver_state
+            .lock()
+            .ot_instance
+            .srp_client_add_service(&c_instance, &c_service, &subtype_refs, port)
+            .map_err(|err| ZxStatus::from(ErrorAdapter(err)))
+    }
+
+    async fn remove_srp_client_service(
+        &self,
+        instance_name: String,
+        service_name: String,
+    ) -> ZxResult<()> {
+        let c_instance = CString::new(instance_name).map_err(|_| ZxStatus::INVALID_ARGS)?;
+        let c_service = CString::new(service_name).map_err(|_| ZxStatus::INVALID_ARGS)?;
+        self.driver_state
+            .lock()
+            .ot_instance
+            .srp_client_remove_service(&c_instance, &c_service)
+            .map_err(|err| ZxStatus::from(ErrorAdapter(err)))
+    }
+
+    async fn clear_srp_client_service(
+        &self,
+        instance_name: String,
+        service_name: String,
+    ) -> ZxResult<()> {
+        let c_instance = CString::new(instance_name).map_err(|_| ZxStatus::INVALID_ARGS)?;
+        let c_service = CString::new(service_name).map_err(|_| ZxStatus::INVALID_ARGS)?;
+        self.driver_state
+            .lock()
+            .ot_instance
+            .srp_client_clear_service(&c_instance, &c_service)
+            .map_err(|err| ZxStatus::from(ErrorAdapter(err)))
+    }
+
+    async fn remove_srp_client_host_and_services(&self, remove_key_lease: bool) -> ZxResult<()> {
+        self.driver_state
+            .lock()
+            .ot_instance
+            .srp_client_remove_host_and_services(remove_key_lease, false)
+            .map_err(|err| match err {
+                ot::Error::Already => ZxStatus::NOT_FOUND,
+                err => ZxStatus::from(ErrorAdapter(err)),
+            })
+    }
+
+    async fn clear_srp_client_host_and_services(&self) -> ZxResult<()> {
+        self.driver_state.lock().ot_instance.srp_client_clear_host_and_services();
+        Ok(())
+    }
+
+    async fn get_srp_client_state(&self) -> ZxResult<SrpClientState> {
+        let driver_state = self.driver_state.lock();
+        let ot = &driver_state.ot_instance;
+        let running = ot.srp_client_is_running();
+        let auto_start_enabled = ot.srp_client_is_auto_start_mode_enabled();
+        let sock = ot.srp_client_get_server_address();
+        let server_address = (!sock.addr().is_unspecified() && sock.port() != 0).then(|| {
+            fidl_fuchsia_net::Ipv6SocketAddress {
+                address: fidl_fuchsia_net::Ipv6Address { addr: sock.addr().octets() },
+                port: sock.port(),
+                zone_index: 0,
+            }
+        });
+        let host = ot.srp_client_get_host_info();
+        let services = ot
+            .srp_client_get_services()
+            .into_iter()
+            .map(|svc| SrpClientServiceInfo {
+                instance_name: Some(svc.instance_name),
+                service_name: Some(svc.service_name),
+                subtypes: Some(svc.subtypes),
+                port: Some(svc.port),
+                state: Some(svc.state.into_ext()),
+                ..Default::default()
+            })
+            .collect();
+        let counters = ot.srp_client_get_counters();
+        Ok(SrpClientState {
+            running: Some(running),
+            auto_start_enabled: Some(auto_start_enabled),
+            server_address,
+            host_name: host.name,
+            host_state: Some(host.state.into_ext()),
+            services: Some(services),
+            counters: Some(SrpClientCounters {
+                success: Some(counters.success()),
+                rejected_duplicate: Some(counters.rejected_duplicate()),
+                rejected_security: Some(counters.rejected_security()),
+                rejected_other: Some(counters.rejected_other()),
+                timeouts: Some(counters.timeouts()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
     async fn get_counters(&self) -> ZxResult<AllCounters> {
         let mut ret = AllCounters::default();
         let driver_state = self.driver_state.lock();
@@ -976,13 +1151,23 @@ where
                 ),
                 ..Default::default()
             };
-            // Ensure the number of registered host dump entries does not exceed the limit (64).
-            if srp_server_hosts.len() <= 64 {
+            // Ensure the number of registered host dump entries does not exceed the FIDL limit.
+            if srp_server_hosts.len()
+                < fidl_fuchsia_lowpan_experimental::MAX_SRP_INSPECT_ENTRIES as usize
+            {
                 srp_server_hosts.push(host.clone());
             }
 
             for srp_service in srp_host.services() {
                 let mut service = fidl_fuchsia_lowpan_experimental::SrpServerService::default();
+                service.instance_name = Some(match srp_service.instance_name_cstr().to_str() {
+                    Ok(name) => name.to_string(),
+                    Err(err) => {
+                        warn!(tag = "api", err:?; "fail to convert the UTF-8 instance name");
+                        format!("invalid instance name: {:?}", srp_service.instance_name_cstr())
+                    }
+                });
+                service.host = Some(host.clone());
                 if srp_service.is_deleted() {
                     *services_registration.deleted_count.get_or_insert(0) += 1;
                     service.deleted = Some(true);
@@ -998,14 +1183,6 @@ where
                         lease_info.remaining_lease().into_nanos();
                     *services_registration.remaining_key_lease_time_total.get_or_insert(0) +=
                         lease_info.remaining_key_lease().into_nanos();
-                    // SRP service dump info.
-                    service.instance_name = Some(match srp_service.instance_name_cstr().to_str() {
-                        Ok(name) => name.to_string(),
-                        Err(e) => {
-                            warn!(tag = "api"; "fail to convert the UTF-8 instance name {:?}.", e);
-                            format!("invalid instance name: {:?}", srp_service.instance_name_cstr())
-                        }
-                    });
                     service.deleted = Some(false);
                     service.subtypes = Some(
                         srp_service
@@ -1072,9 +1249,12 @@ where
                             })
                             .collect(),
                     );
-                    service.host = Some(host.clone());
                 }
-                srp_server_services.push(service);
+                if srp_server_services.len()
+                    < fidl_fuchsia_lowpan_experimental::MAX_SRP_INSPECT_ENTRIES as usize
+                {
+                    srp_server_services.push(service);
+                }
             }
         }
 

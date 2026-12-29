@@ -68,3 +68,389 @@ fx_unittest_package(
     name = "stream_processor_lib_test",
     unit_tests = [":stream_processor_test_lib_test"],
 )
+
+rustc_library(
+    name = "stream_processor_decoder_factory_lib",
+    testonly = True,
+    srcs = ["stream_processor_factories/decoders.rs"],
+    crate_name = "stream_processor_decoder_factory",
+    crate_root = "stream_processor_factories/decoders.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_library(
+    name = "stream_processor_encoder_factory_lib",
+    testonly = True,
+    srcs = ["stream_processor_factories/encoders.rs"],
+    crate_name = "stream_processor_encoder_factory",
+    crate_root = "stream_processor_factories/encoders.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_library(
+    name = "decoder_test_data",
+    testonly = True,
+    srcs = [
+        "audio_decoder_test/test_data/encoded.rs",
+        "audio_decoder_test/test_data/lib.rs",
+    ],
+    crate_root = "audio_decoder_test/test_data/lib.rs",
+    edition = "2024",
+)
+
+rustc_library(
+    name = "audio_decoder_test_lib",
+    testonly = True,
+    srcs = [
+        "audio_decoder_test/cvsd.rs",
+        "audio_decoder_test/lc3.rs",
+        "audio_decoder_test/lib.rs",
+        "audio_decoder_test/sbc.rs",
+        "audio_decoder_test/test_suite.rs",
+    ],
+    crate_root = "audio_decoder_test/lib.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_decoder_factory_lib",
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bitfield",
+    ],
+)
+
+rustc_library(
+    name = "encoder_test_data",
+    testonly = True,
+    srcs = [
+        "audio_encoder_test/test_data/input_pcm.rs",
+        "audio_encoder_test/test_data/lib.rs",
+    ],
+    crate_root = "audio_encoder_test/test_data/lib.rs",
+    edition = "2024",
+)
+
+rustc_library(
+    name = "audio_encoder_test_lib",
+    testonly = True,
+    srcs = [
+        "audio_encoder_test/lib.rs",
+        "audio_encoder_test/pcm_audio.rs",
+        "audio_encoder_test/test_suite.rs",
+        "audio_encoder_test/timestamp_validator.rs",
+    ],
+    crate_root = "audio_encoder_test/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_encoder_factory_lib",
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/rust/zx",
+        "//third_party/rust_crates/vendor:byteorder",
+        "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+rustc_test(
+    name = "audio_encoder_test_lib_test",
+    crate = ":audio_encoder_test_lib",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/lib/mundane",
+        "//third_party/rust_crates/vendor:hex",
+    ],
+)
+
+fx_unittest_package(
+    name = "audio_encoder_lib_test",
+    unit_tests = [":audio_encoder_test_lib_test"],
+)
+
+rustc_library(
+    name = "video_frame_hasher_lib",
+    testonly = True,
+    srcs = ["video_frame_hasher/lib.rs"],
+    crate_name = "video_frame_hasher",
+    crate_root = "video_frame_hasher/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+        "//src/lib/mundane",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:hex",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_test(
+    name = "video_frame_hasher_lib_test",
+    crate = ":video_frame_hasher_lib",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//src/lib/fuchsia",
+        "//src/media/stream_processors/fuchsia-stream-processors",
+        "//third_party/rust_crates/vendor:rand",
+    ],
+)
+
+fx_unittest_package(
+    name = "video_frame_hasher_test",
+    unit_tests = [":video_frame_hasher_lib_test"],
+)
+
+rustc_library(
+    name = "roundtrip_test_data",
+    testonly = True,
+    srcs = [
+        "audio_roundtrip_test/test_data/cvsd_input_pcm.rs",
+        "audio_roundtrip_test/test_data/cvsd_transcoded_pcm.rs",
+        "audio_roundtrip_test/test_data/lib.rs",
+    ],
+    crate_root = "audio_roundtrip_test/test_data/lib.rs",
+    edition = "2024",
+)
+
+rustc_library(
+    name = "audio_roundtrip_test_lib",
+    testonly = True,
+    srcs = [
+        "audio_roundtrip_test/lib.rs",
+        "audio_roundtrip_test/test_suite.rs",
+    ],
+    crate_root = "audio_roundtrip_test/lib.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":audio_encoder_test_lib",
+        ":stream_processor_decoder_factory_lib",
+        ":stream_processor_encoder_factory_lib",
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_library(
+    name = "video_frame_stream_lib",
+    testonly = True,
+    srcs = ["video_frame_stream/lib.rs"],
+    crate_name = "video_frame_stream",
+    crate_root = "video_frame_stream/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+rustc_test(
+    name = "video_frame_stream_lib_test",
+    crate = ":video_frame_stream_lib",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+    ],
+)
+
+fx_unittest_package(
+    name = "video-frame-stream-test",
+    unit_tests = [":video_frame_stream_lib_test"],
+)
+
+rustc_library(
+    name = "h264_stream_lib",
+    testonly = True,
+    srcs = ["h264_stream/lib.rs"],
+    crate_name = "h264_stream",
+    crate_root = "h264_stream/lib.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:byteorder",
+    ],
+)
+
+rustc_test(
+    name = "h264_stream_lib_test",
+    crate = ":h264_stream_lib",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
+)
+
+fx_unittest_package(
+    name = "h264-stream-test",
+    unit_tests = [":h264_stream_lib_test"],
+)
+
+rustc_test(
+    name = "audio_decoder_test_bin",
+    srcs = ["audio_decoder_test/tests/tests.rs"],
+    crate_name = "audio_decoder_test",
+    crate_root = "audio_decoder_test/tests/tests.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":audio_decoder_test_lib",
+        ":decoder_test_data",
+        ":stream_processor_decoder_factory_lib",
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+    ],
+)
+
+rustc_test(
+    name = "audio_encoder_test_bin",
+    srcs = ["audio_encoder_test/tests/tests.rs"],
+    crate_name = "audio_encoder_test",
+    crate_root = "audio_encoder_test/tests/tests.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":audio_encoder_test_lib",
+        ":encoder_test_data",
+        ":stream_processor_encoder_factory_lib",
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+    ],
+)
+
+rustc_test(
+    name = "audio_roundtrip_test_bin",
+    srcs = ["audio_roundtrip_test/tests/tests.rs"],
+    crate_name = "audio_roundtrip_test",
+    crate_root = "audio_roundtrip_test/tests/tests.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":audio_decoder_test_lib",
+        ":audio_roundtrip_test_lib",
+        ":roundtrip_test_data",
+        ":stream_processor_test_lib",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+    ],
+)
+
+rustc_test(
+    name = "h264_decoder_test_bin",
+    srcs = ["h264_decoder_test/lib.rs"],
+    crate_name = "h264_decoder_test",
+    crate_root = "h264_decoder_test/lib.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":h264_stream_lib",
+        ":stream_processor_decoder_factory_lib",
+        ":stream_processor_test_lib",
+        ":video_frame_hasher_lib",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+rustc_test(
+    name = "h264_encoder_test_bin",
+    srcs = [
+        "h264_encoder_test/lib.rs",
+        "h264_encoder_test/test_suite.rs",
+    ],
+    crate_name = "h264_encoder_test",
+    crate_root = "h264_encoder_test/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":h264_stream_lib",
+        ":stream_processor_decoder_factory_lib",
+        ":stream_processor_encoder_factory_lib",
+        ":stream_processor_test_lib",
+        ":video_frame_stream_lib",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+rustc_test(
+    name = "h265_encoder_test_bin",
+    srcs = [
+        "h265_encoder_test/h265.rs",
+        "h265_encoder_test/lib.rs",
+        "h265_encoder_test/test_suite.rs",
+    ],
+    crate_name = "h265_encoder_test",
+    crate_root = "h265_encoder_test/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":stream_processor_encoder_factory_lib",
+        ":stream_processor_test_lib",
+        ":video_frame_stream_lib",
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)

@@ -4,9 +4,10 @@
 
 use crate::constants::{HERMETIC_RESOLVER_REALM_NAME, TEST_ROOT_COLLECTION, WRAPPER_REALM_NAME};
 use anyhow::Error;
+use fidl_fuchsia_component_decl as fdecl;
+use fidl_fuchsia_component_test as ftest;
 use fuchsia_component_test::error::Error as RealmBuilderError;
 use fuchsia_component_test::{Capability, RealmBuilder, Ref, RefContext, Route, SubRealmBuilder};
-use {fidl_fuchsia_component_decl as fdecl, fidl_fuchsia_component_test as ftest};
 
 pub(crate) fn map_offers(offers: Vec<fdecl::Offer>) -> Result<Vec<ftest::Capability>, Error> {
     let mut capabilities = vec![];
@@ -43,7 +44,7 @@ pub(crate) fn map_offers(offers: Vec<fdecl::Offer>) -> Result<Vec<ftest::Capabil
                 target_name: Some(target_name),
                 ..
             }) => {
-                capabilities.push(Capability::event_stream(target_name.clone()).into());
+                capabilities.push(Capability::event_stream(target_name).into());
             }
             fdecl::Offer::Service(fdecl::OfferService {
                 target_name: Some(target_name), ..

@@ -216,7 +216,6 @@ fuchsia-vendored-python src/testing/perfcompare/perfcompare.py perfcompare_cl \
 ```
 
 Note: `perfcompare_cl` (like `download_baseline`) currently discovers baselines
-only from `sample_builds_state.json` (Route 3) via `_find_sample_build()` in
-[local_workflow.py](local_workflow.py), so it does not yet find
-`global.sample` or `perfcompare_sample_build:` builds and raises
-`FileNotFoundError` if `sample_builds_state.json` is unavailable.
+from `global.sample` (Route 1) and `sample_builds_state.json` (Route 3) via
+`_find_sample_build()` in [local_workflow.py](local_workflow.py), so it does not
+yet find `perfcompare_sample_build:` builds on `try`/`global.try` (Route 2).

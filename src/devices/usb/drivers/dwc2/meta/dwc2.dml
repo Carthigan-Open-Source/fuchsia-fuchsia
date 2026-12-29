@@ -7,6 +7,7 @@
     capabilities: [
         { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
         { service: "fuchsia.hardware.usb.dci.UsbDciService" },
+        { service: "fuchsia.hardware.usb.policy.Service" },
         { service: "fuchsia.boot.metadata.MacAddressMetadata" },
         { service: "fuchsia.boot.metadata.SerialNumberMetadata" },
     ],
@@ -41,6 +42,10 @@
     expose: [
         {
             service: "fuchsia.hardware.usb.dci.UsbDciService",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.usb.policy.Service",
             from: "self",
         },
         {

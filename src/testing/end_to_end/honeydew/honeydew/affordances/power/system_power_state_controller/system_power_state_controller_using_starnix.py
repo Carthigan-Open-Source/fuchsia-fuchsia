@@ -15,6 +15,9 @@ from typing import Any
 import fuchsia_inspect
 from honeydew import affordances_capable, errors
 from honeydew.affordances.power.system_power_state_controller import (
+    errors as system_power_state_controller_errors,
+)
+from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
 from honeydew.affordances.power.system_power_state_controller import (
@@ -175,7 +178,7 @@ class SystemPowerStateControllerUsingStarnix(
                 cmd=_StarnixCmds.IDLE_SUSPEND,
             )
         except errors.HoneydewError as err:
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Failed to put {self._device_name} into idle-suspend mode"
             ) from err
 
@@ -243,7 +246,7 @@ class SystemPowerStateControllerUsingStarnix(
         except (OSError, errors.HoneydewError) as err:
             # `OSError` if the `ffx` process cannot be started, or
             # `HoneydewError` from generating the `ffx` command.
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Failed to set timer on {self._device_name}"
             ) from err
 
@@ -259,7 +262,7 @@ class SystemPowerStateControllerUsingStarnix(
         """
         std_out: typing.IO[str] | None = proc.stdout
         if not isinstance(std_out, io.TextIOWrapper):
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Failed to read hrtimer-ctl output on {self._device_name}"
             )
         _LOGGER.info("Waiting for the timer to start on %s", self._device_name)
@@ -277,14 +280,14 @@ class SystemPowerStateControllerUsingStarnix(
                     )
                     break
                 elif line == "":  # End of output
-                    raise system_power_state_controller_interface.SystemPowerStateControllerError(
+                    raise system_power_state_controller_errors.SystemPowerStateControllerError(
                         "hrtimer-ctl completed without starting a timer"
                     )
             except (OSError, ValueError, errors.HoneydewError) as err:
                 # `OSError` or `ValueError` (e.g. `UnicodeDecodeError`) from
                 # reading the command output, or the
                 # `SystemPowerStateControllerError` raised above.
-                raise system_power_state_controller_interface.SystemPowerStateControllerError(
+                raise system_power_state_controller_errors.SystemPowerStateControllerError(
                     f"Timer has not been started on {self._device_name}"
                 ) from err
 
@@ -312,14 +315,14 @@ class SystemPowerStateControllerUsingStarnix(
             )
             if error:
                 message = f"{message}, error='{error}'"
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 message
             )
 
         if _RegExPatterns.TIMER_ENDED.search(output):
             _LOGGER.info("Timer has been ended on %s", self._device_name)
         else:
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 "hrtimer-ctl completed without ending the timer"
             )
 
@@ -404,7 +407,7 @@ class SystemPowerStateControllerUsingStarnix(
             len(current_suspend_resume_events) < 2
             or len(current_suspend_resume_events) % 2 != 0
         ):
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Based on FSH inspect data, '{suspend_state}' followed "
                 f"by '{resume_mode}' operation didn't succeed on "
                 f"'{self._device_name}'. "
@@ -427,7 +430,7 @@ class SystemPowerStateControllerUsingStarnix(
                 "current suspend-resume operation: %s",
                 current_suspend_resume_events,
             )
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Based on FSH inspect data, '{suspend_state}' followed "
                 f"by '{resume_mode}' operation didn't succeed on "
                 f"'{self._device_name}'. "
@@ -506,6 +509,6 @@ class SystemPowerStateControllerUsingStarnix(
 
             return suspend_events
         except errors.InspectError as err:
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Failed to read FSH inspect data from {self._device_name}"
             ) from err

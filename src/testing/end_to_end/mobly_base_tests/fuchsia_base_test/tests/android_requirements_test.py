@@ -355,7 +355,10 @@ class AndroidRequirementsTest(unittest.IsolatedAsyncioTestCase):
             )
         with self.assertRaises(TypeError):
             android_requirements.Permissions(
-                _PACKAGE, b"android.permission.CAMERA"  # type: ignore[arg-type]
+                _PACKAGE,
+                # Deliberately invalid, to test validation.
+                # pyrefly: ignore[bad-argument-type]
+                b"android.permission.CAMERA",
             )
 
     async def test_installed_apk_from_user_param(self) -> None:
@@ -491,7 +494,7 @@ class AndroidRequirementsTest(unittest.IsolatedAsyncioTestCase):
     async def test_pristine_package_grants_permissions_again(self) -> None:
         runner = requirements.RequirementRunner(self.test)
         self.test.invalidate_requirement.side_effect = runner.invalidate
-        self.test.user_params = {}
+        self.test.user_params = dict[str, str]()
         perms = android_requirements.Permissions(
             _PACKAGE, ("android.permission.CAMERA",)
         )
@@ -532,7 +535,9 @@ class AndroidRequirementsTest(unittest.IsolatedAsyncioTestCase):
             ),
         )
         with self.assertRaises(dataclasses.FrozenInstanceError):
-            req.package = "other"  # type: ignore[misc]
+            # Deliberately mutating frozen dataclass, to test immutability.
+            # pyrefly: ignore[read-only]
+            req.package = "other"
 
         await req.ensure(self.test)
         await req.release(self.test)

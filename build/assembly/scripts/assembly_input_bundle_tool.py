@@ -350,7 +350,7 @@ def find_blob_in_manifests(
         pkg_manifest_path = manifests_to_search[i]
         i += 1
         with open(
-            os.path.join(bundle_dir, pkg_manifest_path), "r"
+            os.path.join(bundle_dir, pkg_manifest_path)
         ) as pkg_manifest_file:
             manifest = json_load(PackageManifest, pkg_manifest_file)
             if not manifest.blob_sources_relative:

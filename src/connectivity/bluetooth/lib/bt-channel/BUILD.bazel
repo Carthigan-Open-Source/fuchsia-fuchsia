@@ -1,0 +1,49 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "bt-channel",
+    srcs = ["src/lib.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    visibility = ["//src/connectivity/bluetooth:__subpackages__"],
+    deps = ["//third_party/rust_crates/vendor:futures"],
+)
+
+rustc_library(
+    name = "bt-channel-test-utils",
+    testonly = True,
+    srcs = ["src/test_utils.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/test_utils.rs",
+    edition = "2024",
+    visibility = ["//src/connectivity/bluetooth:__subpackages__"],
+    deps = [
+        ":bt-channel",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+rustc_test(
+    name = "bt-channel-test-utils_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":bt-channel-test-utils",
+)
+
+wrap_host_rust_test(
+    name = "bt-channel-test-utils_host_test",
+    binary_name = "bt-channel-test-utils_test",
+)
+
+fx_unittest_package(
+    name = "bt-channel-tests",
+    unit_tests = [":bt-channel-test-utils_test"],
+)

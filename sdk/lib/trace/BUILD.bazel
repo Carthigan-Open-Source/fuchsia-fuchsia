@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -38,10 +39,12 @@ cml_shard(
     shard = "use.shard.cml",
     visibility = [
         "//src/camera/bin/device:__pkg__",
+        "//src/cobalt/bin/system-metrics:__pkg__",
         "//src/connectivity/bluetooth/tools/bt-snoop:__pkg__",
         "//src/media/audio/audio_core/test/api:__pkg__",
         "//src/media/audio/services/device_registry:__pkg__",
         "//src/settings/service:__pkg__",
+        "//src/ui/a11y/bin/a11y_manager:__pkg__",
         "//src/ui/examples/flatland-rainbow:__pkg__",
         "//src/ui/examples/screen_recording:__pkg__",
         "//src/ui/examples/simplest-app-flatland:__pkg__",
@@ -59,6 +62,14 @@ cml_shard(
         ":use.shard",
     ],
     shard = "client.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+# Require dependent components to include tracing capabilities in their
+# component manifests.
+expect_includes(
+    name = "client_includes",
+    includes = [":client.shard"],
     visibility = ["//:__subpackages__"],
 )
 

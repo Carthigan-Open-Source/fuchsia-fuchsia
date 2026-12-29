@@ -3,11 +3,11 @@
 # found in the LICENSE file.
 
 import asyncio
+import re
 import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final
 
-from daemon.handlers.handles import parse_handles_table_output
 from shared.protocol.base import Response
 from shared.protocol.diagnose_hang import (
     COMMAND_NAME,
@@ -281,6 +281,48 @@ async def resume_process_safely(daemon: Daemon, pid: int | None) -> bool:
         return False
 
 
+_HANDLE_ROW_RE = re.compile(
+    r"""
+    ^\s*
+    # Handle value, or '<none>' for unmapped VMOs.
+    (?P<handle_val><none>|0x[0-9a-fA-F]+|\d+)
+    \s+
+    # Zircon object type name or raw numeric ID.
+    (?P<type>ZX_OBJ_TYPE_\S+|<unknown\s+\(\d+\)>|\d+)
+    \s+
+    # Kernel Object ID (KOID) in hex or decimal.
+    (?P<koid>0x[0-9a-fA-F]+|\d+)
+    \s*$
+    """,
+    re.VERBOSE,
+)
+
+
+def _parse_int_auto(val: str) -> int:
+    """Parses a hex (`0x...`) or decimal integer string."""
+    val = val.strip()
+    if val.lower().startswith("0x"):
+        return int(val, 16)
+    return int(val, 10)
+
+
+def _parse_handles_table_output(text: str) -> list[HandleEntry]:
+    """Parses `zxdb` `handle` table output into `HandleEntry` items."""
+    entries: list[HandleEntry] = []
+    for line in text.splitlines():
+        m = _HANDLE_ROW_RE.match(line)
+        if not m:
+            continue
+        entries.append(
+            HandleEntry(
+                handle_value=m.group("handle_val"),
+                type=m.group("type"),
+                koid=_parse_int_auto(m.group("koid")),
+            )
+        )
+    return entries
+
+
 async def _prefetch_process_handles(
     daemon: Daemon,
     pid: int | None = None,
@@ -297,7 +339,7 @@ async def _prefetch_process_handles(
             )
         )
         if h_resp.success and h_resp.body and h_resp.body.output:
-            all_handles = parse_handles_table_output(h_resp.body.output)
+            all_handles = _parse_handles_table_output(h_resp.body.output)
             interrupt_handles = [
                 h for h in all_handles if "INTERRUPT" in h.type.upper()
             ]

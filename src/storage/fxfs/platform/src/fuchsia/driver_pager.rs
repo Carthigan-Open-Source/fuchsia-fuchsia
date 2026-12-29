@@ -15,11 +15,11 @@ use fxfs::errors::FxfsError;
 use fxfs::filesystem::{DriverPager, Filesystem};
 use fxfs::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle};
 use fxfs::object_store::{DataObjectHandle, FileExtent, FsverityDriverInfo, ObjectStore};
-use fxfs_crypto::{MutPtrByteSlice, XtsKey};
+use fxfs_crypto::XtsKey;
 use mapping::fsverity::MAX_FSVERITY_METADATA_SIZE;
 use mapping::{
-    BLOCK_SIZE, ENCRYPTION_KEY_SIZE, Extent, Extents, MAPPING_VMO_SIZE, MappingCommand,
-    PENDING_COMMANDS_CAPACITY, RawMappingCommand,
+    BLOCK_SIZE, Extent, Extents, ExtentsRef, MAPPING_VMO_SIZE, MappingPayload,
+    PENDING_COMMANDS_CAPACITY, RawEncryptionKey, RawMappingCommand,
 };
 use std::any::Any;
 use std::ops::Range;
@@ -111,7 +111,7 @@ impl LayerObject for PagedLayerObject {
     async fn close(&self) {
         if !self.closed.swap(true, Ordering::Relaxed) {
             let mut sender = self.sender.lock().await;
-            let _ = sender.push(MappingCommand::CloseBlob { key: self.key }.into()).await;
+            let _ = sender.push(RawMappingCommand::close(self.key)).await;
         }
     }
 
@@ -132,7 +132,7 @@ impl Drop for PagedLayerObject {
 
 /// Maximum mapping FIFO payload size for a single file registration (`BuddyAllocator` max
 /// allocation size: the largest power-of-two buddy block fitting in the payload region of
-/// `MAPPING_VMO_SIZE`, or 32,768 extent descriptors).
+/// `MAPPING_VMO_SIZE`).
 const MAX_MAPPING_PAYLOAD_SIZE: usize = 256 * 1024;
 
 /// Converts sorted Fxfs `extents` covering up to `size` bytes into `mapping::Extents`, inserting
@@ -153,13 +153,6 @@ fn build_mapping_extents(size: u64, extents: &[FileExtent]) -> Result<Extents, E
         mapping_extents.push(Extent::try_new(current_offset..aligned_size, None)?);
     }
     Extents::try_new(&mapping_extents, 0)
-}
-
-/// Encodes `extents` as little-endian `u64` words into `dst`.
-fn write_encoded_extents(mut dst: MutPtrByteSlice<'_>, extents: &Extents) {
-    for (mut chunk, val) in dst.chunks_mut(size_of::<u64>()).zip(Extents::encode_extents(extents)) {
-        chunk.copy_from_slice(&val.to_le_bytes());
-    }
 }
 
 /// Services registration of layer and fsverity files with a pager backed by the block mapping
@@ -212,7 +205,7 @@ impl DriverPagerImpl {
                     loop {
                         match select(
                             on_closed.as_mut(),
-                            pin!(sender.push(MappingCommand::CloseBlob { key }.into())),
+                            pin!(sender.push(RawMappingCommand::close(key))),
                         )
                         .await
                         {
@@ -240,28 +233,10 @@ impl DriverPagerImpl {
         &self,
         size: u64,
         create_options: fblock::CreateVmoOptions,
-        data_extents: &Extents,
-        metadata_extents: Option<&Extents>,
-        raw_key: Option<&XtsKey>,
+        payload: &MappingPayload<ExtentsRef<'_>>,
     ) -> Result<Option<(u64, zx::Vmo, scopeguard::ScopeGuard<(), impl FnOnce(()) + '_>)>, Error>
     {
-        if data_extents.is_empty() {
-            return Ok(None);
-        }
-        let Ok(extent_count) = u32::try_from(data_extents.len()) else {
-            return Ok(None);
-        };
-        let metadata_len = metadata_extents.map_or(0, Extents::len);
-        let Ok(metadata_count) = u32::try_from(metadata_len) else {
-            return Ok(None);
-        };
-
-        let encrypted = raw_key.is_some();
-        let data_extent_bytes = data_extents.len() * size_of::<u64>();
-        let metadata_extent_bytes = metadata_len * size_of::<u64>();
-        let key_bytes_len = if encrypted { ENCRYPTION_KEY_SIZE } else { 0 };
-        let allocation_size = data_extent_bytes + metadata_extent_bytes + key_bytes_len;
-        if allocation_size > MAX_MAPPING_PAYLOAD_SIZE {
+        if payload.encoded_len() > MAX_MAPPING_PAYLOAD_SIZE as u64 {
             return Ok(None);
         }
 
@@ -279,49 +254,8 @@ impl DriverPagerImpl {
             let _ = self.close_tx.unbounded_send(key);
         });
 
-        debug_assert!(allocation_size > 0);
         let mut sender = self.sender.lock().await;
-        let mut payload = sender.reserve_payload(allocation_size).await?;
-        let offset_in_vmo = payload.offset();
-
-        let metadata_end = data_extent_bytes + metadata_extent_bytes;
-        write_encoded_extents(payload.data().subslice_mut(0..data_extent_bytes), data_extents);
-        if let Some(metadata_extents) = metadata_extents {
-            write_encoded_extents(
-                payload.data().subslice_mut(data_extent_bytes..metadata_end),
-                metadata_extents,
-            );
-        }
-        if let Some(key) = raw_key {
-            payload
-                .data()
-                .subslice_mut(metadata_end..metadata_end + ENCRYPTION_KEY_SIZE)
-                .copy_from_slice(key.as_bytes());
-        }
-
-        let command = if metadata_extents.is_some() {
-            MappingCommand::FsverityMappings {
-                key,
-                offset: offset_in_vmo as u32,
-                stored_size: size,
-                device_offset: 0,
-                metadata_count,
-                extent_count,
-                encrypted,
-            }
-        } else {
-            MappingCommand::Mappings {
-                key,
-                offset: offset_in_vmo as u32,
-                stored_size: size,
-                uncompressed_size: size,
-                device_offset: 0,
-                metadata_count: 0,
-                extent_count,
-                encrypted,
-            }
-        };
-        payload.commit(command.into()).await?;
+        payload.send_async(&mut sender, key).await?;
 
         Ok(Some((key, vmo, cleanup)))
     }
@@ -334,14 +268,24 @@ impl DriverPagerImpl {
     ) -> Result<Option<(u64, zx::Vmo, scopeguard::ScopeGuard<(), impl FnOnce(()) + '_>)>, Error>
     {
         let data_extents = build_mapping_extents(size, extents)?;
-        self.register_mapped_vmo(
-            size,
-            fblock::CreateVmoOptions::SUPPLY_ZEROES_ON_ERROR,
-            &data_extents,
-            None,
-            raw_key,
-        )
-        .await
+        if data_extents.is_empty() {
+            return Ok(None);
+        }
+        let payload = match raw_key {
+            Some(key) => MappingPayload::Encrypted {
+                raw_key: RawEncryptionKey::from(key),
+                stored_size: size,
+                data_extents: data_extents.as_ref(),
+            },
+            None => MappingPayload::Blob {
+                stored_size: size,
+                uncompressed_size: size,
+                data_extents: data_extents.as_ref(),
+                metadata_extents: ExtentsRef::EMPTY,
+            },
+        };
+        self.register_mapped_vmo(size, fblock::CreateVmoOptions::SUPPLY_ZEROES_ON_ERROR, &payload)
+            .await
     }
 
     /// Registers an fsverity-enabled file with the block mapping driver's direct pager, returning
@@ -362,14 +306,17 @@ impl DriverPagerImpl {
 
         let data_extents = build_mapping_extents(info.size, &info.data_extents)?;
         let metadata_extents = build_mapping_extents(info.metadata_size, &info.metadata_extents)?;
+        if data_extents.is_empty() {
+            return Ok(None);
+        }
+        let payload = MappingPayload::Fsverity {
+            raw_key: info.raw_key.as_ref().map(RawEncryptionKey::from),
+            stored_size: info.size,
+            data_extents: data_extents.as_ref(),
+            metadata_extents: metadata_extents.as_ref(),
+        };
         let Some((key, vmo, cleanup)) = self
-            .register_mapped_vmo(
-                info.size,
-                fblock::CreateVmoOptions::empty(),
-                &data_extents,
-                Some(&metadata_extents),
-                info.raw_key.as_ref(),
-            )
+            .register_mapped_vmo(info.size, fblock::CreateVmoOptions::empty(), &payload)
             .await?
         else {
             return Ok(None);
@@ -389,8 +336,8 @@ impl DriverPagerImpl {
         Ok(Some((key, vmo)))
     }
 
-    /// Sends `key` to the background close task so a [`MappingCommand::CloseBlob`] command is
-    /// pushed to the block mapping driver asynchronously.
+    /// Sends `key` to the background close task so a [`mapping::MappingCommand::CloseBlob`]
+    /// command is pushed to the block mapping driver asynchronously.
     pub fn unregister_file(&self, key: u64) {
         let _ = self.close_tx.unbounded_send(key);
     }
@@ -589,6 +536,7 @@ mod tests {
     use fxfs::object_handle::WriteObjectHandle;
     use fxfs::object_store::HandleOptions;
     use fxfs::object_store::transaction::{Options, lock_keys};
+    use mapping::MappingCommand;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
     use vmo_fifo::Receiver;
@@ -639,39 +587,21 @@ mod tests {
                     Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)
                         .unwrap();
                 let cmd_raw = receiver.peek().expect("peek failed");
-                let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
-
-                let (offset, extent_count) = match cmd {
-                    MappingCommand::Mappings {
-                        key,
-                        offset,
-                        stored_size,
-                        uncompressed_size,
-                        device_offset,
-                        metadata_count,
-                        extent_count,
-                        encrypted,
-                    } => {
-                        assert_eq!(key, 1);
-                        assert_eq!(stored_size, large_len);
-                        assert_eq!(uncompressed_size, large_len);
-                        assert_eq!(device_offset, 0);
-                        assert_eq!(metadata_count, 0);
-                        assert_eq!(extent_count, 2);
-                        assert!(!encrypted);
-                        (offset, extent_count)
-                    }
-                    _ => panic!("Expected Mappings command"),
-                };
-
-                let buffer = cmd_raw.payload_slice(offset, extent_count * 8).to_vec();
+                let cmd = MappingCommand::decode(&cmd_raw).expect("decode failed");
                 let expected_extents =
                     Extents::try_new([Extent::new(0..large_len, Some(start_dev))], 0).unwrap();
-                let mut expected_payload = Vec::new();
-                for val in Extents::encode_extents(&expected_extents) {
-                    expected_payload.extend_from_slice(&val.to_le_bytes());
-                }
-                assert_eq!(buffer, expected_payload);
+                assert_eq!(
+                    cmd,
+                    MappingCommand::Payload {
+                        key: 1,
+                        payload: MappingPayload::Blob {
+                            stored_size: large_len,
+                            uncompressed_size: large_len,
+                            data_extents: expected_extents,
+                            metadata_extents: Extents::default(),
+                        },
+                    }
+                );
                 cmd_raw.pop().expect("pop failed");
             })
             .await;
@@ -847,31 +777,24 @@ mod tests {
                         .unwrap();
 
                 let cmd_raw = receiver.peek().expect("peek mappings failed");
-                let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from mappings failed");
+                let cmd = MappingCommand::decode(&cmd_raw).expect("decode failed");
                 match cmd {
-                    MappingCommand::Mappings {
-                        key,
-                        offset,
-                        stored_size,
-                        extent_count,
-                        encrypted,
-                        ..
+                    MappingCommand::Payload {
+                        key: 7,
+                        payload:
+                            MappingPayload::Encrypted {
+                                stored_size: 4096, data_extents, raw_key, ..
+                            },
                     } => {
-                        assert_eq!(key, 7);
-                        assert_eq!(stored_size, 4096);
-                        assert_eq!(extent_count, 1);
-                        assert!(encrypted);
-                        let key_payload = cmd_raw
-                            .payload_slice(offset + extent_count * 8, ENCRYPTION_KEY_SIZE as u32)
-                            .to_vec();
-                        assert_eq!(key_payload, expected_key.as_slice());
+                        assert_eq!(data_extents.len(), 1);
+                        assert_eq!(raw_key.as_bytes(), expected_key.as_bytes());
                     }
-                    other => panic!("Expected Mappings command, got {other:?}"),
+                    other => panic!("Expected Encrypted command, got {other:?}"),
                 }
                 cmd_raw.pop().expect("pop mappings failed");
 
                 let close_raw = receiver.peek().expect("peek close failed");
-                let close_cmd = MappingCommand::try_from(*close_raw).expect("try_from close");
+                let close_cmd = MappingCommand::decode(&close_raw).expect("decode close");
                 assert!(matches!(close_cmd, MappingCommand::CloseBlob { key: 7 }));
                 close_raw.pop().expect("pop close failed");
             })
@@ -922,10 +845,11 @@ mod tests {
                         .unwrap();
                 for expected_key in [10, 20] {
                     let cmd_raw = receiver.peek().expect("peek CloseBlob failed");
-                    let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
-                    assert!(
-                        matches!(cmd, MappingCommand::CloseBlob { key } if key == expected_key)
-                    );
+                    let cmd = MappingCommand::decode(&cmd_raw).expect("decode failed");
+                    assert!(matches!(
+                        cmd,
+                        MappingCommand::CloseBlob { key } if key == expected_key
+                    ));
                     cmd_raw.pop().expect("pop CloseBlob failed");
                 }
             })
@@ -973,10 +897,11 @@ mod tests {
                         .unwrap();
                 for expected_key in 1..=initial_drain {
                     let cmd_raw = receiver.peek().expect("peek CloseBlob failed");
-                    let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
-                    assert!(
-                        matches!(cmd, MappingCommand::CloseBlob { key } if key == expected_key)
-                    );
+                    let cmd = MappingCommand::decode(&cmd_raw).expect("decode failed");
+                    assert!(matches!(
+                        cmd,
+                        MappingCommand::CloseBlob { key } if key == expected_key
+                    ));
                     cmd_raw.pop().expect("pop CloseBlob failed");
                 }
                 receiver
@@ -994,10 +919,11 @@ mod tests {
                 let mut receiver = receiver;
                 for expected_key in (initial_drain + 1)..=total {
                     let cmd_raw = receiver.peek().expect("peek CloseBlob failed");
-                    let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
-                    assert!(
-                        matches!(cmd, MappingCommand::CloseBlob { key } if key == expected_key)
-                    );
+                    let cmd = MappingCommand::decode(&cmd_raw).expect("decode failed");
+                    assert!(matches!(
+                        cmd,
+                        MappingCommand::CloseBlob { key } if key == expected_key
+                    ));
                     cmd_raw.pop().expect("pop CloseBlob failed");
                 }
             })
@@ -1104,10 +1030,11 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            // Exact `MAX_MAPPING_PAYLOAD_SIZE` boundary: 32,768 u64 descriptors (32,767 data
-            // extents = 16,384 allocated blocks separated by 16,383 1-block holes, plus 1 metadata
-            // extent) equals `MAX_MAPPING_PAYLOAD_SIZE`, while 1 more extent exceeds it by 8 bytes.
-            const MAX_DESCRIPTORS: usize = MAX_MAPPING_PAYLOAD_SIZE / size_of::<u64>();
+            // Exact `MAX_MAPPING_PAYLOAD_SIZE` boundary: 32,765 data extents (16,383 allocated
+            // blocks separated by 16,382 1-block holes) plus 1 metadata extent serializes within
+            // `MAX_MAPPING_PAYLOAD_SIZE`, while 1 more extent exceeds it.
+            const BOUNDARY_ALLOCATED: usize = 16_383;
+            const BOUNDARY_DATA_EXTENTS: usize = 2 * BOUNDARY_ALLOCATED - 1;
             let boundary_fragments = |num_allocated: usize| -> Vec<FileExtent> {
                 (0..num_allocated as u64)
                     .map(|i| {
@@ -1116,13 +1043,13 @@ mod tests {
                     })
                     .collect()
             };
-            // 16,384 allocated + 16,384 trailing/interleaved holes = 32,768 data extents + 1
-            // metadata extent = 32,769 descriptors (`MAX_MAPPING_PAYLOAD_SIZE + 8`).
+            // `BOUNDARY_ALLOCATED` allocated + `BOUNDARY_ALLOCATED` trailing/interleaved holes =
+            // 32,766 data extents + 1 metadata extent exceeds `MAX_MAPPING_PAYLOAD_SIZE`.
             assert!(
                 driver_pager
                     .register_fsverity_file(&FsverityDriverInfo {
-                        size: (MAX_DESCRIPTORS as u64) * BLOCK_SIZE,
-                        data_extents: boundary_fragments(MAX_DESCRIPTORS / 2),
+                        size: (BOUNDARY_DATA_EXTENTS as u64 + 1) * BLOCK_SIZE,
+                        data_extents: boundary_fragments(BOUNDARY_ALLOCATED),
                         metadata_size: BLOCK_SIZE,
                         metadata_extents: vec![FileExtent::new(0, 0..BLOCK_SIZE).unwrap()],
                         raw_key: None,
@@ -1132,19 +1059,18 @@ mod tests {
                     .is_none()
             );
 
-            // 16,384 allocated + 16,383 interleaved holes = 32,767 data extents + 1 metadata
-            // extent = 32,768 descriptors (exact `MAX_MAPPING_PAYLOAD_SIZE`) succeeds.
+            // 32,765 data extents + 1 metadata extent fits within `MAX_MAPPING_PAYLOAD_SIZE`.
             let (boundary_key, _boundary_vmo) = driver_pager
                 .register_fsverity_file(&FsverityDriverInfo {
-                    size: (MAX_DESCRIPTORS as u64 - 1) * BLOCK_SIZE,
-                    data_extents: boundary_fragments(MAX_DESCRIPTORS / 2),
+                    size: (BOUNDARY_DATA_EXTENTS as u64) * BLOCK_SIZE,
+                    data_extents: boundary_fragments(BOUNDARY_ALLOCATED),
                     metadata_size: BLOCK_SIZE,
                     metadata_extents: vec![FileExtent::new(0, 0..BLOCK_SIZE).unwrap()],
                     raw_key: None,
                 })
                 .await
                 .expect("exact-boundary register_fsverity_file failed")
-                .expect("expected Some at exact MAX_MAPPING_PAYLOAD_SIZE");
+                .expect("expected Some at MAX_MAPPING_PAYLOAD_SIZE boundary");
             assert_eq!(boundary_key, 1);
             driver_pager.unregister_file(boundary_key);
 
@@ -1217,7 +1143,7 @@ mod tests {
             responder.send(Ok(())).unwrap();
 
             let mut session_stream = session.into_stream();
-            const MAX_DESCRIPTORS: usize = MAX_MAPPING_PAYLOAD_SIZE / size_of::<u64>();
+            const BOUNDARY_DATA_EXTENTS: usize = 2 * 16_383 - 1;
             let mapping_vmo_for_drain =
                 mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
 
@@ -1227,11 +1153,11 @@ mod tests {
             else {
                 panic!("Expected CreateVmo for boundary file");
             };
-            assert_eq!(size, (MAX_DESCRIPTORS as u64 - 1) * BLOCK_SIZE);
+            assert_eq!(size, (BOUNDARY_DATA_EXTENTS as u64) * BLOCK_SIZE);
             assert_eq!(options, fblock::CreateVmoOptions::empty());
             responder.send(Ok((1, zx::Vmo::create(BLOCK_SIZE).unwrap()))).unwrap();
 
-            // Drain key 1's 256 KiB payload + CloseBlob so the buddy allocator has room for the
+            // Drain key 1's ~256 KiB payload + CloseBlob so the buddy allocator has room for the
             // remaining registrations.
             let mut receiver = fasync::unblock(move || {
                 let mut receiver = Receiver::<RawMappingCommand>::new(
@@ -1239,22 +1165,28 @@ mod tests {
                     PENDING_COMMANDS_CAPACITY,
                 )
                 .unwrap();
-                let cmd_raw = receiver.peek().expect("peek boundary FsverityMappings failed");
-                let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
-                assert!(matches!(
-                    cmd,
-                    MappingCommand::FsverityMappings {
+                let cmd_raw = receiver.peek().expect("peek boundary Fsverity failed");
+                let cmd = MappingCommand::decode(&cmd_raw).expect("decode failed");
+                match cmd {
+                    MappingCommand::Payload {
                         key: 1,
-                        extent_count: 32_767,
-                        metadata_count: 1,
-                        encrypted: false,
-                        ..
+                        payload:
+                            MappingPayload::Fsverity {
+                                data_extents,
+                                metadata_extents,
+                                raw_key: None,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(data_extents.len(), BOUNDARY_DATA_EXTENTS);
+                        assert_eq!(metadata_extents.len(), 1);
                     }
-                ));
-                cmd_raw.pop().expect("pop boundary FsverityMappings failed");
+                    other => panic!("Expected boundary Fsverity command, got {other:?}"),
+                }
+                cmd_raw.pop().expect("pop boundary Fsverity failed");
                 let close_raw = receiver.peek().expect("peek boundary CloseBlob failed");
                 assert!(matches!(
-                    MappingCommand::try_from(*close_raw).unwrap(),
+                    MappingCommand::decode(&close_raw).unwrap(),
                     MappingCommand::CloseBlob { key: 1 }
                 ));
                 close_raw.pop().expect("pop boundary CloseBlob failed");
@@ -1286,48 +1218,36 @@ mod tests {
             dropped_rx.await.unwrap();
 
             fasync::unblock(move || {
-                // Verify unencrypted file (`key = 2`) has `encrypted: false` and no trailing key.
-                let unenc_raw = receiver.peek().expect("peek unencrypted FsverityMappings failed");
-                let unenc_cmd = MappingCommand::try_from(*unenc_raw).expect("try_from failed");
-                match unenc_cmd {
-                    MappingCommand::FsverityMappings {
+                // Verify unencrypted file (`key = 2`) has `raw_key: None`.
+                let unenc_raw = receiver.peek().expect("peek unencrypted Fsverity failed");
+                let unenc_cmd = MappingCommand::decode(&unenc_raw).expect("decode failed");
+                let expected_data =
+                    Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(data_dev))], 0).unwrap();
+                let expected_meta =
+                    Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(meta_dev))], 0).unwrap();
+                assert_eq!(
+                    unenc_cmd,
+                    MappingCommand::Payload {
                         key: 2,
-                        offset,
-                        stored_size,
-                        device_offset: 0,
-                        metadata_count: 1,
-                        extent_count: 1,
-                        encrypted: false,
-                    } => {
-                        assert_eq!(stored_size, BLOCK_SIZE);
-                        let expected_data =
-                            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(data_dev))], 0)
-                                .unwrap();
-                        let expected_meta =
-                            Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(meta_dev))], 0)
-                                .unwrap();
-                        let expected_payload: Vec<u8> = Extents::encode_extents(&expected_data)
-                            .chain(Extents::encode_extents(&expected_meta))
-                            .flat_map(u64::to_le_bytes)
-                            .collect();
-                        assert_eq!(
-                            unenc_raw.payload_slice(offset, expected_payload.len() as u32).to_vec(),
-                            expected_payload,
-                        );
+                        payload: MappingPayload::Fsverity {
+                            stored_size: BLOCK_SIZE,
+                            data_extents: expected_data,
+                            metadata_extents: expected_meta,
+                            raw_key: None,
+                        },
                     }
-                    other => panic!("Expected unencrypted FsverityMappings, got {other:?}"),
-                }
-                unenc_raw.pop().expect("pop unencrypted FsverityMappings failed");
+                );
+                unenc_raw.pop().expect("pop unencrypted Fsverity failed");
 
-                // Drain subsequent commands (`CloseBlob(2)`, `FsverityMappings(3)`, `CloseBlob(3)`),
+                // Drain subsequent commands (`CloseBlob(2)`, `Fsverity(3)`, `CloseBlob(3)`),
                 // noting that `CloseBlob(2)` from the background close task may arrive before or
-                // after `FsverityMappings(3)`.
+                // after `Fsverity(3)`.
                 let mut saw_close_2 = false;
                 let mut saw_mappings_3 = false;
                 let mut saw_close_3 = false;
                 while !(saw_close_2 && saw_mappings_3 && saw_close_3) {
                     let cmd_raw = receiver.peek().expect("peek command failed");
-                    let cmd = MappingCommand::try_from(*cmd_raw).expect("try_from failed");
+                    let cmd = MappingCommand::decode(&cmd_raw).expect("decode failed");
                     match cmd {
                         MappingCommand::CloseBlob { key: 2 } => {
                             assert!(!saw_close_2);
@@ -1337,26 +1257,18 @@ mod tests {
                             assert!(saw_mappings_3 && !saw_close_3);
                             saw_close_3 = true;
                         }
-                        MappingCommand::FsverityMappings {
+                        MappingCommand::Payload {
                             key: 3,
-                            offset,
-                            stored_size,
-                            device_offset,
-                            metadata_count,
-                            extent_count,
-                            encrypted,
+                            payload:
+                                MappingPayload::Fsverity {
+                                    stored_size,
+                                    data_extents,
+                                    metadata_extents,
+                                    raw_key,
+                                },
                         } => {
                             assert!(!saw_mappings_3);
                             assert_eq!(stored_size, file_size);
-                            assert_eq!(device_offset, 0);
-                            assert_eq!(extent_count, 3);
-                            assert_eq!(metadata_count, 1);
-                            assert!(encrypted);
-
-                            let payload_len = (extent_count as usize + metadata_count as usize) * 8
-                                + ENCRYPTION_KEY_SIZE;
-                            let buffer = cmd_raw.payload_slice(offset, payload_len as u32).to_vec();
-
                             let expected_data = Extents::try_new(
                                 [
                                     Extent::new(0..mapping::BLOCK_SIZE, Some(data_dev)),
@@ -1374,14 +1286,12 @@ mod tests {
                                 0,
                             )
                             .unwrap();
-                            let mut expected_payload = Vec::new();
-                            for val in Extents::encode_extents(&expected_data)
-                                .chain(Extents::encode_extents(&expected_meta))
-                            {
-                                expected_payload.extend_from_slice(&val.to_le_bytes());
-                            }
-                            expected_payload.extend_from_slice(expected_raw_key.as_slice());
-                            assert_eq!(buffer, expected_payload);
+                            assert_eq!(data_extents, expected_data);
+                            assert_eq!(metadata_extents, expected_meta);
+                            assert_eq!(
+                                raw_key.expect("expected software key").as_bytes(),
+                                expected_raw_key.as_bytes()
+                            );
                             saw_mappings_3 = true;
                         }
                         other => panic!("Unexpected command: {other:?}"),
@@ -1459,8 +1369,8 @@ mod tests {
                 raw_key: None,
             };
             // Server strips `SET_PROPERTY` from the created VMO so `vmo.set_name` fails after
-            // `CreateVmo` and `FsverityMappings` commit; the `cleanup` ScopeGuard must enqueue
-            // `CloseBlob` for the orphaned key.
+            // `CreateVmo` and `MappingPayload::Fsverity` commit; the `cleanup` ScopeGuard must
+            // enqueue `CloseBlob` for the orphaned key.
             driver_pager
                 .register_fsverity_file(&info)
                 .await
@@ -1496,16 +1406,16 @@ mod tests {
                 let mut receiver =
                     Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)
                         .unwrap();
-                let map_raw = receiver.peek().expect("peek FsverityMappings failed");
+                let map_raw = receiver.peek().expect("peek Fsverity failed");
                 assert!(matches!(
-                    MappingCommand::try_from(*map_raw).unwrap(),
-                    MappingCommand::FsverityMappings { key: 7, .. }
+                    MappingCommand::decode(&map_raw).unwrap(),
+                    MappingCommand::Payload { key: 7, payload: MappingPayload::Fsverity { .. } }
                 ));
-                map_raw.pop().expect("pop FsverityMappings failed");
+                map_raw.pop().expect("pop Fsverity failed");
 
                 let close_raw = receiver.peek().expect("peek cleanup CloseBlob failed");
                 assert!(matches!(
-                    MappingCommand::try_from(*close_raw).unwrap(),
+                    MappingCommand::decode(&close_raw).unwrap(),
                     MappingCommand::CloseBlob { key: 7 }
                 ));
                 close_raw.pop().expect("pop cleanup CloseBlob failed");

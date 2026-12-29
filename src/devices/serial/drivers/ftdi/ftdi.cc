@@ -7,6 +7,7 @@
 #include <fidl/fuchsia.hardware.serial/cpp/wire.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/zx/time.h>
@@ -21,7 +22,7 @@
 
 #include <fbl/auto_lock.h>
 #include <usb/descriptors.h>
-#include <usb/usb.h>
+#include <usb/interface-list.h>
 
 #include "ftdi-i2c.h"
 
@@ -218,24 +219,49 @@ zx::result<> FtdiDevice::CancelEndpoint(usb::EndpointClient<FtdiDevice>& ep, con
   return zx::ok();
 }
 
+zx::result<> FtdiDevice::ControlOut(uint8_t request_type, uint8_t request, uint16_t value,
+                                    uint16_t index) {
+  if (!usb_client_.is_valid()) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = request_type,
+      .b_request = request,
+      .w_value = value,
+      .w_index = index,
+      .w_length = 0,
+  };
+  fidl::WireResult result =
+      fidl::WireCall(usb_client_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  if (!result.ok()) {
+    return zx::error(result.status());
+  }
+  if (result->is_error()) {
+    const zx_status_t err = result->error_value();
+    return zx::error(err == ZX_OK ? ZX_ERR_INTERNAL : err);
+  }
+  return zx::ok();
+}
+
 zx::result<> FtdiDevice::ClearEndpointHalt(uint8_t ep_addr) {
   if (!usb_client_.is_valid()) {
     return zx::error(ZX_ERR_BAD_STATE);
   }
-  const zx_status_t reset_status = usb_client_.ResetEndpoint(ep_addr);
+  fidl::WireResult reset_result = fidl::WireCall(usb_client_)->ResetEndpoint(ep_addr);
+  if (!reset_result.ok()) {
+    return zx::error(reset_result.status());
+  }
   // xHCI returns ZX_ERR_INVALID_ARGS if an endpoint is not marked stalled. Other non-OK statuses
   // (including ZX_ERR_NOT_SUPPORTED) indicate the host endpoint ring was not reset.
-  if (reset_status != ZX_OK && reset_status != ZX_ERR_INVALID_ARGS) {
-    return zx::error(reset_status);
+  if (reset_result->is_error()) {
+    const zx_status_t err = reset_result->error_value();
+    if (err != ZX_ERR_INVALID_ARGS) {
+      return zx::error(err == ZX_OK ? ZX_ERR_INTERNAL : err);
+    }
   }
-  const zx_status_t clear_status = usb_client_.ControlOut(
-      kStandardEndpointOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
-      fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt), ep_addr, ZX_TIME_INFINITE,
-      nullptr, 0);
-  if (clear_status != ZX_OK) {
-    return zx::error(clear_status);
-  }
-  return zx::ok();
+  return ControlOut(kStandardEndpointOut,
+                    fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+                    fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt), ep_addr);
 }
 
 FtdiDevice::VmoIdBatch FtdiDevice::TrackBulkInLocked(const std::vector<usb::FidlRequest>& reqs) {
@@ -1254,7 +1280,6 @@ void FtdiDevice::Read(fdf::Arena& arena, ReadCompleter::Sync& completer) {
 
 zx_status_t FtdiDevice::SetBaudrate(uint32_t baudrate) {
   uint16_t whole, fraction, value, index;
-  zx_status_t status;
 
   switch (ftditype_) {
     case kFtdiTypeR:
@@ -1268,36 +1293,28 @@ zx_status_t FtdiDevice::SetBaudrate(uint32_t baudrate) {
   value = static_cast<uint16_t>((whole & 0x3fff) | (fraction << 14));
   ZX_DEBUG_ASSERT(port_index_ <= 255);
   index = static_cast<uint16_t>((fraction >> 2) | ((port_index_ & 0xFF) << 8));
-  status = usb_client_.ControlOut(kVendorDeviceOut, kFtdiSioSetBaudrate, value, index,
-                                  ZX_TIME_INFINITE, nullptr, 0);
-  if (status == ZX_OK) {
+  const zx::result<> result = ControlOut(kVendorDeviceOut, kFtdiSioSetBaudrate, value, index);
+  if (result.is_ok()) {
     baudrate_ = baudrate;
   }
-  return status;
+  return result.status_value();
 }
 
 zx_status_t FtdiDevice::Reset() {
-  if (!usb_client_.is_valid()) {
-    return ZX_ERR_INVALID_ARGS;
-  }
   ZX_DEBUG_ASSERT(port_index_ <= 255);
   uint16_t index = static_cast<uint16_t>((port_index_ & 0xFF) << 8);
-  return usb_client_.ControlOut(kVendorDeviceOut, kFtdiSioResetRequest, kFtdiSioReset, index,
-                                ZX_TIME_INFINITE, nullptr, 0);
+  return ControlOut(kVendorDeviceOut, kFtdiSioResetRequest, kFtdiSioReset, index).status_value();
 }
 
 zx_status_t FtdiDevice::SetBitMode(uint8_t line_mask, uint8_t mode) {
   uint16_t val = static_cast<uint16_t>(line_mask | (mode << 8));
   ZX_DEBUG_ASSERT(port_index_ <= 255);
   uint16_t index = static_cast<uint16_t>((port_index_ & 0xFF) << 8);
-  zx_status_t status = usb_client_.ControlOut(kVendorDeviceOut, kFtdiSioSetBitmode, val, index,
-                                              ZX_TIME_INFINITE, nullptr, 0);
-  if (status != ZX_OK) {
-    fdf::error("FTDI set bitmode failed: {}", zx_status_get_string(status));
-    return status;
+  const zx::result<> result = ControlOut(kVendorDeviceOut, kFtdiSioSetBitmode, val, index);
+  if (result.is_error()) {
+    fdf::error("FTDI set bitmode failed: {}", result);
   }
-
-  return status;
+  return result.status_value();
 }
 
 void FtdiDevice::Config(fuchsia_hardware_serialimpl::wire::DeviceConfigRequest* request,
@@ -1711,29 +1728,19 @@ void FtdiDevice::CreateI2C(CreateI2CRequestView request, CreateI2CCompleter::Syn
 
 zx::result<> FtdiDevice::Start(fdf::DriverContext context) {
   auto incoming = std::shared_ptr<fdf::Namespace>(context.take_incoming());
-  zx::result usb_result = compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming);
-  if (usb_result.is_error()) {
-    fdf::error("Failed to connect to Banjo USB protocol: {}", usb_result);
-    return usb_result.take_error();
-  }
-  usb_client_ = *usb_result;
-
-  if (!usb_client_.is_valid()) {
-    return zx::error(ZX_ERR_NOT_SUPPORTED);
-  }
-
   zx::result usb_fidl = incoming->Connect<fuchsia_hardware_usb::UsbService::Device>();
   if (usb_fidl.is_error()) {
     fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
     return usb_fidl.take_error();
   }
+  usb_client_ = std::move(*usb_fidl);
 
   // Find our endpoints.
-  std::optional<usb::InterfaceList> usb_interface_list;
-  zx_status_t status = usb::InterfaceList::Create(usb_client_, true, &usb_interface_list);
-  if (status != ZX_OK) {
-    fdf::error("Failed to create USB interface list: {}", zx_status_get_string(status));
-    return zx::error(status);
+  zx::result usb_interface_list =
+      usb_descriptors::InterfaceList::Create(usb_client_.borrow(), /*skip_alt=*/true);
+  if (usb_interface_list.is_error()) {
+    fdf::error("Failed to create USB interface list: {}", usb_interface_list);
+    return usb_interface_list.take_error();
   }
 
   uint8_t bulk_in_addr = 0;
@@ -1773,7 +1780,7 @@ zx::result<> FtdiDevice::Start(fdf::DriverContext context) {
   bulk_out_addr_ = bulk_out_addr;
   ftditype_ = kFtdiTypeR;
 
-  status = Reset();
+  zx_status_t status = Reset();
   if (status != ZX_OK) {
     fdf::error("FTDI reset failed: {}", zx_status_get_string(status));
     return zx::error(status);
@@ -1821,10 +1828,9 @@ zx::result<> FtdiDevice::Start(fdf::DriverContext context) {
     ResetTransferStateLocked(/*clear_in_tracking=*/true);
   });
 
-  auto init_ep = [this, &usb_fidl](usb::EndpointClient<FtdiDevice>& ep, uint8_t addr,
-                                   const char* name, size_t req_count,
-                                   bool* initialized) -> zx::result<> {
-    const zx_status_t ep_status = ep.Init(addr, *usb_fidl, dispatcher());
+  auto init_ep = [this](usb::EndpointClient<FtdiDevice>& ep, uint8_t addr, const char* name,
+                        size_t req_count, bool* initialized) -> zx::result<> {
+    const zx_status_t ep_status = ep.Init(addr, usb_client_, dispatcher());
     if (ep_status != ZX_OK) {
       fdf::error("ftdi: failed to init {} endpoint (0x{:02x}): {}", name, addr,
                  zx_status_get_string(ep_status));

@@ -114,6 +114,48 @@ class TestMain(unittest.TestCase):
                 )
                 mock_proc.wait.assert_awaited_once_with()
 
+    @mock.patch.object(
+        asyncio.subprocess,
+        "create_subprocess_exec",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(main, "package_server", autospec=True, spec_set=True)
+    def test_main_dump_runs_ffx_debug_dump_with_package_server(
+        self,
+        mock_package_server: mock.Mock,
+        mock_create_subprocess: mock.AsyncMock,
+    ) -> None:
+        mock_package_server.run_and_stop_on_exit.side_effect = (
+            _noop_package_server
+        )
+        for expected_code in (0, 1):
+            with self.subTest(expected_code=expected_code):
+                mock_package_server.run_and_stop_on_exit.reset_mock()
+                mock_create_subprocess.reset_mock()
+                mock_proc = mock.create_autospec(
+                    asyncio.subprocess.Process, instance=True, spec_set=True
+                )
+                mock_proc.wait.return_value = expected_code
+                mock_create_subprocess.return_value = mock_proc
+
+                exit_code = main.main(
+                    ("dump", "/bootstrap/archivist", "-o", "out.zst")
+                )
+
+                self.assertEqual(exit_code, expected_code)
+                mock_package_server.run_and_stop_on_exit.assert_called_once_with()
+                mock_create_subprocess.assert_awaited_once_with(
+                    "ffx",
+                    "debug",
+                    "dump",
+                    "/bootstrap/archivist",
+                    "-o",
+                    "out.zst",
+                    stdin=sys.stdin,
+                )
+                mock_proc.wait.assert_awaited_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,8 @@
 use super::fair_starvation::COUNTER_FAIR_STARVATION_RELIEF_PICKS;
 use super::placement::ThreadDemand;
 use super::profile::{
-    EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline, SchedulerState,
-    SubtreeInvariants,
+    EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, RunQueueKind, SchedDiscipline,
+    SchedulerState, SubtreeInvariants, ThreadProfile,
 };
 use super::{
     Affine, COUNTER_FAIR_TIMELINE_SNAP_COUNT, COUNTER_FAIR_TIMELINE_SNAP_TIME,
@@ -115,29 +115,27 @@ define_kcounter!(
     Sum
 );
 
-#[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EvaluateStatus {
-    Selected = 0,
-    Idle = 1,
-    StealWork = 2,
+pub(super) enum EvaluateStatus {
+    Selected,
+    Idle,
+    StealWork,
 }
 
 /// A utility result type to help avoid missing updates to a thread's
 /// start/finish times when dequeuing from a run queue with a variable
 /// timeline.
-#[repr(C)]
 #[derive(Debug)]
-pub struct EvaluateResult {
-    pub status: EvaluateStatus,
-    pub thread: *mut Thread,
-    pub mono_start_time_ns: SchedTime,
-    pub mono_finish_time_ns: SchedTime,
+pub(super) struct EvaluateResult {
+    pub(super) status: EvaluateStatus,
+    pub(super) thread: *mut Thread,
+    pub(super) mono_start_time_ns: SchedTime,
+    pub(super) mono_finish_time_ns: SchedTime,
 }
 
 impl EvaluateResult {
     /// Constructs an empty result.
-    pub fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             status: EvaluateStatus::Idle,
             thread: core::ptr::null_mut(),
@@ -148,7 +146,7 @@ impl EvaluateResult {
 
     /// Constructs a selected result from a `DequeueResult`, preserving any
     /// pending update to start/finish times.
-    pub fn selected(mut res: DequeueResult) -> Self {
+    pub(super) fn selected(mut res: DequeueResult) -> Self {
         let out = Self {
             status: EvaluateStatus::Selected,
             thread: res.thread,
@@ -180,18 +178,19 @@ impl EvaluateResult {
     ///   enqueued in any `RunQueue`), or its owning scheduler's `queue_lock_` is
     ///   also held alongside `self.thread`'s lock.
     /// - No live Rust reference (`&` or `&mut`) aliases `self.thread`'s
-    ///   `SchedulerState` or its `effective_profile`, `start_time`, or
-    ///   `finish_time` fields for the duration of the call.
+    ///   `SchedulerState` or its `profile`, `start_time`, or `finish_time`
+    ///   fields for the duration of the call.
     pub unsafe fn update_thread_timeline(&mut self) {
         if self.is_updated_pending() {
             // SAFETY: When `is_updated_pending()` is true, the caller guarantees
-            // `self.thread` is valid, its lock is held exclusively, concurrent
-            // `queue_lock_` readers of `effective_profile`, `start_time`, and
-            // `finish_time` are excluded (either because `self.thread` is not
-            // associated with any scheduler or is in-transition `ThreadState::Ready`
-            // (neither `Running` nor in a `RunQueue`), or because its owning
-            // scheduler's `queue_lock_` is also held), and no live references alias
-            // `SchedulerState` or those fields.
+            // `self.thread` is valid, its lock is held exclusively (excluding
+            // all writers of `profile`), concurrent `queue_lock_` readers of
+            // `start_time` and `finish_time` are excluded (either because
+            // `self.thread` is not associated with any scheduler or is
+            // in-transition `ThreadState::Ready` (neither `Running` nor in a
+            // `RunQueue`), or because its owning scheduler's `queue_lock_` is
+            // also held), and no live references alias `SchedulerState`,
+            // `profile`, `start_time`, or `finish_time`.
             unsafe {
                 let state_ptr = Thread::scheduler_state_raw(self.thread);
                 SchedulerState::apply_pending_fair_timeline_update(
@@ -233,12 +232,11 @@ impl Drop for EvaluateResult {
 /// A utility result type to help avoid missing updates to a thread's
 /// start/finish times when dequeuing from a run queue with a variable
 /// timeline.
-#[repr(C)]
 #[derive(Debug)]
-pub struct DequeueResult {
-    pub thread: *mut Thread,
-    pub mono_start_time_ns: SchedTime,
-    pub mono_finish_time_ns: SchedTime,
+pub(super) struct DequeueResult {
+    pub(super) thread: *mut Thread,
+    pub(super) mono_start_time_ns: SchedTime,
+    pub(super) mono_finish_time_ns: SchedTime,
 }
 
 impl DequeueResult {
@@ -292,18 +290,19 @@ impl DequeueResult {
     ///   enqueued in any `RunQueue`), or its owning scheduler's `queue_lock_` is
     ///   also held alongside `self.thread`'s lock.
     /// - No live Rust reference (`&` or `&mut`) aliases `self.thread`'s
-    ///   `SchedulerState` or its `effective_profile`, `start_time`, or
-    ///   `finish_time` fields for the duration of the call.
+    ///   `SchedulerState` or its `profile`, `start_time`, or `finish_time`
+    ///   fields for the duration of the call.
     pub unsafe fn update_thread_timeline(&mut self) {
         if self.is_updated_pending() {
             // SAFETY: When `is_updated_pending()` is true, the caller guarantees
-            // `self.thread` is valid, its lock is held exclusively, concurrent
-            // `queue_lock_` readers of `effective_profile`, `start_time`, and
-            // `finish_time` are excluded (either because `self.thread` is not
-            // associated with any scheduler or is in-transition `ThreadState::Ready`
-            // (neither `Running` nor in a `RunQueue`), or because its owning
-            // scheduler's `queue_lock_` is also held), and no live references alias
-            // `SchedulerState` or those fields.
+            // `self.thread` is valid, its lock is held exclusively (excluding
+            // all writers of `profile`), concurrent `queue_lock_` readers of
+            // `start_time` and `finish_time` are excluded (either because
+            // `self.thread` is not associated with any scheduler or is
+            // in-transition `ThreadState::Ready` (neither `Running` nor in a
+            // `RunQueue`), or because its owning scheduler's `queue_lock_` is
+            // also held), and no live references alias `SchedulerState`,
+            // `profile`, `start_time`, or `finish_time`.
             unsafe {
                 let state_ptr = Thread::scheduler_state_raw(self.thread);
                 SchedulerState::apply_pending_fair_timeline_update(
@@ -332,13 +331,6 @@ impl Drop for DequeueResult {
         );
     }
 }
-
-// DequeueResult layout parity
-zr::static_assert!(core::mem::size_of::<DequeueResult>() == 24);
-zr::static_assert!(core::mem::align_of::<DequeueResult>() == 8);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, thread) == 0);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_start_time_ns) == 8);
-zr::static_assert!(core::mem::offset_of!(DequeueResult, mono_finish_time_ns) == 16);
 
 impl Scheduler {
     /// Emits queue event traces for trace-based scheduler performance analysis.
@@ -370,15 +362,13 @@ impl Scheduler {
         //
         if SCHEDULER_QUEUE_TRACING_ENABLED {
             // SAFETY: `thread` is associated with `self` or locked by the caller, and
-            // `queue_lock_` is held. We project fields through raw pointers rather than forming
-            // `&SchedulerState` or `&EffectiveProfile` because `steal_work` calls this under
-            // `queue_lock_` alone while `dirty_flags` may be modified under `thread`'s lock alone.
+            // `queue_lock_` excludes profile writers; `profile_ref` borrows only `profile`
+            // without forming `&SchedulerState`.
             unsafe {
                 // TODO(johngro): plumb this in from above
                 let now = crate::platform_rs::timer::current_mono_time().0;
                 let state_ptr = Thread::scheduler_state_raw(thread);
-                let ep_ptr = &raw const (*state_ptr).effective_profile;
-                let is_fair = EffectiveProfile::discipline_raw(ep_ptr) == SchedDiscipline::Fair;
+                let is_fair = SchedulerState::profile_ref(state_ptr).effective_profile().is_fair();
                 let eligible = is_fair || ((*state_ptr).start_time.raw_value() <= now);
 
                 let sched_state = self.state.get();
@@ -437,7 +427,7 @@ impl Scheduler {
         // SAFETY: `thread` is valid.
         debug_assert!(!unsafe { Thread::is_idle_ptr(thread) });
 
-        if state.effective_profile.is_fifo() {
+        if state.effective_profile().is_fifo() {
             return;
         }
 
@@ -447,7 +437,7 @@ impl Scheduler {
             "remaining timeslice before" => state.remaining_time_slice_ns(),
         );
 
-        let ep = &state.effective_profile;
+        let ep = state.effective_profile();
 
         let is_fair = ep.is_fair();
         // Determine how much time is left before the finish time. This might be less
@@ -520,7 +510,7 @@ impl Scheduler {
         // exclusively, so no other reference to its `SchedulerState` is live for
         // the duration of this borrow.
         let state = unsafe { &mut *Thread::scheduler_state_raw(thread) };
-        debug_assert!(state.effective_profile.is_fair());
+        debug_assert!(state.effective_profile().is_fair());
         debug_assert!(state.remaining_time_slice_ns() > 0 && state.finish_time > now);
 
         // Calculate the new remaining time slice from the current remaining time
@@ -603,15 +593,12 @@ impl Scheduler {
     /// thread's state and reservation record read and written.
     pub(super) unsafe fn remove(&self, now: SchedTime, thread: *mut Thread, stolen_by: CpuNum) {
         let _trace = local_ktrace_begin_scope!(DETAILED, "remove");
-        // SAFETY: `thread` is associated with this scheduler and `queue_lock_` is held.
-        // We project `SchedulerState` and `EffectiveProfile` fields via raw pointers
-        // rather than forming `&mut SchedulerState` or `&EffectiveProfile` because
-        // `steal_work` calls `remove` under `queue_lock_` alone while another CPU
-        // may hold `thread`'s lock.
+        // SAFETY: `thread` is associated with this scheduler and `queue_lock_` excludes profile
+        // writers; `profile_ref` borrows only `profile` while other fields stay raw-projected.
         unsafe {
             let queue_state = &mut *Thread::scheduler_queue_state_raw(thread);
             let state_ptr = Thread::scheduler_state_raw(thread);
-            let ep_ptr = &raw const (*state_ptr).effective_profile;
+            let ep = *SchedulerState::profile_ref(state_ptr).effective_profile();
 
             debug_assert!(!Thread::is_idle_ptr(thread));
             debug_assert!(!queue_state.in_queue());
@@ -619,7 +606,7 @@ impl Scheduler {
             // Ensure that removal happens only once, even if block() is called multiple times.
             if queue_state.on_remove(stolen_by) {
                 let expected_runtime_ns = (*state_ptr).expected_runtime_ns;
-                let discipline = EffectiveProfile::discipline_raw(ep_ptr);
+                let discipline = ep.discipline();
 
                 // Keep a blocking fair thread's variable demand reserved on this CPU for one
                 // fair period so a periodic thread finds the processing rate still provisioned
@@ -668,7 +655,7 @@ impl Scheduler {
                     self.update_total_expected_runtime(delta);
 
                     let mut weight_total = self.weight_total();
-                    weight_total -= (*ep_ptr).weight;
+                    weight_total -= ep.weight;
                     debug_assert!(weight_total.raw_value() >= 0);
                     self.set_weight_total(weight_total);
                     self.update_fair_bandwidth_period(now);
@@ -676,7 +663,7 @@ impl Scheduler {
                     // Add a 10 ms reservation to `bandwidth_reservation_cache` when a FIFO
                     // thread blocks locally so brief handoffs to fair threads do not drop the
                     // CPU's processing rate.
-                    let fifo_util = EffectiveProfile::fifo_utilization_raw(ep_ptr);
+                    let fifo_util = ep.fifo_utilization();
                     let mut utilization_to_remove = fifo_util;
                     let allow_reservation = stolen_by == INVALID_CPU
                         && (*state_ptr).state != ThreadState::Ready
@@ -701,7 +688,7 @@ impl Scheduler {
                     // demand if there was an eviction of another active entry. If the thread
                     // is being stolen, simply remove its demand from the total demand, since
                     // its influence is migrating to another CPU.
-                    let deadline = EffectiveProfile::deadline_raw(ep_ptr);
+                    let deadline = ep.deadline();
                     let mut utilization_to_remove = deadline.utilization;
                     if self.power_level_control_is_enabled() && stolen_by == INVALID_CPU {
                         // The thread's lock is held (see `# Safety`): record where the
@@ -799,11 +786,10 @@ impl Scheduler {
                 // reads lower. Raise the estimate to that bound so the thread is not immediately
                 // stolen back by an idle CPU of the class it just left (see `steal_work`), and so
                 // the new CPU's demand reflects it until the next sample.
+                let ep = *SchedulerState::profile_ref(state_ptr).effective_profile();
                 if (*state_ptr).demand_migration_pending {
                     (*state_ptr).demand_migration_pending = false;
-                    if (*state_ptr).effective_profile.is_fair()
-                        && (*state_ptr).last_cpu != INVALID_CPU
-                    {
+                    if ep.is_fair() && (*state_ptr).last_cpu != INVALID_CPU {
                         let last_cpu_max_rate = SchedProcessingRate::from_raw(
                             (*(*scheduler_get((*state_ptr).last_cpu)).state.get())
                                 .exported_max_processing_rate
@@ -829,13 +815,13 @@ impl Scheduler {
                         }
                     }
                 }
-                if (*state_ptr).effective_profile.is_fair() {
+                if ep.is_fair() {
                     // Only fair threads contribute to the CPU's variable demand; a deadline
                     // thread's demand is its declared utilization, accounted for below.
                     self.update_total_expected_runtime((*state_ptr).expected_runtime_ns);
 
                     let mut weight_total = self.weight_total();
-                    weight_total += (*state_ptr).effective_profile.weight;
+                    weight_total += ep.weight;
                     debug_assert!(weight_total.raw_value() > 0);
                     self.set_weight_total(weight_total);
 
@@ -864,7 +850,7 @@ impl Scheduler {
                             (*state_ptr).finish_time = now + period;
                         }
                     }
-                } else if (*state_ptr).effective_profile.is_fifo() {
+                } else if ep.is_fifo() {
                     if dropped_variable_reservation.raw_value() > 0 {
                         self.trace_fair_demand();
                     }
@@ -879,7 +865,7 @@ impl Scheduler {
                         (*state_ptr).start_time = now;
                         (*state_ptr).finish_time = SchedTime::from_raw(ZX_TIME_INFINITE);
                     }
-                    let fifo_util = (*state_ptr).effective_profile.fifo_utilization();
+                    let fifo_util = ep.fifo_utilization();
                     self.update_total_deadline_utilization(fifo_util - utilization_to_remove);
                 } else {
                     // The thread blocked as a fair thread and wakes as a deadline thread (via
@@ -904,10 +890,8 @@ impl Scheduler {
                         SchedUtilization::from_raw(0)
                     };
 
-                    let deadline_util = (*state_ptr).effective_profile.deadline().utilization;
-                    if (*state_ptr).effective_profile.is_deadline()
-                        && (*state_ptr).effective_profile.critical
-                    {
+                    let deadline_util = ep.deadline().utilization;
+                    if ep.is_deadline() && ep.critical {
                         let mut critical_deadline_utilization =
                             self.critical_deadline_utilization();
                         critical_deadline_utilization += deadline_util;
@@ -1146,13 +1130,11 @@ impl Scheduler {
     /// `queue_lock_` (if `thread` is associated with this scheduler) or at least
     /// shared access to `thread`'s lock.
     pub(super) unsafe fn is_critical_deadline_thread(&self, thread: *const Thread) -> bool {
-        // SAFETY: The caller holds `queue_lock_` or `thread`'s lock, synchronizing
-        // access to `effective_profile.critical`. We project through a raw pointer
-        // rather than forming `&SchedulerState` because `dirty_flags` may be written
-        // under `thread`'s lock alone.
+        // SAFETY: The caller holds `queue_lock_` or `thread`'s lock, excluding profile writers.
         unsafe {
-            let state = Thread::scheduler_state_raw(thread);
-            (*state).effective_profile.critical
+            let ep = SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                .effective_profile();
+            ep.is_deadline() && ep.critical
         }
     }
 
@@ -1519,20 +1501,19 @@ impl Scheduler {
             if active.is_null() || Thread::is_idle_ptr(active) {
                 return true;
             }
-            let active_ep =
-                &raw const (*Thread::scheduler_state_raw(active.cast_mut())).effective_profile;
-            let active_disc = EffectiveProfile::discipline_raw(active_ep);
+            let active_ep = SchedulerState::profile_ref(Thread::scheduler_state_raw(active))
+                .effective_profile();
+            let active_disc = active_ep.discipline();
             if active_disc == SchedDiscipline::Fair {
                 return true;
             }
             if active_disc == SchedDiscipline::Deadline {
-                return !(*active_ep).critical;
+                return !active_ep.critical;
             }
             if active_disc == SchedDiscipline::Fifo {
-                let thread_ep =
-                    &raw const (*Thread::scheduler_state_raw(thread.cast_mut())).effective_profile;
-                return EffectiveProfile::fifo_tier_raw(thread_ep)
-                    > EffectiveProfile::fifo_tier_raw(active_ep);
+                let thread_ep = SchedulerState::profile_ref(Thread::scheduler_state_raw(thread))
+                    .effective_profile();
+                return thread_ep.fifo_tier() > active_ep.fifo_tier();
             }
             false
         }
@@ -1553,8 +1534,8 @@ impl Scheduler {
                 return true;
             }
             let active_state = Thread::scheduler_state_raw(active.cast_mut());
-            let active_ep = &raw const (*active_state).effective_profile;
-            let active_disc = EffectiveProfile::discipline_raw(active_ep);
+            let active_disc =
+                SchedulerState::profile_ref(active_state).effective_profile().discipline();
             if active_disc == SchedDiscipline::Fair {
                 return true;
             }
@@ -1595,8 +1576,9 @@ impl Scheduler {
                 let target_state = (*target).state.get();
                 let active = core::ptr::addr_of!((*target_state).active_thread).read_volatile();
                 if !active.is_null() {
-                    let active_ep =
-                        &raw const (*Thread::scheduler_state_raw(active)).effective_profile;
+                    let active_ep = ThreadProfile::effective_profile_ptr(
+                        SchedulerState::profile_ptr(Thread::scheduler_state_raw(active)),
+                    );
                     let disc = EffectiveProfile::discipline_raw(active_ep);
                     if disc == SchedDiscipline::Fair
                         || (disc == SchedDiscipline::Deadline && !(*active_ep).critical)
@@ -1677,6 +1659,22 @@ impl Scheduler {
         DequeueResult::empty()
     }
 
+    /// Selects the mutable run queue corresponding to `kind`.
+    ///
+    /// # Safety
+    /// The caller must hold `queue_lock_`.
+    #[inline]
+    unsafe fn run_queue_for(&self, kind: RunQueueKind) -> *mut RunQueue {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            match kind {
+                RunQueueKind::Fair => self.fair_run_queue_mut(),
+                RunQueueKind::CriticalDeadline => self.critical_deadline_queue_mut(),
+                RunQueueKind::Deadline => self.deadline_queue_mut(),
+                RunQueueKind::Fifo => unreachable!("FIFO threads use fifo_run_queue_mut"),
+            }
+        }
+    }
     /// Adds a thread to the run queue tree. The thread must be active on this
     /// CPU.
     ///
@@ -1742,20 +1740,11 @@ impl Scheduler {
                 }
             }
 
-            let is_fair = (*state_ptr).effective_profile.is_fair();
-            let is_fifo = (*state_ptr).effective_profile.is_fifo();
-            let is_critical = (*state_ptr).effective_profile.critical;
+            let queue_kind =
+                SchedulerState::profile_ref(state_ptr).effective_profile().run_queue_kind();
 
             // Insert the thread into the appropriate run queue.
-            if is_fair {
-                // Convert start and finish times to variable time before inserting.
-                // TODO(eieio): Convert from standard period to local period.
-                self.monotonic_to_variable_in_place(&mut (*state_ptr).start_time);
-                self.monotonic_to_variable_in_place(&mut (*state_ptr).finish_time);
-
-                let fair_queue = self.fair_run_queue_mut();
-                pin_run_queue(fair_queue).insert_raw(thread);
-            } else if is_fifo {
+            if queue_kind == RunQueueKind::Fifo {
                 let fifo_queue = self.fifo_run_queue_mut();
                 pin_fifo_run_queue(fifo_queue).insert_raw(thread);
                 if self.is_scheduler_active_locked()
@@ -1764,11 +1753,13 @@ impl Scheduler {
                     Self::notify_fair_cpu_to_steal_fifo(thread, self.this_cpu());
                 }
             } else {
-                let queue = if is_critical {
-                    self.critical_deadline_queue_mut()
-                } else {
-                    self.deadline_queue_mut()
-                };
+                if queue_kind == RunQueueKind::Fair {
+                    // Convert start and finish times to variable time before inserting.
+                    // TODO(eieio): Convert from standard period to local period.
+                    self.monotonic_to_variable_in_place(&mut (*state_ptr).start_time);
+                    self.monotonic_to_variable_in_place(&mut (*state_ptr).finish_time);
+                }
+                let queue = self.run_queue_for(queue_kind);
                 pin_run_queue(queue).insert_raw(thread);
             }
 
@@ -1797,20 +1788,19 @@ impl Scheduler {
         unsafe {
             debug_assert!((*Thread::scheduler_queue_state_raw(thread)).in_queue());
             let state_ptr = Thread::scheduler_state_raw(thread);
-            let is_fair = (*state_ptr).effective_profile.is_fair();
-            let is_fifo = (*state_ptr).effective_profile.is_fifo();
-            let is_critical = (*state_ptr).effective_profile.critical;
+            let queue_kind =
+                SchedulerState::profile_ref(state_ptr).effective_profile().run_queue_kind();
 
-            if is_fair {
-                pin_run_queue(self.fair_run_queue_mut()).erase_raw(thread);
-                self.variable_to_monotonic_in_place(&mut (*state_ptr).start_time);
-                self.variable_to_monotonic_in_place(&mut (*state_ptr).finish_time);
-            } else if is_fifo {
+            if queue_kind == RunQueueKind::Fifo {
                 pin_fifo_run_queue(self.fifo_run_queue_mut()).erase_raw(thread);
-            } else if is_critical {
-                pin_run_queue(self.critical_deadline_queue_mut()).erase_raw(thread);
             } else {
-                pin_run_queue(self.deadline_queue_mut()).erase_raw(thread);
+                let queue = self.run_queue_for(queue_kind);
+                pin_run_queue(queue).erase_raw(thread);
+
+                if queue_kind == RunQueueKind::Fair {
+                    self.variable_to_monotonic_in_place(&mut (*state_ptr).start_time);
+                    self.variable_to_monotonic_in_place(&mut (*state_ptr).finish_time);
+                }
             }
         }
     }
@@ -1920,10 +1910,11 @@ impl Scheduler {
             let state_ptr = Thread::scheduler_state_raw(current_thread);
             let is_idle = Thread::is_idle_ptr(current_thread);
             let is_runnable = (*state_ptr).state == ThreadState::Ready;
-            let is_deadline = (*state_ptr).effective_profile.is_deadline();
-            let is_critical_deadline = is_deadline && (*state_ptr).effective_profile.critical;
-            let is_fair = (*state_ptr).effective_profile.is_fair();
-            let is_fifo = (*state_ptr).effective_profile.is_fifo();
+            let current_ep = *SchedulerState::profile_ref(state_ptr).effective_profile();
+            let is_deadline = current_ep.is_deadline();
+            let is_critical_deadline = is_deadline && current_ep.critical;
+            let is_fair = current_ep.is_fair();
+            let is_fifo = current_ep.is_fifo();
 
             if is_runnable && !is_idle && !current_is_migrating {
                 // Start a new activation, if necessary, before comparing with other threads.
@@ -1993,10 +1984,11 @@ impl Scheduler {
                         let queued_fifo =
                             core::ptr::from_ref((*self.fifo_run_queue()).front().unwrap())
                                 .cast_mut();
-                        let queued_ep = &raw const (*Thread::scheduler_state_raw(queued_fifo))
-                            .effective_profile;
-                        let queued_prio = EffectiveProfile::fifo_tier_raw(queued_ep);
-                        let current_prio = (*state_ptr).effective_profile.fifo_tier();
+                        let queued_prio =
+                            SchedulerState::profile_ref(Thread::scheduler_state_raw(queued_fifo))
+                                .effective_profile()
+                                .fifo_tier();
+                        let current_prio = current_ep.fifo_tier();
                         if queued_prio > current_prio {
                             return EvaluateResult::selected(self.dequeue_fifo_thread());
                         }
@@ -2219,8 +2211,9 @@ impl Scheduler {
             // concurrently written. Neither is its `effective_profile.critical`: while the thread
             // is in a run queue, its effective profile is only recomputed with `queue_lock_` held
             // as well as the thread's lock.
-            let eligible_is_critical = unsafe { (*eligible_state).effective_profile.critical };
-            let reference_is_critical = ref_state.effective_profile.critical;
+            let eligible_is_critical =
+                unsafe { SchedulerState::profile_ref(eligible_state).effective_profile().critical };
+            let reference_is_critical = ref_state.effective_profile().critical;
 
             if eligible_is_critical && !reference_is_critical {
                 selected_thread = eligible_thread;
@@ -2365,17 +2358,16 @@ impl Scheduler {
 // scheduler's `queue_lock_` synchronizes access to:
 //   - `Thread::scheduler_queue_state_.run_queue_node` (`Thread::scheduler_queue_state_raw`)
 //   - `Thread::scheduler_state_.start_time`, `finish_time`, `subtree_invariants`,
-//     and `effective_profile` (`Thread::scheduler_state_raw`)
+//     and `profile` (`Thread::scheduler_state_raw`)
 // Any PI or affinity operation that mutates these fields on an enqueued thread
 // must first acquire `queue_lock_` and remove the thread from the `RunQueue`
 // before modifying them. Therefore, no concurrent mutation of these fields can
 // occur while the `WavlTree` trait methods below read or write them.
 //
-// `queue_lock_` does not guard every field, though. Thread-locked fields such
-// as `EffectiveProfile::dirty_flags` can be written under the thread's own lock
-// while the thread is enqueued. A `&SchedulerState` or `&EffectiveProfile`
-// would alias that write, so the hooks below read the fields they need through
-// raw pointers instead of borrowing `scheduler_state` or `effective_profile`.
+// `queue_lock_` does not guard every field of `SchedulerState` (thread-locked
+// fields outside `profile` may be written under the thread's lock while
+// enqueued), so the hooks below project queue-guarded fields via raw pointers
+// and borrow only `profile` via `SchedulerState::profile_ref`.
 impl WavlTreeContainable<Thread> for Thread {
     type Rank = bool;
     fn get_node(&self) -> &WavlTreeNode<Thread, Self::Rank> {
@@ -2417,7 +2409,7 @@ impl WavlTreeKeyable<FifoKey> for Thread {
         unsafe {
             let state = Thread::scheduler_state_raw(core::ptr::from_ref(self).cast_mut());
             FifoKey(
-                -EffectiveProfile::fifo_tier_raw(&raw const (*state).effective_profile),
+                -SchedulerState::profile_ref(state).effective_profile().fifo_tier(),
                 (*state).start_time,
                 state.addr(),
             )
@@ -2434,18 +2426,13 @@ impl WavlTreeAugmentedInvariantObserverTraits for SubtreeInvariantTraits {
     type Value = SubtreeInvariants;
 
     unsafe fn get_node_value(node: &Self::Target) -> Self::Value {
-        // SAFETY: Per `get_node_value`'s contract the caller holds the owning Scheduler's
-        // `queue_lock_`, which guards `finish_time` and keeps the `effective_profile` parameters
-        // stable while `node` is in (or being inserted into) the RunQueue. Project through the
-        // raw pointer so no `&SchedulerState` or `&EffectiveProfile` is formed while
-        // thread-locked fields (such as the dirty flags) may be mutated concurrently under
-        // `node.lock()`.
+        // SAFETY: Caller holds `queue_lock_`, guarding `finish_time` and excluding profile
+        // writers; `profile_ref` borrows only `profile` without forming `&SchedulerState`.
         unsafe {
             let state = Thread::scheduler_state_raw(node);
-            let min_weight = EffectiveProfile::weight_or_raw(
-                &raw const (*state).effective_profile,
-                SchedWeight::max(),
-            );
+            let min_weight = SchedulerState::profile_ref(state)
+                .effective_profile()
+                .weight_or(SchedWeight::max());
             SubtreeInvariants { min_finish_time: (*state).finish_time, min_weight }
         }
     }

@@ -7,21 +7,27 @@
 `//src/developer/debug/zxdb/debug_adapter/handlers` implements Debug Adapter
 Protocol (DAP) request handlers and custom `zxdb` extensions. These handlers
 manage target attach and launch, thread stepping, breakpoints and watchpoints,
-stack and async backtraces, variable scopes, expression evaluation, and raw
-console command execution.
+stack and async backtraces, loaded module queries, variable scopes, expression
+evaluation, and raw console command execution.
 
 ## Interface
 
 Public headers group DAP request records and handlers into these areas:
 
-- Target attach, launch, and process queries (`request_attach.h`,
-  `request_launch.h`, `request_process.h`, `request_terminate.h`,
-  `request_zxdb_detach.h`): `dap::AttachRequestZxdb`,
+- Target attach, launch, and process queries (`request_aspace.h`,
+  `request_attach.h`, `request_handles.h`, `request_launch.h`, `request_libs.h`,
+  `request_process.h`, `request_terminate.h`, `request_zxdb_detach.h`):
+  `dap::AttachRequestZxdb`,
   `zxdb::OnRequestAttach(DebugAdapterContext*, const dap::AttachRequestZxdb&)`,
-  `dap::LaunchRequestZxdb`, `zxdb::SplitDapCommand(const dap::string&,
-  dap::array<dap::string>&)`, `zxdb::OnRequestLaunch(DebugAdapterContext*, const
-  dap::LaunchRequestZxdb&)`, `dap::ZxdbProcessInfo`, `dap::ZxdbProcessRequest`,
-  `dap::ZxdbProcessResponse`, and
+  `dap::LaunchRequestZxdb`,
+  `zxdb::SplitDapCommand(const dap::string&, dap::array<dap::string>&)`,
+  `zxdb::OnRequestLaunch(DebugAdapterContext*, const dap::LaunchRequestZxdb&)`,
+  `dap::ZxdbAddressRegion`, `dap::ZxdbAspaceRequest`, `dap::ZxdbAspaceResponse`,
+  `zxdb::OnRequestZxdbAspace`, `dap::ZxdbHandleVmoInfo`, `dap::ZxdbHandleInfo`,
+  `dap::ZxdbHandlesRequest`, `dap::ZxdbHandlesResponse`,
+  `zxdb::OnRequestZxdbHandles`, `dap::ZxdbModuleInfo`, `dap::ZxdbLibsRequest`,
+  `dap::ZxdbLibsResponse`, `zxdb::OnRequestZxdbLibs`, `dap::ZxdbProcessInfo`,
+  `dap::ZxdbProcessRequest`, `dap::ZxdbProcessResponse`, and
   `zxdb::OnRequestZxdbProcess(DebugAdapterContext*, const
   dap::ZxdbProcessRequest&)`.
 - Execution control and thread stepping (`request_continue.h`,
@@ -80,10 +86,17 @@ Handler implementations must preserve these invariants:
   `process->AllThreadsStopped()` to return `true`.
 - `OnRequestPause` rejects requests that set both `processId` and `threadId`,
   and requires `processId > 0` when present.
+- `OnRequestZxdbAspace` requires `req.processId > 0`, and requires
+  `req.address >= 0` when present.
+- `OnRequestZxdbLibs` requires `req.processId > 0` and returns modules sorted by
+  ascending load address.
 - `OnRequestZxdbProcess` requires `req.pid > 0` when present.
 - `OnRequestZxdbConsoleCommand` validates `req.frameId` via
   `DebugAdapterContext::FrameforId` when present, and returns a DAP error if
   `OfflineCommandContext` reports any command errors.
+- `OnRequestZxdbHandles` requires `req.processId > 0`, rejects requests that set
+  both `handleValue` and `koid`, and requires `handleValue > 0` and `koid > 0`
+  when present.
 - `OnRequestEvaluate` requires `req.frameId`, rejects `"hover"` requests, and
   evaluates `req.expression` directly via `EvalExpression` without mutating
   `ConsoleContext` selections or running console verbs.
@@ -117,10 +130,15 @@ Executing DAP request handlers produces these session and IPC side effects:
   `dap::StoppedEvent`, and `dap::ProcessStoppedEventZxdb`.
 - Sends `RemoteAPI::RunComponent` IPC requests when launching components without
   `RunInTerminal` support.
+- Sends `RemoteAPI::LoadInfoHandleTable` IPC requests when serving
+  `OnRequestZxdbHandles`.
+- Sends `RemoteAPI::Modules` IPC requests (and reloads process symbols when
+  `req.reload` is `true`) when serving `OnRequestZxdbLibs`.
 - Updates `ConsoleContext` active selections and runs console commands via
   `Console::ProcessInputLine` during `OnRequestZxdbConsoleCommand` calls.
-- Triggers asynchronous stack syncing (`Stack::EnsureFrames`), async task tree
-  syncing (`AsyncTaskTree::Sync`), and expression evaluation (`EvalExpression`,
+- Triggers asynchronous address space queries (`Process::GetAspace`), stack
+  syncing (`Stack::EnsureFrames`), async task tree syncing
+  (`AsyncTaskTree::Sync`), and expression evaluation (`EvalExpression`,
   `FillFormatNodeValue`, `FillFormatNodeDescription`).
 
 ## Verification

@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -534,7 +535,7 @@ TEST_F(KeyFetcherTest, LoadKeysFromDiskCacheDoesNotNotifyStatusObserver) {
                      kTestPublicKeysUrl);
 
   bool observer_called = false;
-  fetcher.SetStatusObserver([&](KeyFetchStatus /*status*/, uint32_t /*failures*/,
+  fetcher.AddStatusObserver([&](KeyFetchStatus /*status*/, uint32_t /*failures*/,
                                 int64_t /*attempt_time_secs*/) { observer_called = true; });
 
   const std::string pb_bytes =
@@ -565,7 +566,7 @@ TEST_F(KeyFetcherTest, ScheduledFetchNotifiesStatusObserver) {
   int64_t observed_time_secs = 0;
   uint32_t observed_shuffler_key_index = 0;
   uint32_t observed_analyzer_key_index = 0;
-  fetcher.SetStatusObserver(
+  fetcher.AddStatusObserver(
       [&](KeyFetchStatus status, uint32_t consecutive_failures, int64_t attempt_time_secs) {
         observed_status = status;
         observed_failures = consecutive_failures;
@@ -613,7 +614,7 @@ TEST_F(KeyFetcherTest, ScheduledFetchFailureAndRecoveryNotifiesStatusObserver) {
   KeyFetchStatus observed_status = KeyFetchStatus::kUninitialized;
   std::optional<uint32_t> observed_failures;
   int64_t observed_time_secs = 0;
-  fetcher.SetStatusObserver(
+  fetcher.AddStatusObserver(
       [&](KeyFetchStatus status, uint32_t consecutive_failures, int64_t attempt_time_secs) {
         observed_status = status;
         observed_failures = consecutive_failures;
@@ -645,6 +646,71 @@ TEST_F(KeyFetcherTest, ScheduledFetchFailureAndRecoveryNotifiesStatusObserver) {
   EXPECT_EQ(observed_status, KeyFetchStatus::kSuccess);
   EXPECT_EQ(observed_failures, 0u);
   EXPECT_EQ(observed_time_secs, kRecoveryAttemptSecs);
+}
+
+TEST_F(KeyFetcherTest, ScheduledFetchNotifiesMultipleStatusObserversInOrder) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+
+  const std::string pb_bytes = BuildPublicKeysBytes(
+      kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex, kUpdatedExpirationSecs);
+  auto stub_http_client =
+      std::make_unique<StubHTTPClient>(lib::HTTPResponse(pb_bytes, Status::OkStatus(), kHttpOk));
+
+  std::vector<int> call_order;
+  KeyFetchStatus first_status = KeyFetchStatus::kUninitialized;
+  KeyFetchStatus second_status = KeyFetchStatus::kUninitialized;
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     ImmediateScheduleOptions());
+  fetcher.AddStatusObserver(
+      [&](KeyFetchStatus status, uint32_t /*failures*/, int64_t /*attempt_time_secs*/) {
+        call_order.push_back(1);
+        first_status = status;
+      });
+  fetcher.AddStatusObserver(
+      [&](KeyFetchStatus status, uint32_t /*failures*/, int64_t /*attempt_time_secs*/) {
+        call_order.push_back(2);
+        second_status = status;
+      });
+
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(call_order, (std::vector<int>{1, 2}));
+  EXPECT_EQ(first_status, KeyFetchStatus::kSuccess);
+  EXPECT_EQ(second_status, KeyFetchStatus::kSuccess);
+}
+
+TEST_F(KeyFetcherTest, AddStatusObserverAfterFetchNotifiesOnlySubsequentAttempts) {
+  FakeSystemClock clock(kInitialTimeSecs);
+  util::DynamicEncryptedMessageMaker shuffler_maker(&clock);
+  util::DynamicEncryptedMessageMaker analyzer_maker(&clock);
+  auto stub_http_client = std::make_unique<StubHTTPClient>(
+      lib::HTTPResponse("unavailable", Status::OkStatus(), kHttpServiceUnavailable));
+  auto* stub_http_client_ptr = stub_http_client.get();
+  std::vector<KeyFetchStatus> observed_statuses;
+  KeyFetcher fetcher(dispatcher(), std::move(stub_http_client), &shuffler_maker, &analyzer_maker,
+                     &clock, system_data::Environment::PROD, kTestCacheDir, kTestPublicKeysUrl,
+                     ImmediateScheduleOptions());
+  fetcher.OnSystemClockBecomesAccurate();
+  RunLoopUntilIdle();
+  ASSERT_EQ(fetcher.last_fetch_status(), KeyFetchStatus::kNetworkError);
+  stub_http_client_ptr->SetResponse(
+      lib::HTTPResponse(BuildPublicKeysBytes(kFetchedShufflerKeyIndex, kFetchedAnalyzerKeyIndex,
+                                             kUpdatedExpirationSecs),
+                        Status::OkStatus(), kHttpOk));
+
+  fetcher.AddStatusObserver(
+      [&](KeyFetchStatus status, uint32_t /*failures*/, int64_t /*attempt_time_secs*/) {
+        observed_statuses.push_back(status);
+      });
+  RunLoopUntilIdle();
+  fetcher.OnNetworkReconnect();
+  RunLoopUntilIdle();
+
+  EXPECT_EQ(observed_statuses, (std::vector<KeyFetchStatus>{KeyFetchStatus::kSuccess}));
 }
 
 TEST_F(KeyFetcherTest, ScheduledFetchDiskWriteFailureStillAppliesKeysInMemory) {
@@ -1041,8 +1107,9 @@ TEST_F(KeyFetcherTest, ScheduledPollingAppliesInitialAndSteadyStateJitter) {
       .steady_state_interval = zx::hour(24),
       .steady_state_jitter = zx::min(30),
       .poll_interval = zx::hour(1),
-      .boot_clock = [this,
-                     &boot_offset] { return zx::time_boot(test_loop().Now().get()) + boot_offset; },
+      .boot_clock = [this, &boot_offset] {
+        return zx::time_boot(test_loop().Now().get()) + boot_offset;
+      },
       .urgent_expiry_threshold = kDefaultUrgentExpiryThreshold,
       .urgent_poll_interval = zx::hour(1),
       .urgent_poll_jitter = zx::sec(0),

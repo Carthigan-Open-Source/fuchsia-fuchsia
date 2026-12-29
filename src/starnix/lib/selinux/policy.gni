@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/prebuilt/cipd_prebuilt.gni")
-import("//build/testing/config.gni")
 
 _DEFAULT_INITIAL_SIDS =
     "//src/starnix/lib/selinux/testdata/policy/base/initial_sids"
@@ -37,15 +36,14 @@ template("sepolicy_source_set") {
   }
 }
 
-# Verifies and compiles a SELinux policy into a binary policy.
+# Compiles a SELinux policy into a binary policy using prebuilt `checkpolicy`.
 #
 # If `source` is specified, the policy is treated as a standalone policy and
-# verified/compiled directly without fragment merging.
+# compiled directly without fragment merging.
 #
 # If `sources` or `deps` is specified, fragments from `sources` and all
 # transitive `sepolicy_sources` metadata from `deps` are merged together with
-# `initial_sids` into a unified `.conf` file before verification and
-# compilation.
+# `initial_sids` into a unified `.conf` file before compilation.
 #
 # Parameters:
 #   source (optional)
@@ -56,12 +54,6 @@ template("sepolicy_source_set") {
 #
 #   deps (optional)
 #     List of dependencies, typically sepolicy_source_set targets.
-#
-#   prebuilt (optional)
-#     Path to the checked-in binary policy prebuilt.
-#
-#   hash_file (optional)
-#     Path to the checked-in source hash file. Defaults to "${prebuilt}.hash".
 #
 #   handle_unknown (optional)
 #     "deny" (default), "allow", or "reject".
@@ -89,41 +81,48 @@ template("sepolicy_binary") {
     output_name = invoker.output_name
   }
 
-  if (defined(invoker.prebuilt)) {
-    prebuilt_policy = invoker.prebuilt
-  } else {
-    prebuilt_policy = output_name
-  }
-
-  if (defined(invoker.hash_file)) {
-    hash_file = invoker.hash_file
-  } else {
-    hash_file = "${prebuilt_policy}.hash"
-  }
+  out_policy = "$target_out_dir/$output_name"
 
   if (defined(invoker.source)) {
-    # Standalone single-file policy: compile/verify directly on invoker.source.
-    policy_conf = invoker.source
-    policy_deps = []
+    action(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "testonly",
+                               "visibility",
+                             ])
+      script = "//src/starnix/lib/selinux/scripts/merge_policies.py"
+
+      deps = [ _CHECKPOLICY_TARGET ]
+      inputs = [
+        _CHECKPOLICY_BIN,
+        invoker.source,
+      ]
+      outputs = [ out_policy ]
+
+      args = [
+        "--checkpolicy",
+        rebase_path(_CHECKPOLICY_BIN, root_build_dir),
+        "--source",
+        rebase_path(invoker.source, root_build_dir),
+        "--output",
+        rebase_path(out_policy, root_build_dir),
+        "--handle-unknown",
+        handle_unknown,
+      ]
+    }
   } else {
-    # Composite policy:
-    # 1. Collect sepolicy_sources from deps if deps are present.
-    # 2. Merge initial_sids, direct sources, and dep fragments into $target_gen_dir/$target_name.conf.
-    # 3. Verify or compile the merged .conf file.
-
-    initial_sids = _DEFAULT_INITIAL_SIDS
-
-    merge_target = "${target_name}_merge"
-    merged_conf = "$target_gen_dir/$target_name.conf"
-    merge_depfile = "${merged_conf}.d"
-
     has_deps = defined(invoker.deps)
     if (has_deps) {
       manifest_target = "${target_name}_manifest"
       manifest_file = "$target_gen_dir/${target_name}.sources.manifest"
 
       generated_file(manifest_target) {
-        forward_variables_from(invoker, [ "testonly" ])
+        forward_variables_from(invoker,
+                               [
+                                 "applicable_licenses",
+                                 "testonly",
+                               ])
         deps = invoker.deps
         data_keys = [ "sepolicy_sources" ]
         output_conversion = "list lines"
@@ -131,12 +130,22 @@ template("sepolicy_binary") {
       }
     }
 
-    action(merge_target) {
-      forward_variables_from(invoker, [ "testonly" ])
+    action(target_name) {
+      forward_variables_from(invoker,
+                             [
+                               "applicable_licenses",
+                               "testonly",
+                               "visibility",
+                             ])
       script = "//src/starnix/lib/selinux/scripts/merge_policies.py"
 
-      inputs = [ initial_sids ]
-      deps = []
+      depfile = "$target_gen_dir/$target_name.d"
+
+      deps = [ _CHECKPOLICY_TARGET ]
+      inputs = [
+        _CHECKPOLICY_BIN,
+        _DEFAULT_INITIAL_SIDS,
+      ]
       if (has_deps) {
         deps += [ ":$manifest_target" ]
         inputs += [ manifest_file ]
@@ -145,18 +154,19 @@ template("sepolicy_binary") {
         inputs += invoker.sources
       }
 
-      outputs = [ merged_conf ]
-      depfile = merge_depfile
+      outputs = [ out_policy ]
 
       args = [
+        "--checkpolicy",
+        rebase_path(_CHECKPOLICY_BIN, root_build_dir),
         "--initial-sids",
-        rebase_path(initial_sids, root_build_dir),
+        rebase_path(_DEFAULT_INITIAL_SIDS, root_build_dir),
         "--output",
-        rebase_path(merged_conf, root_build_dir),
+        rebase_path(out_policy, root_build_dir),
         "--handle-unknown",
         handle_unknown,
         "--depfile",
-        rebase_path(merge_depfile, root_build_dir),
+        rebase_path(depfile, root_build_dir),
       ]
 
       if (has_deps) {
@@ -169,58 +179,6 @@ template("sepolicy_binary") {
       if (defined(invoker.sources)) {
         args += [ "--inputs" ] + rebase_path(invoker.sources, root_build_dir)
       }
-    }
-
-    policy_conf = merged_conf
-    policy_deps = [ ":$merge_target" ]
-  }
-
-  action(target_name) {
-    forward_variables_from(invoker,
-                           [
-                             "testonly",
-                             "visibility",
-                           ])
-    script = "//src/starnix/lib/selinux/scripts/verify_or_compile_policy.py"
-
-    out_policy = "$target_out_dir/$prebuilt_policy"
-    stamp_file = "$target_gen_dir/$target_name.verified"
-    depfile = "${stamp_file}.d"
-
-    inputs = [
-      _CHECKPOLICY_BIN,
-      policy_conf,
-    ]
-    deps = policy_deps + [ _CHECKPOLICY_TARGET ]
-
-    outputs = [
-      out_policy,
-      stamp_file,
-    ]
-
-    args = [
-      "--checkpolicy",
-      rebase_path(_CHECKPOLICY_BIN, root_build_dir),
-      "--policy-name",
-      output_name,
-      "--source",
-      rebase_path(policy_conf, root_build_dir),
-      "--prebuilt",
-      rebase_path(prebuilt_policy, root_build_dir),
-      "--hash-file",
-      rebase_path(hash_file, root_build_dir),
-      "--output",
-      rebase_path(out_policy, root_build_dir),
-      "--handle-unknown",
-      handle_unknown,
-      "--stamp",
-      rebase_path(stamp_file, root_build_dir),
-      "--depfile",
-      rebase_path(depfile, root_build_dir),
-    ]
-
-    if (update_goldens) {
-      args += [ "--bless" ]
     }
   }
 }

@@ -543,5 +543,31 @@ TEST_F(PciConfigExtendedTests, FindExtCapability) {
   EXPECT_EQ(FindExtCapability(*cfg, ExtCapability::Id::kPrecisionTimeMeasurement), std::nullopt);
 }
 
+TEST_F(PciConfigExtendedTests, MmioConfigCreateRejectsPartialSlot) {
+  // Buffer holds slot 00:00.0 (4 KiB) plus half of slot 00:00.1 (2 KiB).
+  constexpr size_t kPartialBufferSize = kExtendedConfigSize + (kExtendedConfigSize / 2);
+  FakeEcam partial(/*bus_start=*/0, /*bus_cnt=*/1, /*is_extended=*/true,
+                   /*size=*/kPartialBufferSize);
+
+  constexpr fuchsia_hardware_pci::wire::Bdf kFullSlot = {
+      .bus_id = 0,
+      .device_id = 0,
+      .function_id = 0,
+  };
+  constexpr fuchsia_hardware_pci::wire::Bdf kPartialSlot = {
+      .bus_id = 0,
+      .device_id = 0,
+      .function_id = 1,
+  };
+
+  EXPECT_OK(MmioConfig::Create(kFullSlot, partial.mmio(), /*start_bus=*/0, /*end_bus=*/0,
+                               /*is_extended=*/true)
+                .status_value());
+  EXPECT_EQ(MmioConfig::Create(kPartialSlot, partial.mmio(), /*start_bus=*/0, /*end_bus=*/0,
+                               /*is_extended=*/true)
+                .status_value(),
+            ZX_ERR_NOT_FOUND);
+}
+
 }  // namespace
 }  // namespace pci

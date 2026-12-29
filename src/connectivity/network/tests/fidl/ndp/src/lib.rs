@@ -68,7 +68,7 @@ async fn watch_ndp_option(name: &str) {
     let mut watcher = std::pin::pin!(
         fnet_ndp_ext::create_watcher_stream(
             &watcher_provider,
-            &fnet_ndp::RouterAdvertisementOptionWatcherParams {
+            fnet_ndp::RouterAdvertisementOptionWatcherParams {
                 interest_types: None,
                 interest_interface_id: Some(iface.id()),
                 ..Default::default()
@@ -141,7 +141,7 @@ async fn filters_for_rdnss(name: &str) {
     let mut watcher = std::pin::pin!(
         fnet_ndp_ext::create_watcher_stream(
             &watcher_provider,
-            &fnet_ndp::RouterAdvertisementOptionWatcherParams {
+            fnet_ndp::RouterAdvertisementOptionWatcherParams {
                 interest_types: Some(vec![
                     packet_formats_ndp::options::NdpOptionType::RecursiveDnsServer.into()
                 ]),

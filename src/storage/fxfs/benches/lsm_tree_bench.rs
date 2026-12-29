@@ -110,7 +110,7 @@ fn create_long_tree(depth: u64, size: u64) -> LSMTree<ObjectKey, ObjectValue> {
     create_tree_generic(depth, size, object_merge, true, |tree, layer_idx, items_per_layer| {
         for i in 0..items_per_layer {
             let key_id = if i % 2 == 0 { i * depth } else { i * depth + layer_idx };
-            let name = "a".repeat(300);
+            let name = vec![b'a'; 300];
             let key = ObjectKey { object_id: key_id, data: ObjectKeyData::Child { name } };
             let value = ObjectValue::child(key_id + 100, ObjectDescriptor::File);
             tree.insert(Item::new(key, value)).unwrap();
@@ -206,7 +206,7 @@ fn bench_lsm_tree(c: &mut Criterion) {
         group.bench_function(&format!("find_long_hit_depth_{}", depth), move |b| {
             let key = ObjectKey {
                 object_id: ITEMS / 2,
-                data: ObjectKeyData::Child { name: "a".repeat(300) },
+                data: ObjectKeyData::Child { name: vec![b'a'; 300] },
             };
             b.iter(|| {
                 block_on(async {

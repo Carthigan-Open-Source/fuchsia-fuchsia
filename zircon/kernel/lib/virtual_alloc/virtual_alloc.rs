@@ -6,10 +6,7 @@
 
 use crate::kernel::align::{is_rounded, roundup};
 use crate::kernel::types::PAddr;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-    ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ExistingEntryAction,
-};
+use crate::vm::arch_vm_aspace::{ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ExistingEntryAction};
 use crate::vm::page_state::VmPageState;
 use crate::vm::pmm;
 use crate::vm::vm_aspace::VmAspace;
@@ -645,7 +642,7 @@ impl VirtualAlloc {
 
     fn alloc_map_pages(&self, vaddr: usize, num_pages: usize) -> Result<(), Status> {
         const MMU_FLAGS: ArchMmuFlags =
-            ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
         assert!(num_pages > 0);
         stack_pin_init!(let alloc_pages = PageList::new());
         // Unmaps the pages mapped so far unless dismissed.
@@ -848,11 +845,8 @@ impl VirtualAlloc {
 mod tests {
     use super::VirtualAlloc;
     use super::page_list::{OwnedPage, PageList};
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-        ARCH_UNMAP_OPTION_NONE, ExistingEntryAction,
-    };
-    use crate::vm::page_state::{VmPageState, bindings as page_bindings};
+    use crate::vm::arch_vm_aspace::{ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ExistingEntryAction};
+    use crate::vm::page_state::VmPageState;
     use crate::vm::pmm_node::PmmOptDelayReuse;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_address_region::{VmAddressRegion, flag as vmar_flag};
@@ -1002,7 +996,7 @@ mod tests {
     fn virtual_alloc_smoke_test() {
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
         assert_ok!(alloc.init(vmar.base().0, vmar.size(), 1, page::SHIFT));
 
         let result = alloc.alloc_pages(8);
@@ -1030,7 +1024,7 @@ mod tests {
         let vmar = TestVmar::new();
 
         {
-            let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+            let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
             // This would only hold the bitmap, but not the padding for it
             assert_err!(
                 alloc.init(vmar.base().0, page::SIZE, 16, page::SHIFT),
@@ -1062,7 +1056,7 @@ mod tests {
         expect_true!(vmar.region_empty());
 
         {
-            let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+            let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
             // Two allocations should have a single padding between them, not double padding. To
             // have two allocations of 1 page we should have a layout of
             // [bitmap(1)] [padding(16)] [allocation(1)] [padding(16)] [allocation(1)] [padding(16)
@@ -1087,7 +1081,7 @@ mod tests {
         const NUM_ALLOC: usize = 8;
         let mut allocs = [0usize; NUM_ALLOC];
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
         assert_ok!(alloc.init(vmar.base().0, vmar.size(), 2, page::SHIFT));
 
         for slot in &mut allocs {
@@ -1148,7 +1142,7 @@ mod tests {
         const NUM_ALLOC: usize = 8;
         let mut allocs = [0usize; NUM_ALLOC];
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
         assert_ok!(alloc.init(vmar.base().0, vmar.size(), 2, page::SHIFT));
 
         for slot in &mut allocs {
@@ -1196,7 +1190,7 @@ mod tests {
     fn virtual_alloc_large_alloc_test() {
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
         assert_ok!(alloc.init(vmar.base().0, vmar.size(), 2, page::SHIFT));
 
         // Create and validate some large allocations to ensure the batching in the mapping path
@@ -1219,7 +1213,7 @@ mod tests {
     fn virtual_alloc_arch_alloc_failure_test() {
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
         assert_ok!(alloc.init(vmar.base().0, vmar.size(), 2, page::SHIFT));
 
         // Perform an allocation to see what virtual address we expect to be using.
@@ -1239,7 +1233,7 @@ mod tests {
             VmAspace::kernel_aspace().arch_aspace().map(
                 vaddr + 240 * page::SIZE,
                 slice::from_ref(&page_paddr),
-                ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags { read: true, write: true, ..Default::default() },
                 ExistingEntryAction::Error,
             )
         });
@@ -1277,7 +1271,7 @@ mod tests {
     fn virtual_alloc_zero_pages_test() {
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
 
         assert_ok!(alloc.init(vmar.base().0, vmar.size(), 1, page::SHIFT));
 
@@ -1290,7 +1284,7 @@ mod tests {
     fn virtual_alloc_init_test() {
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
 
         // Any allocation should fail.
         expect_err!(alloc.alloc_pages(1), Status::BAD_STATE);
@@ -1334,7 +1328,7 @@ mod tests {
 
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
 
         expect_ok!(alloc.init(vmar.base().0, vmar.size(), 1, TEST_HEAP_ALIGN_LOG2));
 
@@ -1404,7 +1398,7 @@ mod tests {
 
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
 
         expect_ok!(alloc.init(vmar.base().0, vmar.size(), 1, TEST_HEAP_ALIGN_LOG2));
 
@@ -1427,7 +1421,7 @@ mod tests {
     fn virtual_alloc_contiguous_fallback_test() {
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
 
         expect_ok!(alloc.init(vmar.base().0, vmar.size(), 1, TEST_HEAP_ALIGN_LOG2));
 
@@ -1463,7 +1457,7 @@ mod tests {
     fn virtual_alloc_free_boundary_test() {
         let vmar = TestVmar::new();
 
-        let mut alloc = VirtualAlloc::new(VmPageState(page_bindings::vm_page_state::ALLOC));
+        let mut alloc = VirtualAlloc::new(VmPageState::ALLOC);
         assert_ok!(alloc.init(vmar.base().0, vmar.size(), 1, page::SHIFT));
 
         let bitmap_pages = alloc.debug_bitmap_pages();

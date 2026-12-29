@@ -19,6 +19,7 @@ rustc_library(
         "src/lossy_utf8.rs",
         "src/opaque.rs",
         "src/opaque_bytes.rs",
+        "src/parse_int.rs",
         "src/pin_init.rs",
         "src/ptr.rs",
         "src/static_assert.rs",
@@ -42,7 +43,6 @@ rustc_test(
     edition = "2024",
 )
 
-# @bazel2gn:skip
 wrap_host_rust_test(
     name = "zr_host_test",
     binary_name = "zr_test",

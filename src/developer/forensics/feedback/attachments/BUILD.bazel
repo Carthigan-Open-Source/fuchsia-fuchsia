@@ -136,7 +136,7 @@ fx_cc_library(
         "//src/developer/forensics/utils:errors",
         "//src/developer/forensics/utils:storage_size",
         "//src/lib/files",
-        "//third_party/zlib",
+        "@zlib",
     ],
     # previous_boot_inspect.h unguardedly includes FIDL and Fuchsia-only headers.
     target_compatible_with = ["@platforms//os:fuchsia"],

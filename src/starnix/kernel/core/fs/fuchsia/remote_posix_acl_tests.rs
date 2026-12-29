@@ -671,10 +671,6 @@ impl SyncIoDirectory for AclTrackingSyncDirectory {
     fn sync(&self) -> Result<(), zx::Status> {
         Ok(())
     }
-
-    fn clone_proxy(&self) -> Result<Option<fio::DirectorySynchronousProxy>, zx::Status> {
-        Ok(None)
-    }
 }
 
 struct AclTrackingNodeState {

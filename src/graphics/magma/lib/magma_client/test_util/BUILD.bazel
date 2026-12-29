@@ -20,3 +20,25 @@ fx_cc_library(
     deps = ["//sdk/lib/magma_client:magma_headers"],
     alwayslink = True,
 )
+
+# NOTE: Was not gated by `if (is_fuchsia)` in GN, but `test_device_helper.h`
+# unconditionally includes Zircon and FIDL headers and depends on
+# Fuchsia-only `libmagma`.
+fx_cc_library(
+    name = "test_device_helper",
+    hdrs = ["test_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+        "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//src/graphics/lib/magma/src/libmagma",
+        "//zircon/system/ulib/zx",
+        # TODO(https://fxbug.dev/584478340): gtest_no_testonly is not yet migrated to Bazel.
+        "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gtest_no_testonly
+    ],
+    alwayslink = True,
+)

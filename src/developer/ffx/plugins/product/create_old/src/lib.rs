@@ -450,7 +450,7 @@ mod test {
                     timestamp_private_key_path: Some(pb_dir.join("keys/timestamp.json")),
                     ota_manifest_signature_path: None,
                     ota_manifest_path: None,
-                    delivery_blobs_size: None,
+                    delivery_blobs_size: Some(0),
                 }],
                 update_package_hash: None,
                 virtual_devices_path: None,
@@ -524,6 +524,13 @@ mod test {
         .unwrap();
 
         let pb = ProductBundle::try_load_from(&pb_dir).unwrap();
+        let default_blob_type = product_bundle::DeliveryBlobType::default();
+        let expected_delivery_blobs_size: u64 =
+            fs::read_dir(pb_dir.join("blobs").join(default_blob_type.as_blob_dir_name()))
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .sum();
+        assert!(expected_delivery_blobs_size > 0);
         // NB: do not assert on the package hash because this test is not hermetic; platform
         // changes such as API level bumps may change the package hash and such changes are
         // immaterial to the code under test here.
@@ -555,7 +562,7 @@ mod test {
                 timestamp_private_key_path: Some(pb_dir.join("keys/timestamp.json")),
                 ota_manifest_signature_path: None,
                 ota_manifest_path: Some(pb_dir.join("repository/ota_manifest")),
-                delivery_blobs_size: None,
+                delivery_blobs_size: Some(expected_delivery_blobs_size),
             }]
         );
     }

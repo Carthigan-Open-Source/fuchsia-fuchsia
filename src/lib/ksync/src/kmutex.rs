@@ -1483,14 +1483,10 @@ impl<Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> core::fmt::Debug
 /// preserve the intra-class ordering invariant and prevent AB/BA deadlocks, matching C++
 /// `lockdep::GuardMultiple`.
 ///
-/// Unlike `GuardMultiple`, which passes each lock's address to lockdep as its order, every lock
-/// is currently acquired with lockdep order 0, so lockdep does not validate the address ordering
-/// itself and, for `N > 1`, a tracked lock class must be `LOCK_FLAGS_MULTI_ACQUIRE` for the
-/// second acquisition not to be reported as an invalid re-acquisition. This is not checked at
-/// compile time because untracked classes (and `N <= 1`) are unaffected.
-///
-/// TODO: Pass the physical lock address as the lockdep order like C++ `GuardMultiple`, which
-/// removes the `LOCK_FLAGS_MULTI_ACQUIRE` requirement and lets lockdep validate the ordering.
+/// Like `GuardMultiple`, each lock's address is passed to lockdep as its order (see
+/// [`LockPolicy::acquire_with_order`]), so lockdep validates the address ordering and the lock
+/// class need not be `LOCK_FLAGS_MULTI_ACQUIRE`. Acquiring another instance of the class with
+/// order `0` while the guard is held is still reported as an invalid re-acquisition.
 ///
 /// Nestable lock classes and externally ordered policies are rejected at compile time. The check
 /// is against [`LockClass::FLAGS`], i.e. the member's flags as well as the raw lock type's, where
@@ -1510,6 +1506,9 @@ pub struct KMutexGuardMultiple<
     states: [P::GuardState; N],
 
     tokens: [LockToken<'a, Class>; N],
+
+    #[pin]
+    _pin: PhantomPinned,
 }
 
 impl<'a, const N: usize, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>>
@@ -1569,28 +1568,103 @@ impl<'a, const N: usize, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>
                 "KMutexGuardMultiple requires all locks to be distinct instances"
             );
         }
-        // SAFETY: The closure initializes all fields of `KMutexGuardMultiple` in-place.
-        unsafe {
-            pin_init_from_closure(move |this: *mut Self| -> Result<(), core::convert::Infallible> {
-                let mutexes_ptr =
-                    addr_of_mut!((*this).mutexes) as *mut Option<&'a KMutex<Class, M>>;
-                let states_ptr = addr_of_mut!((*this).states) as *mut P::GuardState;
+        let init = move |this: *mut Self| -> Result<(), core::convert::Infallible> {
+            struct UnwindGuard<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> {
+                mutexes_ptr: *mut Option<&'a KMutex<Class, M>>,
+                states_ptr: *mut P::GuardState,
+                acquired: usize,
+                state_initialized: bool,
+            }
 
-                for (i, lock) in locks.into_iter().enumerate() {
+            impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> Drop
+                for UnwindGuard<'a, Class, M, P>
+            {
+                fn drop(&mut self) {
+                    let initialized_states = self.acquired + usize::from(self.state_initialized);
+                    // SAFETY: `initialized_states` is within the `mutexes`/`states` arrays. For
+                    // each `k` in `(0..self.acquired).rev()`, `mutexes[k]` is `Some(lock)` and
+                    // `states[k]` is the pinned active `GuardState` acquired via
+                    // `P::acquire_with_order` on this thread, so releasing all held locks in
+                    // reverse order upholds `LockPolicy::release`. Once every lock is released,
+                    // every slot in `0..initialized_states` holds a valid inactive `GuardState`
+                    // (any unwinding `P::acquire_with_order` on slot `self.acquired` leaves that
+                    // lock unacquired and its state unregistered per `LockPolicy`), so dropping
+                    // all initialized state slots in place matches normal teardown order.
+                    unsafe {
+                        for k in (0..self.acquired).rev() {
+                            if let Some(mutex) = (*self.mutexes_ptr.add(k)).take() {
+                                P::release(&mutex.mutex, &mut *self.states_ptr.add(k));
+                            }
+                        }
+                        for k in 0..initialized_states {
+                            core::ptr::drop_in_place(self.states_ptr.add(k));
+                        }
+                    }
+                }
+            }
+
+            // SAFETY: `this` is valid for writes, properly aligned, and pinned in memory per
+            // `pin_init_from_closure`, so field projections to `mutexes` and `states` are
+            // valid and disjoint.
+            let (mutexes_ptr, states_ptr) = unsafe {
+                (
+                    addr_of_mut!((*this).mutexes).cast::<Option<&'a KMutex<Class, M>>>(),
+                    addr_of_mut!((*this).states).cast::<P::GuardState>(),
+                )
+            };
+
+            let mut unwind_guard = UnwindGuard::<Class, M, P> {
+                mutexes_ptr,
+                states_ptr,
+                acquired: 0,
+                state_initialized: false,
+            };
+
+            for (i, lock) in locks.into_iter().enumerate() {
+                let order = lock.mutex.as_mut_ptr().addr();
+                let state = P::GuardState::default();
+                // SAFETY: `i < N`, so `mutexes_ptr.add(i)` and `states_ptr.add(i)` point
+                // within the uninitialized `mutexes` and `states` arrays of `*this`.
+                let state_addr = unsafe {
                     core::ptr::write(mutexes_ptr.add(i), Some(lock));
                     let state_addr = states_ptr.add(i);
-                    core::ptr::write(state_addr, P::GuardState::default());
-                    P::acquire(&lock.mutex, &mut *state_addr, args);
+                    core::ptr::write(state_addr, state);
+                    state_addr
+                };
+                unwind_guard.state_initialized = true;
+                // SAFETY: `state_addr` is valid, properly aligned, exclusive, freshly
+                // initialized with `P::GuardState::default()`, and pinned in place until
+                // `P::release` completes if `acquire_with_order` returns normally (either via
+                // `KMutexGuardMultiple::release`/`Drop`, which is `!Unpin` due to `_pin:
+                // PhantomPinned`, or via `UnwindGuard::drop` on a later panic). If this call
+                // unwinds, `LockPolicy` leaves the lock unacquired and `state_addr` unregistered
+                // so `UnwindGuard::drop` may drop it without calling `P::release`.
+                unsafe {
+                    P::acquire_with_order(&lock.mutex, &mut *state_addr, args, order);
                 }
+                unwind_guard.state_initialized = false;
+                unwind_guard.acquired = i + 1;
+            }
 
+            // SAFETY: All `N` locks have been acquired exclusively for `'a` via
+            // `P: ExclusiveLockPolicy<M>`, justifying `LockToken::new()`, and `this` is valid
+            // for writing the remaining `tokens` and `_pin` fields.
+            unsafe {
                 core::ptr::write(
                     addr_of_mut!((*this).tokens),
                     core::array::from_fn(|_| LockToken::new()),
                 );
+                core::ptr::write(addr_of_mut!((*this)._pin), PhantomPinned);
+            }
 
-                Ok(())
-            })
-        }
+            core::mem::forget(unwind_guard);
+            Ok(())
+        };
+        // SAFETY: `init` initializes every field of `KMutexGuardMultiple` (`mutexes`, `states`,
+        // `tokens`, and `_pin`) in-place before returning `Ok(())`. If any iteration panics in an
+        // unwinding build, `UnwindGuard` releases all previously acquired locks in reverse order
+        // and drops every initialized `GuardState` slot before unwinding.
+        unsafe { pin_init_from_closure(init) }
     }
 
     /// Returns shared references to the lock proof tokens.
@@ -2439,6 +2513,252 @@ mod tests {
             assert_eq!(*g1.data1(), 10);
             assert_eq!(*g2.data1(), 30);
         }
+    }
+
+    #[test]
+    fn test_guard_multiple_calls_acquire_with_order_sorted() {
+        extern crate std;
+        use fuchsia_sync::Mutex as SyncMutex;
+        use std::vec::Vec;
+
+        // Compile-time check that `KMutexGuardMultiple` does not implement `Unpin` even when
+        // `P::GuardState` (`()`) is `Unpin`.
+        trait AmbiguousIfUnpin<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfUnpin<()> for T {}
+        impl<T: ?Sized + Unpin> AmbiguousIfUnpin<u8> for T {}
+
+        static ACQUIRES: SyncMutex<Vec<(usize, usize)>> = SyncMutex::new(Vec::new());
+        static RELEASES: SyncMutex<Vec<usize>> = SyncMutex::new(Vec::new());
+
+        #[pin_init::pin_data]
+        struct OrderRecordLock {
+            held: AtomicBool,
+        }
+
+        struct OrderRecordPolicy;
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership and recording
+        // `acquire_with_order` / `release` calls.
+        unsafe impl LockPolicy<OrderRecordLock> for OrderRecordPolicy {
+            type AcquireArgs = ();
+            type GuardState = ();
+
+            unsafe fn acquire(_lock: &OrderRecordLock, _state: &mut (), _args: ()) {
+                panic!("expected KMutexGuardMultiple to call acquire_with_order, not acquire");
+            }
+
+            unsafe fn acquire_with_order(
+                lock: &OrderRecordLock,
+                _state: &mut (),
+                _args: (),
+                order: usize,
+            ) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+                ACQUIRES.lock().push((lock.as_mut_ptr().addr(), order));
+            }
+
+            unsafe fn reacquire(lock: &OrderRecordLock, _state: &mut ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn release(lock: &OrderRecordLock, _state: &mut ()) {
+                assert!(lock.held.swap(false, Ordering::Release));
+                RELEASES.lock().push(lock.as_mut_ptr().addr());
+            }
+        }
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership.
+        unsafe impl ExclusiveLockPolicy<OrderRecordLock> for OrderRecordPolicy {}
+
+        // SAFETY: Non-zero size and unique address per instance.
+        unsafe impl RawLock for OrderRecordLock {
+            type DefaultPolicy = OrderRecordPolicy;
+
+            unsafe fn init(
+                _class_id: *const core::ffi::c_void,
+            ) -> impl PinInit<Self, core::convert::Infallible> {
+                pin_init!(Self { held: AtomicBool::new(false) })
+            }
+
+            fn as_mut_ptr(&self) -> *mut core::ffi::c_void {
+                core::ptr::from_ref(self).cast_mut().cast()
+            }
+        }
+
+        type Guard = KMutexGuardMultiple<'static, 2, MyClass, OrderRecordLock, OrderRecordPolicy>;
+        <Guard as AmbiguousIfUnpin<_>>::check();
+
+        stack_pin_init!(let m1 = KMutex::<MyClass, OrderRecordLock>::init());
+        stack_pin_init!(let m2 = KMutex::<MyClass, OrderRecordLock>::init());
+        let addr1 = m1.raw_mutex().as_mut_ptr().addr();
+        let addr2 = m2.raw_mutex().as_mut_ptr().addr();
+        let (low, high) = if addr1 < addr2 { (addr1, addr2) } else { (addr2, addr1) };
+
+        for locks in [[&*m1, &*m2], [&*m2, &*m1]] {
+            ACQUIRES.lock().clear();
+            RELEASES.lock().clear();
+            {
+                lock!(let _guards = guard_multiple(locks));
+                assert_eq!(*ACQUIRES.lock(), std::vec![(low, low), (high, high)]);
+                assert!(RELEASES.lock().is_empty());
+            }
+            assert_eq!(*RELEASES.lock(), std::vec![high, low]);
+        }
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn test_guard_multiple_unwind_releases_acquired_locks() {
+        extern crate std;
+        use fuchsia_sync::Mutex as SyncMutex;
+        use std::vec::Vec;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Release(usize),
+            DropState,
+        }
+
+        static ACQUIRE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static EVENTS: SyncMutex<Vec<Event>> = SyncMutex::new(Vec::new());
+
+        #[derive(Default)]
+        struct DropTrackState;
+
+        impl Drop for DropTrackState {
+            fn drop(&mut self) {
+                EVENTS.lock().push(Event::DropState);
+            }
+        }
+
+        #[pin_init::pin_data]
+        struct PanicThirdLock {
+            held: AtomicBool,
+        }
+
+        struct PanicThirdPolicy;
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership; panics on the third
+        // `acquire_with_order` call before taking the third lock.
+        unsafe impl LockPolicy<PanicThirdLock> for PanicThirdPolicy {
+            type AcquireArgs = ();
+            type GuardState = DropTrackState;
+
+            unsafe fn pre_validate(_lock: &PanicThirdLock, _state: &mut DropTrackState, _args: ()) {
+                panic!("pre_validate must not run on acquire_with_order without lock_dep");
+            }
+
+            unsafe fn acquire(lock: &PanicThirdLock, _state: &mut DropTrackState, _args: ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn acquire_with_order(
+                lock: &PanicThirdLock,
+                _state: &mut DropTrackState,
+                _args: (),
+                _order: usize,
+            ) {
+                if ACQUIRE_COUNT.fetch_add(1, Ordering::Relaxed) == 2 {
+                    panic!("simulated third-lock acquire panic");
+                }
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn reacquire(lock: &PanicThirdLock, _state: &mut DropTrackState) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+            }
+
+            unsafe fn release(lock: &PanicThirdLock, _state: &mut DropTrackState) {
+                assert!(lock.held.swap(false, Ordering::Release));
+                EVENTS.lock().push(Event::Release(lock.as_mut_ptr().addr()));
+            }
+        }
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership.
+        unsafe impl ExclusiveLockPolicy<PanicThirdLock> for PanicThirdPolicy {}
+
+        // SAFETY: Non-zero size and unique address per instance.
+        unsafe impl RawLock for PanicThirdLock {
+            type DefaultPolicy = PanicThirdPolicy;
+
+            unsafe fn init(
+                _class_id: *const core::ffi::c_void,
+            ) -> impl PinInit<Self, core::convert::Infallible> {
+                pin_init!(Self { held: AtomicBool::new(false) })
+            }
+
+            fn as_mut_ptr(&self) -> *mut core::ffi::c_void {
+                core::ptr::from_ref(self).cast_mut().cast()
+            }
+        }
+
+        ACQUIRE_COUNT.store(0, Ordering::Relaxed);
+        EVENTS.lock().clear();
+
+        stack_pin_init!(let m1 = KMutex::<MyClass, PanicThirdLock>::init());
+        stack_pin_init!(let m2 = KMutex::<MyClass, PanicThirdLock>::init());
+        stack_pin_init!(let m3 = KMutex::<MyClass, PanicThirdLock>::init());
+        let mut addrs = [
+            m1.raw_mutex().as_mut_ptr().addr(),
+            m2.raw_mutex().as_mut_ptr().addr(),
+            m3.raw_mutex().as_mut_ptr().addr(),
+        ];
+        addrs.sort_unstable();
+        let [low, mid, _high] = addrs;
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock!(let _guards = guard_multiple([&*m1, &*m2, &*m3]));
+        }));
+        assert!(result.is_err());
+        assert!(!m1.raw_mutex().held.load(Ordering::Acquire));
+        assert!(!m2.raw_mutex().held.load(Ordering::Acquire));
+        assert!(!m3.raw_mutex().held.load(Ordering::Acquire));
+        assert_eq!(
+            *EVENTS.lock(),
+            std::vec![
+                Event::Release(mid),
+                Event::Release(low),
+                Event::DropState,
+                Event::DropState,
+                Event::DropState,
+            ]
+        );
+
+        // Verify `LockdepTracked::acquire_with_order` forwards directly to `P::acquire_with_order`
+        // without calling `P::pre_validate` and preserves reverse unwind release order.
+        ACQUIRE_COUNT.store(0, Ordering::Relaxed);
+        EVENTS.lock().clear();
+
+        stack_pin_init!(let t1 = KMutex::<MyClass, crate::LockdepTracked<PanicThirdLock>>::init());
+        stack_pin_init!(let t2 = KMutex::<MyClass, crate::LockdepTracked<PanicThirdLock>>::init());
+        stack_pin_init!(let t3 = KMutex::<MyClass, crate::LockdepTracked<PanicThirdLock>>::init());
+        let mut tracked_addrs = [
+            t1.raw_mutex().as_mut_ptr().addr(),
+            t2.raw_mutex().as_mut_ptr().addr(),
+            t3.raw_mutex().as_mut_ptr().addr(),
+        ];
+        tracked_addrs.sort_unstable();
+        let [t_low, t_mid, _t_high] = tracked_addrs;
+
+        let tracked_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock!(let _guards = guard_multiple([&*t1, &*t2, &*t3]));
+        }));
+        assert!(tracked_result.is_err());
+        assert!(!t1.raw_mutex().held.load(Ordering::Acquire));
+        assert!(!t2.raw_mutex().held.load(Ordering::Acquire));
+        assert!(!t3.raw_mutex().held.load(Ordering::Acquire));
+        assert_eq!(
+            *EVENTS.lock(),
+            std::vec![
+                Event::Release(t_mid),
+                Event::Release(t_low),
+                Event::DropState,
+                Event::DropState,
+                Event::DropState,
+            ]
+        );
     }
 
     #[test]

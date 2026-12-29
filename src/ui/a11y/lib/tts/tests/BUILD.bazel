@@ -12,8 +12,8 @@ fx_cc_test_binary(
     srcs = ["tts_manager_unittest.cc"],
     tags = ["manual"],
     deps = [
-        "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_hlcpp",
-        "//sdk/lib/sys/cpp",
+        "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
         "//src/ui/a11y/lib/tts",

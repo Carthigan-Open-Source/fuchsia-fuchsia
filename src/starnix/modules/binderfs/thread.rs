@@ -129,6 +129,16 @@ impl CommandQueueWithWaitQueue {
         }
     }
 
+    /// Returns whether this queue contains only the `TwoWayTransactionComplete` enqueued by
+    /// `complete_begin_transaction` for the current 2-way call (and no earlier unread commands).
+    pub fn only_has_two_way_complete(&self) -> bool {
+        self.commands.len() == 1
+            && matches!(
+                self.commands.front(),
+                Some(QueuedCommand { command: Command::TwoWayTransactionComplete, .. })
+            )
+    }
+
     pub fn pop_front(&mut self) -> Option<QueuedCommand> {
         let queued = self.commands.pop_front()?;
         crate::trace::on_command_dequeued(&queued.command, queued.trace_id);
@@ -172,6 +182,19 @@ impl CommandQueueWithWaitQueue {
         }
         if pushed_any {
             self.command_event.notify();
+            self.poll_waiters.notify_fd_events(FdEvents::POLLIN);
+        }
+    }
+
+    /// Enqueues `command` and notifies FD pollers, deferring `command_event.notify()` so the
+    /// caller can wake `command_event` via `InterruptibleEvent::notify_and_wait` (`zx_futex_swap`).
+    pub fn push_back_without_command_notify(&mut self, command: QueuedCommand) {
+        // As in `push_back`, `DeferredTransactionComplete` does not make the binder FD readable on
+        // its own.
+        let notify_poll = !matches!(command.command, Command::DeferredTransactionComplete);
+        crate::trace::on_command_enqueued(&command.command, command.trace_id);
+        self.commands.push_back(command);
+        if notify_poll {
             self.poll_waiters.notify_fd_events(FdEvents::POLLIN);
         }
     }
@@ -338,8 +361,9 @@ impl BinderThread {
     }
 
     /// Assigns `worker_thread` as the PI owner of `command_event` if this thread is currently
-    /// waiting in [`BinderThreadGuard::begin_wait_requeueable`] on an unscheduled process-queue
-    /// transaction.
+    /// waiting in [`BinderThreadGuard::begin_wait_requeueable`] (or in
+    /// [`BinderThreadGuard::begin_wait`] after `EventWaitGuard::allow_requeue` is called) on an
+    /// unscheduled process-queue transaction.
     pub fn try_assign_owner(&self, worker_thread: &Arc<zx::Thread>) {
         let _ = self.command_event.assign_new_owner(worker_thread);
     }
@@ -375,6 +399,22 @@ impl BinderThread {
     pub fn get_task(&self) -> Option<Arc<Task>> {
         self.tid.get_task().ok().filter(|task| task.is_running() && task.files().is_ok())
     }
+}
+
+/// Returns whether `task` runs under a non-real-time Linux scheduling policy (`SCHED_NORMAL`,
+/// `SCHED_BATCH`, or `SCHED_IDLE`, where `task_priority() >= 0`).
+///
+/// Deferred `zx_futex_swap` handoffs only donate fair slices between fair threads. Real-time tasks
+/// (`task_priority() < 0`) instead use EDF scheduling and `OwnedWaitQueue` priority inheritance, so
+/// when either the caller or peer is real-time, waking the peer immediately during the write phase
+/// avoids one-sided Call-only half-swaps and lets EDF schedule it on another CPU right away rather
+/// than waiting for `handle_thread_read`. Note that `SCHED_NORMAL` tasks mapped to Zircon deadline
+/// profiles via `RoleOverrides` still return `true` here; `zx_futex_swap` checks the actual Zircon
+/// scheduler discipline and safely falls back to synchronous-wake placement (for calls) and
+/// `OwnedWaitQueue` priority inheritance.
+#[inline]
+pub(crate) fn has_normal_scheduling_priority(task: &Task) -> bool {
+    task.scheduler_state.lock().task_priority() >= 0
 }
 
 impl Releasable for BinderThread {
@@ -416,6 +456,17 @@ impl Releasable for BinderThread {
             self.freeze_waiters.notify_all();
         }
     }
+}
+
+/// A 2-way `Command::Transaction` staged during `BINDER_WRITE_READ` to be dispatched via
+/// `InterruptibleEvent::notify_and_wait` (`zx_futex_swap`) in `handle_thread_read`.
+#[derive(Debug)]
+pub struct StagedSwapCall {
+    pub target_proc: WeakRef<BinderProcess>,
+    pub target_thread: Option<WeakRef<BinderThread>>,
+    pub target_thread_tid: Option<Pid>,
+    pub queued: QueuedCommand,
+    pub expected_len: usize,
 }
 
 /// The mutable state of a binder thread.
@@ -509,8 +560,8 @@ impl<'a> BinderThreadGuard<'a> {
         InFlightTransactionGuard { thread: self.thread }
     }
 
-    /// Enqueues `Command::TwoWayTransactionComplete` and pushes `sender` onto `transactions`,
-    /// consuming the [`InFlightTransactionGuard`] token.
+    /// Enqueues `Command::TwoWayTransactionComplete` without notifying `command_event` and pushes
+    /// `sender` onto `transactions`, consuming the [`InFlightTransactionGuard`] token.
     pub fn complete_begin_transaction(
         &mut self,
         in_flight: InFlightTransactionGuard<'_>,
@@ -520,7 +571,7 @@ impl<'a> BinderThreadGuard<'a> {
         debug_assert!(self.guard.transaction_in_flight);
         in_flight.deactivate();
         self.guard.transaction_in_flight = false;
-        self.guard.enqueue_command(Command::TwoWayTransactionComplete.into());
+        self.guard.enqueue_command_without_notify(Command::TwoWayTransactionComplete.into());
         self.guard.transactions.push(TransactionRole::Sender(sender));
     }
 
@@ -555,8 +606,8 @@ impl<'a> BinderThreadGuard<'a> {
 
     /// Completes an in-flight reply by clearing `reply_in_flight` and enqueuing
     /// `Command::TransactionComplete`, or `Command::DeferredTransactionComplete` if
-    /// `defer_complete` (the reply was sent with `TF_DEFER_COMPLETE`), consuming the
-    /// [`InFlightReplyGuard`] token.
+    /// `defer_complete` (the reply was sent with `TF_DEFER_COMPLETE`), without notifying
+    /// `command_event`, consuming the [`InFlightReplyGuard`] token.
     pub fn complete_reply(&mut self, in_flight: InFlightReplyGuard<'_>, defer_complete: bool) {
         debug_assert!(std::ptr::eq(self.thread, in_flight.thread));
         debug_assert!(self.guard.reply_in_flight);
@@ -567,10 +618,11 @@ impl<'a> BinderThreadGuard<'a> {
         } else {
             Command::TransactionComplete
         };
-        self.guard.enqueue_command(command.into());
+        self.guard.enqueue_command_without_notify(command.into());
     }
 
-    /// Initiates a non-requeueable wait on this thread's `command_event` while holding
+    /// Initiates a non-requeueable wait (unless [`EventWaitGuard::allow_requeue`] is called) on
+    /// this thread's `command_event` while holding
     /// `BinderThreadGuard`, so dropping the guard immediately afterward observes the waiting state
     /// and registers the thread in `available_threads` if eligible.
     ///
@@ -578,8 +630,9 @@ impl<'a> BinderThreadGuard<'a> {
     /// `available_threads` even if `available` is still set, e.g. if its previous wait ended
     /// without its state being locked since.
     ///
-    /// Calls to [`BinderThread::try_assign_owner`] during this wait are rejected, preserving any
-    /// known PI owner passed to `block_until`.
+    /// Calls to [`BinderThread::try_assign_owner`] during this wait are rejected unless
+    /// [`EventWaitGuard::allow_requeue`] is called, preserving any known PI owner passed to
+    /// `block_until`.
     ///
     /// # Panics
     ///
@@ -718,6 +771,13 @@ impl BinderThreadState {
         self.command_queue.push_back(command);
     }
 
+    /// Enqueues `command` for the thread and notifies FD pollers, deferring
+    /// `command_event.notify()` so the caller can wake `command_event` via
+    /// `InterruptibleEvent::notify_and_wait` (`zx_futex_swap`).
+    pub fn enqueue_command_without_notify(&mut self, command: QueuedCommand) {
+        self.command_queue.push_back_without_command_notify(command);
+    }
+
     /// Notifies this thread that the reply to the transaction it sent to `target_proc` could not
     /// be delivered because of `error`, and pops that transaction from its transaction stack.
     ///
@@ -756,6 +816,58 @@ impl BinderThreadState {
                 .commands
                 .iter()
                 .any(|queued| matches!(queued.command, Command::Transaction { .. }))
+    }
+
+    /// Records the `zx_thread` handle of the pool thread selected to serve the outgoing 2-way
+    /// transaction at `expected_len` on `self.transactions` targeting `target_proc_id`, for
+    /// priority inheritance. The frame's `target_thread` is left unset, so the frame stays bound
+    /// to the target process.
+    pub fn set_sender_target_thread(
+        &mut self,
+        expected_len: usize,
+        target_proc_id: u64,
+        zx_thread: Arc<zx::Thread>,
+    ) {
+        // If in the time between us dropping the thread lock and reacquiring
+        // it, if target has died, generate_dead_replies could have popped the
+        // transaction from our stack.
+        if self.transactions.len() == expected_len
+            && let Some(&mut TransactionRole::Sender(TransactionSender {
+                target_proc: ref id,
+                is_alive: true,
+                target_thread_handle: ref mut t_handle,
+                ..
+            })) = self.transactions.last_mut()
+            && *id == target_proc_id
+        {
+            *t_handle = Some(zx_thread);
+        }
+    }
+
+    /// Marks the staged outgoing 2-way `TransactionRole::Sender` frame at `expected_len` as dead
+    /// and enqueues `Command::DeadReply` if it is still the top alive sender frame targeting
+    /// `target_proc_id` (and `target_thread_tid`, if thread-targeted).
+    pub fn generate_dead_reply_for_staged_call(
+        &mut self,
+        expected_len: usize,
+        target_proc_id: u64,
+        target_thread_tid: Option<&Pid>,
+    ) {
+        if self.transactions.len() == expected_len
+            && let Some(top_transaction) = self.transactions.last_mut()
+            && matches!(
+                top_transaction,
+                TransactionRole::Sender(TransactionSender {
+                    target_proc,
+                    is_alive: true,
+                    ..
+                }) if *target_proc == target_proc_id
+            )
+            && top_transaction.mark_dead(target_proc_id, target_thread_tid)
+            && let Some(TransactionRole::Sender(sender)) = self.transactions.pop()
+        {
+            self.enqueue_command(QueuedCommand::new(Command::DeadReply, sender.trace_id));
+        }
     }
 }
 

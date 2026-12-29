@@ -53,7 +53,7 @@ zx_status_t UsbAudioControlInterface::Initialize(DescriptorListMemory::Iterator*
   }
 
   desc_list_ = iter->desc_list();
-  interface_hdr_ = iter->hdr_as<usb_interface_descriptor_t>();
+  interface_hdr_ = iter->hdr_as<usb_interface_info_descriptor_t>();
 
   // These should already have been checked before Initialize was called.
   ZX_DEBUG_ASSERT(interface_hdr_ != nullptr);
@@ -116,7 +116,7 @@ zx_status_t UsbAudioControlInterface::Initialize(DescriptorListMemory::Iterator*
   // Next, give each Unit/Terminal a chance to probe any state they will need
   // to operate which will require performing actual USB transactions.
   for (auto& unit : units_) {
-    zx_status_t res = unit.Probe(parent_.usb_proto());
+    zx_status_t res = unit.Probe(parent_.usb_client());
     if (res != ZX_OK) {
       LOG(ERROR, "Failed to probe %s (id %u) during initialization!", unit.type_name(), unit.id());
       return res;
@@ -157,7 +157,7 @@ zx_status_t UsbAudioControlInterface::Initialize(DescriptorListMemory::Iterator*
     if (path != nullptr) {
       LOG(DEBUG, "Found valid path!");
 
-      zx_status_t status = path->Setup(parent_.usb_proto());
+      zx_status_t status = path->Setup(parent_.usb_client());
       if (status != ZX_OK) {
         LOG(DEBUG, "Failed to setup path! (status %d)", status);
       } else {
@@ -174,7 +174,7 @@ zx_status_t UsbAudioControlInterface::Initialize(DescriptorListMemory::Iterator*
   for (auto& unit : units_) {
     if ((unit.type() == AudioUnit::Type::FeatureUnit) && !unit.in_use()) {
       auto& feature_unit = static_cast<FeatureUnit&>(unit);
-      feature_unit.SetMute(parent_.usb_proto(), true);
+      feature_unit.SetMute(parent_.usb_client(), true);
     }
 
     // TODO(johngro) : If we encounter un-used mixer nodes, we should set

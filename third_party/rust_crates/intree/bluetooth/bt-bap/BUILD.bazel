@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -70,6 +69,7 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "0.0.1",
+    visibility = ["//:__subpackages__"],
     deps = [
         "//third_party/rust_crates/intree/bluetooth/bt-common:bt_common",
     ],

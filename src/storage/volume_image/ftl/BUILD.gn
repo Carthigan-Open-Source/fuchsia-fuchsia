@@ -3,32 +3,23 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_host_tool.gni")
-import("//build/host.gni")
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/block/drivers/ftl/tests:shared migrate
-executable("ftl-volume-extractor") {
-  output_name = "ftl-volume-extractor"
-  sources = [ "ftl_volume_extractor.cc" ]
-  deps = [
-    "//src/devices/block/drivers/ftl/tests:shared",
-    "//src/storage/lib/ftl",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/zx",
-    "//zircon/third_party/ulib/safemath",
-  ]
-}
-
-install_host_tools("ftl-volume-extractor-host") {
-  deps = [ ":ftl-volume-extractor" ]
-  outputs = [ "ftl-volume-extractor" ]
-}
 
 if (is_host) {
+  bazel_host_tool("ftl-volume-extractor") {
+    bazel_target = ":ftl-volume-extractor"
+    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/ftl-volume-extractor"
+    install_host_tool = true
+  }
+
   bazel_host_tool("nandoob-converter") {
     bazel_target = ":nandoob-converter"
     bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/nandoob-converter"
     install_host_tool = true
   }
+}
+
+group("ftl-volume-extractor-host") {
+  deps = [ ":ftl-volume-extractor($host_toolchain)" ]
 }
 
 group("nandoob-converter-host") {

@@ -5,8 +5,10 @@
 use crate::callback_interface::{Interface, Request, SessionManager};
 use crate::{Operation, RequestId};
 use anyhow::{Error, ensure};
+use fuchsia_async as fasync;
 use mapping::reader::{BlockService, MAX_READ_BUFFER_SIZE};
 use std::borrow::Borrow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use storage_device::buffer::OwnedBuffer;
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
@@ -14,21 +16,42 @@ use storage_units::{BlockSize, page_size};
 
 const DEFAULT_BUFFER_POOL_CAPACITY: usize = MAX_READ_BUFFER_SIZE * 16;
 
+// Matches Fxfs's transfer-buffer cleanup interval so bursty I/O avoids extra decommit syscalls
+// while idle pools release their committed pages.
+const CLEAN_TRANSFER_BUFFER_INTERVAL: fasync::MonotonicDuration =
+    fasync::MonotonicDuration::from_seconds(60);
+
 /// Default fallback implementation of [`BlockService`] for
 /// [`callback_interface::Interface`] backends (such as C++ drivers / virtio-block)
 /// that return the default implementation from `into_block_service`.
 pub struct DefaultCallbackBlockService<I: Interface + ?Sized> {
     orchestrator: Weak<I::Orchestrator>,
     allocator: Arc<BufferAllocator>,
+    clean_scheduled: Arc<AtomicBool>,
+    cleaner_scope: fasync::Scope,
     block_size: u32,
     max_transfer_bytes: usize,
 }
 
 impl<I: Interface + ?Sized> DefaultCallbackBlockService<I> {
+    /// Creates a new service with the default transfer-buffer pool capacity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor, or if the
+    /// session manager's block size is not a non-zero power of two or exceeds the default pool
+    /// capacity.
     pub fn new(orchestrator: &Arc<I::Orchestrator>) -> Self {
         Self::new_with_pool_capacity(orchestrator, DEFAULT_BUFFER_POOL_CAPACITY)
     }
 
+    /// Creates a new service with a transfer-buffer pool of `pool_capacity` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor, if the session
+    /// manager's block size is not a non-zero power of two, or if `pool_capacity` is smaller than
+    /// `max(block_size, page_size())`.
     pub fn new_with_pool_capacity(
         orchestrator: &Arc<I::Orchestrator>,
         pool_capacity: usize,
@@ -54,12 +77,48 @@ impl<I: Interface + ?Sized> DefaultCallbackBlockService<I> {
                 .max(page_size().into()),
             source,
         ));
+
+        // Attach the cleaner to a child of the global scope rather than the caller's scope so it
+        // survives if the first FIDL connection that initialized this memoized service closes,
+        // while still cancelling pending timers when this service is dropped.
+        let cleaner_scope = fasync::Scope::global().new_child_with_name("block_service_cleaner");
         Self {
             orchestrator: Arc::downgrade(orchestrator),
             allocator,
+            clean_scheduled: Arc::new(AtomicBool::new(false)),
+            cleaner_scope,
             block_size,
             max_transfer_bytes,
         }
+    }
+
+    fn schedule_clean(&self) {
+        // `Relaxed` is sufficient: `scope.spawn` establishes happens-before between `swap(true)`
+        // and the timer task's `store(false)`, and `allocator`'s internal mutex synchronizes
+        // `clean_transfer_buffer` with subsequent allocations.
+        if self.clean_scheduled.load(Ordering::Relaxed)
+            || self.clean_scheduled.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        let allocator = Arc::downgrade(&self.allocator);
+        let scheduled = Arc::clone(&self.clean_scheduled);
+        self.cleaner_scope.spawn(async move {
+            loop {
+                fasync::Timer::new(CLEAN_TRANSFER_BUFFER_INTERVAL).await;
+
+                // Clear `scheduled` before cleaning so a concurrent `allocate_buffer` that acquires
+                // the allocator lock after the clean observes `false` and schedules a follow-up
+                // clean. If allocations remain in use, keep looping unless another caller already
+                // claimed the next timer.
+                scheduled.store(false, Ordering::Relaxed);
+                if allocator.upgrade().is_none_or(|a| a.clean_transfer_buffer() == 0)
+                    || scheduled.swap(true, Ordering::Relaxed)
+                {
+                    return;
+                }
+            }
+        });
     }
 
     pub fn orchestrator(&self) -> Option<Arc<I::Orchestrator>> {
@@ -77,7 +136,9 @@ impl<I: Interface + ?Sized> BlockService for DefaultCallbackBlockService<I> {
             .min(MAX_READ_BUFFER_SIZE)
             .min(self.max_transfer_bytes)
             .min(self.allocator.buffer_source().size());
-        Ok(self.allocator.allocate_buffer_sync_owned(max_len))
+        let buffer = self.allocator.allocate_buffer_sync_owned(max_len);
+        self.schedule_clean();
+        Ok(buffer)
     }
 
     fn read_blocks(
@@ -149,13 +210,14 @@ mod tests {
     use mapping::reader::read_aligned_range;
     use std::borrow::Cow;
     use std::ops::ControlFlow;
+    use std::pin::pin;
 
     const BLOCK_SIZE: u32 = 512;
 
     use crate::testing::MockInterface;
 
-    #[test]
-    fn test_into_block_service_memoization() {
+    #[fuchsia::test]
+    async fn test_into_block_service_memoization() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let interface = Arc::new(MockInterface::new(tx));
         let session_manager = Arc::new(SessionManager::new(interface.clone(), BLOCK_SIZE));
@@ -216,8 +278,8 @@ mod tests {
         assert!(Arc::ptr_eq(&service, &(custom_service as Arc<dyn BlockService>)));
     }
 
-    #[test]
-    fn test_default_callback_block_service_weak_ref_no_cycle() {
+    #[fuchsia::test]
+    async fn test_default_callback_block_service_weak_ref_no_cycle() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let interface = Arc::new(MockInterface::new(tx));
         let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
@@ -298,8 +360,8 @@ mod tests {
         recv.await.unwrap();
     }
 
-    #[test]
-    fn test_default_callback_block_service_respects_max_transfer_blocks() {
+    #[fuchsia::test]
+    async fn test_default_callback_block_service_respects_max_transfer_blocks() {
         struct MaxTransferInterface {
             max_transfer_blocks: Option<std::num::NonZero<u32>>,
         }
@@ -326,8 +388,8 @@ mod tests {
         assert_eq!(buf.len(), 8192);
     }
 
-    #[test]
-    fn test_dropped_internal_read_callback_completes_with_canceled() {
+    #[fuchsia::test]
+    async fn test_dropped_internal_read_callback_completes_with_canceled() {
         let (tx, rx) = std::sync::mpsc::channel();
         let interface = Arc::new(MockInterface::new(tx));
         let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
@@ -358,5 +420,132 @@ mod tests {
         let err = done_rx.recv().unwrap().expect_err("Expected CANCELED error");
         assert_eq!(err.root_cause().downcast_ref::<zx::Status>(), Some(&zx::Status::CANCELED));
         assert!(service.allocator().try_allocate_buffer(4096).is_ok());
+    }
+
+    fn make_test_service(
+        pool_capacity: usize,
+    ) -> (Arc<SessionManager<MockInterface>>, DefaultCallbackBlockService<MockInterface>) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+        let service = DefaultCallbackBlockService::<MockInterface>::new_with_pool_capacity(
+            &session_manager,
+            pool_capacity,
+        );
+        (session_manager, service)
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_clean_transfer_buffer_after_idle_is_one_shot() {
+        let mut now = fasync::MonotonicInstant::from_nanos(0);
+        fasync::TestExecutor::advance_to(now).await;
+
+        let (_session_manager, service) = make_test_service(64 * 1024);
+        let vmo = service.allocator().vmo().unwrap();
+
+        let buf = service.allocate_buffer(4096).unwrap();
+        vmo.write(&[0x5a; 4096], buf.range().start as u64).unwrap();
+        drop(buf);
+        assert!(vmo.info().unwrap().committed_bytes >= 4096);
+
+        // Not cleaned before the interval elapses, and a second allocation while already armed
+        // does not schedule a duplicate timer.
+        fasync::TestExecutor::advance_to(
+            now + CLEAN_TRANSFER_BUFFER_INTERVAL - fasync::MonotonicDuration::from_seconds(1),
+        )
+        .await;
+        assert!(vmo.info().unwrap().committed_bytes >= 4096);
+        drop(service.allocate_buffer(4096).unwrap());
+
+        // Cleaned once the interval elapses, with no further timer armed while idle.
+        now += CLEAN_TRANSFER_BUFFER_INTERVAL;
+        fasync::TestExecutor::advance_to(now).await;
+        assert_eq!(vmo.info().unwrap().committed_bytes, 0);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
+
+        // A later allocation after going idle re-arms cleanup.
+        let buf = service.allocate_buffer(4096).unwrap();
+        vmo.write(&[0x5b; 4096], buf.range().start as u64).unwrap();
+        drop(buf);
+        assert!(vmo.info().unwrap().committed_bytes >= 4096);
+
+        now += CLEAN_TRANSFER_BUFFER_INTERVAL;
+        fasync::TestExecutor::advance_to(now).await;
+        assert_eq!(vmo.info().unwrap().committed_bytes, 0);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_clean_transfer_buffer_reschedules_when_buffer_crosses_interval() {
+        let start = fasync::MonotonicInstant::from_nanos(0);
+        fasync::TestExecutor::advance_to(start).await;
+
+        let (_session_manager, service) = make_test_service(64 * 1024);
+        let vmo = service.allocator().vmo().unwrap();
+
+        let buf = service.allocate_buffer(4096).unwrap();
+        vmo.write(&[0xab; 4096], buf.range().start as u64).unwrap();
+
+        // Timer fires while the buffer is still held (e.g. in-flight read or deferred drop); its
+        // pages must remain intact and a follow-up timer must be scheduled.
+        fasync::TestExecutor::advance_to(start + CLEAN_TRANSFER_BUFFER_INTERVAL).await;
+        assert!(vmo.info().unwrap().committed_bytes >= 4096);
+        assert!(fasync::TestExecutor::next_timer().is_some());
+
+        // Dropping the buffer lets the follow-up clean reclaim its pages and then stop.
+        drop(buf);
+        fasync::TestExecutor::advance_to(start + CLEAN_TRANSFER_BUFFER_INTERVAL * 2).await;
+        assert_eq!(vmo.info().unwrap().committed_bytes, 0);
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_clean_transfer_buffer_survives_child_scope_and_cancels_on_drop() {
+        let start = fasync::MonotonicInstant::from_nanos(0);
+        fasync::TestExecutor::advance_to(start).await;
+
+        // Construct the service inside a child scope that is then cancelled.
+        let child_scope = fasync::Scope::new_with_name("test_child");
+        let (_session_manager, service) =
+            child_scope.compute(async { make_test_service(64 * 1024) }).await;
+        child_scope.cancel().await;
+
+        drop(service.allocate_buffer(4096).unwrap());
+        fasync::TestExecutor::advance_to(start).await;
+        assert!(fasync::TestExecutor::next_timer().is_some());
+
+        // Dropping the service cancels its pending cleanup timer.
+        drop(service);
+        fasync::TestExecutor::advance_to(start).await;
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
+    }
+
+    #[fuchsia::test]
+    fn test_clean_transfer_buffer_drop_after_executor() {
+        let start = fasync::MonotonicInstant::from_nanos(0);
+
+        for expire_timer in [false, true] {
+            let mut executor = fasync::TestExecutor::new_with_fake_time();
+            executor.set_fake_time(start);
+            let (session_manager, service) = make_test_service(4096);
+
+            drop(service.allocate_buffer(4096).unwrap());
+            let target = if expire_timer { start + CLEAN_TRANSFER_BUFFER_INTERVAL } else { start };
+            assert!(
+                executor
+                    .run_until_stalled(&mut pin!(fasync::TestExecutor::advance_to(target)))
+                    .is_ready()
+            );
+            assert_eq!(fasync::TestExecutor::next_timer().is_some(), !expire_timer);
+
+            // Mirrors `c_interface` teardown, where the executor is dropped before the
+            // `SessionManager` and `DefaultCallbackBlockService`.
+            drop(executor);
+            if expire_timer {
+                drop(service.allocate_buffer(4096).unwrap());
+            }
+            drop(service);
+            drop(session_manager);
+        }
     }
 }

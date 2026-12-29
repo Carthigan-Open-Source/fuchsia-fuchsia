@@ -9,6 +9,7 @@
 #include <lib/fit/result.h>
 #include <lib/fpromise/sequencer.h>
 #include <lib/syslog/cpp/macros.h>
+#include <zircon/status.h>
 #include <zircon/syscalls.h>
 
 #include <algorithm>
@@ -29,16 +30,27 @@ namespace screen_capture {
 ScreenCapture::ScreenCapture(std::shared_ptr<ScreenCaptureBufferCollectionImporter>
                                  screen_capture_buffer_collection_importer,
                              std::shared_ptr<flatland::Renderer> renderer,
-                             GetRenderables get_renderables)
+                             GetRenderables get_renderables,
+                             PendingFrameWaits* shared_pending_frame_waits)
     : screen_capture_buffer_collection_importer_(
           std::move(screen_capture_buffer_collection_importer)),
       renderer_(std::move(renderer)),
       get_renderables_(std::move(get_renderables)),
-      executor_(async_get_default_dispatcher()) {
+      executor_(async_get_default_dispatcher()),
+      pending_frame_waits_(shared_pending_frame_waits ? shared_pending_frame_waits
+                                                      : &owned_pending_frame_waits_) {
   FX_DCHECK(screen_capture_buffer_collection_importer_);
 }
 
-ScreenCapture::~ScreenCapture() { ClearImages(); }
+ScreenCapture::~ScreenCapture() {
+  // Only cancel waits owned by this instance; manager-owned waits survive client disconnect so
+  // one-shot callers that close their channel still have their event signaled. Do not dereference
+  // `pending_frame_waits_` or invoke `get_renderables_` here because a shared owner (such as
+  // `ScreenCaptureManager`) may have already destroyed them before this instance's asynchronous
+  // FIDL teardown runs.
+  owned_pending_frame_waits_.waits_.clear();
+  ClearImages();
+}
 
 void ScreenCapture::Configure(ConfigureRequestView request, ConfigureCompleter::Sync& completer) {
   Configure(std::move(*request), [completer = completer.ToAsync()](auto result) mutable {
@@ -80,10 +92,9 @@ void ScreenCapture::Configure(
   }
 
   // Release any existing buffers and reset image_ids_ and available_buffers_
-  // TODO(https://fxbug.dev/584250961): Destroying `ScreenCapture` or calling `Configure()` again
-  // while a previous `Configure()`'s import continuations are pending leaks imported images, and
-  // overlapping `Configure()` calls let stale continuations corrupt `image_ids_`,
-  // `available_buffers_`, and `configure_state_`.
+  // TODO(https://fxbug.dev/592727814): Calling `Configure()` again while a previous `Configure()`'s
+  // import continuations are pending leaks imported images, and overlapping `Configure()` calls let
+  // stale continuations corrupt `image_ids_`, `available_buffers_`, and `configure_state_`.
   ClearImages(ConfigureState::kConfiguring);
 
   // Create the associated metadata. Note that clients are responsible for ensuring reasonable
@@ -99,9 +110,10 @@ void ScreenCapture::Configure(
   fpromise::sequencer seq;
   std::vector<fpromise::promise<>> promises;
   promises.reserve(args.buffer_count());
-  // The loop starts each buffer's initial render-target import eagerly, and `seq` orders the
-  // continuations (the per-collection readback reset and fallback imports) in buffer order so later
-  // buffers observe the first buffer's reset.
+  // `ImportBufferImage()` defers its renderer import until its promise is first polled, so `seq`
+  // runs each buffer's whole import (the initial render-target import, the per-collection readback
+  // reset and the fallback imports) in buffer order, and later buffers observe the first buffer's
+  // reset.
   for (uint32_t i = 0; i < args.buffer_count(); i++) {
     metadata.identifier = allocation::GenerateUniqueImageId();
     metadata.vmo_index = i;
@@ -181,6 +193,23 @@ void ScreenCapture::GetNextFrame(
     return;
   }
 
+  zx::event client_event = std::move(args.event());
+  if (const zx_status_t status = client_event.signal(ZX_EVENT_SIGNALED, 0); status != ZX_OK) {
+    FX_LOGS(WARNING) << "ScreenCapture::GetNextFrame: Event is invalid or lacks signal rights: "
+                     << zx_status_get_string(status);
+    callback(fit::error(ScreenCaptureError::kInvalidArgs));
+    return;
+  }
+
+  zx::event release_fence;
+  const zx_status_t create_status = zx::event::create(0, &release_fence);
+  if (create_status != ZX_OK) {
+    FX_LOGS(ERROR) << "ScreenCapture::GetNextFrame: Failed to create release fence: "
+                   << zx_status_get_string(create_status);
+    callback(fit::error(ScreenCaptureError::kBadOperation));
+    return;
+  }
+
   // Get renderables from the engine.
   // TODO(https://fxbug.dev/42179243): Ensure this does not happen more than once in the same vsync.
   auto renderables = get_renderables_();
@@ -194,10 +223,39 @@ void ScreenCapture::GetNextFrame(
   const auto rotated_layers =
       RotateRenderables(renderables, stream_rotation_, image_width, image_height);
 
-  // Render content into user-provided buffer, which will signal the user-provided event.
-  std::span release_fences(&args.event(), 1);
+  // Pass an internal release fence to the renderer and forward the completion signal to
+  // `client_event` once rendering finishes, so the client cannot manipulate or pre-signal the
+  // semaphore event used by the renderer.
+  std::span<zx::event> release_fences(&release_fence, 1);
 
   renderer_->Render(metadata, rotated_layers, {.release_fences = release_fences});
+
+  // Synchronous renderers such as `NullRenderer` signal `release_fence` inside `Render()`, so
+  // forward immediately to signal `client_event` before `callback` runs and avoid registering an
+  // async wait.
+  if (release_fence.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK) {
+    client_event.signal(0, ZX_EVENT_SIGNALED);
+  } else {
+    PendingFrameWaits* pending_waits = pending_frame_waits_;
+    auto wait_it = pending_waits->waits_.emplace(pending_waits->waits_.end(),
+                                                 std::move(release_fence), std::move(client_event));
+    const zx_status_t wait_status = wait_it->wait.Begin(
+        executor_.dispatcher(),
+        [pending_waits, wait_it](async_dispatcher_t*, async::WaitOnce*, zx_status_t status,
+                                 const zx_packet_signal_t*) {
+          if (status == ZX_OK) {
+            wait_it->client_event.signal(0, ZX_EVENT_SIGNALED);
+          }
+          pending_waits->waits_.erase(wait_it);
+        });
+    if (wait_status != ZX_OK) {
+      FX_LOGS(ERROR) << "ScreenCapture::GetNextFrame: Failed to begin wait on release fence: "
+                     << zx_status_get_string(wait_status);
+      pending_waits->waits_.erase(wait_it);
+      callback(fit::error(ScreenCaptureError::kBadOperation));
+      return;
+    }
+  }
 
   fidl::Arena arena;
   auto frame_info =

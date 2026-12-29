@@ -99,6 +99,11 @@ class NetworkDeviceIfc : public fdf::WireServer<netdriver::NetworkDeviceIfc> {
   }
   void RequestRxSpace(netdriver::wire::NetworkDeviceIfcRequestRxSpaceRequest* request,
                       fdf::Arena& arena, RequestRxSpaceCompleter::Sync& completer) override {}
+  void AttachInterfaceManagementConnector(
+      netdriver::wire::NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+      fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) override {
+    completer.buffer(arena).Reply(fit::error(ZX_ERR_NOT_SUPPORTED));
+  }
 
  private:
   fdf::ClientEnd<netdriver::NetworkDeviceIfc> ifc_client_end_;

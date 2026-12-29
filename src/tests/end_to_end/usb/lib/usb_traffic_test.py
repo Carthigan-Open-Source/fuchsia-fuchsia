@@ -11,6 +11,7 @@ import threading
 import unittest
 from unittest import mock
 
+from honeydew import errors as honeydew_errors
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.typing import custom_types
 from honeydew.utils import deadline as honeydew_deadline
@@ -188,6 +189,47 @@ class UsbTrafficTest(unittest.TestCase):
             loop.call_soon_threadsafe(loop.stop)
             thread.join()
             loop.close()
+
+    @mock.patch.object(usb_traffic, "cdc_ssh", autospec=True, spec_set=True)
+    def test_check_cdc_traffic_uses_direct_cdc_when_ffx_unavailable(
+        self, mock_cdc_ssh: mock.Mock
+    ) -> None:
+        dut = mock.MagicMock()
+        dut.ffx.is_available = False
+        dut.ffx.get_target_address.side_effect = (
+            honeydew_errors.NotEnabledError("ffx unavailable")
+        )
+        ffx_cfg = mock.MagicMock()
+        endpoint = cdc_ssh.CdcEndpoint("fe80::5", "enx5", "enx5")
+        mock_cdc_ssh.discover_cdc_endpoint = mock.AsyncMock(
+            return_value=endpoint
+        )
+        mock_cdc_ssh.resolve_ssh_key_paths.return_value = ("/tmp/key",)
+        mock_cdc_ssh.resolve_ssh_auth_sock.return_value = "/tmp/agent.sock"
+        mock_cdc_ssh.run_cdc_ssh_cmd.return_value = subprocess.CompletedProcess(
+            args=("ssh",), returncode=0, stdout="X" * 16, stderr=""
+        )
+
+        usb_traffic.check_cdc_traffic(
+            dut,
+            size_bytes=16,
+            timeout_sec=20.0,
+            phase="cdc_only",
+            serial="SER_CDC",
+            ffx_cfg=ffx_cfg,
+        )
+
+        mock_cdc_ssh.discover_cdc_endpoint.assert_awaited_once()
+        _, discover_kwargs = mock_cdc_ssh.discover_cdc_endpoint.call_args
+        self.assertEqual(discover_kwargs["serial"], "SER_CDC")
+        self.assertIs(discover_kwargs["ffx_cfg"], ffx_cfg)
+        mock_cdc_ssh.resolve_ssh_key_paths.assert_called_once_with(
+            dut, ffx_cfg=ffx_cfg
+        )
+        mock_cdc_ssh.resolve_ssh_auth_sock.assert_called_once_with(
+            dut, ffx_cfg=ffx_cfg
+        )
+        dut.ffx.run.assert_not_called()
 
 
 class UsbTrafficAsyncCallerTest(unittest.IsolatedAsyncioTestCase):

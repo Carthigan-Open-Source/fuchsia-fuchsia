@@ -7,18 +7,24 @@
 #include <fidl/fuchsia.boot/cpp/test_base.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/zx/object.h>
+#include <lib/zx/result.h>
 #include <unistd.h>
 #include <zircon/status.h>
 
 #include <memory>
 #include <string>
+#include <string_view>
 
+#include <fbl/ref_ptr.h>
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
 #include "src/developer/sshd-host/authorized_keys.h"
 #include "src/developer/sshd-host/constants.h"
+#include "src/developer/vsock-sshd-host/data_dir.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/storage/lib/vfs/cpp/pseudo_dir.h"
+#include "src/storage/lib/vfs/cpp/vnode.h"
 
 namespace sshd_host {
 
@@ -192,6 +198,60 @@ TEST_F(SshdHostBootItemTest, TestBootloaderFileNotProvisionedWithExistingKeyFile
   ASSERT_EQ(status, ZX_ERR_ALREADY_EXISTS);
 
   verify_authorized_keys(kAuthorizedKeysPayload, strlen(kAuthorizedKeysPayload));
+}
+
+class DataDirTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(
+        write_authorized_keys(kAuthorizedKeysPayload.data(), kAuthorizedKeysPayload.size()));
+  }
+
+  void TearDown() override { remove_authorized_keys(); }
+
+  static void ReadSshEntry(std::string_view name, std::string *contents) {
+    ASSERT_NE(contents, nullptr);
+
+    fbl::RefPtr<fs::PseudoDir> data_dir = BuildDataDir();
+    ASSERT_NE(data_dir, nullptr);
+
+    fbl::RefPtr<fs::Vnode> ssh_dir;
+    ASSERT_EQ(data_dir->Lookup("ssh", &ssh_dir), ZX_OK);
+    ASSERT_NE(ssh_dir, nullptr);
+
+    fbl::RefPtr<fs::Vnode> entry;
+    ASSERT_EQ(ssh_dir->Lookup(name, &entry), ZX_OK);
+    ASSERT_NE(entry, nullptr);
+
+    zx::result attrs = entry->GetAttributes();
+    ASSERT_TRUE(attrs.is_ok()) << zx_status_get_string(attrs.status_value());
+    ASSERT_TRUE(attrs->content_size.has_value());
+
+    const uint64_t size = attrs->content_size.value_or(0);
+    contents->assign(size, '\0');
+    size_t actual = 0;
+    ASSERT_EQ(entry->Read(contents->data(), contents->size(), 0, &actual), ZX_OK);
+    ASSERT_EQ(actual, contents->size());
+  }
+
+  static constexpr std::string_view kAuthorizedKeysPayload = "authorized_keys_file_data";
+};
+
+TEST_F(DataDirTest, BuildDataDirCopiesAuthorizedKeys) {
+  std::string auth_contents;
+  ASSERT_NO_FATAL_FAILURE(ReadSshEntry("authorized_key", &auth_contents));
+  EXPECT_EQ(auth_contents, kAuthorizedKeysPayload);
+}
+
+TEST_F(DataDirTest, BuildDataDirGeneratesEd25519HostKey) {
+  std::string key_contents;
+  ASSERT_NO_FATAL_FAILURE(ReadSshEntry("ssh_host_ed25519_key", &key_contents));
+
+  constexpr std::string_view kBeginMarker = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
+  constexpr std::string_view kEndMarker = "-----END OPENSSH PRIVATE KEY-----\n";
+  ASSERT_GT(key_contents.size(), kBeginMarker.size() + kEndMarker.size());
+  EXPECT_TRUE(key_contents.starts_with(kBeginMarker));
+  EXPECT_TRUE(key_contents.ends_with(kEndMarker));
 }
 
 }  // namespace

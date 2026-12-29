@@ -4,15 +4,18 @@
 """End-to-end USB Soak Test for Fuchsia USB composite peripheral functions."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
+import shlex
 import tempfile
 import time
 import uuid
 from collections import deque
+from collections.abc import AsyncIterator, Callable
 from types import TracebackType
 from typing import Any
 
@@ -45,6 +48,25 @@ _DEFAULT_MAX_PROJECTED_24H_LEAK_BYTES: int = 1536 * 1024 * 1024  # 1.5 GiB
 _DEFAULT_MAX_PROJECTED_24H_LEAK_HANDLES: int = 5000
 _DEFAULT_MIN_LEAK_R2: float = 0.85
 _DEFAULT_MIN_LEAK_POS_FRAC: float = 0.75
+_DEFAULT_ENABLE_CPU_STRESS: bool = False
+_DEFAULT_CPU_LOAD_THREADS: int = 0
+_DEFAULT_CPU_LOAD_FALLBACK_THREADS: int = 6
+_DEFAULT_ENABLE_MEMORY_STRESS: bool = False
+_DEFAULT_MEMORY_BALLOON_MIB: int = 0
+_DEFAULT_MEMORY_PRESSURE_FRACTION: float = 0.55
+_DEFAULT_MEMORY_BALLOON_MIN_MIB: int = 256
+_DEFAULT_MEMORY_BALLOON_MAX_MIB: int = 4096
+_DEFAULT_MEMORY_CHURN_MIB: int = 64
+_DEFAULT_MEMORY_MIN_FREE_BYTES_FLOOR: int = 512 * 1024 * 1024
+_DEFAULT_ENABLE_FS_STRESS: bool = False
+_DEFAULT_FS_STRESS_FILE_SIZE_KB: int = 1024
+_DEFAULT_FS_STRESS_DIR: str = "/data/local/tmp/usb_soak_fs_stress"
+
+_MEM_CARVEOUT_DIR: str = "/data/local/tmp/usb_soak_mem_carveout"
+_MEM_BALLOON_FILE: str = f"{_MEM_CARVEOUT_DIR}/balloon.bin"
+_MEM_CHURN_FILE: str = f"{_MEM_CARVEOUT_DIR}/churn.bin"
+_MIB_BYTES: int = 1024 * 1024
+_SHA256_RE: re.Pattern[str] = re.compile(r"\b([0-9a-fA-F]{64})\b")
 _WATCHED_DAEMONS: tuple[str, ...] = (
     "component_manager",
     "netstack",
@@ -80,6 +102,276 @@ def _parse_ps_processes(raw: str) -> dict[str, list[tuple[int, int]]]:
 def _parse_handles_total(raw: str) -> int:
     """Counts `0x...:` handle entries in `handles <pid>` output."""
     return sum(1 for line in raw.splitlines() if _HANDLE_LINE_RE.match(line))
+
+
+def _parse_bool_param(value: object) -> bool:
+    """Parses a Mobly boolean parameter from bool, int, or string."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return bool(value)
+
+
+def _parse_sha256sum(raw: str) -> str:
+    """Extracts the 64-char hex digest from `sha256sum` output."""
+    match = _SHA256_RE.search(raw)
+    return match.group(1).lower() if match else raw.strip()
+
+
+def compute_memory_balloon_mib(
+    free_bytes: int | None,
+    configured_mib: int,
+    pressure_fraction: float,
+    min_mib: int,
+    max_mib: int,
+    min_free_bytes_floor: int,
+    reserved_mib: int = 0,
+) -> int:
+    """Computes safe tmpfs memory balloon size in MiB.
+
+    When `configured_mib > 0`, returns `configured_mib` capped by available
+    headroom above `min_free_bytes_floor` plus `reserved_mib` if `free_bytes`
+    is known. When `configured_mib == 0`, calibrates from
+    `free_bytes * pressure_fraction`, respects the floor and reserved headroom,
+    clamps to `max_mib`, and returns `0` if the resulting allocation would fall
+    below `min_mib`. If `free_bytes` is None and `configured_mib == 0`, falls
+    back to `min_mib`.
+    """
+    reserved_bytes = max(0, reserved_mib) * _MIB_BYTES
+    if configured_mib > 0:
+        if free_bytes is None:
+            return configured_mib
+        headroom = free_bytes - min_free_bytes_floor - reserved_bytes
+        if headroom <= 0:
+            return 0
+        return min(configured_mib, headroom // _MIB_BYTES)
+
+    if free_bytes is None:
+        return max(0, min_mib)
+
+    headroom = free_bytes - min_free_bytes_floor - reserved_bytes
+    if headroom <= 0:
+        return 0
+
+    headroom_mib = headroom // _MIB_BYTES
+    target_mib = int((free_bytes * pressure_fraction) // _MIB_BYTES)
+    clamped_mib = min(target_mib, headroom_mib, max_mib)
+    if clamped_mib < min_mib:
+        return 0
+    return max(0, clamped_mib)
+
+
+async def _ensure_adb_root(adb_transport: Any) -> bool:
+    """Ensures `adbd` runs as UID 0; returns True if it elevated."""
+    uid_raw = await asyncio.to_thread(
+        adb_transport.run,
+        ["shell", "id", "-u"],
+        timeout=10.0,
+        attempts=1,
+    )
+    if uid_raw.strip() == "0":
+        return False
+    _LOGGER.info(
+        "ADB shell UID is %r; elevating via `adb root`.", uid_raw.strip()
+    )
+    # Honeydew's root()/after_connect() uses signal.SIGALRM via time_limit(),
+    # which only works on the main thread.
+    adb_transport.root(timeout=30.0, attempts=3)
+    adb_transport.check_connection(timeout=30.0, attempts=1)
+    return True
+
+
+@contextlib.asynccontextmanager
+async def _memory_pressure_ctx(
+    adb_transport: Any,
+    balloon_mib: int,
+    churn_mib: int,
+    *,
+    on_root: Callable[[], None] | None = None,
+    on_mount_state: Callable[[bool], None] | None = None,
+) -> AsyncIterator[bool]:
+    """Holds a tmpfs memory balloon and cleans up unconditionally on exit."""
+    if balloon_mib <= 0:
+        _LOGGER.warning(
+            "Skipping memory balloon allocation (computed balloon_mib=%d).",
+            balloon_mib,
+        )
+        yield False
+        return
+
+    if await _ensure_adb_root(adb_transport) and on_root is not None:
+        on_root()
+
+    quoted_dir = shlex.quote(_MEM_CARVEOUT_DIR)
+    quoted_balloon = shlex.quote(_MEM_BALLOON_FILE)
+    quoted_churn = shlex.quote(_MEM_CHURN_FILE)
+
+    stale_cleanup_cmd = (
+        f"while mountpoint -q {quoted_dir} 2>/dev/null; do "
+        f"umount {quoted_dir} || break; "
+        f"done; "
+        f"rm -f {quoted_balloon} {quoted_churn}; "
+        f"! mountpoint -q {quoted_dir} 2>/dev/null"
+    )
+    await asyncio.to_thread(
+        adb_transport.run,
+        ["shell", stale_cleanup_cmd],
+        timeout=30.0,
+        attempts=1,
+    )
+
+    tmpfs_size_mib = balloon_mib + max(0, churn_mib) + 128
+    mount_cmd = (
+        f"mkdir -p {quoted_dir} && "
+        f"mount -t tmpfs -o size={tmpfs_size_mib}M,noswap tmpfs {quoted_dir}"
+    )
+    dd_cmd = f"dd if=/dev/urandom of={quoted_balloon} bs=1M count={balloon_mib}"
+    teardown_cmd = (
+        f"rm -f {quoted_balloon} {quoted_churn}; "
+        f"while mountpoint -q {quoted_dir} 2>/dev/null; do "
+        f"umount {quoted_dir} || break; "
+        f"done; "
+        f"rmdir {quoted_dir} 2>/dev/null || true; "
+        f"! mountpoint -q {quoted_dir} 2>/dev/null"
+    )
+
+    try:
+        if on_mount_state is not None:
+            on_mount_state(True)
+        await asyncio.to_thread(
+            adb_transport.run,
+            ["shell", mount_cmd],
+            timeout=30.0,
+            attempts=1,
+        )
+        # Never retry balloon allocation so duplicate allocations cannot stack.
+        await asyncio.to_thread(
+            adb_transport.run,
+            ["shell", dd_cmd],
+            timeout=120.0,
+            attempts=1,
+        )
+        _LOGGER.info(
+            "Allocated %d MiB memory balloon in tmpfs (%d MiB cap) at %s.",
+            balloon_mib,
+            tmpfs_size_mib,
+            _MEM_CARVEOUT_DIR,
+        )
+        yield True
+    finally:
+        try:
+            await asyncio.to_thread(
+                adb_transport.run,
+                ["shell", teardown_cmd],
+                timeout=30.0,
+                attempts=1,
+            )
+            if on_mount_state is not None:
+                on_mount_state(False)
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning(
+                "Best-effort memory carveout cleanup failed at %s: %s",
+                _MEM_CARVEOUT_DIR,
+                err,
+            )
+
+
+async def _exercise_memory_churn(adb_transport: Any, churn_mib: int) -> None:
+    """Exercises transient tmpfs alloc/free churn during active epochs."""
+    if churn_mib <= 0:
+        return
+    quoted_churn = shlex.quote(_MEM_CHURN_FILE)
+    churn_cmd = (
+        f"dd if=/dev/urandom of={quoted_churn} bs=1M count={churn_mib} "
+        f"&& rm -f {quoted_churn}"
+    )
+    await asyncio.to_thread(
+        adb_transport.run,
+        ["shell", churn_cmd],
+        timeout=30.0,
+        attempts=1,
+    )
+
+
+async def _exercise_fs_stress(
+    adb_transport: Any, fs_stress_dir: str, file_size_kb: int
+) -> int:
+    """Exercises persistent storage write/sync/copy/verify with SHA-256."""
+    if file_size_kb <= 0:
+        raise ValueError(
+            f"fs_stress_file_size_kb must be positive: {file_size_kb}"
+        )
+    payload = os.urandom(file_size_kb * 1024)
+    expected_hash = hashlib.sha256(payload).hexdigest()
+    token = uuid.uuid4().hex[:8]
+    base_dir = fs_stress_dir.rstrip("/") or "/"
+    remote_file = f"{base_dir}/io_{token}.bin"
+    remote_copy = f"{base_dir}/io_{token}_copy.bin"
+    quoted_dir = shlex.quote(fs_stress_dir)
+    quoted_file = shlex.quote(remote_file)
+    quoted_copy = shlex.quote(remote_copy)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        local_file = os.path.join(tmpdir, f"io_{token}.bin")
+        with open(local_file, "wb") as f:
+            f.write(payload)
+
+        try:
+            await asyncio.to_thread(
+                adb_transport.run,
+                ["shell", f"mkdir -p {quoted_dir}"],
+                timeout=30.0,
+                attempts=1,
+            )
+            await asyncio.to_thread(
+                adb_transport.run,
+                ["push", local_file, remote_file],
+                timeout=60.0,
+                attempts=1,
+            )
+            write_sum_raw = await asyncio.to_thread(
+                adb_transport.run,
+                ["shell", f"sync && sha256sum {quoted_file}"],
+                timeout=60.0,
+                attempts=1,
+            )
+            write_hash = _parse_sha256sum(write_sum_raw)
+            asserts.assert_equal(
+                write_hash,
+                expected_hash,
+                "FS stress write SHA-256 mismatch for "
+                f"{remote_file}: expected {expected_hash}, got {write_hash}",
+            )
+
+            copy_sum_raw = await asyncio.to_thread(
+                adb_transport.run,
+                [
+                    "shell",
+                    f"cp {quoted_file} {quoted_copy} && sync "
+                    f"&& sha256sum {quoted_copy}",
+                ],
+                timeout=60.0,
+                attempts=1,
+            )
+            copy_hash = _parse_sha256sum(copy_sum_raw)
+            asserts.assert_equal(
+                copy_hash,
+                expected_hash,
+                "FS stress read-back copy SHA-256 mismatch for "
+                f"{remote_copy}: expected {expected_hash}, got {copy_hash}",
+            )
+            return len(payload)
+        finally:
+            try:
+                await asyncio.to_thread(
+                    adb_transport.run,
+                    ["shell", f"rm -f {quoted_file} {quoted_copy}"],
+                    timeout=30.0,
+                    attempts=1,
+                )
+            except Exception:  # pylint: disable=broad-except
+                pass
 
 
 def _compute_linear_slope(
@@ -179,6 +471,47 @@ class _HoneydewRingBuffer(logging.Handler):
                 root_logger.handle(record)
 
 
+_FATAL_ERRORS: tuple[type[Exception], ...] = (errors.FuchsiaDeviceError,)
+_TRANSIENT_ERRORS: tuple[type[Exception], ...] = (
+    ffx_errors.FfxCommandError,
+    ffx_errors.FfxConnectionError,
+    ffx_errors.FfxTimeoutError,
+    adb_errors.AdbCommandError,
+    adb_errors.AdbConnectionError,
+    adb_errors.AdbTimeoutError,
+    errors.HostCmdError,
+    TimeoutError,
+    RuntimeError,
+)
+
+
+def _raise_highest_severity(results: list[Any]) -> None:
+    """Re-raises the highest-severity BaseException from gather results."""
+    excs = [r for r in results if isinstance(r, BaseException)]
+    if not excs:
+        return
+
+    def _priority(exc: BaseException) -> int:
+        if not isinstance(exc, Exception):
+            return 0
+        if isinstance(exc, (*_FATAL_ERRORS, signals.TestAbortSignal)):
+            return 1
+        if isinstance(exc, signals.TestFailure):
+            return 2
+        return 3
+
+    winner = min(excs, key=_priority)
+    for exc in excs:
+        if exc is not winner:
+            _LOGGER.error(
+                "Suppressing lower-priority concurrent task exception (%s): %s",
+                type(exc).__name__,
+                exc,
+                exc_info=exc,
+            )
+    raise winner
+
+
 class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
     """End-to-end multi-epoch soak test for USB composite peripheral functions.
 
@@ -227,6 +560,32 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         min_leak_pos_frac (float, optional): Minimum fraction of positive
             epoch-to-epoch deltas required to trigger a leak failure.
             Defaults to 0.75.
+        enable_cpu_stress (bool, optional): Whether to run synthetic CPU
+            load via `dut.cpu_load` during active epochs. Defaults to False.
+        cpu_load_threads (int, optional): Synthetic CPU load threads (`0`
+            auto-detects `max(1, nproc - 1)` with fallback `6`). Defaults to 0.
+        enable_memory_stress (bool, optional): Whether to hold a tmpfs memory
+            balloon and churn allocation during active epochs.
+            Defaults to False.
+        memory_balloon_mib (int, optional): Explicit tmpfs balloon size in
+            MiB (`0` auto-calibrates from `free_bytes`). Defaults to 0.
+        memory_pressure_fraction (float, optional): Target fraction of
+            `free_bytes` to allocate when auto-calibrating. Defaults to 0.55.
+        memory_balloon_min_mib (int, optional): Minimum auto-calibrated balloon
+            size in MiB. Defaults to 256.
+        memory_balloon_max_mib (int, optional): Maximum auto-calibrated balloon
+            size in MiB. Defaults to 4096.
+        memory_churn_mib (int, optional): Transient alloc/free churn file size
+            in MiB per iteration on tmpfs. Defaults to 64.
+        memory_min_free_bytes_floor (int, optional): Minimum free memory
+            headroom in bytes preserved below the balloon. Defaults to 512 MiB.
+        enable_fs_stress (bool, optional): Whether to run persistent storage
+            write/sync/copy/SHA-256 verification during epochs.
+            Defaults to False.
+        fs_stress_file_size_kb (int, optional): Payload size in KiB for each
+            filesystem I/O iteration. Defaults to 1024.
+        fs_stress_dir (str, optional): Target directory on DUT for filesystem
+            stress artifacts. Defaults to `/data/local/tmp/usb_soak_fs_stress`.
 
         GN targets only need to specify parameters that override these
         defaults (e.g. calibration for smoke vs. multi-hour soak profiles).
@@ -239,6 +598,12 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
     _initial_boot_id: str | None = None
     _require_adb: bool = True
     _is_ip_target: bool = True
+    _cpu_stress_enabled: bool = False
+    _memory_stress_enabled: bool = False
+    _memory_carveout_mounted: bool = False
+    _did_adb_root: bool = False
+    _fs_stress_enabled: bool = False
+    _fs_stress_dir: str = _DEFAULT_FS_STRESS_DIR
     _epoch_history: list[dict[str, Any]] = []
     _epoch_failures: list[tuple[int, str]] = []
     _process_mem_history: dict[str, list[tuple[float, float]]] = {}
@@ -268,11 +633,118 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         """Called before each test case."""
         self._reconnect_failed = False
         self._consecutive_failures = 0
+        self._cpu_stress_enabled = False
+        self._memory_stress_enabled = False
+        self._memory_carveout_mounted = False
+        self._did_adb_root = False
+        self._fs_stress_enabled = False
+        self._fs_stress_dir = _DEFAULT_FS_STRESS_DIR
         self._epoch_history = []
         self._epoch_failures = []
         self._process_mem_history = {}
         self._process_handle_history = {}
         await super().setup_test()
+
+    def _get_adb_transport(self, *, required: bool = False) -> Any:
+        """Returns the DUT ADB transport or None when unavailable."""
+        try:
+            adb_transport = getattr(self.dut, "adb", None)
+        except (errors.NotSupportedError, errors.NotEnabledError):
+            adb_transport = None
+        if adb_transport is None and required:
+            asserts.fail(
+                "ADB transport is required on this target, but not "
+                "present on DUT."
+            )
+        return adb_transport
+
+    async def _resolve_cpu_load_threads(self, configured_threads: int) -> int:
+        """Resolves CPU load thread count from config or DUT `nproc`."""
+        if configured_threads > 0:
+            return configured_threads
+        adb_transport = self._get_adb_transport()
+        if adb_transport is None:
+            return _DEFAULT_CPU_LOAD_FALLBACK_THREADS
+        try:
+            raw = await asyncio.to_thread(
+                adb_transport.run,
+                ["shell", "nproc"],
+                timeout=10.0,
+                attempts=1,
+            )
+            lines = raw.strip().splitlines()
+            if lines:
+                nproc = int(lines[-1].strip())
+                if nproc > 0:
+                    return max(1, nproc - 1)
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning(
+                "Failed to query DUT CPU count via `adb shell nproc` (%s); "
+                "falling back to %d threads.",
+                err,
+                _DEFAULT_CPU_LOAD_FALLBACK_THREADS,
+            )
+        return _DEFAULT_CPU_LOAD_FALLBACK_THREADS
+
+    async def _cleanup_stress_artifacts(self) -> None:
+        """Best-effort cleanup of memory carveout and FS stress artifacts."""
+        mem_enabled = getattr(self, "_memory_stress_enabled", False)
+        mem_mounted = getattr(self, "_memory_carveout_mounted", False)
+        mem_cleanup = mem_enabled and mem_mounted
+        fs_enabled = getattr(self, "_fs_stress_enabled", False)
+        if not mem_cleanup and not fs_enabled:
+            return
+        adb_transport = self._get_adb_transport()
+        if adb_transport is None:
+            _LOGGER.warning(
+                "Skipping stress artifact cleanup: ADB unavailable."
+            )
+            return
+
+        if mem_cleanup:
+            try:
+                if await _ensure_adb_root(adb_transport):
+                    self._did_adb_root = True
+                quoted_dir = shlex.quote(_MEM_CARVEOUT_DIR)
+                quoted_balloon = shlex.quote(_MEM_BALLOON_FILE)
+                quoted_churn = shlex.quote(_MEM_CHURN_FILE)
+                mem_cmd = (
+                    f"rm -f {quoted_balloon} {quoted_churn}; "
+                    f"while mountpoint -q {quoted_dir} 2>/dev/null; do "
+                    f"umount {quoted_dir} || break; "
+                    f"done; "
+                    f"rmdir {quoted_dir} 2>/dev/null || true; "
+                    f"! mountpoint -q {quoted_dir} 2>/dev/null"
+                )
+                await asyncio.to_thread(
+                    adb_transport.run,
+                    ["shell", mem_cmd],
+                    timeout=30.0,
+                    attempts=1,
+                )
+                self._memory_carveout_mounted = False
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.warning(
+                    "Best-effort teardown cleanup of memory carveout failed: "
+                    "%s",
+                    err,
+                )
+
+        if fs_enabled:
+            try:
+                fs_dir = getattr(self, "_fs_stress_dir", _DEFAULT_FS_STRESS_DIR)
+                await asyncio.to_thread(
+                    adb_transport.run,
+                    ["shell", f"rm -rf {shlex.quote(fs_dir)}"],
+                    timeout=30.0,
+                    attempts=1,
+                )
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.warning(
+                    "Best-effort teardown cleanup of FS stress artifacts "
+                    "failed: %s",
+                    err,
+                )
 
     async def teardown_test(self) -> None:
         """Cleans up after each test case, enforcing the Teardown Safety
@@ -303,6 +775,20 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                 "power_on"
             ) from e
 
+        await self._cleanup_stress_artifacts()
+        if getattr(self, "_did_adb_root", False):
+            try:
+                adb_transport = self._get_adb_transport(required=False)
+                if adb_transport is not None:
+                    # Honeydew's unroot() uses signal.SIGALRM via
+                    # time_limit(), which only works on the main thread.
+                    adb_transport.unroot(timeout=30.0, attempts=1)
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.warning(
+                    "Best-effort `adb unroot` in teardown failed: %s", err
+                )
+            finally:
+                self._did_adb_root = False
         await super().teardown_test()
 
     async def _exercise_cdc_network(self) -> None:
@@ -347,17 +833,8 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         """Exercises bidirectional ADB file transfer with SHA256
         verification.
         """
-        try:
-            adb_transport = getattr(self.dut, "adb", None)
-        except (errors.NotSupportedError, errors.NotEnabledError):
-            adb_transport = None
-
+        adb_transport = self._get_adb_transport(required=self._require_adb)
         if adb_transport is None:
-            if self._require_adb:
-                asserts.fail(
-                    "ADB transport is required on this target, but not "
-                    "present on DUT."
-                )
             _LOGGER.info("ADB transport not supported on target; skipping.")
             return 0
 
@@ -701,27 +1178,96 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                 "min_leak_pos_frac", _DEFAULT_MIN_LEAK_POS_FRAC
             )
         )
-
-        _FATAL_ERRORS = (errors.FuchsiaDeviceError,)
-        _TRANSIENT_ERRORS = (
-            ffx_errors.FfxCommandError,
-            ffx_errors.FfxConnectionError,
-            ffx_errors.FfxTimeoutError,
-            adb_errors.AdbCommandError,
-            adb_errors.AdbConnectionError,
-            adb_errors.AdbTimeoutError,
-            errors.HostCmdError,
-            TimeoutError,
-            RuntimeError,
+        enable_cpu_stress = _parse_bool_param(
+            self.user_params.get(
+                "enable_cpu_stress", _DEFAULT_ENABLE_CPU_STRESS
+            )
         )
+        cpu_load_threads = int(
+            self.user_params.get("cpu_load_threads", _DEFAULT_CPU_LOAD_THREADS)
+        )
+        enable_memory_stress = _parse_bool_param(
+            self.user_params.get(
+                "enable_memory_stress", _DEFAULT_ENABLE_MEMORY_STRESS
+            )
+        )
+        memory_balloon_mib = int(
+            self.user_params.get(
+                "memory_balloon_mib", _DEFAULT_MEMORY_BALLOON_MIB
+            )
+        )
+        memory_pressure_fraction = float(
+            self.user_params.get(
+                "memory_pressure_fraction", _DEFAULT_MEMORY_PRESSURE_FRACTION
+            )
+        )
+        memory_balloon_min_mib = int(
+            self.user_params.get(
+                "memory_balloon_min_mib", _DEFAULT_MEMORY_BALLOON_MIN_MIB
+            )
+        )
+        memory_balloon_max_mib = int(
+            self.user_params.get(
+                "memory_balloon_max_mib", _DEFAULT_MEMORY_BALLOON_MAX_MIB
+            )
+        )
+        memory_churn_mib = int(
+            self.user_params.get("memory_churn_mib", _DEFAULT_MEMORY_CHURN_MIB)
+        )
+        memory_min_free_bytes_floor = int(
+            self.user_params.get(
+                "memory_min_free_bytes_floor",
+                _DEFAULT_MEMORY_MIN_FREE_BYTES_FLOOR,
+            )
+        )
+        enable_fs_stress = _parse_bool_param(
+            self.user_params.get("enable_fs_stress", _DEFAULT_ENABLE_FS_STRESS)
+        )
+        fs_stress_file_size_kb = int(
+            self.user_params.get(
+                "fs_stress_file_size_kb", _DEFAULT_FS_STRESS_FILE_SIZE_KB
+            )
+        )
+        fs_stress_dir = str(
+            self.user_params.get("fs_stress_dir", _DEFAULT_FS_STRESS_DIR)
+        )
+
+        self._cpu_stress_enabled = enable_cpu_stress
+        self._memory_stress_enabled = enable_memory_stress
+        self._fs_stress_enabled = enable_fs_stress
+        self._fs_stress_dir = fs_stress_dir
+
+        resolved_cpu_threads = 0
+        cpu_load: Any | None = None
+        if enable_cpu_stress:
+            resolved_cpu_threads = await self._resolve_cpu_load_threads(
+                cpu_load_threads
+            )
+            try:
+                cpu_load = self.dut.cpu_load
+            except errors.NotSupportedError as err:
+                asserts.fail(f"CPU stress requested but unsupported: {err}")
+        if enable_memory_stress or enable_fs_stress:
+            self._get_adb_transport(required=True)
 
         _LOGGER.info(
             "Starting USB Composite Soak Test: %d epochs, %.1fs per epoch, "
-            "reconnect_between_epochs=%s, circuit_breaker_threshold=%d",
+            "reconnect_between_epochs=%s, circuit_breaker_threshold=%d, "
+            "cpu_stress=%s (threads=%d), memory_stress=%s (balloon_mib=%d, "
+            "fraction=%.2f, churn_mib=%d), fs_stress=%s (size_kb=%d, dir=%s)",
             num_epochs,
             epoch_duration_sec,
             reconnect_between_epochs,
             circuit_breaker_threshold,
+            enable_cpu_stress,
+            resolved_cpu_threads,
+            enable_memory_stress,
+            memory_balloon_mib,
+            memory_pressure_fraction,
+            memory_churn_mib,
+            enable_fs_stress,
+            fs_stress_file_size_kb,
+            fs_stress_dir,
         )
 
         for epoch in range(1, num_epochs + 1):
@@ -736,26 +1282,104 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                     pre_irq = await take_irq_storm_snapshot(self.dut)
                     pre_dwc3 = collect_dwc3_irq_metrics(self.dut)
 
+                epoch_balloon_mib = 0
+                if enable_memory_stress:
+                    raw_free = start_kmem.get("free_bytes", 0)
+                    epoch_balloon_mib = compute_memory_balloon_mib(
+                        free_bytes=raw_free if raw_free > 0 else None,
+                        configured_mib=memory_balloon_mib,
+                        pressure_fraction=memory_pressure_fraction,
+                        min_mib=memory_balloon_min_mib,
+                        max_mib=memory_balloon_max_mib,
+                        min_free_bytes_floor=memory_min_free_bytes_floor,
+                        reserved_mib=memory_churn_mib,
+                    )
+
                 workload_start = time.monotonic()
+                active_elapsed = 0.0
                 total_adb_bytes = 0
+                total_fs_bytes = 0
                 iterations = 0
                 with _HoneydewRingBuffer():
-                    while (
-                        time.monotonic() - workload_start < epoch_duration_sec
-                    ):
-                        cdc_task = self._exercise_cdc_network()
-                        adb_task = self._exercise_adb_transfer()
-                        ffx_task = self._exercise_overnet_ffx()
-                        results = await asyncio.gather(
-                            cdc_task, adb_task, ffx_task
-                        )
-                        total_adb_bytes += results[1]
-                        iterations += 1
+                    async with contextlib.AsyncExitStack() as stack:
+                        # Enter memory pressure before cpu_load so any
+                        # `adb root` USB composite re-enumeration finishes
+                        # before cpu_load opens its FFX/SSH explore pipe.
+                        mem_active = False
+                        mem_adb: Any = None
+                        if enable_memory_stress:
+                            mem_adb = self._get_adb_transport(required=True)
+
+                            def _on_root() -> None:
+                                self._did_adb_root = True
+
+                            def _on_mount_state(mounted: bool) -> None:
+                                self._memory_carveout_mounted = mounted
+
+                            mem_active = await stack.enter_async_context(
+                                _memory_pressure_ctx(
+                                    mem_adb,
+                                    balloon_mib=epoch_balloon_mib,
+                                    churn_mib=memory_churn_mib,
+                                    on_root=_on_root,
+                                    on_mount_state=_on_mount_state,
+                                )
+                            )
+                        if enable_cpu_stress:
+                            assert cpu_load is not None
+                            await stack.enter_async_context(
+                                cpu_load.run(threads=resolved_cpu_threads)
+                            )
+
+                        active_start = time.monotonic()
+                        while (
+                            time.monotonic() - active_start < epoch_duration_sec
+                        ):
+                            tasks: list[Any] = [
+                                self._exercise_cdc_network(),
+                                self._exercise_adb_transfer(),
+                                self._exercise_overnet_ffx(),
+                            ]
+                            if mem_active and memory_churn_mib > 0:
+                                tasks.append(
+                                    _exercise_memory_churn(
+                                        mem_adb, memory_churn_mib
+                                    )
+                                )
+                            if enable_fs_stress:
+                                fs_adb = self._get_adb_transport(required=True)
+                                tasks.append(
+                                    _exercise_fs_stress(
+                                        fs_adb,
+                                        fs_stress_dir,
+                                        fs_stress_file_size_kb,
+                                    )
+                                )
+                            results = await asyncio.gather(
+                                *tasks, return_exceptions=True
+                            )
+                            _raise_highest_severity(list(results))
+                            assert isinstance(results[1], int)
+                            total_adb_bytes += results[1]
+                            if enable_fs_stress:
+                                assert isinstance(results[-1], int)
+                                total_fs_bytes += results[-1]
+                            iterations += 1
+                        active_elapsed = time.monotonic() - active_start
+                adb_mib_per_sec = (total_adb_bytes / _MIB_BYTES) / max(
+                    active_elapsed, 0.001
+                )
+                fs_mib_per_sec = (total_fs_bytes / _MIB_BYTES) / max(
+                    active_elapsed, 0.001
+                )
                 _LOGGER.info(
-                    "Epoch %d workload completed %d iterations in %.1fs",
+                    "Epoch %d workload completed %d iterations in %.1fs "
+                    "(ADB=%.2f MiB/s, FS=%.2f MiB/s)",
                     epoch,
                     iterations,
-                    time.monotonic() - workload_start,
+                    active_elapsed,
+                    adb_mib_per_sec,
+                    fs_mib_per_sec,
                 )
 
                 if reconnect_between_epochs and epoch < num_epochs:
@@ -825,12 +1449,16 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
 
                 _LOGGER.info(
                     "Epoch %d Summary: Duration=%.2fs, Memory Delta=%.2f KB "
-                    "(Growth Rate=%.2f KB/s), ADB Bytes=%d",
+                    "(Growth Rate=%.2f KB/s), ADB Bytes=%d, FS Bytes=%d, "
+                    "CPU Threads=%d, Balloon MiB=%d",
                     epoch,
                     epoch_elapsed,
                     mem_delta_kb,
                     growth_rate,
                     total_adb_bytes,
+                    total_fs_bytes,
+                    resolved_cpu_threads,
+                    epoch_balloon_mib,
                 )
 
                 if enable_process_leak_gate:
@@ -855,6 +1483,9 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                         "mem_delta_kb": mem_delta_kb,
                         "growth_rate_kb_sec": growth_rate,
                         "adb_bytes": total_adb_bytes,
+                        "fs_bytes": total_fs_bytes,
+                        "cpu_threads": resolved_cpu_threads,
+                        "balloon_mib": epoch_balloon_mib,
                     }
                 )
                 self._consecutive_failures = 0

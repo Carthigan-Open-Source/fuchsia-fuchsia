@@ -6,6 +6,7 @@
 
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/cobalt/bin/app/metric_event_logger_factory_impl.h"
@@ -52,8 +53,8 @@ TEST(AggregateAndUploadImplTest, Succeeds) {
   cobalt::FakeService fake_service;
   fake_service.set_send_soon_succeeds(true);
   FakeMetricEventLoggerFactoryImpl fake_metric_event_logger_factory(&fake_service);
-  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service,
-                                                   &fake_metric_event_logger_factory);
+  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service, &fake_metric_event_logger_factory,
+                                                   [] {});
   bool callback_invoked = false;
   aggregate_and_upload_impl.AggregateAndUploadMetricEvents(
       [&callback_invoked]() { callback_invoked = true; });
@@ -65,8 +66,8 @@ TEST(AggregateAndUploadImplTest, RetryImmediately) {
   fake_service.set_send_soon_succeeds(true);
   fake_service.set_status_code_sequence({StatusCode::RESOURCE_EXHAUSTED});
   FakeMetricEventLoggerFactoryImpl fake_metric_event_logger_factory(&fake_service);
-  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service,
-                                                   &fake_metric_event_logger_factory);
+  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service, &fake_metric_event_logger_factory,
+                                                   [] {});
   bool callback_invoked = false;
   aggregate_and_upload_impl.AggregateAndUploadMetricEvents(
       [&callback_invoked]() { callback_invoked = true; });
@@ -80,8 +81,8 @@ TEST(AggregateAndUploadImplTest, RetryWithExponentialBackoff) {
   fake_service.set_status_code_sequence(
       {StatusCode::DATA_LOSS, StatusCode::ABORTED, StatusCode::INTERNAL, StatusCode::UNAVAILABLE});
   FakeMetricEventLoggerFactoryImpl fake_metric_event_logger_factory(&fake_service);
-  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service,
-                                                   &fake_metric_event_logger_factory);
+  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service, &fake_metric_event_logger_factory,
+                                                   [] {});
   bool callback_invoked = false;
   aggregate_and_upload_impl.AggregateAndUploadMetricEvents(
       [&callback_invoked]() { callback_invoked = true; });
@@ -95,13 +96,38 @@ TEST(AggregateAndUploadImplTest, NoRetry) {
   // A status code of FAILED_PRECONDITION should stop any further retries.
   fake_service.set_status_code_sequence({StatusCode::FAILED_PRECONDITION, StatusCode::ABORTED});
   FakeMetricEventLoggerFactoryImpl fake_metric_event_logger_factory(&fake_service);
-  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service,
-                                                   &fake_metric_event_logger_factory);
+  AggregateAndUploadImpl aggregate_and_upload_impl(&fake_service, &fake_metric_event_logger_factory,
+                                                   [] {});
   bool callback_invoked = false;
   aggregate_and_upload_impl.AggregateAndUploadMetricEvents(
       [&callback_invoked]() { callback_invoked = true; });
   EXPECT_TRUE(callback_invoked);
   EXPECT_FALSE(fake_service.status_codes_cleared());
+}
+
+TEST(AggregateAndUploadImplTest, InvokesShutdownLoggersCallback) {
+  cobalt::FakeService fake_service;
+  fake_service.set_send_soon_succeeds(true);
+  FakeMetricEventLoggerFactoryImpl fake_metric_event_logger_factory(&fake_service);
+  std::vector<bool> service_shut_down_at_callback;
+  AggregateAndUploadImpl aggregate_and_upload_impl(
+      &fake_service, &fake_metric_event_logger_factory,
+      [&fake_service, &service_shut_down_at_callback] {
+        service_shut_down_at_callback.push_back(fake_service.is_shut_down());
+      });
+
+  bool callback_invoked = false;
+  aggregate_and_upload_impl.AggregateAndUploadMetricEvents(
+      [&callback_invoked] { callback_invoked = true; });
+  EXPECT_TRUE(callback_invoked);
+  EXPECT_THAT(service_shut_down_at_callback, ::testing::ElementsAre(false));
+  EXPECT_TRUE(fake_service.is_shut_down());
+
+  callback_invoked = false;
+  aggregate_and_upload_impl.AggregateAndUploadMetricEvents(
+      [&callback_invoked] { callback_invoked = true; });
+  EXPECT_TRUE(callback_invoked);
+  EXPECT_THAT(service_shut_down_at_callback, ::testing::ElementsAre(false, true));
 }
 
 }  // namespace cobalt

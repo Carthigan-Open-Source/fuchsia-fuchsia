@@ -6,10 +6,12 @@ mod legacy;
 #[cfg(test)]
 pub use legacy::{DirTypeV54, ObjectKeyDataV54, ObjectKindV54};
 pub use legacy::{
-    EncryptionKeyV56, EncryptionKeysV56, ObjectAttributesV49, ObjectItemV56, ObjectItemV59,
-    ObjectItemV62, ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectItemV68, ObjectKeyDataV63,
-    ObjectKeyV54, ObjectKeyV63, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62,
-    ObjectValueV65, ObjectValueV66, ObjectValueV68,
+    DirTypeV59, EncryptionKeyV56, EncryptionKeyV69, EncryptionKeysV56, EncryptionKeysV69,
+    FscryptDirInfoV59, ObjectAttributesV49, ObjectItemV56, ObjectItemV59, ObjectItemV62,
+    ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectItemV68, ObjectItemV69, ObjectItemV70,
+    ObjectKeyDataV63, ObjectKeyDataV68, ObjectKeyV54, ObjectKeyV63, ObjectKeyV68, ObjectKindV59,
+    ObjectKindV62, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65, ObjectValueV66,
+    ObjectValueV68, ObjectValueV69,
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
@@ -103,8 +105,13 @@ pub enum PosixOwnerV63 {
     Group(u32),
 }
 
-pub type ObjectKeyData = ObjectKeyDataV68;
+pub type ObjectKeyData = ObjectKeyDataV71;
 
+/// The key-specific payload of an [`ObjectKey`].
+///
+/// Each variant documents its valid [`ObjectValue`] pairings (enforced by `fsck::store_scanner`).
+/// Unless noted otherwise, `ObjectValue::None` is also valid as a deletion/tombstone marker that is
+/// dropped during major compaction.
 #[derive(
     Clone,
     Debug,
@@ -119,58 +126,111 @@ pub type ObjectKeyData = ObjectKeyDataV68;
     SerializeKey,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectKeyDataV68 {
+pub enum ObjectKeyDataV71 {
     /// A generic, untyped object.  This must come first and sort before all other keys for a given
     /// object because it's also used as a tombstone and it needs to merge with all following keys.
+    ///
+    /// Values: `ObjectValue::Object` or `ObjectValue::None` (tombstones the entire `object_id`).
     Object,
-    /// Encryption keys for an object.
+    /// Encryption keys for an object (files, directories, and symlinks).
+    ///
+    /// Values: `ObjectValue::Keys` or `ObjectValue::None`.
     Keys,
     /// An attribute associated with an object.  It has a 64-bit ID.
+    ///
+    /// Values:
+    /// - `AttributeKey::Attribute`: `ObjectValue::Attribute`, `ObjectValue::VerifiedAttribute`
+    ///   (files only), `ObjectValue::BlobMetadataAttribute` (files only,
+    ///   `AttributeId::BLOB_METADATA`), or `ObjectValue::None`.
+    /// - `AttributeKey::Extent`: `ObjectValue::Extent` (`ExtentValue::None` is used instead of
+    ///   `ObjectValue::None` as the deletion marker).
     Attribute(AttributeId, AttributeKeyV32),
-    /// A child of a directory.
-    Child { name: String },
-    /// A graveyard entry for an entire object.
+    /// A child of a `DirType::Normal` directory.
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
+    Child {
+        #[serde(with = "crate::zerocopy_serialization")]
+        name: Vec<u8>,
+    },
+    /// A graveyard entry for an entire object (on the store's `graveyard_directory_object_id`
+    /// only).
+    ///
+    /// Values: `ObjectValue::Some` (tombstone), legacy `< V68` `ObjectValue::Trim` (trim), or
+    /// `ObjectValue::None`.
     GraveyardEntry { object_id: u64 },
     /// Project ID info. This should only be attached to the volume's root node. Used to address the
     /// configured limit and the usage tracking which are ordered after the `project_id` to provide
     /// locality of the two related values.
+    ///
+    /// Values: `ObjectValue::BytesAndNodes` (merged as additive deltas for `ProjectProperty::Usage`
+    /// and dropped when zero) or `ObjectValue::None`.
     Project { project_id: ProjectId, property: ProjectPropertyV32 },
     /// An extended attribute associated with an object. It stores the name used for the extended
     /// attribute, which has a maximum size of 255 bytes enforced by fuchsia.io.
+    ///
+    /// Values: `ObjectValue::ExtendedAttribute` (`AttributeId` must be in
+    /// `AttributeId::XATTR_RANGE_START..AttributeId::XATTR_RANGE_END`) or `ObjectValue::None`.
     ExtendedAttribute {
         #[serde(with = "crate::zerocopy_serialization")]
         name: Vec<u8>,
     },
-    /// A graveyard entry for an attribute.
+    /// A graveyard entry for an attribute (on the store's `graveyard_directory_object_id` only).
+    ///
+    /// Values: `ObjectValue::Some` or `ObjectValue::None` (`ObjectValue::Trim` is invalid).
     GraveyardAttributeEntry { object_id: u64, attribute_id: AttributeId },
     /// A child of an encrypted directory.  We store the filename in its encrypted form.  hash_code
     /// is the hash of the casefolded human-readable name if a directory is also casefolded.  In
     /// some legacy cases, this is also used in non-casefolded cases, and in some of those cases the
     /// hash code can be 0.  Going forward, these cases are covered by `EncryptedChild` below.
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     EncryptedCasefoldChild(EncryptedCasefoldChild),
-    /// Case-insensitive child (legacy).
+    /// Case-insensitive child of a `DirType::LegacyCasefold` directory (legacy).
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     LegacyCasefoldChild(CasefoldString),
-    /// An encrypted child that does not use case folding.
+    /// An encrypted child of a `DirType::Encrypted` directory that does not use case folding.
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
     EncryptedChild(EncryptedChild),
-    /// A child of a directory that uses the casefold feature.
-    /// (i.e. case insensitive, case preserving names)
-    CasefoldChild { hash_code: u32, name: String },
+    /// A child of a `DirType::Casefold` directory (i.e. case insensitive, case preserving names).
+    ///
+    /// Values: `ObjectValue::Child` (`ObjectDescriptor::Volume` in root store only) or
+    /// `ObjectValue::None`.
+    CasefoldChild {
+        hash_code: u32,
+        #[serde(with = "crate::zerocopy_serialization")]
+        name: Vec<u8>,
+    },
     /// Storage usage tracked for a POSIX user or group id.  Like `Project`, these records are only
     /// ever attached to the volume's root node, and their values are deltas that the merger sums.
+    ///
+    /// Values: `ObjectValue::BytesAndNodes` (merged as additive deltas and dropped when zero) or
+    /// `ObjectValue::None`.
     PosixOwner { owner: PosixOwnerV63 },
-    /// A graveyard entry tracking pending extent trimming for a shrunk live object.
+    /// A graveyard entry tracking pending extent trimming for a shrunk live object (on the store's
+    /// `graveyard_directory_object_id` only).
     ///
     /// With a remote volume, the server and client must manipulate completely disjoint sets of
     /// keys so their transactions can commit without colliding: the server drives trimming (because
     /// it manages data writeback and extent allocation), while the client drives unlinking and
     /// linking (via `GraveyardEntry`).
+    ///
+    /// Values: `ObjectValue::Some` or `ObjectValue::None` (`ObjectValue::Trim` is invalid).
     GraveyardTrimEntry { object_id: u64 },
-    /// An object's `allocated_size` stored separately from `Object`.
+    /// An object's `allocated_size` stored separately from `Object` (files, directories, and
+    /// symlinks; not the graveyard).
     ///
     /// With a remote volume, the server and client must manipulate completely disjoint sets of
     /// keys so their transactions can commit without colliding: the server manages data writeback,
     /// extent allocation, and trimming (which update `allocated_size`), while the client owns
     /// `ObjectKeyData::Object` metadata (timestamps, refs, POSIX attributes, etc.).
+    ///
+    /// Values: `ObjectValue::AllocatedSize` or `ObjectValue::None`.
     AllocatedSize,
 }
 
@@ -246,7 +306,7 @@ pub enum AttributeKeyV32 {
 }
 
 /// ObjectKey is a key in the object store.
-pub type ObjectKey = ObjectKeyV68;
+pub type ObjectKey = ObjectKeyV71;
 
 #[derive(
     Clone,
@@ -263,11 +323,11 @@ pub type ObjectKey = ObjectKeyV68;
     Versioned,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct ObjectKeyV68 {
+pub struct ObjectKeyV71 {
     /// The ID of the object referred to.
     pub object_id: u64,
     /// The type and data of the key.
-    pub data: ObjectKeyDataV68,
+    pub data: ObjectKeyDataV71,
 }
 // LINT.ThenChange(//src/storage/fxfs/src/object_store/extent_record.rs)
 
@@ -314,23 +374,37 @@ impl ObjectKey {
         }
     }
 
-    /// Creates an ObjectKey for a child.
+    /// Creates an ObjectKey for a UTF-8 child name.
     pub fn child(object_id: u64, name: &str, dir_type: DirType) -> Self {
+        Self::try_child(object_id, name.as_bytes(), dir_type)
+            .expect("valid UTF-8 name always succeeds")
+    }
+
+    /// Creates an ObjectKey for a raw byte child name, returning `None` if `dir_type` is
+    /// [`DirType::LegacyCasefold`] and `name` is not valid UTF-8.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `dir_type` is [`DirType::Encrypted`] or [`DirType::EncryptedCasefold`]; use
+    /// [`ObjectKey::encrypted_child`] instead.
+    pub fn try_child(object_id: u64, name: &[u8], dir_type: DirType) -> Option<Self> {
         match dir_type {
             DirType::Casefold => {
-                let cf = fxfs_unicode::CasefoldStr::new(name);
-                let casefolded = cf.casefold_normalized_chars().flat_map(fxfs_unicode::utf8_bytes);
-                let hash_code = fscrypt::direntry::tea_hash_filename(casefolded);
-                Self {
+                let hash_code = fscrypt::direntry::casefold_tea_hash_filename_bytes(name);
+                Some(Self {
                     object_id,
-                    data: ObjectKeyData::CasefoldChild { hash_code, name: name.into() },
-                }
+                    data: ObjectKeyData::CasefoldChild { hash_code, name: name.to_vec() },
+                })
             }
-            DirType::LegacyCasefold => Self {
+            DirType::LegacyCasefold => Some(Self {
                 object_id,
-                data: ObjectKeyData::LegacyCasefoldChild(CasefoldString::new(name.into())),
-            },
-            DirType::Normal => Self { object_id, data: ObjectKeyData::Child { name: name.into() } },
+                data: ObjectKeyData::LegacyCasefoldChild(CasefoldString::new(
+                    std::str::from_utf8(name).ok()?.to_string(),
+                )),
+            }),
+            DirType::Normal => {
+                Some(Self { object_id, data: ObjectKeyData::Child { name: name.to_vec() } })
+            }
             DirType::Encrypted(_) | DirType::EncryptedCasefold(_) => {
                 // These shouldn't be used directly; encrypted_child should be used instead.
                 panic!("Encrypted modes require an encrypted name");
@@ -806,8 +880,8 @@ impl From<Timestamp> for std::time::Duration {
     }
 }
 
-pub type ObjectKind = ObjectKindV62;
-pub type DirType = DirTypeV59;
+pub type ObjectKind = ObjectKindV70;
+pub type DirType = DirTypeV70;
 
 /// The default fscrypt policy flags implied for legacy fscrypt-encrypted nodes in Fxfs: 16-byte
 /// filename padding (`PAD_16`).
@@ -832,6 +906,8 @@ impl FscryptPolicyFlags {
     pub const DIRECT_KEY: Self = Self(0x04);
     pub const IV_INO_LBLK_64: Self = Self(0x08);
     pub const IV_INO_LBLK_32: Self = Self(0x10);
+    pub const MODE_MASK: Self =
+        Self(Self::DIRECT_KEY.0 | Self::IV_INO_LBLK_64.0 | Self::IV_INO_LBLK_32.0);
     pub const ALL: Self = Self(
         Self::PAD_8.0
             | Self::PAD_16.0
@@ -956,56 +1032,117 @@ impl TypeFingerprint for FscryptPolicyFlags {
     }
 }
 
-/// Fscrypt policy metadata persisted in `DirType` for encrypted directories.
+/// Filename encryption mode persisted in `DirType` for encrypted directories.
+pub type FscryptFilenamesMode = FscryptFilenamesModeV70;
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct FscryptDirInfo {
+pub enum FscryptFilenamesModeV70 {
+    #[default]
+    Aes256Cts,
+    Aes256Hctr2,
+}
+
+impl TryFrom<fidl_fuchsia_io::FscryptFilenamesMode> for FscryptFilenamesMode {
+    type Error = FxfsError;
+
+    fn try_from(mode: fidl_fuchsia_io::FscryptFilenamesMode) -> Result<Self, Self::Error> {
+        match mode {
+            fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts => Ok(Self::Aes256Cts),
+            fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2 => Ok(Self::Aes256Hctr2),
+            _ => Err(FxfsError::NotSupported),
+        }
+    }
+}
+
+impl From<FscryptFilenamesMode> for fidl_fuchsia_io::FscryptFilenamesMode {
+    fn from(mode: FscryptFilenamesMode) -> Self {
+        match mode {
+            FscryptFilenamesMode::Aes256Cts => fidl_fuchsia_io::FscryptFilenamesMode::Aes256Cts,
+            FscryptFilenamesMode::Aes256Hctr2 => fidl_fuchsia_io::FscryptFilenamesMode::Aes256Hctr2,
+        }
+    }
+}
+
+/// Fscrypt policy metadata persisted in `DirType` for encrypted directories.
+pub type FscryptDirInfo = FscryptDirInfoV70;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, TypeFingerprint)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub struct FscryptDirInfoV70 {
     pub wrapping_key_id: WrappingKeyId,
     pub flags: FscryptPolicyFlags,
+    pub filenames_mode: FscryptFilenamesModeV70,
 }
 
 impl FscryptDirInfo {
     pub fn new(wrapping_key_id: WrappingKeyId, flags: impl Into<FscryptPolicyFlags>) -> Self {
-        Self { wrapping_key_id, flags: flags.into() }
+        Self {
+            wrapping_key_id,
+            flags: flags.into(),
+            filenames_mode: FscryptFilenamesMode::Aes256Cts,
+        }
     }
 }
 
 /// Prior to Fxfs v59, `DirType` only persisted the 16-byte `WrappingKeyId`, and all fscrypt
-/// directories implicitly used 16-byte filename padding (`PAD_16`). When migrating legacy records
-/// or constructing `FscryptDirInfo` from a bare `WrappingKeyId`, default to
-/// `FscryptPolicyFlags::PAD_16`.
+/// directories implicitly used 16-byte filename padding (`PAD_16`) and AES-256-CTS. When
+/// migrating legacy records or constructing `FscryptDirInfo` from a bare `WrappingKeyId`, default
+/// to `FscryptPolicyFlags::PAD_16` and `FscryptFilenamesMode::Aes256Cts`.
 impl From<WrappingKeyId> for FscryptDirInfo {
     fn from(wrapping_key_id: WrappingKeyId) -> Self {
-        Self { wrapping_key_id, flags: FscryptPolicyFlags::PAD_16 }
+        Self {
+            wrapping_key_id,
+            flags: FscryptPolicyFlags::PAD_16,
+            filenames_mode: FscryptFilenamesMode::Aes256Cts,
+        }
     }
 }
 
-impl From<fidl_fuchsia_io::FscryptPolicy> for FscryptDirInfo {
-    fn from(policy: fidl_fuchsia_io::FscryptPolicy) -> Self {
-        Self {
-            wrapping_key_id: policy.key_identifier,
-            flags: FscryptPolicyFlags::from(policy.flags),
-        }
+impl TryFrom<&fidl_fuchsia_io::FscryptPolicy> for FscryptDirInfo {
+    type Error = FxfsError;
+
+    fn try_from(policy: &fidl_fuchsia_io::FscryptPolicy) -> Result<Self, Self::Error> {
+        let wrapping_key_id = policy.key_identifier.ok_or(FxfsError::InvalidArgs)?;
+        let flags = match policy.flags {
+            Some(flags) => {
+                let flags =
+                    FscryptPolicyFlags::from_bits(flags.bits()).ok_or(FxfsError::NotSupported)?;
+                if (flags & FscryptPolicyFlags::MODE_MASK).bits().count_ones() > 1 {
+                    return Err(FxfsError::InvalidArgs);
+                }
+                flags
+            }
+            None => FscryptPolicyFlags::empty(),
+        };
+        let filenames_mode = policy
+            .filenames_mode
+            .map(FscryptFilenamesMode::try_from)
+            .transpose()?
+            .unwrap_or(FscryptFilenamesMode::Aes256Cts);
+        Ok(Self { wrapping_key_id, flags, filenames_mode })
     }
 }
 
 impl From<FscryptDirInfo> for fidl_fuchsia_io::FscryptPolicy {
     fn from(info: FscryptDirInfo) -> Self {
         fidl_fuchsia_io::FscryptPolicy {
-            key_identifier: info.wrapping_key_id,
-            flags: info.flags.into(),
+            key_identifier: Some(info.wrapping_key_id),
+            flags: Some(info.flags.into()),
+            filenames_mode: Some(info.filenames_mode.into()),
+            ..Default::default()
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum DirTypeV59 {
+pub enum DirTypeV70 {
     Normal,
-    Encrypted(FscryptDirInfo),
+    Encrypted(FscryptDirInfoV70),
     LegacyCasefold,
     Casefold,
-    EncryptedCasefold(FscryptDirInfo),
+    EncryptedCasefold(FscryptDirInfoV70),
 }
 
 impl DirType {
@@ -1067,7 +1204,7 @@ impl Default for DirType {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectKindV62 {
+pub enum ObjectKindV70 {
     File {
         /// The number of references to this file.
         refs: u64,
@@ -1076,7 +1213,7 @@ pub enum ObjectKindV62 {
         /// The number of sub-directories in this directory.
         sub_dirs: u64,
         /// The type of directory (encryption, casefolding, etc.)
-        dir_type: DirType,
+        dir_type: DirTypeV70,
     },
     Graveyard,
     Symlink {
@@ -1190,14 +1327,14 @@ pub enum FsverityMetadataV50 {
     F2fs(std::ops::Range<u64>),
 }
 
-pub type EncryptionKey = EncryptionKeyV69;
-pub type EncryptionKeyV69 = fxfs_crypto::EncryptionKey;
+pub type EncryptionKey = EncryptionKeyV70;
+pub type EncryptionKeyV70 = fxfs_crypto::EncryptionKey;
 
-pub type EncryptionKeys = EncryptionKeysV69;
+pub type EncryptionKeys = EncryptionKeysV70;
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct EncryptionKeysV69(pub(super) Vec<(u64, EncryptionKeyV69)>);
+pub struct EncryptionKeysV70(pub(super) Vec<(u64, EncryptionKeyV70)>);
 
 impl EncryptionKeys {
     pub fn get(&self, id: u64) -> Option<&EncryptionKey> {
@@ -1239,14 +1376,16 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
-pub type ObjectValue = ObjectValueV69;
+///
+/// See the variants of [`ObjectKeyDataV68`] for the valid `(ObjectKeyData, ObjectValue)` pairings.
+pub type ObjectValue = ObjectValueV70;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectValueV69 {
+pub enum ObjectValueV70 {
     /// Some keys have no value (this often indicates a tombstone of some sort).  Records with this
     /// value are always filtered when a major compaction is performed, so the meaning must be the
     /// same as if the item was not present.
@@ -1256,7 +1395,7 @@ pub enum ObjectValueV69 {
     Some,
     /// The value for an ObjectKey::Object record.
     Object {
-        kind: ObjectKindV62,
+        kind: ObjectKindV70,
         attributes: ObjectAttributesV68,
         /// Legacy pre-V68 `allocated_size` carried over across 1-to-1 deserialization migration.
         /// Newly created V68+ objects set `0`; superseded whenever `ObjectKeyData::AllocatedSize`
@@ -1268,8 +1407,8 @@ pub enum ObjectValueV69 {
         legacy_allocated_size: u64,
     },
     /// Specifies encryption keys to use for an object.
-    Keys(EncryptionKeysV69),
-    /// An attribute associated with a file object. |size| is the size of the attribute in bytes.
+    Keys(EncryptionKeysV70),
+    /// An attribute associated with an object. |size| is the size of the attribute in bytes.
     Attribute { size: u64, has_overwrite_extents: bool },
     /// An extent associated with an object.
     Extent(ExtentValueV65),
@@ -1283,7 +1422,8 @@ pub enum ObjectValueV69 {
     /// migrates `ObjectValue::Trim`), and this variant can be dropped in a follow-up `ObjectValue`
     /// version bump (cannot be deleted in-place without shifting subsequent variant discriminants).
     Trim,
-    /// Added to support tracking Project ID usage and limits.
+    /// Byte and node counts used for project ID limits/usage (`ObjectKeyData::Project`) and POSIX
+    /// user/group usage (`ObjectKeyData::PosixOwner`).
     BytesAndNodes(BytesAndNodes),
     /// A value for an extended attribute. Either inline or a redirection to an attribute with
     /// extents.
@@ -1448,9 +1588,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV69;
+pub type ObjectItem = ObjectItemV71;
 
-pub type ObjectItemV69 = Item<ObjectKeyV68, ObjectValueV69>;
+pub type ObjectItemV71 = Item<ObjectKeyV71, ObjectValueV70>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {
@@ -1583,8 +1723,8 @@ impl std::fmt::Display for AttributeId {
 #[cfg(test)]
 mod tests {
     use super::{
-        AttributeId, AttributeKey, DirType, EncryptionKey, EncryptionKeyV56, ObjectKey,
-        ObjectValue, PosixOwner, TimestampV49,
+        AttributeId, AttributeKey, DirType, EncryptionKey, EncryptionKeyV56, FscryptDirInfo,
+        FscryptFilenamesMode, FscryptPolicyFlags, ObjectKey, ObjectValue, PosixOwner, TimestampV49,
     };
     use crate::errors::FxfsError;
     use crate::lsm_tree::types::{
@@ -1728,6 +1868,8 @@ mod tests {
             ObjectKey::child(10, "a", DirType::Casefold),
             ObjectKey::posix_owner_usage(10, PosixOwner::User(0)),
             ObjectKey::posix_owner_usage(10, PosixOwner::Group(0)),
+            ObjectKey::graveyard_trim_entry(10, 1),
+            ObjectKey::allocated_size(10),
         ];
         for key in &other_keys_same_obj {
             assert!(obj < *key, "{obj:?} must sort before {key:?}");
@@ -1999,5 +2141,59 @@ mod tests {
         let a = BytesAndNodes { bytes: 100, nodes: -5 };
         let b = BytesAndNodes { bytes: -40, nodes: 12 };
         assert_eq!(a + b, BytesAndNodes { bytes: 60, nodes: 7 });
+    }
+
+    #[test]
+    fn test_fscrypt_dir_info_try_from_policy() {
+        let key_id = [0x42; 16];
+        let minimal =
+            fidl_fuchsia_io::FscryptPolicy { key_identifier: Some(key_id), ..Default::default() };
+        assert_eq!(
+            FscryptDirInfo::try_from(&minimal).expect("minimal policy should succeed"),
+            FscryptDirInfo {
+                wrapping_key_id: key_id,
+                flags: FscryptPolicyFlags::empty(),
+                filenames_mode: FscryptFilenamesMode::Aes256Cts,
+            }
+        );
+
+        let missing_key = fidl_fuchsia_io::FscryptPolicy {
+            flags: Some(fidl_fuchsia_io::FscryptPolicyFlags::PAD_16),
+            ..Default::default()
+        };
+        assert!(matches!(FscryptDirInfo::try_from(&missing_key), Err(FxfsError::InvalidArgs)));
+
+        let unknown_mode = fidl_fuchsia_io::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(
+                fidl_fuchsia_io::FscryptPolicyFlags::PAD_16
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+            ),
+            filenames_mode: Some(
+                fidl_fuchsia_io::FscryptFilenamesMode::from_primitive_allow_unknown(99),
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(FscryptDirInfo::try_from(&unknown_mode), Err(FxfsError::NotSupported)));
+
+        let unknown_flags = fidl_fuchsia_io::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(fidl_fuchsia_io::FscryptPolicyFlags::from_bits_retain(0x80)),
+            ..Default::default()
+        };
+        assert!(matches!(FscryptDirInfo::try_from(&unknown_flags), Err(FxfsError::NotSupported)));
+
+        let conflicting_flags = fidl_fuchsia_io::FscryptPolicy {
+            key_identifier: Some(key_id),
+            flags: Some(
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64
+                    | fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(
+            FscryptDirInfo::try_from(&conflicting_flags),
+            Err(FxfsError::InvalidArgs)
+        ));
     }
 }

@@ -90,10 +90,6 @@ load(
     _fuchsia_devicetree_fragment = "fuchsia_devicetree_fragment",
 )
 load(
-    "//fuchsia/private:fuchsia_devicetree_visitor.bzl",
-    _fuchsia_devicetree_visitor = "fuchsia_devicetree_visitor",
-)
-load(
     "//fuchsia/private:fuchsia_driver_bind_rules.bzl",
     _fuchsia_driver_bind_bytecode = "fuchsia_driver_bind_bytecode",
     _fuchsia_driver_bind_bytecode_test = "fuchsia_driver_bind_bytecode_test",
@@ -180,7 +176,6 @@ fuchsia_devicetree = _fuchsia_devicetree
 fuchsia_devicetree_fragment = _fuchsia_devicetree_fragment
 fuchsia_devicetree_source = _fuchsia_devicetree_source
 fuchsia_devicetree_toolchain_info = _fuchsia_devicetree_toolchain_info
-fuchsia_devicetree_visitor = _fuchsia_devicetree_visitor
 fuchsia_driver_bind_bytecode = _fuchsia_driver_bind_bytecode
 fuchsia_driver_bind_bytecode_test = _fuchsia_driver_bind_bytecode_test
 fuchsia_driver_component = _fuchsia_driver_component

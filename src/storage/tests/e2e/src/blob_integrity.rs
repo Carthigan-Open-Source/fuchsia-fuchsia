@@ -17,13 +17,7 @@ use fidl_fuchsia_storage_mapping::{MappingProviderMarker, MappingProviderProxy};
 use fuchsia_component::client::connect_to_protocol_at_dir_svc;
 use fuchsia_merkle::{Hash, MerkleRootBuilder};
 
-fn decode_extent_blocks(
-    encoded: impl IntoIterator<Item = u64>,
-    device_offset: u64,
-    label: &str,
-) -> Result<Vec<u64>, Error> {
-    let extents = mapping::Extents::from_encoded(encoded, device_offset)
-        .ok_or_else(|| anyhow!("Failed to decode {label} extents"))?;
+fn decode_extent_blocks(extents: &mapping::Extents, label: &str) -> Result<Vec<u64>, Error> {
     let mut blocks = Vec::new();
     for extent in extents.iter_extents(0) {
         let off =
@@ -63,36 +57,19 @@ async fn get_blob_physical_extents(
         .context("MappingSession.Open failed")?;
 
     let msg = receiver.peek().context("Failed to peek Mappings command")?;
-    let cmd = mapping::MappingCommand::try_from(*msg).context("Invalid MappingCommand")?;
-    let (offset, extent_count, metadata_count, device_offset) = match cmd {
-        mapping::MappingCommand::Mappings {
-            offset,
-            extent_count,
-            metadata_count,
-            device_offset,
+    let cmd = mapping::MappingCommand::decode(&msg).context("Invalid MappingCommand")?;
+    let (data_extents, metadata_extents) = match cmd {
+        mapping::MappingCommand::Payload {
+            payload: mapping::MappingPayload::Blob { data_extents, metadata_extents, .. },
             ..
-        } => (offset, extent_count, metadata_count, device_offset),
-        other => bail!("Expected Mappings command, got {other:?}"),
+        } => (data_extents, metadata_extents),
+        other => bail!("Expected Blob payload command, got {other:?}"),
     };
-    ensure!(extent_count > 0, "Expected at least one data extent");
+    ensure!(!data_extents.is_empty(), "Expected at least one data extent");
 
-    let extent_bytes_len = (extent_count as usize) * size_of::<u64>();
-    let metadata_bytes_len = (metadata_count as usize) * size_of::<u64>();
-    let payload = msg.payload_slice(offset, (extent_bytes_len + metadata_bytes_len) as u32);
-
-    let data_blocks = decode_extent_blocks(
-        payload.subslice(0..extent_bytes_len).iter_as::<u64>(),
-        device_offset,
-        "data",
-    )?;
-    let metadata_blocks = if metadata_count > 0 {
-        decode_extent_blocks(
-            payload
-                .subslice(extent_bytes_len..extent_bytes_len + metadata_bytes_len)
-                .iter_as::<u64>(),
-            device_offset,
-            "metadata",
-        )?
+    let data_blocks = decode_extent_blocks(&data_extents, "data")?;
+    let metadata_blocks = if !metadata_extents.is_empty() {
+        decode_extent_blocks(&metadata_extents, "metadata")?
     } else {
         Vec::new()
     };

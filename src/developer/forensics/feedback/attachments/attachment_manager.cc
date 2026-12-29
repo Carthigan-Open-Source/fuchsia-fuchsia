@@ -11,8 +11,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +23,39 @@
 
 namespace forensics::feedback {
 namespace {
+
+bool IsPattern(const std::string_view entry) { return entry.contains('*'); }
+
+// Matches |key| against |pattern| where '*' matches zero or more characters and all other
+// characters (including '.' and '?') are matched literally.
+bool MatchesPattern(std::string_view pattern, std::string_view key) {
+  const size_t first_star = pattern.find('*');
+  if (first_star == std::string_view::npos) {
+    return pattern == key;
+  }
+
+  const std::string_view prefix = pattern.substr(0, first_star);
+  if (!key.starts_with(prefix)) {
+    return false;
+  }
+  key.remove_prefix(prefix.size());
+  pattern.remove_prefix(first_star + 1);
+
+  while (true) {
+    const size_t next_star = pattern.find('*');
+    if (next_star == std::string_view::npos) {
+      return key.ends_with(pattern);
+    }
+
+    const std::string_view segment = pattern.substr(0, next_star);
+    const size_t match_pos = key.find(segment);
+    if (match_pos == std::string_view::npos) {
+      return false;
+    }
+    key.remove_prefix(match_pos + segment.size());
+    pattern.remove_prefix(next_star + 1);
+  }
+}
 
 AttachmentKeys FilterKeys(const AttachmentKeys& requested, const AttachmentKeys& available) {
   AttachmentKeys matched;
@@ -38,12 +74,32 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
                                      const std::vector<AttachmentProvider*>& providers,
                                      const std::vector<AttachmentProvider*>& opt_in_providers)
     : dispatcher_(dispatcher), clock_(clock) {
+  std::set<std::string_view> exact_entries;
+  std::vector<std::string_view> patterns;
+  for (const std::string& entry : allowlist) {
+    if (IsPattern(entry)) {
+      patterns.push_back(entry);
+    } else {
+      exact_entries.insert(entry);
+    }
+  }
+
+  auto matches_allowlist = [&](const std::string_view key) {
+    return exact_entries.contains(key) ||
+           std::ranges::any_of(patterns, [key](const std::string_view pattern) {
+             return MatchesPattern(pattern, key);
+           });
+  };
+
+  std::map<AttachmentKey, size_t, std::less<>> provider_counts;
   for (AttachmentProvider* provider : providers) {
     FX_CHECK(provider != nullptr);
     AttachmentKeys allowed_keys;
     for (const AttachmentKey& key : provider->GetKeys()) {
-      if (allowlist.contains(key)) {
+      if (matches_allowlist(key)) {
         allowed_keys.insert(key);
+        ++provider_counts[key];
+        allowlist_.insert(key);
       } else {
         FX_LOGS(INFO) << "Attachment \"" << key << "\" not allowlisted, dropping";
       }
@@ -57,13 +113,15 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
     }
   }
 
-  for (const std::string& k : allowlist) {
-    size_t num_providers = 0;
-    for (const ActiveProvider& active : providers_) {
-      num_providers += active.keys.count(k);
-    }
+  for (const std::string_view entry : exact_entries) {
+    const auto it = provider_counts.find(entry);
+    const size_t num_providers = it != provider_counts.end() ? it->second : 0;
+    FX_CHECK(num_providers == 1) << "Attachment \"" << entry << "\" collected by " << num_providers
+                                 << " providers";
+  }
 
-    FX_CHECK(num_providers == 1) << "Attachment \"" << k << "\" collected by " << num_providers
+  for (const auto& [key, num_providers] : provider_counts) {
+    FX_CHECK(num_providers == 1) << "Attachment \"" << key << "\" collected by " << num_providers
                                  << " providers";
   }
 
@@ -72,7 +130,7 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
     FX_CHECK(provider != nullptr);
     AttachmentKeys keys = provider->GetKeys();
     for (const AttachmentKey& key : keys) {
-      FX_CHECK(!allowlist.contains(key)) << "Opt-in attachment \"" << key << "\" also in allowlist";
+      FX_CHECK(!matches_allowlist(key)) << "Opt-in attachment \"" << key << "\" also in allowlist";
       FX_CHECK(seen_opt_in_keys.insert(key).second)
           << "Opt-in attachment \"" << key << "\" registered by multiple providers";
     }
@@ -148,9 +206,7 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
     if (matched_opt_in_keys.contains(key)) {
       continue;
     }
-    const bool already_allowlisted = std::ranges::any_of(
-        providers_, [&key](const ActiveProvider& active) { return active.keys.contains(key); });
-    if (already_allowlisted) {
+    if (allowlist_.contains(key)) {
       FX_LOGS(WARNING) << "Requested opt-in attachment \"" << key << "\" is already allowlisted";
       continue;
     }

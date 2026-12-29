@@ -3,10 +3,8 @@
 # found in the LICENSE file.
 
 group("tests") {
-  # These tests are disabled because they do not support ffx subtools.
-  # Once enabled, they must only run on x64, because infra does not support
-  # running host tests on arm64.
-  # TODO(b/310274753): Support subtools when Lacewing uses FFX in SDK, and
-  # re-enable `python:tests($host_toolchain)`.
+  # Lacewing E2E tests are routed through //src/tests/end_to_end (e.g.,
+  # `ffx_strict_host_tool_e2e_test` in `workbench_x64_unstable_tests`) rather
+  # than this group.
   testonly = true
 }

@@ -184,6 +184,24 @@ TEST_F(DisplayPowerManagerTest, NotSupported) {
   EXPECT_EQ(power_event.name, "off_ERROR_ZX_ERR_NOT_SUPPORTED");
 }
 
+TEST_F(DisplayPowerManagerTest, RecordPowerModeChangeUpdatesStateAndInspectWithoutCallback) {
+  EXPECT_EQ(display_power_manager()->current_power_mode(), PowerMode::kOn);
+  EXPECT_EQ(display_power_manager()->last_power_change_time(), zx::time_monotonic::infinite_past());
+
+  display_power_manager()->RecordPowerModeChange(fuchsia_hardware_display_types::PowerMode::kOff);
+  EXPECT_TRUE(requested_modes_.empty());
+  EXPECT_EQ(display_power_manager()->current_power_mode(), PowerMode::kOff);
+  const zx::time_monotonic off_time = display_power_manager()->last_power_change_time();
+  EXPECT_GT(off_time, zx::time_monotonic::infinite_past());
+  EXPECT_EQ(GetLastDisplayPowerInfo().power_mode, PowerMode::kOff);
+
+  display_power_manager()->RecordPowerModeChange(fuchsia_hardware_display_types::PowerMode::kOn);
+  EXPECT_TRUE(requested_modes_.empty());
+  EXPECT_EQ(display_power_manager()->current_power_mode(), PowerMode::kOn);
+  EXPECT_GE(display_power_manager()->last_power_change_time(), off_time);
+  EXPECT_EQ(GetLastDisplayPowerInfo().power_mode, PowerMode::kOn);
+}
+
 }  // namespace
 
 }  // namespace display::test

@@ -40,7 +40,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("lib") {
   sources = [ "controller_parser.cc" ]
   public = [ "controller_parser.h" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",

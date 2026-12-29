@@ -9,11 +9,22 @@ use futures::io::{AsyncWrite, AsyncWriteExt as _};
 use futures::stream::StreamExt;
 use playground::interpreter::Interpreter;
 use playground::value::{PlaygroundValue, Value};
+use safe_string::escape_multiline;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use unicode_width::UnicodeWidthStr;
 
-use crate::term_util::{printed_length, sanitize_str};
+use crate::term_util::printed_length;
+
+/// Escapes disallowed terminal characters in an owned string while preserving `'\n'`,
+/// reusing the existing `String` allocation when no escaping is needed.
+fn escape_multiline_owned(s: String) -> String {
+    match escape_multiline(&s) {
+        Cow::Borrowed(_) => s,
+        Cow::Owned(escaped) => escaped,
+    }
+}
 
 /// Style text as a header.
 fn header_style<'a, D>(val: D, depth: usize) -> StyledContent<D>
@@ -98,11 +109,8 @@ async fn display_result_list<'a, W: AsyncWrite + Unpin + 'a>(
                 *x
             })
             .collect::<Vec<_>>();
-        let string = if let Ok(string) = String::from_utf8(string) {
-            sanitize_str(&string)
-        } else {
-            sanitize_str(&format!("{}", Value::List(values)))
-        };
+        let raw = String::from_utf8(string).unwrap_or_else(|_| format!("{}", Value::List(values)));
+        let string = escape_multiline(&raw);
         let dims = TextDimensions::for_text(&string);
         writer.write_all(string.as_bytes()).await?;
         return Ok((dims, DisplayedType::Text));
@@ -131,11 +139,11 @@ async fn display_result_list<'a, W: AsyncWrite + Unpin + 'a>(
         let Value::Object(value) = value else { unreachable!() };
 
         if column_order.is_empty() {
-            column_order = value.iter().map(|x| sanitize_str(&x.0)).collect();
+            column_order = value.iter().map(|x| escape_multiline(&x.0).into_owned()).collect();
         }
 
         for (column, value) in value {
-            let column = sanitize_str(&column);
+            let column = escape_multiline_owned(column);
             let mut value_text = Vec::new();
             let mut cursor = futures::io::Cursor::new(&mut value_text);
             let (dims, disp) =
@@ -267,14 +275,16 @@ fn display_result_inner<'a, W: AsyncWrite + Unpin + 'a>(
                 display_result_list(writer, values, interpreter, depth).await
             }
             Ok(Value::String(s)) => {
-                let s = sanitize_str(&s);
+                let s = escape_multiline(&s);
                 let ret = TextDimensions::for_text(&s);
                 writer.write_all(s.as_bytes()).await?;
                 Ok((ret, DisplayedType::Text))
             }
             Ok(Value::Object(items)) => {
-                let items: Vec<_> =
-                    items.into_iter().map(|(name, val)| (sanitize_str(&name), val)).collect();
+                let items: Vec<_> = items
+                    .into_iter()
+                    .map(|(name, val)| (escape_multiline_owned(name), val))
+                    .collect();
                 let name_width =
                     items.iter().map(|x| x.0.lines().map(|y| y.width()).sum()).max().unwrap_or(0)
                         + 1;
@@ -323,13 +333,15 @@ fn display_result_inner<'a, W: AsyncWrite + Unpin + 'a>(
                 Ok((TextDimensions { lines, cols }, DisplayedType::Table))
             }
             Ok(x) => {
-                let string = sanitize_str(&format!("{x}"));
+                let formatted = format!("{x}");
+                let string = escape_multiline(&formatted);
                 let ret = TextDimensions::for_text(&string);
                 writer.write_all(string.as_bytes()).await?;
                 Ok((ret, DisplayedType::Text))
             }
             Err(x) => {
-                let content_string = sanitize_str(&format!("{x:#}"));
+                let formatted = format!("{x:#}");
+                let content_string = escape_multiline(&formatted);
                 let dim_string = format!("Err: {content_string}");
                 let ret = TextDimensions::for_text(&dim_string);
                 let string = format!(
@@ -598,14 +610,15 @@ mod test {
 
         display_result(
             &mut got,
-            Ok(Value::String("\x1b[31mmalicious\x1b[0m\r\ntest".to_owned())),
+            Ok(Value::String("\x1b[31mmalicious\u{202e}\x1b[0m\r\ntest".to_owned())),
             &interpreter,
         )
         .await
         .unwrap();
 
         let got = String::from_utf8(got).unwrap();
-        assert_eq!(got, "\\u{1b}[31mmalicious\\u{1b}[0m\\r\ntest\n");
+        assert!(!got.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)));
+        assert_eq!(got, "\\u{1b}[31mmalicious\\u{202e}\\u{1b}[0m\\r\ntest\n");
     }
 
     #[fuchsia::test]
@@ -618,14 +631,15 @@ mod test {
 
         display_result(
             &mut got,
-            Ok(Value::List(b"\x1b[6n".iter().map(|&b| Value::U8(b)).collect())),
+            Ok(Value::List("\x1b[6n\u{202e}".as_bytes().iter().map(|&b| Value::U8(b)).collect())),
             &interpreter,
         )
         .await
         .unwrap();
 
         let got = String::from_utf8(got).unwrap();
-        assert_eq!(got, "\\u{1b}[6n\n");
+        assert!(!got.chars().any(|c| c != '\n' && safe_string::is_term_unsafe_character(c)));
+        assert_eq!(got, "\\u{1b}[6n\\u{202e}\n");
     }
 
     #[fuchsia::test]
@@ -639,8 +653,8 @@ mod test {
         display_result(
             &mut got,
             Ok(Value::List(vec![Value::Object(vec![(
-                "\x1b[31mheader\x1b[0m".to_owned(),
-                Value::String("\x1b[32mvalue\x1b[0m".to_owned()),
+                "\x1b[31mheader\u{202e}\x1b[0m".to_owned(),
+                Value::String("\x1b[32mvalue\u{202e}\x1b[0m".to_owned()),
             )])])),
             &interpreter,
         )
@@ -648,7 +662,8 @@ mod test {
         .unwrap();
 
         let got = String::from_utf8(got).unwrap();
-        let header = header_style(" \\u{1b}[31mheader\\u{1b}[0m ", 0);
-        assert_eq!(format!("{header}\n \\u{{1b}}[32mvalue\\u{{1b}}[0m  \n"), got);
+        assert!(!got.contains('\u{202e}'));
+        let header = header_style(" \\u{1b}[31mheader\\u{202e}\\u{1b}[0m ", 0);
+        assert_eq!(format!("{header}\n \\u{{1b}}[32mvalue\\u{{202e}}\\u{{1b}}[0m  \n"), got);
     }
 }

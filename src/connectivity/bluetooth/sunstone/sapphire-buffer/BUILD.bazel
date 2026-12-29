@@ -14,7 +14,6 @@ package(
         "//:license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -68,6 +67,10 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "0.1.0",
+    visibility = [
+        "//src/connectivity/bluetooth:__subpackages__",
+        "//third_party/rust_crates:__subpackages__",
+    ],
     deps = [
         "//third_party/rust_crates/intree/sunstone/sapphire-async:sapphire_async",
         "//third_party/rust_crates/intree/sunstone/sapphire-collections:sapphire_collections",

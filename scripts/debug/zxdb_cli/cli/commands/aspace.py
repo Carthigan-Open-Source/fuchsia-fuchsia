@@ -17,38 +17,38 @@ class Command(BaseCommand):
     @staticmethod
     def register_cli(subparsers: Any) -> None:
         """Registers the `aspace` subparser and arguments."""
-        as_parser = subparsers.add_parser(
+        parser = subparsers.add_parser(
             Command.COMMAND_NAME,
             aliases=Command.ALIASES,
-            help=(
-                "Show virtual address space mappings (VMARs/VMOs/MMIO) for a"
-                " process"
-            ),
+            help="Get address space regions for a process",
         )
-        as_parser.add_argument(
+        parser.add_argument(
             "address",
             nargs="?",
-            default=None,
             type=str,
+            default=None,
             help=(
-                "Optional address to filter containing regions (e.g."
-                " '0x530b010dc000')"
+                "Optional unsigned 64-bit decimal or 0x-prefixed hex address"
+                " to filter regions containing that address."
             ),
         )
-        as_parser.add_argument(
+        parser.add_argument(
             "-p",
             "--pid",
-            default=None,
             type=int,
-            help="Process KOID (optional if only one process is attached)",
+            default=None,
+            help=(
+                "Process ID (KOID) to get address space for (optional if"
+                " single process)."
+            ),
         )
-        as_parser.add_argument(
+        parser.add_argument(
             "-f",
             "--filter",
             default=None,
             type=str,
             help=(
                 "Optional substring filter on region name, permissions, or VMO"
-                " KOID"
+                " KOID."
             ),
         )

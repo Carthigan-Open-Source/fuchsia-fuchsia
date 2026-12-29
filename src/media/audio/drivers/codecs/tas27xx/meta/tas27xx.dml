@@ -10,6 +10,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.audio.CodecService" },
+        { devfs_class: "codec" },
     ],
     use: [
         {

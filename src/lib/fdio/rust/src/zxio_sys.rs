@@ -167,26 +167,8 @@ pub struct zxio_node_attr {
     pub fsverity_enabled: bool,
     pub casefold: bool,
     pub object_type: zxio_object_type_t,
-    pub encryption_policy: zxio_node_attr_zxio_fscrypt_policy_t,
     pub has: zxio_node_attr_zxio_node_attr_has_t,
 }
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct zxio_node_attr_zxio_fscrypt_policy_t {
-    pub key_identifier: [u8; 16usize],
-    pub flags: u8,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    ["Size of zxio_node_attr_zxio_fscrypt_policy_t"]
-        [::std::mem::size_of::<zxio_node_attr_zxio_fscrypt_policy_t>() - 17usize];
-    ["Alignment of zxio_node_attr_zxio_fscrypt_policy_t"]
-        [::std::mem::align_of::<zxio_node_attr_zxio_fscrypt_policy_t>() - 1usize];
-    ["Offset of field: zxio_node_attr_zxio_fscrypt_policy_t::key_identifier"]
-        [::std::mem::offset_of!(zxio_node_attr_zxio_fscrypt_policy_t, key_identifier) - 0usize];
-    ["Offset of field: zxio_node_attr_zxio_fscrypt_policy_t::flags"]
-        [::std::mem::offset_of!(zxio_node_attr_zxio_fscrypt_policy_t, flags) - 16usize];
-};
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct zxio_node_attr_zxio_node_attr_has_t {
@@ -209,14 +191,13 @@ pub struct zxio_node_attr_zxio_node_attr_has_t {
     pub fsverity_enabled: bool,
     pub object_type: bool,
     pub casefold: bool,
-    pub encryption_policy: bool,
     pub selinux_context: bool,
     pub pending_access_time_update: bool,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of zxio_node_attr_zxio_node_attr_has_t"]
-        [::std::mem::size_of::<zxio_node_attr_zxio_node_attr_has_t>() - 22usize];
+        [::std::mem::size_of::<zxio_node_attr_zxio_node_attr_has_t>() - 21usize];
     ["Alignment of zxio_node_attr_zxio_node_attr_has_t"]
         [::std::mem::align_of::<zxio_node_attr_zxio_node_attr_has_t>() - 1usize];
     ["Offset of field: zxio_node_attr_zxio_node_attr_has_t::protocols"]
@@ -257,19 +238,17 @@ const _: () = {
         [::std::mem::offset_of!(zxio_node_attr_zxio_node_attr_has_t, object_type) - 17usize];
     ["Offset of field: zxio_node_attr_zxio_node_attr_has_t::casefold"]
         [::std::mem::offset_of!(zxio_node_attr_zxio_node_attr_has_t, casefold) - 18usize];
-    ["Offset of field: zxio_node_attr_zxio_node_attr_has_t::encryption_policy"]
-        [::std::mem::offset_of!(zxio_node_attr_zxio_node_attr_has_t, encryption_policy) - 19usize];
     ["Offset of field: zxio_node_attr_zxio_node_attr_has_t::selinux_context"]
-        [::std::mem::offset_of!(zxio_node_attr_zxio_node_attr_has_t, selinux_context) - 20usize];
+        [::std::mem::offset_of!(zxio_node_attr_zxio_node_attr_has_t, selinux_context) - 19usize];
     ["Offset of field: zxio_node_attr_zxio_node_attr_has_t::pending_access_time_update"][::std::mem::offset_of!(
         zxio_node_attr_zxio_node_attr_has_t,
         pending_access_time_update
     )
-        - 21usize];
+        - 20usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of zxio_node_attr"][::std::mem::size_of::<zxio_node_attr>() - 216usize];
+    ["Size of zxio_node_attr"][::std::mem::size_of::<zxio_node_attr>() - 200usize];
     ["Alignment of zxio_node_attr"][::std::mem::align_of::<zxio_node_attr>() - 8usize];
     ["Offset of field: zxio_node_attr::protocols"]
         [::std::mem::offset_of!(zxio_node_attr, protocols) - 0usize];
@@ -313,10 +292,8 @@ const _: () = {
         [::std::mem::offset_of!(zxio_node_attr, casefold) - 169usize];
     ["Offset of field: zxio_node_attr::object_type"]
         [::std::mem::offset_of!(zxio_node_attr, object_type) - 172usize];
-    ["Offset of field: zxio_node_attr::encryption_policy"]
-        [::std::mem::offset_of!(zxio_node_attr, encryption_policy) - 176usize];
     ["Offset of field: zxio_node_attr::has"]
-        [::std::mem::offset_of!(zxio_node_attr, has) - 193usize];
+        [::std::mem::offset_of!(zxio_node_attr, has) - 176usize];
 };
 impl Default for zxio_node_attr {
     fn default() -> Self {

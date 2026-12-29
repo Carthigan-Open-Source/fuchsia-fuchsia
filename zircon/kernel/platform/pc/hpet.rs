@@ -6,9 +6,8 @@
 
 use crate::ksync_kernel::{NoIrqSavePolicy, TrackedSpinlock};
 use crate::platform_pc::acpi::global_acpi_lite_parser;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
+use crate::vm::vm_aspace::Commit;
 use core::pin::Pin;
 use debug::dprintf;
 use fbl::NameArray;
@@ -116,8 +115,13 @@ fn probe_hpet() -> Option<Hpet> {
             None,
             page::SHIFT as u8,
             hpet_address.into(),
-            0,
-            ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            Commit::No,
+            ArchMmuFlags {
+                cache: CachePolicy::UncachedDevice,
+                read: true,
+                write: true,
+                ..Default::default()
+            },
         )
     };
     let Ok(base) = res else {

@@ -890,3 +890,55 @@ fn test_syslog_client_slot_helpers_lifecycle() {
     drop(server_chan);
     with_kernel(|k| assert!(k.live_handles.is_empty(), "handles leaked after clearing slot"));
 }
+
+#[test]
+fn test_syslog_client_async_handshake_and_errors() {
+    reset_kernel();
+    assert_eq!(SyslogClient::SLOTS, 1);
+
+    let (client_chan, server_chan) = ok(Channel::create());
+    let chan_raw = client_chan.into_raw();
+    let svc_raw = with_kernel(|k| {
+        k.boot_now = 777_000_000;
+        k.startup_handles.insert(StartupHandleInfo::new(HandleType::LogSink, 0).as_raw(), chan_raw);
+        k.alloc_handle()
+    });
+    // SAFETY: `svc_raw` was just allocated by the mock kernel and is not owned elsewhere.
+    let svc = IncomingSvc::from_channel(unsafe { Channel::from_raw(svc_raw) });
+    let mut client = SyslogClient::empty();
+
+    let log_sink = ok(client.start_connect_at(&svc));
+    assert!(!client.is_connected());
+    assert!(!ok(client.log_now(Severity::ERROR, "t", "before init")));
+    // Spurious wakeup before `OnInit` arrives returns `Ok(false)` without connecting.
+    assert!(!ok(client.handle_log_sink_event(&log_sink)));
+    assert!(!client.is_connected());
+
+    // Deliver `OnInit` without a buffer -> `Err(NOT_FOUND)`.
+    send_on_init_event(&server_chan, None, Some(Severity::INFO));
+    assert!(matches!(client.handle_log_sink_event(&log_sink), Err(st) if st == Status::NOT_FOUND));
+    assert!(!client.is_connected());
+
+    // Deliver `OnInit` with an IOB -> installs logger and enables `log_now`.
+    let iob_raw = with_kernel(|k| k.alloc_iob_handle());
+    // SAFETY: `iob_raw` was just allocated by the mock kernel and is transferred into `OnInit`.
+    send_on_init_event(&server_chan, Some(unsafe { Iob::from_raw(iob_raw) }), Some(Severity::WARN));
+    assert!(ok(client.handle_log_sink_event(&log_sink)));
+    assert!(client.is_connected());
+    assert!(client.min_severity() == Severity::WARN);
+    assert!(!ok(client.log_now(Severity::INFO, "t", "filtered")));
+    assert!(ok(client.log_now(Severity::WARN, "t", "delivered")));
+    with_kernel(|k| {
+        assert_eq!(k.iob_writes.len(), 1);
+        assert_eq!(k.iob_writes[0].0, iob_raw);
+    });
+
+    // Unexpected event once already connected returns `Err(BAD_STATE)`.
+    assert!(matches!(client.handle_log_sink_event(&log_sink), Err(st) if st == Status::BAD_STATE));
+
+    drop(log_sink);
+    drop(client);
+    drop(server_chan);
+    drop(svc);
+    with_kernel(|k| assert!(k.live_handles.is_empty(), "handles leaked after async handshake"));
+}

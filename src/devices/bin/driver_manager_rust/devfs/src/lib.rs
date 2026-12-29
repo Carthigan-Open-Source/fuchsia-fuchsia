@@ -48,7 +48,7 @@ pub type Connector = mpsc::UnboundedSender<ConnectorMsg>;
 
 pub enum OutgoingDirectoryMsg {
     Connect(ServerEnd<fio::DirectoryMarker>),
-    AddServiceInstance(String, String, fio::DirectoryProxy),
+    AddService(String, fio::DirectoryProxy),
 }
 
 pub type OutgoingDirectory = mpsc::UnboundedSender<OutgoingDirectoryMsg>;
@@ -86,7 +86,9 @@ impl PathServer {
 }
 
 struct ServiceInfo {
-    parent_dir: Arc<Simple>,
+    service_dir: Arc<Simple>,
+    instance_dir: Arc<Simple>,
+    instance_name: String,
     member_name: String,
 }
 
@@ -106,10 +108,11 @@ impl Drop for Devnode {
     fn drop(&mut self) {
         let mut service_info = self.service_info.lock();
         if let Some(info) = service_info.take() {
-            // The second argument to remove_entry is whether the entry is a directory.
-            // We are removing a service, which is not a directory.
-            let _ = info.parent_dir.remove_entry(&info.member_name, false);
-            let _ = info.parent_dir.remove_entry(fdevfs::DEVICE_TOPOLOGY_NAME, false);
+            // The second argument is `must_be_directory`.
+            // Remove both member protocols and the instance directory itself.
+            let _ = info.instance_dir.remove_entry(&info.member_name, false);
+            let _ = info.instance_dir.remove_entry(fdevfs::DEVICE_TOPOLOGY_NAME, false);
+            let _ = info.service_dir.remove_entry(&info.instance_name, true);
         }
         if let Some(parent_dir) = self.parent.upgrade() {
             let _ = parent_dir.remove_entry(self.name.clone(), false);
@@ -226,11 +229,6 @@ impl Devnode {
         }
         debug!("Added service entry '{}' for class '{}'", full_path, class_name);
 
-        *self.service_info.lock() = Some(ServiceInfo {
-            parent_dir: instance_dir.clone(),
-            member_name: service_entry.member_name.to_string(),
-        });
-
         // Add topological path service
         let weak_self = Arc::downgrade(self);
         let class_name_clone = class_name.to_string();
@@ -249,23 +247,46 @@ impl Devnode {
             return Err(e);
         }
 
-        let instance_dir = vfs::directory::serve(
-            instance_dir,
-            ExecutionScope::new(),
-            fio::PERM_READABLE | fio::PERM_WRITABLE,
-        );
+        let service_dir = {
+            let mut service_dirs = devfs.service_dirs.lock();
+            if let Some(dir) = service_dirs.get(service_entry.service_name) {
+                dir.clone()
+            } else {
+                let dir = Simple::new();
+                let proxy = vfs::directory::serve(
+                    dir.clone(),
+                    ExecutionScope::new(),
+                    fio::PERM_READABLE | fio::PERM_WRITABLE,
+                );
+                if let Err(e) = devfs.outgoing.unbounded_send(OutgoingDirectoryMsg::AddService(
+                    service_entry.service_name.to_string(),
+                    proxy,
+                )) {
+                    warn!(
+                        "Failed to add service '{}' to outgoing directory for class '{}': {}",
+                        service_entry.service_name, class_name, e
+                    );
+                    return Err(zx::Status::BAD_STATE);
+                }
+                service_dirs.insert(service_entry.service_name.to_string(), dir.clone());
+                dir
+            }
+        };
 
-        if let Err(e) = devfs.outgoing.unbounded_send(OutgoingDirectoryMsg::AddServiceInstance(
-            service_entry.service_name.to_string(),
-            instance_name.to_string(),
-            instance_dir,
-        )) {
+        if let Err(e) = service_dir.add_entry(instance_name, instance_dir.clone()) {
             warn!(
-                "Failed to add instance to outgoing directory '{}' for class '{}': {}",
-                topo_full_path, class_name, e
+                "Failed to add instance '{}' to service '{}' for class '{}': {}",
+                instance_name, service_entry.service_name, class_name, e
             );
-            return Err(zx::Status::BAD_STATE);
+            return Err(e);
         }
+
+        *self.service_info.lock() = Some(ServiceInfo {
+            service_dir,
+            instance_dir,
+            instance_name: instance_name.to_string(),
+            member_name: service_entry.member_name.to_string(),
+        });
 
         Ok(())
     }
@@ -455,6 +476,7 @@ impl Default for DevfsDevice {
 pub struct Devfs {
     root: Arc<Simple>,
     class_dirs: HashMap<String, Arc<Simple>>,
+    service_dirs: Mutex<HashMap<String, Arc<Simple>>>,
     device_number_generator: Mutex<rand::rngs::StdRng>,
     classes_that_assume_ordering: Mutex<HashMap<String, u32>>,
     outgoing: OutgoingDirectory,
@@ -489,6 +511,7 @@ impl Devfs {
         Arc::new(Self {
             root,
             class_dirs,
+            service_dirs: Mutex::new(HashMap::new()),
             device_number_generator: Mutex::new(rand::rngs::StdRng::from_seed(Default::default())),
             classes_that_assume_ordering: Mutex::new(ordering),
             outgoing,
@@ -591,5 +614,77 @@ impl Devfs {
             let mut rng = self.device_number_generator.lock();
             Ok(format!("{}", rng.random::<u32>()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read_entry_names(dir: &fio::DirectoryProxy) -> Vec<String> {
+        fuchsia_fs::directory::readdir(dir)
+            .await
+            .expect("readdir failed")
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
+    }
+
+    #[fuchsia::test]
+    async fn remove_service_instance_on_drop() {
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded();
+        let devfs = Devfs::new(outgoing_tx);
+        let root = devfs.root_node();
+
+        let (conn_tx, _conn_rx) = mpsc::unbounded();
+        let device = root
+            .add_child("test-device", Some("devfs_service_test"), conn_tx)
+            .expect("add_child succeeded");
+        let instance_name = device.protocol.as_ref().expect("protocol devnode").name.clone();
+
+        let service_proxy = match outgoing_rx.next().await {
+            Some(OutgoingDirectoryMsg::AddService(service_name, proxy)) => {
+                assert_eq!(service_name, "fuchsia.services.test.Device");
+                proxy
+            }
+            _ => panic!("expected OutgoingDirectoryMsg::AddService"),
+        };
+
+        let entries_before = read_entry_names(&service_proxy).await;
+        assert!(
+            entries_before.contains(&instance_name),
+            "expected {instance_name} in {entries_before:?}"
+        );
+
+        drop(device);
+
+        let entries_after = read_entry_names(&service_proxy).await;
+        assert!(
+            !entries_after.contains(&instance_name),
+            "expected {instance_name} to be removed, got {entries_after:?}"
+        );
+
+        // Adding another device of the same class reuses the existing service directory
+        // without re-sending AddService, and cleans up on drop.
+        let (conn_tx2, _conn_rx2) = mpsc::unbounded();
+        let device2 = root
+            .add_child("test-device-2", Some("devfs_service_test"), conn_tx2)
+            .expect("second add_child succeeded");
+        let instance_name2 = device2.protocol.as_ref().expect("protocol devnode").name.clone();
+        assert!(outgoing_rx.try_recv().is_err(), "should not send duplicate AddService");
+
+        let entries_second = read_entry_names(&service_proxy).await;
+        assert!(
+            entries_second.contains(&instance_name2),
+            "expected {instance_name2} in {entries_second:?}"
+        );
+
+        drop(device2);
+
+        let entries_final = read_entry_names(&service_proxy).await;
+        assert!(
+            !entries_final.contains(&instance_name2),
+            "expected {instance_name2} to be removed, got {entries_final:?}"
+        );
     }
 }

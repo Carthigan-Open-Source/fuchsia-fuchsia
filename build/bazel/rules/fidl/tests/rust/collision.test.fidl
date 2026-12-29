@@ -1,0 +1,18 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+library test.rust.collision;
+
+using test.rust.collision.common;
+
+type Wrapper = struct {
+    inner test.rust.collision.common.CommonValue;
+};
+
+closed protocol Echo {
+    strict Echo(struct {
+        req Wrapper;
+    }) -> (struct {
+        resp test.rust.collision.common.CommonValue;
+    });
+};

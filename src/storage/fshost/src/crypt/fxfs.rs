@@ -183,7 +183,8 @@ impl KeyManager {
         // We always defensively wipe keymint when we're creating new keys (which is either after
         // factory reset, or a newly flashed device).  This is a best-effort mechanism to avoid
         // leaking key slots.
-        if let Err(err) = delete_keymint_keys().await {
+        log::info!("Deleting all keymint keys!");
+        if let Err(err) = crypt_policy::delete_all_keymint_keys().await {
             log::warn!(err:?; "Failed to delete keymint keys.  Proceeding anyways.");
         }
 
@@ -212,7 +213,12 @@ impl KeyManager {
         for source in sources {
             let key = match source {
                 KeySource::Null(null) => null.get_key(KeyConsumer::Fxfs),
-                KeySource::TeeDerived(tee) => tee.get_key().await?,
+                KeySource::TeeDerived(tee) => {
+                    if create {
+                        crate::crypt::rotate_tee_derived_key(&tee).await;
+                    }
+                    tee.get_key().await?
+                }
                 KeySource::KeymintSealed => {
                     if create {
                         return self.create_keymint_keys().await;

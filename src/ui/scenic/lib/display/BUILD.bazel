@@ -14,7 +14,9 @@ fx_cc_library(
         "display_coordinator_listener.cc",
         "display_manager.cc",
         "display_power_manager.cc",
+        "fixed_rate_vsync_estimator.cc",
         "util.cc",
+        "vrr_vsync_estimator.cc",
         "vsync_source.cc",
         "vsync_source_manager.cc",
     ],
@@ -24,7 +26,10 @@ fx_cc_library(
         "display_coordinator_listener.h",
         "display_manager.h",
         "display_power_manager.h",
+        "fixed_rate_vsync_estimator.h",
         "util.h",
+        "vrr_vsync_estimator.h",
+        "vsync_interval_estimator.h",
         "vsync_source.h",
         "vsync_source_manager.h",
     ],
@@ -66,6 +71,31 @@ fx_cc_library(
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "display_registry_service",
+    srcs = [
+        "display_registry_service.cc",
+    ],
+    hdrs = [
+        "display_registry_service.h",
+    ],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/display/tests:__pkg__",
+    ],
+    deps = [
+        ":display",
+        "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+        "//sdk/fidl/fuchsia.ui.composition.internal:fuchsia.ui.composition.internal_cpp",
+        "//sdk/fidl/fuchsia.ui.display.singleton:fuchsia.ui.display.singleton_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
     ],
     alwayslink = True,
 )

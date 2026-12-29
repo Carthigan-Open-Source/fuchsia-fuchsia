@@ -1,0 +1,265 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/icu:icu_executable.bzl", "icu_executable")
+load("//build/bazel/rules/icu:icu_fuchsia_component.bzl", "icu_fuchsia_component")
+load("//build/bazel/rules/icu:icu_fuchsia_package.bzl", "icu_fuchsia_package")
+load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+icu_executable(
+    name = "bin",
+    srcs = ["main.cc"],
+    icu_deps = [
+        ":lib",
+        "//src/intl/intl_services:lib",
+    ],
+    output_name = "a11y_manager",
+    visibility = ["//src/intl/intl_services:__pkg__"],
+    deps = [
+        "//:glm",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/a11y/lib/annotation",
+        "//src/ui/a11y/lib/util",
+        "//src/ui/a11y/lib/view",
+        "//zircon/system/ulib/trace-provider",
+    ],
+)
+
+resource(
+    name = "resource_en",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:en/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/en/l10n.json
+    dest = "data/assets/locales/en/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_ar-XB",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:ar-XB/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/ar-XB/l10n.json
+    dest = "data/assets/locales/ar-XB/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_da",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:da/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/da/l10n.json
+    dest = "data/assets/locales/da/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_de",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:de/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/de/l10n.json
+    dest = "data/assets/locales/de/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_de-CH",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:de-CH/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/de-CH/l10n.json
+    dest = "data/assets/locales/de-CH/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_en-GB",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:en-GB/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/en-GB/l10n.json
+    dest = "data/assets/locales/en-GB/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_en-XA",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:en-XA/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/en-XA/l10n.json
+    dest = "data/assets/locales/en-XA/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_en-XC",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:en-XC/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/en-XC/l10n.json
+    dest = "data/assets/locales/en-XC/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_es",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:es/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/es/l10n.json
+    dest = "data/assets/locales/es/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_es-419",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:es-419/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/es-419/l10n.json
+    dest = "data/assets/locales/es-419/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_fr",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:fr/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/fr/l10n.json
+    dest = "data/assets/locales/fr/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_fr-CA",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:fr-CA/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/fr-CA/l10n.json
+    dest = "data/assets/locales/fr-CA/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_it",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:it/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/it/l10n.json
+    dest = "data/assets/locales/it/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_ja",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:ja/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/ja/l10n.json
+    dest = "data/assets/locales/ja/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_ko",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:ko/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/ko/l10n.json
+    dest = "data/assets/locales/ko/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_nb",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:nb/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/nb/l10n.json
+    dest = "data/assets/locales/nb/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_nl",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:nl/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/nl/l10n.json
+    dest = "data/assets/locales/nl/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_no",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:no/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/no/l10n.json
+    dest = "data/assets/locales/no/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+resource(
+    name = "resource_sv",
+    # bazel2gn does not yet resolve `intl_strings()` generated JSON outputs.
+    src = "//src/ui/a11y/lib/screen_reader/i18n:sv/l10n.json",  # @bazel2gn:path_overwrite:$target_gen_dir/../../lib/screen_reader/i18n/sv/l10n.json
+    dest = "data/assets/locales/sv/l10n.json",
+    deps = ["//src/ui/a11y/lib/screen_reader/i18n:resources"],
+)
+
+icu_fuchsia_component(
+    name = "component_v2",
+    component_name = "a11y-manager",
+    icu_deps = [
+        ":bin",
+        # Fuchsia's ICU does not have libicudata.so, and the locale data MUST
+        # be loaded from a file instead.
+        "//src/lib/icu:icudtl",
+    ],
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/a11y_manager.cml",
+    visibility = ["//src/ui/testing/ui_test_realm:__pkg__"],
+    deps = [
+        ":resource_ar-XB",
+        ":resource_da",
+        ":resource_de",
+        ":resource_de-CH",
+        ":resource_en",
+        ":resource_en-GB",
+        ":resource_en-XA",
+        ":resource_en-XC",
+        ":resource_es",
+        ":resource_es-419",
+        ":resource_fr",
+        ":resource_fr-CA",
+        ":resource_it",
+        ":resource_ja",
+        ":resource_ko",
+        ":resource_nb",
+        ":resource_nl",
+        ":resource_no",
+        ":resource_sv",
+        "//src/ui/a11y/lib/screen_reader/i18n:resources",
+    ],
+)
+
+icu_fuchsia_package(
+    name = "a11y-manager",
+    icu_components = [":component_v2"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/ui/a11y:__pkg__",
+    ],
+)
+
+icu_source_set(
+    name = "lib",
+    srcs = [
+        "app.cc",
+        "app.h",
+    ],
+    icu_public_deps = ["//src/ui/a11y/lib"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_hlcpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_hlcpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+    ],
+    visibility = ["//src/ui/a11y/bin/a11y_manager/tests:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.accessibility:fuchsia.accessibility_cpp_hlcpp_conversion",
+        "//sdk/fidl/fuchsia.accessibility:fuchsia.accessibility_hlcpp",
+        "//sdk/fidl/fuchsia.accessibility.gesture:fuchsia.accessibility.gesture_hlcpp",
+        "//sdk/fidl/fuchsia.accessibility.semantics:fuchsia.accessibility.semantics_hlcpp",
+        "//sdk/fidl/fuchsia.accessibility.tts:fuchsia.accessibility.tts_hlcpp",
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_hlcpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_hlcpp",
+        "//sdk/fidl/fuchsia.ui.input.accessibility:fuchsia.ui.input.accessibility_hlcpp",
+        "//sdk/lib/fidl/cpp:hlcpp_conversion",
+    ],
+)

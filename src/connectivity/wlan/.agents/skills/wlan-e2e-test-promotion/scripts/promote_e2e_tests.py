@@ -48,7 +48,7 @@ def run_cmd(cmd, input_data=None):
 
 def parse_fyi_tests_from_file(filepath, workspace_root=None):
     """Simple regex-based parser to extract tests in tests_for_fyi from GN/GNI files."""
-    with open(filepath, "r") as f:
+    with open(filepath) as f:
         content = f.read()
     content = re.sub(r"#.*", "", content)  # Remove comments
     tests = []

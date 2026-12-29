@@ -13,7 +13,7 @@ use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use crate::vm::compressor::VmCompressor;
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
-use crate::vm::page_state::page_state_to_string;
+use crate::vm::page_state::{VmPageState, page_state_to_string};
 use crate::vm::physical_page_borrowing_config::PhysicalPageBorrowingConfig;
 use crate::vm::vm::vm_ktrace_duration;
 use crate::vm::vm_cow_pages::{EvictionAction, VmCowPages, VmCowReclaimType};
@@ -28,9 +28,10 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use debug::kernel_oops;
 use fbl::{BoundedVec, DoublyLinkedListContainable, RefPtr};
+#[cfg(debug_assertions)]
+use kalloc::prelude::*;
 use kprint::{kformat, kprintln};
 use ksync::{KMutex, LockToken, guarded, kcell_init};
-use page_bindings::vm_page_state;
 use pin_init::{PinInit, pin_data, pin_init_array_from_fn};
 use zx_types::ZX_TIME_INFINITE_PAST;
 
@@ -50,6 +51,10 @@ define_kcounter!(PQ_PEEK_SYNC_AGING, "pq.peek.sync_aging", Sum);
 define_kcounter!(PQ_PEEK_PROCESS_LRU, "pq.peek.process_lru", Sum);
 define_kcounter!(PQ_PEEK_SYNC_AGING_ALL_INACTIVE, "pq.peek.sync_aging.all_inactive", Sum);
 define_kcounter!(PQ_PEEK_PROCESS_LRU_ALL_INACTIVE, "pq.peek.process_lru.all_inactive", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_ADDED, "pq.failed_reclaim.added", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_REMOVED, "pq.failed_reclaim.removed", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_MOVED, "pq.failed_reclaim.moved", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_MAX, "pq.failed_reclaim.max", Max);
 
 /// Used to identify the reason that aging is triggered, mostly for debugging and informational
 /// purposes.
@@ -234,6 +239,15 @@ unsafe fn remove_page_from_list_node(page: &VmPage) {
     unsafe {
         let _ = fbl::remove_from_container::<VmPage, fbl::DefaultObjectTag, NonNull<VmPage>>(page);
     }
+}
+
+/// What [`PageQueues::process_lru_queue_impl`] does with isolated pages.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ProcessLruMode {
+    /// Apply the configured [`LruAction`].
+    ApplyAction,
+    /// Leave the pages in the isolate list and return the first one.
+    Peek,
 }
 
 // The None is needed since to know if a page can be reclaimed by the current LruAction a RefPtr
@@ -1124,6 +1138,11 @@ impl PageQueues {
                 kprintln!("[pq]: Warning synchronize_with_aging iterated {iterations} times");
             }
             ksync::lock!(let mut guard = self.lock_lock());
+            // If aging is disabled (for example under `AutoVmScannerDisable`), do not advance
+            // `mru_gen` on behalf of an in-flight `peek_isolate` caller.
+            if *guard.fields().aging_disabled {
+                return;
+            }
             // If the LRU queue can be processed, then aging already happened and there's no
             // need to wait for it.
             if self.can_increment_lru_gen_locked(guard.token()) {
@@ -1238,7 +1257,7 @@ impl PageQueues {
         // container, `fields.page_queues` is pinned in memory, and `list_lock` is held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(!raw.get_node().in_container());
             debug_assert!(raw.get_object().is_null());
@@ -1255,6 +1274,7 @@ impl PageQueues {
             Pin::new_unchecked(&mut page_queues[queue.0 as usize])
                 .push_front_raw(page.as_non_null());
         }
+        debug_assert!(queue != PageQueue::FAILED_RECLAIM);
         self.page_queue_counts[queue.0 as usize].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1276,6 +1296,10 @@ impl PageQueues {
             let old_queue = raw.get_page_queue_ref().swap(PageQueue::NONE.0, Ordering::Relaxed);
             debug_assert_ne!(old_queue, PageQueue::NONE.0);
             self.page_queue_counts[old_queue as usize].fetch_sub(1, Ordering::Relaxed);
+            if old_queue == PageQueue::FAILED_RECLAIM.0 {
+                core::hint::cold_path();
+                PQ_FAILED_RECLAIM_REMOVED.add(1);
+            }
             raw.set_object(core::ptr::null_mut());
             raw.set_page_offset(0);
             remove_page_from_list_node(raw);
@@ -1298,7 +1322,7 @@ impl PageQueues {
         // `self`, `fields.page_queues` is pinned in memory, and `list_lock` is held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(raw.get_node().in_container());
             debug_assert!(!raw.get_object().is_null());
@@ -1314,7 +1338,18 @@ impl PageQueues {
             self.page_queue_counts
                 .get_unchecked(old_queue as usize)
                 .fetch_sub(1, Ordering::Relaxed);
-            self.page_queue_counts[queue.0 as usize].fetch_add(1, Ordering::Relaxed);
+            let new_count =
+                self.page_queue_counts[queue.0 as usize].fetch_add(1, Ordering::Relaxed) + 1;
+            if old_queue != queue.0 {
+                if old_queue == PageQueue::FAILED_RECLAIM.0 {
+                    core::hint::cold_path();
+                    PQ_FAILED_RECLAIM_MOVED.add(1);
+                } else if queue == PageQueue::FAILED_RECLAIM {
+                    core::hint::cold_path();
+                    PQ_FAILED_RECLAIM_ADDED.add(1);
+                    PQ_FAILED_RECLAIM_MAX.max(new_count as i64);
+                }
+            }
         }
     }
 
@@ -1334,7 +1369,7 @@ impl PageQueues {
         // `self`, `fields.isolate_queues` is pinned in memory, and `list_lock` is held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(raw.get_node().in_container());
             debug_assert!(!raw.get_object().is_null());
@@ -1351,6 +1386,10 @@ impl PageQueues {
             self.page_queue_counts
                 .get_unchecked(old_queue as usize)
                 .fetch_sub(1, Ordering::Relaxed);
+            if old_queue == PageQueue::FAILED_RECLAIM.0 {
+                core::hint::cold_path();
+                PQ_FAILED_RECLAIM_MOVED.add(1);
+            }
             self.page_queue_counts[PageQueue::RECLAIM_ISOLATE.0 as usize]
                 .fetch_add(1, Ordering::Relaxed);
         }
@@ -1397,6 +1436,12 @@ impl PageQueues {
     /// Peek the isolate lists and return the first page, or `None` if the lists are empty.
     fn peek_isolate_list(&self) -> Option<VmoBacklink> {
         ksync::lock!(let guard = self.lock_list_lock());
+        Self::peek_isolate_list_locked(&guard)
+    }
+
+    /// Same as [`Self::peek_isolate_list`], with `list_lock` already held.
+    #[inline]
+    fn peek_isolate_list_locked(guard: &PageQueuesListLockGuard<'_>) -> Option<VmoBacklink> {
         let fields = guard.fields();
         for list in fields.isolate_queues.iter() {
             if !list.is_empty() {
@@ -1437,6 +1482,22 @@ impl PageQueues {
     /// An optional limit for the number of pages to Isolate can be provided and if reached this
     /// will return early even if target_gen has not been reached.
     fn process_lru_queue(&self, target_gen: u64, isolate: Option<usize>) {
+        let _ = self.process_lru_queue_impl(target_gen, isolate, ProcessLruMode::ApplyAction);
+    }
+
+    /// Implementation of [`Self::process_lru_queue`].
+    ///
+    /// [`ProcessLruMode::Peek`] returns as soon as the isolate list is not empty. `list_lock` is
+    /// held from isolating a page to peeking the list, so the list cannot be emptied in between.
+    /// `None` means that `lru_gen` reached `target_gen`, unless `isolate` is `Some(0)`.
+    ///
+    /// [`ProcessLruMode::ApplyAction`] always returns `None`.
+    fn process_lru_queue_impl(
+        &self,
+        target_gen: u64,
+        isolate: Option<usize>,
+        mode: ProcessLruMode,
+    ) -> Option<VmoBacklink> {
         // This assertion is <=, and not strictly <, since to evict a some queue X, the target must
         // be X+1. Hence to preserve NUM_ACTIVE_QUEUES, we can allow target_gen to become equal to
         // the first active queue, as this will process all the non-active queues. Although we
@@ -1512,12 +1573,15 @@ impl PageQueues {
 
             deferred_list.flush();
             let mut post = false;
-            {
+            let isolated = {
                 // Need to hold the general lock, in addition to the list lock, so that the lru_gen
                 // does not change while we are working.
                 ksync::lock!(let guard = self.lock_lock());
                 // Fill in the lru action now that the lock is held.
-                deferred_list.set_lru_action(*guard.fields().lru_action);
+                deferred_list.set_lru_action(match mode {
+                    ProcessLruMode::ApplyAction => *guard.fields().lru_action,
+                    ProcessLruMode::Peek => LruAction::None,
+                });
 
                 ksync::lock!(let mut list_guard = self.lock_list_lock());
                 let lru = self.lru_gen.load(Ordering::Relaxed);
@@ -1633,6 +1697,10 @@ impl PageQueues {
                         break;
                     }
                 }
+                let isolated = match mode {
+                    ProcessLruMode::ApplyAction => None,
+                    ProcessLruMode::Peek => Self::peek_isolate_list_locked(&list_guard),
+                };
                 if list_guard.fields().page_queues[lru_queue.0 as usize].is_empty() {
                     // Note that we held the lock the entire time, and lru_gen is always modified
                     // with the lock held, so this should always precisely set lru_gen to lru + 1.
@@ -1640,13 +1708,18 @@ impl PageQueues {
                     debug_assert_eq!(prev, lru);
                     post = true;
                 }
-            }
+                isolated
+            };
             if post {
                 // The lru gen was changed and the MruThread might be waiting for space to
                 // increment the mru gen, so kick the MruThread.
                 self.mru_event.signal();
             }
+            if isolated.is_some() {
+                return isolated;
+            }
         }
+        None
     }
 
     /// This runs the aging thread. Aging, unlike lru processing, scanning or eviction, requires
@@ -2298,7 +2371,7 @@ impl PageQueues {
         // page queue, and both the VMO lock and `list_lock` are held.
         unsafe {
             let raw = page.as_ref();
-            debug_assert_eq!(raw.state().0, vm_page_state::OBJECT);
+            debug_assert_eq!(raw.state(), VmPageState::OBJECT);
             debug_assert!(!raw.is_free());
             debug_assert!(raw.get_node().in_container());
             debug_assert!(!raw.get_object().is_null());
@@ -2550,11 +2623,15 @@ impl PageQueues {
             // pages move a few pages for efficiency.
             // We do not want to process the entire LRU queue since it could contain tends to
             // hundreds of thousands of items and so the full processing is left to the LruThread.
-            self.process_lru_queue(lru_target, Some(16));
+            // If this returns `None` then `lru_gen` has advanced, so the loop makes progress.
+            let isolated = self.process_lru_queue_impl(lru_target, Some(16), ProcessLruMode::Peek);
             if peek_all_inactive {
                 PQ_PEEK_PROCESS_LRU_ALL_INACTIVE.add(1);
             } else {
                 PQ_PEEK_PROCESS_LRU.add(1);
+            }
+            if isolated.is_some() {
+                return isolated;
             }
         }
     }
@@ -2580,12 +2657,12 @@ impl PageQueues {
         let raw = unsafe { page.as_ref() };
         debug_assert!(raw.is_loaned());
         let state = raw.state();
-        match state.0 {
-            vm_page_state::FREE_LOANED => {
+        match state {
+            VmPageState::FREE_LOANED => {
                 // Page is not owned by the page queues, so no cow pages to lookup.
                 None
             }
-            vm_page_state::OBJECT => {
+            VmPageState::OBJECT => {
                 // Delaying the lock acquisition and then reading the object field here is safe
                 // since the caller has guaranteed that the page state is not changing, and then
                 // the object field is only modified under `list_lock`, which we will be holding.
@@ -2610,7 +2687,7 @@ impl PageQueues {
                 debug_assert!(cow.is_some());
                 Some(VmoBacklink { cow, page, offset })
             }
-            vm_page_state::ALLOC => {
+            VmPageState::ALLOC => {
                 // Page is moving between the PMM and a VMO in some direction, but is not in the
                 // page queues.
                 None
@@ -2907,6 +2984,22 @@ impl PageQueues {
         }
     }
 
+    /// Checks if a page is in the failed reclaim queue.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee `page` is owned by a VMO and assigned to this PageQueue for the
+    /// duration of the call.
+    #[cfg(ktest)]
+    pub unsafe fn debug_page_is_failed_reclaim(&self, page: VmPagePtr) -> bool {
+        // SAFETY: Caller guarantees `page` remains a live `VmPage` owned by a VMO for the duration
+        // of the call.
+        let raw = unsafe { page.as_ref() };
+        // SAFETY: Caller guarantees `raw` remains in the `OBJECT` state (so the `object` union arm
+        // is active) across the atomic load.
+        unsafe { raw.get_page_queue_ref() }.load(Ordering::Relaxed) == PageQueue::FAILED_RECLAIM.0
+    }
+
     /// Checks if a page is in the pager backed dirty queue.
     ///
     /// # Safety
@@ -3108,23 +3201,9 @@ impl PageQueues {
         unreachable!("The debug compressor should not be enabled without debug asserts");
         #[cfg(debug_assertions)]
         {
-            let mut uninit_box =
-                kalloc::Box::<super::debug_compressor::DebugCompressor>::try_new_uninit()
+            let compressor =
+                kalloc::Box::try_pin_init(super::debug_compressor::DebugCompressor::init())
                     .expect("Failed to allocate VmDebugCompressor");
-            let slot = uninit_box.as_mut_ptr();
-            // SAFETY: `slot` is a valid, aligned pointer to uninitialized heap storage inside
-            // `uninit_box`. Once wrapped in `Pin<Box<DebugCompressor>>` below and stored in
-            // `self.debug_compressor`, the allocation remains pinned for the lifetime of
-            // `DebugCompressor`.
-            let _ = unsafe {
-                pin_init::PinInit::__pinned_init(
-                    super::debug_compressor::DebugCompressor::init(),
-                    slot,
-                )
-            };
-            // SAFETY: `DebugCompressor::init()` infallibly initialized `slot` in place, and the
-            // box is never moved out of.
-            let compressor = unsafe { Pin::new_unchecked(uninit_box.assume_init()) };
             compressor.init_thread().expect("Failed to initialize debug compressor thread");
             ksync::lock!(let _guard = self.lock_list_lock());
             // SAFETY: `list_lock` is held, providing exclusive access to `self.debug_compressor`,
@@ -3318,7 +3397,7 @@ impl PageQueues {
 mod tests {
     use super::{
         ActiveInactiveCounts, Counts, NUM_ACTIVE_QUEUES, NUM_OLDEST_QUEUES, NUM_RECLAIM,
-        PageQueues, ReclaimCounts,
+        PageQueues, ProcessLruMode, ReclaimCounts,
     };
     use crate::arch_rs::InterruptDisableGuard;
     use crate::kernel::percpu::PerCpu;
@@ -3327,6 +3406,8 @@ mod tests {
     use crate::vm::page_state::VmPageState;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm_unittests::test_helper::make_uncommitted_pager_vmo;
+    use core::mem::DropGuard;
+    use core::sync::atomic::Ordering;
     use fbl::DoublyLinkedListContainable;
     use page::SIZE as PAGE_SIZE_USIZE;
     use unittest::{assert_true, expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some};
@@ -4394,5 +4475,73 @@ mod tests {
             page_queues.remove(high_priority_page_pointer);
         }
         expect_true!(page_queues.get_reclaim_queue_counts() == ReclaimCounts::default());
+    }
+
+    /// Tests that `synchronize_with_aging` does not advance `mru_gen` while aging is disabled.
+    #[test]
+    fn pq_synchronize_with_aging_disabled() {
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        // Drain `lru_gen` down to `NUM_ACTIVE_QUEUES` behind `mru_gen` so `synchronize_with_aging`
+        // cannot exit early via `can_increment_lru_gen_locked`. `PageQueues::init` initializes
+        // `last_age_time` to `ZX_TIME_INFINITE_PAST`, so timeout aging is immediately pending and
+        // `scanner::needs_accessed_scan` is false without triggering an accessed scan.
+        let mru_before = pq.mru_gen.load(Ordering::Relaxed);
+        pq.process_lru_queue(mru_before - NUM_ACTIVE_QUEUES as u64, None);
+        assert_true!(pq.lru_gen.load(Ordering::Relaxed) == mru_before - NUM_ACTIVE_QUEUES as u64);
+
+        pq.disable_aging();
+        pq.synchronize_with_aging();
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before);
+        expect_true!(pq.peek_isolate(NUM_ACTIVE_QUEUES).is_none());
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before);
+
+        // Once re-enabled, the same pending timeout advances `mru_gen` by one generation.
+        pq.enable_aging();
+        pq.synchronize_with_aging();
+        expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before + 1);
+    }
+
+    /// Tests that [`ProcessLruMode::Peek`] returns the oldest isolated page.
+    #[test]
+    fn pq_process_lru_queue_peek() {
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+
+        let mut old_page = VmPage::default();
+        let old_page_ptr = initialize_test_page(&mut old_page);
+        let mut new_page = VmPage::default();
+        let new_page_ptr = initialize_test_page(&mut new_page);
+
+        let vmo = unwrap_ok!(make_uncommitted_pager_vmo(2, false, false));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        // SAFETY: Both pages are in the `OBJECT` state and not in a page queue. `cow` outlives
+        // `_cleanup`, which removes them from `pq`.
+        unsafe {
+            pq.set_reclaim(old_page_ptr, &cow, 0);
+            pq.set_reclaim(new_page_ptr, &cow, 1);
+        }
+        let _cleanup = DropGuard::new((), |()| {
+            // SAFETY: Both pages are in `pq` and `cow` is live.
+            unsafe {
+                pq.remove(old_page_ptr);
+                pq.remove(new_page_ptr);
+            }
+        });
+        // Age the pages into the LRU queue.
+        for _ in 0..NUM_RECLAIM - 1 {
+            pq.rotate_reclaim_queues();
+        }
+        // SAFETY: `old_page_ptr` is in `pq` and `cow` is live.
+        expect_false!(unsafe { pq.debug_page_is_reclaim_isolate(old_page_ptr) });
+
+        let target = pq.lru_gen.load(Ordering::Relaxed) + 1;
+        let isolated = pq.process_lru_queue_impl(target, Some(16), ProcessLruMode::Peek);
+
+        let backlink = unwrap_some!(isolated);
+        expect_eq!(backlink.page.as_raw(), old_page_ptr.as_raw());
+        // SAFETY: `old_page_ptr` is in `pq` and `cow` is live.
+        expect_true!(unsafe { pq.debug_page_is_reclaim_isolate(old_page_ptr) });
+        // SAFETY: `new_page_ptr` is in `pq` and `cow` is live.
+        expect_true!(unsafe { pq.debug_page_is_reclaim_isolate(new_page_ptr) });
     }
 }

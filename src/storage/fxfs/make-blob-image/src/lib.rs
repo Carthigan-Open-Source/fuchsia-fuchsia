@@ -4,10 +4,12 @@
 
 #![recursion_limit = "256"]
 
-use anyhow::{Context, Error, anyhow};
-use delivery_blob::Type1Blob;
+mod sparse_device;
+
+use anyhow::{Context, Error, anyhow, ensure};
 pub use delivery_blob::compression::CompressionAlgorithm;
 use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions};
+use delivery_blob::{MAX_BLOB_SIZE, Type1Blob};
 use fuchsia_async as fasync;
 use fuchsia_merkle::{Hash, MerkleRootBuilder};
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -27,7 +29,7 @@ use fxfs::object_store::{
 };
 use rayon::ThreadPoolBuilder;
 use serde::{Deserialize, Serialize};
-use sparse::unsparse;
+use sparse_device::SparseFileDevice;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
@@ -308,10 +310,18 @@ impl BlobToInstall {
         fs_block_size: BlockSize,
         compression_algorithm: Option<CompressionAlgorithm>,
     ) -> Result<Self, Error> {
+        let uncompressed_size = data.len();
+        if uncompressed_size as u64 > MAX_BLOB_SIZE {
+            return Err(FxfsError::TooBig).with_context(|| {
+                format!(
+                    "Blob size {uncompressed_size} exceeds maximum supported size of \
+                     {MAX_BLOB_SIZE} bytes"
+                )
+            });
+        }
         let (hash, hashes) =
             MerkleRootBuilder::new(BlobMetadataLeafHashCollector::new()).complete(&data);
 
-        let uncompressed_size = data.len();
         let data = if let Some(compression_algorithm) = compression_algorithm {
             maybe_compress(data, fs_block_size, compression_algorithm)
         } else {
@@ -346,10 +356,20 @@ impl BlobToInstall {
         fs_block_size: BlockSize,
         compression_algorithm: Option<CompressionAlgorithm>,
     ) -> Result<Self, Error> {
+        let mut file =
+            std::fs::File::open(&path).with_context(|| format!("Unable to open `{:?}'", path))?;
+        let file_size =
+            file.metadata().with_context(|| format!("Unable to stat `{:?}'", path))?.len();
+        if file_size > MAX_BLOB_SIZE {
+            return Err(FxfsError::TooBig).with_context(|| {
+                format!(
+                    "Blob `{path:?}' is {file_size} bytes, exceeding maximum supported size of \
+                     {MAX_BLOB_SIZE} bytes"
+                )
+            });
+        }
         let mut data = Vec::new();
-        std::fs::File::open(&path)
-            .with_context(|| format!("Unable to open `{:?}'", path))?
-            .read_to_end(&mut data)
+        file.read_to_end(&mut data)
             .with_context(|| format!("Unable to read contents of `{:?}'", path))?;
         let blob = Self::new(data, fs_block_size, compression_algorithm)?;
         Ok(Self { source: Some(path), ..blob })
@@ -500,17 +520,18 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
     }
     fs::create_dir_all(&out_dir)?;
 
-    // TODO (https://fxbug.dev/483735826):
-    // Update the fxfs crate so that you can hand it a sparse image and
-    // it will be able to parse that and iterate over the contents
     let mut source = fs::File::open(&image)?;
-    let mut non_sparse_image = tempfile::NamedTempFile::new_in(&out_dir)?;
-    unsparse(&mut source, non_sparse_image.as_file_mut()).map_err(anyhow::Error::from)?;
-
-    let device = DeviceHolder::new(FileBackedDevice::new(
-        non_sparse_image.reopen()?,
-        BLOCK_SIZE.get() as u32,
-    ));
+    let device = if sparse::is_sparse_image(&mut source) {
+        DeviceHolder::new(SparseFileDevice::new(source, BLOCK_SIZE.get() as u32)?)
+    } else {
+        let len = source.metadata()?.len();
+        ensure!(
+            len >= BLOCK_SIZE.get(),
+            "Image file {} is too small ({len} bytes)",
+            image.display()
+        );
+        DeviceHolder::new(FileBackedDevice::new(source, BLOCK_SIZE.get() as u32))
+    };
     let fs = FxFilesystemBuilder::new().read_only(true).open(device).await?;
     let vol =
         root_volume(fs.clone()).await?.volume(BLOB_VOLUME_NAME, StoreOptions::default()).await?;
@@ -522,6 +543,8 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
 
     while let Some((name, object_id, descriptor)) = iter.get() {
         if *descriptor == fxfs::object_store::ObjectDescriptor::File {
+            let name = std::str::from_utf8(name)
+                .map_err(|_| anyhow!("Invalid non-UTF-8 blob name: {name:?}"))?;
             let handle = fxfs::object_store::ObjectStore::open_object(
                 root_dir.owner(),
                 object_id,
@@ -578,14 +601,19 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{BlobsJsonOutput, BlobsJsonOutputEntry, extract_blobs, make_blob_image};
+    use super::{
+        BLOCK_SIZE, BlobToInstall, BlobsJsonOutput, BlobsJsonOutputEntry, extract_blobs,
+        make_blob_image,
+    };
     use assert_matches::assert_matches;
+    use delivery_blob::MAX_BLOB_SIZE;
     use delivery_blob::compression::CompressionAlgorithm;
     use fxfs::blob_metadata::FxfsBlobMetadataExt;
+    use fxfs::errors::FxfsError;
     use fxfs::filesystem::FxFilesystem;
-    use fxfs::object_store::StoreOptions;
     use fxfs::object_store::directory::Directory;
     use fxfs::object_store::volume::root_volume;
+    use fxfs::object_store::{Mutation, ObjectDescriptor, ObjectKey, ObjectValue, StoreOptions};
     use sparse::reader::SparseReader;
     use std::fs::File;
     use std::io::{Seek as _, SeekFrom, Write};
@@ -690,6 +718,57 @@ mod tests {
         let extracted_data = std::fs::read(&extracted_blob_path).unwrap();
 
         assert_eq!(extracted_data, data, "Decompressed data does not match original data");
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_extract_blobs_sparse_and_raw_images() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+
+        let small_data = b"short uncompressed blob".to_vec();
+        let large_data: Vec<u8> = (0..128 * 1024).map(|i| ((i / 64) % 251) as u8).collect();
+        let small_path = dir.join("small.bin");
+        let large_path = dir.join("large.bin");
+        std::fs::write(&small_path, &small_data).unwrap();
+        std::fs::write(&large_path, &large_data).unwrap();
+
+        let small_hash = fuchsia_merkle::root_from_slice(&small_data);
+        let large_hash = fuchsia_merkle::root_from_slice(&large_data);
+
+        let image_path = dir.join("fxfs.blk");
+        let sparse_path = dir.join("fxfs.sparse.blk");
+        make_blob_image(
+            image_path.to_str().unwrap(),
+            Some(sparse_path.to_str().unwrap()),
+            vec![(small_hash, small_path), (large_hash, large_path)],
+            dir.join("blobs.json").to_str().unwrap(),
+            // Use a larger target_size so the sparse image includes a trailing DontCare chunk.
+            Some(64 * 1024 * 1024),
+            Some(CompressionAlgorithm::Zstd),
+        )
+        .await
+        .expect("make_blob_image failed");
+
+        for (label, input_image) in [("sparse", sparse_path), ("raw", image_path)] {
+            let out_dir = dir.join(format!("extracted_{label}"));
+            extract_blobs(input_image, out_dir.clone())
+                .await
+                .unwrap_or_else(|e| panic!("extract_blobs failed for {label} image: {e:?}"));
+
+            let entries: Vec<_> = std::fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(entries.len(), 2, "unexpected files in {label} output: {entries:?}");
+            assert_eq!(std::fs::read(out_dir.join(small_hash.to_string())).unwrap(), small_data);
+            assert_eq!(std::fs::read(out_dir.join(large_hash.to_string())).unwrap(), large_data);
+        }
+
+        let empty_path = dir.join("empty.blk");
+        std::fs::write(&empty_path, []).unwrap();
+        extract_blobs(empty_path, dir.join("extracted_empty"))
+            .await
+            .expect_err("extract_blobs should reject empty image");
     }
 
     #[fuchsia::test(threads = 10)]
@@ -818,7 +897,7 @@ mod tests {
                 let mut iter = directory.iter(&mut merger).await.expect("iter failed");
                 let mut entries = vec![];
                 while let Some((name, _, _)) = iter.get() {
-                    entries.push(name.to_string());
+                    entries.push(std::str::from_utf8(name).unwrap().to_string());
                     iter.advance().await.expect("advance failed");
                 }
                 entries
@@ -960,14 +1039,27 @@ mod tests {
         )];
         let mut transaction =
             blob_directory.store().new_transaction(keys, Default::default()).await.unwrap();
-        let handle = blob_directory
-            .create_child_file_with_options(
-                &mut transaction,
-                malicious_name,
-                HandleOptions { skip_checksums: true, ..Default::default() },
-            )
-            .await
-            .unwrap();
+        // Insert the malicious directory entry directly because `Directory` write APIs reject
+        // names containing `/`.
+        let handle = super::ObjectStore::create_object(
+            &vol,
+            &mut transaction,
+            HandleOptions { skip_checksums: true, ..Default::default() },
+            None,
+        )
+        .await
+        .unwrap();
+        transaction.add(
+            vol.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(
+                    blob_directory.object_id(),
+                    malicious_name,
+                    blob_directory.dir_type(),
+                ),
+                ObjectValue::child(handle.object_id(), ObjectDescriptor::File),
+            ),
+        );
         transaction.commit().await.unwrap();
 
         // Write some placeholder data.
@@ -1147,5 +1239,19 @@ mod tests {
             }
         }
         assert!(found_meta, "meta.far entry should be present in blobs.json");
+    }
+
+    #[fuchsia::test]
+    fn test_blob_to_install_rejects_oversized_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("too_big.bin");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_BLOB_SIZE + 1).unwrap();
+        drop(file);
+
+        let err = BlobToInstall::new_from_file(path, BLOCK_SIZE, None)
+            .err()
+            .expect("expected oversized blob to be rejected");
+        assert_matches!(err.root_cause().downcast_ref::<FxfsError>(), Some(FxfsError::TooBig));
     }
 }

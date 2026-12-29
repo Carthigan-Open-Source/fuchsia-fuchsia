@@ -61,7 +61,10 @@ mod ebpf_test {
         unsafe { libc::syscall(linux_uapi::__NR_gettid.into()) as linux_uapi::pid_t }
     }
 
-    fn bpf_map_create(map_def: &ebpf_loader::MapDefinition) -> Result<OwnedFd, std::io::Error> {
+    fn bpf_map_create_with_btf(
+        map_def: &ebpf_loader::MapDefinition,
+        btf: Option<(BorrowedFd<'_>, u32, u32)>,
+    ) -> Result<OwnedFd, std::io::Error> {
         let mut attr = zero_bpf_attr();
 
         // SAFETY: `attr` is zeroed, so it's safe to access any union variant.
@@ -71,6 +74,12 @@ mod ebpf_test {
         create_map_attr.value_size = map_def.schema.value_size;
         create_map_attr.max_entries = map_def.schema.max_entries;
         create_map_attr.map_flags = map_def.schema.flags.bits();
+
+        if let Some((btf_fd, key_type_id, value_type_id)) = btf {
+            create_map_attr.btf_fd = btf_fd.as_raw_fd() as u32;
+            create_map_attr.btf_key_type_id = key_type_id;
+            create_map_attr.btf_value_type_id = value_type_id;
+        }
 
         // If we have a name then copy it to the 0-terminated buffer, cropping
         // it to fit if necessary.
@@ -83,6 +92,24 @@ mod ebpf_test {
 
         // SAFETY: `bpf()` syscall with valid arguments.
         let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_CREATE, &mut attr) };
+
+        // SAFETY: result is an FD when non-negative.
+        result.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn bpf_map_create(map_def: &ebpf_loader::MapDefinition) -> Result<OwnedFd, std::io::Error> {
+        bpf_map_create_with_btf(map_def, None)
+    }
+
+    fn bpf_btf_load(btf: &[u8]) -> Result<OwnedFd, std::io::Error> {
+        let mut attr = zero_bpf_attr();
+        // SAFETY: `attr` is zeroed, so it's safe to access any union variant.
+        let btf_attr = unsafe { &mut attr.__bindgen_anon_7 };
+        btf_attr.btf = btf.as_ptr() as u64;
+        btf_attr.btf_size = btf.len() as u32;
+
+        // SAFETY: `bpf()` syscall with valid arguments.
+        let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_BTF_LOAD, &mut attr) };
 
         // SAFETY: result is an FD when non-negative.
         result.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
@@ -305,6 +332,8 @@ mod ebpf_test {
     const RO_ARRAY_MAP_NAME: &str = "ro_array_map";
     const RO_HASH_MAP_NAME: &str = "ro_hash_map";
     const RO_MMAP_MAP_NAME: &str = "ro_mmap_map";
+    const SK_STORAGE_MAP_NAME: &str = "sk_storage_map";
+    const SPIN_LOCK_MAP_NAME: &str = "spin_lock_map";
 
     // LINT.IfChange
     #[repr(C)]
@@ -332,6 +361,7 @@ mod ebpf_test {
         sk_state: u32,
         socket_uid: u32,
         pkt_type: u32,
+        _padding: u32,
     }
 
     #[repr(C)]
@@ -367,6 +397,13 @@ mod ebpf_test {
         src_ip6: [u32; 4],
         dst_ip6: [u32; 4],
     }
+
+    #[repr(C)]
+    #[derive(Debug, Default, PartialEq, Eq, Immutable, IntoBytes, FromBytes)]
+    struct SpinLockValue {
+        counter: u32,
+        lock: u32,
+    }
     // LINT.ThenChange(//src/starnix/tests/syscalls/rust/data/ebpf/ebpf_test_progs.c)
 
     #[derive(Default, Debug)]
@@ -377,6 +414,10 @@ mod ebpf_test {
     impl MapSet {
         fn new() -> Self {
             Self { maps: vec![] }
+        }
+
+        fn insert(&mut self, def: MapDefinition, fd: OwnedFd) {
+            self.maps.push((def, fd));
         }
 
         fn find_or_insert(&mut self, new_def: MapDefinition) -> BorrowedFd<'_> {
@@ -621,8 +662,11 @@ mod ebpf_test {
                 .or_else(|_| OpenOptions::new().read(true).write(true).open("/dev/net/tun"))
                 .expect("Failed to open tun device");
 
+            let pid = std::process::id();
             let count = TAP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let name = CString::new(format!("tap{}", count)).expect("Invalid CString");
+            let mut raw_name = format!("ebpf{pid:x}_{count}");
+            raw_name.truncate(libc::IFNAMSIZ - 1);
+            let name = CString::new(raw_name.as_str()).expect("Invalid CString");
 
             // Create a TAP device.
             let mut ifr = make_ifreq(&name);
@@ -637,7 +681,7 @@ mod ebpf_test {
 
             let sock = UdpSocket::bind("0.0.0.0:0").expect("Failed to create UDP socket");
 
-            // Bring the interface up.
+            // Wait for the interface to appear before configuring sysctls and bringing it up.
             let mut flags_ifr = make_ifreq(&name);
             for _ in 0..50 {
                 // SAFETY: SIOCGIFFLAGS takes an open socket and a pointer to an
@@ -647,6 +691,30 @@ mod ebpf_test {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
+
+            let write_ipv6_sysctl_if_present = |sysctl: &str, value: &str| {
+                let path = format!("/proc/sys/net/ipv6/conf/{raw_name}/{sysctl}");
+                // Open without `O_CREAT`: `std::fs::write` passes `O_CREAT`, for which
+                // Starnix procfs returns `EROFS` instead of `ENOENT` on absent entries.
+                let mut file = match OpenOptions::new().write(true).open(&path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(e) => panic!("Failed to open {path} for writing: {e:?}"),
+                };
+                file.write_all(value.as_bytes())
+                    .unwrap_or_else(|e| panic!("Failed to write {value:?} to {path}: {e:?}"));
+            };
+
+            // Ensure IPv6 is enabled and disable Duplicate Address Detection (DAD)
+            // before setting `IFF_UP` so Linux does not keep added addresses in the
+            // Tentative state (which causes immediate `sendto` calls to fail with
+            // EADDRNOTAVAIL). On Starnix `accept_dad` is absent (ENOENT is ignored)
+            // and `dad_transmits` is used instead.
+            write_ipv6_sysctl_if_present("disable_ipv6", "0");
+            write_ipv6_sysctl_if_present("accept_dad", "0");
+            write_ipv6_sysctl_if_present("dad_transmits", "0");
+
+            // Bring the interface up.
             // SAFETY: flags_ifr is a valid ifreq with ifr_name set;
             // SIOCSIFFLAGS sets the interface flags.
             let ret = unsafe {
@@ -680,15 +748,11 @@ mod ebpf_test {
             let ifindex = unsafe { libc::if_nametoindex(name.as_ptr()) };
             assert!(ifindex > 0, "if_nametoindex failed");
 
-            // Disable Duplicate Address Detection (DAD) on the interface before adding
-            // an IPv6 address. Otherwise, the added address remains in the Tentative state
-            // for the duration of the DAD probe (~1s), during which RFC 4862 prohibits
-            // using it as a source address, causing immediate `sendto` calls to fail
-            // with EADDRNOTAVAIL (NoSrcAddr). Setting `dad_transmits` to 0 disables DAD,
-            // making the address immediately Assigned and usable.
-            let dad_path =
-                format!("/proc/sys/net/ipv6/conf/{}/dad_transmits", name.to_str().unwrap());
-            let _ = std::fs::write(&dad_path, "0");
+            // Re-assert `disable_ipv6` and `dad_transmits` after bringing the link up
+            // (in case a background manager toggled IPv6 after IPv4 configuration or
+            // Starnix exposed the sysctl after `IFF_UP`).
+            write_ipv6_sysctl_if_present("disable_ipv6", "0");
+            write_ipv6_sysctl_if_present("dad_transmits", "0");
 
             let ipv6_addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, octet as u16);
             Self::add_ipv6_addr(ifindex, ipv6_addr.octets());
@@ -727,7 +791,7 @@ mod ebpf_test {
                 ifa: linux_uapi::ifaddrmsg {
                     ifa_family: libc::AF_INET6 as u8,
                     ifa_prefixlen: 64,
-                    ifa_flags: linux_uapi::IFA_F_PERMANENT as u8,
+                    ifa_flags: (linux_uapi::IFA_F_PERMANENT | linux_uapi::IFA_F_NODAD) as u8,
                     ifa_scope: 0,
                     ifa_index: ifindex,
                 },
@@ -953,7 +1017,7 @@ mod ebpf_test {
         assert_eq!(test_result.sk_type, kind.sk_type());
         assert_eq!(test_result.sk_protocol, kind.protocol());
         assert_eq!(test_result.sk_family, socket_family.family() as u32);
-        assert_eq!(test_result.pkt_type, linux_uapi::PACKET_OUTGOING);
+        assert_eq!(test_result.pkt_type, linux_uapi::PACKET_HOST);
 
         // SAFETY: `getuid()` is always safe to call.
         let uid = unsafe { libc::getuid() };
@@ -1400,25 +1464,40 @@ mod ebpf_test {
         let cookie = get_socket_cookie(recv_socket.as_fd()).expect("Failed to get SO_COOKIE");
         maps.set_target_cookie(cookie);
 
-        let _attached = program.attach();
+        let mut attached_prog = Some(program.attach());
 
         let send_socket = UdpSocket::bind("127.0.0.1:0").expect("Failed to create UPD socket");
 
-        // Send an IPv4 packet.
+        // Send an IPv4 packet and receive it via `recv()` (`recvfrom` with a null
+        // source address). On Linux, `BPF_CGROUP_UDP6_RECVMSG` is not invoked when
+        // the source address pointer is null.
         let dst_port = recv_socket.local_addr().expect("Failed to get local ip").port();
         send_socket
             .send_to(&[1, 2, 3], ("127.0.0.1", dst_port))
             .expect("Failed to send UDP packet");
 
-        // The program shouldn't be called until `recv()`.
         assert_eq!(maps.get_count(), 0);
 
         let mut buf = [0; 10];
-        recv_socket.recv(&mut buf).expect("Failed to receive a UDP packet");
+        let n = recv_socket.recv(&mut buf).expect("Failed to receive a UDP packet");
+        assert_eq!(&buf[..n], &[1, 2, 3]);
+        assert_eq!(maps.get_count(), 0);
+
+        // Send a second IPv4 packet and receive it with `recv_from` (non-null
+        // source address), which invokes `BPF_CGROUP_UDP6_RECVMSG` with
+        // `::ffff:127.0.0.1`.
+        send_socket
+            .send_to(&[4, 5, 6], ("127.0.0.1", dst_port))
+            .expect("Failed to send second UDP packet");
+
+        let (n, src_addr) =
+            recv_socket.recv_from(&mut buf).expect("Failed to receive second UDP packet");
+        assert_eq!(&buf[..n], &[4, 5, 6]);
 
         assert_eq!(maps.get_count(), 1);
         let test_result = maps.get_test_result();
         let src_port = send_socket.local_addr().expect("Failed to get local ip").port();
+        assert_eq!(src_addr.port(), src_port);
         assert_eq!(test_result.sockaddr_port, src_port.to_be() as u32);
         assert_eq!(test_result.sockaddr_family, linux_uapi::AF_INET6);
         assert_eq!(test_result.sockaddr_ip, [0, 0, 0xffff0000, 0x0100007F]);
@@ -1426,6 +1505,196 @@ mod ebpf_test {
         assert_eq!(test_result.sk_protocol, IPPROTO_UDP as u32);
         assert_eq!(test_result.sk_family, linux_uapi::AF_INET6);
         assert_eq!(test_result.sk_state, linux_uapi::BPF_TCP_CLOSE);
+
+        // Unlike `recvfrom`, `recvmsg()` on Linux invokes `BPF_CGROUP_UDP6_RECVMSG`
+        // even when `msg_name` is null.
+        let recvmsg_raw = |fd: libc::c_int,
+                           with_name: bool,
+                           name_len: libc::socklen_t,
+                           flags: libc::c_int|
+         -> Result<Vec<u8>, std::io::Error> {
+            let mut msg_buf = [0u8; 64];
+            let mut iov =
+                libc::iovec { iov_base: msg_buf.as_mut_ptr().cast(), iov_len: msg_buf.len() };
+            // SAFETY: `sockaddr_storage` and `msghdr` are plain C structs safe to zero-initialize.
+            let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_iov = &mut iov;
+            hdr.msg_iovlen = 1;
+            if with_name {
+                hdr.msg_name = (&mut addr as *mut libc::sockaddr_storage).cast();
+            }
+            hdr.msg_namelen = name_len;
+            // SAFETY: `fd` is a valid open socket FD and `hdr` references live buffers for the
+            // duration of the syscall.
+            let n = unsafe { libc::recvmsg(fd, &mut hdr, flags) };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(msg_buf[..n as usize].to_vec())
+            }
+        };
+        let recvfrom_raw =
+            |fd: libc::c_int, mut addr_len: libc::socklen_t| -> Result<usize, std::io::Error> {
+                let mut msg_buf = [0u8; 64];
+                // SAFETY: `sockaddr_storage` is a plain C struct safe to zero-initialize.
+                let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                // SAFETY: `fd` is a valid open socket FD and `msg_buf`, `addr`, and `addr_len`
+                // are valid writable buffers for the duration of the syscall.
+                let n = unsafe {
+                    libc::recvfrom(
+                        fd,
+                        msg_buf.as_mut_ptr().cast(),
+                        msg_buf.len(),
+                        0,
+                        (&mut addr as *mut libc::sockaddr_storage).cast(),
+                        &mut addr_len,
+                    )
+                };
+                if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+            };
+        let addr_storage_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+
+        send_socket
+            .send_to(&[7, 8], ("127.0.0.1", dst_port))
+            .expect("Failed to send third UDP packet");
+        assert_eq!(recvmsg_raw(recv_socket.as_raw_fd(), false, 0, 0).unwrap(), vec![7, 8]);
+        assert_eq!(maps.get_count(), 2);
+
+        send_socket
+            .send_to(&[9, 10], ("127.0.0.1", dst_port))
+            .expect("Failed to send fourth UDP packet");
+        assert_eq!(
+            recvmsg_raw(recv_socket.as_raw_fd(), true, addr_storage_len, 0).unwrap(),
+            vec![9, 10]
+        );
+        assert_eq!(maps.get_count(), 3);
+
+        // `recvmsg` with non-null `msg_name` and negative `msg_namelen` (`> i32::MAX`)
+        // returns `EINVAL` before dequeuing the packet or invoking the hook.
+        send_socket
+            .send_to(&[11, 12], ("127.0.0.1", dst_port))
+            .expect("Failed to send fifth UDP packet");
+        let err = recvmsg_raw(recv_socket.as_raw_fd(), true, u32::MAX, 0).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(maps.get_count(), 3);
+
+        // When `msg_name` is null, `msg_namelen` is ignored, so the queued packet is
+        // still delivered and invokes the hook.
+        assert_eq!(recvmsg_raw(recv_socket.as_raw_fd(), false, u32::MAX, 0).unwrap(), vec![11, 12]);
+        assert_eq!(maps.get_count(), 4);
+
+        // Empty queue with non-null `msg_name` and negative `msg_namelen` also fails
+        // with `EINVAL` rather than `EAGAIN`.
+        let err =
+            recvmsg_raw(recv_socket.as_raw_fd(), true, u32::MAX, libc::MSG_DONTWAIT).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(maps.get_count(), 4);
+
+        // Unlike `recvmsg`, `recvfrom` with non-null `src_addr` and negative `*addrlen`
+        // dequeues the packet and runs the hook before failing with `EINVAL`.
+        send_socket
+            .send_to(&[13, 14], ("127.0.0.1", dst_port))
+            .expect("Failed to send sixth UDP packet");
+        let err = recvfrom_raw(recv_socket.as_raw_fd(), u32::MAX).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(maps.get_count(), 5);
+        recv_socket.set_nonblocking(true).expect("Failed to set nonblocking");
+        assert_eq!(recv_socket.recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        recv_socket.set_nonblocking(false).expect("Failed to restore blocking");
+
+        // A zero-length UDP datagram still carries a peer address and invokes the hook.
+        send_socket
+            .send_to(&[], ("127.0.0.1", dst_port))
+            .expect("Failed to send zero-length UDP packet");
+        assert_eq!(
+            recvmsg_raw(recv_socket.as_raw_fd(), true, addr_storage_len, 0).unwrap(),
+            Vec::<u8>::new()
+        );
+        assert_eq!(maps.get_count(), 6);
+
+        // Non-UDP IPv6 datagram sockets (ICMPv6 ping) must not invoke the UDP hook.
+        {
+            const PING_GROUP_RANGE_PATH: &str = "/proc/sys/net/ipv4/ping_group_range";
+            struct PingGroupRangeGuard(String);
+            impl Drop for PingGroupRangeGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut f) = OpenOptions::new().write(true).open(PING_GROUP_RANGE_PATH) {
+                        let _ = f.write_all(self.0.as_bytes());
+                    }
+                }
+            }
+            let orig_range = std::fs::read_to_string(PING_GROUP_RANGE_PATH)
+                .expect("Failed to read ping_group_range");
+            let _guard = PingGroupRangeGuard(orig_range);
+            OpenOptions::new()
+                .write(true)
+                .open(PING_GROUP_RANGE_PATH)
+                .expect("Failed to open ping_group_range")
+                .write_all(b"0 2147483647")
+                .expect("Failed to write ping_group_range");
+
+            // SAFETY: Creating an ICMPv6 datagram socket.
+            let ping_raw =
+                unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_ICMPV6) };
+            assert!(ping_raw >= 0, "socket(ICMPV6) failed: {:?}", std::io::Error::last_os_error());
+            // SAFETY: `ping_raw` is a newly created valid FD.
+            let ping_fd = unsafe { OwnedFd::from_raw_fd(ping_raw) };
+            let ping_cookie =
+                get_socket_cookie(ping_fd.as_fd()).expect("Failed to get ping cookie");
+            maps.set_target_cookie(ping_cookie);
+
+            // SAFETY: `sockaddr_in6` is a plain C struct safe to zero-initialize.
+            let mut dst: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            dst.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            dst.sin6_addr = libc::in6_addr { s6_addr: std::net::Ipv6Addr::LOCALHOST.octets() };
+            let echo_req: [u8; 8] = [128, 0, 0, 0, 0, 0, 0, 1];
+            // SAFETY: `ping_fd` is valid and `echo_req`/`dst` are readable for the syscall.
+            let sent = unsafe {
+                libc::sendto(
+                    ping_fd.as_raw_fd(),
+                    echo_req.as_ptr().cast(),
+                    echo_req.len(),
+                    0,
+                    (&dst as *const libc::sockaddr_in6).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(sent as usize, echo_req.len(), "sendto(ICMPV6) failed");
+            let recvd = recvfrom_raw(ping_fd.as_raw_fd(), addr_storage_len)
+                .expect("recvfrom(ICMPV6) failed");
+            assert!(recvd >= echo_req.len());
+            assert_eq!(maps.get_count(), 6);
+        }
+
+        // `SHUT_RD` and `SHUT_RDWR` EOF must return 0 without failing or invoking the hook,
+        // both with and without an attached eBPF program.
+        for with_hook in [true, false] {
+            if !with_hook {
+                assert!(attached_prog.take().is_some());
+            }
+            for how in [libc::SHUT_RD, libc::SHUT_RDWR] {
+                let s = UdpSocket::bind("[::]:0").expect("Failed to bind EOF UDP socket");
+                // Connect first so `shutdown` succeeds on UDP rather than returning `ENOTCONN`.
+                s.connect("[::1]:12345").expect("Failed to connect EOF UDP socket");
+                let s_cookie = get_socket_cookie(s.as_fd()).expect("Failed to get SO_COOKIE");
+                maps.set_target_cookie(s_cookie);
+                // SAFETY: `s` is a valid open socket FD.
+                let ret = unsafe { libc::shutdown(s.as_raw_fd(), how) };
+                assert_eq!(ret, 0, "shutdown(how={how}) failed");
+                assert_eq!(
+                    recvmsg_raw(s.as_raw_fd(), true, addr_storage_len, 0)
+                        .expect("recvmsg on shutdown socket failed"),
+                    Vec::<u8>::new()
+                );
+                assert_eq!(
+                    recvfrom_raw(s.as_raw_fd(), addr_storage_len)
+                        .expect("recvfrom on shutdown socket failed"),
+                    0
+                );
+                assert_eq!(maps.get_count(), 6);
+            }
+        }
     }
 
     // The following tests both attach eBPF programs to
@@ -1504,12 +1773,57 @@ mod ebpf_test {
         send_socket.send(&[1, 2, 3]).expect("Failed to send UDP packet");
     }
 
+    fn load_sk_storage_int_btf() -> OwnedFd {
+        const TYPE_LEN: u32 = (4 * std::mem::size_of::<u32>()) as u32;
+        const STRINGS: &[u8] = b"\0int\0";
+        let header = linux_uapi::btf_header {
+            magic: linux_uapi::BTF_MAGIC as u16,
+            version: linux_uapi::BTF_VERSION as u8,
+            flags: 0,
+            hdr_len: std::mem::size_of::<linux_uapi::btf_header>() as u32,
+            type_off: 0,
+            type_len: TYPE_LEN,
+            str_off: TYPE_LEN,
+            str_len: STRINGS.len() as u32,
+        };
+        let int_type: [u32; 4] = [
+            1,
+            linux_uapi::BTF_KIND_INT << 24,
+            std::mem::size_of::<i32>() as u32,
+            (linux_uapi::BTF_INT_SIGNED << 24) | 32,
+        ];
+        let mut payload =
+            Vec::with_capacity(std::mem::size_of_val(&header) + TYPE_LEN as usize + STRINGS.len());
+        payload.extend_from_slice(header.as_bytes());
+        payload.extend_from_slice(int_type.as_bytes());
+        payload.extend_from_slice(STRINGS);
+        bpf_btf_load(&payload).expect("Failed to load int BTF")
+    }
+
+    fn sk_storage_map_def(name: &str, flags: ebpf::MapFlags) -> MapDefinition {
+        MapDefinition {
+            name: Some(name.into()),
+            schema: ebpf::MapSchema {
+                map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
+                key_size: std::mem::size_of::<i32>() as u32,
+                value_size: std::mem::size_of::<u32>() as u32,
+                max_entries: 0,
+                flags,
+            },
+        }
+    }
+
     #[test]
     #[serial]
     fn ebpf_sk_storage() {
         root_required!();
 
         let mut maps = MapSet::new();
+        let btf_fd = load_sk_storage_int_btf();
+        let sk_map_def = sk_storage_map_def(SK_STORAGE_MAP_NAME, ebpf::MapFlags::NoPrealloc);
+        let sk_map_fd = bpf_map_create_with_btf(&sk_map_def, Some((btf_fd.as_fd(), 1, 1)))
+            .expect("Failed to create sk_storage map");
+        maps.insert(sk_map_def, sk_map_fd);
         let sock_create_program = LoadedProgram::new(
             "sock_create_sk_storage_prog",
             linux_uapi::bpf_prog_type_BPF_PROG_TYPE_CGROUP_SOCK,
@@ -1542,7 +1856,8 @@ mod ebpf_test {
         // Trigger connect.
         socket.connect("127.0.0.1:12345").expect("udp connect failed");
 
-        let sk_storage_map_fd = maps.find("sk_storage_map", bpf_map_type_BPF_MAP_TYPE_SK_STORAGE);
+        let sk_storage_map_fd =
+            maps.find(SK_STORAGE_MAP_NAME, bpf_map_type_BPF_MAP_TYPE_SK_STORAGE);
         let value: i32 = bpf_map_lookup_elem(sk_storage_map_fd, socket.as_raw_fd())
             .expect("Failed to test_result");
 
@@ -1580,28 +1895,20 @@ mod ebpf_test {
     fn ebpf_sk_storage_clone() {
         root_required!();
 
-        let clone_map_fd = bpf_map_create(&MapDefinition {
-            name: Some("sk_storage_clone_map".into()),
-            schema: ebpf::MapSchema {
-                map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
-                key_size: 4,
-                value_size: 4,
-                max_entries: 0,
-                flags: ebpf::MapFlags::Clone,
-            },
-        })
+        let btf_fd = load_sk_storage_int_btf();
+        let clone_map_fd = bpf_map_create_with_btf(
+            &sk_storage_map_def(
+                "sk_storage_clone_map",
+                ebpf::MapFlags::Clone | ebpf::MapFlags::NoPrealloc,
+            ),
+            Some((btf_fd.as_fd(), 1, 1)),
+        )
         .expect("Failed to create clone map");
 
-        let no_clone_map_fd = bpf_map_create(&MapDefinition {
-            name: Some("sk_storage_no_clone_map".into()),
-            schema: ebpf::MapSchema {
-                map_type: bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
-                key_size: 4,
-                value_size: 4,
-                max_entries: 0,
-                flags: ebpf::MapFlags::empty(),
-            },
-        })
+        let no_clone_map_fd = bpf_map_create_with_btf(
+            &sk_storage_map_def("sk_storage_no_clone_map", ebpf::MapFlags::NoPrealloc),
+            Some((btf_fd.as_fd(), 1, 1)),
+        )
         .expect("Failed to create no-clone map");
 
         let listener =
@@ -1780,17 +2087,16 @@ mod ebpf_test {
     fn ebpf_read_only_prog_map_invalid_types() {
         root_required!();
 
-        // SK_STORAGE with BPF_F_RDONLY_PROG should fail with EINVAL.
-        let invalid_sk_result = bpf_map_create(&MapDefinition {
-            name: Some("invalid_ro_sk".into()),
-            schema: ebpf::MapSchema {
-                map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_SK_STORAGE,
-                key_size: 4,
-                value_size: 4,
-                max_entries: 0,
-                flags: ebpf::MapFlags::ProgReadOnly | ebpf::MapFlags::NoPrealloc,
-            },
-        });
+        // SK_STORAGE with BPF_F_RDONLY_PROG should fail with EINVAL. Pass integer BTF metadata so
+        // the call exercises BPF_F_RDONLY_PROG rejection rather than missing-BTF EINVAL.
+        let btf_fd = load_sk_storage_int_btf();
+        let invalid_sk_result = bpf_map_create_with_btf(
+            &sk_storage_map_def(
+                "invalid_ro_sk",
+                ebpf::MapFlags::ProgReadOnly | ebpf::MapFlags::NoPrealloc,
+            ),
+            Some((btf_fd.as_fd(), 1, 1)),
+        );
         assert_eq!(invalid_sk_result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
 
         // RINGBUF with BPF_F_RDONLY_PROG should fail with EINVAL.
@@ -2270,5 +2576,146 @@ mod ebpf_test {
             }
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    #[serial]
+    fn ebpf_spin_lock() {
+        root_required!();
+
+        // Build minimal BTF describing:
+        //   type 1: u32
+        //   type 2: struct bpf_spin_lock { u32 val; };
+        //   type 3: struct spin_lock_value { u32 counter; struct bpf_spin_lock lock; };
+        //
+        // Starnix does not parse or validate BTF yet (see https://fxbug.dev/598215434),
+        // but this test also runs on Linux, where the BPF verifier requires BTF on any
+        // map whose value contains `struct bpf_spin_lock`. Providing BTF here keeps the
+        // test passing on Linux and ready for full BTF/spinlock support in Starnix.
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct BtfHeader {
+            magic: u16,
+            version: u8,
+            flags: u8,
+            hdr_len: u32,
+            type_off: u32,
+            type_len: u32,
+            str_off: u32,
+            str_len: u32,
+        }
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct BtfType {
+            name_off: u32,
+            info: u32,
+            size_or_type: u32,
+        }
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct BtfMember {
+            name_off: u32,
+            type_id: u32,
+            offset: u32,
+        }
+        #[repr(C)]
+        #[derive(IntoBytes, Immutable)]
+        struct SpinLockBtf {
+            header: BtfHeader,
+            u32_type: BtfType,
+            u32_encoding: u32,
+            spin_lock_type: BtfType,
+            spin_lock_val_member: BtfMember,
+            value_type: BtfType,
+            value_counter_member: BtfMember,
+            value_lock_member: BtfMember,
+            str_section: [u8; 52],
+        }
+
+        const BTF_MAGIC: u16 = 0xeb9f;
+        const BTF_KIND_INT: u32 = 1;
+        const BTF_KIND_STRUCT: u32 = 4;
+        const TYPE_LEN: u32 = (std::mem::size_of::<BtfType>() * 3
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<BtfMember>() * 3) as u32;
+        const STR_SECTION: [u8; 52] =
+            *b"\0u32\0bpf_spin_lock\0val\0spin_lock_value\0counter\0lock\0";
+
+        let btf = SpinLockBtf {
+            header: BtfHeader {
+                magic: BTF_MAGIC,
+                version: 1,
+                flags: 0,
+                hdr_len: std::mem::size_of::<BtfHeader>() as u32,
+                type_off: 0,
+                type_len: TYPE_LEN,
+                str_off: TYPE_LEN,
+                str_len: STR_SECTION.len() as u32,
+            },
+            u32_type: BtfType { name_off: 1, info: BTF_KIND_INT << 24, size_or_type: 4 },
+            u32_encoding: 32,
+            spin_lock_type: BtfType {
+                name_off: 5,
+                info: (BTF_KIND_STRUCT << 24) | 1,
+                size_or_type: 4,
+            },
+            spin_lock_val_member: BtfMember { name_off: 19, type_id: 1, offset: 0 },
+            value_type: BtfType {
+                name_off: 23,
+                info: (BTF_KIND_STRUCT << 24) | 2,
+                size_or_type: 8,
+            },
+            value_counter_member: BtfMember { name_off: 39, type_id: 1, offset: 0 },
+            value_lock_member: BtfMember { name_off: 47, type_id: 2, offset: 32 },
+            str_section: STR_SECTION,
+        };
+
+        let btf_fd = bpf_btf_load(btf.as_bytes()).expect("Failed to load BTF");
+
+        let map_def = MapDefinition {
+            name: Some(SPIN_LOCK_MAP_NAME.into()),
+            schema: ebpf::MapSchema {
+                map_type: linux_uapi::bpf_map_type_BPF_MAP_TYPE_HASH,
+                key_size: std::mem::size_of::<u32>() as u32,
+                value_size: std::mem::size_of::<SpinLockValue>() as u32,
+                max_entries: 10,
+                flags: ebpf::MapFlags::empty(),
+            },
+        };
+        let map_fd = bpf_map_create_with_btf(&map_def, Some((btf_fd.as_fd(), 1, 3)))
+            .expect("Failed to create spin_lock_map");
+
+        let mut maps = MapSet::new();
+        maps.insert(map_def, map_fd);
+
+        let program = LoadedProgram::new(
+            "spin_lock_test_prog",
+            linux_uapi::bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB,
+            linux_uapi::bpf_attach_type_BPF_CGROUP_INET_EGRESS,
+            &mut maps,
+        );
+        let _attached = program.attach();
+
+        let spin_lock_map =
+            maps.find(SPIN_LOCK_MAP_NAME, linux_uapi::bpf_map_type_BPF_MAP_TYPE_HASH);
+        bpf_map_update_elem(spin_lock_map, 1u32, SpinLockValue { counter: 41, lock: 0 })
+            .expect("Failed to insert initial value");
+
+        let trigger = UdpSocket::bind(IpFamily::V4.localhost_addr())
+            .expect("Failed to create trigger UDP socket");
+        let trigger_cookie =
+            get_socket_cookie(trigger.as_fd()).expect("Failed to get trigger SO_COOKIE");
+        maps.set_target_cookie(trigger_cookie);
+        trigger
+            .send_to(&[1, 2, 3], (IpFamily::V4.localhost_addr().ip(), 12345))
+            .expect("Failed to send trigger UDP packet");
+
+        let signaled = pollfd(maps.ringbuf(), libc::POLLIN, Duration::MAX)
+            .expect("Failed to poll ringbuffer FD");
+        assert_eq!(signaled, Some(libc::POLLIN));
+
+        let value: SpinLockValue =
+            bpf_map_lookup_elem(spin_lock_map, 1u32).expect("Failed to lookup value");
+        assert_eq!(value.counter, 42);
     }
 }

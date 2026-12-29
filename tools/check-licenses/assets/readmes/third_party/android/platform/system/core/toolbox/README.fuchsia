@@ -5,7 +5,6 @@ Security Critical: yes
 
 License: Apache-2.0
 License File: NOTICE
-Non-License File: MODULE_LICENSE_APACHE2
 
 Description:
   Android command-line toolbox utilities.

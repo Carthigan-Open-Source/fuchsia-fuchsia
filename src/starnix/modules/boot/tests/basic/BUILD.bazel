@@ -1,0 +1,42 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "boot_notifier_test",
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_cc_binary(
+    name = "linux_boot_reader_bin",
+    testonly = True,
+    srcs = ["src/boot_reader.cc"],
+    disable_instrumentation = True,
+    gn_output_name = "boot_reader",
+    tags = ["manual"],
+)
+
+linux_resource(
+    name = "linux_boot_reader",
+    testonly = True,
+    src = ":linux_boot_reader_bin",
+    dest = "data/tests/boot_reader",
+)

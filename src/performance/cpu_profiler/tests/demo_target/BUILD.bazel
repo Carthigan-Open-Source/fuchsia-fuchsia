@@ -17,7 +17,6 @@ fx_cc_binary(
     name = "bin",
     testonly = True,
     srcs = ["main.cc"],
-    gn_output_name = "demo_target",
     visibility = ["//src/performance/cpu_profiler/tests:__pkg__"],
     deps = ["//zircon/system/ulib/zx"],
 )

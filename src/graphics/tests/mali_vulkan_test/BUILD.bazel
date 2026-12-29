@@ -1,0 +1,82 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "mali_vulkan_test_bin",
+    srcs = ["mali_vulkan_test.cc"],
+    # Vulkan-Hpp function pointer casts fail UBSan's function sanitizer.
+    build_flags = ["//src/lib/vulkan:no_sanitize_function"],
+    # HWCPipe uses exceptions to report errors, so they must be left enabled.
+    disable_build_flags = ["//build/config:no_exceptions"],
+    deps = [
+        "//src/graphics/tests/common",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/vulkan",
+        "//third_party/github.com/ARM-software/HWCPipe:mali_profiler",
+        "//zircon/system/ulib/trace",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "mali_vulkan_test_bin_packaged",
+    testonly = True,
+    binary = ":mali_vulkan_test_bin",
+    binary_name = "mali_vulkan_test",
+)
+
+fx_component_manifest(
+    name = "mali_vulkan_test_manifest",
+    testonly = True,
+    component_name = "mali_vulkan_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/mali_vulkan_test.cml",
+)
+
+fx_test_component(
+    name = "mali_vulkan_test_cmp",
+    compiled_manifest = ":mali_vulkan_test_manifest",
+    test_type = "system",
+    deps = [
+        ":mali_vulkan_test_bin_packaged",
+        "//src/lib/vulkan/validation_layers",
+    ],
+)
+
+fx_package(
+    name = "mali-vulkan-test-pkg",
+    package_name = "mali_vulkan_test",
+    test_components = [":mali_vulkan_test_cmp"],
+)
+
+# Filter out everything that's not astro, sherlock, or nelson.
+fx_test(
+    name = "mali_vulkan_test",
+    environments = [
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+    ],
+    package = ":mali-vulkan-test-pkg",
+)

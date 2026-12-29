@@ -189,9 +189,10 @@ void Session::OnUnbind(fidl::UnbindInfo info, fidl::ServerEnd<netdev::Session> c
   LOGF_TRACE("%s: session unbound, info: %s", name(), info.FormatDescription().c_str());
   {
     fbl::AutoLock lock(&parent_->tx_lock());
-    // Remove ourselves from the Tx thread worker so we stop fetching buffers
-    // from the client.
-    UninstallTx();
+    // Stop fetching new TX buffers from the client while keeping the session
+    // installed on TxQueue until RemoveDeadSession() so in-flight TX
+    // completions can still return descriptors and update in_flight_tx_.
+    StopTx();
   }
 
   // The session may linger around for a short while still if the device
@@ -206,17 +207,6 @@ void Session::OnUnbind(fidl::UnbindInfo info, fidl::ServerEnd<netdev::Session> c
   }
 
   {
-    fbl::AutoLock lock(&parent_->control_lock());
-    // When the session is unbound we can just detach all the ports from it.
-    for (uint8_t i = 0; i < netdev::wire::kMaxPorts; i++) {
-      // We can ignore the return from detaching, this port is about to get
-      // destroyed.
-      [[maybe_unused]] zx::result<bool> result = DetachPortLocked(i, std::nullopt);
-    }
-    dying_ = true;
-  }
-
-  {
     fbl::AutoLock lock(&rx_lease_lock_);
     auto lease = std::exchange(rx_lease_completer_, std::nullopt);
     if (lease.has_value()) {
@@ -228,6 +218,16 @@ void Session::OnUnbind(fidl::UnbindInfo info, fidl::ServerEnd<netdev::Session> c
   // NotifyDeadSession, this is the last thing we can do safely with this
   // session object.
   parent_->NotifyDeadSession();
+}
+
+void Session::MarkDying() {
+  // When the session is unbound we can just detach all the ports from it.
+  for (uint8_t i = 0; i < netdev::wire::kMaxPorts; i++) {
+    // We can ignore the return from detaching, this session is about to get
+    // destroyed.
+    [[maybe_unused]] zx::result<bool> result = DetachPortLocked(i, std::nullopt);
+  }
+  dying_ = true;
 }
 
 void Session::DelegateRxLease(netdev::DelegatedRxLease lease) {
@@ -255,6 +255,15 @@ void Session::InstallTx() {
   tx_queue.AssertParentTxLocked(*parent_);
   tx_queue.SetSession(this);
   tx_installed_ = true;
+}
+
+void Session::StopTx() {
+  if (!tx_installed_) {
+    return;
+  }
+  TxQueue& tx_queue = parent_->tx_queue();
+  tx_queue.AssertParentTxLocked(*parent_);
+  tx_queue.StopSession();
 }
 
 void Session::UninstallTx() {
@@ -380,12 +389,11 @@ zx_status_t Session::FetchTx(TxQueue::SessionTransaction& transaction) {
 
     *buffer = {
         .data = buffer->data,
-        .meta =
-            {
-                .port = desc.port_id.base,
-                .flags = desc.inbound_flags,
-                .frame_type = static_cast<netdev::wire::FrameType>(desc.frame_type),
-            },
+        .meta = {
+            .port = desc.port_id.base,
+            .flags = desc.inbound_flags,
+            .frame_type = static_cast<netdev::wire::FrameType>(desc.frame_type),
+        },
         .head_length = req_header_length,
         .tail_length = req_tail_length,
         .partial_csum_metadata = tx_partial_csum,
@@ -794,12 +802,11 @@ zx_status_t Session::FillRxSpace(uint16_t descriptor_index,
   }
   *buff = {
       .id = buff->id,
-      .region =
-          {
-              .vmo = desc.vmo_id,
-              .offset = desc.offset + desc.head_length,
-              .length = desc.data_length + desc.tail_length,
-          },
+      .region = {
+          .vmo = desc.vmo_id,
+          .offset = desc.offset + desc.head_length,
+          .length = desc.data_length + desc.tail_length,
+      },
   };
   return ZX_OK;
 }

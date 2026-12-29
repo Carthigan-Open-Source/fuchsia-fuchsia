@@ -50,7 +50,7 @@ def main() -> int:
     if not args.manifest.exists():
         raise FileNotFoundError(f"Manifest {args.manifest} not found.")
 
-    with open(args.manifest, "r") as f:
+    with open(args.manifest) as f:
         manifest = json.load(f)
 
     images = manifest.get("images", [])

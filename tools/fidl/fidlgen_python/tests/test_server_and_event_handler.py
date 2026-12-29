@@ -9,7 +9,6 @@ from typing import Any
 
 import fidl_fuchsia_controller_othertest as fc_othertest
 import fidl_fuchsia_controller_test as fc_test
-import fidl_fuchsia_developer_ffx as ffx
 import fidl_fuchsia_io as f_io
 from fidl import (
     DomainError,
@@ -77,50 +76,50 @@ def implement_missing_abstract_methods(cls: type[T]) -> type[T]:
 
 
 # [START echo_server_impl]
-class TestEchoer(ffx.EchoServer):
+class TestEchoer(fc_test.EchoServer):
     def echo_string(
-        self, request: ffx.EchoEchoStringRequest
-    ) -> ffx.EchoEchoStringResponse:
-        return ffx.EchoEchoStringResponse(response=request.value)
+        self, request: fc_test.EchoEchoStringRequest
+    ) -> fc_test.EchoEchoStringResponse:
+        return fc_test.EchoEchoStringResponse(response=request.value)
 
 
 # [END echo_server_impl]
 
 
-class AsyncEchoer(ffx.EchoServer):
+class AsyncEchoer(fc_test.EchoServer):
     async def echo_string(
-        self, request: ffx.EchoEchoStringRequest
-    ) -> ffx.EchoEchoStringResponse:
+        self, request: fc_test.EchoEchoStringRequest
+    ) -> fc_test.EchoEchoStringResponse:
         await asyncio.sleep(0)  # This isn't necessary, but it is fun.
-        return ffx.EchoEchoStringResponse(response=request.value)
+        return fc_test.EchoEchoStringResponse(response=request.value)
 
 
-class TargetCollectionReaderImpl(ffx.TargetCollectionReaderServer):
+class ItemCollectionReaderImpl(fc_test.ItemCollectionReaderServer):
     def __init__(
-        self, channel: Channel, target_list: list[ffx.TargetInfo]
+        self, channel: Channel, item_list: list[fc_test.ItemInfo]
     ) -> None:
         super().__init__(channel)
-        self.target_list = target_list
+        self.item_list = item_list
 
-    def next_(self, request: ffx.TargetCollectionReaderNextRequest) -> None:
+    def next_(self, request: fc_test.ItemCollectionReaderNextRequest) -> None:
         if request.entry:
-            self.target_list.extend(request.entry)
+            self.item_list.extend(request.entry)
 
 
-class TargetCollectionImpl(ffx.TargetCollectionServer):
-    async def list_targets(
-        self, request: ffx.TargetCollectionListTargetsRequest
+class ItemCollectionImpl(fc_test.ItemCollectionServer):
+    async def list_items(
+        self, request: fc_test.ItemCollectionListItemsRequest
     ) -> None:
-        reader = ffx.TargetCollectionReaderClient(request.reader)
+        reader = fc_test.ItemCollectionReaderClient(request.reader)
         await reader.next_(
             entry=[
-                ffx.TargetInfo(nodename="foo"),
-                ffx.TargetInfo(nodename="bar"),
+                fc_test.ItemInfo(name="foo"),
+                fc_test.ItemInfo(name="bar"),
             ]
         )
         await reader.next_(
             entry=[
-                ffx.TargetInfo(nodename="baz"),
+                fc_test.ItemInfo(name="baz"),
             ]
         )
         await reader.next_(entry=[])
@@ -168,7 +167,7 @@ class TestEventHandler(fc_othertest.CrossLibraryNoopEventHandler):
 
 @implement_missing_abstract_methods
 class FailingFileServer(f_io.FileServer):
-    def read(self, _: f_io.ReadableReadRequest) -> DomainError:
+    def read(self, request: f_io.ReadableReadRequest) -> DomainError:
         return DomainError(FcTransportStatus.FC_ERR_FDOMAIN)
 
 
@@ -203,7 +202,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         (tx, rx) = ctx.channel_create()
         server = TestEchoer(rx)
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         server_task = asyncio.create_task(server.serve())
         res = await client.echo_string(value="foobar")
         self.assertEqual(res.response, "foobar")
@@ -213,7 +212,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_epitaph_propagation(self) -> None:
         ctx = Context()
         (tx, rx) = ctx.channel_create()
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         coro1 = client.echo_string(value="foobar")
         # Creating a task here so at least one task is awaiting on a staged
         # message/notification.
@@ -242,17 +241,17 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         # Finally, ensure that the channel is just plain-old closed for new
         # interactions.
-        with self.assertRaises(FcTransportStatus) as cm:  # type: ignore
+        with self.assertRaises(FcTransportStatus) as fc_cm:
             await client.echo_string(value="foobar")
         self.assertEqual(
-            cm.exception.args[0], FcTransportStatus.FC_ERR_CHANNEL_WRITE
+            fc_cm.exception.args[0], FcTransportStatus.FC_ERR_CHANNEL_WRITE
         )
 
     async def test_echo_server_async(self) -> None:
         ctx = Context()
         (tx, rx) = ctx.channel_create()
         server = AsyncEchoer(rx)
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         server_task = asyncio.create_task(server.serve())
         res = await client.echo_string(value="foobar")
         self.assertEqual(res.response, "foobar")
@@ -265,38 +264,38 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         (tx, rx) = ctx.channel_create()
         server = AsyncEchoer(rx)
-        client = ffx.EchoClient(tx)
+        client = fc_test.EchoClient(tx)
         server_task = asyncio.create_task(server.serve())
         for _ in range(12):
             res = await client.echo_string(value="foobar")
             self.assertEqual(res.response, "foobar")
         server_task.cancel()
 
-    async def test_target_iterator(self) -> None:
+    async def test_item_iterator(self) -> None:
         ctx = Context()
         (reader_client_channel, reader_server_channel) = ctx.channel_create()
-        target_list: typing.List[typing.Any] = []
-        server = TargetCollectionReaderImpl(reader_server_channel, target_list)
-        (tc_client_channel, tc_server_channel) = ctx.channel_create()
-        target_collection_server = TargetCollectionImpl(tc_server_channel)
+        item_list: list[typing.Any] = []
+        server = ItemCollectionReaderImpl(reader_server_channel, item_list)
+        (ic_client_channel, ic_server_channel) = ctx.channel_create()
+        item_collection_server = ItemCollectionImpl(ic_server_channel)
         reader_task = asyncio.create_task(server.serve())
-        tc_task = asyncio.create_task(target_collection_server.serve())
-        tc_client = ffx.TargetCollectionClient(tc_client_channel)
-        tc_client.list_targets(
-            query=ffx.TargetQuery(), reader=reader_client_channel.take()
+        ic_task = asyncio.create_task(item_collection_server.serve())
+        ic_client = fc_test.ItemCollectionClient(ic_client_channel)
+        ic_client.list_items(
+            query=fc_test.ItemQuery(), reader=reader_client_channel.take()
         )
         # Wait for the reader to finish processing all messages
         await asyncio.wait_for(reader_task, timeout=5.0)
 
         # Clean up the server task which is still waiting for more requests
-        tc_task.cancel()
-        self.assertEqual(len(target_list), 3)
-        foo_targets = [x for x in target_list if x.nodename == "foo"]
-        self.assertEqual(len(foo_targets), 1)
-        bar_targets = [x for x in target_list if x.nodename == "bar"]
-        self.assertEqual(len(bar_targets), 1)
-        baz_targets = [x for x in target_list if x.nodename == "baz"]
-        self.assertEqual(len(baz_targets), 1)
+        ic_task.cancel()
+        self.assertEqual(len(item_list), 3)
+        foo_items = [x for x in item_list if x.name == "foo"]
+        self.assertEqual(len(foo_items), 1)
+        bar_items = [x for x in item_list if x.name == "bar"]
+        self.assertEqual(len(bar_items), 1)
+        baz_items = [x for x in item_list if x.name == "baz"]
+        self.assertEqual(len(baz_items), 1)
 
     async def test_file_server(self) -> None:
         # This handles the kind of case where a method has a signature of `-> (data) error Error;`
@@ -304,7 +303,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         client, server = ctx.channel_create()
         file_proxy = f_io.FileClient(client)
         print(StubFileServer.get_flags)
-        file_server = StubFileServer(server)  # type: ignore[abstract]
+        file_server = typing.cast(Any, StubFileServer)(server)
         server_task = asyncio.create_task(file_server.serve())
         response = (await file_proxy.read(count=4)).unwrap()
         self.assertEqual(response.data, [1, 2, 3, 4])
@@ -314,7 +313,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         file_proxy = f_io.FileClient(client)
-        file_server = FailingFileServer(server)  # type: ignore[abstract]
+        file_server = typing.cast(Any, FailingFileServer)(server)
         server_task = asyncio.create_task(file_server.serve())
         result = await file_proxy.read(count=4)
         self.assertEqual(result.err, FcTransportStatus.FC_ERR_FDOMAIN)
@@ -324,7 +323,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.TestingClient(client)
-        t_server = TestingServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, TestingServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         return_union_response = await t_client.return_union()
         assert return_union_response.y is not None
@@ -355,7 +354,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         res1 = await t_client.some_method()
         self.assertEqual(res1.framework_err, FrameworkError.UNKNOWN_METHOD)
@@ -390,7 +389,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         res1 = await t_client.some_method()
         self.assertTrue(res1.unwrap().some_bool_value)
@@ -414,7 +413,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         res1 = await t_client.some_method()
         with self.assertRaisesRegex(AssertionError, "Result error"):
@@ -432,13 +431,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         @implement_missing_abstract_methods
         class NoopServer(fc_test.NoopServer):
-            def strict_one_way_union(self, value: Any) -> None:
+            def strict_one_way_union(self, request: Any) -> None:
                 strict_one_way_union_called.set()
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.NoopClient(client)
-        t_server = NoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NoopServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         t_client.strict_one_way_union(value=1)
         await asyncio.wait_for(strict_one_way_union_called.wait(), timeout=5.0)
@@ -452,13 +451,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_strict_two_way_union(self) -> None:
         @implement_missing_abstract_methods
         class NoopServer(fc_test.NoopServer):
-            def strict_two_way_union(self, value: Any) -> None:
+            def strict_two_way_union(self, request: Any) -> None:
                 return
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.NoopClient(client)
-        t_server = NoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NoopServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         await t_client.strict_two_way_union(other_value="foo")
         server_task.cancel()
@@ -470,14 +469,14 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         class FlexibleMethodTesterServer(fc_test.FlexibleMethodTesterServer):
             def flexible_one_way_union(
                 self,
-                value: fc_test.FlexibleMethodTesterFlexibleOneWayUnionRequest,
+                request: fc_test.FlexibleMethodTesterFlexibleOneWayUnionRequest,
             ) -> None:
                 flexible_one_way_union_called.set()
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         t_client.flexible_one_way_union(value=1)
         await asyncio.wait_for(
@@ -493,13 +492,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_flexible_two_way_union(self) -> None:
         @implement_missing_abstract_methods
         class FlexibleMethodTesterServer(fc_test.FlexibleMethodTesterServer):
-            def flexible_two_way_union(self, value: Any) -> None:
+            def flexible_two_way_union(self, request: Any) -> None:
                 return
 
         ctx = Context()
         client, server = ctx.channel_create()
         t_client = fc_test.FlexibleMethodTesterClient(client)
-        t_server = FlexibleMethodTesterServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, FlexibleMethodTesterServer)(server)
         server_task = asyncio.create_task(t_server.serve())
         (await t_client.flexible_two_way_union(other_value="foo")).unwrap()
         server_task.cancel()
@@ -519,7 +518,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             raise StopEventHandler
 
         # It's okay to use an unimplemented server here since we're not fielding any calls.
-        t_server = NotImplementedCrossLibraryNoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NotImplementedCrossLibraryNoopServer)(
+            server
+        )
         event_handler = TestEventHandler(t_client, random_event_handler)
         t_server.on_random_event(this=THIS_EXPECTED, that=THAT_EXPECTED)
         task = asyncio.create_task(event_handler.serve())
@@ -532,7 +533,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         client, server = ctx.channel_create()
         t_client = fc_othertest.CrossLibraryNoopClient(client)
         # It's okay to use an unimplemented server here since we're not fielding any calls.
-        t_server = NotImplementedCrossLibraryNoopServer(server)  # type: ignore[abstract]
+        t_server = typing.cast(Any, NotImplementedCrossLibraryNoopServer)(
+            server
+        )
         event_handler = TestEventHandler(t_client, lambda _: None)
         t_server.on_empty_event()
         task = asyncio.create_task(event_handler.serve())
@@ -546,6 +549,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         t_client = fc_othertest.CrossLibraryNoopClient(client)
         del server
         # A generic unimplemented event handler is fine, since we're just making it exit.
-        event_handler = NotImplementedCrossLibraryNoopEventHandler(t_client)  # type: ignore[abstract]
+        event_handler = typing.cast(
+            Any, NotImplementedCrossLibraryNoopEventHandler
+        )(t_client)
         task = asyncio.create_task(event_handler.serve())
         await task

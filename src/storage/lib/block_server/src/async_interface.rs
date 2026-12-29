@@ -56,12 +56,24 @@ pub trait Interface: Send + Sync + Unpin + 'static {
     ///   - write
     ///   - flush
     ///   - trim
+    /// `read_only` indicates whether this connection was opened read-only (e.g. via
+    /// [`super::BlockServer::handle_requests_read_only`]) and must reject mutating FIFO operations
+    /// (write/trim) with `ZX_ERR_ACCESS_DENIED`. Note that `BlockServer` only passes the
+    /// per-connection flag here; `DeviceFlag::READONLY` from `get_info()` is folded in inside
+    /// [`SessionHelper::new`]. An override that bypasses [`SessionHelper`] via
+    /// [`PassthroughSession`] therefore sees `read_only == false` on a `READONLY` device served
+    /// via `handle_requests` and relies on the underlying server to enforce
+    /// `DeviceFlag::READONLY`. When `read_only == true`, a [`PassthroughSession`] override cannot
+    /// forward via `OpenSessionWithOptions` to a writable underlying `Block` handle because that
+    /// method has no read-only option; it must fall back to `serve_session(..., true)`, forward
+    /// to a read-only `Block` handle, or reject the session (e.g. with `ZX_ERR_NOT_SUPPORTED`).
     fn open_session(
         &self,
         session_manager: Arc<SessionManager<Self>>,
         stream: fblock::SessionRequestStream,
         offset_map: OffsetMap,
         block_size: u32,
+        read_only: bool,
     ) -> impl Future<Output = Result<(), Error>> + Send {
         // By default, serve the session rather than forwarding it.
         session_manager.serve_session(
@@ -69,6 +81,7 @@ pub trait Interface: Send + Sync + Unpin + 'static {
             offset_map,
             self.get_info().max_transfer_blocks(),
             block_size,
+            read_only,
         )
     }
 
@@ -265,9 +278,15 @@ impl<I: Interface + ?Sized> SessionManager<I> {
         offset_map: OffsetMap,
         max_transfer_blocks: Option<std::num::NonZero<u32>>,
         block_size: u32,
+        read_only: bool,
     ) -> Result<(), Error> {
-        let (helper, fifo) =
-            SessionHelper::new(self.clone(), offset_map, max_transfer_blocks, block_size)?;
+        let (helper, fifo) = SessionHelper::new(
+            self.clone(),
+            offset_map,
+            max_transfer_blocks,
+            block_size,
+            read_only,
+        )?;
         let session = Arc::new(Session {
             helper: Arc::new(helper),
             interface: self.interface.clone(),
@@ -788,6 +807,7 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
         stream: fblock::SessionRequestStream,
         offset_map: OffsetMap,
         block_size: u32,
+        read_only: bool,
     ) -> Result<(), Error> {
         I::open_session(
             &orchestrator.interface,
@@ -795,6 +815,7 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
             stream,
             offset_map,
             block_size,
+            read_only,
         )
         .await
     }

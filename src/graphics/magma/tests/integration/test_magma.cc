@@ -583,11 +583,12 @@ class TestConnection {
   void BufferImportInvalid() {
     ASSERT_TRUE(connection_);
 
-    constexpr uint32_t kInvalidHandle = 0xabcd1234;
     magma_buffer_t buffer;
 #if defined(__Fuchsia__)
+    constexpr uint32_t kInvalidHandle = ZX_HANDLE_INVALID;
     constexpr magma_status_t kExpectedStatus = MAGMA_STATUS_INVALID_ARGS;
 #elif defined(__linux__)
+    constexpr uint32_t kInvalidHandle = 0xabcd1234;
     constexpr magma_status_t kExpectedStatus = MAGMA_STATUS_INTERNAL_ERROR;
 #endif
     uint64_t size;

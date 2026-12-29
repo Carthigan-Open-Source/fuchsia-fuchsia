@@ -11,6 +11,9 @@ from unittest import mock
 
 from honeydew import errors
 from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
     usb_power_hub,
     usb_power_hub_using_cable_breaker,
 )
@@ -88,7 +91,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
             "serial failed"
         )
 
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_obj.power_off()
 
     def test_power_on_serial_error_raises_usb_power_hub_error(self) -> None:
@@ -97,7 +100,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
             "serial failed"
         )
 
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_obj.power_on()
 
     @parameterized.expand(
@@ -115,7 +118,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         """Verifies power_off() raises UsbPowerHubError on error or incomplete output."""
         self.mock_serial.send_and_recv.return_value = output
 
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_obj.power_off()
 
     @parameterized.expand(
@@ -133,12 +136,12 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         """Verifies power_on() raises UsbPowerHubError on error or incomplete output."""
         self.mock_serial.send_and_recv.return_value = output
 
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_obj.power_on()
 
     def test_init_no_transport_raises(self) -> None:
         """Verifies init fails when neither serial nor ffx is provided."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker(
                 device_name="fx-device",
             )
@@ -152,7 +155,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
             ffx=self.mock_ffx,
         )
         with self.assertRaisesRegex(
-            usb_power_hub.UsbPowerHubError,
+            usb_power_hub_errors.UsbPowerHubError,
             "reconnect_duration_sec",
         ):
             hub.power_off()
@@ -195,7 +198,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         duration: int,
     ) -> None:
         """Verifies init fails for invalid reconnect_duration_sec values."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker(
                 device_name="fx-device",
                 ffx=self.mock_ffx,
@@ -229,7 +232,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(
-            usb_power_hub.UsbPowerHubError,
+            usb_power_hub_errors.UsbPowerHubError,
             "at least 8 seconds",
         ):
             usb_power_hub_using_cable_breaker.UsbPowerHubUsingCableBreaker(
@@ -273,7 +276,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(
-            usb_power_hub.UsbPowerHubError,
+            usb_power_hub_errors.UsbPowerHubError,
             "at least 8 seconds",
         ):
             self.usb_power_hub_ffx_obj.power_off()
@@ -405,7 +408,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
                 "usb_power_hub_using_cable_breaker.os.killpg",
             ) as mock_killpg,
             self.assertRaisesRegex(
-                usb_power_hub.UsbPowerHubError,
+                usb_power_hub_errors.UsbPowerHubError,
                 "timed out.*without usb-cli startup banner",
             ),
         ):
@@ -479,7 +482,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
                 "honeydew.auxiliary_devices.usb_power_hub."
                 "usb_power_hub_using_cable_breaker.os.killpg",
             ),
-            self.assertRaises(usb_power_hub.UsbPowerHubError),
+            self.assertRaises(usb_power_hub_errors.UsbPowerHubError),
         ):
             self.usb_power_hub_ffx_obj.power_off()
 
@@ -556,7 +559,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         mock_proc.communicate.return_value = (output, None)
         self.mock_ffx.popen.return_value = mock_proc
 
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_ffx_obj.power_off()
 
     def test_power_off_ffx_nonzero_without_connection_lost_raises(self) -> None:
@@ -569,7 +572,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         )
         self.mock_ffx.popen.return_value = mock_proc
 
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_ffx_obj.power_off()
 
     @parameterized.expand(
@@ -586,7 +589,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         """Verifies popen startup failures raise UsbPowerHubError."""
         self.mock_ffx.popen.side_effect = exc
 
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_ffx_obj.power_off()
 
     def test_power_on_ffx_waits_until_reconnect_deadline(self) -> None:
@@ -771,7 +774,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(
-            usb_power_hub.UsbPowerHubError,
+            usb_power_hub_errors.UsbPowerHubError,
             "at least 4 seconds",
         ):
             self.usb_power_hub_ffx_obj.power_off_for(duration=3.5)
@@ -828,7 +831,7 @@ class UsbPowerHubUsingCableBreakerTests(unittest.TestCase):
         duration: float,
     ) -> None:
         """Verifies power_off_for() raises UsbPowerHubError for invalid durations."""
-        with self.assertRaises(usb_power_hub.UsbPowerHubError):
+        with self.assertRaises(usb_power_hub_errors.UsbPowerHubError):
             self.usb_power_hub_obj.power_off_for(duration=duration)
         self.mock_serial.send_and_recv.assert_not_called()
 

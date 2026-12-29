@@ -253,7 +253,7 @@ def fetch_cipd_tags(name: str, version: str) -> list[str]:
             text=True,
         )
 
-        with open(json_path, "r") as json_file:
+        with open(json_path) as json_file:
             metadata = json.load(json_file)
 
     # `cipd describe` JSON looks like:
@@ -293,7 +293,7 @@ def get_cipd_version_manifest(
 
     def read_manifest(path: str) -> dict[str, str]:
         try:
-            with open(path, "r") as file:
+            with open(path) as file:
                 manifest = json.load(file)
             if not isinstance(manifest, dict):
                 raise ValueError(f"Expected JSON object in {path}")
@@ -451,7 +451,7 @@ def upload(package: str, contents_dir: str) -> str:
         ]
 
         # Add revision tags from the manifest file.
-        with open(os.path.join(contents_dir, "manifest.json"), "r") as file:
+        with open(os.path.join(contents_dir, "manifest.json")) as file:
             manifest = json.load(file)
         for project, revision in manifest.items():
             # CIPD tags can't have slashes, so replace them with underscores.
@@ -466,7 +466,7 @@ def upload(package: str, contents_dir: str) -> str:
         #         "instance_id": "cipd_version"
         #     }
         # }
-        with open(json_out_path, "r") as file:
+        with open(json_out_path) as file:
             output = json.load(file)
         instance_id = output["result"]["instance_id"]
         if not isinstance(instance_id, str):
@@ -558,7 +558,7 @@ def main() -> None:
 
     if args.action == "changelog":
         if args.spec_file:
-            with open(args.spec_file, "r") as f:
+            with open(args.spec_file) as f:
                 spec = json.load(f)
         else:
             spec = None
@@ -592,7 +592,7 @@ def main() -> None:
 
     elif args.action == "manifest":
         if args.spec_file:
-            with open(args.spec_file, "r") as f:
+            with open(args.spec_file) as f:
                 spec = json.load(f)
         else:
             spec = None

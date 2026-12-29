@@ -156,6 +156,11 @@ def _libcxx_isfile(libcxx: Path) -> bool:
 
 
 # Defined for convenient mocking.
+def _libcxx_isdir(libcxx_dir: Path) -> bool:
+    return libcxx_dir.is_dir()
+
+
+# Defined for convenient mocking.
 def _env_file_exists(path: Path) -> bool:
     return path.exists()
 
@@ -1067,14 +1072,22 @@ class RustRemoteAction(object):
                 )
 
     def _remote_libcxx(self, clang_lib_triple: str) -> Iterable[Path]:
-        if self.clang_cxx_stdlibdir:  # override, selecting for variant
-            libcxx_remote = self.clang_cxx_stdlibdir / "libc++.a"
+        if (
+            self.clang_cxx_stdlibdir is not None
+        ):  # override, selecting for variant
+            # Upload the entire variant directory so dynamic linking finds
+            # libc++.so (linker script), libc++.so.2, libc++abi.so*, and
+            # libunwind.* in addition to libc++.a.
+            if _libcxx_isdir(self.clang_cxx_stdlibdir):
+                yield self.value_verbose(
+                    "remote libc++ dir", self.clang_cxx_stdlibdir
+                )
         else:
             libcxx_remote = fuchsia.clang_libcxx_static(
                 self.remote_clang_toolchain_dir, clang_lib_triple
             )
-        if _libcxx_isfile(libcxx_remote):
-            yield self.value_verbose("remote libc++", libcxx_remote)
+            if _libcxx_isfile(libcxx_remote):
+                yield self.value_verbose("remote libc++", libcxx_remote)
 
     def _remote_clang_runtime_libs(
         self, clang_lib_triple: str

@@ -219,9 +219,6 @@ variant("kernel_config") {
     "//build/config:no-finite-loops",
     "//build/config:zero-call-used-regs",
 
-    # include/lib/counters.h and kernel.ld depend on -fdata-sections.
-    "//build/config/zircon:data_sections",
-
     # Provides checks for maximum supported kernel sizes.
     ":kernel_image_max_size",
 
@@ -288,6 +285,10 @@ variant("kernel_config") {
   }
   if (is_ubsan) {
     rustflags += [ "--cfg=ubsan" ]
+  }
+  if (toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
+      toolchain_variant.tags) {
+    rustflags += [ "--cfg=sancov" ]
   }
 
   if (kernel_extra_defines + [
@@ -436,10 +437,8 @@ config("persistent_ram_config") {
   rustenv = [ "PERSISTENT_RAM_ALLOCATION_GRANULARITY=$persistent_ram_allocation_granularity" ]
 }
 
-# In architectures where it is necessary, determined the number of boot pages to
-# be preallocated from BSS to map the kernel in the higher address space for
-# enabling the MMU when booting. See `start.S` of the relevant architectures for
-# more information.
+# Upper bound on the loaded kernel memory image size, enforced by physboot in
+# //zircon/kernel/phys/bin/physboot/main.cc.
 config("kernel_image_max_size") {
   if (target_cpu == "arm64" || target_cpu == "riscv64") {
     if (toolchain_variant.tags + [
@@ -537,7 +536,7 @@ compiler_config("kernel_executable.config") {
   inputs = [ "//zircon/kernel/kernel.ld" ]
   linker_flags = [ "-T" + rebase_path(inputs[0], root_build_dir) ]
 
-  # TODO(https://fxbug.dev/379891035): There is still kASan-related start.S
+  # TODO(https://fxbug.dev/379891035): There is still kASan-related start.rs
   # bootstrap logic for x86 not yet moved into physboot.
   if (current_cpu != "x64") {
     # PhysbootHandoff is the entrypoint symbol.
@@ -556,7 +555,10 @@ compiler_config("kernel_executable.config") {
     linker_flags += [ "-defsym=$assignment" ]
   }
 
-  compiler_configs = [ "//build/config/zircon:static-pie-link" ]
+  compiler_configs = [
+    "//build/config/zircon:static-pie-link",
+    "//zircon/kernel/lib/page:max-page-size",
+  ]
 }
 
 # Enables unit tests in both the C++ and Rust parts of the kernel.

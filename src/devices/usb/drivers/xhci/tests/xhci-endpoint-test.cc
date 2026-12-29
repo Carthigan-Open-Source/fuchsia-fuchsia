@@ -7,13 +7,19 @@
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.request/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
+#include <lib/async/cpp/task.h>
 #include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/sync/cpp/completion.h>
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <list>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fake-dma-buffer/fake-dma-buffer.h>
@@ -133,6 +139,80 @@ class EndpointHarness : public ::testing::Test {
     ASSERT_TRUE(client_.HandleOneEvent(catcher).ok());
     ASSERT_EQ(catcher.statuses().size(), 1u);
     EXPECT_EQ(catcher.statuses()[0], expected);
+  }
+
+  static void RunOnLoop(async::Loop& loop, fit::closure task) {
+    libsync::Completion done;
+    ASSERT_OK(async::PostTask(loop.dispatcher(), [task = std::move(task), &done]() mutable {
+      auto signal_done = fit::defer([&done] { done.Signal(); });
+      task();
+    }));
+    done.Wait();
+  }
+
+  void VerifyOnUnboundWaitsForInFlightTransferCompletion(
+      bool expect_hci_teardown,
+      fit::function<void(const fbl::RefPtr<DeviceState>&)> before_close = nullptr) {
+    async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+    ASSERT_OK(loop.StartThread("ep-unbound-wait-thread"));
+
+    auto endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
+    auto state = driver_test().driver()->GetDeviceState(kDeviceId);
+    ASSERT_TRUE(state);
+    Endpoint* ep_ptr = nullptr;
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(0);
+      ep.set_ep_type(fdescriptor::EndpointType::kBulk);
+      ASSERT_OK(ep.Init(nullptr, nullptr));
+      ep_ptr = &ep;
+    }
+    zx_status_t connect_status = ZX_ERR_INTERNAL;
+    ASSERT_NO_FATAL_FAILURE(RunOnLoop(loop, [&] {
+      connect_status = ep_ptr->Connect(loop.dispatcher(), std::move(endpoints.server), state);
+    }));
+    ASSERT_OK(connect_status);
+    // Arm expectations immediately after Connect() so early-failure unwind
+    // before before_close() does not pop empty fake queues in OnUnbound().
+    expected_cancel_all_.emplace(kDeviceId, ep_ptr->ep_addr());
+    expected_disable_endpoint_.emplace(kDeviceId, ep_ptr->ep_addr());
+
+    fidl::SyncClient<fendpoint::Endpoint> client(std::move(endpoints.client));
+    {
+      std::vector<fendpoint::VmoInfo> vmo;
+      vmo.emplace_back(std::move(fendpoint::VmoInfo().id(7).size(zx_system_get_page_size())));
+      ASSERT_TRUE(client->RegisterVmos({std::move(vmo)}).is_ok());
+    }
+    ASSERT_EQ(ep_ptr->GetRegisteredVmosInfo().size(), 1u);
+
+    // Hold ScopedTransferCompletion while closing client; OnUnbound() must run
+    // CancelAll/DisableEndpoint (when applicable) and then block in
+    // WaitForTransferCompletions() before releasing VMO 7.
+    auto scope =
+        std::make_optional<Endpoint::ScopedTransferCompletion>(ep_ptr->BeginTransferCompletion());
+    if (before_close) {
+      before_close(state);
+    }
+    if (!expect_hci_teardown) {
+      expected_cancel_all_.pop();
+      expected_disable_endpoint_.pop();
+    }
+    client = {};
+
+    ep_ptr->WaitForTransferCompletionWaiterForTesting();
+    EXPECT_TRUE(expected_cancel_all_.empty());
+    EXPECT_TRUE(expected_disable_endpoint_.empty());
+    EXPECT_EQ(ep_ptr->GetRegisteredVmosInfo().size(), 1u);
+    EXPECT_OK(ep_ptr->GetMapped(7));
+
+    scope.reset();
+    ASSERT_NO_FATAL_FAILURE(RunOnLoop(loop, [] {}));
+
+    EXPECT_FALSE(ep_ptr->IsBound());
+    EXPECT_TRUE(ep_ptr->GetRegisteredVmosInfo().empty());
+    EXPECT_TRUE(expected_cancel_all_.empty());
+    EXPECT_TRUE(expected_disable_endpoint_.empty());
+    loop.Shutdown();
   }
 
   FakeTRB* CreateTRB() {
@@ -336,8 +416,10 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
     return ZX_ERR_BAD_STATE;
   }
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   token_++;
   trbs_ = hci_->GetTestHarness<EndpointHarness>()->CreateTRB();
+  SetDequeueTrbLocked(trbs_);
   static_assert(sizeof(uint64_t) == sizeof(this));
   trbs_->ptr = reinterpret_cast<uint64_t>(this);
   trbs_->status = pcs_;
@@ -346,8 +428,13 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
 }
 zx_status_t TransferRing::DeinitIfActive() {
   fbl::AutoLock _(&mutex_);
+  if (!trbs_) {
+    return ZX_OK;
+  }
   trbs_ = nullptr;
+  SetDequeueTrbLocked(nullptr);
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   return ZX_OK;
 }
 zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext>& context,
@@ -880,6 +967,257 @@ TEST_F(EndpointHarness, ConnectRejectsInvalidAndAlreadyBoundWithoutLeakingState)
   client3 = {};
   loop.Shutdown();
   EXPECT_EQ(state->ref_count_debug(), 1);
+}
+
+TEST_F(EndpointHarness, OnUnboundWaitsForInFlightTransferCompletion) {
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyOnUnboundWaitsForInFlightTransferCompletion(/*expect_hci_teardown=*/true));
+}
+
+TEST_F(EndpointHarness, OnUnboundWaitsForInFlightTransferCompletionWhenDisconnecting) {
+  ASSERT_NO_FATAL_FAILURE(VerifyOnUnboundWaitsForInFlightTransferCompletion(
+      /*expect_hci_teardown=*/false, [](const fbl::RefPtr<DeviceState>& state) {
+        fbl::AutoLock _(&state->transaction_lock());
+        state->Disconnect();
+      }));
+}
+
+TEST_F(EndpointHarness, OnUnboundWaitsForInFlightTransferCompletionWhenNotRunning) {
+  auto restore_running = fit::defer([this] { driver_test().driver()->SetRunningForTesting(true); });
+  ASSERT_NO_FATAL_FAILURE(VerifyOnUnboundWaitsForInFlightTransferCompletion(
+      /*expect_hci_teardown=*/false, [this](const fbl::RefPtr<DeviceState>&) {
+        driver_test().driver()->SetRunningForTesting(false);
+      }));
+}
+
+TEST_F(EndpointHarness, ScopedTransferCompletionOverlappingScopesBlockUntilLastEnds) {
+  auto state = driver_test().driver()->GetDeviceState(kDeviceId);
+  ASSERT_TRUE(state);
+  Endpoint* ep = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ep = &state->GetEndpoint(0);
+  }
+
+  libsync::Completion wait1_done;
+  libsync::Completion wait2_done;
+  std::thread waiter1;
+  std::thread waiter2;
+  auto join_waiters = fit::defer([&] {
+    if (waiter1.joinable()) {
+      waiter1.join();
+    }
+    if (waiter2.joinable()) {
+      waiter2.join();
+    }
+  });
+
+  auto scope1 = std::make_optional(ep->BeginTransferCompletion());
+  auto scope2 = std::make_optional(ep->BeginTransferCompletion());
+
+  waiter1 = std::thread([&] {
+    ep->WaitForTransferCompletions();
+    wait1_done.Signal();
+  });
+  ep->WaitForTransferCompletionWaiterForTesting(1);
+  EXPECT_FALSE(wait1_done.signaled());
+
+  // Ending only the first scope must leave the counter nonzero so waiter1 stays
+  // blocked and a second waiter also blocks (raising the waiter count to 2).
+  scope1.reset();
+  waiter2 = std::thread([&] {
+    ep->WaitForTransferCompletions();
+    wait2_done.Signal();
+  });
+  ep->WaitForTransferCompletionWaiterForTesting(2);
+  EXPECT_FALSE(wait1_done.signaled());
+  EXPECT_FALSE(wait2_done.signaled());
+
+  scope2.reset();
+  wait1_done.Wait();
+  wait2_done.Wait();
+  join_waiters.call();
+  EXPECT_EQ(ep->transfer_completion_waiters_for_testing(), 0u);
+}
+
+TEST_F(EndpointHarness, ScopedTransferCompletionMoveAssignReleasesPreviousScope) {
+  auto state = driver_test().driver()->GetDeviceState(kDeviceId);
+  ASSERT_TRUE(state);
+  Endpoint* ep0 = nullptr;
+  Endpoint* ep1 = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ep0 = &state->GetEndpoint(0);
+    ep1 = &state->GetEndpoint(1);
+  }
+
+  libsync::Completion wait0_done;
+  libsync::Completion wait1a_done;
+  libsync::Completion wait1b_done;
+  std::thread waiter0;
+  std::thread waiter1a;
+  std::thread waiter1b;
+  auto join_waiters = fit::defer([&] {
+    if (waiter0.joinable()) {
+      waiter0.join();
+    }
+    if (waiter1a.joinable()) {
+      waiter1a.join();
+    }
+    if (waiter1b.joinable()) {
+      waiter1b.join();
+    }
+  });
+
+  auto scope = std::make_optional(ep0->BeginTransferCompletion());
+  waiter0 = std::thread([&] {
+    ep0->WaitForTransferCompletions();
+    wait0_done.Signal();
+  });
+  ep0->WaitForTransferCompletionWaiterForTesting(1);
+
+  {
+    Endpoint::ScopedTransferCompletion replacement = ep1->BeginTransferCompletion();
+    waiter1a = std::thread([&] {
+      ep1->WaitForTransferCompletions();
+      wait1a_done.Signal();
+    });
+    ep1->WaitForTransferCompletionWaiterForTesting(1);
+    EXPECT_FALSE(wait0_done.signaled());
+    EXPECT_FALSE(wait1a_done.signaled());
+    *scope = std::move(replacement);
+  }
+
+  // Previous ep0 scope must be released, while ep1 remains held after the
+  // moved-from replacement is destroyed.
+  wait0_done.Wait();
+  waiter1b = std::thread([&] {
+    ep1->WaitForTransferCompletions();
+    wait1b_done.Signal();
+  });
+  ep1->WaitForTransferCompletionWaiterForTesting(2);
+  EXPECT_FALSE(wait1a_done.signaled());
+  EXPECT_FALSE(wait1b_done.signaled());
+
+  // Move-assigning an empty scope releases ep1 as well.
+  *scope = Endpoint::ScopedTransferCompletion{};
+  wait1a_done.Wait();
+  wait1b_done.Wait();
+  join_waiters.call();
+  EXPECT_EQ(ep0->transfer_completion_waiters_for_testing(), 0u);
+  EXPECT_EQ(ep1->transfer_completion_waiters_for_testing(), 0u);
+}
+
+TEST_F(EndpointHarness, WaitForTransferCompletionsWakesAllWaiters) {
+  auto state = driver_test().driver()->GetDeviceState(kDeviceId);
+  ASSERT_TRUE(state);
+  Endpoint* ep = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ep = &state->GetEndpoint(0);
+  }
+
+  constexpr size_t kWaiterCount = 3;
+  std::array<libsync::Completion, kWaiterCount> done;
+  std::vector<std::thread> waiters;
+  waiters.reserve(kWaiterCount);
+  auto join_waiters = fit::defer([&] {
+    for (std::thread& waiter : waiters) {
+      if (waiter.joinable()) {
+        waiter.join();
+      }
+    }
+  });
+
+  auto scope = std::make_optional(ep->BeginTransferCompletion());
+  for (size_t i = 0; i < kWaiterCount; ++i) {
+    waiters.emplace_back([ep, &done, i] {
+      ep->WaitForTransferCompletions();
+      done[i].Signal();
+    });
+  }
+  ep->WaitForTransferCompletionWaiterForTesting(kWaiterCount);
+  for (size_t i = 0; i < kWaiterCount; ++i) {
+    EXPECT_FALSE(done[i].signaled());
+  }
+
+  scope.reset();
+  for (size_t i = 0; i < kWaiterCount; ++i) {
+    done[i].Wait();
+  }
+  join_waiters.call();
+  EXPECT_EQ(ep->transfer_completion_waiters_for_testing(), 0u);
+}
+
+TEST_F(EndpointHarness, OnUnboundSkipsCancelAndDisableWhenRingInactive) {
+  auto state = driver_test().driver()->GetDeviceState(kDeviceId);
+  ASSERT_TRUE(state);
+  const int base_refs = state->ref_count_debug();
+
+  auto verify_inactive_unbind = [&](const char* thread_name, auto prepare_ep, auto before_close) {
+    async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+    loop.StartThread(thread_name);
+
+    auto endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      auto& ep = state->GetEndpoint(0);
+      prepare_ep(ep);
+      ASSERT_OK(ep.Connect(loop.dispatcher(), std::move(endpoints.server), state));
+      ASSERT_TRUE(ep.IsBound());
+    }
+
+    fidl::SyncClient<fendpoint::Endpoint> client(std::move(endpoints.client));
+    ASSERT_TRUE(client->GetInfo().is_ok());
+
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      before_close(state->GetEndpoint(0));
+    }
+
+    // CancelAll on an inactive transfer ring must return ZX_ERR_IO_NOT_PRESENT without forwarding
+    // to UsbHciCancelAll.
+    auto cancel_res = client->CancelAll();
+    ASSERT_TRUE(cancel_res.is_error());
+    ASSERT_TRUE(cancel_res.error_value().is_domain_error())
+        << cancel_res.error_value().FormatDescription();
+    EXPECT_EQ(cancel_res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+
+    // Closing a channel whose transfer ring is inactive must skip UsbHciCancelAll and
+    // UsbHciDisableEndpoint (expected queues remain empty; any call fails the test).
+    client = {};
+    loop.Shutdown();
+
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      EXPECT_FALSE(state->GetEndpoint(0).IsBound());
+    }
+    EXPECT_EQ(state->ref_count_debug(), base_refs);
+    EXPECT_TRUE(expected_cancel_all_.empty());
+    EXPECT_TRUE(expected_disable_endpoint_.empty());
+  };
+
+  // Subcase 1: transfer ring was never initialized.
+  ASSERT_NO_FATAL_FAILURE(verify_inactive_unbind(
+      "ep-inactive-unbind-thread",
+      [](Endpoint& ep) {
+        ep.set_ep_type(fdescriptor::EndpointType::kIsochronous);
+        ASSERT_FALSE(ep.transfer_ring().active());
+      },
+      [](Endpoint& ep) { ASSERT_FALSE(ep.transfer_ring().active()); }));
+
+  // Subcase 2: transfer ring was initialized and then synchronously deinitialized before unbind.
+  ASSERT_NO_FATAL_FAILURE(verify_inactive_unbind(
+      "ep-deinit-unbind-thread",
+      [](Endpoint& ep) {
+        ep.set_ep_type(fdescriptor::EndpointType::kBulk);
+        ASSERT_OK(ep.Init(nullptr, nullptr));
+        ASSERT_TRUE(ep.transfer_ring().active());
+      },
+      [](Endpoint& ep) {
+        ASSERT_OK(ep.transfer_ring().DeinitIfActive());
+        ASSERT_FALSE(ep.transfer_ring().active());
+      }));
 }
 
 }  // namespace

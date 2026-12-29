@@ -128,7 +128,14 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
         dispatcher_(dispatcher),
         inspect_node_(std::move(inspect_node)) {
     ZX_ASSERT(hci_new.is_valid());
-    hci_new_.Bind(std::move(hci_new));
+    zx::result hci_dispatcher = fdf::SynchronizedDispatcher::Create(
+        {}, "usb-device-hci",
+        [this](fdf_dispatcher_t*) { sync_completion_signal(&hci_dispatcher_shutdown_); });
+    ZX_ASSERT_MSG(hci_dispatcher.is_ok(), "Failed to create HCI dispatcher: %s",
+                  hci_dispatcher.status_string());
+    hci_dispatcher_ = std::move(*hci_dispatcher);
+    hci_event_handler_.SetChannel(hci_new.channel().borrow());
+    hci_new_.Bind(std::move(hci_new), hci_dispatcher_.async_dispatcher(), &hci_event_handler_);
   }
   ~UsbDevice() override;
 
@@ -299,7 +306,6 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
     size_t silent_completions_count;
   };
 
-  using Request = usb::Request<void>;
   using UnownedRequest = usb::BorrowedRequest<RequestData>;
   using UnownedRequestList = usb::BorrowedRequestList<RequestData>;
   using UnownedRequestQueue = usb::BorrowedRequestQueue<RequestData>;
@@ -318,6 +324,8 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
 
   zx_status_t StartCallbackDispatcher();
   void StopCallbackDispatcher() __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+  void StopHciDispatcher();
+  zx_status_t DrainHciDispatcher();
 
   // Calls the client's completion callback for every request in |completed_reqs_|.
   void CompleteQueuedRequests() __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
@@ -333,7 +341,8 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
 
   void RequestComplete(usb_request_t* req) __TA_EXCLUDES(callback_lock_);
   void QueueCallback(usb_request_t* req) __TA_EXCLUDES(callback_lock_);
-  static void ControlComplete(void* ctx, usb_request_t* req);
+  void ControlRequestQueue(usb_request_t* req, const usb_request_complete_callback_t* complete_cb)
+      __TA_EXCLUDES(callback_lock_);
   // Issues a synchronous control transfer on endpoint 0. On `ZX_ERR_IO_REFUSED` or
   // `ZX_ERR_IO_INVALID`, resets EP0 via `UsbResetEndpoint(0)`: `ZX_OK`, `ZX_ERR_INVALID_ARGS`
   // (not stalled), and `ZX_ERR_NOT_SUPPORTED` preserve the transfer status, while
@@ -376,7 +385,40 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
 
   // Parent's HCI protocol.
   ddk::UsbHciProtocolClient hci_;
-  fidl::WireSyncClient<fuchsia_hardware_usb_hci::UsbHci> hci_new_;
+
+  // Tracks the underlying |hci_new_| channel handle on |hci_dispatcher_| so DrainHciDispatcher()
+  // can tell when all cancelled FIDL UsbHci.Control replies have been read. A single
+  // async::PostTask barrier on |hci_dispatcher_| is not sufficient on its own because immediate
+  // driver-runtime tasks bypass the shared port thread servicing FIDL's ChannelWaiter (which also
+  // reads only one message per wait dispatch). Binding this event handler ensures on_fidl_error()
+  // clears |channel_| synchronously on |hci_dispatcher_| whenever |hci_new_| unbinds and closes
+  // the handle, preventing HasUnreadMessages() from ever polling a closed or recycled handle.
+  class HciEventHandler : public fidl::AsyncEventHandler<fuchsia_hardware_usb_hci::UsbHci> {
+   public:
+    void SetChannel(zx::unowned_channel channel) { channel_ = channel; }
+    void on_fidl_error(fidl::UnbindInfo error) override { channel_ = zx::unowned_channel(); }
+    void handle_unknown_event(
+        fidl::UnknownEventMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata) override {}
+    bool HasUnreadMessages() const {
+      if (!channel_->is_valid()) {
+        return false;
+      }
+      zx_signals_t observed = 0;
+      return channel_->wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(), &observed) ==
+                 ZX_OK &&
+             (observed & ZX_CHANNEL_READABLE);
+    }
+
+   private:
+    zx::unowned_channel channel_;
+  };
+
+  // Dedicated dispatcher for async FIDL UsbHci calls so replies never deadlock with synchronous
+  // Control() callers running on |dispatcher_| or |callback_dispatcher_|.
+  fdf::SynchronizedDispatcher hci_dispatcher_;
+  sync_completion_t hci_dispatcher_shutdown_;
+  HciEventHandler hci_event_handler_;
+  fidl::SharedClient<fuchsia_hardware_usb_hci::UsbHci> hci_new_;
 
   // Hub interface, for devices that are hubs.
   ddk::UsbHubInterfaceProtocolClient hub_intf_;
@@ -437,12 +479,13 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   // mutex that protects the callback_* members above
   fbl::Mutex callback_lock_ __TA_ACQUIRED_AFTER(ep0_cancel_lock_);
 
-  // Pool of requests USB control requests with zero data.
-  usb::RequestPool<void> free_reqs_;
-
   // Set when `Control()` abandons an unreturned EP0 transfer so teardown cancels EP0 even if
   // `eps_[0].pending_reqs` is empty.
   std::atomic<bool> has_abandoned_control_{false};
+
+  // Number of in-flight `req->direct` EP0 transfers queued via `ControlRequestQueue()` so teardown
+  // cancels EP0 even though direct requests bypass `eps_[0].pending_reqs`.
+  std::atomic<size_t> active_direct_ep0_reqs_{0};
 
   size_t parent_req_size_;
 

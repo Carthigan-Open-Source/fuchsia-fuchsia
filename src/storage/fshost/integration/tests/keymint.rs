@@ -44,6 +44,46 @@ async fn data_formatted_keymint() {
     fixture.tear_down().await;
 }
 
+#[fuchsia::test]
+async fn data_formatted_keymint_deletes_existing_keys() {
+    let mut builder = new_builder().with_crypt_policy(crypt_policy::Policy::Keymint);
+    let shared_keymint = builder.keymint();
+    let tee = builder.tee();
+
+    // Seed a pre-existing sealing key in KeyMint to verify formatting wipes existing keys.
+    let stale_blob = shared_keymint.generate_static_sealing_key(b"stale-key");
+    assert!(shared_keymint.has_key_blob(&stale_blob));
+
+    builder.with_disk().format_volumes(volumes_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("blob", blob_fs_type()).await;
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_blob().await;
+    assert!(!shared_keymint.has_key_blob(&stale_blob));
+    assert_eq!(tee.rotate_count(), 0);
+
+    let disk = fixture.tear_down().await.unwrap();
+
+    // Remounting an existing KeyMint data volume must not delete KeyMint keys.
+    let marker_blob = shared_keymint.generate_static_sealing_key(b"marker-key");
+    assert!(shared_keymint.has_key_blob(&marker_blob));
+
+    let fixture = new_builder()
+        .with_crypt_policy(crypt_policy::Policy::Keymint)
+        .with_keymint_instance(shared_keymint.clone())
+        .with_tee_instance(tee.clone())
+        .with_disk_from(disk)
+        .build()
+        .await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    assert!(shared_keymint.has_key_blob(&marker_blob));
+    assert_eq!(tee.rotate_count(), 0);
+
+    fixture.tear_down().await;
+}
+
 /// Tests the early-boot recovery mechanism when an `old_blob` is found in the KeyMint
 /// persistence file. This indicates a previous upgrade was interrupted by a power failure
 /// before the old key could be deleted from the hardware (or a failure of the 'delete_key'

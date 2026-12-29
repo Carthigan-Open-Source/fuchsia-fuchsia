@@ -5,11 +5,9 @@
 """Core business logic for the `fint build` command wrapper."""
 
 import functools
-import importlib
 import json
 import os
 import pathlib
-import platform
 import shlex
 import shutil
 import subprocess
@@ -22,84 +20,26 @@ from dataclasses import dataclass, field
 from typing import Any, Self, TextIO
 
 from build.scripts import build_timeout, signal_utils
-
-# Find the fuchsia root containing prebuilt/third_party/protobuf-py3-wheel.
-# The parent walk is necessary because in hermetic test sandboxes (like
-# fx_build_test), the directory structure can be flattened relative to the
-# normal //tools/integration/fint layout.
-PREBUILT_PROTOBUF_WHEEL_DIR = pathlib.Path(
-    "prebuilt/third_party/protobuf-py3-wheel"
+from tools.integration.fint import protobuf_support
+from tools.integration.fint.common import (
+    HostProperties,
+    load_context_spec,
+    load_static_spec,
 )
 
+# Keep protobuf_support ahead of google.protobuf when isort sorts imports, so
+# the vendored protobuf wheel is bootstrapped before importing protobuf modules.
+# isort: split
 
-def _find_fuchsia_root(start_dir: pathlib.Path) -> pathlib.Path:
-    if start_dir.parts[-3:] == ("tools", "integration", "fint"):
-        return start_dir.parent.parent.parent
-    candidate = start_dir
-    for _ in range(5):
-        if (
-            (candidate / PREBUILT_PROTOBUF_WHEEL_DIR).is_dir()
-            or (candidate / ".jiri_manifest").is_file()
-            or (candidate / ".fx-root").is_file()
-        ):
-            return candidate
-        candidate = candidate.parent
-    raise FileNotFoundError(
-        f"Could not find valid Fuchsia root containing {PREBUILT_PROTOBUF_WHEEL_DIR}"
-    )
-
-
-def _find_protobuf_wheel(wheel_dir: pathlib.Path) -> pathlib.Path | None:
-    wheels = sorted(wheel_dir.glob("protobuf-*.whl"))
-    if len(wheels) == 1:
-        return wheels[0]
-    if len(wheels) > 1:
-        raise RuntimeError(
-            f"Expected a single protobuf-*.whl in {wheel_dir}, found: {wheels}"
-        )
-    return None
-
-
-def _ensure_protobuf_wheel(root: pathlib.Path) -> pathlib.Path:
-    wheel_dir = root / PREBUILT_PROTOBUF_WHEEL_DIR
-    protobuf_wheel = _find_protobuf_wheel(wheel_dir)
-    if protobuf_wheel is None:
-        jiri_bin = root / ".jiri_root" / "bin" / "jiri"
-        if jiri_bin.is_file() and os.access(jiri_bin, os.X_OK):
-            subprocess.run(
-                [
-                    str(jiri_bin),
-                    "fetch-package",
-                    str(PREBUILT_PROTOBUF_WHEEL_DIR),
-                ],
-                cwd=root,
-                stdout=sys.stderr,
-                check=True,
-            )
-            protobuf_wheel = _find_protobuf_wheel(wheel_dir)
-    if protobuf_wheel is None:
-        raise FileNotFoundError(
-            f"Could not find protobuf-*.whl under {wheel_dir}"
-        )
-    return protobuf_wheel
-
-
-fint_dir = pathlib.Path(__file__).resolve().parent
-fuchsia_root = _find_fuchsia_root(fint_dir)
-
-try:
-    importlib.import_module("google.protobuf")
-except ImportError:
-    protobuf_wheel = _ensure_protobuf_wheel(fuchsia_root)
-    if str(protobuf_wheel) not in sys.path:
-        sys.path.insert(0, str(protobuf_wheel))
-
-from google.protobuf import json_format, text_format  # noqa: E402
-from tools.integration.fint.proto import (  # noqa: E402
+from google.protobuf import json_format
+from tools.integration.fint.proto import (
     build_artifacts_pb2,
     context_pb2,
     static_pb2,
 )
+
+fint_dir = pathlib.Path(__file__).resolve().parent
+fuchsia_root = protobuf_support.find_fuchsia_root(fint_dir)
 
 _JSONPrimitive = str | int | float | bool | None
 JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
@@ -182,82 +122,6 @@ def ts_msg(msg: str, verbose: bool = False, file: TextIO = sys.stderr) -> None:
     """Logs high-precision timestamps to stderr in verbose mode."""
     if verbose:
         print(f"[{time.time():.9f}] [{_SCRIPT_NAME}]: {msg}", file=file)
-
-
-@dataclass(frozen=True)
-class HostProperties:
-    """Represents host system properties like OS and CPU architecture."""
-
-    os: str
-    cpu: str
-
-    @classmethod
-    def detect(cls) -> HostProperties:
-        """Auto-detects the host system's OS and CPU architecture."""
-        host_os = platform.system().lower()
-        if host_os == "darwin":
-            host_os = "mac"
-        host_cpu = platform.machine()
-        if host_cpu == "x86_64":
-            host_cpu = "x64"
-        elif host_cpu in ["aarch64", "arm64"]:
-            host_cpu = "arm64"
-        return cls(os=host_os, cpu=host_cpu)
-
-    @property
-    def is_mac(self) -> bool:
-        """Returns True if the host is running macOS."""
-        return self.os == "mac"
-
-    @property
-    def is_linux(self) -> bool:
-        """Returns True if the host is running Linux."""
-        return self.os == "linux"
-
-    @property
-    def platform_dir(self) -> str:
-        """Returns the prebuilt platform directory name (e.g. linux-x64, mac-x64)."""
-        return f"{self.os}-{self.cpu}"
-
-    @property
-    def gn_relative_path(self) -> pathlib.Path:
-        """Returns the relative path to the prebuilt GN tool."""
-        return (
-            pathlib.Path("prebuilt")
-            / "third_party"
-            / "gn"
-            / self.platform_dir
-            / "gn"
-        )
-
-    @property
-    def ninja_relative_path(self) -> pathlib.Path:
-        """Returns the relative path to the prebuilt Ninja tool."""
-        return (
-            pathlib.Path("prebuilt")
-            / "third_party"
-            / "ninja"
-            / self.platform_dir
-            / "ninja"
-        )
-
-    def matches_tool(self, tool: ToolPathSpec) -> bool:
-        """Returns True if the tool's OS and CPU match this host."""
-        return tool.os == self.os and tool.cpu == self.cpu
-
-
-def load_static_spec(path: pathlib.Path) -> static_pb2.Static:
-    """Loads and unmarshals the static spec textproto."""
-    spec = static_pb2.Static()
-    text_format.Merge(path.read_text(), spec)
-    return spec
-
-
-def load_context_spec(path: pathlib.Path) -> context_pb2.Context:
-    """Loads and unmarshals the context spec textproto."""
-    spec = context_pb2.Context()
-    text_format.Merge(path.read_text(), spec)
-    return spec
 
 
 def load_json_list(path: pathlib.Path) -> JSONArray:
@@ -476,6 +340,10 @@ class ToolPathSpec:
                 f"path={type(path_val).__name__}, os={type(os_val).__name__}, cpu={type(cpu_val).__name__}"
             )
         return cls(name=name, path=path_val, os=os_val, cpu=cpu_val)
+
+    def matches_host(self, host: HostProperties) -> bool:
+        """Returns True if this tool's OS and CPU match the given host."""
+        return self.os == host.os and self.cpu == host.cpu
 
 
 @dataclass(frozen=True)
@@ -1117,7 +985,8 @@ class BuildContext:
         try:
             self._export_debug_symbols(targets=targets)
         except RuntimeError as e:
-            msg(f"Error: {e}", file=sys.stderr)
+            first_line = str(e).partition("\n")[0].rstrip(":")
+            msg(f"Error: {first_line}", file=sys.stderr)
             result.exit_code = 1
             result.failure_summary = f"Failed to export debug symbols: {e}"
             return
@@ -1125,7 +994,8 @@ class BuildContext:
         try:
             self._find_affected_tests(result)
         except (RuntimeError, ValueError) as e:
-            msg(f"Error: {e}", file=sys.stderr)
+            first_line = str(e).partition("\n")[0].rstrip(":")
+            msg(f"Error: {first_line}", file=sys.stderr)
             result.exit_code = 1
             result.failure_summary = f"Failed to find affected tests: {e}"
             return
@@ -1181,11 +1051,26 @@ class BuildContext:
         if self.verbose:
             msg(f"Command: {shlex.join(cmd)}")
 
-        res = subprocess.run(cmd)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"export_last_build_debug_symbols failed with exit code {res.returncode}"
+        res = subprocess.run(
+            cmd,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        stderr = res.stderr or ""
+        if stderr:
+            print(
+                stderr,
+                end="" if stderr.endswith("\n") else "\n",
+                file=sys.stderr,
             )
+        if res.returncode != 0:
+            err_msg = f"export_last_build_debug_symbols failed with exit code {res.returncode}"
+            stripped_stderr = stderr.strip()
+            if stripped_stderr:
+                err_msg = f"{err_msg}:\n{stripped_stderr}"
+            raise RuntimeError(err_msg)
 
     def _find_affected_tests(self, result: BuildExecution) -> None:
         """Populates result with the tests affected by the changed files.
@@ -1215,14 +1100,37 @@ class BuildContext:
             msg("Finding affected tests...")
             if self.verbose:
                 msg(f"Command: {shlex.join(cmd)}")
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+
+        stderr = res.stderr or ""
+        stdout = res.stdout or ""
+        if stderr:
+            print(
+                stderr,
+                end="" if stderr.endswith("\n") else "\n",
+                file=sys.stderr,
+            )
 
         if res.returncode != 0:
-            raise RuntimeError(
-                f"affected_tests failed with exit code {res.returncode}"
-            )
+            if stdout:
+                print(
+                    stdout,
+                    end="" if stdout.endswith("\n") else "\n",
+                    file=sys.stderr,
+                )
+            err_msg = f"affected_tests failed with exit code {res.returncode}"
+            stripped_stderr = stderr.strip()
+            if stripped_stderr:
+                err_msg = f"{err_msg}:\n{stripped_stderr}"
+            raise RuntimeError(err_msg)
         try:
-            output = json.loads(res.stdout)
+            output = json.loads(stdout)
         except json.JSONDecodeError as e:
             raise RuntimeError(
                 f"Failed to decode affected_tests output: {e}"
@@ -1448,7 +1356,7 @@ def lookup_tool_path(
 ) -> str | None:
     """Looks up the relative path of a host tool in tool_paths."""
     for tool in tool_paths:
-        if tool.name == tool_name and host.matches_tool(tool):
+        if tool.name == tool_name and tool.matches_host(host):
             return tool.path
     return None
 

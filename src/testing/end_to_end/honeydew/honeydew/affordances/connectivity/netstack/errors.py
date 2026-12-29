@@ -6,5 +6,5 @@
 from honeydew import errors
 
 
-class HoneydewNetstackError(errors.HoneydewError):
+class NetstackError(errors.AffordanceError):
     """Raised by netstack affordances."""

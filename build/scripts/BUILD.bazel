@@ -50,6 +50,7 @@ py_library(
     name = "managed_process",
     srcs = ["managed_process.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/rbe:__pkg__"],
 )
 
 # @bazel2gn:raw_attribute:enable_mypy = true
@@ -133,6 +134,7 @@ py_library(
         "//build/profile:hardware_profiler",
         "//build/profile:profile_wrap",
         "//build/rbe:reproxy_wrap",
+        "//build/resultstore:rs_profile",
         "//build/resultstore:rsproxy_wrap",
         "//build/scripts/python_forkserver:forkserver_wrap",
         "//build/tui:build_tui_wrap",
@@ -284,7 +286,9 @@ host_py_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":top_build_wrap",
+        "//build/resultstore:rs_profile",
         "//build/resultstore:rsclient",
+        "//build/resultstore:rsproxy_wrap",
         "//build/tui:build_tui_wrap",
     ],
 )

@@ -5,12 +5,24 @@
 This document covers how to write and test a Fuchsia driver that can listen to
 [interrupts](/reference/kernel_objects/interrupts.md) in an efficient manner.
 Interrupts are a common tool for letting a driver know when a certain hardware
-(or virtual) event has occurred. In C++, interrupts are represented by the
+(or virtual) event has occurred without spending time polling for it. In C++,
+interrupts are represented by the
 [`zx::interrupt` class](/zircon/system/ulib/zx/include/lib/zx/interrupt.h). In
 Rust, they are represented by the
 [`zx::Interrupt` type](/sdk/rust/zx/src/interrupt.rs). You may see the words
 "interrupt" and "irq" used interchangeably. In this context, they both represent
 an interrupt.
+
+### No kernel-level code required
+
+You may be familiar with other operating systems which use Interrupt
+Service Routines (**ISR**). These are kernel-level handlers that run in
+privileged mode and interface with the interrupt controller hardware.
+
+In Fuchsia, the kernel deals with the privileged part of interrupt handling and
+provides userspace interrupt objects for driver use. A principal advantage is
+that if a driver crashes while handling an interrupt, it takes out only the
+driver, whereas a failing ISR can take out the entire operating system.
 
 ## Acquiring an interrupt
 
@@ -21,9 +33,79 @@ specific GPIO pin then the driver can request one by sending a
 [`fuchsia.hardware.gpio.Gpio:GetInterrupt()` FIDL request](/sdk/fidl/fuchsia.hardware.gpio/gpio.fidl)
 to the
 [`fuchsia.hardware.gpio.Service` FIDL service](/sdk/fidl/fuchsia.hardware.gpio/gpio.fidl)
-instance within the driver's incoming namespace.
+instance within the driver's incoming namespace. Similarly, many interrupts are
+provided by the
+[Platform Bus](/docs/development/drivers/concepts/device_driver_model/platform-bus.md)
+from board configurations in [DML](/docs/development/drivers/dml_reference.md)
+or [devicetree](/docs/development/boards/devicetree-overview.md). For those
+devices, drivers request an interrupt from
+[`fuchsia.hardware.platform.device.Service`](/sdk/fidl/fuchsia.hardware.platform.device/platform-device.fidl)
+using `GetInterruptById()` or `GetInterruptByName()` (or
+`fdf::PDev::GetInterrupt()` in C++).
 
-## Listening to an interrupt
+Some interrupts can be acquired with a single FIDL request, while others require
+additional configuration through the parent service before you can acquire them.
+PCI is a common example that always requires configuring an interrupt mode
+before mapping an interrupt handle. See [PCI interrupts](#pci-interrupts) below
+for PCI setup; for other interrupt sources, you can skip to
+[Listening to an interrupt](#listening-to-an-interrupt).
+
+### PCI interrupts {:#pci-interrupts}
+
+The PCI bus supports two interrupt types: legacy and Message Signaled Interrupts
+(**MSI**). To acquire an interrupt on PCI:
+
+1.  Determine which type your device supports (legacy or MSI).
+2.  Set the interrupt mode to match.
+3.  Get a handle to your device's interrupt vector (usually one, or multiple).
+
+In C++, use the `fdf::Pci` helper from `<lib/driver/pci/cpp/pci.h>`
+(`//sdk/lib/driver/pci/cpp`). Steps 1 and 2 are handled by
+`fdf::Pci::ConfigureInterruptMode()`:
+
+```cpp {:.devsite-disable-click-to-copy}
+// Configure interrupt mode.
+uint32_t irq_cnt = 1;
+fuchsia_hardware_pci::InterruptMode mode;
+zx_status_t status = pci.ConfigureInterruptMode(irq_cnt, &mode);
+if (status != ZX_OK) {
+  // handle error
+}
+```
+
+`fdf::Pci::ConfigureInterruptMode()` takes two arguments:
+
+```cpp {:.devsite-disable-click-to-copy}
+#include <lib/driver/pci/cpp/pci.h>
+
+zx_status_t fdf::Pci::ConfigureInterruptMode(
+    uint32_t requested_irq_count,
+    fuchsia_hardware_pci::InterruptMode* out_mode = nullptr) const;
+```
+
+The first argument, `requested_irq_count`, is the number of interrupts you would
+like. The second argument is an optional out parameter that receives the
+interrupt mode selected and configured for the device.
+
+Having configured interrupt support, call `fdf::Pci::MapInterrupt()` to create a
+handle to the selected interrupt:
+
+```cpp {:.devsite-disable-click-to-copy}
+#include <lib/driver/pci/cpp/pci.h>
+
+zx_status_t fdf::Pci::MapInterrupt(uint32_t which_irq,
+                                   zx::interrupt* out_interrupt) const;
+```
+
+The first argument, `which_irq`, indicates the device-relative interrupt number
+you want, and the second argument is a pointer to the created interrupt object.
+
+Note: The vast majority of devices have just one interrupt, so simply passing
+`0` for `which_irq` is normal. If your device has more than one interrupt, call
+`fdf::Pci::MapInterrupt()` in a `for` loop to obtain a handle for each
+interrupt.
+
+## Listening to an interrupt {:#listening-to-an-interrupt}
 
 Listening to an interrupt means executing code when the interrupt is triggered.
 In drivers, it is common for interrupts to be triggered more than once over the
@@ -234,6 +316,34 @@ as a dependency to the driver:
        ]
      }
      ```
+
+## Edge vs. level interrupt mode
+
+The interrupt hardware can operate in one of two modes: "edge" or "level".
+
+In edge mode, the interrupt is armed on the active-going edge (when the hardware
+signal goes from inactive to active), and works as a one-shot. That is, the
+signal must go back to inactive before it can be recognized again.
+
+In level mode, the interrupt is active when the hardware signal is in the active
+state.
+
+Edge mode is typically used for a dedicated, single-source interrupt. Level mode
+is commonly used when multiple interrupt conditions share a single IRQ, whether
+across multiple devices on a shared line or within a single device with multiple
+interrupt sources. This way, the signal stays active until all conditions are
+cleared, avoiding missed edges.
+
+The Zircon kernel manages interrupt masking automatically. For asynchronous
+(port-bound) interrupts, no new notification is delivered after an interrupt
+triggers until you acknowledge it with
+[`zx_interrupt_ack()`](/reference/syscalls/interrupt_ack.md)
+(`zx::interrupt::ack()` in C++ or `zx::Interrupt::ack()` in Rust). If a
+level-triggered interrupt is still asserted when acknowledged, or an
+edge-triggered interrupt was asserted again since the last trigger, it triggers
+again immediately. For level-triggered interrupts, clear the interrupt condition
+in hardware before acknowledging the interrupt so it does not immediately
+re-trigger.
 
 ## Testing an interrupt
 
@@ -501,3 +611,12 @@ dependency to your `BUILD.gn` or `BUILD.bazel` file:
          ],
      )
      ```
+
+## See also
+
+Other interrupt-related syscalls:
+
+*   [`zx_interrupt_ack()`](/reference/syscalls/interrupt_ack.md)
+*   [`zx_interrupt_bind()`](/reference/syscalls/interrupt_bind.md)
+*   [`zx_interrupt_create()`](/reference/syscalls/interrupt_create.md)
+*   [`zx_interrupt_trigger()`](/reference/syscalls/interrupt_trigger.md)

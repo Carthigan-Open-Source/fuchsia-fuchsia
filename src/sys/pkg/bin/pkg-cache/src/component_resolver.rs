@@ -163,7 +163,7 @@ async fn resolve_from_package(
     outgoing_context: fcomponent_resolution::Context,
 ) -> Result<fcomponent_resolution::Component, Error> {
     let (cm_vmo, cm_size) =
-        root_dir.get_file_vmo(url.resource()).await.map_err(Error::ComponentNotFound)?;
+        root_dir.get_file_vmo(url.resource().as_str()).await.map_err(Error::ComponentNotFound)?;
     let cm_bytes = cm_vmo.read_to_vec(0, cm_size).map_err(Error::ReadManifest)?;
     let decl: fcomponent_decl::Component =
         fidl::unpersist(&cm_bytes).map_err(Error::ParsingManifest)?;

@@ -97,6 +97,9 @@ inline std::vector<ResolvedLayerStack> ComputeGlobalResolvedLayerStacks(
 // the fresh `snapshot`. For each entry, looks up the stack's current layers in `snapshot` and
 // emits one `ResolvedLayer` per visible stack layer via closed-form composition.
 //
+// Lifetime: emitted `ResolvedLayer::ImageContent::hint_damage_rects` spans borrow directly from
+// `snapshot` and are invalidated immediately when any referenced `UberStruct` is destroyed.
+//
 // The `std::pmr::vector` overload is used by the per-frame render hot path over a stack arena (the
 // caller pre-reserves `output` to avoid geometric-growth waste in a `PmrStackArena`);
 // the `std::vector` overload is retained for non-hot-path callers (e.g.

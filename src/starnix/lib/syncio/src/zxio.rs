@@ -585,15 +585,8 @@ pub struct zxio_node_attr {
     pub casefold: bool,
     pub __bindgen_padding_1: [u8; 2usize],
     pub object_type: zxio_object_type_t,
-    pub encryption_policy: zxio_node_attr_zxio_fscrypt_policy_t,
     pub has: zxio_node_attr_zxio_node_attr_has_t,
-    pub __bindgen_padding_2: u8,
-}
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct zxio_node_attr_zxio_fscrypt_policy_t {
-    pub key_identifier: [u8; 16usize],
-    pub flags: u8,
+    pub __bindgen_padding_2: [u8; 3usize],
 }
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -617,7 +610,6 @@ pub struct zxio_node_attr_zxio_node_attr_has_t {
     pub fsverity_enabled: bool,
     pub object_type: bool,
     pub casefold: bool,
-    pub encryption_policy: bool,
     pub selinux_context: bool,
     pub pending_access_time_update: bool,
 }

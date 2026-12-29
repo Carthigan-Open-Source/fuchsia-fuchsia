@@ -128,6 +128,7 @@ TEST_F(InspectTest, VsyncMonitorHierarchy) {
   const inspect::UintPropertyValue* vsync_stalls =
       vsync_monitor_node.get_property<inspect::UintPropertyValue>("vsync_stalls");
   ASSERT_NE(vsync_stalls, nullptr);
+  ASSERT_NE(nullptr, vsync_monitor_node.get_property<inspect::UintPropertyValue>("latch_stalls"));
 
   ASSERT_NE(nullptr, vsync_monitor_node.get_property<inspect::UintPropertyValue>("vsync_count"));
   ASSERT_NE(nullptr, vsync_monitor_node.get_property<inspect::UintPropertyValue>(

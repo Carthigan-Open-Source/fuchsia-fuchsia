@@ -37,6 +37,8 @@ static int (*const bpf_set_retval)(int retval) = (void *)BPF_FUNC_set_retval;
 static int (*const bpf_get_retval)() = (void *)BPF_FUNC_get_retval;
 static void *(*const bpf_sk_storage_get)(void *map, void *sk, void *value,
                                          __u64 flags) = (void *)BPF_FUNC_sk_storage_get;
+static long (*const bpf_spin_lock)(struct bpf_spin_lock *lock) = (void *)BPF_FUNC_spin_lock;
+static long (*const bpf_spin_unlock)(struct bpf_spin_lock *lock) = (void *)BPF_FUNC_spin_unlock;
 
 struct bpf_map_def {
   enum bpf_map_type type;

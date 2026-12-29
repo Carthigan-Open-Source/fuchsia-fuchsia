@@ -10,7 +10,7 @@
 
 namespace dwc3 {
 
-class TrbFifoTest : public testing::TestWithParam<bool> {
+class TrbFifoTest : public testing::TestWithParam<DmaCacheMode> {
  public:
   void SetUp() override {
     zx::result bti = fake_bti::CreateFakeBti();
@@ -48,7 +48,9 @@ class TrbFifoTest : public testing::TestWithParam<bool> {
   TTrbFifo fifo_;
 };
 
-INSTANTIATE_TEST_SUITE_P(TrbFifoTestCases, TrbFifoTest, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(TrbFifoTestCases, TrbFifoTest,
+                         testing::Values(DmaCacheMode::kUncached, DmaCacheMode::kCachedNonCoherent,
+                                         DmaCacheMode::kCachedCoherent));
 
 TEST_P(TrbFifoTest, Init) { CheckLinkTRB(); }
 
@@ -139,13 +141,44 @@ TEST_P(TrbFifoTest, ReInitDifferentCacheOptionReallocatesBuffer) {
   fifo_.AdvanceWrite();
   ASSERT_NE(fifo_.write_, fifo_.first_);
 
-  const bool new_cached = !GetParam();
-  ASSERT_TRUE(fifo_.Init(bti_, new_cached).is_ok());
+  const DmaCacheMode new_mode = (GetParam() == DmaCacheMode::kUncached)
+                                    ? DmaCacheMode::kCachedCoherent
+                                    : DmaCacheMode::kUncached;
+  ASSERT_TRUE(fifo_.Init(bti_, new_mode).is_ok());
 
-  const dma_buffer::CacheOptions expected_cache_options =
-      new_cached ? dma_buffer::CacheOptions::kEnabled : dma_buffer::CacheOptions::kDisabled;
+  const dma_buffer::CacheOptions expected_cache_options = (new_mode == DmaCacheMode::kUncached)
+                                                              ? dma_buffer::CacheOptions::kDisabled
+                                                              : dma_buffer::CacheOptions::kEnabled;
   ASSERT_NE(fifo_.buffer_, nullptr);
   EXPECT_EQ(fifo_.buffer_->cache_options(), expected_cache_options);
+  EXPECT_EQ(fifo_.cache_mode(), new_mode);
+  EXPECT_EQ(fifo_.TotalSlots(), (kBufferSize / sizeof(dwc3_trb_t)) - 1);
+  EXPECT_EQ(fifo_.write_, fifo_.first_);
+  EXPECT_EQ(fifo_.read_, fifo_.first_);
+  EXPECT_EQ(fifo_.first_->control, 0u);
+
+  CheckLinkTRB();
+}
+
+TEST_P(TrbFifoTest, ReInitCachedModeToggleReusesBufferAndClearsControls) {
+  if (GetParam() == DmaCacheMode::kUncached) {
+    GTEST_SKIP() << "Cached mode toggle only applies to cached FIFO modes.";
+  }
+  const dma_buffer::ContiguousBuffer* prev_buffer = fifo_.buffer_.get();
+  ASSERT_NE(prev_buffer, nullptr);
+
+  fifo_.first_->control = TRB_HWO;
+  fifo_.AdvanceWrite();
+  ASSERT_NE(fifo_.write_, fifo_.first_);
+
+  const DmaCacheMode toggled_mode = (GetParam() == DmaCacheMode::kCachedNonCoherent)
+                                        ? DmaCacheMode::kCachedCoherent
+                                        : DmaCacheMode::kCachedNonCoherent;
+  ASSERT_TRUE(fifo_.Init(bti_, toggled_mode).is_ok());
+
+  EXPECT_EQ(fifo_.buffer_.get(), prev_buffer);
+  EXPECT_EQ(fifo_.buffer_->cache_options(), dma_buffer::CacheOptions::kEnabled);
+  EXPECT_EQ(fifo_.cache_mode(), toggled_mode);
   EXPECT_EQ(fifo_.TotalSlots(), (kBufferSize / sizeof(dwc3_trb_t)) - 1);
   EXPECT_EQ(fifo_.write_, fifo_.first_);
   EXPECT_EQ(fifo_.read_, fifo_.first_);

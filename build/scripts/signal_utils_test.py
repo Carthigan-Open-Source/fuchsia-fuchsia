@@ -3,6 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import os
 import signal
 import subprocess
 import unittest
@@ -40,13 +41,16 @@ class SignalUtilsTest(unittest.TestCase):
         ) = None,
         initial_timeout: float | None = None,
     ) -> int:
-        return signal_utils.SignalManagedProcess(
-            [],
-            verbose=verbose,
-            timeout=timeout,
-            timeout_callback=timeout_callback,
-            initial_timeout=initial_timeout,
-        )._wait_and_forward_signals(process)
+        with mock.patch.object(
+            managed_process.ManagedProcess, "spawn", return_value=process
+        ):
+            return signal_utils.SignalManagedProcess(
+                [],
+                verbose=verbose,
+                timeout=timeout,
+                timeout_callback=timeout_callback,
+                initial_timeout=initial_timeout,
+            ).run()
 
     @mock.patch.object(signal, "signal")
     def test_wait_and_forward_signals_leader(
@@ -197,7 +201,7 @@ class SignalUtilsTest(unittest.TestCase):
 
     @mock.patch.object(
         signal_utils.SignalManagedProcess,
-        "_wait_and_forward_signals",
+        "_wait_for_process",
         return_value=42,
     )
     @mock.patch.object(managed_process.ManagedProcess, "spawn")
@@ -260,7 +264,7 @@ class SignalUtilsTest(unittest.TestCase):
 
     @mock.patch.object(
         signal_utils.SignalManagedProcess,
-        "_wait_and_forward_signals",
+        "_wait_for_process",
         return_value=0,
     )
     @mock.patch.object(managed_process.ManagedProcess, "spawn")
@@ -367,14 +371,14 @@ class SignalUtilsTest(unittest.TestCase):
 
     @mock.patch.object(
         signal_utils.SignalManagedProcess,
-        "_wait_and_forward_signals",
+        "_wait_for_process",
         return_value=0,
     )
     @mock.patch.object(managed_process.ManagedProcess, "spawn")
     def test_signal_managed_process_with_initial_timeout(
         self, mock_spawn: mock.Mock, mock_wait: mock.Mock
     ) -> None:
-        """Verify SignalManagedProcess passes initial_timeout to _wait_and_forward_signals."""
+        """Verify SignalManagedProcess passes initial_timeout to _wait_for_process."""
         mock_proc = mock.Mock()
         mock_spawn.return_value = mock_proc
         mock_wait.return_value = 0
@@ -389,6 +393,73 @@ class SignalUtilsTest(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         mock_wait.assert_called_once_with(mock_proc)
+
+    def test_signal_received_during_spawn_is_buffered_and_forwarded(
+        self,
+    ) -> None:
+        """Verify signals arriving during spawn() are forwarded once the child exists."""
+        mock_proc = make_mock_managed_process(returncode=-signal.SIGTERM)
+        mock_proc.wait.return_value = -signal.SIGTERM
+
+        def spawn_while_signaled(*_args: Any, **_kwargs: Any) -> mock.Mock:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return mock_proc
+
+        with mock.patch.object(
+            managed_process.ManagedProcess,
+            "spawn",
+            side_effect=spawn_while_signaled,
+        ):
+            with self.assertRaises(signal_utils.BuildInterruptedError) as cm:
+                signal_utils.SignalManagedProcess(["cmd"]).run()
+
+        self.assertEqual(cm.exception.signum, signal.SIGTERM)
+        self.assertEqual(cm.exception.return_code, 128 + signal.SIGTERM)
+        mock_proc.send_signal.assert_called_once_with(
+            signal.SIGTERM, managed_process.ProcessTarget.GROUP
+        )
+
+    def test_forward_signal_override_translates_signal(self) -> None:
+        """Verify forward_signal translates all termination signals to the override."""
+        mock_proc = make_mock_managed_process(returncode=-signal.SIGTERM)
+
+        def send_sig_and_wait() -> int:
+            os.kill(os.getpid(), signal.SIGHUP)
+            return -signal.SIGTERM
+
+        mock_proc.wait.side_effect = send_sig_and_wait
+        with mock.patch.object(
+            managed_process.ManagedProcess, "spawn", return_value=mock_proc
+        ):
+            with self.assertRaises(signal_utils.BuildInterruptedError) as cm:
+                signal_utils.SignalManagedProcess(
+                    ["cmd"], forward_signal=signal.SIGTERM
+                ).run()
+
+        self.assertEqual(cm.exception.signum, signal.SIGHUP)
+        mock_proc.send_signal.assert_called_once_with(
+            signal.SIGTERM, managed_process.ProcessTarget.GROUP
+        )
+
+
+class DeferSignalsTest(unittest.TestCase):
+    def test_defer_signals_records_and_restores_handlers(self) -> None:
+        prev = {
+            sig: signal.getsignal(sig)
+            for sig in signal_utils.TERMINATION_SIGNALS
+        }
+        with signal_utils.defer_signals() as deferred:
+            self.assertEqual(deferred.last, 0)
+            for sig in signal_utils.TERMINATION_SIGNALS:
+                os.kill(os.getpid(), sig)
+            self.assertEqual(
+                deferred.received, list(signal_utils.TERMINATION_SIGNALS)
+            )
+            self.assertEqual(
+                deferred.last, signal_utils.TERMINATION_SIGNALS[-1]
+            )
+        for sig, old_h in prev.items():
+            self.assertEqual(signal.getsignal(sig), old_h)
 
 
 class ScopedSignalHandlersTest(unittest.TestCase):

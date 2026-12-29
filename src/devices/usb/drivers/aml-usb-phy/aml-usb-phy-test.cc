@@ -5,11 +5,14 @@
 #include "src/devices/usb/drivers/aml-usb-phy/aml-usb-phy.h"
 
 #include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.connector/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.policy/cpp/fidl.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fake-registers/fake-registers.h>
+#include <lib/fit/defer.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/interrupt.h>
 
@@ -93,7 +96,9 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
   // If `dml_metadata` is true, provides the metadata that DML boards generate instead of the
   // legacy FIDL table. Non-Nelson boards omit `register-power` and `register-ao-rti`.
   void Init(const zx::interrupt& interrupt, bool dml_metadata = false,
-            std::optional<std::string_view> board_name = "nelson") {
+            std::optional<std::string_view> board_name = "nelson",
+            std::optional<std::string> host_port_id = std::nullopt,
+            std::optional<std::string> otg_port_id = std::nullopt) {
     is_nelson_ = board_name == "nelson";
     zx::interrupt duplicate;
     ASSERT_OK(interrupt.duplicate(ZX_RIGHT_SAME_RIGHTS, &duplicate));
@@ -126,7 +131,7 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
     }};
 
     if (dml_metadata) {
-      AddDmlMetadata();
+      AddDmlMetadata(host_port_id, otg_port_id);
     } else {
       ASSERT_OK(
           pdev_.AddFidlMetadata(fuchsia_hardware_usb_phy::Metadata::kSerializableName, kMetadata));
@@ -210,7 +215,8 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
   static constexpr uint32_t kDwc2GlobalId = 0x9abcdef0;
 
  private:
-  void AddDmlMetadata() {
+  void AddDmlMetadata(const std::optional<std::string>& host_port_id,
+                      const std::optional<std::string>& otg_port_id) {
     using fuchsia_driver_metadata::DictionaryValue;
     std::vector<fuchsia_driver_metadata::DictionaryEntry> config;
     config.emplace_back("phy_type", DictionaryValue::WithStr("G12_A"));
@@ -218,12 +224,21 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
     config.emplace_back("usb_phy_modes.0.protocol", DictionaryValue::WithStr("USB_2_0"));
     config.emplace_back("usb_phy_modes.0.dr_mode", DictionaryValue::WithStr("HOST"));
     config.emplace_back("usb_phy_modes.0.is_otg_capable", DictionaryValue::WithBoolean(false));
+    if (host_port_id.has_value()) {
+      config.emplace_back("usb_phy_modes.0.port_id", DictionaryValue::WithStr(*host_port_id));
+    }
     config.emplace_back("usb_phy_modes.1.protocol", DictionaryValue::WithStr("USB_2_0"));
     config.emplace_back("usb_phy_modes.1.dr_mode", DictionaryValue::WithStr("OTG"));
     config.emplace_back("usb_phy_modes.1.is_otg_capable", DictionaryValue::WithBoolean(true));
+    if (otg_port_id.has_value()) {
+      config.emplace_back("usb_phy_modes.1.port_id", DictionaryValue::WithStr(*otg_port_id));
+    }
     config.emplace_back("usb_phy_modes.2.protocol", DictionaryValue::WithStr("USB_3_0"));
     config.emplace_back("usb_phy_modes.2.dr_mode", DictionaryValue::WithStr("HOST"));
     config.emplace_back("usb_phy_modes.2.is_otg_capable", DictionaryValue::WithBoolean(false));
+    if (host_port_id.has_value()) {
+      config.emplace_back("usb_phy_modes.2.port_id", DictionaryValue::WithStr(*host_port_id));
+    }
     ASSERT_OK(
         pdev_.AddFidlMetadata("fuchsia.hardware.usb.phy.AmlUsbPhyConfig",
                               fuchsia_driver_metadata::Dictionary{{.entries = std::move(config)}}));
@@ -614,6 +629,273 @@ TEST(AmlUsbPhyNonNelsonTest, StartsWithoutPowerOrAoRtiRegisters) {
       EXPECT_TRUE(env.ao_rti_registers().writes().empty());
     });
   }
+}
+
+TEST_F(AmlUsbPhyTest, RoleServiceDefaultPortIdsAndTransitions) {
+  // Wait for Init()'s 1s OTG stabilization task so the OTG PHY settles deterministically
+  // (iddig_curr == 0 -> Mode::kHost in FakeMmio) before querying WatchRole().
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>([](auto& drv) {
+      return drv.device()
+                 ->usbphy(fuchsia_hardware_usb_phy::ProtocolVersion::kUsb20, 1)
+                 ->phy_mode() != fuchsia_hardware_usb_phy::Mode::kUnknown;
+    });
+  });
+
+  zx::result host_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("host");
+  ASSERT_OK(host_client_end);
+  zx::result otg_client_end =
+      driver_test().Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("otg");
+  ASSERT_OK(otg_client_end);
+
+  // Host port reports DataRole::kHost immediately.
+  auto host_update = fidl::Call(*host_client_end)->WatchRole();
+  ASSERT_TRUE(host_update.is_ok()) << host_update.error_value().FormatDescription();
+  EXPECT_EQ(host_update->data_role(), fuchsia_hardware_usb_connector::DataRole::kHost);
+  EXPECT_EQ(host_update->port_id(), "host");
+  EXPECT_EQ(host_update->fixed_role(), true);
+
+  // OTG port settles to kHost from Init() (iddig_curr == 0 in FakeMmio).
+  auto otg_initial = fidl::Call(*otg_client_end)->WatchRole();
+  ASSERT_TRUE(otg_initial.is_ok()) << otg_initial.error_value().FormatDescription();
+  EXPECT_EQ(otg_initial->data_role(), fuchsia_hardware_usb_connector::DataRole::kHost);
+  EXPECT_EQ(otg_initial->port_id(), "otg");
+  EXPECT_EQ(otg_initial->fixed_role(), false);
+
+  // Switch OTG to peripheral (not yet connected -> kNone) and connect dwc2-phy.
+  TriggerInterruptAndCheckMode(fuchsia_hardware_usb_phy::Mode::kPeripheral);
+  CheckDevices(std::vector<std::string>{"xhci", "dwc2-phy"});
+
+  auto otg_peripheral = fidl::Call(*otg_client_end)->WatchRole();
+  ASSERT_TRUE(otg_peripheral.is_ok()) << otg_peripheral.error_value().FormatDescription();
+  EXPECT_EQ(otg_peripheral->data_role(), fuchsia_hardware_usb_connector::DataRole::kNone);
+  EXPECT_EQ(otg_peripheral->port_id(), "otg");
+  EXPECT_EQ(otg_peripheral->fixed_role(), false);
+
+  zx::result dwc2_phy =
+      driver_test().Connect<fuchsia_hardware_usb_phy::Service::Device>("dwc2-phy");
+  ASSERT_OK(dwc2_phy);
+
+  auto wait_otg_pending = [&]() {
+    driver_test().runtime().RunUntil([&]() {
+      return driver_test().RunInDriverContext<bool>(
+          [](auto& drv) { return drv.role_pending_watcher_count("otg") == 1; });
+    });
+  };
+
+  // Park WatchRole on otg, then signal ConnectStatusChanged(true).
+  fidl::Client<fuchsia_hardware_usb_policy::RoleWatcher> otg_client(
+      std::move(*otg_client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool device_seen = false;
+  std::optional<fuchsia_hardware_usb_connector::DataRole> observed_role;
+  std::string observed_port_id;
+  otg_client->WatchRole().Then(
+      [&](fidl::Result<fuchsia_hardware_usb_policy::RoleWatcher::WatchRole>& res) {
+        auto signal = fit::defer([&] { device_seen = true; });
+        ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+        observed_role = res->data_role();
+        observed_port_id = res->port_id().value_or("");
+        EXPECT_EQ(res->fixed_role(), false);
+      });
+  wait_otg_pending();
+
+  {
+    auto res = fidl::WireCall(*dwc2_phy)->ConnectStatusChanged(true, {});
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok());
+  }
+  driver_test().runtime().RunUntil([&]() { return device_seen; });
+  EXPECT_EQ(observed_role, fuchsia_hardware_usb_connector::DataRole::kDevice);
+  EXPECT_EQ(observed_port_id, "otg");
+
+  // Direct kDevice -> kHost switch (without an explicit ConnectStatusChanged(false)) must clear
+  // dwc2_connected_, transition through kNone during dwc2 teardown, and settle at kHost.
+  bool none_during_teardown_seen = false;
+  std::optional<fuchsia_hardware_usb_connector::DataRole> teardown_role;
+  otg_client->WatchRole().Then(
+      [&](fidl::Result<fuchsia_hardware_usb_policy::RoleWatcher::WatchRole>& res) {
+        auto signal = fit::defer([&] { none_during_teardown_seen = true; });
+        ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+        teardown_role = res->data_role();
+        EXPECT_EQ(res->fixed_role(), false);
+      });
+  wait_otg_pending();
+  TriggerInterruptAndCheckMode(fuchsia_hardware_usb_phy::Mode::kHost);
+  driver_test().runtime().RunUntil([&]() { return none_during_teardown_seen; });
+  EXPECT_EQ(teardown_role, fuchsia_hardware_usb_connector::DataRole::kNone);
+
+  // Follow-up WatchRole observes settled kHost.
+  bool host_seen = false;
+  otg_client->WatchRole().Then(
+      [&](fidl::Result<fuchsia_hardware_usb_policy::RoleWatcher::WatchRole>& res) {
+        auto signal = fit::defer([&] { host_seen = true; });
+        ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+        observed_role = res->data_role();
+        EXPECT_EQ(res->fixed_role(), false);
+      });
+  driver_test().runtime().RunUntil([&]() { return host_seen; });
+  EXPECT_EQ(observed_role, fuchsia_hardware_usb_connector::DataRole::kHost);
+
+  // A stale ConnectStatusChanged(true) arriving on the old dwc2-phy handle while in Host mode
+  // must be ignored and must not poison a subsequent switch back to Peripheral mode.
+  {
+    auto res = fidl::WireCall(*dwc2_phy)->ConnectStatusChanged(true, {});
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_ok());
+  }
+  bool back_to_none_seen = false;
+  otg_client->WatchRole().Then(
+      [&](fidl::Result<fuchsia_hardware_usb_policy::RoleWatcher::WatchRole>& res) {
+        auto signal = fit::defer([&] { back_to_none_seen = true; });
+        ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+        observed_role = res->data_role();
+        EXPECT_EQ(res->fixed_role(), false);
+      });
+  wait_otg_pending();
+  TriggerInterruptAndCheckMode(fuchsia_hardware_usb_phy::Mode::kPeripheral);
+  driver_test().runtime().RunUntil([&]() { return back_to_none_seen; });
+  EXPECT_EQ(observed_role, fuchsia_hardware_usb_connector::DataRole::kNone);
+}
+
+TEST_F(AmlUsbPhyTest, RoleServiceBadStateAndClientCap) {
+  zx::result client_end =
+      driver_test().Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("host");
+  ASSERT_OK(client_end);
+  fidl::Client<fuchsia_hardware_usb_policy::RoleWatcher> client(
+      std::move(*client_end), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  // Consume initial reply.
+  bool initial_done = false;
+  client->WatchRole().Then(
+      [&](fidl::Result<fuchsia_hardware_usb_policy::RoleWatcher::WatchRole>& res) {
+        auto signal = fit::defer([&] { initial_done = true; });
+        ASSERT_TRUE(res.is_ok());
+      });
+  driver_test().runtime().RunUntil([&]() { return initial_done; });
+
+  // Park one call and issue a second concurrent WatchRole -> ZX_ERR_BAD_STATE.
+  client->WatchRole().Then([](auto&) {});
+  bool bad_state_seen = false;
+  zx_status_t err_status = ZX_OK;
+  client->WatchRole().Then(
+      [&](fidl::Result<fuchsia_hardware_usb_policy::RoleWatcher::WatchRole>& res) {
+        auto signal = fit::defer([&] { bad_state_seen = true; });
+        ASSERT_TRUE(res.is_error());
+        ASSERT_TRUE(res.error_value().is_domain_error());
+        err_status = res.error_value().domain_error();
+      });
+  driver_test().runtime().RunUntil([&]() { return bad_state_seen; });
+  EXPECT_STATUS(err_status, ZX_ERR_BAD_STATE);
+
+  // Fill up to kMaxRoleWatchers (1 already connected -> connect 15 more).
+  std::vector<fidl::ClientEnd<fuchsia_hardware_usb_policy::RoleWatcher>> extra_clients;
+  for (size_t i = 1; i < AmlUsbPhyDevice::kMaxRoleWatchers; ++i) {
+    zx::result c = driver_test().Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("host");
+    ASSERT_OK(c);
+    extra_clients.push_back(std::move(*c));
+  }
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>([](auto& drv) {
+      return drv.role_watcher_count("host") == AmlUsbPhyDevice::kMaxRoleWatchers;
+    });
+  });
+
+  // 17th client is rejected with ZX_ERR_NO_RESOURCES epitaph.
+  class EpitaphHandler : public fidl::AsyncEventHandler<fuchsia_hardware_usb_policy::RoleWatcher> {
+   public:
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      status = error.status();
+      done = true;
+    }
+    void handle_unknown_event(
+        fidl::UnknownEventMetadata<fuchsia_hardware_usb_policy::RoleWatcher> metadata) override {}
+    zx_status_t status = ZX_OK;
+    bool done = false;
+  };
+  zx::result excess =
+      driver_test().Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("host");
+  ASSERT_OK(excess);
+  EpitaphHandler epitaph_handler;
+  fidl::Client<fuchsia_hardware_usb_policy::RoleWatcher> excess_client(
+      std::move(*excess), fdf::Dispatcher::GetCurrent()->async_dispatcher(), &epitaph_handler);
+  driver_test().runtime().RunUntil([&]() { return epitaph_handler.done; });
+  EXPECT_STATUS(epitaph_handler.status, ZX_ERR_NO_RESOURCES);
+
+  // Closing one client frees a slot.
+  extra_clients.pop_back();
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>([](auto& drv) {
+      return drv.role_watcher_count("host") == AmlUsbPhyDevice::kMaxRoleWatchers - 1;
+    });
+  });
+  zx::result replacement =
+      driver_test().Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("host");
+  ASSERT_OK(replacement);
+  auto replacement_res = fidl::Call(*replacement)->WatchRole();
+  ASSERT_TRUE(replacement_res.is_ok()) << replacement_res.error_value().FormatDescription();
+}
+
+TEST(AmlUsbPhyDmlPortIdTest, CustomBoardPortIdsFromDml) {
+  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+  zx::interrupt interrupt;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+    env.Init(interrupt, /*dml_metadata=*/true, /*board_name=*/"nelson",
+             /*host_port_id=*/"usb-a", /*otg_port_id=*/"usb-c");
+  });
+  ASSERT_OK(driver_test.StartDriver());
+  driver_test.runtime().RunUntil([&]() {
+    return driver_test.RunInNodeContext<bool>([](auto& node) {
+      return node.children().size() == 1;
+    }) && driver_test.RunInDriverContext<bool>([](auto& drv) {
+      return drv.device()
+                 ->usbphy(fuchsia_hardware_usb_phy::ProtocolVersion::kUsb20, 1)
+                 ->phy_mode() != fuchsia_hardware_usb_phy::Mode::kUnknown;
+    });
+  });
+
+  zx::result usba = driver_test.Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("usb-a");
+  ASSERT_OK(usba);
+  auto usba_res = fidl::Call(*usba)->WatchRole();
+  ASSERT_TRUE(usba_res.is_ok()) << usba_res.error_value().FormatDescription();
+  EXPECT_EQ(usba_res->data_role(), fuchsia_hardware_usb_connector::DataRole::kHost);
+  EXPECT_EQ(usba_res->port_id(), "usb-a");
+  EXPECT_EQ(usba_res->fixed_role(), true);
+
+  zx::result usbc = driver_test.Connect<fuchsia_hardware_usb_policy::RoleService::Watcher>("usb-c");
+  ASSERT_OK(usbc);
+  auto usbc_res = fidl::Call(*usbc)->WatchRole();
+  ASSERT_TRUE(usbc_res.is_ok()) << usbc_res.error_value().FormatDescription();
+  EXPECT_EQ(usbc_res->data_role(), fuchsia_hardware_usb_connector::DataRole::kHost);
+  EXPECT_EQ(usbc_res->port_id(), "usb-c");
+  EXPECT_EQ(usbc_res->fixed_role(), false);
+
+  ASSERT_OK(driver_test.StopDriver());
+  driver_test.RunInEnvironmentTypeContext(
+      [](AmlUsbPhyTestEnvironment& env) { EXPECT_OK(env.registers().VerifyAll()); });
+}
+
+TEST(AmlUsbPhyDmlPortIdTest, DuplicateHostAndOtgPortIdFailsStart) {
+  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+  zx::interrupt interrupt;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+    env.Init(interrupt, /*dml_metadata=*/true, /*board_name=*/"nelson",
+             /*host_port_id=*/"same-port", /*otg_port_id=*/"same-port");
+  });
+  EXPECT_STATUS(driver_test.StartDriver(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST(AmlUsbPhyDmlPortIdTest, InvalidPortIdWithSlashFailsStart) {
+  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+  zx::interrupt interrupt;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+    env.Init(interrupt, /*dml_metadata=*/true, /*board_name=*/"nelson",
+             /*host_port_id=*/"usb-a", /*otg_port_id=*/"usb/c");
+  });
+  EXPECT_STATUS(driver_test.StartDriver(), ZX_ERR_INVALID_ARGS);
 }
 
 }  // namespace aml_usb_phy

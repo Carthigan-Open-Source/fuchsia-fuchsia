@@ -11,7 +11,6 @@ package(default_applicable_licenses = ["//:license"])
 go_library(
     name = "runtests",
     srcs = [
-        "data_sinks.go",
         "output.go",
         "parser.go",
         "runtests.go",
@@ -20,24 +19,17 @@ go_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
     deps = [
-        "//third_party/golibs:github.com/pkg/sftp",
-        "//tools/botanist:botanist_lib",
         "//tools/build",
         "//tools/integration/testsharder:metadata",
         "//tools/lib/iomisc",
         "//tools/lib/jsonutil",
-        "//tools/lib/logger",
-        "//tools/lib/osmisc",
-        "//tools/lib/retry",
         "//tools/lib/subprocess",
-        "//tools/net/sshutil",
     ],
 )
 
 host_go_test(
     name = "runtests_tests",
     srcs = [
-        "data_sinks_test.go",
         "parser_test.go",
         "runtests_test.go",
     ],

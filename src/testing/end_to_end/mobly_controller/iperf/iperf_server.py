@@ -105,7 +105,7 @@ class IPerfResult(object):
             self.result = json.loads(result_path)
         else:
             try:
-                with open(result_path, "r") as f:
+                with open(result_path) as f:
                     iperf_output = f.readlines()
                     if "}\n" in iperf_output:
                         iperf_output = iperf_output[
@@ -115,7 +115,7 @@ class IPerfResult(object):
                     iperf_string = iperf_string.replace("nan", "0")
                     self.result = json.loads(iperf_string)
             except ValueError:
-                with open(result_path, "r") as f:
+                with open(result_path) as f:
                     # Possibly a result from interrupted iperf run,
                     # skip first line and try again.
                     lines = f.readlines()[1:]

@@ -13,7 +13,7 @@ ffx_plugin(
     args_deps = [
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/core:lib",
-        "//src/developer/ffx/lib/fastboot/flash_manifest:lib",
+        "//src/developer/ffx/lib/fastboot/plan:lib",
         "//third_party/rust_crates/vendor:argh",
     ],
     args_srcs = ["src/args.rs"],

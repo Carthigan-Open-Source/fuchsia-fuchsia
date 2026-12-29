@@ -106,8 +106,7 @@ def _create_model(trace_path: str) -> trace_model.Model:
     processor = cpu.CpuMetricsProcessor()
     return trace_importing.create_model_from_trace_file_path(
         trace_path,
-        patterns=processor.event_patterns,
-        categories=processor.category_names,
+        event_filter=processor.event_filter,
     )
 
 

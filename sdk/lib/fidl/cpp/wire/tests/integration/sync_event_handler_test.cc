@@ -131,4 +131,19 @@ TEST(SyncEventHandler, Epitaph) {
   EXPECT_EQ(fidl::Reason::kPeerClosedWhileReading, status.reason());
 }
 
+TEST(SyncEventHandler, TruncatedEpitaph) {
+  auto endpoints = fidl::Endpoints<test::TwoEvents>::Create();
+  fidl_message_header_t hdr = {};
+  fidl::InitTxnHeader(&hdr, /* txid */ 0, /* ordinal */ kFidlOrdinalEpitaph,
+                      fidl::MessageDynamicFlags::kStrictMethod);
+  ASSERT_OK(endpoints.server.channel().write(0, &hdr, sizeof(hdr), nullptr, 0));
+
+  struct EventHandler : public fidl::testing::WireSyncEventHandlerTestBase<test::TwoEvents> {
+    void NotImplemented_(const std::string&) override { FAIL("Unexpected event dispatch"); }
+  } event_handler;
+  fidl::Status status = event_handler.HandleOneEvent(endpoints.client);
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, status.status());
+  EXPECT_EQ(fidl::Reason::kDecodeError, status.reason());
+}
+
 }  // namespace

@@ -4,16 +4,25 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
+#include <lib/async/receiver.h>
+#include <lib/async/time.h>
+#include <lib/async/wait.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
+#include <lib/fdf/cpp/env.h>
+#include <lib/fdf/env.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/syslog/cpp/log_settings.h>
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <limits>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -310,7 +319,7 @@ class NetworkDeviceTest : public ::testing::Test {
 
   void SetBacktraceCallback(fit::function<void()> cb) {
     auto* dev = static_cast<internal::DeviceInterface*>(device_.get());
-    dev->diagnostics().trigger_stack_trace_ = std::move(cb);
+    dev->diagnostics().server_.trigger_stack_trace_ = std::move(cb);
   }
 
   // Create an RX queue packet event handler that will signal a completion once the RX queue has
@@ -391,8 +400,7 @@ class NetworkDeviceTest : public ::testing::Test {
    public:
     explicit VmoTracker(FakeNetworkDeviceImpl& impl) : impl_(impl) {
       impl_.set_prepare_vmo_handler(
-          [this](uint8_t id, const zx::vmo& vmo,
-                 FakeNetworkDeviceImpl::PrepareVmoCompleter::Sync& completer) {
+          [this](uint8_t id, FakeNetworkDeviceImpl::PrepareVmoCompleter::Sync& completer) {
             fdf::Arena arena('NETD');
             completer.buffer(arena).Reply(ZX_OK);
             {
@@ -402,13 +410,15 @@ class NetworkDeviceTest : public ::testing::Test {
             event_.Signal();
             return true;
           });
-      impl_.set_release_vmo_handler([this](uint8_t id) {
-        {
-          fbl::AutoLock lock(&lock_);
-          released_vmos_[id]++;
-        }
-        event_.Signal();
-      });
+      impl_.set_release_vmo_handler(
+          [this](uint8_t id, FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync&) {
+            {
+              fbl::AutoLock lock(&lock_);
+              released_vmos_[id]++;
+            }
+            event_.Signal();
+            return false;
+          });
     }
 
     ~VmoTracker() {
@@ -484,6 +494,20 @@ class NetworkDeviceTest : public ::testing::Test {
   }
 
  protected:
+  std::optional<bool> IsSessionRxValid() {
+    auto* dev = static_cast<internal::DeviceInterface*>(device_.get());
+    if (dev == nullptr) {
+      return std::nullopt;
+    }
+    fbl::AutoLock rx_lock(&dev->rx_lock_);
+    SharedAutoLock control_lock(&dev->control_lock_);
+    if (dev->session_ == nullptr) {
+      return std::nullopt;
+    }
+    dev->session_->AssertParentRxLock(*dev);
+    return dev->session_->IsRxValid();
+  }
+
   fdf_testing::DriverRuntime driver_runtime_;
   fdf::UnsynchronizedDispatcher impl_dispatcher_;
   libsync::Completion impl_dispatcher_shutdown_;
@@ -606,24 +630,197 @@ TEST_F(NetworkDeviceTest, InitFailsAfterTxQueueStarted) {
   ASSERT_STATUS(CreateDevice(), ZX_ERR_INVALID_ARGS);
 }
 
+TEST_F(NetworkDeviceTest, CreateDoesNotLowerQueueThreadLimits) {
+  // Another device in the same driver host, created concurrently, may already have raised the
+  // limits of the queue threads' scheduler roles. Creating this device must not lower them, or the
+  // other device's queues could fail to get a dispatcher.
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.rx",
+      "fuchsia.devices.network.core.tx",
+  };
+  // Above the runtime's default limit, so that it is a raised limit.
+  constexpr uint32_t kRaisedLimit = 25;
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), kRaisedLimit));
+  }
+  ASSERT_OK(CreateDevice());
+  for (std::string_view role : kRoles) {
+    EXPECT_GE(fdf_env_get_thread_limit(role.data(), role.size()), kRaisedLimit) << role;
+  }
+}
+
+TEST_F(NetworkDeviceTest, CreateRaisesQueueThreadLimits) {
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.rx",
+      "fuchsia.devices.network.core.tx",
+  };
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), 1));
+  }
+  ASSERT_OK(CreateDevice());
+  for (std::string_view role : kRoles) {
+    EXPECT_EQ(fdf_env_get_thread_limit(role.data(), role.size()), 1u) << role;
+  }
+
+  FakeNetworkDeviceImpl second_impl;
+  zx::result second_device = second_impl.CreateChild(
+      DeviceInterfaceDispatchers(impl_dispatcher_, ifc_dispatcher_, port_dispatcher_));
+  ASSERT_OK(second_device);
+  for (std::string_view role : kRoles) {
+    EXPECT_EQ(fdf_env_get_thread_limit(role.data(), role.size()), 2u) << role;
+  }
+
+  libsync::Completion teardown;
+  second_device.value()->Teardown([&teardown] { teardown.Signal(); });
+  ASSERT_OK(teardown.Wait(TEST_DEADLINE));
+  second_impl.WaitReleased();
+}
+
+TEST_F(NetworkDeviceTest, CreateUncountsQueueWhenDispatcherFails) {
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.tx",
+      "fuchsia.devices.network.core.rx",
+  };
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_scheduler_role_opts(role.data(), role.size(),
+                                              FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
+    ASSERT_STATUS(CreateDevice(), ZX_ERR_NOT_SUPPORTED) << role;
+    ASSERT_OK(fdf_env_set_scheduler_role_opts(role.data(), role.size(), 0));
+  }
+
+  // If either failed queue remained in num_instances_, creating one device would see instances > 1
+  // and raise the limit above 1.
+  for (std::string_view role : kRoles) {
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), 1));
+  }
+  ASSERT_OK(CreateDevice());
+  for (std::string_view role : kRoles) {
+    EXPECT_EQ(fdf_env_get_thread_limit(role.data(), role.size()), 1u) << role;
+  }
+}
+
+TEST_F(NetworkDeviceTest, CreateDoesNotFailWithSiblingSyncDispatcher) {
+  // Deterministically reproduces the ZX_ERR_NO_RESOURCES failure (https://fxbug.dev/592668406):
+  // A racing queue creation that counted 2 instances raises the role's thread limit to 2 and
+  // registers its kAllowSyncCalls dispatcher (leaving num_threads_ == 1 and
+  // allow_sync_call_dispatchers_ == 1). Another creation that counted 1 must not lower the limit
+  // back to 1, or its own kAllowSyncCalls dispatcher creation fails with ZX_ERR_NO_RESOURCES.
+  constexpr std::string_view kRoles[] = {
+      "fuchsia.devices.network.core.tx",
+      "fuchsia.devices.network.core.rx",
+  };
+  for (std::string_view role : kRoles) {
+    int fake_owner = 0;
+    ASSERT_OK(fdf_env_set_thread_limit(role.data(), role.size(), 2));
+    fdf_env_add_allowed_scheduler_role_for_driver(&fake_owner, role.data(), role.size());
+    zx::result sibling_dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
+        &fake_owner, fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "sibling-queue",
+        [](fdf_dispatcher_t*) {}, role);
+    ASSERT_OK(sibling_dispatcher) << role;
+
+    auto cleanup_sibling = fit::defer([&] {
+      libsync::Completion shutdown_done;
+      fdf_env::DriverShutdown shutdown;
+      ASSERT_OK(
+          shutdown.Begin(&fake_owner, [&shutdown_done](const void*) { shutdown_done.Signal(); }));
+      shutdown_done.Wait();
+      sibling_dispatcher->reset();
+    });
+
+    EXPECT_OK(CreateDevice()) << role;
+    if (device_) {
+      libsync::Completion teardown;
+      device_->Teardown([&teardown] { teardown.Signal(); });
+      ASSERT_OK(teardown.Wait(TEST_DEADLINE));
+      impl_.WaitReleased();
+      device_ = nullptr;
+    }
+  }
+}
+
+TEST_F(NetworkDeviceTest, ConcurrentCreateDevices) {
+  // Exercises concurrent multi-device creation (such as a multi-port NIC binding several
+  // network-device instances in one driver host) across fresh scheduler-role thread pools.
+  constexpr size_t kNumDevices = 3;
+  constexpr size_t kRounds = 30;
+
+  for (size_t round = 0; round < kRounds; ++round) {
+    std::array<std::unique_ptr<OwnedDeviceInterfaceDispatchers>, kNumDevices> dispatchers;
+    std::array<std::unique_ptr<FakeNetworkDeviceImpl>, kNumDevices> impls;
+    std::array<zx::result<std::unique_ptr<NetworkDeviceInterface>>, kNumDevices> results = {
+        zx::error(ZX_ERR_INTERNAL),
+        zx::error(ZX_ERR_INTERNAL),
+        zx::error(ZX_ERR_INTERNAL),
+    };
+    for (size_t i = 0; i < kNumDevices; ++i) {
+      zx::result d = OwnedDeviceInterfaceDispatchers::Create();
+      ASSERT_OK(d);
+      dispatchers[i] = std::move(d.value());
+      impls[i] = std::make_unique<FakeNetworkDeviceImpl>();
+    }
+
+    std::atomic<size_t> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kNumDevices);
+    for (size_t i = 0; i < kNumDevices; ++i) {
+      threads.emplace_back([&, i] {
+        ready.fetch_add(1, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        results[i] = impls[i]->CreateChild(dispatchers[i]->Unowned());
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < kNumDevices) {
+      std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (std::thread& t : threads) {
+      t.join();
+    }
+
+    for (size_t i = 0; i < kNumDevices; ++i) {
+      EXPECT_OK(results[i]) << "round=" << round << " device=" << i;
+      if (results[i].is_ok()) {
+        libsync::Completion teardown;
+        results[i].value()->Teardown([&teardown] { teardown.Signal(); });
+        ASSERT_OK(teardown.Wait(TEST_DEADLINE));
+        impls[i]->WaitReleased();
+        results[i].value().reset();
+      }
+      dispatchers[i]->ShutdownSync();
+    }
+  }
+}
+
 class PrepareVmoCallbackParamTest : public NetworkDeviceTest,
                                     public ::testing::WithParamInterface<bool> {
  public:
   void InstallPrepareVmoCallback(zx_status_t status) {
-    impl_.set_prepare_vmo_handler([this, status](uint8_t, const zx::vmo&, auto& completer) {
-      const bool deferred_callback = GetParam();
-      if (deferred_callback) {
-        async::PostTask(dispatcher().async_dispatcher(),
-                        [completer = completer.ToAsync(), status]() mutable {
-                          fdf::Arena arena('TEST');
-                          completer.buffer(arena).Reply(status);
-                        });
-      } else {
-        fdf::Arena arena('TEST');
-        completer.buffer(arena).Reply(status);
-      }
-      return status == ZX_OK;
-    });
+    InstallPrepareVmoCallback([status](uint8_t) { return status; });
+  }
+
+  void InstallPrepareVmoCallback(fit::function<zx_status_t(uint8_t)> status_fn) {
+    impl_.set_prepare_vmo_handler(
+        [this, status_fn = std::move(status_fn)](uint8_t id, auto& completer) {
+          zx_status_t status = status_fn(id);
+          auto reply = [this, id, status](auto& comp) {
+            if (status != ZX_OK) {
+              impl_.ResetVmo(id);
+            }
+            fdf::Arena arena('TEST');
+            comp.buffer(arena).Reply(status);
+          };
+          if (GetParam()) {
+            async::PostTask(dispatcher().async_dispatcher(),
+                            [completer = completer.ToAsync(), reply = std::move(reply)]() mutable {
+                              reply(completer);
+                            });
+          } else {
+            reply(completer);
+          }
+          return true;
+        });
   }
 };
 
@@ -669,9 +866,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
   ASSERT_OK(
       OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, std::move(vmo_configs)));
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 
   uint8_t both_tx_vmo_ids[] = {1, 2};
   // Unregister first to release the VMOs from the driver, since they are prepared during
@@ -682,9 +879,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     ASSERT_OK(result.status());
     EXPECT_EQ(result->successful, 2);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
 
   // Now register multiple VMOs in a single call.
   {
@@ -694,9 +891,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     EXPECT_EQ(result->successful, 2);
     EXPECT_OK(result->status);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 
   uint8_t single_tx_vmo_ids[] = {1};
   // Unregister only one of them (VMO 1).
@@ -706,9 +903,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     ASSERT_OK(result.status());
     EXPECT_EQ(result->successful, 1);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 
   // Register it back to restore full state before cleanup.
   {
@@ -718,9 +915,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxSuccess) {
     EXPECT_EQ(result->successful, 1);
     EXPECT_OK(result->status);
   }
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_TRUE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_TRUE(impl_.is_vmo_valid(2));
 }
 
 TEST_P(PrepareVmoCallbackParamTest, RegisterForTxErrors) {
@@ -829,21 +1026,7 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxPartialFailure) {
   }
 
   // Install a prepare handler that succeeds for VMO ID 1 but fails for VMO ID 2.
-  impl_.set_prepare_vmo_handler([this](uint8_t id, const zx::vmo&, auto& completer) {
-    zx_status_t status = (id == 1) ? ZX_OK : ZX_ERR_NO_MEMORY;
-    const bool deferred_callback = GetParam();
-    if (deferred_callback) {
-      async::PostTask(dispatcher().async_dispatcher(),
-                      [completer = completer.ToAsync(), status]() mutable {
-                        fdf::Arena arena('TEST');
-                        completer.buffer(arena).Reply(status);
-                      });
-    } else {
-      fdf::Arena arena('TEST');
-      completer.buffer(arena).Reply(status);
-    }
-    return status == ZX_OK;
-  });
+  InstallPrepareVmoCallback([](uint8_t id) { return (id == 1) ? ZX_OK : ZX_ERR_NO_MEMORY; });
 
   // Try to register VMO ID 1 and 2 for Tx.
   fidl::WireResult result =
@@ -891,28 +1074,14 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxForMixedVmo) {
                         std::move(vmo_configs), nullptr, netdev::wire::SessionFlags(),
                         /*register_for_tx*/ false));
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
   EXPECT_EQ(IsTxRegistered(0), false);
   EXPECT_EQ(IsTxRegistered(1), false);
   EXPECT_EQ(IsTxRegistered(2), false);
 
-  impl_.set_prepare_vmo_handler([this](uint8_t id, const zx::vmo&, auto& completer) {
-    zx_status_t status = (id == 1) ? ZX_ERR_NO_MEMORY : ZX_OK;
-    const bool deferred_callback = GetParam();
-    if (deferred_callback) {
-      async::PostTask(dispatcher().async_dispatcher(),
-                      [completer = completer.ToAsync(), status]() mutable {
-                        fdf::Arena arena('TEST');
-                        completer.buffer(arena).Reply(status);
-                      });
-    } else {
-      fdf::Arena arena('TEST');
-      completer.buffer(arena).Reply(status);
-    }
-    return status == ZX_OK;
-  });
+  InstallPrepareVmoCallback([](uint8_t id) { return (id == 1) ? ZX_ERR_NO_MEMORY : ZX_OK; });
 
   uint8_t batch_ids[] = {0, 1, 2};
   {
@@ -923,28 +1092,14 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxForMixedVmo) {
     EXPECT_STATUS(result->status, ZX_ERR_NO_MEMORY);
   }
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_FALSE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_FALSE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
   EXPECT_EQ(IsTxRegistered(0), true);
   EXPECT_EQ(IsTxRegistered(1), false);
   EXPECT_EQ(IsTxRegistered(2), false);
 
-  impl_.set_prepare_vmo_handler([this](uint8_t id, const zx::vmo&, auto& completer) {
-    zx_status_t status = (id == 2) ? ZX_ERR_NO_MEMORY : ZX_OK;
-    const bool deferred_callback = GetParam();
-    if (deferred_callback) {
-      async::PostTask(dispatcher().async_dispatcher(),
-                      [completer = completer.ToAsync(), status]() mutable {
-                        fdf::Arena arena('TEST');
-                        completer.buffer(arena).Reply(status);
-                      });
-    } else {
-      fdf::Arena arena('TEST');
-      completer.buffer(arena).Reply(status);
-    }
-    return status == ZX_OK;
-  });
+  InstallPrepareVmoCallback([](uint8_t id) { return (id == 2) ? ZX_ERR_NO_MEMORY : ZX_OK; });
 
   {
     // Skip the first successful VMO.
@@ -955,9 +1110,9 @@ TEST_P(PrepareVmoCallbackParamTest, RegisterForTxForMixedVmo) {
     EXPECT_STATUS(result->status, ZX_ERR_NO_MEMORY);
   }
 
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
-  EXPECT_TRUE(impl_.vmos()[1].is_valid());
-  EXPECT_FALSE(impl_.vmos()[2].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
+  EXPECT_TRUE(impl_.is_vmo_valid(1));
+  EXPECT_FALSE(impl_.is_vmo_valid(2));
   EXPECT_EQ(IsTxRegistered(0), true);
   EXPECT_EQ(IsTxRegistered(1), true);
   EXPECT_EQ(IsTxRegistered(2), false);
@@ -1054,7 +1209,7 @@ TEST_P(PrepareVmoCallbackParamTest, UnregisterMixedVmo) {
   EXPECT_STATUS(unreg_result->status, ZX_OK);
 
   EXPECT_FALSE(IsTxRegistered(0));
-  EXPECT_TRUE(impl_.vmos()[0].is_valid());
+  EXPECT_TRUE(impl_.is_vmo_valid(0));
 }
 
 INSTANTIATE_TEST_SUITE_P(NetworkDeviceTest, PrepareVmoCallbackParamTest,
@@ -2464,12 +2619,13 @@ TEST_F(NetworkDeviceTest, RxBufferManagementPrepareError) {
 
   libsync::Completion vmo1_attempted;
   // Fail PrepareVmo for VMO 1.
-  impl_.set_prepare_vmo_handler([&vmo1_attempted](uint8_t id, const zx::vmo& vmo, auto& completer) {
+  impl_.set_prepare_vmo_handler([this, &vmo1_attempted](uint8_t id, auto& completer) {
     fdf::Arena arena('NETD');
     if (id == 1) {
+      impl_.ResetVmo(id);
       vmo1_attempted.Signal();
       completer.buffer(arena).Reply(ZX_ERR_NO_MEMORY);
-      return false;
+      return true;
     }
     completer.buffer(arena).Reply(ZX_OK);
     return true;
@@ -3460,6 +3616,198 @@ TEST_F(NetworkDeviceTest, PendingSetActiveAfterPortDestroyedIsNoop) {
   EXPECT_FALSE(port_impl.active());
 }
 
+namespace {
+
+// Wraps a real async_dispatcher_t so that once |run_inline| is enabled, async::PostTask runs the
+// posted task synchronously before returning. This deterministically simulates the worst-case
+// unsynchronized dispatcher scheduling where |on_teardown_| runs and destroys |DevicePort| before
+// |async::PostTask| returns.
+class InlinePostTaskDispatcher : public async_dispatcher_t {
+ public:
+  explicit InlinePostTaskDispatcher(async_dispatcher_t* inner)
+      : async_dispatcher_t{&kOps}, inner_(inner) {}
+
+  void set_run_inline(bool run_inline) {
+    fbl::AutoLock lock(&lock_);
+    run_inline_ = run_inline;
+  }
+
+ private:
+  static InlinePostTaskDispatcher* From(async_dispatcher_t* dispatcher) {
+    return static_cast<InlinePostTaskDispatcher*>(dispatcher);
+  }
+
+  static zx_time_t Now(async_dispatcher_t* dispatcher) {
+    return async_now(From(dispatcher)->inner_);
+  }
+  static zx_status_t BeginWait(async_dispatcher_t* dispatcher, async_wait_t* wait) {
+    return async_begin_wait(From(dispatcher)->inner_, wait);
+  }
+  static zx_status_t CancelWait(async_dispatcher_t* dispatcher, async_wait_t* wait) {
+    return async_cancel_wait(From(dispatcher)->inner_, wait);
+  }
+  static zx_status_t PostTask(async_dispatcher_t* dispatcher, async_task_t* task) {
+    InlinePostTaskDispatcher* self = From(dispatcher);
+    {
+      fbl::AutoLock lock(&self->lock_);
+      if (!self->run_inline_) {
+        return async_post_task(self->inner_, task);
+      }
+    }
+    task->handler(dispatcher, task, ZX_OK);
+    return ZX_OK;
+  }
+  static zx_status_t CancelTask(async_dispatcher_t* dispatcher, async_task_t* task) {
+    return async_cancel_task(From(dispatcher)->inner_, task);
+  }
+  static zx_status_t QueuePacket(async_dispatcher_t* dispatcher, async_receiver_t* receiver,
+                                 const zx_packet_user_t* data) {
+    return async_queue_packet(From(dispatcher)->inner_, receiver, data);
+  }
+  static zx_status_t SetGuestBellTrap(async_dispatcher_t* dispatcher, async_guest_bell_trap_t* trap,
+                                      zx_handle_t guest, zx_vaddr_t addr, size_t length) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+
+  static constexpr async_ops_t kOps = {
+      .version = ASYNC_OPS_V1,
+      .reserved = 0,
+      .v1 = {
+          .now = &Now,
+          .begin_wait = &BeginWait,
+          .cancel_wait = &CancelWait,
+          .post_task = &PostTask,
+          .cancel_task = &CancelTask,
+          .queue_packet = &QueuePacket,
+          .set_guest_bell_trap = &SetGuestBellTrap,
+      },
+  };
+
+  async_dispatcher_t* const inner_;
+  fbl::Mutex lock_;
+  bool run_inline_ __TA_GUARDED(lock_) = false;
+};
+
+}  // namespace
+
+enum class DevicePortTeardownPath {
+  kImmediate,
+  kStatusWatcherUnbind,
+  kPortBindingUnbind,
+  kMacTeardown,
+};
+
+class DevicePortTeardownTest : public NetworkDeviceTest,
+                               public ::testing::WithParamInterface<DevicePortTeardownPath> {};
+
+std::string DevicePortTeardownPathToString(
+    const ::testing::TestParamInfo<DevicePortTeardownPath>& info) {
+  switch (info.param) {
+    case DevicePortTeardownPath::kImmediate:
+      return "Immediate";
+    case DevicePortTeardownPath::kStatusWatcherUnbind:
+      return "StatusWatcherUnbind";
+    case DevicePortTeardownPath::kPortBindingUnbind:
+      return "PortBindingUnbind";
+    case DevicePortTeardownPath::kMacTeardown:
+      return "MacTeardown";
+  }
+}
+
+TEST_P(DevicePortTeardownTest, ReleasesLockBeforeDispatchingCallback) {
+  ASSERT_OK(CreateDevice());
+  auto* dev_iface = static_cast<internal::DeviceInterface*>(device_.get());
+  const DevicePortTeardownPath path = GetParam();
+
+  async::Loop port_loop(&kAsyncLoopConfigNeverAttachToThread);
+  InlinePostTaskDispatcher dispatcher(port_loop.dispatcher());
+
+  zx::result endpoints = fdf::CreateEndpoints<netdriver::NetworkPort>();
+  ASSERT_OK(endpoints);
+  FakeNetworkPortImpl port_impl;
+  if (path == DevicePortTeardownPath::kMacTeardown) {
+    port_impl.SetMac(mac_impl_.Bind(impl_dispatcher_.get()));
+  }
+
+  libsync::Completion port_impl_unbound;
+  fdf::BindServer(
+      impl_dispatcher_.get(), std::move(endpoints->server), &port_impl,
+      [&port_impl_unbound](fdf::WireServer<netdriver::NetworkPort>*, fidl::UnbindInfo,
+                           fdf::ServerEnd<netdriver::NetworkPort>) { port_impl_unbound.Signal(); });
+  fdf::WireSharedClient<netdriver::NetworkPort> port_client(std::move(endpoints->client),
+                                                            port_dispatcher_.get());
+
+  libsync::Completion created;
+  libsync::Completion teardown_done;
+  std::shared_ptr<internal::DevicePort> port;
+  auto cleanup = fit::defer([&port, &port_impl_unbound]() {
+    port = nullptr;
+    port_impl_unbound.Wait();
+  });
+
+  internal::DevicePort::Create(
+      dev_iface, &dispatcher, {.base = kPort13, .salt = 0}, std::move(port_client),
+      impl_dispatcher_.get(),
+      [&port, &teardown_done](internal::DevicePort& p) {
+        // Verify DevicePort::lock_ is not held when the teardown callback runs (Teardown() is a
+        // no-op once started, but re-acquires lock_ and traps on same-thread re-entry if lock_
+        // is still held), then drop the final reference immediately inside the callback.
+        p.Teardown();
+        port = nullptr;
+        teardown_done.Signal();
+      },
+      [&port, &created](zx::result<std::shared_ptr<internal::DevicePort>> result) {
+        EXPECT_OK(result);
+        if (result.is_ok()) {
+          port = std::move(result.value());
+        }
+        created.Signal();
+      });
+  ASSERT_OK(created.Wait(TEST_DEADLINE));
+  ASSERT_NE(port, nullptr);
+
+  fidl::ClientEnd<netdev::Port> port_client_end;
+  fidl::ClientEnd<netdev::StatusWatcher> watcher_client_end;
+  if (path == DevicePortTeardownPath::kPortBindingUnbind ||
+      path == DevicePortTeardownPath::kStatusWatcherUnbind) {
+    auto [client_end, server_end] = fidl::Endpoints<netdev::Port>::Create();
+    port->Bind(std::move(server_end));
+    ASSERT_OK(port_loop.RunUntilIdle());
+    if (path == DevicePortTeardownPath::kStatusWatcherUnbind) {
+      auto [watcher_client, watcher_server] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+      ASSERT_OK(
+          fidl::WireCall(client_end)->GetStatusWatcher(std::move(watcher_server), 1).status());
+      ASSERT_OK(port_loop.RunUntilIdle());
+      watcher_client_end = std::move(watcher_client);
+      // Close the port binding first so the StatusWatcher is the sole remaining resource.
+      client_end.reset();
+      ASSERT_OK(port_loop.RunUntilIdle());
+    } else {
+      port_client_end = std::move(client_end);
+    }
+  }
+
+  if (path == DevicePortTeardownPath::kImmediate) {
+    dispatcher.set_run_inline(true);
+    port->Teardown();
+  } else {
+    port->Teardown();
+    dispatcher.set_run_inline(true);
+    ASSERT_OK(port_loop.RunUntilIdle());
+  }
+
+  ASSERT_OK(teardown_done.Wait(TEST_DEADLINE));
+  EXPECT_EQ(port, nullptr);
+  port_impl.WaitForPortRemoval();
+}
+
+INSTANTIATE_TEST_SUITE_P(NetworkDeviceTest, DevicePortTeardownTest,
+                         ::testing::Values(DevicePortTeardownPath::kImmediate,
+                                           DevicePortTeardownPath::kStatusWatcherUnbind,
+                                           DevicePortTeardownPath::kPortBindingUnbind,
+                                           DevicePortTeardownPath::kMacTeardown),
+                         DevicePortTeardownPathToString);
+
 // This test guards against a regression where a dangling session would prevent device teardown from
 // completing.
 TEST_F(NetworkDeviceTest, DeadSessionsDontPreventTeardown) {
@@ -3823,6 +4171,88 @@ TEST_F(NetworkDeviceTest, LogDebugInfoToSyslog) {
   fidl::WireSyncClient diagnostics{std::move(client_end)};
   ASSERT_OK(diagnostics->LogDebugInfoToSyslog().status());
   EXPECT_TRUE(bt_requested);
+}
+
+TEST_F(NetworkDeviceTest, DiagnosticsTeardownDuringLogDebugInfoToSyslog) {
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  struct State {
+    libsync::Completion callback_entered;
+    libsync::Completion allow_callback_finish;
+    libsync::Completion callback_destroyed;
+    std::atomic<bool> destroyed_during_call = false;
+  };
+  auto state = std::make_shared<State>();
+
+  struct CallbackGuard {
+    explicit CallbackGuard(std::shared_ptr<State> state) : state(std::move(state)) {}
+    ~CallbackGuard() { state->callback_destroyed.Signal(); }
+    std::shared_ptr<State> state;
+    int sentinel = 0x5a5a5a5a;
+  };
+
+  SetBacktraceCallback([guard = std::make_unique<CallbackGuard>(state), state]() {
+    state->callback_entered.Signal();
+    state->allow_callback_finish.Wait();
+    state->destroyed_during_call.store(
+        state->callback_destroyed.signaled() || guard->sentinel != 0x5a5a5a5a,
+        std::memory_order_relaxed);
+  });
+
+  zx::result port = OpenPort(kPort13);
+  ASSERT_OK(port.status_value());
+  fidl::WireSyncClient port_connection = std::move(port.value());
+
+  auto [client_end, server_end] = fidl::Endpoints<netdev::Diagnostics>::Create();
+  ASSERT_OK(port_connection->GetDiagnostics(std::move(server_end)).status());
+  port_connection = {};
+
+  std::thread client_thread([client_end = std::move(client_end)]() mutable {
+    fidl::WireSyncClient diagnostics{std::move(client_end)};
+    fidl::Status status = diagnostics->LogDebugInfoToSyslog();
+    EXPECT_TRUE(status.ok() || status.is_peer_closed()) << status.FormatDescription();
+  });
+  auto cleanup = fit::defer([state, &client_thread]() {
+    state->allow_callback_finish.Signal();
+    if (client_thread.joinable()) {
+      client_thread.join();
+    }
+  });
+
+  ASSERT_OK(state->callback_entered.Wait(TEST_DEADLINE));
+
+  // Teardown completes without unbinding diagnostics channels, so destroying the device runs
+  // ~DiagnosticsService() while LogDebugInfoToSyslog is still executing on the diagnostics thread.
+  libsync::Completion teardown_complete;
+  device_->Teardown([&teardown_complete]() { teardown_complete.Signal(); });
+  ASSERT_OK(teardown_complete.Wait(TEST_DEADLINE));
+  impl_.WaitReleased();
+  port13_.WaitPortRemoved();
+
+  libsync::Completion destroy_started;
+  std::thread destroy_thread([this, &destroy_started]() {
+    destroy_started.Signal();
+    device_ = nullptr;
+  });
+  auto join_destroy = fit::defer([state, &destroy_thread]() {
+    state->allow_callback_finish.Signal();
+    if (destroy_thread.joinable()) {
+      destroy_thread.join();
+    }
+  });
+
+  ASSERT_OK(destroy_started.Wait(TEST_DEADLINE));
+  // Without shutting down the diagnostics loop before destroying the server and its callback, the
+  // callback guard is destroyed immediately while the diagnostics thread is still blocked inside
+  // it.
+  EXPECT_STATUS(state->callback_destroyed.Wait(zx::deadline_after(zx::msec(20))), ZX_ERR_TIMED_OUT);
+
+  state->allow_callback_finish.Signal();
+  destroy_thread.join();
+  client_thread.join();
+
+  EXPECT_FALSE(state->destroyed_during_call.load(std::memory_order_relaxed));
+  EXPECT_TRUE(state->callback_destroyed.signaled());
 }
 
 TEST_F(NetworkDeviceTest, TooManySessions) {
@@ -4508,6 +4938,659 @@ TEST_F(NetworkDeviceTest, CompleteRxZeroPartBuffer) {
   ASSERT_STATUS(WaitRxAvailable(zx::deadline_after(zx::msec(50))), ZX_ERR_TIMED_OUT);
   EXPECT_EQ(impl_.rx_buffer_count(), impl_.info().rx_depth);
 }
+
+namespace {
+
+// Binds |impl| onto an UnsynchronizedDispatcher with a distinct driver owner,
+// matching production where NetworkDeviceImpl belongs to a separate vendor
+// driver. This allows driver_runtime to inline calls into NetworkDeviceImpl
+// (such as Stop()) directly from DeviceInterface dispatchers.
+class SeparateOwnerDispatcher {
+ public:
+  explicit SeparateOwnerDispatcher(FakeNetworkDeviceImpl& impl) : impl_(impl) {
+    zx::result dispatcher = fdf_env::DispatcherBuilder::CreateUnsynchronizedWithOwner(
+        &driver_owner_, {}, "fake-netdev-impl",
+        [this](fdf_dispatcher_t*) { dispatcher_shutdown_.Signal(); });
+    ZX_ASSERT_MSG(dispatcher.is_ok(), "failed to create fake impl dispatcher: %s",
+                  dispatcher.status_string());
+    dispatcher_ = std::move(dispatcher.value());
+    impl_.set_dispatcher(dispatcher_.get());
+  }
+
+  void Shutdown() {
+    if (!dispatcher_.get()) {
+      return;
+    }
+    libsync::Completion driver_shutdown;
+    fdf_env::DriverShutdown shutdown;
+    ZX_ASSERT_MSG(
+        shutdown.Begin(&driver_owner_,
+                       [&driver_shutdown](const void*) { driver_shutdown.Signal(); }) == ZX_OK,
+        "failed to begin fake driver shutdown");
+    driver_shutdown.Wait();
+    dispatcher_shutdown_.Wait();
+    dispatcher_.reset();
+    impl_.set_dispatcher(nullptr);
+  }
+
+  ~SeparateOwnerDispatcher() { Shutdown(); }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  int driver_owner_ = 0;
+  libsync::Completion dispatcher_shutdown_;
+  fdf::UnsynchronizedDispatcher dispatcher_;
+};
+
+class SeparateOwnerNetworkDeviceTest : public NetworkDeviceTest {
+ public:
+  void SetUp() override {
+    NetworkDeviceTest::SetUp();
+    fake_impl_dispatcher_.emplace(impl_);
+  }
+
+  void TearDown() override {
+    impl_.SetOnStop(nullptr);
+    DiscardDeviceSync();
+    fake_impl_dispatcher_.reset();
+    NetworkDeviceTest::TearDown();
+  }
+
+ private:
+  std::optional<SeparateOwnerDispatcher> fake_impl_dispatcher_;
+};
+
+TEST_F(SeparateOwnerNetworkDeviceTest, SessionPurgesRxBeforeStoppingDevice) {
+  std::optional<bool> rx_valid_at_stop;
+  auto clear_on_stop = fit::defer([this] { impl_.SetOnStop(nullptr); });
+
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  TestSession session;
+  ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, {}, nullptr,
+                        netdev::wire::SessionFlags::kReceiveRxPowerLeases));
+  ASSERT_OK(AttachSessionPort(session, port13_));
+  ASSERT_OK(WaitSessionStarted());
+  ASSERT_OK(WaitStart());
+
+  // Queue 1 RX buffer and 1 TX buffer so the session remains alive with
+  // in-flight buffers when NetworkDeviceImpl::Stop() is invoked.
+  session.ResetDescriptor(kDescriptorIndex0);
+  ASSERT_OK(session.SendRx(kDescriptorIndex0));
+  ASSERT_OK(WaitRxAvailable());
+
+  const netdev::wire::PortId port13_id = GetSaltedPortId(kPort13);
+  buffer_descriptor_t& tx_desc = session.ResetDescriptor(kTxDescriptorStartIndex);
+  tx_desc.port_id = {
+      .base = port13_id.base,
+      .salt = port13_id.salt,
+  };
+  ASSERT_OK(session.SendTx(kTxDescriptorStartIndex));
+  ASSERT_OK(WaitTx());
+
+  // Issue a pending WatchDelegatedRxLease so rx_lease_completer_ is populated
+  // before closing the session.
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  std::optional<zx_status_t> watch_status;
+  fidl::WireClient<netdev::Session> session_cli(session.session().TakeClientEnd(),
+                                                loop.dispatcher());
+  session_cli->WatchDelegatedRxLease().Then(
+      [&watch_status](fidl::WireUnownedResult<netdev::Session::WatchDelegatedRxLease>& result) {
+        watch_status = result.status();
+      });
+  ASSERT_OK(loop.RunUntilIdle());
+  ASSERT_FALSE(watch_status.has_value());
+
+  impl_.SetOnStop([this, &rx_valid_at_stop] { rx_valid_at_stop = IsSessionRxValid(); });
+
+  ASSERT_OK(session_cli->Close().status());
+
+  ASSERT_OK(WaitStop());
+  ASSERT_OK(WaitSessionDied());
+
+  while (!watch_status.has_value()) {
+    ASSERT_OK(loop.Run(TEST_DEADLINE, true));
+  }
+  EXPECT_STATUS(watch_status.value(), ZX_ERR_CANCELED);
+  EXPECT_EQ(rx_valid_at_stop, std::optional<bool>(false));
+}
+
+TEST_F(SeparateOwnerNetworkDeviceTest, SessionCloseConcurrentWithBufferReturns) {
+  // Add worker threads to the default thread pool (under DriverRuntimeEnv's
+  // static thread spawning) so impl_dispatcher_, ifc_dispatcher_, and
+  // fake_impl_dispatcher_ execute concurrently across teardown and buffer
+  // returns.
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+
+  // Keep rx_depth below kDefaultTxDepth while queuing extra descriptors in
+  // fifo_rx_ so RxQueue::WatchThread actively attempts to replenish RX buffers
+  // concurrently with session close.
+  constexpr uint16_t kTestRxDepth = 4;
+  constexpr uint16_t kTotalRxDescriptors = kTestRxDepth + 2;
+  impl_.info().rx_depth = kTestRxDepth;
+  impl_.info().rx_threshold = kTestRxDepth / 2;
+  impl_.set_auto_stop(true);
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  const netdev::wire::PortId port13_id = GetSaltedPortId(kPort13);
+  constexpr size_t kIterations = 30;
+  for (size_t i = 0; i < kIterations; ++i) {
+    SCOPED_TRACE(i);
+    TestSession session;
+    ASSERT_OK(OpenSession(&session));
+    ASSERT_OK(AttachSessionPort(session, port13_));
+    ASSERT_OK(WaitStart());
+
+    std::array<uint16_t, kTotalRxDescriptors> rx_descriptors;
+    for (uint16_t idx = 0; idx < kTotalRxDescriptors; ++idx) {
+      session.ResetDescriptor(idx);
+      rx_descriptors[idx] = idx;
+    }
+    size_t actual = 0;
+    ASSERT_OK(session.SendRx(rx_descriptors.data(), rx_descriptors.size(), &actual));
+    ASSERT_EQ(actual, rx_descriptors.size());
+    while (impl_.rx_buffer_count() < kTestRxDepth) {
+      ASSERT_OK(WaitRxAvailable());
+    }
+
+    buffer_descriptor_t& tx_desc = session.ResetDescriptor(kTxDescriptorStartIndex);
+    tx_desc.port_id = {
+        .base = port13_id.base,
+        .salt = port13_id.salt,
+    };
+    ASSERT_OK(session.SendTx(kTxDescriptorStartIndex));
+    while (impl_.tx_buffer_count() < 1) {
+      ASSERT_OK(WaitTx());
+    }
+
+    ASSERT_OK(session.Close());
+
+    if (i % 2 == 1) {
+      fbl::SizedDoublyLinkedList tx_buffers = impl_.TakeTxBuffers();
+      if (!tx_buffers.is_empty()) {
+        TxFidlReturnTransaction tx_return(&impl_);
+        while (!tx_buffers.is_empty()) {
+          std::unique_ptr tx = tx_buffers.pop_front();
+          tx->set_status(ZX_ERR_UNAVAILABLE);
+          tx_return.Enqueue(std::move(tx));
+        }
+        tx_return.Commit();
+      }
+
+      fbl::SizedDoublyLinkedList rx_buffers = impl_.TakeRxBuffers();
+      if (!rx_buffers.is_empty()) {
+        RxFidlReturnTransaction rx_return(&impl_);
+        bool return_fulfilled = true;
+        while (!rx_buffers.is_empty()) {
+          std::unique_ptr rx = rx_buffers.pop_front();
+          if (return_fulfilled) {
+            rx->SetReturnLength(64);
+            rx_return.Enqueue(std::move(rx), kPort13);
+            return_fulfilled = false;
+          } else {
+            rx->SetReturnLength(0);
+            rx_return.Enqueue(std::move(rx), netdev::wire::kMaxPorts);
+          }
+        }
+        rx_return.Commit();
+      }
+    }
+
+    ASSERT_OK(WaitStop());
+    ASSERT_OK(WaitSessionDied());
+    ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+    impl_.WaitReleased();
+  }
+}
+
+class PruneDeadSessionReleaseVmoFailureTest : public NetworkDeviceTest {
+ protected:
+  void RunReleaseVmoFailureTest(bool has_rx_vmo) {
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    ASSERT_OK(CreateDevice());
+
+    std::vector<TestSession::VmoConfig> vmo_configs;
+    zx::vmo vmo0, vmo1;
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+    vmo_configs.push_back({
+        .vmo = std::move(vmo0),
+        .num_rx_buffers = static_cast<uint16_t>(has_rx_vmo ? kDefaultDescriptorCount / 2 : 0),
+    });
+    vmo_configs.push_back({
+        .vmo = std::move(vmo1),
+        .num_rx_buffers = 0,
+    });
+
+    TestSession session;
+    ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength,
+                          std::move(vmo_configs)));
+    EXPECT_TRUE(impl_.is_vmo_valid(0));
+    EXPECT_TRUE(impl_.is_vmo_valid(1));
+
+    std::atomic<size_t> release_calls = 0;
+    auto cleanup = fit::defer([this] {
+      DiscardDeviceSync();
+      impl_.set_release_vmo_handler(nullptr);
+    });
+    impl_.set_release_vmo_handler(
+        [this, &release_calls](uint8_t,
+                               FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync& completer) {
+          release_calls.fetch_add(1);
+          // Simulate vendor driver teardown/crash by clearing VMOs and
+          // discarding the async completer, which unbinds the driver-transport
+          // channel without sending an epitaph (unsupported on fdf channels).
+          impl_.ResetVmos();
+          std::ignore = completer.ToAsync();
+          return true;
+        });
+
+    ASSERT_OK(session.Close());
+    ASSERT_OK(WaitSessionDied());
+    ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+    EXPECT_EQ(release_calls.load(), 1u);
+  }
+};
+
+TEST_F(PruneDeadSessionReleaseVmoFailureTest, WithRxVmo) { RunReleaseVmoFailureTest(true); }
+
+TEST_F(PruneDeadSessionReleaseVmoFailureTest, TxOnlyVmos) { RunReleaseVmoFailureTest(false); }
+
+TEST_F(PruneDeadSessionReleaseVmoFailureTest, TeardownWhileReleaseVmoFailsWithAttachedPort) {
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  std::vector<TestSession::VmoConfig> vmo_configs;
+  zx::vmo vmo0, vmo1;
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+  vmo_configs.push_back({
+      .vmo = std::move(vmo0),
+      .num_rx_buffers = kDefaultDescriptorCount / 2,
+  });
+  vmo_configs.push_back({
+      .vmo = std::move(vmo1),
+      .num_rx_buffers = 0,
+  });
+
+  TestSession session;
+  ASSERT_OK(
+      OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, std::move(vmo_configs)));
+  ASSERT_OK(AttachSessionPort(session, port13_));
+  ASSERT_OK(WaitStart());
+
+  session.ResetDescriptor(kDescriptorIndex0, 0, 0);
+  ASSERT_OK(session.SendRx(kDescriptorIndex0));
+  ASSERT_OK(WaitRxAvailable());
+
+  const netdev::wire::PortId port13_id = GetSaltedPortId(kPort13);
+  buffer_descriptor_t& tx_desc = session.ResetDescriptor(kTxDescriptorStartIndex, 1, 0);
+  tx_desc.port_id = {
+      .base = port13_id.base,
+      .salt = port13_id.salt,
+  };
+  ASSERT_OK(session.SendTx(kTxDescriptorStartIndex));
+  ASSERT_OK(WaitTx());
+
+  std::atomic<size_t> release_calls = 0;
+  auto cleanup = fit::defer([this] {
+    DiscardDeviceSync();
+    impl_.set_release_vmo_handler(nullptr);
+  });
+  impl_.set_release_vmo_handler(
+      [this, &release_calls](uint8_t, FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync& completer) {
+        release_calls.fetch_add(1);
+        impl_.ResetVmos();
+        std::ignore = completer.ToAsync();
+        return true;
+      });
+
+  // Trigger full DeviceInterface::Teardown() while the session is attached and
+  // started, so ReleaseVmo failure occurs during TeardownState::SESSION and
+  // RemoveDeadSession() completes teardown immediately.
+  DiscardDeviceSync();
+  ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+  EXPECT_EQ(release_calls.load(), 1u);
+}
+
+template <typename Completer>
+class PendingVmoCompleter {
+ public:
+  PendingVmoCompleter(FakeNetworkDeviceImpl& impl, uint8_t target_vmo_id)
+      : impl_(impl), target_vmo_id_(target_vmo_id) {}
+
+  bool Capture(uint8_t id, typename Completer::Sync& completer) {
+    if (id != target_vmo_id_) {
+      return false;
+    }
+    fbl::AutoLock lock(&lock_);
+    if (pending_completer_.has_value()) {
+      return false;
+    }
+    pending_completer_ = completer.ToAsync();
+    started_.Signal();
+    return true;
+  }
+
+  bool started() const { return started_.signaled(); }
+
+  zx_status_t WaitStarted(zx::time deadline) { return started_.Wait(deadline); }
+
+  template <typename Fn>
+  [[nodiscard]] bool CompleteWith(Fn&& fn) {
+    fbl::AutoLock lock(&lock_);
+    if (!pending_completer_.has_value()) {
+      return false;
+    }
+    fn(impl_, target_vmo_id_, pending_completer_.value());
+    pending_completer_.reset();
+    return true;
+  }
+
+  void Fail() {
+    std::optional<typename Completer::Async> completer;
+    {
+      fbl::AutoLock lock(&lock_);
+      if (!pending_completer_.has_value()) {
+        return;
+      }
+      impl_.ResetVmos();
+      completer = std::move(pending_completer_);
+      pending_completer_.reset();
+    }
+    if (fdf_dispatcher_t* dispatcher = impl_.dispatcher(); dispatcher != nullptr) {
+      libsync::Completion done;
+      // Destroy the unreplied completer on |impl_|'s dispatcher so FIDL's
+      // TeardownTask does not inline synchronously on the caller thread and
+      // self-deadlock on an unsynchronized separate-owner dispatcher.
+      zx_status_t status = async::PostTask(fdf_dispatcher_get_async_dispatcher(dispatcher),
+                                           [completer = std::move(completer), &done]() mutable {
+                                             completer.reset();
+                                             done.Signal();
+                                           });
+      if (status == ZX_OK) {
+        done.Wait();
+      }
+    }
+  }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  const uint8_t target_vmo_id_;
+  fbl::Mutex lock_;
+  std::optional<typename Completer::Async> pending_completer_ __TA_GUARDED(lock_);
+  libsync::Completion started_;
+};
+
+class ScopedPendingReleaseVmo {
+ public:
+  ScopedPendingReleaseVmo(FakeNetworkDeviceImpl& impl, uint8_t target_vmo_id)
+      : impl_(impl), state_(impl, target_vmo_id) {
+    impl_.set_release_vmo_handler(
+        [this](uint8_t id, FakeNetworkDeviceImpl::ReleaseVmoCompleter::Sync& completer) {
+          return state_.Capture(id, completer);
+        });
+  }
+
+  ~ScopedPendingReleaseVmo() { Reset(); }
+
+  void Reset() {
+    impl_.set_release_vmo_handler(nullptr);
+    state_.Fail();
+  }
+
+  bool started() const { return state_.started(); }
+  zx_status_t WaitStarted(zx::time deadline) { return state_.WaitStarted(deadline); }
+
+  [[nodiscard]] bool Reply() {
+    return state_.CompleteWith([](FakeNetworkDeviceImpl& impl, uint8_t id,
+                                  FakeNetworkDeviceImpl::ReleaseVmoCompleter::Async& completer) {
+      impl.ResetVmo(id);
+      fdf::Arena arena('NETD');
+      completer.buffer(arena).Reply();
+    });
+  }
+
+  void Fail() { state_.Fail(); }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  PendingVmoCompleter<FakeNetworkDeviceImpl::ReleaseVmoCompleter> state_;
+};
+
+class ScopedPendingPrepareVmo {
+ public:
+  ScopedPendingPrepareVmo(FakeNetworkDeviceImpl& impl, uint8_t target_vmo_id)
+      : impl_(impl), state_(impl, target_vmo_id) {
+    impl_.set_prepare_vmo_handler(
+        [this](uint8_t id, FakeNetworkDeviceImpl::PrepareVmoCompleter::Sync& completer) {
+          return state_.Capture(id, completer);
+        });
+  }
+
+  ~ScopedPendingPrepareVmo() { Reset(); }
+
+  void Reset() {
+    impl_.set_prepare_vmo_handler(nullptr);
+    state_.Fail();
+  }
+
+  zx_status_t WaitStarted(zx::time deadline) { return state_.WaitStarted(deadline); }
+
+  [[nodiscard]] bool Reply(zx_status_t status) {
+    return state_.CompleteWith(
+        [status](FakeNetworkDeviceImpl& impl, uint8_t id,
+                 FakeNetworkDeviceImpl::PrepareVmoCompleter::Async& completer) {
+          if (status != ZX_OK) {
+            impl.ResetVmo(id);
+          }
+          fdf::Arena arena('NETD');
+          completer.buffer(arena).Reply(status);
+        });
+  }
+
+ private:
+  FakeNetworkDeviceImpl& impl_;
+  PendingVmoCompleter<FakeNetworkDeviceImpl::PrepareVmoCompleter> state_;
+};
+
+class SeparateOwnerPrepareVmoTest : public SeparateOwnerNetworkDeviceTest {
+ protected:
+  void RunPrepareVmoPendingTest(zx_status_t reply_status) {
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    impl_.set_auto_stop(true);
+    ASSERT_OK(CreateDeviceWithPort13());
+
+    std::vector<TestSession::VmoConfig> vmo_configs;
+    zx::vmo vmo0, vmo1;
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+    ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+    vmo_configs.push_back({.vmo = std::move(vmo0), .num_rx_buffers = kDefaultDescriptorCount / 2});
+    vmo_configs.push_back({.vmo = std::move(vmo1), .num_rx_buffers = 0});
+
+    TestSession session;
+    ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength,
+                          std::move(vmo_configs), nullptr, netdev::wire::SessionFlags(),
+                          /*register_for_tx=*/false));
+    ASSERT_OK(AttachSessionPort(session, port13_));
+    ASSERT_OK(WaitStart());
+
+    ScopedPendingPrepareVmo pending_prepare(impl_, /*target_vmo_id=*/1);
+    auto cleanup = fit::defer([this, &pending_prepare] {
+      pending_prepare.Reset();
+      DiscardDeviceSync();
+    });
+
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+    std::optional<zx_status_t> register_status;
+    fidl::WireClient<netdev::Session> session_cli(session.session().TakeClientEnd(),
+                                                  loop.dispatcher());
+    uint8_t tx_vmo_ids[] = {1};
+    session_cli->RegisterForTx(fidl::VectorView<uint8_t>::FromExternal(tx_vmo_ids))
+        .Then([&register_status](fidl::WireUnownedResult<netdev::Session::RegisterForTx>& result) {
+          register_status = result.status();
+        });
+    ASSERT_OK(loop.RunUntilIdle());
+    ASSERT_OK(pending_prepare.WaitStarted(TEST_DEADLINE));
+
+    ASSERT_OK(session_cli->Close().status());
+    ASSERT_OK(WaitStop());
+
+    ASSERT_TRUE(pending_prepare.Reply(reply_status));
+
+    ASSERT_OK(WaitSessionDied());
+    while (!register_status.has_value()) {
+      ASSERT_OK(loop.Run(TEST_DEADLINE, true));
+    }
+    EXPECT_STATUS(register_status.value(), ZX_ERR_CANCELED);
+  }
+};
+
+TEST_F(SeparateOwnerPrepareVmoTest, SessionCloseWhilePrepareVmoSucceeds) {
+  RunPrepareVmoPendingTest(ZX_OK);
+}
+
+TEST_F(SeparateOwnerPrepareVmoTest, SessionCloseWhilePrepareVmoFails) {
+  RunPrepareVmoPendingTest(ZX_ERR_NO_MEMORY);
+}
+
+TEST_F(SeparateOwnerNetworkDeviceTest, SessionCloseWhileUnregisterForTxPending) {
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  std::ignore = driver_runtime_.StartBackgroundDispatcher();
+  impl_.set_auto_stop(true);
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  std::vector<TestSession::VmoConfig> vmo_configs;
+  zx::vmo vmo0, vmo1;
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo0));
+  ASSERT_OK(zx::vmo::create(kDefaultDescriptorCount * kDefaultBufferLength, 0, &vmo1));
+  vmo_configs.push_back({.vmo = std::move(vmo0), .num_rx_buffers = kDefaultDescriptorCount / 2});
+  vmo_configs.push_back({.vmo = std::move(vmo1), .num_rx_buffers = 0});
+
+  TestSession session;
+  ASSERT_OK(
+      OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength, std::move(vmo_configs)));
+  ASSERT_OK(AttachSessionPort(session, port13_));
+  ASSERT_OK(WaitStart());
+
+  ScopedPendingReleaseVmo pending_release(impl_, /*target_vmo_id=*/1);
+  auto cleanup = fit::defer([this, &pending_release] {
+    pending_release.Reset();
+    DiscardDeviceSync();
+  });
+
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  std::optional<zx_status_t> unregister_status;
+  fidl::WireClient<netdev::Session> session_cli(session.session().TakeClientEnd(),
+                                                loop.dispatcher());
+  uint8_t tx_vmo_ids[] = {1};
+  session_cli->UnregisterForTx(fidl::VectorView<uint8_t>::FromExternal(tx_vmo_ids))
+      .Then(
+          [&unregister_status](fidl::WireUnownedResult<netdev::Session::UnregisterForTx>& result) {
+            unregister_status = result.status();
+          });
+  ASSERT_OK(loop.RunUntilIdle());
+  ASSERT_OK(pending_release.WaitStarted(TEST_DEADLINE));
+
+  ASSERT_OK(session_cli->Close().status());
+  ASSERT_OK(WaitStop());
+
+  ASSERT_TRUE(pending_release.Reply());
+
+  ASSERT_OK(WaitSessionDied());
+  while (!unregister_status.has_value()) {
+    ASSERT_OK(loop.Run(TEST_DEADLINE, true));
+  }
+  EXPECT_STATUS(unregister_status.value(), ZX_ERR_CANCELED);
+}
+
+class SeparateOwnerReleaseRxVmoTest : public SeparateOwnerNetworkDeviceTest {
+ protected:
+  void RunReleaseRxVmoPendingTest(bool succeed) {
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    std::ignore = driver_runtime_.StartBackgroundDispatcher();
+    impl_.info().min_rx_buffers = 4;
+    impl_.set_auto_stop(true);
+    ASSERT_OK(CreateDeviceWithPort13());
+
+    fdf::Arena arena('NETD');
+    UpdateRxBufferParams(DefaultSimpleRxBufferParams(arena));
+
+    zx::result vmo_configs = CreateTwoVmoConfigs();
+    ASSERT_OK(vmo_configs);
+
+    TestSession session;
+    ASSERT_OK(OpenSession(&session, kDefaultDescriptorCount, kDefaultBufferLength,
+                          std::move(vmo_configs.value()), "session_a", netdev::wire::SessionFlags(),
+                          /*register_for_tx=*/false));
+    ASSERT_OK(AttachSessionPort(session, port13_));
+    ASSERT_OK(WaitStart());
+
+    session.ResetDescriptor(0, 0, 0);
+    session.ResetDescriptor(1, 0, kDefaultBufferLength);
+    session.ResetDescriptor(2, 0, 2 * kDefaultBufferLength);
+    session.ResetDescriptor(3, 0, 3 * kDefaultBufferLength);
+    ASSERT_OK(session.SendRx(0));
+    ASSERT_OK(session.SendRx(1));
+    ASSERT_OK(session.SendRx(2));
+    ASSERT_OK(session.SendRx(3));
+
+    {
+      libsync::Completion vmo1_op_finished;
+      SetEvtRxVmoOpFinishedHandler([&vmo1_op_finished](zx_status_t status) {
+        if (status == ZX_OK) {
+          vmo1_op_finished.Signal();
+        }
+      });
+      auto clear_rx_vmo_handler = fit::defer([this] { SetEvtRxVmoOpFinishedHandler(nullptr); });
+      ASSERT_OK(impl_.client().buffer(arena)->RequestRxSpace(8).status());
+      ASSERT_OK(vmo1_op_finished.Wait(TEST_DEADLINE));
+    }
+
+    ScopedPendingReleaseVmo pending_release(impl_, /*target_vmo_id=*/1);
+    auto cleanup = fit::defer([this, &pending_release] {
+      pending_release.Reset();
+      DiscardDeviceSync();
+    });
+
+    TriggerTimerTick();
+    session.ResetDescriptor(4, 1, 0);
+    session.ResetDescriptor(5, 1, kDefaultBufferLength);
+    session.ResetDescriptor(6, 1, 2 * kDefaultBufferLength);
+    session.ResetDescriptor(7, 1, 3 * kDefaultBufferLength);
+    ASSERT_OK(session.SendRx(4));
+    ASSERT_OK(session.SendRx(5));
+    ASSERT_OK(session.SendRx(6));
+    ASSERT_OK(session.SendRx(7));
+    ASSERT_OK(TriggerTicksUntil([&pending_release]() { return pending_release.started(); }));
+
+    ASSERT_OK(session.Close());
+    ASSERT_OK(WaitStop());
+
+    if (succeed) {
+      ASSERT_TRUE(pending_release.Reply());
+    } else {
+      pending_release.Fail();
+    }
+
+    ASSERT_OK(WaitSessionDied());
+    ASSERT_OK(session.WaitClosed(TEST_DEADLINE));
+  }
+};
+
+TEST_F(SeparateOwnerReleaseRxVmoTest, SessionCloseWhileReleaseRxVmoSucceeds) {
+  RunReleaseRxVmoPendingTest(/*succeed=*/true);
+}
+
+TEST_F(SeparateOwnerReleaseRxVmoTest, SessionCloseWhileReleaseRxVmoFails) {
+  RunReleaseRxVmoPendingTest(/*succeed=*/false);
+}
+
+}  // namespace
 
 }  // namespace testing
 }  // namespace network

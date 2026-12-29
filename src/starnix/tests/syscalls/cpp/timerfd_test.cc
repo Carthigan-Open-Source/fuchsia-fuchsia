@@ -18,6 +18,7 @@
 #include <linux/capability.h>
 
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
@@ -323,3 +324,36 @@ TEST(TimerFD, SetTimeOldValueMatchesGetTime) {
     EXPECT_GE(set_old_ns, 60 * kNanosPerSec - elapsed_ns - 10'000'000);
   }
 }
+
+#ifdef __LP64__
+TEST(TimerFD, SetTimeWithLargeTimerSlack) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_NICE);
+
+    constexpr uint64_t kSlacks[] = {UINT64_C(1) << 63U, UINT64_MAX};
+    constexpr clockid_t kClocks[] = {CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME};
+
+    for (uint64_t slack : kSlacks) {
+      for (bool via_procfs : {false, true}) {
+        if (!test_helper::SetSelfTimerSlack(slack, via_procfs)) {
+          continue;
+        }
+
+        for (clockid_t clock_id : kClocks) {
+          fbl::unique_fd fd(timerfd_create(clock_id, 0));
+          ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+          struct itimerspec its = {};
+          its.it_value.tv_sec = 60;
+          EXPECT_THAT(timerfd_settime(fd.get(), 0, &its, nullptr), SyscallSucceeds());
+
+          struct itimerspec disarm = {};
+          EXPECT_THAT(timerfd_settime(fd.get(), 0, &disarm, nullptr), SyscallSucceeds());
+        }
+      }
+    }
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+#endif  // __LP64__

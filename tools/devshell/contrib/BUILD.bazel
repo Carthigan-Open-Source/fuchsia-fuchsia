@@ -20,6 +20,16 @@ filegroup(
 )
 
 host_py_test(
+    name = "check_goldens_test",
+    srcs = [
+        "check-goldens.py",
+        "check_goldens_test.py",
+    ],
+    main = "check_goldens_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
     name = "list_packages_test",
     srcs = [
         "list_packages.py",

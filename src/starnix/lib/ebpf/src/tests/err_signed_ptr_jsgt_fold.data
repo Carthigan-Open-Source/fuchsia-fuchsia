@@ -9,4 +9,4 @@ exit
 mov %r0, 0
 exit
 -- error
-register 0 is incorrect at exit time
+at PC 4: register 0 is incorrect at exit time

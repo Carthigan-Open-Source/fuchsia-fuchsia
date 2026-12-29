@@ -47,11 +47,19 @@ class RebootCapableDevice(abc.ABC):
         """
 
     @abc.abstractmethod
-    async def wait_for_online(self) -> None:
+    async def wait_for_online(self, timeout: float | None = None) -> None:
         """Wait for Fuchsia device to go online.
 
+        Args:
+            timeout: Maximum time in seconds to wait for the device to go
+                online. If None (default), waits indefinitely. Callers should
+                pass ``timeout`` here rather than relying solely on
+                ``asyncio.wait_for()``, whose cancellation cannot terminate the
+                underlying worker thread or ``ffx --timeout 0`` process.
+
         Raises:
-            errors.FuchsiaDeviceError: If device fails to go online.
+            errors.FuchsiaDeviceError: If device fails to go online or times
+                out.
         """
 
 
@@ -146,13 +154,33 @@ class FuchsiaDeviceAddressChange(abc.ABC):
         """
 
 
+# Default total timeout budget for `HealthCheckCapable.health_check()`:
+# 30s (ffx) + 30s (fc) + 3 * 30s (adb retries) + 10s buffer.
+DEFAULT_HEALTH_CHECK_TIMEOUT_SECS = 160.0
+
+
 class HealthCheckCapable(abc.ABC):
     """Abstract base class to be implemented by a device which supports the
     health check operation."""
 
     @abc.abstractmethod
-    def health_check(self) -> None:
-        """Ensure device is healthy."""
+    def health_check(
+        self, timeout: float | None = DEFAULT_HEALTH_CHECK_TIMEOUT_SECS
+    ) -> None:
+        """Ensure device is healthy.
+
+        Args:
+            timeout: Maximum total time in seconds budgeted across transport
+                connection checks. Must be positive and not NaN. Defaults to
+                `DEFAULT_HEALTH_CHECK_TIMEOUT_SECS`. If None or positive
+                infinity, total health check time is unbounded (individual
+                transport probes may still apply their own per-leg cap).
+
+        Raises:
+            ValueError: If `timeout` is NaN or `<= 0`.
+            errors.HealthCheckError: If any transport health check fails or
+                the budget expires.
+        """
 
 
 class InspectCapableDevice(abc.ABC):

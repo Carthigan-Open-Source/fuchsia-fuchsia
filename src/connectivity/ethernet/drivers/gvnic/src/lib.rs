@@ -37,8 +37,8 @@ mod tests {
         StatusFlags, TxFlags,
     };
     use fidl_next_fuchsia_hardware_network_driver::network_device_ifc::{
-        AddPort, CompleteRx, CompleteTx, DelegateRxLease, PortStatusChanged, RemovePort,
-        RequestRxSpace, UpdateRxBufferParams,
+        AddPort, AttachInterfaceManagementConnector, CompleteRx, CompleteTx, DelegateRxLease,
+        PortStatusChanged, RemovePort, RequestRxSpace, UpdateRxBufferParams,
     };
     use fidl_next_fuchsia_hardware_network_driver::{
         BufferMetadata, BufferRegion, NetworkDeviceIfc, NetworkDeviceIfcServerHandler,
@@ -419,6 +419,14 @@ mod tests {
         }
 
         async fn request_rx_space(&mut self, _request: Request<RequestRxSpace, DriverChannel>) {}
+
+        async fn attach_interface_management_connector(
+            &mut self,
+            _request: Request<AttachInterfaceManagementConnector, DriverChannel>,
+            responder: Responder<AttachInterfaceManagementConnector, DriverChannel>,
+        ) {
+            let _ = responder.respond_err(zx::Status::NOT_SUPPORTED).await;
+        }
     }
 
     struct NetdevTestClient {

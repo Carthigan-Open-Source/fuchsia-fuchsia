@@ -52,7 +52,7 @@ fuchsia_product_configuration(
         },
     },
     version = build_info_version,
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = ["//vendor/google/products:__subpackages__"],
 )
 
 fuchsia_product(

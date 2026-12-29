@@ -71,18 +71,8 @@ fuchsia_test_package("eval_driver_serve_fidl_test_cpp") {
   test_components = [ ":eval_driver_serve_fidl_test_cpp-component" ]
   deps = [
     "//sdk/lib/driver_test_realm:driver_manager_test_rust",
-    "//sdk/lib/driver_test_realm:driver_test_realm_component",
-    "//sdk/lib/driver_test_realm:dtr_support_component",
-    "//sdk/lib/driver_test_realm:fake_resolver",
-    "//sdk/lib/driver_test_realm:manifest_provider",
-    "//src/devices/bin/devfs:component-for-test",
-    "//src/devices/bin/driver-host:component",
-    "//src/devices/bin/driver-host:next_component",
-    "//src/devices/bin/driver-index:component",
-    "//src/devices/bin/driver_manager:driver_shared_libraries",
-    "//src/devices/bin/driver_manager/devfs:component",
+    "//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager",
     "//src/devices/tests/eval/serve-fidl/cpp:component",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
   ]
   test_specs = {
     build_only = true
@@ -99,18 +89,8 @@ fuchsia_test_package("eval_driver_serve_fidl_test_rust") {
   test_components = [ ":eval_driver_serve_fidl_test_rust-component" ]
   deps = [
     "//sdk/lib/driver_test_realm:driver_manager_test_rust",
-    "//sdk/lib/driver_test_realm:driver_test_realm_component",
-    "//sdk/lib/driver_test_realm:dtr_support_component",
-    "//sdk/lib/driver_test_realm:fake_resolver",
-    "//sdk/lib/driver_test_realm:manifest_provider",
-    "//src/devices/bin/devfs:component-for-test",
-    "//src/devices/bin/driver-host:component",
-    "//src/devices/bin/driver-host:next_component",
-    "//src/devices/bin/driver-index:component",
-    "//src/devices/bin/driver_manager:driver_shared_libraries",
-    "//src/devices/bin/driver_manager/devfs:component",
+    "//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager",
     "//src/devices/tests/eval/serve-fidl/rust:component",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
   ]
   test_specs = {
     build_only = true

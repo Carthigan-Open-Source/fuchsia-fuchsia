@@ -289,9 +289,7 @@ mod tests {
 
     #[test]
     fn test_class_validate_transitions_and_task_context_rules() {
-        let policy = Policy::parse_and_validate(include_bytes!(
-            "../../testdata/policies/prebuilt/minimal_policy"
-        ));
+        let policy = Policy::parse_and_validate(selinux_test_policies::MINIMAL_POLICY);
 
         // Build a single-term Constraint referencing `u3 == { user 1 }` (TASK_FLAG | USER).
         let u3_constraint = [

@@ -135,9 +135,9 @@ class ThreadPool : public fbl::WAVLTreeContainable<std::unique_ptr<ThreadPool>> 
   class CachedIrqs {
    public:
     // Adds an unbound irq to the cached irqs.
-    void AddIrqLocked(std::unique_ptr<AsyncIrq> irq) __TA_REQUIRES(&lock_);
+    void AddIrqLocked(std::unique_ptr<AsyncIrq> irq) __TA_REQUIRES(&ThreadPool::lock_);
 
-    void NewThreadWakeupLocked(uint32_t total_number_threads) __TA_REQUIRES(&lock_);
+    void NewThreadWakeupLocked(uint32_t total_number_threads) __TA_REQUIRES(&ThreadPool::lock_);
 
     // The coordinator can compare the current generation id to a thread's stored generation id to
     // see if the thread wakeup has not yet been tracked, in which case |NewThreadWakeupLocked|
@@ -148,7 +148,7 @@ class ThreadPool : public fbl::WAVLTreeContainable<std::unique_ptr<ThreadPool>> 
     using List = fbl::DoublyLinkedList<std::unique_ptr<AsyncIrq>, fbl::DefaultObjectTag,
                                        fbl::SizeOrder::Constant>;
 
-    void IncrementGenerationId() __TA_REQUIRES(&lock_) {
+    void IncrementGenerationId() __TA_REQUIRES(&ThreadPool::lock_) {
       if (cur_generation_id_.fetch_add(1) == UINT32_MAX) {
         // |fetch_add| returns the value before adding. Avoid using 0 for a new generation id,
         // since new threads may be spawned with default generation id 0.
@@ -157,14 +157,14 @@ class ThreadPool : public fbl::WAVLTreeContainable<std::unique_ptr<ThreadPool>> 
     }
 
     // The current generation of cached irqs to be garbage collected once all threads wakeup.
-    List cur_generation_ __TA_GUARDED(&lock_);
+    List cur_generation_ __TA_GUARDED(&ThreadPool::lock_);
     // These are the irqs that were unbound after we already tracked a thread wakeup for the
     // current generation.
-    List next_generation_ __TA_GUARDED(&lock_);
+    List next_generation_ __TA_GUARDED(&ThreadPool::lock_);
 
     // The number of threads that have woken up since the irqs in the |cur_generation_| list was
     // populated.
-    uint32_t threads_wakeup_count_ __TA_GUARDED(&lock_) = 0;
+    uint32_t threads_wakeup_count_ __TA_GUARDED(&ThreadPool::lock_) = 0;
 
     // This is not locked for reads, so that threads do not need to deal with lock contention if
     // there are no cached irqs.

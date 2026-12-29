@@ -59,7 +59,7 @@ class Speaker {
 
   // Returns a speech task that speaks the canonical message specified by
   // |message_id|.
-  virtual fpromise::promise<> SpeakMessageByIdPromise(fuchsia::intl::l10n::MessageIds message_id,
+  virtual fpromise::promise<> SpeakMessageByIdPromise(fuchsia_intl_l10n::MessageIds message_id,
                                                       Options options);
 
   // Returns a speech task that speaks the node's canonicalized label.
@@ -75,7 +75,7 @@ class Speaker {
   virtual const std::string& last_utterance() const { return last_utterance_; }
 
   // Sets a message to be spoken just before this object is destroyed.
-  virtual void set_epitaph(fuchsia::intl::l10n::MessageIds epitaph) { epitaph_ = epitaph; }
+  virtual void set_epitaph(fuchsia_intl_l10n::MessageIds epitaph) { epitaph_ = epitaph; }
 
   // For tests only
   ScreenReaderMessageGenerator* message_generator_for_test() {
@@ -148,7 +148,7 @@ class Speaker {
   std::string last_utterance_;
 
   // If set, contains a message to be spoken just before this object is destroyed.
-  std::optional<fuchsia::intl::l10n::MessageIds> epitaph_;
+  std::optional<fuchsia_intl_l10n::MessageIds> epitaph_;
 };
 
 }  // namespace a11y

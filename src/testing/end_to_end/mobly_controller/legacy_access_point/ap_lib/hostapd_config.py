@@ -4,7 +4,7 @@
 
 import collections
 import logging
-from typing import Any, FrozenSet
+from typing import Any
 
 from legacy_access_point.ap_lib import hostapd_constants
 from legacy_access_point.ap_lib.hostapd_bss_settings import BssSettings
@@ -92,7 +92,7 @@ class HostapdConfig(object):
         vht_center_channel: int | None = None,
         ac_capabilities: list[Any] | None = None,
         spectrum_mgmt_required: bool | None = None,
-        wnm_features: FrozenSet[hostapd_constants.WnmFeature] = frozenset(),
+        wnm_features: frozenset[hostapd_constants.WnmFeature] = frozenset(),
         bss_settings: list[Any] | None = None,
         additional_parameters: dict[str, Any] | None = None,
         ap_max_inactivity: int | None = None,

@@ -8,8 +8,15 @@ import gc
 import types
 import unittest
 import warnings
-from collections.abc import Awaitable, Collection, Mapping, Sequence, Set
-from typing import Any, Callable
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Mapping,
+    Sequence,
+    Set,
+)
+from typing import Any
 from unittest import mock
 
 import build_dir

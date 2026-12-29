@@ -48,7 +48,7 @@ template("cm") {
     cmc_merge("${target_name}_merge") {
       if (is_profile) {
         sources = [
-          "//build/config/profile/instrumentation_data.cml",
+          "//sdk/lib/sys/testing/profile.shard.cml",
           invoker.manifest,
         ]
       } else {
@@ -74,7 +74,10 @@ template("cm") {
     input_manifest = merged[0]
   }
 
-  # LINT.ThenChange(//build/bazel/rules/components/fx_component.bzl:debugdata_merge)
+  # LINT.ThenChange(
+  #   //build/bazel/rules/components/fx_component.bzl:debugdata_merge,
+  #   //build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/fuchsia_component_manifest.bzl:debugdata_merge,
+  # )
 
   cmc(target_name) {
     forward_variables_from(invoker,

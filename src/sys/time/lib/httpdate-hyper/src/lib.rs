@@ -100,9 +100,10 @@ static ALLOWED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
 // Because we don't yet have a system time we need a custom verifier
 // that records the handshake information needed to perform a deferred
 // trust evaluation
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct RecordingVerifier {
     presented_certs: Mutex<RefCell<Vec<CertificateDer<'static>>>>,
+    supported_algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl RecordingVerifier {
@@ -163,12 +164,7 @@ impl ServerCertVerifier for RecordingVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported_algorithms)
     }
 
     fn verify_tls13_signature(
@@ -177,18 +173,11 @@ impl ServerCertVerifier for RecordingVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.supported_algorithms.supported_schemes()
     }
 }
 
@@ -210,20 +199,18 @@ impl NetworkTimeClient {
     }
 
     fn new_with_trust_anchors(trust_anchors: &'static [TrustAnchor<'static>]) -> Self {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(trust_anchors.iter().cloned());
-
         // Because we don't currently have any idea what the "true" time is
         // we need to use a non-standard verifier, `RecordingVerifier`, to allow
         // us to defer trust evaluation until after we've parsed the response.
-        let verifier = Arc::new(RecordingVerifier::default());
-        let mut config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-
-        config
+        let builder = rustls::ClientConfig::builder();
+        let verifier = Arc::new(RecordingVerifier {
+            presented_certs: Default::default(),
+            supported_algorithms: builder.crypto_provider().signature_verification_algorithms,
+        });
+        let config = builder
             .dangerous()
-            .set_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>);
+            .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
+            .with_no_client_auth();
 
         let client = fuchsia_hyper::new_https_client_dangerous(config, Default::default());
 

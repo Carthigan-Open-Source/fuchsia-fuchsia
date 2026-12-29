@@ -2,35 +2,25 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_mobly_test.gni")
-import("//build/testing/environments.gni")
-
-if (is_host) {
-  python_mobly_test("suspend_resume_test") {
-    main_source = "suspend_resume_test.py"
-    libraries = [ "//src/tests/end_to_end/power/suspend_resume_test_cases" ]
-
-    environments = [
-      iris_env,
-      nelson_env,
-    ]
-  }
-
-  python_mobly_test("no_suspend_on_usb_test") {
-    main_source = "no_suspend_on_usb_test.py"
-    libraries = [ "//src/tests/end_to_end/power/suspend_resume_test_cases" ]
-
-    environments = [
-      iris_env,
-      nelson_env,
-    ]
-  }
-}
+import("//build/bazel/bazel_test_suite.gni")
 
 group("tests") {
   testonly = true
   public_deps = [
-    ":no_suspend_on_usb_test($host_toolchain)",
-    ":suspend_resume_test($host_toolchain)",
+    ":no_suspend_on_usb_test",
+    ":suspend_resume_test",
   ]
+}
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("suspend_resume_test") {
+  tests = [ "//src/tests/end_to_end/power/suspend_resume:suspend_resume_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("no_suspend_on_usb_test") {
+  tests =
+      [ "//src/tests/end_to_end/power/suspend_resume:no_suspend_on_usb_test" ]
+  test_kinds = [ "e2e" ]
 }

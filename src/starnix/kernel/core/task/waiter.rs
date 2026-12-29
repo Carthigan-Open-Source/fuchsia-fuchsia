@@ -600,11 +600,7 @@ impl Waiter {
     pub fn freeze(&self, current_task: &CurrentTask) {
         while self
             .inner
-            .wait_until(
-                current_task,
-                RunState::Frozen(self.clone()),
-                zx::MonotonicInstant::INFINITE,
-            )
+            .wait_until(current_task, RunState::Frozen, zx::MonotonicInstant::INFINITE)
             .is_err()
         {
             // Avoid attempting to freeze the task if it is exiting or has a pending SIGKILL.
@@ -1553,7 +1549,7 @@ mod tests {
                 current_task.block_until(event.begin_wait(), zx::MonotonicInstant::INFINITE);
             assert_eq!(output, error!(EINTR));
 
-            let output = current_task.run_in_state(RunState::Frozen(Waiter::new()), move || Ok(()));
+            let output = current_task.run_in_state(RunState::Frozen, move || Ok(()));
             assert_eq!(output, Ok(()));
         })
         .await;
@@ -1591,10 +1587,9 @@ mod tests {
                 task_state.set_flags(TaskFlags::SIGNALS_AVAILABLE, true);
             }
 
-            let output: Result<(), _> = current_task
-                .run_in_state(RunState::Frozen(Waiter::new()), move || {
-                    unreachable!("callback should not be called")
-                });
+            let output: Result<(), _> = current_task.run_in_state(RunState::Frozen, move || {
+                unreachable!("callback should not be called")
+            });
             assert_eq!(output, error!(EINTR));
         })
         .await;

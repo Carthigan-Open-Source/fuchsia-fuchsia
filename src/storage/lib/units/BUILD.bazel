@@ -18,6 +18,7 @@ rustc_library(
     edition = "2024",
     visibility = [
         "//src/devices/block/drivers:__subpackages__",
+        "//src/starnix/modules/f2fs:__pkg__",
         "//src/storage:__subpackages__",
     ],
     deps = select({

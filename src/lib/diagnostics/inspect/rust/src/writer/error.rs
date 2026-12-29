@@ -27,13 +27,12 @@ pub enum Error {
     #[cfg(target_os = "fuchsia")]
     DuplicateVmoFailed(#[source] zx::Status),
 
-    #[error("Failed to get frozen vmo; transaction_count={0}")]
-    #[cfg(target_os = "fuchsia")]
-    ConcurrentTransaction(usize),
-
     #[error("Failed to create child vmo")]
     #[cfg(target_os = "fuchsia")]
     CreateChildVmo(#[source] zx::Status),
+
+    #[error("Concurrent transaction in progress; transaction_count={0}")]
+    ConcurrentTransaction(usize),
 
     #[error("Expected a backing VMO for this operation, but found none")]
     VmoMissing,

@@ -612,7 +612,7 @@ class InfraMoblyDriverTest(unittest.TestCase):
                 "warm_kcounters.txt",
             )
             self.assertTrue(os.path.isfile(moved_artifact))
-            with open(moved_artifact, "r") as f:
+            with open(moved_artifact) as f:
                 self.assertEqual(f.read(), "kcounters_data")
             self.assertIn(call("summary_content"), mock_print.call_args_list)
 

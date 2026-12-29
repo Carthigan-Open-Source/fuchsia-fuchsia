@@ -158,13 +158,15 @@ def _norm_rel_path(path):
     return norm.lstrip("/")
 
 
-# Collect package directories containing BUILD.bazel from TARGET_DIR and git diff.
+# Collect package directories containing BUILD.bazel from TARGET_DIR and modified BUILD.bazel files.
+# Ancillary packages where only BUILD.gn was edited (e.g., to wire bazel_test_suite) are
+# excluded so untouched pre-existing BUILD.bazel targets are not falsely flagged.
 def _collect_target_pkg_dirs():
     dirs = list(target_dirs)
     for rel in _git_ws_lines(["diff", "--name-only", change_base]) + _git_ws_lines(
         ["ls-files", "--others", "--exclude-standard"]
     ):
-        if os.path.basename(rel) in ("BUILD.bazel", "BUILD.gn"):
+        if os.path.basename(rel) == "BUILD.bazel":
             pdir = os.path.dirname(rel).strip("/")
             if pdir:
                 dirs.append(pdir)
@@ -278,9 +280,13 @@ def _parse_gn_python_targets(gn_text):
             i += 1
         body = gn_text[m.end() : i - 1]
         data_pkg, sources, has_dyn = _parse_gn_data_attrs(body, file_lists)
+        lib_m = re.search(
+            r'(?<![\w.])library_name\s*=\s*"([^"]+)"', _strip_gn_comments(body)
+        )
         below_sentinel = sentinel_pos != -1 and m.start() > sentinel_pos
         out[tname] = {
             "tmpl": tmpl,
+            "library_name": lib_m.group(1).strip() if lib_m else "",
             "data_package_name": data_pkg,
             "data_sources": sources,
             "has_dynamic_sources": has_dyn,
@@ -323,6 +329,8 @@ def _eval_str_list(node, env):
         return _eval_str_list(node.left, env) + _eval_str_list(node.right, env)
     if isinstance(node, ast.Name):
         return list(env.get(node.id, []))
+    if isinstance(node, ast.IfExp):
+        return _eval_str_list(node.body, env) + _eval_str_list(node.orelse, env)
     if isinstance(node, ast.Call):
         if (
             isinstance(node.func, ast.Name)
@@ -351,6 +359,10 @@ def _has_unevaluable_str_list(node, env):
         )
     if isinstance(node, ast.Name):
         return node.id not in env
+    if isinstance(node, ast.IfExp):
+        return _has_unevaluable_str_list(node.body, env) or _has_unevaluable_str_list(
+            node.orelse, env
+        )
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
@@ -425,6 +437,7 @@ def _parse_bazel_package(bazel_text):
     target_outputs = {}
     filegroup_srcs = {}
     copy_files = {}
+    data_packages = {}
     rule_kinds = {}
 
     for node in ast.walk(tree):
@@ -465,6 +478,11 @@ def _parse_bazel_package(bazel_text):
                 target_outputs[tname] = outs
         elif rule == "filegroup":
             filegroup_srcs[tname] = _eval_str_list(kw_map.get("srcs"), env)
+        elif rule == "py_data_package":
+            data_packages[tname] = {
+                "package_dir": _norm_rel_path(_eval_str(kw_map.get("package_dir"), env)),
+                "srcs": _eval_str_list(kw_map.get("srcs"), env),
+            }
         elif rule in ("py_library", "py_binary", "py_binary_host_tool"):
             raw_block = _attached_raw_attributes(lines, node.lineno)
             raw_pkg, raw_srcs, raw_dyn = _parse_gn_data_attrs(raw_block)
@@ -506,6 +524,7 @@ def _parse_bazel_package(bazel_text):
         "target_outputs": target_outputs,
         "filegroup_srcs": filegroup_srcs,
         "copy_files": copy_files,
+        "data_packages": data_packages,
         "rule_kinds": rule_kinds,
     }
 
@@ -563,14 +582,16 @@ def _resolve_local_file_paths(entries, pkg_dir, parsed_pkg, seen=None):
     return paths, used_copy_files
 
 
-# Follow same-package py_library deps to collect helper-provided init and data paths.
+# Follow same-package py_library and py_data_package deps to collect helper-provided init and data paths.
 def _collect_py_dep_paths(dep_entries, pkg_dir, parsed_pkg):
     dep_src_paths = set()
     dep_data_paths = set()
     dep_copy_files = set()
+    has_opaque_data_pkg = False
     queue = list(dep_entries)
     seen = set()
     py_targets = parsed_pkg["py_targets"]
+    data_packages = parsed_pkg.get("data_packages", {})
 
     while queue:
         entry = queue.pop(0)
@@ -578,7 +599,30 @@ def _collect_py_dep_paths(dep_entries, pkg_dir, parsed_pkg):
         if parsed_lbl is None or parsed_lbl[0] != pkg_dir:
             continue
         lname = parsed_lbl[1]
-        if lname in seen or lname not in py_targets:
+        if lname in seen:
+            continue
+        if lname in data_packages:
+            seen.add(lname)
+            dp_info = data_packages[lname]
+            dp_dir = dp_info["package_dir"]
+            if dp_dir:
+                dep_src_paths.add(f"{dp_dir}/__init__.py")
+                for src_entry in dp_info["srcs"]:
+                    src_lbl = _parse_inrepo_label(src_entry, pkg_dir)
+                    if (
+                        src_lbl is not None
+                        and src_lbl[0] == pkg_dir
+                        and src_lbl[1] in parsed_pkg["rule_kinds"]
+                        and src_lbl[1] not in parsed_pkg["target_outputs"]
+                        and src_lbl[1] not in parsed_pkg["filegroup_srcs"]
+                    ):
+                        has_opaque_data_pkg = True
+                        continue
+                    base = os.path.basename(src_entry.strip().rstrip("/"))
+                    if base:
+                        dep_data_paths.add(f"{dp_dir}/{base}")
+            continue
+        if lname not in py_targets:
             continue
         seen.add(lname)
         dep_info = py_targets[lname]
@@ -590,7 +634,7 @@ def _collect_py_dep_paths(dep_entries, pkg_dir, parsed_pkg):
         dep_copy_files.update(dcf)
         queue.extend(dep_info["deps"])
 
-    return dep_src_paths, dep_data_paths, dep_copy_files
+    return dep_src_paths, dep_data_paths, dep_copy_files, has_opaque_data_pkg
 
 
 # Collect the basenames py_zipapp_binary packages for `data_sources` entries, and whether
@@ -861,6 +905,14 @@ def check_py_library_data_package(pkg_dir, findings, pkg_cache):
 
         data_pkg_dir = data_pkg.strip("/").replace(".", "/")
         pkg_prefix = _infer_pkg_prefix(pinfo["rule"], pinfo["srcs"], data_pkg_dir)
+        lib_name = (cg.get("library_name") or bg.get("library_name") or "").strip("/")
+        if (
+            not pkg_prefix
+            and pinfo["rule"] == "py_library"
+            and lib_name
+            and lib_name != data_pkg_dir
+        ):
+            pkg_prefix = f"{lib_name}/"
         expected_init = f"{pkg_prefix}{data_pkg_dir}/__init__.py"
 
         src_paths, src_cfs = _resolve_local_file_paths(
@@ -869,8 +921,8 @@ def check_py_library_data_package(pkg_dir, findings, pkg_cache):
         data_paths, data_cfs = _resolve_local_file_paths(
             pinfo["data"], pkg_dir, parsed
         )
-        dep_src_paths, dep_data_paths, dep_cfs = _collect_py_dep_paths(
-            pinfo["deps"], pkg_dir, parsed
+        dep_src_paths, dep_data_paths, dep_cfs, has_opaque_data_pkg = (
+            _collect_py_dep_paths(pinfo["deps"], pkg_dir, parsed)
         )
 
         all_src_paths = src_paths | dep_src_paths
@@ -913,7 +965,9 @@ def check_py_library_data_package(pkg_dir, findings, pkg_cache):
             for p in all_staged_paths
             if p.startswith(f"{pkg_prefix}{data_pkg_dir}/") and p != expected_init
         ]
-        if missing_names or (not req_basenames and has_dyn_base and not staged_under_pkg):
+        if not has_opaque_data_pkg and (
+            missing_names or (not req_basenames and has_dyn_base and not staged_under_pkg)
+        ):
             missing_desc = (
                 ", ".join(f"`{pkg_prefix}{data_pkg_dir}/{n}`" for n in missing_names)
                 if missing_names

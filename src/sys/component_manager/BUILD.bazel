@@ -437,6 +437,7 @@ rustc_binary(
     ],
     deps = _COMPONENT_MANAGER_DEPS + [
         "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+        "//sdk/lib/async/rust/scope_dispatcher",
         "//src/lib/trace/rust:trace-provider",
     ],
 )
@@ -498,6 +499,7 @@ rustc_binary(
     ],
     deps = _COMPONENT_MANAGER_DEPS + [
         "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
+        "//sdk/lib/async/rust/scope_dispatcher",
         "//src/lib/trace/rust:trace-provider",
         "//src/memory/heapdump/instrumentation:rust",
     ],
@@ -544,7 +546,6 @@ component_id_index_config(
     ],
 )
 
-# @bazel2gn:skip
 fx_component_manifest(
     name = "component-manager-realm-builder-cmp-manifest",
     testonly = True,

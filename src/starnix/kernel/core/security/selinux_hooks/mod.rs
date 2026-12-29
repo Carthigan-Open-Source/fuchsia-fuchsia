@@ -272,21 +272,19 @@ fn has_fs_node_permissions(
     )
 }
 
-fn file_class_from_file_mode(mode: FileMode) -> Result<FileClass, Errno> {
-    let file_type = mode.bits() & starnix_uapi::S_IFMT;
-    match file_type {
-        starnix_uapi::S_IFLNK => Ok(FileClass::LnkFile),
-        starnix_uapi::S_IFDIR => Ok(FileClass::Dir),
-        starnix_uapi::S_IFREG => Ok(FileClass::File),
-        starnix_uapi::S_IFCHR => Ok(FileClass::ChrFile),
-        starnix_uapi::S_IFBLK => Ok(FileClass::BlkFile),
-        starnix_uapi::S_IFIFO => Ok(FileClass::FifoFile),
-        starnix_uapi::S_IFSOCK => Ok(FileClass::SockFile),
-        0 => {
-            track_stub!(TODO("https://fxbug.dev/378864191"), "File with zero IFMT?");
-            Ok(FileClass::File)
-        }
-        _ => error!(EINVAL, format!("mode: {:?}", mode)),
+/// Maps the POSIX `S_IFMT` file type in `mode` to its SELinux [`FileClass`].
+///
+/// Zero and unrecognized file-type bits fall back to [`FileClass::File`], matching Linux SELinux.
+fn file_class_from_file_mode(mode: FileMode) -> FileClass {
+    match mode.fmt() {
+        FileMode::IFLNK => FileClass::LnkFile,
+        FileMode::IFDIR => FileClass::Dir,
+        FileMode::IFREG => FileClass::File,
+        FileMode::IFCHR => FileClass::ChrFile,
+        FileMode::IFBLK => FileClass::BlkFile,
+        FileMode::IFIFO => FileClass::FifoFile,
+        FileMode::IFSOCK => FileClass::SockFile,
+        _ => FileClass::File,
     }
 }
 
@@ -559,11 +557,11 @@ enum DecodedState<'a> {
 /// State transitions are monotonic:
 /// - `class` is initialized on the first transition out of `UNINITIALIZED` (either to
 ///   `(None, Some(class))` via `ensure_class` or directly to `(Some(sid), Some(class))` via
-///   `set_sid_and_class`). `set_sid`, `set_explicit_sid`, and `set_from_task` preserve the
-///   existing `class`, whereas `set_sid_and_class` may refine `class` before the node is
-///   published (e.g., `new_memfd` refining `FileClass::File` to `FileClass::MemFdFile`).
-/// - A node is labeled either from a task (`set_from_task`) or with a `SecurityId` (`set_sid` /
-///   `set_explicit_sid` / `set_sid_and_class`) and never switches between the two. Because a
+///   `set_sid_and_class`). `set_explicit_sid` and `set_from_task` preserve the existing `class`,
+///   whereas `set_sid_and_class` may refine `class` before the node is published (e.g., `new_memfd`
+///   refining `FileClass::File` to `FileClass::MemFdFile`).
+/// - A node is labeled either from a task (`set_from_task`) or with a `SecurityId`
+///   (`set_explicit_sid` / `set_sid_and_class`) and never switches between the two. Because a
 ///   published `TaskBoundState` pointer is never replaced until [`Drop::drop`], readers can
 ///   borrow it directly for `&self` without RCU.
 #[derive(Debug, Default)]
@@ -685,23 +683,15 @@ impl FsNodeState {
         assert!(!Self::is_task_ptr(old_raw), "Cannot overwrite a FromTask node");
     }
 
-    fn set_sid_internal(&self, sid: SecurityId, explicit: bool) {
-        let class = self.class().expect("Class must be set before updating FsNode label");
-        let old_raw =
-            self.0.swap(Self::encode_inline(Some(sid), class, explicit), Ordering::AcqRel);
-        assert!(!Self::is_task_ptr(old_raw), "Cannot overwrite a FromTask node");
-    }
-
-    pub(super) fn set_sid(&self, sid: SecurityId) {
-        self.set_sid_internal(sid, /* explicit = */ false);
-    }
-
     /// Updates the node's SID and marks it as explicitly labeled (e.g. via
     /// `setxattr("security.selinux")` or `kernfs_init_security`).
     pub(super) fn set_explicit_sid(&self, sid: SecurityId) {
-        self.set_sid_internal(sid, /* explicit = */ true);
+        let class = self.class().expect("Class must be set before updating FsNode label");
+        let old_raw = self
+            .0
+            .swap(Self::encode_inline(Some(sid), class, /* explicit = */ true), Ordering::AcqRel);
+        assert!(!Self::is_task_ptr(old_raw), "Cannot overwrite a FromTask node");
     }
-
     pub(super) fn set_from_task(&self, task_state: &TaskPersistentInfo) {
         let class = self.class().expect("Class must be set before updating FsNode label");
         let ptr = Box::into_raw(Box::new(TaskBoundState { task_state: task_state.clone(), class }));
@@ -782,24 +772,28 @@ pub(super) struct BpfProgState {
     sid: SecurityId,
 }
 
-/// Sets the cached security id associated with `fs_node` to `sid`. Storing the security id will
+/// Sets the cached security id associated with `fs_node` to `sid`, preserving any already-assigned
+/// security class or deriving it from `fs_node`'s `FileMode` if unset. Storing the security id will
 /// cause the security id to *not* be recomputed by the SELinux LSM when determining the effective
 /// security id of this [`NonPrivateFsNode`].
 pub(super) fn set_cached_sid(fs_node: NonPrivateFsNode<'_>, sid: SecurityId) {
-    fs_node.selinux_state().set_sid(sid);
+    let state = fs_node.selinux_state();
+    let class =
+        state.class().unwrap_or_else(|| file_class_from_file_mode(fs_node.info().mode).into());
+    state.set_sid_and_class(sid, class);
 }
 
-/// Ensures that the `fs_node`'s security state has an appropriate security class set.
-/// As per the NSA report description, the security class is chosen based on the `FileMode`, unless
-/// a security class more specific than "file" has already been set on the node.
-fn fs_node_ensure_class(fs_node: NonPrivateFsNode<'_>) -> Result<FsNodeClass, Errno> {
+/// Ensures that `fs_node`'s security state has a security class set, deriving it from `fs_node`'s
+/// `FileMode` if unset (falling back to [`FileClass::File`] for unrecognized file types) and
+/// preserving any class already assigned.
+fn fs_node_ensure_class(fs_node: NonPrivateFsNode<'_>) -> FsNodeClass {
     if let Some(class) = fs_node.selinux_state().class() {
-        return Ok(class);
+        return class;
     }
 
     let file_mode = fs_node.info().mode;
-    let class = file_class_from_file_mode(file_mode)?.into();
-    Ok(fs_node.selinux_state().ensure_class(class))
+    let class = file_class_from_file_mode(file_mode).into();
+    fs_node.selinux_state().ensure_class(class)
 }
 
 #[cfg(test)]
@@ -870,7 +864,8 @@ mod tests {
             assert_eq!(state.sid_and_class(), (None, None));
             assert_eq!(state.task_state(), None);
 
-            // `(None, Some(class))` via `ensure_class`, followed by `set_sid` preserving `class`.
+            // `(None, Some(class))` via `ensure_class`, followed by `set_sid_and_class` and
+            // `clear_label_for_test` preserving `class`.
             assert_eq!(
                 state.ensure_class(FsNodeClass::File(FileClass::Dir)),
                 FsNodeClass::File(FileClass::Dir)
@@ -886,7 +881,7 @@ mod tests {
             assert_eq!(state.sid_and_class(), (None, Some(FsNodeClass::File(FileClass::Dir))));
 
             let sid = SecurityId(NonZeroU32::new(7).unwrap());
-            state.set_sid(sid);
+            state.set_sid_and_class(sid, FsNodeClass::File(FileClass::Dir));
             assert!(state.is_labeled());
             assert_eq!(state.sid(), Some(sid));
             assert_eq!(state.explicit_sid(), None);

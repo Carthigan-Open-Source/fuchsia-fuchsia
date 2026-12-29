@@ -8,6 +8,13 @@ load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "meta/vp9_decoder_conformance_http.cml",
+    ],
+    visibility = ["//src/media/codec/examples:__pkg__"],
+)
+
 fx_cc_library(
     name = "use_media_decoder_source_set",
     testonly = True,

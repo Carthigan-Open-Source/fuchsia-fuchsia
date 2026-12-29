@@ -134,6 +134,45 @@ TEST_F(EngineListenerFidlAdapterTest, OnDisplayVsync) {
   completion.Wait();
 }
 
+TEST_F(EngineListenerFidlAdapterTest, OnDisplayVsync2) {
+  static constexpr display::DisplayId kDisplayId(1);
+  static constexpr zx::time_monotonic kTimestamp(100'200);
+
+  libsync::Completion completion;
+  mock_engine_listener_.ExpectOnDisplayVsync2(
+      [&](display::DisplayId display_id, zx::time_monotonic timestamp) {
+        ASSERT_EQ(fdf::Dispatcher::GetCurrent()->get(), dispatcher_->get());
+
+        EXPECT_EQ(display_id, kDisplayId);
+        EXPECT_EQ(timestamp, kTimestamp);
+        completion.Signal();
+      });
+
+  events_.OnDisplayVsync2(kDisplayId, kTimestamp);
+  completion.Wait();
+}
+
+TEST_F(EngineListenerFidlAdapterTest, OnDisplayConfigLatched) {
+  static constexpr display::DisplayId kDisplayId(1);
+  static constexpr zx::time_monotonic kTimestamp(100'200);
+  static constexpr display::DriverConfigStamp kConfigStamp(123);
+
+  libsync::Completion completion;
+  mock_engine_listener_.ExpectOnDisplayConfigLatched(
+      [&](display::DisplayId display_id, zx::time_monotonic timestamp,
+          display::DriverConfigStamp driver_config_stamp) {
+        ASSERT_EQ(fdf::Dispatcher::GetCurrent()->get(), dispatcher_->get());
+
+        EXPECT_EQ(display_id, kDisplayId);
+        EXPECT_EQ(timestamp, kTimestamp);
+        EXPECT_EQ(driver_config_stamp, kConfigStamp);
+        completion.Signal();
+      });
+
+  events_.OnDisplayConfigLatched(kDisplayId, kTimestamp, kConfigStamp);
+  completion.Wait();
+}
+
 TEST_F(EngineListenerFidlAdapterTest, OnCaptureComplete) {
   libsync::Completion completion;
   mock_engine_listener_.ExpectOnCaptureComplete([&] {

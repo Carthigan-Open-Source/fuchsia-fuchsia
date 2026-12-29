@@ -14,6 +14,7 @@
 #include <array>
 #include <future>
 #include <latch>
+#include <vector>
 
 #include <fbl/unaligned.h>
 #include <fbl/unique_fd.h>
@@ -319,10 +320,9 @@ TEST(LocalhostTest, IpAddMembershipAny) {
   ASSERT_TRUE(s = fbl::unique_fd(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP))) << strerror(errno);
 
   ip_mreqn param = {
-      .imr_address =
-          {
-              .s_addr = htonl(INADDR_ANY),
-          },
+      .imr_address = {
+          .s_addr = htonl(INADDR_ANY),
+      },
       .imr_ifindex = 1,
   };
   int n = inet_pton(AF_INET, "224.0.2.1", &param.imr_multiaddr.s_addr);
@@ -339,10 +339,9 @@ TEST(LocalhostTest, IpAddMembershipInvalidIface) {
   ASSERT_TRUE(s = fbl::unique_fd(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP))) << strerror(errno);
 
   ip_mreqn param = {
-      .imr_address =
-          {
-              .s_addr = htonl(INADDR_ANY),
-          },
+      .imr_address = {
+          .s_addr = htonl(INADDR_ANY),
+      },
       .imr_ifindex = -1,
   };
   int n = inet_pton(AF_INET, "224.0.2.1", &param.imr_multiaddr.s_addr);
@@ -1974,10 +1973,10 @@ class NetDatagramSocketsCmsgTestBase : public NetDatagramSocketsTestBase {
   template <typename F>
   void ReceiveAndCheckMessageBase(const char* sent_buf, ssize_t sent_buf_len, void* control,
                                   socklen_t control_len, F check) const {
-    char recv_buf[sent_buf_len + 1];
+    std::vector<char> recv_buf(sent_buf_len + 1);
     iovec iovec = {
-        .iov_base = recv_buf,
-        .iov_len = sizeof(recv_buf),
+        .iov_base = recv_buf.data(),
+        .iov_len = recv_buf.size(),
     };
     msghdr msghdr = {
         .msg_name = nullptr,
@@ -1988,7 +1987,7 @@ class NetDatagramSocketsCmsgTestBase : public NetDatagramSocketsTestBase {
         .msg_controllen = control_len,
     };
     ASSERT_EQ(recvmsg(bound().get(), &msghdr, 0), ssize_t(sent_buf_len)) << strerror(errno);
-    ASSERT_EQ(memcmp(recv_buf, sent_buf, sent_buf_len), 0);
+    ASSERT_EQ(memcmp(recv_buf.data(), sent_buf, sent_buf_len), 0);
     check(msghdr);
   }
 };
@@ -2172,20 +2171,20 @@ TEST_P(NetDatagramSocketsCmsgRecvTest, TruncatedMessageMinimumValidSize) {
 
 TEST_P(NetDatagramSocketsCmsgRecvTest, TruncatedMessageByOneByte) {
   auto const& cmsg_sockopt = std::get<1>(GetParam());
-  char control[CMSG_LEN(cmsg_sockopt.cmsg_size) - 1];
+  std::vector<char> control(CMSG_LEN(cmsg_sockopt.cmsg_size) - 1);
   ASSERT_NO_FATAL_FAILURE(
-      SendAndCheckReceivedMessage(control, socklen_t(sizeof(control)), [&](msghdr& msghdr) {
+      SendAndCheckReceivedMessage(control.data(), socklen_t(control.size()), [&](msghdr& msghdr) {
         if (kIsFuchsia) {
           // TODO(https://fxbug.dev/42167124): Add support for truncated control messages
           // (MSG_CTRUNC).
           EXPECT_EQ(msghdr.msg_controllen, 0u);
           EXPECT_EQ(CMSG_FIRSTHDR(&msghdr), nullptr);
         } else {
-          ASSERT_EQ(msghdr.msg_controllen, sizeof(control));
+          ASSERT_EQ(msghdr.msg_controllen, control.size());
           EXPECT_EQ(msghdr.msg_flags, MSG_CTRUNC);
           cmsghdr* cmsg = CMSG_FIRSTHDR(&msghdr);
           ASSERT_NE(cmsg, nullptr);
-          EXPECT_EQ(cmsg->cmsg_len, sizeof(control));
+          EXPECT_EQ(cmsg->cmsg_len, control.size());
           EXPECT_EQ(cmsg->cmsg_level, cmsg_sockopt.cmsg.level);
           EXPECT_EQ(cmsg->cmsg_type, cmsg_sockopt.cmsg.type);
         }
@@ -2262,9 +2261,9 @@ TEST_P(NetDatagramSocketsCmsgRequestOnSetupOnlyRecvTest, DisableReceiveSocketOpt
   auto const& cmsg_sockopt = std::get<1>(GetParam());
 
   {
-    char control[CMSG_SPACE(cmsg_sockopt.cmsg_size) + 1];
+    std::vector<char> control(CMSG_SPACE(cmsg_sockopt.cmsg_size) + 1);
     ASSERT_NO_FATAL_FAILURE(SendAndCheckReceivedMessage(
-        control, socklen_t(sizeof(control)), [cmsg_sockopt](msghdr& msghdr) {
+        control.data(), socklen_t(control.size()), [cmsg_sockopt](msghdr& msghdr) {
           EXPECT_EQ(msghdr.msg_controllen, CMSG_SPACE(cmsg_sockopt.cmsg_size));
           cmsghdr* cmsg = CMSG_FIRSTHDR(&msghdr);
           ASSERT_NE(cmsg, nullptr);
@@ -2282,9 +2281,9 @@ TEST_P(NetDatagramSocketsCmsgRequestOnSetupOnlyRecvTest, DisableReceiveSocketOpt
       << strerror(errno);
 
   {
-    char control[CMSG_SPACE(cmsg_sockopt.cmsg_size) + 1];
+    std::vector<char> control(CMSG_SPACE(cmsg_sockopt.cmsg_size) + 1);
     ASSERT_NO_FATAL_FAILURE(
-        SendAndCheckReceivedMessage(control, socklen_t(sizeof(control)), [](msghdr& msghdr) {
+        SendAndCheckReceivedMessage(control.data(), socklen_t(control.size()), [](msghdr& msghdr) {
           EXPECT_EQ(msghdr.msg_controllen, 0u);
           EXPECT_EQ(CMSG_FIRSTHDR(&msghdr), nullptr);
         }));
@@ -3556,12 +3555,11 @@ INSTANTIATE_TEST_SUITE_P(DatagramLinearizedSendSemanticsCmsgTests,
                          testing::Values(
                              CmsgLinearizedSendTestCase{
                                  .domain = SocketDomain::IPv4(),
-                                 .recv_option =
-                                     {
-                                         .cmsg = STRINGIFIED_CMSG(SOL_IP, IP_TOS),
-                                         .cmsg_size = sizeof(uint8_t),
-                                         .optname_to_enable_receive = IP_RECVTOS,
-                                     },
+                                 .recv_option = {
+                                     .cmsg = STRINGIFIED_CMSG(SOL_IP, IP_TOS),
+                                     .cmsg_size = sizeof(uint8_t),
+                                     .optname_to_enable_receive = IP_RECVTOS,
+                                 },
                                  .send_type = IP_TOS,
                                  .send_values = cmsgValuesVariant(CmsgValues<uint8_t>{
                                      .on = 42,
@@ -3570,12 +3568,11 @@ INSTANTIATE_TEST_SUITE_P(DatagramLinearizedSendSemanticsCmsgTests,
                              },
                              CmsgLinearizedSendTestCase{
                                  .domain = SocketDomain::IPv4(),
-                                 .recv_option =
-                                     {
-                                         .cmsg = STRINGIFIED_CMSG(SOL_IP, IP_TTL),
-                                         .cmsg_size = sizeof(int),
-                                         .optname_to_enable_receive = IP_RECVTTL,
-                                     },
+                                 .recv_option = {
+                                     .cmsg = STRINGIFIED_CMSG(SOL_IP, IP_TTL),
+                                     .cmsg_size = sizeof(int),
+                                     .optname_to_enable_receive = IP_RECVTTL,
+                                 },
                                  .send_type = IP_TTL,
                                  .send_values = cmsgValuesVariant(CmsgValues<int>{
                                      .on = 42,
@@ -3584,12 +3581,11 @@ INSTANTIATE_TEST_SUITE_P(DatagramLinearizedSendSemanticsCmsgTests,
                              },
                              CmsgLinearizedSendTestCase{
                                  .domain = SocketDomain::IPv6(),
-                                 .recv_option =
-                                     {
-                                         .cmsg = STRINGIFIED_CMSG(SOL_IPV6, IPV6_TCLASS),
-                                         .cmsg_size = sizeof(int),
-                                         .optname_to_enable_receive = IPV6_RECVTCLASS,
-                                     },
+                                 .recv_option = {
+                                     .cmsg = STRINGIFIED_CMSG(SOL_IPV6, IPV6_TCLASS),
+                                     .cmsg_size = sizeof(int),
+                                     .optname_to_enable_receive = IPV6_RECVTCLASS,
+                                 },
                                  .send_type = IPV6_TCLASS,
                                  .send_values = cmsgValuesVariant(CmsgValues<int>{
                                      .on = 42,
@@ -3598,12 +3594,11 @@ INSTANTIATE_TEST_SUITE_P(DatagramLinearizedSendSemanticsCmsgTests,
                              },
                              CmsgLinearizedSendTestCase{
                                  .domain = SocketDomain::IPv6(),
-                                 .recv_option =
-                                     {
-                                         .cmsg = STRINGIFIED_CMSG(SOL_IPV6, IPV6_HOPLIMIT),
-                                         .cmsg_size = sizeof(int),
-                                         .optname_to_enable_receive = IPV6_RECVHOPLIMIT,
-                                     },
+                                 .recv_option = {
+                                     .cmsg = STRINGIFIED_CMSG(SOL_IPV6, IPV6_HOPLIMIT),
+                                     .cmsg_size = sizeof(int),
+                                     .optname_to_enable_receive = IPV6_RECVHOPLIMIT,
+                                 },
                                  .send_type = IPV6_UNICAST_HOPS,
                                  .send_values = cmsgValuesVariant(CmsgValues<int>{
                                      .on = 42,
@@ -3785,10 +3780,9 @@ class DatagramSendSemanticsIpv6OnlyInstance : public DatagramSendSemanticsTestIn
 
     sockaddr_in recv_addr = {
         .sin_family = AF_INET,
-        .sin_addr =
-            {
-                .s_addr = htonl(INADDR_LOOPBACK),
-            },
+        .sin_addr = {
+            .s_addr = htonl(INADDR_LOOPBACK),
+        },
     };
     socklen_t addrlen = sizeof(recv_addr);
     ASSERT_EQ(bind(recv_fd_.get(), reinterpret_cast<const sockaddr*>(&recv_addr), addrlen), 0)
@@ -3881,10 +3875,9 @@ class DatagramSendSemanticsSoBroadcastInstance : public DatagramSendSemanticsTes
     DatagramSendSemanticsTestInstance::SetUpInstance();
     recv_addr_ = {
         .sin_family = AF_INET,
-        .sin_addr =
-            {
-                .s_addr = htonl(INADDR_BROADCAST),
-            },
+        .sin_addr = {
+            .s_addr = htonl(INADDR_BROADCAST),
+        },
     };
     ASSERT_TRUE(recv_fd_ = fbl::unique_fd(socket(domain_.Get(), SOCK_DGRAM, 0))) << strerror(errno);
 

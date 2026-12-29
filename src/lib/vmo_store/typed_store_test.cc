@@ -5,6 +5,7 @@
 #include <lib/stdcompat/optional.h>
 #include <lib/vmo_store/vmo_store.h>
 #include <zircon/status.h>
+#include <zircon/syscalls.h>
 
 #include <limits>
 #include <type_traits>
@@ -210,8 +211,7 @@ TYPED_TEST(TypedStorageTest, BasicStoreOperations) {
 
   ASSERT_EQ(store.GetVmo(k3), nullptr);
   // Check that the VMO handle got destroyed.
-  uint64_t vmo_size;
-  ASSERT_STATUS(vmo3->get_size(&vmo_size), ZX_ERR_BAD_HANDLE);
+  ASSERT_STATUS(zx_handle_check_valid(vmo3->get()), ZX_ERR_NOT_FOUND);
 
   ASSERT_EQ(store.count(), 2u);
 

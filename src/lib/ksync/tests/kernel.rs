@@ -22,6 +22,7 @@
 #[unittest::suite]
 /// Tests for Rust ksync bindings
 mod ksync_tests {
+    use crate::arch_rs::InterruptDisableGuard;
     use crate::kernel::brwlock::{BrwLock, BrwLockEnablePi};
     use crate::kernel::mutex::Mutex;
     use crate::kernel::spin_tracing::{
@@ -1493,6 +1494,205 @@ mod ksync_tests {
             ksync::lock!(let g2 = s2.lock_mu());
             expect_eq!(*g1.value(), 100);
             expect_eq!(*g2.value(), 200);
+        }
+    }
+
+    #[ksync::guarded]
+    struct GuardedAddressOrderedObj {
+        #[mutex]
+        mu: ksync::KMutex<TrackedMutex>,
+        #[guarded_by(mu)]
+        value: u32,
+    }
+
+    #[ksync::guarded]
+    struct GuardedAddressOrderedSpinlockObj {
+        #[mutex]
+        mu: ksync::KMutex<TrackedSpinlock>,
+        #[guarded_by(mu)]
+        value: u32,
+    }
+
+    /// test that KMutexGuardMultiple passes lockdep without LOCK_FLAGS_MULTI_ACQUIRE
+    #[test]
+    fn guard_multiple_address_order_test() {
+        #[cfg(lock_dep_enabled_feature_level = "2")]
+        use crate::lockdep_rs::{LockResult, ThreadLockState};
+
+        stack_pin_init!(let s1 = pin_init!(GuardedAddressOrderedObj {
+            mu <- ksync::KMutex::init(),
+            value: 1.into(),
+        }));
+        stack_pin_init!(let s2 = pin_init!(GuardedAddressOrderedObj {
+            mu <- ksync::KMutex::init(),
+            value: 2.into(),
+        }));
+        #[cfg(lock_dep_enabled_feature_level = "2")]
+        let last = || {
+            // SAFETY: Kernel unit tests run on a valid, initialized kernel thread.
+            unsafe { ThreadLockState::current_last_result(lockdep::LOCK_FLAGS_NONE) }
+        };
+        // Both argument orders sort to ascending addresses, which lockdep accepts for a class
+        // that is neither multi-acquire nor nestable. Exercise both the default `TrackedMutex`
+        // policy and an explicit `impl_lockdep_tracked_lock_policy!` delegated policy
+        // (`MutexSpinMaxDurationPolicy`).
+        for locks in [[&*s1, &*s2], [&*s2, &*s1]] {
+            {
+                ksync::lock!(let guards = GuardedAddressOrderedObj::lock_mu_multiple(locks));
+                #[cfg(lock_dep_enabled_feature_level = "2")]
+                expect_true!(last() == LockResult::SUCCESS);
+                let [t1, t2] = guards.tokens();
+                // SAFETY: `guards` holds `locks[0].mu` exclusively for the borrow lifetime of `t1`.
+                let g0 = unsafe { locks[0].guard_mu(t1) };
+                // SAFETY: `guards` holds `locks[1].mu` exclusively for the borrow lifetime of `t2`.
+                let g1 = unsafe { locks[1].guard_mu(t2) };
+                expect_eq!(*g0.value() + *g1.value(), 3);
+            }
+            {
+                ksync::lock!(
+                    let guards = GuardedAddressOrderedObj::lock_mu_multiple_policy_with::<
+                        2,
+                        MutexSpinMaxDurationPolicy,
+                    >(locks, 1_000)
+                );
+                #[cfg(lock_dep_enabled_feature_level = "2")]
+                expect_true!(last() == LockResult::SUCCESS);
+                let [t1, t2] = guards.tokens();
+                // SAFETY: `guards` holds `locks[0].mu` exclusively for the borrow lifetime of `t1`.
+                let g0 = unsafe { locks[0].guard_mu(t1) };
+                // SAFETY: `guards` holds `locks[1].mu` exclusively for the borrow lifetime of `t2`.
+                let g1 = unsafe { locks[1].guard_mu(t2) };
+                expect_eq!(*g0.value() + *g1.value(), 3);
+            }
+        }
+
+        // Exercise a plain (non-`LOCK_FLAGS_MULTI_ACQUIRE`) `TrackedSpinlock` across default
+        // `IrqSavePolicy`, explicit delegated `IrqSavePolicy`, and explicit delegated
+        // `NoIrqSavePolicy` (covering the 1-arg `impl_lockdep_tracked_lock_policy!` arm and
+        // non-trivial `pre_validate`).
+        stack_pin_init!(let sp1 = pin_init!(GuardedAddressOrderedSpinlockObj {
+            mu <- ksync::KMutex::init(),
+            value: 10.into(),
+        }));
+        stack_pin_init!(let sp2 = pin_init!(GuardedAddressOrderedSpinlockObj {
+            mu <- ksync::KMutex::init(),
+            value: 20.into(),
+        }));
+        for locks in [[&*sp1, &*sp2], [&*sp2, &*sp1]] {
+            {
+                ksync::lock!(
+                    let guards = GuardedAddressOrderedSpinlockObj::lock_mu_multiple(locks)
+                );
+                #[cfg(lock_dep_enabled_feature_level = "2")]
+                {
+                    // SAFETY: `PerCpu` is initialized and interrupts are disabled while `guards`
+                    // holds `TrackedSpinlock`.
+                    let res = unsafe {
+                        ThreadLockState::current_last_result(lockdep::LOCK_FLAGS_IRQ_SAFE)
+                    };
+                    expect_true!(res == LockResult::SUCCESS);
+                }
+                let [t1, t2] = guards.tokens();
+                // SAFETY: `guards` holds `locks[0].mu` exclusively for the borrow lifetime of `t1`.
+                let g0 = unsafe { locks[0].guard_mu(t1) };
+                // SAFETY: `guards` holds `locks[1].mu` exclusively for the borrow lifetime of `t2`.
+                let g1 = unsafe { locks[1].guard_mu(t2) };
+                expect_eq!(*g0.value() + *g1.value(), 30);
+            }
+            {
+                ksync::lock!(
+                    let guards = GuardedAddressOrderedSpinlockObj::lock_mu_multiple_policy::<
+                        2,
+                        IrqSavePolicy,
+                    >(locks)
+                );
+                #[cfg(lock_dep_enabled_feature_level = "2")]
+                {
+                    // SAFETY: `PerCpu` is initialized and interrupts are disabled while `guards`
+                    // holds `TrackedSpinlock`.
+                    let res = unsafe {
+                        ThreadLockState::current_last_result(lockdep::LOCK_FLAGS_IRQ_SAFE)
+                    };
+                    expect_true!(res == LockResult::SUCCESS);
+                }
+                let [t1, t2] = guards.tokens();
+                // SAFETY: `guards` holds `locks[0].mu` exclusively for the borrow lifetime of `t1`.
+                let g0 = unsafe { locks[0].guard_mu(t1) };
+                // SAFETY: `guards` holds `locks[1].mu` exclusively for the borrow lifetime of `t2`.
+                let g1 = unsafe { locks[1].guard_mu(t2) };
+                expect_eq!(*g0.value() + *g1.value(), 30);
+            }
+            {
+                let _irqd = InterruptDisableGuard::new();
+                ksync::lock!(
+                    let guards = GuardedAddressOrderedSpinlockObj::lock_mu_multiple_policy::<
+                        2,
+                        NoIrqSavePolicy,
+                    >(locks)
+                );
+                #[cfg(lock_dep_enabled_feature_level = "2")]
+                {
+                    // SAFETY: `PerCpu` is initialized and interrupts are disabled by `_irqd`.
+                    let res = unsafe {
+                        ThreadLockState::current_last_result(lockdep::LOCK_FLAGS_IRQ_SAFE)
+                    };
+                    expect_true!(res == LockResult::SUCCESS);
+                }
+                let [t1, t2] = guards.tokens();
+                // SAFETY: `guards` holds `locks[0].mu` exclusively for the borrow lifetime of `t1`.
+                let g0 = unsafe { locks[0].guard_mu(t1) };
+                // SAFETY: `guards` holds `locks[1].mu` exclusively for the borrow lifetime of `t2`.
+                let g1 = unsafe { locks[1].guard_mu(t2) };
+                expect_eq!(*g0.value() + *g1.value(), 30);
+            }
+        }
+
+        #[cfg(lock_dep_enabled_feature_level = "2")]
+        {
+            stack_pin_init!(let s3 = pin_init!(GuardedAddressOrderedObj {
+                mu <- ksync::KMutex::init(),
+                value: 3.into(),
+            }));
+            let s1_addr = <TrackedMutex as ksync::RawLock>::as_mut_ptr(s1.mu.raw_mutex()).addr();
+            let s2_addr = <TrackedMutex as ksync::RawLock>::as_mut_ptr(s2.mu.raw_mutex()).addr();
+            let (low, high) = if s1_addr < s2_addr { (&*s1, &*s2) } else { (&*s2, &*s1) };
+
+            // Nested multi-acquisitions in ascending address order succeed.
+            {
+                ksync::lock!(let _g_low = GuardedAddressOrderedObj::lock_mu_multiple([low]));
+                expect_true!(last() == LockResult::SUCCESS);
+                ksync::lock!(let _g_high = GuardedAddressOrderedObj::lock_mu_multiple([high]));
+                expect_true!(last() == LockResult::SUCCESS);
+            }
+
+            struct LockdepExceptBlockGuard;
+            impl Drop for LockdepExceptBlockGuard {
+                fn drop(&mut self) {
+                    kprintln!("[===KSYNC LOCKDEP EXCEPT BLOCK END===]");
+                }
+            }
+            kprintln!("[===KSYNC LOCKDEP EXCEPT BLOCK START===]");
+            let _except_block = LockdepExceptBlockGuard;
+
+            // Acquiring another instance with order 0 while a multi-guard is held is rejected as
+            // `AlreadyAcquired`.
+            {
+                ksync::lock!(
+                    let _guards = GuardedAddressOrderedObj::lock_mu_multiple([&*s1, &*s2])
+                );
+                expect_true!(last() == LockResult::SUCCESS);
+                ksync::lock!(let _g3 = s3.lock_mu());
+                expect_true!(last() == LockResult::ALREADY_ACQUIRED);
+            }
+
+            // Nested multi-acquisitions in descending address order are rejected as
+            // `InvalidNesting`.
+            {
+                ksync::lock!(let _g_high = GuardedAddressOrderedObj::lock_mu_multiple([high]));
+                expect_true!(last() == LockResult::SUCCESS);
+                ksync::lock!(let _g_low = GuardedAddressOrderedObj::lock_mu_multiple([low]));
+                expect_true!(last() == LockResult::INVALID_NESTING);
+            }
         }
     }
 

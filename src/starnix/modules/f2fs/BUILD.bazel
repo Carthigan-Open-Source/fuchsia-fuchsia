@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_library(
+    name = "f2fs",
+    srcs = ["lib.rs"],
+    crate_name = "starnix_modules_f2fs",
+    crate_root = "lib.rs",
+    edition = "2024",
+    lint_config = "//src/starnix/build:kernel_library_config",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    visibility = ["//src/starnix/modules:__subpackages__"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-runtime",
+        "//src/starnix/kernel/core",
+        "//src/starnix/lib/fs_args",
+        "//src/starnix/lib/starnix_logging",
+        "//src/starnix/lib/starnix_sync",
+        "//src/starnix/lib/starnix_types",
+        "//src/starnix/lib/starnix_uapi",
+        "//src/starnix/modules/remote_block_device",
+        "//src/storage/f2fs_reader",
+        "//src/storage/lib/storage_device",
+        "//src/storage/lib/units",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+rustc_test(
+    name = "f2fs_test",
+    crate = ":f2fs",
+    # Sets GN output_name to match bin/starnix_modules_f2fs_lib_test in
+    # meta/starnix_f2fs_tests.cml.
+    crate_name = "starnix_modules_f2fs_lib_test",
+    edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
+    link_deps = ["//third_party/zstd"],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    deps = [
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/storage/lib/block_server/vmo_backed",
+        "//third_party/rust_crates/vendor:zstd",
+    ],
+)
+
+fx_packaged_binary(
+    name = "f2fs_test_packaged_bin",
+    testonly = True,
+    binary = ":f2fs_test",
+    binary_name = "starnix_modules_f2fs_lib_test",
+)
+
+fx_component_manifest(
+    name = "starnix-f2fs-tests-manifest",
+    testonly = True,
+    component_name = "starnix-f2fs-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/starnix:unit_test.shard.cml",
+    ],
+    manifest = "meta/starnix_f2fs_tests.cml",
+)
+
+fx_test_component(
+    name = "starnix-f2fs-tests-component",
+    compiled_manifest = ":starnix-f2fs-tests-manifest",
+    test_type = "starnix",
+    deps = [
+        ":f2fs_test_packaged_bin",
+        # In GN, //src/starnix/kernel/vdso is a resource() propagated through
+        # //src/starnix/kernel/core's deps.
+        "//src/starnix/kernel/vdso",
+        "//src/storage/f2fs_reader/testdata:images",
+    ],
+)
+
+fx_package(
+    name = "starnix-f2fs-tests-package",
+    package_name = "starnix-f2fs-tests",
+    test_components = [":starnix-f2fs-tests-component"],
+)
+
+fx_test(
+    name = "starnix-f2fs-tests",
+    package = ":starnix-f2fs-tests-package",
+    # Each test expands the 256 MiB f2fs_reader test image in memory.
+    parallel = 1,
+    test_type = "starnix",
+)

@@ -30,7 +30,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 if (is_fuchsia) {
   executable("iochk") {
     sources = [ "iochk.cc" ]
-    configs += [ "//build/config:Wno-vla-cxx-extension" ]
     visibility = [
       ":*",
       "//src/devices/block/bin:*",

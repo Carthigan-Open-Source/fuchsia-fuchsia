@@ -337,12 +337,9 @@ void TransferRequestProcessor::SendRequestUsingSlot(
         CustomMemSet(slots_.GetDescriptorBuffer<uint8_t>(slot) + response_offset, 0,
                      response_length);
 
-        const bool reliable_write = (lun == std::to_underlying(WellKnownLuns::kRpmb) &&
-                                     request.GetDataDirection() == DataDirection::kHostToDevice);
-
         if (zx::result<> result = FillDescriptorAndSendRequest(
                 slot, request.GetDataDirection(), response_offset, response_length, prdt_offset,
-                prdt_entry_count, reliable_write, inline_crypto);
+                prdt_entry_count, inline_crypto);
             result.is_error()) {
           fdf::error("Failed to send upiu: {}", result);
           status = result.status_value();
@@ -778,7 +775,7 @@ zx_time_t TransferRequestProcessor::GetEarliestTimeoutDeadline() {
 zx::result<> TransferRequestProcessor::FillDescriptorAndSendRequest(
     uint8_t slot, const DataDirection data_dir, const uint16_t response_offset,
     const uint16_t response_length, const uint16_t prdt_offset, const uint32_t prdt_entry_count,
-    const bool reliable_write, const block_server::internal::InlineCryptoOptions inline_crypto) {
+    const block_server::internal::InlineCryptoOptions inline_crypto) {
   auto descriptor = slots_.GetRequestDescriptor<TransferRequestDescriptor>(slot);
   RequestSlot &request_slot = slots_.GetSlot(slot);
   constexpr uint16_t kDwordSize = 4;
@@ -789,7 +786,6 @@ zx::result<> TransferRequestProcessor::FillDescriptorAndSendRequest(
   // Fill up UTP Transfer Request Descriptor.
   TransferRequestDescriptor local_descriptor{};
   local_descriptor.set_interrupt(true);
-  local_descriptor.set_ru(reliable_write);
   local_descriptor.set_data_direction(data_dir);
   local_descriptor.set_command_type(kCommandTypeUfsStorage);
   // If the command was successful, overwrite |overall_command_status| field with |kSuccess|.

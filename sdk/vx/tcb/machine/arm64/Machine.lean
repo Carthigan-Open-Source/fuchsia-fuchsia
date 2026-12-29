@@ -12,10 +12,14 @@ Binds VX's Zircon TCB to pure architectural `Arm64.Trusted.ISA` (`OsExt = Unit`,
 `VmMeta = Unit`, pure 3-bit `Perm`) and `Specs.Dsl.Core` (`AbiPolicy.fixedX18PreserveTpidr`),
 ensuring 0 Linux OS/syscall symbols enter the transitive TCB closure.
 -/
-import Arm64.Trusted.ISA
-import Specs.Dsl.Core
+module
+
+public import Arm64.Trusted.ISA
+public import Specs.Dsl.Core
 
 namespace Sdk.Vx.Tcb.Machine.Arm64
+
+@[expose] public section
 
 /-- Linux-free AArch64 CPU state (`OsExt = Unit`, `VmMeta = Unit`). -/
 abbrev Cpu := _root_.Arm64.CpuState Unit Unit
@@ -58,5 +62,7 @@ def Mem.RO (m : Mem) (base : BitVec 64) (len : Nat) : Prop :=
 def Mem.RW (m : Mem) (base : BitVec 64) (len : Nat) : Prop :=
   base.toNat + len ≤ 2 ^ 64 ∧
   ∀ a : BitVec 64, (a - base).toNat < len → m.perm a = some _root_.Arm64.Perm.rw
+
+end
 
 end Sdk.Vx.Tcb.Machine.Arm64

@@ -13,7 +13,7 @@ import logging
 import os
 import tempfile
 import zipfile
-from typing import Any, Dict, List
+from typing import Any
 
 import fuchsia_base_test
 from mobly import asserts, test_runner
@@ -51,9 +51,9 @@ class SnapshotTest(fuchsia_base_test.FuchsiaBaseTest):
         asserts.assert_greater(len(inspect_data), 0)
         self._check_archivist_data(inspect_data)
 
-    def _check_archivist_data(self, inspect_data: List[Dict[str, Any]]) -> None:
+    def _check_archivist_data(self, inspect_data: list[dict[str, Any]]) -> None:
         # Find the Archivist's data, and assert that it's status is "OK"
-        archivist_only: List[Dict[str, Any]] = [
+        archivist_only: list[dict[str, Any]] = [
             data
             for data in inspect_data
             if data.get("moniker") == "bootstrap/archivist"

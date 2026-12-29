@@ -1,0 +1,45 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Assembler for the textual eBPF program format used by tests of eBPF crates.
+rustc_library(
+    name = "ebpf_asm",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    crate_name = "ebpf_asm",
+    edition = "2024",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:pest_derive",
+    ],
+    visibility = [
+        "//src/starnix/lib/ebpf:__pkg__",
+        "//src/starnix/lib/ebpf_api:__pkg__",
+    ],
+    deps = [
+        "//src/starnix/lib/ebpf:ebpf_core",
+        "//third_party/rust_crates/vendor:pest",
+    ],
+)
+
+rustc_test(
+    name = "ebpf_asm_test",
+    crate = ":ebpf_asm",
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
+    tags = ["manual"],
+)
+
+fx_unittest_package(
+    name = "starnix_ebpf_asm_tests",
+    unit_tests = [":ebpf_asm_test"],
+)

@@ -340,6 +340,42 @@ TEST_F(AddressProberTest, HostNameAndAddresses) {
   ExpectNoOther();
 }
 
+// Tests probing for an explicit proxy host name with no addresses (does not send local addresses).
+TEST_F(AddressProberTest, HostNameNoAddresses) {
+  bool callback_called = false;
+  bool callback_success = false;
+
+  // We need to make_shared here, because |RemoveSelf| calls |shared_from_this|.
+  auto under_test = std::make_shared<AddressProber>(
+      this, kHostFullName, std::vector<inet::IpAddress>{}, Media::kBoth, IpVersions::kBoth,
+      [&callback_called, &callback_success](bool success) {
+        callback_called = true;
+        callback_success = success;
+      });
+  SetAgent(*under_test);
+
+  under_test->Start(kLocalHostFullName);
+
+  // Expect three probe messages with no authority records.
+  ExpectPostTaskForTimeAndInvoke(zx::msec(0), zx::msec(250));
+  ExpectProbe(kHostFullName, {}, Media::kBoth, IpVersions::kBoth);
+  EXPECT_FALSE(callback_called);
+
+  ExpectPostTaskForTimeAndInvoke(zx::msec(250), zx::msec(250));
+  ExpectProbe(kHostFullName, {}, Media::kBoth, IpVersions::kBoth);
+  EXPECT_FALSE(callback_called);
+
+  ExpectPostTaskForTimeAndInvoke(zx::msec(250), zx::msec(250));
+  ExpectProbe(kHostFullName, {}, Media::kBoth, IpVersions::kBoth);
+  EXPECT_FALSE(callback_called);
+
+  ExpectPostTaskForTimeAndInvoke(zx::msec(250), zx::msec(250));
+  EXPECT_TRUE(callback_called);
+  EXPECT_TRUE(callback_success);
+  ExpectRemoveAgentCall();
+  ExpectNoOther();
+}
+
 // Tests behavior of a wired-only/IPv6-only prober when there is a conflict.
 TEST_F(AddressProberTest, ConflictWiredV6) {
   bool callback_called = false;

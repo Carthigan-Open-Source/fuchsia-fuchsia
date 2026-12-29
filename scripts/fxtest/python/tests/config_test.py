@@ -202,6 +202,7 @@ class TestConfig(unittest.TestCase):
                     "--temporary-target-backend gce\n"
                     "--temporary-target-lifetime session\n"
                     "--temporary-gce-name workspace-vm-1\n"
+                    "--temporary-gce-nested-virtualization\n"
                 )
             config_file = config.load_config(rc_path)
             self.assertTrue(config_file.is_loaded())
@@ -218,6 +219,7 @@ class TestConfig(unittest.TestCase):
                 args.TemporaryTargetLifetime.SESSION,
             )
             self.assertEqual(inherited.temporary_gce_name, "workspace-vm-1")
+            self.assertTrue(inherited.temporary_gce_nested_virtualization)
 
             overridden = args.parse_args(
                 [
@@ -227,6 +229,7 @@ class TestConfig(unittest.TestCase):
                     "invocation",
                     "--temporary-gce-name",
                     "override-vm-2",
+                    "--no-temporary-gce-nested-virtualization",
                 ],
                 defaults=config_file.default_flags,
             )
@@ -240,3 +243,4 @@ class TestConfig(unittest.TestCase):
                 args.TemporaryTargetLifetime.INVOCATION,
             )
             self.assertEqual(overridden.temporary_gce_name, "override-vm-2")
+            self.assertFalse(overridden.temporary_gce_nested_virtualization)

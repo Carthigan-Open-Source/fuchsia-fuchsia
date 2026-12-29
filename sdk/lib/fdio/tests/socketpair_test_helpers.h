@@ -18,7 +18,7 @@ namespace fdio_tests {
 class SocketPair : public testing::TestWithParam<uint16_t> {
  protected:
   void SetUp() override {
-    int int_fds[fds_.size()];
+    int int_fds[std::tuple_size_v<decltype(fds_)>];
     ASSERT_EQ(socketpair(AF_UNIX, GetParam(), 0, int_fds), 0) << strerror(errno);
     for (size_t i = 0; i < fds_.size(); ++i) {
       fds_[i].reset(int_fds[i]);

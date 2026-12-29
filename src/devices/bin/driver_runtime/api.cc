@@ -353,6 +353,9 @@ __EXPORT void fdf_env_get_all_dispatchers_dump(fdf_dispatcher_dump_entry_t** out
     entry.synchronized = state.synchronized;
     entry.allow_sync_calls = state.allow_sync_calls;
     entry.state = ConvertDispatcherState(state.state);
+    entry.suspended = state.suspended;
+    entry.num_sleeping_requests = state.num_sleeping_requests;
+    entry.num_wake_requests = state.num_wake_requests;
     entry.destroy_context = CopyStringToHeap(state.dispatcher_destroy_context);
     entry.has_destroy_user_initiated = state.dispatcher_destroy_user_initiated.has_value();
     entry.destroy_user_initiated = state.dispatcher_destroy_user_initiated.value_or(false);

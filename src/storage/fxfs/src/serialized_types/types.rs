@@ -14,26 +14,28 @@ use crate::object_store::journal::super_block::{
     SuperBlockHeader, SuperBlockHeaderV32, SuperBlockHeaderV61, SuperBlockRecord,
     SuperBlockRecordV56, SuperBlockRecordV59, SuperBlockRecordV62, SuperBlockRecordV63,
     SuperBlockRecordV65, SuperBlockRecordV66, SuperBlockRecordV68, SuperBlockRecordV69,
+    SuperBlockRecordV70, SuperBlockRecordV71,
 };
 use crate::object_store::journal::{
     JournalRecord, JournalRecordV56, JournalRecordV57, JournalRecordV59, JournalRecordV60,
     JournalRecordV61, JournalRecordV62, JournalRecordV63, JournalRecordV65, JournalRecordV66,
-    JournalRecordV68, JournalRecordV69,
+    JournalRecordV68, JournalRecordV69, JournalRecordV70, JournalRecordV71,
 };
 use crate::object_store::object_record::{
     FsverityMetadata, FsverityMetadataV50, ObjectKey, ObjectKeyV54, ObjectKeyV63, ObjectKeyV68,
-    ObjectValue, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65, ObjectValueV66,
-    ObjectValueV68, ObjectValueV69,
+    ObjectKeyV71, ObjectValue, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65,
+    ObjectValueV66, ObjectValueV68, ObjectValueV69, ObjectValueV70,
 };
 use crate::object_store::transaction::{
     Mutation, MutationV56, MutationV57, MutationV59, MutationV61, MutationV62, MutationV63,
-    MutationV65, MutationV66, MutationV68, MutationV69,
+    MutationV65, MutationV66, MutationV68, MutationV69, MutationV70, MutationV71,
 };
 use crate::object_store::{
     EncryptedMutations, EncryptedMutationsV49, EncryptedTransaction, EncryptedTransactionV57,
     EncryptedTransactionV59, EncryptedTransactionV61, EncryptedTransactionV62,
     EncryptedTransactionV63, EncryptedTransactionV65, EncryptedTransactionV66,
-    EncryptedTransactionV68, EncryptedTransactionV69, StoreInfo, StoreInfoV52, StoreInfoV69,
+    EncryptedTransactionV68, EncryptedTransactionV69, EncryptedTransactionV70,
+    EncryptedTransactionV71, StoreInfo, StoreInfoV52, StoreInfoV69,
 };
 use crate::serialized_types::{Version, Versioned, VersionedLatest, versioned_type};
 use std::collections::BTreeMap;
@@ -47,7 +49,7 @@ use std::collections::BTreeMap;
 ///
 /// IMPORTANT: When changing this (major or minor), update the list of possible versions at
 /// https://cs.opensource.google/fuchsia/fuchsia/+/main:third_party/cobalt_config/fuchsia/local_storage/versions.txt.
-pub const LATEST_VERSION: Version = Version { major: 69, minor: 0 };
+pub const LATEST_VERSION: Version = Version { major: 71, minor: 0 };
 
 /// The last version of the filesystem where keys in layer files used the old serialization format
 /// (prior to SerializeKey and delta encoding).
@@ -162,6 +164,8 @@ versioned_types! {
         49.. => EncryptedMutationsV49,
     }
     EncryptedTransaction {
+        71.. => EncryptedTransactionV71,
+        70.. => EncryptedTransactionV70,
         69.. => EncryptedTransactionV69,
         68.. => EncryptedTransactionV68,
         66.. => EncryptedTransactionV66,
@@ -176,6 +180,8 @@ versioned_types! {
         50.. => FsverityMetadataV50,
     }
     JournalRecord {
+        71.. => JournalRecordV71,
+        70.. => JournalRecordV70,
         69.. => JournalRecordV69,
         68.. => JournalRecordV68,
         66.. => JournalRecordV66,
@@ -189,6 +195,8 @@ versioned_types! {
         56.. => JournalRecordV56,
     }
     Mutation {
+        71.. => MutationV71,
+        70.. => MutationV70,
         69.. => MutationV69,
         68.. => MutationV68,
         66.. => MutationV66,
@@ -201,11 +209,13 @@ versioned_types! {
         56.. => MutationV56,
     }
     ObjectKey {
+        71.. => ObjectKeyV71,
         68.. => ObjectKeyV68,
         63.. => ObjectKeyV63,
         54.. => ObjectKeyV54,
     }
     ObjectValue {
+        70.. => ObjectValueV70,
         69.. => ObjectValueV69,
         68.. => ObjectValueV68,
         66.. => ObjectValueV66,
@@ -229,6 +239,8 @@ versioned_types! {
         32.. => SuperBlockHeaderV32,
     }
     SuperBlockRecord {
+        71.. => SuperBlockRecordV71,
+        70.. => SuperBlockRecordV70,
         69.. => SuperBlockRecordV69,
         68.. => SuperBlockRecordV68,
         66.. => SuperBlockRecordV66,

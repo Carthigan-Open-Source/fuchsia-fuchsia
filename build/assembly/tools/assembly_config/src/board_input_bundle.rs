@@ -81,7 +81,7 @@ pub fn new(args: &BoardInputBundleArgs) -> Result<()> {
         let parsed = AbsoluteComponentUrl::parse(url_str)
             .with_context(|| format!("Invalid tee_realm_url `{url_str}`"))?;
         let expected_pkg = parsed.package_url().name();
-        let expected_resource: &str = parsed.resource();
+        let expected_resource = parsed.resource().as_str();
         let mut matched_manifest = None;
         for pkg in &packages {
             if !matches!(pkg.set, PackageSet::Base | PackageSet::BootfsOrBase) {

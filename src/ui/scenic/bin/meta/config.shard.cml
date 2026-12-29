@@ -212,6 +212,13 @@
             key: "prefetch",
             type: "bool",
         },
+        {
+            // If true, Scenic discovers, tracks, and exposes multiple displays instead of
+            // restricting to a single default display.
+            config: "fuchsia.scenic.EnableMultiDisplay",
+            key: "enable_multi_display",
+            type: "bool",
+        },
 
         // LINT.ThenChange(//src/ui/scenic/bin/meta/test-config.shard.cml)
     ],

@@ -5,3 +5,8 @@
 """Support files for platform devicetree Bazel rules."""
 
 package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["visitor.ld"],
+    visibility = ["//visibility:private"],
+)

@@ -3,4 +3,4 @@ mov %r1, 42
 call 107
 exit
 -- error
-Helper expects program argument 0
+at PC 1: helper expects program argument 0

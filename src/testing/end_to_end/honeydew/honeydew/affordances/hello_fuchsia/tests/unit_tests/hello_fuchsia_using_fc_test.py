@@ -103,7 +103,7 @@ class HelloFuchsiaUsingFcTests(unittest.IsolatedAsyncioTestCase):
         self,
         mock_rcs_client: mock.Mock,
     ) -> None:
-        """Test for HelloFuchsiaUsingFc.greeting() raising HelloFuchsiaAffordanceError."""
+        """Test for HelloFuchsiaUsingFc.greeting() raising HelloFuchsiaError."""
         mock_rcs = mock_rcs_client.return_value
         mock_resp = mock.MagicMock()
         mock_resp.unwrap.return_value = (
@@ -115,9 +115,7 @@ class HelloFuchsiaUsingFcTests(unittest.IsolatedAsyncioTestCase):
         )
         mock_rcs.identify_host = mock.AsyncMock(return_value=mock_resp)
 
-        with self.assertRaises(
-            hello_fuchsia_errors.HelloFuchsiaAffordanceError
-        ):
+        with self.assertRaises(hello_fuchsia_errors.HelloFuchsiaError):
             await self.hello_fuchsia_obj.greeting(name=_TARGET_NAME)
 
     @mock.patch.object(
@@ -140,7 +138,7 @@ class HelloFuchsiaUsingFcTests(unittest.IsolatedAsyncioTestCase):
         mock_rcs.identify_host = mock.AsyncMock(return_value=mock_resp)
 
         with self.assertRaisesRegex(
-            hello_fuchsia_errors.HelloFuchsiaAffordanceError,
+            hello_fuchsia_errors.HelloFuchsiaError,
             "Nodename not populated in IdentifyHost response",
         ):
             await self.hello_fuchsia_obj.greeting()
@@ -150,9 +148,7 @@ class HelloFuchsiaUsingFcTests(unittest.IsolatedAsyncioTestCase):
         self.fc_obj.connect_device_proxy.side_effect = (
             fc_errors.FuchsiaControllerError("FIDL error")
         )
-        with self.assertRaises(
-            hello_fuchsia_errors.HelloFuchsiaAffordanceError
-        ):
+        with self.assertRaises(hello_fuchsia_errors.HelloFuchsiaError):
             await self.hello_fuchsia_obj.greeting()
 
 

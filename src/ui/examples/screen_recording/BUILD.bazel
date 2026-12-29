@@ -25,7 +25,6 @@ fx_cc_binary(
         "view_provider.cc",
         "view_provider.h",
     ],
-    gn_output_name = "screen_recording",
     deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
         "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",

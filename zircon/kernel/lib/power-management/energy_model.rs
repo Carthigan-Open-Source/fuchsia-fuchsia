@@ -8,9 +8,11 @@
 
 use bitflags::bitflags;
 use core::ops;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use fbl::{NameArray, Recyclable, RefPtr, Vector, make_ref_counted, ref_counted};
+use fbl::{NameArray, Vector};
+use kalloc::Box;
+use kalloc::prelude::*;
 use zx_status::Status;
 use zx_types::{
     ZX_MAX_NAME_LEN, ZX_PROCESSOR_POWER_CONTROL_ARM_PSCI, ZX_PROCESSOR_POWER_CONTROL_ARM_WFI,
@@ -20,22 +22,21 @@ use zx_types::{
 };
 
 use super::power_level_controller::PowerLevelControllerHandle;
-#[cfg(all(test, feature = "userspace"))]
+#[cfg(any(all(test, feature = "userspace"), all(ktest, not(feature = "userspace"))))]
 use super::power_level_controller::TestPowerLevelController;
-#[cfg(all(ktest, not(feature = "userspace")))]
-use super::power_management_tests::FakePowerLevelController;
 use super::{ControlInterface, ProcessingRate, Utilization};
 #[cfg(not(feature = "userspace"))]
 use {
     super::pdev_power_level_controller::PDevPowerLevelController,
     super::power_level_controller::to_string as control_interface_to_string,
+    crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE},
     crate::kernel::mp::SMP_MAX_CPUS,
     crate::kernel::percpu::PerCpu,
     crate::kernel::scheduler::Scheduler,
     crate::kernel::types::{INVALID_CPU, cpu_mask_t, cpu_num_to_mask, remove_cpu_from_mask},
     debug::dprintf,
-    kalloc::Box,
     kprint::kprintln,
+    zr::AtomicConstPtr,
     zx_types::{ZX_CPU_PERF_LIMIT_TYPE_RATE, zx_cpu_perf_limit_t},
 };
 
@@ -168,6 +169,8 @@ pub struct ActivePowerLevelConfig<'a> {
     pub options: u64,
     /// Non-zero processing rate associated with this active OPP.
     pub processing_rate: u64,
+    /// Nominal clock frequency in kilohertz (kHz), or `0` if unspecified.
+    pub frequency_khz: u32,
     /// Active power consumption in nanowatts while executing at this OPP.
     pub active_power_nw: u64,
     /// Steady-state static leakage power in nanowatts while clock-gated at this OPP's rail voltage.
@@ -258,6 +261,8 @@ pub struct ActivePowerLevel {
     power_cost_nw_per_rate: u64,
     /// Diagnostic name.
     name: NameArray<ZX_MAX_NAME_LEN>,
+    /// Nominal clock frequency in kilohertz (kHz), or `0` if unspecified.
+    frequency_khz: u32,
     /// Sorted 0-based index of this level in its owning [`EnergyModel::active_levels`] slice.
     level: u8,
 }
@@ -319,6 +324,7 @@ impl ActivePowerLevel {
             static_power_nw: config.static_power_nw,
             power_cost_nw_per_rate,
             name,
+            frequency_khz: config.frequency_khz,
             level: level_index,
         }
     }
@@ -327,6 +333,12 @@ impl ActivePowerLevel {
     #[inline]
     pub const fn processing_rate(&self) -> ProcessingRate {
         self.processing_rate
+    }
+
+    /// Nominal clock frequency in kilohertz (kHz), or `0` if unspecified.
+    #[inline]
+    pub const fn frequency_khz(&self) -> u32 {
+        self.frequency_khz
     }
 
     /// Active power consumption in nanowatts while executing at this level.
@@ -399,6 +411,7 @@ impl Default for ActivePowerLevel {
             static_power_nw: 0,
             power_cost_nw_per_rate: 0,
             name: NameArray::EMPTY,
+            frequency_khz: 0,
             level: 0,
         }
     }
@@ -688,7 +701,7 @@ pub struct EnergyModel {
 impl EnergyModel {
     /// Creates an empty default `EnergyModel`.
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             active_levels: Vector::new(),
             idle_states: Vector::new(),
@@ -886,6 +899,7 @@ impl EnergyModel {
             let res = active_configs.push_back(ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: step * 10,
+                frequency_khz: (step as u32) * 100_000,
                 active_power_nw: step * 100,
                 static_power_nw: step * 10,
                 control_interface: ControlInterface::CpuDriver,
@@ -1045,26 +1059,25 @@ impl Default for EnergyModel {
 /// the active power levels for the set of CPUs.
 ///
 /// Instances of PowerDomain are safe for concurrent use.
-#[ref_counted]
-#[derive(Recyclable)]
 #[repr(C)]
 pub struct PowerDomain {
+    /// Aligns each `PowerDomain` element in a contiguous `&[PowerDomain]` slice to
+    /// `MAX_CACHE_LINE` so the mutable atomic tail of `domains[i]` cannot false-share a cache
+    /// line with the read-mostly header of `domains[i + 1]`.
+    #[cfg(not(feature = "userspace"))]
+    _align: CpuAlignMarker,
     /// ID representing the relationship between a set of CPUs and a power model.
-    /// Placed immediately after the 4-byte `ref_count` header to fill the padding hole.
     id: u32,
     /// Set of CPUs associated with `energy_model`.
     cpus: u64,
     /// Handler for transitions where the target level's control interface is not kernel handled.
     controller: PowerLevelControllerHandle,
-    /// Whether the kernel scheduler should send power level update requests to the controller.
-    scheduler_control_enabled: AtomicBool,
     /// Model describing the behavior of the power domain.
     energy_model: EnergyModel,
+    /// Isolates cross-CPU mutable atomics onto their own `MAX_CACHE_LINE`-aligned cache line.
+    #[cfg(not(feature = "userspace"))]
+    _align_atomics: CpuAlignMarker,
     /// Total normalized utilization of the set of processors associated with this power domain.
-    ///
-    /// Placed at the tail so cross-CPU atomic updates do not false-share a cache line with the
-    /// read-mostly metadata (`id`, `cpus`, `controller`, `scheduler_control_enabled`, and
-    /// `energy_model.active_levels`).
     ///
     /// Although this value is exposed publicly with the [`Utilization`] type, it needs to be
     /// atomically updated via `fetch_add`, which is only supported for fundamental types.
@@ -1079,6 +1092,15 @@ pub struct PowerDomain {
     down_hold: AtomicU64,
 }
 
+#[cfg(not(feature = "userspace"))]
+zr::static_assert!(core::mem::align_of::<PowerDomain>() == MAX_CACHE_LINE);
+#[cfg(not(feature = "userspace"))]
+zr::static_assert!(
+    core::mem::offset_of!(PowerDomain, total_normalized_utilization).is_multiple_of(MAX_CACHE_LINE)
+);
+#[cfg(not(feature = "userspace"))]
+zr::static_assert!(core::mem::size_of::<PowerDomain>().is_multiple_of(MAX_CACHE_LINE));
+
 impl PowerDomain {
     /// Creates a `PowerDomain` with the given `id`, `cpus`, `energy_model`, and `controller`.
     #[inline]
@@ -1087,21 +1109,23 @@ impl PowerDomain {
         cpus: u64,
         energy_model: EnergyModel,
         controller: PowerLevelControllerHandle,
-    ) -> Result<RefPtr<Self>, Status> {
+    ) -> Result<Self, Status> {
         #[cfg(not(feature = "userspace"))]
         if cpus > u64::from(cpu_mask_t::MAX) {
             return Err(Status::INVALID_ARGS);
         }
-        make_ref_counted!(Self {
-            id: id,
-            cpus: cpus,
-            controller: controller,
-            scheduler_control_enabled: AtomicBool::new(false),
-            energy_model: energy_model,
+        Ok(Self {
+            #[cfg(not(feature = "userspace"))]
+            _align: CpuAlignMarker,
+            id,
+            cpus,
+            controller,
+            energy_model,
+            #[cfg(not(feature = "userspace"))]
+            _align_atomics: CpuAlignMarker,
             total_normalized_utilization: AtomicI64::new(0),
             down_hold: AtomicU64::new(DOWN_HOLD_NONE),
         })
-        .map_err(|_| Status::NO_MEMORY)
     }
 
     /// Creates a new `PowerDomain` with a test power level controller.
@@ -1111,11 +1135,8 @@ impl PowerDomain {
         domain_id: u32,
         cpu_mask: u64,
         model: EnergyModel,
-    ) -> Result<RefPtr<Self>, Status> {
-        #[cfg(all(test, feature = "userspace"))]
-        let handle = PowerLevelControllerHandle::from_test(TestPowerLevelController::create()?);
-        #[cfg(all(ktest, not(feature = "userspace")))]
-        let handle = PowerLevelControllerHandle::from_fake(FakePowerLevelController::create()?);
+    ) -> Result<Self, Status> {
+        let handle = PowerLevelControllerHandle::from_test(TestPowerLevelController::new());
         Self::create(domain_id, cpu_mask, model, handle)
     }
 
@@ -1152,33 +1173,6 @@ impl PowerDomain {
     #[inline]
     pub const fn controller(&self) -> &PowerLevelControllerHandle {
         &self.controller
-    }
-
-    /// Returns whether the kernel scheduler should send power level update requests to the
-    /// controller. This is used by tests to prevent the scheduler from sending power level change
-    /// requests through the fake control interface that could confuse the test. It does not
-    /// prevent the kernel from exercising the control interface, however, only whether the
-    /// scheduler will interact with the control interface to handle utilization changes.
-    ///
-    /// Uses relaxed semantics, since this variable will generally be synchronized by the lock
-    /// protecting each `PowerState` as it is associated with this `PowerDomain`. However, an
-    /// atomic is used to prevent formal data races if the value is read outside of external
-    /// synchronization, which can't be statically checked internally.
-    #[inline]
-    pub fn scheduler_control_enabled(&self) -> bool {
-        // Relaxed suffices: generally synchronized by the lock protecting each `PowerState` as it
-        // is associated with this `PowerDomain`, and atomic only to avoid formal data races.
-        self.scheduler_control_enabled.load(Ordering::Relaxed)
-    }
-
-    /// Sets whether the kernel scheduler should send power level update requests through the
-    /// control interface. When set to false, the scheduler must not send requests to avoid
-    /// confusing tests.
-    #[inline]
-    pub fn set_scheduler_control_enabled(&self, enabled: bool) {
-        // Relaxed suffices: generally synchronized by the lock protecting each `PowerState` as it
-        // is associated with this `PowerDomain`, and atomic only to avoid formal data races.
-        self.scheduler_control_enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// Returns a reference to the atomic `total_normalized_utilization` counter of `self`.
@@ -1331,18 +1325,22 @@ impl PowerDomain {
     }
 }
 
-/// Array type for storing power domains in a [`PowerDomainSet`].
-pub type ArrayType = [Option<RefPtr<PowerDomain>>; MAX_POWER_DOMAINS];
-
-/// Maintains an array of ref pointers to the power domains in the system. This is used for both
-/// the power domain registry storage and processor-local caches of the power domain set.
-/// Processor-local caches avoid cross-processor and central lock contention when consulting a
-/// snapshot of the system power domains during sensitive scheduling operations.
-#[derive(Clone, Default)]
+/// Maintains the immutable set of processor power domains registered in the system.
+///
+/// In production the kernel publishes a single `'static` `PowerDomainSet` at most once during boot
+/// via [`register_domains`], allowing all CPUs to inspect energy models and idle state tables
+/// lock-free via [`power_domain_set`] without reference counting or per-CPU copies.
+#[derive(Default)]
 pub struct PowerDomainSet {
-    /// Array of reference-counted power domains in the set.
-    domains: ArrayType,
+    /// Contiguous slice of owned power domains in the set (`None` when empty).
+    domains: Option<Box<[PowerDomain]>>,
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PowerDomain>();
+    assert_send_sync::<PowerDomainSet>();
+};
 
 impl PowerDomainSet {
     /// Maximum number of power domains supported in a [`PowerDomainSet`].
@@ -1351,14 +1349,24 @@ impl PowerDomainSet {
     /// Creates an empty `PowerDomainSet`.
     #[inline]
     pub const fn new() -> Self {
-        Self { domains: [const { None }; MAX_POWER_DOMAINS] }
+        Self { domains: None }
     }
 
-    /// Creates a PowerDomainSet from a span of PowerDomain references.
-    /// Validates that domain count is <= MAX_POWER_DOMAINS, all pointers are non-null,
-    /// each domain has a non-zero CPU mask, and no two domains share a domain ID or
-    /// have intersecting CPU masks.
-    pub fn create(domains: &[Option<RefPtr<PowerDomain>>]) -> Result<Self, Status> {
+    /// Returns the slice of power domains contained in this set.
+    #[inline]
+    pub fn as_slice(&self) -> &[PowerDomain] {
+        self.domains.as_deref().unwrap_or(&[])
+    }
+
+    /// Creates a `PowerDomainSet` from a mutable slice of optional owned [`PowerDomain`] entries.
+    ///
+    /// Validates that `domains.len() <= MAX_POWER_DOMAINS`, all entries are `Some`, each domain
+    /// has a non-zero CPU mask, and no two domains share a domain ID or have intersecting CPU
+    /// masks.
+    pub fn create(domains: &mut [Option<PowerDomain>]) -> Result<Self, Status> {
+        if domains.is_empty() {
+            return Ok(Self::new());
+        }
         if domains.len() > MAX_POWER_DOMAINS {
             return Err(Status::OUT_OF_RANGE);
         }
@@ -1374,7 +1382,10 @@ impl PowerDomainSet {
             }
         }
 
-        Ok(Self { domains: core::array::from_fn(|i| domains.get(i).and_then(Option::clone)) })
+        let boxed = Box::<[PowerDomain]>::try_from_fn(domains.len(), |i| {
+            domains[i].take().ok_or(Status::INVALID_ARGS)
+        })?;
+        Ok(Self { domains: Some(boxed) })
     }
 
     /// Creates a `PowerDomainSet` from a slice of domain configurations.
@@ -1392,10 +1403,14 @@ impl PowerDomainSet {
             return Err(Status::OUT_OF_RANGE);
         }
 
-        // Validate configs and find system-wide max processing rate across all domains.
+        // Validate configs against initialized CPUs and find system-wide max processing rate.
+        zr::static_assert!(SMP_MAX_CPUS <= cpu_mask_t::BITS as usize);
+        let processor_count = PerCpu::processor_count().min(SMP_MAX_CPUS);
+        let max_cpu_mask =
+            if processor_count >= 64 { u64::MAX } else { (1u64 << processor_count) - 1 };
         let mut max_system_processing_rate = 0u64;
         for config in domain_configs {
-            if config.cpu_mask == 0 || config.cpu_mask > u64::from(cpu_mask_t::MAX) {
+            if config.cpu_mask == 0 || config.cpu_mask > max_cpu_mask {
                 return Err(Status::INVALID_ARGS);
             }
             for level in config.active_levels {
@@ -1403,7 +1418,8 @@ impl PowerDomainSet {
             }
         }
 
-        let mut domain_array: ArrayType = [const { None }; MAX_POWER_DOMAINS];
+        let mut domain_array: [Option<PowerDomain>; MAX_POWER_DOMAINS] =
+            [const { None }; MAX_POWER_DOMAINS];
 
         for (i, config) in domain_configs.iter().enumerate() {
             let energy_model =
@@ -1433,54 +1449,37 @@ impl PowerDomainSet {
                 }
             };
 
-            let Ok(domain) = PowerDomain::create(
+            let domain = PowerDomain::create(
                 config.domain_id,
                 config.cpu_mask,
                 energy_model,
                 PowerLevelControllerHandle::from_pdev(controller),
-            ) else {
-                dprintf!(
-                    CRITICAL,
-                    "POWER: Failed to allocate PowerDomain for domain {}\n",
-                    config.domain_id
-                );
-                return Err(Status::NO_MEMORY);
-            };
-            domain.set_scheduler_control_enabled(true);
+            )?;
 
             domain_array[i] = Some(domain);
         }
 
-        Self::create(&domain_array[..domain_configs.len()])
+        Self::create(&mut domain_array[..domain_configs.len()])
     }
 
-    /// Creates a PowerDomainSet with the given PowerDomain as its only entry for testing.
+    /// Creates a `PowerDomainSet` with the given `PowerDomain` as its only entry for testing.
     #[cfg(any(test, ktest))]
     #[inline]
-    pub fn create_for_test(domain: Option<&RefPtr<PowerDomain>>) -> Self {
-        let mut domains = [const { None }; MAX_POWER_DOMAINS];
-        domains[0] = domain.cloned();
-        Self { domains }
+    pub fn create_for_test(domain: PowerDomain) -> Result<Self, Status> {
+        Self::create(&mut [Some(domain)])
     }
 
     /// Returns a borrowed reference to the power domain with the given id, or `None` if there
-    /// isn't one. Returns a reference to avoid unnecessary ref count changes in contexts where the
-    /// set is guaranteed not to change and maintain the lifetime of its power domain elements.
+    /// isn't one.
     #[inline]
-    pub fn find_by_domain_id(&self, domain_id: u32) -> Option<&RefPtr<PowerDomain>> {
-        for element in &self.domains {
-            if element.as_ref().is_some_and(|element| element.id() == domain_id) {
-                return element.as_ref();
-            }
-        }
-        None
+    pub fn find_by_domain_id(&self, domain_id: u32) -> Option<&PowerDomain> {
+        self.as_slice().iter().find(|domain| domain.id() == domain_id)
     }
 
     /// Returns a borrowed reference to the power domain for the given CPU id, or `None` if there
-    /// isn't one. Returns a reference to avoid unnecessary ref count changes in contexts where the
-    /// set is guaranteed not to change and maintain the lifetime of its power domain elements.
+    /// isn't one.
     #[inline]
-    pub fn find_by_cpu_num(&self, cpu_num: u32) -> Option<&RefPtr<PowerDomain>> {
+    pub fn find_by_cpu_num(&self, cpu_num: u32) -> Option<&PowerDomain> {
         #[cfg(not(feature = "userspace"))]
         let cpu_mask = {
             debug_assert!(cpu_num < cpu_mask_t::BITS);
@@ -1491,12 +1490,7 @@ impl PowerDomainSet {
             debug_assert!(cpu_num < u64::BITS);
             1u64.checked_shl(cpu_num).unwrap_or(0)
         };
-        for element in &self.domains {
-            if element.as_ref().is_some_and(|element| (element.cpus() & cpu_mask) != 0) {
-                return element.as_ref();
-            }
-        }
-        None
+        self.as_slice().iter().find(|domain| (domain.cpus() & cpu_mask) != 0)
     }
 
     /// Looks up the power cost for the given CPU operating at the given processing rate.
@@ -1522,14 +1516,11 @@ impl PowerDomainSet {
         Utilization::from_raw(0)
     }
 
-    /// Visits each non-empty power domain element with the given callable.
+    /// Visits each power domain in the set with the given callable.
     #[inline]
-    pub fn visit(&self, mut visitor: impl FnMut(&RefPtr<PowerDomain>)) {
-        #[expect(clippy::manual_flatten)]
-        for element in &self.domains {
-            if let Some(element) = element {
-                visitor(element);
-            }
+    pub fn visit(&self, mut visitor: impl FnMut(&PowerDomain)) {
+        for element in self.as_slice() {
+            visitor(element);
         }
     }
 
@@ -1545,11 +1536,12 @@ impl PowerDomainSet {
                 let name = core::str::from_utf8(active_level.name()).unwrap_or("<invalid>");
                 kprintln!(
                     concat!(
-                        "    {:3u}. rate={:<8s} active={:10u} nw static={:10u} nw",
+                        "    {:3u}. rate={:<8s} freq={:u} khz active={:10u} nw static={:10u} nw",
                         " cost={:10u} nw/rate control={:s}({:#x}) name={:s}",
                     ),
                     index,
                     rate.as_str(),
+                    active_level.frequency_khz(),
                     active_level.active_power_nw(),
                     active_level.static_power_nw(),
                     active_level.power_cost_nw_per_rate(),
@@ -1589,22 +1581,85 @@ impl PowerDomainSet {
         });
     }
 
-    /// Returns the count of non-empty array elements.
+    /// Returns the number of power domains in the set.
     #[inline]
     pub fn count(&self) -> usize {
-        self.domains.iter().filter(|e| e.is_some()).count()
+        self.as_slice().len()
     }
 
-    /// Returns true if all of the array elements are empty.
+    /// Returns true if the set contains no power domains.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.count() == 0
+        self.as_slice().is_empty()
     }
 }
 
+/// Empty fallback [`PowerDomainSet`] referenced by [`GLOBAL_POWER_DOMAIN_SET`] before boot-time
+/// registration (and permanently on platforms without an energy model).
+#[cfg(not(feature = "userspace"))]
+static EMPTY_POWER_DOMAIN_SET: PowerDomainSet = PowerDomainSet::new();
+
+/// Write-once global pointer to the active immortal [`PowerDomainSet`].
+///
+/// Initialized to [`EMPTY_POWER_DOMAIN_SET`] and transitioned at most once during boot in
+/// [`register_domains`] via `compare_exchange(..., Ordering::AcqRel, Ordering::Acquire)` to a
+/// leaked [`Box<PowerDomainSet>`] that is never mutated or freed.
+#[cfg(not(feature = "userspace"))]
+static GLOBAL_POWER_DOMAIN_SET: AtomicConstPtr<PowerDomainSet> =
+    AtomicConstPtr::new(&raw const EMPTY_POWER_DOMAIN_SET);
+
+/// Returns a lock-free shared reference to the global [`PowerDomainSet`].
+///
+/// Returns an empty set before boot-time domain registration or on platforms without an energy
+/// model. Once registered via [`register_domains`], the returned reference remains valid for the
+/// lifetime of the kernel without requiring locks or reference counting.
+#[cfg(not(feature = "userspace"))]
+#[inline]
+pub fn power_domain_set() -> &'static PowerDomainSet {
+    // Acquire pairs with the AcqRel publication in `register_domains`, ensuring all `PowerDomain`
+    // and `EnergyModel` allocations are visible before being read.
+    let ptr = GLOBAL_POWER_DOMAIN_SET.load(Ordering::Acquire);
+    // SAFETY: `GLOBAL_POWER_DOMAIN_SET` always points either to `EMPTY_POWER_DOMAIN_SET` or to a
+    // fully initialized, leaked `'static` `Box<PowerDomainSet>` that is never freed and whose
+    // non-atomic fields are never mutated after publication.
+    unsafe { &*ptr }
+}
+
+/// Publishes `domain_set` once into `slot`, replacing `empty`. Returns a pointer to the
+/// published allocation on success, or `Err(Status::ALREADY_EXISTS)` after freeing the duplicate
+/// allocation if `slot` was already populated.
+#[cfg(not(feature = "userspace"))]
+fn publish_power_domain_set_in(
+    slot: &AtomicConstPtr<PowerDomainSet>,
+    empty: *const PowerDomainSet,
+    domain_set: PowerDomainSet,
+) -> Result<*const PowerDomainSet, Status> {
+    let boxed = Box::try_new(domain_set).map_err(|_| Status::NO_MEMORY)?;
+    let raw_mut = Box::into_raw(boxed);
+
+    if slot
+        .compare_exchange(empty, raw_mut.cast_const(), Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // SAFETY: `raw_mut` was just allocated by `Box::into_raw` and the failed CAS never
+        // exposed it to any other CPU.
+        drop(unsafe { Box::from_raw(raw_mut) });
+        return Err(Status::ALREADY_EXISTS);
+    }
+
+    Ok(raw_mut.cast_const())
+}
+
 /// Registers the provided power domain configurations and energy models with the kernel scheduler.
+///
+/// May be called at most once with a non-empty `domains` slice during boot; an empty slice is a
+/// no-op, and a second non-empty registration returns `Err(Status::ALREADY_EXISTS)`.
 #[cfg(not(feature = "userspace"))]
 pub fn register_domains(domains: &[PowerDomainConfig<'_>]) -> Result<(), Status> {
+    if domains.is_empty() {
+        return Ok(());
+    }
+
     let domain_set = match PowerDomainSet::create_from_configs(domains) {
         Ok(set) => set,
         Err(status) => {
@@ -1613,7 +1668,18 @@ pub fn register_domains(domains: &[PowerDomainConfig<'_>]) -> Result<(), Status>
         }
     };
 
-    Scheduler::set_power_domain_set(&domain_set);
+    // Publish globally before attaching per-CPU `PowerState`s so early OPP callbacks on already
+    // running secondary CPUs immediately resolve the registered domains via `power_domain_set()`.
+    let raw_const = publish_power_domain_set_in(
+        &GLOBAL_POWER_DOMAIN_SET,
+        &raw const EMPTY_POWER_DOMAIN_SET,
+        domain_set,
+    )?;
+
+    // SAFETY: `raw_const` was just published once into `GLOBAL_POWER_DOMAIN_SET` from a fully
+    // initialized `Box<PowerDomainSet>` that is never freed or mutably aliased thereafter.
+    let static_set: &'static PowerDomainSet = unsafe { &*raw_const };
+    Scheduler::init_power_domain_set(static_set);
     dprintf!(INFO, "POWER: Registered power domains in scheduler\n");
     Ok(())
 }
@@ -1635,7 +1701,7 @@ pub fn set_rate_limits(cpu_mask_in: u64, min_rate: u64, max_rate: u64) -> Result
         return Ok(());
     }
 
-    let mut limits = Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_slice(cpu_count)
+    let mut limits = Box::<[zx_cpu_perf_limit_t]>::try_new_zeroed_init_slice(cpu_count)
         .map_err(|_| Status::NO_MEMORY)?;
 
     for i in 0..cpu_count {
@@ -1668,7 +1734,7 @@ pub fn boot_boost_enabled() -> bool {
 /// Unit tests for the processor energy model.
 #[cfg(all(test, feature = "userspace"))]
 mod tests {
-    use fbl::{RefPtr, Vector};
+    use fbl::Vector;
 
     use super::{
         ActivePowerLevel, ActivePowerLevelConfig, ControlInterface, DownscaleHysteresis,
@@ -1679,7 +1745,7 @@ mod tests {
     };
 
     /// Creates a test `PowerDomain` with 3 idle states, 7 active OPPs, and the given CPU mask.
-    fn make_domain(id: u32, cpus: &[u32]) -> RefPtr<PowerDomain> {
+    fn make_domain(id: u32, cpus: &[u32]) -> PowerDomain {
         let model = EnergyModel::create_for_test(3, 7);
         let mut mask = 0u64;
         for &cpu in cpus {
@@ -1715,6 +1781,7 @@ mod tests {
         let default_level = ActivePowerLevel::default();
         assert_eq!(default_level.level(), 0);
         assert_eq!(default_level.processing_rate().raw_value(), 0);
+        assert_eq!(default_level.frequency_khz(), 0);
         assert_eq!(default_level.active_power_nw(), 0);
         assert_eq!(default_level.static_power_nw(), 0);
         assert_eq!(default_level.power_cost_nw_per_rate(), 0);
@@ -1727,6 +1794,7 @@ mod tests {
         let desc = ActivePowerLevelConfig {
             options: 0,
             processing_rate: 456,
+            frequency_khz: 1_500_000,
             active_power_nw: 789_000,
             static_power_nw: 12_300,
             control_interface: ControlInterface::CpuDriver,
@@ -1737,6 +1805,7 @@ mod tests {
         let level = ActivePowerLevel::new(0, &desc, ActivePowerLevel::USER_PROCESSING_RATE_SCALE);
 
         assert_eq!(level.level(), 0);
+        assert_eq!(level.frequency_khz(), desc.frequency_khz);
         assert_eq!(
             level.processing_rate().raw_value(),
             ActivePowerLevel::to_processing_rate(
@@ -1865,6 +1934,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 4,
+                frequency_khz: 2_000_000,
                 active_power_nw: 100,
                 static_power_nw: 3_000_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -1874,6 +1944,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 2,
+                frequency_khz: 1_000_000,
                 active_power_nw: 50,
                 static_power_nw: 1_800_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -1883,6 +1954,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 4,
+                frequency_khz: 1_800_000,
                 active_power_nw: 80,
                 static_power_nw: 1_500_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -2024,6 +2096,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 3,
+                frequency_khz: 0,
                 active_power_nw: 30,
                 static_power_nw: 3,
                 control_interface: ControlInterface::CpuDriver,
@@ -2033,6 +2106,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1,
+                frequency_khz: 0,
                 active_power_nw: 10,
                 static_power_nw: 1,
                 control_interface: ControlInterface::CpuDriver,
@@ -2042,6 +2116,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 2,
+                frequency_khz: 0,
                 active_power_nw: 20,
                 static_power_nw: 2,
                 control_interface: ControlInterface::CpuDriver,
@@ -2051,6 +2126,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 2,
+                frequency_khz: 0,
                 active_power_nw: 20,
                 static_power_nw: 2,
                 control_interface: ControlInterface::CpuDriver,
@@ -2102,6 +2178,7 @@ mod tests {
         let active = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
+            frequency_khz: 0,
             active_power_nw: 1_000,
             static_power_nw: 100,
             control_interface: ControlInterface::CpuDriver,
@@ -2214,6 +2291,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 4,
+                frequency_khz: 0,
                 active_power_nw: 8,
                 static_power_nw: 1,
                 control_interface: ControlInterface::CpuDriver,
@@ -2223,6 +2301,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 8,
+                frequency_khz: 0,
                 active_power_nw: 16,
                 static_power_nw: 2,
                 control_interface: ControlInterface::CpuDriver,
@@ -2259,6 +2338,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 50,
+                frequency_khz: 0,
                 active_power_nw: 100,
                 static_power_nw: 10,
                 control_interface: ControlInterface::CpuDriver,
@@ -2268,6 +2348,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 150,
+                frequency_khz: 0,
                 active_power_nw: 300,
                 static_power_nw: 20,
                 control_interface: ControlInterface::CpuDriver,
@@ -2279,6 +2360,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 500,
+                frequency_khz: 0,
                 active_power_nw: 1000,
                 static_power_nw: 50,
                 control_interface: ControlInterface::CpuDriver,
@@ -2288,6 +2370,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 1000,
+                frequency_khz: 0,
                 active_power_nw: 2500,
                 static_power_nw: 90,
                 control_interface: ControlInterface::CpuDriver,
@@ -2342,87 +2425,88 @@ mod tests {
     #[test]
     fn find_domain() {
         let domain_0 = make_domain(0, &[1, 2, 3]);
+        let min_cost = domain_0.model().active_levels()[0].power_cost_nw_per_rate();
+        let top_cost = domain_0
+            .model()
+            .active_levels()
+            .last()
+            .expect("non-empty active levels")
+            .power_cost_nw_per_rate();
         let domain_1 = make_domain(1, &[4, 5, 6]);
         let domain_2 = make_domain(2, &[7, 8, 9]);
 
-        let domains = [
-            Some(RefPtr::clone(&domain_0)),
-            Some(RefPtr::clone(&domain_1)),
-            Some(RefPtr::clone(&domain_2)),
-        ];
-        let domain_set = PowerDomainSet::create(&domains).expect("PowerDomainSet::create");
+        let mut domains = [Some(domain_0), Some(domain_1), Some(domain_2)];
+        let domain_set = PowerDomainSet::create(&mut domains).expect("PowerDomainSet::create");
 
-        for domain in [&domain_0, &domain_1, &domain_2] {
-            let found_domain = domain_set.find_by_domain_id(domain.id());
-            assert!(found_domain.is_some_and(|found_domain| RefPtr::ptr_eq(found_domain, domain)));
+        for id in [0u32, 1, 2] {
+            let found_domain = domain_set.find_by_domain_id(id);
+            assert!(found_domain.is_some_and(|found| found.id() == id));
         }
         assert!(domain_set.find_by_domain_id(112345567).is_none());
 
-        assert!(domain_set.find_by_cpu_num(5).is_some_and(|d| RefPtr::ptr_eq(d, &domain_1)));
+        assert!(domain_set.find_by_cpu_num(5).is_some_and(|d| d.id() == 1));
         assert!(domain_set.find_by_cpu_num(0).is_none());
         assert_eq!(domain_set.lookup_power_cost(0, ProcessingRate::from_raw(0)), 0);
 
-        let min_cost = domain_0.model().active_levels()[0].power_cost_nw_per_rate();
         assert_eq!(domain_set.lookup_power_cost(1, ProcessingRate::from_raw(0)), min_cost);
-        let top_level = domain_0.model().active_levels().last().expect("non-empty active levels");
         let max_rate_above = ProcessingRate::from(ffl::Fixed::<i64, 31>::from_integer(2));
-        assert_eq!(
-            domain_set.lookup_power_cost(2, max_rate_above),
-            top_level.power_cost_nw_per_rate()
-        );
+        assert_eq!(domain_set.lookup_power_cost(2, max_rate_above), top_cost);
     }
 
     /// Verifies `PowerDomainSet::create` validation rules.
     #[test]
     fn create_validation() {
-        let domain_0 = make_domain(0, &[0, 1, 2]);
-        let domain_1 = make_domain(1, &[4, 5, 6]);
-        let domain_2 = make_domain(2, &[8, 9, 10]);
-
-        let valid_domains = [
-            Some(RefPtr::clone(&domain_0)),
-            Some(RefPtr::clone(&domain_1)),
-            Some(RefPtr::clone(&domain_2)),
+        let mut valid_domains = [
+            Some(make_domain(0, &[0, 1, 2])),
+            Some(make_domain(1, &[4, 5, 6])),
+            Some(make_domain(2, &[8, 9, 10])),
         ];
-        let domain_set = PowerDomainSet::create(&valid_domains).expect("PowerDomainSet::create");
+        let domain_set =
+            PowerDomainSet::create(&mut valid_domains).expect("PowerDomainSet::create");
         assert_eq!(domain_set.count(), 3);
 
+        let mut visited_ids = [u32::MAX; 3];
         let mut visited = 0usize;
-        let mut all_in_range = true;
         domain_set.visit(|visited_domain| {
+            visited_ids[visited] = visited_domain.id();
             visited += 1;
-            all_in_range &= [&domain_0, &domain_1, &domain_2]
-                .iter()
-                .any(|domain| RefPtr::ptr_eq(domain, visited_domain));
         });
         assert_eq!(visited, 3);
-        assert!(all_in_range);
+        assert_eq!(visited_ids, [0, 1, 2]);
 
         // Duplicate domain ID.
-        let duplicate_id_domains = [Some(make_domain(0, &[0, 1])), Some(make_domain(0, &[2, 3]))];
-        assert_eq!(PowerDomainSet::create(&duplicate_id_domains).err(), Some(Status::INVALID_ARGS));
+        let mut duplicate_id_domains =
+            [Some(make_domain(0, &[0, 1])), Some(make_domain(0, &[2, 3]))];
+        assert_eq!(
+            PowerDomainSet::create(&mut duplicate_id_domains).err(),
+            Some(Status::INVALID_ARGS)
+        );
 
         // Overlapping CPU mask.
-        let overlapping_domains = [Some(make_domain(0, &[0, 1])), Some(make_domain(1, &[1, 2]))];
-        assert_eq!(PowerDomainSet::create(&overlapping_domains).err(), Some(Status::INVALID_ARGS));
+        let mut overlapping_domains =
+            [Some(make_domain(0, &[0, 1])), Some(make_domain(1, &[1, 2]))];
+        assert_eq!(
+            PowerDomainSet::create(&mut overlapping_domains).err(),
+            Some(Status::INVALID_ARGS)
+        );
 
         // Empty CPU mask.
-        let zero_cpu_domain = [Some(make_domain(0, &[]))];
-        assert_eq!(PowerDomainSet::create(&zero_cpu_domain).err(), Some(Status::INVALID_ARGS));
+        let mut zero_cpu_domain = [Some(make_domain(0, &[]))];
+        assert_eq!(PowerDomainSet::create(&mut zero_cpu_domain).err(), Some(Status::INVALID_ARGS));
 
         // Null domain reference.
-        let null_domains: [Option<RefPtr<PowerDomain>>; 1] = [None];
-        assert_eq!(PowerDomainSet::create(&null_domains).err(), Some(Status::INVALID_ARGS));
+        let mut null_domains: [Option<PowerDomain>; 1] = [None];
+        assert_eq!(PowerDomainSet::create(&mut null_domains).err(), Some(Status::INVALID_ARGS));
 
         // Exceeding MAX_POWER_DOMAINS (limit 4).
-        let too_many_domains = [
+        let mut too_many_domains = [
             Some(make_domain(0, &[0])),
             Some(make_domain(1, &[1])),
             Some(make_domain(2, &[2])),
             Some(make_domain(3, &[3])),
             Some(make_domain(4, &[4])),
         ];
-        assert_eq!(PowerDomainSet::create(&too_many_domains).err(), Some(Status::OUT_OF_RANGE));
+        assert_eq!(PowerDomainSet::create(&mut too_many_domains).err(), Some(Status::OUT_OF_RANGE));
     }
 
     /// Verifies `EnergyModel::create_from_config` name truncation and scaled cost calculation.
@@ -2433,6 +2517,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 200,
+                frequency_khz: 2_400_000,
                 active_power_nw: 2_500_000,
                 static_power_nw: 300_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -2442,6 +2527,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 100,
+                frequency_khz: 1_200_000,
                 active_power_nw: 1_000_000,
                 static_power_nw: 400_000,
                 control_interface: ControlInterface::CpuDriver,
@@ -2504,7 +2590,9 @@ mod tests {
 
         let slow_opp = &model.active_levels()[0];
         assert_eq!(slow_opp.level(), 0);
+        assert_eq!(slow_opp.frequency_khz(), 1_200_000);
         assert!(slow_opp.name() == &LONG_NAME.as_bytes()[..ZX_MAX_NAME_LEN - 1]);
+        assert_eq!(model.active_levels()[1].frequency_khz(), 2_400_000);
 
         let transition = model.transitions()[0][1];
         assert!(transition.is_valid());
@@ -2532,6 +2620,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 100,
+                frequency_khz: 0,
                 active_power_nw: 1000,
                 static_power_nw: 50,
                 control_interface: ControlInterface::CpuDriver,
@@ -2541,6 +2630,7 @@ mod tests {
             ActivePowerLevelConfig {
                 options: 0,
                 processing_rate: 200,
+                frequency_khz: 0,
                 active_power_nw: 2000,
                 static_power_nw: 80,
                 control_interface: ControlInterface::CpuDriver,
@@ -2575,6 +2665,7 @@ mod tests {
         let valid_level = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
+            frequency_khz: 0,
             active_power_nw: 1000,
             static_power_nw: 50,
             control_interface: ControlInterface::CpuDriver,
@@ -3011,12 +3102,55 @@ mod tests {
 #[cfg(ktest)]
 #[unittest::suite(name = "power_domain_kernel")]
 mod kernel_tests {
-    use unittest::{assert_true, expect_err, expect_true};
+    use core::sync::atomic::Ordering;
+    use kalloc::Box;
+    use unittest::{expect_eq, expect_err, expect_true, unwrap_ok};
 
     use super::{
-        ActivePowerLevelConfig, ControlInterface, PerCpu, PowerDomainConfig, PowerDomainSet,
-        SMP_MAX_CPUS, Status, cpu_mask_t, set_rate_limits,
+        ActivePowerLevelConfig, AtomicConstPtr, ControlInterface, EMPTY_POWER_DOMAIN_SET,
+        EnergyModel, PerCpu, PowerDomain, PowerDomainConfig, PowerDomainSet, SMP_MAX_CPUS, Status,
+        cpu_mask_t, power_domain_set, publish_power_domain_set_in, register_domains,
+        set_rate_limits,
     };
+
+    /// Verifies lock-free `power_domain_set()` access and empty `register_domains(&[])` no-op.
+    #[test]
+    fn power_domain_set_lockfree_and_empty_register() {
+        let initial = power_domain_set();
+        expect_true!(register_domains(&[]).is_ok());
+        // An empty registration is a no-op and must not alter the active global domain set.
+        expect_true!(core::ptr::eq(initial, power_domain_set()));
+    }
+
+    /// Verifies write-once CAS publication, duplicate `ALREADY_EXISTS` rejection, and cleanup.
+    #[test]
+    fn publish_power_domain_set_once_and_reject_duplicate() {
+        let empty: *const PowerDomainSet = &raw const EMPTY_POWER_DOMAIN_SET;
+        let slot = AtomicConstPtr::new(empty);
+
+        let first_domain =
+            unwrap_ok!(PowerDomain::create_for_test(1, 0b1, EnergyModel::create_for_test(1, 2),));
+        let first_set = unwrap_ok!(PowerDomainSet::create_for_test(first_domain));
+        let published = unwrap_ok!(publish_power_domain_set_in(&slot, empty, first_set));
+        expect_true!(core::ptr::eq(slot.load(Ordering::Acquire), published));
+        // SAFETY: `published` was allocated via `Box::into_raw` by `publish_power_domain_set_in`
+        // and is uniquely owned by this test until reclaimed below.
+        expect_eq!(unsafe { (*published).as_slice().len() }, 1usize);
+
+        // A second publication must fail with `ALREADY_EXISTS`, free the duplicate allocation,
+        // and leave the originally published pointer untouched.
+        let second_domain =
+            unwrap_ok!(PowerDomain::create_for_test(2, 0b1, EnergyModel::create_for_test(1, 2),));
+        let second_set = unwrap_ok!(PowerDomainSet::create_for_test(second_domain));
+        expect_err!(publish_power_domain_set_in(&slot, empty, second_set), Status::ALREADY_EXISTS);
+        expect_true!(core::ptr::eq(slot.load(Ordering::Acquire), published));
+
+        // Reclaim the test-local allocation before returning so the test leaks no kernel memory.
+        slot.store(empty, Ordering::Release);
+        // SAFETY: `published` came from `Box::into_raw` in `publish_power_domain_set_in` and no
+        // references remain after clearing `slot`.
+        drop(unsafe { Box::from_raw(published.cast_mut()) });
+    }
 
     /// Verifies `set_rate_limits` rejects CPU masks with bits beyond `processor_count`.
     #[test]
@@ -3031,13 +3165,13 @@ mod kernel_tests {
     /// Verifies `PowerDomainSet::create_from_configs` input validation branches.
     #[test]
     fn power_domain_set_create_from_configs_validation() {
-        let empty = PowerDomainSet::create_from_configs(&[]);
-        assert_true!(empty.is_ok());
-        expect_true!(empty.unwrap().is_empty());
+        let empty = unwrap_ok!(PowerDomainSet::create_from_configs(&[]));
+        expect_true!(empty.is_empty());
 
         let valid_level = [ActivePowerLevelConfig {
             options: 0,
             processing_rate: 100,
+            frequency_khz: 0,
             active_power_nw: 1000,
             static_power_nw: 50,
             control_interface: ControlInterface::CpuDriver,
@@ -3061,6 +3195,21 @@ mod kernel_tests {
             active_transitions: &[],
         }];
         expect_err!(PowerDomainSet::create_from_configs(&out_of_range_mask), Status::INVALID_ARGS);
+
+        let processor_count = PerCpu::processor_count().min(SMP_MAX_CPUS);
+        if processor_count < 64 {
+            let beyond_online_mask = [PowerDomainConfig {
+                domain_id: 0,
+                cpu_mask: 1u64 << processor_count,
+                active_levels: &valid_level,
+                idle_states: &[],
+                active_transitions: &[],
+            }];
+            expect_err!(
+                PowerDomainSet::create_from_configs(&beyond_online_mask),
+                Status::INVALID_ARGS
+            );
+        }
 
         let empty_levels = [PowerDomainConfig {
             domain_id: 0,

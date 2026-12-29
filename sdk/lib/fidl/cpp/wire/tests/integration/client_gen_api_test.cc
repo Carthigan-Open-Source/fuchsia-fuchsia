@@ -14,6 +14,7 @@
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/eventpair.h>
+#include <lib/zx/handle.h>
 #include <lib/zx/time.h>
 #include <string.h>
 #include <zircon/types.h>
@@ -849,6 +850,193 @@ TEST(WireClient, DestructorTeardownUaf) {
 
   // Run the loop to process the asynchronous teardown.
   loop.RunUntilIdle();
+}
+
+TEST(WireClient, DestructorCancelsPendingUnboundErrorTask) {
+  auto do_test = [](bool shutdown_directly) {
+    auto [local, remote] = fidl::Endpoints<Values>::Create();
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+
+    bool on_result_called = false;
+    class Owner : public fidl::WireResponseContext<Values::Echo> {
+     public:
+      Owner(fidl::ClientEnd<Values> client_end, async_dispatcher_t* dispatcher,
+            bool* on_result_called)
+          : client_(std::move(client_end), dispatcher), on_result_called_(on_result_called) {}
+
+      void MakeCall() { client_->Echo(fidl::StringView("foo")).ThenExactlyOnce(this); }
+
+      void OnResult(fidl::WireUnownedResult<Values::Echo>& result) override {
+        *on_result_called_ = true;
+      }
+
+     private:
+      fidl::WireClient<Values> client_;
+      bool* on_result_called_;
+    };
+
+    auto owner = std::make_unique<Owner>(std::move(local), loop.dispatcher(), &on_result_called);
+    // Close the server end and drain the loop so the client is already unbound.
+    remote.reset();
+    ASSERT_OK(loop.RunUntilIdle());
+
+    // SendTwoWay on an already-unbound client posts ResponseContextAsyncErrorTask.
+    owner->MakeCall();
+    // Destroy the owner before the posted error task runs or is canceled by shutdown.
+    owner.reset();
+
+    if (!shutdown_directly) {
+      ASSERT_OK(loop.RunUntilIdle());
+    }
+    loop.Shutdown();
+    EXPECT_FALSE(on_result_called);
+  };
+
+  do_test(/*shutdown_directly=*/false);
+  do_test(/*shutdown_directly=*/true);
+}
+
+TEST(WireClient, DestructorCancelsPendingSendErrorTask) {
+  // Subcase 1: synchronous encode error (invalid handle).
+  {
+    auto [local, remote] = fidl::Endpoints<test_basic_protocol::Resources>::Create();
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+
+    bool on_result_called = false;
+    class Owner : public fidl::WireResponseContext<test_basic_protocol::Resources::Echo>,
+                  public fidl::WireAsyncEventHandler<test_basic_protocol::Resources> {
+     public:
+      Owner(fidl::ClientEnd<test_basic_protocol::Resources> client_end,
+            async_dispatcher_t* dispatcher, bool* on_result_called)
+          : client_(std::move(client_end), dispatcher, /*event_handler=*/this),
+            on_result_called_(on_result_called) {}
+
+      void MakeEncodeErrorCall() { client_->Echo(zx::handle{}).ThenExactlyOnce(this); }
+
+      void OnResult(
+          fidl::WireUnownedResult<test_basic_protocol::Resources::Echo>& result) override {
+        *on_result_called_ = true;
+      }
+
+      void on_fidl_error(fidl::UnbindInfo error) override {
+        ADD_FAILURE("on_fidl_error must not be called after owner destruction");
+      }
+
+     private:
+      fidl::WireClient<test_basic_protocol::Resources> client_;
+      bool* on_result_called_;
+    };
+
+    auto owner = std::make_unique<Owner>(std::move(local), loop.dispatcher(), &on_result_called);
+    owner->MakeEncodeErrorCall();
+    owner.reset();
+
+    ASSERT_OK(loop.RunUntilIdle());
+    loop.Shutdown();
+    EXPECT_FALSE(on_result_called);
+  }
+
+  // Subcase 2: synchronous channel write error (missing ZX_RIGHT_WRITE).
+  {
+    fidl::Endpoints<Values> endpoints;
+    ASSERT_NO_FAILURES(endpoints = CreateEndpointsWithoutClientWriteRight());
+    auto [local, remote] = std::move(endpoints);
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+
+    bool on_result_called = false;
+    class Owner : public fidl::WireResponseContext<Values::Echo>,
+                  public fidl::WireAsyncEventHandler<Values> {
+     public:
+      Owner(fidl::ClientEnd<Values> client_end, async_dispatcher_t* dispatcher,
+            bool* on_result_called)
+          : client_(std::move(client_end), dispatcher, /*event_handler=*/this),
+            on_result_called_(on_result_called) {}
+
+      void MakeWriteErrorCall() { client_->Echo(fidl::StringView("foo")).ThenExactlyOnce(this); }
+
+      void OnResult(fidl::WireUnownedResult<Values::Echo>& result) override {
+        *on_result_called_ = true;
+      }
+
+      void on_fidl_error(fidl::UnbindInfo error) override {
+        ADD_FAILURE("on_fidl_error must not be called after owner destruction");
+      }
+
+     private:
+      fidl::WireClient<Values> client_;
+      bool* on_result_called_;
+    };
+
+    auto owner = std::make_unique<Owner>(std::move(local), loop.dispatcher(), &on_result_called);
+    owner->MakeWriteErrorCall();
+    owner.reset();
+
+    ASSERT_OK(loop.RunUntilIdle());
+    loop.Shutdown();
+    EXPECT_FALSE(on_result_called);
+  }
+}
+
+TEST(WireClient, ThenExactlyOnceErrorDeliveredWithoutLeak) {
+  auto run_unbound_case = [](bool shutdown_directly) {
+    auto [local, remote] = fidl::Endpoints<Values>::Create();
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+    fidl::WireClient<Values> client(std::move(local), loop.dispatcher());
+
+    remote.reset();
+    ASSERT_OK(loop.RunUntilIdle());
+
+    int call_count = 0;
+    bool destroyed = false;
+    client->Echo(fidl::StringView("foo"))
+        .ThenExactlyOnce([observer = fit::defer([&] { destroyed = true; }),
+                          &call_count](fidl::WireUnownedResult<Values::Echo>& result) {
+          ++call_count;
+          EXPECT_FALSE(result.ok());
+          EXPECT_STATUS(ZX_ERR_PEER_CLOSED, result.status());
+          EXPECT_EQ(fidl::Reason::kPeerClosedWhileReading, result.reason());
+        });
+    EXPECT_EQ(0, call_count);
+    EXPECT_FALSE(destroyed);
+
+    if (!shutdown_directly) {
+      ASSERT_OK(loop.RunUntilIdle());
+    }
+    loop.Shutdown();
+    EXPECT_EQ(1, call_count);
+    EXPECT_TRUE(destroyed);
+  };
+
+  auto run_encode_error_case = [](bool shutdown_directly) {
+    auto [local, remote] = fidl::Endpoints<test_basic_protocol::Resources>::Create();
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+    fidl::WireClient<test_basic_protocol::Resources> client(std::move(local), loop.dispatcher());
+
+    int call_count = 0;
+    bool destroyed = false;
+    client->Echo(zx::handle{})
+        .ThenExactlyOnce(
+            [observer = fit::defer([&] { destroyed = true; }),
+             &call_count](fidl::WireUnownedResult<test_basic_protocol::Resources::Echo>& result) {
+              ++call_count;
+              EXPECT_FALSE(result.ok());
+              EXPECT_EQ(fidl::Reason::kEncodeError, result.reason());
+            });
+    EXPECT_EQ(0, call_count);
+    EXPECT_FALSE(destroyed);
+
+    if (!shutdown_directly) {
+      ASSERT_OK(loop.RunUntilIdle());
+    }
+    loop.Shutdown();
+    EXPECT_EQ(1, call_count);
+    EXPECT_TRUE(destroyed);
+  };
+
+  run_unbound_case(/*shutdown_directly=*/false);
+  run_unbound_case(/*shutdown_directly=*/true);
+  run_encode_error_case(/*shutdown_directly=*/false);
+  run_encode_error_case(/*shutdown_directly=*/true);
 }
 
 }  // namespace

@@ -5,11 +5,11 @@
 use crate::accessor::PerformanceConfig;
 use crate::diagnostics::AccessorStats;
 use crate::identity::ComponentIdentity;
-use crate::inspect::container::InspectHandle;
+use crate::inspect::container::{InspectHandle, ReadSnapshot, UnpopulatedInspectDataContainer};
 use crate::inspect::reader::stream_filtered_inspect_data;
 use crate::inspect::repository::InspectRepository;
 use crate::inspect::testing::{BATCH_RETRIEVAL_TIMEOUT_SECONDS, TEST_URL};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{Pipeline, StaticHierarchyAllowlist};
 use diagnostics_assertions::assert_data_tree;
 use diagnostics_data::{Data, Inspect, InspectHandleName};
 use fidl::endpoints::{create_proxy, create_proxy_and_stream};
@@ -326,8 +326,9 @@ async fn reader_prefilters_blob_properties_by_disjoint_allowlists() {
 #[fuchsia::test]
 async fn reader_prefilters_blob_properties_for_unlisted_tree_name() {
     // Static allowlist matches the component moniker only on a different tree name
-    // (`PrivacyExplicitOption::NotFound` -> `BlobFilter::DenyAll`), so `OpenBlobChild` is never
-    // called for the default `root` tree.
+    // (`PrivacyExplicitOption::NotFound`), so `InspectArtifactsContainer::create_unpopulated`
+    // skips the default `root` tree handle before snapshotting and `OpenBlobChild` is never
+    // called.
     let (results, opened_blobs) = run_blob_filter_case(Some("*:[name=other]root"), None).await;
     assert!(opened_blobs.is_empty());
     assert!(results.is_empty());
@@ -354,12 +355,81 @@ async fn reader_expands_selected_blob_for_named_tree() {
 async fn reader_prefilters_blob_properties_when_named_tree_excluded_by_default_allowlist() {
     // Handle is registered with explicit name `"custom"`, while the static allowlist only permits
     // the default `"root"` tree (`*:root:selected_blob` -> `PrivacyExplicitOption::NotFound` for
-    // `"custom"` -> `BlobFilter::DenyAll`).
+    // `"custom"`), so `InspectArtifactsContainer::create_unpopulated` skips the handle before
+    // snapshotting.
     let (results, opened_blobs) =
         run_blob_filter_case_with_tree_name(Some("custom"), Some("*:root:selected_blob"), None)
             .await;
     assert!(opened_blobs.is_empty());
     assert!(results.is_empty());
+}
+
+#[fuchsia::test]
+async fn reader_skips_statically_excluded_tree_without_reading() {
+    for (tree_name, static_selector) in
+        [(None, "*:[name=other]root"), (Some("custom"), "*:root:selected_blob")]
+    {
+        let (tree_proxy, mut requests) = create_proxy_and_stream::<TreeMarker>();
+        let results =
+            collect_reader_inspect_data(tree_proxy, tree_name, Some(static_selector), None).await;
+        assert!(results.is_empty());
+        // `collect_reader_inspect_data` drops the repository and proxy when it finishes; if any
+        // `TreeRequest` (such as `GetContent`) had been sent, `requests.next().await` would yield
+        // it instead of `None`.
+        assert!(requests.next().await.is_none());
+    }
+}
+
+#[fuchsia::test]
+async fn snapshot_data_denies_blobs_when_allowlist_returns_not_found() {
+    // Directly construct an `UnpopulatedInspectDataContainer` bypassing `create_unpopulated` to
+    // verify the defense-in-depth `BlobFilter::DenyAll` arm in `SnapshotData::new`.
+    let scope = fasync::Scope::new();
+    let (tree_proxy, opened_blobs) =
+        spawn_recording_tree_server(create_blob_test_inspector(), &scope);
+    let handle = Arc::new(InspectHandle::tree(tree_proxy, None::<&str>));
+
+    let moniker = ExtendedMoniker::parse_str("./test_component").unwrap();
+    let identity = Arc::new(ComponentIdentity::new(moniker.clone(), TEST_URL));
+    let mut static_allowlist = StaticHierarchyAllowlist::new(Some(vec![
+        selectors::parse_selector::<VerboseError>("*:[name=other]root").unwrap(),
+    ]));
+    static_allowlist.add_component(moniker.clone()).unwrap();
+    let component_allowlist = static_allowlist.get(&moniker);
+
+    let unpopulated = UnpopulatedInspectDataContainer {
+        identity,
+        inspect_handles: vec![Arc::downgrade(&handle)],
+        component_allowlist,
+        dynamic_matcher: None,
+    };
+
+    let stats_inspector = Inspector::default();
+    let accessor_stats = Arc::new(AccessorStats::new(
+        stats_inspector.root().create_child("test_archive_accessor_node"),
+    ));
+    let stats = accessor_stats.new_inspect_batch_iterator();
+
+    let populated: Vec<_> = unpopulated
+        .populate(
+            BATCH_RETRIEVAL_TIMEOUT_SECONDS,
+            Arc::clone(stats.global_stats()),
+            ftrace::Id::new(),
+        )
+        .collect()
+        .await;
+
+    assert!(opened_blobs.lock().is_empty());
+    assert_eq!(populated.len(), 1);
+    assert!(populated[0].snapshot.errors.is_empty());
+    match populated[0].snapshot.snapshot.as_ref() {
+        Some(ReadSnapshot::Tree(hierarchy)) => {
+            assert_data_tree!(hierarchy, root: {
+                val: 42i64,
+            });
+        }
+        other => panic!("expected ReadSnapshot::Tree, got {other:?}"),
+    }
 }
 
 #[fuchsia::test]

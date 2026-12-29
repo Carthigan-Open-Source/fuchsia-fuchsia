@@ -10,21 +10,12 @@ use fbl::Canary;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS, ZX_OBJ_TYPE_SUSPEND_TOKEN, zx_rights_t};
+use zx_types::{ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS, zx_rights_t};
 
 use super::KernelHandle;
-use super::dispatcher::Dispatcher;
+use super::dispatcher::{Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher};
 use super::process_dispatcher::ProcessDispatcher;
-use super::suspend_token_dispatcher_ffi::cpp_suspend_token_dispatcher_create;
 use super::thread_dispatcher::ThreadDispatcher;
-
-use object_constants_rs as object_constants;
-
-zr::static_assert_size_and_align!(
-    SuspendTokenDispatcherState,
-    object_constants::kSuspendTokenDispatcherStateSize,
-    object_constants::kSuspendTokenDispatcherStateAlign,
-);
 
 define_kcounter!(DISPATCHER_SUSPEND_TOKEN_CREATE_COUNT, "dispatcher.suspend_token.create", Sum);
 define_kcounter!(DISPATCHER_SUSPEND_TOKEN_DESTROY_COUNT, "dispatcher.suspend_token.destroy", Sum);
@@ -76,7 +67,6 @@ fn resume_task(task: &Dispatcher) {
 /// Internal state storage for `SuspendTokenDispatcher`.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct SuspendTokenDispatcherState {
     /// Magic canary value validating structural integrity.
     canary: Canary<{ fbl::magic(b"SUTD") }>,
@@ -92,9 +82,8 @@ pub struct SuspendTokenDispatcherState {
 
 impl SuspendTokenDispatcherState {
     /// Initializes the `SuspendTokenDispatcherState`.
-    pub fn init(
-        _dispatcher: *const SuspendTokenDispatcher,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    #[inline]
+    fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_SUSPEND_TOKEN_CREATE_COUNT.add(1);
         pin_init!(Self {
             canary: Canary::new(),
@@ -123,33 +112,27 @@ impl PinnedDrop for SuspendTokenDispatcherState {
     }
 }
 
-crate::object::dispatcher::impl_dispatcher_facade_with_state!(
-    /// A SuspendTokenDispatcher suspends a process or thread when created and resumes it when
-    /// destroyed.
-    pub struct SuspendTokenDispatcher,
-    SuspendTokenDispatcherState,
-    ZX_OBJ_TYPE_SUSPEND_TOKEN,
-    object_constants::kSuspendTokenDispatcherStateOffset
-);
+/// A SuspendTokenDispatcher suspends a process or thread when created and resumes it when
+/// destroyed.
+pub type SuspendTokenDispatcher = TypedDispatcher<SuspendTokenDispatcherState>;
 
-impl SuspendTokenDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `SuspendTokenDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_SUSPEND_TOKEN` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)`
+// consistently returns `&self.lock`, the single mutex exclusively guarding signal/observer state,
+// without acquiring locks or blocking.
+unsafe impl DispatcherState for SuspendTokenDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::SuspendToken;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = SuspendTokenDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for SuspendTokenDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &SuspendTokenDispatcher) {
+        SuspendTokenDispatcher::on_zero_handles(disp);
     }
 }
 
@@ -171,9 +154,9 @@ impl SuspendTokenDispatcher {
         task: fbl::RefPtr<Dispatcher>,
     ) -> Result<(KernelHandle<Self>, zx_rights_t), Status> {
         let rights = Self::default_rights();
-        // SAFETY: `cpp_suspend_token_dispatcher_create` initializes `handle` on success.
-        let handle =
-            unsafe { KernelHandle::create(|out| cpp_suspend_token_dispatcher_create(out)) }?;
+        let handle = KernelHandle::new(Self::alloc_with_state(0, |_, _| {
+            SuspendTokenDispatcherState::init()
+        })?);
 
         // Suspend the task after creating the dispatcher handle. If suspension fails,
         // `handle` is dropped without setting `task`, so `on_zero_handles()` does nothing.
@@ -185,6 +168,9 @@ impl SuspendTokenDispatcher {
     }
 
     /// Callback invoked when all handles to this dispatcher are closed.
+    // Not inlined so `Dispatcher::on_zero_handles_dynamic` keeps all arms as pure tail calls
+    // without setting up a stack frame or spilling callee-saved registers on every handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         if let Some(task) = self.state().take_task() {
             resume_task(&task);

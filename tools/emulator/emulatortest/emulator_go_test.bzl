@@ -16,7 +16,7 @@ load("//build/bazel/rules/assembly:package_from_fuchsia_platform.bzl", "package_
 load("//build/bazel/rules/assembly:product_configuration.bzl", "product_configuration")
 load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_product_bundle")
-load("//build/bazel/rules/host_tests:test_tags.bzl", "NEEDS_ASSEMBLY_TAG")
+load("//build/bazel/rules/host_tests:test_tags.bzl", "E2E_TAG", "NEEDS_ASSEMBLY_TAG")
 
 visibility([
     "//build/bazel/rules/host_tests/tests/go",
@@ -144,6 +144,8 @@ def emulator_go_test(
       **kwargs: Additional arguments forwarded to `host_go_test`.
     """
     test_tags = list(tags or [])
+    if E2E_TAG not in test_tags:
+        test_tags.append(E2E_TAG)
     if NEEDS_ASSEMBLY_TAG not in test_tags:
         test_tags.append(NEEDS_ASSEMBLY_TAG)
 

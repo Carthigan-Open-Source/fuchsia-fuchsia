@@ -1251,6 +1251,7 @@ class TestArgs(unittest.TestCase):
             args.TemporaryTargetLifetime.INVOCATION,
         )
         self.assertIsNone(default_flags.temporary_gce_name)
+        self.assertIsNone(default_flags.temporary_gce_nested_virtualization)
 
         adv_buf = io.StringIO()
         with (
@@ -1262,6 +1263,7 @@ class TestArgs(unittest.TestCase):
         adv_help = adv_buf.getvalue()
         self.assertIn("--temporary-target-lifetime", adv_help)
         self.assertIn("--temporary-target-backend=gce", adv_help)
+        self.assertIn("--temporary-gce-nested-virtualization", adv_help)
         self.assertIn("127.0.0.1", adv_help)
         self.assertIn("Follow-up", adv_help)
 
@@ -1273,6 +1275,7 @@ class TestArgs(unittest.TestCase):
                 "session",
                 "--temporary-gce-name",
                 "a",
+                "--temporary-gce-nested-virtualization",
             ]
         )
         gce_flags.validate()
@@ -1285,12 +1288,20 @@ class TestArgs(unittest.TestCase):
             args.TemporaryTargetLifetime.SESSION,
         )
         self.assertEqual(gce_flags.temporary_gce_name, "a")
+        self.assertTrue(gce_flags.temporary_gce_nested_virtualization)
 
         max_len_name = "a" + "b" * 61 + "9"
         self.assertEqual(len(max_len_name), 63)
-        max_flags = args.parse_args(["--temporary-gce-name", max_len_name])
+        max_flags = args.parse_args(
+            [
+                "--temporary-gce-name",
+                max_len_name,
+                "--no-temporary-gce-nested-virtualization",
+            ]
+        )
         max_flags.validate()
         self.assertEqual(max_flags.temporary_gce_name, max_len_name)
+        self.assertFalse(max_flags.temporary_gce_nested_virtualization)
 
     @parameterized.expand(
         [

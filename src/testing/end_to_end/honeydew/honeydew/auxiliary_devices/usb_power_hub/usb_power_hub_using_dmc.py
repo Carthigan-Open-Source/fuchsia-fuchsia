@@ -10,7 +10,12 @@ import platform
 import typing
 
 from honeydew import errors
-from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
+from honeydew.auxiliary_devices.usb_power_hub import (
+    errors as usb_power_hub_errors,
+)
+from honeydew.auxiliary_devices.usb_power_hub import (
+    usb_power_hub,
+)
 from honeydew.utils import host_shell
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -133,7 +138,7 @@ class UsbPowerHubUsingDmc(usb_power_hub.UsbPowerHub):
                     f"USB role '{role}' is not supported for "
                     f"'{self._name}': {err}"
                 ) from err
-            raise usb_power_hub.UsbPowerHubError(err) from err
+            raise usb_power_hub_errors.UsbPowerHubError(err) from err
         _LOGGER.info(
             "Successfully set usb role to %s for %s...", role, self._name
         )
@@ -181,4 +186,4 @@ class UsbPowerHubUsingDmc(usb_power_hub.UsbPowerHub):
         try:
             host_shell.run(cmd=command)
         except errors.HostCmdError as err:
-            raise usb_power_hub.UsbPowerHubError(err) from err
+            raise usb_power_hub_errors.UsbPowerHubError(err) from err

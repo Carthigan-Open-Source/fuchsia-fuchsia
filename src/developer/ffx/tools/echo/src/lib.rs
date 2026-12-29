@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use argh::{ArgsInfo, FromArgs};
-use fdomain_fuchsia_developer_ffx as ffx;
+use fdomain_fuchsia_examples as fexamples;
 use ffx_writer::{MachineWriter, ToolIO as _};
 use fho::{FfxContext, FfxMain, FfxTool, Result};
 use target_holders::moniker;
@@ -23,7 +23,7 @@ pub struct EchoTool {
     #[command]
     cmd: EchoCommand,
     #[with(moniker("core/echo"))]
-    echo_proxy: ffx::EchoProxy,
+    echo_proxy: fexamples::EchoProxy,
 }
 // [END tool_struct]
 
@@ -52,12 +52,13 @@ mod tests {
     use ffx_writer::TestBuffer;
 
     // [START fake_proxy]
-    fn setup_fake_echo_proxy() -> ffx::EchoProxy {
+    fn setup_fake_echo_proxy() -> fexamples::EchoProxy {
         let client = fdomain_local::local_client_empty();
-        target_holders::fake_proxy::<ffx::EchoProxy>(client, move |req| match req {
-            ffx::EchoRequest::EchoString { value, responder } => {
+        target_holders::fake_proxy::<fexamples::EchoProxy>(client, move |req| match req {
+            fexamples::EchoRequest::EchoString { value, responder } => {
                 responder.send(value.as_ref()).unwrap();
             }
+            _ => unimplemented!(),
         })
     }
     // [END fake_proxy]

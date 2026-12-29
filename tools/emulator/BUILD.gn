@@ -89,6 +89,7 @@ if (is_host) {
       "//src/bringup/bin/console-launcher/qemu-tests:*",
       "//src/connectivity/network/testing/conformance/emulator:*",
       "//src/devices/block/drivers/ufs/test/e2e:*",
+      "//src/devices/usb/drivers/xhci/tests/e2e:*",
       "//src/recovery/simulator:*",
       "//src/tests/*",
       "//third_party/network-conformance/orchestrator:*",

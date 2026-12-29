@@ -1524,6 +1524,33 @@ TEST(ExceptionTest, LifecycleBlocking) {
   }
 }
 
+// Test that killing a task terminates a thread blocked on a ZX_EXCP_THREAD_EXITING exception.
+//
+// |task_func|: TestLoop member function to get the task.
+template <auto task_func>
+void KillExitingThread() {
+  TestLoop loop;
+
+  zx::channel exception_channel;
+  ASSERT_OK(
+      loop.process().create_exception_channel(ZX_EXCEPTION_CHANNEL_DEBUGGER, &exception_channel));
+
+  loop.Step4ShutdownAuxThread();
+  zx::exception exception = ReadException(exception_channel, ZX_EXCP_THREAD_EXITING);
+  zx::nanosleep(zx::deadline_after(kTestTimeout));
+  ASSERT_EQ(GetExceptionThreadState(exception), ZX_THREAD_STATE_DYING);
+
+  ASSERT_OK((loop.*task_func)().kill());
+
+  // |exception| is still open, so only the kill can unblock the thread.
+  EXPECT_OK(loop.aux_thread().wait_one(ZX_THREAD_TERMINATED, zx::time::infinite(), nullptr));
+  EXPECT_OK(loop.process().wait_one(ZX_PROCESS_TERMINATED, zx::time::infinite(), nullptr));
+}
+
+TEST(ExceptionTest, KillProcessWithExitingThread) { KillExitingThread<&TestLoop::process>(); }
+
+TEST(ExceptionTest, KillJobWithExitingThread) { KillExitingThread<&TestLoop::job>(); }
+
 // Test read/write register state during (non-synthetic) exceptions.
 //
 // |task_func|: TestLoop member function to get the task.

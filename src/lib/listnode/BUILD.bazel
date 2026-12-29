@@ -15,7 +15,6 @@ fx_cc_library(
     hdrs = ["listnode.h"],
     visibility = [
         "//src/camera/drivers/usb_video:__pkg__",
-        "//src/connectivity/bluetooth/hci/transport/usb:__pkg__",
         "//src/connectivity/ethernet/drivers/third_party/igc:__pkg__",
         "//src/devices/block/drivers/virtio:__pkg__",
         "//src/sys/bin/psutils:__pkg__",
@@ -33,7 +32,6 @@ fx_cc_binary(
         "listnode-test.c",
         "listnode-test.cc",
     ],
-    copts = ["-Wno-vla-cxx-extension"],
     tags = ["manual"],
     deps = [
         ":listnode",
@@ -42,7 +40,6 @@ fx_cc_binary(
 )
 
 # TODO(https://fxbug.dev/574121341): Run in GN too.
-# @bazel2gn:skip
 host_test(
     name = "listnode_host_tests",
     binary = ":listnode-tests",

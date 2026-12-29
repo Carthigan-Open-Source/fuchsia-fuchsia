@@ -185,6 +185,10 @@ AUTO_DERIVE_TRAITS = [
     ),
     (r"fscrypt_add_key_arg", ["KnownLayout", "FromBytes", "Immutable"]),
     (r"fscrypt_remove_key_arg", ["KnownLayout", "FromBytes", "Immutable"]),
+    (
+        r"fscrypt_get_key_status_arg",
+        ["Copy", "Clone", "KnownLayout", "IntoBytes", "FromBytes", "Immutable"],
+    ),
     (r"fscrypt_key_specifier", ["KnownLayout", "FromBytes", "Immutable"]),
     (
         r"fscrypt_key_specifier__bindgen_ty_1",

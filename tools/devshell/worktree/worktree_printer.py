@@ -3,8 +3,8 @@
 # found in the LICENSE file.
 
 import json
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
-from typing import Callable, Iterable
 
 from utils import Colors, colorize
 from worktree import Worktree

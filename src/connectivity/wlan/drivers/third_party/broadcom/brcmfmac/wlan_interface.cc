@@ -625,7 +625,11 @@ void WlanInterface::OnLinkStateChanged(OnLinkStateChangedRequestView request,
     }
 
     bool online = request->online();
-    SetPortOnline(online);
+    zx::eventpair wake_lease;
+    if (request->has_wake_lease()) {
+      wake_lease = std::move(request->wake_lease());
+    }
+    SetPortOnline(online, std::move(wake_lease));
   }
   completer.Reply();
 }

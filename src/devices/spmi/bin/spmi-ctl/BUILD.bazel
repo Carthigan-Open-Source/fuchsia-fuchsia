@@ -4,11 +4,18 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/packages:fx_bootfs_files_package.bzl",
+    "fx_bootfs_files_package",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "spmi-ctl",
     srcs = [
@@ -26,7 +33,6 @@ fx_cc_binary(
     ],
 )
 
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "spmi-ctl-test-bin",
     srcs = [
@@ -34,7 +40,6 @@ fx_cc_test_binary(
         "spmi-ctl-impl.h",
         "spmi-ctl-test.cc",
     ],
-    gn_output_name = "spmi-ctl-test",
     deps = [
         "//sdk/fidl/fuchsia.hardware.spmi:fuchsia.hardware.spmi_cpp",
         "//sdk/fidl/fuchsia.hardware.spmi:fuchsia.hardware.spmi_cpp_testing",
@@ -54,4 +59,17 @@ fx_unittest_package(
     name = "spmi-ctl-test",
     max_log_severity = "ERROR",
     unit_tests = [":spmi-ctl-test-bin"],
+)
+
+fx_packaged_binary(
+    name = "spmi-ctl_packaged",
+    binary = ":spmi-ctl",
+    binary_name = "spmi-ctl",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "spmi-ctl.bootfs_files_package",
+    resources = [":spmi-ctl_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

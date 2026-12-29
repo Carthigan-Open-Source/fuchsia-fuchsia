@@ -13,6 +13,9 @@ from unittest import mock
 import fuchsia_inspect
 from honeydew import affordances_capable, errors
 from honeydew.affordances.power.system_power_state_controller import (
+    errors as system_power_state_controller_errors,
+)
+from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
 from honeydew.affordances.power.system_power_state_controller import (
@@ -267,7 +270,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
             ),
         ]
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Based on SAG inspect data",
         ):
             await self.controller.suspend_resume(
@@ -296,7 +299,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
             ),
         ]
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Expected it to not take more than",
         ):
             await self.controller.suspend_resume(
@@ -395,7 +398,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
         )
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "failed to go offline",
         ):
             await self.controller._perform_suspend_resume(
@@ -432,7 +435,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
         )
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "failed to come back online",
         ):
             await self.controller._perform_suspend_resume(
@@ -505,7 +508,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
         self.mock_ffx.popen.return_value = mock_proc
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "usb-cli cable-breaker failed",
         ):
             self.controller._start_usb_cli_cable_breaker(duration=15)
@@ -525,7 +528,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
         self.mock_ffx.popen.return_value = mock_proc
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "usb-cli cable-breaker failed",
         ):
             self.controller._start_usb_cli_cable_breaker(duration=15)
@@ -535,7 +538,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
         self.mock_ffx.popen.side_effect = FileNotFoundError("ffx")
 
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Failed to start usb-cli cable-breaker",
         ):
             self.controller._start_usb_cli_cable_breaker(duration=15)
@@ -577,7 +580,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
             "Inspect operation failed"
         )
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Failed to read SAG inspect data",
         ):
             await self.controller._get_suspend_stats_from_sag_inspect_data()
@@ -588,7 +591,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
             fuchsia_inspect.InspectDataCollection.from_list([])
         )
         with self.assertRaisesRegex(
-            system_power_state_controller_interface.SystemPowerStateControllerError,
+            system_power_state_controller_errors.SystemPowerStateControllerError,
             "Failed to read SAG inspect data",
         ):
             await self.controller._get_suspend_stats_from_sag_inspect_data()

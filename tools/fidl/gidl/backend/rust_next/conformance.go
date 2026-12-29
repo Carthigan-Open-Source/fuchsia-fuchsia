@@ -33,13 +33,13 @@ type conformanceTmplInput struct {
 }
 
 type encodeSuccessCase struct {
-	Name, HandleDefs, ValueType, WireValueType, Value, Bytes, RawHandles, HandleDispositions string
-	IsResource                                                                               bool
+	Name, HandleDefs, ValueType, WireValueType, Value, Bytes, RawHandles string
+	IsResource                                                           bool
 }
 
 type decodeSuccessCase struct {
-	Name, HandleDefs, ValueType, ValueVar, Bytes, Handles, HandleValues, UnusedHandles, EqualityCheck, WireValueType string
-	IsResource, IsStatic                                                                                             bool
+	Name, HandleDefs, ValueType, ValueVar, Bytes, HandleValues, UnusedHandles, EqualityCheck, WireValueType string
+	IsResource, IsStatic                                                                                    bool
 }
 
 type encodeFailureCase struct {
@@ -48,8 +48,8 @@ type encodeFailureCase struct {
 }
 
 type decodeFailureCase struct {
-	Name, HandleDefs, ValueType, Bytes, Handles, HandleValues, ErrorPattern, WireValueType string
-	IsStatic                                                                               bool
+	Name, HandleDefs, ValueType, Bytes, HandleValues, ErrorPattern, WireValueType string
+	IsStatic                                                                      bool
 }
 
 // GenerateConformanceTests generates Rust tests.
@@ -107,10 +107,12 @@ func encodeSuccessCases(gidlEncodeSuccesses []ir.EncodeSuccess, schema mixer.Sch
 			}
 			if len(newCase.HandleDefs) != 0 {
 				if encodeSuccess.CheckHandleRights {
-					newCase.HandleDispositions = buildRawHandleDispositions(encoding.HandleDispositions)
-				} else {
-					newCase.RawHandles = buildRawHandles(encoding.HandleDispositions)
+					// fidl_next::fuchsia::channel::Buffer currently stores bare
+					// NullableHandles and uses zx_channel_write rather than
+					// zx_channel_write_etc, so it does not emit handle dispositions.
+					return nil, fmt.Errorf("encode success %s: rust_next does not yet support handle dispositions", encodeSuccess.Name)
 				}
+				newCase.RawHandles = buildRawHandles(encoding.HandleDispositions)
 			}
 			encodeSuccessCases = append(encodeSuccessCases, newCase)
 		}
@@ -144,7 +146,6 @@ func decodeSuccessCases(gidlDecodeSuccesses []ir.DecodeSuccess, schema mixer.Sch
 				WireValueType: wireValueType,
 				ValueVar:      valueVar,
 				Bytes:         rust.BuildBytes(encoding.Bytes),
-				Handles:       buildHandles(encoding.Handles),
 				HandleValues:  buildHandleValues(encoding.Handles),
 				UnusedHandles: unusedHandles,
 				EqualityCheck: equalityCheck,
@@ -206,7 +207,6 @@ func decodeFailureCases(gidlDecodeFailures []ir.DecodeFailure, schema mixer.Sche
 				ValueType:     valueType,
 				WireValueType: wireValueType,
 				Bytes:         rust.BuildBytes(encoding.Bytes),
-				Handles:       buildHandles(encoding.Handles),
 				HandleValues:  buildHandleValues(encoding.Handles),
 				ErrorPattern:  errorPattern,
 			})

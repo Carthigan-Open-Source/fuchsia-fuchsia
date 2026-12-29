@@ -5,7 +5,9 @@
 package resultdb
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -208,7 +210,7 @@ func TestSendData(t *testing.T) {
 	client.semaphore <- struct{}{}
 
 	payload := `{"testResults":[{"testId":"foo"}]}`
-	if err := client.SendData([]byte(payload), "ReportTestResults"); err != nil {
+	if err := client.SendData(context.Background(), []byte(payload), "ReportTestResults"); err != nil {
 		t.Fatalf("SendData failed: %v", err)
 	}
 
@@ -239,8 +241,24 @@ func TestSendDataError(t *testing.T) {
 	}
 	client.semaphore <- struct{}{}
 
-	if err := client.SendData([]byte(`{}`), "ReportTestResults"); err == nil {
+	if err := client.SendData(context.Background(), []byte(`{}`), "ReportTestResults"); err == nil {
 		t.Errorf("expected error for HTTP 400, got nil")
+	}
+}
+
+func TestSendDataCanceledContext(t *testing.T) {
+	client := &Client{
+		resultSink: &resultSink{
+			AuthToken:      "test-token",
+			ResultSinkAddr: "127.0.0.1:0",
+		},
+		httpClient: &http.Client{},
+		semaphore:  make(chan struct{}, 1),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := client.SendData(ctx, []byte(`{}`), "ReportTestResults"); !errors.Is(err, context.Canceled) {
+		t.Errorf("SendData(canceled ctx) = %v, want context.Canceled", err)
 	}
 }
 
@@ -462,7 +480,7 @@ func TestClientKeepAlive(t *testing.T) {
 		t.Fatalf("NewClient failed: %s", err)
 	}
 	for i := 0; i < 20; i++ {
-		if err := client.SendData([]byte(`{}`), "ReportTestResults"); err != nil {
+		if err := client.SendData(context.Background(), []byte(`{}`), "ReportTestResults"); err != nil {
 			t.Fatalf("SendData(%d) failed: %s", i, err)
 		}
 	}

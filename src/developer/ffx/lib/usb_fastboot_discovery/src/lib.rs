@@ -159,6 +159,28 @@ where
     )
 }
 
+pub fn recommended_watcher_with_initial_scan_done<F, D>(
+    event_handler: F,
+    on_initial_scan_done: D,
+) -> FastbootUsbWatcher
+where
+    F: FastbootEventHandler,
+    D: FnOnce() + Send + 'static,
+{
+    FastbootUsbWatcher::new_with_initial_scan_done(
+        event_handler,
+        DefaultSerialFinder {},
+        UnversionedFastbootUsbTester {},
+        Duration::from_secs(3),
+        Some(Box::new(on_initial_scan_done)),
+    )
+}
+
+enum DiscoveryMessage {
+    Event(FastbootEvent),
+    InitialScanDone(Box<dyn FnOnce() + Send + 'static>),
+}
+
 impl FastbootUsbWatcher {
     pub fn new<F, W, O>(event_handler: F, finder: W, opener: O, interval: Duration) -> Self
     where
@@ -166,11 +188,32 @@ impl FastbootUsbWatcher {
         W: SerialNumberFinder,
         O: FastbootUsbTester,
     {
+        Self::new_with_initial_scan_done(event_handler, finder, opener, interval, None)
+    }
+
+    fn new_with_initial_scan_done<F, W, O>(
+        event_handler: F,
+        finder: W,
+        opener: O,
+        interval: Duration,
+        on_initial_scan_done: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) -> Self
+    where
+        F: FastbootEventHandler,
+        W: SerialNumberFinder,
+        O: FastbootUsbTester,
+    {
         let mut res = Self { discovery_task: None, drain_task: None };
 
-        let (sender, receiver) = async_channel::bounded::<FastbootEvent>(1);
+        let (sender, receiver) = async_channel::bounded::<DiscoveryMessage>(1);
 
-        res.discovery_task.replace(Task::local(discovery_loop(sender, finder, opener, interval)));
+        res.discovery_task.replace(Task::local(discovery_loop(
+            sender,
+            finder,
+            opener,
+            interval,
+            on_initial_scan_done,
+        )));
         res.drain_task.replace(Task::local(handle_events_loop(receiver, event_handler)));
 
         res
@@ -178,10 +221,11 @@ impl FastbootUsbWatcher {
 }
 
 async fn discovery_loop<F, O>(
-    events_out: async_channel::Sender<FastbootEvent>,
+    events_out: async_channel::Sender<DiscoveryMessage>,
     mut finder: F,
     mut opener: O,
     discovery_interval: Duration,
+    mut on_initial_scan_done: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) -> ()
 where
     F: SerialNumberFinder,
@@ -206,7 +250,9 @@ where
             log::trace!("Inserting new serial: {}", serial);
             if serials.insert(serial.clone()) {
                 log::trace!("Sending discovered event for serial: {}", serial);
-                let _ = events_out.send(FastbootEvent::Discovered(serial.clone())).await;
+                let _ = events_out
+                    .send(DiscoveryMessage::Event(FastbootEvent::Discovered(serial.clone())))
+                    .await;
                 log::trace!("Sent discovered event for serial: {}", serial);
             }
         }
@@ -217,8 +263,13 @@ where
         for serial in missing_serials {
             serials.remove(&serial);
             log::trace!("Sending lost event for serial: {}", serial);
-            let _ = events_out.send(FastbootEvent::Lost(serial.clone())).await;
+            let _ =
+                events_out.send(DiscoveryMessage::Event(FastbootEvent::Lost(serial.clone()))).await;
             log::trace!("Sent lost event for serial: {}", serial);
+        }
+
+        if let Some(done) = on_initial_scan_done.take() {
+            let _ = events_out.send(DiscoveryMessage::InitialScanDone(done)).await;
         }
 
         log::trace!("discovery loop... waiting for {:#?}", discovery_interval);
@@ -226,14 +277,20 @@ where
     }
 }
 
-async fn handle_events_loop<F>(receiver: async_channel::Receiver<FastbootEvent>, mut handler: F)
+async fn handle_events_loop<F>(receiver: async_channel::Receiver<DiscoveryMessage>, mut handler: F)
 where
     F: FastbootEventHandler,
 {
-    loop {
-        let event = receiver.recv().await.expect("FastbootEvent stream closed?");
-        log::trace!("Event loop received event: {:#?}", event);
-        handler.handle_event(event).await;
+    while let Ok(msg) = receiver.recv().await {
+        match msg {
+            DiscoveryMessage::Event(event) => {
+                log::trace!("Event loop received event: {:#?}", event);
+                handler.handle_event(event).await;
+            }
+            DiscoveryMessage::InitialScanDone(done) => {
+                done();
+            }
+        }
     }
 }
 
@@ -1004,5 +1061,45 @@ mod test {
 
         let blocking_path = find_fastboot_sysfs_path_blocking("fastboot-device-123", &sysfs_root);
         assert_eq!(blocking_path.as_deref(), Some(second_dir.as_path()));
+    }
+
+    #[fuchsia::test]
+    async fn test_initial_scan_done_signals_after_initial_events_handled() {
+        let handled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let handled_handler = Arc::clone(&handled);
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+
+        struct FakeSerialFinder(Vec<String>);
+        impl SerialNumberFinder for FakeSerialFinder {
+            async fn find_serial_numbers(&mut self) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+        struct AlwaysReady;
+        impl FastbootUsbTester for AlwaysReady {
+            async fn is_fastboot_usb(&mut self, _serial: &str) -> bool {
+                true
+            }
+        }
+
+        let _watcher = FastbootUsbWatcher::new_with_initial_scan_done(
+            move |ev: FastbootEvent| {
+                if let FastbootEvent::Discovered(serial) = ev {
+                    handled_handler.lock().unwrap().push(serial);
+                }
+            },
+            FakeSerialFinder(vec!["fb-serial-1".to_string(), "fb-serial-2".to_string()]),
+            AlwaysReady,
+            Duration::from_secs(60),
+            Some(Box::new(move || {
+                let _ = done_tx.send(());
+            })),
+        );
+
+        done_rx.await.expect("InitialScanDone should fire after first scan");
+        assert_eq!(
+            *handled.lock().unwrap(),
+            vec!["fb-serial-1".to_string(), "fb-serial-2".to_string()]
+        );
     }
 }

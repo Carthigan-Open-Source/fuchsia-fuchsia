@@ -37,10 +37,14 @@ unfolding and `.ref` environment closure are bounded internally by the exact
 declaration cardinality of the `IrLibraryDecl`, so public lowering functions and
 conformance predicates take no external `fuel` parameter.
 -/
-import sdk.vx.tcb.zircon.types.Types
-import sdk.vx.tcb.fidl.Schema
+module
+
+public import sdk.vx.tcb.zircon.types.Types
+public import sdk.vx.tcb.fidl.Schema
 
 namespace Sdk.Vx.Tcb.Fidl.Ir
+
+@[expose] public section
 
 open Sdk.Vx.Tcb.Zircon.Types
 open Sdk.Vx.Tcb.Fidl.Schema
@@ -638,5 +642,7 @@ def FidlLibraryMatchesIr (lib : IrLibraryDecl)
   lowerIrProtocols lib = some protos ∧
   lowerIrNamedTypes lib = some types ∧
   lowerIrTypeEnv lib protos types = some typeEnv
+
+end
 
 end Sdk.Vx.Tcb.Fidl.Ir

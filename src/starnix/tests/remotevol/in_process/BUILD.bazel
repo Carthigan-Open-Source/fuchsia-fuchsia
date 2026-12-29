@@ -1,0 +1,81 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "in_process_volume_helper_bin_bin",
+    testonly = True,
+    srcs = ["src/debian_programs/in_process_volume_helper.rs"],
+    crate_name = "in_process_volume_helper_bin",
+    crate_root = "src/debian_programs/in_process_volume_helper.rs",
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    tags = ["manual"],
+    target_compatible_with = ["//build/bazel/platforms:linux_flavor_starnix"],
+    deps = ["//third_party/rust_crates/vendor:libc"],
+)
+
+linux_resource(
+    name = "in_process_volume_helper_bin",
+    testonly = True,
+    src = ":in_process_volume_helper_bin_bin",
+    dest = "data/tests/in_process_volume_helper_bin",
+)
+
+fx_component_manifest(
+    name = "seed_volume_manifest",
+    testonly = True,
+    component_name = "seed_volume",
+    manifest = "meta/seed_volume.cml",
+)
+
+fx_component(
+    name = "seed_volume",
+    testonly = True,
+    compiled_manifest = ":seed_volume_manifest",
+    deps = [":in_process_volume_helper_bin"],
+)
+
+fx_component_manifest(
+    name = "check_volume_manifest",
+    testonly = True,
+    component_name = "check_volume",
+    manifest = "meta/check_volume.cml",
+)
+
+fx_component(
+    name = "check_volume",
+    testonly = True,
+    compiled_manifest = ":check_volume_manifest",
+    deps = [":in_process_volume_helper_bin"],
+)
+
+rustc_test(
+    name = "remotevol_in_process_integration_test_bin",
+    srcs = ["src/in_process_test.rs"],
+    crate_root = "src/in_process_test.rs",
+    edition = "2024",
+    # Depends on Fuchsia-only FIDL and fuchsia-component-test targets.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_rust",
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/starnix/tests/remotevol:remotevol_fuchsia_test_util",
+        "//src/sys/lib/cm_rust",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)

@@ -18,8 +18,8 @@ group("ctf-tests") {
 }
 
 # Hand-written GN copy of `test-root` and `fuchsia-hwinfo-tests-package`
-# because the Bazel `fx_package` uses DriverTestRealm Starlark lists that
-# bazel2gn cannot expand.
+# because bazel2gn doesn't support the select() in the `build_only` of the
+# Bazel fx_test().
 fuchsia_test_component("test-root") {
   manifest = "meta/test-root.cml"
   test_type = "ctf"

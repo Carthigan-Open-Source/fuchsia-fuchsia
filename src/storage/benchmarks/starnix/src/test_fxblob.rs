@@ -7,8 +7,6 @@ use erofs_serializer::SerializerNode;
 use fidl::endpoints::{ControlHandle as _, ServerEnd};
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_process_lifecycle::{LifecycleRequest, LifecycleRequestStream};
-use fidl_fuchsia_storage_partitions as fpartitions;
-use fuchsia_component::client::{Service, connect_to_protocol};
 use fuchsia_merkle::Hash;
 use fuchsia_runtime::HandleType;
 use fuchsia_storage_benchmarks::block_devices::BenchmarkVolumeFactory;
@@ -314,13 +312,7 @@ impl Directory for ErofsBlobSubdir {
 
 #[fuchsia::main]
 async fn main() {
-    let partitions = Service::open(fpartitions::PartitionServiceMarker)
-        .expect("failed to open PartitionService");
-    let manager = connect_to_protocol::<fpartitions::PartitionsManagerMarker>()
-        .expect("failed to connect to PartitionsManager");
-    let partition = BenchmarkVolumeFactory::connect_to_test_partition(partitions, manager)
-        .await
-        .expect("failed to open or create test partition in GPT");
+    let partition = BenchmarkVolumeFactory::from_config(true).await;
 
     let fs = Arc::new(Fxblob::new().start_filesystem(&partition).await);
     let erofs_blob = build_erofs_blob();

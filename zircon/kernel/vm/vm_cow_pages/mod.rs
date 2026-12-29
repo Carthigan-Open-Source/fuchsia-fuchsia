@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::anonymous_page_request::AnonymousPageRequest;
-use super::arch_vm_aspace::ARCH_MMU_FLAG_CACHED;
+use super::arch_vm_aspace::CachePolicy;
 use super::attribution::{AttributionCounts, FractionalBytes};
 use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::object::MAX_PIN_COUNT;
@@ -19,7 +19,8 @@ use super::physmap::{paddr_to_physmap, paddr_to_physmap_mut, paddr_to_physmap_pt
 use super::pmm::{self, ALLOC_FLAG_CAN_WAIT, page_queues as pmm_page_queues};
 use super::vm::{vm_get_zero_page, vm_get_zero_page_paddr, vm_ktrace_instant};
 use super::vm_address_region::{allocate_exposed, free_exposed};
-use super::vm_object::SnapshotType;
+use super::vm_mapping::CurrentlyFaulting;
+use super::vm_object::{RangeChange, SnapshotType};
 pub use super::vm_object::{RangeChangeOp, SupplyOptions};
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_page_list::{
@@ -34,7 +35,7 @@ use crate::kernel::types::PAddr;
 use crate::ksync_kernel::{CriticalMutexOrderedPolicy, TrackedCriticalMutex, TrackedMutex};
 use crate::page_cache::PageCache;
 use crate::vm::compression::VmCompression;
-use crate::vm::compressor::{CompressResult, PageAndMetadata, VmCompressor};
+use crate::vm::compressor::{CompressFailReason, CompressResult, PageAndMetadata, VmCompressor};
 use crate::vm::discardable_vmo_tracker::{DiscardableState, DiscardableVmoTracker};
 use crate::vm::pmm_node::{FreeLoanedPagesHolder, PmmOptDelayReuse};
 use bitflags::bitflags;
@@ -56,6 +57,7 @@ use fbl::{
     UninitRecyclable,
 };
 use kalloc::AllocError;
+use kalloc::prelude::*;
 use kprint::kprintln;
 use ksync::{Adoptable, KCell, KMutex, KMutexGuard, LockClass, LockToken};
 use lazy_init::LazyInit;
@@ -65,8 +67,8 @@ use pin_init::{
 use zr::Opaque;
 use zx_status::Status;
 use zx_types::{
-    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_MAX_NAME_LEN, ZX_PAGER_VMO_STATS_MODIFIED,
-    zx_koid_t, zx_paddr_t, zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
+    ZX_MAX_NAME_LEN, ZX_PAGER_VMO_STATS_MODIFIED, zx_koid_t, zx_paddr_t, zx_pager_vmo_stats_t,
+    zx_vmo_lock_state_t,
 };
 
 // The rest of this module lives in the files below. They were split out of this file
@@ -961,8 +963,9 @@ pub struct DeferredOps<'a> {
     // `add_range` for `cow`. It is the cover of the ranges given to `add_range`, which satisfies
     // that clause as they do: the cover of ranges without overflow has no overflow, and by the
     // pinning invariants on `VmCowPages` a page mapped in the kernel address space without
-    // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node it is mapped from, so
-    // the unpinned subranges that the cover adds between the ranges include no such page.
+    // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned through the node it is
+    // mapped from, so the unpinned subranges that the cover adds between the ranges include no
+    // such page.
     range_op: Option<DeferredRangeOp>,
     /// Track any resources that need to be freed after the range change update.
     // Safety invariant: every page linked into `freed_list.list` is an allocated `OBJECT`-state
@@ -1027,8 +1030,7 @@ impl<'a> DeferredOps<'a> {
 
     /// Indicate that the given range change operation should be performed later. Multiple ranges
     /// can be specified, although only a single range that covers all of them will actually be
-    /// invalidated later, and the requested ops must all be the same (a mix of `Unmap` and
-    /// `UnmapZeroPage` can be given, with the entire operation upgraded to `Unmap`).
+    /// invalidated later, and the requested ops must all be the same.
     ///
     /// # Safety
     ///
@@ -1038,7 +1040,7 @@ impl<'a> DeferredOps<'a> {
     ///   overflow and every unpinned subrange of it in any descendant of `self_cow` must satisfy
     ///   `VmObjectPaged::range_change_update_locked`'s safety preconditions (in particular, it
     ///   may not include pages mapped in the kernel address space without
-    ///   `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     unsafe fn add_range(
         self: Pin<&mut Self>,
         self_cow: &VmCowPages,
@@ -1052,18 +1054,7 @@ impl<'a> DeferredOps<'a> {
         let this = self.project();
         match this.range_op {
             Some(range_op) => {
-                if range_op.op != op {
-                    // Permit an UnmapZeroPage to be upgraded to an Unmap. If already an Unmap,
-                    // then ignore any UnmapZeroPage.
-                    if range_op.op == RangeChangeOp::UnmapZeroPage && op == RangeChangeOp::Unmap {
-                        range_op.op = op;
-                    } else {
-                        debug_assert!(
-                            range_op.op == RangeChangeOp::Unmap
-                                && op == RangeChangeOp::UnmapZeroPage
-                        );
-                    }
-                }
+                debug_assert_eq!(range_op.op, op);
                 range_op.range = range_op.range.cover(range);
             }
             None => {
@@ -1342,7 +1333,8 @@ impl<'a> AddPageTransaction<'a> {
     ///   has been called on it, so `slot` is `Some`).
     /// * The `VmCowPages` lock that was held when it was begun must still be held, and no mutating
     ///   page-list operation other than through this transaction may have been performed since.
-    /// * `pl` must be a valid pointer to the `VmPageList` the slot was looked up in.
+    /// * `pl` must be non-null, properly aligned, and point to the live, initialized `VmPageList`
+    ///   the slot was looked up in.
     /// * No `&mut` reference to the slot, or to the node or list it is in, may be live across the
     ///   call: the slot is read through a shared reference. If the slot is empty (so
     ///   `return_empty_slot` runs), no outer raw traversal of `*pl` may be active and no reference
@@ -1358,12 +1350,12 @@ impl<'a> AddPageTransaction<'a> {
             slot_ptr.as_ref().is_empty()
         };
         if is_empty {
-            // SAFETY: `is_empty` implies this slot was empty/newly allocated (not an existing
-            // populated slot visited during a raw traversal); caller guarantees exclusive access
-            // to `*pl` when returning an empty slot, and per `# Safety` `self.slot` came from
-            // `*pl` with no mutating page-list operation since, so the node holding `self.offset`
-            // is still in `*pl`.
-            unsafe { pl.as_mut_unchecked().return_empty_slot(self.offset) };
+            // SAFETY: Per `# Safety`, `pl` is non-null, properly aligned, and points to the live,
+            // initialized `VmPageList`; `is_empty` implies this slot was empty/newly allocated
+            // (not an existing populated slot visited during a raw traversal), so per `# Safety`
+            // no outer raw traversal, concurrent access, or other reference to `*pl` is live and
+            // `*pl` may be borrowed exclusively.
+            unsafe { pl.as_mut_unchecked() }.return_empty_slot(self.offset);
         }
     }
 
@@ -1983,7 +1975,7 @@ impl<'a> PriorityChanger<'a> {
         };
         debug_assert!(status.is_ok()); // infallible
 
-        // Mirrors the deferred-update half of `range_change_update_locked` (keep in sync).
+        // Mirrors the deferred update in `defer_range_change_locked` (keep in sync).
         if let Some(unmap_range) = unmap_range
             && (current.children_list_len_locked(token) != 0 || current.root_has_page_source())
         {
@@ -1994,9 +1986,9 @@ impl<'a> PriorityChanger<'a> {
             // `current`. Per `# Safety`, `token` is for the lock of `current`. `unmap_range` is a
             // page-aligned range within the size of `current`, so it has no overflow. By the
             // pinning invariants on `VmCowPages`, pages mapped in the kernel address space without
-            // `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING` are pinned through the node they are mapped
-            // from, so every unpinned subrange of `current` and its descendants satisfies
-            // `VmObjectPaged::range_change_update_locked`'s safety preconditions when
+            // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` are pinned through the node
+            // they are mapped from, so every unpinned subrange of `current` and its descendants
+            // satisfies `VmObjectPaged::range_change_update_locked`'s safety preconditions when
             // `DeferredOps` runs the child range update on drop.
             unsafe { root_deferred.add_range(current, token, unmap_range, RangeChangeOp::Unmap) };
         }
@@ -2122,8 +2114,9 @@ unsafe impl fbl::PtrTraits for UnmanagedCowPtr {
 ///
 /// # Pinning invariants
 ///
-/// * Any page mapped in the kernel address space without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`
-///   is pinned (`pin_count != 0`) through the `VmCowPages` node it is mapped from.
+/// * Any page mapped in the kernel address space without
+///   `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned (`pin_count != 0`) through
+///   the `VmCowPages` node it is mapped from.
 /// * A pinned page does not move to another `VmCowPages` node's page list while pinned, so the
 ///   node holding it has `pinned_page_count_locked != 0`.
 #[derive(DoublyLinkedListContainable)]
@@ -3042,7 +3035,7 @@ impl VmCowPages {
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
         {
             core::hint::cold_path();
             // SAFETY: `dst` is the physmap address of `dst_page`, so `[dst, dst + ::page::SIZE)`
@@ -3354,7 +3347,7 @@ impl VmCowPages {
     }
 
     /// Returns the parent of this cow pages, may be null. Generally the parent should never be
-    /// directly accessed externally, but this is exposed specifically for tests.
+    /// directly accessed externally, but this is exposed for tests and kernel console diagnostics.
     pub fn debug_get_parent(&self) -> Option<RefPtr<VmCowPages>> {
         self.assert_canary();
         ksync::lock!(let guard = self.lock());
@@ -3594,9 +3587,7 @@ impl VmCowPages {
             // Skip uncached VMOs as we cannot efficiently scan them.
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            if (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
-                & ZX_CACHE_POLICY_MASK)
-                != ZX_CACHE_POLICY_CACHED
+            if unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
             {
                 return false;
             }
@@ -4197,9 +4188,7 @@ impl VmCowPages {
         {
             core::hint::cold_path();
             if is_empty {
-                // SAFETY: `lookup_or_allocate_ptr_raw` returned a live slot at `offset` above and
-                // no node has been erased since, so its node is present in `self.page_list`.
-                unsafe { self.page_list_locked_mut(token).return_empty_slot(offset) };
+                self.page_list_locked_mut(token).return_empty_slot(offset);
             }
             return Err(status);
         }
@@ -4846,11 +4835,13 @@ impl VmCowPages {
     /// `marker_owner` must be a hidden node. If `zero_fork` is true and `self` is not discardable,
     /// the newly allocated page is moved to the anonymous zero-fork page queue. If
     /// `Err(Status::SHOULD_WAIT)` is returned then this indicates a transient allocation failure
-    /// that should be resolved by waiting on the `page_request` and retrying.
+    /// that should be resolved by waiting on the `page_request` and retrying. `currently_faulting`
+    /// is the page fault that the fork is for, if any (see `RangeChange::UnmapZeroPage`).
     ///
     /// # Safety
     ///
     /// * `token` must be for the lock of `self`.
+    /// * `offset` must be page aligned.
     /// * `marker` must be valid for writes (carry mutable provenance, not derived from a shared
     ///   reference) and point to the slot at `owner_offset` of the page list of `marker_owner`,
     ///   whose lock `owner_token` proves is held. The slot must hold a marker, and no reference to
@@ -4889,6 +4880,7 @@ impl VmCowPages {
         zero_fork: bool,
         deferred: Pin<&mut DeferredOps<'_>>,
         page_request: &mut AnonymousPageRequest,
+        currently_faulting: Option<&CurrentlyFaulting<'_>>,
     ) -> Result<VmPagePtr, Status> {
         debug_assert!(self.lock_is_held());
         debug_assert!(marker_owner.lock_is_held());
@@ -4950,22 +4942,32 @@ impl VmCowPages {
 
         // If `marker_owner` has a pending child range update (e.g. a concurrent `dedup_zero_page`
         // whose deferred unmap has not yet run), mappings of `self` may still point to the old
-        // page rather than the shared zero page, so perform a full `Unmap` instead of
-        // `UnmapZeroPage`.
-        let op = if marker_owner.pending_child_range_updates_locked(owner_token) != 0 {
-            RangeChangeOp::Unmap
+        // page rather than the shared zero page, so perform a full `Unmap` that the faulting
+        // mapping does not skip.
+        if marker_owner.pending_child_range_updates_locked(owner_token) != 0 {
+            core::hint::cold_path();
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, `deferred`
+            // was constructed for `self`, and `offset` is page aligned. A page was just added
+            // there, so `offset` is below `VmPageList::MAX_SIZE` and the end of the page does not
+            // overflow. By the pinning invariants on `VmCowPages`, no unpinned page is in a
+            // non-dynamic kernel mapping.
+            unsafe {
+                self.range_change_update_locked(
+                    token,
+                    VmCowRange::new(offset, ::page::SIZE as u64),
+                    RangeChangeOp::Unmap,
+                    Some(deferred),
+                );
+            }
         } else {
-            RangeChangeOp::UnmapZeroPage
-        };
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
-        // `deferred` was constructed for `self`.
-        unsafe {
-            self.range_change_update_locked(
-                token,
-                VmCowRange::new(offset, ::page::SIZE as u64),
-                op,
-                Some(deferred),
-            );
+            // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, `deferred`
+            // was constructed for `self`, and `offset` is page aligned. `out_page` was just
+            // allocated and added there, so it is not pinned. The content of `self` at `offset`
+            // was the marker until now, and no range update of `marker_owner` is pending for its
+            // children, so any mapping of it only maps the shared zero page.
+            unsafe {
+                self.unmap_forked_zero_page_locked(token, offset, currently_faulting, deferred);
+            }
         }
 
         // If asked to explicitly mark zero forks, move to the correct queue. Discardable pages are
@@ -4973,10 +4975,11 @@ impl VmCowPages {
         if zero_fork && !self.is_discardable() {
             // SAFETY: By `complete_add_page_locked`'s safety-usable invariant, `out_page` is an
             // `OBJECT`-state page owned by `self` and assigned to `pmm_page_queues()`. By
-            // `range_change_update_locked`'s safety-usable invariant, the intervening call neither
-            // removes pages from `self` or `pmm_page_queues()` nor releases `self`'s lock.
-            // `self`'s lock (proven held by `token`) remains held continuously across the call, so
-            // no other thread can remove `out_page` from `self` or `pmm_page_queues()`.
+            // the safety-usable invariants of `range_change_update_locked` and
+            // `unmap_forked_zero_page_locked`, the intervening call neither removes pages from
+            // `self` or `pmm_page_queues()` nor releases `self`'s lock. `self`'s lock (proven held
+            // by `token`) remains held continuously across the call, so no other thread can remove
+            // `out_page` from `self` or `pmm_page_queues()`.
             unsafe { pmm_page_queues().move_anonymous_to_anonymous_zero_fork(out_page) };
         }
 
@@ -5231,6 +5234,57 @@ impl VmCowPages {
         (Ok(()), non_loaned_len)
     }
 
+    /// Unmaps the shared zero page from all mappings of the page at `offset`, which was just forked
+    /// from it. If the fork is for the page fault `currently_faulting`, the mapping that is
+    /// faulting can skip the unmap (see `RangeChange::UnmapZeroPage`).
+    ///
+    /// Does what `range_change_update_locked` does for `RangeChangeOp::Unmap`, apart from the
+    /// unmap that the faulting mapping skips, but does not look for pinned pages, as the new page
+    /// is not pinned.
+    ///
+    /// # Safety
+    ///
+    /// * `token` must be for the lock of `self`, and `deferred` must have been made for `self`.
+    /// * `offset` must be page aligned, and `self` must hold a page there that is not pinned.
+    /// * Any mapping of the page at `offset`, in `self` or in a descendant of `self` that sees its
+    ///   content, must only map the shared zero page.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Does not modify `self`'s page list, remove pages from `pmm_page_queues()`, or release
+    /// `self`'s lock.
+    unsafe fn unmap_forked_zero_page_locked(
+        &self,
+        token: &LockToken<'_, VmCowPagesLockClass>,
+        offset: u64,
+        currently_faulting: Option<&CurrentlyFaulting<'_>>,
+        deferred: Pin<&mut DeferredOps<'_>>,
+    ) {
+        self.assert_canary();
+        let range = VmCowRange::new(offset, ::page::SIZE as u64);
+        // SAFETY: Per `# Safety`, `token` is for the lock of `self`, `deferred` was made for `self`
+        // and `offset` is page aligned. `self` holds a page at `offset`, so the end of `range` does
+        // not overflow. That page is not pinned, so by the pinning invariants on `VmCowPages` it is
+        // not in a non-dynamic kernel mapping, in `self` or in a descendant. Nothing below calls
+        // `RefPtr::from_ref` or `RefPtr::add_ref` on the backlink.
+        let backlink = unsafe {
+            self.defer_range_change_locked(token, range, RangeChangeOp::Unmap, Some(deferred))
+        };
+        if let Some(paged) = backlink {
+            debug_assert!(self.lock_is_held());
+            debug_assert!(paged.lock_is_held());
+            debug_assert!(range.is_page_aligned());
+            let change = currently_faulting.map_or(RangeChange::Unmap, RangeChange::UnmapZeroPage);
+            // SAFETY: `paged` is the paged backlink of `self`, so it shares the lock of `self`,
+            // which `token` is for. `range` is page aligned and its end does not overflow. Its
+            // page is not pinned, so it is not in a non-dynamic kernel mapping, as above. Per
+            // `# Safety`, any mapping of it only maps the shared zero page.
+            unsafe {
+                paged.range_change_update_locked(range, change, token);
+            }
+        }
+    }
+
     /// Applies the specific operation to all mappings in the given range. The mappings for the
     /// current object are operated on immediately, with any children being operated on using
     /// `deferred`. If the caller knows that no `DeferredOps` is needed (e.g. the VMO has no
@@ -5245,7 +5299,7 @@ impl VmCowPages {
     ///   overflow and every unpinned subrange of it in `self` (and in any descendant of `self` when
     ///   `deferred` is `Some`) must satisfy `VmObjectPaged::range_change_update_locked`'s safety
     ///   preconditions (in particular, it may not include pages mapped in the kernel address space
-    ///   without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   without `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
@@ -5262,11 +5316,49 @@ impl VmCowPages {
     pub unsafe fn range_change_update_locked(
         &self,
         token: &LockToken<'_, VmCowPagesLockClass>,
-        mut range: VmCowRange,
+        range: VmCowRange,
         op: RangeChangeOp,
         deferred: Option<Pin<&mut DeferredOps<'_>>>,
     ) {
         self.assert_canary();
+        // SAFETY: The contract of `defer_range_change_locked` is that of this function, and per
+        // `range_change_update_mappings_locked`'s `# Safety-usable invariant` (backed by
+        // `VmObjectPaged::range_change_update_locked`'s `# Safety-usable invariant`), nothing
+        // calls `RefPtr::from_ref` or `RefPtr::add_ref` on `paged_ref`.
+        let backlink = unsafe { self.defer_range_change_locked(token, range, op, deferred) };
+        if let Some(paged_ref) = backlink {
+            let range = range.expand_till_page_aligned();
+            // SAFETY: `paged_ref` is `self`'s paged backlink so it shares `self`'s lock, which
+            // `token` witnesses per `# Safety`, and `range` was just expanded to page alignment.
+            // Per `# Safety`, that does not overflow, and the unpinned subranges of `range`
+            // satisfy the callee's preconditions.
+            unsafe {
+                self.range_change_update_mappings_locked(token, paged_ref, range, op);
+            }
+        }
+    }
+
+    /// The part of `range_change_update_locked` that comes before the mappings of `self`: has the
+    /// copy-on-write children operated on later using `deferred`, and returns the paged backlink
+    /// of `self` if `range` is not empty.
+    ///
+    /// # Safety
+    ///
+    /// The contract of `range_change_update_locked`. The caller must also ensure that nothing calls
+    /// `RefPtr::from_ref` or `RefPtr::add_ref` on the returned `VmObjectPaged`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Does not modify `self`'s page list, remove pages from `pmm_page_queues()`, or release
+    /// `self`'s lock.
+    #[inline(always)]
+    unsafe fn defer_range_change_locked<'a>(
+        &'a self,
+        token: &'a LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        op: RangeChangeOp,
+        deferred: Option<Pin<&mut DeferredOps<'_>>>,
+    ) -> Option<&'a VmObjectPaged> {
         // If we have children (or this is a pager backed hierarchy) then potentially need to
         // perform deferred operations.
         if self.children_list_len_locked(token) != 0 || self.root_has_page_source() {
@@ -5283,20 +5375,12 @@ impl VmCowPages {
                 debug_assert_eq!(op, RangeChangeOp::RemoveWrite);
             }
         }
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and per
-        // `range_change_update_mappings_locked`'s `# Safety-usable invariant` (backed by
-        // `VmObjectPaged::range_change_update_locked`'s `# Safety-usable invariant`), nothing
-        // calls `RefPtr::from_ref` or `RefPtr::add_ref` on `paged_ref`.
-        if !range.is_empty()
-            && let Some(paged_ref) = unsafe { self.get_paged_backlink_locked(token) }
-        {
-            range = range.expand_till_page_aligned();
-            // SAFETY: `paged_ref` is `self`'s paged backlink so it shares `self`'s lock, which
-            // `token` witnesses per `# Safety`, and `range` was just expanded to page alignment.
-            unsafe {
-                self.range_change_update_mappings_locked(token, paged_ref, range, op);
-            }
+        if range.is_empty() {
+            return None;
         }
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and nothing
+        // calls `RefPtr::from_ref` or `RefPtr::add_ref` on the returned reference.
+        unsafe { self.get_paged_backlink_locked(token) }
     }
 
     /// Apply the specified operation to all mappings of `paged` in the given range.
@@ -5315,7 +5399,7 @@ impl VmCowPages {
     ///   of `range` (every page-aligned subrange holding no page in `self`'s page list with
     ///   `pin_count != 0`) must satisfy `VmObjectPaged::range_change_update_locked`'s safety
     ///   preconditions (in particular, it may not include pages mapped in the kernel address space
-    ///   without `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    ///   without `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     ///
     /// # Safety-usable invariant
     ///
@@ -5349,14 +5433,14 @@ impl VmCowPages {
             // `self`'s page list holds no pinned pages, so the entire `range` is an unpinned
             // subrange satisfying `VmObjectPaged::range_change_update_locked`'s preconditions.
             unsafe {
-                paged.range_change_update_locked(range, op, token);
+                paged.range_change_update_locked(range, op.as_change(), token);
             }
         } else {
             core::hint::cold_path();
             // The operation is permitted for any page unless it is mapped within the kernel address
-            // space without the VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING flag. Since being mapped in
-            // the kernel requires a page to be pinned, we can avoid illegal operations by simply
-            // skipping all pinned pages.
+            // space without the `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` flag.
+            // Since being mapped in the kernel requires a page to be pinned, we can avoid illegal
+            // operations by simply skipping all pinned pages.
             let mut maybe_unpinned_start = range.offset;
             let status = self.page_list_locked(token).for_every_page_in_range(
                 range.offset,
@@ -5379,7 +5463,7 @@ impl VmCowPages {
                         unsafe {
                             paged.range_change_update_locked(
                                 VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
-                                op,
+                                op.as_change(),
                                 token,
                             );
                         }
@@ -5400,7 +5484,7 @@ impl VmCowPages {
                 unsafe {
                     paged.range_change_update_locked(
                         VmCowRange::new(maybe_unpinned_start, unpinned_portion_len),
-                        op,
+                        op.as_change(),
                         token,
                     );
                 }
@@ -5421,7 +5505,7 @@ impl VmCowPages {
     /// overflow and every unpinned subrange of it in any descendant of `self` must satisfy
     /// `VmObjectPaged::range_change_update_locked`'s safety preconditions (in particular, it may
     /// not include pages mapped in the kernel address space without
-    /// `VMAR_FLAG_DEBUG_DYNAMIC_KERNEL_MAPPING`).
+    /// `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING`).
     #[inline(never)]
     unsafe fn range_change_update_cow_children(&self, range: VmCowRange, op: RangeChangeOp) {
         self.assert_canary();
@@ -5819,9 +5903,8 @@ impl VmCowPages {
                         // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
                         // lock, which `token` witnesses.
                         cannot_reclaim =
-                            (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
-                                & ZX_CACHE_POLICY_MASK)
-                                != ZX_CACHE_POLICY_CACHED;
+                            unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
+                                != CachePolicy::Cached;
                     }
                     // SAFETY: `page` is owned by `self` and already in a page queue.
                     unsafe {
@@ -5928,9 +6011,8 @@ impl VmCowPages {
                         // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
                         // lock, which `token` witnesses.
                         cannot_reclaim =
-                            (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
-                                & ZX_CACHE_POLICY_MASK)
-                                != ZX_CACHE_POLICY_CACHED;
+                            unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
+                                != CachePolicy::Cached;
                     }
                     // SAFETY: `page` is owned by `self` and not yet in any page queue.
                     unsafe {
@@ -7650,7 +7732,7 @@ impl VmCowPages {
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
         {
             core::hint::cold_path();
             // SAFETY: Two operations. `page.paddr()`: `page` is in `self`'s page list while `token`
@@ -7994,32 +8076,6 @@ unsafe fn unlink_discardable_tracker(cow: &VmCowPages, tracker: Pin<&Discardable
     // SAFETY: Per `# Safety`, `tracker` is the discardable tracker of `cow`, and `guard` holds
     // `cow.lock()`.
     unsafe { tracker.remove_from_discardable_list_locked(guard.as_mut().token_mut()) };
-}
-
-/// Consumes an owned `VmCowPages` reference (as returned by
-/// `rust_vm_object_paged_debug_get_cow_pages`), walks up to the root of its COW tree, dumps the
-/// tree, and releases the reference.
-///
-/// This acquires the lock of every node in `cow`'s tree in turn: of `cow` and its ancestors on the
-/// walk up, and of the root and all of its descendants for the dump. The caller must hold none of
-/// them and must be in a blockable thread context with no spinlocks held and no active
-/// `ChainLockTransaction`.
-///
-/// # Safety
-///
-/// * `cow` must be a non-null owned pointer produced by `RefPtr::into_raw` (e.g. from
-///   `rust_vm_object_paged_debug_get_cow_pages`) and must not be used after this call.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/object/diagnostics.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_vm_cow_pages_debug_dump_tree_from(cow: NonNull<VmCowPages>) {
-    // SAFETY: Per `# Safety`, `cow` is a valid owned pointer produced by `RefPtr::into_raw` that
-    // is not used afterwards.
-    let mut cow = unsafe { RefPtr::from_raw(cow.as_ptr()) };
-    while let Some(parent) = cow.debug_get_parent() {
-        cow = parent;
-    }
-    cow.debug_dump_tree();
 }
 
 /// Borrows `cow`'s VMO name. Used for `vm_ktrace_instant!` trace events.

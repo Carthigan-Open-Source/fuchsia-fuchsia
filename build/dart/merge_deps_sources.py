@@ -46,7 +46,7 @@ def main() -> int:
     # Merges sources of this target, and all of its dependencies.
     all_sources = set(args.sources)
     for f in args.source_lists:
-        with open(f, "r") as f:
+        with open(f) as f:
             all_sources.update(json.load(f))
     json.dump(sorted(all_sources), args.output)
 

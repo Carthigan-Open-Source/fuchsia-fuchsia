@@ -7,6 +7,7 @@
 #include <lib/zx/event.h>
 #endif
 
+#include <lib/magma/platform/platform_handle.h>
 #include <lib/magma/platform/platform_semaphore.h>
 #include <lib/magma/util/dlog.h>
 #include <lib/magma/util/short_macros.h>
@@ -123,8 +124,6 @@ class TestPlatformSemaphore : public testing::Test {
   }
 };
 
-}  // namespace
-
 TEST_F(TestPlatformSemaphore, MultiThread) { TestMultiThread(); }
 
 TEST_F(TestPlatformSemaphore, ImportEvent) { TestImportEvent(); }
@@ -134,6 +133,11 @@ TEST_F(TestPlatformSemaphore, ImportEventOneShot) { TestImportEvent(/*one_shot=*
 TEST_F(TestPlatformSemaphore, ImportCounter) { TestImportCounter(); }
 
 TEST_F(TestPlatformSemaphore, ImportCounterOneShot) { TestImportCounter(/*one_shot=*/true); }
+
+TEST_F(TestPlatformSemaphore, ImportInvalidHandle) {
+  EXPECT_EQ(nullptr, magma::PlatformSemaphore::Import(magma::PlatformHandle::kInvalidHandle,
+                                                      /*flags=*/0));
+}
 
 TEST_F(TestPlatformSemaphore, Timestamp) {
   auto semaphore = magma::PlatformSemaphore::Create();
@@ -155,3 +159,5 @@ TEST_F(TestPlatformSemaphore, Timestamp) {
     EXPECT_GT(signal_timestamp_ns, timestamp_ns);
   }
 }
+
+}  // namespace

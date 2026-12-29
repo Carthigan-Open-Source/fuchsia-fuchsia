@@ -10,6 +10,17 @@ use log::{debug, warn};
 
 use crate::types::Error;
 
+/// Connection state of the upstream `fuchsia.bluetooth.fastpair.Provider` client.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// No upstream watcher is registered.
+    Disabled,
+    /// An upstream watcher is registered and open.
+    Enabled,
+    /// A previously registered upstream watcher has closed and awaits `reset()`.
+    Closed,
+}
+
 /// Manages the state of a connection an upstream `fuchsia.bluetooth.fastpair.Provider` client that
 /// has requested to enable the Provider service.
 pub struct FastPairConnectionManager {
@@ -34,8 +45,16 @@ impl FastPairConnectionManager {
         Self { watcher: Some(watcher) }
     }
 
+    pub fn state(&self) -> ConnectionState {
+        match &self.watcher {
+            None => ConnectionState::Disabled,
+            Some(h) if h.is_closed() => ConnectionState::Closed,
+            Some(_) => ConnectionState::Enabled,
+        }
+    }
+
     pub fn is_enabled(&self) -> bool {
-        self.watcher.as_ref().is_some_and(|h| !h.is_closed())
+        self.state() == ConnectionState::Enabled
     }
 
     pub fn set(&mut self, watcher: ProviderWatcherProxy) -> Result<(), Error> {
@@ -103,8 +122,8 @@ pub(crate) mod tests {
             let _ = responder.send();
         }
 
-        pub async fn make_enable_request(
-        ) -> (QueryResponseFut<Result<(), i32>>, ServiceRequest, Self) {
+        pub async fn make_enable_request()
+        -> (QueryResponseFut<Result<(), i32>>, ServiceRequest, Self) {
             let (c, mut s) = create_proxy_and_stream::<ProviderMarker>();
             let (watcher_client, watcher_server) = create_request_stream::<ProviderWatcherMarker>();
             let mock_client = Self { connection: watcher_server };
@@ -124,6 +143,7 @@ pub(crate) mod tests {
     async fn fast_pair_connection_to_client() {
         let mut connection = FastPairConnectionManager::new();
         assert!(!connection.is_enabled());
+        assert_eq!(connection.state(), ConnectionState::Disabled);
         // With no upstream client, the closed future should never resolve.
         let closed_fut = connection.on_upstream_client_closed();
         assert_matches!(closed_fut.now_or_never(), None);
@@ -131,6 +151,7 @@ pub(crate) mod tests {
         let (mut mock_client, c) = MockUpstreamClient::new();
         assert_matches!(connection.set(c), Ok(_));
         assert!(connection.is_enabled());
+        assert_eq!(connection.state(), ConnectionState::Enabled);
         // Upstream client is set and active, closed future should not resolve.
         let closed_fut = connection.on_upstream_client_closed();
         assert_matches!(closed_fut.now_or_never(), None);
@@ -151,10 +172,16 @@ pub(crate) mod tests {
         let closed_fut = connection.on_upstream_client_closed();
         let () = closed_fut.await;
         assert!(!connection.is_enabled());
+        assert_eq!(connection.state(), ConnectionState::Closed);
 
         // Trying to set another client is OK now that the previous one finished.
         let (_mock_client2, c2) = MockUpstreamClient::new();
         assert_matches!(connection.set(c2), Ok(_));
         assert!(connection.is_enabled());
+        assert_eq!(connection.state(), ConnectionState::Enabled);
+
+        connection.reset();
+        assert!(!connection.is_enabled());
+        assert_eq!(connection.state(), ConnectionState::Disabled);
     }
 }

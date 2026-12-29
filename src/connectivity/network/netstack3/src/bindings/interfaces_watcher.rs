@@ -301,7 +301,8 @@ impl WatcherOptions {
                 }
 
                 match assignment_state.expect("required field") {
-                    finterfaces::AddressAssignmentState::Assigned => true,
+                    finterfaces::AddressAssignmentState::Assigned
+                    | finterfaces::AddressAssignmentState::Optimistic => true,
                     finterfaces::AddressAssignmentState::Unavailable
                     | finterfaces::AddressAssignmentState::Tentative => {
                         *include_non_assigned_addresses

@@ -31,7 +31,6 @@ use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{EXT4_SUPER_MAGIC, XATTR_NAME_CAPS, errno, error, ino_t, off_t, statfs};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 mod pager;
 
@@ -100,7 +99,7 @@ impl ExtFilesystem {
         // the source device so nonexistent or non-mappable sources (such as `/dev/null` or
         // `/dev/zero` used by filesystem-support probes) report `ENOENT`/`ENODEV` rather than
         // `EROFS`.
-        if !options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY) {
+        if !options.flags.contains(FileSystemFlags::RDONLY) {
             return error!(EROFS);
         }
         let pager_vmo = memory

@@ -172,12 +172,13 @@ impl FuchsiaBootResolver {
         let abi_revision = Self::read_abi_revision(root_dir).await?;
 
         // Read the component manifest (.cm file) directly from the package RootDir.
-        let (cm_vmo, cm_size) = root_dir.get_file_vmo(manifest).await.map_err(|err| match err {
-            package_directory::ReadFileError::NoFileAtPath { .. } => {
-                fresolution::ResolverError::ManifestNotFound
-            }
-            _ => fresolution::ResolverError::Io,
-        })?;
+        let (cm_vmo, cm_size) =
+            root_dir.get_file_vmo(manifest.as_str()).await.map_err(|err| match err {
+                package_directory::ReadFileError::NoFileAtPath { .. } => {
+                    fresolution::ResolverError::ManifestNotFound
+                }
+                _ => fresolution::ResolverError::Io,
+            })?;
 
         let decl_bytes =
             cm_vmo.read_to_vec(0, cm_size).map_err(|_| fresolution::ResolverError::Io)?;
@@ -577,12 +578,13 @@ impl Resolver for FuchsiaBootResolver {
             self.resolve_package(&url, context).await?;
         let abi_revision = Self::read_abi_revision(&root_dir).await?;
 
-        let cm_bytes = root_dir.read_file(url.resource()).await.map_err(|err| match err {
-            package_directory::ReadFileError::NoFileAtPath { .. } => {
-                fresolution::ResolverError::ManifestNotFound
-            }
-            _ => fresolution::ResolverError::Io,
-        })?;
+        let cm_bytes =
+            root_dir.read_file(url.resource().as_str()).await.map_err(|err| match err {
+                package_directory::ReadFileError::NoFileAtPath { .. } => {
+                    fresolution::ResolverError::ManifestNotFound
+                }
+                _ => fresolution::ResolverError::Io,
+            })?;
         let mut dependencies = DirectedGraph::new();
         let decl = resolving::read_and_validate_manifest_bytes(&cm_bytes, &mut dependencies)?;
 

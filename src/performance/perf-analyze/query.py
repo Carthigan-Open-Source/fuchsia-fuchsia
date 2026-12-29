@@ -6,7 +6,8 @@
 
 import json
 import os
-from typing import Any, Sequence, overload
+from collections.abc import Sequence
+from typing import Any, overload
 
 from plugins import SectionResult
 from tp_shell import PerfettoTraceProcessor
@@ -98,7 +99,7 @@ class TpShell:
             file_path = batch_arg[1:]
             if not os.path.exists(file_path):
                 raise FileNotFoundError(f"Batch file not found: {file_path}")
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(file_path, encoding="utf-8") as f:
                 content = f.read()
         else:
             content = batch_arg

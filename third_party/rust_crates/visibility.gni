@@ -24,6 +24,7 @@ md5_visibility = [
   # use this if it's implementing legacy protocols that require MD-5; it should
   # never be used for new cryptographic development.
 
+  "//src/connectivity/bluetooth/lib/bt-obex:*",
   "//src/connectivity/wlan/lib/rsn:*",
 ]
 
@@ -78,7 +79,6 @@ once_cell_visibility = [
   "//src/starnix/modules/ext4:*",
   "//src/starnix/modules/overlayfs:*",
   "//src/storage/ext4:*",
-  "//src/testing/sl4f:*",
 
   # At this time we are not enforcing restrictions on the below.
   "//third_party/*",

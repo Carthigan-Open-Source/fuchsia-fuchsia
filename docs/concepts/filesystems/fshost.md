@@ -85,8 +85,8 @@ In `eng` builds, `fshost` also publishes every discovered block device into
   overlay when `merge_super_and_userdata` is set, and exposes
   `PartitionsManager` and `PartitionsAdmin` for transactional updates and table
   resets.
-* **Fxfs (`#fxfs`, [`/src/storage/fxfs`][fxfs-src], default)**: Static child
-  hosting:
+* **[Fxfs][fxfs-doc] (`#fxfs`, [`/src/storage/fxfs`][fxfs-src], default)**:
+  Static child hosting:
   * `blob` ([Fxblob][fxblob-doc]): Immutable Merkle-verified blobs exposed as
     `blob`, `blob-exec`, `fuchsia.fxfs.BlobCreator`,
     `fuchsia.storage.mapping.MappingProvider`, and
@@ -203,6 +203,7 @@ on a non-Fxfs data filesystem.
 [fvm-src]: /src/storage/fvm
 [zxcrypt-crypt-src]: /src/storage/crypt/zxcrypt
 [memfs-src]: /src/storage/memfs
+[fxfs-doc]: /docs/concepts/filesystems/fxfs.md
 [fxblob-doc]: /docs/concepts/filesystems/fxblob.md
 [blobfs-doc]: /docs/concepts/filesystems/blobfs.md
 [minfs-doc]: /docs/concepts/filesystems/minfs.md

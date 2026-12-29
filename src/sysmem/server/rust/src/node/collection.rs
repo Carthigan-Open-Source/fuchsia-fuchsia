@@ -25,11 +25,11 @@ use crate::node::{
     CollectionServerEnd, IsAlternateOutcome, NodeCommon, NodeOwner, NodeState, RequestOutcome,
     SharedStream, TokenServerEnd, common_get_node_ref, common_is_alternate_for, emplace_orphaned,
     fail_down_from, fail_sync, handle_attach_node_tracking_v2, handle_get_buffer_collection_id_v2,
-    handle_release, handle_set_debug_client_info_v1, handle_set_debug_client_info_v2,
-    handle_set_debug_timeout_log_deadline_v1, handle_set_debug_timeout_log_deadline_v2,
-    handle_set_name_v1, handle_set_name_v2, handle_set_verbose_logging, handle_set_weak_ok_v2,
-    handle_set_weak_v2, handle_sync, is_node_done, log_and_fail_down_from, log_and_fail_node,
-    run_node_stream, token,
+    handle_opt_in_to_constraints_oplock_v2, handle_release, handle_set_debug_client_info_v1,
+    handle_set_debug_client_info_v2, handle_set_debug_timeout_log_deadline_v1,
+    handle_set_debug_timeout_log_deadline_v2, handle_set_name_v1, handle_set_name_v2,
+    handle_set_verbose_logging, handle_set_weak_ok_v2, handle_set_weak_v2, handle_sync,
+    is_node_done, log_and_fail_down_from, log_and_fail_node, run_node_stream, token,
 };
 use crate::node_properties::{
     AllocationResult, ConnectionVersion, ErrorPropagationMode, NodeId, NodeProperties,
@@ -103,6 +103,10 @@ impl CollectionNode {
 
     pub fn node_type_string(&self) -> &'static str {
         "collection"
+    }
+
+    pub fn is_v2(&self) -> bool {
+        matches!(self.control_handle, Some(CollectionControlHandle::V2(_)))
     }
 
     pub fn connection_version(&self) -> ConnectionVersion {
@@ -713,6 +717,14 @@ fn handle_collection_request_v2<O: NodeOwner>(
                 &control_handle,
             )
         }
+        CollReqV2::OptInToConstraintsOplock { payload, control_handle } => {
+            handle_opt_in_to_constraints_oplock_v2(
+                &mut *owner.borrow_mut(),
+                node_id,
+                payload.server_end,
+                &control_handle,
+            )
+        }
         CollReqV2::SetConstraints { payload, control_handle } => {
             fuchsia_trace::duration!(c"gfx", c"BufferCollection::V2::SetConstraints");
             {
@@ -879,6 +891,54 @@ fn handle_collection_request_v2<O: NodeOwner>(
                 buffers_remaining,
                 &control_handle,
             )
+        }
+        CollReqV2::AttachCachedSubtree { payload, control_handle } => {
+            fuchsia_trace::duration!(c"gfx", c"BufferCollection::AttachCachedSubtree");
+            let oplock = {
+                let mut o = owner.borrow_mut();
+                if is_node_done(&*o, node_id) {
+                    return fail_sync_collection(
+                        &mut *o,
+                        node_id,
+                        ConnectionVersion::Version2,
+                        &control_handle,
+                        fsysmem2::Error::ProtocolDeviation,
+                        "BufferCollection::AttachCachedSubtree() attempted when is_done_",
+                    );
+                }
+                let is_set_constraints_seen = o
+                    .tree()
+                    .get(node_id)
+                    .and_then(|p| p.node_state().as_collection())
+                    .is_some_and(|c| c.is_set_constraints_seen);
+                if is_set_constraints_seen {
+                    return fail_sync_collection(
+                        &mut *o,
+                        node_id,
+                        ConnectionVersion::Version2,
+                        &control_handle,
+                        fsysmem2::Error::ProtocolDeviation,
+                        "BufferCollection::AttachCachedSubtree() after SetConstraints()",
+                    );
+                }
+                let Some(oplock) = payload.oplock else {
+                    return fail_sync_collection(
+                        &mut *o,
+                        node_id,
+                        ConnectionVersion::Version2,
+                        &control_handle,
+                        fsysmem2::Error::ProtocolDeviation,
+                        "AttachCachedSubtree() requires oplock set",
+                    );
+                };
+                oplock
+            };
+            // Drop `control_handle` before `attach_cached_subtree` so synchronous failure inside
+            // `fail_down_from` closes the `BufferCollection` server channel strictly before
+            // `AttachNodeTracking` eventpairs assert `ZX_EVENTPAIR_PEER_CLOSED`.
+            drop(control_handle);
+            O::attach_cached_subtree(owner, node_id, oplock);
+            RequestOutcome::Continue
         }
         CollReqV2::_UnknownMethod { ordinal, control_handle, .. } => fail_sync_collection(
             &mut *owner.borrow_mut(),
@@ -1152,10 +1212,28 @@ fn common_attach_token_stage1<O: NodeOwner>(
             "AttachToken on weak collection not (yet?) supported",
         ));
     }
+    if owner
+        .tree()
+        .get(node_id)
+        .and_then(|p| p.node_state().as_collection())
+        .is_some_and(|c| matches!(c.logical_allocation_result, Some(AllocationResult::Err(_))))
+    {
+        return Err(fail_sync_collection(
+            owner,
+            node_id,
+            version,
+            control_handle,
+            fsysmem2::Error::ProtocolDeviation,
+            "AttachToken on failed collection not permitted",
+        ));
+    }
 
     let child_id = owner.tree_mut().new_child(node_id);
     {
         let child = owner.tree_mut().get_mut(child_id).expect("child exists");
+        // `AttachToken()` subtrees are isolated (`DoNotPropagate`) and must not inherit
+        // speculative oplocks from their parent.
+        child.clear_speculative_oplocks();
         // These defaults can be overridden by `Allocator.SetDebugClientInfo()` called before
         // `BindSharedCollection()`, and otherwise help clarify where the attached token /
         // `BufferCollection` channel came from.
@@ -1506,7 +1584,7 @@ fn handle_collection_closed<O: NodeOwner>(
 ) {
     let _keep_alive = Rc::clone(owner);
 
-    let is_done = {
+    let (is_done, is_oplock_invalidated) = {
         let o = owner.borrow();
         let Some(props) = o.tree().get(node_id) else {
             return;
@@ -1514,12 +1592,19 @@ fn handle_collection_closed<O: NodeOwner>(
         let Some(coll) = props.node_state().as_collection() else {
             return;
         };
-        coll.common.is_done
+        (
+            coll.common.is_done,
+            matches!(
+                coll.logical_allocation_result,
+                Some(AllocationResult::Err(fsysmem2::Error::OplockInvalidated))
+            ),
+        )
     };
 
-    if !(status == zx::Status::PEER_CLOSED && is_done) {
+    if !(status == zx::Status::PEER_CLOSED && (is_done || is_oplock_invalidated)) {
         // A collection seeing anything other than clean `Close()`/`Release()` (`is_done == true`)
-        // implies failure of its failure domain. The ability to detect unexpected closure is a main
+        // or closure after `OplockInvalidated` (`is_oplock_invalidated == true`) implies failure of
+        // its failure domain. The ability to detect unexpected closure is a main
         // reason sysmem uses a channel for `BufferCollection` instead of an eventpair; if a
         // participant finds itself with an extra `BufferCollection` it does not need, it should
         // send `Close()`/`Release()` before closing the channel to avoid triggering this failure.

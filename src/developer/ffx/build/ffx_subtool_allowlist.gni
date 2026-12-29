@@ -36,7 +36,6 @@ ffx_subtool_fidl_allowlist = [
   "//sdk/fidl/fuchsia.component.internal:fuchsia.component.internal",
 
   # Used by ffx
-  "//src/developer/ffx/fidl:fuchsia.developer.ffx",
   "//src/developer/ffx/fidl/usb:fuchsia.ffx.usb",
 
   # Used by fuchsia-controller

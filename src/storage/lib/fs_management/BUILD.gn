@@ -2,10 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("fs_management") {
-  public_deps = [ "cpp:fs-management" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -38,6 +34,16 @@ group("tests") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+group("fs_management") {
+  public_deps = [ "//src/storage/lib/fs_management/cpp:fs-management" ]
+  visibility = [
+    ":*",
+    "//src/devices/block/drivers/ramdisk/test:*",
+    "//src/storage/*",
+    "//src/zircon/bin/hwstress:*",
+  ]
+}
 
 expect_includes("fs_management_shard") {
   includes = [ "client.shard.cml" ]

@@ -79,6 +79,28 @@ bool IsExpectedFidlDisconnect(const ErrorType& error) {
   }
 }
 
+size_t ProbeBulkMtu(fidl::UnownedClientEnd<fendpoint::Endpoint> endpoint_client) {
+  auto result = fidl::Call(endpoint_client)->GetInfo();
+  if (result.is_error()) {
+    const zx_status_t status = result.error_value().is_framework_error()
+                                   ? result.error_value().framework_error().status()
+                                   : result.error_value().domain_error();
+    if (status != ZX_ERR_NOT_SUPPORTED) {
+      FDF_SLOG(WARNING, "Endpoint.GetInfo failed; falling back to default MTU",
+               KV("status", result.error_value().FormatDescription()));
+    }
+    return VsockUsb::kFallbackMtu;
+  }
+  if (result->info().Which() != fendpoint::EndpointInfo::Tag::kBulk) {
+    FDF_SLOG(WARNING, "Endpoint.GetInfo returned non-bulk info; falling back to default MTU");
+    return VsockUsb::kFallbackMtu;
+  }
+  if (result->info().bulk()->supports_scatter_gather().value_or(false)) {
+    return VsockUsb::kScatterGatherMtu;
+  }
+  return VsockUsb::kFallbackMtu;
+}
+
 }  // namespace
 
 zx::result<> VsockUsb::Start(fdf::DriverContext context) {
@@ -131,6 +153,12 @@ zx::result<> VsockUsb::Start(fdf::DriverContext context) {
   FDF_LOG(DEBUG, "Out endpoint address %d", descriptors_.out_ep.b_endpoint_address);
   FDF_LOG(DEBUG, "In endpoint address %d", descriptors_.in_ep.b_endpoint_address);
 
+  const size_t bulk_out_mtu = ProbeBulkMtu(bulk_out_endpoints->client.borrow());
+  const size_t bulk_in_mtu = ProbeBulkMtu(bulk_in_endpoints->client.borrow());
+  mtu_ = std::min(bulk_out_mtu, bulk_in_mtu);
+  FDF_LOG(INFO, "USB vsock bulk request MTU: %zu (out=%zu, in=%zu)", mtu_, bulk_out_mtu,
+          bulk_in_mtu);
+
   zx_status_t status = bulk_out_ep_.Init(std::move(bulk_out_endpoints->client), dispatcher());
   if (status != ZX_OK) {
     FDF_SLOG(ERROR, "Failed to init UsbEndpoint", KV("endpoint", "out"),
@@ -140,6 +168,7 @@ zx::result<> VsockUsb::Start(fdf::DriverContext context) {
   bulk_out_ep_.SetOnUnbind([this] {
     bulk_out_endpoint_dead_ = true;
     bulk_out_cancelled_ = true;
+    AbortPendingMtuChange(ZX_ERR_PEER_CLOSED);
     CheckUnconfigureComplete();
     if (std::holds_alternative<ShuttingDown>(state_) && !HasPendingRequests()) {
       ShutdownComplete();
@@ -305,7 +334,7 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
   }
 
   ZX_DEBUG_ASSERT(bulk_in_ep_.GetTotalCount() == 0);
-  if (const size_t actual = bulk_in_ep_.AddRequests(kRequestPoolSize, kMtu); actual == 0) {
+  if (const size_t actual = bulk_in_ep_.AddRequests(kRequestPoolSize, mtu_); actual == 0) {
     FDF_SLOG(ERROR, "Could not allocate any requests for IN endpoint",
              KV("wanted", kRequestPoolSize));
     (void)DisableAndUnpinEndpoints();
@@ -315,7 +344,7 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
              KV("wanted", kRequestPoolSize), KV("got", actual));
   }
   ZX_DEBUG_ASSERT(bulk_out_ep_.GetTotalCount() == 0);
-  if (const size_t actual = bulk_out_ep_.AddRequests(kRequestPoolSize, kMtu); actual == 0) {
+  if (const size_t actual = bulk_out_ep_.AddRequests(kRequestPoolSize, mtu_); actual == 0) {
     FDF_SLOG(ERROR, "Could not allocate any requests for OUT endpoint",
              KV("wanted", kRequestPoolSize));
     (void)DisableAndUnpinEndpoints();
@@ -339,8 +368,121 @@ zx_status_t VsockUsb::ConfigureEndpoints() {
   return ZX_OK;
 }
 
+zx_status_t VsockUsb::QueueBulkOutRequests(bool flush_cache) {
+  const size_t transfer_size = BulkOutTransferSize();
+  std::vector<usb::FidlRequest> requests;
+  while (auto req = bulk_out_ep_.GetRequest()) {
+    req->reset_buffers(bulk_out_ep_.GetMapped());
+    if (flush_cache) {
+      zx_status_t cache_status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
+      if (cache_status != ZX_OK) {
+        FDF_SLOG(ERROR, "Cache flush failed", KV("status", zx_status_get_string(cache_status)));
+      }
+    }
+    ZX_ASSERT((*req)->data().has_value() && !(*req)->data()->empty());
+    (*req)->data()->at(0).size(transfer_size);
+    requests.emplace_back(std::move(*req));
+  }
+  if (!requests.empty()) {
+    FDF_SLOG(TRACE, "Queueing read requests", KV("count", requests.size()),
+             KV("size", transfer_size));
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requests));
+    if (!result.ok()) {
+      FDF_SLOG(ERROR, "Failed to QueueRequests", KV("status", result.FormatDescription()));
+      return result.status();
+    }
+  }
+  bulk_out_inspect_.UpdateRxQueue(bulk_out_ep_.GetInFlightCount());
+  return ZX_OK;
+}
+
+void VsockUsb::AbortPendingMtuChange(zx_status_t status) {
+  ++bulk_out_resize_gen_;
+  bulk_out_resize_in_progress_ = false;
+  mtu_change_out_cancelled_ = false;
+  if (!mtu_change_completer_.has_value()) {
+    return;
+  }
+  auto completer = std::move(*mtu_change_completer_);
+  mtu_change_completer_.reset();
+  completer.ReplyError(status);
+}
+
+void VsockUsb::BeginBulkOutResize(size_t new_mtu) {
+  pending_mtu_ = new_mtu;
+  if (bulk_out_resize_in_progress_) {
+    CheckMtuChangeComplete();
+    return;
+  }
+  const uint64_t gen = ++bulk_out_resize_gen_;
+  bulk_out_resize_in_progress_ = true;
+  mtu_change_out_cancelled_ = false;
+  if (bulk_out_ep_.client().is_valid()) {
+    bulk_out_ep_->CancelAll().Then(
+        [this, gen](fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
+          if (!bulk_out_resize_in_progress_ || gen != bulk_out_resize_gen_) {
+            return;
+          }
+          mtu_change_out_cancelled_ = true;
+          if (result.is_error() && !IsExpectedFidlDisconnect(result.error_value())) {
+            FDF_LOG(WARNING, "Failed to cancel bulk out endpoint for MTU change: %s",
+                    result.error_value().FormatDescription().c_str());
+          }
+          CheckMtuChangeComplete();
+        });
+  } else {
+    mtu_change_out_cancelled_ = true;
+    CheckMtuChangeComplete();
+  }
+}
+
+void VsockUsb::CheckMtuChangeComplete() {
+  if (!bulk_out_resize_in_progress_) {
+    return;
+  }
+  if (!Online() || !endpoints_configured_ || unconfigure_completer_.has_value()) {
+    AbortPendingMtuChange(ZX_ERR_CANCELED);
+    return;
+  }
+  if (bulk_out_endpoint_dead_) {
+    AbortPendingMtuChange(ZX_ERR_PEER_CLOSED);
+    return;
+  }
+  if (!mtu_change_out_cancelled_ || !bulk_out_ep_.RequestsFull()) {
+    return;
+  }
+  active_mtu_ = pending_mtu_;
+  bulk_out_resize_in_progress_ = false;
+  mtu_change_out_cancelled_ = false;
+  std::optional<SetTransferMtuCompleter::Async> completer = std::move(mtu_change_completer_);
+  mtu_change_completer_.reset();
+
+  if (auto* state = std::get_if<Running>(&state_)) {
+    state->UpdateTxThreshold(active_mtu_);
+  }
+
+  zx_status_t queue_status = QueueBulkOutRequests(/*flush_cache=*/false);
+  if (queue_status == ZX_OK) {
+    HandleSocketAvailable();
+  } else if (auto* running = std::get_if<Running>(&state_); running && running->has_peer_socket()) {
+    ResetState();
+  }
+  if (completer.has_value()) {
+    if (queue_status != ZX_OK) {
+      completer->ReplyError(queue_status);
+    } else {
+      completer->ReplySuccess();
+    }
+  }
+}
+
 zx_status_t VsockUsb::StartSocketSession() {
   FDF_LOG(TRACE, "Setting state to Running");
+  const bool needs_out_reset =
+      (active_mtu_ != kDefaultMtu || bulk_out_resize_in_progress_) && !bulk_out_ep_.RequestsFull();
+  AbortPendingMtuChange(ZX_ERR_CANCELED);
+  active_mtu_ = kDefaultMtu;
+
   zx::socket socket;
   zx::socket peer_socket;
 
@@ -350,30 +492,30 @@ zx_status_t VsockUsb::StartSocketSession() {
     // say we shouldn't try to handle, and invalid arguments, which should be impossible.
     FDF_SLOG(FATAL, "Failed to create socket", KV("status", zx_status_get_string(status)));
   }
-  state_ = Running(std::move(socket), std::move(peer_socket), this);
+  const size_t tx_threshold = active_mtu_;
+  status = socket.set_property(ZX_PROP_SOCKET_TX_THRESHOLD, &tx_threshold, sizeof(tx_threshold));
+  if (status != ZX_OK) {
+    FDF_SLOG(ERROR, "Failed to set socket TX threshold", KV("threshold", tx_threshold),
+             KV("status", zx_status_get_string(status)));
+    return status;
+  }
+  if (++current_link_id_ == 0) {
+    ++current_link_id_;
+  }
+  state_ = Running(std::move(socket), std::move(peer_socket), tx_threshold, this);
   SyncInspectState();
-  HandleSocketAvailable();
   ProcessReadsFromSocket();
 
-  std::vector<usb::FidlRequest> requests;
-  while (auto req = bulk_out_ep_.GetRequest()) {
-    req->reset_buffers(bulk_out_ep_.GetMapped());
-    zx_status_t cache_status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
-    if (cache_status != ZX_OK) {
-      FDF_SLOG(ERROR, "Cache flush failed", KV("status", zx_status_get_string(cache_status)));
-    }
-
-    requests.emplace_back(std::move(*req));
+  if (needs_out_reset) {
+    BeginBulkOutResize(kDefaultMtu);
+    return ZX_OK;
   }
-  if (!requests.empty()) {
-    FDF_SLOG(TRACE, "Queueing read requests", KV("count", requests.size()));
-    fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requests));
-    if (!result.ok()) {
-      FDF_SLOG(ERROR, "Failed to QueueRequests", KV("status", result.FormatDescription()));
-      return result.status();
-    }
+  status = QueueBulkOutRequests(/*flush_cache=*/true);
+  if (status != ZX_OK) {
+    ResetState();
+    return status;
   }
-
+  HandleSocketAvailable();
   return ZX_OK;
 }
 
@@ -401,6 +543,7 @@ zx_status_t VsockUsb::UnconfigureEndpoints(bool disable_immediately) {
   FDF_LOG(TRACE, "UnconfigureEndpoints: Setting endpoint state to unconfigured");
   state_ = Unconfigured();
   SyncInspectState();
+  AbortPendingMtuChange(ZX_ERR_CANCELED);
 
   CancelAllEndpoints();
 
@@ -661,16 +804,19 @@ void VsockUsb::HandleSocketReadable(async_dispatcher_t*, async::WaitBase*, zx_st
   const size_t old_index = state_.index();
   std::visit(
       [this, data, &actual, &status](auto&& state) {
-        state_ = std::forward<decltype(state)>(state).SendData(data, kMtu, &actual, &status);
+        state_ = std::forward<decltype(state)>(state).SendData(data, mtu_, &actual, &status);
       },
       std::move(state_));
   if (state_.index() != old_index) {
     SyncInspectState();
+    if (!Online()) {
+      AbortPendingMtuChange(ZX_ERR_CANCELED);
+    }
   }
 
   if (status == ZX_OK) {
     (*request)->data()->at(0).size(actual);
-    (*request)->short_(actual < kMtu);
+    (*request)->short_(actual < active_mtu_);
     status = request->CacheFlush(bulk_in_ep_.GetMapped());
     if (status != ZX_OK) {
       FDF_SLOG(ERROR, "Cache flush failed", KV("status", zx_status_get_string(status)));
@@ -719,7 +865,7 @@ VsockUsb::State VsockUsb::Running::SendData(uint8_t* data, size_t len, size_t* a
 }
 
 void VsockUsb::HandleSocketWritable(async_dispatcher_t*, async::WaitBase*, zx_status_t status,
-                                    const zx_packet_signal_t*) {
+                                    const zx_packet_signal_t* signal) {
   FDF_LOG(TRACE, "HandleSocketWritable(..., %d, ...)", status);
 
   if (status != ZX_OK) {
@@ -731,11 +877,23 @@ void VsockUsb::HandleSocketWritable(async_dispatcher_t*, async::WaitBase*, zx_st
     return;
   }
 
+  if (signal != nullptr && (signal->observed & ZX_SOCKET_PEER_CLOSED)) {
+    FDF_LOG(INFO, "Client socket closed, returning to ready state");
+    ResetState();
+    return;
+  }
+
   const size_t old_index = state_.index();
   std::visit([this](auto&& state) { state_ = std::forward<decltype(state)>(state).Writable(); },
              std::move(state_));
   if (state_.index() != old_index) {
     SyncInspectState();
+    if (!Online()) {
+      AbortPendingMtuChange(ZX_ERR_CANCELED);
+    }
+  }
+  if (auto* state = std::get_if<Running>(&state_)) {
+    state->UpdateTxThreshold(active_mtu_);
   }
   std::visit(
       [this](auto& state) {
@@ -744,6 +902,20 @@ void VsockUsb::HandleSocketWritable(async_dispatcher_t*, async::WaitBase*, zx_st
         }
       },
       state_);
+}
+
+void VsockUsb::Running::UpdateTxThreshold(size_t active_mtu) {
+  const size_t desired = std::max(active_mtu, NextPendingWriteSize());
+  if (desired == tx_threshold_) {
+    return;
+  }
+  zx_status_t status = socket_.set_property(ZX_PROP_SOCKET_TX_THRESHOLD, &desired, sizeof(desired));
+  if (status == ZX_OK) {
+    tx_threshold_ = desired;
+  } else if (status != ZX_ERR_PEER_CLOSED) {
+    FDF_SLOG(WARNING, "Failed to update socket TX threshold", KV("threshold", desired),
+             KV("status", zx_status_get_string(status)));
+  }
 }
 
 VsockUsb::State VsockUsb::Running::Writable() && {
@@ -793,6 +965,36 @@ void VsockUsb::SetCallback(fuchsia_hardware_vsockbridge::wire::UsbSetCallbackReq
   completer.Reply();
 }
 
+void VsockUsb::SetTransferMtu(fuchsia_hardware_vsockbridge::wire::UsbSetTransferMtuRequest* request,
+                              SetTransferMtuCompleter::Sync& completer) {
+  const size_t new_mtu = request->mtu;
+  if (new_mtu < kDefaultMtu || new_mtu > mtu_) {
+    FDF_SLOG(WARNING, "Rejecting invalid transfer MTU", KV("requested", new_mtu),
+             KV("min", kDefaultMtu), KV("max", mtu_));
+    completer.ReplyError(ZX_ERR_INVALID_ARGS);
+    return;
+  }
+  if (bulk_out_endpoint_dead_) {
+    completer.ReplyError(ZX_ERR_PEER_CLOSED);
+    return;
+  }
+  if (!Online() || !endpoints_configured_ || unconfigure_completer_.has_value() ||
+      request->link_id != current_link_id_) {
+    completer.ReplyError(ZX_ERR_BAD_STATE);
+    return;
+  }
+  if (!bulk_out_resize_in_progress_ && new_mtu == active_mtu_) {
+    completer.ReplySuccess();
+    return;
+  }
+  if (mtu_change_completer_.has_value()) {
+    mtu_change_completer_->ReplyError(ZX_ERR_CANCELED);
+    mtu_change_completer_.reset();
+  }
+  mtu_change_completer_ = completer.ToAsync();
+  BeginBulkOutResize(new_mtu);
+}
+
 void VsockUsb::HandleSocketAvailable() {
   if (!callback_) {
     FDF_LOG(TRACE, "No callback set, deferring socket callback");
@@ -805,16 +1007,21 @@ void VsockUsb::HandleSocketAvailable() {
     return;
   }
 
+  if (bulk_out_resize_in_progress_) {
+    FDF_LOG(TRACE, "Bulk OUT resize in progress, deferring socket callback");
+    return;
+  }
+
   FDF_LOG(TRACE, "Callback set and peer socket available, sending socket to callback");
-  (*callback_)(*running->TakePeerSocket());
+  (*callback_)(*running->TakePeerSocket(), static_cast<uint32_t>(mtu_), current_link_id_);
 }
 
-void VsockUsb::Callback::operator()(zx::socket socket) {
+void VsockUsb::Callback::operator()(zx::socket socket, uint32_t mtu, uint64_t link_id) {
   if (!fidl_.is_valid()) {
     return;
   }
 
-  fidl_->NewLink(std::move(socket))
+  fidl_->NewLink(std::move(socket), mtu, link_id)
       .Then([](fidl::WireUnownedResult<fuchsia_hardware_vsockbridge::Callback::NewLink>& result) {
         if (!result.ok()) {
           auto res = result.FormatDescription();
@@ -868,6 +1075,7 @@ VsockUsb::State VsockUsb::Running::ReceiveData(uint8_t* data, size_t len, VsockU
 
   bool was_empty = socket_out_queue_.empty();
   socket_out_queue_.emplace(data, data + len);
+  UpdateTxThreshold(owner->active_mtu_);
   if (was_empty) {
     owner->ProcessWritesToSocket();
   }
@@ -897,6 +1105,7 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
     if (!std::holds_alternative<ShuttingDown>(state_)) {
       state_ = Unconfigured();
       SyncInspectState();
+      AbortPendingMtuChange(ZX_ERR_IO_NOT_PRESENT);
     }
     CheckUnconfigureComplete();
     if (std::holds_alternative<ShuttingDown>(state_) && !HasPendingRequests()) {
@@ -909,36 +1118,38 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
   // below instead of being re-queued with an unmapped buffer.
   bool buffer_unavailable = false;
   if (status == ZX_OK) {
-    if (zx_status_t flush_status = request.CacheFlushInvalidate(bulk_out_ep_.GetMapped());
-        flush_status != ZX_OK) {
+    // This should always be true because when we registered VMOs, we only registered one per
+    // request.
+    ZX_ASSERT(request->data().has_value() && request->data()->size() == 1);
+    std::optional<usb::MappedVmo> mapped = bulk_out_ep_.GetMappedRegion(request.request(), 0);
+    const size_t data_length = completion.transfer_size().value_or(0);
+    if (!mapped.has_value()) {
+      FDF_SLOG(ERROR, "Failed to map RX data");
+      buffer_unavailable = true;
+    } else if (data_length > mapped->size || data_length > request.length()) {
+      FDF_SLOG(ERROR, "RX transfer size exceeds request buffer", KV("transfer_size", data_length),
+               KV("buffer_size", mapped->size), KV("request_length", request.length()));
+      bulk_out_inspect_.AddFailedRxBytes(data_length);
+    } else if (zx_status_t flush_status =
+                   request.CacheFlushInvalidate(bulk_out_ep_.GetMapped(), 0, data_length);
+               flush_status != ZX_OK) {
       FDF_SLOG(ERROR, "Cache flush invalidate failed",
                KV("status", zx_status_get_string(flush_status)));
       buffer_unavailable = true;
     } else {
-      // This should always be true because when we registered VMOs, we only registered one per
-      // request.
-      ZX_ASSERT(request->data()->size() == 1);
-      std::optional<usb::MappedVmo> mapped = bulk_out_ep_.GetMappedRegion(request.request(), 0);
-      const size_t data_length = completion.transfer_size().value_or(0);
-      if (!mapped.has_value()) {
-        FDF_SLOG(ERROR, "Failed to map RX data");
-        buffer_unavailable = true;
-      } else if (data_length > mapped->size) {
-        FDF_SLOG(ERROR, "RX transfer size exceeds request buffer", KV("transfer_size", data_length),
-                 KV("buffer_size", mapped->size));
-        bulk_out_inspect_.AddFailedRxBytes(data_length);
-      } else {
-        uint8_t* data = reinterpret_cast<uint8_t*>(mapped->addr);
-        bulk_out_inspect_.AddRxBytes(data_length);
+      uint8_t* data = reinterpret_cast<uint8_t*>(mapped->addr);
+      bulk_out_inspect_.AddRxBytes(data_length);
 
-        const size_t old_index = state_.index();
-        std::visit(
-            [this, data, data_length](auto&& state) {
-              state_ = std::forward<decltype(state)>(state).ReceiveData(data, data_length, this);
-            },
-            std::move(state_));
-        if (state_.index() != old_index) {
-          SyncInspectState();
+      const size_t old_index = state_.index();
+      std::visit(
+          [this, data, data_length](auto&& state) {
+            state_ = std::forward<decltype(state)>(state).ReceiveData(data, data_length, this);
+          },
+          std::move(state_));
+      if (state_.index() != old_index) {
+        SyncInspectState();
+        if (!Online()) {
+          AbortPendingMtuChange(ZX_ERR_CANCELED);
         }
       }
     }
@@ -947,8 +1158,11 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
     bulk_out_inspect_.AddFailedRxBytes(request.length());
   }
 
-  if (!buffer_unavailable && Online() && status != ZX_ERR_CANCELED && status != ZX_ERR_BAD_STATE) {
+  if (!buffer_unavailable && Online() && !bulk_out_resize_in_progress_ &&
+      status != ZX_ERR_CANCELED && status != ZX_ERR_BAD_STATE) {
     request.reset_buffers(bulk_out_ep_.GetMapped());
+    ZX_ASSERT(request->data().has_value() && !request->data()->empty());
+    request->data()->at(0).size(BulkOutTransferSize());
     FDF_LOG(TRACE, "Re-queuing read request");
     fidl::OneWayStatus result = bulk_out_ep_.QueueRequest(std::move(request));
     if (!result.ok()) {
@@ -957,6 +1171,7 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
   } else {
     ZX_ASSERT(!bulk_out_ep_.RequestsFull());
     bulk_out_ep_.PutRequest(std::move(request));
+    CheckMtuChangeComplete();
     CheckUnconfigureComplete();
     if (std::holds_alternative<ShuttingDown>(state_)) {
       FDF_LOG(DEBUG, "Shutting down from ReadComplete");
@@ -1020,6 +1235,7 @@ void VsockUsb::Shutdown(fit::function<void()> callback) {
     pending_configure_completer_->Reply(zx::error(ZX_ERR_CANCELED));
     pending_configure_completer_.reset();
   }
+  AbortPendingMtuChange(ZX_ERR_CANCELED);
 
   // Transition to ShuttingDown before canceling endpoints so any completions delivered
   // as a result of CancelAll observe the ShuttingDown state and drain into the pool.

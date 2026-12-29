@@ -26,6 +26,7 @@ use std::str::FromStr;
 use crate::error::Error;
 use crate::types::id::PeerId;
 use crate::types::uuid::Uuid;
+use crate::util::SanitizedStr;
 
 #[derive(Clone, Debug)]
 pub struct RemoteDevice {
@@ -198,14 +199,14 @@ impl fmt::Display for RemoteDevice {
 
         if let Some(ad) = &self.advertising_data {
             if let Some(name) = &ad.name {
-                write!(f, "{}, ", name)?;
+                write!(f, "{}, ", SanitizedStr(name))?;
             }
             for m in &ad.manufacturer_data {
                 write!(f, "(mfct data: {:#06x} - {:x?}), ", m.company_id, m.data)?;
             }
         }
 
-        write!(f, "id: {}]", self.identifier)
+        write!(f, "id: {}]", SanitizedStr(&self.identifier))
     }
 }
 
@@ -221,7 +222,7 @@ impl fmt::Display for Peer {
 
         if let Some(ad) = &self.advertising_data {
             if let Some(name) = &ad.name {
-                write!(f, "{}, ", name)?;
+                write!(f, "{}, ", SanitizedStr(name))?;
             }
         }
 
@@ -231,9 +232,25 @@ impl fmt::Display for Peer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use fidl_fuchsia_bluetooth as fbt;
     use fidl_fuchsia_bluetooth_le as fble;
+    use proptest::option;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::util::is_unsafe_display_char;
+
+    fn empty_advertising_data() -> AdvertisingData {
+        AdvertisingData {
+            name: None,
+            tx_power_level: None,
+            appearance: None,
+            service_uuids: vec![],
+            service_data: vec![],
+            manufacturer_data: vec![],
+            uris: vec![],
+        }
+    }
 
     #[test]
     fn advertising_data_from_fidl_empty() {
@@ -422,5 +439,253 @@ mod tests {
         };
         let peer = Peer::try_from(peer).expect("expected successful conversion");
         assert_eq!(expected, peer);
+    }
+
+    #[test]
+    fn remote_device_display_clean_and_optional_fields() {
+        let minimal = RemoteDevice {
+            identifier: "0000000000000001".to_string(),
+            connectable: false,
+            rssi: None,
+            advertising_data: None,
+        };
+        assert_eq!(minimal.to_string(), "[device (non-connectable) id: 0000000000000001]");
+
+        let full = RemoteDevice {
+            identifier: "1bc18fc31e3b0092".to_string(),
+            connectable: true,
+            rssi: Some(-42),
+            advertising_data: Some(AdvertisingData {
+                name: Some("Jürgen's 日本語 Buds 🎧".to_string()),
+                manufacturer_data: vec![
+                    ManufacturerData { company_id: 0x00e0, data: vec![0x00, 0x0a, 0x1b, 0xff] },
+                    ManufacturerData { company_id: 0xffff, data: vec![] },
+                ],
+                ..empty_advertising_data()
+            }),
+        };
+        let expected_full = "[device (connectable) rssi: -42, Jürgen's 日本語 Buds 🎧, (mfct data: 0x00e0 - [0, a, 1b, ff]), (mfct data: 0xffff - []), id: 1bc18fc31e3b0092]";
+        assert_eq!(full.to_string(), expected_full);
+        assert_eq!(format!("{full:#}"), expected_full);
+
+        let ad_without_name = RemoteDevice {
+            identifier: "0000000000000002".to_string(),
+            connectable: false,
+            rssi: Some(0),
+            advertising_data: Some(empty_advertising_data()),
+        };
+        assert_eq!(
+            ad_without_name.to_string(),
+            "[device (non-connectable) rssi: 0, id: 0000000000000002]"
+        );
+
+        let empty_strings = RemoteDevice {
+            identifier: String::new(),
+            connectable: true,
+            rssi: None,
+            advertising_data: Some(AdvertisingData {
+                name: Some(String::new()),
+                ..empty_advertising_data()
+            }),
+        };
+        assert_eq!(empty_strings.to_string(), "[device (connectable) , id: ]");
+    }
+
+    #[test]
+    fn remote_device_display_sanitizes_name_and_identifier() {
+        let raw_name = "Bad\r\n[INFO] spoof\t\0\x1b[31m\x7f\u{0085}\u{009b}2J\u{2028}\u{2029}\u{061c}\u{202e}x\u{202c}\u{2066}y\u{2069}";
+        let raw_id = "id\n1\r\x1b[2J\u{009b}\u{202e}";
+        let device = RemoteDevice {
+            identifier: raw_id.to_string(),
+            connectable: true,
+            rssi: Some(-128),
+            advertising_data: Some(AdvertisingData {
+                name: Some(raw_name.to_string()),
+                ..empty_advertising_data()
+            }),
+        };
+
+        let formatted = device.to_string();
+        assert_eq!(
+            formatted,
+            r"[device (connectable) rssi: -128, Bad\r\n[INFO] spoof\t\u{0}\u{1b}[31m\u{7f}\u{85}\u{9b}2J\u{2028}\u{2029}\u{61c}\u{202e}x\u{202c}\u{2066}y\u{2069}, id: id\n1\r\u{1b}[2J\u{9b}\u{202e}]"
+        );
+        assert!(!formatted.chars().any(is_unsafe_display_char));
+        // Raw fields stay unmodified for programmatic callers.
+        assert_eq!(device.advertising_data.as_ref().unwrap().name.as_deref(), Some(raw_name));
+        assert_eq!(device.identifier, raw_id);
+
+        // Trailing ESC in `name` cannot combine with characters later in the formatted record.
+        let split_escape = RemoteDevice {
+            identifier: "[31m".to_string(),
+            connectable: false,
+            rssi: None,
+            advertising_data: Some(AdvertisingData {
+                name: Some("tail\x1b".to_string()),
+                ..empty_advertising_data()
+            }),
+        };
+        assert_eq!(split_escape.to_string(), r"[device (non-connectable) tail\u{1b}, id: [31m]");
+    }
+
+    #[test]
+    fn remote_device_display_from_fidl_preserves_raw_and_handles_max_length_payload() {
+        let max_esc_name = "\x1b".repeat(fbt::MAX_DEVICE_NAME_LENGTH as usize);
+        let raw_id = "0123456789\n\r\x1bdef";
+        let fidl_device = fble::RemoteDevice {
+            identifier: raw_id.to_string(),
+            connectable: true,
+            rssi: Some(Box::new(fbt::Int8 { value: 127 })),
+            advertising_data: Some(Box::new(fble::AdvertisingDataDeprecated {
+                name: Some(max_esc_name.clone()),
+                tx_power_level: None,
+                appearance: None,
+                service_uuids: None,
+                service_data: None,
+                manufacturer_specific_data: None,
+                solicited_service_uuids: None,
+                uris: None,
+            })),
+        };
+        let device = RemoteDevice::try_from(fidl_device).expect("expected successful conversion");
+        assert_eq!(
+            device.advertising_data.as_ref().unwrap().name.as_deref(),
+            Some(max_esc_name.as_str())
+        );
+        assert_eq!(device.identifier, raw_id);
+
+        let expected = format!(
+            r"[device (connectable) rssi: 127, {}, id: 0123456789\n\r\u{{1b}}def]",
+            r"\u{1b}".repeat(fbt::MAX_DEVICE_NAME_LENGTH as usize),
+        );
+        assert_eq!(device.to_string(), expected);
+    }
+
+    #[test]
+    fn peer_display_clean_and_optional_fields() {
+        let minimal = Peer {
+            id: PeerId(1),
+            name: None,
+            connectable: false,
+            rssi: None,
+            advertising_data: None,
+        };
+        assert_eq!(minimal.to_string(), "[peer (non-connectable) id: 0000000000000001]");
+
+        let full = Peer {
+            id: PeerId(0x1bc18fc31e3b0092),
+            name: Some("ignored".to_string()),
+            connectable: true,
+            rssi: Some(-70),
+            advertising_data: Some(AdvertisingData {
+                name: Some("Café's Watch ⌚".to_string()),
+                ..empty_advertising_data()
+            }),
+        };
+        let expected_full = "[peer (connectable) rssi: -70, Café's Watch ⌚, id: 1bc18fc31e3b0092]";
+        assert_eq!(full.to_string(), expected_full);
+        assert_eq!(format!("{full:#}"), expected_full);
+
+        let ad_without_name = Peer {
+            id: PeerId(2),
+            name: Some("top-level\n\x1b[31m".to_string()),
+            connectable: false,
+            rssi: None,
+            advertising_data: Some(empty_advertising_data()),
+        };
+        assert_eq!(ad_without_name.to_string(), "[peer (non-connectable) id: 0000000000000002]");
+
+        let empty_name = Peer {
+            id: PeerId(3),
+            name: None,
+            connectable: true,
+            rssi: None,
+            advertising_data: Some(AdvertisingData {
+                name: Some(String::new()),
+                ..empty_advertising_data()
+            }),
+        };
+        assert_eq!(empty_name.to_string(), "[peer (connectable) , id: 0000000000000003]");
+    }
+
+    #[test]
+    fn peer_display_sanitizes_advertising_name_and_preserves_raw_fidl_fields() {
+        let raw_ad_name = "Headset\n[ERROR] fake\r\n\t\0\x07\x08\x1b]0;pwn\x07\x7f\u{0085}\u{009b}31m\u{009d}0;x\u{009c}\u{2028}\u{2029}\u{200e}\u{200f}\u{202e}txt";
+        let raw_top_name = "Top\nName\x1b[0m";
+        let fidl_peer = fble::Peer {
+            id: Some(fbt::PeerId { value: 0xdeadbeef }),
+            name: Some(raw_top_name.to_string()),
+            connectable: Some(true),
+            rssi: Some(-55),
+            advertising_data: Some(fble::AdvertisingData {
+                name: Some(raw_ad_name.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let peer = Peer::try_from(fidl_peer).expect("expected successful conversion");
+
+        let formatted = peer.to_string();
+        assert_eq!(
+            formatted,
+            r"[peer (connectable) rssi: -55, Headset\n[ERROR] fake\r\n\t\u{0}\u{7}\u{8}\u{1b}]0;pwn\u{7}\u{7f}\u{85}\u{9b}31m\u{9d}0;x\u{9c}\u{2028}\u{2029}\u{200e}\u{200f}\u{202e}txt, id: 00000000deadbeef]"
+        );
+        assert!(!formatted.chars().any(is_unsafe_display_char));
+        // Raw fields stay unmodified for programmatic callers.
+        assert_eq!(peer.name.as_deref(), Some(raw_top_name));
+        assert_eq!(peer.advertising_data.as_ref().unwrap().name.as_deref(), Some(raw_ad_name));
+
+        let max_nl_peer = Peer {
+            id: PeerId(u64::MAX),
+            name: None,
+            connectable: false,
+            rssi: None,
+            advertising_data: Some(AdvertisingData {
+                name: Some("\n".repeat(fbt::MAX_DEVICE_NAME_LENGTH as usize)),
+                ..empty_advertising_data()
+            }),
+        };
+        let expected_max = format!(
+            "[peer (non-connectable) {}, id: ffffffffffffffff]",
+            r"\n".repeat(fbt::MAX_DEVICE_NAME_LENGTH as usize),
+        );
+        assert_eq!(max_nl_peer.to_string(), expected_max);
+    }
+
+    proptest! {
+        #[test]
+        fn le_types_display_and_debug_never_emit_unsafe_chars(
+            connectable in any::<bool>(),
+            rssi in option::of(any::<i8>()),
+            ad_name in option::of("(?s:.*)"),
+            peer_name in option::of("(?s:.*)"),
+            identifier in "(?s:.*)",
+            id in any::<u64>(),
+        ) {
+            let ad = ad_name.map(|name| AdvertisingData { name: Some(name), ..empty_advertising_data() });
+            let device = RemoteDevice {
+                identifier,
+                connectable,
+                rssi,
+                advertising_data: ad.clone(),
+            };
+            let peer = Peer {
+                id: PeerId(id),
+                name: peer_name,
+                connectable,
+                rssi,
+                advertising_data: ad,
+            };
+
+            let device_display = device.to_string();
+            let device_debug = format!("{device:?}");
+            let peer_display = peer.to_string();
+            let peer_debug = format!("{peer:?}");
+
+            prop_assert!(!device_display.chars().any(is_unsafe_display_char));
+            prop_assert!(!device_debug.chars().any(is_unsafe_display_char));
+            prop_assert!(!peer_display.chars().any(is_unsafe_display_char));
+            prop_assert!(!peer_debug.chars().any(is_unsafe_display_char));
+        }
     }
 }

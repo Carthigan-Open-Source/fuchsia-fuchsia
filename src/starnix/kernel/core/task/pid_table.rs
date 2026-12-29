@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::device::terminal::{Terminal, TerminalSide};
+use crate::device::terminal::Terminal;
 use crate::ptrace::StopState;
 use crate::signals::SignalInfo;
 use crate::task::idr::{Idr, IdrGuard};
@@ -132,11 +132,9 @@ impl PidEntry {
         })
     }
 
-    /// Clears the controlling terminal on all member thread groups in this session (SID).
-    ///
-    /// If `matching` is `Some((terminal, maybe_side))`, only clears `controlling_terminal`
-    /// if it refers to `terminal` (and matches `side` if specified).
-    pub fn clear_controlling_terminal(&self, matching: Option<(&Terminal, Option<TerminalSide>)>) {
+    /// Clears `controlling_terminal` on all member thread groups in this session (SID) that refer
+    /// to `terminal` and are no longer controlled by this session.
+    pub fn clear_controlling_terminal(&self, terminal: &Terminal) {
         let scope = RcuReadScope::new();
         for tg in self.sid_thread_groups(&scope) {
             let mut state = tg.write();
@@ -144,12 +142,8 @@ impl PidEntry {
                 continue;
             }
             let should_clear = state.controlling_terminal.as_ref().is_some_and(|ct| {
-                let matches = match matching {
-                    Some((terminal, Some(side))) => ct.matches(terminal, side),
-                    Some((terminal, None)) => std::ptr::eq(terminal, Arc::as_ptr(&ct.terminal)),
-                    None => true,
-                };
-                matches && ct.terminal.read().controlling_session().map(Arc::as_ref) != Some(self)
+                ct.matches(terminal)
+                    && ct.terminal.read().controlling_session().map(Arc::as_ref) != Some(self)
             });
             if should_clear {
                 state.controlling_terminal = None;

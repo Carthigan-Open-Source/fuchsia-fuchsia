@@ -17,4 +17,4 @@ ja -6
 -- mem
 0001
 -- error
-reading unwritten value from the stack
+at PC 9: reading unwritten value from the stack

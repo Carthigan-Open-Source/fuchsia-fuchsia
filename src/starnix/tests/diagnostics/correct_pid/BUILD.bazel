@@ -1,0 +1,35 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//src/starnix/build:starnix_linux_executable.bzl", "starnix_linux_executable")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "starnix_pid_test_bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_rust",
+        "//sdk/fidl/fuchsia.tracing.controller:fuchsia.tracing.controller_rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/performance/lib/fxt/rust",
+        "//src/starnix/tests/diagnostics/lib/parse_starnix_inspect",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+starnix_linux_executable(
+    name = "linux_kmsg_hello_world",
+    testonly = True,
+    srcs = ["src/kmsg_hello_world.cc"],
+)

@@ -376,6 +376,10 @@
     ],
     expose: [
         {
+            protocol: "fuchsia.time.TimezoneOffsetWatcher",
+            from: "#starnix_runner",
+        },
+        {
             service: "fuchsia.starnix.runner.Manager",
             from: "#starnix_runner",
         },

@@ -107,7 +107,7 @@ def build_trie():
     os.system(cmd_str)
 
     t = Trie()
-    with open(DIRS_FILE, "r") as f:
+    with open(DIRS_FILE) as f:
         for line in f:
             line = line[2:][:-1]
             tokens = line.split("/")

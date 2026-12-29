@@ -37,13 +37,11 @@ fuchsia_component("test_realm") {
 }
 
 fuchsia_component_manifest("bootstrap_test_realm_manifest") {
-  testonly = true
   component_name = "bootstrap_test_realm"
   manifest = "meta/bootstrap_test_realm.cml"
 }
 
 fuchsia_component("bootstrap_test_realm") {
-  testonly = true
   cm_label = ":bootstrap_test_realm_manifest"
   visibility = [
     ":*",

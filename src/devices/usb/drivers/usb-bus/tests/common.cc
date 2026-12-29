@@ -4,6 +4,10 @@
 
 #include "src/devices/usb/drivers/usb-bus/tests/common.h"
 
+#include <algorithm>
+#include <memory>
+#include <vector>
+
 #include <usb/descriptors.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -16,6 +20,8 @@ FakeHci::FakeHci(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {
   proto_.ops = &usb_hci_protocol_ops_;
   proto_.ctx = this;
 }
+
+FakeHci::~FakeHci() { pending_requests_.CompleteAll(ZX_ERR_CANCELED, 0); }
 
 zx_status_t FakeHci::UsbHciResetEndpoint(uint32_t device_id, uint8_t ep_address) {
   if (device_id == kDeviceId) {
@@ -247,6 +253,7 @@ void FakeHci::UsbHciRequestQueue(usb_request_t* usb_request_,
     return;
   }
   pending_requests_.push(std::move(request));
+  pending_enqueued_count_.fetch_add(1, std::memory_order_release);
   sync_completion_signal(&request_queued_completion_);
 }
 
@@ -261,8 +268,31 @@ zx_status_t FakeHci::UsbHciEnableEndpoint(uint32_t device_id,
 }
 
 void FakeHci::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {
+  if (zx_status_t status = set_interface_status_.load(); status != ZX_OK) {
+    completer.Reply(zx::error(status));
+    return;
+  }
+  class EventHandler
+      : public fidl::WireAsyncEventHandler<fuchsia_hardware_usb_hci::UsbHciInterface> {
+   public:
+    EventHandler(std::shared_ptr<libsync::Completion> closed,
+                 std::shared_ptr<std::atomic<zx_status_t>> status)
+        : closed_(std::move(closed)), status_(std::move(status)) {}
+
+    void on_fidl_error(fidl::UnbindInfo info) override {
+      status_->store(info.status(), std::memory_order_release);
+      closed_->Signal();
+    }
+
+   private:
+    std::shared_ptr<libsync::Completion> closed_;
+    std::shared_ptr<std::atomic<zx_status_t>> status_;
+  };
+  hci_interface_closed_ = std::make_shared<libsync::Completion>();
+  hci_interface_close_status_ = std::make_shared<std::atomic<zx_status_t>>(ZX_OK);
   hci_interface_client_ = fidl::WireSharedClient<fuchsia_hardware_usb_hci::UsbHciInterface>(
-      std::move(request.interface()), dispatcher_);
+      std::move(request.interface()), dispatcher_,
+      std::make_unique<EventHandler>(hci_interface_closed_, hci_interface_close_status_));
   completer.Reply(zx::ok());
 }
 
@@ -324,5 +354,88 @@ void FakeHci::GetMaxTransferSize(GetMaxTransferSizeRequest& request,
                                  GetMaxTransferSizeCompleter::Sync& completer) {
   completer.Reply(zx::ok(UsbHciGetMaxTransferSize(request.device_id(), request.ep_address())));
 }
+
+void FakeHci::Control(ControlRequest& request, ControlCompleter::Sync& completer) {
+  const auto& setup = request.setup();
+  const bool is_in = usb_request_is_in(setup.bm_request_type());
+  const uint16_t length = setup.w_length();
+  const size_t data_size = is_in ? length : std::max<size_t>(length, request.write().size());
+  const size_t parent_req_size = UsbHciGetRequestSize();
+
+  std::optional<usb::Request<void>> req;
+  zx_status_t status = usb::Request<void>::Alloc(&req, data_size, 0, parent_req_size);
+  if (status != ZX_OK || !req.has_value()) {
+    completer.Reply(zx::error(status != ZX_OK ? status : ZX_ERR_INTERNAL));
+    return;
+  }
+
+  usb_request_t* raw_req = req->request();
+  raw_req->header.device_id = request.device_id();
+  raw_req->header.ep_address = 0;
+  raw_req->header.length = length;
+  raw_req->setup.bm_request_type = setup.bm_request_type();
+  raw_req->setup.b_request = setup.b_request();
+  raw_req->setup.w_value = setup.w_value();
+  raw_req->setup.w_index = setup.w_index();
+  raw_req->setup.w_length = length;
+
+  if (!is_in && !request.write().empty()) {
+    const size_t copied = req->CopyTo(request.write().data(), request.write().size(), 0);
+    if (copied != request.write().size()) {
+      completer.Reply(zx::error(ZX_ERR_IO));
+      return;
+    }
+  }
+
+  struct ControlContext {
+    ControlCompleter::Async completer;
+    size_t parent_req_size;
+    bool is_in;
+    uint16_t length;
+  };
+  auto* ctx = new ControlContext{
+      .completer = completer.ToAsync(),
+      .parent_req_size = parent_req_size,
+      .is_in = is_in,
+      .length = length,
+  };
+  const usb_request_complete_callback_t complete_cb = {
+      .callback = [](void* raw_ctx, usb_request_t* completed_req) {
+        std::unique_ptr<ControlContext> ctx(static_cast<ControlContext*>(raw_ctx));
+        usb::Request<void> owned_req(completed_req, ctx->parent_req_size);
+        const zx_status_t req_status = owned_req.request()->response.status;
+        if (req_status != ZX_OK) {
+          ctx->completer.Reply(zx::error(req_status));
+          return;
+        }
+        std::vector<uint8_t> read_data;
+        if (ctx->is_in && ctx->length > 0) {
+          const size_t actual = std::min<size_t>(owned_req.request()->response.actual, ctx->length);
+          if (actual > 0) {
+            read_data.resize(actual);
+            const size_t copied = owned_req.CopyFrom(read_data.data(), actual, 0);
+            if (copied != actual) {
+              ctx->completer.Reply(zx::error(ZX_ERR_IO));
+              return;
+            }
+          }
+        }
+        ctx->completer.Reply(fit::ok(
+            fuchsia_hardware_usb_hci::UsbHciControlResponse{{.read = std::move(read_data)}}));
+      },
+      .ctx = ctx,
+  };
+
+  UsbHciRequestQueue(req->take(), &complete_cb);
+}
+
+void FakeHci::CancelControl(CancelControlRequest& request,
+                            CancelControlCompleter::Sync& completer) {
+  completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+}
+
+void FakeHci::handle_unknown_method(
+    fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+    fidl::UnknownMethodCompleter::Sync& completer) {}
 
 }  // namespace usb_bus

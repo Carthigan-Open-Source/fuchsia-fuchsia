@@ -430,6 +430,35 @@ TEST_F(MemfdTest, OpenTruncRespectsShrinkSeal) {
   EXPECT_EQ(std::string_view(buf, static_cast<size_t>(n)), kPayload);
 }
 
+TEST_F(MemfdTest, InitialLinkCountIsZero) {
+  auto expect_zero_nlink = [](int fd) {
+    struct stat st = {};
+    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_nlink, 0u);
+  };
+
+  // Fixture-created memfd uses MFD_ALLOW_SEALING.
+  ASSERT_NO_FATAL_FAILURE(expect_zero_nlink(fd_.get()));
+
+  for (unsigned int flags : {0u, MFD_CLOEXEC | MFD_ALLOW_SEALING}) {
+    SCOPED_TRACE(flags);
+    fbl::unique_fd fd(test_helper::MemFdCreate("memfd_nlink", flags));
+    ASSERT_THAT(fd.get(), SyscallSucceeds()) << "flags=" << flags;
+    ASSERT_NO_FATAL_FAILURE(expect_zero_nlink(fd.get()));
+  }
+
+  for (unsigned int flags : {MFD_NOEXEC_SEAL, MFD_EXEC}) {
+    SCOPED_TRACE(flags);
+    int raw_fd = test_helper::MemFdCreate("memfd_nlink_exec", flags);
+    if (raw_fd < 0 && errno == EINVAL && !test_helper::IsStarnix()) {
+      continue;
+    }
+    ASSERT_THAT(raw_fd, SyscallSucceeds()) << "flags=" << flags;
+    fbl::unique_fd fd(raw_fd);
+    ASSERT_NO_FATAL_FAILURE(expect_zero_nlink(fd.get()));
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(MemfdFaultTest, FaultFileTest, ::testing::Values(CreateMemFd));
 
 }  // namespace

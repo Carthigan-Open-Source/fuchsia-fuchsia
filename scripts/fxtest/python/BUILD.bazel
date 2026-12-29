@@ -90,6 +90,24 @@ host_test_data_map(
     },
 )
 
+host_test_data_map(
+    name = "execution_test_pilot_data",
+    testonly = True,
+    files_map = {
+        "execution_test_bin.runfiles/_main/scripts/fxtest/python/tests/test_data/test-pilot": "//tools/test_pilot:test-pilot",
+        "execution_test_bin.runfiles/_main/scripts/fxtest/python/tests/test_data/test_config_schema.json5": "//build/testing:test_config_schema.json5",
+    },
+)
+
+_TEST_DATA = {
+    "execution": [":execution_test_pilot_data"],
+    "main": [
+        ":main_test_dldist",
+        ":test_data",
+    ],
+    "selection": [":selection_test_dldist"],
+}
+
 [
     host_py_test(
         name = "{}_test".format(test_name),
@@ -100,12 +118,7 @@ host_test_data_map(
         imports = ["."],
         main = "tests/{}_test.py".format(test_name),
         test_args = ["-v"],
-        test_data = (
-            [
-                ":main_test_dldist",
-                ":test_data",
-            ] if test_name == "main" else ([":selection_test_dldist"] if test_name == "selection" else [])
-        ),
+        test_data = _TEST_DATA.get(test_name, []),
         deps = _BINARY_DEPS + ["//third_party/parameterized"],
     )
     for test_name in [

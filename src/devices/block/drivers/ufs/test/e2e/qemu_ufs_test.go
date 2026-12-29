@@ -99,9 +99,12 @@ func TestQemuWithUFSDiskAndRunBlktest(t *testing.T) {
 	waitForDeviceInLsblk(t, emu, "", "lun0")
 	path := waitForDeviceInLsblk(t, emu, "10M", "lun0")
 
-	// Run blktest
-	emu.RunCommand("blktest -d /block/" + path + "/fuchsia.storage.block.Block")
-	emu.WaitForLogMessage("[  PASSED  ]")
+	// Check blktest's exit status instead of "[  PASSED  ]", because zxtest
+	// still prints "[  PASSED  ] N tests" when other tests fail. Split the
+	// marker quotes so the echoed command line cannot match either marker.
+	blktestCmd := "blktest -d /block/" + path + "/fuchsia.storage.block.Block"
+	emu.RunCommand(blktestCmd + ` && echo "BLKTEST_"PASSED || echo "BLKTEST_"FAILED rc=$?`)
+	emu.WaitForLogMessageAssertNotSeen("BLKTEST_PASSED", "BLKTEST_FAILED")
 }
 
 func waitForDeviceInLsblk(t *testing.T, emu *emulatortest.Instance, expectedSize string, expectedLabel string) string {

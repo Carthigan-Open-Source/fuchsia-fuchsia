@@ -10,7 +10,6 @@ group("tests") {
     "external_network:tests",
     "integration:tests",
     "socket:tests",
-    "tproxy:tests",
     "//third_party/gvisor_syscall_tests:tests",
   ]
 }

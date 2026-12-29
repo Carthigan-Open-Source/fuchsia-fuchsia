@@ -10,14 +10,14 @@ use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
 use crate::kernel::thread::{Thread, current_get, secondary_cpu_init_early};
 use crate::kernel::types::{PAddr, cpu_mask_t, cpu_num_t};
 use crate::pdev_power::power_cpu_on;
+use crate::top::handoff::kernel_physical_address_of;
 use crate::top::init::lk_init_level;
 use crate::top::main::lk_secondary_cpu_entry;
 use crate::vm::kstack::KernelStack;
-use crate::vm::vm::kernel_physical_address_of;
 use crate::vm::vm_aspace::VmAspace;
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::mem::{self, offset_of};
+use core::mem::offset_of;
 use core::ptr::with_exposed_provenance_mut;
 use core::sync::atomic::{AtomicU32, Ordering};
 use debug::{dprintf, kernel_oops, ltracef};
@@ -39,15 +39,40 @@ type hart_id_t = u32;
 /// readers.
 static RISCV64_NUM_CPUS: AtomicU32 = AtomicU32::new(1);
 
-/// Per-CPU structure aligned on the architectural cache line boundary (64 bytes).
-type Riscv64Percpu = riscv64_mp_bindings::riscv64_percpu;
-// Ensure Riscv64Percpu layout matches the C++ struct layout.
-const _: () = {
-    assert!(core::mem::size_of::<Riscv64Percpu>() == 128);
-    assert!(core::mem::align_of::<Riscv64Percpu>() == 64);
-    assert!(core::mem::offset_of!(Riscv64Percpu, in_restricted_mode) == 24);
-    assert!(core::mem::offset_of!(Riscv64Percpu, ipi_data) == 64);
-};
+/// Per-CPU structure, pointed to by the fixed register `s11` while in kernel mode.
+///
+/// Aligned on the maximum architectural cache line (64 bytes) to avoid cache line sharing between
+/// CPUs.
+#[repr(C, align(64))]
+pub(super) struct Riscv64Percpu {
+    /// CPU number.
+    pub cpu_num: cpu_num_t,
+
+    /// The hart id is used by other components (SBI/PLIC etc.).
+    pub hart_id: u32,
+
+    /// Whether blocking is disallowed.
+    pub blocking_disallowed: u32,
+
+    /// Number of spinlocks currently held.
+    pub num_spinlocks: u32,
+
+    /// A pointer providing fast access to the high-level arch-agnostic per-CPU struct.
+    pub high_level_percpu: *mut crate::kernel::percpu::PerCpu,
+
+    /// Flag to track that we're in restricted mode.
+    pub in_restricted_mode: u32,
+
+    _ipi_align: super::CpuAlignMarker,
+
+    /// A bitmask of queued IPIs for this CPU on its own cache line to avoid aliasing with the rest
+    /// of the percpu data since this is frequently accessed from external CPUs.
+    pub ipi_data: AtomicU32,
+}
+
+zr::static_assert!(core::mem::size_of::<Riscv64Percpu>() == 2 * super::MAX_CACHE_LINE);
+zr::static_assert!(core::mem::align_of::<Riscv64Percpu>() == super::MAX_CACHE_LINE);
+zr::static_assert!(offset_of!(Riscv64Percpu, ipi_data) == super::MAX_CACHE_LINE);
 
 const CPU_NUM_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, cpu_num);
 const HART_ID_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, hart_id);
@@ -68,7 +93,7 @@ static CPU_TO_HART_MAP: [AtomicU32; SMP_MAX_CPUS] =
 /// Global array of per-CPU structures.
 ///
 /// Each CPU points to its own entry using the fixed register (`s11`).
-pub static mut RISCV64_PERCPU_ARRAY: [Riscv64Percpu; SMP_MAX_CPUS] = [const {
+pub(super) static mut RISCV64_PERCPU_ARRAY: [Riscv64Percpu; SMP_MAX_CPUS] = [const {
     Riscv64Percpu {
         cpu_num: 0,
         hart_id: 0,
@@ -76,8 +101,7 @@ pub static mut RISCV64_PERCPU_ARRAY: [Riscv64Percpu; SMP_MAX_CPUS] = [const {
         num_spinlocks: 0,
         high_level_percpu: core::ptr::null_mut(),
         in_restricted_mode: 0,
-        // SAFETY: Padding bytes are validly zero.
-        __bindgen_padding_0: unsafe { mem::zeroed() },
+        _ipi_align: super::CpuAlignMarker,
         ipi_data: AtomicU32::new(0),
     }
 }; SMP_MAX_CPUS];
@@ -94,7 +118,7 @@ fn riscv64_set_percpu(ptr: *mut Riscv64Percpu) {
 
 /// Read the per-CPU pointer register (s11 / x27).
 #[inline(always)]
-pub fn riscv64_read_percpu_ptr() -> *mut Riscv64Percpu {
+pub(super) fn riscv64_read_percpu_ptr() -> *mut Riscv64Percpu {
     let ptr: *mut Riscv64Percpu;
     // SAFETY: Assembly instruction mv reads s11 into register.
     unsafe {
@@ -109,9 +133,8 @@ pub fn riscv64_read_percpu_ptr() -> *mut Riscv64Percpu {
 // the compiler could copy s11 into another register and access it after a
 // reschedule.
 //
-// In Rust, none of the `asm!` blocks below is `pure`, `nomem` or `readonly`, which is what
-// `__asm__ volatile` gives the C++ accessors, and each accesses the field relative to `s11`
-// itself rather than through a copy of the pointer.
+// In Rust, none of the `asm!` blocks below is `pure`, `nomem` or `readonly`, and each accesses
+// the field relative to `s11` itself rather than through a copy of the pointer.
 
 /// Reads a 32-bit field directly from the `s11` per-CPU pointer register.
 ///
@@ -143,8 +166,8 @@ unsafe fn read_percpu_u32<const OFFSET: usize>() -> u32 {
 ///
 /// # Safety
 ///
-/// As for [`read_percpu_u32`]. Also, `val` must be valid for the field: C++ and assembly read
-/// these fields and rely on what they hold.
+/// As for [`read_percpu_u32`]. Also, `val` must be valid for the field: other kernel code reads
+/// these fields and relies on what they hold.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
@@ -400,12 +423,10 @@ pub(super) fn riscv64_mp_early_init_percpu(hart_id: hart_id_t, cpu_num: cpu_num_
 pub unsafe fn arch_setup_percpu(cpu_num: cpu_num_t, percpu: *mut crate::kernel::percpu::PerCpu) {
     let cpu_idx = cpu_num as usize;
     assert!(cpu_idx < SMP_MAX_CPUS);
-    // SAFETY: `assert!` above guarantees `cpu_idx < SMP_MAX_CPUS`, the caller upholds `percpu`
-    // validity and exclusive access with interrupts disabled on `cpu_num`, and `PerCpu` is
-    // `#[repr(C)]` layout-verified identical to C++ `struct percpu`.
+    // SAFETY: `assert!` above guarantees `cpu_idx < SMP_MAX_CPUS`, and the caller upholds
+    // `percpu` validity and exclusive access with interrupts disabled on `cpu_num`.
     unsafe {
-        RISCV64_PERCPU_ARRAY[cpu_idx].high_level_percpu =
-            percpu.cast::<riscv64_mp_bindings::percpu>();
+        RISCV64_PERCPU_ARRAY[cpu_idx].high_level_percpu = percpu;
     }
 }
 
@@ -750,11 +771,11 @@ impl PhysicalBootstrap {
         let storage = with_exposed_provenance_mut::<Self>(top).wrapping_sub(1);
 
         // SAFETY: Caller guarantees `thread_ptr` is a live `Thread`; `&raw const` computes the
-        // address of `thread_pointer_location` without reading it, and `.expose_provenance()`
+        // address of `ArchThread::sp` (the thread pointer location) without reading it, and
         // exposes the allocation's provenance for `current_get()` on the secondary hart.
         let tp = unsafe {
-            let arch = super::thread::thread_arch(thread_ptr.cast());
-            (&raw const (*arch).__bindgen_anon_1.thread_pointer_location).expose_provenance() as u64
+            let arch = super::thread::thread_arch(thread_ptr);
+            (&raw const (*arch).sp).expose_provenance() as u64
         };
         #[cfg(sanitize = "shadow-call-stack")]
         let gp = stack.shadow_call_base() as u64;
@@ -784,9 +805,8 @@ impl PhysicalBootstrap {
     fn sbi_entry_paddr() -> PAddr {
         // Translate the kernel code address to a physical address.
         // This part really could be done once and cached.
-        // SAFETY: `sbi_entry` is code in the kernel load image inside
-        // `[__executable_start, __data_end)`.
-        unsafe { kernel_physical_address_of((Self::sbi_entry as *const ()).addr()) }
+        // `sbi_entry` is code in the kernel load image inside `[__executable_start, __data_end)`.
+        kernel_physical_address_of((Self::sbi_entry as *const ()).addr())
     }
 
     /// Assembly entry point whose physical address is where a secondary CPU starts from SBI.

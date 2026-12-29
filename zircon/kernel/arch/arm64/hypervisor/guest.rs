@@ -9,6 +9,7 @@
 use core::pin::Pin;
 use fbl::{Recyclable, RefPtr, UniquePtr};
 use id_allocator::IdAllocator;
+use kalloc::prelude::*;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zr::static_assert;
 use zx_status::Status;
@@ -147,9 +148,10 @@ impl Guest {
         // SAFETY: Only the pointer to the guest moves, not the guest, and the guest is pinned again
         // below.
         let guest = unsafe { Pin::into_inner_unchecked(guest) };
-        // SAFETY: `kalloc::Box::into_raw` returns a valid, non-null pointer that is the sole owner
-        // of the guest, and `Recyclable for Guest` frees the guest as a `kalloc::Box`.
-        let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw(guest)) };
+        // SAFETY: `kalloc::Box::into_raw_with_allocator` returns a valid, non-null pointer that is
+        // the sole owner of the guest, and `Recyclable for Guest` frees the guest as a
+        // `kalloc::Box`.
+        let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw_with_allocator(guest).0) };
         // SAFETY: `guest` was pinned in place above and nothing moved or dropped it since
         // `Pin::into_inner_unchecked`. `UniquePtr`'s `Deref`, `DerefMut`, and `Drop`
         // (`Recyclable::recycle`, which reclaims the `kalloc::Box` in place) never move the
@@ -162,7 +164,13 @@ impl Guest {
         // normal blockable thread context (asserted above) for `vaddr_to_paddr` on GICv2.
         match gic_get_gicv() {
             Ok(gicv_paddr) => {
-                guest.gpa.map_interrupt_controller(GICV_ADDRESS, gicv_paddr, GICV_SIZE)?;
+                // SAFETY: By `gic_get_gicv`'s safety-usable invariant, the kernel maps
+                // `[gicv_paddr, gicv_paddr + GICV_SIZE)` only as uncached device memory.
+                // `map_interrupt_controller` fails on a range that is not page aligned, so it maps
+                // no other bytes.
+                unsafe {
+                    guest.gpa.map_interrupt_controller(GICV_ADDRESS, gicv_paddr, GICV_SIZE)?;
+                }
             }
             Err(Status::NOT_FOUND) => {}
             Err(status) => return Err(status),
@@ -255,7 +263,7 @@ impl PinnedDrop for Guest {
 mod tests {
     use super::{Guest, MAX_GUEST_VCPUS, VpidAllocator};
     use crate::object::PortDispatcher;
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_address_region::flag as vmar_flag;
@@ -341,7 +349,7 @@ mod tests {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         ));
         // Disable the VM scanner so page harvesting cannot unmap the test mapping concurrently
         // between `map_range` and `arch_aspace().query`.

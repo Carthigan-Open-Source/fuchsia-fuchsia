@@ -50,8 +50,8 @@ class RxQueue {
     ZX_DEBUG_ASSERT(parent_ == &parent);
   }
   // Drops all queued buffers attributed to the given session, and marks the session as rx-disabled.
-  // Called by the DeviceInterface parent when the session is marked as dead.
-  void PurgeSession();
+  // Called by DeviceInterface during session teardown, before marking the session as dying.
+  void PurgeSession() __TA_EXCLUDES(parent_->rx_lock());
   // Returns rx buffers to their respective sessions.
   void CompleteRxList(
       const fidl::VectorView<::fuchsia_hardware_network_driver::wire::RxBuffer>& rx_buffer_list)

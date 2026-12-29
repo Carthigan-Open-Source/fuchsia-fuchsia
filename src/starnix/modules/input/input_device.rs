@@ -195,6 +195,9 @@ pub struct InputDeviceInfo {
     /// Empty strings are normalized to `None` by [`Self::new_with_phys`], and unset or empty
     /// values fall back to `starnix/<name>` via [`Self::effective_phys`].
     pub phys: Option<String>,
+    /// The current state of the device's switches (e.g. `SW_LID`), one bit per switch code, as
+    /// reported by `EVIOCGSW`.
+    pub switch_state: u32,
 }
 
 pub type InputDeviceInfoHandle = Arc<LockDepMutex<InputDeviceInfo, InputDeviceInfoLock>>;
@@ -212,7 +215,33 @@ impl InputDeviceInfo {
         name: String,
         phys: Option<String>,
     ) -> InputDeviceInfoHandle {
-        Arc::new(LockDepMutex::new(Self { input_id, name, phys: phys.filter(|p| !p.is_empty()) }))
+        Arc::new(LockDepMutex::new(Self {
+            input_id,
+            name,
+            phys: phys.filter(|p| !p.is_empty()),
+            switch_state: 0,
+        }))
+    }
+
+    /// Records the state of switches carried by `events`, so that it can be queried with
+    /// `EVIOCGSW` by readers that open the device after the switch changed.
+    pub(crate) fn update_switch_state(info: &InputDeviceInfoHandle, events: &[uapi::input_event]) {
+        let mut switch_events = events
+            .iter()
+            .filter(|e| e.type_ == uapi::EV_SW as u16 && u32::from(e.code) < uapi::SW_CNT)
+            .peekable();
+        if switch_events.peek().is_none() {
+            return;
+        }
+        let mut info = info.lock();
+        for event in switch_events {
+            let bit = 1u32 << event.code;
+            if event.value != 0 {
+                info.switch_state |= bit;
+            } else {
+                info.switch_state &= !bit;
+            }
+        }
     }
 
     /// Returns `phys` when non-empty, or falls back to `starnix/<name>`.
@@ -397,6 +426,14 @@ impl InputDevice {
             InputDeviceId::Descriptor(config) => Some(config.as_ref()),
             _ => None,
         }
+    }
+
+    /// Dispatches converted Linux `uapi::input_event`s to any open files for this device,
+    /// or buffers them if no files have been opened yet.
+    #[cfg(test)]
+    pub fn dispatch_events(&self, events: &[uapi::input_event]) {
+        InputDeviceInfo::update_switch_state(&self.info, events);
+        let _ = self.open_files.lock().dispatch_events(events);
     }
 
     /// Registers the input device, and its event interface, with the kernel's device registry.
@@ -3058,20 +3095,27 @@ mod test {
             let res = file.ioctl(&current_task, uniq_req, user_addr.into());
             assert_eq!(res, starnix_uapi::error!(ENOENT));
 
-            // Test EVIOCGPROP with variable length.
+            // Test EVIOCGPROP with variable length. Like Linux, it returns the number of
+            // bitmap bytes copied.
             let prop_req = crate::input_file::EVIOCGPROP_BASE | (64 << 16);
             let res = file.ioctl(&current_task, prop_req, user_addr.into());
-            assert_eq!(res, Ok(starnix_syscalls::SUCCESS));
+            assert_eq!(
+                res.map(|r| r.value()),
+                Ok(crate::input_file::min_bytes(uapi::INPUT_PROP_CNT) as u64)
+            );
 
             // Test EVIOCGBIT(0) with variable length.
             let bit0_req = crate::input_file::EVIOCGBIT_0_BASE | (64 << 16);
             let res = file.ioctl(&current_task, bit0_req, user_addr.into());
-            assert_eq!(res, Ok(starnix_syscalls::SUCCESS));
+            assert_eq!(
+                res.map(|r| r.value()),
+                Ok(crate::input_file::min_bytes(uapi::EV_CNT) as u64)
+            );
 
-            // Test EVIOCGBIT(EV_SND) succeeds and returns zeros.
+            // Test EVIOCGBIT(EV_SND) succeeds, copies no bitmap bytes and returns zeros.
             let snd_req = crate::input_file::EVIOCGBIT_EV_SND_BASE | (64 << 16);
             let res = file.ioctl(&current_task, snd_req, user_addr.into());
-            assert_eq!(res, Ok(starnix_syscalls::SUCCESS));
+            assert_eq!(res.map(|r| r.value()), Ok(0));
 
             // Test invalid EVIOCGBIT(0x1f) returns EINVAL.
             let invalid_bit_req = (uapi::_IOC_READ << uapi::_IOC_DIRSHIFT)
@@ -3098,9 +3142,174 @@ mod test {
         .await;
     }
 
+    // EVIOCGBIT and EVIOCGPROP must return the number of bitmap bytes copied, like Linux evdev's
+    // `bits_to_user`: `min(bitmap length, buffer length)`. Userspace such as `getevent` and
+    // libevdev uses the return value as the number of valid bytes, so returning 0 hides every
+    // capability.
+    #[::fuchsia::test]
+    async fn evdev_capability_ioctls_return_copied_byte_count() {
+        spawn_kernel_and_run(async move |current_task| {
+            use crate::input_file::{
+                EVIOCGBIT_0_BASE, EVIOCGBIT_EV_ABS_BASE, EVIOCGBIT_EV_KEY_BASE,
+                EVIOCGBIT_EV_SND_BASE, EVIOCGPROP_BASE, min_bytes,
+            };
+
+            let inspector = fuchsia_inspect::Inspector::default();
+            let touch_device = InputDevice::new_touch(
+                700,
+                1200,
+                InputDeviceInfo::new(TOUCH_INPUT_ID, "starnix_touch".to_string()),
+                "touch_device",
+                &inspector.root(),
+            );
+            let file =
+                touch_device.open_test(&current_task).expect("Failed to open touch input file");
+            let input_file =
+                file.downcast_file::<crate::input_file::ArcInputFile>().unwrap().0.clone();
+            let config = &input_file.config;
+
+            let user_addr = map_memory(&current_task, UserAddress::default(), 4096);
+
+            const POISON: u8 = 0xAA;
+            const BUF_LEN: usize = 128;
+            let poison = || {
+                current_task
+                    .write_memory(user_addr, &[POISON; BUF_LEN])
+                    .expect("failed to poison buffer");
+            };
+            let read_back = || {
+                current_task
+                    .read_memory_to_vec(user_addr, BUF_LEN)
+                    .expect("failed to read back buffer")
+            };
+            let ioctl = |base: u32, len: usize, addr: UserAddress| {
+                file.ioctl(&current_task, base | ((len as u32) << 16), addr.into())
+                    .map(|r| r.value())
+            };
+            let bit_is_set = |buf: &[u8], bit: u32| buf[(bit / 8) as usize] & (1 << (bit % 8)) != 0;
+
+            let abs_len = min_bytes(uapi::ABS_CNT);
+            let prop_len = min_bytes(uapi::INPUT_PROP_CNT);
+            let ev_len = min_bytes(uapi::EV_CNT);
+            let key_len = min_bytes(uapi::KEY_CNT);
+            assert_eq!(abs_len, 8);
+            assert_eq!(prop_len, 4);
+            assert_eq!(ev_len, 4);
+            assert_eq!(key_len, 96);
+
+            // The expected bytes of the touch ABS bitmap, computed from the device config.
+            let expected_abs: Vec<u8> = (0..abs_len)
+                .map(|byte| {
+                    (0..8u32).fold(0u8, |acc, bit| {
+                        if config.supported_position_attributes.get(byte as u32 * 8 + bit) {
+                            acc | (1 << bit)
+                        } else {
+                            acc
+                        }
+                    })
+                })
+                .collect();
+
+            // EVIOCGBIT(EV_ABS), 64-byte buffer: returns the bitmap length, sets the touch
+            // axes and zero-fills the rest of the buffer.
+            poison();
+            assert_eq!(ioctl(EVIOCGBIT_EV_ABS_BASE, 64, user_addr), Ok(abs_len as u64));
+            let buf = read_back();
+            assert_eq!(&buf[..abs_len], &expected_abs[..]);
+            for bit in [
+                uapi::ABS_MT_POSITION_X,
+                uapi::ABS_MT_POSITION_Y,
+                uapi::ABS_MT_SLOT,
+                uapi::ABS_MT_TRACKING_ID,
+            ] {
+                assert!(bit_is_set(&buf, bit), "ABS bit {bit:#x} should be set");
+            }
+            assert_eq!(&buf[abs_len..64], &vec![0u8; 64 - abs_len][..]);
+            assert_eq!(&buf[64..], &[POISON; BUF_LEN - 64][..], "no write past the buffer");
+
+            // EVIOCGBIT(EV_ABS), 4-byte buffer (smaller than the bitmap): returns 4 and does
+            // not write past the buffer.
+            poison();
+            assert_eq!(ioctl(EVIOCGBIT_EV_ABS_BASE, 4, user_addr), Ok(4));
+            let buf = read_back();
+            assert_eq!(&buf[..4], &expected_abs[..4]);
+            assert_eq!(&buf[4..], &[POISON; BUF_LEN - 4][..], "no write past the buffer");
+
+            // EVIOCGBIT(EV_ABS), zero-size buffer: returns 0 and leaves memory untouched.
+            poison();
+            assert_eq!(ioctl(EVIOCGBIT_EV_ABS_BASE, 0, user_addr), Ok(0));
+            assert_eq!(read_back(), vec![POISON; BUF_LEN]);
+
+            // EVIOCGPROP, 64-byte buffer: returns the property bitmap length with
+            // INPUT_PROP_DIRECT set and the remainder zero-filled.
+            poison();
+            assert_eq!(ioctl(EVIOCGPROP_BASE, 64, user_addr), Ok(prop_len as u64));
+            let buf = read_back();
+            assert!(bit_is_set(&buf, uapi::INPUT_PROP_DIRECT));
+            assert!(!bit_is_set(&buf, uapi::INPUT_PROP_POINTER));
+            assert_eq!(&buf[prop_len..64], &vec![0u8; 64 - prop_len][..]);
+            assert_eq!(&buf[64..], &[POISON; BUF_LEN - 64][..]);
+
+            // EVIOCGPROP, zero-size buffer: returns 0 and leaves memory untouched.
+            poison();
+            assert_eq!(ioctl(EVIOCGPROP_BASE, 0, user_addr), Ok(0));
+            assert_eq!(read_back(), vec![POISON; BUF_LEN]);
+
+            // EVIOCGBIT(0), 64-byte buffer: returns the event type bitmap length with EV_ABS
+            // set. The touch device also advertises keys (BTN_TOUCH etc.) through EV_KEY's
+            // bitmap, but only EV_ABS is listed as a supported event type.
+            poison();
+            assert_eq!(ioctl(EVIOCGBIT_0_BASE, 64, user_addr), Ok(ev_len as u64));
+            let buf = read_back();
+            assert!(bit_is_set(&buf, uapi::EV_ABS));
+            for (byte, value) in buf[..ev_len].iter().enumerate() {
+                for bit in 0..8u32 {
+                    let ev = byte as u32 * 8 + bit;
+                    assert_eq!(
+                        value & (1 << bit) != 0,
+                        config.supported_event_types.get(ev),
+                        "EV type {ev:#x} mismatch"
+                    );
+                }
+            }
+            assert_eq!(&buf[ev_len..64], &vec![0u8; 64 - ev_len][..]);
+
+            // EVIOCGBIT(EV_KEY), 64-byte buffer (smaller than the 96-byte bitmap): returns 64.
+            poison();
+            assert_eq!(ioctl(EVIOCGBIT_EV_KEY_BASE, 64, user_addr), Ok(64));
+            let buf = read_back();
+            assert!(bit_is_set(&buf, uapi::KEY_SLEEP));
+            assert_eq!(&buf[64..], &[POISON; BUF_LEN - 64][..]);
+
+            // EVIOCGBIT(EV_KEY), 128-byte buffer (larger than the bitmap): returns 96 and
+            // zero-fills bytes 96..128.
+            poison();
+            assert_eq!(ioctl(EVIOCGBIT_EV_KEY_BASE, 128, user_addr), Ok(key_len as u64));
+            let buf = read_back();
+            assert!(bit_is_set(&buf, uapi::BTN_TOUCH));
+            assert!(bit_is_set(&buf, uapi::KEY_SLEEP));
+            assert_eq!(&buf[key_len..], &vec![0u8; BUF_LEN - key_len][..]);
+
+            // EVIOCGBIT(EV_SND), 64-byte buffer: there is no sound bitmap, so it returns 0
+            // and zero-fills the buffer.
+            poison();
+            assert_eq!(ioctl(EVIOCGBIT_EV_SND_BASE, 64, user_addr), Ok(0));
+            let buf = read_back();
+            assert_eq!(&buf[..64], &[0u8; 64][..]);
+            assert_eq!(&buf[64..], &[POISON; BUF_LEN - 64][..]);
+
+            // EVIOCGBIT(EV_ABS) to a NULL user address fails with EFAULT.
+            assert_eq!(
+                ioctl(EVIOCGBIT_EV_ABS_BASE, 64, UserAddress::NULL),
+                starnix_uapi::error!(EFAULT)
+            );
+        })
+        .await;
+    }
+
     // The evdev current-state queries report what the device is doing right now,
     // as opposed to the EVIOCGBIT queries which report what it is capable of.
-    // Starnix tracks none of this state and reports all-zeros, but these must not
+    // A device that has reported nothing reports all-zeros, but these must not
     // fail: `xf86-input-evdev` issues all four during PreInit and treats an error
     // as fatal, so returning EINVAL here means X11 brings up no input devices.
     #[::fuchsia::test]
@@ -3124,11 +3333,17 @@ mod test {
             );
 
             const BUF_LEN: usize = 96;
-            for (name, base) in [
-                ("EVIOCGKEY", crate::input_file::EVIOCGKEY_BASE),
-                ("EVIOCGLED", crate::input_file::EVIOCGLED_BASE),
-                ("EVIOCGSND", crate::input_file::EVIOCGSND_BASE),
-                ("EVIOCGSW", crate::input_file::EVIOCGSW_BASE),
+            // EVIOCGSW reports the tracked switch state, so like Linux it returns the number
+            // of bitmap bytes copied. The other queries copy no bitmap bytes and return 0.
+            for (name, base, expected_len) in [
+                ("EVIOCGKEY", crate::input_file::EVIOCGKEY_BASE, 0),
+                ("EVIOCGLED", crate::input_file::EVIOCGLED_BASE, 0),
+                ("EVIOCGSND", crate::input_file::EVIOCGSND_BASE, 0),
+                (
+                    "EVIOCGSW",
+                    crate::input_file::EVIOCGSW_BASE,
+                    crate::input_file::min_bytes(uapi::SW_CNT) as u64,
+                ),
             ] {
                 // Poison the buffer first, so that observing zeros afterwards
                 // proves the ioctl wrote them rather than finding them.
@@ -3138,7 +3353,7 @@ mod test {
 
                 let req = base | ((BUF_LEN as u32) << 16);
                 let res = file.ioctl(&current_task, req, user_addr.into());
-                assert_eq!(res, Ok(starnix_syscalls::SUCCESS), "{name} should succeed");
+                assert_eq!(res.map(|r| r.value()), Ok(expected_len), "{name} should succeed");
 
                 let read_back = current_task
                     .read_memory_to_vec(user_addr, BUF_LEN)
@@ -3149,6 +3364,56 @@ mod test {
                     "{name} should report nothing currently active"
                 );
             }
+        })
+        .await;
+    }
+
+    // EVIOCGSW reports the last state of the device's switches, so that readers opening the
+    // device after e.g. the lid was closed still learn about it.
+    #[::fuchsia::test]
+    async fn evdev_switch_state_query_reports_dispatched_switches() {
+        spawn_kernel_and_run(async move |current_task| {
+            let inspector = fuchsia_inspect::Inspector::default();
+            let keyboard_device = InputDevice::new_keyboard(
+                InputDeviceInfo::new(KEYBOARD_INPUT_ID, "starnix_buttons".to_string()),
+                "keyboard_device",
+                &inspector.root(),
+            );
+            let user_addr = starnix_core::testing::map_memory(
+                &current_task,
+                starnix_uapi::user_address::UserAddress::default(),
+                4096,
+            );
+            let read_switches = |file: &FileHandle| -> Vec<u8> {
+                const BUF_LEN: usize = 8;
+                current_task
+                    .write_memory(user_addr, &[0xAAu8; BUF_LEN])
+                    .expect("failed to poison buffer");
+                let req = crate::input_file::EVIOCGSW_BASE | ((BUF_LEN as u32) << 16);
+                let res = file.ioctl(&current_task, req, user_addr.into());
+                assert_eq!(
+                    res.map(|r| r.value()),
+                    Ok(crate::input_file::min_bytes(uapi::SW_CNT) as u64)
+                );
+                current_task.read_memory_to_vec(user_addr, BUF_LEN).expect("failed to read back")
+            };
+
+            // Close the lid before any reader opens the device.
+            keyboard_device.dispatch_events(&[
+                make_uapi_input_event(uapi::EV_SW, uapi::SW_LID, 1),
+                make_uapi_input_event(uapi::EV_SYN, uapi::SYN_REPORT, 0),
+            ]);
+            let file = keyboard_device
+                .open_test(&current_task)
+                .expect("Failed to open keyboard input file");
+            assert_eq!(read_switches(&file), vec![1 << uapi::SW_LID, 0, 0, 0, 0, 0, 0, 0]);
+
+            // Open the lid.
+            keyboard_device.dispatch_events(&[
+                make_uapi_input_event(uapi::EV_SW, uapi::SW_LID, 0),
+                make_uapi_input_event(uapi::EV_SYN, uapi::SYN_REPORT, 0),
+            ]);
+            assert_eq!(read_switches(&file), vec![0u8; 8]);
         })
         .await;
     }
@@ -3175,16 +3440,20 @@ mod test {
             // Test EVIOCGPROP - should have INPUT_PROP_DIRECT, not INPUT_PROP_POINTER
             let prop_req = crate::input_file::EVIOCGPROP_BASE | (64 << 16);
             let res = file.ioctl(&current_task, prop_req, user_addr.into());
-            assert_eq!(res, Ok(SUCCESS));
+            assert_eq!(
+                res.map(|r| r.value()),
+                Ok(crate::input_file::min_bytes(uapi::INPUT_PROP_CNT) as u64)
+            );
             let prop_buf = current_task.read_memory_to_vec(user_addr, 8).unwrap();
             let byte_idx = (uapi::INPUT_PROP_DIRECT / 8) as usize;
             let bit_idx = uapi::INPUT_PROP_DIRECT % 8;
             assert_ne!(prop_buf[byte_idx] & (1 << bit_idx), 0);
 
             // Test EVIOCGBIT_EV_KEY - should have KEY_A, KEY_1, KEY_ENTER, KEY_POWER, etc.
+            // The key bitmap is larger than the 64-byte buffer, so all 64 bytes are copied.
             let key_req = crate::input_file::EVIOCGBIT_EV_KEY_BASE | (64 << 16);
             let res = file.ioctl(&current_task, key_req, user_addr.into());
-            assert_eq!(res, Ok(SUCCESS));
+            assert_eq!(res.map(|r| r.value()), Ok(64));
             let key_buf = current_task.read_memory_to_vec(user_addr, 64).unwrap();
 
             let check_key = |key_code: u32| {
@@ -3854,6 +4123,7 @@ mod test {
                 input_id: input_id { bustype: 0x0003, vendor: 0x1234, product: 0x5678, version: 9 },
                 name: "custom_uinput".to_string(),
                 phys: Some("uinput/custom".to_string()),
+                switch_state: 0,
             };
             assert_eq!(read_attr("devices/virtual/input/input7/name"), "custom_uinput\n");
             assert_eq!(read_attr("devices/virtual/input/input7/phys"), "uinput/custom\n");

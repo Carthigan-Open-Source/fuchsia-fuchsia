@@ -132,7 +132,7 @@ class PathPattern(object):
 
 # define for easy mocking
 def _open_read_text(f: Path) -> io.TextIOBase:
-    return open(f, "rt")
+    return open(f)
 
 
 def _open_read_binary(f: Path) -> io.RawIOBase:

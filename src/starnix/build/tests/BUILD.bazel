@@ -2,13 +2,21 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for `starnix_docker_container()`."""
+"""Tests for `starnix_docker_container()` and `starnix_linux_executable()`."""
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load(
     "//src/starnix/build:starnix_docker_container.bzl",
     "starnix_docker_container",
+)
+load(
+    "//src/starnix/build:starnix_linux_executable.bzl",
+    "starnix_linux_executable",
+)
+load(
+    ":starnix_linux_executable_test.bzl",
+    "starnix_linux_executable_test_suite",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -34,4 +42,34 @@ starnix_docker_container(
     testonly = True,
     container_features = ["rootfs_rw"],
     input = ":test_docker_archive",
+)
+
+starnix_linux_executable(
+    name = "hello_linux",
+    testonly = True,
+    srcs = ["hello_linux.cc"],
+)
+
+starnix_linux_executable(
+    name = "hello_linux_renamed",
+    testonly = True,
+    srcs = ["hello_linux.cc"],
+    output_name = "hello_linux_custom",
+)
+
+starnix_linux_executable_test_suite(
+    name = "starnix_linux_executable_tests",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# The analysis tests above only check providers, so build the executables too
+# to compile, link, and strip them in CI.
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":hello_linux",
+        ":hello_linux_renamed",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

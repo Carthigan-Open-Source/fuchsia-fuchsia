@@ -56,7 +56,7 @@ impl TryFrom<&crate::Path> for PackageName {
     type Error = crate::ParseError;
     fn try_from(path: &crate::Path) -> Result<Self, Self::Error> {
         // A PackageName is a Path with a single segment.
-        path.parse().map_err(Self::Error::InvalidName)
+        path.as_ref().parse().map_err(Self::Error::InvalidName)
     }
 }
 

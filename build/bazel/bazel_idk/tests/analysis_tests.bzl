@@ -6,7 +6,13 @@
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
+load("//build/bazel/rules:current_platform_info.bzl", "CurrentPlatformInfo")
 load("//build/bazel/rules/idk:idk_cc_prebuilt_library.bzl", "idk_cc_shared_library")
+load(
+    "//build/bazel/rules/idk:providers.bzl",
+    "FuchsiaIdkAtomInfo",
+    "FuchsiaIdkMoleculeInfo",
+)
 load("//build/bazel/rules/idk/private:idk_atom.bzl", "idk_atom")
 
 def _failure_test_impl(ctx):
@@ -64,6 +70,56 @@ _shared_library_deps_linking_test = analysistest.make(
         ),
     },
 )
+
+def _host_tool_molecule_cross_compile_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    actual_atom_ids = sorted([
+        atom[FuchsiaIdkAtomInfo].id
+        for atom in target[FuchsiaIdkMoleculeInfo].atoms_depset.to_list()
+    ])
+
+    if ctx.attr.expect_cross_compile:
+        expected_cpus = ["arm64", "x64"]
+    else:
+        expected_cpus = [ctx.attr._exec_platform[CurrentPlatformInfo].cpu]
+
+    expected_atom_ids = sorted([
+        ctx.attr.expected_id_template % cpu
+        for cpu in expected_cpus
+    ])
+    asserts.equals(env, expected_atom_ids, actual_atom_ids)
+    return analysistest.end(env)
+
+_IDK_CROSS_COMPILE_HOST_TOOLS_FLAG = str(Label("//build/bazel/config/variables:idk_cross_compile_host_tools"))
+
+def _make_host_tool_molecule_cross_compile_test(cross_compile):
+    return analysistest.make(
+        _host_tool_molecule_cross_compile_test_impl,
+        doc = "Verifies the host CPU architectures produced by a host-tool IDK molecule transition.",
+        config_settings = {
+            _IDK_CROSS_COMPILE_HOST_TOOLS_FLAG: cross_compile,
+        },
+        attrs = {
+            "expect_cross_compile": attr.bool(
+                doc = "Whether the molecule is expected to include host tools for all supported host CPUs.",
+                mandatory = True,
+            ),
+            "expected_id_template": attr.string(
+                doc = "Format string with a single `%s` placeholder for the host CPU architecture.",
+                mandatory = True,
+            ),
+            "_exec_platform": attr.label(
+                default = "@@//build/bazel:current_platform",
+                providers = [CurrentPlatformInfo],
+                cfg = "exec",
+            ),
+        },
+    )
+
+_host_tool_molecule_cross_compile_disabled_test = _make_host_tool_molecule_cross_compile_test(False)
+_host_tool_molecule_cross_compile_enabled_test = _make_host_tool_molecule_cross_compile_test(True)
 
 def analysis_test_suite(
         name,
@@ -186,12 +242,44 @@ def analysis_test_suite(
         target_under_test = ":test_shared_library_dep_top",
     )
 
+    # Override `idk_cross_compile_host_tools` to True to verify that this
+    # molecule still builds only for the current host CPU.
+    _host_tool_molecule_cross_compile_enabled_test(
+        name = "host_tool_molecule_for_current_host_cpu_test",
+        expect_cross_compile = False,
+        expected_id_template = "sdk://tools/%s/ffx_tools/ffx-test-tool",
+        size = "small",
+        target_compatible_with = ["@platforms//os:fuchsia"],
+        target_under_test = ":test_host_tools_for_current_host_cpu_idk",
+    )
+
+    _host_tool_molecule_cross_compile_disabled_test(
+        name = "host_tool_molecule_for_configured_host_cpus_no_cross_compile_test",
+        expect_cross_compile = False,
+        expected_id_template = "sdk://tools/%s/ffx_tools/ffx-test-tool",
+        size = "small",
+        target_compatible_with = ["@platforms//os:fuchsia"],
+        target_under_test = ":test_host_tools_for_configured_host_cpus_idk",
+    )
+
+    _host_tool_molecule_cross_compile_enabled_test(
+        name = "host_tool_molecule_for_configured_host_cpus_cross_compile_test",
+        expect_cross_compile = True,
+        expected_id_template = "sdk://tools/%s/ffx_tools/ffx-test-tool",
+        size = "small",
+        target_compatible_with = ["@platforms//os:fuchsia"],
+        target_under_test = ":test_host_tools_for_configured_host_cpus_idk",
+    )
+
     native.test_suite(
         name = name,
         tests = [
             ":not_in_allowlist_failure_test",
             ":no_allowlist_failure_test",
             ":shared_library_deps_linking_test",
+            ":host_tool_molecule_for_current_host_cpu_test",
+            ":host_tool_molecule_for_configured_host_cpus_no_cross_compile_test",
+            ":host_tool_molecule_for_configured_host_cpus_cross_compile_test",
         ],
         visibility = visibility,
     )

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::error::AgentLockError;
+use crate::session::{is_target_ownership_active, resolve_session_id};
 use ffx_config::EnvironmentContext;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -99,6 +100,38 @@ pub fn verify_target_ownership(
         Some(owner) => Err(AgentLockError::ClaimedByOther { serial: serial.to_string(), owner }),
         None => Err(AgentLockError::NotClaimed(serial.to_string())),
     }
+}
+
+/// Enforces `agent.target_ownership` against a target's serial number when invoked by an AI agent
+/// with `agent.target_ownership` enabled.
+///
+/// - Returns `Ok(())` immediately if `agent.target_ownership` is not active (config disabled or
+///   non-agent caller).
+/// - `target_display` optionally names the target or specifier to report in
+///   [`AgentLockError::TargetSerialRequired`] when `serial` is absent (`Some("")` is normalized to
+///   `None`).
+///
+/// # Errors
+///
+/// Returns [`AgentLockError::TargetSerialRequired`] if `serial` is `None` or empty,
+/// [`AgentLockError::MissingSessionId`] if the agent session ID cannot be resolved,
+/// [`AgentLockError::InvalidTarget`] if `serial` is invalid, [`AgentLockError::NotClaimed`] if the
+/// target is unclaimed, [`AgentLockError::ClaimedByOther`] if claimed by another session, or
+/// [`AgentLockError::Io`] if lockfile I/O fails.
+pub fn enforce_target_serial_ownership(
+    env: &EnvironmentContext,
+    serial: Option<&str>,
+    target_display: Option<&str>,
+) -> Result<(), AgentLockError> {
+    if !is_target_ownership_active(env) {
+        return Ok(());
+    }
+    let Some(serial) = serial.filter(|s| !s.is_empty()) else {
+        let target = target_display.filter(|s| !s.is_empty()).map(str::to_string);
+        return Err(AgentLockError::TargetSerialRequired { target });
+    };
+    let session_id = resolve_session_id(env)?;
+    verify_target_ownership(env, serial, &session_id)
 }
 
 /// Claims target `serial` for `session_id` by atomically creating `<serial>.lock`.

@@ -119,15 +119,17 @@ class ScreenReaderTest : public gtest::TestLoopFixture {
     // screen reader announces it's on. In order to verify that the screen reader
     // correctly vocalizes, we need to expicitly connect the speaker and engine.
     fuchsia::accessibility::tts::EnginePtr engine_ptr;
-    mock_tts_manager_->OpenEngine(
-        engine_ptr.NewRequest(),
-        [](fuchsia::accessibility::tts::TtsManager_OpenEngine_Result result) {});
+    EXPECT_TRUE(mock_tts_manager_
+                    ->OpenEngine(fidl::ServerEnd<fuchsia_accessibility_tts::Engine>(
+                        engine_ptr.NewRequest().TakeChannel()))
+                    .is_ok());
     RunLoopUntilIdle();
 
     MockTtsEngine mock_tts_engine;
-    mock_tts_manager_->RegisterEngine(
-        mock_tts_engine.GetHandle(),
-        [](fuchsia::accessibility::tts::EngineRegistry_RegisterEngine_Result result) {});
+    EXPECT_TRUE(mock_tts_manager_
+                    ->RegisterEngine(fidl::ClientEnd<fuchsia_accessibility_tts::Engine>(
+                        mock_tts_engine.GetHandle().TakeChannel()))
+                    .is_ok());
     RunLoopUntilIdle();
   }
 
@@ -244,7 +246,7 @@ TEST_F(ScreenReaderTest, ScreenReaderSpeaksWhenItTurnsOnAndOff) {
   // The screen reader object has already been initialized, check if it announced it:
   EXPECT_EQ(mock_speaker_ptr_->message_ids().size(), 1u);
   EXPECT_EQ(mock_speaker_ptr_->message_ids()[0],
-            fuchsia::intl::l10n::MessageIds ::SCREEN_READER_ON_HINT);
+            fuchsia_intl_l10n::MessageIds::kScreenReaderOnHint);
   // Because the Screen Reader owns the speaker, when it is destroyed, so is the speaker.
   // This callback makes sure that we have the chance to take a last look at the speaker before it
   // goes out of scope.
@@ -252,7 +254,7 @@ TEST_F(ScreenReaderTest, ScreenReaderSpeaksWhenItTurnsOnAndOff) {
   MockScreenReaderContext::MockSpeaker::OnDestructionCallback callback =
       [&callback_ran](MockScreenReaderContext::MockSpeaker* speaker) {
         callback_ran = true;
-        EXPECT_EQ(speaker->epitaph(), fuchsia::intl::l10n::MessageIds ::SCREEN_READER_OFF_HINT);
+        EXPECT_EQ(speaker->epitaph(), fuchsia_intl_l10n::MessageIds::kScreenReaderOffHint);
       };
   mock_speaker_ptr_->set_on_destruction_callback(std::move(callback));
   screen_reader_.reset();

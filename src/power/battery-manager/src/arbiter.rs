@@ -39,9 +39,13 @@ use futures::StreamExt;
 use futures::lock::Mutex;
 use governor::{clear_vote_fields, diff_controls, merge_vote};
 use log::{debug, error, info, warn};
+use state_recorder::{
+    EnumStateRecorder, NumericStateRecorder, RecorderOptions, StateRecorderError, units,
+};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use strum_macros::{Display, EnumIter};
 
 /// Voter that casts debug overrides, which win over every governor's votes. No governor may vote
 /// under this name.
@@ -82,6 +86,81 @@ pub(crate) struct Arbitration {
 
 const INSPECTOR_NODE_ELECTIONS: &str = "elections";
 const INSPECTOR_PROP_OPERATING_MODE: &str = "operating_mode";
+const MAX_ARBITER_HISTORY_MEASUREMENTS: usize = state_recorder::SHARD_CAPACITY;
+const ARBITER_TRACE_CATEGORY: &std::ffi::CStr = c"power";
+const ARBITER_EFFECTIVE_PREFIX: &str = "arbiter_effective";
+const ARBITER_VOTE_PREFIX: &str = "arbiter_vote";
+/// Disjoint from valid 0-valued charger limits (such as 0 uA) so withdrawn votes remain
+/// distinguishable in numeric `state_recorder` histories.
+const UNCONSTRAINED_LIMIT: i64 = -1;
+
+/// Operating mode values recorded by `EnumStateRecorder` for `arbiter_*_operating_mode`.
+#[derive(Copy, Clone, Debug, Display, EnumIter, Eq, PartialEq, Hash)]
+#[repr(u8)]
+enum RecordedOperatingMode {
+    Unconstrained = 0,
+    Charging = 1,
+    Passthrough = 2,
+    Discharging = 3,
+}
+
+impl From<RecordedOperatingMode> for u64 {
+    fn from(value: RecordedOperatingMode) -> Self {
+        value as Self
+    }
+}
+
+impl From<Option<fcharger::OperatingMode>> for RecordedOperatingMode {
+    fn from(mode: Option<fcharger::OperatingMode>) -> Self {
+        match mode {
+            Some(fcharger::OperatingMode::Charging) => Self::Charging,
+            Some(fcharger::OperatingMode::Passthrough) => Self::Passthrough,
+            Some(fcharger::OperatingMode::Discharging) => Self::Discharging,
+            None | Some(_) => Self::Unconstrained,
+        }
+    }
+}
+
+fn default_recorder_options() -> RecorderOptions {
+    RecorderOptions {
+        lazy_record: true,
+        capacity: MAX_ARBITER_HISTORY_MEASUREMENTS,
+        manager: None,
+        persistence: None,
+    }
+}
+
+/// Records transitions for one `ControlOptions` field when `next != *last`, lazily creating the
+/// recorder on the first non-`None` value (`last` stays `None` until creation succeeds).
+fn record_field<R, T: Copy + PartialEq>(
+    recorder: &mut Option<R>,
+    last: &mut Option<T>,
+    next: Option<T>,
+    prefix: &str,
+    field: &str,
+    create: impl FnOnce(String, RecorderOptions) -> Result<R, StateRecorderError>,
+    write: impl FnOnce(&mut R, Option<T>),
+    create_options: &impl Fn() -> RecorderOptions,
+) {
+    if next == *last {
+        return;
+    }
+    let rec = match recorder {
+        Some(rec) => rec,
+        None => {
+            let name = format!("{prefix}_{field}");
+            match create(name.clone(), create_options()) {
+                Ok(created) => recorder.insert(created),
+                Err(e) => {
+                    warn!("ChargeLimitArbiter: failed to create recorder {name}: {e:?}");
+                    return;
+                }
+            }
+        }
+    };
+    write(rec, next);
+    *last = next;
+}
 
 /// Invokes `$m!(field)` for every numeric limit field in [`fcharger::ControlOptions`] that the
 /// arbiter supports, so adding a new limit updates every per-field operation together.
@@ -104,6 +183,121 @@ macro_rules! for_each_control_field {
         $m!(operating_mode);
         for_each_limit_field!($m);
     };
+}
+
+/// Lazily initialized per-field `state_recorder` instances for a single voter or `effective`.
+#[derive(Default)]
+struct ControlOptionRecorders {
+    prefix: String,
+    last: fcharger::ControlOptions,
+    operating_mode: Option<EnumStateRecorder<RecordedOperatingMode>>,
+    input_current_limit_ua: Option<NumericStateRecorder<i64>>,
+    charge_current_limit_ua: Option<NumericStateRecorder<i64>>,
+    float_voltage_uv: Option<NumericStateRecorder<i64>>,
+    charge_term_current_ua: Option<NumericStateRecorder<i64>>,
+    input_voltage_limit_uv: Option<NumericStateRecorder<i64>>,
+    top_off_duration: Option<NumericStateRecorder<i64>>,
+}
+
+impl ControlOptionRecorders {
+    fn new(prefix: String) -> Self {
+        Self { prefix, ..Default::default() }
+    }
+
+    fn record(
+        &mut self,
+        create_options: &impl Fn() -> RecorderOptions,
+        next: &fcharger::ControlOptions,
+    ) {
+        let prefix = &self.prefix;
+        record_field(
+            &mut self.operating_mode,
+            &mut self.last.operating_mode,
+            next.operating_mode,
+            prefix,
+            INSPECTOR_PROP_OPERATING_MODE,
+            |name, opts| EnumStateRecorder::new(name, ARBITER_TRACE_CATEGORY, opts),
+            |rec, val| rec.record(RecordedOperatingMode::from(val)),
+            create_options,
+        );
+
+        macro_rules! limit_units {
+            (input_current_limit_ua) => {
+                units!(Micro, Amps)
+            };
+            (charge_current_limit_ua) => {
+                units!(Micro, Amps)
+            };
+            (float_voltage_uv) => {
+                units!(Micro, Volts)
+            };
+            (charge_term_current_ua) => {
+                units!(Micro, Amps)
+            };
+            (input_voltage_limit_uv) => {
+                units!(Micro, Volts)
+            };
+            (top_off_duration) => {
+                units!(Nano, Seconds)
+            };
+        }
+
+        macro_rules! record_limit {
+            ($field:ident) => {{
+                let units = limit_units!($field);
+                record_field(
+                    &mut self.$field,
+                    &mut self.last.$field,
+                    next.$field,
+                    prefix,
+                    stringify!($field),
+                    |name, opts| {
+                        NumericStateRecorder::new(name, ARBITER_TRACE_CATEGORY, units, None, opts)
+                    },
+                    |rec, val| rec.record(val.map(i64::from).unwrap_or(UNCONSTRAINED_LIMIT)),
+                    create_options,
+                );
+            }};
+        }
+        for_each_limit_field!(record_limit);
+    }
+}
+
+/// Manages `state_recorder` histories for per-voter contributions and effective arbiter limits.
+struct ArbiterRecorders {
+    create_options: Box<dyn Fn() -> RecorderOptions + Send>,
+    effective: ControlOptionRecorders,
+    voters: BTreeMap<String, ControlOptionRecorders>,
+}
+
+impl ArbiterRecorders {
+    fn new(create_options: impl Fn() -> RecorderOptions + Send + 'static) -> Self {
+        Self {
+            create_options: Box::new(create_options),
+            effective: ControlOptionRecorders::new(ARBITER_EFFECTIVE_PREFIX.to_owned()),
+            voters: BTreeMap::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        voter: &str,
+        voter_votes: &fcharger::ControlOptions,
+        effective: &fcharger::ControlOptions,
+    ) {
+        // Record the voter's transition before the resulting effective transition so `state_recorder`
+        // preserves `voter_ts <= effective_ts` across ms-floored timestamps.
+        if !self.voters.contains_key(voter) && *voter_votes != fcharger::ControlOptions::default() {
+            self.voters.insert(
+                voter.to_owned(),
+                ControlOptionRecorders::new(format!("{ARBITER_VOTE_PREFIX}_{voter}")),
+            );
+        }
+        if let Some(recorders) = self.voters.get_mut(voter) {
+            recorders.record(&self.create_options, voter_votes);
+        }
+        self.effective.record(&self.create_options, effective);
+    }
 }
 
 /// Ranks [`fcharger::OperatingMode`] votes by precedence (`Discharging > Passthrough > Charging`).
@@ -195,7 +389,6 @@ impl Default for ControlVotes {
 
 impl ControlVotes {
     /// Returns `voter`'s current votes across all fields.
-    #[cfg(test)]
     fn votes_of(&self, voter: &str) -> fcharger::ControlOptions {
         let mut votes = fcharger::ControlOptions::default();
         macro_rules! get {
@@ -257,7 +450,7 @@ fn clear_masked(options: &mut fcharger::ControlOptions, mask: &fcharger::Control
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ArbiterState {
     /// Per-field votes keyed by voter: what each voter contributes.
     votes: ControlVotes,
@@ -268,6 +461,7 @@ struct ArbiterState {
     /// Constraints last acknowledged by the downstream driver.
     applied: fcharger::ControlOptions,
     driver: Option<fcharger::ControllerProxy>,
+    recorders: Option<ArbiterRecorders>,
 }
 
 impl ArbiterState {
@@ -341,6 +535,16 @@ impl ArbiterState {
         }
     }
 
+    /// Records `voter`'s current contribution and the resulting effective votes if recorders are
+    /// configured.
+    fn record_committed_votes(&mut self, voter: &str) {
+        if let Some(recorders) = &mut self.recorders {
+            let voter_votes = self.votes.votes_of(voter);
+            let effective = self.votes.effective();
+            recorders.record(voter, &voter_votes, &effective);
+        }
+    }
+
     /// Forgets `governor`'s connection, withdraws its votes, and syncs the driver. Its
     /// overrides, if any, are kept for its next connection.
     async fn withdraw(&mut self, governor: &str) {
@@ -355,6 +559,7 @@ impl ArbiterState {
                  disconnected: {e:?}"
             );
         }
+        self.record_committed_votes(governor);
     }
 
     /// Applies `update` to `voter`'s votes and overrides and syncs the driver, restoring both if
@@ -369,10 +574,9 @@ impl ArbiterState {
         let mut next = prev.clone();
         update(&mut next);
         self.store(voter, next);
-        if let Err(err) = self.sync_driver().await {
-            if self.driver.is_none() {
-                return Ok(());
-            }
+        if let Err(err) = self.sync_driver().await
+            && self.driver.is_some()
+        {
             self.store(voter, prev);
             // The failed sync may have partially applied the new effective values (e.g. a
             // `SetControl` relaxing one field succeeded before a `ClearControl` failed), so
@@ -382,6 +586,7 @@ impl ArbiterState {
             }
             return Err(err);
         }
+        self.record_committed_votes(voter);
         Ok(())
     }
 }
@@ -393,8 +598,26 @@ pub(crate) struct ChargeLimitArbiter {
 }
 
 impl ChargeLimitArbiter {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self { state: Mutex::new(ArbiterState::default()) }
+    }
+
+    /// Creates an arbiter that records per-voter and effective limits via `state_recorder`'s
+    /// default singleton manager.
+    pub(crate) fn with_recorders() -> Self {
+        Self::with_recorder_options(default_recorder_options)
+    }
+
+    fn with_recorder_options(
+        create_options: impl Fn() -> RecorderOptions + Send + 'static,
+    ) -> Self {
+        Self {
+            state: Mutex::new(ArbiterState {
+                recorders: Some(ArbiterRecorders::new(create_options)),
+                ..Default::default()
+            }),
+        }
     }
 
     /// Sets or clears the downstream hardware charger driver `Controller` proxy.
@@ -478,6 +701,7 @@ impl ChargeLimitArbiter {
                          {e:?}"
                     );
                 }
+                state.record_committed_votes(&governor);
             }
         }
         debug!("ChargeLimitArbiter: governor {governor} connected");
@@ -590,8 +814,13 @@ impl ChargeLimitArbiter {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
-    use diagnostics_assertions::assert_data_tree;
+    use diagnostics_assertions::{
+        AnyIntProperty, AnyProperty, DiagnosticsHierarchy, PropertyAssertion, TreeAssertion,
+        assert_data_tree, tree_assertion,
+    };
     use fuchsia_async as fasync;
+    use fuchsia_inspect::reader::{ArrayContent, Property};
+    use state_recorder::StateRecorderManager;
     use std::sync::Mutex as StdMutex;
 
     const MSC: &str = "msc";
@@ -671,6 +900,17 @@ mod tests {
         (proxy, task)
     }
 
+    async fn attach_fake_driver(
+        arbiter: &ChargeLimitArbiter,
+    ) -> (Arc<StdMutex<Vec<DriverCall>>>, Arc<StdMutex<Option<fcharger::Error>>>, fasync::Task<()>)
+    {
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let next_err = Arc::new(StdMutex::new(None));
+        let (driver_proxy, driver_task) = spawn_fake_driver(calls.clone(), next_err.clone());
+        arbiter.set_driver_controller(Some(driver_proxy)).await;
+        (calls, next_err, driver_task)
+    }
+
     async fn new_arbiter_with_driver() -> (
         Arc<ChargeLimitArbiter>,
         Arc<StdMutex<Vec<DriverCall>>>,
@@ -678,10 +918,7 @@ mod tests {
         fasync::Task<()>,
     ) {
         let arbiter = Arc::new(ChargeLimitArbiter::new());
-        let calls = Arc::new(StdMutex::new(Vec::new()));
-        let next_err = Arc::new(StdMutex::new(None));
-        let (driver_proxy, driver_task) = spawn_fake_driver(calls.clone(), next_err.clone());
-        arbiter.set_driver_controller(Some(driver_proxy)).await;
+        let (calls, next_err, driver_task) = attach_fake_driver(&arbiter).await;
         (arbiter, calls, next_err, driver_task)
     }
 
@@ -2066,5 +2303,406 @@ mod tests {
         };
         futures::join!(withdraw, clear);
         assert_eq!(arbiter.state.lock().await.applied, fcharger::ControlOptions::default());
+    }
+
+    async fn new_recorded_arbiter_with_driver() -> (
+        fuchsia_inspect::Inspector,
+        Box<dyn Fn() -> RecorderOptions>,
+        Arc<ChargeLimitArbiter>,
+        Arc<StdMutex<Option<fcharger::Error>>>,
+        fasync::Task<()>,
+    ) {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let manager = StateRecorderManager::new(&inspector);
+        let manager_for_arbiter = manager.clone();
+        let arbiter =
+            Arc::new(ChargeLimitArbiter::with_recorder_options(move || RecorderOptions {
+                manager: Some(manager_for_arbiter.clone()),
+                ..default_recorder_options()
+            }));
+        let create_options: Box<dyn Fn() -> RecorderOptions> = Box::new(move || RecorderOptions {
+            manager: Some(manager.clone()),
+            ..default_recorder_options()
+        });
+        let (_calls, next_err, driver_task) = attach_fake_driver(&arbiter).await;
+        (inspector, create_options, arbiter, next_err, driver_task)
+    }
+
+    fn recorder_tree<V: 'static>(name: &str, values: Vec<V>) -> TreeAssertion
+    where
+        Vec<V>: PropertyAssertion,
+    {
+        let len = values.len() as u64;
+        tree_assertion!(var name: contains {
+            history: contains {
+                current_size: len,
+                shards: {
+                    "0": {
+                        times: AnyProperty,
+                        values: values,
+                    },
+                },
+            },
+        })
+    }
+
+    fn numeric_recorder(name: &str, units: &'static str, values: Vec<i64>) -> TreeAssertion {
+        let mut tree = recorder_tree(name, values);
+        tree.add_child_assertion(tree_assertion!(metadata: contains {
+            type: "numeric",
+            units: units,
+        }));
+        tree
+    }
+
+    fn enum_recorder(name: &str, values: &[RecordedOperatingMode]) -> TreeAssertion {
+        recorder_tree(name, values.iter().copied().map(u64::from).collect())
+    }
+
+    fn recorder_times(hierarchy: &DiagnosticsHierarchy, recorder_name: &str) -> Vec<i64> {
+        let shard = hierarchy
+            .get_child_by_path(&[
+                "power_observability_state_recorders",
+                recorder_name,
+                "history",
+                "shards",
+                "0",
+            ])
+            .expect("recorder shard 0 should exist");
+        match shard.get_property("times").expect("times property should exist") {
+            Property::IntArray(_, ArrayContent::Values(values)) => values.clone(),
+            other => panic!("unexpected times property: {other:?}"),
+        }
+    }
+
+    /// Verifies that `ArbiterRecorders` lazily creates `state_recorder` histories for voted
+    /// fields under `power_observability_state_recorders`, deduplicates identical votes,
+    /// distinguishes `0` from `-1` (`UNCONSTRAINED_LIMIT`) / `Unconstrained` on withdrawal,
+    /// reuses recorders across reconnects, and records voter timestamps at or before effective
+    /// timestamps.
+    #[fuchsia::test]
+    async fn test_state_recorders_capture_per_voter_and_effective_transitions() {
+        let (inspector, _create_options, arbiter, _next_err, _driver_task) =
+            new_recorded_arbiter_with_driver().await;
+
+        // No recorders are created until at least one non-empty vote is committed.
+        assert_data_tree!(inspector, root: {
+            power_observability_state_recorders: {},
+        });
+
+        let (msc, msc_task) = connect_client(&arbiter, MSC);
+        let (thermal, thermal_task) = connect_client(&arbiter, THERMAL);
+
+        let msc_vote = fcharger::ControlOptions {
+            operating_mode: Some(fcharger::OperatingMode::Charging),
+            charge_current_limit_ua: Some(TEST_FCC_HIGH_UA),
+            float_voltage_uv: Some(TEST_FV_MID_UV),
+            charge_term_current_ua: Some(TEST_ITERM_LOW_UA),
+            top_off_duration: Some(TEST_TOP_OFF_LONG_NANOS),
+            ..Default::default()
+        };
+        assert_eq!(msc.set_control(&msc_vote).await.unwrap(), Ok(()));
+        // Duplicate identical vote does not append duplicate samples.
+        assert_eq!(msc.set_control(&msc_vote).await.unwrap(), Ok(()));
+
+        // Unvoted fields (`input_current_limit_ua`, `input_voltage_limit_uv`) are omitted.
+        assert_data_tree!(inspector, root: {
+            power_observability_state_recorders: {
+                arbiter_vote_msc_operating_mode: {
+                    metadata: {
+                        format_version: "2.0",
+                        name: "arbiter_vote_msc_operating_mode",
+                        type: "enum",
+                        states: {
+                            "Unconstrained": u64::from(RecordedOperatingMode::Unconstrained),
+                            "Charging": u64::from(RecordedOperatingMode::Charging),
+                            "Passthrough": u64::from(RecordedOperatingMode::Passthrough),
+                            "Discharging": u64::from(RecordedOperatingMode::Discharging),
+                        },
+                    },
+                    history: {
+                        current_index: 0u64,
+                        current_size: 1u64,
+                        shards: {
+                            "0": {
+                                times: AnyProperty,
+                                values: vec![u64::from(RecordedOperatingMode::Charging)],
+                            },
+                        },
+                    },
+                    reset_info: { count: 0i64, last_reset_ns: AnyIntProperty },
+                },
+                numeric_recorder(
+                    "arbiter_vote_msc_charge_current_limit_ua",
+                    "uA",
+                    vec![i64::from(TEST_FCC_HIGH_UA)],
+                ),
+                numeric_recorder(
+                    "arbiter_vote_msc_float_voltage_uv",
+                    "uV",
+                    vec![i64::from(TEST_FV_MID_UV)],
+                ),
+                numeric_recorder(
+                    "arbiter_vote_msc_charge_term_current_ua",
+                    "uA",
+                    vec![i64::from(TEST_ITERM_LOW_UA)],
+                ),
+                numeric_recorder(
+                    "arbiter_vote_msc_top_off_duration",
+                    "ns",
+                    vec![TEST_TOP_OFF_LONG_NANOS],
+                ),
+                enum_recorder("arbiter_effective_operating_mode", &[RecordedOperatingMode::Charging]),
+                numeric_recorder(
+                    "arbiter_effective_charge_current_limit_ua",
+                    "uA",
+                    vec![i64::from(TEST_FCC_HIGH_UA)],
+                ),
+                numeric_recorder(
+                    "arbiter_effective_float_voltage_uv",
+                    "uV",
+                    vec![i64::from(TEST_FV_MID_UV)],
+                ),
+                numeric_recorder(
+                    "arbiter_effective_charge_term_current_ua",
+                    "uA",
+                    vec![i64::from(TEST_ITERM_LOW_UA)],
+                ),
+                numeric_recorder(
+                    "arbiter_effective_top_off_duration",
+                    "ns",
+                    vec![TEST_TOP_OFF_LONG_NANOS],
+                ),
+            },
+        });
+
+        // `thermal` wins with stricter mode and lower FCC, then tests an explicit 0 uA limit.
+        assert_eq!(
+            thermal
+                .set_control(&fcharger::ControlOptions {
+                    operating_mode: Some(fcharger::OperatingMode::Passthrough),
+                    charge_current_limit_ua: Some(TEST_FCC_LOW_UA),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            thermal
+                .set_control(&fcharger::ControlOptions {
+                    charge_current_limit_ua: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // `thermal` disconnects -> withdraws back to Unconstrained / -1; `effective` restores `msc`.
+        drop(thermal);
+        thermal_task.await;
+
+        // `msc` disconnects -> withdraws all fields back to Unconstrained / -1.
+        drop(msc);
+        msc_task.await;
+
+        // `msc` reconnects and votes again -> reuses existing recorders without name collision.
+        let (msc2, _msc2_task) = connect_client(&arbiter, MSC);
+        assert_eq!(
+            msc2.set_control(&fcharger::ControlOptions {
+                charge_current_limit_ua: Some(TEST_FCC_MID_UA),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+            Ok(())
+        );
+
+        assert_data_tree!(inspector, root: contains {
+            power_observability_state_recorders: contains {
+                enum_recorder(
+                    "arbiter_vote_msc_operating_mode",
+                    &[RecordedOperatingMode::Charging, RecordedOperatingMode::Unconstrained],
+                ),
+                recorder_tree(
+                    "arbiter_vote_msc_charge_current_limit_ua",
+                    vec![
+                        i64::from(TEST_FCC_HIGH_UA),
+                        UNCONSTRAINED_LIMIT,
+                        i64::from(TEST_FCC_MID_UA),
+                    ],
+                ),
+                enum_recorder(
+                    "arbiter_vote_thermal_operating_mode",
+                    &[RecordedOperatingMode::Passthrough, RecordedOperatingMode::Unconstrained],
+                ),
+                recorder_tree(
+                    "arbiter_vote_thermal_charge_current_limit_ua",
+                    vec![i64::from(TEST_FCC_LOW_UA), 0, UNCONSTRAINED_LIMIT],
+                ),
+                enum_recorder(
+                    "arbiter_effective_operating_mode",
+                    &[
+                        RecordedOperatingMode::Charging,
+                        RecordedOperatingMode::Passthrough,
+                        RecordedOperatingMode::Charging,
+                        RecordedOperatingMode::Unconstrained,
+                    ],
+                ),
+                recorder_tree(
+                    "arbiter_effective_charge_current_limit_ua",
+                    vec![
+                        i64::from(TEST_FCC_HIGH_UA),
+                        i64::from(TEST_FCC_LOW_UA),
+                        0,
+                        i64::from(TEST_FCC_HIGH_UA),
+                        UNCONSTRAINED_LIMIT,
+                        i64::from(TEST_FCC_MID_UA),
+                    ],
+                ),
+            },
+        });
+
+        // `state_recorder` rounds timestamps to whole ms, so transitions share the same ms when
+        // both are written in one arbitration step; still assert voter <= effective is never inverted.
+        let hierarchy = fuchsia_inspect::reader::read(&inspector).await.unwrap();
+        let msc_fcc_times = recorder_times(&hierarchy, "arbiter_vote_msc_charge_current_limit_ua");
+        let thermal_fcc_times =
+            recorder_times(&hierarchy, "arbiter_vote_thermal_charge_current_limit_ua");
+        let eff_fcc_times = recorder_times(&hierarchy, "arbiter_effective_charge_current_limit_ua");
+        assert!(msc_fcc_times[0] <= eff_fcc_times[0]);
+        assert!(thermal_fcc_times[0] <= eff_fcc_times[1]);
+        assert!(thermal_fcc_times[1] <= eff_fcc_times[2]);
+        assert!(thermal_fcc_times[2] <= eff_fcc_times[3]);
+        assert!(msc_fcc_times[1] <= eff_fcc_times[4]);
+        assert!(msc_fcc_times[2] <= eff_fcc_times[5]);
+    }
+
+    /// Verifies that driver-rejected votes do not append history, per-governor overrides only
+    /// record while the governor is connected, `debug_override` records under
+    /// `arbiter_vote_debug_override_*`, and votes cached when the driver channel closes are still
+    /// recorded.
+    #[fuchsia::test(logging = false)]
+    async fn test_state_recorders_skip_rejected_votes_and_track_overrides() {
+        let (inspector, create_options, arbiter, next_err, driver_task) =
+            new_recorded_arbiter_with_driver().await;
+
+        let fcc_high = fcharger::ControlOptions {
+            charge_current_limit_ua: Some(TEST_FCC_HIGH_UA),
+            ..Default::default()
+        };
+        let fcc_low = fcharger::ControlOptions {
+            charge_current_limit_ua: Some(TEST_FCC_LOW_UA),
+            ..Default::default()
+        };
+        let fcc_mid = fcharger::ControlOptions {
+            charge_current_limit_ua: Some(TEST_FCC_MID_UA),
+            ..Default::default()
+        };
+
+        // 1. Driver-rejected vote rolls back and leaves recorders untouched.
+        let (msc, _msc_task) = connect_client(&arbiter, MSC);
+        *next_err.lock().unwrap() = Some(fcharger::Error::InvalidArgs);
+        assert_eq!(msc.set_control(&fcc_high).await.unwrap(), Err(fcharger::Error::InvalidArgs));
+        assert_data_tree!(inspector, root: {
+            power_observability_state_recorders: {},
+        });
+
+        // 2. Pre-staged governor override for a disconnected governor records nothing until it
+        //    connects, then activates on connect and withdraws on disconnect.
+        assert_eq!(arbiter.set_governor_override(GOVERNOR_A, &fcc_low).await, Ok(()));
+        assert_data_tree!(inspector, root: {
+            power_observability_state_recorders: {},
+        });
+
+        let (gov_a, gov_a_task) = connect_client(&arbiter, GOVERNOR_A);
+        assert_eq!(gov_a.set_control(&fcharger::ControlOptions::default()).await.unwrap(), Ok(()));
+        drop(gov_a);
+        gov_a_task.await;
+
+        // 3. `debug_override` records under `arbiter_vote_debug_override_*` and overrides
+        //    `arbiter_effective_*`, then restores effective on clear.
+        assert_eq!(msc.set_control(&fcc_mid).await.unwrap(), Ok(()));
+        assert_eq!(arbiter.set_debug_override(&fcc_high).await, Ok(()));
+        assert_eq!(
+            arbiter.clear_debug_override(&fcharger::ControlOptions::default()).await,
+            Ok(())
+        );
+
+        // 4. Driver transport failure drops the driver while keeping the committed vote cached and
+        //    recorded.
+        drop(driver_task);
+        assert_eq!(
+            msc.set_control(&fcharger::ControlOptions {
+                input_current_limit_ua: Some(TEST_ICL_LOW_UA),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+            Ok(())
+        );
+
+        // 5. Duplicate recorder name on `StateRecorderManager` logs a warning without panicking
+        //    and still commits the vote and records the remaining effective field.
+        let _colliding = NumericStateRecorder::<i64>::new(
+            "arbiter_vote_msc_float_voltage_uv".to_owned(),
+            ARBITER_TRACE_CATEGORY,
+            units!(Micro, Volts),
+            None,
+            create_options(),
+        )
+        .unwrap();
+        assert_eq!(
+            msc.set_control(&fcharger::ControlOptions {
+                float_voltage_uv: Some(TEST_FV_MID_UV),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+            Ok(())
+        );
+
+        assert_data_tree!(inspector, root: {
+            power_observability_state_recorders: {
+                recorder_tree(
+                    "arbiter_vote_governor_a_charge_current_limit_ua",
+                    vec![i64::from(TEST_FCC_LOW_UA), UNCONSTRAINED_LIMIT],
+                ),
+                recorder_tree(
+                    "arbiter_vote_msc_charge_current_limit_ua",
+                    vec![i64::from(TEST_FCC_MID_UA)],
+                ),
+                recorder_tree(
+                    "arbiter_vote_msc_input_current_limit_ua",
+                    vec![i64::from(TEST_ICL_LOW_UA)],
+                ),
+                arbiter_vote_msc_float_voltage_uv: contains {
+                    history: contains { current_size: 0u64 },
+                },
+                recorder_tree(
+                    "arbiter_vote_debug_override_charge_current_limit_ua",
+                    vec![i64::from(TEST_FCC_HIGH_UA), UNCONSTRAINED_LIMIT],
+                ),
+                recorder_tree(
+                    "arbiter_effective_charge_current_limit_ua",
+                    vec![
+                        i64::from(TEST_FCC_LOW_UA),
+                        UNCONSTRAINED_LIMIT,
+                        i64::from(TEST_FCC_MID_UA),
+                        i64::from(TEST_FCC_HIGH_UA),
+                        i64::from(TEST_FCC_MID_UA),
+                    ],
+                ),
+                recorder_tree(
+                    "arbiter_effective_input_current_limit_ua",
+                    vec![i64::from(TEST_ICL_LOW_UA)],
+                ),
+                recorder_tree(
+                    "arbiter_effective_float_voltage_uv",
+                    vec![i64::from(TEST_FV_MID_UV)],
+                ),
+            },
+        });
     }
 }

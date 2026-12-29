@@ -30,10 +30,6 @@ fx_cc_library(
     name = "src",
     srcs = ["netdevice_migration.cc"],
     hdrs = ["netdevice_migration.h"],
-    copts = [
-        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-        "-Wno-vla-cxx-extension",
-    ],
     deps = [
         "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
         "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
@@ -69,6 +65,7 @@ driver_component(
     visibility = [
         "//src/connectivity/ethernet:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
+        "//src/connectivity/ethernet/drivers/usb-cdc-ecm:__pkg__",
         "//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__",
     ],
     deps = [
@@ -118,10 +115,6 @@ fx_cc_library(
 fx_cc_test_binary(
     name = "unit-tests",
     srcs = ["unit-tests.cc"],
-    copts = [
-        # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-        "-Wno-vla-cxx-extension",
-    ],
     gn_output_name = "netdevice-migration-unit-tests",
     tags = ["manual"],
     deps = [

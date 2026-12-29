@@ -29,8 +29,21 @@ impl EndpointRefs {
         self.0 = Some(self.0.unwrap_or(0) + 1);
     }
 
-    pub(crate) fn close(&mut self) {
+    /// Increments the reference count unless the endpoint has already closed (`Some(0)`).
+    pub(crate) fn try_open(&mut self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.open();
+        true
+    }
+
+    /// Decrements the reference count, returning `true` when the final open reference closes
+    /// (`Some(1) -> Some(0)`).
+    pub(crate) fn close(&mut self) -> bool {
+        let was_last = self.0 == Some(1);
         self.0 = self.0.map(|count| count.saturating_sub(1));
+        was_last
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -109,15 +122,24 @@ mod tests {
     fn test_endpoint_refs_lifecycle() {
         let mut refs = EndpointRefs::default();
         assert!(!refs.is_closed());
-
-        refs.open();
-        refs.open();
+        assert!(!refs.close());
         assert!(!refs.is_closed());
 
-        refs.close();
+        // `try_open` succeeds from `None` and `Some(n)`.
+        assert!(refs.try_open());
+        assert!(refs.try_open());
         assert!(!refs.is_closed());
 
-        refs.close();
+        assert!(!refs.close());
+        assert!(!refs.is_closed());
+
+        assert!(refs.close());
+        assert!(refs.is_closed());
+        assert!(!refs.close());
+        assert!(refs.is_closed());
+
+        // `try_open` rejects `Some(0)` and leaves the endpoint closed.
+        assert!(!refs.try_open());
         assert!(refs.is_closed());
 
         refs.open();

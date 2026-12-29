@@ -7,6 +7,7 @@
 
 #include <endian.h>
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.composite/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/composite/cpp/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
@@ -36,14 +37,16 @@ class UsbComposite;
 
 // This class represents a USB interface (or interface association) in a composite device. It is
 // published as a child node of the composite and serves the Banjo usb and usb-composite protocols
-// (through compat) and the fuchsia.hardware.usb/Usb FIDL protocol to the driver bound to it.
+// (through compat) and the fuchsia.hardware.usb/Usb and fuchsia.hardware.usb.composite/Composite
+// FIDL protocols to the driver bound to it.
 //
 // Instances are owned by UsbComposite. All lifecycle methods (AddChild, the destructor and the
 // node removal notification) run on the composite's driver dispatcher. The Banjo protocol methods
 // are called directly on the threads of the bound (colocated) child driver.
 class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
                      public ddk::UsbCompositeProtocol<UsbInterface>,
-                     public fidl::Server<fuchsia_hardware_usb::Usb> {
+                     public fidl::Server<fuchsia_hardware_usb::Usb>,
+                     public fidl::Server<fuchsia_hardware_usb_composite::Composite> {
  public:
   UsbInterface(UsbComposite* composite, const ddk::UsbProtocolClient& usb,
                fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_new, async_dispatcher_t* dispatcher)
@@ -234,6 +237,13 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb::Usb> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
 
+  // fuchsia_hardware_usb_composite::Composite protocol implementation.
+  void ClaimInterface(ClaimInterfaceRequest& request,
+                      ClaimInterfaceCompleter::Sync& completer) override;
+  void handle_unknown_method(
+      fidl::UnknownMethodMetadata<fuchsia_hardware_usb_composite::Composite> metadata,
+      fidl::UnknownMethodCompleter::Sync& completer) override {}
+
   // USB protocol implementation.
   zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                             int64_t timeout, const uint8_t* write_buffer, size_t write_size);
@@ -315,6 +325,7 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
     const usb_interface_descriptor_t* desc;
     size_t length;
   };
+  zx::result<ValidatedClaim> FindClaimableInterface(uint8_t target_interface) const;
   zx::result<ValidatedClaim> ValidateClaimedDescriptors(const usb_interface_descriptor_t* desc,
                                                         uint32_t length) const;
 
@@ -357,6 +368,11 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   // Set when AsyncRemove() is called, revoking access to owned interfaces and endpoints.
   std::atomic<bool> removed_{false};
 
+  // Set by AddChild(). Declared before |compat_server_| so |outgoing_| outlives the compat
+  // server's stop-serving callback.
+  std::string name_;
+  std::shared_ptr<fdf::OutgoingDirectory> outgoing_;
+
   // Banjo protocols served to the child driver through |compat_server_|.
   compat::BanjoServer usb_banjo_server_{ZX_PROTOCOL_USB, this, &usb_protocol_ops_};
   compat::BanjoServer usb_composite_banjo_server_{ZX_PROTOCOL_USB_COMPOSITE, this,
@@ -364,10 +380,7 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   compat::DeviceServer compat_server_;
 
   fidl::ServerBindingGroup<fuchsia_hardware_usb::Usb> bindings_;
-
-  // Set by AddChild().
-  std::string name_;
-  std::shared_ptr<fdf::OutgoingDirectory> outgoing_;
+  fidl::ServerBindingGroup<fuchsia_hardware_usb_composite::Composite> composite_bindings_;
 
   // Set by SetController(). Written and read by AsyncRemove() with the composite's lock held, since
   // AsyncRemove() may be called from the child driver's threads.

@@ -3,8 +3,13 @@
 // found in the LICENSE file.
 
 use anyhow::Error;
+use diagnostics_log as flog;
 use diagnostics_log::Publisher;
 use fidl::endpoints::DiscoverableProtocolMarker;
+use fidl_fuchsia_component_resolution as fresolution;
+use fidl_fuchsia_logger as flogger;
+use fidl_fuchsia_pkg as fpkg;
+use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::LocalComponentHandles;
 use fuchsia_url::fuchsia_pkg::{ComponentUrl, PackageUrl};
@@ -13,10 +18,6 @@ use itertools::Itertools;
 use log::{Log, warn};
 use std::collections::HashSet;
 use std::sync::Arc;
-use {
-    diagnostics_log as flog, fidl_fuchsia_component_resolution as fresolution,
-    fidl_fuchsia_logger as flogger, fidl_fuchsia_pkg as fpkg, fuchsia_async as fasync,
-};
 
 // The list of non-hermetic packages allowed to resolved by a test.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,7 +59,7 @@ async fn validate_hermetic_package(
                 let s = format!("failed to resolve component {}: package {} is not in the test package allowlist: '{}, {}'
                 \nSee https://fuchsia.dev/fuchsia-src/development/testing/components/test_runner_framework?hl=en#hermetic-resolver
                 for more information.",
-                &component_url_str, package_name, hermetic_test_package_name, other_allowed_packages.pkgs.iter().join(", "));
+                component_url_str, package_name, hermetic_test_package_name, other_allowed_packages.pkgs.iter().join(", "));
                 // log in both test managers log sink and test's log sink so that it is easy to retrieve.
 
                 let mut builder = log::Record::builder();
@@ -95,7 +96,7 @@ async fn validate_hermetic_url(
                 let s = format!("failed to resolve component {}: package {} is not in the test package allowlist: '{}, {}'
                 \nSee https://fuchsia.dev/fuchsia-src/development/testing/components/test_runner_framework?hl=en#hermetic-resolver
                 for more information.",
-                &pkg_url_str, package_name, hermetic_test_package_name, other_allowed_packages.pkgs.iter().join(", "));
+                pkg_url_str, package_name, hermetic_test_package_name, other_allowed_packages.pkgs.iter().join(", "));
                 // log in both test managers log sink and test's log sink so that it is easy to retrieve.
                 let mut builder = log::Record::builder();
                 builder.level(log::Level::Warn);
@@ -335,8 +336,10 @@ pub async fn serve_hermetic_resolver(
     pkg_resolver: Arc<fpkg::PackageResolverProxy>,
 ) -> Result<(), Error> {
     let mut fs = ServiceFs::new();
-    let mut resolver_tasks = vec![];
-    let mut pkg_resolver_tasks = vec![];
+    // Dropping the scope on return cancels the per-connection servers.
+    let scope = fasync::Scope::new();
+    let resolver_scope = scope.to_handle();
+    let pkg_resolver_scope = scope.to_handle();
     let log_client = handles.connect_to_named_protocol(flogger::LogSinkMarker::PROTOCOL_NAME)?;
     let tags = ["test_resolver"];
     let log_publisher = match flog::Publisher::new_async(
@@ -364,7 +367,7 @@ pub async fn serve_hermetic_resolver(
         let hermetic_test_package_name = resolver_hermetic_test_package_name.clone();
         let other_allowed_packages = resolver_other_allowed_packages.clone();
         let log_publisher = resolver_log_publisher.clone();
-        resolver_tasks.push(fasync::Task::local(async move {
+        resolver_scope.spawn_local(async move {
             serve_resolver(
                 stream,
                 log_publisher,
@@ -373,14 +376,14 @@ pub async fn serve_hermetic_resolver(
                 full_resolver,
             )
             .await;
-        }));
+        });
     });
     fs.dir("svc").add_fidl_service(move |stream: fpkg::PackageResolverRequestStream| {
         let pkg_resolver = pkg_resolver.clone();
         let hermetic_test_package_name = pkg_resolver_hermetic_test_package_name.clone();
         let other_allowed_packages = pkg_resolver_other_allowed_packages.clone();
         let log_publisher = pkg_resolver_log_publisher.clone();
-        pkg_resolver_tasks.push(fasync::Task::local(async move {
+        pkg_resolver_scope.spawn_local(async move {
             serve_pkg_resolver(
                 stream,
                 log_publisher,
@@ -389,7 +392,7 @@ pub async fn serve_hermetic_resolver(
                 pkg_resolver,
             )
             .await;
-        }));
+        });
     });
     fs.serve_connection(handles.outgoing_dir)?;
     fs.collect::<()>().await;

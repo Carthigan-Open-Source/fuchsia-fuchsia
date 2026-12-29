@@ -166,32 +166,6 @@ _partner_idk_unstable_source_sets_list_testonly = [
 _internal_source_sets_list = [
   # DO NOT ADD TO THIS LIST.
 
-  # TODO(https://fxbug.dev/376105715): Promote devicetree to "partner".
-  "//sdk/lib/device-watcher/cpp:cpp",
-  "//sdk/lib/driver/devicetree/manager:headers",
-  "//sdk/lib/driver/devicetree/manager:manager",
-  "//sdk/lib/driver/devicetree/manager:node",
-  "//sdk/lib/driver/devicetree/manager:manager-test-helper",
-  "//sdk/lib/driver/devicetree/manager:publisher-fake",
-  "//sdk/lib/driver/devicetree/testing:board-test-helper",
-  "//sdk/lib/driver/devicetree/testing:visitor-test-helper",
-  "//sdk/lib/driver/devicetree/visitors:common-types",
-  "//sdk/lib/driver/devicetree/visitors/default/bind-property:bind-property",
-  "//sdk/lib/driver/devicetree/visitors/default/boot-metadata:boot-metadata",
-  "//sdk/lib/driver/devicetree/visitors/default/bti:bti",
-  "//sdk/lib/driver/devicetree/visitors/default/driver-host:driver-host",
-  "//sdk/lib/driver/devicetree/visitors/default:default",
-  "//sdk/lib/driver/devicetree/visitors/default/fuchsia-config:fuchsia-config",
-  "//sdk/lib/driver/devicetree/visitors/default/mmio:mmio",
-  "//sdk/lib/driver/devicetree/visitors/default/smc:smc",
-  "//sdk/lib/driver/devicetree/visitors:driver-visitor",
-  "//sdk/lib/driver/devicetree/visitors:load-visitors",
-  "//sdk/lib/driver/devicetree/visitors:multivisitor",
-  "//sdk/lib/driver/devicetree/visitors:property-parser",
-  "//sdk/lib/driver/devicetree/visitors:registration",
-  "//sdk/lib/driver/devicetree/visitors:registry",
-  "//sdk/lib/driver_test_realm/realm_builder/cpp:cpp",
-
   # TODO(https://fxbug.dev/444519345): Promote these to "partner".
   "//src/devices/registers/testing/mock-registers:mock-registers",
   "//src/devices/testing/mock-mmio-reg:mock-mmio-reg",

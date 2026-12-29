@@ -140,37 +140,24 @@ fuchsia_unittest_component("runtime-dispatcher-test-rust-component") {
   deps = [ ":bin" ]
   component_name = "runtime-dispatcher-test-rustdm"
 }
-_COMMON_DTR_COMPONENTS = [
-  ":leaf",
-  ":root",
-  "//sdk/lib/driver_test_realm:driver_test_realm_component",
-  "//sdk/lib/driver_test_realm:dtr_support_component",
-  "//sdk/lib/driver_test_realm:fake_resolver",
-  "//sdk/lib/driver_test_realm:manifest_provider",
-  "//src/devices/bin/devfs:component-for-test",
-  "//src/devices/bin/driver-host:component",
-  "//src/devices/bin/driver-host:next_component",
-  "//src/devices/bin/driver-index:component",
-  "//src/devices/bin/driver_manager/devfs:component",
-  "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-]
-
-# To avoid "Assignment had no effect" from GN.
-# It's possible this variable is only used in if conditions (e.g. is_host).
-not_needed([ "_COMMON_DTR_COMPONENTS" ])
 
 fuchsia_test_package("runtime-dispatcher-test") {
   package_name = "runtime-dispatcher-test-gn"
   test_components = [ ":runtime-dispatcher-test-component" ]
-  deps = _COMMON_DTR_COMPONENTS +
-         [ "//sdk/lib/driver_test_realm:driver_manager_test" ] +
-         [ "//src/devices/bin/driver_manager:driver_shared_libraries" ]
+  deps = [
+    ":leaf",
+    ":root",
+    "//sdk/lib/driver_test_realm",
+  ]
 }
 
 fuchsia_test_package("runtime-dispatcher-test-rust") {
   package_name = "runtime-dispatcher-test-rustdm-gn"
   test_components = [ ":runtime-dispatcher-test-rust-component" ]
-  deps = _COMMON_DTR_COMPONENTS +
-         [ "//sdk/lib/driver_test_realm:driver_manager_test_rust" ] +
-         [ "//src/devices/bin/driver_manager:driver_shared_libraries" ]
+  deps = [
+    ":leaf",
+    ":root",
+    "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+    "//sdk/lib/driver_test_realm:driver_test_realm_no_driver_manager",
+  ]
 }

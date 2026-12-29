@@ -71,7 +71,6 @@ host_test_data_files(
     ],
 )
 
-# @bazel2gn:skip
 host_cc_test(
     name = "symbolizer_tests",
     srcs = [

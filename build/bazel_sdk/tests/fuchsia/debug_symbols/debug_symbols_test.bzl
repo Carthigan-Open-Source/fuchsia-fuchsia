@@ -5,6 +5,9 @@
 """Fuchsia Debug Symbols support."""
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
+load("@fuchsia_sdk//:generated_constants.bzl", sdk_constants = "constants")
+load("@rules_cc//cc/toolchains:cc_toolchain.bzl", "cc_toolchain")
+load("@rules_fuchsia//common:toolchains/clang/toolchain_utils.bzl", "empty_cc_toolchain_config")
 load(
     "@rules_fuchsia//fuchsia/private:fuchsia_debug_symbols.bzl",
     "fuchsia_debug_symbols",
@@ -12,8 +15,10 @@ load(
 )
 load(
     "@rules_fuchsia//fuchsia_rules_common/debug_symbols:debug_symbols.bzl",
+    "STRIP_RESOURCES_ATTRS",
     "find_and_process_unstripped_binaries",
     "fuchsia_collect_all_debug_symbols_infos_aspect",
+    "strip_resources",
     "transform_collected_debug_symbols_infos",
 )
 load(
@@ -293,9 +298,226 @@ def _test_unstripped_binaries_package_barrier():
         expected_dests = ["bin/outer"],
     )
 
+_FUCHSIA_PLATFORM_AND_CPU = {
+    "x64": (str(Label("@rules_fuchsia//fuchsia/constraints/platforms:fuchsia_x64")), "x86_64"),
+    "arm64": (str(Label("@rules_fuchsia//fuchsia/constraints/platforms:fuchsia_arm64")), "aarch64"),
+    "riscv64": (str(Label("@rules_fuchsia//fuchsia/constraints/platforms:fuchsia_riscv64")), "riscv64"),
+}
+
+# Pick a target CPU present in @fuchsia_sdk so the matching @fuchsia_clang C++
+# toolchain is registered on single-arch (x64/arm64/riscv64) and multi-arch SDK
+# builds alike.
+_EXTRACT_DEBUG_PLATFORM, _EXTRACT_DEBUG_CPU = _FUCHSIA_PLATFORM_AND_CPU[sdk_constants.target_cpus[0]]
+
+def _extract_debug_from_elf_tools_test_impl(ctx):
+    env = analysistest.begin(ctx)
+
+    extract_actions = [
+        action
+        for action in analysistest.target_actions(env)
+        if action.mnemonic == "ExtractDebugFromELF"
+    ]
+    asserts.equals(
+        env,
+        2,
+        len(extract_actions),
+        msg = "Expected two ExtractDebugFromELF actions.",
+    )
+    for action in extract_actions:
+        input_files = action.inputs.to_list()
+        has_objcopy = any([f.path.endswith("bin/llvm-objcopy") for f in input_files])
+        asserts.true(
+            env,
+            has_objcopy,
+            "Expected ExtractDebugFromELF inputs to include bin/llvm-objcopy.",
+        )
+        forbidden = [
+            f.path
+            for f in input_files
+            if f.basename in ("clang", "clang++") or "/include/" in f.path or "sysroot" in f.path
+        ]
+        asserts.equals(
+            env,
+            [],
+            forbidden[:10],
+            msg = "ExtractDebugFromELF must not pull compiler or sysroot files into its action inputs.",
+        )
+
+    return analysistest.end(env)
+
+_extract_debug_from_elf_tools_test = analysistest.make(
+    _extract_debug_from_elf_tools_test_impl,
+    config_settings = {
+        "//command_line_option:platforms": _EXTRACT_DEBUG_PLATFORM,
+        "//command_line_option:cpu": _EXTRACT_DEBUG_CPU,
+    },
+)
+
+def _extract_debug_from_elf_fallback_test_impl(ctx):
+    env = analysistest.begin(ctx)
+
+    extract_actions = [
+        action
+        for action in analysistest.target_actions(env)
+        if action.mnemonic == "ExtractDebugFromELF"
+    ]
+    asserts.equals(
+        env,
+        2,
+        len(extract_actions),
+        msg = "Expected two ExtractDebugFromELF actions.",
+    )
+    for action in extract_actions:
+        input_files = action.inputs.to_list()
+        has_fallback = any([f.basename == "fake_toolchain_all_files_marker" for f in input_files])
+        asserts.true(
+            env,
+            has_fallback,
+            "Expected ExtractDebugFromELF to fall back to cc_toolchain.all_files when _objcopy_files is empty.",
+        )
+
+    return analysistest.end(env)
+
+_extract_debug_from_elf_empty_objcopy_test = analysistest.make(
+    _extract_debug_from_elf_fallback_test_impl,
+    config_settings = {
+        "//command_line_option:platforms": _EXTRACT_DEBUG_PLATFORM,
+        "//command_line_option:cpu": _EXTRACT_DEBUG_CPU,
+        "//command_line_option:extra_toolchains": [
+            str(Label("//fuchsia/debug_symbols:empty_objcopy_cc_toolchain")),
+        ],
+    },
+)
+
+def _empty_strip_resources_target_impl(ctx):
+    stripped, debug_info = strip_resources(ctx, [])
+    if stripped:
+        fail("Expected no stripped resources for empty input, got: {}".format(stripped))
+    return [debug_info]
+
+_empty_strip_resources_target = rule(
+    implementation = _empty_strip_resources_target_impl,
+    toolchains = ["@bazel_tools//tools/cpp:toolchain_type"],
+    attrs = STRIP_RESOURCES_ATTRS,
+)
+
+def _strip_resources_empty_test_impl(ctx):
+    env = analysistest.begin(ctx)
+
+    actions = analysistest.target_actions(env)
+    extract_actions = [a for a in actions if a.mnemonic == "ExtractDebugFromELF"]
+    generate_actions = [a for a in actions if a.mnemonic == "GenerateDebugSymbols"]
+    asserts.equals(
+        env,
+        0,
+        len(extract_actions),
+        msg = "Expected no ExtractDebugFromELF actions for empty resources.",
+    )
+    asserts.equals(
+        env,
+        1,
+        len(generate_actions),
+        msg = "Expected one GenerateDebugSymbols action for empty resources.",
+    )
+
+    return analysistest.end(env)
+
+_strip_resources_empty_test = analysistest.make(
+    _strip_resources_empty_test_impl,
+    config_settings = {
+        "//command_line_option:platforms": _EXTRACT_DEBUG_PLATFORM,
+        "//command_line_option:cpu": _EXTRACT_DEBUG_CPU,
+    },
+)
+
+def _test_extract_debug_from_elf_tools():
+    _make_files([
+        "extract_debug_dummy_1.elf",
+        "extract_debug_dummy_2.elf",
+        "fake_toolchain_all_files_marker",
+    ])
+
+    fuchsia_unstripped_binary(
+        name = "extract_debug_unstripped_bin_1",
+        dest = "bin/extract_debug_dummy_1",
+        unstripped_file = ":extract_debug_dummy_1.elf",
+        tags = ["manual"],
+    )
+
+    fuchsia_unstripped_binary(
+        name = "extract_debug_unstripped_bin_2",
+        dest = "bin/extract_debug_dummy_2",
+        unstripped_file = ":extract_debug_dummy_2.elf",
+        tags = ["manual"],
+    )
+
+    find_and_process_unstripped_binaries(
+        name = "find_unstripped_for_extract_debug",
+        deps = [
+            ":extract_debug_unstripped_bin_1",
+            ":extract_debug_unstripped_bin_2",
+        ],
+        tags = ["manual"],
+    )
+
+    _extract_debug_from_elf_tools_test(
+        name = "test_extract_debug_from_elf_tools",
+        target_under_test = ":find_unstripped_for_extract_debug",
+    )
+
+    native.filegroup(
+        name = "empty_objcopy_files",
+        srcs = [],
+        tags = ["manual"],
+    )
+
+    empty_cc_toolchain_config(
+        name = "empty_objcopy_cc_toolchain_config",
+        tags = ["manual"],
+    )
+
+    cc_toolchain(
+        name = "empty_objcopy_cc_toolchain_impl",
+        all_files = ":fake_toolchain_all_files_marker",
+        ar_files = ":empty_objcopy_files",
+        as_files = ":empty_objcopy_files",
+        compiler_files = ":empty_objcopy_files",
+        dwp_files = ":empty_objcopy_files",
+        linker_files = ":empty_objcopy_files",
+        objcopy_files = ":empty_objcopy_files",
+        strip_files = ":empty_objcopy_files",
+        toolchain_config = ":empty_objcopy_cc_toolchain_config",
+        toolchain_identifier = "empty_objcopy_cc_toolchain",
+        tags = ["manual"],
+    )
+
+    native.toolchain(
+        name = "empty_objcopy_cc_toolchain",
+        target_compatible_with = ["@platforms//os:fuchsia"],
+        toolchain = ":empty_objcopy_cc_toolchain_impl",
+        toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+        tags = ["manual"],
+    )
+
+    _extract_debug_from_elf_empty_objcopy_test(
+        name = "test_extract_debug_from_elf_empty_objcopy_fallback",
+        target_under_test = ":find_unstripped_for_extract_debug",
+    )
+
+    _empty_strip_resources_target(
+        name = "empty_strip_resources_target",
+        tags = ["manual"],
+    )
+
+    _strip_resources_empty_test(
+        name = "test_strip_resources_empty",
+        target_under_test = ":empty_strip_resources_target",
+    )
+
 def debug_symbols_test_suite(name, **kwargs):
     _test_debug_symbols_collection()
     _test_unstripped_binaries_package_barrier()
+    _test_extract_debug_from_elf_tools()
 
     native.test_suite(
         name = name,
@@ -306,6 +528,9 @@ def debug_symbols_test_suite(name, **kwargs):
             ":test_label_list_works",
             ":test_label_merge_all_attrs_works",
             ":test_unstripped_binaries_package_barrier",
+            ":test_extract_debug_from_elf_tools",
+            ":test_extract_debug_from_elf_empty_objcopy_fallback",
+            ":test_strip_resources_empty",
         ],
         **kwargs
     )

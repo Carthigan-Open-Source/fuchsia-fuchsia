@@ -1,0 +1,10 @@
+# Verify that `skb->sk` cannot be dereferenced without a null check.
+-- asm
+# r2 = skb->sk
+ldxdw %r2, [%r1+168]
+# r0 = r2->family
+ldxw %r0, [%r2+4]
+mov %r0, 0
+exit
+-- error
+at PC 1: load through a non-pointer value

@@ -14,10 +14,14 @@ zero-padding helpers. Uses `BitVec 8`, `BitVec 16`, `BitVec 32`, and `BitVec 64`
 (via `Sdk.Vx.Tcb.Zircon.Types`) so wire byte sequences align directly with
 machine-level byte-slice assertions.
 -/
-import sdk.vx.tcb.unicode.Utf8
-import sdk.vx.tcb.zircon.types.Bytes
+module
+
+public import sdk.vx.tcb.unicode.Utf8
+public import sdk.vx.tcb.zircon.types.Bytes
 
 namespace Sdk.Vx.Tcb.Fidl.Wire
+
+@[expose] public section
 
 export Sdk.Vx.Tcb.Zircon.Types (
   Byte encodeU16LE encodeU32LE encodeU64LE decodeU16LE decodeU32LE decodeU64LE
@@ -152,5 +156,7 @@ def msgOrdinal? (bytes : List Byte) : Option (BitVec 64) :=
     none
   else
     decodeU64LE ((bytes.drop 8).take 8)
+
+end
 
 end Sdk.Vx.Tcb.Fidl.Wire

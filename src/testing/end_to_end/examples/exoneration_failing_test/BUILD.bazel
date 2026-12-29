@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# An intentionally failing test case used exclusively by Continuous Integration
+# infrastructure to validate test failure exoneration and flake detection.
+python_mobly_test(
+    name = "exoneration_failing_test",
+    environments = ["//build/testing/environments:aemu_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "exoneration_failing_test.py",
+)

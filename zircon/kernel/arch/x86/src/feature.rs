@@ -58,7 +58,7 @@ const CPUID_EXT_LEN: usize =
 const EMPTY_CPUID_LEAF: CpuidLeaf = CpuidLeaf { a: 0, b: 0, c: 0, d: 0 };
 
 /// Wrapper around `UnsafeCell<T>` for globals written exclusively on the boot CPU during
-/// single-threaded early boot (e.g. `start.S`, `early_init_percpu`, `cpu_feature_init`, or
+/// single-threaded early boot (e.g. `start.rs`, `early_init_percpu`, `cpu_feature_init`, or
 /// `mmu::early_init`) prior to SMP bringup, and read-only thereafter (except leaf `0x6` of
 /// `CPUID`, whose 32-bit registers are accessed via `AtomicU32::from_ptr` during
 /// `cpu_feature_late_init_percpu`). Shared with `mmu`.
@@ -2219,13 +2219,16 @@ pub(super) fn get_microarch_config(cpuid: &impl CpuId) -> &'static X86MicroarchC
 }
 
 /// Flushes the L1D cache on `ZX_ERR_INVALID_ARGS` or `ZX_ERR_BAD_HANDLE` syscall returns when
-/// speculative execution mitigations are enabled (`x86_cpu_maybe_l1d_flush`).
+/// speculative execution mitigations are enabled.
+///
+/// Inlined into the syscall dispatcher, where the common case costs only the two status
+/// comparisons.
 ///
 /// # Safety
 ///
 /// The caller must ensure that this function is called at CPL 0.
 #[inline(always)]
-pub(super) unsafe fn cpu_maybe_l1d_flush(syscall_return: zx_status_t) {
+pub(crate) unsafe fn cpu_maybe_l1d_flush(syscall_return: zx_status_t) {
     // Spectre V1: If we are returning from a syscall with one of these errors, flush the entire
     // L1D cache. This prevents hostile code from reading any data the kernel brought in to cache,
     // even speculatively.

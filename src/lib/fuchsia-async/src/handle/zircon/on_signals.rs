@@ -137,7 +137,7 @@ impl<'a, H: AsHandleRef + 'a> OnSignals<'a, H> {
         if let Some((ehandle, key)) = this.registration.as_mut().unregister()
             && this.registration.receiver().maybe_signals.load(Ordering::SeqCst) == 0
         {
-            // Ignore the error from zx_port_cancel, because it might just be a race condition.
+            // Ignore the error from zx_port_cancel_key, because it might just be a race condition.
             // If the packet is handled between the above maybe_signals check and the port
             // cancel, it will fail with ZX_ERR_NOT_FOUND, and we can't do anything about it.
             let _ = ehandle.port().cancel(key);

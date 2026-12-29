@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for `magma_vulkan_icd()`."""
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//src/graphics/lib/magma:magma_vulkan_icd.bzl", "magma_vulkan_icd")
+
+package(default_applicable_licenses = ["//:license"])
+
+magma_vulkan_icd(
+    name = "test_magma_icd",
+    testonly = True,
+    srcs = ["test_icd.c"],
+    imported_symbols_allowlist = "//src/graphics/lib/magma:gnbuild/imported_symbols.allowlist",
+    output_name = "libtest_magma_icd",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_cc_test_binary(
+    name = "test_magma_icd_bin",
+    srcs = ["test_magma_icd_test.c"],
+    # Instrumented variants add runtime symbols not in imported_symbols.allowlist.
+    # TODO(https://fxbug.dev/592686226): Move exclude_toolchain_tags into magma_vulkan_icd().
+    exclude_toolchain_tags = ["instrumented"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":test_magma_icd"],
+)
+
+fx_unittest_package(
+    name = "test_magma_icd_test",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    unit_tests = [":test_magma_icd_bin"],
+)

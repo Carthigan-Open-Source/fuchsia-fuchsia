@@ -62,6 +62,10 @@ fuchsia_component_manifest("fake_factory_items_manifest") {
 
 fuchsia_component("fake_factory_items_comp") {
   cm_label = ":fake_factory_items_manifest"
+  visibility = [
+    ":*",
+    "//src/factory/factory_store_providers:*",
+  ]
   deps = [ ":bin" ]
 }
 

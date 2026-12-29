@@ -73,6 +73,7 @@ class MockDisplayEngine : public display::DisplayEngineInterface {
   using NotifyExpectedPresentChecker =
       fit::function<void(display::DisplayId display_id, zx::time_monotonic expected_present_time,
                          zx::duration frame_interval)>;
+  using SetVsyncEnabledChecker = fit::function<void(display::DisplayId display_id, bool enabled)>;
 
   MockDisplayEngine();
   MockDisplayEngine(const MockDisplayEngine&) = delete;
@@ -95,6 +96,7 @@ class MockDisplayEngine : public display::DisplayEngineInterface {
   void ExpectReleaseCapture(ReleaseCaptureChecker checker);
   void ExpectSetMinimumRgb(SetMinimumRgbChecker checker);
   void ExpectNotifyExpectedPresent(NotifyExpectedPresentChecker checker);
+  void ExpectSetVsyncEnabled(SetVsyncEnabledChecker checker);
 
   // Must be called at least once during an instance's lifetime.
   //
@@ -134,6 +136,7 @@ class MockDisplayEngine : public display::DisplayEngineInterface {
   void NotifyExpectedPresent(display::DisplayId display_id,
                              zx::time_monotonic expected_present_time,
                              zx::duration frame_interval) override;
+  void SetVsyncEnabled(display::DisplayId display_id, bool enabled) override;
 
  private:
   struct Expectation;

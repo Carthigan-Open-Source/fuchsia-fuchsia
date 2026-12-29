@@ -304,7 +304,6 @@ fx_cc_library(
     visibility = [
         "//src/bringup/bin/paver:__pkg__",
         "//src/firmware/paver/test:__pkg__",
-        "//src/storage/bin/disk-pave:__pkg__",
     ],
     deps = [
         ":android",

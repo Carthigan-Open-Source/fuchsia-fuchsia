@@ -28,6 +28,9 @@ class VnodeDir;
 // Returns the page size used by Memfs (this is just the system memory page size).
 uint64_t GetPageSize();
 
+// Returns the maximum file size supported by Memfs.
+uint64_t GetMaxFileSize();
+
 class Memfs : public fs::PagedVfs {
  public:
   Memfs(const Memfs&) = delete;

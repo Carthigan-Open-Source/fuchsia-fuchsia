@@ -2,11 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <future>
 #include <thread>
 
@@ -244,5 +250,106 @@ INSTANTIATE_TEST_SUITE_P(TimeTest, SetTimeOfDayValidationTest,
                          [](const ::testing::TestParamInfo<SetTimeOfDayCase>& info) {
                            return info.param.name;
                          });
+
+#ifdef __LP64__
+template <typename SleepFn>
+bool RunInterruptibleSleep(pid_t pid, uint64_t slack, bool via_procfs, SleepFn&& sleep_fn) {
+  std::atomic<bool> ready{false};
+  std::atomic<bool> done{false};
+
+  // Spawn the waker while the main thread still has its default timer slack so usleep() is bounded.
+  std::thread waker([&] {
+    while (!ready.load(std::memory_order_acquire) && !done.load(std::memory_order_acquire)) {
+      sched_yield();
+    }
+    while (!done.load(std::memory_order_acquire)) {
+      testing::AssertionResult wait_res =
+          test_helper::WaitForTaskState(pid, pid, [&](std::string_view state) {
+            return state == "S" || done.load(std::memory_order_acquire);
+          });
+      EXPECT_TRUE(wait_res);
+      if (done.load(std::memory_order_acquire)) {
+        break;
+      }
+      syscall(SYS_tgkill, pid, pid, SIGUSR1);
+      if (!wait_res) {
+        break;
+      }
+      usleep(5000);
+    }
+  });
+  auto cleanup = fit::defer([&] {
+    done.store(true, std::memory_order_release);
+    if (waker.joinable()) {
+      waker.join();
+    }
+    syscall(SYS_prctl, PR_SET_TIMERSLACK, 0, 0, 0, 0);
+  });
+
+  if (!test_helper::SetSelfTimerSlack(slack, via_procfs)) {
+    return false;
+  }
+  sleep_fn([&] { ready.store(true, std::memory_order_release); });
+  return true;
+}
+
+TEST(TimeTest, SleepWithLargeTimerSlack) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_NICE);
+    test_helper::ScopedSigAction sigusr1(SIGUSR1, [](int) {});
+    pid_t pid = getpid();
+
+    constexpr uint64_t kSlacks[] = {UINT64_C(1) << 63U, UINT64_MAX};
+    constexpr clockid_t kClocks[] = {CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_REALTIME};
+
+    for (uint64_t slack : kSlacks) {
+      for (bool via_procfs : {false, true}) {
+        bool ran = true;
+        for (clockid_t clock_id : kClocks) {
+          ran = RunInterruptibleSleep(pid, slack, via_procfs, [&](auto mark_ready) {
+            struct timespec deadline = {};
+            ASSERT_THAT(clock_gettime(clock_id, &deadline), SyscallSucceeds());
+            deadline.tv_sec += 60;
+            mark_ready();
+            int ret = clock_nanosleep(clock_id, TIMER_ABSTIME, &deadline, nullptr);
+            EXPECT_EQ(ret, EINTR);
+          });
+          if (!ran) {
+            break;
+          }
+        }
+        if (!ran) {
+          continue;
+        }
+
+        // Also test a non-zero past absolute deadline. Starnix expires past deadlines immediately
+        // without extending them by timer slack, whereas Linux can delay `{0, 1}` across the huge
+        // slack window (blocking instead of returning immediately), so keep Linux interruptible.
+        if (test_helper::IsStarnix()) {
+          auto reset_slack = fit::defer([] { syscall(SYS_prctl, PR_SET_TIMERSLACK, 0, 0, 0, 0); });
+          ASSERT_TRUE(test_helper::SetSelfTimerSlack(slack, via_procfs));
+          struct timespec past_deadline = {.tv_sec = 0, .tv_nsec = 1};
+          EXPECT_EQ(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &past_deadline, nullptr), 0);
+        } else {
+          EXPECT_TRUE(RunInterruptibleSleep(pid, slack, via_procfs, [&](auto mark_ready) {
+            struct timespec past_deadline = {.tv_sec = 0, .tv_nsec = 1};
+            mark_ready();
+            int ret = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &past_deadline, nullptr);
+            EXPECT_TRUE(ret == 0 || ret == EINTR) << "ret=" << ret;
+          }));
+        }
+
+        EXPECT_TRUE(RunInterruptibleSleep(pid, slack, via_procfs, [&](auto mark_ready) {
+          struct timespec req = {.tv_sec = 60, .tv_nsec = 0};
+          mark_ready();
+          EXPECT_THAT(nanosleep(&req, nullptr), SyscallFailsWithErrno(EINTR));
+        }));
+      }
+    }
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+#endif  // defined(__LP64__)
 
 }  // namespace

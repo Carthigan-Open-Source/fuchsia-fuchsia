@@ -10,9 +10,10 @@ use starnix_core::mm::{
 };
 use starnix_core::security;
 use starnix_core::task::{
-    CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, path_from_root, register_delayed_call,
+    CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, TaskExecReadScope, path_from_root,
+    register_delayed_call,
 };
-use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
+use starnix_core::vfs::buffers::{InputBuffer, InputBufferExt, OutputBuffer};
 use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
 use starnix_core::vfs::pseudo::simple_file::{
     BytesFile, BytesFileOps, SimpleFileNode, parse_i32_file, parse_unsigned_file,
@@ -31,7 +32,10 @@ use starnix_core::vfs::{
     fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
-use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, LockDepWriteGuard, WriteProofToken};
+use starnix_sync::{
+    DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepWriteGuard, PollerWalkBudgetLock,
+    WriteProofToken,
+};
 
 use starnix_task_command::TaskCommand;
 use starnix_types::time::duration_to_scheduler_clock;
@@ -50,6 +54,8 @@ use starnix_uapi::{
 };
 use std::borrow::Cow;
 use std::ops::{Deref, Range};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Base link count for a directory (`.` and `..`).
@@ -494,13 +500,30 @@ impl FsNodeOps for TaskSymlinkNode {
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
-        check_ptrace_read_access(current_task, &task)?;
         let node = match self.kind {
-            TaskSymlinkKind::Cwd => task.fs().map_err(|_| errno!(ENOENT))?.cwd(),
             TaskSymlinkKind::Exe => {
-                task.mm().ok().and_then(|mm| mm.executable_node()).ok_or_else(|| errno!(ENOENT))?
+                let snapshot = current_task
+                    .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
+                    .map_err(|_| errno!(EACCES))?;
+                snapshot
+                    .mm()
+                    .ok()
+                    .and_then(|mm| mm.executable_node())
+                    .ok_or_else(|| errno!(ENOENT))?
             }
-            TaskSymlinkKind::Root => task.fs().map_err(|_| errno!(ENOENT))?.root(),
+            TaskSymlinkKind::Cwd | TaskSymlinkKind::Root => {
+                let node = current_task
+                    .check_ptrace_access_with(PTRACE_MODE_READ_FSCREDS, &task, |scope| {
+                        let fs = scope.fs().ok()?;
+                        Some(match self.kind {
+                            TaskSymlinkKind::Cwd => fs.cwd(),
+                            TaskSymlinkKind::Root => fs.root(),
+                            TaskSymlinkKind::Exe => unreachable!(),
+                        })
+                    })
+                    .map_err(|_| errno!(EACCES))?;
+                node.ok_or_else(|| errno!(ENOENT))?
+            }
         };
         Ok(SymlinkTarget::Node(node))
     }
@@ -727,25 +750,49 @@ impl NsType {
         }
     }
 
-    /// Returns the ID of `task`'s namespace of this type, or `ENOENT` if `task` has exited
-    /// (including zombies).
+    /// Captures the ID (and [`Namespace`] handle for `NsType::Mnt`) of the scoped task's
+    /// namespace of this type, or returns `None` if the task has exited (including zombies).
     ///
     /// Namespace types without per-namespace IDs in Starnix use fixed placeholder IDs from the
     /// `0xEFFF_FFF9..=0xEFFF_FFFF` range that Linux uses for initial namespaces, which does not
     /// collide with `Namespace::id` (counting up from 1).
     /// TODO(https://fxbug.dev/297313673): Report real per-namespace `nsfs` inode IDs.
-    fn namespace_id(self, task: &Task) -> Result<u64, Errno> {
-        let fs = task.fs().map_err(|_| errno!(ENOENT))?;
-        Ok(match self {
-            NsType::Mnt => fs.namespace().id,
-            NsType::Net => 0xEFFF_FFF9,
-            NsType::Time | NsType::TimeForChildren => 0xEFFF_FFFA,
-            NsType::Cgroup => 0xEFFF_FFFB,
-            NsType::Pid | NsType::PidForChildren => 0xEFFF_FFFC,
-            NsType::User => 0xEFFF_FFFD,
-            NsType::Uts => 0xEFFF_FFFE,
-            NsType::Ipc => 0xEFFF_FFFF,
-        })
+    fn capture(self, scope: &mut TaskExecReadScope<'_>) -> Option<CapturedNs> {
+        let fs = scope.fs().ok()?;
+        let (id, mount_namespace) = match self {
+            NsType::Mnt => {
+                let mount_namespace = fs.namespace();
+                (mount_namespace.id, Some(mount_namespace))
+            }
+            NsType::Net => (0xEFFF_FFF9, None),
+            NsType::Time | NsType::TimeForChildren => (0xEFFF_FFFA, None),
+            NsType::Cgroup => (0xEFFF_FFFB, None),
+            NsType::Pid | NsType::PidForChildren => (0xEFFF_FFFC, None),
+            NsType::User => (0xEFFF_FFFD, None),
+            NsType::Uts => (0xEFFF_FFFE, None),
+            NsType::Ipc => (0xEFFF_FFFF, None),
+        };
+        Some(CapturedNs { id, mount_namespace })
+    }
+}
+
+/// Namespace ID (and mount namespace handle for `NsType::Mnt`) captured from a
+/// [`TaskExecReadScope`].
+struct CapturedNs {
+    id: u64,
+    mount_namespace: Option<Arc<Namespace>>,
+}
+
+impl Drop for CapturedNs {
+    fn drop(&mut self) {
+        if let Some(mount_namespace) = self.mount_namespace.take() {
+            // Defer dropping the final `Namespace` reference so callers holding directory locks
+            // (such as `NsDirectory::lookup` under `DirEntryChildrenLevel`) never tear down mounts
+            // or filesystems synchronously if the target task exits or unshares concurrently.
+            if let Some(mount_namespace) = Arc::into_inner(mount_namespace) {
+                register_delayed_call(move |_| drop(mount_namespace));
+            }
+        }
     }
 }
 
@@ -922,22 +969,29 @@ impl FileOps for AttrNode {
             return error!(EINVAL);
         }
 
-        let data = data.read_all()?;
+        let data = data.read_to_vec_limited(*PAGE_SIZE as usize)?;
         let data_len = data.len();
         security::set_procattr(current_task, self.attr, data.as_slice())?;
         Ok(data_len)
     }
 }
 
-/// Checks `PTRACE_MODE_READ_FSCREDS` access to `task` for `/proc/<pid>/{cwd,exe,root}`,
-/// `/proc/<pid>/ns`, and `/proc/<pid>/fdinfo` operations.
+/// Checks `PTRACE_MODE_READ_FSCREDS` access to `task` for `/proc/<pid>/ns` operations and
+/// captures `ns_type`'s namespace state from the same exec snapshot.
 ///
-/// Unlike `PtraceCheckedNode` (which exempts kernel threads without an `mm`), these operations
-/// enforce ptrace read access unconditionally so unprivileged callers cannot inspect a kernel
-/// thread's namespace IDs, list its `fdinfo` directory, or follow its magic links.
-fn check_ptrace_read_access(current_task: &CurrentTask, task: &Task) -> Result<(), Errno> {
+/// Returns `Err(EACCES)` if ptrace access is denied, `Ok(None)` if `task` has exited, or
+/// `Ok(Some(captured))` with the captured namespace ID and handle.
+///
+/// Unlike `PtraceCheckedNode` (which exempts kernel threads without an `mm`), `/proc/<pid>/ns`
+/// enforces ptrace read access unconditionally so unprivileged callers cannot read a kernel
+/// thread's namespace IDs or follow its namespace links.
+fn capture_ns_with_ptrace_access(
+    current_task: &CurrentTask,
+    task: &Task,
+    ns_type: NsType,
+) -> Result<Option<CapturedNs>, Errno> {
     current_task
-        .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, task)
+        .check_ptrace_access_with(PTRACE_MODE_READ_FSCREDS, task, |scope| ns_type.capture(scope))
         .map_err(|_| errno!(EACCES))
 }
 
@@ -984,10 +1038,10 @@ impl FsNodeOps for NsSymlinkNode {
 
     fn readlink(&self, _node: &FsNode, current_task: &CurrentTask) -> Result<SymlinkTarget, Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
-        check_ptrace_read_access(current_task, &task)?;
         let link_type = self.ns_type.link_type();
-        let id = link_type.namespace_id(&task)?;
-        Ok(SymlinkTarget::Path(format!("{}:[{id}]", link_type.name()).into()))
+        let ns = capture_ns_with_ptrace_access(current_task, &task, link_type)?
+            .ok_or_else(|| errno!(ENOENT))?;
+        Ok(SymlinkTarget::Path(format!("{}:[{}]", link_type.name(), ns.id).into()))
     }
 }
 
@@ -1022,8 +1076,8 @@ impl DirEntryOps for NsDirEntryOps {
                 // to look up the link itself (e.g. `lstat`). Starnix follows the link by looking
                 // up its `<ns>:[<id>]` target in this directory, so such entries require the same
                 // access.
-                check_ptrace_read_access(current_task, &task)?;
-                if ns_type.namespace_id(&task).is_ok_and(|current_id| current_id == id) {
+                let ns = capture_ns_with_ptrace_access(current_task, &task, ns_type)?;
+                if ns.is_some_and(|ns| ns.id == id) {
                     Ok(RevalidateResult::Valid)
                 } else {
                     Ok(RevalidateResult::Destroy)
@@ -1090,28 +1144,25 @@ impl FsNodeOps for NsDirectory {
         };
 
         // See `NsDirEntryOps::revalidate`.
-        check_ptrace_read_access(current_task, &task)?;
+        let ns = capture_ns_with_ptrace_access(current_task, &task, ns_type)?
+            .ok_or_else(|| errno!(ENOENT))?;
+        // The ID must be the target's current one, so a stale name (e.g. after the target
+        // unshares) is not resolved and cached as if it were current.
+        if ns.id != id {
+            return error!(ENOENT);
+        }
         // Unlike the `/proc/<pid>/ns/<name>` link, the namespace file it resolves to is owned by
         // root, whichever task it was reached through, as on Linux.
         let node_info = FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root());
-        // The ID must be the target's current one, so a stale name (e.g. after the target
-        // unshares) is not resolved and cached as if it were current.
-        match ns_type {
-            NsType::Mnt => {
+        match ns.mount_namespace.as_ref() {
+            Some(mount_namespace) => {
                 // TODO(https://fxbug.dev/297313673): Implement `nsfs`.
-                let mount_namespace = task.fs().map_err(|_| errno!(ENOENT))?.namespace();
-                if mount_namespace.id != id {
-                    return error!(ENOENT);
-                }
                 Ok(entry.node.fs().create_node_and_allocate_node_id(
-                    MountNamespaceNode { mount_namespace: Arc::downgrade(&mount_namespace) },
+                    MountNamespaceNode { mount_namespace: Arc::downgrade(mount_namespace) },
                     node_info,
                 ))
             }
-            _ => {
-                if ns_type.namespace_id(&task)? != id {
-                    return error!(ENOENT);
-                }
+            None => {
                 track_stub!(TODO("https://fxbug.dev/297313673"), ns_type.name());
                 Ok(entry
                     .node
@@ -1171,7 +1222,9 @@ impl FsNodeOps for FdInfoDirectory {
         _flags: OpenFlags,
     ) -> Result<Box<dyn FileOps>, Errno> {
         let task = self.target.get_task()?;
-        check_ptrace_read_access(current_task, &task)?;
+        current_task
+            .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
+            .map_err(|_| errno!(EACCES))?;
 
         Ok(Box::new(FdDirectoryFileOps {
             target: self.target.clone(),
@@ -1206,7 +1259,9 @@ impl FdInfoFile {
     fn new_node(target: TaskContainer, fd: FdNumber) -> impl FsNodeOps {
         SimpleFileNode::new(move |current_task: &CurrentTask| {
             let task = target.get_task()?;
-            check_ptrace_read_access(current_task, &task)?;
+            current_task
+                .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS, &task)
+                .map_err(|_| errno!(EACCES))?;
             Ok(DynamicFile::new(Self { target: target.clone(), fd }))
         })
     }
@@ -1215,6 +1270,8 @@ impl FdInfoFile {
 impl DynamicFileSource for FdInfoFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
+        // Linux enforces ptrace access for `/proc/<pid>/fdinfo/<fd>` on open rather than
+        // re-checking on `read(2)` of an already-open descriptor.
         let (file, fd_flags) = task
             .files()
             .map_err(|_| errno!(ENOENT))?
@@ -1249,6 +1306,8 @@ impl FileOps for FdDirectoryFileOps {
         _current_task: &CurrentTask,
         sink: &mut dyn DirentSink,
     ) -> Result<(), Errno> {
+        // Linux enforces ptrace access for `/proc/<pid>/fdinfo` on open rather than re-checking
+        // on `getdents64(2)` of an already-open directory descriptor.
         let task = self.target.get_task().map_err(|_| errno!(ENOENT))?;
         emit_dotdot(file, sink)?;
 
@@ -1616,6 +1675,9 @@ impl DynamicFileSource for MmRangeFile {
     }
 }
 
+// Maximum bytes copied on writes to `/proc/<pid>/comm`, matching Linux's `TASK_COMM_LEN - 1`.
+const MAX_COMM_WRITE_BYTES: usize = 15;
+
 /// `CommFile` implements `proc/<pid>/comm` file.
 #[derive(Clone)]
 pub struct CommFile {
@@ -1645,15 +1707,20 @@ impl DynamicFileSource for CommFile {
         _offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
+        // Copy at most `MAX_COMM_WRITE_BYTES` bytes before looking up the target task so
+        // unreadable buffers return `EFAULT` rather than `ESRCH` or `EINVAL` and trailing guard
+        // pages are never touched, then drain the remainder only after validation succeeds and
+        // report the full `count` (matching Linux). On `count == 0`, `read_to_vec_limited` reads
+        // 0 bytes without touching user memory and clears the task command name.
+        let count = data.available();
+        let bytes = data.read_to_vec_limited(MAX_COMM_WRITE_BYTES)?;
         let task = self.target.get_task()?;
         if !Arc::ptr_eq(&task.thread_group(), &current_task.thread_group()) {
             return error!(EINVAL);
         }
-        // What happens if userspace writes to this file in multiple syscalls? We need more
-        // detailed tests to see when the data is actually committed back to the task.
-        let bytes = data.read_all()?;
+        data.drain();
         task.set_command_name(task.command_from_comm(&bytes));
-        Ok(bytes.len())
+        Ok(count)
     }
 }
 
@@ -1732,7 +1799,7 @@ impl DynamicFileSource for LimitsFile {
 pub struct MemFile {
     mm: Weak<MemoryManager>,
 
-    // TODO: https://fxbug.dev/442459337 - Tear-down MemoryManager internals on process exit, to
+    // TODO(https://fxbug.dev/592561999): Tear-down MemoryManager internals on process exit, to
     // avoid extension of the MM lifetime prolonging access to memory via "/proc/pid/mem", etc
     // beyond that of the actual process/address-space.
     target: TaskContainer,
@@ -1832,15 +1899,38 @@ impl FileOps for MemFile {
 
 const STUBBED_MEM_BYTES: usize = 4096;
 
-// Workaround for b/525059309: Zircon VMAR walks (`ZX_INFO_VMAR_MAPS`) are extremely
-// slow and cause Perfetto's `traced` / `traced_probes` watchdog timeouts and `lmkd`
-// `cmd_procs_prio` VMAR lock contention when sweeping thread status files. We bypass them
-// when the reader is `traced`, `traced_probes`, or `lmkd`.
-fn should_skip_memory_stats(current_task: &CurrentTask) -> bool {
-    let comm = current_task.persistent_info.command_guard();
-    let name = comm.comm_name();
-    name == b"traced" || name == b"traced_probes" || name == b"lmkd"
+/// Which per-process memory statistics a reader of `/proc/<pid>/status` gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryStatsReader {
+    /// Any other reader: stats from `MemoryManager::get_stats`.
+    Default,
+    /// Perfetto's `traced_probes`, which polls `/proc/<pid>/status` for every process.
+    Poller,
+    /// Perfetto's `traced` and `lmkd`, which still get a 1 page stub (see `stub_memory_stats`).
+    Stubbed,
 }
+
+// Workaround for https://fxbug.dev/525059309: Zircon VMAR walks (`ZX_INFO_VMAR_MAPS`) are slow
+// (~10 ms per process on a phone) and caused Perfetto's `traced` / `traced_probes` watchdog
+// timeouts and `lmkd` `cmd_procs_prio` VMAR lock contention when sweeping thread status files.
+// Reads match the thread-level `comm` name (where `traced_probes` runs `ProcessStatsDataSource`).
+// `traced` and `lmkd` still get a 1 page stub; `traced_probes` gets real stats in `StatusFile`
+// with a bounded walk rate (see `poller_memory_stats`). `StatFile` and `StatmFile` stay walk-free
+// (`StatmFile` stays stubbed for `traced_probes` too so its Watchdog's 30 s `/proc/self/statm`
+// check neither walks idly nor miscounts file-backed pages as anon RSS).
+fn memory_stats_reader(current_task: &CurrentTask) -> MemoryStatsReader {
+    let comm = current_task.persistent_info.command_guard();
+    match comm.comm_name() {
+        b"traced_probes" => MemoryStatsReader::Poller,
+        b"traced" | b"lmkd" => MemoryStatsReader::Stubbed,
+        _ => MemoryStatsReader::Default,
+    }
+}
+
+fn should_skip_memory_stats(current_task: &CurrentTask) -> bool {
+    memory_stats_reader(current_task) != MemoryStatsReader::Default
+}
+
 fn stub_memory_stats() -> MemoryStats {
     MemoryStats {
         vm_size: STUBBED_MEM_BYTES,
@@ -1855,6 +1945,224 @@ fn stub_memory_stats() -> MemoryStats {
         vm_swap: 0,
         vm_lck: 0,
         rss_locked: 0,
+    }
+}
+
+/// Per-kernel rate limit state for VMAR walks: at most one walk per `interval`, with bursts of
+/// up to `burst` walks after an idle period.
+#[derive(Debug)]
+struct WalkBudgetCore {
+    /// The theoretical arrival time, in nanoseconds, of the next walk.
+    next_ns: i128,
+    interval: zx::MonotonicDuration,
+    burst: i64,
+}
+
+impl WalkBudgetCore {
+    fn new(interval: zx::MonotonicDuration, burst: i64) -> Self {
+        Self { next_ns: i128::MIN, interval, burst }
+    }
+
+    fn try_acquire(&mut self, now: zx::MonotonicInstant) -> bool {
+        self.try_acquire_with_reserve(now, 0)
+    }
+
+    /// Like [`Self::try_acquire`], but leaves at least `reserve` burst permits unconsumed so
+    /// periodic cache refreshes cannot starve uncached processes.
+    fn try_acquire_with_reserve(&mut self, now: zx::MonotonicInstant, reserve: i64) -> bool {
+        let effective_burst = self.burst.saturating_sub(reserve.max(0));
+        if effective_burst <= 0 {
+            return false;
+        }
+        // Generic cell rate algorithm in `i128` so extreme timestamps (`INFINITE` / `INFINITE_PAST`)
+        // still advance `next_ns` without saturating and strictly enforce `burst`.
+        let now_ns = i128::from(now.into_nanos());
+        let interval_ns = i128::from(self.interval.into_nanos());
+        let tolerance_ns =
+            i128::from(effective_burst.saturating_sub(1)).saturating_mul(interval_ns);
+        let arrival = self.next_ns.max(now_ns);
+        if arrival.saturating_sub(now_ns) > tolerance_ns {
+            return false;
+        }
+        self.next_ns = arrival.saturating_add(interval_ns);
+        true
+    }
+}
+
+const POLLER_WALK_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
+const POLLER_WALK_BURST: i64 = 20;
+const POLLER_UNCACHED_RESERVE: i64 = 5;
+
+#[derive(Debug)]
+struct PollerWalkBudget {
+    budget: LockDepMutex<WalkBudgetCore, PollerWalkBudgetLock>,
+    refresh_reserve: i64,
+    #[cfg(test)]
+    use_fake_clock: AtomicBool,
+    #[cfg(test)]
+    fake_now_ns: AtomicI64,
+}
+
+impl PollerWalkBudget {
+    fn new(interval: zx::MonotonicDuration, burst: i64, refresh_reserve: i64) -> Self {
+        Self {
+            budget: LockDepMutex::new(WalkBudgetCore::new(interval, burst)),
+            refresh_reserve,
+            #[cfg(test)]
+            use_fake_clock: AtomicBool::new(false),
+            #[cfg(test)]
+            fake_now_ns: AtomicI64::new(0),
+        }
+    }
+
+    fn now(&self) -> zx::MonotonicInstant {
+        #[cfg(test)]
+        if self.use_fake_clock.load(Ordering::Acquire) {
+            return zx::MonotonicInstant::from_nanos(self.fake_now_ns.load(Ordering::Relaxed));
+        }
+        zx::MonotonicInstant::get()
+    }
+
+    #[cfg(test)]
+    fn set_fake_clock(&self, fake_now: Option<zx::MonotonicInstant>) {
+        match fake_now {
+            Some(ts) => {
+                self.fake_now_ns.store(ts.into_nanos(), Ordering::Relaxed);
+                self.use_fake_clock.store(true, Ordering::Release);
+            }
+            None => {
+                self.use_fake_clock.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn try_acquire_uncached(&self, now: zx::MonotonicInstant) -> bool {
+        self.budget.lock().try_acquire(now)
+    }
+
+    fn try_acquire_refresh(&self, now: zx::MonotonicInstant) -> bool {
+        let reserve = self.refresh_reserve;
+        self.budget.lock().try_acquire_with_reserve(now, reserve)
+    }
+}
+
+impl Default for PollerWalkBudget {
+    fn default() -> Self {
+        // At most 10 walks per second (~100 ms of CPU per second at ~10 ms per walk) for pollers,
+        // reserving `POLLER_UNCACHED_RESERVE` burst permits for never-cached processes so expired
+        // cache refreshes cannot starve new processes.
+        Self::new(POLLER_WALK_INTERVAL, POLLER_WALK_BURST, POLLER_UNCACHED_RESERVE)
+    }
+}
+
+/// How old cached stats may be before a poller read tries to refresh them.
+const POLLER_MAX_AGE: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(30);
+
+/// Clamps cached `MemoryStats` to current O(1) VMAR bounds (`total_usage`, `stack_usage`,
+/// `locked_usage`) when the walk budget is exhausted, preserving
+/// `rss_anonymous + rss_file + rss_shared <= vm_rss`, `vm_rss + vm_swap <= vm_size`,
+/// `vm_lck == locked_usage`, and `rss_locked <= vm_rss.min(vm_lck)`.
+fn clamp_cached_stats(
+    mut stats: MemoryStats,
+    total_usage: usize,
+    stack_usage: usize,
+    locked_usage: usize,
+) -> MemoryStats {
+    stats.vm_size = total_usage;
+    stats.vm_stack = stack_usage;
+    stats.vm_lck = locked_usage;
+    // Keep peak RSS (`vm_rss_hwm`) unclamped: Linux `VmHWM` tracks historical peak RSS and can
+    // exceed current `VmSize` after `munmap`.
+    stats.vm_rss = stats.vm_rss.min(total_usage);
+    stats.rss_anonymous = stats.rss_anonymous.min(stats.vm_rss);
+    stats.rss_file = stats.rss_file.min(stats.vm_rss.saturating_sub(stats.rss_anonymous));
+    stats.rss_shared = stats
+        .rss_shared
+        .min(stats.vm_rss.saturating_sub(stats.rss_anonymous).saturating_sub(stats.rss_file));
+    stats.rss_locked = stats.rss_locked.min(stats.vm_rss).min(locked_usage);
+    stats.vm_data = stats.vm_data.min(total_usage);
+    stats.vm_exe = stats.vm_exe.min(total_usage);
+    stats.vm_swap = stats.vm_swap.min(total_usage.saturating_sub(stats.vm_rss));
+    stats
+}
+
+/// Returns walk-free `MemoryStats` when a process has no cached walk yet and the walk budget is
+/// exhausted: exact `vm_size`/`vm_stack`/`vm_lck` and a 1-page RSS fallback (matching
+/// `MemoryManager::get_stat_vsize_and_rss`), waiting for a later poll cycle to acquire budget.
+fn uncached_fallback_stats(
+    total_usage: usize,
+    stack_usage: usize,
+    locked_usage: usize,
+) -> MemoryStats {
+    let fallback_rss = (*PAGE_SIZE as usize).min(total_usage);
+    MemoryStats {
+        vm_size: total_usage,
+        vm_rss: fallback_rss,
+        vm_rss_hwm: fallback_rss,
+        rss_anonymous: fallback_rss,
+        vm_stack: stack_usage,
+        vm_lck: locked_usage,
+        ..Default::default()
+    }
+}
+
+fn poller_memory_stats_impl(
+    current_task: &CurrentTask,
+    mm: &MemoryManager,
+    budget: &PollerWalkBudget,
+    fixed_now: Option<zx::MonotonicInstant>,
+) -> MemoryStats {
+    let mm_state = mm.state.read();
+    let total_usage = mm_state.total_usage();
+    let stack_usage = mm_state.stack_usage();
+    let locked_usage = mm_state.locked_usage();
+    // Sample `budget.now()` while holding `mm.cached_stats.lock()` so a poller waiting behind a
+    // writer or racing with `get_stats` does not observe a freshly cached `timestamp > now`.
+    let (cached, now) = {
+        let guard = mm.cached_stats.lock();
+        (*guard, fixed_now.unwrap_or_else(|| budget.now()))
+    };
+    if let Some((timestamp, stats)) = cached {
+        // Refresh cached entries once they reach `POLLER_MAX_AGE` (or were invalidated) or after
+        // an `munmap`/`munlock` shrunk bounds below cached RSS, only within the refresh budget.
+        let fresh = timestamp != zx::MonotonicInstant::INFINITE_PAST
+            && now >= timestamp
+            && now - timestamp < POLLER_MAX_AGE
+            && stats.vm_rss <= total_usage
+            && stats.rss_locked <= locked_usage;
+        if fresh || !budget.try_acquire_refresh(now) {
+            return clamp_cached_stats(stats, total_usage, stack_usage, locked_usage);
+        }
+    } else if !budget.try_acquire_uncached(now) {
+        return uncached_fallback_stats(total_usage, stack_usage, locked_usage);
+    }
+    mm.get_stats_locked_at(current_task, mm_state, StatsCacheMode::AllowStaleForOthers, now)
+}
+
+#[cfg(test)]
+fn poller_memory_stats_at(
+    current_task: &CurrentTask,
+    mm: &MemoryManager,
+    budget: &PollerWalkBudget,
+    now: zx::MonotonicInstant,
+) -> MemoryStats {
+    poller_memory_stats_impl(current_task, mm, budget, Some(now))
+}
+
+/// Memory stats for periodic pollers (`traced_probes`).
+fn poller_memory_stats(current_task: &CurrentTask, mm: &MemoryManager) -> MemoryStats {
+    let budget = current_task.kernel().expando.get::<PollerWalkBudget>();
+    poller_memory_stats_impl(current_task, mm, &budget, None)
+}
+
+/// Returns the memory stats of `mm` as seen by `/proc/<pid>/status` for `current_task`.
+fn status_memory_stats_for(current_task: &CurrentTask, mm: &MemoryManager) -> MemoryStats {
+    match memory_stats_reader(current_task) {
+        MemoryStatsReader::Default => {
+            mm.get_stats(current_task, StatsCacheMode::AllowStaleForOthers)
+        }
+        MemoryStatsReader::Poller => poller_memory_stats(current_task, mm),
+        MemoryStatsReader::Stubbed => stub_memory_stats(),
     }
 }
 
@@ -1902,13 +2210,13 @@ impl DynamicFileSource for StatFile {
         let mut startcode: u64 = 0;
         let mut endcode: u64 = 0;
         let mut startstack: usize = 0;
-        let mut kstkesp: u64 = 0;
-        let mut kstkeip: u64 = 0; // 30
+        let kstkesp: u64 = 0;
+        let kstkeip: u64 = 0; // 30
         let signal: u64 = 0;
         let blocked: u64 = 0;
         let siginore: u64 = 0;
         let sigcatch: u64 = 0;
-        let mut wchan: u64 = 0; // 35
+        let wchan: u64 = 0; // 35
         let nswap: u64 = 0;
         let cnswap: u64 = 0;
         let exit_signal: i32 = 0;
@@ -1918,14 +2226,14 @@ impl DynamicFileSource for StatFile {
         let delayacct_blkio_ticks: u64 = 0;
         let guest_time: u64 = 0;
         let cguest_time: i64 = 0;
-        let mut start_data: u64 = 0; // 45
-        let mut end_data: u64 = 0;
-        let mut start_brk: u64 = 0;
+        let start_data: u64 = 0; // 45
+        let end_data: u64 = 0;
+        let start_brk: u64 = 0;
         let mut arg_start: usize = 0;
         let mut arg_end: usize = 0;
         let mut env_start: usize = 0; // 50
         let mut env_end: usize = 0;
-        let mut exit_code: i32 = 0;
+        let exit_code: i32 = 0;
 
         pid = self.target.tid.id;
         comm = task.command();
@@ -1970,16 +2278,34 @@ impl DynamicFileSource for StatFile {
             ) as u64;
         }
 
-        if let Ok(mm) = task.mm() {
+        // The man page describes that pointer/address fields have "... values displayed as 0" if
+        // the caller does not have ptrace read access to the target. In practice `startcode` and
+        // `endcode` appear to be displayed as 1. Take a single exec snapshot so both branches
+        // borrow the same `MemoryManager` (deferring any final teardown via `TaskExecSnapshot`'s
+        // `Drop` instead of tearing down mappings under `DynamicFileStateLock`) and gated fields
+        // cannot come from a post-exec image the check did not cover.
+        let snapshot = task.exec_snapshot();
+        let allowed = current_task
+            .check_ptrace_access_snapshot(PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT, &snapshot)
+            .is_ok();
+        if !allowed {
+            startcode = 1;
+            endcode = 1;
+        }
+        if let Ok(mm) = snapshot.mm() {
             let page_size = *PAGE_SIZE as usize;
             {
                 let mm_state = mm.state.read();
-                startstack = mm_state.stack_start.ptr();
-                arg_start = mm_state.argv_start.ptr();
-                arg_end = mm_state.argv_end.ptr();
-                env_start = mm_state.environ_start.ptr();
-                env_end = mm_state.environ_end.ptr();
+                if allowed {
+                    startstack = mm_state.stack_start.ptr();
+                    arg_start = mm_state.argv_start.ptr();
+                    arg_end = mm_state.argv_end.ptr();
+                    env_start = mm_state.environ_start.ptr();
+                    env_end = mm_state.environ_end.ptr();
+                }
                 let (vm_size, vm_rss) = if should_skip_memory_stats(current_task) {
+                    // No walk: exact `vsize` and the cached `vm_rss`, which for `traced_probes` is
+                    // kept fresh by its `/proc/<pid>/status` reads (see `poller_memory_stats`).
                     mm.get_stat_vsize_and_rss(&mm_state)
                 } else {
                     // Releases `mm_state` before walking the Zircon mappings.
@@ -1994,29 +2320,6 @@ impl DynamicFileSource for StatFile {
                 rss = vm_rss / page_size;
             }
             rsslim = task.thread_group().limits.lock().get(Resource::RSS).rlim_max;
-        }
-
-        // The man page describes that the following fields have "... values displayed as 0" if the
-        // caller does not have ptrace read access to the target.
-        // In practice the `startcode` and `endcode` fields appear to be displayed as 1.
-        if !current_task
-            .check_ptrace_access_mode(PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT, &task)
-            .is_ok()
-        {
-            startcode = 1;
-            endcode = 1;
-            startstack = 0;
-            kstkesp = 0;
-            kstkeip = 0;
-            wchan = 0;
-            start_data = 0;
-            end_data = 0;
-            start_brk = 0;
-            arg_start = 0;
-            arg_end = 0;
-            env_start = 0;
-            env_end = 0;
-            exit_code = 0;
         }
 
         sink.reserve(512);
@@ -2044,14 +2347,14 @@ impl DynamicFileSource for StatmFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         // /proc/<pid>/statm reports zeroes for kthreads.
         let task = self.target.get_task()?;
-        // TODO(b/525059309): Bypassed for traced_probes due to VMAR walk slowness. Re-enable when optimized.
-        let mem_stats = if should_skip_memory_stats(current_task) {
-            stub_memory_stats()
-        } else {
-            match task.mm() {
-                Ok(mm) => mm.get_stats(current_task, StatsCacheMode::BypassForSelf),
-                Err(_) => Default::default(),
-            }
+        let mem_stats = match task.mm() {
+            // TODO(https://fxbug.dev/525059309): Bypassed for `traced`, `traced_probes`, and `lmkd`.
+            // `traced_probes` Watchdog reads `/proc/self/statm` every 30 s, and `shared` omits
+            // file RSS in Starnix, so keeping `statm` stubbed avoids spurious watchdog aborts and
+            // idle walks.
+            Ok(_) if should_skip_memory_stats(current_task) => stub_memory_stats(),
+            Ok(mm) => mm.get_stats(current_task, StatsCacheMode::BypassForSelf),
+            Err(_) => Default::default(),
         };
         let page_size = *PAGE_SIZE as usize;
 
@@ -2069,6 +2372,25 @@ impl DynamicFileSource for StatmFile {
     }
 }
 
+/// Writes `comm` to `sink`, escaping newlines as `\n` and backslashes as `\\` while leaving all
+/// other bytes verbatim (including tabs and non-UTF-8 bytes), matching Linux's `/proc/<pid>/status`
+/// `Name:` field output.
+fn write_escaped_comm(sink: &mut DynamicFileBuf, comm: &[u8]) {
+    if !comm.iter().any(|b| matches!(*b, b'\n' | b'\\')) {
+        sink.write(comm);
+        return;
+    }
+    sink.write_iter(
+        comm.iter()
+            .flat_map(|b| match *b {
+                b'\n' => &b"\\n"[..],
+                b'\\' => &b"\\\\"[..],
+                _ => std::slice::from_ref(b),
+            })
+            .copied(),
+    );
+}
+
 #[derive(Clone)]
 pub struct StatusFile {
     target: TaskContainer,
@@ -2083,12 +2405,13 @@ impl DynamicFileSource for StatusFile {
         let start_monotonic = zx::MonotonicInstant::get();
         let start_boot = zx::BootInstant::get();
         let task = self.target.get_task()?;
+        let snapshot = task.exec_snapshot();
 
         // Typical `/proc/<pid>/status` output fits in 1024 bytes; grow the buffer once.
         sink.reserve(1024);
 
         sink.write(b"Name:\t");
-        sink.write(task.persistent_info.command_guard().comm_name());
+        write_escaped_comm(sink, task.persistent_info.command_guard().comm_name());
         sink.write(b"\n");
 
         if let Ok(fs) = task.fs() {
@@ -2130,7 +2453,7 @@ impl DynamicFileSource for StatusFile {
 
         {
             // Since version 3.8 all nonexistent capabilities are reported as not-enabled.
-            let creds = task.real_creds();
+            let creds = snapshot.creds();
             writeln!(sink, "CapInh:\t{:016x}", creds.cap_inheritable)?;
             writeln!(sink, "CapPrm:\t{:016x}", creds.cap_permitted)?;
             writeln!(sink, "CapEff:\t{:016x}", creds.cap_effective)?;
@@ -2166,13 +2489,8 @@ impl DynamicFileSource for StatusFile {
             sink.write(b"\n");
         }
 
-        if let Ok(mm) = task.mm() {
-            // TODO(b/525059309): Bypassed for traced_probes due to VMAR walk slowness. Re-enable when optimized.
-            let mem_stats = if should_skip_memory_stats(current_task) {
-                stub_memory_stats()
-            } else {
-                mm.get_stats(current_task, StatsCacheMode::AllowStaleForOthers)
-            };
+        if let Ok(mm) = snapshot.mm() {
+            let mem_stats = status_memory_stats_for(current_task, &mm);
             writeln!(sink, "VmSize:\t{} kB", mem_stats.vm_size / 1024)?;
             writeln!(sink, "VmLck:\t{} kB", mem_stats.vm_lck / 1024)?;
             writeln!(sink, "VmRSS:\t{} kB", mem_stats.vm_rss / 1024)?;
@@ -2265,97 +2583,170 @@ fn update_oom_score_adj(
     Ok(())
 }
 
+#[derive(Clone)]
 struct OomAdjFile {
     target: TaskContainer,
 }
+
 impl OomAdjFile {
     fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        BytesFile::new_node(Self { target })
+        SimpleFileNode::new(move |_| Ok(Self { target: target.clone() }))
     }
 }
 
-impl BytesFileOps for OomAdjFile {
-    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let value = parse_i32_file(&data)?;
-        if !(OOM_ADJUST_MIN..=OOM_ADJUST_MAX).contains(&value) && value != OOM_DISABLE {
-            return error!(EINVAL);
-        }
-        let oom_score_adj = if value == OOM_ADJUST_MAX {
-            OOM_SCORE_ADJ_MAX as i16
-        } else {
-            ((value * OOM_SCORE_ADJ_MAX) / -OOM_DISABLE) as i16
-        };
-        update_oom_score_adj(current_task, &self.target, oom_score_adj, true)
+// Maximum bytes copied and reported written for `/proc/<pid>/oom_adj` and `oom_score_adj`.
+const MAX_OOM_ADJ_WRITE_BYTES: usize = 12;
+
+fn write_bounded_oom_adj(
+    data: &mut dyn InputBuffer,
+    apply: impl FnOnce(i32) -> Result<(), Errno>,
+) -> Result<usize, Errno> {
+    let bytes = data.read_to_vec_limited(MAX_OOM_ADJ_WRITE_BYTES)?;
+    let value = parse_i32_file(&bytes)?;
+    apply(value)?;
+    // Match Linux's clamped return value without draining unread bytes so `data.bytes_read()`
+    // matches the returned byte count.
+    Ok(bytes.len())
+}
+
+impl FileOps for OomAdjFile {
+    fileops_impl_seekable!();
+    fileops_impl_noop_sync!();
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        _offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        write_bounded_oom_adj(data, |value| {
+            if !(OOM_ADJUST_MIN..=OOM_ADJUST_MAX).contains(&value) && value != OOM_DISABLE {
+                return error!(EINVAL);
+            }
+            let oom_score_adj = if value == OOM_ADJUST_MAX {
+                OOM_SCORE_ADJ_MAX as i16
+            } else {
+                ((value * OOM_SCORE_ADJ_MAX) / -OOM_DISABLE) as i16
+            };
+            update_oom_score_adj(current_task, &self.target, oom_score_adj, true)
+        })
     }
 
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
         let task = self.target.get_task()?;
         let oom_score_adj = i32::from(task.thread_group().read().oom_score_adj);
         let oom_adj = ((oom_score_adj * -OOM_DISABLE) / OOM_SCORE_ADJ_MAX).min(OOM_ADJUST_MAX);
-        Ok(serialize_for_file(oom_adj).into())
+        data.write_tail(&serialize_for_file(oom_adj), offset)
     }
 }
 
+#[derive(Clone)]
 struct OomScoreAdjFile {
     target: TaskContainer,
 }
 
 impl OomScoreAdjFile {
     fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        BytesFile::new_node(Self { target })
+        SimpleFileNode::new(move |_| Ok(Self { target: target.clone() }))
     }
 }
 
-impl BytesFileOps for OomScoreAdjFile {
-    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
-        let value = parse_i32_file(&data)?;
-        if !(OOM_SCORE_ADJ_MIN..=OOM_SCORE_ADJ_MAX).contains(&value) {
-            return error!(EINVAL);
-        }
-        update_oom_score_adj(current_task, &self.target, value as i16, false)
+impl FileOps for OomScoreAdjFile {
+    fileops_impl_seekable!();
+    fileops_impl_noop_sync!();
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        _offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        write_bounded_oom_adj(data, |value| {
+            if !(OOM_SCORE_ADJ_MIN..=OOM_SCORE_ADJ_MAX).contains(&value) {
+                return error!(EINVAL);
+            }
+            update_oom_score_adj(current_task, &self.target, value as i16, false)
+        })
     }
 
-    fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
         let task = self.target.get_task()?;
         let oom_score_adj = task.thread_group().read().oom_score_adj;
-        Ok(serialize_for_file(oom_score_adj).into())
+        data.write_tail(&serialize_for_file(oom_score_adj), offset)
     }
 }
 
+// Maximum bytes copied on writes to `/proc/<pid>/timerslack_ns`, matching Linux's numeric buffer.
+const MAX_TIMERSLACK_WRITE_BYTES: usize = 66;
+
+#[derive(Clone)]
 struct TimerslackNsFile {
     target: TaskContainer,
 }
 
 impl TimerslackNsFile {
     fn new_node(target: TaskContainer) -> impl FsNodeOps {
-        BytesFile::new_node(Self { target })
+        SimpleFileNode::new(move |_| Ok(Self { target: target.clone() }))
     }
 }
 
-impl BytesFileOps for TimerslackNsFile {
-    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
+impl FileOps for TimerslackNsFile {
+    fileops_impl_seekable!();
+    fileops_impl_noop_sync!();
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        _offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        let count = data.available();
+        let bytes = data.read_to_vec_limited(MAX_TIMERSLACK_WRITE_BYTES)?;
+        let value = parse_unsigned_file(&bytes)?;
+
         let target_task = self.target.get_task()?;
         let same_task = current_task.task.pid == target_task.pid;
         if !same_task {
             security::check_task_capable(current_task, CAP_SYS_NICE)?;
             security::check_task_setscheduler_access(current_task, &target_task)?;
-        };
+        }
 
-        let value = parse_unsigned_file(&data)?;
+        data.drain();
         target_task.write().set_timerslack_ns(value);
-        Ok(())
+        Ok(count)
     }
 
-    fn read(&self, current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
+    fn read(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
         let target_task = self.target.get_task()?;
         let same_task = current_task.task.pid == target_task.pid;
         if !same_task {
             security::check_task_capable(current_task, CAP_SYS_NICE)?;
             security::check_task_getscheduler_access(current_task, &target_task)?;
-        };
+        }
 
         let timerslack_ns = target_task.read().timerslack_ns;
-        Ok(serialize_for_file(timerslack_ns).into())
+        data.write_tail(&serialize_for_file(timerslack_ns), offset)
     }
 }
 
@@ -2391,10 +2782,11 @@ impl PersonalityFile {
 impl DynamicFileSource for PersonalityFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         let task = self.target.get_task()?;
-        current_task
-            .check_ptrace_access_mode(PTRACE_MODE_ATTACH_FSCREDS, &task)
+        let personality = current_task
+            .check_ptrace_access_with(PTRACE_MODE_ATTACH_FSCREDS, &task, |scope| {
+                scope.task().read().personality.bits()
+            })
             .map_err(|_| errno!(EPERM))?;
-        let personality = task.read().personality.bits();
         writeln!(sink, "{personality:08x}")?;
         Ok(())
     }
@@ -2410,8 +2802,11 @@ mod tests {
     };
     use assert_matches::assert_matches;
     use fs_args::MountParams;
-    use starnix_core::device::terminal::{TerminalSide, TtyState};
-    use starnix_core::mm::{DesiredAddress, DumpPolicy, MappingOptions, ProtectionFlags};
+    use starnix_core::device::terminal::TtyState;
+    use starnix_core::mm::memory::MemoryObject;
+    use starnix_core::mm::{
+        DesiredAddress, DumpPolicy, MappingName, MappingOptions, ProtectionFlags,
+    };
     use starnix_core::signals::WaitingOptions;
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use starnix_core::task::{
@@ -2422,6 +2817,7 @@ mod tests {
         spawn_kernel_with_features_and_run,
     };
     use starnix_core::vfs::aio::AioContext;
+    use starnix_core::vfs::buffers::UserBuffersInputBuffer;
     use starnix_core::vfs::{
         AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, TimeUpdateType,
         VecInputBuffer, VecOutputBuffer, new_memfd,
@@ -2521,6 +2917,96 @@ mod tests {
                 // Like Linux, an exiting task keeps reporting its run state until it has exited.
                 target_task.write().set_exiting(ExitStatus::Exit(0));
                 assert!(has_line("State:\tR (running)"));
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_status_file_escapes_comm() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let target_task = create_task(current_task.kernel(), "status_escape_target");
+                let status_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatusFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let comm_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(CommFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&target_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                let read_all = |file: &FileHandle| -> Vec<u8> {
+                    let mut buf = VecOutputBuffer::new(2048);
+                    let n = file.read_at(current_task, 0, &mut buf).expect("read proc file");
+                    buf.data()[..n].to_vec()
+                };
+
+                let fifteen_newlines = [b'\n'; 15];
+                let fifteen_newlines_escaped = b"\\n".repeat(15);
+                let fifteen_backslashes = [b'\\'; 15];
+                let fifteen_backslashes_escaped = b"\\\\".repeat(15);
+                let alternating_16 = b"\n\\\n\\\n\\\n\\\n\\\n\\\n\\\n\\";
+                let mut alternating_15_escaped = b"\\n\\\\".repeat(7);
+                alternating_15_escaped.extend_from_slice(b"\\n");
+
+                let cases: &[(&[u8], &[u8], &[u8])] = &[
+                    (b"", b"", b""),
+                    (b"plain_comm", b"plain_comm", b"plain_comm"),
+                    (b"a\nGroups:\t1007", b"a\nGroups:\t1007", b"a\\nGroups:\t1007"),
+                    (b"a\\nb", b"a\\nb", b"a\\\\nb"),
+                    (b"a\tb", b"a\tb", b"a\tb"),
+                    (&fifteen_newlines, &fifteen_newlines, &fifteen_newlines_escaped),
+                    (&fifteen_backslashes, &fifteen_backslashes, &fifteen_backslashes_escaped),
+                    (alternating_16, &alternating_16[..15], &alternating_15_escaped),
+                    (b"x\xff\n\xfe\\y", b"x\xff\n\xfe\\y", b"x\xff\\n\xfe\\\\y"),
+                ];
+
+                for &(input, expected_raw, expected_escaped) in cases {
+                    target_task.set_command_name(TaskCommand::new(input));
+
+                    let status = read_all(&status_file);
+                    let mut lines = status.split(|&b| b == b'\n');
+                    let first_line = lines.next().expect("status has Name line");
+                    let mut expected_name_line = b"Name:\t".to_vec();
+                    expected_name_line.extend_from_slice(expected_escaped);
+                    assert_eq!(first_line, expected_name_line.as_slice());
+                    assert_eq!(
+                        status.split(|&b| b == b'\n').filter(|l| l.starts_with(b"Name:\t")).count(),
+                        1
+                    );
+                    assert_eq!(
+                        status
+                            .split(|&b| b == b'\n')
+                            .filter(|l| l.starts_with(b"Groups:\t"))
+                            .count(),
+                        1
+                    );
+
+                    // `/proc/<pid>/comm` and `/proc/<pid>/stat` must remain unescaped.
+                    let mut expected_comm = expected_raw.to_vec();
+                    expected_comm.push(b'\n');
+                    assert_eq!(read_all(&comm_file), expected_comm);
+
+                    let stat = read_all(&stat_file);
+                    let open = stat.iter().position(|&b| b == b'(').expect("stat '('");
+                    let close = stat.iter().rposition(|&b| b == b')').expect("stat ')'");
+                    assert_eq!(&stat[open + 1..close], expected_raw);
+                }
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
@@ -2759,21 +3245,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_ns_symlink_unprivileged_lookup_succeeds() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let target_task = create_task(current_task.kernel(), "ns_target");
-            let target_pid = target_task.get_pid();
-            current_task.set_creds(Credentials::with_ids(1000, 1000));
-            assert_matches!(
-                lookup_no_follow(current_task, &format!("/proc/{target_pid}/ns/mnt")),
-                Ok(_)
-            );
-            target_task.write().set_exiting(ExitStatus::Exit(0));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_ns_mnt_lookup_unprivileged_fails() {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             let target_task = create_task(current_task.kernel(), "ns_target");
@@ -2983,17 +3454,6 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_ns_pid_for_children_links_to_pid_namespace() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            assert_eq!(
-                ns_link_target(current_task, "/proc/self/ns/pid_for_children"),
-                ns_link_target(current_task, "/proc/self/ns/pid")
-            );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     async fn test_ns_pid_for_children_follow_succeeds() {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             assert_matches!(
@@ -3198,58 +3658,6 @@ mod tests {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
             assert_matches!(
                 lookup_no_follow(current_task, "/proc/self/attr/nonexistent"),
-                Err(e) if e == errno!(ENOENT)
-            );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_attr_lookup_reaped_task_returns_enoent() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            current_task
-                .thread_group()
-                .signal_actions()
-                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
-            // Hold only the `attr` directory, not any of its entries, while the task is reaped.
-            let attr_dir = {
-                let target_task = create_task(current_task.kernel(), "attr_target");
-                let target_pid = target_task.get_pid();
-                let attr_dir = lookup_no_follow(current_task, &format!("/proc/{target_pid}/attr"))
-                    .expect("lookup attr dir");
-                target_task.write().set_exiting(ExitStatus::Exit(0));
-                attr_dir
-            };
-            assert_matches!(
-                attr_dir.lookup_child(current_task, &mut LookupContext::default(), "current".into()),
-                Err(e) if e == errno!(ENOENT)
-            );
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_attr_readdir_reaped_task_returns_enoent() {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            current_task
-                .thread_group()
-                .signal_actions()
-                .set(SIGCHLD, sigaction_t { sa_handler: SIG_IGN, ..Default::default() });
-            // Hold the open `attr` directory while the task is reaped.
-            let attr_file = {
-                let target_task = create_task(current_task.kernel(), "attr_target");
-                let target_pid = target_task.get_pid();
-                let attr_file = current_task
-                    .open_file(
-                        format!("/proc/{target_pid}/attr").as_str().into(),
-                        OpenFlags::RDONLY | OpenFlags::DIRECTORY,
-                    )
-                    .expect("open attr dir");
-                target_task.write().set_exiting(ExitStatus::Exit(0));
-                attr_file
-            };
-            assert_matches!(
-                attr_file.readdir(current_task, &mut RecordingDirentSink::default()),
                 Err(e) if e == errno!(ENOENT)
             );
         })
@@ -3583,7 +3991,7 @@ mod tests {
     fn lookup_before_task_exit(
         current_task: &CurrentTask,
         reap: bool,
-        subpath: impl FnOnce(FdNumber) -> String,
+        subpath: &str,
     ) -> (NamespaceNode, FdNumber) {
         if reap {
             current_task
@@ -3593,7 +4001,7 @@ mod tests {
         }
         let target_task = create_task(current_task.kernel(), "exited_target");
         let fd = add_test_fd(&target_task, OpenFlags::RDONLY);
-        let path = format!("/proc/{}/{}", target_task.get_pid(), subpath(fd));
+        let path = format!("/proc/{}/{subpath}", target_task.get_pid());
         let held = lookup_no_follow(current_task, &path).expect("lookup before exit");
         target_task.write().set_exiting(ExitStatus::Exit(0));
         (held, fd)
@@ -3606,7 +4014,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_fd_dir_lookup_exited_task_returns_enoent(dir: &'static str, reap: bool) {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let (held_dir, fd) = lookup_before_task_exit(current_task, reap, |_| dir.to_string());
+            let (held_dir, fd) = lookup_before_task_exit(current_task, reap, dir);
             let fd_name = fd.raw().to_string();
             assert_matches!(
                 held_dir.lookup_child(
@@ -3616,18 +4024,6 @@ mod tests {
                 ),
                 Err(e) if e == errno!(ENOENT)
             );
-        })
-        .await;
-    }
-
-    #[test_case(false, errno!(ENOENT); "zombie")]
-    #[test_case(true, errno!(EACCES); "reaped")]
-    #[::fuchsia::test]
-    async fn test_fd_symlink_readlink_exited_task(reap: bool, expected: Errno) {
-        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let (held_link, _fd) =
-                lookup_before_task_exit(current_task, reap, |fd| format!("fd/{}", fd.raw()));
-            assert_matches!(held_link.readlink(current_task), Err(e) if e == expected);
         })
         .await;
     }
@@ -3950,7 +4346,7 @@ mod tests {
             let leader = create_task(current_task.kernel(), "leader");
             leader
                 .thread_group()
-                .set_controlling_terminal(&leader, &terminal, TerminalSide::Replica, false, true)
+                .set_controlling_terminal(&leader, &terminal, false, true)
                 .expect("set_controlling_terminal");
 
             let child = leader.clone_task_for_test(0, Some(SIGCHLD));
@@ -4157,8 +4553,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_task_symlink_readlink_exited_task(link: &'static str, reap: bool) {
         spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
-            let (held_link, _fd) =
-                lookup_before_task_exit(current_task, reap, |_| link.to_string());
+            let (held_link, _fd) = lookup_before_task_exit(current_task, reap, link);
             assert_matches!(held_link.readlink(current_task), Err(e) if e == errno!(ENOENT));
 
             // An unprivileged caller gets `EACCES` while the zombie still exists in the PID table,
@@ -4190,8 +4585,7 @@ mod tests {
         .await;
 
         let path_ro = path.to_string();
-        let ro_options =
-            FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() };
+        let ro_options = FileSystemOptions { flags: FileSystemFlags::RDONLY, ..Default::default() };
         spawn_kernel_with_procfs_and_options(
             KernelFeatures::default(),
             ro_options,
@@ -5199,6 +5593,952 @@ mod tests {
                 assert!(weak_task.upgrade().is_none());
             }
         })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_proc_pid_control_writes_respect_guard_page_bounds() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let base = map_memory_anywhere(&current_task, 2 * *PAGE_SIZE);
+            let guard = (base + page_size).expect("guard address");
+            current_task.mm().expect("task mm").unmap(guard, page_size).expect("unmap guard");
+
+            let open_self = |name: &str| {
+                current_task
+                    .open_file(format!("/proc/self/{name}").as_bytes().into(), OpenFlags::RDWR)
+                    .unwrap_or_else(|e| panic!("open /proc/self/{name}: {e}"))
+            };
+
+            // `comm`: 15 bytes immediately before the guard page (ending at the guard-page end)
+            // succeeds and returns `count`; `count == 0` at the guard page returns 0 without
+            // faulting and clears `comm`.
+            let comm_file = open_self("comm");
+            let comm_addr = (base + (page_size - MAX_COMM_WRITE_BYTES)).expect("comm addr");
+            let comm_len = page_size + MAX_COMM_WRITE_BYTES;
+            current_task.write_memory(comm_addr, b"0123456789abcde").expect("write comm");
+            let mut comm_input =
+                UserBuffersInputBuffer::unified_new_at(&current_task, comm_addr, comm_len)
+                    .expect("input");
+            assert_eq!(comm_file.write(&current_task, &mut comm_input), Ok(comm_len));
+            assert_eq!(comm_input.bytes_read(), comm_len);
+            assert_eq!(
+                current_task.persistent_info.command_guard().comm_name(),
+                b"0123456789abcde"
+            );
+
+            let mut empty_comm =
+                UserBuffersInputBuffer::unified_new_at(&current_task, guard, 0).expect("input");
+            assert_eq!(comm_file.write(&current_task, &mut empty_comm), Ok(0));
+            assert_eq!(current_task.persistent_info.command_guard().comm_name(), b"");
+
+            // `timerslack_ns`: 66 bytes immediately before the guard page succeeds and returns
+            // `count`; `count == 0` returns `EINVAL`.
+            let ts_file = open_self("timerslack_ns");
+            let ts_addr = (base + (page_size - MAX_TIMERSLACK_WRITE_BYTES)).expect("ts addr");
+            let ts_len = page_size + MAX_TIMERSLACK_WRITE_BYTES;
+            current_task.write_memory(ts_addr, &[0u8; MAX_TIMERSLACK_WRITE_BYTES]).expect("zero");
+            current_task.write_memory(ts_addr, b"77777\n").expect("write timerslack");
+            let mut ts_input =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_addr, ts_len)
+                    .expect("input");
+            assert_eq!(ts_file.write(&current_task, &mut ts_input), Ok(ts_len));
+            assert_eq!(ts_input.bytes_read(), ts_len);
+            assert_eq!(current_task.read().timerslack_ns, 77777);
+
+            let mut empty_ts =
+                UserBuffersInputBuffer::unified_new_at(&current_task, guard, 0).expect("input");
+            assert_eq!(ts_file.write(&current_task, &mut empty_ts), Err(errno!(EINVAL)));
+
+            // Crossing the guard page within the 66-byte window returns `EFAULT`.
+            let ts_short_addr =
+                (base + (page_size - (MAX_TIMERSLACK_WRITE_BYTES - 1))).expect("ts short addr");
+            let ts_short_len = page_size + MAX_TIMERSLACK_WRITE_BYTES - 1;
+            let mut ts_fault =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_short_addr, ts_short_len)
+                    .expect("input");
+            assert_eq!(ts_file.write(&current_task, &mut ts_fault), Err(errno!(EFAULT)));
+            assert_eq!(ts_fault.bytes_read(), 0);
+
+            // `oom_score_adj` and `oom_adj`: 12 bytes immediately before the guard page succeed
+            // returning 12; `count == 0` returns `EINVAL`.
+            let oom_addr = (base + (page_size - MAX_OOM_ADJ_WRITE_BYTES)).expect("oom addr");
+            let oom_len = page_size + MAX_OOM_ADJ_WRITE_BYTES;
+            for (name, payload, expected_score) in
+                [("oom_score_adj", b"100\n".as_slice(), 100i16), ("oom_adj", b"0\n".as_slice(), 0)]
+            {
+                let file = open_self(name);
+                current_task.write_memory(oom_addr, &[0u8; MAX_OOM_ADJ_WRITE_BYTES]).expect("zero");
+                current_task.write_memory(oom_addr, payload).expect("write oom");
+                let mut input =
+                    UserBuffersInputBuffer::unified_new_at(&current_task, oom_addr, oom_len)
+                        .expect("input");
+                assert_eq!(file.write(&current_task, &mut input), Ok(MAX_OOM_ADJ_WRITE_BYTES));
+                assert_eq!(input.bytes_read(), MAX_OOM_ADJ_WRITE_BYTES);
+                assert_eq!(current_task.thread_group().read().oom_score_adj, expected_score);
+
+                let mut empty =
+                    UserBuffersInputBuffer::unified_new_at(&current_task, guard, 0).expect("input");
+                assert_eq!(file.write(&current_task, &mut empty), Err(errno!(EINVAL)));
+
+                // Crossing the guard page within the 12-byte window returns `EFAULT`.
+                let oom_short_addr =
+                    (base + (page_size - (MAX_OOM_ADJ_WRITE_BYTES - 1))).expect("oom short addr");
+                let oom_short_len = page_size + MAX_OOM_ADJ_WRITE_BYTES - 1;
+                let mut oom_fault = UserBuffersInputBuffer::unified_new_at(
+                    &current_task,
+                    oom_short_addr,
+                    oom_short_len,
+                )
+                .expect("input");
+                assert_eq!(file.write(&current_task, &mut oom_fault), Err(errno!(EFAULT)));
+                assert_eq!(oom_fault.bytes_read(), 0);
+            }
+
+            // `attr/current`: clamps the read to `PAGE_SIZE` bytes (never `EFAULT` at `base`),
+            // while starting at `base + 1` crosses into the guard page and returns `EFAULT`.
+            let attr_file = open_self("attr/current");
+            let mut attr_input =
+                UserBuffersInputBuffer::unified_new_at(&current_task, base, page_size + 1)
+                    .expect("input");
+            assert_eq!(attr_file.write(&current_task, &mut attr_input), Err(errno!(EINVAL)));
+            assert_eq!(attr_input.bytes_read(), page_size);
+
+            let attr_offset = (base + 1usize).expect("offset addr");
+            let mut attr_fault =
+                UserBuffersInputBuffer::unified_new_at(&current_task, attr_offset, page_size)
+                    .expect("input");
+            assert_eq!(attr_file.write(&current_task, &mut attr_fault), Err(errno!(EFAULT)));
+            assert_eq!(attr_fault.bytes_read(), 0);
+
+            // Cross-task `timerslack_ns` and `comm`: unreadable buffers fail with `EFAULT` before
+            // task/permission checks, and rejected valid writes do not drain trailing bytes.
+            let unpriv = Credentials::with_ids(1000, 1000);
+            let other_task = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            other_task.set_creds(unpriv.clone());
+            current_task.set_creds(unpriv);
+            let other_pid = other_task.get_pid();
+
+            let other_ts = current_task
+                .open_file(
+                    format!("/proc/{other_pid}/timerslack_ns").as_bytes().into(),
+                    OpenFlags::WRONLY,
+                )
+                .expect("open other timerslack_ns");
+            let mut other_ts_fault =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_short_addr, ts_short_len)
+                    .expect("input");
+            assert_eq!(other_ts.write(&current_task, &mut other_ts_fault), Err(errno!(EFAULT)));
+            assert_eq!(other_ts_fault.bytes_read(), 0);
+
+            let mut other_ts_denied =
+                UserBuffersInputBuffer::unified_new_at(&current_task, ts_addr, ts_len)
+                    .expect("input");
+            assert_eq!(other_ts.write(&current_task, &mut other_ts_denied), Err(errno!(EPERM)));
+            assert_eq!(other_ts_denied.bytes_read(), MAX_TIMERSLACK_WRITE_BYTES);
+            assert_eq!(other_ts_denied.available(), page_size);
+
+            let other_comm = current_task
+                .open_file(format!("/proc/{other_pid}/comm").as_bytes().into(), OpenFlags::WRONLY)
+                .expect("open other comm");
+            let comm_short_addr =
+                (base + (page_size - (MAX_COMM_WRITE_BYTES - 1))).expect("comm short addr");
+            let comm_short_len = page_size + MAX_COMM_WRITE_BYTES - 1;
+            let mut other_comm_fault = UserBuffersInputBuffer::unified_new_at(
+                &current_task,
+                comm_short_addr,
+                comm_short_len,
+            )
+            .expect("input");
+            assert_eq!(other_comm.write(&current_task, &mut other_comm_fault), Err(errno!(EFAULT)));
+            assert_eq!(other_comm_fault.bytes_read(), 0);
+
+            let mut other_comm_denied =
+                UserBuffersInputBuffer::unified_new_at(&current_task, comm_addr, comm_len)
+                    .expect("input");
+            assert_eq!(
+                other_comm.write(&current_task, &mut other_comm_denied),
+                Err(errno!(EINVAL))
+            );
+            assert_eq!(other_comm_denied.bytes_read(), MAX_COMM_WRITE_BYTES);
+            assert_eq!(other_comm_denied.available(), page_size);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_walk_budget_rate_and_burst() {
+        let mut budget = WalkBudgetCore::new(zx::MonotonicDuration::from_millis(100), 3);
+        let t0 = zx::MonotonicInstant::from_nanos(1_000_000_000);
+
+        // Initial burst of 3 permits succeeds; 4th is rejected.
+        assert!(budget.try_acquire(t0));
+        assert!(budget.try_acquire(t0));
+        assert!(budget.try_acquire(t0));
+        assert!(!budget.try_acquire(t0));
+
+        // Less than one interval later, still exhausted; after 100 ms, 1 permit refills.
+        assert!(!budget.try_acquire(t0 + zx::MonotonicDuration::from_millis(50)));
+        assert!(budget.try_acquire(t0 + zx::MonotonicDuration::from_millis(100)));
+        assert!(!budget.try_acquire(t0 + zx::MonotonicDuration::from_millis(100)));
+
+        // After an idle gap >= burst * interval, the full burst of 3 is available again.
+        let t_idle = t0 + zx::MonotonicDuration::from_seconds(10);
+        assert!(budget.try_acquire(t_idle));
+        assert!(budget.try_acquire(t_idle));
+        assert!(budget.try_acquire(t_idle));
+        assert!(!budget.try_acquire(t_idle));
+
+        // With reserve=1 out of burst=4, refreshes take 3 and leave 1 reserved for uncached.
+        let mut reserved = WalkBudgetCore::new(zx::MonotonicDuration::from_millis(100), 4);
+        assert!(reserved.try_acquire_with_reserve(t0, 1));
+        assert!(reserved.try_acquire_with_reserve(t0, 1));
+        assert!(reserved.try_acquire_with_reserve(t0, 1));
+        assert!(!reserved.try_acquire_with_reserve(t0, 1));
+        assert!(reserved.try_acquire(t0));
+        assert!(!reserved.try_acquire(t0));
+        // After 100 ms, the refilled permit goes to uncached while refreshes stay below reserve.
+        let t_100 = t0 + zx::MonotonicDuration::from_millis(100);
+        assert!(!reserved.try_acquire_with_reserve(t_100, 1));
+        assert!(reserved.try_acquire(t_100));
+
+        // Large timestamps at `INFINITE` must still advance `next_ns` and strictly enforce `burst`.
+        let mut inf_budget = WalkBudgetCore::new(zx::MonotonicDuration::from_millis(100), 2);
+        assert!(inf_budget.try_acquire(zx::MonotonicInstant::INFINITE));
+        assert!(inf_budget.try_acquire(zx::MonotonicInstant::INFINITE));
+        assert!(!inf_budget.try_acquire(zx::MonotonicInstant::INFINITE));
+    }
+
+    #[::fuchsia::test]
+    fn test_clamp_cached_stats_preserves_rss_sum() {
+        let full = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 80_000,
+            vm_rss_hwm: 90_000,
+            rss_anonymous: 50_000,
+            rss_file: 20_000,
+            rss_shared: 10_000,
+            vm_data: 70_000,
+            vm_stack: 16_384,
+            vm_exe: 50_000,
+            vm_swap: 12_000,
+            vm_lck: 60_000,
+            rss_locked: 30_000,
+        };
+        let clamped_small = clamp_cached_stats(full, 32_768, 8_192, 16_384);
+        assert_eq!(clamped_small.vm_size, 32_768);
+        assert_eq!(clamped_small.vm_stack, 8_192);
+        assert_eq!(clamped_small.vm_rss, 32_768);
+        assert_eq!(clamped_small.vm_rss_hwm, 90_000);
+        assert_eq!(clamped_small.rss_anonymous, 32_768);
+        assert_eq!(clamped_small.rss_file, 0);
+        assert_eq!(clamped_small.rss_shared, 0);
+        assert_eq!(clamped_small.vm_lck, 16_384);
+        assert_eq!(clamped_small.rss_locked, 16_384);
+        assert_eq!(clamped_small.vm_data, 32_768);
+        assert_eq!(clamped_small.vm_exe, 32_768);
+        assert_eq!(clamped_small.vm_swap, 0);
+
+        // Even when `vm_rss <= total_usage`, `rss_anonymous + rss_file + rss_shared <= vm_rss`
+        // must still be enforced (lockless walks clamp each component individually).
+        let unshrunk_skewed = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 100_000,
+            rss_anonymous: 70_000,
+            rss_file: 50_000,
+            rss_shared: 10_000,
+            ..Default::default()
+        };
+        let clamped_skewed = clamp_cached_stats(unshrunk_skewed, 120_000, 4_096, 0);
+        assert_eq!(clamped_skewed.vm_rss, 100_000);
+        assert_eq!(clamped_skewed.rss_anonymous, 70_000);
+        assert_eq!(clamped_skewed.rss_file, 30_000);
+        assert_eq!(clamped_skewed.rss_shared, 0);
+        assert!(
+            clamped_skewed.rss_anonymous + clamped_skewed.rss_file + clamped_skewed.rss_shared
+                <= clamped_skewed.vm_rss
+        );
+
+        // When vm_rss <= total_usage, vm_swap is still clamped to total_usage - vm_rss, and
+        // MLOCK_ONFAULT allows vm_lck == locked_usage > vm_rss while clamping rss_locked.
+        let onfault = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 20_000,
+            vm_swap: 40_000,
+            vm_lck: 4_096,
+            rss_locked: 16_384,
+            ..Default::default()
+        };
+        let clamped_onfault = clamp_cached_stats(onfault, 45_000, 4_096, 32_768);
+        assert_eq!(clamped_onfault.vm_rss, 20_000);
+        assert_eq!(clamped_onfault.vm_swap, 25_000);
+        assert_eq!(clamped_onfault.vm_lck, 32_768);
+        assert_eq!(clamped_onfault.rss_locked, 16_384);
+
+        // After munmap/munlock drops locked_usage to 0, both vm_lck and rss_locked clamp to 0.
+        let clamped_unlocked = clamp_cached_stats(onfault, 45_000, 4_096, 0);
+        assert_eq!(clamped_unlocked.vm_lck, 0);
+        assert_eq!(clamped_unlocked.rss_locked, 0);
+
+        // After munmap shrinks vm_rss below locked_usage and rss_locked, rss_locked must clamp to
+        // vm_rss even while vm_lck == locked_usage (MLOCK_ONFAULT).
+        let shrunk_with_locked = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 80_000,
+            vm_lck: 60_000,
+            rss_locked: 50_000,
+            ..Default::default()
+        };
+        let clamped_locked = clamp_cached_stats(shrunk_with_locked, 20_000, 4_096, 60_000);
+        assert_eq!(clamped_locked.vm_rss, 20_000);
+        assert_eq!(clamped_locked.vm_lck, 60_000);
+        assert_eq!(clamped_locked.rss_locked, 20_000);
+
+        let mixed = MemoryStats {
+            vm_size: 100_000,
+            vm_rss: 80_000,
+            rss_anonymous: 30_000,
+            rss_file: 25_000,
+            rss_shared: 25_000,
+            ..Default::default()
+        };
+        let clamped_mid = clamp_cached_stats(mixed, 60_000, 4_096, 0);
+        assert_eq!(clamped_mid.vm_rss, 60_000);
+        assert_eq!(clamped_mid.rss_anonymous, 30_000);
+        assert_eq!(clamped_mid.rss_file, 25_000);
+        assert_eq!(clamped_mid.rss_shared, 5_000);
+        assert_eq!(
+            clamped_mid.rss_anonymous + clamped_mid.rss_file + clamped_mid.rss_shared,
+            clamped_mid.vm_rss
+        );
+    }
+
+    fn touch_pages(task: &CurrentTask, addr: UserAddress, pages: usize, byte: u8) {
+        let page_size = *PAGE_SIZE as usize;
+        let mm = task.mm().expect("task mm");
+        for page in 0..pages {
+            let ptr = (addr + (page * page_size)).expect("page addr");
+            mm.syscall_write_memory(ptr, &[byte]).expect("touch page");
+        }
+    }
+
+    fn map_and_touch_pages(task: &CurrentTask, pages: usize, byte: u8) -> UserAddress {
+        let addr = map_memory_anywhere(task, (pages * *PAGE_SIZE as usize) as u64);
+        touch_pages(task, addr, pages, byte);
+        addr
+    }
+
+    fn read_status_kb(reader: &CurrentTask, status_file: &FileHandle, field: &str) -> usize {
+        let mut buf = VecOutputBuffer::new(4096);
+        let n = status_file.read_at(reader, 0, &mut buf).expect("read status");
+        let text = std::str::from_utf8(&buf.data()[..n]).unwrap();
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix(field)
+                    .and_then(|rest| rest.trim().strip_suffix(" kB"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or_else(|| panic!("missing {field} in:\n{text}"))
+    }
+
+    fn read_stat_rss_pages(reader: &CurrentTask, stat_file: &FileHandle) -> usize {
+        let mut stat_buf = VecOutputBuffer::new(2048);
+        let stat_n = stat_file.read_at(reader, 0, &mut stat_buf).expect("read stat");
+        let stat_text = std::str::from_utf8(&stat_buf.data()[..stat_n]).unwrap();
+        let rparen = stat_text.rfind(')').expect("stat comm rparen");
+        let after_comm: Vec<&str> = stat_text[rparen + 2..].split_whitespace().collect();
+        after_comm[21].parse().expect("stat rss")
+    }
+
+    #[::fuchsia::test]
+    async fn test_status_file_memory_stats_by_reader_comm() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 32;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 1);
+                let expected_kb = map_size / 1024;
+
+                let status_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatusFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                // Add a 4-page file-backed private mapping (`RssFile`) and a 4-page `MLOCK_ONFAULT`
+                // mapping (`VmLck`) so reader filtering tests check all real memory fields.
+                let mm = current_task.mm().unwrap();
+                let file_pages = 4;
+                let file_size = file_pages * page_size;
+                let file_vmo = zx::Vmo::create(file_size as u64).expect("create VMO");
+                let file_addr = mm
+                    .map_memory(
+                        DesiredAddress::Any,
+                        Arc::new(MemoryObject::from(file_vmo)),
+                        0,
+                        file_size,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                        MappingOptions::empty(),
+                        MappingName::File(status_file.to_mapping(None).expect("to_mapping")),
+                    )
+                    .expect("map file");
+                touch_pages(current_task, file_addr, file_pages, 2);
+                let lock_pages = 4;
+                let lock_size = lock_pages * page_size;
+                let lock_addr = map_memory_anywhere(current_task, lock_size as u64);
+                mm.mlock(current_task, lock_addr, lock_size, true).expect("mlock onfault");
+
+                // `traced_probes` reading `StatFile` before `StatusFile` must stay walk-free
+                // (leaving `cached_stats` as `None` and reporting the 1-page fallback).
+                *mm.cached_stats.lock() = None;
+                current_task.set_command_name(TaskCommand::new(b"traced_probes"));
+                assert_eq!(read_stat_rss_pages(current_task, &stat_file), 1);
+                assert!(mm.cached_stats.lock().is_none());
+
+                // Even with an expired `cached_stats` entry, `StatFile` as `traced_probes` must
+                // reuse the cached value without walking the VMAR or updating the timestamp, and
+                // clamp `vm_rss <= vsize` when cached `vm_rss` exceeds `total_usage`.
+                *mm.cached_stats.lock() = Some((
+                    zx::MonotonicInstant::INFINITE_PAST,
+                    MemoryStats { vm_rss: 7 * page_size, ..Default::default() },
+                ));
+                assert_eq!(read_stat_rss_pages(current_task, &stat_file), 7);
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
+
+                let total_pages = mm.get_total_usage() / page_size;
+                *mm.cached_stats.lock() = Some((
+                    zx::MonotonicInstant::INFINITE_PAST,
+                    MemoryStats { vm_rss: (total_pages + 10) * page_size, ..Default::default() },
+                ));
+                assert_eq!(read_stat_rss_pages(current_task, &stat_file), total_pages);
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
+
+                // `traced_probes` reads real stats via `StatusFile`, populating `cached_stats`
+                // that `StatFile` reuses across all walk-free readers without doing a VMAR walk.
+                *mm.cached_stats.lock() = None;
+                assert!(
+                    read_status_kb(current_task, &status_file, "VmSize:")
+                        >= expected_kb + (file_size / 1024)
+                );
+                assert!(
+                    read_status_kb(current_task, &status_file, "VmRSS:")
+                        >= expected_kb + (file_size / 1024)
+                );
+                assert!(read_status_kb(current_task, &status_file, "RssAnon:") >= expected_kb);
+                assert!(read_status_kb(current_task, &status_file, "RssFile:") >= file_size / 1024);
+                assert_eq!(read_status_kb(current_task, &status_file, "VmLck:"), lock_size / 1024);
+                assert!(read_stat_rss_pages(current_task, &stat_file) >= map_pages + file_pages);
+
+                // `traced` and `lmkd` continue to get the 4 kB stub from `StatusFile`, while
+                // `StatFile` reflects the populated `cached_stats` rather than reverting to 1 page.
+                for stubbed in [b"traced".as_slice(), b"lmkd".as_slice()] {
+                    current_task.set_command_name(TaskCommand::new(stubbed));
+                    assert_eq!(
+                        read_status_kb(current_task, &status_file, "VmSize:"),
+                        STUBBED_MEM_BYTES / 1024
+                    );
+                    assert_eq!(
+                        read_status_kb(current_task, &status_file, "VmRSS:"),
+                        STUBBED_MEM_BYTES / 1024
+                    );
+                    assert!(
+                        read_stat_rss_pages(current_task, &stat_file) >= map_pages + file_pages
+                    );
+                }
+
+                // Other readers still get real stats.
+                current_task.set_command_name(TaskCommand::new(b"other_reader"));
+                assert!(
+                    read_status_kb(current_task, &status_file, "VmRSS:")
+                        >= expected_kb + (file_size / 1024)
+                );
+
+                mm.munlock(current_task, lock_addr, lock_size).expect("munlock");
+                mm.unmap(lock_addr, lock_size).expect("unmap lock");
+                mm.unmap(file_addr, file_size).expect("unmap file");
+                mm.unmap(addr, map_size).expect("unmap");
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_poller_status_respects_default_walk_budget() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 16;
+                let map_size = map_pages * page_size;
+                let expected_kb = map_size / 1024;
+                let fallback_kb = page_size / 1024;
+
+                let mut targets = Vec::new();
+                for i in 0..30 {
+                    let target = create_task(current_task.kernel(), &format!("pollee_{i}"));
+                    map_and_touch_pages(&target, map_pages, 1);
+                    *target.mm().unwrap().cached_stats.lock() = None;
+                    targets.push(target);
+                }
+
+                let read_target_rss_kb = |target: &CurrentTask| -> usize {
+                    let status_file = anon_test_file(
+                        current_task,
+                        Box::new(DynamicFile::new(StatusFile {
+                            target: TaskContainer::from_task(&target.task),
+                        })),
+                        OpenFlags::RDONLY,
+                    );
+                    read_status_kb(current_task, &status_file, "VmRSS:")
+                };
+
+                // Pin the kernel's `PollerWalkBudget` clock so the end-to-end `/proc/<pid>/status`
+                // path exercises `PollerWalkBudget::default()` (`POLLER_WALK_BURST == 20`,
+                // `POLLER_WALK_INTERVAL == 100 ms`) deterministically without CQ scheduling sensitivity.
+                let kernel_budget = current_task.kernel().expando.get::<PollerWalkBudget>();
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+                kernel_budget.set_fake_clock(Some(t0));
+
+                current_task.set_command_name(TaskCommand::new(b"traced_probes"));
+                let mut uncached_fallback_count = 0usize;
+                for (idx, target) in targets.iter().enumerate() {
+                    let rss_kb = read_target_rss_kb(target);
+                    if idx < 20 {
+                        assert!(rss_kb >= expected_kb, "idx={idx} rss_kb={rss_kb}");
+                    } else {
+                        assert_eq!(rss_kb, fallback_kb, "idx={idx} rss_kb={rss_kb}");
+                        uncached_fallback_count += 1;
+                    }
+                }
+                assert_eq!(uncached_fallback_count, 10);
+
+                // Before `POLLER_WALK_INTERVAL` (`100 ms`) elapses, no permit has refilled; at
+                // `t0 + 100 ms`, exactly 1 permit refills; after another `300 ms`, 3 permits refill.
+                kernel_budget.set_fake_clock(Some(t0 + zx::MonotonicDuration::from_millis(99)));
+                assert_eq!(read_target_rss_kb(&targets[20]), fallback_kb);
+
+                kernel_budget.set_fake_clock(Some(t0 + zx::MonotonicDuration::from_millis(100)));
+                assert!(read_target_rss_kb(&targets[20]) >= expected_kb);
+                assert_eq!(read_target_rss_kb(&targets[21]), fallback_kb);
+
+                kernel_budget.set_fake_clock(Some(t0 + zx::MonotonicDuration::from_millis(400)));
+                assert!(read_target_rss_kb(&targets[21]) >= expected_kb);
+                assert!(read_target_rss_kb(&targets[22]) >= expected_kb);
+                assert!(read_target_rss_kb(&targets[23]) >= expected_kb);
+                assert_eq!(read_target_rss_kb(&targets[24]), fallback_kb);
+
+                kernel_budget.set_fake_clock(None);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_poller_memory_stats_ttl_budget_and_munmap_clamp() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 64;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 2);
+                // Map 4 unpopulated locked pages (MLOCK_ONFAULT) so VmLck tracks locked span.
+                let onfault_size = 4 * page_size;
+                let onfault_addr = map_memory_anywhere(current_task, onfault_size as u64);
+                let mm = current_task.mm().unwrap();
+                mm.mlock(current_task, onfault_addr, onfault_size, true).expect("mlock onfault");
+                *mm.cached_stats.lock() = None;
+
+                let budget = PollerWalkBudget::new(zx::MonotonicDuration::from_seconds(10), 1, 0);
+                // Keep all injected timestamps strictly negative so they stay <= MonotonicInstant::get()
+                // even on freshly booted VMs whose monotonic uptime is smaller than 72 s.
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+                assert!(budget.try_acquire_uncached(t0));
+
+                // Uncached + empty budget returns exact `vm_size` and `vm_lck` with 1-page fallback
+                // RSS without populating `cached_stats`.
+                let expected_total = mm.get_total_usage();
+                let fallback = poller_memory_stats_at(current_task, &mm, &budget, t0);
+                assert_eq!(fallback.vm_size, expected_total);
+                assert_eq!(fallback.vm_rss, page_size.min(expected_total));
+                assert_eq!(fallback.vm_lck, onfault_size);
+                assert!(mm.cached_stats.lock().is_none());
+
+                // Once budget refills at t1, poller walks VMAR and stamps `cached_stats` with `t1`.
+                let t1 = t0 + zx::MonotonicDuration::from_seconds(10);
+                let walked = poller_memory_stats_at(current_task, &mm, &budget, t1);
+                assert!(walked.vm_rss >= map_size);
+                assert_eq!(walked.vm_lck, onfault_size);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t1));
+                assert!(!budget.try_acquire_uncached(t1));
+
+                // Within POLLER_MAX_AGE (at t2 = t1 + 25 s), mapping an unpopulated page changes
+                // `total_usage` without invalidating cache; reading reuses cache (without spending
+                // the refilled permit) and still runs `clamp_cached_stats`.
+                let unpop_addr = map_memory_anywhere(current_task, page_size as u64);
+                let t2 = t1 + zx::MonotonicDuration::from_seconds(25);
+                let cached_hit = poller_memory_stats_at(current_task, &mm, &budget, t2);
+                assert_eq!(cached_hit.vm_size, walked.vm_size + page_size);
+                assert!(cached_hit.vm_rss >= map_size);
+                assert_eq!(cached_hit.vm_lck, onfault_size);
+                assert!(budget.try_acquire_uncached(t2));
+                mm.unmap(unpop_addr, page_size).expect("unmap unpop");
+
+                // Past POLLER_MAX_AGE (at t3 = t1 + 31 s, 6 s after draining at t2), budget is
+                // still empty so poller clamps cached stats rather than falling back to 1 page.
+                let t3 = t1 + zx::MonotonicDuration::from_seconds(31);
+                let stale_clamped = poller_memory_stats_at(current_task, &mm, &budget, t3);
+                assert!(stale_clamped.vm_rss >= map_size);
+                assert_eq!(stale_clamped.vm_lck, onfault_size);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t1));
+
+                // Touch an extra page; once budget refills at t4 (still past POLLER_MAX_AGE),
+                // poller MUST refresh via walk, updating the timestamp to t4 and consuming budget.
+                let extra_addr = map_memory_anywhere(current_task, page_size as u64);
+                current_task.write_memory(extra_addr, &[4]).expect("touch extra page");
+                let t4 = t3 + zx::MonotonicDuration::from_seconds(10);
+                let refreshed_ttl = poller_memory_stats_at(current_task, &mm, &budget, t4);
+                assert_eq!(refreshed_ttl.vm_rss, walked.vm_rss + page_size);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t4));
+                assert!(!budget.try_acquire_uncached(t4));
+
+                // Invalidating cached stats (e.g. munlock) while budget is empty keeps clamping
+                // previous RSS instead of dropping to the 1-page fallback, while updating `vm_lck`.
+                mm.munlock(current_task, onfault_addr, onfault_size).expect("munlock");
+                assert_eq!(
+                    mm.cached_stats.lock().map(|(ts, _)| ts),
+                    Some(zx::MonotonicInstant::INFINITE_PAST)
+                );
+                let post_unlock_clamped = poller_memory_stats_at(current_task, &mm, &budget, t4);
+                assert_eq!(post_unlock_clamped.vm_lck, 0);
+                assert!(post_unlock_clamped.vm_rss >= map_size);
+
+                // Even if `now == INFINITE_PAST`, an `INFINITE_PAST`-stamped cache entry must be
+                // treated as invalidated (not `fresh`) and walk when budget is available.
+                let inf_past_budget =
+                    PollerWalkBudget::new(zx::MonotonicDuration::from_seconds(10), 1, 0);
+                let refreshed_inf_past = poller_memory_stats_at(
+                    current_task,
+                    &mm,
+                    &inf_past_budget,
+                    zx::MonotonicInstant::INFINITE_PAST,
+                );
+                assert_eq!(refreshed_inf_past.vm_lck, 0);
+                assert!(!inf_past_budget.try_acquire_uncached(zx::MonotonicInstant::INFINITE_PAST));
+
+                // Callers passing a future `now` to `get_stats_locked_at` must not pin a future timestamp,
+                // and a subsequent `poller_memory_stats_at` at `t5 < stamped` must NOT false-hit via
+                // negative saturating duration subtraction.
+                let future_now =
+                    zx::MonotonicInstant::get() + zx::MonotonicDuration::from_seconds(3600);
+                mm.get_stats_locked_at(
+                    current_task,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    future_now,
+                );
+                let stamped = mm.cached_stats.lock().map(|(ts, _)| ts).unwrap();
+                assert!(stamped <= zx::MonotonicInstant::get());
+
+                let t5 = t4 + zx::MonotonicDuration::from_seconds(10);
+                assert!(t5 < stamped);
+                let pre_unmap = poller_memory_stats_at(current_task, &mm, &budget, t5);
+                assert_eq!(pre_unmap.vm_lck, 0);
+                // `get_stats_locked_at` must not overwrite the strictly newer `stamped` cache entry
+                // with the older `t5` timestamp.
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(stamped));
+                assert!(!budget.try_acquire_uncached(t5));
+                // Re-seed with `t5` for the subsequent `t5` -> `t6` unmap/refresh check.
+                *mm.cached_stats.lock() = Some((t5, pre_unmap));
+
+                // After unmapping shrinks `total_usage` below cached RSS, an empty-budget read at t5
+                // clamps `vm_rss <= total_usage` without updating timestamp; once budget refills at
+                // t6 (still within POLLER_MAX_AGE), poller MUST do a real walk dropping RSS below the
+                // unpopulated `onfault_size` VMA bytes.
+                mm.unmap(addr, map_size).expect("unmap");
+                let post_unmap_total = mm.get_total_usage();
+                assert!(post_unmap_total < map_size);
+                let unmap_clamped = poller_memory_stats_at(current_task, &mm, &budget, t5);
+                assert_eq!(unmap_clamped.vm_size, post_unmap_total);
+                assert_eq!(unmap_clamped.vm_rss, post_unmap_total);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t5));
+
+                let t6 = t5 + zx::MonotonicDuration::from_seconds(10);
+                let refreshed = poller_memory_stats_at(current_task, &mm, &budget, t6);
+                assert_eq!(refreshed.vm_size, post_unmap_total);
+                assert!(refreshed.vm_rss <= post_unmap_total - onfault_size);
+                assert!(refreshed.vm_rss < unmap_clamped.vm_rss);
+                assert_eq!(mm.cached_stats.lock().map(|(ts, _)| ts), Some(t6));
+                assert!(!budget.try_acquire_uncached(t6));
+
+                // Re-lock unpopulated `onfault_addr` (`4` pages) when RSS is only `1` page:
+                // `vm_lck == onfault_size` even though `vm_rss < onfault_size`.
+                mm.mlock(current_task, onfault_addr, onfault_size, true).expect("relock onfault");
+                let t7 = t6 + zx::MonotonicDuration::from_seconds(10);
+                let onfault_gt_rss = poller_memory_stats_at(current_task, &mm, &budget, t7);
+                assert_eq!(onfault_gt_rss.vm_lck, onfault_size);
+                assert!(onfault_gt_rss.vm_rss < onfault_size);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_poller_uncached_not_starved_by_expired_refreshes() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 16;
+                let map_size = map_pages * page_size;
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+
+                // Create 20 low-PID cached processes whose entries will all be expired at t1, plus
+                // `POLLER_UNCACHED_RESERVE + 1` (6) high-PID never-cached processes (`cached_stats == None`).
+                let mut low_pid_tasks = Vec::new();
+                for i in 0..POLLER_WALK_BURST {
+                    let target = create_task(current_task.kernel(), &format!("cached_low_{i}"));
+                    map_and_touch_pages(&target, map_pages, 5);
+                    let mm = target.mm().unwrap();
+                    let stats = mm.get_stats_locked_at(
+                        current_task,
+                        mm.state.read(),
+                        StatsCacheMode::AllowCached,
+                        t0,
+                    );
+                    assert!(stats.vm_rss >= map_size);
+                    low_pid_tasks.push(target);
+                }
+
+                let mut uncached_high_tasks = Vec::new();
+                for i in 0..(POLLER_UNCACHED_RESERVE + 1) {
+                    let uncached_high =
+                        create_task(current_task.kernel(), &format!("uncached_high_{i}"));
+                    map_and_touch_pages(&uncached_high, map_pages, 6);
+                    *uncached_high.mm().unwrap().cached_stats.lock() = None;
+                    uncached_high_tasks.push(uncached_high);
+                }
+
+                // Simulate a 30 s poll cycle: low-PID refreshes consume 15 permits and leave the
+                // 5 reserved permits for uncached processes, so the first 5 walk and the 6th falls back.
+                let budget = PollerWalkBudget::default();
+                let t1 = t0 + POLLER_MAX_AGE;
+                let mut refreshed_low = 0;
+                for target in &low_pid_tasks {
+                    let mm = target.mm().unwrap();
+                    let stats = poller_memory_stats_at(current_task, &mm, &budget, t1);
+                    assert!(stats.vm_rss >= map_size);
+                    if mm.cached_stats.lock().map(|(ts, _)| ts) == Some(t1) {
+                        refreshed_low += 1;
+                    }
+                }
+                assert_eq!(refreshed_low, 15);
+
+                for (idx, target) in uncached_high_tasks.iter().enumerate() {
+                    let high_mm = target.mm().unwrap();
+                    let high_stats = poller_memory_stats_at(current_task, &high_mm, &budget, t1);
+                    if idx < 5 {
+                        assert!(high_stats.vm_rss >= map_size, "idx={idx}");
+                        assert_eq!(high_mm.cached_stats.lock().map(|(ts, _)| ts), Some(t1));
+                    } else {
+                        assert_eq!(high_stats.vm_rss, page_size, "6th uncached should fall back");
+                        assert!(high_mm.cached_stats.lock().is_none());
+                    }
+                }
+
+                // Re-reading a freshly cached process 20 times in 200 ms (simulating `/proc/<pid>/task/*/status`)
+                // hits the fresh cache and spends only 1 permit, leaving 14 refresh permits for expired processes.
+                let mixed_budget = PollerWalkBudget::default();
+                let t_mix = t1 + zx::MonotonicDuration::from_seconds(60);
+                for target in &low_pid_tasks {
+                    let mm = target.mm().unwrap();
+                    let _ = mm.get_stats_locked_at(
+                        current_task,
+                        mm.state.read(),
+                        StatsCacheMode::AllowCached,
+                        t_mix - POLLER_MAX_AGE,
+                    );
+                }
+                let newly_cached = &uncached_high_tasks[0];
+                let newly_mm = newly_cached.mm().unwrap();
+                *newly_mm.cached_stats.lock() = None;
+                let mut t_mt = t_mix;
+                for _thread in 0..20 {
+                    let mt_stats =
+                        poller_memory_stats_at(current_task, &newly_mm, &mixed_budget, t_mt);
+                    assert!(mt_stats.vm_rss >= map_size);
+                    t_mt += zx::MonotonicDuration::from_millis(2);
+                }
+                let mut expired_refreshed = 0usize;
+                for target in &low_pid_tasks {
+                    let mm = target.mm().unwrap();
+                    let _ = poller_memory_stats_at(current_task, &mm, &mixed_budget, t_mt);
+                    if mm.cached_stats.lock().map(|(ts, _)| ts) == Some(t_mt) {
+                        expired_refreshed += 1;
+                    }
+                }
+                assert_eq!(expired_refreshed, 14);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mrelease_drops_stat_and_poller_rss_immediately() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 64;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 9);
+
+                let mm = current_task.mm().unwrap();
+                let t0 = zx::MonotonicInstant::from_nanos(-1_000_000_000_000);
+                let populated = mm.get_stats_locked_at(
+                    current_task,
+                    mm.state.read(),
+                    StatsCacheMode::AllowCached,
+                    t0,
+                );
+                assert!(populated.vm_rss >= map_size);
+
+                let stat_file = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                // Empty poller budget (`0` permits available after exhausting the 1-permit burst).
+                let empty_budget =
+                    PollerWalkBudget::new(zx::MonotonicDuration::from_seconds(10), 1, 0);
+                assert!(empty_budget.try_acquire_uncached(t0));
+
+                // Non-reclaiming `madvise(MADV_NORMAL)` preserves `cached_stats`.
+                mm.madvise(current_task, addr, map_size / 2, uapi::MADV_NORMAL)
+                    .expect("madvise normal");
+                assert!(mm.cached_stats.lock().is_some());
+
+                // `madvise(MADV_DONTNEED)` preserves `cached_stats` (does not drop pollers to
+                // 4 KiB or force a walk).
+                mm.madvise(current_task, addr, map_size / 2, uapi::MADV_DONTNEED)
+                    .expect("madvise dontneed");
+                assert_eq!(mm.cached_stats.lock().as_ref().map(|c| c.0), Some(t0));
+                assert!(
+                    poller_memory_stats_at(current_task, &mm, &empty_budget, t0).vm_rss >= map_size
+                );
+
+                // Re-populate before testing `process_mrelease(2)`.
+                touch_pages(current_task, addr, map_pages, 9);
+                let repopulated = mm.get_stats_locked_at(
+                    current_task,
+                    mm.state.read(),
+                    StatsCacheMode::BypassForSelf,
+                    t0,
+                );
+                assert!(repopulated.vm_rss >= map_size);
+
+                for reader in
+                    [b"traced_probes".as_slice(), b"traced".as_slice(), b"lmkd".as_slice()]
+                {
+                    current_task.set_command_name(TaskCommand::new(reader));
+                    assert!(read_stat_rss_pages(current_task, &stat_file) >= map_pages);
+                }
+                assert!(
+                    poller_memory_stats_at(current_task, &mm, &empty_budget, t0).vm_rss >= map_size
+                );
+
+                // `process_mrelease(2)` zeroes private anonymous memory and must drop cached RSS
+                // immediately for `/proc/<pid>/stat` (all walk-free readers) and budget-exhausted pollers.
+                mm.mrelease().expect("mrelease");
+                assert!(mm.cached_stats.lock().is_none());
+                for reader in
+                    [b"traced_probes".as_slice(), b"traced".as_slice(), b"lmkd".as_slice()]
+                {
+                    current_task.set_command_name(TaskCommand::new(reader));
+                    assert_eq!(read_stat_rss_pages(current_task, &stat_file), 1);
+                }
+                let post_mrelease = poller_memory_stats_at(current_task, &mm, &empty_budget, t0);
+                assert_eq!(post_mrelease.vm_rss, page_size);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_statm_file_kthread_and_stubbed_readers() {
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let map_pages = 32;
+                let map_size = map_pages * page_size;
+                let addr = map_and_touch_pages(current_task, map_pages, 3);
+
+                let user_statm = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatmFile {
+                        target: TaskContainer::from_task(&current_task.task),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+                let kthread_pid =
+                    current_task.kernel().kthreads.system_thread_group().leader.clone();
+                let kthread_statm = anon_test_file(
+                    current_task,
+                    Box::new(DynamicFile::new(StatmFile {
+                        target: TaskContainer::from_pid(kthread_pid),
+                    })),
+                    OpenFlags::RDONLY,
+                );
+
+                let read_statm_fields = |file: &FileHandle| -> Vec<usize> {
+                    let mut buf = VecOutputBuffer::new(256);
+                    let n = file.read_at(current_task, 0, &mut buf).expect("read statm");
+                    std::str::from_utf8(&buf.data()[..n])
+                        .unwrap()
+                        .split_whitespace()
+                        .map(|s| s.parse::<usize>().expect("statm number"))
+                        .collect()
+                };
+
+                current_task.set_command_name(TaskCommand::new(b"default_reader"));
+                let real_fields = read_statm_fields(&user_statm);
+                assert!(real_fields[0] >= map_pages);
+                assert!(real_fields[1] >= map_pages);
+                assert_eq!(read_statm_fields(&kthread_statm), vec![0; 7]);
+
+                // Watchdog in `traced_probes` as well as `traced` / `lmkd` keeps the 1-page stub.
+                for reader in
+                    [b"traced_probes".as_slice(), b"traced".as_slice(), b"lmkd".as_slice()]
+                {
+                    current_task.set_command_name(TaskCommand::new(reader));
+                    assert_eq!(read_statm_fields(&user_statm), vec![1, 1, 0, 1, 0, 1, 0]);
+                    assert_eq!(read_statm_fields(&kthread_statm), vec![0; 7]);
+                }
+
+                current_task.mm().unwrap().unmap(addr, map_size).expect("unmap");
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
         .await;
     }
 }

@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""On-target RealmBuilder integration tests for the VX `build-info` component."""
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = [
+        "@platforms//cpu:arm64",
+        "@platforms//os:fuchsia",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/storage/lib/vfs/rust:vfs",
+    ],
+)
+
+fx_packaged_binary(
+    name = "packaged_bin",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "build_info_vx_integration_test",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    testonly = True,
+    component_name = "build-info-vx-integration-test",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/integration_test.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":packaged_bin"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "build-info-vx-integration-test",
+    components = [
+        "//src/developer/build_info/vx:build-info-service_component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "build-info-vx-integration-test",
+    # Missing, invalid UTF-8, or oversized (> MAX_STRING_LENGTH) /config/build-info
+    # files produce ERROR logs.
+    max_log_severity = "ERROR",
+    package = ":pkg",
+    # `fx gen` only skips incompatible `fx_test` targets when their resolved
+    # `target_compatible_with` contains `@platforms//:incompatible`.
+    # TODO(https://fxbug.dev/597930717): Switch to direct cpu/os constraints.
+    target_compatible_with = select({
+        "//build/bazel/platforms:is_fuchsia_arm64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

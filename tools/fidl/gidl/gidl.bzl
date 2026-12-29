@@ -7,7 +7,6 @@
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 visibility([
-    "//sdk/ctf/tests/pkg/fidl/...",
     "//sdk/lib/fidl/...",
     "//src/developer/fuchsia-controller/...",
     "//src/lib/dynfidl/...",
@@ -17,8 +16,6 @@ visibility([
     "//src/tests/fidl/...",
     "//tools/fidl/...",
 ])
-
-# LINT.IfChange
 
 def _get_fidl_ir_json(fidl):
     """Returns the single FIDL IR JSON `File` of a `fidl_library()` target."""
@@ -70,8 +67,10 @@ _gidl = rule(
                 "hlcpp",
                 "cpp_wire",
                 "dynfidl",
+                "lean_curry",
                 "rust",
                 "rust_codec",
+                "rust_curry",
                 "rust_next",
                 "python",
                 "fuzzer_corpus",
@@ -374,5 +373,3 @@ def gidl_driver_cpp_wire_benchmarks(*, name, fidl, **kwargs):
         build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
         **kwargs
     )
-
-# LINT.ThenChange(//tools/fidl/gidl/gidl.gni)

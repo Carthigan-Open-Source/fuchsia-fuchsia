@@ -21,7 +21,7 @@ rustc_library(
         "//src/devices/adc/drivers/aml-saradc:__pkg__",
         "//src/devices/spi/drivers/dw-spi:__pkg__",
         "//src/devices/tests/v2/devicetree-config:__pkg__",
-        "//vendor/google:__subpackages__",
+        "//vendor:__subpackages__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",

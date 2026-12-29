@@ -45,14 +45,7 @@ def _process_counters(
     events: Sequence[trace_model.Event],
 ) -> Sequence[metrics.TestCaseResult]:
     """Runs SchedulerMetricsProcessor on a model containing only `events`."""
-    model = trace_model.Model(
-        processes=[
-            trace_model.Process(
-                pid=0, threads=[trace_model.Thread(tid=0, events=list(events))]
-            )
-        ],
-        scheduling_records={},
-    )
+    model = trace_model.Model.from_events(events)
     return scheduler.SchedulerMetricsProcessor().process_metrics(model)
 
 
@@ -446,6 +439,59 @@ class SchedulerMetricsTest(unittest.TestCase):
             ]
         )
         self.assertEqual(results, _feasibility_results(100.0, {0: 100.0}))
+
+    def test_schedule_feasibility_cpu_mask_rates_and_fallback(self) -> None:
+        # CpuMask 0b11 covers CPUs 0 and 1 via CpuMask(Rate, Freq, OPP).
+        # CPU 0 also has a conflicting legacy Rate=1000 that must be ignored in
+        # favor of CpuMask's Rate. CPU 2 is not in any mask and falls back to
+        # its legacy Rate counter.
+        #   CPU 0: [0, 10] Demand=400 <= CpuMask Rate=500 -> feasible (10ms)
+        #          [10, 30] Demand=400 > CpuMask Rate=300 -> oversubscribed (20ms)
+        #          -> 33.333...%
+        #   CPU 1: [0, 10] Demand=600 > CpuMask Rate=500 -> oversubscribed (10ms)
+        #          [10, 30] Demand=200 <= CpuMask Rate=300 -> feasible (20ms)
+        #          -> 66.666...%
+        #   CPU 2: [0, 20] Demand=500 <= Legacy Rate=800 -> feasible (20ms)
+        #          -> 100.0%
+        # Aggregate: (10 + 20 + 20) / (30 + 30 + 20) = 50 / 80 = 62.5%
+        results = _process_counters(
+            [
+                _counter(
+                    "CpuMask",
+                    0.0,
+                    0b11,
+                    {"Rate": 500.0, "Freq": 1_000_000.0, "OPP": 1.0},
+                ),
+                _counter(
+                    "CpuMask",
+                    10.0,
+                    0b11,
+                    {"Rate": 300.0, "Freq": 600_000.0, "OPP": 0.0},
+                ),
+                # Conflicting legacy Rate on CPU 0 must be ignored.
+                _cpu_counter("Rate", 0.0, 0, 1000.0),
+                _cpu_counter("Demand:Constant", 0.0, 0, 400.0),
+                _cpu_counter("Demand:Constant", 30.0, 0, 400.0),
+                _cpu_counter("Demand:Constant", 0.0, 1, 600.0),
+                _cpu_counter("Demand:Constant", 10.0, 1, 200.0),
+                _cpu_counter("Demand:Constant", 30.0, 1, 200.0),
+                # Uncovered CPU 2 falls back to legacy Rate.
+                _cpu_counter("Rate", 0.0, 2, 800.0),
+                _cpu_counter("Demand:Constant", 0.0, 2, 500.0),
+                _cpu_counter("Demand:Constant", 20.0, 2, 500.0),
+            ]
+        )
+        self.assertEqual(
+            results,
+            _feasibility_results(
+                62.5,
+                {
+                    0: (10.0 / 30.0) * 100.0,
+                    1: (20.0 / 30.0) * 100.0,
+                    2: 100.0,
+                },
+            ),
+        )
 
 
 if __name__ == "__main__":

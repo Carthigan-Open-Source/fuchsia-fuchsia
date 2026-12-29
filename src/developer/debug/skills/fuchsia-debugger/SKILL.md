@@ -31,7 +31,7 @@ Before you run commands for a workflow, read the matching reference guide:
 | [Target test workflow](references/test_debugging.md) | Run `fx test` in agent debug mode, inspect test crashes, handle clean exits, or set proactive test breakpoints. |
 | [Live processes and drivers](references/live_processes_and_drivers.md) | Start a standalone session, inspect live memory or handles, diagnose concurrency stalls, or attach safely to DFv2 driver hosts. |
 | [Breakpoints, watchpoints, and tracepoints](references/breakpoints_watchpoints_and_tracepoints.md) | Set source or function breakpoints, configure hardware watchpoints, or sample runtime state with non-stopping tracepoints. |
-| [Command and JSON protocol reference](references/command_reference.md) | Look up all 27 subcommands, aliases, `--json` request fields, and `--ack-seq` event pruning. |
+| [Command and JSON protocol reference](references/command_reference.md) | Look up all subcommands, aliases, `--json` request fields, and `--ack-seq` event pruning. |
 
 ## Core rules
 

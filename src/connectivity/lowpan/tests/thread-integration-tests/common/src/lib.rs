@@ -19,7 +19,8 @@
 //! too, standing for the home Wi-Fi router and the internet behind it ([`INTERNET_HOST_V6`]). It
 //! configures the other hosts on the WLAN as a home router does: their IPv4 addresses and default
 //! routes as if its DHCP server had leased them, and their IPv6 ones through stateless address
-//! autoconfiguration from the prefix it advertises ([`WLAN_ROUTER_PREFIX`]). Without it, the WLAN
+//! autoconfiguration from the prefix it advertises ([`WLAN_ROUTER_PREFIX`]). [`WlanRouterOptions`]
+//! changes what it runs ([`ThreadTestNetworkBuilder::add_wlan_router_with`]). Without it, the WLAN
 //! has no router but the Thread Border Routers, and no IPv4 addresses.
 //!
 //! All the Thread nodes of a network join the same `rf-medium-dispatcher` (the simulated IEEE
@@ -44,7 +45,7 @@ pub use node::{LOWPAN_INTERFACE_NAME, Nat64Prefix, Node, OperationalDataset, Thr
 pub use realm::{RouteKind, WLAN_INTERFACE_NAME, wait_for_ipv6_route};
 pub use test_services::{MasqueradeInstance, TestServices};
 pub use wifi_node::WifiNode;
-pub use wlan_router::{INTERNET_HOST_V4, INTERNET_HOST_V6, WLAN_ROUTER_PREFIX};
+pub use wlan_router::{INTERNET_HOST_V4, INTERNET_HOST_V6, WLAN_ROUTER_PREFIX, WlanRouterOptions};
 
 use fidl_test_lowpan_rfsim as rfsim;
 use futures::{Stream, StreamExt as _, stream};
@@ -72,7 +73,8 @@ enum NodeSpec {
 #[derive(Debug, Default)]
 pub struct ThreadTestNetworkBuilder {
     nodes: Vec<(String, NodeSpec)>,
-    wlan_router: bool,
+    /// The options of the network's WLAN router, or `None` if it has no router.
+    wlan_router: Option<WlanRouterOptions>,
 }
 
 impl ThreadTestNetworkBuilder {
@@ -101,23 +103,32 @@ impl ThreadTestNetworkBuilder {
         self
     }
 
+    /// Adds a WLAN router with the default [`WlanRouterOptions`]: see
+    /// [`ThreadTestNetworkBuilder::add_wlan_router_with`].
+    #[track_caller]
+    pub fn add_wlan_router(self) -> Self {
+        self.add_wlan_router_with(WlanRouterOptions::default())
+    }
+
     /// Makes [`ThreadTestNetworkBuilder::build`] create the WLAN router (see the crate
-    /// documentation) before the nodes, so that it leases each host an IPv4 address as it joins.
-    /// The router's realm is named `wlan-router`, which no node may then be named.
+    /// documentation), configured by `options`, before the nodes, so that it leases each host an
+    /// IPv4 address as it joins. The router's realm is named `wlan-router`, which no node may then
+    /// be named.
     ///
-    /// Panics if called twice: a WLAN has one router.
-    pub fn add_wlan_router(mut self) -> Self {
-        assert!(!self.wlan_router, "the network already has a WLAN router");
-        self.wlan_router = true;
+    /// Panics if a WLAN router was already added: a WLAN has one router.
+    #[track_caller]
+    pub fn add_wlan_router_with(mut self, options: WlanRouterOptions) -> Self {
+        let previous = self.wlan_router.replace(options);
+        assert_eq!(previous, None, "the network already has a WLAN router");
         self
     }
 
     /// Spawns the network's `rf-medium-dispatcher`, creates the network, its WLAN router, its nodes
     /// and its Wi-Fi nodes in `sandbox`, and starts every node's `lowpan-ot-driver`.
     ///
-    /// With a WLAN router, the other hosts on the WLAN have their IPv4 addresses and default routes
-    /// once this returns. Their IPv6 addresses and routes follow from the router's advertisements
-    /// later: see [`wait_for_ipv6_route`].
+    /// With a WLAN router that has IPv4 enabled, the other hosts on the WLAN have their IPv4
+    /// addresses and default routes once this returns. Their IPv6 addresses and routes follow from
+    /// the router's advertisements later: see [`wait_for_ipv6_route`].
     ///
     /// Panics if `sandbox` already has a `ThreadTestNetwork`, on duplicate names, or with more than
     /// `test.lowpan.rfsim/MAX_NODES` Thread nodes. Does not wait for the drivers to be ready: see
@@ -128,23 +139,23 @@ impl ThreadTestNetworkBuilder {
         let wlan =
             sandbox.create_network(WLAN_NETWORK_NAME).await.expect("creating the WLAN network");
         // Created first, so that it leases addresses to the hosts as they join.
-        let mut wlan_router = if wlan_router {
+        let mut wlan_router = if let Some(options) = wlan_router {
             Some(
-                WlanRouter::new(sandbox, &wlan)
+                WlanRouter::new(sandbox, &wlan, options)
                     .await
                     .unwrap_or_else(|e| panic!("creating the WLAN router: {e:?}")),
             )
         } else {
             None
         };
-        // The router's realm name is taken: see `add_wlan_router`.
+        // The router's realm name is taken: see `add_wlan_router_with`.
         let mut names: HashSet<String> =
             wlan_router.as_ref().map(|_| wlan_router::NAME.to_string()).into_iter().collect();
         let mut nodes = Vec::new();
         let mut wifi_nodes = Vec::new();
         for (name, spec) in specs {
             assert!(names.insert(name.clone()), "duplicate name {name:?}");
-            match spec {
+            let interface = match spec {
                 NodeSpec::Thread(kind) => {
                     // Ids start at 1, unique on the medium.
                     let node_id = rfsim::NodeId::try_from(nodes.len() + 1)
@@ -157,26 +168,23 @@ impl ThreadTestNetworkBuilder {
                     let node = Node::new(sandbox, &wlan, medium.connector(), &name, kind, node_id)
                         .await
                         .unwrap_or_else(|e| panic!("creating node {name:?}: {e:?}"));
-                    if let (Some(router), Some(interface)) =
-                        (wlan_router.as_mut(), node.wlan_interface())
-                    {
-                        router.lease_ipv4(interface).await.unwrap_or_else(|e| {
-                            panic!("leasing an IPv4 address to node {name:?}: {e:?}")
-                        });
-                    }
                     nodes.push(node);
+                    nodes.last().expect("just pushed").wlan_interface()
                 }
                 NodeSpec::Wifi => {
                     let node = WifiNode::new(sandbox, &wlan, &name)
                         .await
                         .unwrap_or_else(|e| panic!("creating Wi-Fi node {name:?}: {e:?}"));
-                    if let Some(router) = wlan_router.as_mut() {
-                        router.lease_ipv4(node.wlan_interface()).await.unwrap_or_else(|e| {
-                            panic!("leasing an IPv4 address to Wi-Fi node {name:?}: {e:?}")
-                        });
-                    }
                     wifi_nodes.push(node);
+                    Some(wifi_nodes.last().expect("just pushed").wlan_interface())
                 }
+            };
+            if let (Some(dhcp), Some(interface)) =
+                (wlan_router.as_mut().and_then(WlanRouter::dhcp_server), interface)
+            {
+                dhcp.lease(interface)
+                    .await
+                    .unwrap_or_else(|e| panic!("leasing an IPv4 address to {name:?}: {e:?}"));
             }
         }
         ThreadTestNetwork { nodes, wifi_nodes, wlan_router, wlan, medium, shutdown_called: false }
@@ -317,5 +325,59 @@ impl std::fmt::Debug for ThreadTestNetwork<'_> {
             .field("wlan_router", wlan_router)
             .field("wlan", wlan)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ThreadTestNetwork, ThreadTestNetworkBuilder, WLAN_ROUTER_PREFIX, WlanRouterOptions,
+    };
+    use crate::realm::ipv4_addresses;
+    use crate::wlan_router::{FIRST_LEASED_IPV4_HOST, wlan_ipv4_address};
+    use net_types::ip;
+    use std::collections::HashSet;
+    use test_case::test_case;
+
+    /// [`ThreadTestNetworkBuilder::build`] applies the options given to
+    /// [`ThreadTestNetworkBuilder::add_wlan_router_with`]: a Wi-Fi node gets an IPv6 address in
+    /// [`WLAN_ROUTER_PREFIX`], and an IPv4 address only if the router has IPv4 enabled.
+    #[test_case(WlanRouterOptions::default() ; "default_options")]
+    #[test_case(WlanRouterOptions { ipv4_enabled: false } ; "ipv4_disabled")]
+    #[fuchsia::test]
+    async fn wifi_node_addresses_follow_wlan_router_options(options: WlanRouterOptions) {
+        let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+        let network = ThreadTestNetwork::builder()
+            .add_wifi_node("wifi-1")
+            .add_wlan_router_with(options)
+            .build(&sandbox)
+            .await;
+        let wifi_node = network.wifi_node("wifi-1");
+
+        let addr = wifi_node.wait_for_routable_address().await;
+        assert!(
+            WLAN_ROUTER_PREFIX.contains(&ip::Ipv6Addr::from(addr)),
+            "{:?}'s address {addr} is not in {WLAN_ROUTER_PREFIX}",
+            wifi_node.name(),
+        );
+        let expected_ipv4 = if options.ipv4_enabled {
+            HashSet::from([wlan_ipv4_address(FIRST_LEASED_IPV4_HOST)])
+        } else {
+            HashSet::new()
+        };
+        assert_eq!(ipv4_addresses(wifi_node.wlan_interface()).await, expected_ipv4);
+
+        network.shutdown().await;
+    }
+
+    /// A WLAN has one router: adding a second, whatever its options, panics.
+    // Not `#[fuchsia::test]`: its panic hook logs the expected panic at ERROR, which fails the test
+    // under the package's default maximum log severity.
+    #[test]
+    #[should_panic(expected = "the network already has a WLAN router")]
+    fn adding_second_wlan_router_panics() {
+        let _: ThreadTestNetworkBuilder = ThreadTestNetwork::builder()
+            .add_wlan_router()
+            .add_wlan_router_with(WlanRouterOptions { ipv4_enabled: false });
     }
 }

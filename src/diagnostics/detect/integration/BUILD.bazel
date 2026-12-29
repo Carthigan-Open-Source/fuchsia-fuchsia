@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_component_manifest(
+    name = "root_manifest",
+    testonly = True,
+    component_name = "root",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/testing/realm_client:meta/realm_client.shard.cml",
+    ],
+    manifest = "meta/root.cml",
+)
+
+fx_test_component(
+    name = "root",
+    compiled_manifest = ":root_manifest",
+)
+
+# Run with `fx test detect_integration_test`.
+fx_package(
+    name = "pkg",
+    package_name = "detect_integration_test",
+    testonly = True,
+    subpackages = [
+        "//src/diagnostics/detect/integration/realm_factory:pkg",
+        "//src/diagnostics/detect/integration/test_cases:pkg",
+    ],
+    test_components = [":root"],
+)
+
+fx_test(
+    name = "detect_integration_test",
+    package = ":pkg",
+)

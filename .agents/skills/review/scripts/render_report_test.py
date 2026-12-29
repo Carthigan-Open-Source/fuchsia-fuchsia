@@ -14,6 +14,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -1090,6 +1091,141 @@ Reviewed library changes.
                 f"[nested/COMMIT_MSG](file://{tmp}/third_party/./nested/COMMIT_MSG)",
                 rendered,
             )
+
+    def test_not_applicable_recomputed_when_findings_exist(self):
+        with_blocking = {
+            "decision": "not_applicable",
+            "findings": [{"severity": "blocking", "comment": "Real bug."}],
+        }
+        rendered_b = render_report.render(with_blocking, "/repo")
+        self.assertIn(
+            "❌ **Changes requested** (1 blocking, 0 suggestions)",
+            rendered_b,
+        )
+        self.assertNotIn("Not applicable", rendered_b)
+
+        with_suggestion = {
+            "decision": "not_applicable",
+            "findings": [
+                {"severity": "suggestion", "comment": "Minor cleanup."}
+            ],
+        }
+        rendered_s = render_report.render(with_suggestion, "/repo")
+        self.assertIn(
+            "🟢 **Approved with minor suggestions** (0 blocking, 1 suggestion)",
+            rendered_s,
+        )
+        self.assertNotIn("Not applicable", rendered_s)
+
+        filtered = {
+            "decision": "not_applicable",
+            "findings": [
+                {
+                    "severity": "suggestion",
+                    "confidence": 50,
+                    "comment": "Filtered out.",
+                }
+            ],
+        }
+        self.assertIn(
+            "ℹ️ **Not applicable**",
+            render_report.render(filtered, "/repo", min_confidence=80),
+        )
+
+    def test_empty_workspace_omits_file_uris(self):
+        payload = {
+            "decision": "approved_with_suggestions",
+            "findings": [
+                {
+                    "severity": "suggestion",
+                    "headline": "Normal path",
+                    "why": "Reason.",
+                    "file_path": "src/lib.rs",
+                    "line_start": 10,
+                    "line_end": 12,
+                    "rule_reference": "rust/style",
+                    "rule_link": " file:///repo/.agents/skills/r/SKILL.md#L1 ",
+                },
+                {
+                    "severity": "suggestion",
+                    "headline": "HTTP rule link",
+                    "why": "Reason.",
+                    "file_path": "src/other.rs",
+                    "line_start": 4,
+                    "rule_reference": "fuchsia/style",
+                    "rule_link": "https://fuchsia.dev/rules/style",
+                },
+            ],
+        }
+        rendered = render_report.render(payload, "")
+        self.assertNotIn("file://", rendered)
+        self.assertIn("**Normal path** (`src/lib.rs:10-12`)", rendered)
+        self.assertIn("(*rust/style*)", rendered)
+        self.assertIn("**HTTP rule link** (`src/other.rs:4`)", rendered)
+        self.assertIn(
+            "([**fuchsia/style**](https://fuchsia.dev/rules/style))", rendered
+        )
+        with self.assertRaises(render_report.ReportError):
+            render_report.render(
+                {
+                    "decision": "approved_with_suggestions",
+                    "findings": [
+                        {
+                            "severity": "suggestion",
+                            "comment": "Bad rule link.",
+                            "rule_link": 123,
+                        }
+                    ],
+                },
+                "",
+            )
+
+    def test_file_uri_percent_encodes_special_chars(self):
+        payload = {
+            "decision": "approved_with_suggestions",
+            "findings": [
+                {
+                    "severity": "suggestion",
+                    "comment": "Special chars in path.",
+                    "file_path": "docs/my file (1).md",
+                    "line_start": 7,
+                    "rule_reference": "rust/style",
+                    "rule_link": (
+                        "file:///my repo (1)/.agents/skills/r/SKILL.md#L10-L20"
+                    ),
+                },
+                {
+                    "severity": "suggestion",
+                    "comment": "Already encoded rule link.",
+                    "file_path": "docs/other.md",
+                    "line_start": 3,
+                    "rule_reference": "rust/encoded",
+                    "rule_link": "file:///my%20repo%20%281%29/SKILL.md#L5",
+                },
+            ],
+        }
+        rendered = render_report.render(payload, "/my repo (1)")
+        self.assertIn(
+            "[docs/my file (1).md:7]"
+            "(file:///my%20repo%20%281%29/docs/my%20file%20%281%29.md#L7)",
+            rendered,
+        )
+        self.assertIn(
+            "([**rust/style**]"
+            "(file:///my%20repo%20%281%29/.agents/skills/r/SKILL.md#L10-L20))",
+            rendered,
+        )
+        self.assertIn(
+            "([**rust/encoded**](file:///my%20repo%20%281%29/SKILL.md#L5))",
+            rendered,
+        )
+        rel_root = urllib.parse.quote(
+            os.path.abspath("rel repo").lstrip("/"), safe="/"
+        )
+        self.assertIn(
+            f"(file:///{rel_root}/docs/my%20file%20%281%29.md#L7)",
+            render_report.render(payload, "rel repo"),
+        )
 
 
 if __name__ == "__main__":

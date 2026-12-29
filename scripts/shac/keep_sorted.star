@@ -35,21 +35,30 @@ def _keep_sorted(ctx):
             findings.extend(json.decode(res.stdout))
 
     for finding in findings:
-        replacements = [
-            repl["new_content"]
-            for fix in finding["fixes"]
-            for repl in fix["replacements"]
-            # Only include replacements that apply to the same span as the
-            # finding since shac doesn't support replacements on different
-            # spans.
-            if repl["lines"] == finding["lines"] and
-               # Exclude empty replacements that say to delete `start` directive
-               # lines without a matching `end` directive line, this is rarely
-               # an appropriate fix.
-               repl["new_content"]
-        ]
+        fixes = finding.get("fixes") or []
+        edits = []
+        if len(fixes) == 1:
+            repls = fixes[0].get("replacements") or []
+
+            # Exclude fixes that only delete the entire finding span (for
+            # example deleting an unmatched `start` or `end` directive line),
+            # since deleting the directive is rarely the intended fix during
+            # `fx format-code`.
+            if not (
+                len(repls) == 1 and
+                repls[0]["lines"] == finding["lines"] and
+                not repls[0]["new_content"]
+            ):
+                edits = [
+                    shac.edit(
+                        repl["new_content"],
+                        line = repl["lines"]["start"],
+                        end_line = repl["lines"]["end"],
+                    )
+                    for repl in repls
+                ]
         msg = finding["message"]
-        if len(replacements) == 1:
+        if edits:
             if not msg.endswith("."):
                 msg += "."
             msg += " Run `fx format-code` to fix."
@@ -59,7 +68,7 @@ def _keep_sorted(ctx):
             filepath = finding["path"],
             line = finding["lines"]["start"],
             end_line = finding["lines"]["end"],
-            replacements = replacements,
+            edits = edits,
         )
 
 keep_sorted = shac.check(_keep_sorted, formatter = True)

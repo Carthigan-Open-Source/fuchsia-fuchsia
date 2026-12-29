@@ -392,38 +392,46 @@ impl<'a> Future for NextWorkFuture<'a> {
     type Output = Option<WorkItem>;
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut queue = self.dispatcher.service_queue.lock();
-        // if we are shutting down, the service handler will do the work of canceling the remaining
-        // tasks, so return None to indicate that it should start doing that.
-        if self.dispatcher.is_shutting_down() {
-            return Poll::Ready(None);
-        }
-        let next_work = if self.prefer_tasks {
-            queue
-                .tasks
-                .next_task(self.dispatcher.executor.now())
-                .map(WorkItem::Task)
-                .or_else(|| queue.ready_events.pop_front().map(WorkItem::Event))
-        } else {
-            queue.ready_events.pop_front().map(WorkItem::Event).or_else(|| {
-                queue.tasks.next_task(self.dispatcher.executor.now()).map(WorkItem::Task)
-            })
-        };
-        if let Some(work) = next_work {
-            Poll::Ready(Some(work))
-        } else {
+        let mut this = self.project();
+        let mut queue = this.dispatcher.service_queue.lock();
+        loop {
+            // if we are shutting down, the service handler will do the work of canceling the
+            // remaining tasks, so return None to indicate that it should start doing that.
+            if this.dispatcher.is_shutting_down() {
+                return Poll::Ready(None);
+            }
+            let next_work = if *this.prefer_tasks {
+                queue
+                    .tasks
+                    .next_task(this.dispatcher.executor.now())
+                    .map(WorkItem::Task)
+                    .or_else(|| queue.ready_events.pop_front().map(WorkItem::Event))
+            } else {
+                queue.ready_events.pop_front().map(WorkItem::Event).or_else(|| {
+                    queue.tasks.next_task(this.dispatcher.executor.now()).map(WorkItem::Task)
+                })
+            };
+            if let Some(work) = next_work {
+                return Poll::Ready(Some(work));
+            }
             let next_deadline = if let Some(task) = queue.tasks.peek_next_task() {
                 task.deadline().unwrap_or(MonotonicInstant::INFINITE)
             } else {
                 MonotonicInstant::INFINITE
             };
-            self.dispatcher.service_waker.register(ctx.waker());
-            let mut this = self.project();
+            this.dispatcher.service_waker.register(ctx.waker());
             this.next_timeout.as_mut().reset(next_deadline);
+            if next_deadline == MonotonicInstant::INFINITE {
+                return Poll::Pending;
+            }
             // Note that we don't really care about resolving the timer, we just want to use its
-            // waker to re-awaken this future when we're ready.
-            let _: Poll<()> = this.next_timeout.poll(ctx);
-            Poll::Pending
+            // waker to re-awaken this future when we're ready. However, if `next_deadline` elapsed
+            // between `executor.now()` above and `Timer::poll`, `Timer::poll` returns
+            // `Poll::Ready(())` without registering a wakeup; loop to re-check `queue.tasks`
+            // rather than returning `Poll::Pending` and parking indefinitely.
+            if this.next_timeout.as_mut().poll(ctx).is_pending() {
+                return Poll::Pending;
+            }
         }
     }
 }
@@ -434,6 +442,7 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use futures::StreamExt;
     use futures::channel::mpsc;
+    use libasync::DispatcherTimerExt;
     use libasync_sys::{
         async_begin_wait, async_bind_irq, async_cancel_wait, async_irq_t, async_post_task,
         async_state_t, async_task_t, async_unbind_irq, async_wait_t,
@@ -1163,5 +1172,20 @@ mod tests {
 
         dispatcher.shutdown().await;
         assert_eq!(task.repost_status.load(Ordering::Acquire), ZX_ERR_BAD_STATE as usize);
+    }
+
+    #[fuchsia::test(threads = 2)]
+    async fn short_deadline_tasks_never_lose_wakeup() {
+        let dispatcher = ScopeDispatcher::builder().serialize_callbacks(true).build();
+        // Exercise tight short-deadline tasks so a deadline can elapse between `executor.now()`
+        // and `Timer::poll` inside `NextWorkFuture::poll`. Without looping on `Poll::Ready(())`,
+        // `service_loop` drops the wakeup and hangs indefinitely.
+        for delay_us in 0..200 {
+            let deadline = zx::MonotonicInstant::after(zx::MonotonicDuration::from_micros(
+                (delay_us % 20) as i64,
+            ));
+            dispatcher.after_deadline(deadline).await.unwrap();
+        }
+        dispatcher.shutdown().await;
     }
 }

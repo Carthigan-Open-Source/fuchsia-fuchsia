@@ -32,6 +32,7 @@ fake_display::FakeDisplayDeviceConfig GetFakeDisplayDeviceConfigFromComponentCon
           .max_layer_count = static_cast<int32_t>(component_config.max_layer_count()),
           .max_connected_display_count = 1,
           .is_capture_supported = true,
+          .is_split_vsync_supported = false,
       }),
       .periodic_vsync = true,
   };

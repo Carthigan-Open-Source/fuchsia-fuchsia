@@ -7,7 +7,9 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <strings.h>
 #include <sys/epoll.h>
+#include <sys/fsuid.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -15,11 +17,13 @@
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <termios.h>
@@ -28,9 +32,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -60,6 +66,10 @@
 #ifndef FUSE_SETXATTR_EXT
 #define FUSE_SETXATTR_EXT (1u << 29)
 #endif  // FUSE_SETXATTR_EXT
+
+#ifndef SYS_faccessat2
+#define SYS_faccessat2 439
+#endif  // SYS_faccessat2
 
 #ifndef FUSE_COMPAT_SETXATTR_IN_SIZE
 #define FUSE_COMPAT_SETXATTR_IN_SIZE 8
@@ -709,9 +719,29 @@ class FuseServer {
         OK_OR_RETURN(HandleXAttr(node, in_header));
         break;
       }
-      case FUSE_BATCH_FORGET:
-        // no-op; these don't expect a response.
+      case FUSE_BATCH_FORGET: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_batch_forget_in)) {
+          return testing::AssertionFailure()
+                 << "FUSE_BATCH_FORGET message too small; got " << message.size()
+                 << ", want at least " << sizeof(fuse_in_header) + sizeof(fuse_batch_forget_in);
+        }
+        struct fuse_batch_forget_in batch_forget_in = {};
+        memcpy(&batch_forget_in, in_payload, sizeof(batch_forget_in));
+        const size_t payload_bytes =
+            message.size() - sizeof(fuse_in_header) - sizeof(fuse_batch_forget_in);
+        if (batch_forget_in.count > payload_bytes / sizeof(fuse_forget_one)) {
+          return testing::AssertionFailure() << "FUSE_BATCH_FORGET count " << batch_forget_in.count
+                                             << " exceeds payload size " << payload_bytes;
+        }
+        std::vector<fuse_forget_one> forgets(batch_forget_in.count);
+        if (batch_forget_in.count > 0) {
+          memcpy(forgets.data(),
+                 reinterpret_cast<const std::byte*>(in_payload) + sizeof(batch_forget_in),
+                 batch_forget_in.count * sizeof(fuse_forget_one));
+        }
+        OK_OR_RETURN(HandleBatchForget(in_header, &batch_forget_in, forgets));
         break;
+      }
       case FUSE_INTERRUPT: {
         if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_interrupt_in)) {
           return testing::AssertionFailure()
@@ -1093,6 +1123,12 @@ class FuseServer {
 
   virtual testing::AssertionResult HandleForget(const struct fuse_in_header& in_header,
                                                 const struct fuse_forget_in* forget_in) {
+    return testing::AssertionSuccess();
+  }
+
+  virtual testing::AssertionResult HandleBatchForget(
+      const struct fuse_in_header& in_header, const struct fuse_batch_forget_in* batch_forget_in,
+      const std::vector<fuse_forget_one>& forgets) {
     return testing::AssertionSuccess();
   }
 
@@ -1619,8 +1655,8 @@ TEST_F(FuseTest, XAttr) {
 
   ssize_t list_size = flistxattr(fd.get(), nullptr, 0);
   ASSERT_GE(list_size, 0);
-  char list[list_size];
-  ASSERT_EQ(flistxattr(fd.get(), list, list_size), list_size);
+  std::vector<char> list(list_size);
+  ASSERT_EQ(flistxattr(fd.get(), list.data(), list_size), list_size);
   ASSERT_EQ(list[list_size - 1], '\0');
   std::set<std::string> attributes;
   ssize_t index = 0;
@@ -1669,6 +1705,56 @@ TEST_F(FuseTest, Rmdir) {
   fbl::unique_fd fd(open(file_path.c_str(), O_WRONLY | O_CREAT));
   ASSERT_TRUE(fd.is_valid());
   ASSERT_NE(rmdir(dir.c_str()), 0);
+}
+
+// Linux FUSE `fd=` mount option accepts a single leading `'+'` and rejects double `'+'` with
+// EINVAL.
+TEST_F(FuseServerTest, MountAcceptsLeadingPlusFd) {
+  test_helper::ScopedTempDir temp_dir;
+  std::string mount_dir = temp_dir.path() + "/mnt";
+  ASSERT_THAT(mkdir(mount_dir.c_str(), 0700), SyscallSucceeds());
+
+  fbl::unique_fd fuse_fd(open("/dev/fuse", O_RDWR | O_CLOEXEC));
+  if (!test_helper::IsStarnix() && !fuse_fd.is_valid() && (errno == ENOENT || errno == ENODEV)) {
+    GTEST_SKIP() << "/dev/fuse is not available";
+  }
+  ASSERT_TRUE(fuse_fd.is_valid()) << strerror(errno);
+
+  struct stat stat_buffer = {};
+  ASSERT_THAT(stat(mount_dir.c_str(), &stat_buffer), SyscallSucceeds());
+
+  std::string invalid_options =
+      fxl::StringPrintf("fd=++%i,rootmode=%o,user_id=%u,group_id=%u", fuse_fd.get(),
+                        stat_buffer.st_mode & S_IFMT, getuid(), getgid());
+  ASSERT_THAT(mount("fuse", mount_dir.c_str(), "fuse", 0, invalid_options.c_str()),
+              SyscallFailsWithErrno(EINVAL));
+
+  std::string valid_options =
+      fxl::StringPrintf("fd=+%i,rootmode=%o,user_id=%u,group_id=%u", fuse_fd.get(),
+                        stat_buffer.st_mode & S_IFMT, getuid(), getgid());
+  ASSERT_THAT(mount("fuse", mount_dir.c_str(), "fuse", 0, valid_options.c_str()),
+              SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(mount_dir.c_str(), MNT_DETACH); });
+
+  std::thread trigger_thread([&] {
+    struct stat st = {};
+    stat((mount_dir + "/probe").c_str(), &st);
+  });
+  auto join_trigger = fit::defer([&] {
+    fuse_fd.reset();
+    if (trigger_thread.joinable()) {
+      trigger_thread.join();
+    }
+  });
+
+  std::vector<uint8_t> req_buf(FUSE_MIN_READ_BUFFER * 2);
+  ssize_t read_len = HANDLE_EINTR(read(fuse_fd.get(), req_buf.data(), req_buf.size()));
+  ASSERT_THAT(read_len, SyscallSucceeds());
+  ASSERT_GE(read_len, static_cast<ssize_t>(sizeof(fuse_in_header) + sizeof(fuse_init_in)));
+
+  fuse_in_header in_header = {};
+  memcpy(&in_header, req_buf.data(), sizeof(in_header));
+  EXPECT_EQ(in_header.opcode, static_cast<uint32_t>(FUSE_INIT));
 }
 
 TEST_F(FuseServerTest, ShortReadAndMalformedWriteErrorPreserveQueue) {
@@ -5997,6 +6083,25 @@ TEST_F(FuseServerTest, FsyncAndFdatasyncIgnoreEnosys) {
 
 namespace {
 
+ssize_t SendNotifyInvalInode(int fuse_fd, uint64_t nodeid) {
+  struct {
+    fuse_out_header header;
+    fuse_notify_inval_inode_out out;
+  } msg = {
+      .header = {
+          .len = sizeof(msg),
+          .error = FUSE_NOTIFY_INVAL_INODE,
+          .unique = 0,
+      },
+      .out = {
+          .ino = nodeid,
+          .off = 0,
+          .len = 0,
+      },
+  };
+  return HANDLE_EINTR(write(fuse_fd, &msg, sizeof(msg)));
+}
+
 ssize_t SendNotifyInvalEntry(int fuse_fd, uint64_t parent, std::string_view name, uint32_t flags) {
   std::vector<uint8_t> buf(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) +
                            name.size() + 1);
@@ -6083,6 +6188,53 @@ TEST_F(FuseServerTest, NotifyInvalEntryEvictsCachedDentryAndParentAttrs) {
   fbl::unique_fd created(open(sub_file_path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644));
   ASSERT_TRUE(created.is_valid()) << strerror(errno);
 }
+
+namespace {
+
+TEST_F(FuseServerTest, NotifyInvalEntryRejectsMountOnEvictedDir) {
+  auto server = std::make_shared<FuseServer>();
+  auto dir = server->fs().AddDirAtRoot("dir");
+  dir->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  dir->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+
+  fbl::unique_fd dir_fd(open((GetMountDir() + "/dir").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+
+  test_helper::ScopedTempDir temp_dir;
+  const std::string private_root = temp_dir.path() + "/private";
+  auto private_mount =
+      test_helper::ScopedMount::CreateDirAndMount("none", private_root, "tmpfs", 0, "");
+  ASSERT_THAT(private_mount, SyscallResultIsOk());
+  ASSERT_THAT(mount(nullptr, private_root.c_str(), nullptr, MS_PRIVATE, nullptr),
+              SyscallSucceeds());
+
+  const std::string src_dir = private_root + "/src";
+  auto src_mount = test_helper::ScopedMount::CreateDirAndMount("none", src_dir, "tmpfs", 0, "");
+  ASSERT_THAT(src_mount, SyscallResultIsOk());
+  const std::string marker = src_dir + "/marker";
+  ASSERT_TRUE(files::WriteFile(marker, "present"));
+
+  const ssize_t expected = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("dir"));
+  ASSERT_EQ(SendNotifyInvalEntry(server->fuse_fd().get(), FUSE_ROOT_ID, "dir", 0), expected)
+      << strerror(errno);
+
+  // Save and restore cwd instead of forking while the FUSE server thread is running.
+  fbl::unique_fd orig_cwd(open(".", O_PATH | O_DIRECTORY));
+  ASSERT_THAT(orig_cwd.get(), SyscallSucceeds());
+  auto restore_cwd = fit::defer([&] { EXPECT_THAT(fchdir(orig_cwd.get()), SyscallSucceeds()); });
+
+  ASSERT_THAT(fchdir(dir_fd.get()), SyscallSucceeds());
+  EXPECT_THAT(mount("none", ".", "tmpfs", 0, nullptr), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(mount(marker.c_str(), ".", nullptr, MS_BIND, nullptr), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(mount(src_dir.c_str(), ".", nullptr, MS_MOVE, nullptr),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(access(marker.c_str(), F_OK), SyscallSucceeds());
+}
+
+}  // namespace
 
 TEST_F(FuseServerTest, NotifyInvalEntryExpireOnlyRevalidates) {
   auto server = std::make_shared<FuseServer>();
@@ -6214,6 +6366,439 @@ TEST_F(FuseServerTest, NotifyInvalInodeInvalidatesCachedAttributes) {
   };
   EXPECT_THAT(HANDLE_EINTR(write(server->fuse_fd().get(), &short_msg, sizeof(short_msg))),
               SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(FuseServerTest, NotifyInvalInodeRacesWithInFlightGetAttr) {
+  class InFlightGetAttrServer : public FuseServer {
+   public:
+    void SetTargetNodeId(uint64_t nodeid) {
+      target_nodeid_.store(nodeid, std::memory_order_relaxed);
+    }
+
+   protected:
+    testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_getattr_in* getattr_in) override {
+      if (in_header.nodeid == target_nodeid_.load(std::memory_order_relaxed) &&
+          !injected_.exchange(true, std::memory_order_relaxed)) {
+        // Snapshot the stale attributes (size 123, attr_valid = MAX) before the concurrent update.
+        fuse_attr_out stale_attr = {};
+        node->PopulateAttr(stale_attr);
+        // Update size out-of-band and send INVAL_INODE while this GETATTR is still in flight.
+        node->SetSize(456);
+        const ssize_t expected =
+            static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+        if (SendNotifyInvalInode(fuse_fd().get(), in_header.nodeid) != expected) {
+          const int err = errno;
+          (void)WriteDataFreeResponse(in_header, -EIO);
+          return testing::AssertionFailure() << "INVAL_INODE failed: " << strerror(err);
+        }
+        return WriteStructResponse(in_header, stale_attr);
+      }
+      return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+    }
+
+   private:
+    std::atomic<uint64_t> target_nodeid_{0};
+    std::atomic<bool> injected_{false};
+  };
+
+  auto server = std::make_shared<InFlightGetAttrServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_size, 123);
+
+  // Trigger a fresh GETATTR during which the daemon mutates the file and sends INVAL_INODE before
+  // replying with the pre-invalidation attributes.
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  // The racing stat itself may still return the pre-invalidation size; only the follow-up stat
+  // below proves the stale reply was not cached for attr_valid = MAX.
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+}
+
+namespace {
+
+class HeldGetAttrServer : public FuseServer {
+ public:
+  void SetTargetNodeId(uint64_t nodeid) { target_nodeid_.store(nodeid, std::memory_order_relaxed); }
+
+  void SetInvalOnHold(uint64_t new_size) {
+    std::scoped_lock lock(mtx_);
+    inval_new_size_ = new_size;
+  }
+
+  bool WaitForHeldGetAttr() {
+    std::unique_lock lock(mtx_);
+    if (!cv_.wait_for(lock, std::chrono::seconds(10), [this] { return notified_; })) {
+      return false;
+    }
+    return held_header_.has_value();
+  }
+
+  testing::AssertionResult ReleaseHeldGetAttr() {
+    fuse_in_header header = {};
+    fuse_attr_out attr = {};
+    {
+      std::scoped_lock lock(mtx_);
+      released_ = true;
+      if (!held_header_.has_value()) {
+        return testing::AssertionFailure() << "no held GETATTR to release";
+      }
+      header = *held_header_;
+      held_header_.reset();
+      attr = held_attr_;
+    }
+    return WriteStructResponse(header, attr);
+  }
+
+ protected:
+  testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_getattr_in* getattr_in) override {
+    if (in_header.nodeid == target_nodeid_.load(std::memory_order_relaxed) &&
+        !captured_.exchange(true, std::memory_order_relaxed)) {
+      fuse_attr_out stale_attr = {};
+      node->PopulateAttr(stale_attr);
+      std::optional<uint64_t> inval_new_size;
+      {
+        std::scoped_lock lock(mtx_);
+        inval_new_size = inval_new_size_;
+      }
+      if (inval_new_size.has_value()) {
+        node->SetSize(*inval_new_size);
+        const ssize_t expected =
+            static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+        if (SendNotifyInvalInode(fuse_fd().get(), in_header.nodeid) != expected) {
+          const int err = errno;
+          (void)WriteDataFreeResponse(in_header, -EIO);
+          {
+            std::scoped_lock lock(mtx_);
+            notified_ = true;
+          }
+          cv_.notify_all();
+          return testing::AssertionFailure() << "INVAL_INODE failed: " << strerror(err);
+        }
+      }
+      bool already_released = false;
+      {
+        std::scoped_lock lock(mtx_);
+        if (released_) {
+          already_released = true;
+        } else {
+          held_header_ = in_header;
+          held_attr_ = stale_attr;
+        }
+        notified_ = true;
+      }
+      cv_.notify_all();
+      if (already_released) {
+        return WriteStructResponse(in_header, stale_attr);
+      }
+      return testing::AssertionSuccess();
+    }
+    return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+  }
+
+  testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_setattr_in* setattr_in) override {
+    if ((setattr_in->valid & FATTR_MODE) != 0) {
+      node->SetPermissions(setattr_in->mode & 0777);
+    }
+    return FuseServer::HandleSetAttr(node, in_header, setattr_in);
+  }
+
+ private:
+  std::atomic<uint64_t> target_nodeid_{0};
+  std::atomic<bool> captured_{false};
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::optional<uint64_t> inval_new_size_;
+  bool notified_ = false;
+  bool released_ = false;
+  std::optional<fuse_in_header> held_header_;
+  fuse_attr_out held_attr_ = {};
+};
+
+}  // namespace
+
+TEST_F(FuseServerTest, StaleGetAttrDoesNotClobberFreshAttributes) {
+  auto server = std::make_shared<HeldGetAttrServer>();
+  server->SetInvalOnHold(456);
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_size, 123);
+
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  // Start GETATTR #1 on a background thread; the server holds its stale reply and sends
+  // INVAL_INODE.
+  std::thread stale_stat([&path] {
+    struct stat stale_st = {};
+    EXPECT_THAT(stat(path.c_str(), &stale_st), SyscallSucceeds());
+  });
+  auto join_stale_stat = fit::defer([&] {
+    (void)server->ReleaseHeldGetAttr();
+    stale_stat.join();
+  });
+  ASSERT_TRUE(server->WaitForHeldGetAttr());
+
+  // Run GETATTR #2 to completion, caching size 456 with attr_valid = MAX.
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+
+  // Now release the stale GETATTR #1 reply (size 123, attr_valid = MAX). It must not overwrite
+  // the fresher cached attributes under GETATTR #2's MAX deadline.
+  ASSERT_TRUE(server->ReleaseHeldGetAttr());
+  join_stale_stat.cancel();
+  stale_stat.join();
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+}
+
+TEST_F(FuseServerTest, NotifyInvalEntryRacesWithRevalidate) {
+  class InFlightRevalidateServer : public FuseServer {
+   public:
+    void ArmInjection() { armed_.store(true, std::memory_order_relaxed); }
+    int lookup_calls() const { return lookup_calls_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      if (in_header.nodeid == FUSE_ROOT_ID && std::string_view(name) == "file") {
+        lookup_calls_.fetch_add(1, std::memory_order_relaxed);
+        if (armed_.load(std::memory_order_relaxed) &&
+            !injected_.exchange(true, std::memory_order_relaxed)) {
+          // Send INVAL_ENTRY (FUSE_EXPIRE_ONLY) while this revalidate LOOKUP is in flight, before
+          // replying with entry_valid = MAX.
+          const ssize_t expected = static_cast<ssize_t>(
+              sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("file"));
+          if (SendNotifyInvalEntry(fuse_fd().get(), FUSE_ROOT_ID, "file", FUSE_EXPIRE_ONLY) !=
+              expected) {
+            const int err = errno;
+            (void)WriteDataFreeResponse(in_header, -EIO);
+            return testing::AssertionFailure() << "INVAL_ENTRY failed: " << strerror(err);
+          }
+        }
+      }
+      return FuseServer::HandleLookup(node, in_header, name);
+    }
+
+   private:
+    std::atomic<bool> armed_{false};
+    std::atomic<bool> injected_{false};
+    std::atomic<int> lookup_calls_{0};
+  };
+
+  auto server = std::make_shared<InFlightRevalidateServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(server->lookup_calls(), 1);
+
+  // Expire the cached entry so the next stat triggers a revalidate LOOKUP.
+  server->ArmInjection();
+  const ssize_t expected_inval = static_cast<ssize_t>(
+      sizeof(fuse_out_header) + sizeof(fuse_notify_inval_entry_out) + sizeof("file"));
+  ASSERT_EQ(SendNotifyInvalEntry(server->fuse_fd().get(), FUSE_ROOT_ID, "file", FUSE_EXPIRE_ONLY),
+            expected_inval)
+      << strerror(errno);
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(server->lookup_calls(), 2);
+
+  // Because INVAL_ENTRY arrived while the revalidate LOOKUP was in flight, Starnix must not cache
+  // its entry_valid = MAX reply and the next stat must revalidate again. Linux currently updates
+  // dentry timeout unconditionally on revalidate, so allow >= 2 lookups there.
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  if (test_helper::IsStarnix()) {
+    EXPECT_EQ(server->lookup_calls(), 3);
+  } else {
+    EXPECT_GE(server->lookup_calls(), 2);
+  }
+}
+
+TEST_F(FuseServerTest, StaleGetAttrDoesNotClobberTruncate) {
+  auto server = std::make_shared<HeldGetAttrServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_size, 123);
+
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  std::thread stale_stat([&path] {
+    struct stat stale_st = {};
+    EXPECT_THAT(stat(path.c_str(), &stale_st), SyscallSucceeds());
+  });
+  auto join_stale_stat = fit::defer([&] {
+    (void)server->ReleaseHeldGetAttr();
+    stale_stat.join();
+  });
+  ASSERT_TRUE(server->WaitForHeldGetAttr());
+
+  // Complete ftruncate while the pre-truncate GETATTR (size 123, attr_valid = MAX) is held.
+  ASSERT_THAT(ftruncate(fd.get(), 456), SyscallSucceeds());
+
+  ASSERT_TRUE(server->ReleaseHeldGetAttr());
+  join_stale_stat.cancel();
+  stale_stat.join();
+
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 456);
+}
+
+TEST_F(FuseServerTest, StaleGetAttrDoesNotClobberChmod) {
+  auto server = std::make_shared<HeldGetAttrServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetPermissions(0644);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  struct stat st = {};
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  const uint64_t nodeid = st.st_ino;
+  EXPECT_EQ(st.st_mode & 0777u, 0644u);
+
+  server->SetTargetNodeId(nodeid);
+  const ssize_t expected_inval =
+      static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+  ASSERT_EQ(SendNotifyInvalInode(server->fuse_fd().get(), nodeid), expected_inval)
+      << strerror(errno);
+
+  std::thread stale_stat([&path] {
+    struct stat stale_st = {};
+    EXPECT_THAT(stat(path.c_str(), &stale_st), SyscallSucceeds());
+  });
+  auto join_stale_stat = fit::defer([&] {
+    (void)server->ReleaseHeldGetAttr();
+    stale_stat.join();
+  });
+  ASSERT_TRUE(server->WaitForHeldGetAttr());
+
+  // Complete chmod while the pre-chmod GETATTR (mode 0644, attr_valid = MAX) is held.
+  ASSERT_THAT(chmod(path.c_str(), 0600), SyscallSucceeds());
+
+  ASSERT_TRUE(server->ReleaseHeldGetAttr());
+  join_stale_stat.cancel();
+  stale_stat.join();
+
+  ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777u, 0600u);
+}
+
+TEST_F(FuseServerTest, NotifyInvalInodeRacesWithTruncate) {
+  if (!test_helper::IsStarnix()) {
+    // Linux's fuse_do_setattr applies SETATTR reply attributes unconditionally without checking a
+    // pre-request attr_version snapshot, so it caches the stale reply even after an intervening
+    // FUSE_NOTIFY_INVAL_INODE. Starnix guards SETATTR replies with attr_version.
+    GTEST_SKIP() << "Linux fuse_do_setattr does not guard SETATTR replies with attr_version";
+  }
+
+  class InFlightTruncateServer : public FuseServer {
+   protected:
+    testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_setattr_in* setattr_in) override {
+      if ((setattr_in->valid & FATTR_SIZE) != 0 &&
+          !injected_.exchange(true, std::memory_order_relaxed)) {
+        node->SetSize(setattr_in->size);
+        fuse_attr_out stale_attr = {};
+        node->PopulateAttr(stale_attr);
+        // Mutate the file out-of-band and send INVAL_INODE before replying to SETATTR.
+        node->SetSize(789);
+        const ssize_t expected =
+            static_cast<ssize_t>(sizeof(fuse_out_header) + sizeof(fuse_notify_inval_inode_out));
+        if (SendNotifyInvalInode(fuse_fd().get(), in_header.nodeid) != expected) {
+          const int err = errno;
+          (void)WriteDataFreeResponse(in_header, -EIO);
+          return testing::AssertionFailure() << "INVAL_INODE failed: " << strerror(err);
+        }
+        return WriteStructResponse(in_header, stale_attr);
+      }
+      return FuseServer::HandleSetAttr(node, in_header, setattr_in);
+    }
+
+   private:
+    std::atomic<bool> injected_{false};
+  };
+
+  auto server = std::make_shared<InFlightTruncateServer>();
+  auto file = server->fs().AddFileAtRoot("file");
+  file->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+  file->SetSize(123);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  // Trigger ftruncate during which the daemon mutates the file to 789 and sends INVAL_INODE
+  // before replying with size 456 and attr_valid = MAX.
+  ASSERT_THAT(ftruncate(fd.get(), 456), SyscallSucceeds());
+
+  // The stale SETATTR reply must not have cached size 456 for attr_valid = MAX.
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 789);
 }
 
 namespace {
@@ -7573,3 +8158,699 @@ TEST_F(FuseServerTest, WriteOSyncAndODSyncIgnoresFsyncEnosys) {
   EXPECT_EQ(write(dsync_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
   EXPECT_EQ(server->fsync_calls(), 1);
 }
+
+namespace {
+
+testing::AssertionResult MakeUnixAddr(const std::string& path, struct sockaddr_un* addr,
+                                      socklen_t* addr_len) {
+  if (path.size() >= sizeof(addr->sun_path)) {
+    return testing::AssertionFailure() << "UNIX socket path too long: " << path;
+  }
+  memset(addr, 0, sizeof(*addr));
+  addr->sun_family = AF_UNIX;
+  memcpy(addr->sun_path, path.c_str(), path.size() + 1);
+  *addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path.size() + 1);
+  return testing::AssertionSuccess();
+}
+
+void VerifyUnixSocketRoundTrip(const std::string& path, int listener_fd, std::string_view payload) {
+  struct sockaddr_un addr = {};
+  socklen_t addr_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(path, &addr, &addr_len));
+
+  fbl::unique_fd client(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(client.is_valid()) << strerror(errno);
+  ASSERT_THAT(connect(client.get(), reinterpret_cast<const struct sockaddr*>(&addr), addr_len),
+              SyscallSucceeds());
+
+  fbl::unique_fd accepted(accept(listener_fd, nullptr, nullptr));
+  ASSERT_TRUE(accepted.is_valid()) << strerror(errno);
+
+  ASSERT_EQ(send(client.get(), payload.data(), payload.size(), 0),
+            static_cast<ssize_t>(payload.size()))
+      << strerror(errno);
+
+  std::string received(payload.size(), '\0');
+  ASSERT_EQ(recv(accepted.get(), received.data(), received.size(), MSG_WAITALL),
+            static_cast<ssize_t>(received.size()))
+      << strerror(errno);
+  EXPECT_EQ(received, payload);
+}
+
+class SocketNode : public Node {
+ public:
+  explicit SocketNode(uint64_t id) : Node(S_IFSOCK, id) {}
+};
+
+class DistinctSocketServer : public FuseServer {
+ protected:
+  testing::AssertionResult HandleMknod(const std::shared_ptr<Node>& dir_node,
+                                       const struct fuse_in_header& in_header,
+                                       const struct fuse_mknod_in* mknod_in,
+                                       const char* name) override {
+    const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+    if (!dir) {
+      return WriteDataFreeResponse(in_header, -ENOTDIR);
+    }
+    if (!S_ISSOCK(mknod_in->mode)) {
+      return FuseServer::HandleMknod(dir_node, in_header, mknod_in, name);
+    }
+
+    std::shared_ptr<SocketNode> node = fs().AddNodeAt<SocketNode>(
+        dir, std::string(name),
+        [](uint64_t nodeid) { return std::make_shared<SocketNode>(nodeid); });
+    node->SetPermissions(mknod_in->mode & 07777u);
+    node->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+    node->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+
+    fuse_entry_out entry_out = {};
+    node->PopulateEntry(entry_out);
+    return WriteStructResponse(in_header, entry_out);
+  }
+};
+
+TEST_F(FuseServerTest, UnixSocketBindDistinctNodeIds) {
+  auto server = std::make_shared<DistinctSocketServer>();
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string path1 = GetMountDir() + "/sock1";
+  const std::string path2 = GetMountDir() + "/sock2";
+
+  struct sockaddr_un addr1 = {};
+  socklen_t addr1_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(path1, &addr1, &addr1_len));
+
+  struct sockaddr_un addr2 = {};
+  socklen_t addr2_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(path2, &addr2, &addr2_len));
+
+  fbl::unique_fd sock1(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock1.is_valid()) << strerror(errno);
+  ASSERT_THAT(bind(sock1.get(), reinterpret_cast<const struct sockaddr*>(&addr1), addr1_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(sock1.get(), 5), SyscallSucceeds());
+
+  fbl::unique_fd sock2(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock2.is_valid()) << strerror(errno);
+  ASSERT_THAT(bind(sock2.get(), reinterpret_cast<const struct sockaddr*>(&addr2), addr2_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(sock2.get(), 5), SyscallSucceeds());
+
+  struct stat st1 = {};
+  struct stat st2 = {};
+  ASSERT_THAT(stat(path1.c_str(), &st1), SyscallSucceeds());
+  ASSERT_THAT(stat(path2.c_str(), &st2), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st1.st_mode));
+  EXPECT_TRUE(S_ISSOCK(st2.st_mode));
+  EXPECT_NE(st1.st_ino, st2.st_ino);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyUnixSocketRoundTrip(path1, sock1.get(), "one"));
+  ASSERT_NO_FATAL_FAILURE(VerifyUnixSocketRoundTrip(path2, sock2.get(), "two"));
+}
+
+TEST_F(FuseServerTest, UnixSocketBindUnboundCachedNodeIdSucceeds) {
+  class UnboundCachedSocketServer : public DistinctSocketServer {
+   public:
+    UnboundCachedSocketServer() {
+      unbound_socket_ = fs().AddNodeAt<SocketNode>(
+          fs().RootDir(), "cached_unbound",
+          [](uint64_t nodeid) { return std::make_shared<SocketNode>(nodeid); });
+      unbound_socket_->SetPermissions(0666u);
+      unbound_socket_->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+      unbound_socket_->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+    }
+
+   protected:
+    testing::AssertionResult HandleMknod(const std::shared_ptr<Node>& dir_node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_mknod_in* mknod_in,
+                                         const char* name) override {
+      const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+      if (dir && S_ISSOCK(mknod_in->mode) && strcmp(name, "bound_alias") == 0) {
+        dir->AddChild(name, unbound_socket_);
+        unbound_socket_->IncrementNlink();
+        fuse_entry_out entry_out = {};
+        unbound_socket_->PopulateEntry(entry_out);
+        return WriteStructResponse(in_header, entry_out);
+      }
+      return DistinctSocketServer::HandleMknod(dir_node, in_header, mknod_in, name);
+    }
+
+   private:
+    std::shared_ptr<SocketNode> unbound_socket_;
+  };
+
+  auto server = std::make_shared<UnboundCachedSocketServer>();
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string cached_path = GetMountDir() + "/cached_unbound";
+  const std::string alias_path = GetMountDir() + "/bound_alias";
+
+  // Populate the VFS node cache with the unbound socket node before calling bind().
+  struct stat st_cached = {};
+  ASSERT_THAT(stat(cached_path.c_str(), &st_cached), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st_cached.st_mode));
+
+  struct sockaddr_un alias_addr = {};
+  socklen_t alias_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(alias_path, &alias_addr, &alias_len));
+
+  fbl::unique_fd sock(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock.is_valid()) << strerror(errno);
+  ASSERT_THAT(bind(sock.get(), reinterpret_cast<const struct sockaddr*>(&alias_addr), alias_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(sock.get(), 5), SyscallSucceeds());
+
+  struct stat st_alias = {};
+  ASSERT_THAT(stat(alias_path.c_str(), &st_alias), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st_alias.st_mode));
+  EXPECT_EQ(st_alias.st_ino, st_cached.st_ino);
+
+  ASSERT_NO_FATAL_FAILURE(VerifyUnixSocketRoundTrip(alias_path, sock.get(), "unbound_ok"));
+}
+
+class DuplicateSocketNodeIdServer : public DistinctSocketServer {
+ public:
+  uint64_t WaitForDupForget(uint64_t min_nlookup = 2) {
+    std::unique_lock guard(forget_mtx_);
+    forget_cv_.wait(guard, [&] { return dup_forget_nlookup_ >= min_nlookup; });
+    return dup_forget_nlookup_;
+  }
+
+ protected:
+  testing::AssertionResult HandleMknod(const std::shared_ptr<Node>& dir_node,
+                                       const struct fuse_in_header& in_header,
+                                       const struct fuse_mknod_in* mknod_in,
+                                       const char* name) override {
+    const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+    if (dir && S_ISSOCK(mknod_in->mode)) {
+      if (strcmp(name, "dup1") == 0) {
+        dup_socket_ = fs().AddNodeAt<SocketNode>(dir, std::string(name), [](uint64_t nodeid) {
+          return std::make_shared<SocketNode>(nodeid);
+        });
+        dup_socket_->SetPermissions(0666u);
+        dup_socket_->SetEntryValidDuration(std::numeric_limits<uint64_t>::max());
+        dup_socket_->SetAttrValidDuration(std::numeric_limits<uint64_t>::max());
+        fuse_entry_out entry_out = {};
+        dup_socket_->PopulateEntry(entry_out);
+        {
+          std::scoped_lock guard(forget_mtx_);
+          dup_nodeid_ = entry_out.nodeid;
+        }
+        return WriteStructResponse(in_header, entry_out);
+      }
+      if (strcmp(name, "dup2") == 0 && dup_socket_) {
+        // Return the exact same (nodeid, generation) with S_IFSOCK as dup1, but with altered
+        // permissions so we can verify Starnix rejects the duplicate before updating cached attrs.
+        dir->AddChild(name, dup_socket_);
+        dup_socket_->IncrementNlink();
+        fuse_entry_out entry_out = {};
+        dup_socket_->PopulateEntry(entry_out);
+        entry_out.attr.mode = static_cast<uint32_t>(S_IFSOCK) | 0600u;
+        return WriteStructResponse(in_header, entry_out);
+      }
+    }
+    return DistinctSocketServer::HandleMknod(dir_node, in_header, mknod_in, name);
+  }
+
+  testing::AssertionResult HandleForget(const struct fuse_in_header& in_header,
+                                        const struct fuse_forget_in* forget_in) override {
+    RecordForget(in_header.nodeid, forget_in->nlookup);
+    return testing::AssertionSuccess();
+  }
+
+  testing::AssertionResult HandleBatchForget(const struct fuse_in_header& in_header,
+                                             const struct fuse_batch_forget_in* batch_forget_in,
+                                             const std::vector<fuse_forget_one>& forgets) override {
+    for (const fuse_forget_one& forget : forgets) {
+      RecordForget(forget.nodeid, forget.nlookup);
+    }
+    return testing::AssertionSuccess();
+  }
+
+ private:
+  void RecordForget(uint64_t nodeid, uint64_t nlookup) {
+    std::scoped_lock guard(forget_mtx_);
+    if (dup_nodeid_.has_value() && nodeid == *dup_nodeid_) {
+      dup_forget_nlookup_ += nlookup;
+      forget_cv_.notify_all();
+    }
+  }
+
+  std::shared_ptr<SocketNode> dup_socket_;
+  std::mutex forget_mtx_;
+  std::condition_variable forget_cv_;
+  std::optional<uint64_t> dup_nodeid_;
+  uint64_t dup_forget_nlookup_ = 0;
+};
+
+TEST_F(FuseServerTest, UnixSocketBindDuplicateNodeIdDoesNotPanic) {
+  auto server = std::make_shared<DuplicateSocketNodeIdServer>();
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string dup1_path = GetMountDir() + "/dup1";
+  const std::string dup2_path = GetMountDir() + "/dup2";
+  const std::string after_dup_path = GetMountDir() + "/after_dup";
+
+  struct sockaddr_un dup1_addr = {};
+  socklen_t dup1_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(dup1_path, &dup1_addr, &dup1_len));
+
+  struct sockaddr_un dup2_addr = {};
+  socklen_t dup2_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(dup2_path, &dup2_addr, &dup2_len));
+
+  struct sockaddr_un after_dup_addr = {};
+  socklen_t after_dup_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(after_dup_path, &after_dup_addr, &after_dup_len));
+
+  fbl::unique_fd sock1(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock1.is_valid()) << strerror(errno);
+  ASSERT_THAT(bind(sock1.get(), reinterpret_cast<const struct sockaddr*>(&dup1_addr), dup1_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(sock1.get(), 5), SyscallSucceeds());
+
+  struct stat st_before = {};
+  ASSERT_THAT(stat(dup1_path.c_str(), &st_before), SyscallSucceeds());
+  EXPECT_TRUE(S_ISSOCK(st_before.st_mode));
+  EXPECT_EQ(st_before.st_mode & 0777u, 0666u);
+
+  fbl::unique_fd sock2(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock2.is_valid()) << strerror(errno);
+  int dup2_bind_res =
+      bind(sock2.get(), reinterpret_cast<const struct sockaddr*>(&dup2_addr), dup2_len);
+  int dup2_bind_errno = errno;
+
+  if (test_helper::IsStarnix()) {
+    // Starnix tracks a single bound socket per FsNode and rejects FUSE_MKNOD socket replies that
+    // alias an already-bound socket node with EIO, whereas Linux permits multiple sockets to bind
+    // to an aliased socket inode.
+    EXPECT_EQ(dup2_bind_res, -1);
+    EXPECT_EQ(dup2_bind_errno, EIO);
+  }
+
+  if (dup2_bind_res == -1) {
+    // Rejecting dup2 must not overwrite dup1's cached attributes.
+    struct stat st_after = {};
+    ASSERT_THAT(stat(dup1_path.c_str(), &st_after), SyscallSucceeds());
+    EXPECT_EQ(st_after.st_mode & 0777u, 0666u);
+
+    // Because sock2's duplicate bind failed cleanly, sock2 remains unbound and can bind elsewhere.
+    ASSERT_THAT(
+        bind(sock2.get(), reinterpret_cast<const struct sockaddr*>(&after_dup_addr), after_dup_len),
+        SyscallSucceeds());
+    ASSERT_THAT(listen(sock2.get(), 5), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(VerifyUnixSocketRoundTrip(after_dup_path, sock2.get(), "after_dup"));
+  } else {
+    // If the host kernel allowed binding a second socket to the aliased inode, close it so it
+    // does not shadow sock1 when connecting to dup1 below.
+    sock2.reset();
+  }
+
+  // The first bound socket must remain healthy and accept connections.
+  ASSERT_NO_FATAL_FAILURE(VerifyUnixSocketRoundTrip(dup1_path, sock1.get(), "still_alive"));
+
+  // Drop all references to the duplicated socket node and confirm FUSE_FORGET balances both
+  // successful FUSE_MKNOD replies from the daemon.
+  sock1.reset();
+  sock2.reset();
+  ASSERT_THAT(unlink(dup1_path.c_str()), SyscallSucceeds());
+  if (dup2_bind_res == 0) {
+    ASSERT_THAT(unlink(dup2_path.c_str()), SyscallSucceeds());
+  }
+  EXPECT_EQ(server->WaitForDupForget(), 2u);
+}
+
+TEST_F(FuseServerTest, MknodDuplicateBoundSocketNodeIdReturnsEio) {
+  auto server = std::make_shared<DuplicateSocketNodeIdServer>();
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string dup1_path = GetMountDir() + "/dup1";
+  const std::string dup2_path = GetMountDir() + "/dup2";
+
+  struct sockaddr_un dup1_addr = {};
+  socklen_t dup1_len = 0;
+  ASSERT_TRUE(MakeUnixAddr(dup1_path, &dup1_addr, &dup1_len));
+
+  fbl::unique_fd sock1(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_TRUE(sock1.is_valid()) << strerror(errno);
+  ASSERT_THAT(bind(sock1.get(), reinterpret_cast<const struct sockaddr*>(&dup1_addr), dup1_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(sock1.get(), 5), SyscallSucceeds());
+
+  // Plain mknod(S_IFSOCK) reusing an already-bound socket's node ID also fails with EIO on Starnix
+  // without overwriting cached attributes or disrupting the bound socket.
+  int mknod_res = mknod(dup2_path.c_str(), S_IFSOCK | 0600u, 0);
+  int mknod_errno = errno;
+  if (test_helper::IsStarnix()) {
+    EXPECT_EQ(mknod_res, -1);
+    EXPECT_EQ(mknod_errno, EIO);
+  }
+  if (mknod_res == -1) {
+    struct stat st = {};
+    ASSERT_THAT(stat(dup1_path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & 0777u, 0666u);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(VerifyUnixSocketRoundTrip(dup1_path, sock1.get(), "still_alive"));
+
+  sock1.reset();
+  ASSERT_THAT(unlink(dup1_path.c_str()), SyscallSucceeds());
+  if (mknod_res == 0) {
+    ASSERT_THAT(unlink(dup2_path.c_str()), SyscallSucceeds());
+  }
+  EXPECT_EQ(server->WaitForDupForget(), 2u);
+}
+
+TEST_F(FuseServerTest, CaseInsensitiveRegularFileCreateReusesNodeId) {
+  class CaseInsensitiveRegularFileServer : public FuseServer {
+   public:
+    void SetRejectCreateWithEnosys(bool reject) {
+      reject_create_with_enosys_.store(reject, std::memory_order_relaxed);
+    }
+
+   protected:
+    testing::AssertionResult HandleCreate(const std::shared_ptr<Node>& dir_node,
+                                          const struct fuse_in_header& in_header,
+                                          const struct fuse_create_in* create_in,
+                                          const char* name) override {
+      if (reject_create_with_enosys_.load(std::memory_order_relaxed)) {
+        return WriteDataFreeResponse(in_header, -ENOSYS);
+      }
+      const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+      if (!dir) {
+        return WriteDataFreeResponse(in_header, -ENOTDIR);
+      }
+
+      std::shared_ptr<File> node = FindOrCreateFile(dir, name);
+      struct {
+        fuse_entry_out entry_out;
+        fuse_open_out open_out;
+      } response = {};
+      node->PopulateEntry(response.entry_out);
+      response.open_out.fh = GetNextFileHandle();
+      return WriteStructResponse(in_header, response);
+    }
+
+    testing::AssertionResult HandleMknod(const std::shared_ptr<Node>& dir_node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_mknod_in* mknod_in,
+                                         const char* name) override {
+      const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+      if (!dir) {
+        return WriteDataFreeResponse(in_header, -ENOTDIR);
+      }
+      if (!S_ISREG(mknod_in->mode)) {
+        return FuseServer::HandleMknod(dir_node, in_header, mknod_in, name);
+      }
+
+      std::shared_ptr<File> node = FindOrCreateFile(dir, name);
+      fuse_entry_out entry_out = {};
+      node->PopulateEntry(entry_out);
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+   private:
+    testing::AssertionResult HandleWrite(std::shared_ptr<Node> node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_write_in* write_in,
+                                         const void* buffer) override {
+      std::scoped_lock guard(data_mtx_);
+      std::string& content = contents_[in_header.nodeid];
+      size_t end = static_cast<size_t>(write_in->offset) + write_in->size;
+      if (content.size() < end) {
+        content.resize(end);
+      }
+      memcpy(content.data() + write_in->offset, buffer, write_in->size);
+      node->SetSize(content.size());
+
+      fuse_write_out write_out = {
+          .size = write_in->size,
+      };
+      return WriteStructResponse(in_header, write_out);
+    }
+
+    testing::AssertionResult HandleRead(std::shared_ptr<Node> node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_read_in* read_in) override {
+      std::scoped_lock guard(data_mtx_);
+      const std::string& content = contents_[in_header.nodeid];
+      if (read_in->offset >= content.size()) {
+        return WriteDataResponse(in_header, nullptr, 0);
+      }
+      size_t available = content.size() - static_cast<size_t>(read_in->offset);
+      size_t to_read = std::min<size_t>(read_in->size, available);
+      return WriteDataResponse(in_header, content.data() + read_in->offset, to_read);
+    }
+
+    std::shared_ptr<File> FindOrCreateFile(const std::shared_ptr<Directory>& dir,
+                                           const char* name) {
+      std::scoped_lock guard(files_mtx_);
+      for (const auto& [existing_name, existing_file] : files_) {
+        if (strcasecmp(existing_name.c_str(), name) == 0) {
+          return existing_file;
+        }
+      }
+      std::shared_ptr<File> node = fs().AddFileAt(dir, std::string(name));
+      node->SetPermissions(0644u);
+      node->SetEntryValidDuration(60);
+      node->SetAttrValidDuration(60);
+      files_.emplace_back(name, node);
+      return node;
+    }
+
+    std::atomic_bool reject_create_with_enosys_ = false;
+    std::mutex files_mtx_;
+    std::vector<std::pair<std::string, std::shared_ptr<File>>> files_;
+    std::mutex data_mtx_;
+    std::unordered_map<uint64_t, std::string> contents_;
+  };
+
+  auto server = std::make_shared<CaseInsensitiveRegularFileServer>();
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  auto verify_case_insensitive_create = [&](const std::string& lower_name,
+                                            const std::string& upper_name,
+                                            std::string_view payload) {
+    const std::string lower_path = GetMountDir() + "/" + lower_name;
+    const std::string upper_path = GetMountDir() + "/" + upper_name;
+
+    fbl::unique_fd lower_fd(open(lower_path.c_str(), O_RDWR | O_CREAT, 0644));
+    ASSERT_TRUE(lower_fd.is_valid()) << strerror(errno);
+    ASSERT_EQ(write(lower_fd.get(), payload.data(), payload.size()),
+              static_cast<ssize_t>(payload.size()))
+        << strerror(errno);
+
+    fbl::unique_fd upper_fd(open(upper_path.c_str(), O_RDWR | O_CREAT, 0644));
+    ASSERT_TRUE(upper_fd.is_valid()) << strerror(errno);
+
+    struct stat lower_st = {};
+    struct stat upper_st = {};
+    ASSERT_THAT(fstat(lower_fd.get(), &lower_st), SyscallSucceeds());
+    ASSERT_THAT(fstat(upper_fd.get(), &upper_st), SyscallSucceeds());
+    EXPECT_EQ(lower_st.st_ino, upper_st.st_ino);
+
+    std::string buf(payload.size() + 1, '\0');
+    ASSERT_EQ(read(upper_fd.get(), buf.data(), buf.size()), static_cast<ssize_t>(payload.size()))
+        << strerror(errno);
+    EXPECT_EQ(std::string_view(buf.data(), payload.size()), payload);
+  };
+
+  // Exercise FUSE_CREATE reusing a cached regular file's nodeid on a case-insensitive create.
+  ASSERT_NO_FATAL_FAILURE(verify_case_insensitive_create("media_file", "MEDIA_FILE", "hello"));
+
+  // Also exercise the FUSE_MKNOD fallback path for S_IFREG when FUSE_CREATE returns ENOSYS.
+  server->SetRejectCreateWithEnosys(true);
+  ASSERT_NO_FATAL_FAILURE(
+      verify_case_insensitive_create("fallback_file", "FALLBACK_FILE", "world"));
+}
+
+// Verifies the Linux invariant that FUSE request headers (`fuse_in_header.{uid, gid}`) carry the
+// calling task's active filesystem UID and GID (`fsuid`/`fsgid`) rather than its real UID and GID
+// across `FUSE_LOOKUP`, `FUSE_OPEN`, and `FUSE_ACCESS` (`faccessat2` with `AT_EACCESS`), while
+// `faccessat` without `AT_EACCESS` temporarily overrides credentials to the caller's real IDs.
+// Covers three credential configurations on an `allow_other` mount:
+// 1. Control: real, effective, saved, and filesystem IDs all set to the target pair.
+// 2. `setfsuid`/`setfsgid`: root task (ruid=rgid=euid=egid=0) updating only `fsuid`/`fsgid`.
+// 3. `seteuid`/`setegid`: root task (ruid=rgid=0) updating effective (and thus filesystem) IDs.
+TEST_F(FuseServerTest, RequestHeadersUseFilesystemIds) {
+  SKIP_UNLESS_PRIVILEGED(test_helper::CanSwitchUids());
+
+  struct RecordedCreds {
+    uint32_t uid;
+    uint32_t gid;
+  };
+
+  class RecordingCredsFuseServer : public FuseServer {
+   public:
+    void SetTargetNode(std::shared_ptr<Node> target) { target_ = std::move(target); }
+
+    void Clear() {
+      std::scoped_lock guard(creds_mtx_);
+      lookup_creds_.clear();
+      open_creds_.clear();
+      access_creds_.clear();
+    }
+
+    std::vector<RecordedCreds> LookupCreds() {
+      std::scoped_lock guard(creds_mtx_);
+      return lookup_creds_;
+    }
+
+    std::vector<RecordedCreds> OpenCreds() {
+      std::scoped_lock guard(creds_mtx_);
+      return open_creds_;
+    }
+
+    std::vector<RecordedCreds> AccessCreds() {
+      std::scoped_lock guard(creds_mtx_);
+      return access_creds_;
+    }
+
+   protected:
+    testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      if (std::string_view(name) == "target") {
+        std::scoped_lock guard(creds_mtx_);
+        lookup_creds_.push_back({.uid = in_header.uid, .gid = in_header.gid});
+      }
+      return FuseServer::HandleLookup(node, in_header, name);
+    }
+
+    testing::AssertionResult HandleOpen(const std::shared_ptr<Node>& node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_open_in* open_in) override {
+      if (node == target_) {
+        std::scoped_lock guard(creds_mtx_);
+        open_creds_.push_back({.uid = in_header.uid, .gid = in_header.gid});
+      }
+      return FuseServer::HandleOpen(node, in_header, open_in);
+    }
+
+    testing::AssertionResult HandleAccess(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const struct fuse_access_in* access_in) override {
+      if (node == target_) {
+        std::scoped_lock guard(creds_mtx_);
+        access_creds_.push_back({.uid = in_header.uid, .gid = in_header.gid});
+      }
+      return FuseServer::HandleAccess(node, in_header, access_in);
+    }
+
+   private:
+    std::shared_ptr<Node> target_;
+    std::mutex creds_mtx_;
+    std::vector<RecordedCreds> lookup_creds_ __TA_GUARDED(creds_mtx_);
+    std::vector<RecordedCreds> open_creds_ __TA_GUARDED(creds_mtx_);
+    std::vector<RecordedCreds> access_creds_ __TA_GUARDED(creds_mtx_);
+  };
+
+  auto server = std::make_shared<RecordingCredsFuseServer>();
+  std::shared_ptr<File> target = server->fs().AddFileAtRoot("target");
+  ASSERT_TRUE(target);
+  server->SetTargetNode(target);
+
+  ASSERT_TRUE(Mount(server, /*mount_flags=*/0, "allow_other"));
+  server->WaitForInit();
+
+  // Open the mount root before dropping credentials so unprivileged children do not need search
+  // permission on parent temporary directories.
+  fbl::unique_fd mount_fd(open(GetMountDir().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(mount_fd.is_valid()) << strerror(errno);
+
+  auto run_in_child = [&](const std::function<void()>& apply_creds,
+                          const std::function<void()>& action) {
+    server->Clear();
+
+    test_helper::ForkHelper fork_helper;
+    fork_helper.RunInForkedProcess([&] {
+      ASSERT_NO_FATAL_FAILURE(apply_creds());
+      action();
+    });
+    ASSERT_TRUE(fork_helper.WaitForChildren());
+  };
+
+  auto expect_all_match = [](const char* op_name, const std::vector<RecordedCreds>& recorded,
+                             uid_t expected_uid, gid_t expected_gid) {
+    SCOPED_TRACE(op_name);
+    ASSERT_FALSE(recorded.empty());
+    for (const RecordedCreds& creds : recorded) {
+      EXPECT_EQ(creds.uid, static_cast<uint32_t>(expected_uid));
+      EXPECT_EQ(creds.gid, static_cast<uint32_t>(expected_gid));
+    }
+  };
+
+  auto run_case = [&](const char* label, uid_t expected_fs_uid, gid_t expected_fs_gid,
+                      uid_t expected_real_uid, gid_t expected_real_gid,
+                      const std::function<void()>& apply_creds) {
+    SCOPED_TRACE(label);
+
+    ASSERT_NO_FATAL_FAILURE(run_in_child(apply_creds, [&] {
+      fbl::unique_fd fd(openat(mount_fd.get(), "target", O_RDONLY));
+      ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+      fd.reset();
+
+      ASSERT_EQ(syscall(SYS_faccessat2, mount_fd.get(), "target", R_OK, AT_EACCESS), 0)
+          << strerror(errno);
+    }));
+    expect_all_match("FUSE_LOOKUP (fscred)", server->LookupCreds(), expected_fs_uid,
+                     expected_fs_gid);
+    expect_all_match("FUSE_OPEN (fscred)", server->OpenCreds(), expected_fs_uid, expected_fs_gid);
+    expect_all_match("FUSE_ACCESS (AT_EACCESS)", server->AccessCreds(), expected_fs_uid,
+                     expected_fs_gid);
+
+    // Without AT_EACCESS, faccessat overrides credentials to the caller's real UID and GID.
+    ASSERT_NO_FATAL_FAILURE(run_in_child(apply_creds, [&] {
+      ASSERT_EQ(faccessat(mount_fd.get(), "target", R_OK, 0), 0) << strerror(errno);
+    }));
+    expect_all_match("FUSE_LOOKUP (faccessat real)", server->LookupCreds(), expected_real_uid,
+                     expected_real_gid);
+    expect_all_match("FUSE_ACCESS (faccessat real)", server->AccessCreds(), expected_real_uid,
+                     expected_real_gid);
+  };
+
+  constexpr uid_t kControlUid = 1201;
+  constexpr gid_t kControlGid = 2201;
+  run_case("control_setresuid", kControlUid, kControlGid, kControlUid, kControlGid, [&] {
+    ASSERT_EQ(setresgid(kControlGid, kControlGid, kControlGid), 0) << strerror(errno);
+    ASSERT_EQ(setresuid(kControlUid, kControlUid, kControlUid), 0) << strerror(errno);
+  });
+
+  constexpr uid_t kFsUid = 1202;
+  constexpr gid_t kFsGid = 2202;
+  run_case("setfsuid_setfsgid", kFsUid, kFsGid, /*expected_real_uid=*/0, /*expected_real_gid=*/0,
+           [&] {
+             ASSERT_EQ(setresgid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setresuid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setfsgid(kFsGid), 0);
+             ASSERT_EQ(setfsgid(-1), static_cast<int>(kFsGid));
+             ASSERT_EQ(setfsuid(kFsUid), 0);
+             ASSERT_EQ(setfsuid(-1), static_cast<int>(kFsUid));
+             ASSERT_EQ(getuid(), 0u);
+             ASSERT_EQ(geteuid(), 0u);
+             ASSERT_EQ(getgid(), 0u);
+             ASSERT_EQ(getegid(), 0u);
+           });
+
+  constexpr uid_t kEffUid = 1203;
+  constexpr gid_t kEffGid = 2203;
+  run_case("seteuid_setegid", kEffUid, kEffGid, /*expected_real_uid=*/0, /*expected_real_gid=*/0,
+           [&] {
+             ASSERT_EQ(setresgid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setresuid(0, 0, 0), 0) << strerror(errno);
+             ASSERT_EQ(setegid(kEffGid), 0) << strerror(errno);
+             ASSERT_EQ(seteuid(kEffUid), 0) << strerror(errno);
+             ASSERT_EQ(getuid(), 0u);
+             ASSERT_EQ(geteuid(), kEffUid);
+             ASSERT_EQ(getgid(), 0u);
+             ASSERT_EQ(getegid(), kEffGid);
+           });
+}
+
+}  // namespace

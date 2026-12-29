@@ -79,6 +79,7 @@ rustc_library("thermal") {
     "//src/lib/fuchsia-component",
     "//src/starnix/kernel/core",
     "//src/starnix/kernel/cpu_class",
+    "//src/starnix/kernel/service_watcher",
     "//src/starnix/lib/linux_uapi",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_sync",
@@ -86,6 +87,7 @@ rustc_library("thermal") {
     "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
     "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
     "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
+    "//src/starnix/modules/generic_netlink",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
   ]
@@ -116,6 +118,7 @@ rustc_test("thermal_test") {
            "//src/lib/fuchsia-component",
            "//src/starnix/kernel/core",
            "//src/starnix/kernel/cpu_class",
+           "//src/starnix/kernel/service_watcher",
            "//src/starnix/lib/linux_uapi",
            "//src/starnix/lib/starnix_logging",
            "//src/starnix/lib/starnix_sync",
@@ -123,6 +126,7 @@ rustc_test("thermal_test") {
            "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
            "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
            "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
+           "//src/starnix/modules/generic_netlink",
            "//third_party/rust_crates:anyhow",
            "//third_party/rust_crates:futures",
          ] +

@@ -1000,6 +1000,10 @@ zx_status_t Device::ConnectNsProtocol(const char* protocol_name, zx::channel req
 }
 
 zx_status_t Device::PublishInspect(zx::vmo inspect_vmo) {
+  if (!inspect_vmo.is_valid()) {
+    logger_->log(fdf::ERROR, "Device {} passed invalid inspect vmo", OutgoingName());
+    return ZX_ERR_BAD_HANDLE;
+  }
   inspect_vmo_.emplace(std::move(inspect_vmo));
   zx::vmo publishable;
   auto status = inspect_vmo_->duplicate(ZX_RIGHT_SAME_RIGHTS, &publishable);

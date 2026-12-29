@@ -624,6 +624,10 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // Flatland1 sessions through the facade, where each image or filled rect is a
   // single-layer stack.
   std::pmr::unordered_map<LayerHandle, LayerObject> layer_objects_;
+  // True when at least one Flatland2 `LayerObject` has `image_set_this_present`,
+  // `damage_set_this_present`, or `image_unbound_this_present` set since the last `Present()`,
+  // allowing `Present()` to skip scanning `layer_objects_` on transform/opacity-only frames.
+  bool has_pending_layer_content_updates_ = false;
   std::pmr::unordered_map<TransformHandle, LayerStackData> layer_stacks_;
   std::pmr::unordered_map<LayerStackId, TransformHandle> layer_stack_handles_;
 
@@ -696,9 +700,10 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // No-op for a layer with no bound image.
   void UnbindLayerImage(LayerObject& layer);
 
-  // Binds `id` to `layer`, replacing any current binding.  `id` must map to an existing image;
-  // rebinding the same image is a no-op.  Manages ref-counts of incoming/outgoing images.
-  // The incoming image's width/height are copied into the layer's `ImageModeProperties`.
+  // Binds `id` to `layer`, replacing any current binding. `id` must map to an existing image.
+  // Rebinding the same image counts as a new binding, sets `image_set_this_present`, and causes
+  // `content_serial` to advance on the next `Present()`. Manages ref-counts of incoming/outgoing
+  // images. The incoming image's width/height are copied into the layer's `ImageModeProperties`.
   void BindLayerImage(LayerObject& layer, allocation::GlobalImageId id);
 
   // Releases `images` through `image_importer_` and forgets their import

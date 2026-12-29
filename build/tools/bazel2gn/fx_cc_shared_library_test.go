@@ -204,6 +204,126 @@ fx_cc_shared_library(
 	output_name = "bar"
 }`,
 		},
+		{
+			name: "version_script alone",
+			bazel: `fx_cc_shared_library(
+	name = "zxio_standalone",
+	build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+	version_script = "zxio_standalone.ld",
+	visibility = [":__pkg__"],
+	deps = [":zxio"],
+)`,
+			wantGN: `shared_library("zxio_standalone") {
+	configs += [
+		"//build/config/fuchsia:static_cpp_standard_library",
+	]
+	visibility = [
+		":*",
+	]
+	public_deps = [
+		":zxio",
+	]
+	inputs = [ "zxio_standalone.ld" ]
+	ldflags = [ "-Wl,--version-script=" + rebase_path("zxio_standalone.ld", root_build_dir) ]
+}`,
+		},
+		{
+			name: "version_script with colon label",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = ":foo.ld",
+)`,
+			wantGN: `shared_library("foo") {
+	inputs = [ "foo.ld" ]
+	ldflags = [ "-Wl,--version-script=" + rebase_path("foo.ld", root_build_dir) ]
+}`,
+		},
+		{
+			name: "version_script with cross-package label",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = "//pkg/sub:foo.ld",
+)`,
+			wantGN: `shared_library("foo") {
+	inputs = [ "//pkg/sub/foo.ld" ]
+	ldflags = [ "-Wl,--version-script=" + rebase_path("//pkg/sub/foo.ld", root_build_dir) ]
+}`,
+		},
+		{
+			name: "version_script with user_link_flags",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	user_link_flags = ["-Wl,-z,defs"],
+	version_script = "foo.ld",
+)`,
+			wantGN: `shared_library("foo") {
+	ldflags = [
+		"-Wl,-z,defs",
+	]
+	inputs = [ "foo.ld" ]
+	ldflags += [ "-Wl,--version-script=" + rebase_path("foo.ld", root_build_dir) ]
+}`,
+		},
+		{
+			name: "version_script with conditional user_link_flags without default",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	user_link_flags = select({
+		"@platforms//os:fuchsia": ["-Wl,-z,defs"],
+	}),
+	version_script = "foo.ld",
+)`,
+			wantGN: `shared_library("foo") {
+	ldflags = []
+	if (is_fuchsia) {
+		ldflags = [
+			"-Wl,-z,defs",
+		]
+	}
+	inputs = [ "foo.ld" ]
+	ldflags += [ "-Wl,--version-script=" + rebase_path("foo.ld", root_build_dir) ]
+}`,
+		},
+		{
+			name: "version_script with raw_attribute appends",
+			bazel: `# @bazel2gn:raw_attribute:inputs += [ "extra.ld" ]
+# @bazel2gn:raw_attribute:ldflags += [ "-Wl,-z,defs" ]
+fx_cc_shared_library(
+	name = "foo",
+	version_script = "foo.ld",
+)`,
+			wantGN: `shared_library("foo") {
+	inputs = [ "foo.ld" ]
+	ldflags = [ "-Wl,--version-script=" + rebase_path("foo.ld", root_build_dir) ]
+	inputs += [ "extra.ld" ]
+	ldflags += [ "-Wl,-z,defs" ]
+}`,
+		},
+		{
+			name: "version_script set to None",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = None,
+)`,
+			wantGN: `shared_library("foo") {
+}`,
+		},
+		{
+			name: "fx_cc_shared_library_zx with version_script",
+			bazel: `fx_cc_shared_library_zx(
+	name = "foo",
+	includes = ["include"],
+	version_script = "foo.ld",
+)`,
+			wantGN: `zx_library("foo") {
+	includes = [
+		"include",
+	]
+	inputs = [ "foo.ld" ]
+	ldflags = [ "-Wl,--version-script=" + rebase_path("foo.ld", root_build_dir) ]
+	sdk = "shared"
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
@@ -305,6 +425,75 @@ fx_cc_shared_library(
 	shared_lib_name = "liblibfoo.so",
 )`,
 			wantErr: `output file name "liblibfoo.so" starting with "liblib" is not supported by GN shared_library()`,
+		},
+		{
+			name: "non-literal version_script",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = select({
+		"@platforms//os:fuchsia": "foo.ld",
+		"//conditions:default": "bar.ld",
+	}),
+)`,
+			wantErr: "version_script of fx_cc_shared_library must be a string literal",
+		},
+		{
+			name: "empty version_script",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = "",
+)`,
+			wantErr: "version_script of fx_cc_shared_library must not be empty",
+		},
+		{
+			name: "external repo version_script",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = "@other//:foo.ld",
+)`,
+			wantErr: "labels in external repositories are not supported",
+		},
+		{
+			name: "version_script without file part",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = "//pkg/foo",
+)`,
+			wantErr: "expected a label of a file in the form //path/to:file",
+		},
+		{
+			name: "version_script and raw inputs annotation",
+			bazel: `# @bazel2gn:raw_attribute:inputs = [ "other.ld" ]
+fx_cc_shared_library(
+	name = "foo",
+	version_script = "foo.ld",
+)`,
+			wantErr: "sets both version_script and a `# @bazel2gn:raw_attribute:inputs` annotation",
+		},
+		{
+			name: "version_script and raw ldflags annotation",
+			bazel: `# @bazel2gn:raw_attribute:ldflags = [ "-Wl,-z,defs" ]
+fx_cc_shared_library(
+	name = "foo",
+	version_script = "foo.ld",
+)`,
+			wantErr: "sets both version_script and a `# @bazel2gn:raw_attribute:ldflags` annotation",
+		},
+		{
+			name: "version_script with raw_overwrite",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = "foo.ld",  # @bazel2gn:raw_overwrite:"bar.ld"
+)`,
+			wantErr: "is not supported on version_script of fx_cc_shared_library",
+		},
+		{
+			name: "version_script with path_overwrite",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	version_script = "foo.ld",  # @bazel2gn:path_overwrite:bar.ld
+)`,
+			wantErr: "is not supported on version_script of fx_cc_shared_library",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -62,6 +62,7 @@ rustc_library("regio") {
   visibility = [
     ":*",
     "//zircon/kernel/*",
+    "//zircon/system/ulib/uart:*",
   ]
   deps = [ "//zircon/system/ulib/mmio-ptr:mmio-ptr-rs" ]
   if (toolchain_environment == "kernel") {

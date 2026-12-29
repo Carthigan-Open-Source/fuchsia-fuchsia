@@ -133,7 +133,7 @@ def write_file_if_changed(path: str, contents: str) -> None:
 
 def contents_changed(path: str, contents: str) -> bool:
     try:
-        with open(path, "r") as file:
+        with open(path) as file:
             existing_contents = file.read()
             return existing_contents != contents
     except Exception:

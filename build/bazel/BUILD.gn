@@ -65,6 +65,13 @@ generated_file("assembly_developer_overrides") {
   output_conversion = "json"
 }
 
+# Marker target depended on by `bazel_test_suite()` targets whose `test_kinds`
+# includes `"e2e"`, so `assert_no_deps = e2e_test_libs` prevents E2E Bazel
+# tests from being placed under `no_e2e` test groups.
+group("e2e_test_marker") {
+  testonly = true
+}
+
 group("tests") {
   testonly = true
   deps = [
@@ -248,10 +255,16 @@ generated_file("gn_build_variables_for_bazel") {
   declaration = "//build/info/info.gni"
   import(declaration)
   contents += [
+    # Export a narrow boolean instead of the full `build_info_product` string
+    # so switching between non-terminal product configurations (such as
+    # `fuchsia`, `core`, `minimal`, `workbench`) does not rewrite
+    # `@fuchsia_build_info//:args.bzl` and invalidate every Bazel action. Only
+    # `//src/camera/bin/{device,usb_device}` branch on the legacy `"terminal"`
+    # product quirk.
     {
-      name = "build_info_product"
-      value = build_info_product
-      type = "string"
+      name = "is_terminal_product"
+      value = build_info_product == "terminal"
+      type = "bool"
       location = declaration
     },
     {
@@ -327,7 +340,7 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//build/config/compilation_modes.gni:compilation_mode)
 
-  # LINT.IfChange
+  # LINT.IfChange(sdk_config)
   declaration = "//sdk/config.gni"
   import(declaration)
   contents += [
@@ -337,9 +350,17 @@ generated_file("gn_build_variables_for_bazel") {
       type = "string"
       location = declaration
     },
+    {
+      # Exposed under the Bazel-side `idk_` name while the GN arg remains
+      # `sdk_cross_compile_host_tools`.
+      name = "idk_cross_compile_host_tools"
+      value = sdk_cross_compile_host_tools
+      type = "bool"
+      location = declaration
+    },
   ]
 
-  # LINT.ThenChange(//sdk/config.gni)
+  # LINT.ThenChange(//sdk/config.gni:sdk_config)
 
   # LINT.IfChange
   declaration = "//build/sdk/config.gni"
@@ -684,37 +705,37 @@ generated_file("gn_build_variables_for_bazel") {
   _asan_default_options = asan_default_options
   if (_asan_default_options == "") {
     _asan_default_options = []
-  } else if (_asan_default_options == "$_asan_default_options") {
+  } else if (type(_asan_default_options) == "string") {
     _asan_default_options = [ _asan_default_options ]
   }
   _hwasan_default_options = hwasan_default_options
   if (_hwasan_default_options == "") {
     _hwasan_default_options = []
-  } else if (_hwasan_default_options == "$_hwasan_default_options") {
+  } else if (type(_hwasan_default_options) == "string") {
     _hwasan_default_options = [ _hwasan_default_options ]
   }
   _lsan_default_options = lsan_default_options
   if (_lsan_default_options == "") {
     _lsan_default_options = []
-  } else if (_lsan_default_options == "$_lsan_default_options") {
+  } else if (type(_lsan_default_options) == "string") {
     _lsan_default_options = [ _lsan_default_options ]
   }
   _scudo_default_options = scudo_default_options
   if (_scudo_default_options == "") {
     _scudo_default_options = []
-  } else if (_scudo_default_options == "$_scudo_default_options") {
+  } else if (type(_scudo_default_options) == "string") {
     _scudo_default_options = [ _scudo_default_options ]
   }
   _tsan_default_options = tsan_default_options
   if (_tsan_default_options == "") {
     _tsan_default_options = []
-  } else if (_tsan_default_options == "$_tsan_default_options") {
+  } else if (type(_tsan_default_options) == "string") {
     _tsan_default_options = [ _tsan_default_options ]
   }
   _ubsan_default_options = ubsan_default_options
   if (_ubsan_default_options == "") {
     _ubsan_default_options = []
-  } else if (_ubsan_default_options == "$_ubsan_default_options") {
+  } else if (type(_ubsan_default_options) == "string") {
     _ubsan_default_options = [ _ubsan_default_options ]
   }
 

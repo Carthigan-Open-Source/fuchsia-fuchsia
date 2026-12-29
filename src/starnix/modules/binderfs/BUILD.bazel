@@ -81,7 +81,6 @@ rustc_library(
 # @bazel2gn:raw_attribute:if (is_lto_variant || optimize == "size_lto" || optimize == "size_thinlto") { _concurrent_jobs = concurrent_jobs.link_highmem configs += _concurrent_jobs.configs forward_variables_from(_concurrent_jobs.vars, "*") }
 rustc_test(
     name = "binderfs_test",
-    compile_data = ["//src/starnix/lib/selinux:testdata/micro_policies/hooks_tests_policy"],
     crate = ":binderfs",
     # Matches program.binary in meta/starnix_binderfs_tests.cml for the generated GN test.
     crate_name = "starnix_modules_binderfs_lib_test",
@@ -95,6 +94,7 @@ rustc_test(
     deps = [
         "//src/lib/fuchsia",
         "//src/starnix/lib/role_overrides",
+        "//src/starnix/lib/selinux/testdata:selinux_test_policies",
         "//src/starnix/lib/starnix_task_command",
         "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:memoffset",

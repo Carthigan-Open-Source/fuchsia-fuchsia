@@ -10,9 +10,9 @@
 #include <lib/trace/event.h>
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <sstream>
-#include <tuple>
 
 #include "src/ui/scenic/lib/scheduling/fixed_rate_scheduling_policy.h"
 #include "src/ui/scenic/lib/scheduling/vrr_scheduling_policy.h"
@@ -45,11 +45,16 @@ DefaultFrameScheduler::DefaultFrameScheduler(std::unique_ptr<FramePredictor> pre
   FX_DCHECK(frame_predictor_);
 
   inspect_frame_number_ = inspect_node_.CreateUint("most_recent_frame_number", frame_number_);
-  inspect_wakeups_without_render_ = inspect_node_.CreateUint("wakeups_without_rendering", 0);
-  inspect_last_successful_update_start_time_ =
-      inspect_node_.CreateUint("last_successful_update_start_time", 0);
-  inspect_last_successful_target_presentation_time_ =
-      inspect_node_.CreateUint("last_successful_target_presentation_time", 0);
+  inspect_lazy_values_ = inspect_node_.CreateLazyValues("FrameSchedulerStats", [this] {
+    inspect::Inspector inspector;
+    inspect::Node& root = inspector.GetRoot();
+    root.CreateUint("wakeups_without_rendering", wakeups_without_render_, &inspector);
+    root.CreateUint("last_successful_update_start_time", last_successful_update_start_time_.get(),
+                    &inspector);
+    root.CreateUint("last_successful_target_presentation_time",
+                    last_successful_target_presentation_time_.get(), &inspector);
+    return fpromise::make_ok_promise(std::move(inspector));
+  });
 }
 
 DefaultFrameScheduler::~DefaultFrameScheduler() {}
@@ -64,7 +69,8 @@ void DefaultFrameScheduler::Initialize(std::shared_ptr<const VsyncTiming> vsync_
   FX_CHECK(vsync_timing_ == nullptr) << "Tried to initialize twice";
   FX_CHECK(vsync_timing != nullptr);
   vsync_timing_ = std::move(vsync_timing);
-  switch (scheduling_mode) {
+  scheduling_mode_ = scheduling_mode;
+  switch (scheduling_mode_) {
     case SchedulingMode::kVrr:
       scheduling_policy_ =
           std::make_unique<VrrSchedulingPolicy>(vsync_timing_, std::move(frame_predictor_));
@@ -79,6 +85,97 @@ void DefaultFrameScheduler::Initialize(std::shared_ptr<const VsyncTiming> vsync_
   on_frame_presented_ = std::move(on_frame_presented);
   render_scheduled_frame_ = std::move(render_scheduled_frame);
   notify_expected_present_ = std::move(notify_expected_present);
+}
+
+bool DefaultFrameScheduler::SkipsOnFramePresented(SessionId session_id) const {
+  return std::ranges::contains(sessions_skipping_on_frame_presented_, session_id);
+}
+
+void DefaultFrameScheduler::SetSessionSkipsOnFramePresented(SessionId session_id) {
+  FX_DCHECK(!SkipsOnFramePresented(session_id));
+  FX_DCHECK(presents_.lower_bound({.session_id = session_id, .present_id = 0}) ==
+            presents_.upper_bound(
+                {.session_id = session_id, .present_id = std::numeric_limits<PresentId>::max()}))
+      << "SetSessionSkipsOnFramePresented() must be called before scheduling updates";
+  sessions_skipping_on_frame_presented_.push_back(session_id);
+}
+
+size_t DefaultFrameScheduler::GetPresentCountForTest(SessionId session_id) const {
+  const auto begin_it = presents_.lower_bound({.session_id = session_id, .present_id = 0});
+  const auto end_it = presents_.upper_bound(
+      {.session_id = session_id, .present_id = std::numeric_limits<PresentId>::max()});
+  return static_cast<size_t>(std::distance(begin_it, end_it));
+}
+
+void DefaultFrameScheduler::OnHardwareVsyncEdge(zx::time edge_time) {
+  if (!vsync_timing_ || !frame_render_task_.is_pending() ||
+      !pending_vsync_edge_barrier_.has_value()) {
+    return;
+  }
+
+  const zx::time now = zx::time(async_now(dispatcher_));
+  const ScheduledFrameTimes pending{
+      .wakeup_time = wakeup_time_,
+      .target_presentation_time = next_target_presentation_time_,
+      .vsync_edge_barrier = pending_vsync_edge_barrier_,
+  };
+  const std::optional<ScheduledFrameTimes> resolved =
+      FrameSchedulingPolicy::ResolveHardwareVsyncEdge(pending, edge_time, now,
+                                                      vsync_timing_->vsync_interval());
+  if (!resolved.has_value()) {
+    return;
+  }
+
+  const zx::time barrier = pending_vsync_edge_barrier_->edge_time;
+  pending_vsync_edge_barrier_ = resolved->vsync_edge_barrier;
+  next_target_presentation_time_ = resolved->target_presentation_time;
+  wakeup_time_ = resolved->wakeup_time;
+
+  TRACE_INSTANT("gfx", "DefaultFrameScheduler::OnHardwareVsyncEdge", TRACE_SCOPE_THREAD,
+                "edge_time", edge_time.get(), "barrier", barrier.get(), "target_presentation_time",
+                next_target_presentation_time_.get(), "wakeup_time", wakeup_time_.get());
+  FLATLAND_VERBOSE_LOG << "FrameScheduler::OnHardwareVsyncEdge() edge_time=" << edge_time.get()
+                       << "  barrier=" << barrier.get()
+                       << "  target=" << next_target_presentation_time_.get()
+                       << "  wakeup=" << wakeup_time_.get();
+
+  frame_render_task_.Cancel();
+  frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
+}
+
+void DefaultFrameScheduler::SetVsyncTiming(std::shared_ptr<const VsyncTiming> vsync_timing,
+                                           std::optional<SchedulingMode> scheduling_mode) {
+  FX_CHECK(vsync_timing_ != nullptr) << "SetVsyncTiming() called before Initialize()";
+  FX_CHECK(vsync_timing != nullptr);
+  const SchedulingMode target_mode = scheduling_mode.value_or(scheduling_mode_);
+  if (vsync_timing_ == vsync_timing && scheduling_mode_ == target_mode) {
+    return;
+  }
+  vsync_timing_ = std::move(vsync_timing);
+  if (scheduling_mode_ != target_mode) {
+    scheduling_mode_ = target_mode;
+    auto predictor = scheduling_policy_->TakeFramePredictor();
+    switch (scheduling_mode_) {
+      case SchedulingMode::kVrr:
+        scheduling_policy_ =
+            std::make_unique<VrrSchedulingPolicy>(vsync_timing_, std::move(predictor));
+        break;
+      case SchedulingMode::kFixedRate:
+        scheduling_policy_ =
+            std::make_unique<FixedRateSchedulingPolicy>(vsync_timing_, std::move(predictor));
+        break;
+    }
+    if (in_flight_target_presentation_time_.has_value()) {
+      scheduling_policy_->OnFrameRenderStarted(*in_flight_target_presentation_time_);
+    }
+  } else {
+    scheduling_policy_->SetVsyncTiming(vsync_timing_);
+  }
+  if (frame_render_task_.is_pending()) {
+    frame_render_task_.Cancel();
+    pending_vsync_edge_barrier_.reset();
+    ReschedulePendingWakeup();
+  }
 }
 
 void DefaultFrameScheduler::NotifyExpectedPresent(SessionId session_id,
@@ -121,7 +218,8 @@ void DefaultFrameScheduler::RequestFrame(const WakeupCandidates& candidates) {
                  next.wakeup_time.get() / 1'000'000, "current wakeup time",
                  wakeup_time_.get() / 1'000'000, "now", now.get() / 1'000'000, "has_asap",
                  candidates.asap_requested_time.has_value(), "has_predicted",
-                 candidates.predicted_requested_time.has_value());
+                 candidates.predicted_requested_time.has_value(), "has_vsync_edge_barrier",
+                 next.vsync_edge_barrier.has_value());
 
   // Output target and wakeup times in nanoseconds.
   // Logging the first few frames to find common startup bugs.
@@ -134,16 +232,34 @@ void DefaultFrameScheduler::RequestFrame(const WakeupCandidates& candidates) {
                          << "  wakeup=" << next.wakeup_time.get();
   }
 
-  // If there is no render waiting we should schedule a frame. Likewise, if the newly predicted
-  // wake up time is earlier than the current one, or wakes at the same time (e.g. `now`) for an
-  // earlier target VSync, we need to reschedule so `next_target_presentation_time_` does not stay
-  // pointed at a later VSync and prematurely collect future updates.
-  if (!frame_render_task_.is_pending() ||
-      std::tie(next.wakeup_time, next.target_presentation_time) <
-          std::tie(wakeup_time_, next_target_presentation_time_)) {
+  // If there is no render waiting we should schedule a frame. Likewise, if the candidate precedes
+  // the current wakeup (or an immediate non-barrier candidate preempts an overdue non-paced
+  // barrier), reschedule so `next_target_presentation_time_` does not stay pointed at a later
+  // VSync or stall behind a late hardware edge. If an armed non-paced barrier still wins but the
+  // candidate needs an earlier deterministic wakeup, tighten `wakeup_time_` to preserve its
+  // fallback render budget.
+  const ScheduledFrameTimes current{
+      .wakeup_time = wakeup_time_,
+      .target_presentation_time = next_target_presentation_time_,
+      .vsync_edge_barrier = pending_vsync_edge_barrier_,
+  };
+  const bool was_pending = frame_render_task_.is_pending();
+  if (!was_pending || next.ShouldPreempt(current, now)) {
     frame_render_task_.Cancel();
 
     next_target_presentation_time_ = next.target_presentation_time;
+    const bool tighten_non_paced_barrier = was_pending && next.vsync_edge_barrier.has_value() &&
+                                           !next.vsync_edge_barrier->is_in_flight_paced;
+    wakeup_time_ = tighten_non_paced_barrier ? std::min(next.wakeup_time, current.wakeup_time)
+                                             : next.wakeup_time;
+    pending_vsync_edge_barrier_ = next.vsync_edge_barrier;
+    frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
+  } else if (pending_vsync_edge_barrier_.has_value() &&
+             !pending_vsync_edge_barrier_->is_in_flight_paced && next.wakeup_time < wakeup_time_) {
+    // `next.vsync_edge_barrier` may still be set here because `ComputeNextWakeup()` folds a
+    // competing predicted session's earlier `wakeup_time` into the winning barrier candidate.
+    frame_render_task_.Cancel();
+
     wakeup_time_ = next.wakeup_time;
     frame_render_task_.PostForTime(dispatcher_, wakeup_time_);
   }
@@ -181,7 +297,35 @@ void DefaultFrameScheduler::HandleNextFrameRequest() {
   }
 }
 
+void DefaultFrameScheduler::ReschedulePendingWakeup() {
+  WakeupCandidates candidates = CollectPendingWakeupCandidates();
+  if (force_render_next_frame_) {
+    // Re-arm a pending `ForceRenderFrame()` immediately because `OnFramePresented()` or
+    // `SetVsyncTiming()` may have cancelled its wakeup with no pending session request.
+    candidates.AddAsap(zx::time(0));
+  } else if (deferred_render_.has_value()) {
+    // Deferred renders (including empty ones under `render_continuously_` or
+    // `force_render_next_frame_`) were already erased from `pending_present_requests_`, so
+    // `CollectPendingWakeupCandidates()` cannot recover their scheduling mode or requested
+    // presentation time. Preserve the minimum deferred ASAP timestamp so immediate ASAP requests
+    // wake at `now` while future ASAP requests pace post-VSync instead of presenting early; keep
+    // non-ASAP deferred frames paced via `FramePredictor` to avoid waking immediately after
+    // presentation and contending with sysmem buffer teardown.
+    if (deferred_render_->min_asap_requested_time.has_value()) {
+      candidates.AddAsap(*deferred_render_->min_asap_requested_time);
+    } else {
+      candidates.AddPredicted(zx::time(0));
+    }
+  } else if (render_continuously_) {
+    candidates.AddPredicted(zx::time(0));
+  }
+  if (!candidates.empty()) {
+    RequestFrame(candidates);
+  }
+}
+
 void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBase*, zx_status_t) {
+  pending_vsync_edge_barrier_.reset();
   const uint64_t frame_number = frame_number_;
 
   {
@@ -217,7 +361,6 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
       ApplyUpdates(target_presentation_time, wakeup_time_, frame_number);
 
   if (needs_render) {
-    inspect_last_successful_update_start_time_.Set(update_start_time.get());
     last_successful_update_start_time_ = update_start_time;
   }
 
@@ -232,7 +375,7 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
                          << "  target_presentation_time=" << target_presentation_time.get()
                          << "  skipping render because there is nothing to render.";
 
-    inspect_wakeups_without_render_.Set(++wakeups_without_render_);
+    ++wakeups_without_render_;
 
     TRACE_FLOW_END("gfx", "scenic_frame", frame_number);
 
@@ -283,11 +426,15 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
   TRACE_INSTANT("gfx", "Render start", TRACE_SCOPE_PROCESS, "Expected presentation time",
                 target_presentation_time.get(), "frame_number", frame_number);
 
-  const trace_flow_id_t frame_render_trace_id = TRACE_NONCE();
-  TRACE_FLOW_BEGIN("gfx", "render_to_presented", frame_render_trace_id);
+  const trace_flow_id_t frame_render_trace_id = TRACE_CATEGORY_ENABLED("gfx") ? TRACE_NONCE() : 0;
+  if (frame_render_trace_id) {
+    TRACE_FLOW_BEGIN("gfx", "render_to_presented", frame_render_trace_id);
+  }
   auto on_presented_callback = [=,
                                 weak = weak_factory_.GetWeakPtr()](const Timestamps& timestamps) {
-    TRACE_FLOW_END("gfx", "render_to_presented", frame_render_trace_id);
+    if (frame_render_trace_id) {
+      TRACE_FLOW_END("gfx", "render_to_presented", frame_render_trace_id);
+    }
     if (weak) {
       weak->HandleFramePresented(frame_number, render_start_time, target_presentation_time,
                                  timestamps);
@@ -300,6 +447,7 @@ void DefaultFrameScheduler::MaybeRenderFrame(async_dispatcher_t*, async::TaskBas
   inspect_frame_number_.Set(frame_number);
 
   force_render_next_frame_ = false;
+  in_flight_target_presentation_time_ = target_presentation_time;
   scheduling_policy_->OnFrameRenderStarted(target_presentation_time);
 
   // Render the frame.
@@ -318,13 +466,15 @@ void DefaultFrameScheduler::ScheduleUpdateForSession(zx::time requested_presenta
                                                      bool schedule_asap) {
   FX_DCHECK(id_pair.present_id != kInvalidPresentId);
   FX_DCHECK(id_pair.session_id != scheduling::kInvalidSessionId);
-  FX_DCHECK((presents_.lower_bound(id_pair) == presents_.end()) ||
-            (presents_.lower_bound(id_pair)->first.session_id != id_pair.session_id))
-      << "PresentIds for a Session must be submitted in order";
+  if (!SkipsOnFramePresented(id_pair.session_id)) {
+    FX_DCHECK((presents_.lower_bound(id_pair) == presents_.end()) ||
+              (presents_.lower_bound(id_pair)->first.session_id != id_pair.session_id))
+        << "PresentIds for a Session must be submitted in order";
 
-  // Reserve a slot so we can track and report the time that this present was latched, even if it is
-  // squashed with later ones.
-  presents_[id_pair] = std::nullopt;
+    // Reserve a slot so we can track and report the time that this present was latched, even if it
+    // is squashed with later ones.
+    presents_[id_pair] = std::nullopt;
+  }
 
   TRACE_DURATION("gfx", "DefaultFrameScheduler::ScheduleUpdateForSession",
                  "requested_presentation_time", requested_presentation_time.get() / 1'000'000);
@@ -346,21 +496,15 @@ void DefaultFrameScheduler::ScheduleUpdateForSession(zx::time requested_presenta
                          TA_UINT64(id_pair.present_id));
   }
 
-  const zx::time snapped_presentation_time = FramePredictor::SnapRequestedPresentationTime(
-      requested_presentation_time, vsync_timing_->last_vsync_time(),
-      vsync_timing_->vsync_interval());
-
   // Logging the first few frames to find common startup bugs.
   if (frame_number_ < kNumDebugFrames) {
     FX_LOGS(DEBUG) << "FrameScheduler::ScheduleUpdateForSession() session_id=" << id_pair.session_id
                    << "  present_id=" << id_pair.present_id
-                   << "  requested_presentation_time=" << requested_presentation_time.get()
-                   << "  snapped_presentation_time=" << snapped_presentation_time.get();
+                   << "  requested_presentation_time=" << requested_presentation_time.get();
   } else {
     FLATLAND_VERBOSE_LOG << "FrameScheduler::ScheduleUpdateForSession() session_id="
                          << id_pair.session_id << "  present_id=" << id_pair.present_id
-                         << "  requested_presentation_time=" << requested_presentation_time.get()
-                         << "  snapped_presentation_time=" << snapped_presentation_time.get();
+                         << "  requested_presentation_time=" << requested_presentation_time.get();
   }
 
   const trace_flow_id_t flow_id = trace_enabled ? TRACE_NONCE() : 0;
@@ -368,7 +512,7 @@ void DefaultFrameScheduler::ScheduleUpdateForSession(zx::time requested_presenta
     TRACE_FLOW_BEGIN("gfx", "request_to_render", flow_id);
   }
   pending_present_requests_.emplace(std::make_pair(
-      id_pair, PresentRequest{.requested_presentation_time = snapped_presentation_time,
+      id_pair, PresentRequest{.requested_presentation_time = requested_presentation_time,
                               .flow_id = flow_id,
                               .squashable = squashable,
                               .schedule_asap = schedule_asap}));
@@ -411,23 +555,30 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
     zx::duration duration =
         std::max(timestamps.render_done_time - render_start_time, zx::duration(0));
     scheduling_policy_->ReportRenderDuration(zx::duration(duration));
-    inspect_last_successful_target_presentation_time_.Set(target_presentation_time.get());
     last_successful_target_presentation_time_ = target_presentation_time;
   }
 
   const bool frame_dropped = timestamps.actual_presentation_time == kTimeDropped;
+  in_flight_target_presentation_time_.reset();
+  const std::optional<ScheduledFrameTimes> pending_wakeup =
+      frame_render_task_.is_pending()
+          ? std::optional<ScheduledFrameTimes>({
+                .wakeup_time = wakeup_time_,
+                .target_presentation_time = next_target_presentation_time_,
+                .vsync_edge_barrier = pending_vsync_edge_barrier_,
+            })
+          : std::nullopt;
   const bool cancel_pending_wakeup = scheduling_policy_->OnFramePresented({
       .actual_presentation_time =
           frame_dropped ? std::nullopt
                         : std::optional<zx::time>(timestamps.actual_presentation_time),
-      .pending_target_presentation_time =
-          frame_render_task_.is_pending() ? std::optional<zx::time>(next_target_presentation_time_)
-                                          : std::nullopt,
+      .pending_wakeup = pending_wakeup,
   });
   if (cancel_pending_wakeup) {
     // Cancel explicitly instead of relying on `RequestFrame()`, which only replaces a pending
-    // wakeup with an earlier `(wakeup_time, target_presentation_time)`.
+    // wakeup with an earlier `(effective_wakeup_time, target_presentation_time)`.
     frame_render_task_.Cancel();
+    pending_vsync_edge_barrier_.reset();
   }
 
   if (frame_dropped) {
@@ -456,30 +607,7 @@ void DefaultFrameScheduler::HandleFramePresented(uint64_t frame_number, zx::time
 
   sessions_with_unsquashable_updates_pending_presentation_.clear();
 
-  WakeupCandidates candidates = CollectPendingWakeupCandidates();
-  if (force_render_next_frame_) {
-    // Re-arm a pending `ForceRenderFrame()` immediately because `OnFramePresented()` may have
-    // cancelled its wakeup with no pending session request.
-    candidates.AddAsap(zx::time(0));
-  } else if (deferred_render_.has_value()) {
-    // Deferred renders (including empty ones under `render_continuously_` or
-    // `force_render_next_frame_`) were already erased from `pending_present_requests_`, so
-    // `CollectPendingWakeupCandidates()` cannot recover their scheduling mode or requested
-    // presentation time. Preserve the minimum deferred ASAP timestamp so immediate ASAP requests
-    // wake at `now` while future ASAP requests pace post-VSync instead of presenting early; keep
-    // non-ASAP deferred frames paced via `FramePredictor` to avoid waking immediately after
-    // presentation and contending with sysmem buffer teardown.
-    if (deferred_render_->min_asap_requested_time.has_value()) {
-      candidates.AddAsap(*deferred_render_->min_asap_requested_time);
-    } else {
-      candidates.AddPredicted(zx::time(0));
-    }
-  } else if (render_continuously_) {
-    candidates.AddPredicted(zx::time(0));
-  }
-  if (!candidates.empty()) {
-    RequestFrame(candidates);
-  }
+  ReschedulePendingWakeup();
 }
 
 void DefaultFrameScheduler::RemoveSession(SessionId session_id) {
@@ -487,11 +615,13 @@ void DefaultFrameScheduler::RemoveSession(SessionId session_id) {
   const auto begin_it = presents_.lower_bound({session_id, 0});
   const auto end_it = presents_.upper_bound({session_id, std::numeric_limits<PresentId>::max()});
   presents_.erase(begin_it, end_it);
+  std::erase(sessions_skipping_on_frame_presented_, session_id);
 }
 
 DefaultFrameScheduler::CollectedUpdates DefaultFrameScheduler::CollectUpdatesForThisFrame(
     zx::time target_presentation_time) {
   CollectedUpdates result;
+  const zx::duration vsync_interval = vsync_timing_->vsync_interval();
 
   SessionId current_session = scheduling::kInvalidSessionId;
   bool hit_limit = false;
@@ -506,7 +636,13 @@ DefaultFrameScheduler::CollectedUpdates DefaultFrameScheduler::CollectUpdatesFor
       preceding_update_is_squashable = true;
     }
 
-    if (!hit_limit && present_request.requested_presentation_time <= target_presentation_time &&
+    // Snap against `target_presentation_time` rather than `last_vsync_time` so any request within
+    // the snap threshold past `target_presentation_time` is still collected even if a later VSync
+    // arrived with positive jitter before wakeup.
+    const zx::time snapped_requested_presentation_time =
+        FramePredictor::SnapRequestedPresentationTime(present_request.requested_presentation_time,
+                                                      target_presentation_time, vsync_interval);
+    if (!hit_limit && snapped_requested_presentation_time <= target_presentation_time &&
         preceding_update_is_squashable &&
         !sessions_with_unsquashable_updates_pending_presentation_.contains(id_pair.session_id)) {
       if (present_request.flow_id) {
@@ -555,12 +691,21 @@ void DefaultFrameScheduler::PrepareUpdates(const std::unordered_map<SessionId, P
                                            zx::time latched_time, uint64_t frame_number) {
   TRACE_DURATION("gfx", "FrameScheduler::PrepareUpdates");
 
-  latched_updates_.push(
-      {.frame_number = frame_number, .updated_sessions = updates, .latched_time = latched_time});
-
+  FrameUpdate frame_update{.frame_number = frame_number, .latched_time = latched_time};
+  const bool trace_enabled = TRACE_CATEGORY_ENABLED("gfx");
   for (const auto& [session_id, present_id] : updates) {
-    SetLatchedTimeForPresentsUpTo({.session_id = session_id, .present_id = present_id},
-                                  latched_time);
+    const bool skips = SkipsOnFramePresented(session_id);
+    if (!skips) {
+      SetLatchedTimeForPresentsUpTo({.session_id = session_id, .present_id = present_id},
+                                    latched_time);
+    }
+    // See `latched_updates_` for the inclusion rule for opted-out sessions.
+    if (!skips || trace_enabled) {
+      frame_update.AddSession({.session_id = session_id, .present_id = present_id});
+    }
+  }
+  if (!frame_update.empty()) {
+    latched_updates_.push(std::move(frame_update));
   }
 }
 
@@ -629,38 +774,73 @@ DefaultFrameScheduler::ApplyUpdatesResult DefaultFrameScheduler::ApplyUpdates(
 void DefaultFrameScheduler::SignalPresentedUpTo(uint64_t frame_number,
                                                 zx::time actual_presentation_time,
                                                 zx::duration presentation_interval) {
-  // Get last `present_id` up to `frame_number` for each session.
-  std::unordered_map<SessionId, PresentId> last_updates;
-  std::unordered_map<SessionId, std::map<PresentId, zx::time>> latched_times;
+  // Get last `present_id` up to `frame_number` for each session that receives `OnFramePresented`.
+  std::optional<SchedulingIdPair> first_update;
+  reusable_last_updates_.clear();
+  auto record_last_update = [&](SessionId session_id, PresentId present_id) {
+    // Opted-out sessions may be present in `latched_updates_` when "gfx" tracing was enabled at
+    // latch time; drop them before building `latched_times` (see `latched_updates_`).
+    if (SkipsOnFramePresented(session_id)) {
+      return;
+    }
+    if (!first_update.has_value()) {
+      first_update = SchedulingIdPair{.session_id = session_id, .present_id = present_id};
+      return;
+    }
+    if (first_update->session_id == session_id) {
+      first_update->present_id = present_id;
+      return;
+    }
+    for (SchedulingIdPair& entry : reusable_last_updates_) {
+      if (entry.session_id == session_id) {
+        entry.present_id = present_id;
+        return;
+      }
+    }
+    reusable_last_updates_.push_back(
+        SchedulingIdPair{.session_id = session_id, .present_id = present_id});
+  };
+
+  const bool trace_enabled = TRACE_CATEGORY_ENABLED("gfx");
   while (!latched_updates_.empty() && latched_updates_.front().frame_number <= frame_number) {
     const FrameUpdate& latched_update = latched_updates_.front();
 
     // Micro-optimize tracing.
-    if (TRACE_CATEGORY_ENABLED("gfx")) {
+    if (trace_enabled) {
       // The straightforward approach would be to use `TRACE_INSTAFLOW_STEP` for each
       // session-present, but there is a non-negligible cost if there are multiple presents.
       TRACE_DURATION("gfx", "scenic_session_present/frame_presented", "frame_number",
                      TA_UINT64(frame_number), "latched_time",
                      TA_INT64(latched_update.latched_time.get()), "presentation_time",
                      TA_INT64(actual_presentation_time.get()));
-
-      for (auto [session_id, present_id] : latched_update.updated_sessions) {
+      latched_update.ForEachSession([&](SessionId session_id, PresentId present_id) {
         TRACE_FLOW_STEP("gfx", "scenic_session_present/frame_presented",
                         SESSION_TRACE_ID(session_id, present_id));
-        last_updates[session_id] = present_id;
-      }
+        record_last_update(session_id, present_id);
+      });
     } else {
-      for (auto [session_id, present_id] : latched_update.updated_sessions) {
-        last_updates[session_id] = present_id;
-      }
+      latched_update.ForEachSession(record_last_update);
     }
 
     latched_updates_.pop();
   }
 
-  for (const auto& [session_id, present_id] : last_updates) {
-    latched_times[session_id] =
-        ExtractLatchTimestampsUpTo({.session_id = session_id, .present_id = present_id});
+  if (!first_update.has_value()) {
+    if (render_continuously_) {
+      const std::unordered_map<SessionId, std::map<PresentId, zx::time>> empty_latched_times;
+      on_frame_presented_(empty_latched_times,
+                          PresentTimestamps{
+                              .presented_time = zx::time(actual_presentation_time),
+                              .vsync_interval = zx::duration(presentation_interval),
+                          });
+    }
+    return;
+  }
+
+  std::unordered_map<SessionId, std::map<PresentId, zx::time>> latched_times;
+  latched_times[first_update->session_id] = ExtractLatchTimestampsUpTo(*first_update);
+  for (const SchedulingIdPair& entry : reusable_last_updates_) {
+    latched_times[entry.session_id] = ExtractLatchTimestampsUpTo(entry);
   }
 
   on_frame_presented_(latched_times, PresentTimestamps{

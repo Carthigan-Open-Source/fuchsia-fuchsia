@@ -9,6 +9,7 @@ use fidl_fuchsia_input_injection as finputinjection;
 use fidl_fuchsia_memory_attribution as fattribution;
 use fidl_fuchsia_settings as fsettings;
 use fidl_fuchsia_starnix_runner as fstarnixrunner;
+use fidl_fuchsia_time as ftime;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_component::server::ServiceFs;
 use futures::StreamExt;
@@ -16,6 +17,7 @@ use kernel_manager::kernels::Kernels;
 use kernel_manager::proxy::run_proxy_thread;
 use kernel_manager::serve_starnix_manager;
 use kernel_manager::suspend::SuspendContext;
+use kernel_manager::timezone::{new_timezone_offset_broker, serve_timezone_offset_watcher};
 use log::{error, info, warn};
 use std::sync::Arc;
 use zx;
@@ -24,6 +26,7 @@ enum Services {
     ComponentRunner(frunner::ComponentRunnerRequestStream),
     StarnixManager(fstarnixrunner::ManagerRequestStream),
     InputDeviceRegistry(ServerEnd<finputinjection::InputDeviceRegistryMarker>),
+    TimezoneOffsetWatcher(ftime::TimezoneOffsetWatcherRequestStream),
 }
 
 const MEMORY_ROLE_NAME: &str = "fuchsia.starnix.runner";
@@ -68,11 +71,14 @@ async fn main() -> Result<(), Error> {
     fs.dir("svc").add_fidl_service(Services::ComponentRunner);
     fs.dir("svc").add_fidl_service(Services::StarnixManager);
     fs.dir("svc").add_service_connector(Services::InputDeviceRegistry);
+    fs.dir("svc").add_fidl_service(Services::TimezoneOffsetWatcher);
     fs.take_and_serve_directory_handle()?;
     let suspend_context = Arc::new(SuspendContext::default());
     let (suspend_sender, suspend_receiver) = async_channel::unbounded();
     let pager = Arc::new(kernel_manager::pager::Pager::new()?);
     pager.start_threads();
+    let mut timezone_broker = new_timezone_offset_broker();
+    let timezone_publisher = timezone_broker.new_publisher();
 
     match fuchsia_component::client::connect_to_protocol::<fattribution::PagerStatsSinkMarker>() {
         Ok(sink) => match pager.page_fault_counter().readonly_vmo() {
@@ -93,6 +99,9 @@ async fn main() -> Result<(), Error> {
         let suspend_sender = suspend_sender.clone();
         let pager = pager.clone();
         let suspend_context = suspend_context_for_loop.clone();
+        let timezone_publisher = timezone_publisher.clone();
+        let timezone_subscriber = matches!(request, Services::TimezoneOffsetWatcher(_))
+            .then(|| timezone_broker.new_subscriber());
         let kernels = kernels_ref;
         async move {
             match request {
@@ -108,6 +117,7 @@ async fn main() -> Result<(), Error> {
                         &proxy_sender,
                         pager.clone(),
                         &suspend_sender,
+                        &timezone_publisher,
                     )
                     .await
                     {
@@ -116,6 +126,13 @@ async fn main() -> Result<(), Error> {
                 }
                 Services::InputDeviceRegistry(server_end) => {
                     kernels.forward_to_kernel(server_end);
+                }
+                Services::TimezoneOffsetWatcher(stream) => {
+                    let subscriber = timezone_subscriber
+                        .expect("timezone subscriber is created for TimezoneOffsetWatcher");
+                    if let Err(e) = serve_timezone_offset_watcher(stream, subscriber).await {
+                        warn!(e:%; "failed to serve timezone offset watcher");
+                    }
                 }
             }
         }
@@ -168,7 +185,9 @@ mod tests {
             Services::InputDeviceRegistry(server_end) => {
                 kernels.forward_to_kernel(server_end);
             }
-            Services::ComponentRunner(_) | Services::StarnixManager(_) => unreachable!(),
+            Services::ComponentRunner(_)
+            | Services::StarnixManager(_)
+            | Services::TimezoneOffsetWatcher(_) => unreachable!(),
         }
 
         let mut event_stream = proxy.take_event_stream();

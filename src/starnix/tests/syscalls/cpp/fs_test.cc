@@ -2930,6 +2930,63 @@ TEST(FsTest, DeepPathLookup) {
   EXPECT_EQ(errno, ENOENT);
 }
 
+// Verify that `utimensat(..., AT_SYMLINK_NOFOLLOW)` and `lchown()` update symlink attributes and
+// `st_ctim` on mutable storage (Fxfs-backed `RemoteFs` on Starnix).
+// Regression test for https://fxbug.dev/591938799.
+TEST(FsTest, SymlinkLchownAndUtimensatOnMutableStorage) {
+  const char *dir = getenv("MUTABLE_STORAGE");
+  if (test_helper::IsStarnix()) {
+    ASSERT_NE(dir, nullptr) << "MUTABLE_STORAGE environment variable is not set.";
+  }
+  test_helper::ScopedTempDir temp_dir(dir == nullptr ? "/tmp" : dir);
+  ASSERT_FALSE(temp_dir.path().empty());
+  const std::string link_path = files::JoinPath(temp_dir.path(), "test_symlink");
+  ASSERT_THAT(symlink("target", link_path.c_str()), SyscallSucceeds());
+
+  auto drop_caches = [] {
+    if (test_helper::HasSysAdmin() || test_helper::IsStarnix()) {
+      ASSERT_TRUE(files::WriteFile("/proc/sys/vm/drop_caches", "2"));
+    }
+  };
+
+  struct stat prev{};
+  ASSERT_THAT(lstat(link_path.c_str(), &prev), SyscallSucceeds());
+
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
+  const struct timespec times[2] = {
+      {.tv_sec = 111, .tv_nsec = 0},
+      {.tv_sec = 222, .tv_nsec = 0},
+  };
+  ASSERT_THAT(utimensat(AT_FDCWD, link_path.c_str(), times, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(drop_caches());
+  struct stat after{};
+  ASSERT_THAT(lstat(link_path.c_str(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_atim.tv_sec, 111);
+  EXPECT_EQ(after.st_mtim.tv_sec, 222);
+  EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+  prev = after;
+
+  if (test_helper::HasCapability(CAP_CHOWN) || test_helper::IsStarnix()) {
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
+    ASSERT_THAT(lchown(link_path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(drop_caches());
+    ASSERT_THAT(lstat(link_path.c_str(), &after), SyscallSucceeds());
+    EXPECT_EQ(after.st_uid, kUser1Uid);
+    EXPECT_EQ(after.st_gid, kUser1Gid);
+    EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+              std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    prev = after;
+  }
+
+  ASSERT_THAT(lchown(link_path.c_str(), static_cast<uid_t>(-1), static_cast<gid_t>(-1)),
+              SyscallSucceeds());
+  ASSERT_THAT(lstat(link_path.c_str(), &after), SyscallSucceeds());
+  EXPECT_GE(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+}
+
 fit::result<int, test_helper::ScopedLoopDevice> CreateLoopDeviceForImage(
     const std::string &img_path, std::string_view fs_type) {
   constexpr size_t kDefaultImageSizeBytes = 64 * 1024 * 1024;
@@ -3627,6 +3684,117 @@ TEST_P(FsCasefoldTest, UnicodeCanonicalEquivalenceWithMultiByteExpansion) {
   EXPECT_THAT(access(dotted_i_lower_path.c_str(), F_OK), SyscallSucceeds());
 }
 
+// An empty directory on a casefold-enabled mount can toggle FS_CASEFOLD_FL on and off, and
+// performs case-insensitive lookups only while enabled.
+TEST_P(FsCasefoldTest, EmptyDirCanToggleCasefold) {
+  const std::string dir = base_dir() + "/empty";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+
+  ASSERT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsOk());
+  {
+    const std::string file = dir + "/Foo";
+    fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(access((dir + "/foo").c_str(), F_OK), SyscallSucceeds());
+    ASSERT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  }
+
+  ASSERT_THAT(test_helper::SetCasefold(dir, false), SyscallResultIsOk());
+  {
+    const std::string file = dir + "/Bar";
+    fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(access(file.c_str(), F_OK), SyscallSucceeds());
+    EXPECT_THAT(access((dir + "/bar").c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+    ASSERT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  }
+
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
+// Enabling FS_CASEFOLD_FL on a non-empty directory fails with ENOTEMPTY without flipping the flag,
+// losing existing entries, or blocking subsequent unlink and rmdir.
+TEST_P(FsCasefoldTest, EnableCasefoldOnNonEmptyDirFailsWithEnotempty) {
+  const std::string dir = base_dir() + "/nonempty";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+
+  const std::string file = dir + "/child";
+  fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+
+  EXPECT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsErrno(ENOTEMPTY));
+  {
+    fbl::unique_fd dir_fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+    uint32_t flags = 0;
+    ASSERT_THAT(ioctl(dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    EXPECT_EQ(flags & FS_CASEFOLD_FL, 0u);
+  }
+
+  std::vector<std::string> entries;
+  ASSERT_TRUE(files::ReadDirContents(dir, &entries));
+  EXPECT_THAT(entries, ::testing::Contains("child"));
+  EXPECT_THAT(access(file.c_str(), F_OK), SyscallSucceeds());
+  EXPECT_THAT(access((dir + "/CHILD").c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+
+  EXPECT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
+// Disabling FS_CASEFOLD_FL on a non-empty casefolded directory fails with ENOTEMPTY while keeping
+// the entry accessible case-insensitively and removable afterward.
+TEST_P(FsCasefoldTest, DisableCasefoldOnNonEmptyDirFailsWithEnotempty) {
+  const std::string dir = base_dir() + "/casefold_nonempty";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsOk());
+
+  const std::string file = dir + "/Child";
+  fbl::unique_fd fd(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0644));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+
+  EXPECT_THAT(test_helper::SetCasefold(dir, false), SyscallResultIsErrno(ENOTEMPTY));
+  {
+    fbl::unique_fd dir_fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+    uint32_t flags = 0;
+    ASSERT_THAT(ioctl(dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    EXPECT_NE(flags & FS_CASEFOLD_FL, 0u);
+  }
+
+  std::vector<std::string> entries;
+  ASSERT_TRUE(files::ReadDirContents(dir, &entries));
+  EXPECT_THAT(entries, ::testing::Contains("Child"));
+  EXPECT_THAT(access((dir + "/child").c_str(), F_OK), SyscallSucceeds());
+
+  EXPECT_THAT(unlink(file.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
+// Enabling FS_CASEFOLD_FL on a directory containing an open subdirectory fails with ENOTEMPTY,
+// preserves the subdirectory entry, rejects duplicate mkdir with EEXIST, and allows cleanup.
+TEST_P(FsCasefoldTest, EnableCasefoldWithSubdirPreservesSubdirAndAllowsRmdir) {
+  const std::string dir = base_dir() + "/with_subdir";
+  const std::string sub = dir + "/sub";
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+
+  fbl::unique_fd sub_fd(open(sub.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  ASSERT_THAT(sub_fd.get(), SyscallSucceeds());
+
+  EXPECT_THAT(test_helper::SetCasefold(dir, true), SyscallResultIsErrno(ENOTEMPTY));
+
+  std::vector<std::string> entries;
+  ASSERT_TRUE(files::ReadDirContents(dir, &entries));
+  EXPECT_THAT(entries, ::testing::Contains("sub"));
+  EXPECT_THAT(mkdir(sub.c_str(), 0755), SyscallFailsWithErrno(EEXIST));
+
+  sub_fd.reset();
+  EXPECT_THAT(rmdir(sub.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+}
+
 TEST(FsTest, GetdentsLazyAndUnmappedBuffer) {
   struct linux_dirent64 {
     uint64_t d_ino;
@@ -4305,9 +4473,14 @@ TEST(FsTest, MountOntoRemovedDirFailsWithEnoent) {
 
   const std::string src_path = private_root + "/src";
   const std::string dead_path = private_root + "/dead";
+  const std::string overwritten_path = private_root + "/overwritten";
+  const std::string replacer_path = private_root + "/replacer";
+  const std::string dead_file_path = private_root + "/dead_file";
   auto src_mount = test_helper::ScopedMount::CreateDirAndMount("none", src_path, "tmpfs", 0, "");
   ASSERT_THAT(src_mount, SyscallResultIsOk());
   ASSERT_THAT(mkdir(dead_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(overwritten_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(replacer_path.c_str(), 0755), SyscallSucceeds());
   const std::string marker_path = src_path + "/marker";
   ASSERT_TRUE(files::WriteFile(marker_path, "present"));
 
@@ -4315,7 +4488,14 @@ TEST(FsTest, MountOntoRemovedDirFailsWithEnoent) {
   ASSERT_THAT(src_fd.get(), SyscallSucceeds());
   fbl::unique_fd dead_fd(open(dead_path.c_str(), O_RDONLY | O_DIRECTORY));
   ASSERT_THAT(dead_fd.get(), SyscallSucceeds());
+  fbl::unique_fd overwritten_fd(open(overwritten_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(overwritten_fd.get(), SyscallSucceeds());
+  fbl::unique_fd dead_file_fd(open(dead_file_path.c_str(), O_CREAT | O_RDWR, 0644));
+  ASSERT_THAT(dead_file_fd.get(), SyscallSucceeds());
+
   ASSERT_THAT(rmdir(dead_path.c_str()), SyscallSucceeds());
+  ASSERT_THAT(rename(replacer_path.c_str(), overwritten_path.c_str()), SyscallSucceeds());
+  ASSERT_THAT(unlink(dead_file_path.c_str()), SyscallSucceeds());
 
   // Cross-mount hard linking into a removed directory returns ENOENT rather than EXDEV.
   EXPECT_THAT(linkat(src_fd.get(), "marker", dead_fd.get(), "xdev_hl", 0),
@@ -4323,11 +4503,16 @@ TEST(FsTest, MountOntoRemovedDirFailsWithEnoent) {
 
   test_helper::ForkHelper helper;
   helper.RunInForkedProcess([&] {
-    ASSERT_THAT(fchdir(dead_fd.get()), SyscallSucceeds());
-    EXPECT_THAT(mount("none", ".", "tmpfs", 0, nullptr), SyscallFailsWithErrno(ENOENT));
-    EXPECT_THAT(mount(marker_path.c_str(), ".", nullptr, MS_BIND, nullptr),
-                SyscallFailsWithErrno(ENOENT));
-    EXPECT_THAT(mount(src_path.c_str(), ".", nullptr, MS_MOVE, nullptr),
+    for (int dir_fd : {dead_fd.get(), overwritten_fd.get()}) {
+      ASSERT_THAT(fchdir(dir_fd), SyscallSucceeds());
+      EXPECT_THAT(mount("none", ".", "tmpfs", 0, nullptr), SyscallFailsWithErrno(ENOENT));
+      EXPECT_THAT(mount(marker_path.c_str(), ".", nullptr, MS_BIND, nullptr),
+                  SyscallFailsWithErrno(ENOENT));
+      EXPECT_THAT(mount(src_path.c_str(), ".", nullptr, MS_MOVE, nullptr),
+                  SyscallFailsWithErrno(ENOENT));
+    }
+    const std::string dead_file_fd_path = "/proc/self/fd/" + std::to_string(dead_file_fd.get());
+    EXPECT_THAT(mount(marker_path.c_str(), dead_file_fd_path.c_str(), nullptr, MS_BIND, nullptr),
                 SyscallFailsWithErrno(ENOENT));
   });
   ASSERT_TRUE(helper.WaitForChildren());

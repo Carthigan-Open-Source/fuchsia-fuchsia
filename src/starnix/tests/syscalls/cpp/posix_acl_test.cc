@@ -886,6 +886,41 @@ TEST_P(PosixAclTest, AccessEnforcementAndPrecedence) {
   });
   ASSERT_TRUE(helper.WaitForChildren());
 
+  // 6b. When S_IRWXG is 0 (`chmod(0404)` -> Mask is None while Other is Read), Linux skips
+  // `check_acl()` and evaluates owner/group(0)/other mode bits: a named user with ACL_USER(RW)
+  // opens `O_RDONLY` via Other(Read) and fails `O_WRONLY` with `EACCES`, while a file-group
+  // caller uses empty group bits (`EACCES`). Restoring any S_IRWXG bit (`chmod(0414)`, Mask(X))
+  // re-enables ACL evaluation so the named user fails `O_RDONLY` with `EACCES`.
+  ASSERT_THAT(SetAcl(file, kAccessXattr,
+                     {
+                         UserObj(kPermRW),
+                         User(kNamedUserAllow, kPermRW),
+                         GroupObj(kPermRead),
+                         Mask(kPermRW),
+                         Other(kPermNone),
+                     }),
+              SyscallSucceeds());
+  ASSERT_THAT(chmod(file.c_str(), 0404), SyscallSucceeds());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kNamedUserAllow, kUnrelatedGid));
+    fbl::unique_fd rfd(open(file.c_str(), O_RDONLY));
+    EXPECT_TRUE(rfd.is_valid()) << strerror(errno);
+    EXPECT_THAT(open(file.c_str(), O_WRONLY), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kGroupCallerUid, kOwnerGid));
+    EXPECT_THAT(open(file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  ASSERT_THAT(chmod(file.c_str(), 0414), SyscallSucceeds());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kNamedUserAllow, kUnrelatedGid));
+    EXPECT_THAT(open(file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
   // 7. CAP_DAC_READ_SEARCH only bypasses read-only regular-file requests (`O_RDONLY`) and does not
   // combine with a partial ACL write grant, so `O_RDWR` fails with `EACCES`.
   ASSERT_THAT(SetAcl(file, kAccessXattr,

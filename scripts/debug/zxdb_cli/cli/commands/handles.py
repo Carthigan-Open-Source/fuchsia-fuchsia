@@ -2,10 +2,25 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import argparse
 from typing import Any
 
 from cli.commands.base import BaseCommand
-from shared.protocol.handles import COMMAND_NAME
+from shared.protocol.handles import COMMAND_NAME, MAX_DAP_INTEGER
+
+
+def _parse_positive_int(value: str) -> int:
+    try:
+        parsed = int(value, 0)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(
+            f"invalid positive integer value: {value!r}"
+        ) from e
+    if parsed <= 0 or parsed > MAX_DAP_INTEGER:
+        raise argparse.ArgumentTypeError(
+            f"value must be between 1 and {MAX_DAP_INTEGER}: {value!r}"
+        )
+    return parsed
 
 
 class Command(BaseCommand):
@@ -17,41 +32,42 @@ class Command(BaseCommand):
     @staticmethod
     def register_cli(subparsers: Any) -> None:
         """Registers the `handles` subparser and arguments."""
-        h_parser = subparsers.add_parser(
+        parser = subparsers.add_parser(
             Command.COMMAND_NAME,
             aliases=Command.ALIASES,
-            help="Show open Zircon handles and mapped VMOs for a process",
+            help="Get open handles and mapped VMOs for a process",
         )
-        h_parser.add_argument(
+        parser.add_argument(
             "-p",
             "--pid",
-            default=None,
             type=int,
-            help="Process KOID (optional if only one process is attached)",
-        )
-        h_parser.add_argument(
-            "--type",
             default=None,
-            type=str,
             help=(
-                "Filter handles by type substring (e.g. 'interrupt', 'vmo',"
-                " 'bti', 'channel', 'port')"
+                "Process ID (KOID) to get handles for (optional if single"
+                " process)."
             ),
         )
-        h_parser.add_argument(
+        group = parser.add_mutually_exclusive_group(required=False)
+        group.add_argument(
+            "--handle",
+            type=_parse_positive_int,
+            default=None,
+            help="Filter by handle value (decimal or 0x-prefixed hex).",
+        )
+        group.add_argument(
             "-k",
             "--koid",
+            type=_parse_positive_int,
             default=None,
-            type=int,
-            help="Inspect a specific object by KOID",
+            help="Filter by object KOID (decimal or 0x-prefixed hex).",
         )
-        h_parser.add_argument(
-            "--detail",
-            action="store_true",
-            default=False,
+        parser.add_argument(
+            "-f",
+            "--filter",
+            type=str,
+            default=None,
             help=(
-                "Fetch detailed rights, related KOID, and VMO attributes for"
-                " matching handles (makes N + 1 sequential LoadInfoHandleTable"
-                " IPC calls; combine with --type to limit round-trips)"
+                "Filter handles by type substring (e.g. 'interrupt', 'vmo',"
+                " 'bti', 'channel', 'port')."
             ),
         )

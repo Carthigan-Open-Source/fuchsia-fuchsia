@@ -6,6 +6,7 @@
 
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
+use kalloc::prelude::*;
 use kalloc::{AllocError, Allocator, Box, DefaultAllocator};
 
 /// Macro to construct a fallible `Vector`.
@@ -96,7 +97,7 @@ zr::static_assert!(core::mem::align_of::<Vector<u32>>() == 8);
 
 impl<T, A: Allocator> Vector<T, A> {
     /// Creates an empty vector with the given allocator.
-    pub const fn new_in(allocator: A) -> Self {
+    pub fn new_in(allocator: A) -> Self {
         Vector { buf: Box::empty_slice_in(allocator), size: 0 }
     }
 
@@ -235,7 +236,7 @@ impl<T, A: Allocator> Vector<T, A> {
         if new_capacity > self.buf.len() {
             Box::try_grow(&mut self.buf, new_capacity)?;
         } else if new_capacity < self.buf.len() {
-            // SAFETY: We ensure in Vector that elements above `new_capacity`
+            // SAFETY: We ensure in Vector that elements at indices `new_capacity..`
             // are uninitialized or already dropped.
             unsafe {
                 Box::try_shrink(&mut self.buf, new_capacity)?;
@@ -298,8 +299,8 @@ impl<T, A: Allocator> Vector<T, A> {
     /// vector and its elements are dropped.
     pub fn try_into_boxed_slice(mut self) -> Result<Box<[T], A>, AllocError> {
         if self.size < self.buf.len() {
-            // SAFETY: Vector maintains the invariant that elements above `self.size` are
-            // uninitialized.
+            // SAFETY: Vector maintains the invariant that elements at indices `self.size..`
+            // are uninitialized.
             unsafe { Box::try_shrink(&mut self.buf, self.size)? };
         }
 
@@ -336,7 +337,7 @@ impl<T, A: Allocator> Drop for Vector<T, A> {
 
 impl<T> Vector<T, DefaultAllocator> {
     /// Creates an empty vector using the default allocator.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Vector { buf: Box::empty_slice(), size: 0 }
     }
 

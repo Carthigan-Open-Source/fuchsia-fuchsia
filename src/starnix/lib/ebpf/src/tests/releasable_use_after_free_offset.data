@@ -20,4 +20,4 @@ call 104
 ldxdw %r0, [%r7]
 exit
 -- error
-Access to released resource at pc 10
+at PC 10: access to released resource

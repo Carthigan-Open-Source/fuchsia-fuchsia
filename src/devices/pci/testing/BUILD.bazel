@@ -39,7 +39,7 @@ fx_cc_library_headers(
             "//zircon/system/ulib/zx",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
-            "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp_testing",
+            "@fuchsia_sdk//fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
             "@fuchsia_sdk//pkg/async-cpp",
             "@fuchsia_sdk//pkg/async-loop-cpp",
             "@fuchsia_sdk//pkg/async-loop-default",

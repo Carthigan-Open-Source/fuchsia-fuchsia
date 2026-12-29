@@ -12,5 +12,8 @@ resource(
     name = "images",
     src = "f2fs.img.zst",
     dest = "testdata/f2fs.img.zst",
-    visibility = ["//src/storage/f2fs_reader:__subpackages__"],
+    visibility = [
+        "//src/starnix/modules/f2fs:__pkg__",
+        "//src/storage/f2fs_reader:__subpackages__",
+    ],
 )

@@ -135,9 +135,9 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
     unsafe { Thread::init_in_place(t.cast::<MaybeUninit<Thread>>(), name) };
 
     // Install the real thread pointer before any code that may consult
-    // Thread::Current::Get(). Until this point the thread pointer refers to a
-    // minimal fake arch_thread set up by early boot code (so that stack-protector
-    // and safe-stack code can run), which is not a valid Thread.
+    // `current_get()`. Until this point the thread pointer refers to a minimal
+    // fake `ArchThread` set up by early boot code (so that stack-protector and
+    // safe-stack code can run), which is not a valid Thread.
     // SAFETY: Caller guarantees `t` is non-null, properly aligned to `align_of::<Thread>()`,
     // interrupts are disabled, early arch per-CPU / thread-pointer state is valid for this CPU,
     // and on ARM64/RISC-V no `current_get` / `arch_rs::get_current_thread` executes in the
@@ -300,7 +300,7 @@ pub unsafe fn create_idle_thread(cpu_num: cpu_num_t) -> Option<ThreadPtr> {
         // and raw field projections avoid forming a whole-struct `&Thread` across `unblock_idle`.
         unsafe {
             (*t_raw).flags.fetch_or(THREAD_FLAG_IDLE | THREAD_FLAG_DETACHED);
-            let ss = (*t_raw).scheduler_state.get().cast::<scheduler::SchedulerState>();
+            let ss = Thread::scheduler_state_raw(t_raw);
             (*ss).hard_affinity = cpu_num_to_mask(cpu_num);
             // SAFETY: `_guard` holds `t_raw`'s lock with interrupts disabled in an active
             // `ChainLockTransaction`, `THREAD_FLAG_IDLE` and single-CPU `hard_affinity` were just
@@ -492,7 +492,7 @@ pub unsafe fn current_become_idle() -> ! {
         unsafe {
             scheduler::Scheduler::remove_first_thread(t);
             scheduler::unblock_idle(t);
-            let ss = (*t).scheduler_state.get().cast::<scheduler::SchedulerState>();
+            let ss = Thread::scheduler_state_raw(t);
             (*ss).state = ThreadStateKind::Running;
         }
 

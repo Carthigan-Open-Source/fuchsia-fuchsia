@@ -90,10 +90,9 @@ fx_test_component(
     deps = ["//sdk/lib/driver_test_realm:static"],
 )
 
-# DRIVER_TEST_REALM_COMPONENTS and DRIVER_TEST_REALM_RESOURCES are Starlark
-# constants that bazel2gn cannot expand into GN labels. The GN copy stays
-# above the sentinel in BUILD.gn and gets DriverTestRealm transitively via
-# `//sdk/lib/driver_test_realm:static`.
+# bazel2gn doesn't support a select() in the `build_only` of fx_test(). The GN
+# copy stays above the sentinel in BUILD.gn and gets DriverTestRealm
+# transitively via `//sdk/lib/driver_test_realm:static`.
 # @bazel2gn:skip
 fx_package(
     name = "fuchsia-hwinfo-tests-package",
@@ -106,12 +105,6 @@ fx_package(
 
 fx_test(
     name = "fuchsia-hwinfo-tests-package_test",
-    # fuchsia.hwinfo.Architecture does not define a RISCV64 value yet, so
-    # HwinfoTest.BoardInfoTest fails unconditionally on riscv64.
-    build_only = select({
-        "@platforms//cpu:riscv64": True,
-        "//conditions:default": False,
-    }),
     max_log_severity = "ERROR",
     package = ":fuchsia-hwinfo-tests-package",
 )

@@ -31,11 +31,11 @@ pub fn sys_restricted_enter(
     if options != 0 {
         return Err(Status::INVALID_ARGS);
     }
-    // SAFETY: `do_syscall` runs syscall handlers on an initialized user thread
+    // SAFETY: `syscall_dispatch` runs syscall handlers on an initialized user thread
     // (`ProcessDispatcher` bound) in blockable thread context (`!blocking_disallowed()`), not in
     // restricted mode, with interrupts enabled, no locks or active `ChainLockTransaction` held,
     // exclusive access and no live references to its `RestrictedState`, and no aliasing Rust
-    // references to `do_syscall`'s installed `DeferredDeleteScope`.
+    // references to `syscall_dispatch`'s installed `DeferredDeleteScope`.
     unsafe { restricted_enter(vector_table_ptr, context) }?;
     Ok(())
 }
@@ -43,9 +43,8 @@ pub fn sys_restricted_enter(
 #[syscall]
 pub fn sys_restricted_bind_state(
     options: u32,
-    out: &mut HandleValue,
     out_exception: UserOutPtr<zx_exception_report_t>,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("options {:#x}\n", options);
 
     // No options allowed.
@@ -76,8 +75,7 @@ pub fn sys_restricted_bind_state(
     // references to its current `RestrictedState`.
     unsafe { thread_current_set_restricted_state(Some(rs)) };
 
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]

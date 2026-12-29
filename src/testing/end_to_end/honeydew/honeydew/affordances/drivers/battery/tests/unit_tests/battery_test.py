@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import datetime
 import unittest
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 from unittest import mock
 
@@ -320,8 +320,11 @@ class BatteryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(BatteryStatus(level_percent=100.0).soc_percent, 100)
 
 
+_FAKE_CLOCK_START = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+
+
 class _FakeClock:
-    """Fake wall clock patching Honeydew deadlines and async sleeps."""
+    """Fake clock patching Honeydew deadlines and async sleeps."""
 
     def __init__(self, start: datetime.datetime) -> None:
         self.now = start
@@ -334,6 +337,9 @@ class _FakeClock:
             return self.now.replace(tzinfo=None)
         return self.now.astimezone(tz)
 
+    def monotonic(self) -> float:
+        return (self.now - _FAKE_CLOCK_START).total_seconds()
+
     async def sleep_until(self, target_deadline: deadline.Deadline) -> None:
         remaining = target_deadline.remaining_duration()
         assert remaining is not None
@@ -344,13 +350,12 @@ class _FakeClock:
 
 @contextlib.contextmanager
 def _fake_clock() -> Iterator[_FakeClock]:
-    clock = _FakeClock(
-        datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
-    )
+    clock = _FakeClock(_FAKE_CLOCK_START)
     with (
         mock.patch.object(
             deadline, "datetime", wraps=datetime.datetime
         ) as mock_datetime,
+        mock.patch.object(deadline, "time") as mock_time,
         mock.patch.object(
             control_flows,
             "sleep_until_deadline",
@@ -359,6 +364,7 @@ def _fake_clock() -> Iterator[_FakeClock]:
         ),
     ):
         mock_datetime.now.side_effect = clock.current_time
+        mock_time.monotonic.side_effect = clock.monotonic
         yield clock
 
 
@@ -393,7 +399,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
     def _make_battery(
         self,
         *,
-        charger: mock.Mock | object = None,
+        charger: Callable[[], charger_affordance.Charger] | None = None,
     ) -> Battery:
         return Battery(
             device_name="fuchsia-test-device",
@@ -410,7 +416,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
                 affordances_capable.FuchsiaDeviceClose, instance=True
             ),
             moniker=_BATTERY_MONIKER,
-            charger=charger,  # type: ignore[arg-type]
+            charger=charger,
         )
 
     async def test_drain_to_target(self) -> None:
@@ -838,9 +844,9 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="transport_error"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.set_override.side_effect = (
-                charger_errors.HoneydewChargerError("reply lost")
+                charger_errors.ChargerError("reply lost")
             )
-            with self.assertRaises(charger_errors.HoneydewChargerError):
+            with self.assertRaises(charger_errors.ChargerError):
                 await self.battery.drain(target_soc_percent=50)
             self.mock_charger.clear_overrides.assert_awaited_once_with(
                 expected_control
@@ -862,7 +868,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="transient_retry_succeeds"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.clear_overrides.side_effect = (
-                charger_errors.HoneydewChargerError("io"),
+                charger_errors.ChargerError("io"),
                 None,
             )
             self.get_status_mock.side_effect = (
@@ -880,14 +886,14 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="persistent_error_on_normal_return"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.clear_overrides.side_effect = (
-                charger_errors.HoneydewChargerError("io")
+                charger_errors.ChargerError("io")
             )
             self.get_status_mock.side_effect = (
                 _battery_status(60.0),
                 _battery_status(50.0),
             )
             with _fake_clock():
-                with self.assertRaises(charger_errors.HoneydewChargerError):
+                with self.assertRaises(charger_errors.ChargerError):
                     await self.battery.drain(
                         target_soc_percent=50,
                         poll_interval=datetime.timedelta(seconds=10),
@@ -900,7 +906,7 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
         with self.subTest(scenario="persistent_error_while_unwinding"):
             self.mock_charger.clear_overrides.reset_mock()
             self.mock_charger.clear_overrides.side_effect = (
-                charger_errors.HoneydewChargerError("io")
+                charger_errors.ChargerError("io")
             )
             self.get_status_mock.side_effect = (
                 _battery_status(60.0),

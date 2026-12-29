@@ -29,10 +29,10 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:private"],
     deps = [
-        "//sdk/ctf/tests/pkg/fidl/cpp:handle_util",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/driver/runtime:driver_runtime_env",
         "//sdk/lib/fidl",
+        "//sdk/lib/fidl/hlcpp/tests:handle_util",
         "//sdk/lib/fidl_driver",
         "//src/devices/bin/driver_runtime:driver_runtime_impl",
         "//zircon/system/ulib/perftest",

@@ -20,8 +20,15 @@ class SamplerCache final {
   explicit SamplerCache(fxl::WeakPtr<ResourceRecycler> resource_recycler);
 
   SamplerPtr ObtainSampler(vk::Filter filter, bool use_unnormalized_coordinates = false);
+
+  // Returns a cached immutable YCbCr sampler for a device-supported YUV `format`
+  // (`image_utils::IsYuvFormat(format)` and `impl::IsYuvConversionSupported()`). Always uses
+  // normalized coordinates (`use_unnormalized_coordinates` is omitted because Vulkan forbids
+  // unnormalized coordinates with YCbCr conversion). `ycbcr_components` sets
+  // `vk::SamplerYcbcrConversionCreateInfo::components`; explicit per-channel identity values
+  // (`eR`/`eG`/`eB`/`eA`) canonicalize to `eIdentity` before cache lookup.
   SamplerPtr ObtainYuvSampler(vk::Format format, vk::Filter filter, ColorSpace color_space,
-                              bool use_unnormalized_coordinates = false);
+                              vk::ComponentMapping ycbcr_components = {});
 
   // Return the number of samplers in the cache.
   size_t size() const {
@@ -35,8 +42,9 @@ class SamplerCache final {
     vk::Filter filter;
     ColorSpace color_space;
     bool use_unnormalized_coordinates;
+    vk::ComponentMapping ycbcr_components;
 
-    // Key equality and hashing, for storage in |samplers_|.
+    // Key equality and hashing, for storage in `samplers_`.
     bool operator==(const Key& other) const;
     struct Hash {
       size_t operator()(const Key& key) const;

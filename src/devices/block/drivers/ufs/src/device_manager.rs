@@ -444,7 +444,14 @@ impl DeviceManager {
         let mut units = Vec::new();
         for lun in 0..self.lun_scan_count() {
             let req = QueryUpiu::read_typed_descriptor::<UnitDescriptor>(lun);
-            let resp = processor.send_query_upiu(&req).await?;
+            // QEMU's hw/ufs sets OCS = 1 (InvalidCommandTableAttributes) instead of OCS = 0 with
+            // Query Response = Invalid INDEX (0xFC) when reading an unpopulated LUN's Unit
+            // Descriptor.
+            let resp = if self.quirks.qemu {
+                processor.send_query_upiu_allow_qemu_reject(&req).await?
+            } else {
+                processor.send_query_upiu(&req).await?
+            };
             if resp.header.response != 0 {
                 continue;
             }
@@ -2949,6 +2956,177 @@ mod tests {
             expire_deadline(&processor, ADMIN_SLOT);
             processor.handle_expired_slots().await;
             assert_eq!(discover_fut.await, Err(UfsError::Timeout));
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_discover_unit_descriptors_qemu_ocs_quirk() {
+        use crate::constants::QUERY_RESPONSE_INVALID_INDEX;
+        use crate::request_list::OverallCommandStatus;
+        use crate::testing::fake_ufs::FakeUtp;
+
+        // UFS 4.0 section 10.7.9.3, Table 10.47: Invalid OPCODE.
+        const INVALID_OPCODE: u8 = 0xFE;
+
+        fn answer_with_ocs(
+            mut utp: FakeUtp,
+            count: usize,
+            respond: impl Fn(&mut QueryUpiu) -> u8 + Send + 'static,
+        ) -> thread::JoinHandle<()> {
+            thread::spawn(move || {
+                for _ in 0..count {
+                    assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+                    let request: QueryUpiu = utp.request(ADMIN_SLOT);
+                    let mut response = request;
+                    response.header.trans_type = UpiuTransactionCode::QueryResponse as u8;
+                    let ocs = respond(&mut response);
+                    utp.complete(ADMIN_SLOT, response.as_bytes(), ocs);
+                }
+            })
+        }
+
+        fn fill_unit(resp: &mut QueryUpiu, blocks: u64) {
+            let unit = UnitDescriptor {
+                length: u8::try_from(mem::size_of::<UnitDescriptor>()).unwrap(),
+                descriptor_idn: DescriptorType::Unit as u8,
+                lu_enable: LU_ENABLED,
+                logical_block_size: 12,
+                logical_block_count: U64::new(blocks),
+                ..Default::default()
+            };
+            let bytes = unit.as_bytes();
+            resp.command_data[..bytes.len()].copy_from_slice(bytes);
+            resp.length = U16::new(u16::try_from(bytes.len()).unwrap());
+        }
+
+        let invalid_cmd_table = OverallCommandStatus::InvalidCommandTableAttributes as u8;
+        let qemu_quirks = HostQuirks { qemu: true, ..Default::default() };
+
+        // 1. Real hardware (qemu == false) keeps treating OCS = 1 as fatal and stops scanning.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_with_ocs(fake_utp(&mmio_vmo, &processor), 2, move |resp| {
+                assert_eq!(resp.idn, DescriptorType::Unit as u8);
+                if resp.index == 0 {
+                    fill_unit(resp, 256);
+                    OCS_SUCCESS
+                } else {
+                    resp.header.response = QUERY_RESPONSE_INVALID_INDEX;
+                    invalid_cmd_table
+                }
+            });
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.lun_scan_count = 3;
+            assert_eq!(mgr.discover_unit_descriptors(&processor).await, Err(UfsError::IoError));
+            queries.join().unwrap();
+        }
+
+        // 2. QEMU (qemu == true) skips an unpopulated LUN rejected with OCS = 1 and
+        //    Invalid INDEX (0xFC), continues scanning, and does not leak the quirk to later
+        //    queries.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_with_ocs(fake_utp(&mmio_vmo, &processor), 4, move |resp| {
+                if resp.idn == DescriptorType::Device as u8 {
+                    resp.header.response = QUERY_RESPONSE_INVALID_INDEX;
+                    return invalid_cmd_table;
+                }
+                assert_eq!(resp.idn, DescriptorType::Unit as u8);
+                match resp.index {
+                    0 => {
+                        fill_unit(resp, 256);
+                        OCS_SUCCESS
+                    }
+                    1 => {
+                        resp.header.response = QUERY_RESPONSE_INVALID_INDEX;
+                        invalid_cmd_table
+                    }
+                    2 => {
+                        fill_unit(resp, 512);
+                        OCS_SUCCESS
+                    }
+                    other => panic!("unexpected LUN index {other}"),
+                }
+            });
+            let mut mgr = DeviceManager::new(qemu_quirks);
+            mgr.lun_scan_count = 3;
+            let units = mgr.discover_unit_descriptors(&processor).await.unwrap();
+            assert_eq!(units.len(), 2);
+            assert_eq!(units[0].lun, 0);
+            assert_eq!(units[0].descriptor.logical_block_count.get(), 256);
+            assert_eq!(units[1].lun, 2);
+            assert_eq!(units[1].descriptor.logical_block_count.get(), 512);
+
+            let other_req = QueryUpiu::read_typed_descriptor::<DeviceDescriptor>(0);
+            assert_eq!(processor.send_query_upiu(&other_req).await.err(), Some(UfsError::IoError));
+            queries.join().unwrap();
+        }
+
+        // 3. Other OCS errors stay fatal even when qemu == true.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_with_ocs(fake_utp(&mmio_vmo, &processor), 1, |resp| {
+                resp.header.response = QUERY_RESPONSE_INVALID_INDEX;
+                OverallCommandStatus::InvalidPrdtAttributes as u8
+            });
+            let mut mgr = DeviceManager::new(qemu_quirks);
+            mgr.lun_scan_count = 2;
+            assert_eq!(mgr.discover_unit_descriptors(&processor).await, Err(UfsError::IoError));
+            queries.join().unwrap();
+        }
+
+        // 4. OCS = 1 with response == 0 stays fatal even when qemu == true.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_with_ocs(fake_utp(&mmio_vmo, &processor), 1, move |resp| {
+                fill_unit(resp, 256);
+                resp.header.response = 0;
+                invalid_cmd_table
+            });
+            let mut mgr = DeviceManager::new(qemu_quirks);
+            mgr.lun_scan_count = 2;
+            assert_eq!(mgr.discover_unit_descriptors(&processor).await, Err(UfsError::IoError));
+            queries.join().unwrap();
+        }
+
+        // 5. Wrong transaction code, mismatched task tag, and non-Invalid-INDEX response codes
+        //    stay fatal even when qemu == true.
+        let invalid_responses = [
+            (
+                "wrong trans_code",
+                UpiuTransactionCode::RejectUpiu as u8,
+                ADMIN_SLOT,
+                QUERY_RESPONSE_INVALID_INDEX,
+            ),
+            (
+                "mismatched task_tag",
+                UpiuTransactionCode::QueryResponse as u8,
+                ADMIN_SLOT - 1,
+                QUERY_RESPONSE_INVALID_INDEX,
+            ),
+            (
+                "non-absent-LUN response",
+                UpiuTransactionCode::QueryResponse as u8,
+                ADMIN_SLOT,
+                INVALID_OPCODE,
+            ),
+        ];
+        for (case, trans_type, task_tag, response) in invalid_responses {
+            let (mmio_vmo, processor) = create_test_processor();
+            let queries = answer_with_ocs(fake_utp(&mmio_vmo, &processor), 1, move |resp| {
+                resp.header.trans_type = trans_type;
+                resp.header.task_tag = task_tag;
+                resp.header.response = response;
+                invalid_cmd_table
+            });
+            let mut mgr = DeviceManager::new(qemu_quirks);
+            mgr.lun_scan_count = 2;
+            assert_eq!(
+                mgr.discover_unit_descriptors(&processor).await,
+                Err(UfsError::IoError),
+                "{case}",
+            );
+            queries.join().unwrap();
         }
     }
 

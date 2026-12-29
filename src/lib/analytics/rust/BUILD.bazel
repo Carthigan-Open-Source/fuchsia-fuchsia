@@ -30,7 +30,7 @@ rustc_library(
     version = "0.1.0",
     visibility = [
         "//src/developer/ffx:__subpackages__",
-        "//vendor/google:__subpackages__",
+        "//vendor/google/tools:__subpackages__",
     ],
     with_host_unit_tests = True,
     deps = [

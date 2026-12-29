@@ -11,7 +11,7 @@ This tool provides CLI commands to query diagnostic plugins and analyze performa
 import argparse
 import logging
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 import result_formatter
 from app_launch import AppLaunchPlugin
@@ -20,6 +20,7 @@ from cpu import CpuPlugin
 from critical_path import CriticalPathPlugin
 from plugins import AnalyzePlugin, PluginArgumentError
 from query import TpShell
+from trace_health import TraceHealthPlugin
 
 
 def main(
@@ -150,6 +151,7 @@ def main(
                 BinderPlugin(),
                 CpuPlugin(),
                 CriticalPathPlugin(),
+                TraceHealthPlugin(),
             ]
 
         if args.list_plugins:

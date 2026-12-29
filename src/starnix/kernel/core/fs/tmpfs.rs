@@ -8,11 +8,12 @@ use crate::vfs::memory_directory::MemoryDirectoryFile;
 use crate::vfs::pipe::Pipe;
 use crate::vfs::{
     CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode,
-    FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, MemoryRegularNode, MemoryXattrStorage,
-    PosixAclCachePolicy, RenameContext, SymlinkNode, XattrStorage as _, fs_node_impl_not_dir,
-    fs_node_impl_xattr_delegate,
+    FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, MemoryRegularNode,
+    MemoryXattrStorage, PosixAclCachePolicy, RenameContext, SymlinkNode, XattrStorage as _,
+    fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
 };
 use starnix_logging::{log_warn, track_stub};
+use starnix_sync::WriteProofToken;
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
 use starnix_uapi::device_id::DeviceId;
@@ -23,6 +24,27 @@ use starnix_uapi::seal_flags::SealFlags;
 use starnix_uapi::{TMPFS_MAGIC, errno, error, gid_t, statfs, uid_t};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Returns true if `data` matches a `utf8-<major>.<minor>.<rev>` encoding with three
+/// dot-separated decimal components in `0..=255`.
+fn is_utf8_casefold_encoding(data: &FsStr) -> bool {
+    let Some(rest) = data.strip_prefix(b"utf8-") else {
+        return false;
+    };
+    let mut parts = rest.split(|&b| b == b'.');
+    for _ in 0..3 {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if !part.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        if std::str::from_utf8(part).ok().and_then(|s| s.parse::<u8>().ok()).is_none() {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
 
 /// Validates the value of a `tmpfs` `size=` mount option.
 ///
@@ -269,7 +291,22 @@ impl TmpFs {
         } else {
             default_cred.gid
         };
-        let casefold = mount_options.remove(b"casefold").is_some();
+        let casefold = match mount_options.remove(b"casefold") {
+            Some(val) if val.is_empty() => true,
+            Some(val) if is_utf8_casefold_encoding(val.as_ref()) => {
+                track_stub!(
+                    TODO("https://fxbug.dev/598587773"),
+                    "tmpfs casefold encoding parameter"
+                );
+                log_warn!(
+                    "Rejecting tmpfs casefold encoding option (casefold={}): explicit UTF-8 encoding selection is not implemented",
+                    val
+                );
+                return error!(EINVAL);
+            }
+            Some(_) => return error!(EINVAL),
+            None => false,
+        };
         let noswap = match mount_options.remove(b"noswap") {
             Some(val) if val.is_empty() => true,
             Some(_) => return error!(EINVAL),
@@ -344,6 +381,7 @@ fn create_child_node(
     mode: FileMode,
     dev: DeviceId,
     owner: FsCred,
+    link_count: usize,
 ) -> Result<FsNodeHandle, Errno> {
     let ops: Box<dyn FsNodeOps> = match mode.fmt() {
         FileMode::IFREG => {
@@ -365,6 +403,7 @@ fn create_child_node(
     };
     let mut info = FsNodeInfo::new(mode, owner);
     info.rdev = dev;
+    info.link_count = link_count;
     // blksize is PAGE_SIZE for in memory node.
     info.blksize = *PAGE_SIZE as usize;
     let child = parent.fs().create_node_and_allocate_node_id(ops, info);
@@ -381,6 +420,21 @@ impl FsNodeOps for TmpFsDirectory {
 
     fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
         PosixAclCachePolicy::InMemory
+    }
+
+    fn update_attributes(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _info: &FsNodeInfo,
+        has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> Result<(), Errno> {
+        if has.contains(FsNodeAttrFlags::CASEFOLD) && self.child_count.load(Ordering::Acquire) != 0
+        {
+            return error!(ENOTEMPTY);
+        }
+        Ok(())
     }
 
     fn create_file_ops(
@@ -419,7 +473,7 @@ impl FsNodeOps for TmpFsDirectory {
         dev: DeviceId,
         owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
-        let child = create_child_node(current_task, node, mode, dev, owner)?;
+        let child = create_child_node(current_task, node, mode, dev, owner, 1)?;
         self.child_count.fetch_add(1, Ordering::Release);
         Ok(child)
     }
@@ -445,7 +499,8 @@ impl FsNodeOps for TmpFsDirectory {
         owner: FsCred,
     ) -> Result<FsNodeHandle, Errno> {
         assert!(mode.is_reg());
-        create_child_node(current_task, node, mode, DeviceId::NONE, owner)
+        // Unnamed temporary files are not linked into any directory until linked explicitly.
+        create_child_node(current_task, node, mode, DeviceId::NONE, owner, 0)
     }
 
     fn link(
@@ -532,10 +587,11 @@ mod test {
         UnlinkKind, ValueOrSize, XattrOp,
     };
     use fs_args::MountParams;
+    use fuchsia_inspect::reader;
     use linux_uapi::XATTR_NAME_POSIX_ACL_ACCESS;
+    use starnix_logging::track_stub_lazy_node_callback;
     use starnix_uapi::errno;
     use starnix_uapi::file_mode::Access;
-    use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::vfs::ResolveFlags;
     use zerocopy::IntoBytes;
 
@@ -760,10 +816,9 @@ mod test {
             let fs = TmpFs::new_fs_with_options(
                 &kernel,
                 FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
                     params: MountParams::parse(b"mode=0123,uid=42,gid=84".into())
                         .expect("parsed correctly"),
+                    ..Default::default()
                 },
             )
             .expect("new_fs");
@@ -809,9 +864,8 @@ mod test {
             let noswap_fs = tmp_fs(
                 current_task,
                 FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
                     params: MountParams::parse(b"noswap".into()).expect("parsed noswap"),
+                    ..Default::default()
                 },
             )
             .expect("tmp_fs with noswap");
@@ -881,26 +935,6 @@ mod test {
     }
 
     #[::fuchsia::test]
-    async fn test_noswap_rejects_value() {
-        spawn_kernel_and_run(async |current_task| {
-            // `noswap` is a flag-only mount option; passing a value must return EINVAL.
-            let err = match tmp_fs(
-                current_task,
-                FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
-                    params: MountParams::parse(b"noswap=1".into()).expect("parsed noswap=1"),
-                },
-            ) {
-                Ok(_) => panic!("expected EINVAL for noswap=1"),
-                Err(e) => e,
-            };
-            assert_eq!(err, errno!(EINVAL));
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
     fn test_validate_size_option() {
         for valid in [
             "0",
@@ -963,48 +997,6 @@ mod test {
         assert_eq!(validate_size_option(b"\xff".into()), error!(EINVAL));
     }
 
-    #[::fuchsia::test]
-    async fn test_size_mount_option() {
-        spawn_kernel_and_run(async |current_task| {
-            for valid in [
-                "size=9G",
-                "size=50%",
-                "size=0x1000",
-                "size=01000",
-                "size=G",
-                "size=%",
-                "size=10k%",
-                "size=16E",
-            ] {
-                let result = tmp_fs(
-                    current_task,
-                    FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
-                        params: MountParams::parse(valid.into()).expect("parsed mount option"),
-                    },
-                );
-                assert!(result.is_ok(), "expected tmp_fs to accept {valid}");
-            }
-
-            for invalid in ["size", "size=invalid", "size=08", "size=0xk"] {
-                let err = match tmp_fs(
-                    current_task,
-                    FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
-                        params: MountParams::parse(invalid.into()).expect("parsed mount option"),
-                    },
-                ) {
-                    Ok(_) => panic!("expected EINVAL for {invalid}"),
-                    Err(err) => err,
-                };
-                assert_eq!(err, errno!(EINVAL), "expected EINVAL for {invalid}");
-            }
-        })
-        .await;
-    }
-
     fn sample_posix_acl_bytes() -> Vec<u8> {
         PosixAcl::new(vec![
             PosixAclEntry { tag: PosixAclTag::UserObj, perm: Access::READ | Access::WRITE },
@@ -1027,9 +1019,8 @@ mod test {
             let fs = tmp_fs(
                 current_task,
                 FileSystemOptions {
-                    source: Default::default(),
-                    flags: FileSystemFlags::empty().into(),
                     params: MountParams::parse(b"".into()).expect("parse empty mount option"),
+                    ..Default::default()
                 },
             )
             .expect("tmp_fs should accept default mount options");
@@ -1065,9 +1056,8 @@ mod test {
                 let err = match tmp_fs(
                     current_task,
                     FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
                         params: MountParams::parse(invalid.into()).expect("parse invalid option"),
+                        ..Default::default()
                     },
                 ) {
                     Ok(_) => panic!("expected EINVAL for {invalid}"),
@@ -1114,9 +1104,8 @@ mod test {
                 let ramfs_with_opt = TmpFs::new_fs_with_options_and_name(
                     &kernel,
                     FileSystemOptions {
-                        source: Default::default(),
-                        flags: FileSystemFlags::empty().into(),
                         params: MountParams::parse(opt.into()).expect("parse ramfs option"),
+                        ..Default::default()
                     },
                     "ramfs".into(),
                 )
@@ -1170,6 +1159,246 @@ mod test {
                 assert_eq!(got, ValueOrSize::Value(acl_bytes.clone().into_boxed_slice()));
                 assert_eq!(node.entry.node.info().mode.bits() & 0o777, 0o640);
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_tmpfile_link_count() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let tmpfile = root
+                .create_tmpfile(current_task, mode!(IFREG, 0o600), OpenFlags::RDWR)
+                .expect("create_tmpfile");
+            assert_eq!(tmpfile.entry.node.info().link_count, 0);
+
+            root.link(current_task, "linked".into(), &tmpfile).expect("link tmpfile");
+            assert_eq!(tmpfile.entry.node.info().link_count, 1);
+
+            root.unlink(
+                current_task,
+                "linked".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink tmpfile");
+            assert_eq!(tmpfile.entry.node.info().link_count, 0);
+
+            let regular = root
+                .create_node(current_task, "regular".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create_node");
+            assert_eq!(regular.entry.node.info().link_count, 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_casefold_mount_option_validation() {
+        spawn_kernel_and_run(async |current_task| {
+            let default_fs =
+                tmp_fs(current_task, FileSystemOptions::default()).expect("default tmpfs mount");
+            assert!(!default_fs.has_casefold_support());
+
+            let casefold_fs = tmp_fs(
+                current_task,
+                FileSystemOptions {
+                    params: MountParams::parse(b"casefold".into()).expect("parsed casefold"),
+                    ..Default::default()
+                },
+            )
+            .expect("tmpfs mount with bare casefold");
+            assert!(casefold_fs.has_casefold_support());
+
+            const STUB_MESSAGE: &str = "tmpfs casefold encoding parameter";
+            let stub_count = async || -> u64 {
+                let inspector = track_stub_lazy_node_callback().await.expect("lazy node callback");
+                let hierarchy = reader::read(&inspector).await.expect("read inspect");
+                hierarchy
+                    .get_child(STUB_MESSAGE)
+                    .and_then(|node| node.get_property("count"))
+                    .and_then(|prop| prop.uint())
+                    .unwrap_or(0)
+            };
+
+            let assert_mount_einval = |opt: &[u8]| {
+                let err = match tmp_fs(
+                    current_task,
+                    FileSystemOptions {
+                        params: MountParams::parse(opt.into()).expect("parsed mount option"),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(_) => panic!("expected EINVAL for {}", String::from_utf8_lossy(opt)),
+                    Err(e) => e,
+                };
+                assert_eq!(err, errno!(EINVAL));
+            };
+
+            let before_invalid = stub_count().await;
+            for invalid in [
+                b"casefold=0".as_slice(),
+                b"casefold=1",
+                b"casefold=invalid",
+                b"casefold=utf8",
+                b"casefold=utf8-",
+                b"casefold=utf8-12.1",
+                b"casefold=utf8-12.1.0.",
+                b"casefold=utf8-12..0",
+                b"casefold=utf8-.1.0",
+                b"casefold=utf8-256.0.0",
+                b"casefold=utf8-12.1.0.0",
+                b"casefold=utf8-invalid",
+                b"casefold=utf8-+1.0.0",
+            ] {
+                assert_mount_einval(invalid);
+            }
+            assert_eq!(stub_count().await, before_invalid);
+
+            for (idx, encoding) in [
+                b"casefold=utf8-0.0.0".as_slice(),
+                b"casefold=utf8-12.1.0",
+                b"casefold=utf8-255.255.255",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_mount_einval(encoding);
+                assert_eq!(stub_count().await, before_invalid + idx as u64 + 1);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_casefold_requires_empty_directory() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs_with_options(
+                current_task.kernel(),
+                FileSystemOptions {
+                    params: MountParams::parse(b"casefold".into()).expect("parsed casefold"),
+                    ..Default::default()
+                },
+            )
+            .expect("create casefold tmpfs");
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            // Toggling casefold on an empty directory succeeds in both directions.
+            let dir = root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            assert_eq!(dir.entry.set_casefold(current_task, true), Ok(()));
+            assert!(dir.entry.node.info().casefold);
+            assert_eq!(dir.entry.set_casefold(current_task, false), Ok(()));
+            assert!(!dir.entry.node.info().casefold);
+
+            // Regular file blocks enabling casefold via both `set_casefold` and
+            // `FsNode::update_attributes`, without altering state or entries.
+            let _file = dir
+                .create_node(current_task, "Foo".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Foo");
+            assert_eq!(dir.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!dir.entry.node.info().casefold);
+            assert_eq!(dir.entry.copy_child_names(), vec!["Foo"]);
+            assert!(
+                dir.lookup_child(current_task, &mut LookupContext::default(), "Foo".into()).is_ok()
+            );
+
+            assert_eq!(
+                dir.entry.node.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
+                    info.casefold = true;
+                    Ok(())
+                }),
+                error!(ENOTEMPTY)
+            );
+            assert!(!dir.entry.node.info().casefold);
+
+            // Unrelated attribute updates remain allowed on a non-empty directory.
+            assert_eq!(
+                dir.entry.node.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
+                    info.chmod(mode!(IFDIR, 0o750));
+                    Ok(())
+                }),
+                Ok(())
+            );
+
+            // Removing the file allows enabling casefold; adding a file then blocks disabling it.
+            dir.unlink(
+                current_task,
+                "Foo".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink Foo");
+            assert_eq!(dir.entry.set_casefold(current_task, true), Ok(()));
+            assert!(dir.entry.node.info().casefold);
+
+            let _file2 = dir
+                .create_node(current_task, "Bar".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create Bar");
+            assert_eq!(dir.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(dir.entry.node.info().casefold);
+            assert_eq!(dir.entry.copy_child_names(), vec!["Bar"]);
+            assert!(
+                dir.lookup_child(current_task, &mut LookupContext::default(), "bar".into()).is_ok()
+            );
+
+            assert_eq!(
+                dir.entry.node.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
+                    info.casefold = false;
+                    Ok(())
+                }),
+                error!(ENOTEMPTY)
+            );
+            assert!(dir.entry.node.info().casefold);
+
+            dir.unlink(
+                current_task,
+                "Bar".into(),
+                UnlinkKind::NonDirectory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("unlink Bar");
+            root.unlink(current_task, "dir".into(), UnlinkKind::Directory, DirectoryMode::AllowAny)
+                .expect("rmdir dir");
+
+            // Subdirectory blocks both enabling and disabling casefold, while remaining removable.
+            let parent = root
+                .create_node(current_task, "parent".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create parent");
+            let _sub = parent
+                .create_node(current_task, "Sub".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create Sub");
+            assert_eq!(parent.entry.set_casefold(current_task, true), error!(ENOTEMPTY));
+            assert!(!parent.entry.node.info().casefold);
+            assert_eq!(parent.entry.copy_child_names(), vec!["Sub"]);
+
+            parent
+                .unlink(current_task, "Sub".into(), UnlinkKind::Directory, DirectoryMode::AllowAny)
+                .expect("rmdir Sub");
+            assert_eq!(parent.entry.set_casefold(current_task, true), Ok(()));
+            assert!(parent.entry.node.info().casefold);
+
+            let _sub2 = parent
+                .create_node(current_task, "Sub2".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create Sub2");
+            assert_eq!(parent.entry.set_casefold(current_task, false), error!(ENOTEMPTY));
+            assert!(parent.entry.node.info().casefold);
+            assert_eq!(parent.entry.copy_child_names(), vec!["Sub2"]);
+
+            parent
+                .unlink(current_task, "sub2".into(), UnlinkKind::Directory, DirectoryMode::AllowAny)
+                .expect("rmdir Sub2");
+            root.unlink(
+                current_task,
+                "parent".into(),
+                UnlinkKind::Directory,
+                DirectoryMode::AllowAny,
+            )
+            .expect("rmdir parent");
         })
         .await;
     }

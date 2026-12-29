@@ -19,6 +19,7 @@
 #include <memory>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
@@ -101,9 +102,15 @@ TEST_F(FakeObjectTest, ShimWaitAsync) {
 }
 
 TEST_F(FakeObjectTest, HandleValidityCheck) {
+  ASSERT_FALSE(FakeHandleTable::IsValidFakeHandle(ZX_HANDLE_INVALID));
+
   zx::vmo vmo;
   ASSERT_OK(zx::vmo::create(0, 0, &vmo));
   ASSERT_FALSE(FakeHandleTable::IsValidFakeHandle(vmo.get()));
+
+  zx_handle_t closed_vmo = vmo.release();
+  ASSERT_OK(zx_handle_close(closed_vmo));
+  ASSERT_FALSE(FakeHandleTable::IsValidFakeHandle(closed_vmo));
 
   auto result = CreateFakeObject();
   ASSERT_TRUE(result.is_ok());
@@ -308,6 +315,84 @@ TEST_F(FakeObjectTest, ChannelCall) {
   ASSERT_OK(in.call(0u, zx::time::infinite(), &args, &actual_bytes, &actual_handles),
             "actual_bytes %u actual_handles %u", actual_bytes, actual_handles);
   responder_thread.join();
+  EXPECT_EQ(actual_bytes, 4u);
+  EXPECT_EQ(actual_handles, 0u);
+}
+
+// Ensure fake objects can be transmitted over a channel call_etc and that
+// zx_channel_call_etc only inspects actually received handles.
+TEST_F(FakeObjectTest, ChannelCallEtc) {
+  zx::channel in, out;
+  ASSERT_OK(zx::channel::create(0, &in, &out));
+  auto result = CreateFakeObject(ZX_OBJ_TYPE_BTI);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(FakeHandleTable::IsValidFakeHandle(result.value()));
+
+  std::vector<std::byte> message_bytes(4u);
+  zx_handle_disposition_t wr_handle{
+      .operation = ZX_HANDLE_OP_MOVE,
+      .handle = result.value(),
+      .type = ZX_OBJ_TYPE_BTI,
+      .rights = ZX_RIGHT_SAME_RIGHTS,
+      .result = ZX_OK,
+  };
+  // Pre-fill rd_handles with non-zero invalid handle values while returning 0 handles.
+  std::array<zx_handle_info_t, 2> rd_handles{};
+  rd_handles[0].handle = 0xdeadbeef;
+  rd_handles[1].handle = ZX_HANDLE_INVALID;
+  zx_channel_call_etc_args_t args{
+      .wr_bytes = message_bytes.data(),
+      .wr_handles = &wr_handle,
+      .rd_bytes = message_bytes.data(),
+      .rd_handles = rd_handles.data(),
+      .wr_num_bytes = static_cast<uint32_t>(message_bytes.size()),
+      .wr_num_handles = 1u,
+      .rd_num_bytes = static_cast<uint32_t>(message_bytes.size()),
+      .rd_num_handles = static_cast<uint32_t>(rd_handles.size()),
+  };
+  uint32_t actual_bytes = 0u;
+  uint32_t actual_handles = 0u;
+
+  zx_status_t wait_status = ZX_ERR_INTERNAL;
+  zx_status_t read_status = ZX_ERR_INTERNAL;
+  zx_status_t close_status = ZX_ERR_INTERNAL;
+  zx_status_t write_status = ZX_ERR_INTERNAL;
+  zx_obj_type_t read_handle_type = ZX_OBJ_TYPE_NONE;
+
+  std::thread responder_thread([out = std::move(out), &wait_status, &read_status, &close_status,
+                                &write_status, &read_handle_type] mutable {
+    std::vector<std::byte> bytes(4u);
+    zx_handle_info_t read_handle{};
+    zx_signals_t observed = 0;
+    wait_status =
+        out.wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed);
+    if (wait_status != ZX_OK || !(observed & ZX_CHANNEL_READABLE)) {
+      return;
+    }
+    // Also exercise zx_channel_read_etc with a null actual_handles pointer.
+    read_status = out.read_etc(0u, bytes.data(), &read_handle, static_cast<uint32_t>(bytes.size()),
+                               1u, nullptr, nullptr);
+    if (read_status != ZX_OK) {
+      return;
+    }
+    read_handle_type = read_handle.type;
+    close_status = zx_handle_close(read_handle.handle);
+    write_status = out.write(0u, bytes.data(), static_cast<uint32_t>(bytes.size()), nullptr, 0u);
+  });
+
+  zx_status_t call_status =
+      in.call_etc(0u, zx::time::infinite(), &args, &actual_bytes, &actual_handles);
+  // Close our endpoint before joining so responder_thread cannot block in wait_one if call_etc
+  // failed before writing, and join unconditionally before any ASSERT_*.
+  in.reset();
+  responder_thread.join();
+
+  ASSERT_OK(wait_status);
+  ASSERT_OK(read_status);
+  EXPECT_EQ(read_handle_type, ZX_OBJ_TYPE_BTI);
+  EXPECT_OK(close_status);
+  ASSERT_OK(write_status);
+  ASSERT_OK(call_status, "actual_bytes %u actual_handles %u", actual_bytes, actual_handles);
   EXPECT_EQ(actual_bytes, 4u);
   EXPECT_EQ(actual_handles, 0u);
 }

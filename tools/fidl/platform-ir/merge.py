@@ -5,7 +5,7 @@
 import dataclasses
 import json
 import typing
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 # kinds of FIDL declaration
 KINDS = [
@@ -24,7 +24,7 @@ KINDS = [
 ]
 
 
-def location_object_hook(d: Dict[str, Any]) -> Dict[str, Any]:
+def location_object_hook(d: dict[str, Any]) -> dict[str, Any]:
     if "location" in d:
         del d["location"]
     return d
@@ -38,7 +38,7 @@ class ObjectHook:
         self.keep_location = keep_location
         self.keep_documentation = keep_documentation
 
-    def __call__(self, d: Dict[str, Any]) -> Dict[str, Any]:
+    def __call__(self, d: dict[str, Any]) -> dict[str, Any]:
         if not self.keep_location and "location" in d:
             del d["location"]
         if not self.keep_documentation and "maybe_attributes" in d:
@@ -52,8 +52,8 @@ class ObjectHook:
 
 
 def find_declaration(
-    name: str, declarations: List[Dict[str, Any]]
-) -> Dict[str, Any]:
+    name: str, declarations: list[dict[str, Any]]
+) -> dict[str, Any]:
     for decl in declarations:
         if decl["name"] == name:
             return decl
@@ -61,8 +61,8 @@ def find_declaration(
 
 
 def get_available_attribute(
-    declaration: Dict[str, Any]
-) -> Optional[Dict[str, Any]]:
+    declaration: dict[str, Any]
+) -> dict[str, Any] | None:
     for attr in declaration.get("maybe_attributes", []):
         if isinstance(attr, dict) and attr["name"] == "available":
             return attr
@@ -76,13 +76,13 @@ class MergeInput:
 
 
 def merge_irs(
-    inputs: typing.List[MergeInput],
+    inputs: list[MergeInput],
     output: typing.TextIO,
     keep_location: bool = False,
     keep_documentation: bool = False,
 ) -> None:
     # should we keep location and documentation?
-    json_object_hook: Optional[ObjectHook] = ObjectHook(
+    json_object_hook: ObjectHook | None = ObjectHook(
         keep_location, keep_documentation
     )
     if keep_location and keep_documentation:
@@ -91,8 +91,8 @@ def merge_irs(
     # parse the inputs
     experiments = None
     available = None
-    dependencies: Set[str] = set()
-    declarations: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    dependencies: set[str] = set()
+    declarations: dict[str, tuple[str, dict[str, Any]]] = {}
     for f in inputs:
         ir = json.load(f.ir_json, object_hook=json_object_hook)
         # make sure the experiments match

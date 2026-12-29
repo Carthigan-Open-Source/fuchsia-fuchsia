@@ -17,9 +17,9 @@ pub use health::{
 };
 pub use inspect::{
     TimestampAnchor, classify_inspect_section, compare_hierarchy_names, decode_b_request,
-    decode_bm_request_type, decode_zx_status, escape_json_control_chars, format_endpoint_address,
-    format_endpoint_attributes, format_inspect_hierarchy, format_inspect_hierarchy_with,
-    format_inspect_json_item_with, format_inspect_section, format_inspect_section_with,
-    format_interface_class, format_interface_protocol, format_interface_subclass, format_timestamp,
+    decode_bm_request_type, decode_zx_status, format_endpoint_address, format_endpoint_attributes,
+    format_inspect_hierarchy, format_inspect_hierarchy_with, format_inspect_json_item_with,
+    format_inspect_section, format_inspect_section_with, format_interface_class,
+    format_interface_protocol, format_interface_subclass, format_timestamp,
     is_driver_collection_moniker, is_usb_inspect_json, is_usb_moniker,
 };

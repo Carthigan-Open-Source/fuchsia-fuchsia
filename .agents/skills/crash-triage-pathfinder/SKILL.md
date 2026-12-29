@@ -164,7 +164,7 @@ the debug kernel image:
 * **Application:** Verify exact member offsets (e.g., confirming `canary_` is at
   `0x14` or that list head pointers reside at specific offsets like `0xb8`
   inside `VmMapping`). E.g., verifying that the thread pointer `tp` maps to
-  `Thread*` via `tp - offsetof(Thread, arch_.thread_pointer_location)`.
+  `Thread*` via `tp - (offsetof(Thread, arch_) + ARCH_THREAD_TP_OFFSET)`.
 
 ### D. Disassembly & Argument Tracing
 

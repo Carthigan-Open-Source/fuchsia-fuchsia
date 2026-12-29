@@ -145,6 +145,8 @@ pub struct TcpCountersWithSocketInner<C = Counter> {
     pub loss_recovered: C,
     /// Count of times duplicate ACKs were received.
     pub dup_acks: C,
+    /// Count of received segments rejected by PAWS (RFC 7323 Section 5).
+    pub paws_rejected: C,
 }
 
 /// A composition of the TCP Counters with and without a socket.
@@ -191,6 +193,7 @@ impl<I: Ip> Inspectable for CombinedTcpCounters<'_, I> {
             established_timedout,
             loss_recovered,
             dup_acks,
+            paws_rejected,
         } = with_socket.as_ref();
 
         // Note: Organize the "without socket" counters into helper structs to
@@ -235,6 +238,7 @@ impl<I: Ip> Inspectable for CombinedTcpCounters<'_, I> {
             inspector.record_child("Errors", |inspector| {
                 inspector.record_counter("ListenerQueueOverflow", listener_queue_overflow);
                 inspector.record_counter("PassiveOpenNoRouteErrors", passive_open_no_route_errors);
+                inspector.record_counter("PawsRejected", paws_rejected);
                 if let Some(WithoutSocketRxError {
                     invalid_ip_addrs_received,
                     invalid_segments_received,

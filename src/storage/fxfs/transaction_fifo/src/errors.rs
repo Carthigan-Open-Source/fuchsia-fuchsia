@@ -9,7 +9,7 @@ use thiserror::Error;
 pub enum FifoError {
     /// An underlying Zircon VMO or VMAR operation failed.
     #[error("VMO error: {0}")]
-    Vmo(#[from] zx::Status),
+    Vmo(#[from] zx_status::Status),
 
     /// The circular buffer has no free slots; the caller should wait for room before retrying.
     #[error("FIFO is full; block until space is available")]

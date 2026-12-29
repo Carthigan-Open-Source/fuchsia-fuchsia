@@ -14,4 +14,4 @@ stw [%r1+16], 42
 mov %r0, 0
 exit
 -- error
-instruction mixes struct and non-struct memory access
+at PC 7: instruction mixes struct and non-struct memory access

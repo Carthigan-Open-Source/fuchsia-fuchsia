@@ -16,4 +16,4 @@ exit
 -- mem
 00000000000000000000000000000000
 -- error
-incorrect load
+at PC 8: load through a non-pointer value

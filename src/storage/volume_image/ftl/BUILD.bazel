@@ -161,6 +161,20 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# Host tool imported into GN via bazel_host_tool("ftl-volume-extractor").
+# @bazel2gn:skip
+cc_binary_host_tool(
+    name = "ftl-volume-extractor",
+    srcs = ["ftl_volume_extractor.cc"],
+    deps = [
+        "//src/devices/block/drivers/ftl/tests:shared",
+        "//src/storage/lib/ftl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
 # Host tool imported into GN via bazel_host_tool("nandoob-converter").
 # @bazel2gn:skip
 cc_binary_host_tool(

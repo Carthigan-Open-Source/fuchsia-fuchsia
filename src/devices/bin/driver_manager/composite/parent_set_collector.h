@@ -63,6 +63,7 @@ class ParentSetCollector {
   std::optional<std::weak_ptr<Node>> completed_composite_node() const {
     return completed_composite_node_;
   }
+  bool pending_assembly() const { return pending_assembly_; }
 
   size_t size() const { return parents_.size(); }
 
@@ -83,6 +84,7 @@ class ParentSetCollector {
 
   // Contains a weak pointer to the composite node when the parent set is assembled.
   std::optional<std::weak_ptr<driver_manager::Node>> completed_composite_node_;
+  bool pending_assembly_ = false;
 };
 
 }  // namespace driver_manager

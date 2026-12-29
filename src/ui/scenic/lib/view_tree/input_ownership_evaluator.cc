@@ -109,11 +109,7 @@ bool InputOwnershipEvaluator::IsSingleViewFullscreen(
     return false;
   }
   const auto& root_node = root_it->second;
-  const float root_width = root_node.bounding_box.max[0] - root_node.bounding_box.min[0];
-  const float root_height = root_node.bounding_box.max[1] - root_node.bounding_box.min[1];
-  if (root_width <= 0.f || root_height <= 0.f) {
-    return false;
-  }
+  const bool is_forest_root = root_node.is_multi_display_forest_root;
 
   const zx_koid_t target_koid = *registered_view_koid;
   auto target_it = snapshot.view_tree.find(target_koid);
@@ -134,15 +130,60 @@ bool InputOwnershipEvaluator::IsSingleViewFullscreen(
     return false;
   }
 
-  // If the target view is the root view itself, it must be the sole view in the tree.
+  // If the target view is the root view itself, it must be the sole view in a single-display tree.
+  // A synthetic multi-display forest root cannot itself be a client fullscreen view.
   if (target_koid == snapshot.root) {
-    return snapshot.view_tree.size() == 1;
+    if (is_forest_root) {
+      return false;
+    }
+    const float root_width = root_node.bounding_box.max[0] - root_node.bounding_box.min[0];
+    const float root_height = root_node.bounding_box.max[1] - root_node.bounding_box.min[1];
+    return root_width > 0.f && root_height > 0.f && snapshot.view_tree.size() == 1;
   }
 
-  // Helper lambda to check if a node's bounding box covers or exceeds root bounds in root space.
-  auto covers_root = [&](zx_koid_t koid, const ViewNode& node) -> bool {
+  // Locate the display root governing `target_koid`:
+  // - Single-display tree: `snapshot.root` itself.
+  // - Multi-display forest: the direct child of `snapshot.root` that is `target_koid` or an
+  //   ancestor of `target_koid`.
+  zx_koid_t display_root_koid = snapshot.root;
+  if (is_forest_root) {
+    zx_koid_t walk = target_koid;
+    size_t steps = 0;
+    while (walk != ZX_KOID_INVALID && steps < snapshot.view_tree.size()) {
+      auto it = snapshot.view_tree.find(walk);
+      if (it == snapshot.view_tree.end()) {
+        return false;
+      }
+      if (it->second.parent == snapshot.root) {
+        display_root_koid = walk;
+        break;
+      }
+      walk = it->second.parent;
+      ++steps;
+    }
+    if (display_root_koid == snapshot.root || !root_node.children.contains(display_root_koid)) {
+      return false;
+    }
+  }
+
+  auto display_root_it = snapshot.view_tree.find(display_root_koid);
+  if (display_root_it == snapshot.view_tree.end()) {
+    return false;
+  }
+  const auto& display_root_node = display_root_it->second;
+  const float display_root_width =
+      display_root_node.bounding_box.max[0] - display_root_node.bounding_box.min[0];
+  const float display_root_height =
+      display_root_node.bounding_box.max[1] - display_root_node.bounding_box.min[1];
+  if (display_root_width <= 0.f || display_root_height <= 0.f) {
+    return false;
+  }
+
+  // Helper lambda to check if a node's bounding box covers or exceeds display root bounds in
+  // display root space.
+  auto covers_display_root = [&](zx_koid_t koid, const ViewNode& node) -> bool {
     const auto root_from_node =
-        snapshot.GetDestinationViewFromSourceViewTransform(koid, snapshot.root);
+        snapshot.GetDestinationViewFromSourceViewTransform(koid, display_root_koid);
     if (!root_from_node.has_value()) {
       return false;
     }
@@ -169,51 +210,88 @@ bool InputOwnershipEvaluator::IsSingleViewFullscreen(
 
     // kEpsilon allows tolerance for floating-point rounding from matrix inversion.
     constexpr float kEpsilon = 1e-3f;
-    return (root_space_min_x <= root_node.bounding_box.min[0] + kEpsilon &&
-            root_space_min_y <= root_node.bounding_box.min[1] + kEpsilon &&
-            root_space_max_x >= root_node.bounding_box.max[0] - kEpsilon &&
-            root_space_max_y >= root_node.bounding_box.max[1] - kEpsilon);
+    return (root_space_min_x <= display_root_node.bounding_box.min[0] + kEpsilon &&
+            root_space_min_y <= display_root_node.bounding_box.min[1] + kEpsilon &&
+            root_space_max_x >= display_root_node.bounding_box.max[0] - kEpsilon &&
+            root_space_max_y >= display_root_node.bounding_box.max[1] - kEpsilon);
   };
 
-  // Fullscreen check for the target view:
-  if (!covers_root(target_koid, *target_node)) {
-    return false;
-  }
-
-  // Verify ancestor chain and intermediate viewport clipping:
-  // Walk parent pointers directly up to root without allocating an ancestor vector.
-  // Intermediate ancestors must also cover the root viewport so the target view is not
-  // clipped on display.
-  size_t ancestor_count = 0;
-  zx_koid_t curr = target_node->parent;
-  while (curr != ZX_KOID_INVALID) {
-    auto ancestor_it = snapshot.view_tree.find(curr);
-    if (ancestor_it == snapshot.view_tree.end()) {
+  size_t accounted_nodes = 1;  // `target_koid`
+  if (target_koid != display_root_koid) {
+    // Fullscreen check for the target view:
+    if (!covers_display_root(target_koid, *target_node)) {
       return false;
     }
-    ++ancestor_count;
-    if (ancestor_it->second.children.size() != 1) {
+
+    // Verify ancestor chain and intermediate viewport clipping up to `display_root_koid`:
+    // Walk parent pointers directly without allocating an ancestor vector. Intermediate ancestors
+    // must also cover the display root viewport so the target view is not clipped on display.
+    zx_koid_t curr = target_node->parent;
+    while (curr != ZX_KOID_INVALID) {
+      auto ancestor_it = snapshot.view_tree.find(curr);
+      if (ancestor_it == snapshot.view_tree.end()) {
+        return false;
+      }
+      ++accounted_nodes;
+      if (accounted_nodes > snapshot.view_tree.size()) {
+        return false;
+      }
+      if (ancestor_it->second.children.size() != 1) {
+        return false;
+      }
+      if (curr == display_root_koid) {
+        break;
+      }
+      if (!covers_display_root(curr, ancestor_it->second)) {
+        return false;
+      }
+      curr = ancestor_it->second.parent;
+    }
+
+    if (curr != display_root_koid) {
       return false;
     }
-    if (curr == snapshot.root) {
-      break;
-    }
-    if (!covers_root(curr, ancestor_it->second)) {
-      return false;
-    }
-    curr = ancestor_it->second.parent;
   }
 
-  if (curr != snapshot.root) {
-    return false;
+  if (is_forest_root) {
+    // Account for the synthetic forest root itself, plus each sibling display's unbranched linear
+    // scene chain. Any branching (e.g. a platform overlay or dialog attached on a sibling display)
+    // immediately revokes direct client input ownership.
+    ++accounted_nodes;
+    for (zx_koid_t sibling_root : root_node.children) {
+      if (sibling_root == display_root_koid) {
+        continue;
+      }
+      zx_koid_t expected_parent = snapshot.root;
+      zx_koid_t curr = sibling_root;
+      while (curr != ZX_KOID_INVALID) {
+        auto it = snapshot.view_tree.find(curr);
+        if (it == snapshot.view_tree.end() || it->second.parent != expected_parent) {
+          return false;
+        }
+        ++accounted_nodes;
+        if (accounted_nodes > snapshot.view_tree.size()) {
+          return false;
+        }
+        if (it->second.children.size() > 1) {
+          return false;
+        }
+        if (it->second.children.empty()) {
+          break;
+        }
+        expected_parent = curr;
+        curr = *it->second.children.begin();
+      }
+    }
   }
 
-  // All nodes in the view tree must be either the target view or an ancestor of the target view.
+  // All nodes in the view tree must be accounted for (either the target display's linear fullscreen
+  // chain, or in multi-display mode the forest root and unbranched sibling display chains).
   // This guarantees there are no competing/occluding views, sibling views, or overlay views.
   // Note: Only views with ViewRefs in the ViewTree topology are evaluated. Anonymous views
   // or ancestor-level transform content (such as mouse cursor transforms) without separate
   // ViewRef nodes in snapshot.view_tree are intentionally ignored.
-  if (snapshot.view_tree.size() != ancestor_count + 1) {
+  if (snapshot.view_tree.size() != accounted_nodes) {
     return false;
   }
 

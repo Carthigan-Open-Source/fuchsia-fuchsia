@@ -214,5 +214,5 @@ class ConvertTest(unittest.TestCase):
             self.assertEqual(convert_size_limits.main(), return_value)
 
             if expected_output is not None:
-                with open(output_path, "r") as file:
+                with open(output_path) as file:
                     self.assertEqual(expected_output, json.load(file))

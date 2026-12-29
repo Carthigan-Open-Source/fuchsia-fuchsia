@@ -3,10 +3,10 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO: Verify whether ktrace should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_binary(
     name = "ktrace",
     srcs = ["ktrace.cc"],
@@ -19,4 +19,11 @@ fx_cc_binary(
         "//zircon/system/ulib/zircon-internal",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_packaged_binary(
+    name = "ktrace_packaged",
+    binary = ":ktrace",
+    binary_name = "ktrace",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

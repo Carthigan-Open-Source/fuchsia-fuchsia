@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 """Mobly test for AndroidSession affordance."""
 
+import typing
+
 import fuchsia_base_test
 from honeydew.affordances.android_session import android_session, errors, types
 from honeydew.device_classes import android_device
@@ -12,19 +14,24 @@ from mobly import asserts, test_runner
 class AndroidSessionAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
     """AndroidSession affordance tests."""
 
-    dut: android_device.AndroidDevice
-
     async def setup_class(self) -> None:
         """setup_class is called once before running tests."""
         await super().setup_class()
         asserts.assert_is_instance(self.dut, android_device.AndroidDevice)
-        self.session: android_session.AndroidSession = self.dut.android_session
+        self._android_dut: android_device.AndroidDevice = typing.cast(
+            android_device.AndroidDevice, self.dut
+        )
+        self.session: android_session.AndroidSession = (
+            self._android_dut.android_session
+        )
         asserts.assert_is_instance(self.session, android_session.AndroidSession)
 
     def test_fetch_current(self) -> None:
         """Test case for AndroidSession.fetch_current()."""
         session_id: types.SessionId = self.session.fetch_current()
-        pid_output: str = self.dut.adb.run(["shell", "pidof", "system_server"])
+        pid_output: str = self._android_dut.adb.run(
+            ["shell", "pidof", "system_server"]
+        )
         asserts.assert_equal(
             session_id.system_server_pid, int(pid_output.split()[0])
         )
@@ -73,9 +80,9 @@ class AndroidSessionAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
         # Reboot via `adb reboot` instead of `self.dut.reboot()` because
         # `AndroidDevice.reboot()` calls `session_will_change()`, which clears
         # the recorded session and makes `verify_same_session()` a no-op.
-        self.dut.adb.run(["reboot"])
-        self.dut.wait_for_offline()
-        await self.dut.wait_for_online()
+        self._android_dut.adb.run(["reboot"])
+        self._android_dut.wait_for_offline()
+        await self._android_dut.wait_for_online()
 
         after: types.SessionId = self.session.fetch_current()
         asserts.assert_not_equal(before, after)
@@ -85,7 +92,7 @@ class AndroidSessionAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
         # Reconnect Fuchsia transports and leave the affordance in a clean
         # state for subsequent tests.
         self.session.session_will_change()
-        await self.dut.on_device_boot()
+        await self._android_dut.on_device_boot()
 
 
 if __name__ == "__main__":

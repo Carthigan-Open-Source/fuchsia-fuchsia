@@ -779,14 +779,6 @@ func TestConstructStaticSpec(t *testing.T) {
 			expectErr: !rbeSupported,
 		},
 		{
-			name: "build_event_service enabled",
-			args: &setArgs{disableCxxRbe: true, buildEventService: "sponge"},
-			expected: &fintpb.Static{
-				BuildEventService: "sponge",
-				GnArgs:            []string{`bazel_upload_build_events = "sponge"`, rbe_mode_off},
-			},
-		},
-		{
 			name: "fuzzer variants",
 			args: &setArgs{
 				fuzzSanitizers: []string{"asan", "ubsan"},

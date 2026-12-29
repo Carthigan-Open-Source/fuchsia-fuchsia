@@ -30,7 +30,6 @@ group("hermetic_tests") {
     "reverser:tests",
     "routing:hermetic_tests",
     "runner:hermetic_tests",
-    "storage:hermetic_tests",
     "subpackages:hermetic_tests",
   ]
 }

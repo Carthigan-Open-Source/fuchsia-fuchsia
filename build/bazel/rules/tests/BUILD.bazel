@@ -9,7 +9,7 @@ This file will always contain tests for rules and macros.
 During the migration, it also contains migrated targets that are not yet
 otherwise part of the build.
 
-There are four top-level targets:
+Top-level targets:
 * "host_tests": A `test_suite()` that includes all Bazel tests within the
   `rules/` directory to be run in the host configuration. Run with `bazel test`
   using the host configuration.
@@ -23,8 +23,16 @@ There are four top-level targets:
 * "tests": A build-only target that includes "quick_tests", additional
   build-only tests of the rules and macros that take longer to run, and specific
   production targets relevant to the rules and macros (or, during the migration,
-  that are not yet otherwise part of the build). Run with `bazel build` using
-  the `fuchsia_platform` configuration.
+  that are not yet otherwise part of the build). Does not include the huge IDK
+  targets in "huge_idk_build_only_tests". Run with `bazel build` using the
+  `fuchsia_platform` configuration.
+* "huge_idk_build_only_tests": A manual build-only target that builds the root
+  IDK molecules and all underlying IDK C++ source libraries (and noop atom
+  targets) across all IDK buildable API levels and CPU architectures. Excluded
+  from "tests" (and therefore GN `//build/bazel/rules/tests:all`) and tagged
+  `"manual"` so Bazel wildcards (`:all`, `...`) do not build it by default due
+  to build cost (https://fxbug.dev/598641276). Run explicitly with `bazel build`
+  using the `fuchsia_platform` configuration.
 
 Add a new target by adding it as a dependency to the appropriate target(s) as follows:
 * A Bazel test to be run in the host configuration: Add to "host_tests".
@@ -89,6 +97,7 @@ filegroup(
         ":quick_build_only_tests_in_host_configuration",
         "//build/bazel/bazel_idk/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/bazel_idk/tests:build_only_tests",
+        "//build/bazel/rules/aidl/tests:build_only_tests",
         "//build/bazel/rules/assembly/tests:build_only_tests",
         "//build/bazel/rules/bind/tests:build_only_tests",
         "//build/bazel/rules/devicetree/tests:build_only_tests",
@@ -105,8 +114,6 @@ filegroup(
         "//tools/power_config/build/tests:build_only_tests",
         # Tests `hwreg_asm_header()`.
         "//build/bazel/rules/tests/hwreg_asm_header:build_only_tests",
-        # Not yet built elsewhere.
-        "//sdk/lib/zxio",
         # Tests `fx_cc_library_headers()`.
         "//zircon/system/ulib/zircon-internal",
         # Tests the macros in fx_cc_*_library_zx.bzl and shared_library.bzl.
@@ -139,9 +146,6 @@ filegroup(
         # Tests `fx_sharded_test_package()`, `testshard_config()`, and
         # `testshard_offer_shard()`.
         "//src/lib/testing/sharding/rules/tests:quick_build_only_tests",
-        # Build tests for libraries that support next-generation FIDL bindings for Rust.
-        "//src/lib/fidl/rust_next:tests",
-        "//tools/fidl/fidlgen_rust_next/benchmark:bin",
         # Build-time DWARF, .rodata, and source path remapping verification.
         "//build/bazel/debug_symbols/tests:a_rustc_library_doc",
         "//build/bazel/debug_symbols/tests:verify_fuchsia_debug_binaries",
@@ -155,6 +159,9 @@ filegroup(
             # Tests C/C++ sysroot/runtime linking and Rust compilation on
             # linux_starnix_{x64,arm64}.
             "//build/bazel/toolchains/tests:build_only_tests",
+            # Tests `starnix_linux_executable()`.
+            "//src/starnix/build/tests:build_only_tests",
+            "//src/starnix/build/tests:starnix_linux_executable_tests",
             "//src/starnix/containers/tests",
             # Tests `starnix_linux_test_component()`, `rust_syscall_test()`, and `syscall_test()`.
             "//src/starnix/tests/build/tests",
@@ -164,6 +171,9 @@ filegroup(
             "//src/starnix/tests/syscalls/cpp/tests:build_only_tests",
             "//src/starnix/tests/syscalls/rust/tests",
             "//src/starnix/tests/syscalls/rust/tests:build_only_tests",
+            # Tests `romfs_image()`.
+            "//src/virtualization/buildtools/tests",
+            "//src/virtualization/buildtools/tests:build_only_tests",
         ],
     }),
     # This target is only intended to be built in Fuchsia configurations.
@@ -190,6 +200,7 @@ filegroup(
         "//build/bazel/rules/cc/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/components/tests",
         "//build/bazel/rules/devicetree/tests:analysis_tests",
+        "//build/bazel/rules/host_tests/tests/host_test_data:analysis_tests",
         "//build/bazel/rules/host_tests/tests/timeout_allowlist:analysis_tests",
         "//build/bazel/rules/host_tests/tests/timeout_allowlist/disallowed:analysis_tests",
         "//build/bazel/rules/host_tests/tests/environments:analysis_tests",
@@ -204,6 +215,7 @@ filegroup(
         "//build/config/sanitizers/tests:analysis_tests",
         "//build/rbe:type_checked_scripts",
         "//src/testing/end_to_end/honeydew/build/tests:analysis_tests",
+        "//src/virtualization/buildtools/tests:static_romfs",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
@@ -226,28 +238,32 @@ filegroup(
     srcs = [
         # Host tools not in the IDK
         "//tools/cargo-gnaw:cargo-gnaw-bin",
-        "//tools/fidl/fidlgen_rust",
 
-        # Miscellaneous libraries.
-        "//sdk/lib/stdcompat",
-        "//sdk/lib/utf-utils",
-        "//src/zircon/lib/zircon",
-        "//zircon/system/ulib/zx",
+        # External FIDL host verification targets.
+        ":external_fidl_long_targets_to_build_in_host_configuration",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
 
-        # To guard against build regression before ffx main binary target is fully migrated.
-        "//src/developer/ffx/frontends/ffx",
-
-        # Build tests for libraries that support next-generation FIDL bindings for Rust.
-        "//src/lib/fidl/rust_next:tests",
+# TODO(https://fxbug.dev/597074143): Relocate these external FIDL host
+# verification targets out of `//build/bazel/rules/tests` once they are built
+# and tested elsewhere.
+filegroup(
+    name = "external_fidl_long_targets_to_build_in_host_configuration",
+    testonly = True,
+    srcs = [
+        # Build test for next-generation FIDL bindings benchmark.
         "//tools/fidl/fidlgen_rust_next/benchmark:bin",
 
         # FIDL golden file verification and host binding compile checks.
         "//src/devices/tools/fidlgen_banjo/tests/parser:tests",
+        "//tools/fidl/fidlc/testdata:verify_files_exist",
         "//tools/fidl/fidldoc:fidldoc_golden_tests",
         "//tools/fidl/fidlgen_cpp:fidlgen_cpp_golden_tests",
         "//tools/fidl/fidlgen_cpp:goldens",
         "//tools/fidl/fidlgen_hlcpp:fidlgen_hlcpp_golden_tests",
         "//tools/fidl/fidlgen_hlcpp:goldens",
+        "//tools/fidl/fidlgen_python:bindings_example",
         "//tools/fidl/fidlgen_rust:fidlgen_rust_golden_tests",
         "//tools/fidl/fidlgen_rust:goldens",
         "//tools/fidl/fidlgen_rust_next:fidlgen_rust_next_golden_tests",
@@ -256,7 +272,13 @@ filegroup(
         "//tools/fidl/fidlgen_syzkaller:fidlgen_syzkaller_golden_tests",
         "//tools/fidl/gidl:gidl_golden_tests",
         "//tools/fidl/lib/fidlgen/testing:roundtrip_tests",
-    ],
+    ] + select({
+        # fidlgen_python goldens require the linux-x64-only black prebuilt.
+        "//build/bazel/platforms:is_linux_x64": [
+            "//tools/fidl/fidlgen_python:fidlgen_python_golden_tests",
+        ],
+        "//conditions:default": [],
+    }),
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -272,12 +294,26 @@ build_for_host(
     deps = [":long_targets_to_build_in_host_configuration"],
 )
 
-# Builds targets for which building successfully is the test.
+# Huge IDK build-only tests that build the root IDK molecules and all
+# underlying IDK C++ source libraries (and noop atom targets) across all IDK
+# buildable API levels and CPU architectures.
+#
+# Kept separate from `:tests` and tagged `"manual"` so that neither GN
+# `//build/bazel/rules/tests:all` (which builds `:tests`) nor Bazel target
+# wildcards (`:all`, `...`) include these expensive targets by default
+# (https://fxbug.dev/598641276).
+#
+# TODO(https://fxbug.dev/598641276): Restore building this target on a dedicated
+# CQ/CI builder. In the meantime, `:quick_build_only_tests` includes targets
+# that cover many of the IDK rule and API-level cases:
+# `//build/bazel/bazel_idk/tests:api_level_and_cpu_combinations_build_only_tests`,
+# `//build/bazel/bazel_idk/tests:build_only_tests`,
+# `//build/bazel/bazel_idk/tests:analysis_tests`, and
+# `//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests`.
 filegroup(
-    name = "long_build_only_tests",
+    name = "huge_idk_build_only_tests",
     testonly = True,
     srcs = [
-        ":long_build_only_tests_in_host_configuration",
         # Build the IDKs to exercise all the atoms migrated so far.
         "//sdk:fuchsia_idk_molecule_idk",
         "//sdk:in_tree_idk_molecule_idk",
@@ -288,13 +324,43 @@ filegroup(
         # Note: The GN build does not explicitly build these targets like this.
         # Note: Header-only libraries are not compiled.
         "//sdk:all_underlying_libraries_not_built_with_atoms_in_all_api_level_and_cpu_combinations",
+    ],
+    tags = ["manual"],
+    # This target is only intended to be built in Fuchsia configurations.
+    # Individual test groups can use a transition to build targets in host
+    # configurations if needed.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Builds targets for which building successfully is the test.
+filegroup(
+    name = "long_build_only_tests",
+    testonly = True,
+    srcs = [
+        ":long_build_only_tests_in_host_configuration",
+
+        # External FIDL Fuchsia build-only tests.
+        ":external_fidl_long_build_only_tests",
+    ],
+    # This target is only intended to be built in Fuchsia configurations.
+    # Individual test groups can use a transition to build targets in host
+    # configurations if needed.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# TODO(https://fxbug.dev/597074143): Relocate these external FIDL Fuchsia
+# build-only tests out of `//build/bazel/rules/tests` once they are built
+# elsewhere.
+filegroup(
+    name = "external_fidl_long_build_only_tests",
+    testonly = True,
+    srcs = [
+        # Build test for next-generation FIDL bindings benchmark.
+        "//tools/fidl/fidlgen_rust_next/benchmark:bin",
 
         # Compile, generate the atom, and run compatibility tests for all FIDL
         # libraries in all categories.
         "//sdk/fidl:compatibility_tests",
-
-        # FIDL microbenchmark packages.
-        "//src/tests/benchmarks/fidl:build_only_tests",
 
         # FIDL dangerous identifiers build-only tests.
         "//src/tests/fidl/dangerous_identifiers:tests",
@@ -306,9 +372,6 @@ filegroup(
         "//tools/fidl/fidlgen_rust_next:goldens",
         "//tools/fidl/fidlgen_rust_next/convert:goldens",
     ],
-    # This target is only intended to be built in Fuchsia configurations.
-    # Individual test groups can use a transition to build targets in host
-    # configurations if needed.
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
@@ -323,6 +386,7 @@ test_suite(
     name = "analysis_tests",
     tests = [
         "//build/bazel/bazel_idk/tests:analysis_tests",
+        "//build/bazel/rules/aidl/tests:analysis_tests",
         "//build/bazel/rules/assembly/tests:analysis_tests",
         "//build/bazel/rules/bind/tests:analysis_tests",
         "//build/bazel/rules/cc/tests:analysis_tests",
@@ -332,6 +396,7 @@ test_suite(
         "//build/bazel/rules/fuzzing/tests:analysis_tests",
         "//build/bazel/rules/go/tests:analysis_tests",
         "//build/bazel/rules/icu/tests:analysis_tests",
+        "//build/bazel/rules/packages/tests:analysis_tests",
         "//build/bazel/rules/tests/hwreg_asm_header:analysis_tests",
         "//tools/power_config/build/tests:analysis_tests",
     ],

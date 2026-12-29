@@ -103,6 +103,12 @@ func (p *Pruner) Run(ctx context.Context, in <-chan pipeline.Project) (<-chan pi
 			if tf == proj.RootPath || strings.HasPrefix(tf, proj.RootPath+string(filepath.Separator)) {
 				return true
 			}
+			if proj.Readme != nil && proj.Readme.Path != "" {
+				cleanReadme := filepath.Clean(proj.Readme.Path)
+				if tf == cleanReadme || tf == filepath.Join(filepath.Dir(cleanReadme), "NOTICE.fuchsia") {
+					return true
+				}
+			}
 		}
 		for _, f := range proj.Files {
 			if isTargetFile(f.Path) {
@@ -139,6 +145,9 @@ func (p *Pruner) Run(ctx context.Context, in <-chan pipeline.Project) (<-chan pi
 					if isTargetFile(f.Path) || f.IsLicenseFile || f.IsNonLicense || isMeta {
 						keptFiles = append(keptFiles, f)
 					}
+				}
+				if len(keptFiles) == 0 && proj.Readme != nil && proj.Readme.Path != "" {
+					keptFiles = append(keptFiles, pipeline.FileInfo{Path: proj.Readme.Path, IsNonLicense: true})
 				}
 				proj.Files = keptFiles
 			}

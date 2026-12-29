@@ -164,7 +164,6 @@ fx_component(
     ],
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "pkg-resolver",
     components = [":component"],

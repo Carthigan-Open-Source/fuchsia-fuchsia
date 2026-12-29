@@ -136,7 +136,7 @@ template("rustc_macro") {
   _with_unit_tests = false
   if (defined(invoker.with_unit_tests)) {
     _with_unit_tests_value = invoker.with_unit_tests
-    assert(_with_unit_tests_value == true || _with_unit_tests_value == false ||
+    assert(type(_with_unit_tests_value) == "boolean" ||
                _with_unit_tests_value == "host",
            "rustc_macro only supports host, with_unit_tests must be a " +
                "boolean or \"host\", got: ${_with_unit_tests_value}")

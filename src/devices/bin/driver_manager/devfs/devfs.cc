@@ -197,12 +197,10 @@ Devnode::~Devnode() {
 
   children().RemoveAllEntries();
 
-  if (service_path_.has_value() && service_name_.has_value()) {
-    (void)devfs_.outgoing().RemoveProtocolAt(*service_path_, *service_name_);
-    (void)devfs_.outgoing().RemoveProtocolAt(*service_path_,
-                                             fuchsia_device_fs::wire::kDeviceTopologyName);
-    service_path_.reset();
-    service_name_.reset();
+  if (service_info_.has_value()) {
+    (void)devfs_.outgoing().RemoveService(service_info_->service_name,
+                                          service_info_->instance_name);
+    service_info_.reset();
   }
 
   if (parent_ == nullptr) {
@@ -323,36 +321,47 @@ zx_status_t Devnode::TryAddService(std::string_view class_name, Target target,
     return ZX_OK;  // If the class is not in the map, then we are not making it available.
   }
   auto& [key, service] = *name_iterator;
-  std::string path = "svc/" + service.service_name + "/" + std::string(instance_name);
-  component::AnyHandler handler = [callbacks = target ? std::move(target->callbacks)
-                                                      : nullptr](zx::channel channel) {
-    if (callbacks) {
-      callbacks->device_connect(std::move(channel));
-    }
-  };
-  zx::result result =
-      devfs_.outgoing().AddUnmanagedProtocolAt(std::move(handler), path, service.member_name);
+  component::ServiceInstanceHandler handler;
+  zx::result result = handler.AddAnyMember(
+      [callbacks = target ? std::move(target->callbacks) : nullptr](zx::channel channel) {
+        if (callbacks) {
+          callbacks->device_connect(std::move(channel));
+        }
+      },
+      service.member_name);
   if (result.is_error()) {
-    fdf_log::warn("Failed to add service entry '{}' for class '{}'  {} ({})",
-                  (path + "/" + std::string(service.member_name)), class_name,
-                  result.status_value(), zx_status_get_string(result.status_value()));
+    fdf_log::warn("Failed to add service member '{}' for class '{}'  {} ({})", service.member_name,
+                  class_name, result.status_value(), zx_status_get_string(result.status_value()));
     return result.status_value();
   }
-  fdf_log::debug("Added service entry '{}' for class '{}'",
-                 (path + "/" + std::string(service.member_name)), class_name);
-  // set the service name so we know that we need to remove the service if the devnode is
-  // destroyed.
-  service_path_ = path;
-  service_name_ = service.member_name;
 
-  // Add topological path service
-  result = devfs_.outgoing().AddUnmanagedProtocolAt(
+  result = handler.AddAnyMember(
       [this, class_name = std::string(class_name)](zx::channel channel) {
         path_server_.Bind(std::move(channel), class_name);
       },
-      path, fuchsia_device_fs::wire::kDeviceTopologyName);
+      fuchsia_device_fs::wire::kDeviceTopologyName);
+  if (result.is_error()) {
+    fdf_log::warn("Failed to add topological path service member for class '{}'  {} ({})",
+                  class_name, result.status_value(), zx_status_get_string(result.status_value()));
+    return result.status_value();
+  }
 
-  return result.status_value();
+  result = devfs_.outgoing().AddService(std::move(handler), service.service_name, instance_name);
+  if (result.is_error()) {
+    fdf_log::warn("Failed to add service entry 'svc/{}/{}/{}' for class '{}'  {} ({})",
+                  service.service_name, instance_name, service.member_name, class_name,
+                  result.status_value(), zx_status_get_string(result.status_value()));
+    return result.status_value();
+  }
+  fdf_log::debug("Added service entry 'svc/{}/{}/{}' for class '{}'", service.service_name,
+                 instance_name, service.member_name, class_name);
+  // Record the service and instance names so the entire instance directory is removed when the
+  // devnode is destroyed.
+  service_info_ = ServiceInfo{
+      .service_name = std::string(service.service_name),
+      .instance_name = std::string(instance_name),
+  };
+  return ZX_OK;
 }
 
 zx_status_t Devnode::add_child(std::string_view name, std::optional<std::string_view> class_name,

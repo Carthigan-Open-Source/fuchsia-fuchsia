@@ -13,7 +13,7 @@ use crate::platform_rs::timer::{
     DurationMono, InstantMonoTicks, ticks_per_second, timer_current_mono_ticks,
 };
 use crate::vm::compressor::{
-    CompressResult, CompressedRef, FailTag, PageAndMetadata, VmCompressor,
+    CompressFailReason, CompressResult, CompressedRef, FailTag, PageAndMetadata, VmCompressor,
 };
 use crate::vm::lz4_compressor::VmLz4Compressor;
 use crate::vm::page::VmPagePtr;
@@ -182,14 +182,26 @@ pub enum StrategyCompressResult {
     Fail,
 }
 
+/// Compression effort level passed to [`VmCompressionStrategy::compress_with_effort`].
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum CompressionEffort {
+    /// Default fast-path effort (e.g., configured LZ4 acceleration).
+    #[default]
+    Fast,
+    /// Higher-effort compression (e.g., LZ4 acceleration 1) for cold or previously
+    /// incompressible pages. Output must remain decodable by [`VmCompressionStrategy::decompress`].
+    High,
+}
+
 /// Defines the interface for different compression algorithms.
 /// Instances of this trait may be accessed concurrently.
 ///
 /// # Safety
 ///
 /// Implementers must ensure that:
-/// 1. If [`compress`][Self::compress] returns [`StrategyCompressResult::Compressed`], the returned
-///    size is `<= dst.len()` and the first `size` bytes of `dst` have been initialized.
+/// 1. If [`compress`][Self::compress] or [`compress_with_effort`][Self::compress_with_effort]
+///    returns [`StrategyCompressResult::Compressed`], the returned size is `<= dst.len()` and the
+///    first `size` bytes of `dst` have been initialized.
 /// 2. When [`decompress`][Self::decompress] returns, all `page::SIZE` bytes of `dst` have been
 ///    initialized.
 pub unsafe trait VmCompressionStrategy: Send + Sync {
@@ -208,6 +220,18 @@ pub unsafe trait VmCompressionStrategy: Send + Sync {
     /// provide slices with arbitrary byte alignment.
     /// TODO(https://fxbug.dev/42138396): Consider requiring an alignment if needed by compressors.
     fn compress(&self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> StrategyCompressResult;
+
+    /// Attempt to compress `src` into `dst` using the requested [`CompressionEffort`].
+    /// Defaults to [`compress`][Self::compress]. Output must be decodable by
+    /// [`decompress`][Self::decompress] without out-of-band effort metadata.
+    fn compress_with_effort(
+        &self,
+        src: &[u8],
+        dst: &mut [MaybeUninit<u8>],
+        _effort: CompressionEffort,
+    ) -> StrategyCompressResult {
+        self.compress(src, dst)
+    }
 
     /// Decompress the data at `src` into `dst`. The input is assumed to have been produced by
     /// [`compress`][Self::compress] and this method cannot fail. Similar to the input of
@@ -388,8 +412,10 @@ impl VmCompression {
         // SAFETY: The storage is not moved out of its heap allocation, which is pinned again
         // below.
         let boxed_storage = unsafe { Pin::into_inner_unchecked(storage) };
-        let raw_storage: *mut dyn VmCompressedStorage = Box::<S>::into_raw(boxed_storage);
-        // SAFETY: `raw_storage` was just produced by `Box::<S>::into_raw` from a `kalloc::Box`.
+        let raw_storage: *mut dyn VmCompressedStorage =
+            Box::<S>::into_raw_with_allocator(boxed_storage).0;
+        // SAFETY: `raw_storage` was just produced by `Box::<S>::into_raw_with_allocator` from a
+        // `kalloc::Box`.
         let storage: Box<dyn VmCompressedStorage> = unsafe { Box::from_raw(raw_storage) };
         // SAFETY: The contents of `storage` were pinned when passed in and have not been moved.
         let storage = unsafe { Pin::new_unchecked(storage) };
@@ -397,8 +423,10 @@ impl VmCompression {
         // SAFETY: The strategy is not moved out of its heap allocation, which is pinned again
         // below.
         let boxed_strategy = unsafe { Pin::into_inner_unchecked(strategy) };
-        let raw_strategy: *mut dyn VmCompressionStrategy = Box::<C>::into_raw(boxed_strategy);
-        // SAFETY: `raw_strategy` was just produced by `Box::<C>::into_raw` from a `kalloc::Box`.
+        let raw_strategy: *mut dyn VmCompressionStrategy =
+            Box::<C>::into_raw_with_allocator(boxed_strategy).0;
+        // SAFETY: `raw_strategy` was just produced by `Box::<C>::into_raw_with_allocator` from a
+        // `kalloc::Box`.
         let strategy: Box<dyn VmCompressionStrategy> = unsafe { Box::from_raw(raw_strategy) };
         // SAFETY: The contents of `strategy` were pinned when passed in and have not been moved.
         let strategy = unsafe { Pin::new_unchecked(strategy) };
@@ -531,9 +559,9 @@ impl VmCompression {
     ///  - [`CompressResult::Zero`] - Input was the zero page. The compressor is not required to
     ///    detect zero pages, and the absence of this value should not be used to assume the input
     ///    was not zero.
-    ///  - [`CompressResult::Fail`] - Input could not be compressed or stored.
-    ///
-    /// TODO(https://fxbug.dev/42138396): Should different failures be exposed here?
+    ///  - [`CompressResult::Fail`] - Input could not be compressed or stored, tagged with a
+    ///    [`CompressFailReason`] distinguishing incompressible content from allocation or storage
+    ///    failure.
     ///
     /// # Safety
     ///
@@ -544,112 +572,141 @@ impl VmCompression {
     /// 2. No chain lock transaction is active and the current thread's lock is not held, as this
     ///    function may block and measures the current thread's runtime.
     pub unsafe fn compress(&self, page_src: *const u8) -> CompressResult {
+        // SAFETY: Preconditions are identical to `compress_with_effort`.
+        unsafe { self.compress_with_effort(page_src, CompressionEffort::Fast) }
+    }
+
+    /// Variant of [`compress`][Self::compress] accepting an explicit [`CompressionEffort`].
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`compress`][Self::compress].
+    pub unsafe fn compress_with_effort(
+        &self,
+        page_src: *const u8,
+        effort: CompressionEffort,
+    ) -> CompressResult {
         vm_ktrace_duration!(2, "compress_page");
-        // Take the compression lock so we can use the buffer_page.
+        // Take the compression lock so we can use the buffer_page. Bound outside `'locked` so
+        // every exit releases the lock through a single inline epilogue (otherwise early returns
+        // under `cold_path()` can outline `GuardSlot` drop glue and spill the guard).
         ksync::lock!(let mut guard = self.lock_compression_lock());
         let buffer_page_slot = guard.as_mut().buffer_page_mut();
 
-        // Ensure buffer page exists.
-        let buffer_page = match *buffer_page_slot {
-            Some(page) => page,
-            None => {
-                // Explicitly do not use delayed allocation since we might be under memory
-                // pressure.
-                let Ok((page, _)) = pmm::alloc_page(0) else {
-                    return CompressResult::Fail(FailTag::default());
-                };
-                *buffer_page_slot = Some(page);
-                page
-            }
-        };
-
-        self.compression_attempts.fetch_add(1);
-
-        // Compress into the buffer page, measuring the time taken to do so.
-        // SAFETY: By this function's `# Safety` precondition, no chain lock transaction is active
-        // and the current thread's lock is not held.
-        let start_runtime = unsafe { thread::current_runtime() };
-        // SAFETY: By the `buffer_page` safety invariant, `buffer_page` is a valid allocated PMM
-        // page exclusively owned under `compression_lock`.
-        let buffer_addr = physmap::paddr_to_physmap(unsafe { buffer_page.paddr() });
-        assert!(buffer_addr.0 != 0);
-        let buffer_ptr = core::ptr::with_exposed_provenance_mut::<MaybeUninit<u8>>(buffer_addr.0);
-        // The slices over the source and buffer pages are confined to this block so that they
-        // cannot be used after ownership of the buffer page is passed to the storage below.
-        let storage_size = {
-            // SAFETY: By this function's `# Safety` precondition, `page_src` is valid for reads of
-            // `page::SIZE` initialized bytes and does not overlap the buffer page. By the
-            // `buffer_page` safety invariant, `buffer_ptr` points to `page::SIZE` bytes in the
-            // physmap that are valid for exclusive writes while `compression_lock` is held.
-            let (src_slice, buffer_slice) = unsafe {
-                (
-                    core::slice::from_raw_parts(page_src, page::SIZE),
-                    core::slice::from_raw_parts_mut(buffer_ptr, page::SIZE),
-                )
+        'locked: {
+            // Ensure buffer page exists.
+            let buffer_page = match *buffer_page_slot {
+                Some(page) => page,
+                None => {
+                    // Explicitly do not use delayed allocation since we might be under memory
+                    // pressure.
+                    let Ok((page, _)) = pmm::alloc_page(0) else {
+                        core::hint::cold_path();
+                        break 'locked CompressResult::Fail(FailTag::with_reason(
+                            CompressFailReason::AllocationFailed,
+                        ));
+                    };
+                    *buffer_page_slot = Some(page);
+                    page
+                }
             };
-            let result =
-                self.strategy.compress(src_slice, &mut buffer_slice[..self.compression_threshold]);
+            self.compression_attempts.fetch_add(1);
+
+            // Compress into the buffer page, measuring the time taken to do so.
             // SAFETY: By this function's `# Safety` precondition, no chain lock transaction is
             // active and the current thread's lock is not held.
-            let end_runtime = unsafe { thread::current_runtime() };
-            if end_runtime > start_runtime {
-                self.compression_time.fetch_add((end_runtime - start_runtime).into_nanos());
-            }
+            let start_runtime = unsafe { thread::current_runtime() };
+            // SAFETY: By the `buffer_page` safety invariant, `buffer_page` is a valid allocated
+            // PMM page exclusively owned under `compression_lock`.
+            let buffer_addr = physmap::paddr_to_physmap(unsafe { buffer_page.paddr() });
+            assert!(buffer_addr.0 != 0);
+            let buffer_ptr =
+                core::ptr::with_exposed_provenance_mut::<MaybeUninit<u8>>(buffer_addr.0);
+            // The slices over the source and buffer pages are confined to this block so that they
+            // cannot be used after ownership of the buffer page is passed to the storage below.
+            let storage_size = {
+                // SAFETY: By this function's `# Safety` precondition, `page_src` is valid for
+                // reads of `page::SIZE` initialized bytes and does not overlap the buffer page. By
+                // the `buffer_page` safety invariant, `buffer_ptr` points to `page::SIZE` bytes in
+                // the physmap that are valid for exclusive writes while `compression_lock` is
+                // held.
+                let (src_slice, buffer_slice) = unsafe {
+                    (
+                        core::slice::from_raw_parts(page_src, page::SIZE),
+                        core::slice::from_raw_parts_mut(buffer_ptr, page::SIZE),
+                    )
+                };
+                let result = self.strategy.compress_with_effort(
+                    src_slice,
+                    &mut buffer_slice[..self.compression_threshold],
+                    effort,
+                );
+                // SAFETY: By this function's `# Safety` precondition, no chain lock transaction is
+                // active and the current thread's lock is not held.
+                let end_runtime = unsafe { thread::current_runtime() };
+                if end_runtime > start_runtime {
+                    self.compression_time.fetch_add((end_runtime - start_runtime).into_nanos());
+                }
 
-            // The result is a different type so we need to convert, and it gives us a chance to
-            // record statistics.
-            let compressed_size = match result {
-                StrategyCompressResult::Fail => {
-                    self.compression_fail.fetch_add(1);
-                    return CompressResult::Fail(FailTag::default());
-                }
-                StrategyCompressResult::Zero => {
-                    self.compression_zero_page.fetch_add(1);
-                    return CompressResult::Zero;
-                }
-                StrategyCompressResult::Compressed(size) => size,
+                // The result is a different type so we need to convert, and it gives us a chance
+                // to record statistics.
+                let compressed_size = match result {
+                    StrategyCompressResult::Fail => {
+                        self.compression_fail.fetch_add(1);
+                        break 'locked CompressResult::Fail(FailTag::with_reason(
+                            CompressFailReason::Incompressible,
+                        ));
+                    }
+                    StrategyCompressResult::Zero => {
+                        self.compression_zero_page.fetch_add(1);
+                        break 'locked CompressResult::Zero;
+                    }
+                    StrategyCompressResult::Compressed(size) => size,
+                };
+
+                // Have actual data to store.
+                debug_assert!(compressed_size > 0 && compressed_size <= self.compression_threshold);
+
+                // Store the current ticks for tracking how long pages remain compressed. We had
+                // previously validated in the constructor that we would always have space on the
+                // page.
+                let storage_size = compressed_size + core::mem::size_of::<InstantMonoTicks>();
+                debug_assert!(storage_size <= page::SIZE);
+                let now = timer_current_mono_ticks();
+                // This slice operation is bounds checked, and so also guarantees that
+                // `storage_size <= page::SIZE` even if the strategy returned an invalid size.
+                buffer_slice[compressed_size..storage_size]
+                    .copy_from_slice(&now.0.to_ne_bytes().map(MaybeUninit::new));
+                storage_size
             };
 
-            // Have actual data to store.
-            debug_assert!(compressed_size > 0 && compressed_size <= self.compression_threshold);
+            // Store the data, it takes ownership of the buffer_page and might return ownership of a
+            // page.
+            // Metadata associated with the page will be stored later, when the caller reacquires
+            // the VMO lock and requests compression results.
+            let buffer_page = buffer_page_slot.take().unwrap();
+            // SAFETY: By the `buffer_page` safety invariant, `buffer_page` is a valid, uniquely
+            // owned allocated page in the `Alloc` state that is not in any list. By
+            // `VmCompressionStrategy::compress`'s safety postcondition, the first
+            // `compressed_size` bytes of `buffer_page` were initialized, and the timestamp write
+            // above initialized `compressed_size..storage_size`, so `buffer_page` contains
+            // `storage_size` initialized bytes starting at offset 0. `storage_size` includes the
+            // timestamp so is non-zero, and `storage_size <= page::SIZE` was guaranteed by the
+            // bounds checked timestamp write above. By `VmCompressedStorage::store`'s safety
+            // postcondition, any returned `page` satisfies the `buffer_page` safety invariant.
+            let (maybe_ref, page) = unsafe { self.storage.store(buffer_page, storage_size) };
+            *buffer_page_slot = page;
 
-            // Store the current ticks for tracking how long pages remain compressed. We had
-            // previously validated in the constructor that we would always have space on the page.
-            let storage_size = compressed_size + core::mem::size_of::<InstantMonoTicks>();
-            debug_assert!(storage_size <= page::SIZE);
-            let now = timer_current_mono_ticks();
-            // This slice operation is bounds checked, and so also guarantees that
-            // `storage_size <= page::SIZE` even if the strategy returned an invalid size.
-            buffer_slice[compressed_size..storage_size]
-                .copy_from_slice(&now.0.to_ne_bytes().map(MaybeUninit::new));
-            storage_size
-        };
-
-        // Store the data, it takes ownership of the buffer_page and might return ownership of a
-        // page.
-        // Metadata associated with the page will be stored later, when the caller reacquires the
-        // VMO lock and requests compression results.
-        let buffer_page = buffer_page_slot.take().unwrap();
-        // SAFETY: By the `buffer_page` safety invariant, `buffer_page` is a valid, uniquely owned
-        // allocated page in the `Alloc` state that is not in any list. By
-        // `VmCompressionStrategy::compress`'s safety postcondition, the first `compressed_size`
-        // bytes of `buffer_page` were initialized, and the timestamp write above initialized
-        // `compressed_size..storage_size`, so `buffer_page` contains `storage_size` initialized
-        // bytes starting at offset 0. `storage_size` includes the timestamp so is non-zero, and
-        // `storage_size <= page::SIZE` was guaranteed by the bounds checked timestamp write above.
-        // By `VmCompressedStorage::store`'s safety postcondition, any returned `page` satisfies
-        // the `buffer_page` safety invariant.
-        let (maybe_ref, page) = unsafe { self.storage.store(buffer_page, storage_size) };
-        *buffer_page_slot = page;
-
-        if let Some(reference) = maybe_ref {
-            // Make sure the storage system never produced the temp reference.
-            assert!(!self.is_temp_reference(reference));
-            self.compression_success.fetch_add(1);
-            return CompressResult::CompressedRef(reference);
+            if let Some(reference) = maybe_ref {
+                // Make sure the storage system never produced the temp reference.
+                assert!(!self.is_temp_reference(reference));
+                self.compression_success.fetch_add(1);
+                break 'locked CompressResult::CompressedRef(reference);
+            }
+            core::hint::cold_path();
+            self.compression_fail.fetch_add(1);
+            CompressResult::Fail(FailTag::with_reason(CompressFailReason::AllocationFailed))
         }
-        self.compression_fail.fetch_add(1);
-        CompressResult::Fail(FailTag::default())
     }
 
     /// Decompresses and frees the provided reference into `page_dest` and `metadata_dest`. This

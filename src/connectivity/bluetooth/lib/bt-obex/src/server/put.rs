@@ -184,7 +184,9 @@ impl ServerOperation for PutOperation {
         }
 
         let response = match response {
-            Ok(ApplicationResponse::Put) => ResponsePacket::new_empty(ResponseCode::Ok),
+            Ok(ApplicationResponse::Put(response_headers)) => {
+                ResponsePacket::new_no_data(ResponseCode::Ok, response_headers)
+            }
             Err((code, response_headers)) => {
                 trace!("Application rejected PUT request: {code:?}");
                 ResponsePacket::new_no_data(code, response_headers)
@@ -230,11 +232,13 @@ mod tests {
         );
         assert!(!operation.is_complete());
 
-        // Application accepts.
+        // Application accepts and returns informational headers in the final response.
+        let response_headers = HeaderSet::from_header(Header::name("assigned_handle"));
         let responses = operation
-            .handle_application_response(ApplicationResponse::accept_put())
+            .handle_application_response(ApplicationResponse::accept_put(response_headers.clone()))
             .expect("valid response");
         assert_eq!(*responses[0].code(), ResponseCode::Ok);
+        assert_eq!(responses[0].headers(), &response_headers);
         assert!(operation.is_complete());
     }
 
@@ -278,7 +282,7 @@ mod tests {
 
         // Simulate application accepting - expect a single outgoing packet acknowledging the PUT.
         let responses4 = operation
-            .handle_application_response(ApplicationResponse::accept_put())
+            .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new()))
             .expect("valid response");
         assert_eq!(responses4.len(), 1);
         assert_eq!(*responses4[0].code(), ResponseCode::Ok);
@@ -315,7 +319,7 @@ mod tests {
 
         // Simulate application accepting - expect a single outgoing packet acknowledging the PUT.
         let responses3 = operation
-            .handle_application_response(ApplicationResponse::accept_put())
+            .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new()))
             .expect("valid response");
         assert_eq!(responses3.len(), 1);
         assert_eq!(*responses3[0].code(), ResponseCode::Ok);
@@ -370,7 +374,7 @@ mod tests {
 
         // Simulate application accepting - expect a single outbound packet acknowledging the PUT.
         let responses4 = operation
-            .handle_application_response(ApplicationResponse::accept_put())
+            .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new()))
             .expect("valid response");
         assert_eq!(responses4.len(), 1);
         assert_eq!(*responses4[0].code(), ResponseCode::Ok);
@@ -411,7 +415,8 @@ mod tests {
         // Receiving a response before the request phase is complete is an Error.
         let mut operation = PutOperation::new(/*srm_supported=*/ false);
         assert_matches!(
-            operation.handle_application_response(ApplicationResponse::accept_put()),
+            operation
+                .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new())),
             Err(Error::OperationError { .. })
         );
 
@@ -434,13 +439,14 @@ mod tests {
         assert_matches!(response, OperationRequest::DeleteApplicationData(headers) if headers.contains_header(&HeaderIdentifier::Name));
         assert!(!operation.is_complete());
 
-        // Application accepts delete request.
+        // Application accepts delete request and returns optional response headers.
+        let response_headers = HeaderSet::from_header(Header::Description("deleted".into()));
         let final_responses = operation
-            .handle_application_response(ApplicationResponse::accept_put())
+            .handle_application_response(ApplicationResponse::accept_put(response_headers.clone()))
             .expect("valid application response");
         let final_response = final_responses.first().expect("one response");
         assert_eq!(*final_response.code(), ResponseCode::Ok);
-        assert!(final_response.headers().is_empty());
+        assert_eq!(final_response.headers(), &response_headers);
         assert!(operation.is_complete());
     }
 

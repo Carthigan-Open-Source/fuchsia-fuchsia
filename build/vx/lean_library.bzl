@@ -10,8 +10,8 @@ load(
     "LEAN_TOOLCHAIN_ATTR",
     "LeanInfo",
     "collect_lean_deps",
+    "declare_lean_module_outputs",
     "package_relative_stem",
-    "resolve_lean_module_paths",
     "run_lean_compile",
 )
 load("//build/vx:lean_roles.bzl", "VALID_LEAN_ROLES", "check_lean_role")
@@ -19,6 +19,7 @@ load("//build/vx:lean_roles.bzl", "VALID_LEAN_ROLES", "check_lean_role")
 visibility([
     "//build/vx/...",
     "//sdk/vx/...",
+    "//src/power/broker/verification/...",
     "//third_party/arm64-semantics",
     "//tools/fidl/fidlgen_curry/...",
 ])
@@ -37,24 +38,16 @@ def _lean_library_impl(ctx):
         src_rel = src_rel,
     )
 
-    mod_paths, err = resolve_lean_module_paths(
-        str(ctx.label),
-        ctx.label.package,
+    mod_paths, out_olean, out_olean_root = declare_lean_module_outputs(
+        ctx,
         stem,
-        ctx.attr.strip_import_prefix,
+        strip_import_prefix = ctx.attr.strip_import_prefix,
     )
-    if err != None:
-        fail(err)
-
     mod_name = mod_paths.module_name
-    out_olean_root = (
-        ctx.bin_dir.path + "/" + mod_paths.olean_root_rel if mod_paths.olean_root_rel else ctx.bin_dir.path
-    )
-    out_olean = ctx.actions.declare_file(stem + ".olean")
     c_stem = ctx.label.name + "_leanc/" + mod_paths.stage_rel.removesuffix(".lean").replace("/", "_")
     out_c = ctx.actions.declare_file(c_stem + ".c")
     extra_outputs = [
-        ctx.actions.declare_file(stem + suffix)
+        ctx.actions.declare_file(mod_paths.olean_rel + suffix)
         for suffix in LEAN_MODULE_EXTRA_SUFFIXES
     ] if ctx.attr.is_module else []
     direct_outputs = [out_olean] + extra_outputs
@@ -124,8 +117,8 @@ lean_library = rule(
             doc = "Optional normalized package-relative directory prefix stripped when computing the Lean module root in `//third_party/` packages (e.g., `src`).",
         ),
         "is_module": attr.bool(
-            default = False,
-            doc = "Set to `True` for Lean 4 `module` files that also emit `.olean.server`, `.olean.private`, `.ir`, and `.ir.sig`.",
+            default = True,
+            doc = "Whether `src` is a Lean 4 `module` file that also emits `.olean.server`, `.olean.private`, `.ir`, and `.ir.sig`. Set to `False` for legacy non-`module` files.",
         ),
         "warnings_as_errors": attr.bool(
             default = True,

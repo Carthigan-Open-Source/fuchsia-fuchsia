@@ -257,6 +257,7 @@ FakeNetworkDeviceImpl::FakeNetworkDeviceImpl(fdf_dispatcher_t* dispatcher)
 
 FakeNetworkDeviceImpl::~FakeNetworkDeviceImpl() {
   // ensure that all VMOs were released
+  fbl::AutoLock lock(&vmo_lock_);
   for (auto& vmo : vmos_) {
     ZX_ASSERT(!vmo.is_valid());
   }
@@ -302,6 +303,9 @@ void FakeNetworkDeviceImpl::Stop(fdf::Arena& arena, StopCompleter::Sync& complet
   fbl::AutoLock lock(&lock_);
   EXPECT_TRUE(device_started_) << "called stop on already stopped device";
   device_started_ = false;
+  if (on_stop_) {
+    on_stop_();
+  }
   zx_signals_t clear;
   if (auto_stop_) {
     RxFidlReturnTransaction rx_return(this);
@@ -440,44 +444,51 @@ void FakeNetworkDeviceImpl::QueueRxSpace(
 void FakeNetworkDeviceImpl::PrepareVmo(
     fuchsia_hardware_network_driver::wire::NetworkDeviceImplPrepareVmoRequest* request,
     fdf::Arena& arena, PrepareVmoCompleter::Sync& completer) {
-  zx::vmo& slot = vmos_[request->id];
-  EXPECT_FALSE(slot.is_valid()) << "vmo " << static_cast<uint32_t>(request->id)
-                                << " already prepared";
-  if (prepare_vmo_handler_) {
-    if (prepare_vmo_handler_(request->id, slot, completer)) {
-      slot = std::move(request->vmo);
-    };
-  } else {
+  {
+    fbl::AutoLock vmo_lock(&vmo_lock_);
+    zx::vmo& slot = vmos_[request->id];
+    EXPECT_FALSE(slot.is_valid()) << "vmo " << static_cast<uint32_t>(request->id)
+                                  << " already prepared";
+    sync_completion_reset(&released_completer_);
     slot = std::move(request->vmo);
-    completer.buffer(arena).Reply(ZX_OK);
+  }
+  bool should_keep = true;
+  {
+    fbl::AutoLock handler_lock(&vmo_handler_lock_);
+    if (prepare_vmo_handler_) {
+      should_keep = prepare_vmo_handler_(request->id, completer);
+    } else {
+      completer.buffer(arena).Reply(ZX_OK);
+    }
+  }
+  if (!should_keep) {
+    ResetVmo(request->id);
   }
 }
 void FakeNetworkDeviceImpl::ReleaseVmo(
     fuchsia_hardware_network_driver::wire::NetworkDeviceImplReleaseVmoRequest* request,
     fdf::Arena& arena, ReleaseVmoCompleter::Sync& completer) {
-  if (release_vmo_handler_) {
-    release_vmo_handler_(request->id);
+  {
+    fbl::AutoLock handler_lock(&vmo_handler_lock_);
+    if (release_vmo_handler_ && release_vmo_handler_(request->id, completer)) {
+      return;
+    }
   }
+  fbl::AutoLock vmo_lock(&vmo_lock_);
   zx::vmo& slot = vmos_[request->id];
   EXPECT_TRUE(slot.is_valid()) << "vmo " << static_cast<uint32_t>(request->id)
                                << " already released";
   slot.reset();
 
-  bool all_released = true;
-  for (auto& vmo : vmos_) {
-    if (vmo.is_valid()) {
-      all_released = false;
-    }
-  }
-
-  if (all_released) {
-    sync_completion_signal(&released_completer_);
-  }
+  MaybeSignalAllReleasedLocked();
   completer.buffer(arena).Reply();
 }
 
 fit::function<zx::unowned_vmo(uint8_t)> FakeNetworkDeviceImpl::VmoGetter() {
-  return [this](uint8_t id) { return zx::unowned_vmo(vmos_[id]); };
+  return [this](uint8_t id) {
+    fbl::AutoLock lock(&vmo_lock_);
+    return zx::unowned_vmo(vmos_[id]);
+  };
 }
 
 bool FakeNetworkDeviceImpl::TriggerStart() {
@@ -517,7 +528,9 @@ FakeNetworkDeviceImpl::Binder::Bind() {
 
 zx::result<std::unique_ptr<NetworkDeviceInterface>> FakeNetworkDeviceImpl::CreateChild(
     DeviceInterfaceDispatchers dispatchers) {
-  dispatcher_ = dispatchers.impl_->get();
+  if (dispatcher_ == nullptr) {
+    dispatcher_ = dispatchers.impl_->get();
+  }
   auto binder = std::make_unique<Binder>(this, dispatcher_);
 
   zx::result device = internal::DeviceInterface::Create(dispatchers, std::move(binder));

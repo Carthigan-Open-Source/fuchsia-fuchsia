@@ -139,19 +139,21 @@ pub struct NumberOfElementsRead(pub usize);
 
 /// Performs a read into a `Vec` using the provided read function.
 ///
-/// The read function returns the number of elements of type `T` read.
+/// The read function returns the number of elements of type `T` read. Returns `ENOMEM` if
+/// reserving capacity for `max_len` elements fails.
 ///
 /// # Safety
 ///
-/// The read function must only return `Ok(n)` if at least one element was read and `n` holds
-/// the number of elements of type `T` read starting from the beginning of the slice.
+/// The read function must only return `Ok(n)` if `n` holds the number of elements of type `T`
+/// read starting from the beginning of the slice.
 #[inline]
-pub unsafe fn read_to_vec<T: FromBytes, E>(
+pub unsafe fn read_to_vec<T: FromBytes, E: From<Errno>>(
     max_len: usize,
     read_fn: impl FnOnce(&mut [MaybeUninit<T>]) -> Result<NumberOfElementsRead, E>,
 ) -> Result<Vec<T>, E> {
-    let mut buffer = Vec::with_capacity(max_len);
-    // We can't just pass `spare_capacity_mut` because `Vec::with_capacity`
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(max_len).map_err(|_| errno!(ENOMEM).into())?;
+    // We can't just pass `spare_capacity_mut` because `Vec::try_reserve_exact`
     // returns a `Vec` with _at least_ the requested capacity.
     let NumberOfElementsRead(read_elements) = read_fn(&mut buffer.spare_capacity_mut()[..max_len])?;
     debug_assert!(read_elements <= max_len, "read_elements={read_elements}, max_len={max_len}");
@@ -565,3 +567,42 @@ pub trait MemoryAccessorExt: MemoryAccessor {
 
 impl MemoryAccessorExt for dyn MemoryAccessor + '_ {}
 impl<T: MemoryAccessor> MemoryAccessorExt for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::fuchsia::test]
+    fn read_to_vec_zero_len_skips_allocation() {
+        // SAFETY: The callback returns 0 elements initialized for a 0-length slice.
+        let result = unsafe {
+            read_to_vec::<u8, Errno>(0, |buf| {
+                assert!(buf.is_empty());
+                Ok(NumberOfElementsRead(0))
+            })
+        }
+        .expect("zero-length read_to_vec");
+        assert!(result.is_empty());
+        assert_eq!(result.capacity(), 0);
+    }
+
+    #[::fuchsia::test]
+    fn read_to_vec_unfulfillable_allocation_returns_enomem() {
+        // SAFETY: The callback panics instead of returning `Ok`.
+        let u8_res = unsafe {
+            read_to_vec::<u8, Errno>(usize::MAX, |_| {
+                panic!("read_fn must not run when reservation fails");
+            })
+        };
+        assert_eq!(u8_res, Err(errno!(ENOMEM)));
+
+        let max_u64 = usize::MAX / std::mem::size_of::<u64>();
+        // SAFETY: The callback panics instead of returning `Ok`.
+        let u64_res = unsafe {
+            read_to_vec::<u64, Errno>(max_u64, |_| {
+                panic!("read_fn must not run when reservation fails");
+            })
+        };
+        assert_eq!(u64_res, Err(errno!(ENOMEM)));
+    }
+}

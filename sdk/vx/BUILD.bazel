@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Shared visibility package groups for VX SDK crates."""
+
+package(default_applicable_licenses = ["//:license"])
+
+# Packages permitted to depend on consumer-facing VX SDK crates, the
+# standalone runtime, and generated `fidl_curry_library` bindings.
+package_group(
+    name = "clients",
+    packages = [
+        "//examples/...",
+        "//sdk/...",
+        "//src/...",
+        "//vendor/...",
+    ],
+)

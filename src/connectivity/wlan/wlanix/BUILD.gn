@@ -34,7 +34,7 @@ fidl("fuchsia.wlan.wlanix") {
     ":*",
     "//src/connectivity/wlan/tests/wlanix/*",
     "//src/connectivity/wlan/wlanix/testing:*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/modules/generic_netlink:*",
     "//vendor/google/*",
   ]
   public_deps = [

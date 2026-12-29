@@ -112,7 +112,8 @@ class ImageImportTestPeer {
   static void SetCollectionState(
       ImportedCollection& collection, ImportedCollection::State state,
       uint32_t tiling_type = fuchsia_hardware_display_types::wire::kImageTilingTypeLinear,
-      uint64_t per_buffer_bytes = 4096) {
+      uint64_t per_buffer_bytes = 4096,
+      fuchsia_images2::PixelFormat pixel_format = fuchsia_images2::PixelFormat::kB8G8R8A8) {
     collection.tiling_type_ = tiling_type;
     if (state == ImportedCollection::State::kDisplayCapable ||
         state == ImportedCollection::State::kGpuOnly) {
@@ -123,7 +124,7 @@ class ImageImportTestPeer {
       buffer_settings.size_bytes() = per_buffer_bytes;
       buffer_settings.raw_vmo_size() = per_buffer_bytes;
       fuchsia_sysmem2::ImageFormatConstraints image_constraints;
-      image_constraints.pixel_format() = fuchsia_images2::PixelFormat::kB8G8R8A8;
+      image_constraints.pixel_format() = pixel_format;
       image_constraints.pixel_format_modifier() = fuchsia_images2::PixelFormatModifier::kLinear;
       image_constraints.min_size() = fuchsia_math::SizeU(1, 1);
       image_constraints.max_size() = fuchsia_math::SizeU(1, 1);

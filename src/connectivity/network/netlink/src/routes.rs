@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroU64};
 
 use fidl::endpoints::ProtocolMarker;
-use fidl_fuchsia_net_interfaces_admin as fnet_interfaces_admin;
+use fidl_fuchsia_net_interfaces_admin::{self as fnet_interfaces_admin, InterfaceRemovedReason};
 use fidl_fuchsia_net_interfaces_ext as fnet_interfaces_ext;
 use fidl_fuchsia_net_resources as fnet_resources;
 use fidl_fuchsia_net_root as fnet_root;
@@ -446,6 +446,34 @@ impl<I: fnet_routes_ext::FidlRouteIpExt + fnet_routes_ext::admin::FidlRouteAdmin
                     "{epitaph:?}: netstack dropped the {protocol_name} channel, \
                      interface {interface_id} does not exist"
                 );
+                return Err(RequestError::UnrecognizedInterface);
+            }
+            Err(fnet_interfaces_ext::admin::TerminalError::Terminal(reason)) => {
+                match reason {
+                    InterfaceRemovedReason::PortClosed
+                    | InterfaceRemovedReason::User
+                    | InterfaceRemovedReason::BadPort => {
+                        log_debug!(
+                            "interface {interface_id} was removed ({reason:?}) while \
+                             requesting authorization"
+                        );
+                    }
+                    InterfaceRemovedReason::DuplicateName
+                    | InterfaceRemovedReason::PortAlreadyBound
+                    | InterfaceRemovedReason::InvalidNetstackManagedRoutesDesignation
+                    | InterfaceRemovedReason::LocalRouteTableUnavailable => {
+                        unreachable!(
+                            "unexpected interface removed reason {reason:?} for \
+                             interface {interface_id}"
+                        );
+                    }
+                    InterfaceRemovedReason::__SourceBreaking { unknown_ordinal } => {
+                        log_error!(
+                            "unrecognized removal reason (ordinal={unknown_ordinal}) from \
+                             interface {interface_id}"
+                        );
+                    }
+                }
                 return Err(RequestError::UnrecognizedInterface);
             }
             Err(e) => panic!("unexpected error from interface authorization request: {e:?}"),
@@ -1410,7 +1438,9 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use fidl::endpoints::{ControlHandle, RequestStream, ServerEnd};
-    use fidl_fuchsia_net_interfaces_admin as fnet_interfaces_admin;
+    use fidl_fuchsia_net_interfaces_admin::{
+        self as fnet_interfaces_admin, InterfaceRemovedReason,
+    };
     use fidl_fuchsia_net_routes as fnet_routes;
     use fidl_fuchsia_net_routes_admin as fnet_routes_admin;
     use fidl_fuchsia_net_routes_ext::Responder as _;
@@ -1428,7 +1458,7 @@ mod tests {
     use net_types::SpecifiedAddr;
     use net_types::ip::{GenericOverIp, IpInvariant, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
     use netlink_packet_core::NetlinkPayload;
-    use test_case::test_case;
+    use test_case::{test_case, test_matrix};
 
     use crate::client::AsyncWorkItem;
     use crate::interfaces::testutil::FakeInterfacesHandler;
@@ -4140,25 +4170,31 @@ mod tests {
         .await;
     }
 
-    /// Tests RTM_NEWROUTE and RTM_DELROUTE when the interface is removed,
-    /// indicated by the closure of the admin Control's server-end.
-    /// The specific cause of the interface removal is unimportant
-    /// for this test.
-    #[test_case(RouteRequestKind::New, V4_SUB1; "v4_new_if_removed")]
-    #[test_case(RouteRequestKind::New, V6_SUB1; "v6_new_if_removed")]
-    #[test_case(RouteRequestKind::Del, V4_SUB1; "v4_del_if_removed")]
-    #[test_case(RouteRequestKind::Del, V6_SUB1; "v6_del_if_removed")]
+    // Tests RTM_NEWROUTE and RTM_DELROUTE when the interface is removed,
+    // indicated by the closure of the admin Control's server-end with or
+    // without an OnInterfaceRemoved terminal event.
+    // Regression test for https://fxbug.dev/587977283.
+    #[ip_test(I)]
+    #[test_matrix(
+        [RouteRequestKind::New, RouteRequestKind::Del],
+        [
+            None,
+            Some(InterfaceRemovedReason::PortClosed),
+            Some(InterfaceRemovedReason::User),
+            Some(InterfaceRemovedReason::BadPort),
+        ]
+    )]
     #[fuchsia::test]
-    async fn test_new_del_route_interface_removed<A: IpAddress>(
+    async fn test_new_del_route_interface_removed<
+        I: fnet_routes_ext::FidlRouteIpExt + fnet_routes_ext::admin::FidlRouteAdminIpExt,
+    >(
         kind: RouteRequestKind,
-        subnet: Subnet<A>,
-    ) where
-        A::Version: fnet_routes_ext::FidlRouteIpExt + fnet_routes_ext::admin::FidlRouteAdminIpExt,
-    {
-        let (next_hop1, next_hop2): (A, A) = A::Version::map_ip(
+        removal_reason: Option<InterfaceRemovedReason>,
+    ) {
+        let (subnet, next_hop1, next_hop2): (Subnet<I::Addr>, I::Addr, I::Addr) = I::map_ip(
             (),
-            |()| (V4_NEXTHOP1, V4_NEXTHOP2),
-            |()| (V6_NEXTHOP1, V6_NEXTHOP2),
+            |()| (V4_SUB1, V4_NEXTHOP1, V4_NEXTHOP2),
+            |()| (V6_SUB1, V6_NEXTHOP1, V6_NEXTHOP2),
         );
 
         // There are two pre-set routes in `test_route_requests`.
@@ -4211,6 +4247,11 @@ mod tests {
                                     pretty_assertions::assert_eq!(id, DEV1 as u64);
                                     let control = control.into_stream();
                                     let control = control.control_handle();
+                                    if let Some(reason) = removal_reason {
+                                        control
+                                            .send_on_interface_removed(reason)
+                                            .expect("send OnInterfaceRemoved event");
+                                    }
                                     control.shutdown();
                                 }
                                 req => unreachable!("unexpected interfaces request: {req:?}"),

@@ -15,7 +15,6 @@ package(
         ":license",
         ":package_info",
     ],
-    default_visibility = ["//visibility:public"],
 )
 
 package_info(
@@ -77,4 +76,5 @@ rust_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     version = "1.5.1",
+    visibility = ["//:__subpackages__"],
 )

@@ -631,11 +631,12 @@ pub(super) fn fs_node_killpriv(
     }
 }
 
-/// Validates that `tracer` has sufficient capabilities to trace `tracee` with the specified `mode`.
+/// Validates that `tracer` has sufficient capabilities to trace a tracee with credentials
+/// `tracee_creds` under the specified `mode`.
 fn check_ptrace_access(
     current_task: &CurrentTask,
     tracer: &Task,
-    tracee: &Task,
+    tracee_creds: &Credentials,
     mode: PtraceAccessMode,
 ) -> Result<(), Errno> {
     // From <https://man7.org/linux/man-pages/man2/ptrace.2.html> description of
@@ -662,7 +663,7 @@ fn check_ptrace_access(
     let tracer_has_at_least_tracee_caps = same_user_namespace && {
         let tracer_caps =
             if use_effective { tracer_creds.cap_effective } else { tracer_creds.cap_permitted };
-        tracer_caps.contains(tracee.real_creds().cap_permitted)
+        tracer_caps.contains(tracee_creds.cap_permitted)
     };
     if !tracer_has_at_least_tracee_caps {
         security::check_creds_ptrace_capable(current_task, &tracer_creds, mode)?;
@@ -673,12 +674,12 @@ fn check_ptrace_access(
 /// Corresponds to the `ptrace_access_check()` LSM hook.
 pub(super) fn ptrace_access_check(
     current_task: &CurrentTask,
-    tracee_task: &Task,
+    tracee_creds: &Credentials,
     mode: PtraceAccessMode,
 ) -> Result<(), Errno> {
     // Note that `check_ptrace_access()` will use the `current_task`'s real credentials, ignoring
     // any credentials overrides.
-    check_ptrace_access(current_task, current_task, tracee_task, mode)
+    check_ptrace_access(current_task, current_task, tracee_creds, mode)
 }
 
 /// Corresponds to the `ptrace_traceme()` LSM hook.
@@ -686,7 +687,12 @@ pub(super) fn ptrace_traceme(
     current_task: &CurrentTask,
     parent_tracer_task: &Task,
 ) -> Result<(), Errno> {
-    check_ptrace_access(current_task, parent_tracer_task, current_task, PtraceAccessMode::ATTACH)
+    check_ptrace_access(
+        current_task,
+        parent_tracer_task,
+        &current_task.real_creds(),
+        PtraceAccessMode::ATTACH,
+    )
 }
 
 /// Updates credentials based on the executable file (e.g., SUID/SGID, capabilities).

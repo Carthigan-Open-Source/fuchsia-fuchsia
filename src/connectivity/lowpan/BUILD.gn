@@ -30,7 +30,6 @@ group("tests") {
   deps = [
     "drivers:tests",
     "lib:tests",
-    "service:tests",
     "tests",
   ]
 }

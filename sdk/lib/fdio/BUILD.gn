@@ -138,6 +138,21 @@ if (is_fuchsia) {
     bazel_target = ":fdio.gn_outputs"
   }
 }
+if (is_fuchsia) {
+  source_set("directory_headers") {
+    public = [
+      "include/lib/fdio/directory.h",
+      "include/lib/fdio/fd.h",
+      "include/lib/fdio/fdio.h",
+    ]
+    public_configs = [ ":fdio_includes" ]
+    visibility = [
+      ":*",
+      "//third_party/abseil-cpp/absl/time/internal/cctz:*",
+      "//third_party/cobalt/third_party/abseil-cpp/absl/time/internal/cctz:*",
+    ]
+  }
+}
 
 source_set("constants") {
   public = [
@@ -150,7 +165,6 @@ source_set("constants") {
     "//sdk/lib/ld:*",
     "//src/storage/blobfs:*",
     "//src/storage/lib/vfs/cpp:*",
-    "//third_party/abseil-cpp/absl/time/internal/cctz:*",
     "//third_party/cobalt/third_party/abseil-cpp/absl/time/internal/cctz:*",
   ]
 }

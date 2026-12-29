@@ -6,10 +6,11 @@
 
 use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
+use core::cell::OnceCell;
 use core::fmt::{self, Debug, Display};
 use core::num::NonZeroU8;
 use derivative::Derivative;
-use log::debug;
+use log::{debug, error};
 use net_types::ip::{GenericOverIp, Ip, IpVersionMarker, Mtu};
 use net_types::{SpecifiedAddr, ZonedAddr};
 use netstack3_base::socket::{
@@ -17,20 +18,22 @@ use netstack3_base::socket::{
 };
 use netstack3_base::sync::{PrimaryRc, StrongRc, WeakRc};
 use netstack3_base::{
-    AnyDevice, BindingsSyncTypes, ContextPair, DeviceIdContext, Inspector, InspectorDeviceExt,
-    InspectorExt, IpDeviceAddr, IpExt, Mark, MarkDomain, Marks, ReferenceNotifiers,
-    ReferenceNotifiersExt as _, RemoveResourceResultWithContext, ResourceCounterContext,
-    StrongDeviceIdentifier, TxMetadataBindingsTypes, WeakDeviceIdentifier, ZonedAddressError,
+    AnyDevice, BindingsSyncTypes, ContextPair, DeviceIdContext, GsoInfo, Inspector,
+    InspectorDeviceExt, InspectorExt, IpDeviceAddr, IpExt, Mark, MarkDomain, Marks,
+    ReferenceNotifiers, ReferenceNotifiersExt as _, RemoveResourceResultWithContext,
+    ResourceCounterContext, StrongDeviceIdentifier, TxMetadataBindingsTypes, WeakDeviceIdentifier,
+    ZonedAddressError,
 };
 use netstack3_filter::{FilterIpExt, RawIpBody};
 use netstack3_hashmap::HashMap;
 use packet::{BufferMut, SliceBufViewMut};
 use packet_formats::icmp;
-use packet_formats::ip::{DscpAndEcn, IpPacket};
+use packet_formats::ip::{DscpAndEcn, IpPacket, IpProto};
 use thiserror::Error;
 use zerocopy::SplitByteSlice;
 
 use crate::DEFAULT_HOP_LIMITS;
+use crate::internal::gso::{GsoIpExt, GsoPacketSegments};
 use crate::internal::raw::counters::RawIpSocketCounters;
 use crate::internal::raw::filter::RawIpSocketIcmpFilter;
 use crate::internal::raw::protocol::RawIpSocketProtocol;
@@ -682,22 +685,18 @@ pub trait RawIpSocketMapContext<I: IpExt + FilterIpExt, BT: RawIpSocketsBindings
 /// A type that provides the raw IP socket functionality required by core.
 pub trait RawIpSocketHandler<I: IpExt, BC>: DeviceIdContext<AnyDevice> {
     /// Deliver a received IP packet to all appropriate raw IP sockets.
-    // TODO(https://fxbug.dev/597086655): Investigate splitting GRO-coalesced
-    // UDP packets for raw IP (and packet) sockets. Linux also delivers them
-    // unsplit, but only runs UDP GRO when opted in (`UDP_GRO` /
-    // `NETIF_F_GRO_UDP_FWD` / `NETIF_F_GRO_FRAGLIST`), whereas Netstack3 runs
-    // it unconditionally when enabled.
     fn deliver_packet_to_raw_ip_sockets<B: SplitByteSlice>(
         &mut self,
         bindings_ctx: &mut BC,
         packet: &I::Packet<B>,
         device: &Self::DeviceId,
+        gso_info: Option<GsoInfo>,
     );
 }
 
 impl<I, BC, CC> RawIpSocketHandler<I, BC> for CC
 where
-    I: IpExt + FilterIpExt,
+    I: IpExt + FilterIpExt + GsoIpExt,
     BC: RawIpSocketsBindingsContext<I, CC::DeviceId>,
     CC: RawIpSocketMapContext<I, BC>,
 {
@@ -706,6 +705,7 @@ where
         bindings_ctx: &mut BC,
         packet: &I::Packet<B>,
         device: &CC::DeviceId,
+        gso_info: Option<GsoInfo>,
     ) {
         let protocol = RawIpSocketProtocol::new(packet.proto());
 
@@ -720,23 +720,29 @@ where
         };
 
         self.with_socket_map_and_state_ctx(|socket_map, core_ctx| {
+            // Only split coalesced UDP packets: UDP is message-framed so GRO
+            // coalescing loses per-datagram boundaries, whereas TCP is
+            // stream-oriented and can be delivered coalesced.
+            let gso_info = gso_info.filter(|_| packet.proto() == IpProto::Udp.into());
+            // Lazily segment at most once on the first socket that passes
+            // `check_packet_for_delivery`: avoids segmentation work when no
+            // matching socket delivers, and reuses the segments (or cached
+            // failure) across multiple matching sockets.
+            let split_packets = OnceCell::new();
             socket_map.iter_sockets_for_protocol(&protocol).for_each(|socket| {
                 match core_ctx.with_locked_state(socket, |state| {
                     check_packet_for_delivery(packet, device, state)
                 }) {
                     DeliveryOutcome::Deliver => {
-                        core_ctx.increment_both(&socket, |counters: &RawIpSocketCounters<I>| {
-                            &counters.rx_packets
-                        });
-                        match bindings_ctx.receive_packet(socket, packet, device) {
-                            Ok(()) => {}
-                            Err(ReceivePacketError::QueueFull) => {
-                                core_ctx.increment_both(
-                                    &socket,
-                                    |counters: &RawIpSocketCounters<I>| &counters.rx_queue_full,
-                                );
-                            }
-                        }
+                        deliver_packet_to_socket(
+                            core_ctx,
+                            bindings_ctx,
+                            socket,
+                            packet,
+                            device,
+                            gso_info,
+                            &split_packets,
+                        );
                     }
                     DeliveryOutcome::WrongChecksum => {
                         core_ctx.increment_both(&socket, |counters: &RawIpSocketCounters<I>| {
@@ -752,6 +758,71 @@ where
                 }
             })
         })
+    }
+}
+
+/// Delivers `packet` to a single raw IP socket.
+///
+/// Lazily splits coalesced UDP GRO packets via `split_packets` and falls back
+/// to unsplit delivery if segmentation fails.
+fn deliver_packet_to_socket<
+    I: IpExt + GsoIpExt,
+    B: SplitByteSlice,
+    D: StrongDeviceIdentifier,
+    BC: RawIpSocketsBindingsContext<I, D>,
+    CC: ResourceCounterContext<RawIpSocketId<I, D::Weak, BC>, RawIpSocketCounters<I>>,
+>(
+    core_ctx: &CC,
+    bindings_ctx: &BC,
+    socket: &RawIpSocketId<I, D::Weak, BC>,
+    packet: &I::Packet<B>,
+    device: &D,
+    gso_info: Option<GsoInfo>,
+    split_packets: &OnceCell<Option<GsoPacketSegments<I>>>,
+) {
+    let deliver = |pkt: &I::Packet<&[u8]>| {
+        core_ctx.increment_both(socket, |counters: &RawIpSocketCounters<I>| &counters.rx_packets);
+        match bindings_ctx.receive_packet(socket, pkt, device) {
+            Ok(()) => {}
+            Err(ReceivePacketError::QueueFull) => {
+                core_ctx.increment_both(socket, |counters: &RawIpSocketCounters<I>| {
+                    &counters.rx_queue_full
+                });
+            }
+        }
+    };
+    let segments = gso_info.and_then(|gso_info| {
+        split_packets
+            .get_or_init(|| {
+                match crate::internal::gso::segment_packet::<I>(packet.as_ref(), gso_info) {
+                    Ok(segments) => Some(segments),
+                    Err(err) => {
+                        // GRO should always produce packets that can be
+                        // resegmented. Assert in debug builds to catch
+                        // violations, and fall back to unsplit delivery in
+                        // production for robustness.
+                        debug_assert!(
+                            false,
+                            "GRO produced a UDP packet that can't be resegmented for raw IP \
+                             socket delivery: {err:?}"
+                        );
+                        error!(
+                            "GRO produced a UDP packet that can't be resegmented for raw IP \
+                             socket delivery: {err:?}"
+                        );
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    });
+    match segments {
+        Some(segments) => {
+            for seg_packet in segments.iter() {
+                deliver(&seg_packet);
+            }
+        }
+        None => deliver(&packet.as_ref()),
     }
 }
 
@@ -828,13 +899,17 @@ struct RawIpSocketOptions<'a, I: Ip> {
     marks: &'a Marks,
 }
 
-impl<I: Ip> RouteResolutionOptions<I> for RawIpSocketOptions<'_, I> {
+impl<I: IpExt> RouteResolutionOptions<I> for RawIpSocketOptions<'_, I> {
     fn transparent(&self) -> bool {
         false
     }
 
     fn marks(&self) -> &Marks {
         self.marks
+    }
+
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
+        None
     }
 }
 
@@ -845,10 +920,6 @@ impl<I: IpExt> SendOptions<I> for RawIpSocketOptions<'_, I> {
 
     fn multicast_loop(&self) -> bool {
         self.multicast_loop
-    }
-
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
-        None
     }
 
     fn dscp_and_ecn(&self) -> DscpAndEcn {
@@ -879,6 +950,7 @@ mod test {
     use assert_matches::assert_matches;
     use core::cell::RefCell;
     use core::marker::PhantomData;
+    use core::num::NonZeroU16;
     use core::ops::DerefMut;
     use ip_test_macro::ip_test;
     use net_types::ip::{IpVersion, Ipv4, Ipv6};
@@ -886,15 +958,20 @@ mod test {
     use netstack3_base::testutil::{
         FakeStrongDeviceId, FakeTxMetadata, FakeWeakDeviceId, MultipleDevicesId, TestIpExt,
     };
-    use netstack3_base::{ContextProvider, CounterContext, CtxPair, NetworkSerializationContext};
+    use netstack3_base::{
+        ContextProvider, CounterContext, CtxPair, Ipv4IdMode, NetworkSerializationContext,
+    };
     use packet::{
-        Buf, InnerPacketBuilder as _, NestablePacketBuilder as _, ParseBuffer as _, Serializer as _,
+        Buf, InnerPacketBuilder as _, NestablePacketBuilder as _, NestableSerializer as _,
+        ParsablePacket as _, ParseBuffer as _, Serializer as _,
     };
     use packet_formats::icmp::{
         IcmpEchoReply, IcmpMessage, IcmpPacketBuilder, IcmpZeroCode, Icmpv6MessageType,
     };
     use packet_formats::ip::{IpPacketBuilder, IpProto, IpProtoExt, Ipv6Proto};
     use packet_formats::ipv6::Ipv6Packet;
+    use packet_formats::tcp::TcpSegmentBuilder;
+    use packet_formats::udp::{UdpPacket, UdpPacketBuilder, UdpParseArgs};
     use test_case::test_case;
 
     use crate::internal::socket::testutil::{FakeIpSocketCtx, InnerFakeIpSocketCtx};
@@ -1237,7 +1314,7 @@ mod test {
     }
 
     #[ip_test(I)]
-    fn receive_ip_packet<I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt>() {
+    fn receive_ip_packet<I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt + GsoIpExt>() {
         let mut api = new_raw_ip_socket_api::<I>();
 
         // Create two sockets with the right protocol, and one socket with the
@@ -1255,7 +1332,7 @@ mod test {
         let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
         {
             let (core_ctx, bindings_ctx) = api.ctx.contexts();
-            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &DEVICE);
+            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &DEVICE, None);
         }
 
         // Verify the counters were updated.
@@ -1286,7 +1363,7 @@ mod test {
     // receive packets
     #[ip_test(I)]
     fn cannot_receive_ip_packet_with_proto_raw<
-        I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt,
+        I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt + GsoIpExt,
     >() {
         let mut api = new_raw_ip_socket_api::<I>();
         let sock = api.create(RawIpSocketProtocol::Raw, Default::default());
@@ -1304,7 +1381,12 @@ mod test {
             let mut buf_ref = buf.as_ref();
             let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
             let (core_ctx, bindings_ctx) = api.ctx.contexts();
-            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &MultipleDevicesId::A);
+            core_ctx.deliver_packet_to_raw_ip_sockets(
+                bindings_ctx,
+                &packet,
+                &MultipleDevicesId::A,
+                None,
+            );
         }
 
         let FakeExternalSocketState { received_packets } = api.close(sock).into_removed();
@@ -1315,7 +1397,9 @@ mod test {
     #[test_case(MultipleDevicesId::A, None, true; "no_bound_device")]
     #[test_case(MultipleDevicesId::A, Some(MultipleDevicesId::A), true; "bound_same_device")]
     #[test_case(MultipleDevicesId::A, Some(MultipleDevicesId::B), false; "bound_diff_device")]
-    fn receive_ip_packet_with_bound_device<I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt>(
+    fn receive_ip_packet_with_bound_device<
+        I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt + GsoIpExt,
+    >(
         send_dev: MultipleDevicesId,
         bound_dev: Option<MultipleDevicesId>,
         should_deliver: bool,
@@ -1332,7 +1416,7 @@ mod test {
         let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
         {
             let (core_ctx, bindings_ctx) = api.ctx.contexts();
-            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &send_dev);
+            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &send_dev, None);
         }
 
         // Verify the packet was/wasn't received, as expected.
@@ -1354,7 +1438,9 @@ mod test {
     #[test_case(None, true; "no_filter")]
     #[test_case(Some(RawIpSocketIcmpFilter::<I>::ALLOW_ALL), true; "allow_all")]
     #[test_case(Some(RawIpSocketIcmpFilter::<I>::DENY_ALL), false; "deny_all")]
-    fn receive_ip_packet_with_icmp_filter<I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt>(
+    fn receive_ip_packet_with_icmp_filter<
+        I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt + GsoIpExt,
+    >(
         filter: Option<RawIpSocketIcmpFilter<I>>,
         should_deliver: bool,
     ) {
@@ -1376,7 +1462,12 @@ mod test {
         let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
         {
             let (core_ctx, bindings_ctx) = api.ctx.contexts();
-            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &MultipleDevicesId::A);
+            core_ctx.deliver_packet_to_raw_ip_sockets(
+                bindings_ctx,
+                &packet,
+                &MultipleDevicesId::A,
+                None,
+            );
         }
 
         // Verify the packet was/wasn't received, as expected.
@@ -1426,7 +1517,12 @@ mod test {
         let packet = buf_ref.parse::<Ipv6Packet<_>>().expect("parse should succeed");
         {
             let (core_ctx, bindings_ctx) = api.ctx.contexts();
-            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &MultipleDevicesId::A);
+            core_ctx.deliver_packet_to_raw_ip_sockets(
+                bindings_ctx,
+                &packet,
+                &MultipleDevicesId::A,
+                None,
+            );
         }
 
         // Verify the packet wasn't received.
@@ -1436,36 +1532,69 @@ mod test {
     }
 
     #[ip_test(I)]
-    fn receive_ip_packet_queue_full<I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt>() {
+    #[test_case(None, 0, 1, 1; "single_packet")]
+    #[test_case(Some(UDP_GSO_SIZE), 1, 3, 2; "udp_gro_mid_burst")]
+    fn receive_ip_packet_queue_full<
+        I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt + GsoIpExt,
+    >(
+        gso_size: Option<NonZeroU16>,
+        sock1_max_size: usize,
+        expected_rx_per_sock: u64,
+        expected_sock1_drops: u64,
+    ) {
         let mut api = new_raw_ip_socket_api::<I>();
 
         let proto: I::Proto = IpProto::Udp.into();
-        // Simulate a full RX queue for sock1.
+        // Simulate a bounded RX queue for sock1.
         let sock1 = api.create(
             RawIpSocketProtocol::new(proto),
             FakeExternalSocketState {
-                received_packets: Mutex::new(RxQueue { packets: vec![], max_size: 0 }),
+                received_packets: Mutex::new(RxQueue { packets: vec![], max_size: sock1_max_size }),
             },
         );
         let sock2 = api.create(RawIpSocketProtocol::new(proto), Default::default());
 
         // Receive an IP packet with protocol `proto`.
         const DEVICE: MultipleDevicesId = MultipleDevicesId::A;
-        let buf = new_ip_packet_buf::<I>(&IP_BODY, proto);
-        let mut buf_ref = buf.as_ref();
+        let payload = netstack3_base::testutil::test_payload(
+            usize::try_from(expected_rx_per_sock).unwrap() * usize::from(UDP_GSO_SIZE.get()),
+        );
+        let buf = new_udp_ip_packet_buf::<I>(&payload);
+        let mut buf_ref = buf.as_slice();
         let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
+        let gso_info = gso_size.map(|size| {
+            udp_gso_info::<I>(
+                size,
+                u16::try_from(expected_rx_per_sock).unwrap(),
+                Ipv4IdMode::Incrementing,
+            )
+        });
         {
             let (core_ctx, bindings_ctx) = api.ctx.contexts();
-            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &DEVICE);
+            core_ctx.deliver_packet_to_raw_ip_sockets(bindings_ctx, &packet, &DEVICE, gso_info);
         }
 
         // Verify the counters were updated.
-        assert_eq!(api.core_ctx().state.counters.rx_packets.get(), 2);
-        assert_eq!(api.core_ctx().state.counters.rx_queue_full.get(), 1);
-        assert_eq!(sock1.state().counters().rx_packets.get(), 1);
-        assert_eq!(sock1.state().counters().rx_queue_full.get(), 1);
-        assert_eq!(sock2.state().counters().rx_packets.get(), 1);
+        assert_eq!(api.core_ctx().state.counters.rx_packets.get(), expected_rx_per_sock * 2);
+        assert_eq!(api.core_ctx().state.counters.rx_queue_full.get(), expected_sock1_drops);
+        assert_eq!(sock1.state().counters().rx_packets.get(), expected_rx_per_sock);
+        assert_eq!(sock1.state().counters().rx_queue_full.get(), expected_sock1_drops);
+        assert_eq!(sock2.state().counters().rx_packets.get(), expected_rx_per_sock);
         assert_eq!(sock2.state().counters().rx_queue_full.get(), 0);
+
+        let FakeExternalSocketState { received_packets: sock1_packets } =
+            api.close(sock1).into_removed();
+        let FakeExternalSocketState { received_packets: sock2_packets } =
+            api.close(sock2).into_removed();
+        assert_eq!(sock1_packets.lock().packets.len(), sock1_max_size);
+        assert_eq!(
+            sock2_packets.lock().packets.len(),
+            usize::try_from(expected_rx_per_sock).unwrap()
+        );
+        assert_eq!(
+            sock1_packets.lock().packets[..],
+            sock2_packets.lock().packets[..sock1_max_size]
+        );
     }
 
     #[ip_test(I)]
@@ -1611,5 +1740,142 @@ mod test {
         // We can set and get back the mark.
         api.set_mark(&socket, domain, mark);
         assert_eq!(api.get_mark(&socket, domain), mark);
+    }
+
+    const UDP_SRC_PORT: NonZeroU16 = NonZeroU16::new(1234).unwrap();
+    const UDP_DST_PORT: NonZeroU16 = NonZeroU16::new(5678).unwrap();
+    const UDP_GSO_SIZE: NonZeroU16 = NonZeroU16::new(16).unwrap();
+
+    fn new_udp_ip_packet_buf<I: IpExt + TestIpExt>(payload: &[u8]) -> Vec<u8> {
+        let src_ip = *I::TEST_ADDRS.local_ip;
+        let dst_ip = *I::TEST_ADDRS.remote_ip;
+        let udp_body = payload
+            .into_serializer()
+            .wrap_in(UdpPacketBuilder::new(src_ip, dst_ip, Some(UDP_SRC_PORT), UDP_DST_PORT))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap();
+        new_ip_packet_buf::<I>(udp_body.as_ref(), IpProto::Udp.into()).as_ref().to_vec()
+    }
+
+    fn udp_gso_info<I: Ip>(gso_size: NonZeroU16, gso_segs: u16, id_mode: Ipv4IdMode) -> GsoInfo {
+        GsoInfo {
+            gso_size,
+            gso_segs: NonZeroU16::new(gso_segs).unwrap(),
+            ipv4_id_mode: match I::VERSION {
+                IpVersion::V4 => Some(id_mode),
+                IpVersion::V6 => None,
+            },
+        }
+    }
+
+    #[ip_test(I)]
+    fn receive_udp_gro_packet_splits_segments<
+        I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt + GsoIpExt,
+    >() {
+        let mut api = new_raw_ip_socket_api::<I>();
+        let sock_unbound =
+            api.create(RawIpSocketProtocol::new(IpProto::Udp.into()), Default::default());
+        let sock_dev_a =
+            api.create(RawIpSocketProtocol::new(IpProto::Udp.into()), Default::default());
+        assert_eq!(api.set_device(&sock_dev_a, Some(&MultipleDevicesId::A)), None);
+        let sock_dev_b =
+            api.create(RawIpSocketProtocol::new(IpProto::Udp.into()), Default::default());
+        assert_eq!(api.set_device(&sock_dev_b, Some(&MultipleDevicesId::B)), None);
+
+        const EXPECTED_SEGS: u16 = 3;
+        let payload =
+            netstack3_base::testutil::test_payload(2 * usize::from(UDP_GSO_SIZE.get()) + 7);
+        let buf = new_udp_ip_packet_buf::<I>(&payload);
+        let mut buf_ref = buf.as_slice();
+        let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
+        let gso_info = udp_gso_info::<I>(UDP_GSO_SIZE, EXPECTED_SEGS, Ipv4IdMode::Incrementing);
+
+        const DEVICE: MultipleDevicesId = MultipleDevicesId::A;
+        {
+            let (core_ctx, bindings_ctx) = api.ctx.contexts();
+            core_ctx.deliver_packet_to_raw_ip_sockets(
+                bindings_ctx,
+                &packet,
+                &DEVICE,
+                Some(gso_info),
+            );
+        }
+
+        assert_eq!(api.core_ctx().state.counters.rx_packets.get(), u64::from(EXPECTED_SEGS) * 2);
+        assert_eq!(api.core_ctx().state.counters.rx_queue_full.get(), 0);
+        assert_eq!(sock_unbound.state().counters().rx_packets.get(), u64::from(EXPECTED_SEGS));
+        assert_eq!(sock_dev_a.state().counters().rx_packets.get(), u64::from(EXPECTED_SEGS));
+        assert_eq!(sock_dev_b.state().counters().rx_packets.get(), 0);
+
+        let FakeExternalSocketState { received_packets: unbound_packets } =
+            api.close(sock_unbound).into_removed();
+        let FakeExternalSocketState { received_packets: dev_a_packets } =
+            api.close(sock_dev_a).into_removed();
+        let FakeExternalSocketState { received_packets: dev_b_packets } =
+            api.close(sock_dev_b).into_removed();
+
+        assert_matches!(&dev_b_packets.lock().packets[..], []);
+        let unbound_guard = unbound_packets.lock();
+        assert_eq!(unbound_guard.packets, dev_a_packets.lock().packets);
+        let expected_chunks: Vec<&[u8]> = payload.chunks(usize::from(UDP_GSO_SIZE.get())).collect();
+        assert_eq!(unbound_guard.packets.len(), expected_chunks.len());
+
+        for (received, expected_chunk) in unbound_guard.packets.iter().zip(expected_chunks) {
+            assert_eq!(received.device, DEVICE);
+            let mut slice = received.data.as_slice();
+            let ip = slice.parse::<I::Packet<_>>().expect("parse split IP packet");
+            assert_eq!(ip.src_ip(), *I::TEST_ADDRS.local_ip);
+            assert_eq!(ip.dst_ip(), *I::TEST_ADDRS.remote_ip);
+            assert_eq!(ip.proto(), IpProto::Udp.into());
+            let mut body = ip.body();
+            let udp = UdpPacket::parse(&mut body, UdpParseArgs::new(ip.src_ip(), ip.dst_ip()))
+                .expect("parse split UDP packet");
+            assert_eq!(udp.src_port(), Some(UDP_SRC_PORT));
+            assert_eq!(udp.dst_port(), UDP_DST_PORT);
+            assert!(udp.checksummed());
+            assert_eq!(udp.body(), expected_chunk);
+        }
+    }
+
+    #[ip_test(I)]
+    fn receive_tcp_gro_packet_unsplit<
+        I: IpExt + DualStackIpExt + TestIpExt + FilterIpExt + GsoIpExt,
+    >() {
+        let mut api = new_raw_ip_socket_api::<I>();
+        let src_ip = *I::TEST_ADDRS.local_ip;
+        let dst_ip = *I::TEST_ADDRS.remote_ip;
+        let payload = netstack3_base::testutil::test_payload(3 * usize::from(UDP_GSO_SIZE.get()));
+        let tcp_body = payload
+            .as_slice()
+            .into_serializer()
+            .wrap_in(TcpSegmentBuilder::new(src_ip, dst_ip, UDP_SRC_PORT, UDP_DST_PORT, 1, None, 0))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .unwrap();
+        let buf = new_ip_packet_buf::<I>(tcp_body.as_ref(), IpProto::Tcp.into()).as_ref().to_vec();
+        let sock = api.create(RawIpSocketProtocol::new(IpProto::Tcp.into()), Default::default());
+
+        let mut buf_ref = buf.as_slice();
+        let packet = buf_ref.parse::<I::Packet<_>>().expect("parse should succeed");
+        let gso_info = udp_gso_info::<I>(UDP_GSO_SIZE, 3, Ipv4IdMode::Incrementing);
+
+        {
+            let (core_ctx, bindings_ctx) = api.ctx.contexts();
+            core_ctx.deliver_packet_to_raw_ip_sockets(
+                bindings_ctx,
+                &packet,
+                &MultipleDevicesId::A,
+                Some(gso_info),
+            );
+        }
+
+        assert_eq!(api.core_ctx().state.counters.rx_packets.get(), 1);
+        assert_eq!(sock.state().counters().rx_packets.get(), 1);
+
+        let FakeExternalSocketState { received_packets } = api.close(sock).into_removed();
+        let lock_guard = received_packets.lock();
+        let ReceivedIpPacket { data, device } =
+            assert_matches!(&lock_guard.packets[..], [packet] => packet);
+        assert_eq!(data.as_slice(), buf.as_slice());
+        assert_eq!(*device, MultipleDevicesId::A);
     }
 }

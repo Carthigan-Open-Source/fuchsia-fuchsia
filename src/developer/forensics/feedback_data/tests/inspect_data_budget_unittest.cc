@@ -10,6 +10,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/developer/forensics/feedback_data/constants.h"
 #include "src/developer/forensics/testing/stubs/cobalt_logger_factory.h"
 #include "src/developer/forensics/testing/unit_test_fixture.h"
 #include "src/developer/forensics/utils/cobalt/logger.h"
@@ -107,6 +108,37 @@ TEST_F(InspectDataBudgetTest, TestSizeBudget_Maintain) {
   CalcBudget(2 * kMegabytes);
   ASSERT_TRUE(GetSizeInBytes());
   ASSERT_EQ(GetSizeInBytes().value(), initial_budget);
+}
+
+TEST_F(InspectDataBudgetTest, SizeBudgetIgnoresStarnixZxdump) {
+  MakeLimitedBudget();
+  const std::optional<size_t> initial_budget = GetSizeInBytes();
+  ASSERT_TRUE(initial_budget.has_value());
+
+  std::map<std::string, ArchiveFileStats> file_size_stats;
+  file_size_stats[kAttachmentInspect] = {.raw_bytes = 0, .compressed_bytes = 0};
+  file_size_stats["other"] = {.raw_bytes = 0, .compressed_bytes = 4 * kMegabytes};
+  file_size_stats[kAttachmentStarnixZxdump] = {.raw_bytes = 0, .compressed_bytes = 20 * kMegabytes};
+
+  CalcBudget(file_size_stats);
+  const std::optional<size_t> updated_budget = GetSizeInBytes();
+  ASSERT_TRUE(updated_budget.has_value());
+  EXPECT_EQ(*updated_budget, *initial_budget / 2);
+}
+
+TEST_F(InspectDataBudgetTest, SizeBudgetUnchangedWhenOnlyStarnixZxdumpNonZero) {
+  MakeLimitedBudget();
+  const std::optional<size_t> initial_budget = GetSizeInBytes();
+  ASSERT_TRUE(initial_budget.has_value());
+
+  std::map<std::string, ArchiveFileStats> file_size_stats;
+  file_size_stats[kAttachmentInspect] = {.raw_bytes = 0, .compressed_bytes = 0};
+  file_size_stats[kAttachmentStarnixZxdump] = {.raw_bytes = 0, .compressed_bytes = 20 * kMegabytes};
+
+  CalcBudget(file_size_stats);
+  const std::optional<size_t> updated_budget = GetSizeInBytes();
+  ASSERT_TRUE(updated_budget.has_value());
+  EXPECT_EQ(*updated_budget, *initial_budget);
 }
 
 TEST_F(InspectDataBudgetTest, TestSizeBudget_UpperLimit) {

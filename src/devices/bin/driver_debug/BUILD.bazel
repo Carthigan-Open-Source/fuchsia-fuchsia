@@ -75,15 +75,11 @@ rustc_test(
     crate_name = "debug_bin_test",
 )
 
-# Needs reviewer attention (bazel2gn skip): Keeping the dual-built GN fuchsia_test_package wired alongside bazel_test_suite fails core.x64-asan testsharder ("some shard names are repeated: affected:AEMU") when use_test_pilot = true sets os = "linux" on the GN test; TODO(https://fxbug.dev/570694755).
-# @bazel2gn:skip
 fx_unittest_component(
     name = "debug_test_component",
     binary = ":debug_test",
 )
 
-# Needs reviewer attention (bazel2gn skip): Keeping the dual-built GN fuchsia_test_package wired alongside bazel_test_suite fails core.x64-asan testsharder ("some shard names are repeated: affected:AEMU") when use_test_pilot = true sets os = "linux" on the GN test; TODO(https://fxbug.dev/570694755).
-# @bazel2gn:skip
 fx_unittest_component(
     name = "driver_debug_lib_test_component",
     binary = ":driver_debug_lib_test",

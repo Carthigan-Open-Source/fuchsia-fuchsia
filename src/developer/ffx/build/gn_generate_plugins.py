@@ -311,7 +311,7 @@ def main(args_list: list[str] | None = None) -> int:
     )
 
     try:
-        with open(args.out, "r") as f:
+        with open(args.out) as f:
             existing = f.read()
     except FileNotFoundError:
         existing = None

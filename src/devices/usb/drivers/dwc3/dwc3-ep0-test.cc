@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/inspect/cpp/reader.h>
+
 #include <usb/descriptors.h>
 
 #include "src/devices/usb/drivers/dwc3/dwc3-test-fixture.h"
@@ -1156,7 +1158,7 @@ TEST_F(UnmanagedTestFixture, ControlReadShortPacketDataIn) {
   TearDownAndPowerOffDriver();
 }
 
-TEST_F(UnmanagedTestFixture, DISABLED_ControlReadOversizedStallIn) {
+TEST_F(UnmanagedTestFixture, ControlReadOversizedStallIn) {
   SetUpAndPowerOnDriver();
 
   FakeUsbDciInterface fake_dci;
@@ -1183,17 +1185,28 @@ TEST_F(UnmanagedTestFixture, DISABLED_ControlReadOversizedStallIn) {
                             fdescriptor::RequestRecipient::kDevice;
     setup.b_request = 0x01;
     Dwc3TestHelper::SimulateSetupReceived(drv, setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::DataIn);
   });
 
-  EXPECT_TRUE(dut_.runtime().RunWithTimeoutOrUntil(
-      [&]() {
-        bool stalled = false;
-        dut_.RunInDriverContext([&](Dwc3& drv) {
-          stalled = (Dwc3TestHelper::GetEp0State(drv) == Dwc3TestHelper::State::Setup);
-        });
-        return stalled;
-      },
-      zx::sec(5)));
+  control_called->Wait();
+  WaitForEp0State(dut_, Dwc3TestHelper::State::Setup);
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0InStalled(drv));
+
+    inspect::Inspector inspector = Dwc3TestHelper::RecordMetrics(drv);
+    auto hierarchy = inspect::ReadFromVmo(inspector.DuplicateVmo()).take_value();
+    const auto* history = hierarchy.GetByPath({"event_history"});
+    ASSERT_NE(history, nullptr);
+    bool saw_datain_overflow = false;
+    for (const auto& child : history->children()) {
+      const auto* msg = child.node().get_property<inspect::StringPropertyValue>("event");
+      if (msg != nullptr && msg->value().starts_with("ep0: Stalled DataIn overflow")) {
+        saw_datain_overflow = true;
+      }
+    }
+    EXPECT_TRUE(saw_datain_overflow);
+  });
 
   if (binding.has_value()) {
     binding->Unbind();

@@ -27,14 +27,29 @@ closed protocol VsyncSource {
         timestamp zx.Time;
     });
 
+    // TODO(https://fxbug.dev/593202974): Evaluate low-rate periodic idle
+    // sampling for HWC3 `GetDisplayKnownVsyncSample` on VRR displays.
+
     /// Returns the most recently known VSync timestamp and estimated VSync
     /// period, regardless of whether `OnVsync` notifications are currently
     /// enabled.
     ///
-    /// Returns `ZX_ERR_UNAVAILABLE` if no display is attached or no VSync has
-    /// been observed yet.
+    /// On both fixed-rate and VRR displays, `timestamp` reflects the most
+    /// recently observed hardware VSync tick or frame-latch edge. On
+    /// fixed-rate displays (continuous hardware VSync ticks), while the
+    /// display is powered on, owned, and not throttled, the age of `timestamp`
+    /// is bounded by approximately one refresh period (plus delivery latency)
+    /// and `vsync_period` is continuously smoothed. On VRR displays (on-demand
+    /// hardware VSync ticks), hardware VSync ticks are disabled while no
+    /// `VsyncSource` client enables them, so `timestamp` may be stale while
+    /// idle, while `vsync_period` is updated from both observed VSync ticks
+    /// and hardware frame-latch edges.
+    ///
+    /// Returns `ZX_ERR_UNAVAILABLE` if no display is attached or no VSync tick
+    /// or frame-latch edge has been observed yet.
     strict GetLastVsync() -> (struct {
-        /// The monotonic time when the most recent VSync occurred.
+        /// The monotonic time when the most recent observed hardware VSync
+        /// tick or frame-latch edge occurred.
         ///
         /// Guaranteed to be non-negative (`>= 0`).
         timestamp zx.InstantMono;

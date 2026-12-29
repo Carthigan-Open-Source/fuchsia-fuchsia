@@ -10,4 +10,4 @@ jset %r1, %r2, +1
 mov %r0, 1
 exit
 -- error
-non permitted comparison
+at PC 4: non permitted comparison

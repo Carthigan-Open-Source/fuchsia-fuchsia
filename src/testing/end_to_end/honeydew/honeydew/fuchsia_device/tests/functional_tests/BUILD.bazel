@@ -1,0 +1,70 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Note - To run this test on internal product:
+#  - Add the `python_mobly_test("<test_target>") {` in `//v/g/testing/lacewing/BUILD.gn`
+#  - Refer to the test in corresponding `//v/g/bundles/buildbot/<PRODUCT>/<BOARD>/BUILD.gn` file
+
+python_mobly_test(
+    name = "x64_emu_test",
+    # Only enable for AEMU-x64 as host-tests aren't supported on QEMU-arm64.
+    environments = ["//build/testing/environments:aemu_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_fuchsia_device.py",
+    params = {
+        "expected_values": {
+            "board": "x64",
+            "manufacturer": "default-manufacturer",
+            "model": "default-model",
+            "product_name": "default-fuchsia",
+        },
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+python_mobly_test(
+    name = "x64_nuc_test",
+    environments = ["//build/testing/environments:nuc11_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_fuchsia_device.py",
+    params = {
+        "expected_values": {
+            "board": "x64",
+            "manufacturer": "default-manufacturer",
+            "model": "default-model",
+            "product_name": "default-fuchsia",
+        },
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+python_mobly_test(
+    name = "vim3_test",
+    environments = ["//build/testing/environments:vim3_env"],
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+    ],
+    main = "test_fuchsia_device.py",
+    params = {
+        "expected_values": {
+            "board": "vim3",
+            "manufacturer": "default-manufacturer",
+            "model": "default-model",
+            "product_name": "default-fuchsia",
+        },
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)

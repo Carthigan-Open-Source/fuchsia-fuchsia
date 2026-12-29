@@ -119,6 +119,13 @@ Evaluate changed and interacting code against Rust provenance rules:
     hardware/VMCS register from which the CPU or assembly later restores a
     register and accesses memory directly, use `.expose_provenance() as u64`
     rather than `.addr() as u64`.
+*   **`kalloc::Box` is assumed non-aliasing**: Treat every `Box<T>` as unique:
+    for `T: Unpin`, moving or passing it asserts unique access to the pointee
+    (`T: !Unpin` suppresses unique retags on move for pinned self-referential
+    types), and nothing may write through the pointer from `Box::as_ptr`
+    (`*const T`) except inside an `UnsafeCell`. Flag writers that use `as_ptr`
+    or `cast_mut()` rather than `Box::as_mut_ptr`, and raw pointers to `Unpin`
+    pointees kept alive across a move of the `Box`.
 *   **Pointer cast hygiene**: Prefer `core::ptr::from_ref(x)` /
     `core::ptr::from_mut(x)` with `.cast::<T>()`, `.cast_const()`,
     `.cast_mut()`, `NonNull::from(&mut slot).cast()` (over
@@ -171,33 +178,70 @@ Evaluate changed and interacting code against Rust provenance rules:
     `canary.assert()` in `drop` only when the body does nothing that depends on
     the state being valid (`Canary::drop` runs only after the `PinnedDrop::drop`
     body returns, when fields are dropped); keep it when mirroring a C++
-    destructor that calls `canary_.Assert()` first (e.g.,
-    `zircon/kernel/vm/vm_object.cc`) or before teardown or FFI calls that touch
-    state.
+    destructor that calls `canary_.Assert()` first (as in `VmObject`'s
+    `PinnedDrop::drop` in `zircon/kernel/vm/vm_object.rs`) or before teardown or
+    FFI calls that touch state.
 *   **Borrow lifetimes and function-entry protectors across blocking, unlock,
     deallocation, and rescheduling**:
     *   Apply the zero-`Freeze`-bytes and `&Self` lifetime rules in
         [Concurrency review](#concurrency-review) to every reference
         materialized from raw pointers in FFI trampolines or blocking helpers.
-    *   **Whole-struct `&Thread` across blocking/concurrent paths**: Never hold
-        `&Thread` across *any* potentially blocking, mutex-acquiring,
-        allocating, page-faulting (user copy), deferred-delete, or VM-exit call
-        (`KMutex`, `kalloc`, `vmexit_handler`) -- disabling preemption alone
-        does not prevent blocking, switching away, or local IRQs. Avoid even
-        short-lived `unsafe { &*thread }` temporaries: disabling local IRQs or
-        preemption does not stop a remote CPU holding `thread`'s `ChainLock`
-        from forming `&mut` subfield borrows from `*mut Thread` (nor do context
-        switches or CPU migrations), and holding `thread`'s `ChainLock` alone
-        does not exclude `queue_lock_`-only `&mut` subfield borrows on queued
-        threads (e.g., `SchedulerQueueState` during `steal_work`).
-    *   **Preferred access pattern and `arm64` alignment**: Keep `*mut Thread`
-        across loop/blocking boundaries, prefer raw subfield-pointer accessors
-        (e.g., `pub` `Thread::lock_ptr`, `thread::current_preemption_state()`,
-        or `pub(super)` `Thread::preemption_state_ptr` inside `crate::kernel`)
-        for single-field access, and bind whole-struct `&Thread` only when IRQs
-        are disabled and every lock excluding concurrent `&mut` subfield borrows
-        is held (e.g., `thread`'s `ChainLock`, plus `queue_lock_` for queued
-        threads). Independently, on `arm64` `arch_get_current_thread()` proves
-        only 8-byte alignment while `Thread` is at least 16-byte aligned, so
-        dereferencing it to `&Thread` emits an unelided debug alignment check in
-        `lk_debug_level_2`.
+    *   **`&Thread` when liveness is guaranteed**: Forming or holding `&Thread`
+        (including across blocking, context switches, or CPU migration) is sound
+        whenever liveness is guaranteed -- via an owning handle
+        (`ThreadHandle` / `NewThreadHandle`), the current thread (after
+        `construct_first_thread` completes and outside final exit teardown), or
+        a lifetime-pinning lock such as `Thread::get_list_lock()` -- without
+        holding IRQs off or every thread/scheduler lock. Every field of `Thread`
+        mutated after publication lives inside `UnsafeCell` (`KCell`,
+        `zr::Opaque`) or atomics, and Rust's `UnsafeCell` aliasing rules
+        (verified with LLVM IR and Miri under both Stacked Borrows and Tree
+        Borrows) permit `&Thread` to coexist with concurrent `&mut` borrows of
+        `UnsafeCell`/`KCell` subfields (such as `SchedulerState`,
+        `SchedulerQueueState`, `migrate_fn`, or `context_switch_fn`) as long as
+        the `&Thread` holder does not access that subfield concurrently. Keeping
+        `&Thread` accessors private on handle wrappers remains good
+        encapsulation (enforcing handle context checks), not an aliasing
+        requirement.
+    *   **Non-owning or exiting `&Thread` lifetime across unlock or teardown**:
+        Never hold `&Thread` derived from a non-owning raw pointer across an
+        unlock, block, or transition after which another CPU could destroy or
+        free the `Thread` (e.g., `scheduler::unblock`), and never hold `&Thread`
+        to the current thread across final exit teardown (`current_exit`
+        unlocking before or via final `reschedule_internal`, after which a
+        joiner or DPC can destroy it; `current_get()` is also invalid before
+        `construct_first_thread` completes). Teardown (`PinnedDrop::drop` taking
+        `Pin<&mut Thread>`, `Canary::drop` writing a bare `Freeze` field) and
+        deallocation invalidate live references (even if `canary` were wrapped
+        in `UnsafeCell`). Keep `*mut Thread` / `ThreadPtr` across such
+        boundaries.
+    *   **Split-locked sub-structs with `Freeze` fields (`SchedulerState`)**:
+        Never materialize a whole `&T` to a split-locked sub-struct inside
+        `UnsafeCell` unless holding every lock needed to exclude concurrent
+        writers of its `Freeze` fields, and never materialize `&mut T` unless
+        holding every lock needed to exclude concurrent readers and writers of
+        every field. `SchedulerState` is wholly `Freeze` and split across
+        `Thread::lock` and `queue_lock_` when `Ready` or `Running` (and its
+        `profile` may also be read under a blocking wait queue's lock): a whole
+        `&SchedulerState` requires excluding all concurrent writers (both
+        `Thread::lock` and `queue_lock_` when `Ready` or `Running`; see
+        https://fxbug.dev/589641650), and `&mut SchedulerState` requires
+        excluding all concurrent readers and writers. Prefer raw field
+        projections when holding only a subset of locks. By contrast,
+        `SchedulerQueueState` is not split-locked: while a thread is associated
+        with a scheduler, `queue_lock_` guards all of its fields together, so
+        `Scheduler::remove` validly borrows `&mut SchedulerQueueState` under
+        `queue_lock_` alone while stealing, whereas `Thread::lock` alone cannot
+        borrow it while associated.
+    *   **No new post-publication writes to `Freeze` fields on `Thread`**:
+        Preserve the invariant that all fields of `Thread` mutated after
+        publication live inside `UnsafeCell` (`KCell`, `zr::Opaque`) or atomics
+        (currently only `canary`, `task_state.entry`, and `task_state.arg` are
+        bare `Freeze`, written only at construction or destruction).
+    *   **`arm64` `current_get()` hot-path alignment (codegen, not soundness)**:
+        On `arm64`, `arch_get_current_thread()` proves only 8-byte alignment
+        while `Thread` is 16-byte aligned (unlike `x86_64` and `riscv64`, where
+        full alignment is already proven), so dereferencing `current_get()` to
+        `&Thread` emits an unelided debug alignment check in `lk_debug_level_2`;
+        prefer `thread::current_preemption_state()` or raw field accessors
+        (e.g., `Thread::lock_ptr(t)`) on hot paths where codegen matters.

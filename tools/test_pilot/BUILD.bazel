@@ -25,6 +25,7 @@ rustc_binary_host_tool(
     ],
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//scripts/fxtest/python:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:futures",
@@ -41,6 +42,7 @@ rustc_binary_host_tool(
 
 host_rustc_test(
     name = "test-pilot_test",
+    compile_data = ["//build/testing:test_config_schema.json5"],
     crate = ":test-pilot",
     edition = "2024",
     deps = [

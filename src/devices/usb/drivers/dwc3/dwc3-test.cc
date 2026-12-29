@@ -16,6 +16,8 @@
 #include <lib/driver/fake-clock/cpp/fake-clock.h>
 #include <lib/driver/fake-reset/cpp/fake-reset.h>
 #include <lib/driver/fake-vreg/cpp/fake-vreg.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/function.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/inspect/cpp/inspect.h>
@@ -1077,13 +1079,16 @@ TEST_F(UnmanagedTestFixture, GetHardwareInfo) {
   EXPECT_OK(dut_.StopDriver().status_value());
 }
 
-typedef struct {
+struct Param {
   // Full core_id + versioning information.
   uint32_t version_register;
 
   // True if the driver is expected to start.
   bool should_start;
-} Param;
+
+  // True if DEPCMD.CLEARPENDIN (DWC_usb3 >= 2.60a or DWC_usb31) is supported.
+  bool supports_clear_pend_in = false;
+};
 
 // clang-format off
 const auto kCases = testing::Values(
@@ -1091,17 +1096,20 @@ const auto kCases = testing::Values(
     Param{0xffffffff, false},
     Param{0x5500101a, false},
     Param{0x5532101a, false},
-    Param{0x5533101a, true},
-    Param{0x5533101a, true},
-    Param{0x5533308a, true},
-    Param{0x5533309a, true},
-    Param{0x5533309b, true},
-    Param{0x5533310a, true},
-    Param{0x5533310b, true},
-    Param{0x5533311a, true},
-    Param{0x55333110, true},
-    Param{0x5533401a, true},
-    Param{0x5534101a, false});  // 5534 is invalid core id.
+    Param{0x5533101a, true, false},
+    Param{0x5533101a, true, false},
+    Param{0x5533308a, true, true},
+    Param{0x5533309a, true, true},
+    Param{0x5533309b, true, true},
+    Param{0x5533310a, true, true},
+    Param{0x5533310b, true, true},
+    Param{0x5533311a, true, true},
+    Param{0x55333110, true, true},
+    Param{0x5533401a, true, true},
+    Param{0x5534101a, false},  // 5534 is invalid core id.
+    Param{0x5533250a, true, false},
+    Param{0x5533260a, true, true},
+    Param{0x3331100a, true, true});
 // clang-format on
 
 using Parameterized = TestFixture<false, testing::TestWithParam<Param>>;
@@ -1128,6 +1136,8 @@ TEST_P(Parameterized, TestHwVersion) {
   WaitForPhy();
 
   if (p.should_start) {
+    dut_.RunInDriverContext(
+        [&](Dwc3& drv) { EXPECT_EQ(drv.supports_clear_pend_in(), p.supports_clear_pend_in); });
     EXPECT_EQ(dut_.StopDriver().status_value(), ZX_OK);
   }
 }
@@ -1886,6 +1896,9 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
         } else if (cmd_type == DEPCMD::DEPSTRTXFER) {
           ep0_out_start_xfer_count_.fetch_add(1);
         }
+        if (on_ep0_out_depcmd_) {
+          on_ep0_out_depcmd_(cmd_type);
+        }
       });
       env.reg_region()[DEPCMD::Get(1).addr()].SetWriteCallback([this](uint64_t val_raw) {
         const uint32_t cmd_type = DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
@@ -1914,6 +1927,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
       auto [client_end, server_end] =
           fidl::Endpoints<fuchsia_hardware_usb_dci::UsbDciInterface>::Create();
       dci_client_channel_ = client_end.channel().borrow();
+      dci_server_channel_ = server_end.channel().borrow();
       binding_ = fidl::BindServer(
           fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(server_end), &fake_dci_,
           [this](FakeUsbDciInterface*, fidl::UnbindInfo,
@@ -1927,6 +1941,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
   void TearDown() override {
     if (driver_started_) {
       dut_.RunInDriverContext([this](Dwc3&) {
+        on_ep0_out_depcmd_ = nullptr;
         if (!HasFatalFailure()) {
           EXPECT_FALSE(fake_dci_.has_deferred_set_connected());
           EXPECT_FALSE(fake_dci_.has_deferred_control());
@@ -1941,6 +1956,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
         binding_.reset();
       }
 
+      dci_server_channel_ = {};
       dci_client_channel_ = {};
       dci_ = {};
 
@@ -2089,12 +2105,14 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
     });
     server_unbound_.Wait();
     client_error_observed_.Wait();
+    dci_server_channel_ = {};
     dci_client_channel_ = {};
     binding_.reset();
   }
 
   void StopDriverWithInFlightControl() {
     ASSERT_TRUE(driver_started_);
+    dut_.RunInDriverContext([this](Dwc3&) { on_ep0_out_depcmd_ = nullptr; });
     dci_client_channel_ = {};
     dci_ = {};
     TearDownAndPowerOffDriver();
@@ -2102,6 +2120,7 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
       server_unbound_.Wait();
       binding_.reset();
     }
+    dci_server_channel_ = {};
     ResetFakeDciState();
     driver_started_ = false;
   }
@@ -2217,6 +2236,12 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
     EXPECT_EQ(dma_payload, kExpectedDescriptor);
   }
 
+  const zx::unowned_channel& dci_server_channel() const { return dci_server_channel_; }
+  // Must be called on the driver dispatcher (inside dut_.RunInDriverContext).
+  void SetEp0OutDepcmdObserver(fit::function<void(uint32_t)> observer) {
+    on_ep0_out_depcmd_ = std::move(observer);
+  }
+
   // Declared before `fake_dci_` and `binding_` so completion and handler pointers outlive all
   // FIDL bindings across normal teardown and early ASSERT_* returns.
   libsync::Completion server_unbound_;
@@ -2234,6 +2259,10 @@ class ControlDisconnectCancellationTest : public UnmanagedTestFixture {
   zx::unowned_channel dci_client_channel_;
   fidl::SyncClient<fuchsia_hardware_usb_dci::UsbDci> dci_;
   bool driver_started_{false};
+
+ private:
+  zx::unowned_channel dci_server_channel_;
+  fit::function<void(uint32_t)> on_ep0_out_depcmd_;
 };
 
 TEST_F(ControlDisconnectCancellationTest, StaleControlAfterDisconnectAndBusResetIsIgnoredCleanly) {
@@ -2407,6 +2436,47 @@ TEST_F(ControlDisconnectCancellationTest, StaleControlCompletionPreservesNewInFl
   // Drain the now-stale generation N+1 reply and verify subsequent enumeration recovers cleanly.
   CompleteDeferredControlAndExpectNoActivity(ZX_OK, "stale generation N+1 reply");
 
+  VerifyLiveGetDescriptorRecovery();
+}
+
+TEST_F(ControlDisconnectCancellationTest, HandleDisconnectedEventResetsEp0BeforeSetConnectedFalse) {
+  DispatchDeferredControl(MakeSetConfigurationSetup());
+
+  // Verify the server channel has no unread message before triggering HandleDisconnectedEvent().
+  dut_.RunInDriverContext([this](Dwc3&) {
+    ASSERT_TRUE(dci_server_channel()->is_valid());
+    zx_signals_t observed = 0;
+    ASSERT_EQ(
+        dci_server_channel()->wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(), &observed),
+        ZX_ERR_TIMED_OUT);
+  });
+
+  ResetEp0Counters();
+  set_connected_false_received_.Reset();
+  dut_.RunInDriverContext([this](Dwc3& drv) {
+    fake_dci_.SetDeferSetConnectedFalse(false);
+    {
+      auto clear_observer = fit::defer([this] { SetEp0OutDepcmdObserver(nullptr); });
+      SetEp0OutDepcmdObserver([this](uint32_t cmd_type) {
+        zx_signals_t observed = 0;
+        EXPECT_EQ(dci_server_channel()->wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(),
+                                                 &observed),
+                  ZX_ERR_TIMED_OUT)
+            << "SetConnected(false) must not be queued on dci_intf_ before "
+               "ResetEndpointsForBusTransition() writes DEPCMD(0) (cmd_type="
+            << cmd_type << ")";
+      });
+      Dwc3TestHelper::HandleDisconnectedEvent(drv);
+    }
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+  });
+
+  EXPECT_EQ(ep0_out_start_xfer_count_.load(), 1u);
+  set_connected_false_received_.Wait();
+  WaitUntilDciClientDrained();
+
+  CompleteDeferredControlAndExpectNoActivity(ZX_ERR_IO_NOT_PRESENT,
+                                             "stale Control after HandleDisconnectedEvent");
   VerifyLiveGetDescriptorRecovery();
 }
 
@@ -4267,6 +4337,216 @@ TEST_F(UnmanagedTestFixture, ConnectionWatcherFallbackStartFailureRefusesRunStop
   });
 
   EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+class IoCoherentDmaConfigTest
+    : public TestFixture<false, testing::TestWithParam<std::optional<bool>>> {};
+
+TEST_P(IoCoherentDmaConfigTest, BufferAndRingCacheModes) {
+  const std::optional<bool> configured_io_coherent_dma = GetParam();
+  const bool io_coherent_dma = configured_io_coherent_dma.value_or(false);
+  dut_.RunInEnvironmentTypeContext([configured_io_coherent_dma](Environment& env) {
+    if (configured_io_coherent_dma.has_value()) {
+      env.SetIoCoherentDma(*configured_io_coherent_dma);
+    }
+    env.reg_region()[GHWPARAMS0::Get().addr()].SetReadCallback([]() -> uint32_t {
+      return GHWPARAMS0::Get().FromValue(0).set_DWC_USB31_MDWIDTH(2).reg_value();
+    });
+    env.reg_region()[GRXFIFOSIZ::Get(0).addr()].SetReadCallback(
+        []() -> uint32_t { return GRXFIFOSIZ::Get(0).FromValue(0).set_RXFDEP(32).reg_value(); });
+  });
+  ASSERT_OK(dut_.StartDriverWithCustomStartArgs([](fdf::DriverStartArgs& args) {
+    dwc3_config::Config cfg;
+    cfg.enable_suspend() = false;
+    cfg.bypass_platform_extension() = true;
+    args.config(cfg.ToVmo());
+  }));
+  auto stop_driver = fit::defer([&]() { EXPECT_OK(dut_.StopDriver().status_value()); });
+  dut_.runtime().RunUntilIdle();
+  TriggerConnectionPlugIn(fdescriptor::UsbSpeed::kHigh);
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_OK(dci_service.status_value());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+  auto start_res = dci->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  fdescriptor::wire::UsbEndpointDescriptor bulk_desc{};
+  bulk_desc.b_endpoint_address = 0x01;  // Bulk OUT -> physical EP 2
+  bulk_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  bulk_desc.w_max_packet_size = 512;
+  bulk_desc.b_interval = 0;
+  auto bulk_res = dci->ConfigureEndpoint(bulk_desc, {});
+  ASSERT_OK(bulk_res.status());
+  ASSERT_TRUE(bulk_res.value().is_ok())
+      << "ConfigureEndpoint(bulk) failed: " << zx_status_get_string(bulk_res.value().error_value());
+
+  fdescriptor::wire::UsbEndpointDescriptor intr_desc{};
+  intr_desc.b_endpoint_address = 0x02;  // Interrupt OUT -> physical EP 4
+  intr_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt);
+  intr_desc.w_max_packet_size = 64;
+  intr_desc.b_interval = 1;
+  auto intr_res = dci->ConfigureEndpoint(intr_desc, {});
+  ASSERT_OK(intr_res.status());
+  ASSERT_TRUE(intr_res.value().is_ok())
+      << "ConfigureEndpoint(intr) failed: " << zx_status_get_string(intr_res.value().error_value());
+
+  dut_.RunInDriverContext([io_coherent_dma](Dwc3& drv) {
+    const DmaCacheMode expected_cached_mode =
+        io_coherent_dma ? DmaCacheMode::kCachedCoherent : DmaCacheMode::kCachedNonCoherent;
+    const DmaCacheMode expected_bulk_mode =
+        io_coherent_dma ? DmaCacheMode::kCachedCoherent : DmaCacheMode::kUncached;
+
+    EXPECT_EQ(drv.io_coherent_dma(), io_coherent_dma);
+    EXPECT_EQ(
+        Dwc3TestHelper::GetEp0BufferCacheOptions(drv),
+        io_coherent_dma ? dma_buffer::CacheOptions::kEnabled : dma_buffer::CacheOptions::kDisabled);
+    EXPECT_EQ(Dwc3TestHelper::GetEventFifoCacheMode(drv), expected_cached_mode);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0FifoCacheMode(drv), expected_cached_mode);
+    EXPECT_EQ(Dwc3TestHelper::GetUserEpFifoCacheMode(drv, 2), expected_bulk_mode);
+    EXPECT_EQ(Dwc3TestHelper::GetUserEpFifoCacheMode(drv, 4), expected_cached_mode);
+
+    auto hierarchy = fpromise::run_single_threaded(
+                         inspect::ReadFromInspector(Dwc3TestHelper::RecordMetrics(drv)))
+                         .take_value();
+    const auto* prop = hierarchy.node().get_property<inspect::BoolPropertyValue>("io_coherent_dma");
+    ASSERT_NE(prop, nullptr);
+    EXPECT_EQ(prop->value(), io_coherent_dma);
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(IoCoherentDmaCases, IoCoherentDmaConfigTest,
+                         testing::Values(std::optional<bool>{std::nullopt},
+                                         std::optional<bool>{false}, std::optional<bool>{true}),
+                         [](const testing::TestParamInfo<std::optional<bool>>& info) {
+                           if (!info.param.has_value()) {
+                             return "DefaultOmitted";
+                           }
+                           return *info.param ? "ExplicitTrue" : "ExplicitFalse";
+                         });
+
+TEST_F(UnmanagedTestFixture, IoCoherentDmaEp0AndEventsRuntimePaths) {
+  dut_.RunInEnvironmentTypeContext([](Environment& env) { env.SetIoCoherentDma(true); });
+  SetUpAndPowerOnDriver();
+  auto teardown = fit::defer([&]() { TearDownAndPowerOffDriver(); });
+
+  auto dci = ConnectController();
+  auto start_res = dci->StartController();
+  ASSERT_TRUE(start_res.is_ok());
+
+  auto pending_event_bytes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto acked_event_bytes = std::make_shared<std::atomic<uint32_t>>(0);
+
+  dut_.RunInEnvironmentTypeContext([pending_event_bytes, acked_event_bytes](Environment& env) {
+    env.reg_region()[GEVNTCOUNT::Get(0).addr()].SetReadCallback(
+        [pending_event_bytes]() -> uint32_t { return pending_event_bytes->load(); });
+    env.reg_region()[GEVNTCOUNT::Get(0).addr()].SetWriteCallback(
+        [pending_event_bytes, acked_event_bytes](uint64_t val_raw) {
+          const uint32_t cleared =
+              GEVNTCOUNT::Get(0).FromValue(static_cast<uint32_t>(val_raw)).EVNTCOUNT();
+          acked_event_bytes->fetch_add(cleared);
+          const uint32_t cur = pending_event_bytes->load();
+          pending_event_bytes->store(cur >= cleared ? cur - cleared : 0);
+        });
+  });
+
+  // 1. Exercise coherent event_fifo_ draining through HandleIrq().
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_TRUE(drv.io_coherent_dma());
+    ASSERT_EQ(Dwc3TestHelper::GetEventFifoCacheMode(drv), DmaCacheMode::kCachedCoherent);
+    Dwc3TestHelper::PushEventToEventFifo(
+        drv, Dwc3TestHelper::MakeDepCmdCmpltEvent(/*ep_num=*/0, DEPCMD::DEPSTRTXFER,
+                                                  /*status=*/0, /*rsrc_id=*/3));
+    pending_event_bytes->store(sizeof(uint32_t));
+    Dwc3TestHelper::HandleIrq(drv);
+    EXPECT_EQ(acked_event_bytes->load(), sizeof(uint32_t));
+    EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), 3u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kActiveSingle);
+  });
+  ASSERT_FALSE(HasFatalFailure());
+
+  // 2. Exercise coherent EP0 3-stage Control-OUT (SETUP + DataOut memcpy/barrier paths).
+  FakeUsbDciInterface fake_dci;
+  fdescriptor::wire::UsbSetup received_setup{};
+  std::vector<uint8_t> received_out_payload;
+  bool out_control_seen = false;
+  bool in_control_seen = false;
+  fake_dci.SetControlCallback(
+      [&](fdescriptor::wire::UsbSetup setup, cpp20::span<const uint8_t> data) {
+        received_setup = setup;
+        received_out_payload.assign(data.begin(), data.end());
+        out_control_seen = true;
+      });
+  auto unbind_dci = BindDciInterfaceOnForeground(&fake_dci);
+
+  const std::vector<uint8_t> out_bytes = {0xDE, 0xAD, 0xBE, 0xEF};
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const auto out_setup =
+        MakeSetupPacket(fdescriptor::EndpointDirection::kOut | fdescriptor::RequestType::kVendor |
+                            fdescriptor::RequestRecipient::kDevice,
+                        0x42, 0x1234, 0x0001, static_cast<uint16_t>(out_bytes.size()));
+    Dwc3TestHelper::SimulateSetupReceived(drv, out_setup);
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::DataOut);
+
+    Dwc3TestHelper::WriteEp0Buffer(drv, out_bytes.data(), 0, out_bytes.size());
+    Dwc3TestHelper::SimulateDataOutPhase(drv, static_cast<uint32_t>(out_bytes.size()));
+  });
+  ASSERT_FALSE(HasFatalFailure());
+
+  dut_.runtime().RunUntil([&]() { return out_control_seen; });
+  dut_.runtime().RunUntil([&]() {
+    return dut_.RunInDriverContext<bool>([](Dwc3& drv) {
+      return Dwc3TestHelper::GetEp0State(drv) == Dwc3TestHelper::State::WaitHost;
+    });
+  });
+  EXPECT_EQ(received_setup.b_request, 0x42u);
+  EXPECT_EQ(received_setup.w_value, 0x1234u);
+  EXPECT_EQ(received_setup.w_index, 0x0001u);
+  EXPECT_EQ(received_setup.w_length, out_bytes.size());
+  EXPECT_EQ(received_out_payload, out_bytes);
+
+  // 3. Exercise coherent EP0 3-stage Control-IN (SETUP + DataIn memcpy path).
+  const std::vector<uint8_t> in_bytes = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+  fake_dci.SetReadData(in_bytes);
+  fake_dci.SetControlCallback(
+      [&](fdescriptor::wire::UsbSetup, cpp20::span<const uint8_t>) { in_control_seen = true; });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_OK(Dwc3TestHelper::Ep0QueueSetup(drv));
+    const auto in_setup =
+        MakeSetupPacket(fdescriptor::EndpointDirection::kIn | fdescriptor::RequestType::kVendor |
+                            fdescriptor::RequestRecipient::kDevice,
+                        0x55, 0x0002, 0x0000, static_cast<uint16_t>(in_bytes.size()));
+    Dwc3TestHelper::SimulateSetupReceived(drv, in_setup);
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::DataIn);
+  });
+  ASSERT_FALSE(HasFatalFailure());
+
+  dut_.runtime().RunUntil([&]() {
+    return in_control_seen && dut_.RunInDriverContext<bool>([&](Dwc3& drv) {
+      return !Dwc3TestHelper::IsFifoEmpty(drv) &&
+             Dwc3TestHelper::GetEp0CurTransferLen(drv) == in_bytes.size();
+    });
+  });
+
+  std::vector<uint8_t> actual_in_bytes(in_bytes.size(), 0);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::ReadEp0Buffer(drv, actual_in_bytes.data(), 0, actual_in_bytes.size());
+  });
+  EXPECT_EQ(actual_in_bytes, in_bytes);
+
+  // 4. Exercise coherent event_fifo_ draining through StopEvents().
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    const uint32_t prev_acked = acked_event_bytes->load();
+    Dwc3TestHelper::PushEventToEventFifo(
+        drv, Dwc3TestHelper::MakeDepCmdCmpltEvent(/*ep_num=*/0, DEPCMD::DEPSTRTXFER,
+                                                  /*status=*/0, /*rsrc_id=*/4));
+    pending_event_bytes->store(sizeof(uint32_t));
+    Dwc3TestHelper::StopEvents(drv);
+    EXPECT_EQ(acked_event_bytes->load(), prev_acked + sizeof(uint32_t));
+    EXPECT_EQ(pending_event_bytes->load(), 0u);
+  });
 }
 
 }  // namespace dwc3

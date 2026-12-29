@@ -15,6 +15,7 @@ pub(crate) mod memory_allocator;
 pub(crate) mod metrics;
 pub(crate) mod node;
 pub(crate) mod node_properties;
+pub(crate) mod oplock;
 pub(crate) mod pad_for_block_size;
 pub(crate) mod protected_ranges;
 pub(crate) mod region_bookkeeper;

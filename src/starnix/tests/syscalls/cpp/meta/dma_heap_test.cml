@@ -1,0 +1,28 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    include: [
+        "//src/starnix/tests/run_as_root.shard.cml",
+        "//src/starnix/tests/starnix_test.shard.cml",
+    ],
+    program: {
+        binary: "data/tests/starnix_dma_heap_test_bin",
+        test_type: "syscall_gtest",
+        environ: [ "TEST_REQUIRE_PRIVILEGES=1" ],
+    },
+    children: [
+        {
+            // Runs the test in a Debian container with the opt-in `dma_heap` module enabled.
+            name: "container",
+            url: "#meta/dma_heap_container.cm",
+            environment: "#starnix_runner_env",
+        },
+    ],
+    use: [
+        {
+            protocol: "fuchsia.component.runner.ComponentRunner",
+            from: "#container",
+        },
+    ],
+}

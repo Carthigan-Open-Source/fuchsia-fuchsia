@@ -28,7 +28,6 @@ use crate::platform_rs::power::{
 };
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::convert::Infallible;
-use core::ffi::c_void;
 use core::fmt::Write as _;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -42,7 +41,7 @@ use pin_init::{PinInit, pin_init};
 
 pub use super::types::{cpu_mask_t, cpu_num_t};
 use zx_status::Status;
-use zx_types::{ZX_TIME_INFINITE, zx_instant_mono_t, zx_status_t};
+use zx_types::{ZX_TIME_INFINITE, zx_instant_mono_t};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -63,28 +62,16 @@ pub use super::mp_unplug_event::{AutounsignalMpUnplugEvent, MpUnplugEvent};
 /// this enum and a bitmask. If `MpIpiTarget::Mask` is used, the mask argument will
 /// contain a bitmap of every cpu that should receive the IPI. The other targets
 /// serve as shortcuts and potentially optimizations in the lower layers.
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MpIpiTarget {
     /// Target a specific set of CPUs given by bitmask.
-    Mask = 0,
+    Mask,
     /// Target all online CPUs.
-    All = 1,
+    All,
     /// Target all online CPUs except the calling CPU.
     ///
     /// Note: Calling with `AllButLocal` requires interrupts to be disabled.
-    AllButLocal = 2,
-}
-
-impl MpIpiTarget {
-    fn from_raw(raw: u8) -> Self {
-        match raw {
-            0 => Self::Mask,
-            1 => Self::All,
-            2 => Self::AllButLocal,
-            _ => unreachable!("invalid MpIpiTarget: {raw}"),
-        }
-    }
+    AllButLocal,
 }
 
 /// IPI types dispatched across processors.
@@ -101,7 +88,6 @@ pub enum MpIpi {
     Halt = 3,
 }
 
-zr::static_assert!(core::mem::size_of::<MpIpiTarget>() == 1);
 zr::static_assert!(core::mem::size_of::<MpIpi>() == 1);
 
 // Represents a pending task for some number of CPUs to execute.
@@ -163,6 +149,10 @@ const CPU_STARTUP_WAIT_LOG_INTERVAL: DurationMono = DurationMono::from_seconds(5
 // after `hotplug_cpu_mask` has started it.
 const CPU_STARTUP_TIMEOUT: DurationMono = DurationMono::from_seconds(30);
 
+// Bounded grace period past `deadline` for joining an already-exiting DPC worker thread when
+// restoring DPC threads after `DpcRunner::shutdown` times out.
+const DPC_RESTORE_EXIT_GRACE: DurationMono = DurationMono::from_millis(500);
+
 // Global mp state to track what the cpus are up to.
 #[repr(C)]
 struct MpState {
@@ -177,15 +167,14 @@ struct MpState {
         LazyInit<KCell<[DoublyLinkedList<NonNull<MpIpiTask>>; SMP_MAX_CPUS], IpiTaskLock>>,
 
     // Whether each CPU's `ipi_task_list` is non-empty. Only written with `IpiTaskLock` held, so it
-    // always matches the list at the moment the lock is released. `sync_exec_raw` reads it without
-    // the lock while it waits with interrupts disabled, so the wait loop does not take
+    // always matches the list at the moment the lock is released. `sync_exec_inner` reads it
+    // without the lock while it waits with interrupts disabled, so the wait loop does not take
     // `IpiTaskLock` on every spin and starve the CPUs that need it to pop or drain tasks.
     ipi_task_pending: [AtomicBool; SMP_MAX_CPUS],
 
     // Tracks the CPUs that are currently "ready".  A CPU's bit is set when it signals that it is
-    // ready (see signal_curr_cpu_ready) and cleared when it goes offline, or when an unplug fails
-    // to shut down its DPC threads (see clear_cpu_ready).  Used below in signal_curr_cpu_ready and
-    // is_cpu_ready.
+    // ready (see signal_curr_cpu_ready) and cleared when it goes offline (see clear_cpu_ready).
+    // Used below in signal_curr_cpu_ready and is_cpu_ready.
     ready_cpu_mask: AtomicU32,
 
     // Signaled once all CPUs have been ready (see wait_for_all_cpus_ready).  It is never
@@ -241,12 +230,12 @@ pub const fn cpu_num_to_mask(cpu: cpu_num_t) -> cpu_mask_t {
 /// either `cpu` must be the calling CPU, with interrupts disabled (and not partway through a
 /// dequeued `sync_exec` task), or `cpu` must not be active (and must never have enabled
 /// interrupts).
-pub unsafe fn set_cpu_online(cpu: cpu_num_t, online: bool) {
+unsafe fn set_cpu_online(cpu: cpu_num_t, online: bool) {
     assert!(is_valid_cpu_num(cpu), "cpu {}", cpu);
 
     // Taking a CPU offline drains its queued tasks (see below), but a task the CPU has already
     // popped can only be completed by the CPU itself.  If the CPU were to stop running partway
-    // through such a task (e.g. because it is about to be halted), that task's mp_sync_exec caller
+    // through such a task (e.g. because it is about to be halted), that task's `sync_exec` caller
     // would wait forever.  So, either the CPU must be taking itself offline with interrupts disabled
     // (see unplug_current_cpu), or another CPU must be taking it offline after it failed to finish
     // booting (see x86_bringup_aps).  In the latter case, the CPU never enabled interrupts (it does
@@ -276,9 +265,9 @@ pub unsafe fn set_cpu_online(cpu: cpu_num_t, online: bool) {
             Pin::new_unchecked(&mut lists[cpu as usize])
         };
         while let Some(task) = list.as_mut().pop_front() {
-            // SAFETY: `task` was enqueued by `sync_exec_raw`, whose stack-allocated `MpSyncContext`
-            // remains valid until its bit in `outstanding_cpus` is cleared below. Access via raw
-            // pointers so no reference outlives the `fetch_and` release point.
+            // SAFETY: `task` was enqueued by `sync_exec_inner`, whose stack-allocated
+            // `MpSyncContext` remains valid until its bit in `outstanding_cpus` is cleared below.
+            // Access via raw pointers so no reference outlives the `fetch_and` release point.
             unsafe {
                 let context = (*task.as_ptr()).context;
                 (*context).outstanding_cpus.fetch_and(!cpu_num_to_mask(cpu), Ordering::SeqCst);
@@ -297,7 +286,7 @@ pub unsafe fn set_cpu_online(cpu: cpu_num_t, online: bool) {
 ///
 /// `cpu` must be a valid CPU number, and either `cpu` must be the calling CPU with interrupts
 /// disabled and not in the middle of executing a dequeued `sync_exec` task, or `cpu` must not be
-/// active and must never have enabled interrupts (see [`set_cpu_online`]).
+/// active and must never have enabled interrupts (see `set_cpu_online`).
 pub unsafe fn set_cpu_offline(cpu: cpu_num_t) {
     // SAFETY: The caller guarantees `cpu` is valid and satisfies the `set_cpu_online` offline
     // preconditions.
@@ -319,7 +308,7 @@ pub fn set_curr_cpu_online() {
 ///
 /// Interrupts must be disabled on the calling CPU.  Tasks the calling CPU has already dequeued are
 /// not drained and can only be completed by the calling CPU, so the caller must not be in the
-/// middle of executing one (see `mp_set_cpu_online` in kernel/mp.h).
+/// middle of executing one (see `set_cpu_online`).
 pub unsafe fn set_curr_cpu_offline() {
     // SAFETY: The caller guarantees that interrupts are disabled and that the calling CPU is not
     // executing a dequeued `sync_exec` task.
@@ -400,28 +389,25 @@ pub fn interrupt(target: MpIpiTarget, mask: cpu_mask_t) {
     crate::arch_rs::mp_send_ipi(target, mask, MpIpi::Interrupt);
 }
 
-/// Raw function pointer callback for synchronous cross-CPU task execution.
-pub type SyncTask = unsafe extern "C" fn(context: *mut core::ffi::c_void);
-
 struct MpSyncContext {
-    task: SyncTask,
-    task_context: *mut c_void,
-    // Mask of which CPUs need to finish the task
+    // Type-erased `*const &(dyn Fn() + Sync)` valid for the duration of `sync_exec_inner`.
+    task: *const (),
+    // Mask of which CPUs need to finish the task.
     outstanding_cpus: AtomicU32,
 }
 
 /// # Safety
 ///
-/// `context` must point to a valid `MpSyncContext` whose `task` and `task_context` are valid
-/// to invoke on the current CPU.
+/// `context` must point to a valid `MpSyncContext` whose `task` points to a live
+/// `&(dyn Fn() + Sync)` valid for the duration of this call.
 unsafe fn mp_sync_task(context: *const MpSyncContext) {
-    // SAFETY: The caller (`sync_exec_raw`) guarantees `context` points to a valid
-    // `MpSyncContext` on its stack until this CPU's bit in `outstanding_cpus` is cleared.
-    // Project through raw pointers so no shared reference outlives `fetch_and`.
-    let (task_fn, task_context) = unsafe { ((*context).task, (*context).task_context) };
-    // SAFETY: The caller of `sync_exec_raw` guarantees `task_fn` is safe to call with
-    // `task_context`.
-    unsafe { task_fn(task_context) };
+    // SAFETY: The caller (`sync_exec_inner`) guarantees `context` points to a valid
+    // `MpSyncContext` on its stack until this CPU's bit in `outstanding_cpus` is cleared, and
+    // `(*context).task` points to a live `&(dyn Fn() + Sync)` borrowed for the entire
+    // `sync_exec_inner` call. Project through raw pointers so no shared reference outlives
+    // `fetch_and`.
+    let task: &(dyn Fn() + Sync) = unsafe { *(*context).task.cast::<&(dyn Fn() + Sync)>() };
+    task();
     // use seq-cst atomic to ensure this update is not seen before the
     // side-effects of context.task
     // SAFETY: `context` remains valid on the caller's stack until this `fetch_and` completes.
@@ -430,29 +416,12 @@ unsafe fn mp_sync_task(context: *const MpSyncContext) {
     }
 }
 
-/// Execute a task on the specified CPUs, and block on the calling
-/// CPU until all CPUs have finished the task.
-///
-/// If `MpIpiTarget::All` or `MpIpiTarget::AllButLocal` is the target, the online CPU
-/// mask will be used to determine actual targets.
-///
-/// Interrupts must be disabled if calling with `MpIpiTarget::AllButLocal` as target
-///
-/// The callback in `task` will always be called with `blocking_disallowed()`
-/// set to true and preemption disabled.
+/// Non-generic implementation of [`sync_exec`].
 ///
 /// # Safety
 ///
-/// The caller must ensure that:
-/// - `task` is safe to call concurrently from multiple CPUs with `context`.
-/// - `context` remains valid for the duration of the execution.
-/// - If `target == MpIpiTarget::AllButLocal`, interrupts are disabled on the calling CPU.
-pub unsafe fn sync_exec_raw(
-    target: MpIpiTarget,
-    mut mask: cpu_mask_t,
-    task: SyncTask,
-    context: *mut core::ffi::c_void,
-) {
+/// If `target == MpIpiTarget::AllButLocal`, interrupts must be disabled on the calling CPU.
+unsafe fn sync_exec_inner(target: MpIpiTarget, mut mask: cpu_mask_t, task: &&(dyn Fn() + Sync)) {
     const VALID_CPU_MASK: cpu_mask_t = if SMP_MAX_CPUS < cpu_mask_t::BITS as usize {
         (1 << SMP_MAX_CPUS) - 1
     } else {
@@ -473,8 +442,10 @@ pub unsafe fn sync_exec_raw(
 
     // Create tasks to enqueue (we need one per target due to each containing
     // a linked list node).
-    let sync_context =
-        MpSyncContext { task, task_context: context, outstanding_cpus: AtomicU32::new(0) };
+    let sync_context = MpSyncContext {
+        task: core::ptr::from_ref(task).cast::<()>(),
+        outstanding_cpus: AtomicU32::new(0),
+    };
 
     // Create an array up to SMP_MAX_CPUs of tasks to run, initializing only
     // the slots for CPUs actually targeted in `mask` to avoid unnecessary work.
@@ -545,7 +516,8 @@ pub unsafe fn sync_exec_raw(
         let _apd = AutoPreemptDisabler::new();
         let previous_blocking_disallowed = blocking_disallowed();
         set_blocking_disallowed(true);
-        // SAFETY: `sync_context` is valid on the stack and `task` is valid per caller contract.
+        // SAFETY: `sync_context` is on the stack, `task` is a live reference for this call,
+        // and interrupts and preemption are disabled.
         unsafe { mp_sync_task(&raw const sync_context) };
         set_blocking_disallowed(previous_blocking_disallowed);
     }
@@ -615,25 +587,9 @@ pub unsafe fn sync_exec_raw(
 ///
 /// If `target == MpIpiTarget::AllButLocal`, interrupts must be disabled on the calling CPU.
 pub unsafe fn sync_exec<F: Fn() + Sync>(target: MpIpiTarget, mask: cpu_mask_t, f: F) {
-    unsafe extern "C" fn sync_exec_trampoline<F: Fn() + Sync>(context: *mut core::ffi::c_void) {
-        // SAFETY: `context` points to a valid `F` on the caller's stack. Because `F: Sync`,
-        // multiple CPUs can safely execute `closure()` concurrently via shared reference `&F`.
-        let closure = unsafe { &*(context as *const F) };
-        closure();
-    }
-
-    // SAFETY: `&f` remains valid on the stack for the entire duration of `sync_exec_raw`,
-    // which blocks synchronously until all target CPUs have finished executing the trampoline
-    // (or, for target CPUs that went offline, until the pending task was drained), and the caller
-    // upholds the `AllButLocal` interrupt-disabled precondition.
-    unsafe {
-        sync_exec_raw(
-            target,
-            mask,
-            sync_exec_trampoline::<F>,
-            (&raw const f).cast_mut().cast::<core::ffi::c_void>(),
-        );
-    }
+    let task: &(dyn Fn() + Sync) = &f;
+    // SAFETY: The caller upholds the `AllButLocal` interrupt-disabled precondition.
+    unsafe { sync_exec_inner(target, mask, &task) };
 }
 
 /// Unplugs the calling CPU, halting it and taking it offline.
@@ -919,24 +875,27 @@ fn mp_unplug_cpu_mask_single_locked(
     // Later, once nothing is running on it, we'll migrate its queued DPCs to another CPU.
     if let Err(err) = percpu_to_unplug.dpc_runner.shutdown(InstantMono(deadline)) {
         core::hint::cold_path();
-        // TODO(https://fxbug.dev/593579306): The queues are left with `stop` set and no thread, so
-        // shutting the DPC threads down again panics in `DpcRunner::shutdown`.
+        // A DPC thread that did not stop in time is still running, and its queue kept the handle
+        // needed to wait for it.  Restore the DPC threads: any queue whose worker has not observed
+        // the stop request yet is returned to `Running` in place without blocking, and any queue
+        // that already finished shutting down is restarted.
         //
-        // A DPC thread that did not stop in time may still be running, and the handle needed to
-        // wait for it is gone, so the DPC threads cannot be restored: that could leave two threads
-        // serving one queue.  The CPU stays online, but the DPCs queued on it may never run.
-        //
-        // So mark the CPU not ready, and `unplug_cpu_mask` refuses it from now on rather than
-        // shutting down its DPC threads a second time, which would panic.  It keeps running its
-        // threads and timers.  A system suspend that takes it offline and starts it again marks it
-        // ready again without restarting its DPC threads (its `DpcRunner` is still initialized),
-        // so this does not cover an unplug after that.  See https://fxbug.dev/593579306.
-        clear_cpu_ready(cpu_id);
-        debug::kernel_oops!(
-            "Failed to stop the DPC threads of CPU {}: {}.  Its DPCs may not run.\n",
-            cpu_id,
-            err.into_raw(),
-        );
+        // The only path in `restore_threads` that blocks is a worker that observed the stop
+        // request right around `deadline` and entered `Exiting` before `restore_threads` ran; it
+        // is no longer running any DPC and is only finishing thread exit.  Give that join a small
+        // bounded grace period past `deadline` so the boundary race does not strand the queue
+        // while still bounding a wedged CPU.  If it still does not finish in time, that queue
+        // stays stopped (keeping its exiting worker handle) until a later unplug or restore joins
+        // it.
+        let restore_deadline =
+            InstantMono(deadline).max(current_mono_time() + DPC_RESTORE_EXIT_GRACE);
+        if let Err(restore_err) = percpu_to_unplug.dpc_runner.restore_threads(restore_deadline) {
+            debug::kernel_oops!(
+                "Failed to restore the DPC threads of CPU {}: {}.  A DPC queue remains stopped.\n",
+                cpu_id,
+                restore_err.into_raw(),
+            );
+        }
         return Err(err);
     }
 
@@ -968,7 +927,15 @@ fn mp_unplug_cpu_mask_single_locked(
     if status.is_err() && !offline {
         // The target stays online, so restore its DPC threads.  The DPCs queued on it since they
         // were shut down run late, but they run.
-        percpu_to_unplug.dpc_runner.restore_threads();
+        if let Err(restore_err) = percpu_to_unplug.dpc_runner.restore_threads(InstantMono(deadline))
+        {
+            // The shutdown above succeeded, so no DPC thread was left running to wait for.
+            debug::kernel_oops!(
+                "Failed to restore the DPC threads of CPU {}: {}.  A DPC queue remains stopped.\n",
+                cpu_id,
+                restore_err.into_raw(),
+            );
+        }
         return status;
     }
 
@@ -1014,12 +981,12 @@ pub fn unplug_cpu_mask(
 
     // Make sure all of the requested CPUs are ready.  A ready CPU has its DPC threads, which must
     // exist to be shut down below: a CPU signals that it is ready only once it has created them,
-    // and an unplug that fails after shutting them down restores the DPC threads.  An unplug that
-    // cannot shut them down cannot restore them either, so it marks the CPU not ready instead (see
-    // `mp_unplug_cpu_mask_single_locked`, also for the one way such a CPU becomes ready again).
-    // `hotplug_cpu_mask` waits for a CPU to be ready, so this only refuses a CPU that is still
-    // starting up (one started at boot, or left over from a hotplug or resume that timed out), or
-    // one whose DPC threads could not be shut down.
+    // and an unplug that fails after shutting them down restores the DPC threads.  Even if a prior
+    // unplug timed out shutting down a DPC thread and left an exiting worker behind, this unplug
+    // finishes joining that same thread rather than panicking (see
+    // `mp_unplug_cpu_mask_single_locked`).  `hotplug_cpu_mask` waits for a CPU to be ready, so
+    // this only refuses a CPU that is still starting up (one started at boot, or left over from a
+    // hotplug or resume that timed out).
     //
     // This deliberately does not check the CPU's idle/power thread.  A suspend in
     // `SuspendMode::Cpu` moves it to `Suspend` and back while holding `TransitionLock` but not
@@ -1088,7 +1055,7 @@ pub unsafe fn mbx_generic_irq() {
             break;
         };
 
-        // SAFETY: `task` was pushed by `sync_exec_raw` and remains valid on the sender's stack
+        // SAFETY: `task` was pushed by `sync_exec_inner` and remains valid on the sender's stack
         // until `mp_sync_task` clears this CPU's bit in `outstanding_cpus`. The sender only
         // stops waiting early for a CPU that goes offline, and `set_cpu_online` removes that
         // CPU's queued tasks under `IpiTaskLock` before clearing its bit, so a task popped here
@@ -1169,15 +1136,13 @@ pub fn signal_curr_cpu_ready() {
     }
 }
 
-/// Clears `cpu`'s ready bit (see [`is_cpu_ready`]): as `cpu` goes offline, and when an unplug
-/// fails to shut down `cpu`'s DPC threads.
+/// Clears `cpu`'s ready bit (see [`is_cpu_ready`]) as `cpu` goes offline.
 fn clear_cpu_ready(cpu: cpu_num_t) {
     MP.ready_cpu_mask.fetch_and(!cpu_num_to_mask(cpu), Ordering::SeqCst);
 }
 
 /// Returns true if `cpu` is ready, i.e. it has called [`signal_curr_cpu_ready`] since it was last
-/// started, and since then has neither gone offline nor had an unplug fail to shut down its DPC
-/// threads.
+/// started, and has not gone offline since.
 pub fn is_cpu_ready(cpu: cpu_num_t) -> bool {
     (MP.ready_cpu_mask.load(Ordering::SeqCst) & cpu_num_to_mask(cpu)) != 0
 }
@@ -1315,45 +1280,6 @@ init::lk_init_hook!(
     init::LK_INIT_LEVEL_SMP_WAIT
 );
 
-// FFI exports for C++ callers in `mp_ffi.cc`.
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_interrupt(target: u8, mask: cpu_mask_t) {
-    interrupt(MpIpiTarget::from_raw(target), mask);
-}
-
-/// # Safety
-///
-/// The caller must uphold the safety preconditions of [`sync_exec_raw`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_mp_sync_exec(
-    target: u8,
-    mask: cpu_mask_t,
-    task: SyncTask,
-    context: *mut c_void,
-) {
-    // SAFETY: The caller upholds the safety requirements of `sync_exec_raw`.
-    unsafe { sync_exec_raw(MpIpiTarget::from_raw(target), mask, task, context) };
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_hotplug_cpu_mask(mask: cpu_mask_t) -> zx_status_t {
-    Status::result_into_raw(hotplug_cpu_mask(mask))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_unplug_cpu_mask(
-    mask: cpu_mask_t,
-    deadline: zx_instant_mono_t,
-) -> zx_status_t {
-    Status::result_into_raw(unplug_cpu_mask(mask, deadline))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_mp_get_online_mask() -> cpu_mask_t {
-    get_online_mask()
-}
-
 /// # Safety
 ///
 /// `argv` must point to a valid array of at least `argc` [`crate::console::CmdArgs`] elements,
@@ -1464,7 +1390,7 @@ mod tests {
     use crate::platform_rs::timer::{InstantUnknown, current_mono_time};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use kprint::kprintln;
-    use unittest::{assert_eq, assert_false, assert_true, subtest};
+    use unittest::{assert_eq, assert_false, assert_true, test_helper};
 
     /// Verifies querying online CPU mask and per-CPU online status.
     #[test]
@@ -1551,11 +1477,12 @@ mod tests {
         }
     }
 
-    // Verify that preemption is disabled during mp_sync_exec'd tasks.
+    // Verify that preemption is disabled during `sync_exec` tasks.
     /// mp_sync_exec_preempt_disabled
     #[test]
     fn mp_sync_exec_preempt_disabled() {
-        let test_with_target_mask = subtest!(|target: MpIpiTarget, mask: cpu_mask_t| {
+        #[test_helper]
+        fn test_with_target_mask(target: MpIpiTarget, mask: cpu_mask_t) -> bool {
             assert_true!(preempt_is_enabled());
             debug_assert!(target != MpIpiTarget::AllButLocal || ints_disabled());
 
@@ -1572,7 +1499,7 @@ mod tests {
             assert_false!(preempt_enabled.load(Ordering::Relaxed));
 
             assert_true!(preempt_is_enabled());
-        });
+        }
 
         // 1. ALL
         assert_true!(test_with_target_mask(MpIpiTarget::All, /* ignored */ 0));

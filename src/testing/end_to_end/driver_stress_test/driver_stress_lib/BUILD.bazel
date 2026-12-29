@@ -22,6 +22,7 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
         "//src/testing/end_to_end/driver_stress_test:__pkg__",
+        "//src/testing/end_to_end/tests:__pkg__",
         "//vendor/google:__subpackages__",
     ],
     deps = ["//src/testing/end_to_end/honeydew"],

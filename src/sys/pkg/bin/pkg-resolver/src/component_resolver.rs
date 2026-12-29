@@ -102,7 +102,7 @@ async fn resolve_component(
     outgoing_context: fpkg::ResolutionContext,
 ) -> Result<fresolution::Component, ResolverError> {
     // Read the component manifest (.cm file) from the package directory.
-    let manifest_data = mem_util::open_file_data(&dir, component_url.resource())
+    let manifest_data = mem_util::open_file_data(&dir, component_url.resource().as_str())
         .await
         .map_err(ResolverError::ManifestNotFound)?;
     let manifest_bytes =

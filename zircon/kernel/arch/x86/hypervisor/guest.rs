@@ -9,6 +9,7 @@
 use core::pin::Pin;
 use fbl::{Recyclable, RefPtr, UniquePtr};
 use id_allocator::IdAllocator;
+use kalloc::prelude::*;
 use pin_init::{PinInit, pin_data, pin_init};
 use zr::static_assert;
 use zx_status::Status;
@@ -143,9 +144,10 @@ impl Guest {
         // SAFETY: Only the pointer to the guest moves, not the guest, and the guest is pinned again
         // below.
         let guest = unsafe { Pin::into_inner_unchecked(guest) };
-        // SAFETY: `kalloc::Box::into_raw` returns a valid, non-null pointer that is the sole owner
-        // of the guest, and `Recyclable for Guest` frees the guest as a `kalloc::Box`.
-        let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw(guest)) };
+        // SAFETY: `kalloc::Box::into_raw_with_allocator` returns a valid, non-null pointer that is
+        // the sole owner of the guest, and `Recyclable for Guest` frees the guest as a
+        // `kalloc::Box`.
+        let guest = unsafe { UniquePtr::from_raw(kalloc::Box::into_raw_with_allocator(guest).0) };
         // SAFETY: `UniquePtr` never moves its pointee, and drops it in place. The guest was pinned
         // above.
         Ok(unsafe { Pin::new_unchecked(guest) })
@@ -234,9 +236,7 @@ mod tests {
     };
     use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
     use crate::object::Vcpu;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-    };
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::pmm;
     use crate::vm::vm_address_region::flag as vmar_flag;
     use crate::vm::vm_object::VmObjectInterface;
@@ -341,7 +341,7 @@ mod tests {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ArchMmuFlags { read: true, write: true, execute: true, ..Default::default() },
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 
@@ -415,7 +415,7 @@ mod tests {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ArchMmuFlags { read: true, write: true, execute: true, ..Default::default() },
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 

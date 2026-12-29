@@ -16,15 +16,18 @@ mod tests {
     use super::super::dump::{
         current_get_backtrace, current_get_backtrace_with_fp, thread_state_to_str,
     };
+    use super::super::handle::{NewThreadHandle, ThreadBuilder, ThreadHandle, TimedOut};
     use super::super::init::format_cpu_name;
     use super::super::lifecycle::{
-        DEFAULT_PRIORITY, LOW_PRIORITY, create_etc, create_with_priority, current_exit,
+        DEFAULT_PRIORITY, HIGH_PRIORITY, LOW_PRIORITY, create_etc, create_with_priority,
+        current_exit,
     };
     use super::super::locked::{ThreadLockGuard, thread_lock_guard};
     use super::super::preempt::eager_resched_disable_count;
     use super::super::{
         ContextSwitchFn, MigrateFn, MigrateStage, THREAD_DETACHED_EXIT_COUNT, Thread, ThreadPtr,
-        ThreadStallState, thread_id_to_thread_slow,
+        ThreadStallState, ZX_ERR_INTERNAL_INTR_KILLED, ZX_ERR_INTERNAL_INTR_RETRY,
+        thread_id_to_thread_slow,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
@@ -41,6 +44,7 @@ mod tests {
     use crate::kernel::owned_wait_queue::{DefaultWakeHooks, OwnedWaitQueue};
     use crate::kernel::scheduler::{Scheduler, peek_active_mask, trampoline_lock_handoff};
     use crate::kernel::scheduler_state::{SchedulerStateBaseProfile, ThreadStateKind};
+    use crate::kernel::spinlock::SpinLock;
     use crate::kernel::types::{
         BOOT_CPU_ID, cpu_mask_t, cpu_num_t, highest_cpu_set, lowest_cpu_set,
     };
@@ -49,15 +53,18 @@ mod tests {
         ResourceOwnership,
     };
     use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
-    use core::cell::Cell;
-    use core::ffi::{CStr, c_int, c_void};
+    use core::cell::{Cell, RefCell};
+    use core::ffi::{CStr, c_void};
     use core::marker::{PhantomData, PhantomPinned};
+    use core::mem::DropGuard;
     use core::pin::Pin;
-    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use fbl::{WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable};
+    use kalloc::prelude::*;
     use kprint::kprintln;
     use pin_init::{PinInit, pin_data, pinned_drop};
-    use thread_layout_bindings as layout;
+    use rand::rngs::SmallRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use unittest::{
         assert_eq, assert_false, assert_gt, assert_ne, assert_true, expect_eq, expect_err,
         expect_false, expect_ge, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
@@ -248,8 +255,6 @@ mod tests {
         let mut user_state_saved = true;
         let mut migrate_pending = true;
         let mut policy_exception = (u32::MAX, u32::MAX);
-        let mut scheduler_state_matches = false;
-        let mut wait_queue_state_matches = false;
         let mut released_in_tx = false;
         ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
@@ -304,13 +309,6 @@ mod tests {
                     *proof.can_own_wait_queues_mut() = can_own_wait_queues;
                     *proof.user_state_saved_mut() = user_state_saved;
                     *proof.migrate_pending_mut() = migrate_pending;
-
-                    // The proof's `SchedulerState` facade and `ThreadState` sit over the members
-                    // at the offsets `<kernel/thread_layout.h>` declares.
-                    scheduler_state_matches = core::ptr::from_ref(proof.scheduler_state()).addr()
-                        == current_ptr.addr() + layout::ThreadLayout_kSchedulerStateOffset;
-                    wait_queue_state_matches = core::ptr::from_ref(proof.wait_queue_state()).addr()
-                        == current_ptr.addr() + layout::ThreadLayout_kWaitQueueStateOffset;
                     guard.release();
                 }
                 // Check release against this transaction's token rather than `is_unlocked()`,
@@ -329,8 +327,6 @@ mod tests {
         expect_false!(migrate_pending);
         expect_eq!(policy_exception.0, 0);
         expect_eq!(policy_exception.1, 0);
-        expect_true!(scheduler_state_matches);
-        expect_true!(wait_queue_state_matches);
         expect_true!(released_in_tx);
     }
 
@@ -1158,10 +1154,6 @@ mod tests {
         expect_eq!(retcode, 10);
         // `join` ran the `Thread` destructor in place, so `storage` is freed as plain memory.
         drop(storage);
-    }
-
-    unsafe extern "C" {
-        fn rand() -> c_int;
     }
 
     /// Wait for condition `cond` to become true, polling with slow exponential backoff
@@ -2079,6 +2071,7 @@ mod tests {
         struct Worker {
             thread: Cell<Option<ThreadPtr>>,
             should_stop: AtomicBool,
+            rng: RefCell<SmallRng>,
         }
 
         impl Worker {
@@ -2088,14 +2081,15 @@ mod tests {
                 // SAFETY: `arg` points to a valid `Worker` element in `threads`, which outlives
                 // all worker threads (joined below).
                 let state = unsafe { &*(arg as *const Worker) };
+                // Only this worker thread borrows its `rng`.
+                let mut rng = state.rng.borrow_mut();
 
                 // Justification: Relaxed ordering is sufficient because this is a best-effort stop
                 // flag polled in a loop.
                 while !state.should_stop.load(Ordering::Relaxed) {
                     // Spin or sleep for 100us.
                     let delay = DurationMono::from_micros(100);
-                    // SAFETY: `rand` is a thread-safe C library PRNG function in the kernel.
-                    if (unsafe { rand() } & 1) != 0 {
+                    if rng.random::<bool>() {
                         let spin_end = InstantMono(current_mono_time().0.saturating_add(delay.0));
                         while current_mono_time() < spin_end {
                             libarch::r#yield();
@@ -2113,8 +2107,12 @@ mod tests {
         let num_threads: usize = active_cpus * 2;
         let mut uninit_threads = kalloc::Box::<[Worker]>::try_new_uninit_slice(num_threads)
             .expect("Worker slice allocation failed");
-        for slot in uninit_threads.iter_mut() {
-            slot.write(Worker { thread: Cell::new(None), should_stop: AtomicBool::new(false) });
+        for (i, slot) in uninit_threads.iter_mut().enumerate() {
+            slot.write(Worker {
+                thread: Cell::new(None),
+                should_stop: AtomicBool::new(false),
+                rng: RefCell::new(SmallRng::seed_from_u64(i as u64)),
+            });
         }
         // SAFETY: Every element of `uninit_threads` was initialized above.
         let threads = unsafe { uninit_threads.assume_init() };
@@ -2295,15 +2293,61 @@ mod tests {
             })
         };
 
-        // Install, replace (must drop first outside locks), and leave second installed for
-        // `Thread::drop` teardown on `join`.
+        // Install, clear, reinstall, replace (must drop old callbacks outside locks), and leave
+        // the final callbacks installed for `Thread::drop` teardown on `join`. Also verify that
+        // `THREAD_FLAG_HAS_MIGRATE_FN` and `has_migrate_fn_ptr` track `migrate_fn` presence.
+        let check_has_migrate_fn = || {
+            // SAFETY: `worker` is valid and has not yet been resumed.
+            let worker_ref = unsafe { worker.as_ref() };
+            single_chain_lock_guard_owned!(
+                guard,
+                worker_ref,
+                IRQ_SAVE_OPTION,
+                clt_tag!("callback_drop_test has_migrate_fn")
+            );
+            // SAFETY: `worker` is valid and `guard` holds its lock.
+            (guard.proof().has_migrate_fn(), unsafe { Thread::has_migrate_fn_ptr(worker.as_ptr()) })
+        };
+        let has_migrate_flag = || {
+            // SAFETY: `worker` is valid and has not yet been resumed.
+            (unsafe { worker.as_ref() }.flags() & super::super::THREAD_FLAG_HAS_MIGRATE_FN) != 0
+        };
+
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_false!(via_proof);
+        expect_false!(via_ptr);
+        expect_false!(has_migrate_flag());
+
+        // SAFETY: `worker` is valid and not yet resumed.
+        unsafe { worker.set_migrate_fn(Some(make_migrate())) };
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_true!(via_proof);
+        expect_true!(via_ptr);
+        expect_true!(has_migrate_flag());
+        expect_eq!(migrate_drops.load(Ordering::SeqCst), 0);
+
+        // SAFETY: `worker` is valid and not yet resumed.
+        unsafe { worker.set_migrate_fn(None) };
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_false!(via_proof);
+        expect_false!(via_ptr);
+        expect_false!(has_migrate_flag());
+        expect_eq!(migrate_drops.load(Ordering::SeqCst), 1);
+
         // SAFETY: `worker` is valid and not yet resumed.
         unsafe {
             worker.set_migrate_fn(Some(make_migrate()));
-            expect_eq!(migrate_drops.load(Ordering::SeqCst), 0);
-            worker.set_migrate_fn(Some(make_migrate()));
             expect_eq!(migrate_drops.load(Ordering::SeqCst), 1);
+            worker.set_migrate_fn(Some(make_migrate()));
+            expect_eq!(migrate_drops.load(Ordering::SeqCst), 2);
+        }
+        let (via_proof, via_ptr) = check_has_migrate_fn();
+        expect_true!(via_proof);
+        expect_true!(via_ptr);
+        expect_true!(has_migrate_flag());
 
+        // SAFETY: `worker` is valid and not yet resumed.
+        unsafe {
             worker.set_context_switch_fn(Some(make_cs()));
             expect_eq!(cs_drops.load(Ordering::SeqCst), 0);
             worker.set_context_switch_fn(Some(make_cs()));
@@ -2316,7 +2360,7 @@ mod tests {
         let retcode =
             unwrap_ok!(unsafe { worker.join(InstantMono::INFINITE) }, "Failed to join thread.");
         expect_eq!(retcode, ZX_OK);
-        expect_eq!(migrate_drops.load(Ordering::SeqCst), 2);
+        expect_eq!(migrate_drops.load(Ordering::SeqCst), 3);
         expect_eq!(cs_drops.load(Ordering::SeqCst), 2);
         expect_true!(migrate_ints_ok.load(Ordering::SeqCst));
         expect_true!(cs_ints_ok.load(Ordering::SeqCst));
@@ -2914,5 +2958,832 @@ mod tests {
         expect_eq!(cleared, kernel_aspace_ptr);
         expect_true!(after_clear.is_null());
         expect_eq!(after_restore, orig);
+    }
+
+    const HANDLE_TEST_TIMEOUT: DurationMono = DurationMono::from_seconds(10);
+
+    fn handle_test_deadline() -> InstantMono {
+        InstantMono(current_mono_time().0.saturating_add(HANDLE_TEST_TIMEOUT.0))
+    }
+
+    /// Polls `cond` with bounded exponential backoff until it returns `true` or `timeout` elapses.
+    fn wait_for_cond_bounded(mut cond: impl FnMut() -> bool, timeout: DurationMono) -> bool {
+        let deadline = InstantMono(current_mono_time().0.saturating_add(timeout.0));
+        let mut wait_duration = DurationMono::from_micros(1);
+        while !cond() {
+            if current_mono_time().0 >= deadline.0 {
+                return cond();
+            }
+            let _ = sleep_relative(wait_duration);
+            wait_duration = DurationMono(
+                (wait_duration.0 + (wait_duration.0 / 10 + 1)).min(DurationMono::from_millis(10).0),
+            );
+        }
+        true
+    }
+
+    /// Returns `true` if `raw` has transitioned to `ThreadStateKind::Death`.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must point to a valid, live, non-freed `Thread` for the duration of this call (until
+    /// the thread lock is released on return, for example while owned by a `ThreadHandle`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a `ChainLockTransaction` is active on the current CPU.
+    unsafe fn is_thread_dead(raw: ThreadPtr) -> bool {
+        crate::kconcurrent::assert_no_transaction_active();
+        thread_lock_guard!(
+            guard,
+            // SAFETY: Caller guarantees `raw` is non-null and stays live until `guard` finishes
+            // dropping on return; `assert_no_transaction_active()` verified no
+            // `ChainLockTransaction` is active on this CPU; and `guard.proof().state()` neither
+            // starts a nested transaction nor blocks.
+            unsafe { ThreadLockGuard::target(raw.as_raw(), clt_tag!("thread_test_is_dead")) }
+        );
+        guard.proof().state() == ThreadStateKind::Death
+    }
+
+    /// Verifies `NewThreadHandle` drop, `forget`, `into_raw`, `detach_and_resume`, and `resume`.
+    #[test]
+    fn test_new_thread_handle_lifecycle() {
+        static RUNS: AtomicI32 = AtomicI32::new(0);
+        static NEVER_RUNS_EXECUTED: AtomicBool = AtomicBool::new(false);
+        static DETACH_RESUME_RAN: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn never_runs(_arg: *mut c_void) -> i32 {
+            NEVER_RUNS_EXECUTED.store(true, Ordering::SeqCst);
+            0
+        }
+
+        extern "C" fn count_and_return(_arg: *mut c_void) -> i32 {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            1337
+        }
+
+        extern "C" fn detach_resume_entry(_arg: *mut c_void) -> i32 {
+            DETACH_RESUME_RAN.store(true, Ordering::Release);
+            0
+        }
+
+        RUNS.store(0, Ordering::SeqCst);
+        NEVER_RUNS_EXECUTED.store(false, Ordering::SeqCst);
+        DETACH_RESUME_RAN.store(false, Ordering::SeqCst);
+
+        let tid = {
+            // SAFETY: `never_runs` ignores its argument and is never resumed.
+            let thread: NewThreadHandle = unwrap_ok!(unsafe {
+                ThreadBuilder::new("unstarted_drop").create_raw(never_runs, core::ptr::null_mut())
+            });
+            // SAFETY: `thread` owns a live `Thread`.
+            expect_true!(unsafe { thread.as_raw().name() }.as_bytes() == b"unstarted_drop");
+            // SAFETY: `thread` owns a live `Thread`.
+            let tid = unsafe { thread.as_raw().tid() };
+            expect_true!(on_thread_list(tid));
+            tid
+        };
+        expect_false!(on_thread_list(tid));
+
+        // SAFETY: `never_runs` ignores its argument and is never resumed.
+        let explicit = unwrap_ok!(unsafe {
+            ThreadBuilder::new_bytes(b"unstarted_forget")
+                .create_raw(never_runs, core::ptr::null_mut())
+        });
+        // SAFETY: `explicit` owns a live `Thread`.
+        expect_true!(unsafe { explicit.as_raw().name() }.as_bytes() == b"unstarted_forget");
+        // SAFETY: `explicit` owns a live `Thread`.
+        let explicit_tid = unsafe { explicit.as_raw().tid() };
+        expect_true!(on_thread_list(explicit_tid));
+        explicit.forget();
+        expect_false!(on_thread_list(explicit_tid));
+
+        // SAFETY: `never_runs` ignores its argument and is never resumed.
+        let raw_unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("unstarted_into_raw").create_raw(never_runs, core::ptr::null_mut())
+        });
+        // SAFETY: `raw_unstarted` owns a live `Thread`.
+        let raw_tid = unsafe { raw_unstarted.as_raw().tid() };
+        let raw = raw_unstarted.into_raw();
+        expect_true!(on_thread_list(raw_tid));
+        // SAFETY: `raw` is an unstarted thread uniquely owned via `into_raw()` and not used again.
+        unsafe { raw.forget() };
+        expect_false!(on_thread_list(raw_tid));
+        expect_false!(NEVER_RUNS_EXECUTED.load(Ordering::SeqCst));
+
+        // SAFETY: `count_and_return` touches only static atomics and returns in normal context.
+        let started = unwrap_ok!(unsafe {
+            ThreadBuilder::new("core_run").create_raw(count_and_return, core::ptr::null_mut())
+        });
+        // SAFETY: `started` owns a live `Thread`.
+        let started_tid = unsafe { started.as_raw().tid() };
+        let handle = started.resume();
+        expect_eq!(handle.join(), 1337);
+        expect_eq!(RUNS.load(Ordering::SeqCst), 1);
+        expect_false!(on_thread_list(started_tid));
+
+        // SAFETY: `detach_resume_entry` touches only static atomics and returns in normal context.
+        let detached = unwrap_ok!(unsafe {
+            ThreadBuilder::new("detach_resume")
+                .create_raw(detach_resume_entry, core::ptr::null_mut())
+        });
+        // SAFETY: `detached` owns a live `Thread`.
+        let detached_tid = unsafe { detached.as_raw().tid() };
+        detached.detach_and_resume();
+        expect_true!(wait_for_cond_bounded(
+            || DETACH_RESUME_RAN.load(Ordering::Acquire) && !on_thread_list(detached_tid),
+            HANDLE_TEST_TIMEOUT,
+        ));
+    }
+
+    /// Verifies `ThreadBuilder::create_raw`, `join_deadline` (timeout and success), and `TimedOut`.
+    #[test]
+    fn test_thread_builder_create_raw_and_join_deadline() {
+        /// # Safety
+        ///
+        /// `arg` must point to a live `Event` that outlives this thread.
+        unsafe extern "C" fn wait_and_return(arg: *mut c_void) -> i32 {
+            // SAFETY: Caller guarantees `arg` points to a live `Event`.
+            let event = unsafe { &*arg.cast::<Event>() };
+            match event.wait_deadline(handle_test_deadline(), Interruptible::No) {
+                Ok(()) => 42,
+                Err(_) => -1,
+            }
+        }
+
+        pin_init::stack_pin_init!(let release = Event::init_unsignaled());
+        let release_ptr = core::ptr::from_ref(&*release).cast_mut().cast::<c_void>();
+
+        // SAFETY: `wait_and_return` only accesses `release`, which outlives the joined thread, and
+        // returns in normal blockable thread context with interrupts enabled and no locks held.
+        let unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("builder_raw").create_raw(wait_and_return, release_ptr)
+        });
+        // SAFETY: `unstarted` owns a live `Thread`.
+        expect_true!(unsafe { unstarted.as_raw().name() }.as_bytes() == b"builder_raw");
+        // SAFETY: `unstarted` owns a live `Thread`.
+        let tid = unsafe { unstarted.as_raw().tid() };
+        expect_true!(on_thread_list(tid));
+
+        // A past deadline must time out and return ownership of the handle in `TimedOut`.
+        let timeout: TimedOut = match unstarted.resume().join_deadline(InstantMono(0)) {
+            Ok(_) => {
+                release.signal();
+                assert_true!(false, "blocked thread unexpectedly exited before release");
+                return false;
+            }
+            Err(timeout) => timeout,
+        };
+        expect_eq!(timeout.status().into_raw(), ZX_ERR_TIMED_OUT);
+        // SAFETY: `timeout.handle()` owns a live `Thread`.
+        expect_eq!(unsafe { timeout.handle().as_raw().tid() }, tid);
+
+        release.signal();
+        let retcode = match timeout.into_handle().join_deadline(handle_test_deadline()) {
+            Ok(retcode) => retcode,
+            Err(timed_out) => {
+                // `wait_and_return` borrows stack-pinned `release` with a bounded wait, so join it
+                // before returning to avoid a stack UAF.
+                let _ = timed_out.into_handle().join();
+                assert_true!(false, "released thread timed out in join_deadline");
+                return false;
+            }
+        };
+        expect_eq!(retcode, 42);
+        expect_false!(on_thread_list(tid));
+    }
+
+    /// Verifies `ThreadHandle::detach` (running and exited) and `ThreadHandle::leak`.
+    #[test]
+    fn test_thread_handle_detach_and_leak() {
+        static DETACH_STARTED: AtomicBool = AtomicBool::new(false);
+        static DETACH_RELEASE: AtomicBool = AtomicBool::new(false);
+        static DETACH_WAIT_OK: AtomicBool = AtomicBool::new(false);
+        static DETACH_DONE: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn detach_running_worker(_arg: *mut c_void) -> i32 {
+            DETACH_STARTED.store(true, Ordering::Release);
+            let ok = wait_for_cond_bounded(
+                || DETACH_RELEASE.load(Ordering::Acquire),
+                HANDLE_TEST_TIMEOUT,
+            );
+            DETACH_WAIT_OK.store(ok, Ordering::Release);
+            DETACH_DONE.store(true, Ordering::Release);
+            0
+        }
+
+        extern "C" fn quick_exit_worker(_arg: *mut c_void) -> i32 {
+            19
+        }
+
+        DETACH_STARTED.store(false, Ordering::SeqCst);
+        DETACH_RELEASE.store(false, Ordering::SeqCst);
+        DETACH_WAIT_OK.store(false, Ordering::SeqCst);
+        DETACH_DONE.store(false, Ordering::SeqCst);
+
+        // 1. Detaching a running thread defers resource reclamation until exit (`FreeDpc`).
+        // SAFETY: `detach_running_worker` touches only static atomics and returns cleanly.
+        let running = unwrap_ok!(unsafe {
+            ThreadBuilder::new("detach_running")
+                .create_raw(detach_running_worker, core::ptr::null_mut())
+        });
+        // SAFETY: `running` owns a live `Thread`.
+        let running_tid = unsafe { running.as_raw().tid() };
+        let running_guard = DropGuard::new(running.resume(), |h| {
+            DETACH_RELEASE.store(true, Ordering::Release);
+            if let Err(timed_out) = h.join_deadline(handle_test_deadline()) {
+                timed_out.into_handle().detach();
+            }
+        });
+        assert_true!(
+            wait_for_cond_bounded(|| DETACH_STARTED.load(Ordering::Acquire), HANDLE_TEST_TIMEOUT),
+            "detached running worker did not start"
+        );
+        DropGuard::dismiss(running_guard).detach();
+        DETACH_RELEASE.store(true, Ordering::Release);
+        expect_true!(wait_for_cond_bounded(
+            || DETACH_DONE.load(Ordering::Acquire) && !on_thread_list(running_tid),
+            HANDLE_TEST_TIMEOUT,
+        ));
+        expect_true!(DETACH_WAIT_OK.load(Ordering::Acquire));
+
+        // 2. Detaching an already-exited thread synchronously frees it before returning.
+        // SAFETY: `quick_exit_worker` ignores its argument and returns cleanly.
+        let exited = unwrap_ok!(unsafe {
+            ThreadBuilder::new("detach_exited").create_raw(quick_exit_worker, core::ptr::null_mut())
+        });
+        // SAFETY: `exited` owns a live `Thread`.
+        let exited_tid = unsafe { exited.as_raw().tid() };
+        let exited_guard = DropGuard::new(exited.resume(), |h| {
+            if let Err(timed_out) = h.join_deadline(handle_test_deadline()) {
+                timed_out.into_handle().detach();
+            }
+        });
+        assert_true!(
+            wait_for_cond_bounded(
+                || {
+                    // SAFETY: `exited_guard` uniquely owns the non-detached `ThreadHandle` for the
+                    // entire `is_thread_dead` call.
+                    unsafe { is_thread_dead(exited_guard.as_raw()) }
+                },
+                HANDLE_TEST_TIMEOUT,
+            ),
+            "quick_exit_worker did not reach Death"
+        );
+        expect_true!(on_thread_list(exited_tid));
+        DropGuard::dismiss(exited_guard).detach();
+        expect_false!(on_thread_list(exited_tid));
+
+        // 3. `ThreadHandle::leak` hands back ownership as a raw `ThreadPtr` without panicking.
+        // SAFETY: `quick_exit_worker` ignores its argument and returns cleanly.
+        let leaked = unwrap_ok!(unsafe {
+            ThreadBuilder::new("handle_leak").create_raw(quick_exit_worker, core::ptr::null_mut())
+        });
+        // SAFETY: `leaked` owns a live `Thread`.
+        let leaked_tid = unsafe { leaked.as_raw().tid() };
+        let leaked_raw = leaked.resume().leak();
+        // SAFETY: `leaked_raw` is uniquely owned by this test until joined below.
+        expect_eq!(unsafe { leaked_raw.tid() }, leaked_tid);
+        expect_true!(on_thread_list(leaked_tid));
+        // SAFETY: `leaked_raw` is a started, non-detached thread joined exactly once here.
+        let retcode = match unsafe { leaked_raw.join(handle_test_deadline()) } {
+            Ok(retcode) => retcode,
+            Err(status) => {
+                if status == Status::TIMED_OUT {
+                    // SAFETY: `join` timed out without freeing or detaching `leaked_raw`, so this
+                    // test still uniquely owns it in blockable context with no locks held.
+                    let _ = unsafe { leaked_raw.detach() };
+                }
+                assert_eq!(status.into_raw(), ZX_OK, "leaked thread join failed");
+                return false;
+            }
+        };
+        expect_eq!(retcode, 19);
+        expect_false!(on_thread_list(leaked_tid));
+    }
+
+    /// Verifies `NewThreadHandle::resume` under a local `SpinLock` with preemption disabled.
+    #[test]
+    fn test_new_thread_handle_resume_under_spinlock() {
+        extern "C" fn return_code(_arg: *mut c_void) -> i32 {
+            73
+        }
+
+        // SAFETY: `return_code` ignores its argument and returns cleanly in normal context.
+        let unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("resume_spinlock").create_raw(return_code, core::ptr::null_mut())
+        });
+        // SAFETY: `unstarted` owns a live `Thread`.
+        let tid = unsafe { unstarted.as_raw().tid() };
+
+        let spinlock = SpinLock::new();
+        let (handle, spinlocks_held) = {
+            let _preempt = AutoPreemptDisabler::new();
+            // SAFETY: `spinlock` is newly created, not held by this CPU, and released with `state`
+            // below before blocking or returning.
+            let state = unsafe { spinlock.acquire_irq_save() };
+            let spinlocks_held = crate::arch_rs::ops::num_spinlocks_held();
+            let handle = unstarted.resume();
+            // SAFETY: `spinlock` is held by this CPU with saved interrupt state `state`.
+            unsafe { spinlock.release_irq_restore(state) };
+            (handle, spinlocks_held)
+        };
+        expect_ne!(spinlocks_held, 0);
+        expect_eq!(handle.join(), 73);
+        expect_false!(on_thread_list(tid));
+    }
+
+    /// Verifies `ThreadBuilder` setters, `create_stateless`, callbacks, and `attach_aspace`.
+    #[test]
+    fn test_thread_builder_options_and_stateless() {
+        static STATELESS_RUNS: AtomicI32 = AtomicI32::new(0);
+        static MIGRATE_EXIT_SEEN: AtomicBool = AtomicBool::new(false);
+        static CTX_SWITCH_COUNT: AtomicI32 = AtomicI32::new(0);
+
+        fn stateless_entry() -> i32 {
+            STATELESS_RUNS.fetch_add(1, Ordering::SeqCst);
+            7
+        }
+
+        STATELESS_RUNS.store(0, Ordering::SeqCst);
+        MIGRATE_EXIT_SEEN.store(false, Ordering::SeqCst);
+        CTX_SWITCH_COUNT.store(0, Ordering::SeqCst);
+
+        let online = get_online_mask();
+        let one_cpu = cpu_num_to_mask(lowest_cpu_set(online));
+        let custom_profile = SchedulerStateBaseProfile::fair(LOW_PRIORITY, true);
+        let user_aspace = unwrap_some!(crate::vm::vm_aspace::VmAspace::create(
+            crate::vm::vm_aspace::Type::User,
+            &const { fbl::NameArray::from_bytes(b"thread_ut") },
+        ));
+        let user_aspace = DropGuard::new(user_aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let user_aspace_nn = crate::vm::vm_aspace::VmAspace::as_non_null(&user_aspace);
+
+        let builder = ThreadBuilder::new_bytes(b"builder_cfg")
+            .priority(DEFAULT_PRIORITY)
+            .profile(&custom_profile)
+            .cpu_affinity(one_cpu)
+            .soft_cpu_affinity(online)
+            .migrate_fn(MigrateFn::new(|_t: &Thread, stage: MigrateStage| {
+                if stage == MigrateStage::Exiting {
+                    MIGRATE_EXIT_SEEN.store(true, Ordering::Release);
+                }
+            }))
+            .context_switch_fn(ContextSwitchFn::new(|| {
+                CTX_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+            }));
+        // SAFETY: `user_aspace` is an initialized, undestroyed `Type::User` `VmAspace` kept alive
+        // by the `DropGuard` above until after the thread using it has been joined below.
+        let builder = unsafe { builder.attach_aspace(user_aspace_nn) };
+        let unstarted = unwrap_ok!(builder.create_stateless(stateless_entry));
+        // SAFETY: `unstarted` is live and owns the `Thread`.
+        let thread_ref = unsafe { unstarted.as_raw().as_ref() };
+        expect_eq!(thread_ref.get_cpu_affinity(), one_cpu);
+        expect_eq!(thread_ref.get_soft_cpu_affinity(), online);
+        expect_eq!(
+            thread_ref.snapshot_base_profile().fair_weight().raw_value(),
+            custom_profile.fair_weight().raw_value()
+        );
+        let attached = thread_ref.get_aspace_ref();
+        expect_true!(attached.is_some());
+        if let Some(aspace_ref) = attached {
+            expect_eq!(fbl::RefPtr::as_ptr(&aspace_ref), fbl::RefPtr::as_ptr(&user_aspace));
+        }
+        expect_eq!(unstarted.resume().join(), 7);
+        expect_eq!(STATELESS_RUNS.load(Ordering::SeqCst), 1);
+        expect_true!(MIGRATE_EXIT_SEEN.load(Ordering::Acquire));
+        expect_ge!(CTX_SWITCH_COUNT.load(Ordering::Relaxed), 2);
+        expect_ok!(DropGuard::dismiss(user_aspace).destroy());
+    }
+
+    /// Verifies `ThreadBuilder::run` borrows stack state and returns a typed result.
+    #[test]
+    fn test_thread_builder_run() {
+        let shared = AtomicI32::new(10);
+        let online = get_online_mask();
+        let out = unwrap_ok!(
+            ThreadBuilder::new("builder_run")
+                .priority(DEFAULT_PRIORITY)
+                .soft_cpu_affinity(online)
+                .run(|| {
+                    let prev = shared.fetch_add(5, Ordering::SeqCst);
+                    (prev, true)
+                })
+        );
+        expect_eq!(out.0, 10);
+        expect_true!(out.1);
+        expect_eq!(shared.load(Ordering::SeqCst), 15);
+    }
+
+    /// Verifies `ThreadBuilder::spawn_detached` for both stateless (ZST) and capturing closures.
+    #[test]
+    fn test_thread_builder_spawn_detached() {
+        static ZST_RAN: AtomicBool = AtomicBool::new(false);
+        static ZST_TID: AtomicU64 = AtomicU64::new(0);
+        static CAP_VALUE: AtomicI32 = AtomicI32::new(0);
+        static CAP_DROPPED: AtomicI32 = AtomicI32::new(0);
+        static CAP_TID: AtomicU64 = AtomicU64::new(0);
+
+        ZST_RAN.store(false, Ordering::SeqCst);
+        ZST_TID.store(0, Ordering::SeqCst);
+        CAP_VALUE.store(0, Ordering::SeqCst);
+        CAP_DROPPED.store(0, Ordering::SeqCst);
+        CAP_TID.store(0, Ordering::SeqCst);
+
+        struct DropSignal(i32);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                CAP_DROPPED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        unwrap_ok!(ThreadBuilder::new("detached_zst").spawn_detached(|| {
+            // SAFETY: Running on a live kernel thread.
+            let tid = unsafe { ThreadPtr::current().tid() };
+            ZST_TID.store(tid, Ordering::Release);
+            ZST_RAN.store(true, Ordering::Release);
+        }));
+        assert_true!(wait_for_cond_bounded(
+            || ZST_RAN.load(Ordering::Acquire),
+            HANDLE_TEST_TIMEOUT,
+        ));
+        let zst_tid = ZST_TID.load(Ordering::Acquire);
+        expect_ne!(zst_tid, 0u64);
+        expect_true!(wait_for_cond_bounded(|| !on_thread_list(zst_tid), HANDLE_TEST_TIMEOUT));
+
+        let payload = DropSignal(77);
+        unwrap_ok!(ThreadBuilder::new("detached_cap").spawn_detached(move || {
+            let payload = payload;
+            // SAFETY: Running on a live kernel thread.
+            let tid = unsafe { ThreadPtr::current().tid() };
+            CAP_TID.store(tid, Ordering::Release);
+            CAP_VALUE.store(payload.0, Ordering::Release);
+        }));
+        assert_true!(wait_for_cond_bounded(
+            || CAP_TID.load(Ordering::Acquire) != 0 && CAP_DROPPED.load(Ordering::Acquire) > 0,
+            HANDLE_TEST_TIMEOUT,
+        ));
+        let cap_tid = CAP_TID.load(Ordering::Acquire);
+        expect_ne!(cap_tid, 0u64);
+        assert_true!(wait_for_cond_bounded(|| !on_thread_list(cap_tid), HANDLE_TEST_TIMEOUT));
+        expect_eq!(CAP_VALUE.load(Ordering::Acquire), 77);
+        expect_eq!(CAP_DROPPED.load(Ordering::Acquire), 1);
+    }
+
+    /// Verifies `ThreadBuilder::priority` forwarding and last-wins order with `profile`.
+    #[test]
+    fn test_thread_builder_priority_profile_last_wins() {
+        fn entry() -> i32 {
+            0
+        }
+
+        let low_profile = SchedulerStateBaseProfile::fair(LOW_PRIORITY, true);
+        let low_weight = low_profile.fair_weight().raw_value();
+        let high_weight =
+            SchedulerStateBaseProfile::fair(HIGH_PRIORITY, true).fair_weight().raw_value();
+        let default_weight =
+            SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true).fair_weight().raw_value();
+        expect_ne!(low_weight, high_weight);
+        expect_ne!(high_weight, default_weight);
+
+        let profile_last = unwrap_ok!(
+            ThreadBuilder::new("builder_prof")
+                .priority(HIGH_PRIORITY)
+                .profile(&low_profile)
+                .create_stateless(entry)
+        );
+        // SAFETY: `profile_last` is live and owns the `Thread`.
+        let base_profile = unsafe { profile_last.as_raw().as_ref() }.snapshot_base_profile();
+        expect_eq!(base_profile.fair_weight().raw_value(), low_weight);
+        drop(profile_last);
+
+        let priority_last = unwrap_ok!(
+            ThreadBuilder::new("builder_prio")
+                .profile(&low_profile)
+                .priority(HIGH_PRIORITY)
+                .create_stateless(entry)
+        );
+        // SAFETY: `priority_last` is live and owns the `Thread`.
+        let base_profile = unsafe { priority_last.as_raw().as_ref() }.snapshot_base_profile();
+        expect_eq!(base_profile.fair_weight().raw_value(), high_weight);
+    }
+
+    /// Verifies inspection and diagnostic accessors on `NewThreadHandle` and `ThreadHandle`.
+    #[test]
+    fn test_handle_inspection_and_diagnostics() {
+        /// # Safety
+        ///
+        /// `arg` must point to a live `Event` that outlives this thread.
+        unsafe extern "C" fn wait_on_gate(arg: *mut c_void) -> i32 {
+            // SAFETY: Caller guarantees `arg` points to a live `Event`.
+            let gate = unsafe { &*arg.cast::<Event>() };
+            if gate.wait_deadline(handle_test_deadline(), Interruptible::No).is_ok() {
+                0
+            } else {
+                -1
+            }
+        }
+
+        pin_init::stack_pin_init!(let gate = Event::init_unsignaled());
+        let gate_ptr = core::ptr::from_ref(&*gate).cast_mut().cast::<c_void>();
+
+        // SAFETY: `gate` outlives the joined thread below.
+        let unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("inspect_init")
+                .priority(LOW_PRIORITY)
+                .create_raw(wait_on_gate, gate_ptr)
+        });
+        let tid = unstarted.tid();
+        expect_true!(on_thread_list(tid));
+        expect_eq!(unstarted.pid(), ZX_KOID_INVALID);
+        expect_true!(unstarted.name().as_bytes() == b"inspect_init");
+        unstarted.set_name(b"inspect_unstarted");
+        expect_true!(unstarted.name().as_bytes() == b"inspect_unstarted");
+        expect_eq!(unstarted.last_cpu(), INVALID_CPU);
+        expect_eq!(unstarted.cpu_affinity(), CPU_MASK_ALL);
+        expect_eq!(unstarted.soft_cpu_affinity(), CPU_MASK_ALL);
+        let expected_weight =
+            SchedulerStateBaseProfile::fair(LOW_PRIORITY, true).fair_weight().raw_value();
+        expect_eq!(unstarted.snapshot_base_profile().fair_weight().raw_value(), expected_weight);
+        expect_true!(unstarted.snapshot_effective_profile().is_fair());
+        unstarted.dump(false);
+
+        let guard = DropGuard::new(unstarted.resume(), |h: ThreadHandle| {
+            gate.signal();
+            let _ = h.join();
+        });
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "inspect worker did not block on gate"
+        );
+
+        expect_eq!(guard.tid(), tid);
+        expect_eq!(guard.pid(), ZX_KOID_INVALID);
+        expect_true!(guard.name().as_bytes() == b"inspect_unstarted");
+        guard.set_name(b"inspect_running");
+        expect_true!(guard.name().as_bytes() == b"inspect_running");
+        let (rt, last_cpu) = guard.runtime_and_last_cpu();
+        expect_ge!(rt.0, 0);
+        expect_ge!(guard.runtime().0, rt.0);
+        expect_ne!(last_cpu, INVALID_CPU);
+        expect_eq!(guard.last_cpu(), last_cpu);
+        expect_eq!(guard.cpu_affinity(), CPU_MASK_ALL);
+        expect_eq!(guard.soft_cpu_affinity(), CPU_MASK_ALL);
+        let base_profile = guard.snapshot_base_profile();
+        expect_true!(base_profile.is_fair());
+        expect_eq!(base_profile.fair_weight().raw_value(), expected_weight);
+        expect_true!(guard.snapshot_effective_profile().is_fair());
+        guard.dump(false);
+        let mut bt = Backtrace::new();
+        guard.get_backtrace(&mut bt);
+        expect_true!(bt.size() > 0usize);
+
+        gate.signal();
+        expect_eq!(DropGuard::dismiss(guard).join(), 0);
+        expect_false!(on_thread_list(tid));
+    }
+
+    /// Verifies mutators and `attach_aspace` on `NewThreadHandle` and `ThreadHandle`.
+    #[test]
+    fn test_handle_mutators_and_attach_aspace() {
+        static INITIAL_MIGRATE_DROPPED: AtomicBool = AtomicBool::new(false);
+        static MIGRATE_EXIT_SEEN: AtomicBool = AtomicBool::new(false);
+        static CTX_SWITCH_COUNT: AtomicI32 = AtomicI32::new(0);
+        static REPLACED_CTX_SWITCH_COUNT: AtomicI32 = AtomicI32::new(0);
+
+        struct InitialMigrateDropGuard;
+        impl Drop for InitialMigrateDropGuard {
+            fn drop(&mut self) {
+                INITIAL_MIGRATE_DROPPED.store(true, Ordering::Release);
+            }
+        }
+
+        let has_migrate_fn = |thread: &Thread| {
+            single_chain_lock_guard_owned!(
+                lock_guard,
+                thread,
+                IRQ_SAVE_OPTION,
+                clt_tag!("test_handle_mutators has_migrate_fn")
+            );
+            lock_guard.proof().has_migrate_fn()
+        };
+
+        /// # Safety
+        ///
+        /// `arg` must point to a live `Event` that outlives this thread.
+        unsafe extern "C" fn wait_and_return_seven(arg: *mut c_void) -> i32 {
+            // SAFETY: Caller guarantees `arg` points to a live `Event`.
+            let gate = unsafe { &*arg.cast::<Event>() };
+            if gate.wait_deadline(handle_test_deadline(), Interruptible::No).is_ok() {
+                7
+            } else {
+                -1
+            }
+        }
+
+        INITIAL_MIGRATE_DROPPED.store(false, Ordering::SeqCst);
+        MIGRATE_EXIT_SEEN.store(false, Ordering::SeqCst);
+        CTX_SWITCH_COUNT.store(0, Ordering::SeqCst);
+        REPLACED_CTX_SWITCH_COUNT.store(0, Ordering::SeqCst);
+
+        let online = get_online_mask();
+        let one_cpu = cpu_num_to_mask(lowest_cpu_set(online));
+        let custom_profile = SchedulerStateBaseProfile::fair(LOW_PRIORITY, true);
+        let default_profile = SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true);
+        let user_aspace = unwrap_some!(crate::vm::vm_aspace::VmAspace::create(
+            crate::vm::vm_aspace::Type::User,
+            &const { fbl::NameArray::from_bytes(b"thread_ut") },
+        ));
+        let user_aspace = DropGuard::new(user_aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let user_aspace_nn = crate::vm::vm_aspace::VmAspace::as_non_null(&user_aspace);
+
+        pin_init::stack_pin_init!(let gate = Event::init_unsignaled());
+        let gate_ptr = core::ptr::from_ref(&*gate).cast_mut().cast::<c_void>();
+
+        // SAFETY: `gate` outlives the joined thread below.
+        let mut unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("handle_mut")
+                .profile(&custom_profile)
+                .cpu_affinity(one_cpu)
+                .soft_cpu_affinity(online)
+                .create_raw(wait_and_return_seven, gate_ptr)
+        });
+        expect_eq!(unstarted.set_cpu_affinity(online), one_cpu);
+        expect_eq!(unstarted.set_soft_cpu_affinity(one_cpu), online);
+        unstarted.set_base_profile(&default_profile);
+        expect_eq!(
+            unstarted.snapshot_base_profile().fair_weight().raw_value(),
+            default_profile.fair_weight().raw_value()
+        );
+        let drop_guard = InitialMigrateDropGuard;
+        unstarted.set_migrate_fn(Some(MigrateFn::new(move |_t: &Thread, _stage: MigrateStage| {
+            let _ = &drop_guard;
+        })));
+        expect_false!(INITIAL_MIGRATE_DROPPED.load(Ordering::Acquire));
+        // SAFETY: `unstarted` owns a live `Thread` that remains alive for this call.
+        expect_true!(has_migrate_fn(unsafe { unstarted.as_raw().as_ref() }));
+        unstarted.set_context_switch_fn(Some(ContextSwitchFn::new(|| {
+            CTX_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        })));
+        // SAFETY: `user_aspace` is kept alive by its `DropGuard` until after join below.
+        unsafe { unstarted.attach_aspace(user_aspace_nn) };
+        // SAFETY: `unstarted` owns a live `Thread`.
+        let attached = unsafe { unstarted.as_raw().as_ref() }.get_aspace_ref();
+        expect_true!(attached.is_some());
+        if let Some(aspace_ref) = attached {
+            expect_eq!(fbl::RefPtr::as_ptr(&aspace_ref), fbl::RefPtr::as_ptr(&user_aspace));
+        }
+
+        let mut guard = DropGuard::new(unstarted.resume(), |h: ThreadHandle| {
+            gate.signal();
+            let _ = h.join();
+        });
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "handle_mut worker did not block on gate"
+        );
+
+        expect_eq!(guard.set_cpu_affinity(one_cpu), online);
+        expect_eq!(guard.cpu_affinity(), one_cpu);
+        expect_eq!(guard.set_soft_cpu_affinity(online), one_cpu);
+        expect_eq!(guard.soft_cpu_affinity(), online);
+        guard.set_context_switch_fn(Some(ContextSwitchFn::new(|| {
+            REPLACED_CTX_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        })));
+        expect_false!(INITIAL_MIGRATE_DROPPED.load(Ordering::Acquire));
+        guard.set_migrate_fn(None);
+        expect_true!(INITIAL_MIGRATE_DROPPED.load(Ordering::Acquire));
+        // SAFETY: `guard` owns a live, non-detached `Thread` that remains alive for this call.
+        expect_false!(has_migrate_fn(unsafe { guard.as_raw().as_ref() }));
+        guard.set_migrate_fn(Some(MigrateFn::new(|_t: &Thread, stage: MigrateStage| {
+            if stage == MigrateStage::Exiting {
+                MIGRATE_EXIT_SEEN.store(true, Ordering::Release);
+            }
+        })));
+        let saved_profile = guard.snapshot_base_profile();
+        guard.set_base_profile(&custom_profile);
+        expect_eq!(
+            guard.snapshot_base_profile().fair_weight().raw_value(),
+            custom_profile.fair_weight().raw_value()
+        );
+        guard.set_base_profile(&saved_profile);
+        expect_eq!(
+            guard.snapshot_base_profile().fair_weight().raw_value(),
+            saved_profile.fair_weight().raw_value()
+        );
+
+        gate.signal();
+        expect_eq!(DropGuard::dismiss(guard).join(), 7);
+        expect_true!(MIGRATE_EXIT_SEEN.load(Ordering::Acquire));
+        expect_ge!(CTX_SWITCH_COUNT.load(Ordering::Relaxed), 2);
+        expect_ge!(REPLACED_CTX_SWITCH_COUNT.load(Ordering::Relaxed), 2);
+        expect_ok!(DropGuard::dismiss(user_aspace).destroy());
+    }
+
+    /// Verifies `ThreadHandle::suspend`, `ThreadHandle::resume`, and `ThreadHandle::kill`.
+    #[test]
+    fn test_thread_handle_suspend_resume_and_kill() {
+        #[pin_data]
+        struct SignalTestState {
+            #[pin]
+            gate1: Event,
+            #[pin]
+            resume_gate: Event,
+            #[pin]
+            gate2: Event,
+            got_suspend: AtomicBool,
+            got_kill: AtomicBool,
+        }
+
+        /// # Safety
+        ///
+        /// `arg` must point to a live `SignalTestState` that outlives this thread.
+        unsafe extern "C" fn signal_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: Caller guarantees `arg` points to a live `SignalTestState`.
+            let state = unsafe { &*arg.cast::<SignalTestState>() };
+            if state.gate1.wait_deadline(handle_test_deadline(), Interruptible::Yes)
+                != Err(ZX_ERR_INTERNAL_INTR_RETRY)
+            {
+                return -1;
+            }
+            state.got_suspend.store(true, Ordering::Release);
+            if state.resume_gate.wait_deadline(handle_test_deadline(), Interruptible::No).is_err() {
+                return -2;
+            }
+            if state.gate2.wait_deadline(handle_test_deadline(), Interruptible::Yes)
+                != Err(ZX_ERR_INTERNAL_INTR_KILLED)
+            {
+                return -3;
+            }
+            state.got_kill.store(true, Ordering::Release);
+            0
+        }
+
+        pin_init::stack_pin_init!(let state = pin_init::pin_init!(SignalTestState {
+            gate1 <- Event::init_unsignaled(),
+            resume_gate <- Event::init_unsignaled(),
+            gate2 <- Event::init_unsignaled(),
+            got_suspend: AtomicBool::new(false),
+            got_kill: AtomicBool::new(false),
+        }));
+        let state_ptr = core::ptr::from_ref(&*state).cast_mut().cast::<c_void>();
+
+        // SAFETY: `state` outlives the joined thread below.
+        let unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("handle_signals").create_raw(signal_worker, state_ptr)
+        });
+        let tid = unstarted.tid();
+        let guard = DropGuard::new(unstarted.resume(), |h| {
+            h.kill();
+            state.resume_gate.signal();
+            state.gate1.signal();
+            state.gate2.signal();
+            let _ = h.join();
+        });
+
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "signal_worker did not block in gate1"
+        );
+        expect_ok!(guard.suspend());
+        assert_true!(
+            wait_for_cond_bounded(
+                || state.got_suspend.load(Ordering::Acquire),
+                HANDLE_TEST_TIMEOUT,
+            ),
+            "signal_worker did not observe suspend signal"
+        );
+
+        // `resume()` must clear `THREAD_SIGNAL_SUSPEND` so `gate2` blocks cleanly.
+        guard.resume();
+        state.resume_gate.signal();
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "signal_worker did not block in gate2 after resume"
+        );
+        guard.kill();
+        assert_true!(
+            wait_for_cond_bounded(|| state.got_kill.load(Ordering::Acquire), HANDLE_TEST_TIMEOUT),
+            "signal_worker did not observe kill signal"
+        );
+        assert_true!(
+            wait_for_cond_bounded(
+                || {
+                    // SAFETY: `guard` uniquely owns the non-detached `ThreadHandle`.
+                    unsafe { is_thread_dead(guard.as_raw()) }
+                },
+                HANDLE_TEST_TIMEOUT,
+            ),
+            "signal_worker did not reach Death"
+        );
+        expect_err!(guard.suspend(), Status::BAD_STATE);
+
+        let retcode = DropGuard::dismiss(guard).join();
+        expect_eq!(retcode, 0);
+        expect_false!(on_thread_list(tid));
     }
 }

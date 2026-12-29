@@ -13,15 +13,14 @@ use crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE};
 #[cfg(ktest)]
 use crate::vm::vm::__data_start;
 
-/// Aligns `T` to [`MAX_CACHE_LINE`], mirroring C++ `__CPU_ALIGN`.
+/// Aligns `T` to [`MAX_CACHE_LINE`].
 ///
 /// `CpuAlignMarker` ensures `CpuAligned<T>` starts on a cache-line boundary so no two `CpuAligned`
 /// values can start on the same cache line (for non-ZST `T`, `#[repr(C)]` also rounds
 /// `size_of::<CpuAligned<T>>()` up to a multiple of [`MAX_CACHE_LINE`], whereas for ZST `T` the
-/// size remains `0`). For global statics that require exclusive ownership of their cache line
-/// (mirroring C++ `__CPU_ALIGN_EXCLUSIVE`), use [`cpu_align_exclusive!`], which wraps the static in
-/// `CpuAligned<T>` inside `.data.cpu_align_exclusive` so unaligned variables cannot share the
-/// section.
+/// size remains `0`). For global statics that require exclusive ownership of their cache line,
+/// use [`cpu_align_exclusive!`], which wraps the static in `CpuAligned<T>` inside
+/// `.data.cpu_align_exclusive` so unaligned variables cannot share the section.
 #[repr(C)]
 pub struct CpuAligned<T> {
     _align: CpuAlignMarker,
@@ -59,8 +58,7 @@ zr::static_assert!(align_of::<CpuAligned<u64>>() == MAX_CACHE_LINE);
 zr::static_assert!(size_of::<CpuAligned<u64>>() == MAX_CACHE_LINE);
 zr::static_assert!(offset_of!(CpuAligned<u64>, value) == 0);
 
-/// Declares one or more cache-line-aligned statics in `.data.cpu_align_exclusive`, mirroring C++
-/// `__CPU_ALIGN_EXCLUSIVE`.
+/// Declares one or more cache-line-aligned statics in `.data.cpu_align_exclusive`.
 #[macro_export]
 macro_rules! cpu_align_exclusive {
     ($(
@@ -135,25 +133,15 @@ mod tests {
 
     static TEST_NON_EXCLUSIVE_C: AtomicU64 = AtomicU64::new(3);
 
-    // SAFETY: `concurrent_chainlock_transaction_token_generator` is a static-storage-duration
-    // C++ variable defined with C linkage (`extern "C"`) in `chainlock_transaction_common.cc`.
-    // Typing it as a 1-byte-aligned zero-sized `[u8; 0]` static and observing only its address
-    // via `&raw const` cannot violate alignment, size, or aliasing requirements.
-    unsafe extern "C" {
-        static concurrent_chainlock_transaction_token_generator: [u8; 0];
-    }
-
     /// Verifies that `.data.cpu_align_exclusive` statics are cache-line aligned and isolated.
     #[test]
     fn cpu_align_exclusive_isolation() {
         let ptr_a = ptr::from_ref(TEST_EXCLUSIVE_A.get());
         let ptr_b = ptr::from_ref(TEST_EXCLUSIVE_B.get());
         let ptr_c = ptr::from_ref(&TEST_NON_EXCLUSIVE_C);
-        let ptr_clt = &raw const concurrent_chainlock_transaction_token_generator;
 
         expect_true!(is_in_cpu_align_exclusive(ptr_a));
         expect_true!(is_in_cpu_align_exclusive(ptr_b));
-        expect_true!(is_in_cpu_align_exclusive(ptr_clt));
         expect_false!(is_in_cpu_align_exclusive(ptr_c));
 
         // Pass each address through `black_box` so LLVM cannot fold pairwise cache-line checks
@@ -161,13 +149,9 @@ mod tests {
         let addr_a = black_box(ptr_a.addr());
         let addr_b = black_box(ptr_b.addr());
         let addr_c = black_box(ptr_c.addr());
-        let addr_clt = black_box(ptr_clt.addr());
 
         expect_ne!(addr_a / MAX_CACHE_LINE, addr_b / MAX_CACHE_LINE);
         expect_ne!(addr_a / MAX_CACHE_LINE, addr_c / MAX_CACHE_LINE);
-        expect_ne!(addr_a / MAX_CACHE_LINE, addr_clt / MAX_CACHE_LINE);
         expect_ne!(addr_b / MAX_CACHE_LINE, addr_c / MAX_CACHE_LINE);
-        expect_ne!(addr_b / MAX_CACHE_LINE, addr_clt / MAX_CACHE_LINE);
-        expect_ne!(addr_clt / MAX_CACHE_LINE, addr_c / MAX_CACHE_LINE);
     }
 }

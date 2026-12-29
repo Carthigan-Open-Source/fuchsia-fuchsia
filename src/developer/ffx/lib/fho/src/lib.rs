@@ -5,14 +5,14 @@
 mod adapters;
 mod fho_env;
 mod from_env;
+mod subtool_suite;
 mod try_from_env;
 
 pub mod null_writer;
 pub mod subtool;
-pub mod subtool_suite;
 
 pub use subtool::{FfxMain, FfxTool};
-pub use subtool_suite::{Subtool, SubtoolBox};
+pub use subtool_suite::{Subtool, SubtoolSuite};
 
 // Re-export TryFromEnv related symbols
 pub use fho_env::{EnvironmentInterface, FhoEnvironment};
@@ -115,9 +115,17 @@ macro_rules! verify_subcommand_metadata {
 #[macro_export]
 macro_rules! execute_tool {
     ($tool:ty) => {{
-        $crate::verify_subcommand_metadata!(
-            <$tool as $crate::FfxTool<<$tool as $crate::FfxMain>::Error>>::Command
-        );
-        <$tool as $crate::FfxTool<<$tool as $crate::FfxMain>::Error>>::execute_tool()
+        $crate::verify_subcommand_metadata!(<$tool as $crate::FfxTool>::Command);
+        <$tool as $crate::FfxTool>::execute_tool()
+    }};
+}
+
+/// Runs compile-time metadata verification (see [`verify_subcommand_metadata!`])
+/// and executes the given [`SubtoolSuite`].
+#[macro_export]
+macro_rules! execute_suite {
+    ($suite:ty) => {{
+        $crate::verify_subcommand_metadata!($suite);
+        <$suite as $crate::SubtoolSuite>::execute_suite()
     }};
 }

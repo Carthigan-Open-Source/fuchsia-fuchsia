@@ -84,4 +84,9 @@ TEST_F(FakeMsiTests, CoreTest) {
   ASSERT_EQ(msi_info.interrupt_count, 0);
 }
 
+TEST_F(FakeMsiTests, ReserveIdInvalidHandle) {
+  fake_object::Msi msi(2);
+  EXPECT_STATUS(msi.ReserveId(zx::unowned_interrupt(ZX_HANDLE_INVALID), 0), ZX_ERR_BAD_HANDLE);
+}
+
 }  // namespace

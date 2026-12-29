@@ -82,17 +82,20 @@ class TunDevice : public fbl::DoublyLinkedListable<std::unique_ptr<TunDevice>>,
 
     // PortAdapterParent implementation:
     void OnHasSessionsChanged(PortAdapter& port) override;
-    void OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status) override;
+    void OnPortStatusChanged(PortAdapter& port, const PortStatus& new_status,
+                             zx::eventpair wake_lease) override;
     void OnPortDestroyed(PortAdapter& port) override;
 
     // FIDL port implementation:
     void GetState(GetStateCompleter::Sync& completer) override;
     void WatchState(WatchStateCompleter::Sync& completer) override;
     void SetOnline(SetOnlineRequestView request, SetOnlineCompleter::Sync& completer) override;
+    void SetOnlineWithLease(SetOnlineWithLeaseRequestView request,
+                            SetOnlineWithLeaseCompleter::Sync& completer) override;
     void GetPort(GetPortRequestView request, GetPortCompleter::Sync& _completer) override;
     void Remove(RemoveCompleter::Sync& _completer) override;
 
-    void SetOnline(bool online);
+    void SetOnline(bool online, zx::eventpair wake_lease = {});
     PortAdapter& adapter() { return *adapter_; }
 
     void Bind(fidl::ServerEnd<fuchsia_net_tun::Port> req);

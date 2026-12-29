@@ -76,7 +76,7 @@ Examples (last classification; may be stale, so still do Step 4). Pruning CLs
 don't need to update this list.
 
 - `disallowed_host_constraints` (`bazel_minimality.sh`) and
-  `bazel_host_constraints`: likely FULL.
+  `bazel_no_cpu_specific_host_constraints`: likely FULL.
 - `visibility_scoping` (`visibility_audit.sh`) and
   `bazel_package_default_visibility`: PARTIAL; shac errors only on broad
   `default_visibility` and warns on narrow, Planter errors on any.
@@ -200,11 +200,11 @@ Then validate:
 
 - **Allowlists and exemptions are decisions.** "all" doesn't mean everywhere:
   allowlists can exempt whole files or path prefixes (for example
-  `bazel_host_constraints` exempts `tools/testing/`), and `policy_exempt_globs`
-  exempts paths such as `build/config/**` or `vendor/**`. `bazel_shac_lint.sh`
-  honors both, so after a graduation these files have no enforcement anywhere.
-  That is intended; don't keep the Planter rule to re-enforce them, but state it
-  in the commit message.
+  `bazel_no_cpu_specific_host_constraints` exempts `tools/testing/`), and
+  `policy_exempt_globs` exempts paths such as `build/config/**` or `vendor/**`.
+  `bazel_shac_lint.sh` honors both, so after a graduation these files have no
+  enforcement anywhere. That is intended; don't keep the Planter rule to
+  re-enforce them, but state it in the commit message.
 - **Target-scoped allowlist entries don't exempt calls without a name.**
   `exports_files()` and `package()` need whole-file or prefix entries.
 - **shac only sees some files:** files the change touches, in fuchsia.git,
@@ -227,7 +227,7 @@ Then validate:
   before changing a shared helper's return value.
 - **Stricter Planter rules aren't duplicates.** Planter's
   `confidentiality_violation` forbids entries inside the internal vendor tree
-  that shac's `bazel_vendor_paths` allows: PARTIAL by trigger.
+  that shac's `bazel_no_disallowed_vendor_paths` allows: PARTIAL by trigger.
 
 ## Related skills
 

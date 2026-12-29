@@ -9,9 +9,9 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use super::mp::ARM64_MPIDR_MASK;
+use super::registers::MSDCR_EL1_INITIAL_VALUE;
 use arch_arm64_aspace_bindings::kMmuTcrFlagsKernel;
-use arm64_mp_bindings::ARM64_MPIDR_MASK;
-use arm64_thread_bindings::MSDCR_EL1_INITIAL_VALUE;
 use boot_options::{Arm64AlternateVbar, BootOptions};
 use debug::{dprintf, ltracef};
 use kprint::kprintln;
@@ -579,6 +579,8 @@ pub unsafe fn arch_late_init_percpu() {
     if vector_table != 0 {
         arm64_install_vbar(vector_table);
     }
+
+    super::amu::init_percpu();
 }
 
 /// Puts the calling CPU in a low-power state until an interrupt arrives. Backs
@@ -613,8 +615,7 @@ pub unsafe extern "C" fn arch_enter_idle_state() {
 /// # Safety
 ///
 /// `out` is valid for writes of an `Iframe`. It need not be initialized; every field is written.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_prepare_uspace(state: &UserEntryState, out: *mut Iframe) {
+pub unsafe fn arch_prepare_uspace(state: &UserEntryState, out: *mut Iframe) {
     let mut iframe = Iframe {
         elr: state.pc,
 
@@ -648,8 +649,7 @@ pub unsafe extern "C" fn arch_prepare_uspace(state: &UserEntryState, out: *mut I
 ///
 /// `iframe` points to an `Iframe` that `arch_prepare_uspace` (or restricted mode) filled in for
 /// the current thread. Interrupts are disabled.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
+pub unsafe fn arch_enter_uspace(iframe: *const Iframe) -> ! {
     debug_assert!(crate::arch_rs::ints_disabled());
 
     let ct = thread::current_get();

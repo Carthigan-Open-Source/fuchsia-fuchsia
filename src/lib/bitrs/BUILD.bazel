@@ -20,6 +20,7 @@ rustc_library(
         "//src/lib/bitrs/examples:__pkg__",
         "//src/performance/lib/fxt/rust:__pkg__",
         "//zircon/kernel:__subpackages__",
+        "//zircon/system/ulib/uart:__pkg__",
     ],
     with_host_unit_tests = True,
     deps = [

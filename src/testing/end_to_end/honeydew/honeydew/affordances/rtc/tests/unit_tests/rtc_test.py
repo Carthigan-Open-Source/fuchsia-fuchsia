@@ -11,7 +11,7 @@ import fidl_fuchsia_hardware_rtc as frtc
 import fuchsia_controller_py
 from honeydew import affordances_capable
 from honeydew.affordances.rtc import rtc
-from honeydew.affordances.rtc.errors import HoneydewRtcError
+from honeydew.affordances.rtc.errors import RtcError
 from honeydew.transports.fuchsia_controller import fuchsia_controller
 
 # Alias for convenience.
@@ -80,7 +80,7 @@ class RtcTests(unittest.IsolatedAsyncioTestCase):
         )
 
         msg = r"Device\.Get\(\) error"
-        with self.assertRaisesRegex(HoneydewRtcError, msg):
+        with self.assertRaisesRegex(RtcError, msg):
             await self.rtc.get()
 
         self.m_proxy.get.assert_called_once()
@@ -99,7 +99,7 @@ class RtcTests(unittest.IsolatedAsyncioTestCase):
         )
 
         msg = r"Device\.Set2\(\) error"
-        with self.assertRaisesRegex(HoneydewRtcError, msg):
+        with self.assertRaisesRegex(RtcError, msg):
             await self.rtc.set(time)
 
         self.m_proxy.set2.assert_called_once()
@@ -112,7 +112,7 @@ class RtcTests(unittest.IsolatedAsyncioTestCase):
         )
 
         msg = r"Device\.Set2\(\) error"
-        with self.assertRaisesRegex(HoneydewRtcError, msg):
+        with self.assertRaisesRegex(RtcError, msg):
             await self.rtc.set(time)
 
         self.m_proxy.set2.assert_called_once()

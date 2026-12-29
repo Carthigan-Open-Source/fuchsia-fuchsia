@@ -56,7 +56,6 @@ open protocol Player {
     /// `PlaySoundError.NO_SUCH_SOUND`. The most recent `PlaySound` call for a given valid id can
     /// be stopped using `StopPlayingSound`, in which case, this method returns
     /// `PlaySoundError.STOPPED`.
-    // TODO(https://fxbug.dev/384934089): deprecate and remove |AudioRenderUsage|
     @available(deprecated=26, removed=31, note="Use PlaySound2 and AudioRenderUsage2")
     strict PlaySound(struct {
         id uint32;

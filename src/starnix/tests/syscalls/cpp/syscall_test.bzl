@@ -96,8 +96,6 @@ def _syscall_test_impl(
         name = bin_name,
         srcs = srcs,
         defines = defines,
-        # TODO(https://fxbug.dev/42085293): Delete and fix compiler warnings.
-        copts = ["-Wno-vla-cxx-extension"],
         build_flags = _DEFAULT_CPP_BUILD_FLAGS,
         deps = _DEFAULT_CPP_DEPS + deps,
         tags = tags + ["manual"],

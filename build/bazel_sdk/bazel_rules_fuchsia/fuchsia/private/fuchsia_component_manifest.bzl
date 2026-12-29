@@ -4,6 +4,8 @@
 
 """Rules for compiling Fuchsia component manifests."""
 
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "compute_active_gn_variant_tags")
 load(
     "@fuchsia_rules_common//components:component_manifest.bzl",
     "compile_component_manifest",
@@ -22,10 +24,19 @@ load(
 )
 
 _COMMON_CMC_ATTRIBUTES = {
+    "_enabled_features": attr.label(
+        doc = "Toolchain feature flags enabled for the target build configuration.",
+        default = "@fuchsia_rules_common//build_flags:enabled_features",
+        providers = [BuildSettingInfo],
+    ),
     # This is to get the coverage.shard.cml in the SDK, so it can be merged
     # in when coverage is enabled.
     "_sdk_coverage_shard": attr.label(
         default = "@fuchsia_sdk//pkg/sys/testing:coverage",
+    ),
+    # Like `_sdk_coverage_shard`, but for profile builds.
+    "_sdk_profile_shard": attr.label(
+        default = "@fuchsia_sdk//pkg/sys/testing:profile",
     ),
 }
 
@@ -80,24 +91,72 @@ fuchsia_component_manifest_shard = rule(
     },
 )
 
+def _get_debugdata_shard(ctx):
+    """Returns the shard that lets a component publish its profiles, or `None`."""
+
+    # The Fuchsia platform build selects coverage and profile variants (such as
+    # `coverage-rust` or `profile`) with `enabled_features`, not with
+    # `--collect_code_coverage`. Bazel's own feature settings, such as
+    # `--features`, can also turn a variant on or off, as they do for the C++
+    # toolchain and for `feature_flag()`.
+    enabled_features = ctx.attr._enabled_features[BuildSettingInfo].value
+    active_features = [
+        feature
+        for feature in enabled_features + ctx.features
+        if feature not in ctx.disabled_features
+    ]
+    variant_tags = compute_active_gn_variant_tags(active_features)
+
+    # LINT.IfChange(debugdata_merge)
+    if "profile" in variant_tags:
+        shard = ctx.attr._sdk_profile_shard
+    elif ctx.configuration.coverage_enabled or "coverage" in variant_tags:
+        shard = ctx.attr._sdk_coverage_shard
+    else:
+        return None
+
+    # LINT.ThenChange(
+    #   //build/bazel/rules/components/fx_component.bzl:debugdata_merge,
+    #   //tools/cmc/build/cml.gni:debugdata_merge,
+    # )
+    return shard[FuchsiaComponentManifestShardInfo].file
+
+def _merged_manifest_name(manifest_in):
+    """Returns an output name that is unique to the original manifest.
+
+    Targets in a package can compile the same manifest, and must then declare
+    the same actions. They can also compile different manifests with the same
+    basename, or a source and a generated manifest with the same path.
+    """
+    path = manifest_in.short_path
+    if path.startswith("../"):
+        path = "external/" + path[len("../"):]
+    root = "source" if manifest_in.is_source else "generated"
+    return "merged_manifests/{}/{}_merged.cml".format(root, path)
+
 def _compile_component_manifest(ctx, manifest_in, component_name, includes_in):
     sdk = get_fuchsia_sdk_toolchain(ctx)
 
-    if ctx.configuration.coverage_enabled:
-        coverage_shard = ctx.attr._sdk_coverage_shard[FuchsiaComponentManifestShardInfo]
+    # use a dict to eliminate duplicate include paths
+    include_path_dict = {}
+
+    debugdata_shard = _get_debugdata_shard(ctx)
+    if debugdata_shard:
+        # The merged manifest is written to another directory, so keep resolving
+        # includes that are relative to the original manifest.
+        include_path_dict[manifest_in.dirname] = 1
+
         manifest_in = merge_component_manifests(
             ctx = ctx,
             cmc_tool = sdk.cmc,
             srcs = [
                 manifest_in,
-                coverage_shard.file,
+                debugdata_shard,
             ],
-            output_name = "%s_merged.cml" % _component_name_from_cml_file(manifest_in),
+            output_name = _merged_manifest_name(manifest_in),
             toolchain = FUCHSIA_TOOLCHAIN_DEFINITION,
         )
 
-    # use a dict to eliminate duplicate include paths
-    include_path_dict = {}
     includes = []
     for dep in includes_in + sdk.cmc_includes[FuchsiaComponentManifestShardCollectionInfo].shards:
         if FuchsiaComponentManifestShardInfo in dep:

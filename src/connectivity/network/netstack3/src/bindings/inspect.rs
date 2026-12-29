@@ -243,6 +243,14 @@ pub(crate) fn counters(ctx: &mut Ctx) -> fuchsia_inspect::Inspector {
     inspector
 }
 
+pub(crate) fn power(ctx: &Ctx) -> fuchsia_inspect::Inspector {
+    let inspector = fuchsia_inspect::Inspector::new(Default::default());
+    let mut fuchsia_inspector = FuchsiaInspector::<BindingsCtx>::new(inspector.root());
+    fuchsia_inspector.record_inspectable("WakeGroups", &ctx.bindings_ctx().wake_groups);
+
+    inspector
+}
+
 pub(crate) fn filtering_state(ctx: &mut Ctx) -> fuchsia_inspect::Inspector {
     let inspector = fuchsia_inspect::Inspector::new(Default::default());
     ctx.api().filter().inspect_state(&mut FuchsiaInspector::<BindingsCtx>::new(inspector.root()));

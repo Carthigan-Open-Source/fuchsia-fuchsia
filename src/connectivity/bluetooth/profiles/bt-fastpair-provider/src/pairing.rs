@@ -807,8 +807,31 @@ impl PairingManager {
     /// Returns Ok if the PairingDelegate was successfully released, or Error otherwise.
     pub fn cancel_pairing_procedure(&mut self, id: &PeerId) -> Result<(), Error> {
         let _ = self.procedures.remove(id);
+        let _ = self.inspect_node.active_procedures.remove(id);
         self.maybe_clear_pending_requests();
         self.release_delegate()
+    }
+
+    /// Cancels all active Fast Pair pairing procedures, rejects all pending pairing requests,
+    /// and releases the PairingDelegate back to the upstream client if Fast Pair owns it.
+    /// Returns `Ok(())` if the PairingDelegate was released (or not owned by Fast Pair), or
+    /// `Err` if releasing it fails (leaving procedures cleared and the delegate stream closed).
+    pub fn cancel_all_pairing_procedures(&mut self) -> Result<(), Error> {
+        self.procedures.inner().clear();
+        self.inspect_node.active_procedures.clear();
+        self.clear_pending_requests();
+        self.release_delegate()
+    }
+
+    /// Replaces `self.pairing` with a read-only `PairingProxy` so one-way `set_pairing_delegate`
+    /// calls fail with a FIDL error (since `PEER_CLOSED` is ignored for one-way calls).
+    #[cfg(test)]
+    pub(crate) fn set_read_only_pairing_proxy_for_test(&mut self) {
+        let (client_ch, _server_ch) = zx::Channel::create();
+        let read_only_ch = client_ch
+            .replace_handle(zx::Rights::READ | zx::Rights::WAIT)
+            .expect("can remove write right");
+        self.pairing = PairingProxy::from_channel(fasync::Channel::from_channel(read_only_ch));
     }
 
     /// Removes the bond with the peer from the system via `sys.Access/Forget`.
@@ -1179,8 +1202,9 @@ pub(crate) mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
+    use async_test_helpers::run_while;
     use async_utils::PollExt;
-    use diagnostics_assertions::assert_data_tree;
+    use diagnostics_assertions::{DiagnosticsHierarchy, assert_data_tree};
     use fidl::client::QueryResponseFut;
     use fidl_fuchsia_bluetooth_sys::{
         AccessMarker, AccessRequestStream, PairingKeypress, PairingMarker, PairingRequestStream,
@@ -1770,13 +1794,7 @@ pub(crate) mod tests {
     #[fuchsia::test]
     async fn new_procedure_claim_delegate_error_does_not_insert_procedure() {
         let (mut manager, _mock) = MockPairing::new_with_manager().await;
-        // One-way FIDL calls ignore `PEER_CLOSED`, so use a channel without `WRITE` rights to
-        // make `set_pairing_delegate` fail when claiming the Pairing Delegate.
-        let (client_ch, _server_ch) = zx::Channel::create();
-        let read_only_ch = client_ch
-            .replace_handle(zx::Rights::READ | zx::Rights::WAIT)
-            .expect("can remove write right");
-        manager.pairing = PairingProxy::from_channel(fasync::Channel::from_channel(read_only_ch));
+        manager.set_read_only_pairing_proxy_for_test();
 
         let id = PeerId(123);
         assert_matches!(
@@ -2989,6 +3007,202 @@ pub(crate) mod tests {
         assert_matches!(manager.key_for_procedure(&name_id), Some(_));
     }
 
+    #[fuchsia::test]
+    async fn cancel_all_pairing_procedures_cancels_all_states_and_releases_delegate() {
+        let (mut manager, mut mock) = MockPairing::new_with_manager().await;
+        let inspect = inspect::Inspector::default();
+        manager.iattach(inspect.root(), "pairing").expect("can attach inspect");
+
+        // 1. Procedure in `AwaitingAccountKey` (completes pairing while another Initial procedure
+        // keeps Fast Pair in ownership of the PairingDelegate).
+        let account_key_id = PeerId(1);
+        let passkey_id = PeerId(2);
+        assert_matches!(
+            manager.new_pairing_procedure(
+                account_key_id,
+                keys::tests::example_aes_key(),
+                PairingType::Initial
+            ),
+            Ok(())
+        );
+        mock.expect_set_pairing_delegate().await;
+        assert_matches!(
+            manager.new_pairing_procedure(
+                passkey_id,
+                keys::tests::example_aes_key(),
+                PairingType::Initial
+            ),
+            Ok(())
+        );
+
+        let account_key_req_fut = mock.make_pairing_request(account_key_id, 111111);
+        assert_matches!(manager.select_next_some().now_or_never(), None);
+        assert_matches!(manager.compare_passkey(account_key_id, 111111), Ok(111111));
+        assert_eq!(account_key_req_fut.await.expect("fidl response"), (true, 111111));
+        mock.downstream_delegate_client
+            .on_pairing_complete(&account_key_id.into(), true)
+            .expect("valid fidl request");
+        assert_eq!(manager.select_next_some().await, account_key_id);
+
+        // 2. Procedure in `AwaitingPairingComplete`.
+        let pairing_complete_id = PeerId(3);
+        assert_matches!(
+            manager.new_pairing_procedure(
+                pairing_complete_id,
+                keys::tests::example_aes_key(),
+                PairingType::Initial
+            ),
+            Ok(())
+        );
+        let pairing_complete_req_fut = mock.make_pairing_request(pairing_complete_id, 333333);
+        assert_matches!(manager.select_next_some().now_or_never(), None);
+        assert_matches!(manager.compare_passkey(pairing_complete_id, 333333), Ok(333333));
+        assert_eq!(pairing_complete_req_fut.await.expect("fidl response"), (true, 333333));
+
+        // 3. Procedure in `AwaitingPersonalizedName`.
+        let name_id = PeerId(4);
+        assert_matches!(
+            manager.new_pairing_procedure(
+                name_id,
+                keys::tests::example_aes_key(),
+                PairingType::PersonalizedNameWrite
+            ),
+            Ok(())
+        );
+
+        // 4. `passkey_id` remains in `AwaitingPasskey` with a pending `OnPairingRequest`.
+        let pending_req_fut = mock.make_pairing_request(PeerId(20), 222222);
+        assert_matches!(manager.select_next_some().now_or_never(), None);
+        assert_eq!(manager.inspect_node.active_procedures.len(), 4);
+
+        // Canceling all procedures clears every state, rejects pending requests, removes active
+        // procedure inspect nodes, and releases the PairingDelegate once back to Upstream.
+        assert_matches!(manager.cancel_all_pairing_procedures(), Ok(()));
+        for id in [account_key_id, passkey_id, pairing_complete_id, name_id] {
+            assert_matches!(manager.key_for_procedure(&id), None);
+        }
+        assert_eq!(pending_req_fut.await.expect("fidl response"), (false, 0));
+        mock.expect_set_pairing_delegate().await;
+        assert_matches!(mock.downstream_pairing_server.next().now_or_never(), None);
+
+        assert_data_tree!(inspect, root: {
+            pairing: {
+                owner: "Upstream",
+                finished_procedures: {},
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    fn cancel_all_pairing_procedures_when_upstream_owns_delegate() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut setup_fut = pin!(MockPairing::new_with_manager());
+        let (mut manager, mut mock) =
+            exec.run_until_stalled(&mut setup_fut).expect("can create pairing manager");
+
+        // No active procedures and Upstream already owns the delegate: no-op with no churn.
+        assert_matches!(manager.cancel_all_pairing_procedures(), Ok(()));
+        assert_matches!(mock.downstream_pairing_server.next().now_or_never(), None);
+
+        // Complete pairing for a Fast Pair peer so it transitions to `AwaitingAccountKey` and
+        // releases the delegate back to `Upstream`.
+        let fp_id = PeerId(1);
+        assert_matches!(
+            manager.new_pairing_procedure(
+                fp_id,
+                keys::tests::example_aes_key(),
+                PairingType::Initial
+            ),
+            Ok(())
+        );
+        let _ = exec.run_until_stalled(&mut manager.next()).expect_pending("no stream item");
+        {
+            let mut expect_fut = pin!(mock.expect_set_pairing_delegate());
+            exec.run_until_stalled(&mut expect_fut).expect("claimed delegate");
+        }
+        let mut fp_req_fut = pin!(mock.make_pairing_request(fp_id, 555666));
+        let _ = exec.run_until_stalled(&mut manager.next()).expect_pending("no stream item");
+        assert_matches!(manager.compare_passkey(fp_id, 555666), Ok(555666));
+        assert_eq!(
+            exec.run_until_stalled(&mut fp_req_fut)
+                .expect("pairing response")
+                .expect("fidl response"),
+            (true, 555666)
+        );
+        mock.downstream_delegate_client
+            .on_pairing_complete(&fp_id.into(), true)
+            .expect("valid fidl request");
+        assert_eq!(exec.run_until_stalled(&mut manager.next()).expect("stream item"), Some(fp_id));
+        {
+            let mut expect_fut = pin!(mock.expect_set_pairing_delegate());
+            exec.run_until_stalled(&mut expect_fut).expect("released delegate");
+        }
+
+        // Also start a `PersonalizedNameWrite` procedure while Upstream owns the delegate.
+        let name_id = PeerId(2);
+        assert_matches!(
+            manager.new_pairing_procedure(
+                name_id,
+                keys::tests::example_aes_key(),
+                PairingType::PersonalizedNameWrite
+            ),
+            Ok(())
+        );
+
+        // Start a non-Fast Pair pairing relayed to the upstream delegate.
+        let upstream_id = PeerId(99);
+        let upstream_req_fut = mock.make_pairing_request(upstream_id, 123456);
+        let _ = exec.run_until_stalled(&mut manager.next()).expect_pending("no stream item");
+        let mut upstream_req_stream_fut = pin!(mock.upstream_delegate_server.select_next_some());
+        let (_peer, _method, passkey, upstream_responder) = exec
+            .run_until_stalled(&mut upstream_req_stream_fut)
+            .expect("relayed to upstream")
+            .expect("fidl request")
+            .into_on_pairing_request()
+            .unwrap();
+        assert_eq!(passkey, 123456);
+
+        // Canceling all Fast Pair procedures clears both post-pairing procedures without churning
+        // the delegate or disrupting the ongoing upstream pairing.
+        assert_matches!(manager.cancel_all_pairing_procedures(), Ok(()));
+        assert_matches!(manager.key_for_procedure(&fp_id), None);
+        assert_matches!(manager.key_for_procedure(&name_id), None);
+        assert_matches!(mock.downstream_pairing_server.next().now_or_never(), None);
+
+        let _ = upstream_responder.send(true, 123456);
+        let manager_fut = pin!(async {
+            let event = manager.next().await;
+            panic!("Unexpected pairing manager event {event:?}");
+        });
+        let (upstream_result, manager_fut) = run_while(&mut exec, manager_fut, upstream_req_fut);
+        assert_eq!(upstream_result.expect("fidl response"), (true, 123456));
+
+        mock.downstream_delegate_client
+            .on_pairing_complete(&upstream_id.into(), true)
+            .expect("valid fidl request");
+        let expect_complete_fut = pin!(mock.expect_on_pairing_complete(upstream_id));
+        let ((), _manager_fut) = run_while(&mut exec, manager_fut, expect_complete_fut);
+    }
+
+    #[fuchsia::test]
+    async fn cancel_all_pairing_procedures_returns_err_on_release_error() {
+        let (mut manager, mut mock) = MockPairing::new_with_manager().await;
+
+        let id = PeerId(123);
+        assert_matches!(
+            manager.new_pairing_procedure(id, keys::tests::example_aes_key(), PairingType::Initial),
+            Ok(())
+        );
+        mock.expect_set_pairing_delegate().await;
+        let pending_req_fut = mock.make_pairing_request(id, 555666);
+        assert_matches!(manager.select_next_some().now_or_never(), None);
+
+        manager.set_read_only_pairing_proxy_for_test();
+        assert_matches!(manager.cancel_all_pairing_procedures(), Err(Error::Fidl(_)));
+        assert_matches!(manager.key_for_procedure(&id), None);
+        assert_eq!(pending_req_fut.await.expect("fidl response"), (false, 0));
+    }
+
     #[test]
     fn pairing_manager_inspect_tree() {
         let mut exec = fasync::TestExecutor::new_with_fake_time();
@@ -3058,5 +3272,63 @@ pub(crate) mod tests {
                 }
             }
         });
+    }
+
+    #[fuchsia::test]
+    async fn cancel_pairing_procedure_removes_only_cancelled_inspect_node() {
+        let (mut manager, mut mock) = MockPairing::new_with_manager().await;
+        let inspect = inspect::Inspector::default();
+        manager.iattach(inspect.root(), "pairing").expect("can attach inspect");
+
+        let peer1 = PeerId(1);
+        let peer2 = PeerId(2);
+        assert_matches!(
+            manager.new_pairing_procedure(
+                peer1,
+                keys::tests::example_aes_key(),
+                PairingType::Initial
+            ),
+            Ok(())
+        );
+        mock.expect_set_pairing_delegate().await;
+        assert_matches!(
+            manager.new_pairing_procedure(
+                peer2,
+                keys::tests::example_aes_key(),
+                PairingType::Initial
+            ),
+            Ok(())
+        );
+
+        let active_le_ids = |hierarchy: &DiagnosticsHierarchy| -> Vec<String> {
+            let pairing_node = hierarchy.get_child("pairing").expect("pairing node");
+            let mut ids: Vec<String> = pairing_node
+                .children
+                .iter()
+                .filter(|child| child.name.starts_with("procedure_"))
+                .map(|child| {
+                    child
+                        .get_property("le_id")
+                        .expect("le_id property")
+                        .string()
+                        .expect("string property")
+                        .to_string()
+                })
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let hierarchy = inspect::reader::read(&inspect).await.expect("read inspect");
+        assert_eq!(active_le_ids(&hierarchy), vec![format!("{peer1}"), format!("{peer2}")]);
+
+        assert_matches!(manager.cancel_pairing_procedure(&peer1), Ok(()));
+        assert_matches!(mock.downstream_pairing_server.next().now_or_never(), None);
+
+        let hierarchy = inspect::reader::read(&inspect).await.expect("read inspect");
+        assert_eq!(active_le_ids(&hierarchy), vec![format!("{peer2}")]);
+        let finished_node =
+            hierarchy.get_child_by_path(&["pairing", "finished_procedures"]).expect("finished");
+        assert!(finished_node.children.is_empty());
     }
 }

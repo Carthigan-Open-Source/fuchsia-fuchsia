@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use super::socket_backed_by_zxio::run_udp_recvmsg_ebpf;
 use crate::security;
 use crate::task::{CurrentTask, EventHandler, WaitCanceler, Waiter};
 use crate::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
@@ -11,18 +12,22 @@ use crate::vfs::socket::{
     SocketType,
 };
 use crate::vfs::{
-    Anon, BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FileObjectState, FileOps,
-    FsNodeFlags, FsNodeInfo, SpliceOutputBuffer, fileops_impl_nonseekable, fileops_impl_noop_sync,
+    BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FileObjectState, FileOps,
+    SpliceOutputBuffer, fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::error;
 use starnix_uapi::errors::{Errno, errno};
-use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
 
-use super::socket_fs;
+/// Byte counts returned by [`SocketFile::recv_data`], without exposing peer address or ancillary
+/// data.
+pub(super) struct RecvDataInfo {
+    pub bytes_read: usize,
+    pub message_length: usize,
+}
 
 pub struct SocketFile {
     pub(super) socket: SocketHandle,
@@ -43,18 +48,7 @@ impl SocketFile {
         open_flags: OpenFlags,
         kernel_private: bool,
     ) -> Result<FileHandle, Errno> {
-        let fs = socket_fs(current_task.kernel());
-        security::file_system_resolve_security(current_task, &fs)?;
-        let mode = mode!(IFSOCK, 0o777);
-        let flags = if kernel_private { FsNodeFlags::IS_PRIVATE } else { FsNodeFlags::empty() };
-        let node = fs.create_node_with_flags(
-            None,
-            Anon::new_for_socket(),
-            FsNodeInfo::new(mode, current_task.current_fscred()),
-            flags,
-        );
-        socket.set_fs_node(&node);
-        security::socket_post_create(current_task, &socket);
+        let node = socket.attach_fs_node(current_task, kernel_private)?;
         Ok(FileObject::new_anonymous(current_task, SocketFile::new(socket), node, open_flags))
     }
 
@@ -99,7 +93,7 @@ impl FileOps for SocketFile {
         if data.available() == 0 {
             return Ok(0);
         }
-        let info = self.recvmsg(current_task, file, data, SocketMessageFlags::empty(), None)?;
+        let info = self.recv_data(current_task, file, data, SocketMessageFlags::empty())?;
         Ok(info.bytes_read)
     }
 
@@ -123,7 +117,7 @@ impl FileOps for SocketFile {
         } else {
             SocketMessageFlags::empty()
         };
-        let info = self.recvmsg(current_task, file, data, flags, None)?;
+        let info = self.recv_data(current_task, file, data, flags)?;
         Ok(info.bytes_read)
     }
 
@@ -256,15 +250,7 @@ impl SocketFile {
         Ok(bytes_written)
     }
 
-    /// Reads data from the socket in this file into `data`.
-    ///
-    /// # Parameters
-    /// - `file`: The file that will be used to wait if necessary.
-    /// - `task`: The task that the user buffers belong to.
-    /// - `data`: The user buffers to write to.
-    ///
-    /// Returns the number of bytes read, as well as any control message that was encountered.
-    pub fn recvmsg(
+    fn recv_internal(
         &self,
         current_task: &CurrentTask,
         file: &FileObject,
@@ -307,5 +293,43 @@ impl SocketFile {
             result?;
         }
         Ok(read_info)
+    }
+
+    /// Reads payload data from the socket into `data` and returns only byte and message lengths,
+    /// without exposing a peer address or ancillary data and without running the UDP `recvmsg`
+    /// eBPF hook.
+    ///
+    /// Used by `read`, `splice`, and `recvfrom` with a null source address pointer to match Linux.
+    pub(super) fn recv_data(
+        &self,
+        current_task: &CurrentTask,
+        file: &FileObject,
+        data: &mut dyn OutputBuffer,
+        flags: SocketMessageFlags,
+    ) -> Result<RecvDataInfo, Errno> {
+        let info = self.recv_internal(current_task, file, data, flags, None)?;
+        Ok(RecvDataInfo { bytes_read: info.bytes_read, message_length: info.message_length })
+    }
+
+    /// Reads data from the socket in this file into `data`, running the UDP `recvmsg` eBPF hook
+    /// before returning the full [`MessageReadInfo`] (including peer address and ancillary data).
+    ///
+    /// # Parameters
+    /// - `file`: The file that will be used to wait if necessary.
+    /// - `task`: The task that the user buffers belong to.
+    /// - `data`: The user buffers to write to.
+    ///
+    /// Returns the number of bytes read, as well as any control message that was encountered.
+    pub fn recvmsg(
+        &self,
+        current_task: &CurrentTask,
+        file: &FileObject,
+        data: &mut dyn OutputBuffer,
+        flags: SocketMessageFlags,
+        deadline: Option<zx::MonotonicInstant>,
+    ) -> Result<MessageReadInfo, Errno> {
+        let info = self.recv_internal(current_task, file, data, flags, deadline)?;
+        run_udp_recvmsg_ebpf(&self.socket, current_task, flags, info.address.as_ref())?;
+        Ok(info)
     }
 }

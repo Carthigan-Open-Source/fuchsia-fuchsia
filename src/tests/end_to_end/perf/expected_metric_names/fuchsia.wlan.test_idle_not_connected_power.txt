@@ -1,0 +1,3 @@
+[no-summarize-metrics]
+fuchsia.wlan.test_idle_not_connected_power: Power
+fuchsia.wlan.test_idle_not_connected_power: TotalEnergy

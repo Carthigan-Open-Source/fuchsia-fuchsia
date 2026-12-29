@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "magma_system_tests",
+    testonly = True,
+    srcs = [
+        "test_magma_driver.cc",
+        "test_magma_system_buffer.cc",
+        "test_magma_system_connection.cc",
+        "test_magma_system_context.cc",
+        "test_magma_system_device.cc",
+        "test_notification_handler.cc",
+        "test_primary_fidl_server.cc",
+    ],
+    implementation_deps = [
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/power/cpp/testing",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//src/graphics/magma/lib/magma/platform:connection_client",
+        "//src/graphics/magma/lib/magma/platform:event",
+        "//src/graphics/magma/lib/magma/platform:handle",
+        "//src/graphics/magma/lib/magma/platform:port",
+        "//src/graphics/magma/lib/magma/platform:semaphore",
+        "//src/graphics/magma/lib/magma/test_util:logger_init_helper",
+        "//src/graphics/magma/lib/magma/util:macros",
+        "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma_service/mock:msd_cpp",
+        "//src/graphics/magma/lib/magma_service/sys_driver",
+        "//src/graphics/magma/lib/magma_service/test_util:command_buffer_helper_cpp",
+        "//src/graphics/magma/lib/magma_service/test_util:platform_device_helper",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//src/graphics/magma/lib/magma/platform/zircon:buffer",
+            "//src/graphics/magma/lib/magma/platform/zircon:connection_client",
+        ],
+        "//conditions:default": [],
+    }),
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "magma_system_dfv2_test_executable",
+    srcs = ["test_magma_driver_base.cc"],
+    gn_output_name = "magma_system_dfv2_test",
+    deps = [
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
+        "//src/graphics/magma/lib/magma_service/mock:msd_cpp",
+        "//src/graphics/magma/lib/magma_service/sys_driver:magma_driver_base",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/trace",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "magma_sys_driver_test_executable",
+    gn_output_name = "magma_sys_driver_test",
+    deps = [
+        ":magma_system_tests",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "magma_sys_driver_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":magma_sys_driver_test_executable"],
+)
+
+fx_unittest_package(
+    name = "magma_system_dfv2_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":magma_system_dfv2_test_executable"],
+)

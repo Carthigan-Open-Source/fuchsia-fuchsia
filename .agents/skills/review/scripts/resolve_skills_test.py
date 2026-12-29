@@ -704,7 +704,7 @@ configs: {
             "src/connectivity/wlan/tests/core/ConnectToApTest.py",
             "src/testing/end_to_end/driver_stress_test/BUILD.gn",
             "src/testing/end_to_end/honeydew/honeydew/affordances/"
-            "connectivity/wlan/utils/errors.py",
+            "connectivity/wlan/errors.py",
             "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
             "openwrt_access_point.py",
             "src/tests/end_to_end/battery/battery_test.py",
@@ -720,7 +720,7 @@ configs: {
             "src/connectivity/wlan/tests/core/ConnectToApTest.py",
             "src/testing/end_to_end/driver_stress_test/BUILD.gn",
             "src/testing/end_to_end/honeydew/honeydew/affordances/"
-            "connectivity/wlan/utils/errors.py",
+            "connectivity/wlan/errors.py",
             "src/testing/end_to_end/mobly_controller/openwrt_access_point/"
             "openwrt_access_point.py",
             "src/tests/end_to_end/battery/battery_test.py",
@@ -1159,6 +1159,131 @@ configs: {
             ),
         )
 
+        fidl_style_skill = "tools/fidl/skills/fidl-style-review/SKILL.md"
+        fidl_files = [
+            "docs/development/languages/fidl/guides/style.md",
+            "examples/fidl/fuchsia.examples/echo.test.fidl",
+            "sdk/banjo/fuchsia.hardware.ethernet/ethernet.fidl",
+            "sdk/fidl/fuchsia.settings/BUILD.gn",
+            "sdk/fidl/fuchsia.settings/light.fidl",
+            "sdk/fidl/zbi/zbi.fidl",
+            "sdk/lib/fidl/cpp/example.fidl",
+            "sdk/lib/fidl/cpp/tests/hlcpp_conversion/fidl/protocols.test.fidl",
+            "sdk/lib/fidl/cpp/wire/tests/integration/protocol.test.fidl",
+            "sdk/lib/fidl_driver/example.fidl",
+            "sdk/lib/fidl_driver/tests/transport/transport.test.fidl",
+            "sdk/testing/fidl/frobinator.test.fidl",
+            "sdk/testing/fidl/protocols_tests/unknown_interactions.test.fidl",
+            "src/devices/tests/driver-runtime/test.fidl",
+            "src/devices/tools/fidlgen_banjo/tests/fidl/alias.test.fidl",
+            "src/lib/fidl/c/coding_tables_tests/coding_tables.test.fidl",
+            "src/lib/fidl/c/walker_tests/messages.test.fidl",
+            "src/lib/fidl/rust/external_tests/handle_rights.test.fidl",
+            "src/lib/fidl/rust/fidl/example.fidl",
+            "src/lib/fidl_codec/testdata/types.test.fidl",
+            "src/sys/component_manager/src/main.rs",
+            "src/sys/lib/routing/fidl/route_validator.fidl",
+            "src/tests/benchmarks/fidl/benchmark_suite/"
+            "bool_array.gen.test.fidl",
+            "src/tests/fidl/conformance_suite/bits_flexible.test.fidl",
+            "src/tests/fidl/dynsuite/client_suite/fidl/clientsuite.test.fidl",
+            "tools/fidl/fidlc/testdata/bits.test.fidl",
+            "tools/fidl/fidlc/tests/fidl/bad/fi-0001.noformat.test.fidl",
+            "tools/fidl/fidlgen_python/tests/fidl/test.python.reserved/"
+            "reserved.test.fidl",
+            "tools/fidl/fidlgen_rust_next/benchmark/benchmark.test.fidl",
+            "tools/fidl/fidlgen_rust_next/examples/calculator/calculator.fidl",
+            "tools/fidl/measure-tape/testdata/measuretape.test.fidl",
+            "zircon/tools/zither/testdata/bits/bits.test.fidl",
+            "zircon/vdso/vmo.fidl",
+        ]
+        fidl_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, fidl_files, root, project="fuchsia"
+            )
+        }
+        self.assertEqual(
+            fidl_resolved.get(fidl_style_skill),
+            [
+                "sdk/fidl/fuchsia.settings/light.fidl",
+                "sdk/lib/fidl/cpp/example.fidl",
+                "sdk/lib/fidl_driver/example.fidl",
+                "src/devices/tests/driver-runtime/test.fidl",
+                "src/lib/fidl/rust/fidl/example.fidl",
+                "src/sys/lib/routing/fidl/route_validator.fidl",
+                "tools/fidl/fidlgen_rust_next/examples/calculator/"
+                "calculator.fidl",
+            ],
+        )
+        self.assertFalse(
+            os.path.islink(os.path.join(root, fidl_style_skill)),
+            msg=f"CRACS skill path must not be a symlink: {fidl_style_skill}",
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(root, fidl_style_skill)),
+            msg=f"missing resolved skill: {fidl_style_skill}",
+        )
+        vendor_fidl_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text,
+                ["sdk/fidl/fuchsia.vendor.example/example.fidl"],
+                root,
+                project="vendor/google",
+            )
+        }
+        self.assertNotIn(fidl_style_skill, vendor_fidl_resolved)
+
+        shutdown_reason_skill = (
+            "src/developer/forensics/.agents/skills/add-shutdown-reason/"
+            "SKILL.md"
+        )
+        self.assertFalse(
+            os.path.islink(os.path.join(root, shutdown_reason_skill)),
+            msg=(
+                "CRACS skill path must not be a symlink: "
+                f"{shutdown_reason_skill}"
+            ),
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(root, shutdown_reason_skill)),
+            msg=f"missing resolved skill: {shutdown_reason_skill}",
+        )
+        shutdown_reason_files = (
+            "sdk/fidl/fuchsia.feedback/other.fidl",
+            "sdk/fidl/fuchsia.feedback/last_reboot_info.fidl",
+            "sdk/fidl/fuchsia.hardware.power.statecontrol/other.fidl",
+            "sdk/fidl/fuchsia.hardware.power.statecontrol/shutdown_reason.fidl",
+            "src/developer/forensics/other/foo.cc",
+            "src/developer/forensics/feedback/reboot_log/foo.cc",
+            "src/developer/forensics/feedback/reboot_log/tests/foo_unittest.cc",
+        )
+        shutdown_reason_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, shutdown_reason_files, root, project="fuchsia"
+            )
+        }
+        self.assertSequenceEqual(
+            shutdown_reason_resolved.get(shutdown_reason_skill, ()),
+            (
+                "sdk/fidl/fuchsia.feedback/last_reboot_info.fidl",
+                "sdk/fidl/fuchsia.hardware.power.statecontrol/"
+                "shutdown_reason.fidl",
+                "src/developer/forensics/feedback/reboot_log/foo.cc",
+                "src/developer/forensics/feedback/reboot_log/tests/"
+                "foo_unittest.cc",
+            ),
+        )
+        vendor_shutdown_reason_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, shutdown_reason_files, root, project="vendor/google"
+            )
+        }
+        self.assertNotIn(shutdown_reason_skill, vendor_shutdown_reason_resolved)
+
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
             [
@@ -1314,6 +1439,129 @@ configs: {
                         "files": ["src/foo.rs"],
                     }
                 ],
+            )
+
+    def test_empty_filter_matches_nothing(self):
+        self.assertFalse(
+            resolve_skills._filter_matches({}, "src/lib/foo.rs", "fuchsia")
+        )
+        empty_include_cfg = r"""
+configs: {
+  id: "empty-include"
+  skills: "rust_best_practices"
+  include_filters: {}
+}
+"""
+        self.assertEqual(
+            resolve_skills.resolve(empty_include_cfg, ["src/lib/foo.rs"], ROOT),
+            [],
+        )
+        empty_exclude_cfg = r"""
+configs: {
+  id: "empty-exclude"
+  skills: "rust_best_practices"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*\\.rs"
+  }
+  exclude_filters: {}
+}
+"""
+        self.assertEqual(
+            resolve_skills.resolve(empty_exclude_cfg, ["src/lib/foo.rs"], ROOT),
+            [
+                {
+                    "skill_path": (
+                        "/repo/.agents/skills/rust_best_practices/SKILL.md"
+                    ),
+                    "files": ["src/lib/foo.rs"],
+                }
+            ],
+        )
+
+    def test_skill_file_normalizes_trailing_slashes(self):
+        self.assertEqual(
+            resolve_skills.skill_file("foo/", ROOT),
+            "/repo/.agents/skills/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("  ./foo/  ", ROOT),
+            "/repo/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file(".//foo", ROOT),
+            "/repo/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("./src/devices/skills/foo/", ROOT),
+            "/repo/src/devices/skills/foo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("./docs/skills/x/SKILL.md/", ROOT),
+            "/repo/docs/skills/x/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("./SKILL.md", ROOT),
+            "/repo/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("SKILL.md", ROOT),
+            "/repo/.agents/skills/SKILL.md/SKILL.md",
+        )
+        self.assertEqual(
+            resolve_skills.skill_file("foo..bar", ROOT),
+            "/repo/.agents/skills/foo..bar/SKILL.md",
+        )
+
+    def test_skill_file_rejects_empty_and_escaping_paths(self):
+        for bad in (
+            "",
+            "   ",
+            ".",
+            "./",
+            "/",
+            "..",
+            "../outside",
+            "a/../b",
+            "a/../../outside",
+            "/etc/passwd",
+        ):
+            with self.subTest(skill=bad):
+                with self.assertRaises(ValueError):
+                    resolve_skills.skill_file(bad, ROOT)
+
+        with tempfile.TemporaryDirectory() as outer:
+            repo = os.path.join(outer, "repo")
+            outside = os.path.join(outer, "outside")
+            sibling = os.path.join(outer, "repo-outside")
+            skills_dir = os.path.join(repo, ".agents", "skills")
+            in_repo_target = os.path.join(
+                repo,
+                "build",
+                "bazel",
+                ".agents",
+                "skills",
+                "fuchsia-bazel-guidelines",
+            )
+            os.makedirs(skills_dir)
+            os.makedirs(outside)
+            os.makedirs(sibling)
+            os.makedirs(in_repo_target)
+            os.symlink(outside, os.path.join(skills_dir, "escape"))
+            os.symlink(sibling, os.path.join(skills_dir, "sibling-escape"))
+            os.symlink(
+                in_repo_target,
+                os.path.join(skills_dir, "fuchsia-bazel-guidelines"),
+            )
+            with self.assertRaises(ValueError):
+                resolve_skills.skill_file("escape", repo)
+            with self.assertRaises(ValueError):
+                resolve_skills.skill_file("sibling-escape", repo)
+            self.assertEqual(
+                resolve_skills.skill_file("fuchsia-bazel-guidelines", repo),
+                os.path.join(
+                    skills_dir, "fuchsia-bazel-guidelines", "SKILL.md"
+                ),
             )
 
 

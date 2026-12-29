@@ -39,6 +39,12 @@ std::vector<scheduling::FuturePresentationInfo> MockFrameScheduler::GetFuturePre
   return {};
 }
 
+void MockFrameScheduler::SetSessionSkipsOnFramePresented(SessionId session_id) {
+  if (set_session_skips_on_frame_presented_callback_) {
+    set_session_skips_on_frame_presented_callback_(session_id);
+  }
+}
+
 void MockFrameScheduler::RemoveSession(SessionId session_id) {
   if (remove_session_callback_) {
     remove_session_callback_(session_id);

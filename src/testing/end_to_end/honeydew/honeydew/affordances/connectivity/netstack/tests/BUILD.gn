@@ -2,9 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/python/python_host_test.gni")
-import("//build/python/python_mobly_test.gni")
-import("//build/testing/environments.gni")
 
 assert(is_host, "Python only supported in host toolchains.")
 
@@ -24,18 +23,9 @@ python_host_test("unit_tests") {
 
 # LINT.ThenChange(BUILD.bazel:unit_tests)
 
-python_mobly_test("functional_tests") {
-  main_source = "functional_tests.py"
-  libraries = [
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
-  ]
-  environments = [
-    # Only enable for AEMU-x64 as host-tests aren't supported on QEMU-arm64.
-    aemu_env,
-    nuc11_env,
-    vim3_env,
-    nelson_env,
-    sherlock_env,
-  ]
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("functional_tests") {
+  tests = [ "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/netstack/tests:functional_tests" ]
+  test_kinds = [ "e2e" ]
 }

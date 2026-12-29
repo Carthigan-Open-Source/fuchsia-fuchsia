@@ -94,11 +94,6 @@ board_input_bundle("main_bundle") {
       package_set = "bootfs"
       driver_components = [ "meta/aml-trip.cm" ]
     },
-    {
-      package_target = "//src/devices/suspend/drivers/generic-suspend:package"
-      package_set = "bootfs"
-      driver_components = [ "meta/generic-suspend.cm" ]
-    },
 
     # Base drivers that are in bootfs when base doesn't exist.
     {

@@ -6,11 +6,11 @@ use crate::errors::FifoError;
 use crate::header::{
     FIFO_STATE_CLOSED, ReservationBacked, SharedStateWord, TRANSACTION_METADATA_MAX_AMOUNT,
 };
+use crate::platform::{Mutex, Signals, Vmo, wait_one_infinite};
 use crate::{
     FIFO_CLOSED_SIGNAL, FIFO_READABLE_SIGNAL, FIFO_WRITABLE_SIGNAL, MappedFifoVmo, bincode_options,
 };
 use bincode::Options;
-use fuchsia_sync::Mutex;
 use serde::Serialize;
 use std::fmt;
 use std::marker::PhantomData;
@@ -62,7 +62,7 @@ pub struct CommitResult {
 impl<T> FifoWriter<T> {
     /// Creates a new writer interface over `vmo` with the negotiated `capacity_slots`.
     /// The slot size in bytes is automatically derived from the VMO size and capacity.
-    pub fn new(vmo: zx::Vmo, capacity_slots: u32) -> Result<Self, FifoError> {
+    pub fn new(vmo: Vmo, capacity_slots: u32) -> Result<Self, FifoError> {
         let mapping = MappedFifoVmo::new(vmo, capacity_slots)?;
         Ok(Self {
             mapping,
@@ -79,7 +79,7 @@ impl<T> FifoWriter<T> {
     }
 
     /// Returns a reference to the underlying VMO.
-    pub fn vmo(&self) -> &zx::Vmo {
+    pub fn vmo(&self) -> &Vmo {
         self.mapping.vmo()
     }
 
@@ -158,11 +158,9 @@ impl<T> FifoWriter<T> {
             let (cb_before_sleep, cb_after_signal);
             let vmo = {
                 let guard = fifo.lock();
-                // Load `shared_state` (`has_room`, `Ordering::Acquire`) before `fifo_state`
-                // (`is_closed`, `Ordering::Acquire`). Because the reader never advances `read_ptr`
-                // after setting `FIFO_STATE_CLOSED`, preventing Load-Load reordering ensures we
-                // never observe `is_closed() == false` followed by room freed right before the
-                // reader closed.
+                // Check `has_room()` and `is_closed()` before sleeping. `is_closed()` takes
+                // precedence so a closed FIFO fails promptly even if slots were freed before
+                // closing.
                 let has_room = guard.has_room();
                 if guard.is_closed() {
                     return Err(FifoError::BadState);
@@ -173,7 +171,7 @@ impl<T> FifoWriter<T> {
                 // De-assert any stale `FIFO_WRITABLE_SIGNAL` (`signal(clear_mask, set_mask)`)
                 // before sleeping, then re-check `has_room` and `is_closed` in case the reader
                 // drained or closed right before we cleared the signal.
-                guard.vmo().signal(FIFO_WRITABLE_SIGNAL, zx::Signals::empty())?;
+                guard.vmo().signal(FIFO_WRITABLE_SIGNAL, Signals::empty())?;
                 let has_room = guard.has_room();
                 if guard.is_closed() {
                     return Err(FifoError::BadState);
@@ -181,7 +179,7 @@ impl<T> FifoWriter<T> {
                 if has_room {
                     // Re-assert `FIFO_WRITABLE_SIGNAL` in case another concurrent waiter already
                     // dropped the mutex and is about to enter `wait_one`.
-                    guard.vmo().signal(zx::Signals::empty(), FIFO_WRITABLE_SIGNAL)?;
+                    guard.vmo().signal(Signals::empty(), FIFO_WRITABLE_SIGNAL)?;
                     return Ok(());
                 }
                 #[cfg(test)]
@@ -197,9 +195,7 @@ impl<T> FifoWriter<T> {
                 cb();
             }
 
-            let signals = vmo
-                .wait_one(FIFO_WRITABLE_SIGNAL | FIFO_CLOSED_SIGNAL, zx::MonotonicInstant::INFINITE)
-                .to_result()?;
+            let signals = wait_one_infinite(&vmo, FIFO_WRITABLE_SIGNAL | FIFO_CLOSED_SIGNAL)?;
 
             #[cfg(test)]
             if let Some(cb) = cb_after_signal {
@@ -229,11 +225,8 @@ impl<T: Serialize + ReservationBacked> FifoWriter<T> {
     pub fn write_transaction(&mut self, item: &T) -> Result<CommitResult, FifoError> {
         // `Ordering::Acquire` on `shared_state` pairs with the `Ordering::Release` `read_ptr`
         // updates in `FifoReader` (preserved across RMW release sequences) so the reader's slot
-        // reads happen-before we overwrite a reclaimed slot on wrap-around. It also prevents the
-        // subsequent `is_closed()` `Acquire` load from reordering ahead of `shared_state`, which
-        // combined with the reader never advancing `read_ptr` after setting `FIFO_STATE_CLOSED`
-        // ensures we never observe `is_closed() == false` followed by room freed right before
-        // closing.
+        // reads and preceding credit replenishments happen-before we reserve metadata space or
+        // overwrite a reclaimed slot on wrap-around.
         let current = SharedStateWord(self.mapping.shared_state_atomic().load(Ordering::Acquire));
         if self.is_closed() {
             return Err(FifoError::BadState);
@@ -273,9 +266,7 @@ impl<T: Serialize + ReservationBacked> FifoWriter<T> {
 
         // 2. Write the length-prefixed payload into our reserved slot before publishing
         // `write_ptr`.
-        let total_len = self.scratch_buf.len();
-        let mut slot_slice = self.mapping.slot_mut_slice(slot_idx);
-        slot_slice.subslice_mut(0..total_len).copy_from_slice(&self.scratch_buf);
+        self.mapping.write_slot(slot_idx, &self.scratch_buf);
 
         #[cfg(test)]
         if let Some(cb) = &self.callback_after_payload_write {
@@ -285,11 +276,10 @@ impl<T: Serialize + ReservationBacked> FifoWriter<T> {
         // 3. Atomically increment `write_ptr` using `update`.
         // `Ordering::AcqRel` on success: the `Release` half pairs with the `Ordering::Acquire`
         // loads/RMWs in `FifoReader` so our slot payload writes and `reserve_metadata_space`
-        // deduction happen-before the reader's slot reads and tamper check (and preserves active
-        // `read_ptr` release sequences), while the `Acquire` half pairs with the `Ordering::AcqRel`
-        // / `Ordering::Release` `layer_seq` updates in `FifoReader::seal_layer_and_drain` and
-        // `FifoReader::increment_layer_seq` when reading `old_state.layer_seq()`.
-        // `Ordering::Relaxed` suffices for `fetch_order` for the initial/retry load.
+        // deduction happen-before the reader's slot reads and tamper check. The `Acquire` half is
+        // a defensive barrier (RMW coherence on `shared_state` already guarantees visibility of
+        // `old_state.layer_seq()`, and any RMW continues a release sequence regardless of
+        // ordering). `Ordering::Relaxed` suffices for `fetch_order` on initial/retry loads.
         let old_state = SharedStateWord(self.mapping.shared_state_atomic().update(
             Ordering::AcqRel,
             Ordering::Relaxed,
@@ -310,7 +300,7 @@ impl<T: Serialize + ReservationBacked> FifoWriter<T> {
 
         // 5. If FIFO was previously empty, signal VMO as readable (FIFO_READABLE_SIGNAL)
         if old_state.is_empty() {
-            self.vmo().signal(zx::Signals::empty(), FIFO_READABLE_SIGNAL)?;
+            self.vmo().signal(Signals::empty(), FIFO_READABLE_SIGNAL)?;
         }
 
         Ok(CommitResult { tx_seq: old_state.write_ptr(), new_layer_seq, layers_sealed })

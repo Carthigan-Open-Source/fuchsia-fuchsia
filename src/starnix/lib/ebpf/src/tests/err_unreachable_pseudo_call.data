@@ -5,4 +5,4 @@
 0x0000000000000095
 0x0000000100001085
 -- error
-unsupported call type
+at PC 2: unsupported call type 1

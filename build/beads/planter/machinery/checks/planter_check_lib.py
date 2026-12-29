@@ -30,6 +30,9 @@ EXCLUDED_GLOBAL_DIRS = {
 BAZEL_TEST_RULES = {
     "cc_test",
     "driver_bind_bytecode_test",
+    "emulator_go_test",
+    "ffx_e2e_test",
+    "fuzzer_package",
     "fx_bootfs_test",
     "fx_cc_test_binary",
     "fx_test",
@@ -45,20 +48,41 @@ BAZEL_TEST_RULES = {
     "host_shac_test",
     "host_test",
     "host_test_data_files",
+    "python_mobly_test",
     "rust_test",
     "rustc_test",
     "wrap_host_rust_test",
 }
 
+# Bazel test tags and `bazel_test_suite(test_kinds = ...)` values matching
+# //build/bazel/rules/host_tests/test_tags.bzl, //build/bazel/bazel_test_suite.gni,
+# and //build/bazel/scripts/bazel_tests_utils.py.
+E2E_TAG = "fuchsia:e2e"
+NEEDS_ASSEMBLY_TAG = "fuchsia:needs_assembly"
+DEFAULT_BAZEL_TEST_KINDS = ("bootfs", "device", "host")
+VALID_BAZEL_TEST_KINDS = frozenset({"bootfs", "device", "host", "e2e"})
+
 # Rules and macros that produce the `fx_test`, `fx_bootfs_test`, and
 # `host_test` rule kinds, which `fx gen` discovers from `bazel_test_suite()`
 # patterns.
+BOOTFS_TEST_RULES = frozenset({"fx_bootfs_test"})
 DEVICE_TEST_RULES = frozenset(
-    {"fx_bootfs_test", "fx_test", "fx_unittest_package"}
+    {"fuzzer_package", "fx_bootfs_test", "fx_test", "fx_unittest_package"}
+)
+# Host test macros that unconditionally attach E2E_TAG ("fuchsia:e2e") in-tree.
+E2E_TEST_RULES = frozenset(
+    {"emulator_go_test", "ffx_e2e_test", "python_mobly_test"}
+)
+# Host test macros that require a device or assembly/emulator runtime and
+# therefore cannot execute under `fx bazel test --config=host --config=remote`.
+NON_REMOTE_HOST_TEST_RULES = frozenset(
+    {"emulator_go_test", "ffx_e2e_test", "python_mobly_test"}
 )
 HOST_TEST_RULES = {
     "define_and_wrap_host_rust_test",
     "driver_bind_bytecode_test",
+    "emulator_go_test",
+    "ffx_e2e_test",
     "golden_test",
     "host_cc_test",
     "host_go_test",
@@ -71,15 +95,22 @@ HOST_TEST_RULES = {
 }
 # The subset that passes `tags` on to the discovered target, so that tagging them
 # "manual" keeps recursive patterns from selecting them. The other macros (e.g.
-# host_rustc_test, host_go_test, host_cc_test) need an `exclude_tests` entry instead.
+# host_cc_test) need an `exclude_tests` entry instead.
 MANUAL_TAG_FORWARDING_TEST_RULES = {
+    "define_and_wrap_host_rust_test",
     "driver_bind_bytecode_test",
+    "emulator_go_test",
+    "ffx_e2e_test",
+    "fuzzer_package",
     "fx_bootfs_test",
     "fx_test",
     "fx_unittest_package",
+    "host_go_test",
     "host_py_test",
+    "host_rustc_test",
     "host_test",
     "python_mobly_test",
+    "wrap_host_rust_test",
 }
 
 GN_NON_TARGET_KEYWORDS = {
@@ -558,6 +589,18 @@ def git_ws_lines(git_root, args, repo_prefix="", timeout=None):
     )
 
 
+def git_pathspec_lines(
+    git_root, prefix_args, ws_path, repo_prefix="", timeout=None
+):
+    """Runs a pathspec-scoped `git` command in `git_root` for `ws_path`."""
+    spec = to_repo_pathspec(ws_path, repo_prefix)
+    if spec is None:
+        return []
+    return git_lines(
+        git_root, list(prefix_args) + ["--", spec], timeout=timeout
+    )
+
+
 def git_show(git_root, ref, ws_path, repo_prefix="", default="", timeout=None):
     """Reads `ws_path` at `ref` from `git_root`, translating `ws_path` via `repo_prefix`."""
     if not git_root or not ref:
@@ -846,6 +889,7 @@ def has_uncommitted_worktree_edits(workdir, target_dirs=None):
         path = to_workspace_path(raw_path, repo_prefix)
         if (
             path.startswith("third_party/bazel_vendor/")
+            or path.startswith("build/info/jiri_generated/")
             or "/__pycache__/" in path
             or path.startswith("__pycache__/")
             or path.endswith(".pyc")
@@ -1904,7 +1948,7 @@ def read_review_diff_findings(workdir=None):
         if not path or not os.path.isfile(path):
             return []
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             return data if isinstance(data, list) else []
         except Exception:
@@ -1996,6 +2040,35 @@ def strip_comments(text, blank=False):
 def blank_comments(text):
     """Replaces `#` comments outside strings with spaces, preserving offsets and lines."""
     return strip_comments(text, blank=True)
+
+
+def gn_code(text):
+    """Blanks out GN `#` comments outside double-quoted strings, preserving offsets."""
+    if not text:
+        return ""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            if c == "\\" and i + 1 < n:
+                out.append(text[i : i + 2])
+                i += 2
+                continue
+            in_str = c != '"'
+        elif c == '"':
+            in_str = True
+        elif c == "#":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 # Allow //docs/ `{% includecode %}` repoints that follow a BUILD.gn region tag into
@@ -2453,11 +2526,110 @@ def external_repo_blocked_test_remediation(
     )
 
 
+_HOST_ONLY_ENV_NAMES = frozenset(
+    {
+        "basic_envs",
+        "host_env",
+        "linux_arm64_env",
+        "linux_env",
+        "linux_x64_env",
+        "mac_env",
+    }
+)
+_DEVICE_ENV_NAME_RE = re.compile(
+    r"(?:^|_)(?:aemu|emu|qemu|crosvm|astro|sherlock|nelson|vim3|nuc\d*|iris|"
+    r"sorrel|hickory|luis|kola|lilac|kudzu|maple|fuchsia_envs|all_fuchsia_envs|"
+    r"ap)(?:_|$)"
+)
+
+
+def _iter_bazel_ast_tokens(node):
+    """Yields `(raw_str_or_name, is_label_literal)` tokens from a Starlark list/select AST expr."""
+    if node is None:
+        return
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield node.value, True
+    elif isinstance(node, ast.Name):
+        if node.id != "None":
+            yield node.id, False
+    elif isinstance(node, (ast.List, ast.Tuple)):
+        for elt in node.elts:
+            yield from _iter_bazel_ast_tokens(elt)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        yield from _iter_bazel_ast_tokens(node.left)
+        yield from _iter_bazel_ast_tokens(node.right)
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "select"
+        and node.args
+        and isinstance(node.args[0], ast.Dict)
+    ):
+        for val in node.args[0].values:
+            yield from _iter_bazel_ast_tokens(val)
+
+
+def bazel_ast_has_tag(tags_node, tag_literal, tag_symbols=()):
+    """Returns True if a Starlark `tags` AST expr statically contains `tag_literal` or a symbol."""
+    return any(
+        (is_lit and val == tag_literal) or (not is_lit and val in tag_symbols)
+        for val, is_lit in _iter_bazel_ast_tokens(tags_node)
+    )
+
+
+def bazel_ast_has_e2e_tag(tags_node):
+    """Returns True if a Starlark `tags` AST expr contains `E2E_TAG` / `"fuchsia:e2e"`."""
+    return bazel_ast_has_tag(tags_node, E2E_TAG, ("E2E_TAG",))
+
+
+def bazel_ast_has_device_environments(envs_node):
+    """Returns True if a `host_test`-family `environments` AST expr targets a device environment."""
+    for raw, is_lit in _iter_bazel_ast_tokens(envs_node):
+        if is_lit:
+            norm = re.sub(r"^@@?//", "//", raw.strip())
+            if norm.startswith("//build/testing/environments:"):
+                if norm.split(":", 1)[1] not in _HOST_ONLY_ENV_NAMES:
+                    return True
+                continue
+            env_name = norm.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+        else:
+            env_name = raw
+        if env_name not in _HOST_ONLY_ENV_NAMES and _DEVICE_ENV_NAME_RE.search(
+            env_name
+        ):
+            return True
+    return False
+
+
+def bazel_test_kind(rule, tags_node=None):
+    """Returns the GN `bazel_test_suite(test_kinds = ...)` kind for a Bazel test call.
+
+    Returns one of `"bootfs"`, `"device"`, `"e2e"`, `"host"`, or `None` when
+    `rule` is not a recognized discoverable test rule. Mirrors
+    `//build/bazel/scripts/bazel_tests_utils.py`, classifying `host_test`-family
+    targets as `"e2e"` strictly by `"fuchsia:e2e"` (`E2E_TAG`) rather than
+    `environments`.
+    """
+    if rule in BOOTFS_TEST_RULES:
+        return "bootfs"
+    if rule in DEVICE_TEST_RULES:
+        return "device"
+    if rule in E2E_TEST_RULES:
+        return "e2e"
+    if rule in HOST_TEST_RULES:
+        if bazel_ast_has_e2e_tag(tags_node):
+            return "e2e"
+        return "host"
+    return None
+
+
 @dataclasses.dataclass(frozen=True)
 class BazelTestPatternGroup:
-    """One `bazel_test_suite(tests = ..., exclude_tests = ...)` in GN.
+    """One `bazel_test_suite(tests = ..., exclude_tests = ..., test_kinds = ...)` in GN.
 
-    `tests` and `exclude_tests` hold the literal `//...` strings of those lists.
+    `tests` and `exclude_tests` hold the literal `//...` strings of those lists,
+    and `test_kinds` holds the selected kind strings (defaulting to
+    `("bootfs", "device", "host")` when omitted).
     """
 
     gn_file: str
@@ -2465,6 +2637,7 @@ class BazelTestPatternGroup:
     name: str
     tests: tuple[str, ...]
     exclude_tests: tuple[str, ...]
+    test_kinds: tuple[str, ...] = DEFAULT_BAZEL_TEST_KINDS
 
     @property
     def gn_dir(self):
@@ -2477,6 +2650,9 @@ class BazelTestPatternGroup:
 
 _BAZEL_TEST_PATTERN_TARGET_RE = re.compile(
     r'\bbazel_test_suite\(\s*"([^"]+)"\s*\)\s*\{'
+)
+_TEST_KINDS_SCAN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|([{}])|\btest_kinds\s*([+-]?=)\s*\['
 )
 _bazel_test_pattern_groups_cache = {}
 
@@ -2513,6 +2689,57 @@ def _gn_string_list(body, attr):
     return out
 
 
+def _parse_gn_test_kinds(body):
+    """Parses `test_kinds` from a comment-blanked GN `bazel_test_suite` block body.
+
+    Mirrors `//scripts/shac/bazel_lint/checks/no_undiscovered_test_targets.py`:
+    defaults to `DEFAULT_BAZEL_TEST_KINDS` when omitted, applies unconditional
+    `=`, `+=`, and `-=` in order, and unions conditional-only assignments with
+    `DEFAULT_BAZEL_TEST_KINDS`.
+    """
+    kinds = []
+    has_uncond_assign = False
+    depth = 0
+    pos = 0
+    while True:
+        m = _TEST_KINDS_SCAN_RE.search(body, pos)
+        if not m:
+            break
+        brace, op = m.group(1), m.group(2)
+        if brace == "{":
+            depth += 1
+            pos = m.end()
+            continue
+        if brace == "}":
+            depth = max(0, depth - 1)
+            pos = m.end()
+            continue
+        if not op:
+            pos = m.end()
+            continue
+        end = find_closing_delim(body, m.end() - 1, "[", "]")
+        vals = [
+            v
+            for v in re.findall(r'"([^"]*)"', body[m.end() : end])
+            if v in VALID_BAZEL_TEST_KINDS
+        ]
+        conditional = depth > 0
+        if op == "=" and not conditional:
+            has_uncond_assign = True
+            kinds = list(dict.fromkeys(vals))
+        elif op in ("=", "+="):
+            kinds = list(dict.fromkeys([*kinds, *vals]))
+        elif op == "-=" and not conditional:
+            drop = set(vals)
+            kinds = [k for k in kinds if k not in drop]
+        pos = end + 1
+    if has_uncond_assign:
+        return tuple(kinds)
+    if kinds:
+        return tuple(dict.fromkeys((*DEFAULT_BAZEL_TEST_KINDS, *kinds)))
+    return DEFAULT_BAZEL_TEST_KINDS
+
+
 def parse_bazel_test_pattern_groups(gn_text, gn_file):
     """Returns the `BazelTestPatternGroup`s defined in one GN file's text.
 
@@ -2533,6 +2760,7 @@ def parse_bazel_test_pattern_groups(gn_text, gn_file):
                 name=name,
                 tests=tuple(tests),
                 exclude_tests=tuple(_gn_string_list(body, "exclude_tests")),
+                test_kinds=_parse_gn_test_kinds(body),
             )
         )
     return groups
@@ -2567,34 +2795,47 @@ def find_bazel_test_pattern_groups(workdir):
         repo_dir = os.path.join(wdir, repo_rel) if repo_rel else wdir
         if repo_rel and not os.path.exists(os.path.join(repo_dir, ".git")):
             continue
-        try:
-            out = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    repo_dir,
-                    "grep",
-                    # A migration may add a new BUILD.gn with the area suite.
-                    "--untracked",
-                    "-l",
-                    "-E",
-                    r"\bbazel_test_suite\(",
-                    "--",
-                    "*.gn",
-                    "*.gni",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=300,
-                check=False,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            out = ""
+        # Query tracked files separately from untracked files: `git grep
+        # --untracked` prunes `.gitignore`-matched directories and silently
+        # omits force-tracked (`git add -f`) files inside them. Listing
+        # untracked non-ignored `.gn`/`.gni` files via `git ls-files` still
+        # discovers newly added area BUILD.gn files without grepping the
+        # tracked tree twice.
+        matched = set()
+        for git_args in (
+            [
+                "grep",
+                "-l",
+                "-E",
+                r"\bbazel_test_suite\(",
+                "--",
+                "*.gn",
+                "*.gni",
+            ],
+            [
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "*.gn",
+                "*.gni",
+            ],
+        ):
+            try:
+                out = subprocess.run(
+                    ["git", "-C", repo_dir, *git_args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            matched.update(r.strip() for r in out.splitlines() if r.strip())
         rels += [
-            os.path.join(repo_rel, r.strip()) if repo_rel else r.strip()
-            for r in out.splitlines()
-            if r.strip()
+            os.path.join(repo_rel, r) if repo_rel else r
+            for r in sorted(matched)
         ]
     groups = []
     for rel in rels:
@@ -2608,16 +2849,19 @@ def find_bazel_test_pattern_groups(workdir):
     return groups
 
 
-def bazel_test_selection(groups, label, manual=False):
+def bazel_test_selection(groups, label, manual=False, test_kind=None):
     """Returns `(selecting, excluding)` lists of groups for one Bazel test.
 
-    A group selects the test when one of its `tests` entries matches and none
-    of its exclusions do. Like `bazel test`, recursive patterns skip tests
-    tagged "manual", so those are only selected when listed by label.
+    A group selects the test when its `test_kinds` includes `test_kind` (when
+    provided), one of its `tests` entries matches, and none of its exclusions
+    do. Like `bazel test`, recursive patterns skip tests tagged "manual", so
+    those are only selected when listed by label.
     """
     label = normalize_bazel_test_label(label)
     selecting, excluding = [], []
     for g in groups:
+        if test_kind is not None and test_kind not in g.test_kinds:
+            continue
         if any(bazel_test_pattern_matches(p, label) for p in g.exclude_tests):
             excluding.append(g)
             continue
@@ -2630,18 +2874,22 @@ def bazel_test_selection(groups, label, manual=False):
     return selecting, excluding
 
 
-def nearest_bazel_test_suite_for_package(groups, pkg):
+def nearest_bazel_test_suite_for_package(groups, pkg, test_kind=None):
     """Returns the area `bazel_test_suite` for `pkg`.
 
     That's the deepest suite in `pkg` or an ancestor whose patterns cover
-    `pkg`, else the deepest ancestor suite, or `None` when no ancestor has one.
-    A deeper suite that doesn't cover `pkg` (e.g. one listing a few labels)
-    shouldn't win over an area suite that does.
+    `pkg` (and whose `test_kinds` includes `test_kind`, when provided), else
+    the deepest matching ancestor suite (except for `test_kind == "e2e"`, where
+    non-covering product/specific suites are skipped), or `None` when no
+    matching ancestor exists. A deeper suite that doesn't cover `pkg` (e.g.
+    one listing a few labels) shouldn't win over an area suite that does.
     """
     pkg = pkg.strip("/")
     probe = f"//{pkg}:_"
     best, best_key = None, None
     for g in groups:
+        if test_kind is not None and test_kind not in g.test_kinds:
+            continue
         d = g.gn_dir
         if d and pkg != d and not pkg.startswith(d + "/"):
             continue
@@ -2650,6 +2898,8 @@ def nearest_bazel_test_suite_for_package(groups, pkg):
         ) and not any(
             bazel_test_pattern_matches(p, probe) for p in g.exclude_tests
         )
+        if test_kind == "e2e" and not covers:
+            continue
         key = (covers, len(d.split("/")) if d else 0)
         if best_key is None or key > best_key:
             best, best_key = g, key
@@ -4972,3 +5222,1207 @@ def is_host_test_data_consumed_via_rust_deps(
             ) and _matches_any_rust_callable(caller_clean, hop2_syms):
                 return True
     return False
+
+
+_MANIFEST_PROJECT_RE = re.compile(r"<project\b([^>]*)/?>", re.S)
+_MANIFEST_ATTR_RE = re.compile(r'\b(path|revision)\s*=\s*"([^"]+)"')
+_GN_ERROR_AT_RE = re.compile(r"(?:ERROR\s+at|See)\s+//([^\s:]+):\d+:\d+")
+_GN_PRIMARY_ERROR_AT_RE = re.compile(r"ERROR\s+at\s+//([^\s:]+):\d+:\d+")
+_GN_IMPORT_RE = re.compile(r'\bimport\(\s*"([^"$]+)"\s*\)')
+
+
+def find_skewed_jiri_subprojects(workdir):
+    """Collects nested jiri git subprojects whose HEAD differs from `manifests/`."""
+    if not workdir:
+        return []
+    manifests_dir = os.path.join(workdir, "manifests")
+    if not os.path.isdir(manifests_dir):
+        return []
+    pinned = {}
+    for root, dirnames, filenames in os.walk(manifests_dir):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        for fn in filenames:
+            if fn.endswith((".lock", ".json", ".md", ".py")):
+                continue
+            fpath = os.path.join(root, fn)
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as mf:
+                    txt = mf.read()
+            except OSError:
+                continue
+            if "<project" not in txt:
+                continue
+            txt = re.sub(r"<!--[\s\S]*?-->", "", txt)
+            for m_proj in _MANIFEST_PROJECT_RE.finditer(txt):
+                attrs = dict(_MANIFEST_ATTR_RE.findall(m_proj.group(1)))
+                sub_p = (attrs.get("path") or "").strip("/")
+                rev = (attrs.get("revision") or "").strip()
+                if (
+                    sub_p
+                    and sub_p != "."
+                    and re.fullmatch(r"[0-9a-f]{40}", rev)
+                ):
+                    pinned[sub_p] = rev
+    skewed = []
+    for sub_p, exp_rev in sorted(pinned.items()):
+        sub_abs = os.path.join(workdir, sub_p)
+        if not os.path.exists(os.path.join(sub_abs, ".git")):
+            continue
+        act_rev = git_output(
+            sub_abs, ["rev-parse", "HEAD"], default="", strip=True, timeout=5
+        )
+        if re.fullmatch(r"[0-9a-f]{40}", act_rev) and act_rev != exp_rev:
+            peeled_exp = git_output(
+                sub_abs,
+                ["rev-parse", "--verify", f"{exp_rev}^{{commit}}"],
+                default="",
+                strip=True,
+                timeout=5,
+            )
+            if peeled_exp != act_rev:
+                skewed.append((sub_p, act_rev, exp_rev))
+    return skewed
+
+
+def _collect_gn_and_imported_texts(workdir, gn_files, max_depth=2):
+    """Resolves literal GN `import(...)` targets up to `max_depth` hops from `gn_files`."""
+    seen = set()
+    frontier = [os.path.normpath(p).strip("/") for p in gn_files if p]
+    texts = []
+    touched_files = []
+    for _ in range(max_depth + 1):
+        next_frontier = []
+        for rel_p in frontier:
+            if not rel_p or rel_p in seen or rel_p.startswith(".."):
+                continue
+            seen.add(rel_p)
+            touched_files.append(rel_p)
+            try:
+                with open(
+                    os.path.join(workdir, rel_p),
+                    encoding="utf-8",
+                    errors="replace",
+                ) as gf:
+                    content = gf.read()
+            except OSError:
+                continue
+            if not content:
+                continue
+            texts.append(content)
+            cur_dir = os.path.dirname(rel_p)
+            for imp in _GN_IMPORT_RE.findall(gn_code(content)):
+                if imp.startswith("//"):
+                    imp_rel = os.path.normpath(imp[2:]).strip("/")
+                else:
+                    imp_rel = os.path.normpath(
+                        os.path.join(cur_dir, imp)
+                    ).strip("/")
+                if imp_rel not in seen and not imp_rel.startswith(".."):
+                    next_frontier.append(imp_rel)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return touched_files, "\n".join(texts)
+
+
+def unrelated_gn_jiri_subproject_skew(
+    output,
+    workdir,
+    changed_paths=(),
+    target_dirs=(),
+    change_base="HEAD",
+    git_root=None,
+    repo_prefix=None,
+    include_bazel_note=True,
+):
+    """Detects pre-existing `fx gen` failures in untouched GN files due to jiri skew."""
+    if not output or not workdir:
+        return None
+    primary_files = [
+        os.path.normpath(m.group(1)).strip("/")
+        for m in _GN_PRIMARY_ERROR_AT_RE.finditer(output)
+    ]
+    if not primary_files:
+        return None
+    if changed_paths is None:
+        raw_changed = changed_files(
+            workdir, change_base=change_base, target_dirs=target_dirs or None
+        )
+    else:
+        raw_changed = changed_paths
+    changed_set = {os.path.normpath(p).strip("/") for p in raw_changed if p}
+    if any(p == "manifests" or p.startswith("manifests/") for p in changed_set):
+        return None
+    if git_pathspec_lines(
+        workdir, ["diff", "--name-only", "HEAD"], "manifests"
+    ):
+        return None
+    tdirs = [os.path.normpath(d).strip("/") for d in (target_dirs or ()) if d]
+    if git_root is None or repo_prefix is None:
+        res_root, res_pref = resolve_git_context(
+            workdir, target_dirs=tdirs or None
+        )
+        if git_root is None:
+            git_root = res_root
+        if repo_prefix is None:
+            repo_prefix = res_pref
+    trace_files = list(
+        dict.fromkeys(
+            os.path.normpath(m.group(1)).strip("/")
+            for m in _GN_ERROR_AT_RE.finditer(output)
+        )
+    )
+    touched_files, combined_gn_txt = _collect_gn_and_imported_texts(
+        workdir, trace_files
+    )
+    same_git_root = bool(
+        git_root and os.path.realpath(git_root) == os.path.realpath(workdir)
+    )
+    for rel_f in touched_files:
+        if rel_f in changed_set:
+            return None
+        if git_pathspec_lines(
+            git_root,
+            ["diff", "--name-only", change_base],
+            rel_f,
+            repo_prefix=repo_prefix,
+        ):
+            return None
+        if (
+            not same_git_root
+            and to_repo_path(rel_f, repo_prefix) is None
+            and git_pathspec_lines(
+                workdir, ["diff", "--name-only", "HEAD"], rel_f
+            )
+        ):
+            return None
+        if any(rel_f == d or rel_f.startswith(d + "/") for d in tdirs):
+            return None
+    skewed = find_skewed_jiri_subprojects(workdir)
+    if not skewed:
+        return None
+    search_blob = output + "\n" + combined_gn_txt
+    matched = [
+        (sub_p, act_rev, exp_rev)
+        for sub_p, act_rev, exp_rev in skewed
+        if sub_p in search_blob
+    ]
+    if not matched:
+        return None
+    shown = ", ".join(
+        f"`{sp}` (at {act[:12]}, manifest pins {exp[:12]})"
+        for sp, act, exp in matched[:4]
+    )
+    base_msg = (
+        f"`fx gen` failed in untouched `//{primary_files[0]}` because jiri subproject(s) "
+        f"({shown}) do not match `manifests/` at `HEAD` (pre-existing workspace jiri skew)."
+    )
+    if not include_bazel_note:
+        return base_msg
+    return (
+        f"{base_msg} Do not edit `//{primary_files[0]}` or the subproject(s); "
+        "the changed packages are still verified by `shac_check` and the Bazel build steps."
+    )
+
+
+# Strip Go line and block comments outside string and raw-string literals.
+_GO_COMMENT_OR_STR_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|`[^`]*`)|//[^\n]*|/\*.*?\*/',
+    re.S,
+)
+
+
+def _strip_go_comments(go_src):
+    if not go_src:
+        return ""
+
+    def _repl(match):
+        if match.group(1) is not None:
+            return match.group(1)
+        return "\n" if "\n" in match.group(0) else " "
+
+    return _GO_COMMENT_OR_STR_RE.sub(_repl, go_src)
+
+
+def _unquote_go_string(lit):
+    if len(lit) >= 2 and (
+        (lit[0] == "`" and lit[-1] == "`") or (lit[0] == '"' and lit[-1] == '"')
+    ):
+        return lit[1:-1]
+    return lit
+
+
+# Extract top-level Go string `const` bindings (`ident -> value`) from Go source text.
+def extract_go_string_consts(go_src):
+    clean = _strip_go_comments(go_src)
+    if not clean:
+        return {}
+    consts = {}
+    single_re = re.compile(
+        r'\bconst\s+([A-Za-z_]\w*)(?:\s+string)?\s*=\s*("(?:\\.|[^"\\])*"|`[^`]*`)'
+    )
+    for m in single_re.finditer(clean):
+        consts[m.group(1)] = _unquote_go_string(m.group(2))
+    block_re = re.compile(
+        r'\bconst\s*\(((?:"(?:\\.|[^"\\])*"|`[^`]*`|[^)])*)\)',
+        re.S,
+    )
+    entry_re = re.compile(
+        r'(?m)^\s*([A-Za-z_]\w*)(?:\s+string)?\s*=\s*("(?:\\.|[^"\\])*"|`[^`]*`)'
+    )
+    for bm in block_re.finditer(clean):
+        for em in entry_re.finditer(bm.group(1)):
+            consts[em.group(1)] = _unquote_go_string(em.group(2))
+    return consts
+
+
+# Parse `bazelRuleToGNTemplate` from `build/tools/bazel2gn` Go sources, resolving Go
+# string `const` identifiers declared across the `bazel2gn` package.
+def parse_bazel2gn_rule_map(go_src):
+    clean = _strip_go_comments(go_src)
+    if not clean:
+        return {}
+    consts = extract_go_string_consts(clean)
+    m = re.search(
+        r"\bvar\s+(?:bazelRuleToGNTemplate|knownRules)\s*=\s*"
+        r'map\[string\][A-Za-z0-9_]+\s*\{((?:"(?:\\.|[^"\\])*"|`[^`]*`|[^}])*)\}',
+        clean,
+        re.S,
+    )
+    if m:
+        body = m.group(1)
+    elif not re.search(r"\b(?:package|func|var)\b", clean):
+        body = clean
+    else:
+        return {}
+    entry_re = re.compile(
+        r'(?:^|[{,])\s*(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))\s*:\s*'
+        r'(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))',
+        re.M,
+    )
+    out = {}
+    for em in entry_re.finditer(body):
+        lit_key, ident_key, lit_val, ident_val = em.groups()
+        rule_name = (
+            lit_key if lit_key is not None else consts.get(ident_key, "")
+        )
+        if not rule_name or not re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*", rule_name
+        ):
+            continue
+        if lit_val is not None:
+            gn_tmpl = lit_val
+        elif (
+            ident_val == "noGNEquivalent"
+            or consts.get(ident_val) == "__NO_GN_EQUIVALENT__"
+        ):
+            gn_tmpl = "noGNEquivalent"
+        else:
+            gn_tmpl = consts.get(ident_val, ident_val)
+        out[rule_name] = gn_tmpl
+    return out
+
+
+# Read concatenated non-test `.go` sources from `build/tools/bazel2gn` in the worktree
+# or at `git_rev` so rule maps and cross-file Go constants resolve consistently.
+def read_bazel2gn_go_sources(workdir, git_rev=None):
+    rel_dir = "build/tools/bazel2gn"
+    if git_rev:
+        try:
+            ls_out = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    workdir,
+                    "ls-tree",
+                    "--name-only",
+                    git_rev,
+                    f"{rel_dir}/",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        specs = [
+            f"{git_rev}:{p.strip()}"
+            for p in ls_out.splitlines()
+            if p.strip().endswith(".go") and not p.strip().endswith("_test.go")
+        ]
+        if not specs:
+            return ""
+        try:
+            return subprocess.run(
+                ["git", "-C", workdir, "show", *specs],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=30,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    b2gn_dir = os.path.join(workdir, "build", "tools", "bazel2gn")
+    try:
+        names = sorted(os.listdir(b2gn_dir))
+    except OSError:
+        return ""
+    chunks = []
+    for fn in names:
+        if fn.endswith(".go") and not fn.endswith("_test.go"):
+            try:
+                with open(os.path.join(b2gn_dir, fn), encoding="utf-8") as gf:
+                    chunks.append(gf.read())
+            except OSError:
+                pass
+    return "\n".join(chunks)
+
+
+_GN_NON_DEP_ATTRS = frozenset(
+    {
+        "visibility",
+        "assert_no_deps",
+        "friend",
+        "output_name",
+        "package_name",
+        "component_name",
+        "crate_name",
+        "binary_name",
+        "library_name",
+        "test_component_name",
+        "sdk_name",
+        "manifest",
+        "expectations",
+        "source_root",
+        "sources",
+        "public",
+        "inputs",
+        "outputs",
+        "args",
+        "cflags",
+        "cflags_cc",
+        "defines",
+        "include_dirs",
+        "configs",
+        "public_configs",
+        "all_dependent_configs",
+        "metadata",
+    }
+)
+_GN_TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_GN_IDENT_RE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+_GN_INTERP_TOKEN_RE = re.compile(
+    r"\$\{([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\}|\$([A-Za-z_]\w*)(?![A-Za-z0-9_])"
+)
+_GN_EXCLUDED_ATTR_RE = re.compile(r"^_?excluded_")
+
+
+def _gn_lookup_var(env, dotted_name):
+    """Looks up `ident` or `ident.field...` inside `env`, returning `(found, val)`."""
+    parts = dotted_name.split(".")
+    if parts[0] not in env:
+        return False, None
+    cur = env[parts[0]]
+    for part in parts[1:]:
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _gn_interp_string(raw_str, env):
+    """Expands `${var}`, `${scope.field}`, and `$var` tokens known in `env`."""
+    if "$" not in raw_str or not env:
+        return raw_str
+    out = raw_str
+    for _ in range(4):
+
+        def _repl(match):
+            key = match.group(1) or match.group(2)
+            found, val = _gn_lookup_var(env, key)
+            return val if found and isinstance(val, str) else match.group(0)
+
+        nxt = _GN_INTERP_TOKEN_RE.sub(_repl, out)
+        if nxt == out or "$" not in nxt:
+            return nxt
+        out = nxt
+    return out
+
+
+def _gn_extract_local_target_name(label_str, clean_pkg):
+    """Returns the local GN target name if `label_str` resolves to `clean_pkg`."""
+    if not isinstance(label_str, str):
+        return None
+    stripped = re.sub(r"\([^()]*\)$", "", label_str.strip())
+    if not stripped or "$" in stripped:
+        return None
+    name = None
+    if stripped.startswith(":"):
+        name = stripped[1:]
+    elif clean_pkg and stripped.startswith(f"//{clean_pkg}:"):
+        name = stripped[len(clean_pkg) + 3 :]
+    elif clean_pkg and stripped == f"//{clean_pkg}":
+        name = os.path.basename(clean_pkg)
+    if name and _GN_TARGET_NAME_RE.match(name):
+        return name
+    return None
+
+
+def _gn_is_dep_attr(attr_name):
+    """True if `attr_name` may hold GN dependency/component/test labels."""
+    root = attr_name.split(".", 1)[0]
+    return (
+        bool(root)
+        and not root.startswith("_")
+        and root not in _GN_NON_DEP_ATTRS
+        and not _GN_EXCLUDED_ATTR_RE.match(root)
+    )
+
+
+def _gn_record_refs(value, clean_pkg, refs):
+    """Records resolved local target names from a string or list attribute value."""
+    if isinstance(value, str):
+        tname = _gn_extract_local_target_name(value, clean_pkg)
+        if tname:
+            refs.add(tname)
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                tname = _gn_extract_local_target_name(item, clean_pkg)
+                if tname:
+                    refs.add(tname)
+
+
+def _gn_skip_ws(src, pos):
+    n = len(src)
+    while pos < n and src[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _gn_read_string(src, pos):
+    """Reads a double-quoted GN string starting at `pos`, returning `(raw, next_pos)`."""
+    n = len(src)
+    i = pos + 1
+    chars = []
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            chars.append(src[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            return "".join(chars), i + 1
+        chars.append(ch)
+        i += 1
+    return "".join(chars), n
+
+
+def _gn_clone_env(env):
+    cloned = {}
+    for k, v in env.items():
+        if isinstance(v, list):
+            cloned[k] = list(v)
+        elif isinstance(v, dict):
+            cloned[k] = dict(v)
+        else:
+            cloned[k] = v
+    return cloned
+
+
+def _gn_merge_branch_envs(base_env, branch_envs):
+    """Merges state from uncertain `if`/`else` branches back into `base_env`."""
+    all_keys = set(base_env.keys())
+    for benv in branch_envs:
+        all_keys.update(benv.keys())
+    for key in all_keys:
+        base_val = base_env.get(key)
+        bvals = [benv[key] for benv in branch_envs if key in benv]
+        if not bvals:
+            continue
+        if isinstance(base_val, list) and all(
+            isinstance(v, list) for v in bvals
+        ):
+            merged = list(base_val)
+            for blist in bvals:
+                tail = (
+                    blist[len(base_val) :]
+                    if blist[: len(base_val)] == base_val
+                    else blist
+                )
+                for item in tail:
+                    if item not in merged:
+                        merged.append(item)
+            base_env[key] = merged
+        elif key not in base_env:
+            if all(isinstance(v, list) for v in bvals):
+                merged = []
+                for blist in bvals:
+                    for item in blist:
+                        if item not in merged:
+                            merged.append(item)
+                base_env[key] = merged
+            else:
+                base_env[key] = bvals[0]
+        elif len(bvals) == 1:
+            base_env[key] = bvals[0]
+
+
+def _gn_split_top_level_op(expr, op):
+    """Splits `expr` on `op` (`||` or `&&`) outside quotes and parentheses."""
+    parts = []
+    depth = 0
+    in_str = False
+    start = 0
+    i = 0
+    n = len(expr)
+    oplen = len(op)
+    while i < n:
+        ch = expr[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            in_str = ch != '"'
+        elif ch == '"':
+            in_str = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and expr[i : i + oplen] == op:
+            parts.append(expr[start:i])
+            i += oplen
+            start = i
+            continue
+        i += 1
+    if not parts:
+        return None
+    parts.append(expr[start:])
+    return parts
+
+
+def _gn_eval_cond(cond_str, env):
+    """Three-valued evaluator (`True`, `False`, or `None` when unknown) for GN conditions."""
+    s = cond_str.strip()
+    if not s:
+        return None
+    while (
+        s.startswith("(") and find_closing_delim(s, 0, "(", ")") == len(s) - 1
+    ):
+        s = s[1:-1].strip()
+    or_parts = _gn_split_top_level_op(s, "||")
+    if or_parts is not None:
+        saw_unknown = False
+        for part in or_parts:
+            res = _gn_eval_cond(part, env)
+            if res is True:
+                return True
+            if res is None:
+                saw_unknown = True
+        return None if saw_unknown else False
+    and_parts = _gn_split_top_level_op(s, "&&")
+    if and_parts is not None:
+        saw_unknown = False
+        for part in and_parts:
+            res = _gn_eval_cond(part, env)
+            if res is False:
+                return False
+            if res is None:
+                saw_unknown = True
+        return None if saw_unknown else True
+    if s.startswith("!"):
+        inner = _gn_eval_cond(s[1:], env)
+        return None if inner is None else (not inner)
+    m_def = re.match(r"^defined\(\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)$", s)
+    if m_def:
+        dotted = m_def.group(1)
+        parts = dotted.split(".")
+        if len(parts) == 1:
+            return True if parts[0] in env else None
+        if parts[0] not in env:
+            return None
+        cur = env[parts[0]]
+        for part in parts[1:]:
+            if not isinstance(cur, dict):
+                return None
+            if part not in cur:
+                return False
+            cur = cur[part]
+        return True
+    m_cmp = re.match(
+        r'^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(==|!=)\s*"((?:[^"\\]|\\.)*)"$',
+        s,
+    )
+    if m_cmp:
+        found, val = _gn_lookup_var(env, m_cmp.group(1))
+        if not found or not isinstance(val, str):
+            return None
+        rhs = _gn_interp_string(m_cmp.group(3), env)
+        return (val == rhs) if m_cmp.group(2) == "==" else (val != rhs)
+    if s == "true":
+        return True
+    if s == "false":
+        return False
+    if _GN_IDENT_RE.fullmatch(s):
+        found, val = _gn_lookup_var(env, s)
+        return val if found and isinstance(val, bool) else None
+    return None
+
+
+def _gn_eval_primary(
+    src, pos, env, top_env, templates, clean_pkg, refs, depth, budget
+):
+    """Evaluates one primary GN expression starting at `pos`."""
+    pos = _gn_skip_ws(src, pos)
+    n = len(src)
+    if pos >= n:
+        return None, pos
+    ch = src[pos]
+    if ch == '"':
+        raw, nxt = _gn_read_string(src, pos)
+        return _gn_interp_string(raw, env), nxt
+    if ch == "{":
+        close_i = find_closing_delim(src, pos, "{", "}")
+        scope_dict = {}
+        _gn_exec_block(
+            src[pos + 1 : close_i],
+            _gn_clone_env(env),
+            top_env,
+            templates,
+            clean_pkg,
+            refs,
+            in_target=False,
+            depth=depth + 1,
+            budget=budget,
+            capture_scope=scope_dict,
+        )
+        return scope_dict, min(close_i + 1, n)
+    if ch == "[":
+        close_i = find_closing_delim(src, pos, "[", "]")
+        items = []
+        cur = pos + 1
+        while cur < close_i and budget[0] > 0:
+            cur = _gn_skip_ws(src, cur)
+            if cur >= close_i:
+                break
+            if src[cur] == ",":
+                cur += 1
+                continue
+            prev_cur = cur
+            item_val, cur = _gn_eval_expr(
+                src,
+                cur,
+                env,
+                top_env,
+                templates,
+                clean_pkg,
+                refs,
+                depth,
+                budget,
+            )
+            if item_val is not None:
+                items.append(item_val)
+            cur = _gn_skip_ws(src, cur)
+            if cur < close_i and src[cur] == ",":
+                cur += 1
+            elif cur == prev_cur:
+                cur += 1
+        return items, min(close_i + 1, n)
+    m_num = re.match(r"-?\d+", src[pos:])
+    if m_num:
+        return None, pos + m_num.end()
+    m_id = _GN_IDENT_RE.match(src, pos)
+    if m_id:
+        ident = m_id.group(0)
+        nxt = _gn_skip_ws(src, m_id.end())
+        if nxt < n and src[nxt] == "(":
+            close_p = find_closing_delim(src, nxt, "(", ")")
+            if ident == "get_label_info":
+                arg0, _ = _gn_eval_expr(
+                    src,
+                    nxt + 1,
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    depth,
+                    budget,
+                )
+                if isinstance(arg0, str):
+                    return arg0, min(close_p + 1, n)
+            return None, min(close_p + 1, n)
+        if ident == "true":
+            return True, m_id.end()
+        if ident == "false":
+            return False, m_id.end()
+        found, val = _gn_lookup_var(env, ident)
+        if found:
+            if isinstance(val, list):
+                return list(val), m_id.end()
+            if isinstance(val, dict):
+                return dict(val), m_id.end()
+            return val, m_id.end()
+        return None, m_id.end()
+    return None, pos
+
+
+def _gn_eval_expr(
+    src, pos, env, top_env, templates, clean_pkg, refs, depth, budget
+):
+    """Evaluates a GN expression including `+` list concatenation."""
+    val, pos = _gn_eval_primary(
+        src, pos, env, top_env, templates, clean_pkg, refs, depth, budget
+    )
+    n = len(src)
+    while budget[0] > 0:
+        ws = _gn_skip_ws(src, pos)
+        if ws >= n or src[ws] != "+" or (ws + 1 < n and src[ws + 1] == "="):
+            break
+        rhs, nxt = _gn_eval_primary(
+            src, ws + 1, env, top_env, templates, clean_pkg, refs, depth, budget
+        )
+        if nxt <= ws + 1:
+            break
+        pos = nxt
+        if isinstance(val, list) and isinstance(rhs, list):
+            val = val + rhs
+        elif isinstance(rhs, list) and val is None:
+            val = list(rhs)
+    return val, pos
+
+
+def _gn_apply_forward_vars(args_src, env, capture_scope):
+    """Applies `forward_variables_from(invoker, ...)` inside a template or target body."""
+    m_src = _GN_IDENT_RE.match(args_src.strip())
+    if not m_src:
+        return
+    found, src_scope = _gn_lookup_var(env, m_src.group(0))
+    if not found or not isinstance(src_scope, dict):
+        return
+    rest = args_src[args_src.find(m_src.group(0)) + len(m_src.group(0)) :]
+    comma = rest.find(",")
+    if comma < 0:
+        return
+    rest = rest[comma + 1 :].strip()
+    keys = []
+    excluded = set()
+    if rest.startswith('"*"'):
+        keys = list(src_scope.keys())
+        after = rest[3:].lstrip()
+        if after.startswith(","):
+            excluded.update(re.findall(r'"((?:[^"\\]|\\.)*)"', after[1:]))
+    elif rest.startswith("["):
+        end_b = find_closing_delim(rest, 0, "[", "]")
+        keys = re.findall(r'"((?:[^"\\]|\\.)*)"', rest[1:end_b])
+    for key in keys:
+        if key in excluded or key not in src_scope:
+            continue
+        val = src_scope[key]
+        copied = (
+            list(val)
+            if isinstance(val, list)
+            else (dict(val) if isinstance(val, dict) else val)
+        )
+        env[key] = copied
+        if capture_scope is not None:
+            capture_scope[key] = copied
+
+
+def _gn_apply_assign(target_dict, lhs, op, val):
+    """Applies `=`, `+=`, or `-=` to `target_dict` (ignoring dotted LHS updates)."""
+    if "." in lhs:
+        return
+    if op == "=":
+        if val is not None:
+            target_dict[lhs] = val
+    elif op == "+=":
+        if isinstance(val, list):
+            cur = target_dict.get(lhs)
+            if isinstance(cur, list):
+                cur.extend(val)
+            else:
+                target_dict[lhs] = list(val)
+    elif op == "-=":
+        if isinstance(val, list) and isinstance(target_dict.get(lhs), list):
+            target_dict[lhs] = [x for x in target_dict[lhs] if x not in val]
+
+
+def _gn_exec_block(
+    src,
+    env,
+    top_env,
+    templates,
+    clean_pkg,
+    refs,
+    in_target=False,
+    depth=0,
+    budget=None,
+    capture_scope=None,
+    max_depth=8,
+    max_foreach=256,
+):
+    """Conservatively executes a comment-blanked GN block to expand local label refs."""
+    if budget is None:
+        budget = [10000]
+    if depth > max_depth or budget[0] <= 0:
+        return
+    pos = 0
+    n = len(src)
+    while pos < n and budget[0] > 0:
+        pos = _gn_skip_ws(src, pos)
+        if pos >= n:
+            break
+        budget[0] -= 1
+        prev_pos = pos
+        m_id = _GN_IDENT_RE.match(src, pos)
+        if not m_id:
+            pos += 1
+            continue
+        ident = m_id.group(0)
+        after_id = _gn_skip_ws(src, m_id.end())
+        if after_id < n and src[after_id] == "(":
+            close_p = find_closing_delim(src, after_id, "(", ")")
+            args_str = src[after_id + 1 : close_p]
+            after_p = _gn_skip_ws(src, close_p + 1)
+            if ident == "if" and after_p < n and src[after_p] == "{":
+                branches = []
+                cur_cond = args_str
+                cur_open = after_p
+                while True:
+                    cur_close = find_closing_delim(src, cur_open, "{", "}")
+                    branches.append((cur_cond, src[cur_open + 1 : cur_close]))
+                    nxt = _gn_skip_ws(src, cur_close + 1)
+                    m_else = re.match(r"else\b", src[nxt:])
+                    if not m_else:
+                        pos = min(cur_close + 1, n)
+                        break
+                    after_else = _gn_skip_ws(src, nxt + m_else.end())
+                    m_elif = re.match(r"if\s*\(", src[after_else:])
+                    if m_elif:
+                        ep_open = after_else + m_elif.end() - 1
+                        ep_close = find_closing_delim(src, ep_open, "(", ")")
+                        eb_open = _gn_skip_ws(src, ep_close + 1)
+                        if eb_open < n and src[eb_open] == "{":
+                            cur_cond = src[ep_open + 1 : ep_close]
+                            cur_open = eb_open
+                            continue
+                    if after_else < n and src[after_else] == "{":
+                        ec_close = find_closing_delim(src, after_else, "{", "}")
+                        branches.append((None, src[after_else + 1 : ec_close]))
+                        pos = min(ec_close + 1, n)
+                        break
+                    pos = min(cur_close + 1, n)
+                    break
+                uncertain_envs = []
+                uncertain_caps = []
+                for idx, (b_cond, b_body) in enumerate(branches):
+                    cval = (
+                        True if b_cond is None else _gn_eval_cond(b_cond, env)
+                    )
+                    if cval is False:
+                        continue
+                    if cval is True and not uncertain_envs:
+                        _gn_exec_block(
+                            b_body,
+                            env,
+                            top_env,
+                            templates,
+                            clean_pkg,
+                            refs,
+                            in_target=in_target,
+                            depth=depth + 1,
+                            budget=budget,
+                            capture_scope=capture_scope,
+                            max_depth=max_depth,
+                            max_foreach=max_foreach,
+                        )
+                        break
+                    for _, rem_body in branches[idx:]:
+                        b_env = _gn_clone_env(env)
+                        b_cap = (
+                            _gn_clone_env(capture_scope)
+                            if capture_scope is not None
+                            else None
+                        )
+                        _gn_exec_block(
+                            rem_body,
+                            b_env,
+                            top_env,
+                            templates,
+                            clean_pkg,
+                            refs,
+                            in_target=in_target,
+                            depth=depth + 1,
+                            budget=budget,
+                            capture_scope=b_cap,
+                            max_depth=max_depth,
+                            max_foreach=max_foreach,
+                        )
+                        uncertain_envs.append(b_env)
+                        if b_cap is not None:
+                            uncertain_caps.append(b_cap)
+                    break
+                if uncertain_envs:
+                    _gn_merge_branch_envs(env, uncertain_envs)
+                    if capture_scope is not None and uncertain_caps:
+                        if in_target:
+                            for b_cap in (capture_scope, *uncertain_caps):
+                                for bk, bv in b_cap.items():
+                                    if _gn_is_dep_attr(bk) and not isinstance(
+                                        bv, list
+                                    ):
+                                        _gn_record_refs(bv, clean_pkg, refs)
+                        _gn_merge_branch_envs(capture_scope, uncertain_caps)
+                continue
+            if ident == "foreach" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                body = src[after_p + 1 : close_b]
+                m_fe = re.match(r"\s*([A-Za-z_]\w*)\s*,", args_str)
+                if m_fe:
+                    loop_var = m_fe.group(1)
+                    iter_val, _ = _gn_eval_expr(
+                        args_str,
+                        m_fe.end(),
+                        env,
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        depth,
+                        budget,
+                    )
+                    if isinstance(iter_val, list):
+                        had_prev = loop_var in env
+                        prev_val = env.get(loop_var)
+                        for item in iter_val[:max_foreach]:
+                            if budget[0] <= 0:
+                                break
+                            env[loop_var] = item
+                            _gn_exec_block(
+                                body,
+                                env,
+                                top_env,
+                                templates,
+                                clean_pkg,
+                                refs,
+                                in_target=in_target,
+                                depth=depth + 1,
+                                budget=budget,
+                                capture_scope=capture_scope,
+                                max_depth=max_depth,
+                                max_foreach=max_foreach,
+                            )
+                        if had_prev:
+                            env[loop_var] = prev_val
+                        else:
+                            env.pop(loop_var, None)
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "template" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                t_name, _ = _gn_eval_expr(
+                    args_str,
+                    0,
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    depth,
+                    budget,
+                )
+                if isinstance(t_name, str) and t_name and "$" not in t_name:
+                    templates[t_name] = (
+                        src[after_p + 1 : close_b],
+                        _gn_clone_env(env),
+                    )
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "set_defaults" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "declare_args" and after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                _gn_exec_block(
+                    src[after_p + 1 : close_b],
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    in_target=False,
+                    depth=depth + 1,
+                    budget=budget,
+                    capture_scope=capture_scope,
+                    max_depth=max_depth,
+                    max_foreach=max_foreach,
+                )
+                pos = min(close_b + 1, n)
+                continue
+            if after_p < n and src[after_p] == "{":
+                close_b = find_closing_delim(src, after_p, "{", "}")
+                body = src[after_p + 1 : close_b]
+                resolved_name, _ = _gn_eval_expr(
+                    args_str,
+                    0,
+                    env,
+                    top_env,
+                    templates,
+                    clean_pkg,
+                    refs,
+                    depth,
+                    budget,
+                )
+                if ident in templates:
+                    invoker_scope = {}
+                    _gn_exec_block(
+                        body,
+                        _gn_clone_env(env),
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        in_target=False,
+                        depth=depth + 1,
+                        budget=budget,
+                        capture_scope=invoker_scope,
+                        max_depth=max_depth,
+                        max_foreach=max_foreach,
+                    )
+                    tmpl_body, def_env = templates[ident]
+                    tmpl_env = _gn_clone_env(top_env)
+                    tmpl_env.update(_gn_clone_env(def_env))
+                    if isinstance(resolved_name, str):
+                        tmpl_env["target_name"] = resolved_name
+                    tmpl_env["invoker"] = invoker_scope
+                    _gn_exec_block(
+                        tmpl_body,
+                        tmpl_env,
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        in_target=False,
+                        depth=depth + 1,
+                        budget=budget,
+                        max_depth=max_depth,
+                        max_foreach=max_foreach,
+                    )
+                else:
+                    target_env = _gn_clone_env(env)
+                    target_scope = {}
+                    if isinstance(resolved_name, str):
+                        target_env["target_name"] = resolved_name
+                    _gn_exec_block(
+                        body,
+                        target_env,
+                        top_env,
+                        templates,
+                        clean_pkg,
+                        refs,
+                        in_target=True,
+                        depth=depth + 1,
+                        budget=budget,
+                        capture_scope=target_scope,
+                        max_depth=max_depth,
+                        max_foreach=max_foreach,
+                    )
+                    for attr, attr_val in target_scope.items():
+                        if _gn_is_dep_attr(attr):
+                            _gn_record_refs(attr_val, clean_pkg, refs)
+                pos = min(close_b + 1, n)
+                continue
+            if ident == "forward_variables_from":
+                _gn_apply_forward_vars(args_str, env, capture_scope)
+            pos = min(close_p + 1, n)
+            continue
+        m_op = re.match(r"(\+=|-=|=(?!=))", src[after_id:])
+        if m_op:
+            op = m_op.group(1)
+            val, nxt = _gn_eval_expr(
+                src,
+                after_id + len(op),
+                env,
+                top_env,
+                templates,
+                clean_pkg,
+                refs,
+                depth,
+                budget,
+            )
+            _gn_apply_assign(env, ident, op, val)
+            if depth == 0 and capture_scope is None and not in_target:
+                _gn_apply_assign(top_env, ident, op, val)
+            if capture_scope is not None:
+                _gn_apply_assign(capture_scope, ident, op, val)
+            pos = max(nxt, after_id + len(op))
+            continue
+        pos = max(m_id.end(), prev_pos + 1)
+
+
+def expand_gn_local_label_refs(gn_text, pkg_dir="", workdir="", base_rev=""):
+    """Returns local target names referenced in `gn_text` after expanding GN vars, loops, and templates.
+
+    Evaluates scalar strings, lists, lists of scopes (`[{ field = ... }]`), `foreach(...)`,
+    and invocations of same-file (or same-package imported `.gni`) `template(...)` definitions.
+    Uninvoked template bodies, unused variables, subtracted deps (`-=`), and non-dep attributes
+    (`visibility`, `assert_no_deps`, etc.) are excluded.
+    """
+    if not gn_text:
+        return set()
+    clean_pkg = (pkg_dir or "").strip("/")
+    clean = blank_comments(gn_text)
+    env = {}
+    top_env = {}
+    templates = {}
+    refs = set()
+    budget = [10000]
+    if workdir and clean_pkg:
+        loaded = 0
+        for raw_imp in re.findall(r'\bimport\(\s*"([^"$]+)"\s*\)', clean):
+            if loaded >= 16:
+                break
+            is_same_pkg = not raw_imp.startswith("//") or raw_imp.startswith(
+                f"//{clean_pkg}/"
+            )
+            if not is_same_pkg:
+                continue
+            gni_txt, _ = read_imported_gni_text(
+                workdir,
+                clean_pkg,
+                raw_imp,
+                base_rev,
+                prefer_base=bool(base_rev),
+            )
+            if not gni_txt:
+                continue
+            loaded += 1
+            _gn_exec_block(
+                blank_comments(gni_txt),
+                env,
+                top_env,
+                templates,
+                clean_pkg,
+                set(),
+                in_target=False,
+                depth=0,
+                budget=budget,
+            )
+    _gn_exec_block(
+        clean,
+        env,
+        top_env,
+        templates,
+        clean_pkg,
+        refs,
+        in_target=False,
+        depth=0,
+        budget=budget,
+    )
+    return refs

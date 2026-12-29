@@ -25,7 +25,7 @@ class UsbResetCapable(abc.ABC):
         """Resets the USB link of the device.
 
         Raises:
-            usb_power_hub.UsbPowerHubError: In case of failure.
+            UsbPowerHubError: In case of failure.
         """
 
 

@@ -52,6 +52,20 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
+resource(
+    name = "font",
+    src = "//build/prebuilt/third_party/fonts:RobotoMono-Regular.ttf",
+    dest = "data/font.ttf",
+)
+
+fx_package(
+    name = "package",
+    package_name = "virtual-console",
+    components = [":component"],
+    resources = [":font"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_library(
     name = "lib",
     srcs = [
@@ -101,8 +115,8 @@ rustc_test(
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
-    binary_name = "virtual_console",
     build_flags = ["//build/config/rust:bootfs"],
+    crate_name = "virtual_console",
     edition = "2024",
     deps = [
         ":lib",

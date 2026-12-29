@@ -98,6 +98,7 @@ impl Container for FvmContainer {
 
         if self.data_requires_zxcrypt(launcher) {
             let policy = get_policy().await?;
+            crate::crypt::rotate_hardware_derived_key(policy).await;
             with_crypt_service(policy, |crypt| create_volume(Some(crypt))).await
         } else {
             create_volume(None).await

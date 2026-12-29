@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use bt_channel::Channel;
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
@@ -16,7 +17,6 @@ use crate::diagnostics::Diagnostics;
 use crate::error::Error;
 use crate::frame::{Frame, UserData};
 use crate::inspect::{FlowControllerInspect, SessionChannelInspect};
-use crate::transport::BrEdrChannel;
 use crate::{DLCI, Role};
 
 /// Upper bound for the number of credits we allow a remote device to have.
@@ -509,7 +509,7 @@ impl ChannelHandle {
     ///
     /// - `application_channel`: The local client channel used to relay RX/TX user data.
     /// - `frame_sender`: Sends outgoing RFCOMM frames (user data and `DISC`) to the remote peer.
-    fn create<C: BrEdrChannel>(
+    fn create<C: Channel>(
         role: Role,
         dlci: DLCI,
         flow_controller: Box<dyn FlowController>,
@@ -652,7 +652,7 @@ impl<D: Diagnostics> SessionChannel<D> {
     /// [`ChannelRunner`] will be canceled and a new runner will be returned for `channel`.
     ///
     /// Returns an error if the channel parameters have not been negotiated.
-    pub fn establish<C: BrEdrChannel>(
+    pub fn establish<C: Channel>(
         &mut self,
         channel: C,
         data_to_peer_sender: mpsc::Sender<Frame>,
@@ -705,10 +705,9 @@ mod tests {
     use super::*;
 
     use assert_matches::assert_matches;
-    use fuchsia_sync::Mutex;
     use futures::future::FusedFuture;
     use std::pin::Pin;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
 
     use crate::frame::{FrameData, UIHData};
@@ -1430,13 +1429,13 @@ mod tests {
         }
 
         pub fn write_buffer(&self) -> Vec<u8> {
-            let copied = self.0.lock().write_buffer.clone();
+            let copied = self.0.lock().unwrap().write_buffer.clone();
             copied.into_iter().flatten().collect()
         }
 
         /// Empties the write buffer and wakes the writer waker.
         pub fn clear_and_wake_writer(&self) {
-            let mut locked = self.0.lock();
+            let mut locked = self.0.lock().unwrap();
             locked.write_buffer.clear();
             if let Some(waker) = locked.write_waker.take() {
                 waker.wake();
@@ -1444,7 +1443,7 @@ mod tests {
         }
 
         pub fn set_and_wake_reader(&self, data: Vec<u8>) {
-            let mut locked = self.0.lock();
+            let mut locked = self.0.lock().unwrap();
             locked.read_buffer.push_back(data);
             if let Some(waker) = locked.read_waker.take() {
                 waker.wake();
@@ -1452,7 +1451,7 @@ mod tests {
         }
 
         fn set_error(&self) {
-            let mut locked = self.0.lock();
+            let mut locked = self.0.lock().unwrap();
             locked.should_error = true;
             if let Some(waker) = locked.write_waker.take() {
                 waker.wake();
@@ -1467,7 +1466,7 @@ mod tests {
         type Error = FakeChannelError;
 
         fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            let mut locked = self.0.lock();
+            let mut locked = self.0.lock().unwrap();
             if locked.should_error {
                 return Poll::Ready(Err(FakeChannelError::Closed));
             }
@@ -1481,7 +1480,7 @@ mod tests {
         }
 
         fn start_send(self: Pin<&mut Self>, item: Vec<u8>) -> Result<(), Self::Error> {
-            let mut locked = self.0.lock();
+            let mut locked = self.0.lock().unwrap();
             locked.write_buffer.push_back(item);
             Ok(())
         }
@@ -1490,7 +1489,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
-            let locked = self.0.lock();
+            let locked = self.0.lock().unwrap();
             if locked.should_error {
                 return Poll::Ready(Err(FakeChannelError::Closed));
             }
@@ -1501,7 +1500,7 @@ mod tests {
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
         ) -> Poll<Result<(), Self::Error>> {
-            let locked = self.0.lock();
+            let locked = self.0.lock().unwrap();
             if locked.should_error {
                 return Poll::Ready(Err(FakeChannelError::Closed));
             }
@@ -1513,7 +1512,7 @@ mod tests {
         type Item = Result<Vec<u8>, FakeChannelError>;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            let mut locked = self.0.lock();
+            let mut locked = self.0.lock().unwrap();
             if locked.should_error {
                 return Poll::Ready(Some(Err(FakeChannelError::Closed)));
             }

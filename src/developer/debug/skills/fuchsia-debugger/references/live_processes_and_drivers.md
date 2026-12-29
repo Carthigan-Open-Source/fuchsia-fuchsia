@@ -106,7 +106,7 @@ pass `-p <pid>` (`--pid`) to select the target process KOID:
 # Inspect loaded modules/DSOs, virtual memory mappings, and Zircon handles
 fx debug cli modules --filter xhci
 fx debug cli aspace --filter mmio
-fx debug cli handles --type interrupt --detail
+fx debug cli handles --filter interrupt
 
 # Read raw memory at a hex address without thread pauses
 fx debug cli mem-read 0x7ffee1234000 -s 32
@@ -117,10 +117,10 @@ Account for these side effects and performance behaviors:
 - `modules` (aliases `libs`, `sym-stat`) requests the module list from
   `debug_agent`, which switches a weak attach (`--weak`) to a strong attach.
   Pass `-r` (`--reload`) to reload symbols.
-- `handles -k <koid>` queries a single handle directly in 1 IPC call and always
-  returns full detail. Without `-k`, `handles --detail` makes N + 1 sequential
-  IPC calls to load handle rights, related KOIDs, and VMO metadata. On processes
-  with large handle tables, combine `--detail` with `--type <type>`.
+- `handles` queries the handle table in one `zxdb.Handles` DAP request and
+  always returns full handle rights, related/peer-owner KOIDs, and VMO
+  metadata. Narrow results with `--handle <val>` or `-k <koid>` (mutually
+  exclusive, decimal or `0x`-prefixed hex) or `-f`/`--filter <substr>`.
 - `mem-read` pauses the target thread only when you pass `-t <tid>` (and
   optional `--frame-index`) to evaluate a frame-relative expression such as
   `"&dev->regs"`.

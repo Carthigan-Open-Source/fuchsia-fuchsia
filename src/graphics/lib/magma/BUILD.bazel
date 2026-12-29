@@ -16,7 +16,16 @@ exports_files(
 
 exports_files(
     ["gnbuild/imported_symbols.allowlist"],
-    visibility = ["//src/graphics/tests/icd_conformance:__pkg__"],
+    visibility = [
+        "//src/graphics/lib/magma:__subpackages__",
+        "//src/graphics/magma:__subpackages__",
+        "//src/graphics/tests/icd_conformance:__pkg__",
+    ],
+)
+
+exports_files(
+    ["scripts/libvulkan.version"],
+    visibility = ["//src/graphics:__subpackages__"],
 )
 
 # This config allows inclusion of headers via relative paths from src.

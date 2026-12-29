@@ -8,16 +8,18 @@ Verifies functional correctness of USB test cases across control, bulk, and
 interrupt endpoints in Source/Sink and Loopback modes.
 """
 
+import collections.abc
 import errno
 import logging
 import os
 import threading
-from typing import Callable
+from collections.abc import Callable
 
 import zero_function
 from mobly import asserts, test_runner
 from testusb import (
     TestParams,
+    TestResult,
     TestStatus,
     USBTestIoctlBackend,
     UsbTestModeSelector,
@@ -635,6 +637,93 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
             "transfer across all iterations",
         )
 
+    def _assert_interrupt_testusb_success(
+        self,
+        results: list[TestResult],
+        expected_ids: collections.abc.Sequence[int],
+        msg: str,
+    ) -> None:
+        """Asserts userspace interrupt testusb results all passed without skipping."""
+        if not results or any(
+            r.status in (TestStatus.FAIL, TestStatus.ERROR) for r in results
+        ):
+            self.assert_testusb_success(results, msg)
+        skipped = [r for r in results if r.status == TestStatus.SKIP]
+        if skipped:
+            details = "\n".join(
+                f"Test {r.test_id} ({r.test_name}): SKIP - "
+                f"{r.error_message or 'Unknown reason'}"
+                for r in skipped
+            )
+            asserts.fail(f"{msg} (unexpectedly skipped):\n{details}")
+        asserts.assert_equal(
+            tuple(r.test_id for r in results),
+            tuple(expected_ids),
+            f"{msg}: unexpected test result IDs",
+        )
+
+    def test_interrupt_queued_source_sink(self) -> None:
+        """Verifies queued async Interrupt OUT and IN URBs (Test 41)."""
+        dev_node = self.require_dev_node()
+        _LOGGER.info(
+            "Executing Queued Interrupt Source/Sink (Test 41) on %s...",
+            dev_node,
+        )
+        expected_ids = (41,)
+        results = self.execute_testusb(
+            dev_node=dev_node,
+            test_ids=expected_ids,
+            mode="sourcesink",
+            iterations=5,
+            sglen=8,
+        )
+        self._assert_interrupt_testusb_success(
+            results,
+            expected_ids,
+            "Queued Interrupt Source/Sink (Test 41) failed",
+        )
+
+    def test_interrupt_unlink_transfers(self) -> None:
+        """Verifies async Interrupt IN/OUT URB unlink and recovery (Test 42)."""
+        dev_node = self.require_dev_node()
+        _LOGGER.info(
+            "Executing Interrupt Unlink Transfers (Test 42) on %s...",
+            dev_node,
+        )
+        expected_ids = (42,)
+        results = self.execute_testusb(
+            dev_node=dev_node,
+            test_ids=expected_ids,
+            mode="sourcesink",
+            iterations=5,
+            sglen=4,
+        )
+        self._assert_interrupt_testusb_success(
+            results,
+            expected_ids,
+            "Interrupt Unlink Transfers (Test 42) failed",
+        )
+
+    def test_interrupt_endpoint_halt_and_toggle_sync(self) -> None:
+        """Verifies Interrupt OUT/IN halt, EPIPE, and toggle sync (Test 43)."""
+        dev_node = self.require_dev_node()
+        _LOGGER.info(
+            "Executing Interrupt Halt/Toggle Sync (Test 43) on %s...",
+            dev_node,
+        )
+        expected_ids = (43,)
+        results = self.execute_testusb(
+            dev_node=dev_node,
+            test_ids=expected_ids,
+            mode="sourcesink",
+            iterations=3,
+        )
+        self._assert_interrupt_testusb_success(
+            results,
+            expected_ids,
+            "Interrupt Halt/Toggle Sync (Test 43) failed",
+        )
+
     def test_loopback_interrupt_roundtrip(self) -> None:
         """Verifies userspace interrupt loopback round-trips (Tests 37-40)."""
         dev_node = self.require_dev_node()
@@ -649,29 +738,10 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
             mode="loopback",
             iterations=5,
         )
-        if any(
-            r.status in (TestStatus.FAIL, TestStatus.ERROR) for r in results
-        ):
-            self.assert_testusb_success(
-                results, "Userspace Interrupt Loopback Round-trips failed"
-            )
-        skipped = [r for r in results if r.status == TestStatus.SKIP]
-        if skipped:
-            details = "\n".join(
-                f"Test {r.test_id} ({r.test_name}): SKIP - "
-                f"{r.error_message or 'Unknown reason'}"
-                for r in skipped
-            )
-            asserts.fail(
-                f"Interrupt loopback tests unexpectedly skipped:\n{details}"
-            )
-        self.assert_testusb_success(
-            results, "Userspace Interrupt Loopback Round-trips failed"
-        )
-        asserts.assert_equal(
-            tuple(r.test_id for r in results),
+        self._assert_interrupt_testusb_success(
+            results,
             expected_ids,
-            "Unexpected interrupt loopback test result IDs",
+            "Userspace Interrupt Loopback Round-trips failed",
         )
 
     def test_interrupt_source_sink(self) -> None:
@@ -715,37 +785,26 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
         with self.open_loopback_device() as dev:
             ep_out, ep_in = dev.require_interrupt_endpoints()
             mps = ep_out.wMaxPacketSize
-            half = max(1, mps // 2)
-            quarter = max(1, mps // 4)
+            (
+                out_regions,
+                in_regions,
+                transfer_lengths,
+            ) = zero_function.build_interrupt_sg_spec(mps)
+            period = 251
+            max_len = max(transfer_lengths)
+            base_pattern = bytes(((j * 7) & 0xFF) for j in range(period))
+            pattern_buf = base_pattern * ((max_len + period) // period + 1)
 
-            out_regions = (
-                (0, half),
-                (4096, mps - half),
-                (8192, quarter),
-                (12288, mps - quarter),
-            )
-            in_regions = (
-                (16384, quarter),
-                (20480, half),
-                (24576, mps - quarter - half),
-                (28672, mps),
-            )
-            transfer_lengths = (2 * mps, mps + quarter - 1, half, 1)
-
-            dev.configure_scatter_gather(
+            with dev.scatter_gather_session(
                 out_regions,
                 in_regions,
                 in_short_zlp=True,
                 interrupt=True,
-            )
-            completed_ok = False
-            try:
+            ):
                 for batch in range(2):
                     for idx, length in enumerate(transfer_lengths):
-                        seed = (batch * 37 + idx * 13) & 0xFF
-                        tx_data = bytes(
-                            ((seed + j * 7) & 0xFF) for j in range(length)
-                        )
+                        offset = (batch * 37 + idx * 13) % period
+                        tx_data = pattern_buf[offset : offset + length]
                         dev.interrupt(ep_out.bEndpointAddress, tx_data)
                         rx_data = dev.interrupt(
                             ep_in.bEndpointAddress, 3 * mps, timeout=5000
@@ -763,19 +822,6 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
                             "Interrupt SG data mismatch "
                             f"(batch={batch}, idx={idx}, length={length})",
                         )
-                completed_ok = True
-            finally:
-                try:
-                    dev.reset_scatter_gather(interrupt=True)
-                except OSError as err:
-                    if not completed_ok:
-                        _LOGGER.warning(
-                            "Failed to reset interrupt scatter-gather after "
-                            "test failure: %s",
-                            err,
-                        )
-                    else:
-                        raise
 
     def test_full_suite_sweep(self) -> None:
         """Sweeps all 27 supported tests in Source/Sink mode in one pass."""

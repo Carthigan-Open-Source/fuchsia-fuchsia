@@ -17,9 +17,6 @@ use ffx_core::ffx_command;
     description = "Test ffx latency and throughput between the host and target."
 )]
 pub struct SpeedtestCommand {
-    /// test the legacy Overnet connectivity.
-    #[argh(switch)]
-    pub overnet: bool,
     /// how many times to repeat the test. Set zero to run until interrupted.
     #[argh(option, short = 'r', default = "1")]
     pub repeat: usize,

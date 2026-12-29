@@ -121,7 +121,8 @@ struct fdio : protected fbl::RefCounted<fdio>, protected fbl::Recyclable<fdio> {
   static zx::result<fdio_ptr> create(zx::handle handle);
   static zx::result<fdio_ptr> create(fidl::ClientEnd<fuchsia_io::Node> node,
                                      fuchsia_io::wire::Representation representation);
-  virtual zx::result<fdio_ptr> open(std::string_view path, fuchsia_io::Flags flags);
+  virtual zx::result<fdio_ptr> open(std::string_view path, fuchsia_io::Flags flags,
+                                    zxio_open_options_t options);
   virtual zx_status_t clone(zx_handle_t* out_handle) = 0;
 
   // |unwrap| releases the underlying handle if applicable.  The caller must ensure there are no

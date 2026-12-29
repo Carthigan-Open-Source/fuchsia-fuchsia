@@ -6,8 +6,10 @@ pub mod kernels;
 pub mod pager;
 pub mod proxy;
 pub mod suspend;
+pub mod timezone;
 
 use crate::pager::{Pager, run_pager};
+use crate::timezone::{TimezoneOffsetPublisher, report_timezone_offset};
 use anyhow::{Context as _, Error, anyhow};
 use fidl::Peered;
 use fidl::endpoints::{DiscoverableProtocolMarker, Proxy, ServerEnd};
@@ -261,6 +263,7 @@ pub async fn serve_starnix_manager(
     sender: &async_channel::Sender<(ChannelProxy, Arc<LockDepMutex<WakeSources, WakeSourcesLock>>)>,
     pager: Arc<Pager>,
     suspend_sender: &async_channel::Sender<SuspendMessage>,
+    timezone_publisher: &TimezoneOffsetPublisher,
 ) -> Result<(), Error> {
     while let Some(event) = stream.try_next().await? {
         match event {
@@ -339,6 +342,11 @@ pub async fn serve_starnix_manager(
             }
             fstarnixrunner::ManagerRequest::CreatePager { payload, .. } => {
                 fasync::Task::spawn(run_pager(payload, pager.clone())).detach();
+            }
+            fstarnixrunner::ManagerRequest::ReportTimezoneOffset { payload, .. } => {
+                if let Some(utc_offset) = payload.utc_offset {
+                    report_timezone_offset(timezone_publisher, utc_offset);
+                }
             }
             _ => {}
         }

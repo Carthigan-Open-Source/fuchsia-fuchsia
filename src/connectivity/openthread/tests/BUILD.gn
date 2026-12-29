@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     "fake-drivers",
     "fake-drivers/fake-ot-radio:tests",
-    "ot-rcp-fuchsia:tests",
   ]
 }
 

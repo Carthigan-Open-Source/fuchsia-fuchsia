@@ -72,7 +72,7 @@ classifying GN configuration variables across **two axes**:
       architectures)
     - `sdk_id` (`//sdk/config.gni`)
     - `idk_buildable_cpus`, `warn_on_sdk_changes` (`//build/sdk/config.gni`)
-    - `build_info_version`, `build_info_product` (`//build/info/info.gni`)
+    - `build_info_version`, `truncate_build_info_commit_date` (`//build/info/info.gni`)
     - `update_goldens` (`//build/testing/config.gni`)
 
 - **Toolchain-specific variables**:

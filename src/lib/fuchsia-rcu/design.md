@@ -296,6 +296,48 @@ https://fxbug.dev/484397559) has shown that this sequence does not strictly
 guarantee that the reader observes the new pointer. As a result, `rcu_call` now
 includes explicit synchronization with `rcu_read_lock` to cover this case.
 
+### Advancer Sleep and Wake Synchronization
+
+To avoid busy-waiting when no callbacks are queued, `rcu_advancer_wait_for_work()`
+parks the background advancer thread on `advancer_thread_state` (a `zx::Futex`),
+and `rcu_call()` wakes it when needed. This handshake relies on a store-buffering
+pattern across `callback_chain` and `advancer_thread_state` using four
+`Ordering::SeqCst` operations:
+
+1. `rcu_call()` pushes the callback onto `callback_chain` with
+   `AtomicStack::push_front()` (`compare_exchange` success ordering `SeqCst`).
+2. `rcu_call()` swaps `advancer_thread_state` to `ADVANCER_THREAD_ACTIVE`
+   (`SeqCst`), calling `wake(1)` if the previous value was
+   `ADVANCER_THREAD_SLEEPING`.
+3. `rcu_advancer_wait_for_work()` stores `ADVANCER_THREAD_SLEEPING` into
+   `advancer_thread_state` (`SeqCst`).
+4. `rcu_advancer_wait_for_work()` checks `has_pending_work()`, which loads
+   `callback_chain`'s head via `AtomicStack::is_empty()` (`SeqCst`) before
+   checking `waiting_callbacks` under its mutex, and sleeps on the futex only if
+   no work is pending.
+
+All four operations must use `Ordering::SeqCst` so they participate in the
+single `SeqCst` total order `S`. Using `Release`/`Acquire` on `callback_chain`
+is insufficient under the C++20/Rust memory model (and on architectures such as
+ARMv8.3 and RISC-V) because non-`SeqCst` operations are not ordered in `S`,
+which would allow `rcu_call()` to observe `ADVANCER_THREAD_ACTIVE` (skipping the
+wake) while `rcu_advancer_wait_for_work()` observes an empty `callback_chain`
+and sleeps.
+
+With all four operations in `S`, either:
+
+- `rcu_call()`'s swap is ordered after the `ADVANCER_THREAD_SLEEPING` store, so
+  `rcu_call()` (or an intervening waker) observes `ADVANCER_THREAD_SLEEPING`,
+  transitions `advancer_thread_state` to `ADVANCER_THREAD_ACTIVE`, and wakes the
+  futex (or causes `futex.wait` to return `ZX_ERR_BAD_STATE` without sleeping);
+  or
+- `callback_chain.is_empty()` is ordered after `callback_chain.push_front()`, so
+  either `has_pending_work()` observes the queued callback (in `callback_chain`,
+  or in `waiting_callbacks` once it acquires the `waiting_callbacks` mutex if a
+  concurrent `rcu_run_callbacks()` drained it and left it waiting) and returns
+  without sleeping, or that concurrent `rcu_run_callbacks()` already invoked the
+  callback before releasing the `waiting_callbacks` mutex.
+
 ## RSEQ Backend
 
 When the `rseq_backend` feature is enabled, the RCU implementation uses

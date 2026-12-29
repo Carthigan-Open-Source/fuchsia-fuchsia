@@ -20,8 +20,8 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, FutureExt, Sin
 
 use crate::connection::overflow_writer::OverflowHandleFut;
 use crate::{
-    Address, Header, Packet, PacketType, ProtocolVersion, ShutdownError, UsbPacketBuilder,
-    UsbPacketFiller, WritePacketErrorExt,
+    Address, DEFAULT_MTU, Header, Packet, PacketType, ProtocolVersion, ShutdownError,
+    UsbPacketBuilder, UsbPacketFiller, WritePacketErrorExt,
 };
 
 mod overflow_writer;
@@ -55,6 +55,7 @@ pub struct ReadyConnect<B, S> {
     connections: Arc<fuchsia_sync::Mutex<HashMap<Address, VsockConnection<S>>>>,
     packet_filler: Arc<UsbPacketFiller<B>>,
     address: Address,
+    mtu: usize,
 }
 
 impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> ReadyConnect<B, S> {
@@ -78,6 +79,7 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> ReadyConnect<B
                 self.address,
                 self.packet_filler,
                 Arc::clone(pause_state),
+                self.mtu,
             ));
             Arc::clone(writer)
         };
@@ -109,13 +111,14 @@ pub struct Connection<B, S> {
     control_socket_writer: Option<Mutex<WriteHalf<S>>>,
     packet_filler: Arc<UsbPacketFiller<B>>,
     protocol_version: ProtocolVersion,
+    mtu: usize,
     connections: Arc<fuchsia_sync::Mutex<HashMap<Address, VsockConnection<S>>>>,
     incoming_requests_tx: mpsc::Sender<ConnectionRequest>,
     task_scope: Scope,
 }
 
 impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, S> {
-    /// Creates a new connection with:
+    /// Creates a new connection using [`DEFAULT_MTU`] with:
     /// - a `control_socket`, over which data addressed to and from cid 0, port 0 (a control channel
     /// between host and device) can be read and written from. If this is `None`
     /// we will discard control data.
@@ -126,6 +129,24 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, 
         control_socket: Option<S>,
         incoming_requests_tx: mpsc::Sender<ConnectionRequest>,
     ) -> Self {
+        Self::new_with_mtu(protocol_version, DEFAULT_MTU, control_socket, incoming_requests_tx)
+    }
+
+    /// Creates a new connection sized for USB bulk transfers up to `mtu` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mtu` is less than [`DEFAULT_MTU`].
+    pub fn new_with_mtu(
+        protocol_version: ProtocolVersion,
+        mtu: usize,
+        control_socket: Option<S>,
+        incoming_requests_tx: mpsc::Sender<ConnectionRequest>,
+    ) -> Self {
+        assert!(
+            mtu >= DEFAULT_MTU,
+            "USB vsock MTU ({mtu}) must be at least DEFAULT_MTU ({DEFAULT_MTU})"
+        );
         let packet_filler = Arc::new(UsbPacketFiller::default());
         let connections = Default::default();
         let task_scope = Scope::new_with_name("vsock_usb");
@@ -136,6 +157,7 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, 
                 Address::default(),
                 packet_filler.clone(),
                 PauseState::new(),
+                mtu,
             ));
             Mutex::new(control_socket_writer)
         });
@@ -145,6 +167,7 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, 
             connections,
             incoming_requests_tx,
             protocol_version,
+            mtu,
             task_scope,
         }
     }
@@ -163,8 +186,10 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, 
         address: Address,
         usb_packet_filler: Arc<UsbPacketFiller<B>>,
         pause_state: Arc<PauseState>,
+        mtu: usize,
     ) {
-        let mut buf = [0; 4096];
+        let read_buf_size = mtu - Header::SIZE;
+        let mut buf = vec![0u8; read_buf_size];
         loop {
             log::trace!("reading from control socket");
             let read = match pause_state.while_unpaused(reader.read(&mut buf)).await {
@@ -260,6 +285,7 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, 
                 connections: Arc::clone(&self.connections),
                 packet_filler: Arc::clone(&self.packet_filler),
                 address: addr,
+                mtu: self.mtu,
             },
             conn_state,
         ))
@@ -333,6 +359,7 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, 
                 connections: Arc::clone(&self.connections),
                 packet_filler: Arc::clone(&self.packet_filler),
                 address,
+                mtu: self.mtu,
             },
             ConnectionState(notify_closed_rx),
         ))
@@ -461,6 +488,9 @@ impl<B: PacketBuffer, S: AsyncRead + AsyncWrite + Send + 'static> Connection<B, 
 
     async fn handle_echo_packet(&self, address: Address, payload: &[u8]) -> Result<(), Error> {
         debug!("received echo for {address:?} with payload {payload:?}");
+        if Header::SIZE.saturating_add(payload.len()) > self.mtu {
+            return Err(Error::other("Echo packet was too large to be sent back"));
+        }
         let header = &mut Header::new(PacketType::EchoReply);
         header.payload_len.set(payload.len() as u32);
         header.set_address(&address);
@@ -1124,5 +1154,109 @@ mod test {
             };
             assert!(res.is_err());
         }
+    }
+
+    #[fuchsia::test]
+    async fn large_mtu_fills_full_usb_packet() {
+        const TEST_MTU: usize = 16384;
+        let payload_len = TEST_MTU - Header::SIZE;
+        let (mut control_socket, other_socket) = MpscTransport::pair();
+        let (incoming_requests_tx, _incoming_requests) = mpsc::channel(1);
+        let connection = Arc::new(Connection::new_with_mtu(
+            ProtocolVersion::V3,
+            TEST_MTU,
+            Some(other_socket),
+            incoming_requests_tx,
+        ));
+
+        let expected: Vec<u8> = (0..payload_len).map(|i| (i & 0xFF) as u8).collect();
+        let write_data = expected.clone();
+        let writer_task = Task::spawn(async move {
+            control_socket.write_all(&write_data).await.unwrap();
+        });
+
+        let mut builder =
+            connection.fill_usb_packet(UsbPacketBuilder::new(vec![0u8; TEST_MTU])).await.unwrap();
+        let raw_usb_pkt = builder.take_usb_packet().unwrap();
+        assert_eq!(raw_usb_pkt.len(), TEST_MTU);
+        let packets: Vec<_> = VsockPacketIterator::new(raw_usb_pkt).map(|r| r.unwrap()).collect();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].header.packet_type, PacketType::Data);
+        assert_eq!(packets[0].payload, expected.as_slice());
+
+        writer_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn large_mtu_ready_connect_fills_full_usb_packet() {
+        const TEST_MTU: usize = 16384;
+        let payload_len = TEST_MTU - Header::SIZE;
+        let (incoming_requests_tx, mut incoming_requests_rx) = mpsc::channel(1);
+        let connection = Arc::new(Connection::new_with_mtu(
+            ProtocolVersion::V3,
+            TEST_MTU,
+            None,
+            incoming_requests_tx,
+        ));
+
+        let addr = Address { device_cid: 3, host_cid: 2, device_port: 200, host_port: 5000 };
+        let mut connect_hdr = Header::new(PacketType::Connect);
+        connect_hdr.set_address(&addr);
+        connection
+            .handle_vsock_packet(Packet { header: &connect_hdr, payload: &[] })
+            .await
+            .unwrap();
+        let req = incoming_requests_rx.next().await.unwrap();
+
+        let accept_conn = Arc::clone(&connection);
+        let accept_task = Task::spawn(async move { accept_conn.accept_late(req).await.unwrap() });
+        let mut accept_builder =
+            connection.fill_usb_packet(UsbPacketBuilder::new(vec![0u8; TEST_MTU])).await.unwrap();
+        let accept_pkt = VsockPacketIterator::new(accept_builder.take_usb_packet().unwrap())
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(accept_pkt.header.packet_type, PacketType::Accept);
+
+        let (ready_connect, _state) = accept_task.await;
+        let (mut app_socket, conn_socket) = MpscTransport::pair();
+        ready_connect.finish_connect(conn_socket).await;
+
+        let expected: Vec<u8> = (0..payload_len).map(|i| ((i * 7) & 0xFF) as u8).collect();
+        let write_data = expected.clone();
+        let writer_task = Task::spawn(async move {
+            app_socket.write_all(&write_data).await.unwrap();
+        });
+
+        let mut builder =
+            connection.fill_usb_packet(UsbPacketBuilder::new(vec![0u8; TEST_MTU])).await.unwrap();
+        let raw_usb_pkt = builder.take_usb_packet().unwrap();
+        assert_eq!(raw_usb_pkt.len(), TEST_MTU);
+        let packets: Vec<_> = VsockPacketIterator::new(raw_usb_pkt).map(|r| r.unwrap()).collect();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].header.packet_type, PacketType::Data);
+        assert_eq!(packets[0].payload, expected.as_slice());
+
+        writer_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn echo_packet_larger_than_mtu_returns_error() {
+        let (incoming_requests_tx, _incoming_requests) = mpsc::channel(1);
+        let connection = Arc::new(Connection::<Vec<u8>, MpscTransport>::new_with_mtu(
+            ProtocolVersion::V3,
+            DEFAULT_MTU,
+            None,
+            incoming_requests_tx,
+        ));
+
+        let oversized_payload = vec![0xAB; DEFAULT_MTU - Header::SIZE + 1];
+        let mut header = Header::new(PacketType::Echo);
+        header.payload_len.set(oversized_payload.len() as u32);
+        let err = connection
+            .handle_vsock_packet(Packet { header: &header, payload: &oversized_payload })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"), "unexpected error: {err}");
     }
 }

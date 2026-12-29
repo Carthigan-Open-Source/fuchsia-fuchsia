@@ -2,9 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_host_test.gni")
-import("//build/python/python_library.gni")
-
 if (!is_host) {
   group("fx") {
     deps = []
@@ -58,34 +55,11 @@ if (!is_host) {
       "//scripts/debug:install",
     ]
   }
-
-  # Stage setting.py at build/scripts/python_forkserver/ for .pyz zipapps;
-  # //build and //build/scripts lack __init__.py so mypy must see setting.py
-  # via FUCHSIA_DIR on PYTHONPATH rather than in mypy's staging dir (see
-  # //tools/devshell/fx_cli:build_scripts_lock_utils_pyz_lib).
-  # //build/scripts/python_forkserver:setting still type-checks setting.py.
-  python_library("build_scripts_python_forkserver_setting_pyz_lib") {
-    testonly = true
-    visibility = [ ":*" ]
-    library_name = "build/scripts/python_forkserver"
-    source_root = "//build/scripts/python_forkserver"
-    sources = [ "setting.py" ]
-    enable_mypy = false
-  }
-
-  python_host_test("build_forkserver_test") {
-    main_source = "build_forkserver_test.py"
-    sources = [ "build_forkserver.py" ]
-    libraries = [ ":build_scripts_python_forkserver_setting_pyz_lib" ]
-  }
 }
 
 # Tests need to be in the default toolchain, because build_api_module only
 # collects metadata (into tests.json) from the default toolchain.
 group("tests") {
   testonly = true
-  deps = [
-    ":build_forkserver_test($host_toolchain)",
-    "//tools/devshell/python:tests($host_toolchain)",
-  ]
+  deps = [ "//tools/devshell/python:tests($host_toolchain)" ]
 }

@@ -425,7 +425,7 @@ class TestSignals(unittest.TestCase):
                 sleep_task = asyncio.create_task(asyncio.sleep(120))
 
                 def write_output() -> None:
-                    with open(output_file_name, mode="at") as output_file:
+                    with open(output_file_name, mode="a") as output_file:
                         output_file.write("Handler printed message\n")
                     sleep_task.cancel()
 
@@ -434,7 +434,7 @@ class TestSignals(unittest.TestCase):
                 try:
                     await sleep_task
                 except asyncio.CancelledError:
-                    with open(output_file_name, mode="at") as output_file:
+                    with open(output_file_name, mode="a") as output_file:
                         output_file.write("Cancelled\n")
 
             asyncio.run(internal_main())
@@ -443,7 +443,7 @@ class TestSignals(unittest.TestCase):
         proc.start()
         proc.join()
 
-        with open(output_file_name, mode="rt") as output_file:
+        with open(output_file_name) as output_file:
             lines = [line.strip() for line in output_file.readlines()]
 
         self.assertListEqual(lines, ["Handler printed message", "Cancelled"])

@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/assembly/bootfs_files_for_assembly.gni")
 import("//build/components.gni")
 import("//build/testing/cc_test_executable.gni")
 
@@ -91,21 +90,12 @@ fuchsia_package("vsock-sshd-host") {
   ]
 }
 
-resource("sshd_config") {
-  sources = [ "//third_party/openssh-portable/fuchsia/sshd_config" ]
-  outputs = [ "config/sshd_config" ]
-  visibility = [ ":*" ]
-}
-
-bootfs_files_for_assembly("bootfs") {
-  deps = [ ":sshd_config" ]
-}
-
 cc_test_executable("test") {
   testonly = true
   output_name = "vsock-sshd-host-test"
   sources = [ "test.cc" ]
   deps = [
+    ":data_dir",
     ":service",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp_testing",

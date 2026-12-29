@@ -29,6 +29,10 @@
                     type: "bool",
                     description: "Sets GFLADJ_REFCLK_LPM_SEL.",
                 },
+                io_coherent_dma: {
+                    type: "bool",
+                    description: "True when the controller performs hardware IO-coherent DMA. Allocates controller DMA rings and EP0 buffer cached and replaces explicit cache maintenance with memory barriers.",
+                },
             },
         },
     ],

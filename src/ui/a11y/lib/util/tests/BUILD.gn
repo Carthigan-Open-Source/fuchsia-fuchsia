@@ -35,8 +35,9 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 cc_test_executable("a11y_util_tests") {
   sources = [ "boot_info_manager_test.cc" ]
   deps = [
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_hlcpp",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
     "//sdk/lib/sys/cpp/testing:cpp",
+    "//sdk/lib/vfs/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//src/ui/a11y/lib/util",

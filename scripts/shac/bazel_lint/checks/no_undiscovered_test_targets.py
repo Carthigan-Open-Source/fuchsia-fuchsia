@@ -34,7 +34,16 @@ from framework import (
     register_check,
 )
 
-from .test_rules_utils import expr_contains_manual_tag, loaded_test_rules
+from .test_rules_utils import (
+    expr_contains_e2e_tag,
+    expr_contains_manual_tag,
+    loaded_e2e_tag_symbols,
+    loaded_test_rules,
+)
+
+# LINT.IfChange(default_test_kinds)
+_DEFAULT_TEST_KINDS: tuple[str, ...] = ("bootfs", "device", "host")
+# LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:default_test_kinds)
 
 _REFERENCE_URL = "https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#connecting-to-gn"
 
@@ -52,12 +61,19 @@ class _BazelTestSuite:
 
     tests: tuple[str, ...]
     exclude_tests: tuple[str, ...]
+    test_kinds: tuple[str, ...] = _DEFAULT_TEST_KINDS
 
 
 def _has_manual_tag(call: CallInfo) -> bool:
     """Returns True if `call` has a `tags` argument containing `"manual"`."""
     kw = call.keywords.get("tags")
     return kw is not None and expr_contains_manual_tag(kw.value)
+
+
+def _has_e2e_tag(call: CallInfo, e2e_tag_symbols: frozenset[str]) -> bool:
+    """Returns True if `call` has a `tags` argument containing an E2E tag."""
+    kw = call.keywords.get("tags")
+    return kw is not None and expr_contains_e2e_tag(kw.value, e2e_tag_symbols)
 
 
 def _find_gn_bin(fuchsia_dir: Path) -> Path:
@@ -149,29 +165,37 @@ def _collect_condition_attrs(
     cond_node: dict[str, Any],
     tests: list[str],
     exclude_tests: list[str],
+    test_kinds: list[str],
 ) -> None:
     """Walks all branches (`then`, `else if`, `else`) of a GN `CONDITION` node."""
     # Children are `[cond_expr, then_block]` plus optional `else` block/condition.
     for branch in cond_node.get("child", [])[1:]:
         branch_type = branch.get("type")
         if branch_type == "BLOCK":
-            _collect_suite_attrs(branch, tests, exclude_tests, conditional=True)
+            _collect_suite_attrs(
+                branch, tests, exclude_tests, test_kinds, conditional=True
+            )
         elif branch_type == "CONDITION":
-            _collect_condition_attrs(branch, tests, exclude_tests)
+            _collect_condition_attrs(branch, tests, exclude_tests, test_kinds)
 
 
 def _collect_suite_attrs(
     block: dict[str, Any],
     tests: list[str],
     exclude_tests: list[str],
+    test_kinds: list[str],
     *,
     conditional: bool,
-) -> None:
-    """Walks a `bazel_test_suite()` body block to populate `tests`/`exclude_tests`."""
+) -> bool:
+    """Walks a `bazel_test_suite()` body block to populate suite attributes.
+
+    Returns True if `test_kinds` was assigned unconditionally at top level.
+    """
+    has_unconditional_test_kinds = False
     for stmt in block.get("child", []):
         stmt_type = stmt.get("type")
         if stmt_type == "CONDITION":
-            _collect_condition_attrs(stmt, tests, exclude_tests)
+            _collect_condition_attrs(stmt, tests, exclude_tests, test_kinds)
         elif stmt_type == "BINARY" and stmt.get("value") in ("=", "+=", "-="):
             children = stmt.get("child", [])
             if len(children) != 2:
@@ -203,6 +227,18 @@ def _collect_suite_attrs(
                     values,
                     reset_on_assign=True,
                 )
+            elif name == "test_kinds":
+                values = _eval_gn_string_list(rhs)
+                if not conditional and op == "=":
+                    has_unconditional_test_kinds = True
+                test_kinds[:] = _apply_gn_list_op(
+                    test_kinds,
+                    op,
+                    values,
+                    reset_on_assign=not conditional,
+                    apply_removals=not conditional,
+                )
+    return has_unconditional_test_kinds
 
 
 def _extract_suites_from_ast(
@@ -217,13 +253,25 @@ def _extract_suites_from_ast(
             if child.get("type") == "BLOCK":
                 tests: list[str] = []
                 exclude_tests: list[str] = []
-                _collect_suite_attrs(
-                    child, tests, exclude_tests, conditional=False
+                test_kinds: list[str] = []
+                has_unconditional_test_kinds = _collect_suite_attrs(
+                    child, tests, exclude_tests, test_kinds, conditional=False
                 )
+                if has_unconditional_test_kinds:
+                    resolved_kinds = tuple(test_kinds)
+                elif test_kinds:
+                    # Conditional-only `test_kinds` leaves the default kinds
+                    # active on the false branch, so keep both.
+                    resolved_kinds = tuple(
+                        dict.fromkeys((*_DEFAULT_TEST_KINDS, *test_kinds))
+                    )
+                else:
+                    resolved_kinds = _DEFAULT_TEST_KINDS
                 suites.append(
                     _BazelTestSuite(
                         tests=tuple(tests),
                         exclude_tests=tuple(exclude_tests),
+                        test_kinds=resolved_kinds,
                     )
                 )
                 return
@@ -281,9 +329,11 @@ def _pattern_matches_target(pattern: str, pkg: str, label: str | None) -> bool:
 
 
 def _suite_covers_target(
-    suite: _BazelTestSuite, pkg: str, label: str | None
+    suite: _BazelTestSuite, pkg: str, label: str | None, kind: str
 ) -> bool:
     """Returns True if `suite` selects the target."""
+    if kind not in suite.test_kinds:
+        return False
     if not any(_pattern_matches_target(p, pkg, label) for p in suite.tests):
         return False
     return not any(
@@ -348,13 +398,13 @@ class NoUndiscoveredTestTargetsCheck(BazelCheck):
         return suites
 
     def _is_covered_by_ancestor_suite(
-        self, fc: FileContext, pkg: str, label: str | None
+        self, fc: FileContext, pkg: str, label: str | None, kind: str
     ) -> bool:
         cur = PurePosixPath(pkg)
         while cur.as_posix() != ".":
             gn_path = _resolve_gn_path(fc, f"{cur.as_posix()}/BUILD.gn")
             for suite in self._get_gn_suites(fc.fuchsia_dir, gn_path):
-                if _suite_covers_target(suite, pkg, label):
+                if _suite_covers_target(suite, pkg, label, kind):
                     return True
             cur = cur.parent
         return False
@@ -367,12 +417,15 @@ class NoUndiscoveredTestTargetsCheck(BazelCheck):
         test_rules = loaded_test_rules(fc)
         if not test_rules:
             return
+        e2e_tag_symbols = loaded_e2e_tag_symbols(fc)
         pkg = PurePosixPath(fc.workspace_path).parent.as_posix()
         pkg_label = "//" if pkg == "." else f"//{pkg}"
         for call in fc.calls:
             kind = test_rules.get(call.func_name)
             if kind is None or _has_manual_tag(call):
                 continue
+            if kind == "host" and _has_e2e_tag(call, e2e_tag_symbols):
+                kind = "e2e"
 
             label = (
                 (
@@ -383,18 +436,23 @@ class NoUndiscoveredTestTargetsCheck(BazelCheck):
                 if call.target_name
                 else None
             )
-            if self._is_covered_by_ancestor_suite(fc, pkg, label):
+            if self._is_covered_by_ancestor_suite(fc, pkg, label, kind):
                 continue
 
             target_desc = (
                 f"`{label}`" if label is not None else f"in `{pkg_label}`"
             )
+            e2e_hint = (
+                ' (E2E tests require `"e2e"` in `test_kinds`)'
+                if kind == "e2e"
+                else ""
+            )
             fc.report(
                 f"Test target {target_desc} ({kind}) is not covered by any "
-                "ancestor `BUILD.gn` `bazel_test_suite()`. Add or update an "
-                "ancestor `bazel_test_suite()` to include it or remove it from "
-                '`exclude_tests`, or tag it `"manual"` if it should not run '
-                "automatically.",
+                f"ancestor `BUILD.gn` `bazel_test_suite()`{e2e_hint}. Add or "
+                "update an ancestor `bazel_test_suite()` to include it or "
+                'remove it from `exclude_tests`, or tag it `"manual"` if it '
+                "should not run automatically.",
                 call.node,
                 level="error",
                 url=_REFERENCE_URL,

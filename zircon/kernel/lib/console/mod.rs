@@ -13,10 +13,12 @@ use core::sync::atomic::{AtomicU8, AtomicUsize};
 
 use crate::kernel::deferred_deleter::{DeferredDeleteGuard, DeferredDeleteScope};
 use console_env::BOOT_TEST_SUCCESS_STRING;
+use kalloc::prelude::*;
 use kprint::{kprint, kprintln};
 use ksync::KMutex;
 use lazy_init::{LazyInit, NoCheck};
 use pin_init::pin_init;
+use zr::ParseInt;
 use zx_status::Status;
 
 pub const CMD_AVAIL_NORMAL: u8 = 1 << 0;
@@ -171,9 +173,15 @@ fn cputs(string: &str) {
     crate::debuglog_rs::dlog_serial_write(string.as_bytes());
 }
 
-fn panic_puts(string: &str) {
+/// Writes `string` directly to the debug serial port via lockless `platform_pputc`.
+///
+/// # Safety
+///
+/// Caller must uphold `platform_pputc`'s exclusive-access / panic-context safety contract.
+unsafe fn panic_puts(string: &str) {
     for &byte in string.as_bytes() {
-        crate::platform_rs::debug::platform_pputc(byte);
+        // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+        unsafe { crate::platform_rs::debug::platform_pputc(byte) };
     }
 }
 
@@ -276,7 +284,7 @@ unsafe extern "C" fn cmd_echo(argc: c_int, argv: *const CmdArgs, _flags: u32) ->
     // SAFETY: `argv` points to `argc` initialized `CmdArgs` structures prepared by `tokenize_command`.
     let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
     let arg_str = args[1].as_str();
-    let int_res = parse_c_style_int(arg_str);
+    let int_res = parse_int_arg(arg_str);
     match parse_bool(arg_str, int_res) {
         Ok(val) => {
             ECHO.store(val, Ordering::Relaxed);
@@ -599,40 +607,19 @@ pub fn prev_history(cursor: &mut Option<usize>, out: &mut [u8; LINE_LEN]) -> usi
     load_history_line(target, out)
 }
 
-pub fn parse_c_style_int(input_str: &str) -> Result<(u64, i64), zx_status::Status> {
+/// Parses the integer value of an argument as [`ParseInt::parse_int`] does, once any surrounding
+/// whitespace is trimmed, and returns it in both its unsigned and signed forms. A negative value
+/// must be in the range of `i64` and has an unsigned form of zero; any other must be in the range
+/// of `u64` and has a signed form of the same bits.
+pub fn parse_int_arg(input_str: &str) -> Result<(u64, i64), zx_status::Status> {
     let input_str = input_str.trim();
-    let is_neg = input_str.starts_with('-');
-    let abs_str = if is_neg {
-        input_str.strip_prefix('-').unwrap_or(input_str)
+    if input_str.starts_with('-') {
+        let val = i64::parse_int(input_str).map_err(|_| zx_status::Status::INVALID_ARGS)?;
+        Ok((0, val))
     } else {
-        input_str.strip_prefix('+').unwrap_or(input_str)
-    };
-
-    let (base, digits) =
-        if let Some(hex) = abs_str.strip_prefix("0x").or_else(|| abs_str.strip_prefix("0X")) {
-            (16, hex)
-        } else if abs_str.starts_with('0') && abs_str.len() > 1 {
-            (8, &abs_str[1..])
-        } else {
-            (10, abs_str)
-        };
-
-    if digits.is_empty() || digits.starts_with('+') || digits.starts_with('-') {
-        return Err(zx_status::Status::INVALID_ARGS);
+        let val = u64::parse_int(input_str).map_err(|_| zx_status::Status::INVALID_ARGS)?;
+        Ok((val, val as i64))
     }
-
-    let (unsigned_val, signed_val) = if is_neg {
-        let val = u64::from_str_radix(digits, base).map_err(|_| zx_status::Status::INVALID_ARGS)?;
-        if val > (1u64 << 63) {
-            return Err(zx_status::Status::INVALID_ARGS);
-        }
-        (0, val.wrapping_neg() as i64)
-    } else {
-        let val = u64::from_str_radix(digits, base).map_err(|_| zx_status::Status::INVALID_ARGS)?;
-        (val, val as i64)
-    };
-
-    Ok((unsigned_val, signed_val))
 }
 
 pub fn parse_bool(
@@ -841,7 +828,7 @@ fn convert_args(args: &mut [CmdArgs], count: usize) {
         }
         let arg_str = args[i].as_str();
 
-        let int_result = parse_c_style_int(arg_str);
+        let int_result = parse_int_arg(arg_str);
         let bool_val = parse_bool(arg_str, int_result).unwrap_or(false);
         let (unsigned_val, signed_val) = int_result.unwrap_or((0, 0));
 
@@ -1200,7 +1187,13 @@ pub fn read_debug_line(buffer: &mut [u8; LINE_LEN]) -> Option<usize> {
     Some(pos)
 }
 
-fn read_line_panic(buffer: &mut [u8]) -> &mut [u8] {
+/// Reads a line from the debug serial port in the panic shell, echoing via lockless
+/// `platform_pputc`.
+///
+/// # Safety
+///
+/// Caller must uphold `platform_pputc`'s exclusive-access / panic-context safety contract.
+unsafe fn read_line_panic(buffer: &mut [u8]) -> &mut [u8] {
     let len = buffer.len();
     let mut pos = 0;
     loop {
@@ -1210,25 +1203,29 @@ fn read_line_panic(buffer: &mut [u8]) -> &mut [u8] {
 
         match character {
             b'\r' | b'\n' => {
-                crate::platform_rs::debug::platform_pputc(b'\n');
+                // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+                unsafe { crate::platform_rs::debug::platform_pputc(b'\n') };
                 break;
             }
             BACKSPACE_DEL | BACKSPACE_BS => {
                 if pos > 0 {
                     pos -= 1;
-                    panic_puts("\x08 \x08");
+                    // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+                    unsafe { panic_puts("\x08 \x08") };
                 }
             }
             _ => {
                 buffer[pos] = character;
                 pos += 1;
-                crate::platform_rs::debug::platform_pputc(character);
+                // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+                unsafe { crate::platform_rs::debug::platform_pputc(character) };
             }
         }
 
         // Buffer holds up to len - 1 characters plus null terminator.
         if pos == len {
-            panic_puts("\nerror: line too long\n");
+            // SAFETY: Caller upholds `platform_pputc`'s panic-context safety contract.
+            unsafe { panic_puts("\nerror: line too long\n") };
             pos = 0;
             break;
         }
@@ -1314,7 +1311,13 @@ pub unsafe fn kernel_shell_init() {
     }
 }
 
-pub fn panic_shell_start() {
+/// Runs the interactive panic shell loop using lockless serial I/O.
+///
+/// # Safety
+///
+/// Must only be called on the terminal panic/halt path with interrupts disabled and no other CPU
+/// concurrently accessing the debug UART (so lockless `platform_pputc` is exclusive).
+pub unsafe fn panic_shell_start() {
     kprintln!("entering panic shell loop\n");
 
     crate::arch_rs::set_blocking_disallowed(false);
@@ -1323,8 +1326,10 @@ pub fn panic_shell_start() {
     let mut args = [CmdArgs::default(); MAX_NUM_ARGS];
 
     loop {
-        panic_puts("! ");
-        let current_slice = read_line_panic(&mut input_buffer);
+        // SAFETY: Caller guarantees exclusive panic-shell access to the debug UART.
+        unsafe { panic_puts("! ") };
+        // SAFETY: Caller guarantees exclusive panic-shell access to the debug UART.
+        let current_slice = unsafe { read_line_panic(&mut input_buffer) };
 
         let mut argc = 0;
         let mut in_token = false;
@@ -1354,7 +1359,8 @@ pub fn panic_shell_start() {
             // SAFETY: `args.as_mut_ptr()` points to `argc` initialized `CmdArgs` elements.
             unsafe { cmd_callback(argc as c_int, args.as_mut_ptr(), CMD_FLAG_PANIC) };
         } else {
-            panic_puts("command not found\n");
+            // SAFETY: Caller guarantees exclusive panic-shell access to the debug UART.
+            unsafe { panic_puts("command not found\n") };
         }
     }
 }

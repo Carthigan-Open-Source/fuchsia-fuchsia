@@ -8,8 +8,28 @@
 #include <stdint.h>
 
 #include <new>
+#include <type_traits>
 
 #include <lockdep/lockdep.h>
+
+// Rust's `LockClassStateStorage::with_name` pre-populates offset 0 of `state_storage` with a
+// `const fxt::InternedString*` so pre-constructor reads match `MetadataLockClassState::name_` at
+// offset 0 of both `MetadataLockClassState` and `ValidatorLockClassState`. Verify these C++ class
+// layout assumptions at compile time so layout drift fails the build.
+static_assert(std::is_empty_v<lockdep::LockClassState>,
+              "LockClassState must remain empty so MetadataLockClassState::name_ is at offset 0");
+static_assert(!std::is_polymorphic_v<lockdep::LockClassState>,
+              "LockClassState must not be polymorphic");
+static_assert(!std::is_polymorphic_v<lockdep::MetadataLockClassState>,
+              "MetadataLockClassState must not be polymorphic");
+static_assert(!std::is_polymorphic_v<lockdep::ValidatorLockClassState>,
+              "ValidatorLockClassState must not be polymorphic");
+static_assert(std::is_base_of_v<lockdep::MetadataLockClassState, lockdep::ValidatorLockClassState>,
+              "ValidatorLockClassState must inherit from MetadataLockClassState");
+static_assert(sizeof(lockdep::MetadataLockClassState) == sizeof(const fxt::InternedString*),
+              "MetadataLockClassState must contain only the name_ reference at offset 0");
+static_assert(alignof(lockdep::MetadataLockClassState) == alignof(const fxt::InternedString*),
+              "MetadataLockClassState alignment must match const fxt::InternedString*");
 
 #if WITH_LOCK_DEP || \
     (defined(LOCK_DEP_ENABLED_FEATURE_LEVEL) && LOCK_DEP_ENABLED_FEATURE_LEVEL >= 1)

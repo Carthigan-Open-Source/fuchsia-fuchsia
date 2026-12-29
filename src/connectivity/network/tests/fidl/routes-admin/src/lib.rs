@@ -2030,6 +2030,7 @@ async fn interface_local_route_table_outlasts_interface<
         &state,
         fnet_routes_ext::WatcherOptions {
             table_interest: Some(fnet_routes::TableInterest::Only(local_table_id.get())),
+            wake_group: None,
         },
     )
     .expect("get event stream");

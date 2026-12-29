@@ -134,6 +134,8 @@ struct LayerObject {
   enum class Mode : uint8_t { kInvisible, kImage, kSolidColor };
 
   UberStructLayer::CommonProperties common;
+  // `image_mode.hint_damage_rects` holds the committed damage rectangles corresponding to
+  // `image_mode.content_serial` (distinct from `LayerObject::hint_damage_rects` below).
   UberStructLayer::ImageModeProperties image_mode;
   UberStructLayer::SolidColorModeProperties solid_color_mode;
   Mode mode = Mode::kInvisible;
@@ -142,9 +144,22 @@ struct LayerObject {
   // full dimensions. Cleared when a custom non-zero `sample_rect` is set.
   bool sample_rect_is_full_image = true;
 
-  // Stored optimization hints from LayerProperties.
+  // Client's stored sticky FIDL `LayerProperties.hint_damage_rects` value (including any
+  // unpresented sentinel), kept separate from `image_mode.hint_damage_rects` so a no-damage
+  // sentinel without `SetLayerImage()` (or damage set with no bound image) does not overwrite the
+  // committed damage rectangles for `image_mode.content_serial` across `Present()` cycles,
+  // preserving them if an earlier `Present()` is squashed.
   std::vector<types::Rectangle> hint_damage_rects;
+  // Stored `LayerProperties.hint_visible_rects` optimization hint.
   std::vector<types::Rectangle> hint_visible_rects;
+
+  // Per-`Present()` tracking so `SetLayerImage()` applies the layer's sticky `hint_damage_rects`
+  // regardless of call order within the same `Present()` cycle, untouched static layers keep
+  // their `content_serial`, and committing an unbound state after a presented image advances
+  // `content_serial` once to break `prev + 1` contiguity across squashed presents.
+  bool image_set_this_present = false;
+  bool damage_set_this_present = false;
+  bool image_unbound_this_present = false;
 
   // Set by `SetLayerImage()`. Moved into the `fence_queue_` wait set by the
   // first `Present()` that publishes this layer in `Mode::kImage`, or dropped

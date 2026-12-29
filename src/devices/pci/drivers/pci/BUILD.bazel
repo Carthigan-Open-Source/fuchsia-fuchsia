@@ -7,6 +7,7 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -120,4 +121,15 @@ driver_component(
         ":bus-pci-driver",
         ":pci_bind",
     ],
+)
+
+fx_package(
+    name = "bus-pci-package",
+    package_name = "bus-pci",
+    components = [
+        ":bus-pci",
+        "//src/devices/pci/drivers/pciroot-banjo-adapter:pciroot-banjo-adapter-component",
+    ],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

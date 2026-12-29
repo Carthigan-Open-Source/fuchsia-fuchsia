@@ -76,7 +76,17 @@ def _check_dest_not_binary_dir(label, rule_name, dest, allow_binary_output_dir):
 # Package Resource providers & rules
 
 def package_resources_providers(ctx, resources):
-    return [
+    """Builds the standard providers for package resource rules.
+
+    Args:
+        ctx: Rule context.
+        resources: List of resource structs created by `make_resource_struct()`.
+
+    Returns:
+        A list of providers (`FuchsiaPackageResourcesInfo`, `DefaultInfo`, and
+        `OutputGroupInfo` with `_validation` when `ctx.attr.validations` is set).
+    """
+    providers = [
         FuchsiaPackageResourcesInfo(resources = resources),
         # Note: We create a package_resource for our cc_binary distributions
         # in the SDK and we need to export the default info as a root symlink
@@ -88,6 +98,19 @@ def package_resources_providers(ctx, resources):
             ),
         ),
     ]
+    validations = getattr(ctx.attr, "validations", [])
+    if validations:
+        validation_depsets = []
+        for dep in validations:
+            validation_depsets.append(dep[DefaultInfo].files)
+            if OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], "_validation"):
+                validation_depsets.append(dep[OutputGroupInfo]._validation)
+        providers.append(
+            OutputGroupInfo(
+                _validation = depset(transitive = validation_depsets),
+            ),
+        )
+    return providers
 
 def _resource_impl(ctx):
     if ctx.attr.src != None:
@@ -179,6 +202,16 @@ common_resource = rule(
         ),
         "data_deps": attr.label_list(
             doc = "Additional resource targets to include in the package when this resource is included.",
+            default = [],
+        ),
+        "validations": attr.label_list(
+            doc = """Validation targets whose actions run whenever this resource is built.
+
+            Default outputs (`DefaultInfo.files`) and any `_validation` output group
+            from each listed target are attached to this target's `_validation` output
+            group, so Bazel executes them whenever this resource or a package containing
+            it is built without packaging their outputs.
+            """,
             default = [],
         ),
     },
@@ -325,6 +358,16 @@ scripts).
             doc = "Additional resource targets to include in the package when this resource group is included.",
             default = [],
         ),
+        "validations": attr.label_list(
+            doc = """Validation targets whose actions run whenever this resource group is built.
+
+            Default outputs (`DefaultInfo.files`) and any `_validation` output group
+            from each listed target are attached to this target's `_validation` output
+            group, so Bazel executes them whenever this resource group or a package
+            containing it is built without packaging their outputs.
+            """,
+            default = [],
+        ),
     },
 )
 
@@ -372,6 +415,16 @@ common_resource_group = rule(
             doc = "Additional resource targets to include in the package when this resource group is included.",
             default = [],
         ),
+        "validations": attr.label_list(
+            doc = """Validation targets whose actions run whenever this resource group is built.
+
+            Default outputs (`DefaultInfo.files`) and any `_validation` output group
+            from each listed target are attached to this target's `_validation` output
+            group, so Bazel executes them whenever this resource group or a package
+            containing it is built without packaging their outputs.
+            """,
+            default = [],
+        ),
     },
 )
 
@@ -388,10 +441,12 @@ def _collect_package_resources_info(deps):
 # compilation/validation must not pull `FuchsiaPackageResourcesInfo` into
 # packages (for example `compiled_manifest` on structured config source rules,
 # mirroring GN's `distribution_entries_barrier = []` in
-# //build/components/fuchsia_structured_config.gni, and `compile_data`).
+# //build/components/fuchsia_structured_config.gni, `compile_data`, and
+# `validations`).
 _IGNORED_RESOURCE_ATTR_NAMES = (
     "compiled_manifest",
     "compile_data",
+    "validations",
 )
 
 def _collect_all_package_resources_aspect_impl(target, aspect_ctx):

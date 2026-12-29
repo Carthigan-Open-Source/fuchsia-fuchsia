@@ -41,10 +41,6 @@ fx_cc_test_binary(
     ],
 )
 
-# Needs reviewer attention (bazel2gn skip): dual-running the GN test copy
-# alongside the Bazel test triggers testsharder duplicatedShardNames on
-# core.x64-asan under use_test_pilot.
-# @bazel2gn:skip
 fx_unittest_component(
     name = "driver_symbols_unittests",
     binary = ":driver_symbols_test",

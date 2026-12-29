@@ -6,5 +6,5 @@
 from honeydew import errors
 
 
-class StarnixError(errors.HoneydewError):
+class StarnixError(errors.AffordanceError):
     """Exception for errors raised by Starnix."""

@@ -7,7 +7,6 @@
 use core::cell::UnsafeCell;
 use core::cmp::Ordering as CmpOrdering;
 use core::convert::Infallible;
-use core::mem::{align_of, offset_of, size_of};
 use core::ops::Index;
 
 use boot_options::BootOptions;
@@ -22,7 +21,6 @@ use crate::kernel::types::{BOOT_CPU_ID, SMP_MAX_CPUS, cpu_num_t};
 zr::static_assert!(BOOT_CPU_ID == 0);
 
 /// Entry type for the list of CPUs.
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// Logical CPU number.
@@ -171,7 +169,6 @@ impl Index<usize> for ClusterMap {
 /// Inner state of [`CpuSearchSet`].
 ///
 /// Invariant: `cpu_count <= SMP_MAX_CPUS`.
-#[repr(C)]
 struct CpuSearchSetInner {
     /// Each search set is initially populated by `BOOT_CPU_ID` so that the boot
     /// processor has a valid search set during early kernel init.
@@ -302,15 +299,6 @@ pub struct CpuSearchSet {
 // accesses; all other `&self` methods only perform shared reads of `self.inner` (and test-only
 // mutation takes `&mut Self`).
 unsafe impl Sync for CpuSearchSet {}
-
-zr::static_assert!(size_of::<Entry>() == 2 * size_of::<usize>());
-zr::static_assert!(align_of::<Entry>() == align_of::<usize>());
-zr::static_assert!(offset_of!(CpuSearchSetInner, cpu_count) == 0);
-zr::static_assert!(offset_of!(CpuSearchSetInner, ordered_cpus) == size_of::<usize>());
-zr::static_assert!(
-    offset_of!(CpuSearchSetInner, this_cpu)
-        == size_of::<usize>() + SMP_MAX_CPUS * size_of::<Entry>()
-);
 
 impl CpuSearchSet {
     /// Constructs a default `CpuSearchSet` in place without allocating on the stack.
@@ -545,8 +533,9 @@ impl CpuSearchSet {
 #[unittest::suite(name = "cpu_search_set_tests")]
 mod tests {
     use core::pin::Pin;
+    use kalloc::prelude::*;
     use unittest::{
-        assert_eq, assert_false, assert_gt, expect_eq, expect_true, subtest, unwrap_some,
+        assert_eq, assert_false, assert_gt, expect_eq, expect_true, test_helper, unwrap_some,
     };
 
     use super::{CpuSearchSet, SMP_MAX_CPUS, cpu_num_t};
@@ -568,29 +557,25 @@ mod tests {
 
     /// Verifies that `search_set` contains `cpu_count` entries covering every CPU in
     /// `0..cpu_count`.
-    #[must_use]
+    #[test_helper]
     fn check_all_cpus_present(search_set: &CpuSearchSet, cpu_count: usize) -> bool {
-        (subtest!(|search_set: &CpuSearchSet, cpu_count: usize| {
-            expect_eq!(cpu_count, search_set.cpu_count());
-            let mut cpu_set: cpu_mask_t = 0;
-            for entry in search_set.const_iterator() {
-                assert_gt!(cpu_count, entry.cpu as usize);
-                cpu_set |= cpu_num_to_mask(entry.cpu);
-            }
-            expect_true!(cpu_set_check(cpu_set, cpu_count));
-        }))(search_set, cpu_count)
+        expect_eq!(cpu_count, search_set.cpu_count());
+        let mut cpu_set: cpu_mask_t = 0;
+        for entry in search_set.const_iterator() {
+            assert_gt!(cpu_count, entry.cpu as usize);
+            cpu_set |= cpu_num_to_mask(entry.cpu);
+        }
+        expect_true!(cpu_set_check(cpu_set, cpu_count));
     }
 
     /// Verifies that `search_set` visits CPUs in the exact `expected` order.
-    #[must_use]
+    #[test_helper]
     fn check_search_order(search_set: &CpuSearchSet, expected: &[cpu_num_t]) -> bool {
-        (subtest!(|search_set: &CpuSearchSet, expected: &[cpu_num_t]| {
-            let iter = search_set.const_iterator();
-            assert_eq!(expected.len(), iter.len());
-            for (entry, &expected_cpu) in iter.iter().zip(expected) {
-                expect_eq!(expected_cpu, entry.cpu);
-            }
-        }))(search_set, expected)
+        let iter = search_set.const_iterator();
+        assert_eq!(expected.len(), iter.len());
+        for (entry, &expected_cpu) in iter.iter().zip(expected) {
+            expect_eq!(expected_cpu, entry.cpu);
+        }
     }
 
     /// Allocates a search set on the heap to avoid overflowing the kernel stack.

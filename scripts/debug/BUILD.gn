@@ -2,46 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/host.gni")
-import("//build/python/python_binary.gni")
-import("//build/python/python_host_test.gni")
+import("//build/bazel/bazel_py_host_tool.gni")
 
 if (is_host) {
-  python_binary("debug") {
-    main_source = "main.py"
-
-    deps = [
-      "//scripts/debug/zxdb_cli/cli:cli_lib",
-      "//scripts/lib/package_server",
-    ]
-  }
-
-  install_python_tool("install-debug") {
-    name = "debug"
-    binary = ":debug"
-  }
-
-  python_host_test("test_main") {
-    main_source = "test_main.py"
-    sources = [ "main.py" ]
-    libraries = [
-      "//scripts/debug/zxdb_cli/cli:cli_lib",
-      "//scripts/lib/package_server",
-    ]
-    test_data_deps = [ "//scripts/debug/zxdb_cli/shared:pydantic_test_data" ]
+  bazel_py_host_tool("debug") {
+    bazel_target = ":debug"
+    host_tool_name = "debug"
   }
 
   group("tests") {
     testonly = true
-    deps = [
-      ":test_main",
-      "zxdb_cli:tests",
-    ]
+    deps = [ "zxdb_cli:tests" ]
   }
 
   group("install") {
     deps = [
-      ":install-debug",
+      ":debug",
       "zxdb_cli:install",
     ]
   }

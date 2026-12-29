@@ -6,6 +6,8 @@
                 "description": "Files authored by The Chromium Authors",
                 "paths": [
                     "build/icu.gni",
+                    "build/licenses/generated_licenses_spdx.gni",
+                    "build/licenses/license.gni",
                     "sdk/fidl/fuchsia.net.http/BUILD.gn",
                     "sdk/fidl/fuchsia.net.name/BUILD.gn",
                     "sdk/fidl/fuchsia.net.stackmigrationdeprecated/BUILD.gn",

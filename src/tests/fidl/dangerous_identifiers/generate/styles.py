@@ -4,28 +4,28 @@
 
 __all__ = ["STYLES"]
 
-from typing import Callable, List
+from collections.abc import Callable
 
 from common import Style
 
 # Define ways that identifiers may be rendered
-STYLES: List[Style] = []
+STYLES: list[Style] = []
 
 
-def style(func: Callable[[List[str]], str]):
+def style(func: Callable[[list[str]], str]):
     STYLES.append(Style(func.__name__, (func,)))
 
 
 @style
-def lower(ident: List[str]) -> str:
+def lower(ident: list[str]) -> str:
     return "_".join(w.lower() for w in ident)
 
 
 @style
-def upper(ident: List[str]) -> str:
+def upper(ident: list[str]) -> str:
     return "_".join(w.upper() for w in ident)
 
 
 @style
-def camel(ident: List[str]) -> str:
+def camel(ident: list[str]) -> str:
     return "".join(w.capitalize() for w in ident)

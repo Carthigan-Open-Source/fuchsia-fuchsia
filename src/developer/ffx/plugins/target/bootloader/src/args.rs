@@ -4,7 +4,6 @@
 
 use argh::{ArgsInfo, FromArgs};
 use ffx_core::ffx_command;
-use ffx_flash_manifest::{BootParams, Command, ManifestParams, UnlockParams};
 use std::path::PathBuf;
 
 #[ffx_command()]
@@ -91,26 +90,4 @@ pub struct BootCommand {
         default = "String::from(\"a\")"
     )]
     pub slot: String,
-}
-
-impl Into<ManifestParams> for BootloaderCommand {
-    fn into(self) -> ManifestParams {
-        let op = match self.subcommand {
-            SubCommand::Boot(BootCommand { zbi, vbmeta, slot }) => {
-                Command::Boot(BootParams { zbi, vbmeta, slot })
-            }
-            SubCommand::Unlock(UnlockCommand { cred, force }) => {
-                Command::Unlock(UnlockParams { cred, force })
-            }
-            _ => panic!(), // Should never get here
-        };
-        ManifestParams {
-            manifest: self.manifest,
-            product: self.product,
-            product_bundle: self.product_bundle,
-            skip_verify: self.skip_verify,
-            op,
-            ..Default::default()
-        }
-    }
 }

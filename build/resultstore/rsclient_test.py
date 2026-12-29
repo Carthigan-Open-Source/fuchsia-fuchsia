@@ -22,6 +22,7 @@ class RsclientTest(unittest.TestCase):
             rsclient.bin_dir(fuchsia_dir, "mac-arm64"),
             fuchsia_dir / "prebuilt" / "rsclient" / "mac-arm64" / "bin",
         )
+        self.assertEqual(rsclient.BUILDSNAPSHOT_BIN, "buildsnapshot")
 
 
 if __name__ == "__main__":

@@ -79,8 +79,6 @@ pub fn main() {
         redactor_client::enable_sync();
     }
 
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-
     info!("starting netstack3 with {config:?}");
 
     let mut fs = ServiceFs::new();
@@ -147,7 +145,15 @@ pub fn main() {
     // Short circuit when we receive a lifecycle stop request.
     let fs = fs.take_until(get_lifecycle_stop_fut());
 
-    executor.run(seed.serve(fs, inspect_publisher, SuspendBlockerSource::System))
+    executor.run(async move {
+        let scope_dispatcher =
+            libasync_scope_dispatcher::ScopeDispatcher::builder().serialize_callbacks(true).build();
+        let trace_provider =
+            fuchsia_trace_provider::SendTraceProvider::new_with_fdio(&scope_dispatcher, None);
+        seed.serve(fs, inspect_publisher, SuspendBlockerSource::System).await;
+        drop(trace_provider);
+        scope_dispatcher.shutdown().await;
+    })
 }
 
 /// Takes the lifecycle handle from startup and returns a future that resolves

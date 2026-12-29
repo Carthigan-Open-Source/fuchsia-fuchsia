@@ -169,7 +169,10 @@ def _compile_fx_manifest(ctx, output_name = None, include_sources_info = True):
             output_name = "{}_merge.cml".format(ctx.label.name),
         )
 
-    # LINT.ThenChange(//tools/cmc/build/cml.gni:debugdata_merge)
+    # LINT.ThenChange(
+    #   //tools/cmc/build/cml.gni:debugdata_merge,
+    #   //build/bazel_sdk/bazel_rules_fuchsia/fuchsia/private/fuchsia_component_manifest.bzl:debugdata_merge,
+    # )
 
     # `includes` accepts both `cml_shard` targets (which carry
     # `FuchsiaCmlShardInfo` with their transitive shard dependencies) and raw
@@ -257,7 +260,7 @@ Each feature has an allowlist of targets that may use it in
         cfg = "exec",
     ),
     "_profile_shard": attr.label(
-        default = "//build/config/profile:instrumentation_data.cml",
+        default = "//sdk/lib/sys/testing:profile.shard.cml",
         allow_single_file = [".cml"],
     ),
     "_coverage_shard": attr.label(

@@ -73,6 +73,7 @@ def _dml_parsed_check_impl(ctx):
         OutputGroupInfo(_validation = stamp_files),
     ]
 
+# LINT.IfChange(dml_parsed_check_rule)
 _dml_parsed_check = rule(
     doc = "Exposes the `.dml.parsed` golden verification result without contributing package resources.",
     implementation = _dml_parsed_check_impl,
@@ -87,6 +88,7 @@ _dml_parsed_check = rule(
     },
     provides = [FuchsiaPackageResourcesInfo],
 )
+# LINT.ThenChange(//tools/devshell/contrib/check-goldens.py:bazel_golden_rules)
 
 def _dml_parsed_impl(
         name,

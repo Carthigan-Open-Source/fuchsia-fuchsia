@@ -5,8 +5,10 @@
 #ifndef SRC_UI_LIB_ESCHER_VK_IMPL_DESCRIPTOR_SET_ALLOCATOR_H_
 #define SRC_UI_LIB_ESCHER_VK_IMPL_DESCRIPTOR_SET_ALLOCATOR_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
+#include <vector>
 
 #include "src/ui/lib/escher/forward_declarations.h"
 #include "src/ui/lib/escher/third_party/granite/vk/descriptor_set_layout.h"
@@ -57,6 +59,14 @@ class DescriptorSetAllocator {
   size_t cache_hits() const { return cache_.cache_hits(); }
   size_t cache_misses() const { return cache_.cache_misses(); }
   size_t num_pool_blocks() const { return cache_.object_pool().num_blocks(); }
+
+  // Scales `pool_sizes` for a pool holding `num_objects` descriptor sets and returns a
+  // `vk::DescriptorPoolCreateInfo` referencing `pool_sizes` (which must outlive the returned
+  // info). Only `vk::DescriptorType::eCombinedImageSampler` entries are scaled by
+  // `combined_image_sampler_multiplier`; `maxSets` stays `num_objects`.
+  static vk::DescriptorPoolCreateInfo BuildDescriptorPoolCreateInfo(
+      size_t num_objects, uint32_t combined_image_sampler_multiplier,
+      std::vector<vk::DescriptorPoolSize>* pool_sizes);
 
  private:
   void ReclaimUnretiredSets();

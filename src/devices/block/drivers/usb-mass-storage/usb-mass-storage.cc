@@ -7,7 +7,6 @@
 #include <endian.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
-#include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/scsi/block-device.h>
@@ -21,8 +20,9 @@
 #include <limits>
 #include <mutex>
 
+#include <usb/descriptors.h>
+#include <usb/interface-list.h>
 #include <usb/ums.h>
-#include <usb/usb.h>
 
 namespace ums {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -312,32 +312,25 @@ zx_status_t UsbMassStorageDevice::SyncTransfer(
 
 // Performs the object initialization.
 zx_status_t UsbMassStorageDevice::Init() {
-  zx::result<ddk::UsbProtocolClient> client =
-      compat::ConnectBanjo<ddk::UsbProtocolClient>(incoming());
-  if (client.is_error()) {
-    fdf::error("Failed to connect USB protocol client: {}", client);
-    return client.status_value();
+  zx::result usb_fidl = incoming()->Connect<fuchsia_hardware_usb::UsbService::Device>();
+  if (usb_fidl.is_error()) {
+    fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
+    return usb_fidl.status_value();
   }
-
-  usb_protocol_t proto;
-  client->GetProto(&proto);
-  usb::UsbDevice usb(&proto);
-  if (!usb.is_valid()) {
-    return ZX_ERR_PROTOCOL_NOT_SUPPORTED;
-  }
+  usb_ = std::move(*usb_fidl);
 
   // find our endpoints
-  std::optional<usb::InterfaceList> interfaces;
-  zx_status_t status = usb::InterfaceList::Create(usb, true, &interfaces);
-  if (status != ZX_OK) {
-    return status;
+  zx::result interfaces = usb_descriptors::InterfaceList::Create(usb_.borrow(), /*skip_alt=*/true);
+  if (interfaces.is_error()) {
+    fdf::error("Failed to get USB interface list: {}", interfaces);
+    return interfaces.status_value();
   }
   auto interface = interfaces->begin();
   if (interface == interfaces->end()) {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  const usb_interface_descriptor_t* interface_descriptor = interface->descriptor();
+  const usb_interface_info_descriptor_t* interface_descriptor = interface->descriptor();
   // Since interface != interface->end(), interface_descriptor is guaranteed not null.
   ZX_DEBUG_ASSERT(interface_descriptor);
   uint8_t interface_number = interface_descriptor->b_interface_number;
@@ -352,8 +345,8 @@ zx_status_t UsbMassStorageDevice::Init() {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  for (auto ep_itr : interfaces->begin()->GetEndpointList()) {
-    const usb_endpoint_descriptor_t* endp = ep_itr.descriptor();
+  for (const auto& ep_itr : interface->GetEndpointList()) {
+    const usb_endpoint_info_descriptor_t* endp = ep_itr.descriptor();
     if (usb_ep_direction(endp) == fdescriptor::EndpointDirection::kOut) {
       if (usb_ep_type(endp) == fdescriptor::EndpointType::kBulk) {
         bulk_out_addr = endp->b_endpoint_address;
@@ -372,22 +365,39 @@ zx_status_t UsbMassStorageDevice::Init() {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  uint8_t max_lun;
-  size_t out_length;
-  status = usb.ControlIn(kClassInterfaceIn, fidl::ToUnderlying(fdescriptor::MscRequest::kGetMaxLun),
-                         0x00, interface_number, ZX_TIME_INFINITE, &max_lun, sizeof(max_lun),
-                         &out_length);
-  if (status == ZX_ERR_IO_REFUSED) {
-    // Devices that do not support multiple LUNS may stall this command.
-    // See USB Mass Storage Class Spec. 3.2 Get Max LUN.
-    // Clear the stall.
-    usb.ResetEndpoint(0);
-    fdf::info("Device does not support multiple LUNs");
-    max_lun = 0;
-  } else if (status != ZX_OK) {
-    return status;
-  } else if (out_length != sizeof(max_lun)) {
-    return ZX_ERR_BAD_STATE;
+  uint8_t max_lun = 0;
+  {
+    const fdescriptor::wire::UsbSetup setup = {
+        .bm_request_type = kClassInterfaceIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::MscRequest::kGetMaxLun),
+        .w_value = 0x00,
+        .w_index = interface_number,
+        .w_length = sizeof(max_lun),
+    };
+    fidl::WireResult result = fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+    if (!result.ok()) {
+      fdf::error("UMS: GetMaxLun FIDL call failed: {}", result.FormatDescription());
+      return result.status();
+    }
+    if (result->is_error()) {
+      if (result->error_value() == ZX_ERR_IO_REFUSED) {
+        // Devices that do not support multiple LUNs may stall this command.
+        // See USB Mass Storage Class Spec. 3.2 Get Max LUN.
+        // Clear the stall. UsbDevice::Control() already resets EP0 on STALL.
+        zx_status_t reset_status = ResetEndpoint(0);
+        if (reset_status != ZX_OK) {
+          return reset_status;
+        }
+        fdf::info("Device does not support multiple LUNs");
+        max_lun = 0;
+      } else {
+        return result->error_value();
+      }
+    } else if (result->value()->read_data.size() != sizeof(max_lun)) {
+      return ZX_ERR_BAD_STATE;
+    } else {
+      max_lun = result->value()->read_data[0];
+    }
   }
   {
     std::lock_guard<std::mutex> lock(luns_lock_);
@@ -403,27 +413,40 @@ zx_status_t UsbMassStorageDevice::Init() {
   }
   sync_completion_reset(&txn_completion_);
 
-  usb_ = usb;
   bulk_in_addr_ = bulk_in_addr;
   bulk_out_addr_ = bulk_out_addr;
   bulk_in_max_packet_ = bulk_in_max_packet;
   bulk_out_max_packet_ = bulk_out_max_packet;
   interface_number_ = interface_number;
 
-  size_t max_in = usb.GetMaxTransferSize(bulk_in_addr);
-  size_t max_out = usb.GetMaxTransferSize(bulk_out_addr);
+  auto get_max_transfer_size = [this](uint8_t ep_addr) -> zx::result<uint64_t> {
+    fidl::WireResult result = fidl::WireCall(usb_)->GetMaxTransferSize(ep_addr);
+    if (!result.ok()) {
+      fdf::error("UMS: GetMaxTransferSize(0x{:02x}) FIDL call failed: {}", ep_addr,
+                 result.FormatDescription());
+      return zx::error(result.status());
+    }
+    if (result->is_error()) {
+      fdf::error("UMS: GetMaxTransferSize(0x{:02x}) failed: {}", ep_addr,
+                 zx_status_get_string(result->error_value()));
+      return zx::error(result->error_value());
+    }
+    return zx::ok(result->value()->size);
+  };
+  zx::result<uint64_t> max_in = get_max_transfer_size(bulk_in_addr);
+  if (max_in.is_error()) {
+    return max_in.status_value();
+  }
+  zx::result<uint64_t> max_out = get_max_transfer_size(bulk_out_addr);
+  if (max_out.is_error()) {
+    return max_out.status_value();
+  }
   // SendCbw() accepts max transfer length of UINT32_MAX.
   max_transfer_bytes_ = static_cast<uint32_t>(
-      std::min<size_t>({max_in, max_out, std::numeric_limits<uint32_t>::max()}));
+      std::min<uint64_t>({*max_in, *max_out, std::numeric_limits<uint32_t>::max()}));
   if (max_transfer_bytes_ < std::max(bulk_in_max_packet_, bulk_out_max_packet_)) {
     fdf::error("UMS: max transfer size {} is smaller than max packet size", max_transfer_bytes_);
     return ZX_ERR_NOT_SUPPORTED;
-  }
-
-  zx::result usb_fidl = incoming()->Connect<fuchsia_hardware_usb::UsbService::Device>();
-  if (usb_fidl.is_error()) {
-    fdf::error("Failed to connect to USB FIDL service: {}", usb_fidl);
-    return usb_fidl.status_value();
   }
 
   auto ep_dispatcher = fdf::SynchronizedDispatcher::Create(
@@ -442,8 +465,7 @@ zx_status_t UsbMassStorageDevice::Init() {
 
   auto init_endpoint = [&](EndpointState& ep, uint8_t ep_addr, const char* name) -> zx_status_t {
     ep.client.SetOnUnbind([&ep](fidl::UnbindInfo) { HandleEndpointUnbind(ep); });
-    zx_status_t ep_status =
-        ep.client.Init(ep_addr, usb_fidl.value(), ep_dispatcher_.async_dispatcher());
+    zx_status_t ep_status = ep.client.Init(ep_addr, usb_, ep_dispatcher_.async_dispatcher());
     if (ep_status != ZX_OK) {
       fdf::error("Failed to init bulk {} endpoint: {}", name, zx_status_get_string(ep_status));
       return ep_status;
@@ -455,7 +477,8 @@ zx_status_t UsbMassStorageDevice::Init() {
     return ZX_OK;
   };
 
-  if (status = init_endpoint(bulk_in_, bulk_in_addr_, "IN"); status != ZX_OK) {
+  zx_status_t status = init_endpoint(bulk_in_, bulk_in_addr_, "IN");
+  if (status != ZX_OK) {
     return status;
   }
   // Flush and invalidate the bulk IN buffer once up front. Since the CPU never writes to
@@ -516,33 +539,85 @@ zx_status_t UsbMassStorageDevice::Init() {
   return ZX_OK;
 }
 
+zx_status_t UsbMassStorageDevice::ClearEndpointHalt(uint8_t ep_addr) {
+  const fdescriptor::wire::UsbSetup setup = {
+      .bm_request_type = kStandardEndpointOut,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+      .w_value = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt),
+      .w_index = ep_addr,
+      .w_length = 0,
+  };
+  fidl::WireResult result = fidl::WireCall(usb_)->ControlTransfer(setup, /*timeout_ns=*/0, {});
+  if (!result.ok()) {
+    return result.status();
+  }
+  return result->is_error() ? result->error_value() : ZX_OK;
+}
+
+zx_status_t UsbMassStorageDevice::ResetEndpoint(uint8_t ep_addr) {
+  fidl::WireResult reset_result = fidl::WireCall(usb_)->ResetEndpoint(ep_addr);
+  if (!reset_result.ok()) {
+    fdf::error("UMS: ResetEndpoint(0x{:02x}) FIDL call failed: {}", ep_addr,
+               reset_result.FormatDescription());
+    return reset_result.status();
+  }
+  if (reset_result->is_error()) {
+    const zx_status_t err = reset_result->error_value();
+    // xHCI returns ZX_ERR_INVALID_ARGS if the ring is not stalled, and usb-virtual-bus returns
+    // ZX_ERR_NOT_SUPPORTED.
+    if (err == ZX_ERR_INVALID_ARGS || err == ZX_ERR_NOT_SUPPORTED) {
+      fdf::debug("UMS: ResetEndpoint(0x{:02x}) returned {}: endpoint already cleared", ep_addr,
+                 zx_status_get_string(err));
+      return ZX_OK;
+    }
+    fdf::error("UMS: ResetEndpoint(0x{:02x}) failed: {}", ep_addr, zx_status_get_string(err));
+    return err == ZX_OK ? ZX_ERR_INTERNAL : err;
+  }
+  return ZX_OK;
+}
+
 zx_status_t UsbMassStorageDevice::Reset() {
   // UMS Reset Recovery. See section 5.3.4 of
   // "Universal Serial Bus Mass Storage Class Bulk-Only Transport"
   fdf::debug("UMS: performing reset recovery");
-  // Step 1: Send  Bulk-Only Mass Storage Reset
-  zx_status_t status =
-      usb_.ControlOut(kClassInterfaceOut, fidl::ToUnderlying(fdescriptor::MscRequest::kReset), 0,
-                      interface_number_, ZX_TIME_INFINITE, NULL, 0);
-  usb_protocol_t usb;
-  usb_.GetProto(&usb);
+  // Step 1: Send Bulk-Only Mass Storage Reset
+  const fdescriptor::wire::UsbSetup reset_setup = {
+      .bm_request_type = kClassInterfaceOut,
+      .b_request = fidl::ToUnderlying(fdescriptor::MscRequest::kReset),
+      .w_value = 0,
+      .w_index = interface_number_,
+      .w_length = 0,
+  };
+  fidl::WireResult reset_result =
+      fidl::WireCall(usb_)->ControlTransfer(reset_setup, /*timeout_ns=*/0, {});
+  zx_status_t status = ZX_OK;
+  if (!reset_result.ok()) {
+    status = reset_result.status();
+  } else if (reset_result->is_error()) {
+    status = reset_result->error_value();
+  }
   if (status != ZX_OK) {
     fdf::debug("UMS: USB_REQ_RESET failed: {}", zx_status_get_string(status));
     return status;
   }
-  // Step 2: Clear Feature HALT to the Bulk-In endpoint
-  constexpr uint8_t request_type = kStandardEndpointOut;
-  status = usb_.ClearFeature(request_type, fdescriptor::FeatureSelector::kEndpointHalt,
-                             bulk_in_addr_, ZX_TIME_INFINITE);
+  // Step 2: Clear Feature HALT to the Bulk-In endpoint and reset the host endpoint ring.
+  status = ClearEndpointHalt(bulk_in_addr_);
   if (status != ZX_OK) {
     fdf::debug("UMS: clear endpoint halt failed: {}", zx_status_get_string(status));
     return status;
   }
-  // Step 3: Clear Feature HALT to the Bulk-Out endpoint
-  status = usb_.ClearFeature(request_type, fdescriptor::FeatureSelector::kEndpointHalt,
-                             bulk_out_addr_, ZX_TIME_INFINITE);
+  status = ResetEndpoint(bulk_in_addr_);
+  if (status != ZX_OK) {
+    return status;
+  }
+  // Step 3: Clear Feature HALT to the Bulk-Out endpoint and reset the host endpoint ring.
+  status = ClearEndpointHalt(bulk_out_addr_);
   if (status != ZX_OK) {
     fdf::debug("UMS: clear endpoint halt failed: {}", zx_status_get_string(status));
+    return status;
+  }
+  status = ResetEndpoint(bulk_out_addr_);
+  if (status != ZX_OK) {
     return status;
   }
   return ZX_OK;
@@ -595,14 +670,11 @@ zx_status_t UsbMassStorageDevice::ReadCsw(uint32_t* out_residue, bool retry) {
         return status;
       }
       // Stalled. Clear Bulk In endpoint and try to receive CSW again.
-      zx_status_t reset_status = usb_.ResetEndpoint(bulk_in_addr_);
+      zx_status_t reset_status = ResetEndpoint(bulk_in_addr_);
       if (reset_status != ZX_OK) {
-        fdf::error("ResetEndpoint failed {}", zx_status_get_string(reset_status));
         return reset_status;
       }
-      constexpr uint8_t request_type = kStandardEndpointOut;
-      reset_status = usb_.ClearFeature(request_type, fdescriptor::FeatureSelector::kEndpointHalt,
-                                       bulk_in_addr_, ZX_TIME_INFINITE);
+      reset_status = ClearEndpointHalt(bulk_in_addr_);
       if (reset_status != ZX_OK) {
         fdf::error("UMS: clear endpoint halt failed: {}", zx_status_get_string(reset_status));
         return reset_status;

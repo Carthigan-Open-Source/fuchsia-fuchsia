@@ -6,7 +6,6 @@ Security Critical: no
 
 License: Apache-2.0, BSD-2-Clause
 License File: src/NOTICE
-Non-License File: src/MODULE_LICENSE_APACHE2
 
 Description:
   Android device tree tools and libraries

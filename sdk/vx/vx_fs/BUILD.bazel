@@ -18,15 +18,10 @@ vx_rust_library(
     ],
     crate_name = "vx_fs",
     proc_macro_deps = ["//sdk/vx/curry"],
-    visibility = [
-        "//examples/components/routing/vx:__subpackages__",
-        "//sdk/vx:__subpackages__",
-        "//src/developer/build_info/vx:__subpackages__",
-        "//src/vx:__subpackages__",
-    ],
+    visibility = ["//sdk/vx:clients"],
     deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia_io_fidl_rs",
         "//sdk/vx/curry:curry_abi",
-        "//sdk/vx/fidl:fuchsia_io_fidl_rs",
         "//sdk/vx/vx_core",
         "//sdk/vx/vx_fidl:vx_fidl_async_client",
         "//sdk/vx/vx_fidl_wire",
@@ -41,7 +36,7 @@ host_rustc_test(
     edition = "2024",
     deps = [
         ":vx_fs",
-        "//sdk/vx/fidl:fuchsia_io_fidl_rs",
+        "//sdk/fidl/fuchsia.io:fuchsia_io_fidl_rs",
         "//sdk/vx/vx_fidl:vx_fidl_async_client",
         "//sdk/vx/vx_fidl_wire",
         "//sdk/vx/vx_zx",

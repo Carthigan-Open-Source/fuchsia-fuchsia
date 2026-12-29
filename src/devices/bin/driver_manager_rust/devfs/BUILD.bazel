@@ -47,6 +47,10 @@ rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-fs",
+    ],
 )
 
 fx_unittest_package(

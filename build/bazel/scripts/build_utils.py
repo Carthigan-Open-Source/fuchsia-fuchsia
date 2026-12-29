@@ -1271,7 +1271,7 @@ class BazelQueryCache(object):
         cache_file = os.path.join(self._cache_dir, f"{cache_key}.json")
         if os.path.exists(cache_file):
             try:
-                with open(cache_file, "rt") as f:
+                with open(cache_file) as f:
                     cache_value = json.load(f)
                 assert cache_value["key_args"] == cache_key_args
                 if log:
@@ -1319,7 +1319,7 @@ class BazelQueryCache(object):
             log(f"Writing query values to cache for query {cache_key}\n")
 
         os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-        with open(cache_file, "wt") as f:
+        with open(cache_file, "w") as f:
             json.dump(new_cache_value, f)
 
         return result
@@ -1355,7 +1355,7 @@ class BazelQueryCache(object):
                 # For --starlark:file=FILE
                 input_path = arg[len(starlark_file_option) + 1 :]
             if input_path:
-                with open(input_path, "rt") as f:
+                with open(input_path) as f:
                     cache_key_inputs.append(f.read())
 
         cache_key = hashlib.sha256(

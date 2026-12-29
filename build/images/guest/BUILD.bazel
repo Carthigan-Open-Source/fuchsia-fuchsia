@@ -66,6 +66,7 @@ fuchsia_board_configuration(
     board_input_bundles = [
         ":main_bundle",
         "//boards/emulation/virtio",
+        "//boards/emulation/virtio:virtio_platform_drivers",
     ] + select({
         "//build/bazel/platforms:is_fuchsia_x64": [":x64_drivers"],
         "//conditions:default": [":virt_drivers"],

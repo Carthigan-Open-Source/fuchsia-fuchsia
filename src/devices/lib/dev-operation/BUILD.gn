@@ -88,6 +88,7 @@ if (is_fuchsia) {
       "//src/connectivity/ethernet/drivers/asix-88179:*",
       "//src/connectivity/ethernet/drivers/asix-88772b:*",
       "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
+      "//src/connectivity/ethernet/drivers/usb-cdc-ecm:*",
       "//src/connectivity/ethernet/drivers/virtio:*",
       "//src/devices/usb/lib/usb:*",
     ]

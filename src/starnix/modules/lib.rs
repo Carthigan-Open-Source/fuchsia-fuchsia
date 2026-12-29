@@ -26,7 +26,9 @@ use starnix_core::fs::tmpfs::tmp_fs;
 use starnix_core::task::{Kernel, ThreadLockupDetector};
 use starnix_core::vfs::fs_registry::FsRegistry;
 use starnix_core::vfs::pipe::register_pipe_fs;
+use starnix_core::vfs::socket::{SocketDomain, SocketDomainRegistry};
 use starnix_cpu_class::register_cpu_devices;
+use starnix_dma_heap::dma_heap_device_register_system;
 use starnix_logging::log_error;
 pub use starnix_module_registry::{FnModule, ModuleRegistry, Modules, StarnixModule};
 use starnix_modules_android_usb::usb_device_init;
@@ -39,10 +41,12 @@ use starnix_modules_device_mapper::{create_device_mapper, device_mapper_init};
 pub use starnix_modules_devpts::create_main_and_replica;
 use starnix_modules_devpts::{dev_pts_fs, tty_device_init};
 use starnix_modules_ext4::ExtFilesystem;
+use starnix_modules_f2fs::F2fsFileSystem;
 use starnix_modules_fastrpc::fastrpc_device_init;
 pub use starnix_modules_framebuffer::Framebuffer;
 use starnix_modules_functionfs::FunctionFs;
 use starnix_modules_fuse::{new_fuse_fs, new_fusectl_fs, open_fuse_device};
+use starnix_modules_generic_netlink::generic_netlink_init;
 use starnix_modules_goog_chip_info::goog_chip_info_device_init;
 use starnix_modules_gpu::gpu_device_init;
 use starnix_modules_gralloc::gralloc_device_init;
@@ -51,7 +55,8 @@ use starnix_modules_inotify::inotify::inotify_init;
 pub use starnix_modules_input::serve_input_device_registry;
 use starnix_modules_input::uinput::register_uinput_device;
 use starnix_modules_input::{
-    EventProxyMode, StartRelaysArgs, get_or_init_direct_input, new_input_relay,
+    EventProxyMode, StartRelaysArgs, get_or_init_direct_input_with_lid_gate, new_input_relay,
+    parse_lid_touch_gate_args,
 };
 use starnix_modules_kgsl::kgsl_device_init;
 pub use starnix_modules_layeredfs::{LayeredFsBuilder, LayeredFsMounts};
@@ -71,6 +76,9 @@ pub use starnix_modules_remote_block_device::{
 pub use starnix_modules_remote_bundle::RemoteBundle;
 use starnix_modules_rtc::rtc_device_init;
 use starnix_modules_selinuxfs::selinux_fs;
+use starnix_modules_socket_qipcrtr::new_qipcrtr_socket;
+pub use starnix_modules_socket_vsock::VsockSocket;
+use starnix_modules_socket_vsock::new_vsock_socket;
 use starnix_modules_system_mode::init_system_mode;
 use starnix_modules_touch_power_policy::TouchPowerPolicyDevice;
 use starnix_modules_tracefs::TraceFs;
@@ -144,13 +152,17 @@ pub fn register_default_modules(registry: &mut ModuleRegistry) {
             device_mapper_init(kernel)?;
             Ok(())
         }))
+        .register(FnModule::no_args("dma_heap", |kernel| {
+            dma_heap_device_register_system(kernel)?;
+            Ok(())
+        }))
         .register(FnModule::no_args("fastrpc", |kernel| {
             fastrpc_device_init(kernel);
             Ok(())
         }))
         .register(FnModule::with_args(
             "framebuffer",
-            starnix_modules_framebuffer::validate_args,
+            validate_framebuffer_module_args,
             |kernel, args| {
                 init_framebuffer_module(
                     kernel,
@@ -283,6 +295,7 @@ pub fn register_default_modules(registry: &mut ModuleRegistry) {
             Ok(())
         }))
         .register_conflict("battery_manager", "hvdcp_opti")
+        .register_conflict("dma_heap", "fastrpc")
         .register_conflict("google_odpm", "hvdcp_opti");
 }
 
@@ -293,15 +306,21 @@ pub fn default_registry() -> ModuleRegistry {
     registry
 }
 
+fn validate_framebuffer_module_args(args: &[&str]) -> Result<(), Error> {
+    let (_, framebuffer_args) = parse_lid_touch_gate_args(args)?;
+    starnix_modules_framebuffer::validate_args(&framebuffer_args)
+}
+
 fn init_framebuffer_module(
     kernel: &Kernel,
     args: &[&str],
     enable_visual_debugging: bool,
     initial_view_id_annotation: &str,
 ) -> Result<(), Error> {
+    let (lid_gate_config, framebuffer_args) = parse_lid_touch_gate_args(args)?;
     let framebuffer = Framebuffer::device_init(
         kernel,
-        args,
+        &framebuffer_args,
         enable_visual_debugging,
         initial_view_id_annotation.to_string(),
     )
@@ -343,7 +362,8 @@ fn init_framebuffer_module(
     };
 
     let (input_events_relay, input_events_relay_handle) = new_input_relay();
-    let direct_input_manager = get_or_init_direct_input(kernel, direct_input_view_ref);
+    let direct_input_manager =
+        get_or_init_direct_input_with_lid_gate(kernel, direct_input_view_ref, lid_gate_config);
     let input_events_relay = input_events_relay.with_direct_input_manager(direct_input_manager);
     input_events_relay.start_relays(
         kernel,
@@ -412,6 +432,7 @@ pub fn register_common_file_systems(kernel: &Kernel) {
     }
     registry.register(b"erofs".into(), FileSystemTypeFlags::empty(), starnix_modules_erofs::new_fs);
     registry.register(b"ext4".into(), FileSystemTypeFlags::REQUIRES_DEV, ExtFilesystem::new_fs);
+    registry.register(b"f2fs".into(), FileSystemTypeFlags::REQUIRES_DEV, F2fsFileSystem::new_fs);
     registry.register(b"functionfs".into(), FileSystemTypeFlags::empty(), FunctionFs::new_fs);
     registry.register(b"fuse".into(), FileSystemTypeFlags::empty(), new_fuse_fs);
     registry.register(b"fusectl".into(), FileSystemTypeFlags::empty(), new_fusectl_fs);
@@ -426,6 +447,16 @@ pub fn register_common_file_systems(kernel: &Kernel) {
     registry.register(b"sysfs".into(), FileSystemTypeFlags::empty(), sys_fs);
     registry.register(b"tmpfs".into(), FileSystemTypeFlags::empty(), tmp_fs);
     registry.register_singleton(b"tracefs".into(), FileSystemTypeFlags::empty(), TraceFs::new_fs);
+}
+
+pub fn register_common_socket_domains(kernel: &Kernel) {
+    let registry = kernel.expando.get::<SocketDomainRegistry>();
+    registry.register(SocketDomain::Qipcrtr, new_qipcrtr_socket);
+    registry.register(SocketDomain::Vsock, new_vsock_socket);
+}
+
+pub fn register_common_netlink_protocols(kernel: &Kernel) {
+    generic_netlink_init(kernel);
 }
 
 pub fn register_common_syscalls(kernel: &Kernel) {

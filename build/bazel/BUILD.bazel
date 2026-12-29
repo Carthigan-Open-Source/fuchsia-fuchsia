@@ -11,7 +11,7 @@ exports_files([
     "templates/template.host_test_wrapper.sh",
 ])
 
-# Exported for the hermetic `bazel_registered_repository_labels` shac test,
+# Exported for the hermetic `bazel_no_main_repo_labels_for_external_repos` shac test,
 # which dynamically parses repository registrations from this file.
 exports_files(
     ["toplevel.MODULE.bazel"],

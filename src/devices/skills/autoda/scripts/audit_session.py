@@ -77,7 +77,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 _ALLOWED_MODES = {"Mode A", "Mode B", "Mode C"}
 _ALLOWED_ADVERSARIAL = {"enabled", "disabled"}
@@ -191,12 +190,12 @@ WORKFLOW_GATES = {
 }
 
 
-def parse_frontmatter(text: str) -> Dict[str, str]:
+def parse_frontmatter(text: str) -> dict[str, str]:
     """Parses simple key: value YAML frontmatter from markdown text."""
     m = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", text, re.DOTALL)
     if not m:
         return {}
-    fm: Dict[str, str] = {}
+    fm: dict[str, str] = {}
     for line in m.group(1).splitlines():
         line = line.strip()
         if not line or line.startswith("#") or ":" not in line:
@@ -224,7 +223,7 @@ def extract_section_body(text: str, heading_regex: str) -> str:
     return text[start:].strip()
 
 
-def check_live_target() -> Tuple[bool, str]:
+def check_live_target() -> tuple[bool, str]:
     """Checks `ffx target list` for at least one reachable target device."""
     try:
         proc = subprocess.run(
@@ -244,7 +243,7 @@ def check_live_target() -> Tuple[bool, str]:
         return False, f"Unable to run `ffx target list`: {exc}"
 
 
-def check_clean_repo(repo_root: Path) -> Tuple[bool, str]:
+def check_clean_repo(repo_root: Path) -> tuple[bool, str]:
     """Checks `git status --porcelain` under `repo_root` is empty."""
     if not repo_root.is_dir():
         return False, f"`{repo_root}` is not a directory"
@@ -294,9 +293,9 @@ def audit_pre_fix(
     bug_spec_path: Path,
     bug_devlog_path: Path,
     skip_live_target_check: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Runs Gate 1 (`pre-fix`) compliance checks."""
-    violations: List[str] = []
+    violations: list[str] = []
 
     if not bug_spec_path.is_file():
         violations.append(
@@ -383,7 +382,7 @@ def audit_pre_commit(
     bug_spec_path: Path,
     bug_devlog_path: Path,
     skip_live_target_check: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Runs Gate 2 (`pre-commit`) compliance checks."""
     violations = audit_pre_fix(
         bug_spec_path,
@@ -469,13 +468,13 @@ def _claim_field(block: str, field: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def parse_claims(spec_text: str) -> List[Dict[str, str]]:
+def parse_claims(spec_text: str) -> list[dict[str, str]]:
     """Parses `- **C<n>** ...` claim blocks under `## 3. Claims`."""
     body = extract_section_body(spec_text, _RECON_CLAIMS_HEADING)
     if not body:
         return []
     headers = list(_CLAIM_HEADER_RE.finditer(body))
-    claims: List[Dict[str, str]] = []
+    claims: list[dict[str, str]] = []
     for i, m in enumerate(headers):
         end = headers[i + 1].start() if i + 1 < len(headers) else len(body)
         block = body[m.start() : end]
@@ -498,13 +497,13 @@ def parse_claims(spec_text: str) -> List[Dict[str, str]]:
 
 
 def _audit_recon_claim_counts(
-    fm: Dict[str, str],
-    claims: List[Dict[str, str]],
+    fm: dict[str, str],
+    claims: list[dict[str, str]],
     artifact_label: str,
     require_verified_count: bool = False,
-) -> List[str]:
+) -> list[str]:
     """Cross-checks frontmatter claim count fields against parsed claims."""
-    violations: List[str] = []
+    violations: list[str] = []
     actual_counts = {
         "claims_total": len(claims),
         "claims_contradicted": sum(
@@ -538,10 +537,10 @@ def _audit_recon_claim_counts(
 def audit_recon_static(
     spec_path: Path,
     devlog_path: Path,
-    repo_root: Optional[Path] = None,
-) -> List[str]:
+    repo_root: Path | None = None,
+) -> list[str]:
     """Runs the recon `static` gate (end of static analysis)."""
-    violations: List[str] = []
+    violations: list[str] = []
 
     if not spec_path.is_file():
         violations.append(
@@ -552,7 +551,7 @@ def audit_recon_static(
     spec_text = spec_path.read_text(encoding="utf-8", errors="replace")
     devlog_text = _read_text(devlog_path)
     fm = parse_frontmatter(spec_text)
-    devlog_fm: Dict[str, str] = {}
+    devlog_fm: dict[str, str] = {}
     if not fm:
         violations.append(
             "[STATIC_MISSING_FRONTMATTER] `recon_spec.md` is missing YAML "
@@ -743,8 +742,8 @@ def audit_recon_verified(
     spec_path: Path,
     devlog_path: Path,
     skip_live_target_check: bool = False,
-    repo_root: Optional[Path] = None,
-) -> List[str]:
+    repo_root: Path | None = None,
+) -> list[str]:
     """Runs the recon `verified` gate (after hardware verification)."""
     violations = audit_recon_static(spec_path, devlog_path)
     if not spec_path.is_file() or not devlog_path.is_file():
@@ -826,8 +825,8 @@ def run_gate(
     spec_path: Path,
     devlog_path: Path,
     skip_live_target_check: bool = False,
-    repo_root: Optional[Path] = None,
-) -> List[str]:
+    repo_root: Path | None = None,
+) -> list[str]:
     """Dispatches to the audit function for `workflow` / `gate`."""
     if gate not in WORKFLOW_GATES.get(workflow, []):
         raise ValueError(

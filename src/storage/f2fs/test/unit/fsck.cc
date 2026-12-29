@@ -294,6 +294,27 @@ TEST(FsckTest, UnreachableSitEntry) {
   ASSERT_EQ(env.Fsck(FsckOptions{.repair = true}), ZX_OK);
 }
 
+TEST(FsckTest, CorruptedSitEntryValidBlockCount) {
+  constexpr uint32_t target_segment = 7u;
+
+  F2fsTestEnv env({.mount = false, .fsck_on_exit = false});
+  zx::result superblock = LoadSuperblock(env.device());
+  ASSERT_TRUE(superblock.is_ok());
+  const block_t sit_blkaddr = superblock->sit_blkaddr;
+  FsckWorker fsck(env.TakeDevice(), FsckOptions{.repair = false});
+
+  BlockBuffer<SitBlock> sit_block;
+  ASSERT_EQ(fsck.ReadBlock(sit_block.get(), sit_blkaddr), ZX_OK);
+
+  // Corrupt vblocks without updating valid_map so CheckBlockCount() rejects the SIT entry.
+  sit_block->entries[target_segment].vblocks =
+      static_cast<uint16_t>(sit_block->entries[target_segment].vblocks + 1);
+  ASSERT_EQ(fsck.WriteBlock(sit_block.get(), sit_blkaddr), ZX_OK);
+
+  ASSERT_EQ(fsck.DoMount(), ZX_ERR_INTERNAL);
+  env.PutDevice(fsck.Destroy());
+}
+
 TEST(FsckTest, UnreachableSitEntryInJournal) {
   constexpr uint32_t target_entry_index = 3u;
   constexpr uint32_t target_offset = 123u;
@@ -950,6 +971,91 @@ TEST(FsckTest, PrintInodeWithMaxNameLen) {
   node_block->i.i_blocks = 0xdeadbeef;
   ASSERT_EQ(fsck.WriteBlock(node_block.get(), node_info->blk_addr), ZX_OK);
   EXPECT_EQ(fsck.Run(), ZX_ERR_INTERNAL);
+}
+
+TEST(FsckTest, InvalidOrphanEntryCount) {
+  F2fsTestEnv env;
+
+  TestFile file = env.root().CreateFile("orphan_test");
+  ASSERT_TRUE(file);
+  env.root().DeleteFile("orphan_test");
+  env.fs().SyncFs(false);
+  file.Close();
+  env.PowerCut();
+
+  FsckWorker fsck(env.TakeDevice(), FsckOptions{.repair = false});
+  ASSERT_EQ(fsck.DoMount(), ZX_OK);
+  ASSERT_TRUE(fsck.GetSuperblockInfo().TestCpFlags(CpFlag::kCpOrphanPresentFlag));
+
+  const block_t orphan_blk_addr =
+      fsck.GetSuperblockInfo().StartCpAddr() + 1 + fsck.GetSuperblockInfo().GetNumCpPayload();
+  BlockBuffer<OrphanBlock> orphan_block;
+  ASSERT_EQ(fsck.ReadBlock(orphan_block.get(), orphan_blk_addr), ZX_OK);
+  orphan_block->entry_count = kOrphansPerBlock + 1;
+  ASSERT_EQ(fsck.WriteBlock(orphan_block.get(), orphan_blk_addr), ZX_OK);
+
+  EXPECT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
+}
+
+TEST(FsckTest, OrphanNodesWithCpPayload) {
+  F2fsTestEnv env({.mount = false, .fsck_on_exit = false});
+  zx::result superblock = LoadSuperblock(env.device());
+  ASSERT_TRUE(superblock.is_ok());
+  const block_t cp_blkaddr = superblock->cp_blkaddr;
+
+  // Configure cp_payload = 1 so CheckOrphanNodes must subtract cp_payload when computing the
+  // orphan block count (cp_pack_start_sum - 1 - cp_payload == 0 orphan blocks).
+  superblock->cp_payload = 1u;
+  BlockBuffer sb_block;
+  memcpy(sb_block.bytes().subspan<kSuperOffset, sizeof(Superblock)>().data(),
+         superblock.value().get(), sizeof(Superblock));
+  ASSERT_EQ(env.device().Writeblk(kSuperblockStart, sb_block.get()), ZX_OK);
+  ASSERT_EQ(env.device().Writeblk(kSuperblockStart + 1, sb_block.get()), ZX_OK);
+
+  FsckWorker fsck(env.TakeDevice(), FsckOptions{.repair = false});
+  ASSERT_EQ(fsck.GetValidSuperblock(), ZX_OK);
+
+  BlockBuffer<Checkpoint> checkpoint;
+  ASSERT_EQ(fsck.ReadBlock(checkpoint.get(), cp_blkaddr), ZX_OK);
+  // Shift the checkpoint pack contents by 1 block to make room for the extra SIT bitmap payload
+  // block, keeping 0 orphan blocks while setting kCpOrphanPresentFlag.
+  const block_t old_start_sum = checkpoint->cp_pack_start_sum;
+  const block_t old_total = checkpoint->cp_pack_total_block_count;
+  const block_t summary_count = old_total - old_start_sum - 1;
+  std::vector<BlockBuffer<>> summaries(summary_count);
+  for (block_t i = 0; i < summary_count; ++i) {
+    ASSERT_EQ(fsck.ReadBlock(summaries[i].get(), cp_blkaddr + old_start_sum + i), ZX_OK);
+  }
+  BlockBuffer<> extra_sit_bitmap;
+  memcpy(extra_sit_bitmap.get(), checkpoint->sit_nat_version_bitmap,
+         checkpoint->sit_ver_bitmap_bytesize);
+  // Move NAT bitmap to the beginning of sit_nat_version_bitmap when cp_payload > 0.
+  memmove(checkpoint->sit_nat_version_bitmap,
+          checkpoint->sit_nat_version_bitmap + checkpoint->sit_ver_bitmap_bytesize,
+          checkpoint->nat_ver_bitmap_bytesize);
+  ASSERT_EQ(fsck.WriteBlock(extra_sit_bitmap.get(), cp_blkaddr + 1), ZX_OK);
+
+  ASSERT_FALSE(checkpoint->ckpt_flags & static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
+  checkpoint->ckpt_flags |= static_cast<uint32_t>(CpFlag::kCpOrphanPresentFlag);
+  checkpoint->cp_pack_start_sum = old_start_sum + 1;
+  checkpoint->cp_pack_total_block_count = old_total + 1;
+  // Write an out-of-bounds orphan entry_count (1021 == 0x000003fd) at offsetof(OrphanBlock,
+  // entry_count) (bytes 4088..4091) in the first summary block so misinterpreting it as an
+  // OrphanBlock fails loudly. Byte 4091 is SummaryFooter::entry_type, which stays 0x00
+  // (kSumTypeData) because the high byte of kOrphansPerBlock + 1 is 0.
+  const Le32 bad_entry_count = kOrphansPerBlock + 1;
+  memcpy(summaries[0].get<uint8_t>() + offsetof(OrphanBlock, entry_count), &bad_entry_count,
+         sizeof(bad_entry_count));
+  for (block_t i = 0; i < summary_count; ++i) {
+    ASSERT_EQ(fsck.WriteBlock(summaries[i].get(), cp_blkaddr + checkpoint->cp_pack_start_sum + i),
+              ZX_OK);
+  }
+  ASSERT_NO_FATAL_FAILURE(WriteCheckpoint(fsck, checkpoint, cp_blkaddr));
+
+  // If CheckOrphanNodes did not subtract cp_payload, it would read the first summary block as an
+  // OrphanBlock instead of seeing 0 orphan blocks.
+  ASSERT_EQ(fsck.DoMount(), ZX_OK);
+  ASSERT_EQ(fsck.DoFsck(), ZX_OK);
 }
 
 }  // namespace

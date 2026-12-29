@@ -25,6 +25,7 @@ pub mod user_copy;
 pub mod vector;
 pub mod vm;
 
+use super::{GeneralRegsSource, UserEntryState};
 use riscv64_aspace_bindings as aspace_bindings;
 
 /// Virtual address where the kernel address space begins.
@@ -126,6 +127,7 @@ pub use arch::{
     arch_prevm_init,
 };
 pub use debugger::{arch_get_instruction_pointer, arch_set_return_instruction_pointer};
+pub use exceptions::{SYSCALL_REGS_SOURCE, set_syscall_return, syscall_arg, syscall_num_and_pc};
 pub use feature::{
     arch_cpu_features, arch_cpu_sve_features, arch_dcache_line_size, arch_icache_line_size,
     arch_vm_features,
@@ -147,7 +149,7 @@ pub use spinlock::{
     arch_spin_unlock,
 };
 pub use thread::{
-    arch_context_switch, arch_dump_thread, arch_enter_uspace,
+    ArchThread, arch_context_switch, arch_dump_thread, arch_enter_uspace,
     arch_get_current_compiler_thread_pointer, arch_get_current_thread, arch_prepare_uspace,
     arch_reset_suspended_general_regs, arch_restore_user_state, arch_save_user_state,
     arch_set_suspended_general_regs, arch_thread_construct_first, arch_thread_get_blocked_fp,

@@ -6,6 +6,7 @@
 #define SRC_CONNECTIVITY_ETHERNET_DRIVERS_ASIX_88179_ASIX_88179_H_
 
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <fuchsia/hardware/ethernet/cpp/banjo.h>
 #include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
@@ -18,13 +19,16 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include <fbl/condition_variable.h>
 #include <fbl/mutex.h>
-#include <usb/request-cpp.h>
-#include <usb/usb-request.h>
+#include <usb-endpoint/usb-endpoint-client.h>
+#include <usb/request-fidl.h>
 #include <usb/usb.h>
 
 namespace eth {
@@ -101,23 +105,36 @@ class Asix88179Ethernet : public fdf::DriverBase2,
 
   zx_status_t ConfigureMediumMode() TA_REQ(control_mutex_);
 
-  void Receive(usb::Request<>& request);
+  static zx_status_t PrepareInRequest(usb::FidlRequest& request, const usb::MappedVmo& mapped,
+                                      size_t expected_size);
+  static zx_status_t PrepareInRequest(usb::FidlRequest& request,
+                                      usb::EndpointClient<Asix88179Ethernet>& ep,
+                                      size_t expected_size);
+
+  void Receive(const usb::FidlRequest& request, const usb::MappedVmo& mapped, size_t transfer_size);
 
   void NotifyOfflineOnTerminalInterrupt();
+
+  void FinishDroppedWriteRequest();
 
   bool HandleRecoverableTransferError(const char* tag, uint8_t ep_addr, zx_status_t response_status,
                                       std::atomic<uint64_t>* delay_us = nullptr,
                                       uint64_t delay_step = 0, uint64_t max_delay = 0);
 
-  zx_status_t RequestAppend(usb::Request<>& request, const eth::BorrowedOperation<>& netbuf);
+  zx_status_t RequestAppend(usb::FidlRequest& request, const eth::BorrowedOperation<>& netbuf);
 
   void QueueInterruptRequests();
 
-  void ReadComplete(usb_request_t* usb_request);
+  void OnEndpointUnbind(const char* name, fidl::UnbindInfo info);
 
-  void WriteComplete(usb_request_t* usb_request);
+  void HandleReadCompletion(fuchsia_hardware_usb_endpoint::Completion completion);
+  void ReadComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
 
-  void InterruptComplete(usb_request_t* usb_request);
+  void HandleWriteCompletion(fuchsia_hardware_usb_endpoint::Completion completion);
+  void WriteComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+
+  void HandleInterruptCompletion(fuchsia_hardware_usb_endpoint::Completion completion);
+  void InterruptComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
 
   void TakeStopCompleterIfDrainedLocked(std::optional<fdf::StopCompleter>& out) TA_REQ(lock_);
 
@@ -138,7 +155,6 @@ class Asix88179Ethernet : public fdf::DriverBase2,
   void DumpRegs() TA_REQ(control_mutex_);
 
   usb::UsbDevice usb_;
-  size_t parent_req_size_ = 0;
 
   std::array<uint8_t, ETH_MAC_SIZE> mac_addr_ = {};
   uint8_t bulk_in_address_ = 0;
@@ -166,18 +182,14 @@ class Asix88179Ethernet : public fdf::DriverBase2,
   fbl::Mutex lock_;
   bool online_ TA_GUARDED(lock_) = false;
   bool unbound_ TA_GUARDED(lock_) = false;
-
-  usb::RequestPool<> free_read_pool_ TA_GUARDED(lock_);
-  usb::RequestPool<> free_write_pool_ TA_GUARDED(lock_);
-  usb::RequestPool<> free_interrupt_pool_ TA_GUARDED(lock_);
+  bool endpoints_unbound_ TA_GUARDED(lock_) = false;
 
   // List of requests that have pending data. Used to buffer data if a USB transaction is in
   // flight. Additional data must be appended to the tail of the list, or if that's full, a
-  // request from free_write_pool_ must be added to the list.
-  usb::RequestQueue<> pending_usb_transmit_queue_ TA_GUARDED(lock_);
+  // request from bulk_out_ep_ must be added to the list.
+  std::deque<usb::FidlRequest> pending_usb_transmit_queue_ TA_GUARDED(lock_);
   eth::BorrowedOperationQueue<> pending_netbuf_queue_ TA_GUARDED(lock_);
 
-  size_t in_flight_requests_ TA_GUARDED(lock_) = 0;
   size_t write_requests_in_flight_ TA_GUARDED(lock_) = 0;
   size_t requeues_in_progress_ TA_GUARDED(lock_) = 0;
   fbl::ConditionVariable requeues_done_;
@@ -188,6 +200,15 @@ class Asix88179Ethernet : public fdf::DriverBase2,
   // Wait time in microseconds between consecutive recv/transmit requests.
   std::atomic<uint64_t> rx_endpoint_delay_{kEthernetInitialReceiveDelay};
   std::atomic<uint64_t> tx_endpoint_delay_{kEthernetInitialTransmitDelay};
+
+  // Declare EndpointClient members last so they are destroyed first in reverse destruction order,
+  // closing FIDL endpoint clients before any mutexes or state referenced by callbacks.
+  usb::EndpointClient<Asix88179Ethernet> bulk_in_ep_{usb::EndpointType::BULK, this,
+                                                     std::mem_fn(&Asix88179Ethernet::ReadComplete)};
+  usb::EndpointClient<Asix88179Ethernet> bulk_out_ep_{
+      usb::EndpointType::BULK, this, std::mem_fn(&Asix88179Ethernet::WriteComplete)};
+  usb::EndpointClient<Asix88179Ethernet> intr_ep_{
+      usb::EndpointType::INTERRUPT, this, std::mem_fn(&Asix88179Ethernet::InterruptComplete)};
 };
 
 }  // namespace eth

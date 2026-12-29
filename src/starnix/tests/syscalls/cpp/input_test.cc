@@ -63,7 +63,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(KEY_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_KEY, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_KEY, kBufSize), &buf))
         << "get supported keys failed: " << strerror(errno);
     ASSERT_TRUE(get_bit(buf, BTN_TOUCH)) << " BTN_TOUCH not supported (but should be)";
     ASSERT_FALSE(get_bit(buf, BTN_TOOL_FINGER)) << " BTN_TOOL_FINGER should not be supported";
@@ -74,7 +74,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(ABS_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_ABS, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_ABS, kBufSize), &buf))
         << "get supported absolute position failed: " << strerror(errno);
     ASSERT_FALSE(get_bit(buf, ABS_X)) << " ABS_X should not be supported";
     ASSERT_FALSE(get_bit(buf, ABS_Y)) << " ABS_Y should not be supported";
@@ -92,7 +92,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(REL_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_REL, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_REL, kBufSize), &buf))
         << "get supported relative motion failed: " << strerror(errno);
   }
 
@@ -100,7 +100,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(SW_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_SW, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_SW, kBufSize), &buf))
         << "get supported switches failed: " << strerror(errno);
   }
 
@@ -108,7 +108,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(LED_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_LED, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_LED, kBufSize), &buf))
         << "get supported LEDs failed: " << strerror(errno);
   }
 
@@ -116,7 +116,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(FF_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_FF, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_FF, kBufSize), &buf))
         << "get supported force feedbacks failed: " << strerror(errno);
   }
 
@@ -124,7 +124,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(MSC_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_MSC, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_MSC, kBufSize), &buf))
         << "get supported miscellaneous features failed: " << strerror(errno);
   }
 
@@ -132,7 +132,7 @@ TEST(InputTest, DevicePropertiesMatchTouchProperties) {
   {
     constexpr auto kBufSize = min_bytes(INPUT_PROP_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGPROP(kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGPROP(kBufSize), &buf))
         << "get supported input properties features failed: " << strerror(errno);
     ASSERT_TRUE(get_bit(buf, INPUT_PROP_DIRECT))
         << " INPUT_PROP_DIRECT not supported (but should be)";
@@ -203,7 +203,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(KEY_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_KEY, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_KEY, kBufSize), &buf))
         << "get supported keys failed: " << strerror(errno);
     ASSERT_TRUE(get_bit(buf, BTN_MISC)) << " BTN_MISC not supported (but should be)";
     ASSERT_TRUE(get_bit(buf, KEY_POWER)) << " KEY_POWER not supported (but should be)";
@@ -215,7 +215,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(ABS_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_ABS, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_ABS, kBufSize), &buf))
         << "get supported absolute position failed: " << strerror(errno);
     ASSERT_FALSE(get_bit(buf, ABS_X)) << " ABS_X should not be supported";
     ASSERT_FALSE(get_bit(buf, ABS_Y)) << " ABS_Y should not be supported";
@@ -230,7 +230,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(REL_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_REL, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_REL, kBufSize), &buf))
         << "get supported relative motion failed: " << strerror(errno);
   }
 
@@ -238,7 +238,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(SW_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_SW, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_SW, kBufSize), &buf))
         << "get supported switches failed: " << strerror(errno);
   }
 
@@ -246,7 +246,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(LED_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_LED, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_LED, kBufSize), &buf))
         << "get supported LEDs failed: " << strerror(errno);
   }
 
@@ -254,7 +254,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(FF_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_FF, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_FF, kBufSize), &buf))
         << "get supported force feedbacks failed: " << strerror(errno);
   }
 
@@ -262,7 +262,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(MSC_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_MSC, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_MSC, kBufSize), &buf))
         << "get supported miscellaneous features failed: " << strerror(errno);
   }
 
@@ -270,7 +270,7 @@ TEST(InputTest, DevicePropertiesMatchKeyboardProperties) {
   {
     constexpr auto kBufSize = min_bytes(INPUT_PROP_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGPROP(kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGPROP(kBufSize), &buf))
         << "get supported input properties features failed: " << strerror(errno);
     ASSERT_TRUE(get_bit(buf, INPUT_PROP_DIRECT))
         << " INPUT_PROP_DIRECT not supported (but should be)";
@@ -334,7 +334,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(KEY_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_KEY, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_KEY, kBufSize), &buf))
         << "get supported keys failed: " << strerror(errno);
     // BTN_LEFT and BTN_MOUSE are aliases (0x110) in Linux UAPI.
     ASSERT_TRUE(get_bit(buf, BTN_MOUSE)) << " BTN_MOUSE should be supported";
@@ -351,7 +351,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(ABS_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_ABS, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_ABS, kBufSize), &buf))
         << "get supported absolute position failed: " << strerror(errno);
     ASSERT_FALSE(get_bit(buf, ABS_X)) << " ABS_X should not be supported";
     ASSERT_FALSE(get_bit(buf, ABS_Y)) << " ABS_Y should not be supported";
@@ -366,7 +366,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(REL_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_REL, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_REL, kBufSize), &buf))
         << "get supported relative motion failed: " << strerror(errno);
     ASSERT_TRUE(get_bit(buf, REL_X)) << " REL_X not supported (but should be)";
     ASSERT_TRUE(get_bit(buf, REL_Y)) << " REL_Y not supported (but should be)";
@@ -378,7 +378,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(SW_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_SW, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_SW, kBufSize), &buf))
         << "get supported switches failed: " << strerror(errno);
   }
 
@@ -386,7 +386,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(LED_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_LED, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_LED, kBufSize), &buf))
         << "get supported LEDs failed: " << strerror(errno);
   }
 
@@ -394,7 +394,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(FF_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_FF, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_FF, kBufSize), &buf))
         << "get supported force feedbacks failed: " << strerror(errno);
   }
 
@@ -402,7 +402,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(MSC_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGBIT(EV_MSC, kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGBIT(EV_MSC, kBufSize), &buf))
         << "get supported miscellaneous features failed: " << strerror(errno);
   }
 
@@ -411,7 +411,7 @@ TEST(InputTest, DevicePropertiesMatchMouseProperties) {
   {
     constexpr auto kBufSize = min_bytes(INPUT_PROP_MAX);
     std::array<uint8_t, kBufSize> buf{};
-    ASSERT_EQ(0, ioctl(fd.get(), EVIOCGPROP(kBufSize), &buf))
+    ASSERT_EQ(static_cast<int>(kBufSize), ioctl(fd.get(), EVIOCGPROP(kBufSize), &buf))
         << "get supported input properties features failed: " << strerror(errno);
     ASSERT_FALSE(get_bit(buf, INPUT_PROP_DIRECT)) << " INPUT_PROP_DIRECT should not be supported";
     ASSERT_TRUE(get_bit(buf, INPUT_PROP_POINTER))
@@ -558,7 +558,7 @@ TEST(InputTest, CurrentStateQueriesSucceed) {
     {
       std::array<uint8_t, min_bytes(SW_MAX)> buf;
       buf.fill(0xAA);
-      ASSERT_EQ(0, ioctl(fd.get(), EVIOCGSW(buf.size()), buf.data()))
+      ASSERT_EQ(static_cast<int>(buf.size()), ioctl(fd.get(), EVIOCGSW(buf.size()), buf.data()))
           << config.name << ": get switch state failed: " << strerror(errno);
       for (size_t i = 0; i < buf.size(); i++) {
         EXPECT_EQ(0, buf[i]) << config.name << ": no switch should be reported as toggled";

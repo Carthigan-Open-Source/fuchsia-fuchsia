@@ -123,9 +123,6 @@ fx_unittest_component(
     component_name = "ddk-fallback-test-test",
 )
 
-# bazel2gn cannot expand DRIVER_TEST_REALM_COMPONENTS / TEST_FSHOST_COMPONENTS /
-# DRIVER_TEST_REALM_RESOURCES; keep the GN test package copy above the sentinel.
-# @bazel2gn:skip
 fx_package(
     name = "ddk-fallback-test-package",
     package_name = "ddk-fallback-test-test",

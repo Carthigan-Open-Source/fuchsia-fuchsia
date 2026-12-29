@@ -42,6 +42,7 @@ filegroup(
         "fx_host_tools.star",
         "gn.star",
         "go.star",
+        "inclusive_language.star",
         "json.star",
         "keep_sorted.star",
         "main.star",

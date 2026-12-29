@@ -67,8 +67,8 @@ class RebootReasonTestCases(fuchsia_base_test.FuchsiaTestCases):
             "COLD",
             "BRIEF_POWER_LOSS",
         ]:
-            with open(boot_id_before_reboot_file, "r") as bid_file:
-                with open(previous_boot_id_after_reboot_file, "r") as pbid_file:
+            with open(boot_id_before_reboot_file) as bid_file:
+                with open(previous_boot_id_after_reboot_file) as pbid_file:
                     boot_id_before_reboot = bid_file.read()
                     previous_boot_id_after_reboot = pbid_file.read()
                     asserts.assert_equal(

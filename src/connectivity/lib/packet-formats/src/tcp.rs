@@ -15,7 +15,6 @@ use core::fmt::{self, Formatter};
 use core::num::{NonZeroU16, TryFromIntError};
 use core::ops::{Deref, Range};
 
-use explicit::ResultExt as _;
 use net_types::ip::{Ip, IpAddress};
 use packet::{
     BufferView, BufferViewMut, ByteSliceInnerPacketBuilder, EmptyBuf, FragmentedBytesMut, FromRaw,
@@ -417,17 +416,20 @@ impl<B: SplitByteSlice + CloneableByteSlice, A: IpAddress, C: TcpParseContext>
     ) -> Result<Self, Self::Error> {
         // See for details: https://en.wikipedia.org/wiki/Transmission_Control_Protocol#TCP_segment_structure
 
-        let hdr_prefix = raw
-            .hdr_prefix
-            .ok_or_else(|_| debug_err!(ParseError::Format, "too few bytes for header"))?;
-        let options = raw
-            .options
+        let (hdr_prefix, options, body) = match raw.inner {
+            TcpSegmentRawInner::Complete { hdr_prefix, options, body } => {
+                (hdr_prefix, options, body)
+            }
+            TcpSegmentRawInner::Truncated { .. } => {
+                return debug_err!(Err(ParseError::Format), "too few bytes for header");
+            }
+        };
+        let options = options
             .ok_or_else(|_| debug_err!(ParseError::Format, "Incomplete options"))
             .and_then(|o| {
                 TcpOptionsRef::try_from_raw(o)
                     .map_err(|(_parsed, e)| debug_err!(e, "Options validation failed"))
             })?;
-        let body = raw.body;
 
         let hdr_bytes = (hdr_prefix.data_offset() * 4) as usize;
         if hdr_bytes != Ref::bytes(&hdr_prefix).len() + options.len() {
@@ -715,12 +717,6 @@ impl TcpFlowHeader {
     }
 }
 
-#[derive(Debug)]
-struct PartialHeaderPrefix<B: SplitByteSlice> {
-    flow: Ref<B, TcpFlowHeader>,
-    rest: B,
-}
-
 /// Contains the TCP flow info and its sequence number.
 ///
 /// This is useful for TCP endpoints processing ingress ICMP messages so that it
@@ -753,6 +749,45 @@ impl TcpFlowAndSeqNum {
     }
 }
 
+/// A mutable view of a complete fixed TCP header prefix (`HDR_PREFIX_LEN` bytes).
+///
+/// Obtained via [`TcpSegmentRaw::header_prefix_mut`] when the segment contains
+/// a complete 20-byte fixed header prefix, guaranteeing that fields beyond the
+/// flow header (such as flags and the checksum) are present before allowing
+/// mutation.
+#[derive(Debug)]
+pub struct TcpHeaderPrefixMut<'a>(&'a mut HeaderPrefix);
+
+impl TcpHeaderPrefixMut<'_> {
+    /// Sets the flag bits in the segment header, updating the checksum.
+    pub fn set_flags(&mut self, flags: u8) {
+        self.0.set_flags(flags);
+    }
+
+    /// Sets the TCP checksum.
+    pub fn set_checksum(&mut self, checksum: [u8; 2]) {
+        self.0.set_checksum(checksum);
+    }
+
+    /// Updates the checksum to reflect an updated address in the pseudo header.
+    pub fn update_checksum_pseudo_header_address<A: IpAddress>(&mut self, old: A, new: A) {
+        self.0.update_checksum_pseudo_header_address(old, new);
+    }
+}
+
+#[derive(Debug)]
+enum TcpSegmentRawInner<B: SplitByteSlice> {
+    Complete {
+        hdr_prefix: Ref<B, HeaderPrefix>,
+        options: MaybeParsed<TcpOptionsRaw<B>, B>,
+        body: B,
+    },
+    Truncated {
+        flow: Ref<B, TcpFlowHeader>,
+        rest: B,
+    },
+}
+
 /// A partially-parsed and not yet validated TCP segment.
 ///
 /// A `TcpSegmentRaw` shares its underlying memory with the byte slice it was
@@ -767,18 +802,16 @@ impl TcpFlowAndSeqNum {
 /// [`TcpSegment`] provides a [`FromRaw`] implementation that can be used to
 /// validate a `TcpSegmentRaw`.
 pub struct TcpSegmentRaw<B: SplitByteSlice> {
-    hdr_prefix: MaybeParsed<Ref<B, HeaderPrefix>, PartialHeaderPrefix<B>>,
-    options: MaybeParsed<TcpOptionsRaw<B>, B>,
-    body: B,
+    inner: TcpSegmentRawInner<B>,
 }
 
 impl<B: SplitByteSliceMut> TcpSegmentRaw<B> {
     /// Set the source port of the TCP packet.
     pub fn set_src_port(&mut self, new: NonZeroU16) {
-        match &mut self.hdr_prefix {
-            MaybeParsed::Complete(h) => h.set_src_port(new),
-            MaybeParsed::Incomplete(h) => {
-                h.flow.src_port = U16::from(new.get());
+        match &mut self.inner {
+            TcpSegmentRawInner::Complete { hdr_prefix, .. } => hdr_prefix.set_src_port(new),
+            TcpSegmentRawInner::Truncated { flow, .. } => {
+                flow.src_port = U16::from(new.get());
 
                 // We don't have the checksum, so there's nothing to update.
             }
@@ -787,41 +820,24 @@ impl<B: SplitByteSliceMut> TcpSegmentRaw<B> {
 
     /// Set the destination port of the TCP packet.
     pub fn set_dst_port(&mut self, new: NonZeroU16) {
-        match &mut self.hdr_prefix {
-            MaybeParsed::Complete(h) => h.set_dst_port(new),
-            MaybeParsed::Incomplete(h) => {
-                h.flow.dst_port = U16::from(new.get());
+        match &mut self.inner {
+            TcpSegmentRawInner::Complete { hdr_prefix, .. } => hdr_prefix.set_dst_port(new),
+            TcpSegmentRawInner::Truncated { flow, .. } => {
+                flow.dst_port = U16::from(new.get());
 
                 // We don't have the checksum, so there's nothing to update.
             }
         }
     }
 
-    /// Update the checksum to reflect an updated address in the pseudo header.
-    pub fn update_checksum_pseudo_header_address<A: IpAddress>(&mut self, old: A, new: A) {
-        match &mut self.hdr_prefix {
-            MaybeParsed::Complete(h) => {
-                h.update_checksum_pseudo_header_address(old, new);
+    /// Returns a mutable view of the complete fixed TCP header prefix, or
+    /// `None` if the header prefix was truncated (`< HDR_PREFIX_LEN` bytes).
+    pub fn header_prefix_mut(&mut self) -> Option<TcpHeaderPrefixMut<'_>> {
+        match &mut self.inner {
+            TcpSegmentRawInner::Complete { hdr_prefix, .. } => {
+                Some(TcpHeaderPrefixMut(&mut *hdr_prefix))
             }
-            MaybeParsed::Incomplete(_) => {
-                // We don't have the checksum, so there's nothing to update.
-            }
-        }
-    }
-
-    /// Sets the flag bits in the segment header, updating the checksum.
-    pub fn set_flags(&mut self, flags: u8) {
-        match &mut self.hdr_prefix {
-            MaybeParsed::Complete(h) => h.set_flags(flags),
-            MaybeParsed::Incomplete(_) => {}
-        }
-    }
-
-    /// Sets the TCP checksum.
-    pub fn set_checksum(&mut self, checksum: [u8; 2]) {
-        match &mut self.hdr_prefix {
-            MaybeParsed::Complete(h) => h.set_checksum(checksum),
-            MaybeParsed::Incomplete(_) => {}
+            TcpSegmentRawInner::Truncated { .. } => None,
         }
     }
 }
@@ -833,18 +849,22 @@ where
     type Error = ParseError;
 
     fn parse_metadata(&self) -> ParseMetadata {
-        let header_len = self.options.len()
-            + match &self.hdr_prefix {
-                MaybeParsed::Complete(h) => Ref::bytes(&h).len(),
-                MaybeParsed::Incomplete(h) => Ref::bytes(&h.flow).len() + h.rest.len(),
-            };
-        ParseMetadata::from_packet(header_len, self.body.len(), 0)
+        match &self.inner {
+            TcpSegmentRawInner::Complete { hdr_prefix, options, body } => {
+                let header_len = Ref::bytes(hdr_prefix).len() + options.len();
+                ParseMetadata::from_packet(header_len, body.len(), 0)
+            }
+            TcpSegmentRawInner::Truncated { flow, rest } => {
+                let header_len = Ref::bytes(flow).len() + rest.len();
+                ParseMetadata::from_packet(header_len, 0, 0)
+            }
+        }
     }
 
     fn parse<BV: BufferView<B>>(mut buffer: BV, _args: ()) -> ParseResult<Self> {
         // See for details: https://en.wikipedia.org/wiki/Transmission_Control_Protocol#TCP_segment_structure
 
-        let (hdr_prefix, options) = if let Some(pfx) = buffer.take_obj_front::<HeaderPrefix>() {
+        let inner = if let Some(hdr_prefix) = buffer.take_obj_front::<HeaderPrefix>() {
             // If the subtraction data_offset*4 - HDR_PREFIX_LEN would have been
             // negative, that would imply that data_offset has an invalid value.
             // Even though this will end up being MaybeParsed::Complete, the
@@ -854,42 +874,38 @@ where
             // `options_bytes` upholds the invariant of being no more than
             // `MAX_OPTIONS_LEN` (40) bytes long because the Data Offset field
             // is a 4-bit field with a maximum value of 15. Thus, the maximum
-            // value of `pfx.data_offset() * 4` is 15 * 4 = 60, so subtracting
-            // `HDR_PREFIX_LEN` (20) leads to a maximum possible value of 40.
-            let options_bytes = usize::from(pfx.data_offset() * 4).saturating_sub(HDR_PREFIX_LEN);
+            // value of `hdr_prefix.data_offset() * 4` is 15 * 4 = 60, so
+            // subtracting `HDR_PREFIX_LEN` (20) leads to a maximum possible
+            // value of 40.
+            let options_bytes =
+                usize::from(hdr_prefix.data_offset() * 4).saturating_sub(HDR_PREFIX_LEN);
             debug_assert!(options_bytes <= MAX_OPTIONS_LEN, "options_bytes: {}", options_bytes);
             let options =
                 MaybeParsed::take_from_buffer_with(&mut buffer, options_bytes, TcpOptionsRaw::new);
-            let hdr_prefix = MaybeParsed::Complete(pfx);
-            (hdr_prefix, options)
+            // A TCP segment's body is always just the rest of the buffer:
+            let body = buffer.into_rest();
+            TcpSegmentRawInner::Complete { hdr_prefix, options, body }
         } else {
             let flow = buffer
                 .take_obj_front::<TcpFlowHeader>()
                 .ok_or_else(debug_err_fn!(ParseError::Format, "too few bytes for flow header"))?;
             let rest = buffer.take_rest_front();
-            // if we can't take the entire header, the rest of options will be
-            // incomplete:
-            let hdr_prefix = MaybeParsed::Incomplete(PartialHeaderPrefix { flow, rest });
-            let options = MaybeParsed::Incomplete(buffer.take_rest_front());
-            (hdr_prefix, options)
+            TcpSegmentRawInner::Truncated { flow, rest }
         };
 
-        // A TCP segment's body is always just the rest of the buffer:
-        let body = buffer.into_rest();
-
-        Ok(Self { hdr_prefix, options, body })
+        Ok(Self { inner })
     }
 }
 
 impl<B: SplitByteSlice> TcpSegmentRaw<B> {
     /// Gets the flow header from this packet.
     pub fn flow_header(&self) -> TcpFlowHeader {
-        match &self.hdr_prefix {
-            MaybeParsed::Complete(c) => {
-                let HeaderPrefix { src_port, dst_port, .. } = &**c;
+        match &self.inner {
+            TcpSegmentRawInner::Complete { hdr_prefix, .. } => {
+                let HeaderPrefix { src_port, dst_port, .. } = &**hdr_prefix;
                 TcpFlowHeader { src_port: *src_port, dst_port: *dst_port }
             }
-            MaybeParsed::Incomplete(i) => *i.flow,
+            TcpSegmentRawInner::Truncated { flow, .. } => **flow,
         }
     }
 }
@@ -904,15 +920,15 @@ impl<B: SplitByteSlice + CloneableByteSlice> TcpSegmentRaw<B> {
         (TcpSegmentBuilder<A>, Result<TcpOptionsRef<B>, (TcpOptionsRef<B>, ParseError)>, B),
         ParseError,
     > {
-        let Self { hdr_prefix, options, body } = self;
+        let (hdr_prefix, options, body) = match self.inner {
+            TcpSegmentRawInner::Complete { hdr_prefix, options, body } => {
+                (hdr_prefix, options, body)
+            }
+            TcpSegmentRawInner::Truncated { .. } => return Err(ParseError::Format),
+        };
 
-        let builder = hdr_prefix
-            .complete()
-            .ok_checked::<PartialHeaderPrefix<B>>()
-            .map(|hdr_prefix| hdr_prefix.builder(src_ip, dst_ip))
-            .ok_or(ParseError::Format)?;
-
-        let raw_options = options.complete().ok_checked::<B>().ok_or(ParseError::Format)?;
+        let builder = hdr_prefix.builder(src_ip, dst_ip);
+        let raw_options = options.complete().map_err(|_: B| ParseError::Format)?;
         let options = TcpOptionsRef::try_from_raw(raw_options);
 
         Ok((builder, options, body))
@@ -1890,8 +1906,8 @@ mod tests {
     use byteorder::{ByteOrder, NetworkEndian};
     use net_types::ip::{Ipv4, Ipv4Addr, Ipv6Addr};
     use packet::{
-        Buf, NestableSerializer as _, ParseBuffer, PartialSerializeResult, PartialSerializer as _,
-        SerializeError, new_buf_vec,
+        Buf, GrowBuffer as _, NestableSerializer as _, ParseBuffer, PartialSerializeResult,
+        PartialSerializer as _, SerializeError, new_buf_vec,
     };
     use test_case::test_case;
 
@@ -2285,15 +2301,21 @@ mod tests {
         bytes.extend(OPTIONS);
         let mut buf = &bytes[..];
         let packet = buf.parse::<TcpSegmentRaw<_>>().unwrap();
-        let TcpSegmentRaw { hdr_prefix, options, body } = &packet;
-        assert_eq!(hdr_prefix.as_ref().complete().unwrap().deref(), &make_hdr_prefix());
-        assert_eq!(options.as_ref().incomplete().unwrap(), &OPTIONS);
-        assert_eq!(body, &[]);
+        assert_matches!(
+            &packet.inner,
+            TcpSegmentRawInner::Complete { hdr_prefix, options, body } => {
+                assert_eq!(hdr_prefix.deref(), &make_hdr_prefix());
+                assert_eq!(options.as_ref().incomplete().unwrap(), &OPTIONS);
+                assert_eq!(body, &[]);
+            }
+        );
         // validation should fail:
         assert!(
             TcpSegment::try_from_raw_with(packet, TcpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4))
                 .is_err()
         );
+        let mut buf = &mut bytes[..];
+        assert!(TcpSegmentRaw::parse_mut(&mut buf, ()).unwrap().header_prefix_mut().is_some());
 
         // Parse header partially:
         let hdr_prefix = new_hdr_prefix();
@@ -2303,12 +2325,14 @@ mod tests {
         // Copy the rest portion since the buffer is mutably borrowed after parsing.
         let bytes_rest = buf[4..].to_owned();
         let packet = buf.parse::<TcpSegmentRaw<_>>().unwrap();
-        let TcpSegmentRaw { hdr_prefix, options, body } = &packet;
-        let PartialHeaderPrefix { flow, rest } = hdr_prefix.as_ref().incomplete().unwrap();
-        assert_eq!(flow.deref(), &TcpFlowHeader { src_port, dst_port });
-        assert_eq!(*rest, &bytes_rest[..]);
-        assert_eq!(options.as_ref().incomplete().unwrap(), &[]);
-        assert_eq!(body, &[]);
+        assert_matches!(
+            &packet.inner,
+            TcpSegmentRawInner::Truncated { flow, rest } => {
+                assert_eq!(flow.deref(), &TcpFlowHeader { src_port, dst_port });
+                assert_eq!(*rest, &bytes_rest[..]);
+            }
+        );
+        assert_eq!(packet.flow_header(), TcpFlowHeader { src_port, dst_port });
         // validation should fail:
         assert!(
             TcpSegment::try_from_raw_with(packet, TcpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4))
@@ -2316,15 +2340,38 @@ mod tests {
         );
 
         let hdr_prefix = new_hdr_prefix();
-        let bytes = hdr_prefix_to_bytes(hdr_prefix);
+        let mut bytes = hdr_prefix_to_bytes(hdr_prefix);
         // If we don't even have enough header bytes, we should fail partial
         // parsing:
-        let mut buf = &bytes[0..3];
-        assert!(buf.parse::<TcpSegmentRaw<_>>().is_err());
-        // If we don't even have exactly 4 header bytes, we should succeed
-        // partial parsing:
-        let mut buf = &bytes[0..4];
-        assert!(buf.parse::<TcpSegmentRaw<_>>().is_ok());
+        for len in 0..4 {
+            let mut buf = &bytes[..len];
+            assert!(buf.parse::<TcpSegmentRaw<_>>().is_err());
+        }
+        // If we have 4..HDR_PREFIX_LEN bytes, we should succeed partial parsing
+        // as a truncated header:
+        for len in 4..HDR_PREFIX_LEN {
+            let mut buf = &mut bytes[..len];
+            let mut packet = TcpSegmentRaw::parse_mut(&mut buf, ()).unwrap();
+            assert_matches!(packet.inner, TcpSegmentRawInner::Truncated { .. });
+            assert!(packet.header_prefix_mut().is_none());
+        }
+        // A full HDR_PREFIX_LEN header exposes `header_prefix_mut()`:
+        let mut buf = &mut bytes[..];
+        let mut packet = TcpSegmentRaw::parse_mut(&mut buf, ()).unwrap();
+        assert_matches!(packet.inner, TcpSegmentRawInner::Complete { .. });
+        assert!(packet.header_prefix_mut().is_some());
+    }
+
+    #[test]
+    fn test_partial_parse_undo_parse() {
+        let bytes = hdr_prefix_to_bytes(new_hdr_prefix());
+        for len in 4..HDR_PREFIX_LEN {
+            let mut buf = Buf::new(bytes[..len].to_vec(), ..);
+            let meta = buf.parse::<TcpSegmentRaw<_>>().unwrap().parse_metadata();
+            assert_eq!(buf.as_ref(), &[]);
+            buf.undo_parse(meta);
+            assert_eq!(buf.as_ref(), &bytes[..len]);
+        }
     }
 
     #[test]
@@ -2581,7 +2628,7 @@ mod tests {
         let mut buf_bytes = buf.as_ref().to_vec();
         let mut slice = &mut buf_bytes[..];
         let mut raw = TcpSegmentRaw::parse_mut(&mut slice, ()).unwrap();
-        raw.set_flags(flags::ACK | flags::PSH);
+        raw.header_prefix_mut().unwrap().set_flags(flags::ACK | flags::PSH);
 
         let mut slice = &buf_bytes[..];
         let segment =

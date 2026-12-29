@@ -37,7 +37,6 @@ fidl("fuchsia.hardware.usb.request") {
     "//sdk/banjo/fuchsia.hardware.usb:*",
     "//sdk/banjo/fuchsia.hardware.usb.bus:*",
     "//sdk/banjo/fuchsia.hardware.usb.hci:*",
-    "//src/connectivity/bluetooth/hci/transport/usb:*",
     "//src/connectivity/ethernet/drivers/*",
     "//src/devices/usb/*",
   ]

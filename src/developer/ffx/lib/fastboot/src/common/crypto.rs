@@ -14,6 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use byteorder::{ByteOrder, LittleEndian};
 use chrono::Utc;
 use ffx_fastboot_interface::fastboot_interface::{FastbootInterface, UploadProgress};
+use ffx_fastboot_plan::FlashFile;
 use futures::prelude::*;
 use futures::try_join;
 use ring::rand;
@@ -187,6 +188,35 @@ impl UnlockCredentials {
     fn get_atx_certificate_subject(&self) -> &[u8] {
         &self.unlock_cert[CERT_SUBJECT_OFFSET..CERT_SUBJECT_OFFSET + CERT_SUBJECT_LENGTH]
     }
+}
+
+pub(crate) async fn unlock_device_files<F: FlashFile, T: FastbootInterface>(
+    messenger: &Sender<Event>,
+    creds: &[F],
+    fastboot_interface: &mut T,
+) -> Result<()> {
+    if creds.is_empty() {
+        return Err(FfxFastbootError::NoCredentialsGiven);
+    }
+    let search = Utc::now();
+    messenger.send(Event::Unlock(UnlockEvent::SearchingForCredentials)).await?;
+    let challenge = get_unlock_challenge(fastboot_interface).await?;
+    for cred in creds {
+        let cred_file = cred.resolve().await?;
+        let unlock_creds = UnlockCredentials::new(&cred_file).await?;
+        if challenge.product_id_hash[..] == *unlock_creds.get_atx_certificate_subject() {
+            let d = Utc::now().signed_duration_since(search);
+            messenger.send(Event::Unlock(UnlockEvent::FoundCredentials(d))).await?;
+            return unlock_device_with_creds(
+                messenger,
+                unlock_creds,
+                challenge,
+                fastboot_interface,
+            )
+            .await;
+        }
+    }
+    Err(FfxFastbootError::UnlockKeyMismatch)
 }
 
 pub async fn unlock_device<F: FileResolver + Sync, T: FastbootInterface>(

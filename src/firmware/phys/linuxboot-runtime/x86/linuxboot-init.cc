@@ -108,7 +108,7 @@ size_t GetExtendedSize(uint32_t low, uint32_t high) {
 LegacyBoot gLegacyBoot;
 
 // This populates the allocator and also collects other information.
-void InitMemory(const void* bootloader_data, ktl::optional<EarlyBootZbi> zbi,
+void InitMemory(const void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, const ArchInitInfo&,
                 AddressSpace* aspace) {
   // A linuxboot shim should not have a ZBI encoding boot state at this point.
   ZX_DEBUG_ASSERT(!zbi);

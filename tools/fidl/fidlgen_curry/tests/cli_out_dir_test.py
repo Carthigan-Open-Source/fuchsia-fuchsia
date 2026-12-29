@@ -128,11 +128,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--tool", required=True, type=pathlib.Path)
     parser.add_argument("--ir", required=True, type=pathlib.Path)
+    parser.add_argument("--empty-ir", required=True, type=pathlib.Path)
+    parser.add_argument("--verify-ir", required=True, type=pathlib.Path)
     args = parser.parse_args(sys.argv[1:] if argv is None else list(argv))
     tool_path = _resolve_runfile(args.tool)
     ir_path = _resolve_runfile(args.ir)
+    empty_ir_path = _resolve_runfile(args.empty_ir)
+    verify_ir_path = _resolve_runfile(args.verify_ir)
 
-    for label, p in (("tool", tool_path), ("ir", ir_path)):
+    for label, p in (
+        ("tool", tool_path),
+        ("ir", ir_path),
+        ("empty-ir", empty_ir_path),
+        ("verify-ir", verify_ir_path),
+    ):
         if not p.is_file():
             print(f"ERROR: missing {label}: {p}", file=sys.stderr)
             return 2
@@ -636,6 +645,95 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             "--out-dir requires a non-empty --emit",
             "--out-dir without --emit",
+        )
+
+        # 6. Standalone `--extra-types` with no `--protocols` (and fail-closed unknown type).
+        out_extra = tmp / "extra_only"
+        _assert_ok(
+            _run_cli(
+                tool_path,
+                (
+                    "--ir",
+                    str(empty_ir_path),
+                    "--extra-types",
+                    "test.fidlgen.curry.emptyprotocols/Standalone",
+                    "--namespace",
+                    "FidlGen.CliTest.ExtraOnly",
+                    "--schema-module",
+                    "tools.fidl.fidlgen_curry.tests.extra.Schema",
+                    "--out-dir",
+                    str(out_extra),
+                    "--emit",
+                    "schema,ir-conformance",
+                ),
+            ),
+            "standalone --extra-types without --protocols",
+        )
+        extra_manifest = json.loads(
+            (out_extra / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert extra_manifest["protocols"] == [], extra_manifest
+        extra_schema = (out_extra / "Schema.lean").read_text(encoding="utf-8")
+        assert "def Standalone" in extra_schema, extra_schema
+        assert "def Unused" not in extra_schema, extra_schema
+        assert "ClosedEmpty" not in extra_schema, extra_schema
+        _assert_ok(
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(verify_ir_path),
+                    "--ir",
+                    str(empty_ir_path),
+                    "--extra-types",
+                    "test.fidlgen.curry.emptyprotocols/Standalone",
+                    "--ir-conformance",
+                    str(out_extra / "IrConformance.lean"),
+                    "--namespace",
+                    "FidlGen.CliTest.ExtraOnly",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            ),
+            "verify_ir_literal standalone --extra-types",
+        )
+        _assert_err(
+            _run_cli(
+                tool_path,
+                (
+                    "--ir",
+                    str(empty_ir_path),
+                    "--extra-types",
+                    "test.fidlgen.curry.emptyprotocols/NoSuchType",
+                    "--namespace",
+                    "FidlGen.CliTest.ExtraErr",
+                    "--out-schema",
+                    str(tmp / "never_extra.lean"),
+                ),
+            ),
+            "not found",
+            "standalone --extra-types rejects unknown type",
+        )
+        _assert_err(
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(verify_ir_path),
+                    "--ir",
+                    str(empty_ir_path),
+                    "--extra-types",
+                    "test.fidlgen.curry.emptyprotocols/NoSuchType",
+                    "--ir-conformance",
+                    str(out_extra / "IrConformance.lean"),
+                    "--namespace",
+                    "FidlGen.CliTest.ExtraOnly",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            ),
+            "not found",
+            "verify_ir_literal standalone --extra-types rejects unknown type",
         )
 
     print(

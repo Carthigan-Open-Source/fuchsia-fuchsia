@@ -50,3 +50,15 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "fake_clock_lib",
+    testonly = True,
+    hdrs = ["fake_clock.h"],
+    visibility = [
+        "//src/cobalt/bin/app:__pkg__",
+        "//src/cobalt/bin/system-metrics:__pkg__",
+    ],
+    deps = ["//src/cobalt/bin/utils:clock"],
+    alwayslink = True,
+)

@@ -45,6 +45,17 @@ fx_cc_binary(
     ],
 )
 
+fx_packaged_binary(
+    name = "memory-pressure-packaged-bin",
+    binary = ":memory-pressure-executable",
+    binary_name = "sysmem-memory-pressure",
+)
+
+fx_package(
+    name = "sysmem-memory-pressure",
+    resources = [":memory-pressure-packaged-bin"],
+)
+
 fx_cc_test_binary(
     name = "memory-pressure-test-executable",
     srcs = ["test.cc"],

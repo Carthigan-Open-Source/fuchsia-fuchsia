@@ -600,10 +600,6 @@ impl<I: IpExt, D: WeakDeviceIdentifier> SendOptions<I> for DatagramIpSpecificSoc
         self.multicast_loop
     }
 
-    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
-        self.allow_broadcast
-    }
-
     fn dscp_and_ecn(&self) -> DscpAndEcn {
         self.dscp_and_ecn
     }
@@ -617,16 +613,6 @@ impl<I: IpExt, D: WeakDeviceIdentifier> SendOptions<I> for DatagramIpSpecificSoc
 struct DatagramIpAgnosticOptions {
     transparent: bool,
     marks: Marks,
-}
-
-impl<I: Ip> RouteResolutionOptions<I> for DatagramIpAgnosticOptions {
-    fn transparent(&self) -> bool {
-        self.transparent
-    }
-
-    fn marks(&self) -> &Marks {
-        &self.marks
-    }
 }
 
 /// Holds references to provide implementations of [`SendOptions`] and
@@ -647,8 +633,16 @@ impl<'a, I: IpExt, D: WeakDeviceIdentifier> DelegatedSendOptions<I> for IpOption
 impl<'a, I: IpExt, D: WeakDeviceIdentifier> DelegatedRouteResolutionOptions<I>
     for IpOptionsRef<'a, I, D>
 {
-    fn delegate(&self) -> &impl RouteResolutionOptions<I> {
-        self.agnostic
+    fn transparent(&self) -> bool {
+        self.agnostic.transparent
+    }
+
+    fn marks(&self) -> &Marks {
+        &self.agnostic.marks
+    }
+
+    fn allow_broadcast(&self) -> Option<I::BroadcastMarker> {
+        self.ip_specific.allow_broadcast
     }
 }
 
@@ -2575,6 +2569,7 @@ where
 
     let clear_device_on_disconnect = device.is_none() && socket_device.is_some();
 
+    let ip_options = IpOptionsRef { ip_specific: &socket_options, agnostic: &common_ip_options };
     let ip_sock = IpSocketCreator::<WireI, _>::new_ip_socket(
         core_ctx,
         bindings_ctx,
@@ -2583,7 +2578,7 @@ where
             local_ip: local_ip.and_then(IpDeviceAddr::new_from_socket_ip_addr),
             remote_ip,
             proto: S::ip_proto::<WireI>(),
-            options: &common_ip_options,
+            options: &ip_options,
         },
     )?;
 
@@ -3449,7 +3444,7 @@ fn set_bound_device_single_stack<'a, I, D, S, BC, CC>(
     params: SetBoundDeviceParameters<'a, I, D, S>,
     sockets: &mut BoundDatagramSocketMap<I, D, S>,
     socket_id: &BoundDatagramSocketId<I, D, S>,
-    common_ip_options: &DatagramIpAgnosticOptions,
+    ip_options: IpOptionsRef<'_, I, D>,
     new_device: Option<&D::Strong>,
     sharing: S::SharingState,
 ) -> Result<(), SocketError>
@@ -3521,7 +3516,7 @@ where
                         local_ip: IpDeviceAddr::new_from_socket_ip_addr(local_ip.clone()),
                         remote_ip: remote_ip.clone(),
                         proto: socket.proto(),
-                        options: common_ip_options,
+                        options: &ip_options,
                     },
                 )
                 .map_err(|_: IpSockCreationError| {
@@ -4752,6 +4747,7 @@ where
                     match op {
                         Operation::ThisStack { params, core_ctx } => {
                             let socket_id = S::make_bound_socket_map_id(id);
+                            let options = ip_options.this_stack_options_ref();
                             DatagramBoundStateContext::<I, _, _>::with_bound_sockets_mut(
                                 core_ctx,
                                 |core_ctx, bound| {
@@ -4761,7 +4757,7 @@ where
                                         params,
                                         bound,
                                         &socket_id,
-                                        &ip_options.common,
+                                        options,
                                         new_device,
                                         sharing.clone(),
                                     )
@@ -4770,6 +4766,7 @@ where
                         }
                         Operation::OtherStack { params, core_ctx } => {
                             let socket_id = core_ctx.to_other_bound_socket_id(id);
+                            let options = ip_options.other_stack_options_ref(core_ctx);
                             core_ctx.with_other_bound_sockets_mut(|core_ctx, bound| {
                                 set_bound_device_single_stack(
                                     bindings_ctx,
@@ -4777,7 +4774,7 @@ where
                                     params,
                                     bound,
                                     &socket_id,
-                                    &ip_options.common,
+                                    options,
                                     new_device,
                                     sharing.clone(),
                                 )

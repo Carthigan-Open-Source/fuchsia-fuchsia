@@ -38,7 +38,6 @@ if (is_host) {
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_python",
     "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_python",
     "//sdk/fidl/fuchsia.io:fuchsia.io_python",
-    "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
   ]
 
   python_mobly_test("x64_target_identity_tests") {
@@ -123,7 +122,6 @@ if (is_host) {
       "//src/developer/fuchsia-controller/end_to_end_tests/mobly/mobly_controller",
       "//src/testing/end_to_end/mobly_base_tests/fuchsia_async_extension",
       "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_python",
-      "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
     ]
     environments = [
       emu_env,

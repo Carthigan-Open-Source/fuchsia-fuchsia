@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
 #include <fidl/fuchsia.power.system/cpp/fidl.h>
-#include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
@@ -27,6 +26,7 @@
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/profile.h>
+#include <lib/zx/result.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -34,10 +34,12 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include <fbl/array.h>
 #include <fbl/auto_lock.h>
 #include <fbl/mutex.h>
+#include <fbl/ref_ptr.h>
 
 #include "src/devices/usb/drivers/xhci/xhci-context.h"
 #include "src/devices/usb/drivers/xhci/xhci-device-state.h"
@@ -93,14 +95,14 @@ class UsbXhci : public fdf::DriverBase2,
   // times out with active hardware state.
   void Shutdown(zx_status_t status);
 
-  // fuchsia_hardware_usb_new.UsbHciNew protocol implementation.
+  // fuchsia_hardware_usb_hci.UsbHci protocol implementation.
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
+  void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void CancelControl(CancelControlRequest& request,
+                     CancelControlCompleter::Sync& completer) override;
+  void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override;
   // Stubs for FIDL HCI
-  void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override {
-    fdf::error("{} unexpected call", __func__);
-    completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
-  }
   void GetMaxDeviceCount(GetMaxDeviceCountCompleter::Sync& completer) override {
     ZX_DEBUG_ASSERT_MSG(false, "%s unexpected call", __func__);
     completer.Reply(0);
@@ -147,6 +149,10 @@ class UsbXhci : public fdf::DriverBase2,
     ZX_DEBUG_ASSERT_MSG(false, "%s unexpected call", __func__);
     completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
   }
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {
+    fdf::warn("Unknown UsbHci method ordinal: {}", metadata.method_ordinal);
+  }
 
   // USB HCI protocol implementation.
   // Control TRBs must be run on the primary interrupter. Section 4.9.4.3: secondary interrupters
@@ -186,8 +192,21 @@ class UsbXhci : public fdf::DriverBase2,
   fpromise::promise<void, zx_status_t> UsbHciDisableEndpoint(
       uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
       const usb_ss_ep_comp_descriptor_t* ss_com_desc);
-  fpromise::promise<void, zx_status_t> UsbHciResetEndpointAsync(uint32_t device_id,
-                                                                uint8_t ep_address);
+  fpromise::promise<void, zx_status_t> UsbHciResetEndpointAsync(
+      uint32_t device_id, uint8_t ep_address,
+      const fbl::RefPtr<DeviceState>& expected_state = nullptr);
+  fpromise::promise<void, zx_status_t> UsbHciCancelAllAsync(uint32_t device_id, uint8_t ep_address);
+  // Enumerates a device attached to |port| of hub |device_id|. Evaluates
+  // lazily; callers must call it only while UsbXhci is initialized, schedule
+  // it on kPrimaryInterrupter, and complete or destroy the returned promise
+  // before Stop() begins (or before UsbXhci is destroyed if Stop() is not
+  // called). Returns ZX_ERR_IO_NOT_PRESENT if the controller is halted or
+  // stopping or the hub slot is absent, uninstalled, disconnecting, or
+  // unconfigured; ZX_ERR_INVALID_ARGS on invalid device_id, port outside
+  // [1, 255], speed outside UsbSpeed [kFull..kEnhancedSuper], or
+  // hub_depth >= 5; or any error from EnumerateDevice().
+  fpromise::promise<void, zx_status_t> UsbHciHubDeviceAddedAsync(uint32_t device_id, uint32_t port,
+                                                                 usb_speed_t speed);
 
   bool Running() const;
 
@@ -206,15 +225,32 @@ class UsbXhci : public fdf::DriverBase2,
 
   TRBPromise EnableSlotCommand();
 
+  // Issues Address Device (BSR=0 or BSR=1). Keeps any pre-populated tt_info;
+  // returns ZX_ERR_INVALID_ARGS on invalid slot_id or if a Low-/Full-Speed
+  // device behind a High-Speed hub lacks both hub_state and tt_info,
+  // ZX_ERR_IO_NOT_PRESENT if the slot is absent or disconnecting or the
+  // controller is halted or stopping, ZX_ERR_NO_MEMORY on command-context
+  // allocation failure or DMA addresses exceeding 32 bits on 32-bit
+  // controllers, or an error from InitializeSlotBuffer(), Endpoint::Init(),
+  // InitializeOutputContextBuffer(), or TrySubmitCommand().
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id, std::optional<HubInfo> hub_info,
                                   bool bsr);
 
+  // Issues Address Device (BSR=0) for a slot in Default state (e.g., after
+  // BSR=1). Returns ZX_ERR_INVALID_ARGS on invalid slot_id,
+  // ZX_ERR_IO_NOT_PRESENT if the slot is absent, unaddressed, or disconnecting
+  // or if the controller is halted or stopping, ZX_ERR_NO_MEMORY on command
+  // context allocation or command-ring growth failure, or a status from
+  // PeekCommandRingControlRegister() / command_ring_.AddTRB().
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id);
 
   // Issues Evaluate Context to update Endpoint 0 MAX_PACKET_SIZE (Full-Speed
   // sizes {8, 16, 32, 64} per USB 2.0 §9.6.1 Table 9-8). Returns
-  // ZX_ERR_INVALID_ARGS on invalid slot_id/bMaxPacketSize0, or
-  // ZX_ERR_IO_NOT_PRESENT if the slot is absent, unaddressed, or disconnecting.
+  // ZX_ERR_INVALID_ARGS on invalid slot_id/bMaxPacketSize0,
+  // ZX_ERR_IO_NOT_PRESENT if the slot is absent, unaddressed, or disconnecting
+  // or if the controller is halted or stopping, ZX_ERR_NO_MEMORY on command
+  // context allocation or command-ring growth failure, or a status from
+  // command_ring_.AddTRB().
   TRBPromise SetMaxPacketSizeCommand(uint8_t slot_id, uint8_t bMaxPacketSize0);
 
   // Returns the speed for slot, or std::nullopt if the slot is invalid,
@@ -315,6 +351,14 @@ class UsbXhci : public fdf::DriverBase2,
     return std::move(device_state_[device_id]);
   }
 
+  bool IsDeviceStateInstalled(uint32_t device_id, const DeviceState* expected) const {
+    if (!expected) {
+      return false;
+    }
+    fbl::AutoLock _(&device_state_lock_);
+    return device_id < device_state_.size() && device_state_[device_id].get() == expected;
+  }
+
   void ClearDeviceStateIfMatches(uint32_t device_id, const DeviceState* expected) {
     fbl::RefPtr<DeviceState> old_state;
     {
@@ -334,6 +378,8 @@ class UsbXhci : public fdf::DriverBase2,
     fbl::AutoLock _(&device_state_lock_);
     return static_cast<bool>(device_state_);
   }
+
+  std::shared_ptr<const std::atomic<bool>> alive_token() const { return alive_token_; }
 
   void InitDeviceState(fbl::Array<fbl::RefPtr<DeviceState>> states) {
     fbl::Array<fbl::RefPtr<DeviceState>> old_states;
@@ -504,6 +550,10 @@ class UsbXhci : public fdf::DriverBase2,
   void SetHaltTimeoutForTesting(zx::duration timeout) {
     halt_timeout_ns_.store(timeout.get(), std::memory_order_release);
   }
+  void SetStartTimeoutForTesting(zx::duration timeout) {
+    start_timeout_ns_.store(timeout.get(), std::memory_order_release);
+  }
+  bool IsSetInterfacePollActiveForTesting() const { return pending_set_interface_.has_value(); }
   uint32_t HaltWaitEntriesForTesting() const {
     return halt_wait_entries_.load(std::memory_order_acquire);
   }
@@ -533,10 +583,7 @@ class UsbXhci : public fdf::DriverBase2,
     fbl::AutoLock _(&ddk_interaction_lock_);
     return ddk_interaction_shutting_down_;
   }
-  bool IsBusInterfaceValidForTesting() {
-    fbl::AutoLock _(&ddk_interaction_lock_);
-    return bus_.is_valid();
-  }
+  bool IsBusInterfaceValidForTesting() { return IsBusConnected(); }
   bool HasPhyClientForTesting() const { return phy_.is_valid(); }
   bool HasControllerNodeForTesting() const { return controller_.is_valid(); }
   void SetHubRemoveEnqueuedCompletionForTesting(std::shared_ptr<libsync::Completion> completion) {
@@ -544,7 +591,21 @@ class UsbXhci : public fdf::DriverBase2,
     hub_remove_enqueued_for_testing_ = std::move(completion);
   }
 
-  // Asynchronously submits a command to the command queue.
+  // Enqueues |command| on command_ring_ and rings Doorbell 0. Returns a
+  // synchronous error without enqueueing a TRB or ringing Doorbell 0 if the
+  // controller is halted or stopping, |trb_context| is null, or
+  // command_ring_.AddTRB() fails. May be called while holding
+  // DeviceState::transaction_lock() (lock order: transaction_lock_ ->
+  // command_ring_.mutex_).
+  zx::result<TRBPromise> TrySubmitCommand(const TRB& command,
+                                          std::unique_ptr<TRBContext> trb_context);
+
+  // Asynchronously submits a command to the command queue. Returns
+  // ZX_ERR_IO_NOT_PRESENT if the controller is halted or stopping,
+  // ZX_ERR_NO_MEMORY if trb_context is null, or an error from
+  // command_ring_.AddTRB(). May be called while holding
+  // DeviceState::transaction_lock() (lock order: transaction_lock_ ->
+  // command_ring_.mutex_).
   TRBPromise SubmitCommand(const TRB& command, std::unique_ptr<TRBContext> trb_context);
 
   // Retrieves the current test harness
@@ -554,6 +615,12 @@ class UsbXhci : public fdf::DriverBase2,
   }
 
   dma_buffer::BufferFactory& buffer_factory() const { return *buffer_factory_; }
+
+  // Test-only seam; caller must synchronize with concurrent DMA allocations.
+  std::unique_ptr<dma_buffer::BufferFactory> SetBufferFactoryForTesting(
+      std::unique_ptr<dma_buffer::BufferFactory> factory) {
+    return std::exchange(buffer_factory_, std::move(factory));
+  }
 
   inspect::Node& inspect_root_node() { return inspect_.root; }
 
@@ -583,8 +650,24 @@ class UsbXhci : public fdf::DriverBase2,
  private:
   static constexpr zx::duration kHaltTimeout = zx::msec(50);
   static constexpr zx::duration kHaltPollInterval = zx::usec(250);
+  static constexpr zx::duration kStartTimeout = zx::sec(15);
+  static constexpr zx::duration kStartPollInterval = zx::msec(1);
 
   static bool CanBlockCurrentThread();
+
+  // Runs |setup| under state->transaction_lock() on stack copies of the slot's
+  // InputControlContext and EP0 EndpointContext, writes the updated contexts
+  // via aligned uncached DMA helpers, issues DataMemoryBarrier(), and submits
+  // the command via TrySubmitCommand(), restoring InputContext on pre-enqueue
+  // submission failure. Returns ZX_ERR_IO_NOT_PRESENT if the slot or
+  // controller is unavailable, ZX_ERR_NO_MEMORY on context allocation failure,
+  // or a status from |setup| or TrySubmitCommand().
+  TRBPromise SubmitEp0ContextCommand(
+      std::string_view caller, uint8_t slot_id,
+      fit::function<zx_status_t(TransferRing& ep0_ring, InputControlContext* control,
+                                EndpointContext* endpoint_context,
+                                usb_xhci::AddressDeviceStruct* cmd, TRBContext* context)>
+          setup);
   void InitiateControllerHalt();
   void WaitForControllerHalt(std::string_view caller);
   bool AssertControllerHaltedOrTerminate(std::string_view caller) const;
@@ -594,6 +677,9 @@ class UsbXhci : public fdf::DriverBase2,
   void FinishDeferredShutdownOnDispatcher();
   void CancelDeferredHaltPollOnDispatcher();
   void NotifyDeferredHaltDoneForTesting();
+  void PollSetInterfaceStartOnDispatcher();
+  void FinishPendingSetInterfaceOnDispatcher(zx_status_t status);
+  void CancelSetInterfaceStartPollOnDispatcher(zx_status_t status);
   static void MaskInterrupterIman(const RuntimeRegisterOffset& offset, uint16_t interrupter_index,
                                   fdf::MmioBuffer* mmio) {
     // Per Intel xHCI 1.2 Section 5.5.2.1, IMAN.IP (bit 0) is RW1C; clear IP to 0 before writing
@@ -605,6 +691,13 @@ class UsbXhci : public fdf::DriverBase2,
   }
   void TeardownHardwareAndDispatchers(std::string_view caller, bool wait_for_halt,
                                       bool remask_after_stop);
+  void FinalizeTeardown() {
+    // Mark UsbXhci dead before dropping DeviceStates so ~DeviceState() neither
+    // re-enters hci_ nor touches destroyed interrupters_.
+    alive_token_->store(false, std::memory_order_release);
+    (void)TakeAllDeviceStates();
+    interrupters_.reset();
+  }
   void CleanupFailedInit();
   void ScheduleRemoveControllerOnError(zx_status_t status);
   void RemoveControllerOnError(zx_status_t status);
@@ -631,15 +724,41 @@ class UsbXhci : public fdf::DriverBase2,
     return ddk_interaction_dispatcher_.get() != nullptr && current_dispatcher->get() != nullptr &&
            current_dispatcher->async_dispatcher() == ddk_interaction_dispatcher_.async_dispatcher();
   }
-  // Snapshots the raw Banjo bus interface client under ddk_interaction_lock_ so callers can invoke
-  // bus methods without holding ddk_interaction_lock_ across reentrant callbacks.
-  // UsbHciSetBusInterface(nullptr) clears bus_ and fences ddk_interaction_dispatcher_ (waiting for
-  // any in-flight bus callback to finish, except when invoked reentrantly from
-  // ddk_interaction_dispatcher_ itself), so callers must invoke UsbHciSetBusInterface(nullptr)
-  // from a context that does not block in-flight bus callbacks before destroying bus_intf->ctx.
-  ddk::UsbBusInterfaceProtocolClient SnapshotBusClient() __TA_EXCLUDES(ddk_interaction_lock_) {
+  // Shared ownership keeps the SyncClient channel alive across an in-flight IPC on
+  // ddk_interaction_dispatcher_ even if bus_ is cleared or replaced concurrently.
+  using BusClient = std::shared_ptr<fidl::SyncClient<fuchsia_hardware_usb_hci::UsbHciInterface>>;
+
+  // Non-blocking probe for whether the bus interface channel is still open.
+  static bool IsBusClientOpen(const BusClient& bus) {
+    if (!bus || !bus->is_valid()) {
+      return false;
+    }
+
+    return bus->client_end().channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(),
+                                                nullptr) != ZX_OK;
+  }
+
+  // Snapshots the FIDL bus interface client under ddk_interaction_lock_ so callers can invoke
+  // bus methods without holding ddk_interaction_lock_ across IPC calls.
+  BusClient SnapshotBusClient() __TA_EXCLUDES(ddk_interaction_lock_) {
     fbl::AutoLock _(&ddk_interaction_lock_);
     return bus_;
+  }
+
+  bool IsBusConnected() __TA_EXCLUDES(ddk_interaction_lock_) {
+    return IsBusClientOpen(SnapshotBusClient());
+  }
+
+  // Clears bus_ only if it still refers to |expected| so a stale PEER_CLOSED cannot clobber a
+  // newly rebound client, and releases the handle outside ddk_interaction_lock_.
+  void ClearBusClientIfMatching(const BusClient& expected) __TA_EXCLUDES(ddk_interaction_lock_) {
+    BusClient dropped;
+    {
+      fbl::AutoLock _(&ddk_interaction_lock_);
+      if (bus_ == expected) {
+        dropped = std::move(bus_);
+      }
+    }
   }
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(UsbXhci);
@@ -664,9 +783,6 @@ class UsbXhci : public fdf::DriverBase2,
   // UsbHci Helper Functions
   // Queues a control request
   void UsbHciControlRequestQueue(Request request);
-  fpromise::promise<void, zx_status_t> UsbHciCancelAllAsync(uint32_t device_id, uint8_t ep_address);
-  fpromise::promise<void, zx_status_t> UsbHciHubDeviceAddedAsync(uint32_t device_id, uint32_t port,
-                                                                 usb_speed_t speed);
 
   // InterrupterMapping: finds an interrupter. Currently finds the interrupter with the least
   // pressure.
@@ -798,7 +914,7 @@ class UsbXhci : public fdf::DriverBase2,
   // shutdown callback signals ddk_interaction_shutdown_.
   libsync::Completion ddk_interaction_shutdown_;
   fbl::Mutex ddk_interaction_lock_;
-  ddk::UsbBusInterfaceProtocolClient bus_ __TA_GUARDED(ddk_interaction_lock_);
+  BusClient bus_ __TA_GUARDED(ddk_interaction_lock_);
   bool ddk_interaction_started_ __TA_GUARDED(ddk_interaction_lock_) = false;
   bool ddk_interaction_shutting_down_ __TA_GUARDED(ddk_interaction_lock_) = false;
   fdf::SynchronizedDispatcher ddk_interaction_dispatcher_ __TA_GUARDED(ddk_interaction_lock_);
@@ -806,11 +922,19 @@ class UsbXhci : public fdf::DriverBase2,
       __TA_GUARDED(ddk_interaction_lock_);
 
   std::atomic<zx_duration_t> halt_timeout_ns_{kHaltTimeout.get()};
+  std::atomic<zx_duration_t> start_timeout_ns_{kStartTimeout.get()};
   std::atomic<uint32_t> halt_wait_entries_{0};
   std::atomic<uint32_t> halt_poll_entries_{0};
 
   // Whether or not the HCI instance is currently active
   std::atomic_bool running_ = true;
+
+  // Shared liveness token cleared in FinalizeTeardown() (from
+  // CleanupFailedInit() and ~UsbXhci()) once internal dispatchers are no
+  // longer running, before DeviceState entries and interrupters_ are dropped.
+  // External RefPtr<DeviceState> holders must serialize drops against
+  // CleanupFailedInit() and ~UsbXhci().
+  const std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(true);
 
   // Pointer to the test harness when being called from a unit test
   // This is an opaque pointer that is managed by the test.
@@ -861,6 +985,19 @@ class UsbXhci : public fdf::DriverBase2,
   // targets compiling tests/test-xhci.cc without usb-xhci.cc do not reference
   // PollControllerHaltOnDispatcher().
   async::TaskClosure halt_poll_task_;
+
+  // Async HCHalted-clear poll state used by SetInterface() so slow, wedged, or surprise-removed
+  // hardware never blocks xhci's default driver dispatcher or Stop(). Accessed only on
+  // dispatcher().
+  struct PendingSetInterface {
+    SetInterfaceCompleter::Async completer;
+    BusClient bus;
+    zx::time start_time;
+    zx::time deadline;
+    bool abnormal_logged = false;
+  };
+  std::optional<PendingSetInterface> pending_set_interface_;
+  async::TaskClosure set_interface_poll_task_;
 };
 
 }  // namespace usb_xhci

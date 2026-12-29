@@ -176,6 +176,17 @@ bool Escher::Cleanup() {
   return finished;
 }
 
+bool Escher::NeedsCleanup() const {
+  if (command_buffer_pool_->has_pending_command_buffers() ||
+      (transfer_command_buffer_pool_ &&
+       transfer_command_buffer_pool_->has_pending_command_buffers()) ||
+      (protected_command_buffer_pool_ &&
+       protected_command_buffer_pool_->has_pending_command_buffers())) {
+    return true;
+  }
+  return pipeline_builder_->has_pending_pipeline_cache_data();
+}
+
 bool Escher::WaitOnOldestPendingCommandBuffer(uint64_t timeout_nanoseconds) {
   impl::CommandBufferPool* const pools[] = {
       command_buffer_pool_.get(),

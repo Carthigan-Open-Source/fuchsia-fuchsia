@@ -43,38 +43,23 @@ static_library("minfs") {
   sources += [
     "allocator/allocator_common.cc",
     "allocator/allocator_reservation.cc",
-    "allocator/inode_manager.h",
     "allocator/metadata.cc",
     "allocator/storage_common.cc",
-    "block_utils.h",
     "buffer_view.cc",
-    "buffer_view.h",
-    "cached_block_transaction.h",
     "directory.cc",
-    "directory.h",
     "file.cc",
     "file.h",
     "fsck.cc",
     "lazy_buffer.cc",
-    "lazy_buffer.h",
     "lazy_reader.cc",
-    "lazy_reader.h",
     "minfs.cc",
-    "minfs_private.h",
     "resizeable_array_buffer.cc",
-    "resizeable_array_buffer.h",
-    "resizeable_buffer.h",
     "runner.cc",
-    "runner.h",
     "transaction_limits.cc",
     "unowned_vmo_buffer.h",
     "vnode.cc",
-    "vnode.h",
-    "vnode_allocation.h",
     "vnode_mapper.cc",
-    "vnode_mapper.h",
     "writeback.cc",
-    "writeback.h",
   ]
   if (is_fuchsia) {
     sources += [
@@ -86,7 +71,6 @@ static_library("minfs") {
       "component_runner.h",
       "file_target.cc",
       "minfs_inspect_tree.cc",
-      "minfs_inspect_tree.h",
       "minfs_target.cc",
       "mount.cc",
       "service/lifecycle.cc",
@@ -112,42 +96,49 @@ static_library("minfs") {
   public += [
     "allocator/allocator.h",
     "allocator/allocator_reservation.h",
+    "allocator/inode_manager.h",
     "allocator/metadata.h",
     "allocator/storage.h",
     "bcache.h",
+    "block_utils.h",
+    "buffer_view.h",
+    "cached_block_transaction.h",
+    "directory.h",
     "format.h",
     "fsck.h",
+    "lazy_buffer.h",
+    "lazy_reader.h",
     "minfs.h",
+    "minfs_private.h",
     "mount.h",
     "pending_work.h",
+    "resizeable_array_buffer.h",
+    "resizeable_buffer.h",
+    "runner.h",
     "storage_bitmap.h",
     "superblock.h",
     "transaction_limits.h",
+    "vnode.h",
+    "vnode_allocation.h",
+    "vnode_mapper.h",
+    "writeback.h",
   ]
   if (is_fuchsia) {
-    public += []
+    public += [ "minfs_inspect_tree.h" ]
   } else {
     public += [ "host.h" ]
   }
-  friend = [
-    "test:*",
-    "//src/storage/conformance/conformance_harness/minfs:bin",
-  ]
+  friend = [ "test:*" ]
   deps = []
   deps += [
     "//sdk/lib/syslog/cpp",
-    "//src/storage/lib/range",
     "//src/storage/lib/trace:cpp",
-    "//src/storage/lib/vfs/cpp/journal",
     "//zircon/third_party/ulib/cksum",
     "//zircon/third_party/ulib/safemath",
   ]
   if (is_fuchsia) {
     deps += [
       "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
-      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-      "//sdk/lib/async",
-      "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-default",
       "//sdk/lib/async-loop",
       "//sdk/lib/async-loop:async-loop-default",
@@ -161,8 +152,6 @@ static_library("minfs") {
       "//zircon/system/ulib/sync",
       "//zircon/system/ulib/trace-provider",
     ]
-  } else {
-    deps += [ "//src/zircon/lib/zircon:headers" ]
   }
   visibility = [
     ":*",
@@ -173,8 +162,10 @@ static_library("minfs") {
     "//sdk/lib/fit",
     "//src/storage/lib/buffer",
     "//src/storage/lib/operation",
+    "//src/storage/lib/range",
     "//src/storage/lib/vfs/cpp",
     "//src/storage/lib/vfs/cpp/inspect",
+    "//src/storage/lib/vfs/cpp/journal",
     "//src/storage/lib/vfs/cpp/transaction",
     "//zircon/system/ulib/bitmap",
     "//zircon/system/ulib/fbl",
@@ -183,13 +174,19 @@ static_library("minfs") {
   ]
   if (is_fuchsia) {
     public_deps += [
+      "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
       "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+      "//sdk/lib/async",
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/inspect/component/cpp",
       "//src/storage/lib/block_client/cpp",
       "//src/storage/lib/block_client/cpp:interface",
       "//zircon/system/ulib/fzl",
     ]
+  } else {
+    public_deps += [ "//src/zircon/lib/zircon:headers" ]
   }
 }

@@ -180,9 +180,9 @@ gen_commands! {
         ),
         SendRawVendorCommand = (
             "send-raw-vendor-command",
-            [],
-            ["pdu_id", "payload"],
-            "send a raw vendor AVC command",
+            ["--type|-t <control|status|notify|specific-inquiry|general-inquiry>"],
+            ["pdu_id", "[payload]"],
+            "send a raw vendor AVC command (command type defaults to control)",
         ),
         SetBrowsedPlayer = (
             "set-browsed-player",
@@ -265,6 +265,14 @@ mod tests {
         assert_eq!(source.complete_argument("key", "up"), vec!["up".to_string()]);
 
         assert!(source.complete_argument("get-media", "ex").is_empty());
+        assert_eq!(
+            source.hint("send-raw-vendor-command"),
+            Some(
+                "[--type|-t <control|status|notify|specific-inquiry|general-inquiry>] \
+                 <pdu_id> <[payload]> "
+                    .to_string()
+            )
+        );
         assert!(avc_keys_help().starts_with("AVC keys:\n\tkey select"));
     }
 }

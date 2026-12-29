@@ -43,6 +43,9 @@ class CommandBufferPool {
   // not retry from inside a callback.
   bool Cleanup();
 
+  // Return true if any command buffers are awaiting retirement in `Cleanup()`.
+  bool has_pending_command_buffers() const { return !pending_buffers_.empty(); }
+
   // Return the sequence number of the oldest pending command buffer, or 0 if
   // no command buffers are pending.
   uint64_t OldestPendingSequenceNumber() const;

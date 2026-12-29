@@ -250,12 +250,12 @@ zx_status_t pipe::recvmsg(struct msghdr* msg, int flags, size_t* out_actual, int
   return status;
 }
 
-zx::result<fdio_ptr> remote::open(std::string_view path, fio::Flags flags) {
+zx::result<fdio_ptr> remote::open(std::string_view path, fio::Flags flags,
+                                  zxio_open_options_t options) {
   fdio_ptr io = fbl::MakeRefCounted<remote>();
-  return zx::make_result(
-      zxio_open(&zxio_storage().io, path.data(), path.length(), zxio_open_flags_t{flags},
-                /*options*/ {}, &io->zxio_storage()),
-      io);
+  return zx::make_result(zxio_open(&zxio_storage().io, path.data(), path.length(),
+                                   zxio_open_flags_t{flags}, &options, &io->zxio_storage()),
+                         io);
 }
 
 void remote::wait_begin(uint32_t events, zx_handle_t* handle, zx_signals_t* out_signals) {

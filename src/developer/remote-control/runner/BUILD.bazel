@@ -2,6 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -49,4 +53,11 @@ rustc_test(
 fx_unittest_package(
     name = "remote-control-runner-tests",
     unit_tests = [":remote_control_runner_bin_test"],
+)
+
+fx_packaged_binary(
+    name = "remote_control_runner_packaged",
+    binary = ":bin",
+    binary_name = "remote_control_runner",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -80,6 +82,19 @@ rustc_binary(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
     ],
+)
+
+fx_packaged_binary(
+    name = "cli_packaged_bin",
+    binary = ":cli",
+    binary_name = "powerutil",
+)
+
+fx_package(
+    name = "package",
+    package_name = "powerutil",
+    resources = [":cli_packaged_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

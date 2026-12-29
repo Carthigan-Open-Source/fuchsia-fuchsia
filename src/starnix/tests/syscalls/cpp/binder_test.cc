@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
@@ -63,13 +64,7 @@ constexpr auto BR_TRANSACTION_PENDING_FROZEN =
     static_cast<binder_driver_return_protocol>(_IO('r', 20));
 #endif
 
-struct BinderExtendedError {
-  __u32 id;
-  __u32 command;
-  __s32 param;
-};
-
-constexpr auto kBinderGetExtendedError = _IOWR('b', 17, BinderExtendedError);
+constexpr auto kBinderEnableOnewaySpamDetection = _IOW('b', 16, __u32);
 
 bool skip_binder_tests = false;
 
@@ -147,6 +142,27 @@ class BinderTest : public ::testing::Test {
     std::ranges::copy(name, new_device.name);
     EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
                 SyscallFailsWithErrno(expected_errno));
+  }
+
+  void ExpectTwoWayTransactionWithContextManager(const fbl::unique_fd& binder) const {
+    test_helper::ForkHelper cm_helper;
+    cm_helper.OnlyWaitForForkedChildren();
+    cm_helper.KillChildrenOnDestroy();
+    starnix_binder::ForkContextManager(
+        cm_helper, TestPath("binderfs"), [](const fbl::unique_fd& cm_binder) {
+          ASSERT_TRUE(
+              starnix_binder::ReadUntil(cm_binder, BR_TRANSACTION).Contains(BR_TRANSACTION));
+          EXPECT_THAT(starnix_binder::SendEmptyReply(cm_binder).commands,
+                      testing::ElementsAre(BR_TRANSACTION_COMPLETE));
+        });
+
+    ASSERT_THAT(starnix_binder::ReadUntil(binder,
+                                          starnix_binder::SendTwoWayTransaction(
+                                              binder, starnix_binder::kServiceManagerHandle),
+                                          BR_REPLY)
+                    .commands,
+                testing::ElementsAre(BR_TRANSACTION_COMPLETE, BR_REPLY));
+    EXPECT_TRUE(cm_helper.WaitForChildren());
   }
 
   ::testing::AssertionResult NoUeventReceived() {
@@ -587,8 +603,8 @@ TEST_F(BinderTest, CrossProcessMmapFails) {
   }
 }
 
-// Unlike mmap, ioctls on a binder FD are permitted from processes other than the one that opened
-// it, e.g. after the FD is inherited across fork() or passed to another process.
+// Non-thread ioctls such as BINDER_VERSION are permitted from processes other than the one that
+// opened the binder FD, including on an unmapped FD inherited across fork().
 TEST_F(BinderTest, CrossProcessIoctlSucceeds) {
   fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
@@ -601,24 +617,190 @@ TEST_F(BinderTest, CrossProcessIoctlSucceeds) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
-bool HasExtendedErrorFeature(const std::string& binder_dir) {
-  const bool has_extended_error =
-      access((binder_dir + "/features/extended_error").c_str(), F_OK) == 0;
-  if (test_helper::IsStarnix()) {
-    EXPECT_TRUE(has_extended_error);
+// Matching modern Linux `rust_binder` semantics, thread-bound binder ioctls on an inherited binder
+// FD fail with EINVAL from a forked child without disrupting the owning process's binder
+// connection.
+TEST_F(BinderTest, CrossProcessThreadBoundIoctlsFail) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(7, 4)) {
+    GTEST_SKIP() << "Requires rust_binder cross-process FD ownership semantics.";
   }
-  return has_extended_error;
+
+  auto binder_and_map = starnix_binder::OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+
+  test_helper::ForkHelper child_helper;
+  child_helper.RunInForkedProcess([&] {
+    starnix_binder::EnterLooperWriteBuffer enter_looper = {};
+    struct binder_write_read write_only = {
+        .write_size = sizeof(enter_looper),
+        .write_consumed = 0,
+        .write_buffer = reinterpret_cast<binder_uintptr_t>(&enter_looper),
+        .read_size = 0,
+        .read_consumed = 0,
+        .read_buffer = 0,
+    };
+    ASSERT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_WRITE_READ, &write_only),
+                SyscallFailsWithErrno(EINVAL));
+
+    std::array<uint32_t, 32> read_buffer = {};
+    struct binder_write_read read_only = {
+        .read_size = sizeof(read_buffer),
+        .read_consumed = 0,
+        .read_buffer = reinterpret_cast<binder_uintptr_t>(read_buffer.data()),
+    };
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_WRITE_READ, &read_only),
+                SyscallFailsWithErrno(EINVAL));
+
+    starnix_binder::BinderExtendedError ee = {};
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), starnix_binder::kBinderGetExtendedError, &ee),
+                SyscallFailsWithErrno(EINVAL));
+
+    uint32_t max_threads = 4;
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_SET_MAX_THREADS, &max_threads),
+                SyscallFailsWithErrno(EINVAL));
+
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_THREAD_EXIT, 0),
+                SyscallFailsWithErrno(EINVAL));
+
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_SET_CONTEXT_MGR, 0),
+                SyscallFailsWithErrno(EINVAL));
+
+    struct flat_binder_object ctx_mgr_obj = {};
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_SET_CONTEXT_MGR_EXT, &ctx_mgr_obj),
+                SyscallFailsWithErrno(EINVAL));
+
+    uint32_t enable_spam_detection = 1;
+    EXPECT_THAT(
+        ioctl(binder_and_map.fd_.get(), kBinderEnableOnewaySpamDetection, &enable_spam_detection),
+        SyscallFailsWithErrno(EINVAL));
+  });
+  ASSERT_TRUE(child_helper.WaitForChildren());
+
+  // The child's failed ioctls must not have set a context manager or corrupted the parent's
+  // connection: parent ioctls and a newly registered context manager continue working normally.
+  uint32_t max_threads = 4;
+  EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_SET_MAX_THREADS, &max_threads),
+              SyscallSucceeds());
+  starnix_binder::BinderExtendedError ee = {};
+  EXPECT_THAT(ioctl(binder_and_map.fd_.get(), starnix_binder::kBinderGetExtendedError, &ee),
+              SyscallSucceeds());
+  EXPECT_EQ(ee.command, static_cast<__u32>(BR_OK));
+  ExpectTwoWayTransactionWithContextManager(binder_and_map.fd_);
 }
 
-void ExpectExtendedError(const fbl::unique_fd& binder, bool has_extended_error,
-                         binder_driver_return_protocol expected_command, __s32 expected_param) {
-  if (!has_extended_error) {
-    return;
+// Non-thread binder ioctls remain allowed cross-process without registering a foreign thread or
+// disrupting the owning process's binder connection.
+TEST_F(BinderTest, CrossProcessNonThreadIoctlsSucceed) {
+  auto binder_and_map = starnix_binder::OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+  const uint32_t parent_pid = static_cast<uint32_t>(getpid());
+
+  test_helper::ForkHelper child_helper;
+  child_helper.RunInForkedProcess([&] {
+    struct binder_version version = {};
+    ASSERT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_VERSION, &version), SyscallSucceeds());
+    EXPECT_EQ(version.protocol_version, BINDER_CURRENT_PROTOCOL_VERSION);
+
+    struct binder_frozen_status_info frozen_info = {.pid = parent_pid};
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_GET_FROZEN_INFO, &frozen_info),
+                SyscallSucceeds());
+
+    struct binder_freeze_info freeze = {.pid = parent_pid, .enable = 1, .timeout_ms = 0};
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_FREEZE, &freeze), SyscallSucceeds());
+
+    struct binder_freeze_info thaw = {.pid = parent_pid, .enable = 0, .timeout_ms = 0};
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_FREEZE, &thaw), SyscallSucceeds());
+
+    // BINDER_GET_NODE_INFO_FOR_REF runs before thread lookup and reaches the context-manager
+    // authorization check (EPERM) rather than failing with EINVAL.
+    struct binder_node_info_for_ref node_info = {.handle = 1};
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_GET_NODE_INFO_FOR_REF, &node_info),
+                SyscallFailsWithErrno(EPERM));
+
+    // TODO(https://fxbug.dev/322874232): Expect success unconditionally once Starnix implements
+    // BINDER_GET_NODE_DEBUG_INFO.
+    struct binder_node_debug_info debug_info = {};
+    EXPECT_THAT(ioctl(binder_and_map.fd_.get(), BINDER_GET_NODE_DEBUG_INFO, &debug_info),
+                SyscallSucceedsOrFailsWithErrno(!test_helper::IsStarnix(), EOPNOTSUPP));
+  });
+  ASSERT_TRUE(child_helper.WaitForChildren());
+
+  ExpectTwoWayTransactionWithContextManager(binder_and_map.fd_);
+}
+
+// Matching modern Linux `rust_binder` semantics, poll() and epoll on an inherited binder FD in a
+// forked child report POLLERR / EPOLLERR without POLLIN or POLLOUT and without affecting the
+// owning process's binder connection.
+TEST_F(BinderTest, CrossProcessPollAndEpollReportErr) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(7, 4)) {
+    GTEST_SKIP() << "Requires rust_binder cross-process FD ownership semantics.";
   }
-  BinderExtendedError ee = {};
-  ASSERT_THAT(ioctl(binder.get(), kBinderGetExtendedError, &ee), SyscallSucceeds());
-  EXPECT_EQ(ee.command, static_cast<__u32>(expected_command));
-  EXPECT_EQ(ee.param, expected_param);
+
+  auto binder_and_map = starnix_binder::OpenBinderAndMap(TestPath("binderfs"));
+  ASSERT_TRUE(binder_and_map.fd_);
+  ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
+
+  test_helper::ForkHelper child_helper;
+  child_helper.RunInForkedProcess([&] {
+    struct pollfd pfd = {
+        .fd = binder_and_map.fd_.get(),
+        .events = POLLIN | POLLOUT,
+        .revents = 0,
+    };
+    ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLERR);
+
+    fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_TRUE(epfd) << strerror(errno);
+    struct epoll_event ev = {
+        .events = EPOLLIN | EPOLLOUT,
+        .data = {.fd = binder_and_map.fd_.get()},
+    };
+    ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, binder_and_map.fd_.get(), &ev),
+                SyscallSucceeds());
+    struct epoll_event out = {};
+    ASSERT_THAT(HANDLE_EINTR(epoll_wait(epfd.get(), &out, 1, 0)), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(out.events, static_cast<uint32_t>(EPOLLERR));
+    EXPECT_EQ(out.data.fd, binder_and_map.fd_.get());
+
+    // Switch to edge-triggered mode: the first wait reports the current EPOLLERR state, and a
+    // second wait must return 0 (no synchronous POLLERR re-fire during wait registration).
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+    ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_MOD, binder_and_map.fd_.get(), &ev),
+                SyscallSucceeds());
+    out = {};
+    ASSERT_THAT(HANDLE_EINTR(epoll_wait(epfd.get(), &out, 1, 0)), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(out.events, static_cast<uint32_t>(EPOLLERR));
+    EXPECT_EQ(out.data.fd, binder_and_map.fd_.get());
+    EXPECT_THAT(HANDLE_EINTR(epoll_wait(epfd.get(), &out, 1, 0)), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_TRUE(child_helper.WaitForChildren());
+
+  // The owning process's own poll() and epoll raise no POLLERR / EPOLLERR (no events ready for
+  // POLLIN / EPOLLIN), and transactions continue working normally.
+  struct pollfd parent_pfd = {
+      .fd = binder_and_map.fd_.get(),
+      .events = POLLIN,
+      .revents = 0,
+  };
+  ASSERT_THAT(HANDLE_EINTR(poll(&parent_pfd, 1, 0)), SyscallSucceedsWithValue(0));
+  EXPECT_EQ(parent_pfd.revents, 0);
+
+  fbl::unique_fd parent_epfd(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_TRUE(parent_epfd) << strerror(errno);
+  struct epoll_event parent_ev = {
+      .events = EPOLLIN,
+      .data = {.fd = binder_and_map.fd_.get()},
+  };
+  ASSERT_THAT(epoll_ctl(parent_epfd.get(), EPOLL_CTL_ADD, binder_and_map.fd_.get(), &parent_ev),
+              SyscallSucceeds());
+  struct epoll_event parent_out = {};
+  ASSERT_THAT(HANDLE_EINTR(epoll_wait(parent_epfd.get(), &parent_out, 1, 0)),
+              SyscallSucceedsWithValue(0));
+
+  ExpectTwoWayTransactionWithContextManager(binder_and_map.fd_);
 }
 
 // A single write/read of a two-way transaction returns both its BR_TRANSACTION_COMPLETE and its
@@ -828,11 +1010,6 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   auto allow_reply_2 = test_helper::MakeRendezvous();
   auto done = test_helper::MakeRendezvous();
 
-  struct __attribute__((packed)) FreeBufferCmd {
-    binder_driver_command_protocol free_cmd = BC_FREE_BUFFER;
-    binder_uintptr_t buffer;
-  };
-
   pid_t manager_pid =
       ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
         oneway_received.holder = {};
@@ -850,21 +1027,18 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         oneway_received.poker.poke();
 
         allow_oneway_free.holder.hold();
-        FreeBufferCmd free_oneway1 = {.buffer = oneway1.transactions[0].data.ptr.buffer};
-        Write(binder, &free_oneway1, sizeof(free_oneway1));
+        FreeBinderBuffer(binder, oneway1.transactions[0].data.ptr.buffer);
 
         BinderReadResult oneway2 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(oneway2.transactions.size(), 1u);
-        FreeBufferCmd free_oneway2 = {.buffer = oneway2.transactions[0].data.ptr.buffer};
-        Write(binder, &free_oneway2, sizeof(free_oneway2));
+        FreeBinderBuffer(binder, oneway2.transactions[0].data.ptr.buffer);
 
         // Phase 2: Receive a two-way transaction, free its buffer first via a standalone
         // BC_FREE_BUFFER while keeping the transaction on the thread stack, then wait before
         // sending BC_REPLY in a separate WriteRead call.
         BinderReadResult txn1 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(txn1.transactions.size(), 1u);
-        FreeBufferCmd free_txn1 = {.buffer = txn1.transactions[0].data.ptr.buffer};
-        Write(binder, &free_txn1, sizeof(free_txn1));
+        FreeBinderBuffer(binder, txn1.transactions[0].data.ptr.buffer);
         txn1_buffer_freed.poker.poke();
 
         allow_reply_1.holder.hold();
@@ -874,8 +1048,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         // free its buffer first, and reply when signaled.
         BinderReadResult txn2 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(txn2.transactions.size(), 1u);
-        FreeBufferCmd free_txn2 = {.buffer = txn2.transactions[0].data.ptr.buffer};
-        Write(binder, &free_txn2, sizeof(free_txn2));
+        FreeBinderBuffer(binder, txn2.transactions[0].data.ptr.buffer);
         txn2_buffer_freed.poker.poke();
 
         allow_reply_2.holder.hold();
@@ -884,8 +1057,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         done.holder.hold();
         BinderReadResult oneway3 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(oneway3.transactions.size(), 1u);
-        FreeBufferCmd free_oneway3 = {.buffer = oneway3.transactions[0].data.ptr.buffer};
-        Write(binder, &free_oneway3, sizeof(free_oneway3));
+        FreeBinderBuffer(binder, oneway3.transactions[0].data.ptr.buffer);
       });
   oneway_received.poker = {};
   allow_oneway_free.holder = {};
@@ -1555,10 +1727,6 @@ TEST_F(BinderTest, TransactionAndReplyErrorsWithContextManager) {
 TEST_F(BinderTest, GetNodeInfoForRef) {
   using namespace starnix_binder;
 
-  struct __attribute__((packed)) FreeBufferCmd {
-    binder_driver_command_protocol command = BC_FREE_BUFFER;
-    binder_uintptr_t buffer;
-  };
   struct __attribute__((packed)) RefCmd {
     binder_driver_command_protocol command;
     uint32_t handle;
@@ -1629,10 +1797,8 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
     uint32_t handle = 0;
     ASSERT_NO_FATAL_FAILURE(extract_handle(reg_tx, &handle));
 
-    const AcquireWriteBuffer acquire_cmd = {.command = BC_ACQUIRE, .handle = handle};
-    Write(cm_binder, &acquire_cmd, sizeof(acquire_cmd));
-    const FreeBufferCmd free_reg_buf = {.buffer = reg_tx.data.ptr.buffer};
-    Write(cm_binder, &free_reg_buf, sizeof(free_reg_buf));
+    AcquireBinderHandle(cm_binder, handle);
+    FreeBinderBuffer(cm_binder, reg_tx.data.ptr.buffer);
     EXPECT_THAT(SendEmptyReply(cm_binder).commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
 
     // Wait for the provider to acknowledge BR_ACQUIRE (and BR_INCREFS on Linux) so node
@@ -1679,8 +1845,7 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
 
     BinderReadResult get_req = ReadUntil(cm_binder, BR_TRANSACTION);
     ASSERT_EQ(get_req.transactions.size(), 1u);
-    const FreeBufferCmd free_get_buf = {.buffer = get_req.transactions[0].data.ptr.buffer};
-    Write(cm_binder, &free_get_buf, sizeof(free_get_buf));
+    FreeBinderBuffer(cm_binder, get_req.transactions[0].data.ptr.buffer);
 
     const flat_binder_object reply_obj = {
         .hdr = {.type = BINDER_TYPE_HANDLE},
@@ -1720,7 +1885,7 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
 
     // Re-acquire the strong reference and drop the weak reference before letting the client
     // release its handle.
-    Write(cm_binder, &acquire_cmd, sizeof(acquire_cmd));
+    AcquireBinderHandle(cm_binder, handle);
     const RefCmd decrefs_cmd = {.command = BC_DECREFS, .handle = handle};
     Write(cm_binder, &decrefs_cmd, sizeof(decrefs_cmd));
     info = {.handle = handle};
@@ -1774,8 +1939,7 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
   }
   ASSERT_TRUE(result.Contains(BR_ACQUIRE));
   if (!result.transactions.empty()) {
-    const FreeBufferCmd free_reply_buf = {.buffer = result.transactions[0].data.ptr.buffer};
-    Write(binder, &free_reply_buf, sizeof(free_reply_buf));
+    FreeBinderBuffer(binder, result.transactions[0].data.ptr.buffer);
   }
   if (result.Contains(BR_INCREFS)) {
     const RefDoneCmd increfs_done = {
@@ -1810,10 +1974,8 @@ TEST_F(BinderTest, GetNodeInfoForRef) {
     uint32_t c_handle = 0;
     ASSERT_NO_FATAL_FAILURE(extract_handle(reply_tx, &c_handle));
 
-    const AcquireWriteBuffer acquire_cmd = {.command = BC_ACQUIRE, .handle = c_handle};
-    Write(c_binder, &acquire_cmd, sizeof(acquire_cmd));
-    const FreeBufferCmd free_reply_buf = {.buffer = reply_tx.data.ptr.buffer};
-    Write(c_binder, &free_reply_buf, sizeof(free_reply_buf));
+    AcquireBinderHandle(c_binder, c_handle);
+    FreeBinderBuffer(c_binder, reply_tx.data.ptr.buffer);
 
     client_holds_handle.poker.poke();
     ASSERT_TRUE(cm_checked_two.holder.hold(std::chrono::seconds(10)));

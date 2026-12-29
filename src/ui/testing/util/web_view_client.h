@@ -5,17 +5,15 @@
 #ifndef SRC_UI_TESTING_UTIL_WEB_VIEW_CLIENT_H_
 #define SRC_UI_TESTING_UTIL_WEB_VIEW_CLIENT_H_
 
-#include <fuchsia/ui/app/cpp/fidl.h>
-#include <fuchsia/ui/views/cpp/fidl.h>
-#include <fuchsia/web/cpp/fidl.h>
+#include <fidl/fuchsia.ui.app/cpp/fidl.h>
+#include <fidl/fuchsia.web/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
-#include <lib/fidl/cpp/binding.h>
-#include <lib/fidl/cpp/binding_set.h>
+#include <lib/fidl/cpp/client.h>
 #include <lib/fit/function.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
-#include <lib/zx/eventpair.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,9 +21,9 @@ namespace ui_testing {
 
 // In-process RealmBuilder component that hosts a Chromium WebEngine Frame and
 // serves `fuchsia.ui.app.ViewProvider` to the test scene.
-class WebViewClient final : public fuchsia::ui::app::ViewProvider,
-                            public fuchsia::web::NavigationEventListener,
-                            public component_testing::LocalComponentImpl {
+class WebViewClient final : public fidl::Server<fuchsia_ui_app::ViewProvider>,
+                            public fidl::Server<fuchsia_web::NavigationEventListener>,
+                            public component_testing::LocalCppComponent {
  public:
   static constexpr char kChildName[] = "web_view";
   static constexpr component_testing::ChildRef kChildRef{kChildName};
@@ -51,11 +49,11 @@ class WebViewClient final : public fuchsia::ui::app::ViewProvider,
   // respective realm sources to `kChildRef`.
   static void AddToRealm(
       component_testing::Realm& realm, async_dispatcher_t* dispatcher, WebViewClient** out_client,
-      fuchsia::web::ContextFeatureFlags features = fuchsia::web::ContextFeatureFlags::NETWORK);
+      fuchsia_web::ContextFeatureFlags features = fuchsia_web::ContextFeatureFlags::kNetwork);
 
   explicit WebViewClient(
       async_dispatcher_t* dispatcher,
-      fuchsia::web::ContextFeatureFlags features = fuchsia::web::ContextFeatureFlags::NETWORK,
+      fuchsia_web::ContextFeatureFlags features = fuchsia_web::ContextFeatureFlags::kNetwork,
       WebViewClient** out_client = nullptr);
   ~WebViewClient() override;
 
@@ -90,34 +88,51 @@ class WebViewClient final : public fuchsia::ui::app::ViewProvider,
   // Precondition: `RegisterMessagePort()` must have been called.
   void ReceiveMessage(fit::function<void(std::string)> callback);
 
-  // |component_testing::LocalComponentImpl|
+  // |component_testing::LocalCppComponent|
   void OnStart() override;
 
-  // |fuchsia::ui::app::ViewProvider|
-  void CreateView2(fuchsia::ui::app::CreateView2Args args) override;
-  void CreateViewWithViewRef(zx::eventpair token,
-                             fuchsia::ui::views::ViewRefControl view_ref_control,
-                             fuchsia::ui::views::ViewRef view_ref) override;
+  // |fidl::Server<fuchsia_ui_app::ViewProvider>|
+  void CreateView2(CreateView2Request& request, CreateView2Completer::Sync& completer) override;
+  void CreateViewWithViewRef(CreateViewWithViewRefRequest& request,
+                             CreateViewWithViewRefCompleter::Sync& completer) override;
 
-  // |fuchsia::web::NavigationEventListener|
-  void OnNavigationStateChanged(fuchsia::web::NavigationState nav_state,
-                                OnNavigationStateChangedCallback send_ack) override;
+  // |fidl::Server<fuchsia_web::NavigationEventListener>|
+  void OnNavigationStateChanged(OnNavigationStateChangedRequest& request,
+                                OnNavigationStateChangedCompleter::Sync& completer) override;
 
  private:
+  template <typename Protocol>
+  class ErrorLogger final : public fidl::AsyncEventHandler<Protocol> {
+   public:
+    explicit ErrorLogger(std::string_view name) : name_(name) {}
+
+    void on_fidl_error(fidl::UnbindInfo error) override { LogFidlError(name_, error); }
+
+   private:
+    std::string_view name_;
+  };
+
+  static void LogFidlError(std::string_view name, fidl::UnbindInfo error);
+
   async_dispatcher_t* dispatcher_ = nullptr;
-  fuchsia::web::ContextFeatureFlags features_;
+  fuchsia_web::ContextFeatureFlags features_;
   WebViewClient** out_client_ = nullptr;
-  fidl::BindingSet<fuchsia::ui::app::ViewProvider> view_provider_bindings_;
-  fidl::Binding<fuchsia::web::NavigationEventListener> navigation_event_listener_binding_;
-  fuchsia::web::ContextProviderPtr web_context_provider_;
-  fuchsia::web::ContextPtr web_context_;
-  fuchsia::web::FramePtr web_frame_;
-  fuchsia::web::NavigationControllerPtr navigation_controller_;
-  fuchsia::web::MessagePortPtr message_port_;
+  ErrorLogger<fuchsia_web::ContextProvider> web_context_provider_error_handler_{
+      "web_context_provider_"};
+  fidl::Client<fuchsia_web::ContextProvider> web_context_provider_;
+  ErrorLogger<fuchsia_web::Context> web_context_error_handler_{"web_context_"};
+  fidl::Client<fuchsia_web::Context> web_context_;
+  ErrorLogger<fuchsia_web::Frame> web_frame_error_handler_{"web_frame_"};
+  fidl::Client<fuchsia_web::Frame> web_frame_;
+  fidl::Client<fuchsia_web::NavigationController> navigation_controller_;
+  fidl::Client<fuchsia_web::MessagePort> message_port_;
   bool is_started_ = false;
   bool is_main_document_loaded_ = false;
   bool is_window_resized_ = false;
   std::string title_;
+  std::optional<fidl::ServerBinding<fuchsia_web::NavigationEventListener>>
+      navigation_event_listener_binding_;
+  fidl::ServerBindingGroup<fuchsia_ui_app::ViewProvider> view_provider_bindings_;
 };
 
 }  // namespace ui_testing

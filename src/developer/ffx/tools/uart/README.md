@@ -13,7 +13,7 @@ serial TTY lines or UNIX domain sockets, providing a CLI for managing background
 * **uart/BUILD.gn**: Defines the GN build rules for the `ffx_tool_uart` library,
   the `ffx-uart` tool binary, and host unit tests.
 * **src/main.rs**: The executable entry point for the `ffx-uart` CLI tool. It
-  initializes the asynchronous runtime and executes `UartTool`.
+  initializes the asynchronous runtime and executes `UartCommand` via `fho::execute_suite!`.
 * **src/lib.rs**: The main entry point for the tool's library code. It declares
   submodules, exposes target resolution and metadata helpers, and dispatches CLI
   subcommands (`connect`, `disconnect`, `doctor`, `list`, `probe`, `status`) to

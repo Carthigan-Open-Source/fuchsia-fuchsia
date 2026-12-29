@@ -168,7 +168,6 @@ if (is_host) {
     deps = [
       "//sdk/lib/zircon-assert",
       "//src/devices/lib/acpi:util",
-      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/fbl",
     ]
     visibility = [
@@ -183,6 +182,7 @@ if (is_host) {
       "//src/devices/bind/fuchsia.acpi:fuchsia.acpi_cpp",
       "//src/devices/bind/fuchsia.pci:fuchsia.pci_cpp",
       "//src/lib/ddktl",
+      "//src/zircon/lib/zircon",
       "//third_party/acpica",
       "//zircon/system/public",
       "//zircon/system/ulib/zx",
@@ -239,7 +239,6 @@ if (is_fuchsia) {
       "//src/devices/lib/acpi:util",
       "//src/devices/pci/lib/cpp:headers",
       "//src/devices/pci/lib/pci",
-      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/sync:sync-cpp",
       "//zircon/system/ulib/zircon-internal",
     ]
@@ -262,6 +261,7 @@ if (is_fuchsia) {
       "//src/lib/ddk",
       "//src/lib/ddk:ddk-deprecated-binding-headers",
       "//src/lib/ddktl",
+      "//src/zircon/lib/zircon",
       "//third_party/acpica",
       "//zircon/system/public",
       "//zircon/system/ulib/fbl",

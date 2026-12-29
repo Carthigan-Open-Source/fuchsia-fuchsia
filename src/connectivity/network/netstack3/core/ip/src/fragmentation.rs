@@ -658,12 +658,6 @@ mod tests {
 
     const TEST_MTU: Mtu = Ipv6::MINIMUM_LINK_MTU.get();
 
-    fn gen_body(len: usize) -> Vec<u8> {
-        // Cycle bytes until 251 which is the largest prime that can fit in a
-        // u8. Unlikely this aligns poorly and hides fragmentation bugs.
-        (0u8..=251).cycle().take(len).collect::<Vec<u8>>()
-    }
-
     impl<'a, I: FragmentationIpExt, S: FragmentableIpSerializer<I>> IpFragmenter<'a, I, S> {
         fn next_serialized(&mut self) -> Buf<Vec<u8>> {
             self.next()
@@ -989,7 +983,8 @@ mod tests {
         // here to end up obtaining the right number of middle fragments as
         // expected. This makes this test sensitive to the relation between the
         // picked MTU and the header sizes for the multiple serializers.
-        let full_body = gen_body(usize::from(TEST_MTU) * (1 + middle_fragments));
+        let full_body =
+            netstack3_base::testutil::test_payload(usize::from(TEST_MTU) * (1 + middle_fragments));
         let mut body_view = Buf::new(&full_body[..], ..);
         let serializer = env.new_serializer(&full_body[..]);
         let mut fragmenter = IpFragmenter::new(&mut FixedIdContext, &serializer, TEST_MTU)
@@ -1025,7 +1020,7 @@ mod tests {
     #[test_case(ForwardingTestEnv::new(Ipv6TestEnv))]
     #[test_case(ForwardingTestEnv::new(Ipv6WithOptionsTestEnv))]
     fn not_allowed<I: FragmentationIpExt, E: FragmentationTestEnv<I>>(env: E) {
-        let body = gen_body(usize::from(TEST_MTU));
+        let body = netstack3_base::testutil::test_payload(usize::from(TEST_MTU));
         let serializer = env.new_serializer(&body[..]);
         let result = IpFragmenter::new(&mut FixedIdContext, &serializer, TEST_MTU).map(|_| ());
         assert_eq!(result, Err(FragmentationError::NotAllowed))
@@ -1039,7 +1034,7 @@ mod tests {
     #[test_case(Ipv6TestEnv)]
     #[test_case(Ipv6WithOptionsTestEnv)]
     fn mtu_too_small<I: FragmentationIpExt, E: FragmentationTestEnv<I>>(env: E) {
-        let body = gen_body(usize::from(TEST_MTU));
+        let body = netstack3_base::testutil::test_payload(usize::from(TEST_MTU));
         let serializer = env.new_serializer(&body[..]);
         let result = IpFragmenter::new(&mut FixedIdContext, &serializer, Mtu::new(10)).map(|_| ());
         assert_eq!(result, Err(FragmentationError::MtuTooSmall));
@@ -1050,7 +1045,8 @@ mod tests {
     #[test_case(Ipv6TestEnv)]
     #[test_case(Ipv6WithOptionsTestEnv)]
     fn body_too_long<I: FragmentationIpExt, E: FragmentationTestEnv<I>>(env: E) {
-        let body = gen_body(MAX_FRAGMENT_OFFSET + usize::from(TEST_MTU));
+        let body =
+            netstack3_base::testutil::test_payload(MAX_FRAGMENT_OFFSET + usize::from(TEST_MTU));
         let serializer = env.new_serializer(&body[..]);
         let result = IpFragmenter::new(&mut FixedIdContext, &serializer, TEST_MTU).map(|_| ());
         assert_eq!(result, Err(FragmentationError::BodyTooLong));

@@ -33,13 +33,11 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 source_set("coverage-source") {
-  testonly = true
   sources = [ "coverage_source.cc" ]
   public = [ "coverage_source.h" ]
   deps = [
     "//sdk/fidl/fuchsia.debugdata:fuchsia.debugdata_cpp",
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/fdio",
@@ -58,7 +56,6 @@ source_set("coverage-source") {
 }
 
 executable("app") {
-  testonly = true
   sources = [ "main.cc" ]
   deps = [
     ":coverage-source",
@@ -74,13 +71,11 @@ executable("app") {
 }
 
 fuchsia_component_manifest("early-boot-instrumentation_manifest") {
-  testonly = true
   component_name = "early-boot-instrumentation"
   manifest = "meta/early_boot_instrumentation.cml"
 }
 
 fuchsia_component("early-boot-instrumentation") {
-  testonly = true
   cm_label = ":early-boot-instrumentation_manifest"
   visibility = [
     ":*",

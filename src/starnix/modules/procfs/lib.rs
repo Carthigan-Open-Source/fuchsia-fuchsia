@@ -42,10 +42,12 @@ pub(crate) mod testing {
     use starnix_core::task::{CurrentTask, KernelFeatures};
     use starnix_core::testing::spawn_kernel_with_features_and_run;
     use starnix_core::vfs::{
-        FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, WhatToMount,
+        FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecInputBuffer,
+        VecOutputBuffer, WhatToMount,
     };
     use starnix_uapi::errors::Errno;
     use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::open_flags::OpenFlags;
     use std::sync::Arc;
 
     const TEST_DIRENT_CACHE_SIZE: u32 = 2048;
@@ -144,5 +146,29 @@ pub(crate) mod testing {
         change();
         let _ = lookup_no_follow(current_task, path);
         weak.upgrade().is_some()
+    }
+
+    /// Reads the UTF-8 contents of a sysctl file at `path`.
+    pub(crate) fn read_sysctl(current_task: &CurrentTask, path: &str) -> String {
+        let file = current_task
+            .open_file(path.into(), OpenFlags::RDONLY)
+            .unwrap_or_else(|e| panic!("open {path} for read: {e:?}"));
+        let mut buffer = VecOutputBuffer::new(128);
+        let bytes =
+            file.read(current_task, &mut buffer).unwrap_or_else(|e| panic!("read {path}: {e:?}"));
+        std::str::from_utf8(&buffer.data()[..bytes]).expect("utf8").to_string()
+    }
+
+    /// Writes `payload` to a sysctl file at `path`.
+    pub(crate) fn write_sysctl(
+        current_task: &CurrentTask,
+        path: &str,
+        payload: &[u8],
+    ) -> Result<usize, Errno> {
+        let file = current_task
+            .open_file(path.into(), OpenFlags::WRONLY)
+            .unwrap_or_else(|e| panic!("open {path} for write: {e:?}"));
+        let mut input = VecInputBuffer::from(payload.to_vec());
+        file.write(current_task, &mut input)
     }
 }

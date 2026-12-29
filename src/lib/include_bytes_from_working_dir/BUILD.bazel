@@ -15,6 +15,7 @@ rustc_proc_macro(
     visibility = [
         "//build/rust:__pkg__",  # @bazel2gn:raw_overwrite:"//src/lib/versioning/version-history/rust/proc-macro:*"
         "//src/lib/assembly/vbmeta:__pkg__",
+        "//src/starnix/lib/selinux/testdata:__pkg__",
         "//src/sys/component_manager:__pkg__",
         "//src/sys/pkg/lib/update-package:__pkg__",
     ],

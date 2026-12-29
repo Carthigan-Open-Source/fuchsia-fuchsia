@@ -10,8 +10,10 @@ use fuchsia_sync::Mutex;
 use futures::prelude::*;
 use lowpan_driver_common::Driver as _;
 use lowpan_driver_common::lowpan_fidl::{
-    BorderRoutingFavoredPrefixes, ConnectivityState, Credential, Identity, NET_TYPE_THREAD_1_X,
-    ProvisioningParams,
+    BorderRoutingFavoredPrefixes, ConnectivityState, Credential,
+    DeviceTestAddSrpClientServiceRequest, DeviceTestSetSrpClientLeaseConfigRequest,
+    DeviceTestSetSrpServerLeaseConfigRequest, Identity, NET_TYPE_THREAD_1_X, ProvisioningParams,
+    SrpClientItemState, SrpClientServiceInfo, SrpServerState,
 };
 use lowpan_driver_common::net::*;
 use lowpan_driver_common::spinel::mock::*;
@@ -1469,4 +1471,714 @@ async fn test_get_border_routing_favored_prefixes() {
     // Silence the errors OpenThread logs while it shuts down. `driver` still owns the instance
     // here, and drops before `_ncp`.
     ot::set_logging_level(ot::LogLevel::None);
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_init_ot_enables_unicast_icmp6_echo_and_receive_filter() {
+    with_ot_driver(|driver| {
+        // `init_ot` starts the multicast routing manager, which opens a socket that the test realm
+        // doesn't allow. Production runs without one when there is no backbone interface.
+        driver.driver_state.lock().multicast_routing_manager = None;
+
+        driver.init_ot();
+
+        let driver_state = driver.driver_state.lock();
+        assert!(driver_state.ot_instance.ip6_is_receive_filter_enabled());
+        assert_eq!(
+            driver_state.ot_instance.icmp6_get_echo_mode(),
+            ot::Icmp6EchoMode::HandleUnicastOnly
+        );
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_server_enable_and_lease_config() {
+    with_ot_driver(|driver| {
+        driver
+            .set_srp_server_enabled(true)
+            .now_or_never()
+            .expect("set_srp_server_enabled is ready")
+            .expect("enable SRP server");
+        let enabled_telemetry = driver
+            .get_telemetry()
+            .now_or_never()
+            .expect("get_telemetry is ready")
+            .expect("get_telemetry");
+        assert_eq!(
+            enabled_telemetry.srp_server_info.expect("srp_server_info present").state,
+            Some(SrpServerState::Stopped),
+        );
+
+        driver
+            .set_srp_server_enabled(false)
+            .now_or_never()
+            .expect("set_srp_server_enabled is ready")
+            .expect("disable SRP server");
+        let disabled_telemetry = driver
+            .get_telemetry()
+            .now_or_never()
+            .expect("get_telemetry is ready")
+            .expect("get_telemetry");
+        assert_eq!(
+            disabled_telemetry.srp_server_info.expect("srp_server_info present").state,
+            Some(SrpServerState::Disabled),
+        );
+
+        driver
+            .set_srp_server_lease_config(DeviceTestSetSrpServerLeaseConfigRequest {
+                min_lease_secs: 4,
+                max_lease_secs: 10,
+                min_key_lease_secs: 10,
+                max_key_lease_secs: 20,
+            })
+            .now_or_never()
+            .expect("set_srp_server_lease_config is ready")
+            .expect("valid lease config accepted");
+
+        let invalid = driver
+            .set_srp_server_lease_config(DeviceTestSetSrpServerLeaseConfigRequest {
+                min_lease_secs: 20,
+                max_lease_secs: 10,
+                min_key_lease_secs: 10,
+                max_key_lease_secs: 20,
+            })
+            .now_or_never()
+            .expect("set_srp_server_lease_config is ready");
+        assert_eq!(invalid, Err(ZxStatus::INVALID_ARGS));
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_clear_service_reuses_buffer_pool() {
+    use openthread::ot::SrpClient as _;
+    use std::ffi::CString;
+
+    const MAX_PROBE_ENTRIES: usize = 128;
+
+    with_ot_driver(|driver| {
+        let driver_state = driver.driver_state.lock();
+        let ot = &driver_state.ot_instance;
+        let host = c"ot-pool-host";
+        let service = c"_test._udp";
+        let addr = ot::Ip6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        ot.srp_client_set_host(host, &[addr]).expect("SRP client host is accepted");
+
+        let mut capacity = None;
+        for idx in 0..MAX_PROBE_ENTRIES {
+            let instance = CString::new(format!("svc{idx}")).expect("instance name has no NUL");
+            let port = 12340 + u16::try_from(idx).expect("service index fits in u16");
+            match ot.srp_client_add_service(&instance, service, &[], port) {
+                Ok(()) => {}
+                Err(ot::Error::NoBufs) => {
+                    capacity = Some(idx);
+                    break;
+                }
+                Err(err) => panic!("unexpected error filling pool at index {idx}: {err:?}"),
+            }
+        }
+        let capacity = capacity.expect("SRP client service pool exhausts within probe limit");
+        assert!(capacity > 0, "SRP client service pool has at least one entry");
+
+        for idx in 0..capacity {
+            let instance = CString::new(format!("svc{idx}")).expect("instance name has no NUL");
+            ot.srp_client_clear_service(&instance, service)
+                .expect("clearing queued SRP client service succeeds");
+        }
+
+        for idx in 0..(capacity + 2) {
+            let instance = CString::new(format!("reuse{idx}")).expect("instance name has no NUL");
+            let port = 12500 + u16::try_from(idx).expect("service index fits in u16");
+            ot.srp_client_add_service(&instance, service, &[], port)
+                .expect("re-adding SRP client service after clear succeeds");
+            ot.srp_client_clear_service(&instance, service)
+                .expect("clearing re-added SRP client service succeeds");
+        }
+        assert_eq!(ot.srp_client_get_services(), vec![]);
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_preserves_cli_callback() {
+    use openthread::ot::{Cli as _, SrpClient as _};
+    use std::ffi::CString;
+
+    with_ot_driver(|driver| {
+        let driver_state = driver.driver_state.lock();
+        let ot = &driver_state.ot_instance;
+        let output = Arc::new(Mutex::new(String::new()));
+        let captured = Arc::clone(&output);
+        ot.cli_init(move |line| {
+            captured.lock().push_str(&line.to_string_lossy());
+        });
+
+        let enable_cmd =
+            CString::new("srp client callback enable").expect("CLI command has no interior NUL");
+        ot.cli_input_line(&enable_cmd);
+        {
+            let mut buf = output.lock();
+            assert!(buf.contains("Done"), "expected Done enabling CLI callback, got: {buf:?}");
+            buf.clear();
+        }
+
+        let addr = ot::Ip6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        ot.srp_client_set_host(c"ot-cli-host", &[addr]).expect("SRP client host is accepted");
+        ot.srp_client_add_service(c"svc0", c"_test._udp", &[], 12345)
+            .expect("SRP client service is accepted");
+        ot.srp_client_remove_host_and_services(false, false)
+            .expect("removing queued SRP client host succeeds");
+
+        let buf = output.lock();
+        assert!(
+            buf.contains("SRP client callback - error:OK") && buf.contains("ot-cli-host"),
+            "expected SRP client callback event in CLI output, got: {buf:?}"
+        );
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_host_and_service_lifecycle() {
+    with_ot_driver(|driver| {
+        driver
+            .set_srp_client_auto_start_mode(false)
+            .now_or_never()
+            .expect("set_srp_client_auto_start_mode is ready")
+            .expect("disable SRP client auto-start succeeds");
+        let disabled_state = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state succeeds");
+        assert_eq!(disabled_state.auto_start_enabled, Some(false));
+
+        driver
+            .set_srp_client_auto_start_mode(true)
+            .now_or_never()
+            .expect("set_srp_client_auto_start_mode is ready")
+            .expect("enable SRP client auto-start succeeds");
+        driver
+            .set_srp_client_lease_config(DeviceTestSetSrpClientLeaseConfigRequest {
+                lease_secs: Some(30),
+                key_lease_secs: Some(60),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("set_srp_client_lease_config is ready")
+            .expect("set SRP client lease config");
+        driver
+            .set_srp_client_host(
+                "ot-test-host".to_string(),
+                vec![fidl_fuchsia_net::Ipv6Address {
+                    addr: std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1).octets(),
+                }],
+            )
+            .now_or_never()
+            .expect("set_srp_client_host is ready")
+            .expect("set SRP client host");
+        driver
+            .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc1".to_string()),
+                service_name: Some("_test._udp".to_string()),
+                subtypes: Some(vec!["_sub1".to_string(), "_sub2".to_string()]),
+                port: Some(12345),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("add_srp_client_service is ready")
+            .expect("add SRP client service");
+
+        let state = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state");
+        assert_eq!(state.auto_start_enabled, Some(true));
+        assert_eq!(state.host_name.as_deref(), Some("ot-test-host"));
+        assert_eq!(state.host_state, Some(SrpClientItemState::ToAdd));
+        assert_eq!(
+            state.services,
+            Some(vec![SrpClientServiceInfo {
+                instance_name: Some("svc1".to_string()),
+                service_name: Some("_test._udp".to_string()),
+                subtypes: Some(vec!["_sub1".to_string(), "_sub2".to_string()]),
+                port: Some(12345),
+                state: Some(SrpClientItemState::ToAdd),
+                ..Default::default()
+            }]),
+        );
+
+        driver
+            .clear_srp_client_service("svc1".to_string(), "_test._udp".to_string())
+            .now_or_never()
+            .expect("clear_srp_client_service is ready")
+            .expect("clear SRP client service");
+        let after_clear = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state after clear");
+        assert_eq!(after_clear.services, Some(vec![]));
+
+        driver
+            .clear_srp_client_host_and_services()
+            .now_or_never()
+            .expect("clear_srp_client_host_and_services is ready")
+            .expect("clear SRP client host and services");
+        let after_host_clear = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state after host clear");
+        assert_eq!(after_host_clear.host_name, None);
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_stop_disables_auto_start_and_preserves_services() {
+    with_ot_driver(|driver| {
+        driver
+            .set_srp_client_auto_start_mode(true)
+            .now_or_never()
+            .expect("set_srp_client_auto_start_mode is ready")
+            .expect("enable auto-start");
+        driver
+            .set_srp_client_host(
+                "ot-stop-host".to_string(),
+                vec![fidl_fuchsia_net::Ipv6Address {
+                    addr: std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2).octets(),
+                }],
+            )
+            .now_or_never()
+            .expect("set_srp_client_host is ready")
+            .expect("set host");
+        driver
+            .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("keepme".to_string()),
+                service_name: Some("_keep._tcp".to_string()),
+                port: Some(12346),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("add_srp_client_service is ready")
+            .expect("add service");
+
+        driver
+            .stop_srp_client()
+            .now_or_never()
+            .expect("stop_srp_client is ready")
+            .expect("stop SRP client");
+
+        let state = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state");
+        assert_eq!(state.running, Some(false));
+        assert_eq!(state.auto_start_enabled, Some(false));
+        assert_eq!(state.host_name.as_deref(), Some("ot-stop-host"));
+        assert_eq!(state.services.expect("services present").len(), 1);
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_remove_service_and_host() {
+    with_ot_driver(|driver| {
+        driver
+            .set_srp_client_host(
+                "ot-remove-host".to_string(),
+                vec![fidl_fuchsia_net::Ipv6Address {
+                    addr: std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3).octets(),
+                }],
+            )
+            .now_or_never()
+            .expect("set_srp_client_host is ready")
+            .expect("set SRP client host succeeds");
+        driver
+            .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc1".to_string()),
+                service_name: Some("_test._udp".to_string()),
+                port: Some(12347),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("add_srp_client_service is ready")
+            .expect("add SRP client service succeeds");
+
+        driver
+            .remove_srp_client_service("svc1".to_string(), "_test._udp".to_string())
+            .now_or_never()
+            .expect("remove_srp_client_service is ready")
+            .expect("remove SRP client service succeeds");
+        let after_svc_remove = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state succeeds");
+        assert_eq!(
+            after_svc_remove.services,
+            Some(vec![SrpClientServiceInfo {
+                instance_name: Some("svc1".to_string()),
+                service_name: Some("_test._udp".to_string()),
+                subtypes: Some(vec![]),
+                port: Some(12347),
+                state: Some(SrpClientItemState::ToRemove),
+                ..Default::default()
+            }]),
+        );
+
+        driver
+            .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc2".to_string()),
+                service_name: Some("_test._udp".to_string()),
+                port: Some(12348),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("add_srp_client_service is ready")
+            .expect("add second SRP client service succeeds");
+
+        driver
+            .remove_srp_client_host_and_services(false)
+            .now_or_never()
+            .expect("remove_srp_client_host_and_services is ready")
+            .expect("remove SRP client host succeeds");
+        let after_host_remove = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state succeeds");
+        assert_eq!(after_host_remove.host_name, None);
+        assert_eq!(after_host_remove.host_state, Some(SrpClientItemState::Removed));
+        let mut services = after_host_remove.services.expect("services present");
+        services.sort_by(|a, b| a.instance_name.cmp(&b.instance_name));
+        assert_eq!(
+            services,
+            vec![
+                SrpClientServiceInfo {
+                    instance_name: Some("svc1".to_string()),
+                    service_name: Some("_test._udp".to_string()),
+                    subtypes: Some(vec![]),
+                    port: Some(12347),
+                    state: Some(SrpClientItemState::ToRemove),
+                    ..Default::default()
+                },
+                SrpClientServiceInfo {
+                    instance_name: Some("svc2".to_string()),
+                    service_name: Some("_test._udp".to_string()),
+                    subtypes: Some(vec![]),
+                    port: Some(12348),
+                    state: Some(SrpClientItemState::ToRemove),
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let second_remove = driver
+            .remove_srp_client_host_and_services(false)
+            .now_or_never()
+            .expect("remove_srp_client_host_and_services is ready");
+        assert_eq!(second_remove, Err(ZxStatus::NOT_FOUND));
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_validation_and_duplicate_errors() {
+    with_ot_driver(|driver| {
+        let empty_addrs = driver
+            .set_srp_client_host("rejected-host".to_string(), vec![])
+            .now_or_never()
+            .expect("set_srp_client_host is ready");
+        assert_eq!(empty_addrs, Err(ZxStatus::INVALID_ARGS));
+        let state = driver
+            .get_srp_client_state()
+            .now_or_never()
+            .expect("get_srp_client_state is ready")
+            .expect("get SRP client state succeeds");
+        assert_eq!(state.host_name, None);
+
+        driver
+            .set_srp_client_host(
+                "ot-err-host".to_string(),
+                vec![fidl_fuchsia_net::Ipv6Address {
+                    addr: std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 4).octets(),
+                }],
+            )
+            .now_or_never()
+            .expect("set_srp_client_host is ready")
+            .expect("set SRP client host succeeds");
+
+        let empty_instance = driver
+            .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some(String::new()),
+                service_name: Some("_dup._udp".to_string()),
+                port: Some(12348),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("add_srp_client_service is ready");
+        assert_eq!(empty_instance, Err(ZxStatus::INVALID_ARGS));
+
+        let empty_service = driver
+            .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("dup".to_string()),
+                service_name: Some(String::new()),
+                port: Some(12348),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("add_srp_client_service is ready");
+        assert_eq!(empty_service, Err(ZxStatus::INVALID_ARGS));
+
+        let empty_subtype = driver
+            .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("dup".to_string()),
+                service_name: Some("_dup._udp".to_string()),
+                subtypes: Some(vec![String::new()]),
+                port: Some(12348),
+                ..Default::default()
+            })
+            .now_or_never()
+            .expect("add_srp_client_service is ready");
+        assert_eq!(empty_subtype, Err(ZxStatus::INVALID_ARGS));
+
+        let svc = DeviceTestAddSrpClientServiceRequest {
+            instance_name: Some("dup".to_string()),
+            service_name: Some("_dup._udp".to_string()),
+            port: Some(12348),
+            ..Default::default()
+        };
+        driver
+            .add_srp_client_service(svc.clone())
+            .now_or_never()
+            .expect("add_srp_client_service is ready")
+            .expect("first add SRP client service succeeds");
+        let duplicate = driver
+            .add_srp_client_service(svc)
+            .now_or_never()
+            .expect("add_srp_client_service is ready");
+        assert_eq!(duplicate, Err(ZxStatus::ALREADY_EXISTS));
+
+        let missing = driver
+            .remove_srp_client_service("missing".to_string(), "_dup._udp".to_string())
+            .now_or_never()
+            .expect("remove_srp_client_service is ready");
+        assert_eq!(missing, Err(ZxStatus::NOT_FOUND));
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_rejects_missing_and_nul_inputs() {
+    let addr = fidl_fuchsia_net::Ipv6Address {
+        addr: std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 5).octets(),
+    };
+    with_ot_driver(|driver| {
+        for bad_host in ["", "bad\0host"] {
+            let res = driver
+                .set_srp_client_host(bad_host.to_string(), vec![addr])
+                .now_or_never()
+                .expect("set_srp_client_host is ready");
+            assert_eq!(res, Err(ZxStatus::INVALID_ARGS), "host={bad_host:?}");
+        }
+
+        driver
+            .set_srp_client_host("ot-nul-host".to_string(), vec![addr])
+            .now_or_never()
+            .expect("set_srp_client_host is ready")
+            .expect("valid host is accepted");
+
+        let invalid_services = [
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: None,
+                service_name: Some("_t._udp".to_string()),
+                port: Some(1234),
+                ..Default::default()
+            },
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc".to_string()),
+                service_name: None,
+                port: Some(1234),
+                ..Default::default()
+            },
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc".to_string()),
+                service_name: Some("_t._udp".to_string()),
+                port: None,
+                ..Default::default()
+            },
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("s\0vc".to_string()),
+                service_name: Some("_t._udp".to_string()),
+                port: Some(1234),
+                ..Default::default()
+            },
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc".to_string()),
+                service_name: Some("_t\0._udp".to_string()),
+                port: Some(1234),
+                ..Default::default()
+            },
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc".to_string()),
+                service_name: Some("_t._udp".to_string()),
+                subtypes: Some(vec!["_s\0ub".to_string()]),
+                port: Some(1234),
+                ..Default::default()
+            },
+        ];
+        for cfg in invalid_services {
+            let res = driver
+                .add_srp_client_service(cfg.clone())
+                .now_or_never()
+                .expect("add_srp_client_service is ready");
+            assert_eq!(res, Err(ZxStatus::INVALID_ARGS), "cfg={cfg:?}");
+        }
+
+        for (inst, svc) in [("s\0vc", "_t._udp"), ("svc", "_t\0._udp")] {
+            let rm = driver
+                .remove_srp_client_service(inst.to_string(), svc.to_string())
+                .now_or_never()
+                .expect("remove_srp_client_service is ready");
+            assert_eq!(rm, Err(ZxStatus::INVALID_ARGS), "remove ({inst:?}, {svc:?})");
+            let clr = driver
+                .clear_srp_client_service(inst.to_string(), svc.to_string())
+                .now_or_never()
+                .expect("clear_srp_client_service is ready");
+            assert_eq!(clr, Err(ZxStatus::INVALID_ARGS), "clear ({inst:?}, {svc:?})");
+        }
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_rejects_oversized_names() {
+    let addr = fidl_fuchsia_net::Ipv6Address {
+        addr: std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 6).octets(),
+    };
+    let oversized = "a".repeat(256);
+    with_ot_driver(|driver| {
+        let host_res = driver
+            .set_srp_client_host(oversized.clone(), vec![addr])
+            .now_or_never()
+            .expect("set_srp_client_host is ready");
+        assert_eq!(host_res, Err(ZxStatus::INVALID_ARGS));
+
+        driver
+            .set_srp_client_host("ot-len-host".to_string(), vec![addr])
+            .now_or_never()
+            .expect("set_srp_client_host is ready")
+            .expect("valid host is accepted");
+
+        let cases = [
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some(oversized.clone()),
+                service_name: Some("_t._udp".to_string()),
+                port: Some(1234),
+                ..Default::default()
+            },
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc".to_string()),
+                service_name: Some(oversized.clone()),
+                port: Some(1234),
+                ..Default::default()
+            },
+            DeviceTestAddSrpClientServiceRequest {
+                instance_name: Some("svc".to_string()),
+                service_name: Some("_t._udp".to_string()),
+                subtypes: Some(vec![oversized]),
+                port: Some(1234),
+                ..Default::default()
+            },
+        ];
+        for cfg in cases {
+            let res = driver
+                .add_srp_client_service(cfg)
+                .now_or_never()
+                .expect("add_srp_client_service is ready");
+            assert_eq!(res, Err(ZxStatus::INVALID_ARGS));
+        }
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_returns_no_memory_when_buffers_exhausted() {
+    const MAX_PROBE_SUBTYPES: usize = 64;
+    const MAX_PROBE_SERVICES: usize = 128;
+
+    let addr = fidl_fuchsia_net::Ipv6Address {
+        addr: std::net::Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 7).octets(),
+    };
+    with_ot_driver(|driver| {
+        let too_many_addrs = driver
+            .set_srp_client_host("ot-mem-host".to_string(), vec![addr; 128])
+            .now_or_never()
+            .expect("set_srp_client_host is ready");
+        assert_eq!(too_many_addrs, Err(ZxStatus::NO_MEMORY));
+
+        driver
+            .set_srp_client_host("ot-mem-host".to_string(), vec![addr])
+            .now_or_never()
+            .expect("set_srp_client_host is ready")
+            .expect("valid host is accepted");
+
+        let mut hit_subtype_limit = false;
+        for count in 1..=MAX_PROBE_SUBTYPES {
+            let subtypes = (0..count).map(|i| format!("_{i:x}")).collect();
+            let res = driver
+                .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                    instance_name: Some("sub".to_string()),
+                    service_name: Some("_t._udp".to_string()),
+                    subtypes: Some(subtypes),
+                    port: Some(1234),
+                    ..Default::default()
+                })
+                .now_or_never()
+                .expect("add_srp_client_service is ready");
+            match res {
+                Ok(()) => {
+                    driver
+                        .clear_srp_client_service("sub".to_string(), "_t._udp".to_string())
+                        .now_or_never()
+                        .expect("clear_srp_client_service is ready")
+                        .expect("clearing probed service succeeds");
+                }
+                Err(ZxStatus::NO_MEMORY) => {
+                    hit_subtype_limit = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected error at {count} subtypes: {err:?}"),
+            }
+        }
+        assert!(hit_subtype_limit, "subtype array exhausts within probe limit");
+
+        let mut hit_pool_limit = false;
+        for idx in 0..MAX_PROBE_SERVICES {
+            let res = driver
+                .add_srp_client_service(DeviceTestAddSrpClientServiceRequest {
+                    instance_name: Some(format!("s{idx}")),
+                    service_name: Some("_t._udp".to_string()),
+                    port: Some(2000 + u16::try_from(idx).expect("service index fits in u16")),
+                    ..Default::default()
+                })
+                .now_or_never()
+                .expect("add_srp_client_service is ready");
+            match res {
+                Ok(()) => {}
+                Err(ZxStatus::NO_MEMORY) => {
+                    hit_pool_limit = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected error at service index {idx}: {err:?}"),
+            }
+        }
+        assert!(hit_pool_limit, "service pool exhausts within probe limit");
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_clear_missing_service_returns_not_found() {
+    with_ot_driver(|driver| {
+        let missing = driver
+            .clear_srp_client_service("missing".to_string(), "_dup._udp".to_string())
+            .now_or_never()
+            .expect("clear_srp_client_service is ready");
+        assert_eq!(missing, Err(ZxStatus::NOT_FOUND));
+    });
 }

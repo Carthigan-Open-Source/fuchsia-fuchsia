@@ -13,4 +13,4 @@ exit
 -- mem
 0102030405060708
 -- error
-out of bound access
+at PC 4: out of bounds memory access

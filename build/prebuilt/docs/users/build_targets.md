@@ -77,9 +77,9 @@ Create `//build/prebuilt/<path>/BUILD.bazel` mirroring `//prebuilt/<path>`.
     -   **Narrow visibility**: Scope `visibility` to the exact consumer
         package(s). Never use `"//visibility:public"`. Non-third-party consumer
         packages must keep `package(default_applicable_licenses = ["//:license"])`
-        to satisfy SHAC's `bazel_default_applicable_licenses` check (attaching
+        to satisfy SHAC's `bazel_no_missing_default_licenses` check (attaching
         target-level `applicable_licenses` where needed). Only allowlisted
-        third-party packages in `//build/bazel/shac/allowlists.json` may
+        third-party packages in `//build/bazel/shac/bazel_no_missing_default_licenses.json` may
         override `package(default_applicable_licenses = ...)`; when such a
         package invokes a Bazel symbolic macro (such as `resource` or
         `fuchsia_package_resource`), the `license()` target must also be

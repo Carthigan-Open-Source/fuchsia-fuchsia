@@ -11,7 +11,7 @@ use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::{
     Attribute, DataElement, ProtocolDescriptor, Psm, l2cap_connect_parameters, psm_from_protocol,
 };
-use fuchsia_bluetooth::types::PeerId;
+use fuchsia_bluetooth::types::{Channel, PeerId};
 
 use crate::client::ObexClient;
 use crate::error::Error;
@@ -127,13 +127,13 @@ pub async fn connect_to_obex_service(
     id: PeerId,
     profile: &bredr::ProfileProxy,
     parameters: bredr::ConnectParameters,
-) -> Result<ObexClient, Error> {
+) -> Result<ObexClient<Channel>, Error> {
     let channel = profile
         .connect(&id.into(), &parameters)
         .await
         .map_err(anyhow::Error::from)?
         .map_err(|e| anyhow::format_err!("{e:?}"))?;
-    let local = channel.try_into()?;
+    let local = channel.try_into().map_err(Error::io)?;
     let transport_type = parameters.into();
     Ok(ObexClient::new(local, transport_type))
 }

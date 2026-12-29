@@ -20,10 +20,9 @@ use itertools::Itertools;
 use starnix_core::fs::sysfs::build_device_directory;
 use starnix_core::power::{SuspendCallbacks, suspended_time};
 use starnix_core::task::{CurrentTask, Kernel};
+use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
-use starnix_core::vfs::pseudo::simple_file::{
-    BytesFile, BytesFileOps, SimpleFileNode, parse_unsigned_file,
-};
+use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps, parse_unsigned_file};
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{FsNodeOps, FsString};
 use starnix_logging::{bug_ref, log_warn};
@@ -409,11 +408,7 @@ fn build_cpufreq_directory(dir: &SimpleDirectoryMutator, domain: &Arc<CpuFreqDom
         BytesFile::new_node(related_cpus_str.into_bytes()),
         mode!(IFREG, 0o444),
     );
-    dir.entry(
-        "scaling_cur_freq",
-        create_scaling_cur_freq_file(domain.domain_id),
-        mode!(IFREG, 0o444),
-    );
+    dir.entry("scaling_cur_freq", ScalingCurFreqFile::new_node(domain), mode!(IFREG, 0o444));
 
     add_min_freq_entry(dir, "scaling_min_freq", domain);
     add_max_freq_entry(dir, "scaling_max_freq", domain);
@@ -593,6 +588,30 @@ pub struct CpuFreqDomain {
     has_domain_controller: bool,
 
     state: LockDepMutex<CpuFreqDomainState, CpuFreqProxyCacheLock>,
+
+    /// Connection to the domain's `cpu.ctrl` device for `scaling_cur_freq`, kept apart from
+    /// `state` so that reads do not wait behind `DomainController` calls.
+    cpu_ctrl: LockDepMutex<CpuCtrlCache, CpuFreqProxyCacheLock>,
+}
+
+/// Lazily established connection to a domain's `cpu.ctrl` device, and the frequency of each of
+/// its operating points seen so far.
+///
+/// Operating point frequencies are static, so each is queried once per connection. Both fields
+/// are cleared together when a call fails at the transport level, so that the next read
+/// reconnects. The lock is never held across FIDL calls.
+#[derive(Default)]
+struct CpuCtrlCache {
+    device: Option<Arc<fcpuctrl::DeviceSynchronousProxy>>,
+
+    /// Frequency in Hz keyed by `cpu.ctrl` operating point, for `device`.
+    opps_hz: HashMap<u32, u64>,
+}
+
+impl CpuCtrlCache {
+    fn is_connected_to(&self, device: &Arc<fcpuctrl::DeviceSynchronousProxy>) -> bool {
+        self.device.as_ref().is_some_and(|cached| Arc::ptr_eq(cached, device))
+    }
 }
 
 impl CpuFreqDomain {
@@ -617,6 +636,7 @@ impl CpuFreqDomain {
             sorted_khz,
             has_domain_controller: domain_controller.is_some(),
             state: LockDepMutex::new(state),
+            cpu_ctrl: LockDepMutex::new(CpuCtrlCache::default()),
         }
     }
 
@@ -863,6 +883,69 @@ impl CpuFreqDomain {
             errno!(EINVAL)
         })
     }
+
+    /// Returns the cached `cpu.ctrl` connection, connecting first if there is none.
+    ///
+    /// Fails with `ENODEV` when no `cpu.ctrl` device serves this domain.
+    fn cpu_ctrl_device(&self) -> Result<Arc<fcpuctrl::DeviceSynchronousProxy>, Errno> {
+        if let Some(device) = self.cpu_ctrl.lock().device.clone() {
+            return Ok(device);
+        }
+        // Connect without holding the lock, then keep whichever connection was cached first if
+        // another reader raced this one.
+        let connected = connect_to_cpu_device_by_domain_id(self.domain_id).map_err(|e| {
+            log_warn!("No cpu.ctrl device for domain {}: {:?}", self.domain_id, e);
+            errno!(ENODEV)
+        })?;
+        Ok(self.cpu_ctrl.lock().device.get_or_insert_with(|| Arc::new(connected)).clone())
+    }
+
+    /// Drops the cached `cpu.ctrl` connection and its operating point frequencies after a
+    /// transport failure on `device`, unless another reader has already replaced it.
+    fn invalidate_cpu_ctrl(
+        &self,
+        device: &Arc<fcpuctrl::DeviceSynchronousProxy>,
+        error: impl std::fmt::Debug,
+    ) -> Errno {
+        log_warn!("cpu.ctrl call failed for domain {}: {:?}", self.domain_id, error);
+        let mut cache = self.cpu_ctrl.lock();
+        if cache.is_connected_to(device) {
+            *cache = CpuCtrlCache::default();
+        }
+        errno!(EIO)
+    }
+
+    /// Queries the domain's current operating point from `cpu.ctrl` and returns its frequency in
+    /// kHz.
+    fn current_frequency_khz(&self) -> Result<u64, Errno> {
+        let device = self.cpu_ctrl_device()?;
+        let opp = device
+            .get_current_operating_point(zx::MonotonicInstant::INFINITE)
+            .map_err(|e| self.invalidate_cpu_ctrl(&device, e))?;
+        let cached_hz = {
+            let cache = self.cpu_ctrl.lock();
+            if cache.is_connected_to(&device) { cache.opps_hz.get(&opp).copied() } else { None }
+        };
+        let hz = match cached_hz {
+            Some(hz) => hz,
+            None => {
+                let info = device
+                    .get_operating_point_info(opp, zx::MonotonicInstant::INFINITE)
+                    .map_err(|e| self.invalidate_cpu_ctrl(&device, e))?
+                    .map_err(|e| from_status_like_fdio!(zx::Status::err_from_raw(e)))?;
+                let hz = u64::try_from(info.frequency_hz)
+                    .ok()
+                    .filter(|hz| *hz > 0)
+                    .ok_or_else(|| errno!(EINVAL))?;
+                let mut cache = self.cpu_ctrl.lock();
+                if cache.is_connected_to(&device) {
+                    cache.opps_hz.insert(opp, hz);
+                }
+                hz
+            }
+        };
+        Ok(hz_to_khz(hz))
+    }
 }
 
 /// A writable max-frequency node (`scaling_max_freq` and `vote_manager/*_max_freq`), backed by
@@ -990,37 +1073,36 @@ fn connect_to_cpu_device_by_domain_id(
         .ok_or_else(|| errno!(ENOENT))
 }
 
-fn create_scaling_cur_freq_file(domain_id: u64) -> impl FsNodeOps {
-    let proxy_cache =
-        LockDepMutex::<_, CpuFreqProxyCacheLock>::new(None::<fcpuctrl::DeviceSynchronousProxy>);
-    SimpleFileNode::new(move |_| {
-        let mut guard = proxy_cache.lock();
-        if guard.is_none() {
-            let proxy = connect_to_cpu_device_by_domain_id(domain_id)?;
-            *guard = Some(proxy);
-        }
-        let proxy = guard.as_ref().expect("must have a valid proxy");
-        let opp = match proxy.get_current_operating_point(zx::MonotonicInstant::INFINITE) {
-            Ok(opp) => opp,
-            Err(_) => {
-                *guard = None;
-                return error!(EINVAL);
-            }
-        };
-        let info = match proxy.get_operating_point_info(opp, zx::MonotonicInstant::INFINITE) {
-            Ok(info) => info,
-            Err(_) => {
-                *guard = None;
-                return error!(EINVAL);
-            }
-        };
-        let info = info.map_err(|e| from_status_like_fdio!(zx::Status::err_from_raw(e)))?;
-        if info.frequency_hz <= 0 {
-            return error!(EINVAL);
-        }
-        let freq_khz = hz_to_khz(info.frequency_hz as u64);
-        Ok(BytesFile::new(format!("{}\n", freq_khz).into_bytes()))
-    })
+/// `scaling_cur_freq`, reporting the domain's current operating point in kHz.
+///
+/// The frequency is queried from `fuchsia.hardware.cpu.ctrl` each time a read starts at a new
+/// offset (such as `pread()` at offset 0) rather than once per open, matching Linux, which
+/// re-evaluates the attribute on each read from offset 0. Pollers such as Perfetto's
+/// `linux.sys_stats` keep the file open and `pread()` it repeatedly. Sequential reads within one
+/// pass, including the trailing EOF read, see a single snapshot.
+///
+/// The `cpu.ctrl` connection is shared by every `scaling_cur_freq` node of the domain (each core
+/// and `policyN`) through [`CpuFreqDomain`].
+#[derive(Clone)]
+struct ScalingCurFreqFile {
+    domain: Arc<CpuFreqDomain>,
+}
+
+impl ScalingCurFreqFile {
+    fn new_node(domain: &Arc<CpuFreqDomain>) -> impl FsNodeOps {
+        DynamicFile::new_node(Self { domain: domain.clone() })
+    }
+}
+
+impl DynamicFileSource for ScalingCurFreqFile {
+    fn generate(
+        &self,
+        _current_task: &CurrentTask,
+        sink: &mut DynamicFileBuf,
+    ) -> Result<(), Errno> {
+        writeln!(sink, "{}", self.domain.current_frequency_khz()?)?;
+        Ok(())
+    }
 }
 
 enum CpuIdleStatType {
@@ -1393,6 +1475,8 @@ mod tests {
     use super::*;
     use fidl::endpoints::RequestStream;
     use futures::TryStreamExt;
+    use starnix_core::vfs::buffers::VecOutputBuffer;
+    use starnix_uapi::open_flags::OpenFlags;
 
     #[::fuchsia::test]
     fn cpu_c2_provider_reads_firmware_residencies() {
@@ -1793,6 +1877,126 @@ mod tests {
 
         drop(domain);
         server_thread.join().expect("server thread panicked");
+    }
+
+    #[::fuchsia::test]
+    async fn scaling_cur_freq_reports_current_frequency_on_every_read() {
+        let (client, server) = zx::Channel::create();
+        // The current operating point the fake device reports; updated between reads.
+        let current_opp = Arc::new(AtomicU64::new(2));
+        let server_opp = current_opp.clone();
+        // How many times the fake device was asked for an operating point's frequency.
+        let info_calls = Arc::new(AtomicU64::new(0));
+        let server_info_calls = info_calls.clone();
+        let server_thread = std::thread::spawn(move || {
+            let mut executor = fuchsia_async::LocalExecutor::default();
+            executor.run_singlethreaded(async move {
+                let mut stream = fcpuctrl::DeviceRequestStream::from_channel(
+                    fuchsia_async::Channel::from_channel(server),
+                );
+                while let Some(request) =
+                    stream.try_next().await.expect("failed to read cpu.ctrl request")
+                {
+                    match request {
+                        fcpuctrl::DeviceRequest::GetCurrentOperatingPoint { responder } => {
+                            let opp = server_opp.load(Ordering::SeqCst) as u32;
+                            responder.send(opp).expect("failed to send current opp");
+                        }
+                        fcpuctrl::DeviceRequest::GetOperatingPointInfo { opp, responder } => {
+                            server_info_calls.fetch_add(1, Ordering::SeqCst);
+                            let frequency_hz =
+                                [1_632_000_000, 1_200_000_000, 820_000_000][opp as usize];
+                            responder
+                                .send(Ok(&fcpuctrl::CpuOperatingPointInfo {
+                                    frequency_hz,
+                                    voltage_uv: 0,
+                                }))
+                                .expect("failed to send opp info");
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+            });
+        });
+
+        let domain = test_domain();
+        domain.cpu_ctrl.lock().device =
+            Some(Arc::new(fcpuctrl::DeviceSynchronousProxy::new(client)));
+
+        starnix_core::testing::spawn_kernel_and_run(async move |current_task| {
+            let fs = starnix_core::testing::create_testfs(current_task.kernel());
+            let node = starnix_core::testing::create_fs_node_for_testing(
+                &fs,
+                ScalingCurFreqFile::new_node(&domain),
+            );
+            let ops = node
+                .ops()
+                .create_file_ops(&node, current_task, OpenFlags::RDONLY)
+                .expect("failed to open scaling_cur_freq");
+            let file = starnix_core::testing::anon_test_file(current_task, ops, OpenFlags::RDONLY);
+            let read_at = |offset: usize| {
+                let mut buffer = VecOutputBuffer::new(32);
+                file.read_at(current_task, offset, &mut buffer).expect("failed to read");
+                String::from_utf8(buffer.data().to_vec()).expect("invalid utf8")
+            };
+
+            // Repeated reads from offset 0 on the same open file (as Perfetto's `sys_stats`
+            // poller does) report the operating point at the time of each read, not at open.
+            assert_eq!(read_at(0), "820000\n");
+            current_opp.store(0, Ordering::SeqCst);
+            // The EOF read that follows a full read stays at EOF even though the new value is
+            // longer, rather than exposing a fragment of it.
+            assert_eq!(read_at("820000\n".len()), "");
+            assert_eq!(read_at(0), "1632000\n");
+            current_opp.store(1, Ordering::SeqCst);
+            assert_eq!(read_at(0), "1200000\n");
+            assert_eq!(info_calls.load(Ordering::SeqCst), 3);
+
+            // Returning to an operating point already seen reuses its cached frequency.
+            current_opp.store(2, Ordering::SeqCst);
+            assert_eq!(read_at(0), "820000\n");
+            assert_eq!(info_calls.load(Ordering::SeqCst), 3);
+
+            drop(domain);
+        })
+        .await;
+
+        server_thread.join().expect("server thread panicked");
+    }
+
+    fn test_domain() -> Arc<CpuFreqDomain> {
+        Arc::new(CpuFreqDomain::new(
+            &fcpu::DomainInfo {
+                id: Some(0),
+                core_ids: Some(vec![0, 1]),
+                available_frequencies_hz: Some(vec![820_000_000, 1_200_000_000, 1_632_000_000]),
+                ..Default::default()
+            },
+            None,
+        ))
+    }
+
+    #[::fuchsia::test]
+    async fn scaling_cur_freq_without_cpu_ctrl_device_returns_enodev() {
+        // The test environment serves no `cpu.ctrl` devices.
+        assert_eq!(test_domain().current_frequency_khz(), error!(ENODEV));
+    }
+
+    #[::fuchsia::test]
+    async fn scaling_cur_freq_transport_error_returns_eio_and_drops_connection() {
+        let (client, server) = zx::Channel::create();
+        drop(server);
+        let domain = test_domain();
+        {
+            let mut cache = domain.cpu_ctrl.lock();
+            cache.device = Some(Arc::new(fcpuctrl::DeviceSynchronousProxy::new(client)));
+            cache.opps_hz.insert(0, 1_632_000_000);
+        }
+
+        assert_eq!(domain.current_frequency_khz(), error!(EIO));
+        let cache = domain.cpu_ctrl.lock();
+        assert!(cache.device.is_none());
+        assert!(cache.opps_hz.is_empty());
     }
 
     #[::fuchsia::test]

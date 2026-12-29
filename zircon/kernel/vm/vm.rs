@@ -5,10 +5,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE, ArchMmuFlags,
-};
+use super::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use super::page::VmPagePtr;
 use super::page_state::VmPageState;
 use super::physmap::{is_physmap_addr, paddr_to_physmap, physmap_to_paddr};
@@ -16,10 +13,11 @@ use super::pmm;
 use super::vm_address_region::{RegionOwner, VmAddressRegion, flag as vmar_flag};
 use super::vm_aspace::VmAspace;
 use crate::arch_rs::vm::is_kernel_address;
+use crate::arch_rs::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, USER_ASPACE_BASE, USER_ASPACE_SIZE};
 use crate::kernel::types::{PAddr, VAddr};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_char;
 use core::hint;
 use core::mem::ManuallyDrop;
 use core::pin::Pin;
@@ -29,6 +27,12 @@ use lazy_init::{LazyInit, NoCheck};
 use phys_handoff::Handoff;
 
 const LOCAL_TRACE: u32 = 0;
+
+// Kernel address space does not wrap around.
+zr::static_assert!(KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - 1) > KERNEL_ASPACE_BASE);
+
+// User address space does not wrap around.
+zr::static_assert!(USER_ASPACE_BASE + (USER_ASPACE_SIZE - 1) > USER_ASPACE_BASE);
 
 // SAFETY: All symbols below are linker-defined boundary addresses provided by `kernel.ld` and
 // typed as 1-byte-aligned zero-sized `[c_char; 0]` statics so taking their addresses cannot
@@ -133,25 +137,17 @@ fn to_arch_mmu_flags(
     perms: phys_handoff::MappingPermissions,
     type_: phys_handoff::MappingType,
 ) -> ArchMmuFlags {
-    let mut flags: ArchMmuFlags = 0;
-    match type_ {
-        phys_handoff::MappingType::Normal => {
-            flags |= ARCH_MMU_FLAG_CACHED;
-        }
-        phys_handoff::MappingType::Mmio => {
-            flags |= ARCH_MMU_FLAG_UNCACHED_DEVICE;
-        }
+    let cache = match type_ {
+        phys_handoff::MappingType::Normal => CachePolicy::Cached,
+        phys_handoff::MappingType::Mmio => CachePolicy::UncachedDevice,
+    };
+    ArchMmuFlags {
+        cache,
+        read: perms.readable(),
+        write: perms.writable(),
+        execute: perms.executable(),
+        ..Default::default()
     }
-    if perms.readable() {
-        flags |= ARCH_MMU_FLAG_PERM_READ;
-    }
-    if perms.writable() {
-        flags |= ARCH_MMU_FLAG_PERM_WRITE;
-    }
-    if perms.executable() {
-        flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-    }
-    flags
 }
 
 /// Reserves each mapping in `mappings` within `vmar` and maps its KASAN shadow when required.
@@ -159,21 +155,22 @@ fn to_arch_mmu_flags(
 /// # Safety
 ///
 /// `vmar` is in the kernel aspace, only the current CPU is online, and each entry in
-/// `mappings` was initialized by `physboot` (satisfying [`phys_handoff::Mapping::name_array`]) and
-/// has valid kernel MMU permissions and cache type for its range. Nothing may access the range of
-/// any entry of `mappings` in a way that its permissions do not permit, no Rust reference into
-/// a permissionless range (or mutable reference into a read-only range) may be live, and if
-/// splitting a partly covered large page may perform break-before-make, nothing may rely on the
-/// rest of that large page staying mapped or hold a live Rust reference into it.
+/// `mappings` was initialized by `physboot` (with `vm_object.name` satisfying
+/// [`NameArray::from_array_ref`]) and has valid kernel MMU permissions and cache type for its
+/// range. Nothing may access the range of any entry of `mappings` in a way that its permissions
+/// do not permit, no Rust reference into a permissionless range (or mutable reference into a
+/// read-only range) may be live, and if splitting a partly covered large page may perform
+/// break-before-make, nothing may rely on the rest of that large page staying mapped or hold a
+/// live Rust reference into it.
 ///
 /// For KASAN shadow mapping (`#[cfg(sanitize = "address")]`), the caller must ensure this is only
 /// called during single-threaded early boot (`vm_init`) with kernel `phys_handoff::Mapping`
 /// entries within the KASAN shadow-mapped kernel address space.
 unsafe fn register_mappings(mappings: &[phys_handoff::Mapping], vmar: &VmAddressRegion) {
     for mapping in mappings {
-        // SAFETY: Caller guarantees `mapping` satisfies `phys_handoff::Mapping::name_array`'s
-        // preconditions.
-        let name = unsafe { mapping.name_array() };
+        // SAFETY: Caller guarantees `mapping.vm_object.name` satisfies
+        // `NameArray::from_array_ref`'s preconditions.
+        let name = unsafe { NameArray::from_array_ref(&mapping.vm_object.name) };
         // SAFETY: Caller upholds `reserve_space`'s preconditions for `vmar`, `mapping`, its
         // permissions and cache type, and any partly covered large page.
         let status = unsafe {
@@ -181,7 +178,7 @@ unsafe fn register_mappings(mappings: &[phys_handoff::Mapping], vmar: &VmAddress
                 name,
                 VAddr(mapping.vaddr),
                 mapping.size,
-                to_arch_mmu_flags(mapping.perms, mapping.type_),
+                to_arch_mmu_flags(mapping.perms, mapping.ty),
             )
         };
         assert!(status.is_ok());
@@ -203,8 +200,7 @@ unsafe fn register_mappings(mappings: &[phys_handoff::Mapping], vmar: &VmAddress
 ///
 /// Must only be called during single-threaded `vm_init` while temporary hand-off memory backing
 /// `phys_vmar` and its mappings remains mapped, with a valid `physboot`-initialized `phys_vmar`
-/// whose name and mapping names satisfy [`phys_handoff::Vmar::name_array`] and
-/// [`phys_handoff::Mapping::name_array`].
+/// whose name and mapping names satisfy [`NameArray::from_array_ref`].
 /// Nothing may access the range of any mapping of `phys_vmar` in a way that its permissions do
 /// not permit, no Rust reference into a permissionless mapping (or mutable reference into a
 /// read-only mapping) may be live, and if splitting a partly covered large page may perform
@@ -224,28 +220,18 @@ unsafe fn register_vmar(phys_vmar: &phys_handoff::Vmar) -> RefPtr<VmAddressRegio
             0,
             to_vmar_flags(perms),
             // SAFETY: Single-threaded `vm_init` ensures no concurrent writes, and the caller
-            // guarantees `phys_vmar` satisfies `phys_handoff::Vmar::name_array`'s NUL-padding
-            // preconditions.
-            unsafe { phys_vmar.name_array() },
+            // guarantees `phys_vmar.vm_object.name` satisfies `NameArray::from_array_ref`'s
+            // NUL-padding preconditions.
+            unsafe { NameArray::from_array_ref(&phys_vmar.vm_object.name) },
         )
         .unwrap();
     // SAFETY: Caller guarantees `phys_vmar` is valid and temporary hand-off memory is mapped
     // during single-threaded `vm_init`. `vmar` is in the kernel aspace, only the current CPU is
     // online, and caller upholds the mapping permission, live-reference, partly-covered
-    // large-page, and `phys_handoff::Mapping::name_array` requirements for `phys_vmar`.
+    // large-page, and `NameArray::from_array_ref` requirements for `phys_vmar`.
     unsafe { register_mappings(phys_vmar.mappings(), &vmar) };
 
     vmar
-}
-
-/// Returns the physical address of `va`, a virtual address in the kernel image.
-///
-/// # Safety
-///
-/// `va` must be in `[__executable_start, __data_end)`, the physically contiguous part of the image.
-/// The bss pages are not necessarily contiguous with it.
-pub unsafe fn kernel_physical_address_of(va: usize) -> PAddr {
-    PAddr(crate::top::handoff::KernelPhysicalAddressOf(va))
 }
 
 /// Whether the virtual heap is enabled.
@@ -357,8 +343,7 @@ pub(crate) unsafe fn vm_init_preheap() {
 /// `heap_init` (prior to enabling break-before-make at `LK_INIT_LEVEL_VM`), while `gPhysHandoff`
 /// is a valid `physboot` hand-off whose `phys_handoff::Vmar` mappings match active page-table
 /// permissions with no conflicting live Rust references and whose `phys_handoff::Vmar` and
-/// `phys_handoff::Mapping` names satisfy [`phys_handoff::Vmar::name_array`] and
-/// [`phys_handoff::Mapping::name_array`].
+/// `phys_handoff::Mapping` names satisfy [`NameArray::from_array_ref`].
 pub(crate) unsafe fn vm_init() {
     ltrace_entry!();
 
@@ -396,7 +381,7 @@ pub(crate) unsafe fn vm_init() {
         // while valid `physboot` hand-off mappings are mapped in place with matching
         // `phys_handoff::Mapping` permissions, no conflicting live Rust references, and
         // `phys_handoff::Vmar` / `phys_handoff::Mapping` names satisfying
-        // `phys_handoff::Vmar::name_array` and `phys_handoff::Mapping::name_array`.
+        // `NameArray::from_array_ref`.
         let vmar = unsafe { register_vmar(phys_vmar) };
         let res = handoff_vmars.push_back(vmar);
         assert!(res.is_ok());
@@ -409,7 +394,7 @@ pub(crate) unsafe fn vm_init() {
     // valid `physboot` temporary hand-off memory is mapped read-write with matching
     // `phys_handoff::Mapping` permissions, no conflicting live Rust references, and
     // `phys_handoff::Vmar` / `phys_handoff::Mapping` names satisfying
-    // `phys_handoff::Vmar::name_array` and `phys_handoff::Mapping::name_array`.
+    // `NameArray::from_array_ref`.
     let temporary_vmar = unsafe { register_vmar(handoff.temporary_vmar()) };
     // SAFETY: `vm_init` runs once during single-threaded early boot before `vm_end_handoff`, so no
     // concurrent access to `TEMPORARY_HANDOFF_VMAR` can occur.
@@ -436,20 +421,20 @@ pub(crate) unsafe fn vm_end_handoff() {
 }
 
 /// Virtual to physical for kernel addresses.
-pub fn vaddr_to_paddr(va: *const c_void) -> PAddr {
-    if is_physmap_addr(VAddr(va.addr())) {
-        return physmap_to_paddr(VAddr(va.addr()));
+pub fn vaddr_to_paddr(va: VAddr) -> PAddr {
+    if is_physmap_addr(va) {
+        return physmap_to_paddr(va);
     }
 
     // It doesn't make sense to be calling this on a non-kernel address, since we would otherwise
     // be querying some 'random' active user address space, which is unlikely to be what the caller
     // wants.
-    if !is_kernel_address(va.addr()) {
+    if !is_kernel_address(va.0) {
         hint::cold_path();
         return PAddr(0);
     }
 
-    let Ok((pa, _)) = VmAspace::kernel_aspace().arch_aspace().query(va.addr()) else {
+    let Ok((pa, _)) = VmAspace::kernel_aspace().arch_aspace().query(va.0) else {
         hint::cold_path();
         return PAddr(0);
     };
@@ -584,6 +569,8 @@ mod console {
     use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap};
     use crate::vm::vm_aspace::VmAspace;
     use core::ffi::{c_int, c_void};
+    use core::fmt::Write;
+    use debug::dprintf::KernelConsoleWriter;
     use kprint::kprintln;
     use zx_status::Status;
 
@@ -610,6 +597,7 @@ mod console {
             kprintln!("{:s} virt2phys <address>", cmd_name);
             kprintln!("{:s} map <phys> <virt> <count> <flags>", cmd_name);
             kprintln!("{:s} unmap <virt> <count>", cmd_name);
+            kprintln!("flags: letters from \"urwxNUDW\", such as \"rwD\"");
             Status::INTERNAL.into_raw()
         };
         let not_enough_args = || -> c_int {
@@ -649,7 +637,8 @@ mod console {
             match VmAspace::kernel_aspace().arch_aspace().query(args[2].arg_uint as usize) {
                 Ok((pa, mmu_flags)) => {
                     kprintln!("arch_mmu_query returns {}", zx_status::sys::ZX_OK);
-                    kprintln!("\tpa {:#x}, flags {:#x}", pa.0, mmu_flags);
+                    let _ =
+                        writeln!(&mut KernelConsoleWriter, "\tpa {:#x}, flags {mmu_flags}", pa.0);
                 }
                 Err(s) => {
                     kprintln!("arch_mmu_query returns {}", s.into_raw());
@@ -665,6 +654,10 @@ mod console {
                 return -1;
             }
 
+            let Ok(flags) = args[5].as_str().parse::<ArchMmuFlags>() else {
+                kprintln!("invalid flags");
+                return usage();
+            };
             // SAFETY: Console debugging command mapping user-specified physical pages into
             // kernel virtual address space.
             let err = Status::result_into_raw(unsafe {
@@ -672,7 +665,7 @@ mod console {
                     args[3].arg_uint as usize,
                     PAddr(args[2].arg_uint as usize),
                     args[4].arg_uint as u32 as usize,
-                    args[5].arg_uint as ArchMmuFlags,
+                    flags,
                 )
             });
             kprintln!("arch_mmu_map returns {}", err);

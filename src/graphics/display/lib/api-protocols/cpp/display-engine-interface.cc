@@ -33,6 +33,8 @@ void DisplayEngineInterface::NotifyExpectedPresent(display::DisplayId display_id
                                                    zx::time_monotonic expected_present_time,
                                                    zx::duration frame_interval) {}
 
+void DisplayEngineInterface::SetVsyncEnabled(display::DisplayId display_id, bool enabled) {}
+
 display::ConfigCheckResult DisplayEngineInterface::CheckConfiguration(
     display::DisplayId display_id, display::ModeId display_mode_id,
     std::span<const display::DriverLayer> layers) {

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use errors::FfxError;
+use ffx_agent::AgentLockError;
 use std::net::SocketAddr;
 use target_errors::FfxTargetError;
 
@@ -83,6 +84,9 @@ pub enum FfxTargetCrateError {
     #[error("Target resolution error: {0}")]
     Resolution(#[from] TargetResolutionError),
 
+    #[error("{0}")]
+    AgentLock(#[from] AgentLockError),
+
     #[error("Identify host failed with error: {0:?}")]
     IdentifyHost(fdomain_fuchsia_developer_remotecontrol::IdentifyHostError),
 
@@ -122,12 +126,17 @@ impl FfxTargetCrateError {
     pub fn into_command_error(self) -> ffx_command_error::Error {
         match self {
             Self::Target(err) => ffx_command_error::Error::User(anyhow::Error::new(err)),
+            Self::AgentLock(err) => err.into_command_error(),
             Self::Resolution(
                 err @ (TargetResolutionError::IdentityMismatch { .. }
+                | TargetResolutionError::NonNetworkTarget
                 | TargetResolutionError::NetworkDisabled
                 | TargetResolutionError::UsbDisabled
                 | TargetResolutionError::VsockDisabled),
             ) => ffx_command_error::Error::User(anyhow::Error::new(err)),
+            Self::Knock(crate::KnockError::NoTargetRegistry(err)) => {
+                Self::from(err).into_command_error()
+            }
             Self::Knock(crate::KnockError::NonCritical(err)) => ffx_command_error::Error::User(
                 ffx_command_error::NonFatalError(anyhow::Error::new(Self::Knock(
                     crate::KnockError::NonCritical(err),
@@ -149,12 +158,12 @@ impl Into<ffx_command_error::Error> for FfxTargetCrateError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidl_fuchsia_developer_ffx_common as ffx;
+    use target_errors::OpenTargetError;
 
     #[test]
     fn test_into_command_error_from_ffx_target_error() {
         let target_err = FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::TargetNotFound,
+            err: OpenTargetError::TargetNotFound,
             target: Some("test-target".to_string()),
             targets: vec![],
             target_source: None,
@@ -171,10 +180,7 @@ mod tests {
                     .expect("expected inner FfxTargetError");
                 assert!(matches!(
                     inner,
-                    FfxTargetError::OpenTargetError {
-                        err: ffx::OpenTargetError::TargetNotFound,
-                        ..
-                    }
+                    FfxTargetError::OpenTargetError { err: OpenTargetError::TargetNotFound, .. }
                 ));
             }
             other => panic!("expected Error::User, got {other:?}"),
@@ -198,7 +204,7 @@ mod tests {
     #[test]
     fn test_into_command_error_from_anyhow_wrapping_ffx_target_error() {
         let target_err = FfxTargetError::OpenTargetError {
-            err: ffx::OpenTargetError::QueryAmbiguous,
+            err: OpenTargetError::QueryAmbiguous,
             target: Some("ambiguous".to_string()),
             targets: vec!["t1".to_string(), "t2".to_string()],
             target_source: None,
@@ -243,9 +249,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_into_command_error_from_other_variants() {
+    #[fuchsia::test]
+    fn test_into_command_error_from_non_network_target() {
         let crate_err = FfxTargetCrateError::Resolution(TargetResolutionError::NonNetworkTarget);
+        let cmd_err = crate_err.into_command_error();
+        assert!(matches!(cmd_err, ffx_command_error::Error::User(_)));
+    }
+
+    #[fuchsia::test]
+    fn test_into_command_error_from_other_variants() {
+        let crate_err =
+            FfxTargetCrateError::Resolution(TargetResolutionError::ConnectionTerminated);
         let cmd_err = crate_err.into_command_error();
         assert!(matches!(cmd_err, ffx_command_error::Error::Unexpected(_)));
     }
@@ -275,5 +289,26 @@ mod tests {
             assert!(matches!(cmd_err, ffx_command_error::Error::User(_)), "{cmd_err:?}");
             assert!(cmd_err.to_string().contains("connectivity.enable_"), "{cmd_err}");
         }
+    }
+
+    #[fuchsia::test]
+    fn test_agent_lock_into_command_error() {
+        let lock_err = FfxTargetCrateError::AgentLock(AgentLockError::NotClaimed("SER1".into()))
+            .into_command_error();
+        assert!(matches!(lock_err, ffx_command_error::Error::User(_)), "{lock_err:?}");
+        assert!(lock_err.to_string().contains("ffx agent claim id:SER1"), "{lock_err}");
+    }
+
+    #[fuchsia::test]
+    fn test_into_command_error_from_knock_no_target_registry() {
+        let target_err = FfxTargetError::OpenTargetError {
+            err: OpenTargetError::NoTargetRegistry,
+            target: Some("name:my-node".to_string()),
+            targets: vec![],
+            target_source: None,
+        };
+        let cmd_err = FfxTargetCrateError::Knock(crate::KnockError::NoTargetRegistry(target_err))
+            .into_command_error();
+        crate::resolve::test::assert_open_target_error(cmd_err, OpenTargetError::NoTargetRegistry);
     }
 }

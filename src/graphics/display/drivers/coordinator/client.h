@@ -8,12 +8,14 @@
 #include <fidl/fuchsia.hardware.display.types/cpp/wire.h>
 #include <fidl/fuchsia.hardware.display/cpp/wire.h>
 #include <lib/inspect/cpp/vmo/types.h>
+#include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <zircon/types.h>
 
 #include <cstdint>
 #include <map>
 #include <span>
+#include <unordered_map>
 
 #include <fbl/auto_lock.h>
 #include <fbl/intrusive_double_list.h>
@@ -36,8 +38,10 @@
 #include "src/graphics/display/lib/api-types/cpp/config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-image-id.h"
 #include "src/graphics/display/lib/api-types/cpp/event-id.h"
 #include "src/graphics/display/lib/api-types/cpp/image-id.h"
+#include "src/graphics/display/lib/api-types/cpp/image-metadata.h"
 #include "src/graphics/display/lib/api-types/cpp/layer-id.h"
 #include "src/graphics/display/lib/api-types/cpp/vsync-ack-cookie.h"
 
@@ -66,11 +70,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   // Must be called exactly once.
   void AttachInspectNode(inspect::Node client_node);
 
-  // `uses_split_vsync_events()` must be false.
-  void OnDisplayVsync(display::DisplayId display_id, zx_instant_mono_t timestamp,
-                      display::DriverConfigStamp driver_config_stamp);
-
-  // `uses_split_vsync_events()` must be true.
   void OnDisplayVsync2(display::DisplayId display_id, zx::time_monotonic timestamp);
   void OnDisplayConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
                               display::DriverConfigStamp driver_config_stamp);
@@ -81,6 +80,7 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   inspect::Node& node() { return node_; }
 
   struct ConfigStampPair {
+    display::DisplayId display_id = display::kInvalidDisplayId;
     display::DriverConfigStamp driver_stamp;
     display::ConfigStamp client_stamp;
   };
@@ -99,8 +99,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
       std::span<const fuchsia_hardware_display::wire::Info> added_display_infos,
       std::span<const fuchsia_hardware_display_types::wire::DisplayId> removed_display_ids);
   void NotifyOwnershipChange(bool client_has_ownership);
-  void NotifyVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                   display::ConfigStamp config_stamp, display::VsyncAckCookie vsync_ack_cookie);
   void NotifyVsync2(display::DisplayId display_id, zx::time_monotonic timestamp,
                     display::VsyncAckCookie vsync_ack_cookie);
   void NotifyConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
@@ -128,16 +126,19 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   // Must be called before the Client instance is destroyed.
   void ReleaseResources();
 
+  // Concludes the `ImportImage()` call for `image_id`, whose engine driver
+  // import has completed with `result`.
+  //
+  // Called by the Controller. `image_id` must have an outstanding import. Takes
+  // ownership of the engine driver image in a successful `result`.
+  void OnImportImageComplete(display::ImageId image_id, zx::result<display::DriverImageId> result);
+
   ClientId id() const { return id_; }
   display::ClientPriority priority() const { return priority_; }
   void CaptureCompleted();
 
   uint8_t GetMinimumRgb() const { return client_minimum_rgb_; }
 
-  bool uses_split_vsync_events() const { return uses_split_vsync_events_; }
-
-  // `uses_split_vsync_events()` must be true.
-  //
   // TODO(https://fxbug.dev/589034720): Rename to `IsVsyncEnabled` once the
   // `OnVsync2` migration is complete.
   bool IsVsync2Enabled(display::DisplayId display_id) const;
@@ -166,6 +167,8 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
                             SetLayerPrimaryAlphaCompleter::Sync& completer) override;
   void SetLayerColorConfig(SetLayerColorConfigRequestView request,
                            SetLayerColorConfigCompleter::Sync& completer) override;
+  void SetLayerImage(SetLayerImageRequestView request,
+                     SetLayerImageCompleter::Sync& completer) override;
   void SetLayerImage2(SetLayerImage2RequestView request,
                       SetLayerImage2Completer::Sync& completer) override;
   void CheckConfig(CheckConfigCompleter::Sync& completer) override;
@@ -204,6 +207,31 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
                        SetVsyncEnabledCompleter::Sync& completer) override;
 
  private:
+  // A `Coordinator.ImportImage()` call for a display image whose engine driver
+  // import is outstanding.
+  struct OutstandingImageImport {
+    display::ImageMetadata image_metadata;
+    display::BufferCollectionId buffer_collection_id;
+    ImportImageCompleter::Async completer;
+
+    // Identifies the import's asynchronous trace event. Zero if tracing was
+    // off when the import started.
+    uint64_t trace_id;
+
+    // True if the client released the image while the import was outstanding.
+    bool canceled = false;
+  };
+
+  struct Collections {
+    // The BufferCollection ID used in fuchsia.hardware.display.Controller
+    // protocol.
+    display::DriverBufferCollectionId driver_buffer_collection_id;
+  };
+
+  // Shared implementation for `SetLayerImage()` and `SetLayerImage2()`.
+  zx_status_t SetLayerImageImpl(display::LayerId layer_id, display::ImageId image_id,
+                                fbl::RefPtr<Fence> wait_fence);
+
   display::ConfigCheckResult CheckConfigImpl();
 
   // Called when the client closes the FIDL channel to the Coordinator.
@@ -240,9 +268,10 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   //
   // `image_id` must be unused and `image_metadata` contains metadata for an
   // image used for display.
-  zx_status_t ImportImageForDisplay(const display::ImageMetadata& image_metadata,
-                                    display::BufferCollectionId buffer_collection_id,
-                                    uint32_t buffer_index, display::ImageId image_id);
+  void ImportImageForDisplay(const display::ImageMetadata& image_metadata,
+                             display::BufferCollectionId buffer_collection_id,
+                             uint32_t buffer_index, display::ImageId image_id,
+                             ImportImageCompleter::Sync& completer);
 
   // `fuchsia.hardware.display/Coordinator.ImportImage()` helper for capture
   // images.
@@ -256,9 +285,11 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   // Discards all the draft configs on all displays and layers.
   void DiscardConfig();
 
-  // Maps `driver_config_stamp` to the client's `ConfigStamp` and evicts
-  // strictly older entries from `pending_displayed_config_stamps_`.
-  display::ConfigStamp MapLatchedDriverConfigStamp(display::DriverConfigStamp driver_config_stamp);
+  // Maps `driver_config_stamp` for `display_id` to the client's `ConfigStamp`
+  // and evicts strictly older entries for `display_id` from
+  // `pending_displayed_config_stamps_`.
+  display::ConfigStamp MapLatchedDriverConfigStamp(display::DisplayId display_id,
+                                                   display::DriverConfigStamp driver_config_stamp);
 
   void DrainVsyncQueue();
 
@@ -267,7 +298,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   std::list<ConfigStampPair> pending_displayed_config_stamps_;
   inspect::Node node_;
   inspect::BoolProperty is_owner_property_;
-  inspect::BoolProperty uses_split_vsync_events_property_;
 
   Controller& controller_;
   const display::ClientPriority priority_;
@@ -278,6 +308,14 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
 
   Image::Map images_;
   CaptureImage::Map capture_images_;
+
+  // Has one entry for each outstanding `Coordinator.ImportImage()` call.
+  //
+  // The size is limited to
+  // `fuchsia.hardware.display/MAX_OUTSTANDING_IMAGE_IMPORTS`. Imports that were
+  // outstanding when a previous client at the same priority disconnected do not
+  // count towards this client's limit.
+  std::unordered_map<display::ImageId, OutstandingImageImport> outstanding_image_imports_;
 
   // Maps each known display ID to this client's display config.
   //
@@ -294,7 +332,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   bool draft_display_config_was_validated_ = false;
 
   bool is_owner_ = false;
-  bool uses_split_vsync_events_ = false;
 
   // A counter for the number of times the client has successfully applied
   // a configuration. This does not account for changes due to waiting images.
@@ -303,11 +340,6 @@ class Client final : public fidl::WireServer<fuchsia_hardware_display::Coordinat
   // This is the client's clamped RGB value.
   uint8_t client_minimum_rgb_ = 0;
 
-  struct Collections {
-    // The BufferCollection ID used in fuchsia.hardware.display.Controller
-    // protocol.
-    display::DriverBufferCollectionId driver_buffer_collection_id;
-  };
   std::map<display::BufferCollectionId, Collections> collection_map_;
 
   FenceCollection fences_;

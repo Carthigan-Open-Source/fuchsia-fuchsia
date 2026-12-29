@@ -242,6 +242,102 @@ sleep 30
         stage_dir = Path(self.args_log.read_text().splitlines()[2])
         self.assertFalse(stage_dir.exists())
 
+    def test_in_source_file_and_dir_skip_jiri(self) -> None:
+        rel_file = str(Path("prebuilt") / "tools" / "tool")
+        rel_dir = str(Path("prebuilt") / "drivers" / "bundle")
+        src_file = self.checkout_root / rel_file
+        src_file.parent.mkdir(parents=True, exist_ok=True)
+        src_file.write_text("in-source-tool")
+
+        src_dir = self.checkout_root / rel_dir
+        (src_dir / "sub").mkdir(parents=True, exist_ok=True)
+        (src_dir / ".jiri_cache_hash").write_text("hash")
+        (src_dir / "config.json").write_text('{"ok": true}')
+        (src_dir / "sub" / "blob.bin").write_text("blob")
+        self._write_fake_jiri(
+            f'printf "%s\\n" "$@" > "{self.args_log}"\nexit 99'
+        )
+
+        result = self._run_wrapper(rel_file, rel_dir)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertFalse(self.args_log.exists())
+        self.assertEqual(
+            (self.gen_root / rel_file).read_text(), "in-source-tool"
+        )
+        self.assertEqual(
+            (self.gen_root / rel_dir / "config.json").read_text(),
+            '{"ok": true}',
+        )
+        self.assertFalse(
+            (self.gen_root / rel_dir / ".jiri_cache_hash").exists()
+        )
+
+    def test_in_source_mixed_paths_fetches_only_missing(self) -> None:
+        kept_rel = str(Path("prebuilt") / "other" / "kept.bin")
+        missing_rel = str(Path("prebuilt") / "firmware" / "vim3" / "u-boot.bin")
+
+        kept = self.checkout_root / kept_rel
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text("in-source")
+
+        self._write_fake_jiri(
+            f"""printf '%s\\n' "$@" > "{self.args_log}"
+out_dir="$3"
+shift 3
+for rel in "$@"; do
+  target="$out_dir/$rel"
+  mkdir -p "$(dirname "$target")"
+  printf 'from-jiri:%s' "$rel" > "$target"
+done
+"""
+        )
+
+        result = self._run_wrapper(kept_rel, missing_rel)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertSequenceEqual(recorded[:2], ("fetch-package", "-output-dir"))
+        self.assertSequenceEqual(recorded[3:], (missing_rel,))
+        self.assertEqual((self.gen_root / kept_rel).read_text(), "in-source")
+        self.assertEqual(
+            (self.gen_root / missing_rel).read_text(),
+            f"from-jiri:{missing_rel}",
+        )
+
+    def test_in_source_empty_or_cache_hash_only_dir_falls_back_to_jiri(
+        self,
+    ) -> None:
+        empty_rel = str(Path("prebuilt") / "drivers" / "empty_pkg")
+        stamp_rel = str(Path("prebuilt") / "drivers" / "stamp_only_pkg")
+        (self.checkout_root / empty_rel).mkdir(parents=True, exist_ok=True)
+        stamp_dir = self.checkout_root / stamp_rel
+        stamp_dir.mkdir(parents=True, exist_ok=True)
+        (stamp_dir / ".jiri_cache_hash").write_text("stale")
+
+        self._write_fake_jiri(
+            f"""printf '%s\\n' "$@" > "{self.args_log}"
+out_dir="$3"
+shift 3
+for rel in "$@"; do
+  mkdir -p "$out_dir/$rel"
+  printf 'from-jiri:%s' "$rel" > "$out_dir/$rel/item.bin"
+done
+"""
+        )
+
+        result = self._run_wrapper(empty_rel, stamp_rel)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertSequenceEqual(recorded[:2], ("fetch-package", "-output-dir"))
+        self.assertSequenceEqual(recorded[3:], (empty_rel, stamp_rel))
+        self.assertEqual(
+            (self.gen_root / empty_rel / "item.bin").read_text(),
+            f"from-jiri:{empty_rel}",
+        )
+        self.assertEqual(
+            (self.gen_root / stamp_rel / "item.bin").read_text(),
+            f"from-jiri:{stamp_rel}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

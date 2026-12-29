@@ -141,8 +141,26 @@ zx_status_t VnodeFile::Truncate(size_t length) {
 }
 
 zx_status_t VnodeFile::CreateBackingStoreIfNeeded() {
-  // TODO(https://fxbug.dev/42067655): Use a fixed sized VMO.
-  return EnsureCreatePagedVmo(0, ZX_VMO_UNBOUNDED).status_value();
+  if (paged_vmo().is_valid()) {
+    return ZX_OK;
+  }
+  if (zx::result status = EnsureCreatePagedVmo(GetMaxFileSize()); status.is_error()) {
+    return status.status_value();
+  }
+  if (zx_status_t status = paged_vmo().set_stream_size(0); status != ZX_OK) {
+    fbl::RefPtr<fs::Vnode> file = FreePagedVmo();
+    ZX_DEBUG_ASSERT(file == nullptr);
+    return status;
+  }
+  // Setting the stream size to 0 zeroes the VMO and marks it as modified. Reset the VMO stats so
+  // that creating the backing store does not spuriously update the modification time.
+  if (zx::result vmo_stats = memfs_.QueryVmoStats(paged_vmo(), ZX_PAGER_RESET_VMO_STATS);
+      vmo_stats.is_error()) {
+    fbl::RefPtr<fs::Vnode> file = FreePagedVmo();
+    ZX_DEBUG_ASSERT(file == nullptr);
+    return vmo_stats.status_value();
+  }
+  return ZX_OK;
 }
 
 uint64_t VnodeFile::GetContentSize() const {

@@ -87,17 +87,10 @@ AnnotationManager::AnnotationManager(
       cached_async_providers_(cached_async_providers) {
   for (const std::string& k : allowlist_) {
     // Count the number of providers in |providers| that collect |k|.
-    // Because a provider can be more than one type of Provider, only count
-    // keys from providers we have not seen yet.
-    std::set<AnnotationProvider*> seen;
-    auto Count = [&k, &seen](const auto& providers) {
+    auto Count = [&k](const auto& providers) {
       size_t count{0u};
-      for (auto* p : providers) {
-        if (seen.contains(p)) {
-          continue;
-        }
+      for (const auto* p : providers) {
         count += p->GetKeys().count(k);
-        seen.insert(p);
       }
 
       return count;
@@ -182,16 +175,26 @@ AnnotationManager::AnnotationManager(
 }
 
 ::fpromise::promise<Annotations> AnnotationManager::GetAll(const zx::duration timeout) {
+  // Capture immediately available annotations up front so time-sensitive values like uptime
+  // reflect when GetAll was called rather than when slow asynchronous providers finish.
+  Annotations annotations = ImmediatelyAvailable();
+
   // Create a weak pointer because |this| isn't guaranteed to outlive providers.
   fxl::WeakPtr<AnnotationManager> self = ptr_factory_.GetWeakPtr();
 
   return ::fpromise::join_promises(WaitForStaticAsync(timeout), WaitForCachedAsync(timeout),
                                    WaitForDynamicAsync(timeout))
-      .and_then([self](std::tuple<::fpromise::result<>, ::fpromise::result<>,
-                                  ::fpromise::result<Annotations>>& results) {
-        Annotations annotations = self->ImmediatelyAvailable();
+      .and_then([self, annotations = std::move(annotations)](
+                    std::tuple<::fpromise::result<>, ::fpromise::result<>,
+                               ::fpromise::result<Annotations>>& results) mutable {
+        if (!self) {
+          return ::fpromise::ok(std::move(annotations));
+        }
 
-        // Add the dynamic async annotations.
+        // Merge static, cached, and dynamic async annotations that arrived while waiting,
+        // preserving values captured when GetAll was called.
+        annotations.insert(self->static_annotations_.begin(), self->static_annotations_.end());
+        annotations.insert(self->cached_annotations_.begin(), self->cached_annotations_.end());
         InsertUnique(std::get<2>(results).value(), &annotations);
 
         // Any async annotations not collected timed out.

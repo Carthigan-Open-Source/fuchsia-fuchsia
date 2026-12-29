@@ -9,13 +9,10 @@ load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
-# `formal_verification` Jiri attribute.
 lean_proof_test(
     name = "utf8_test",
     size = "small",
     src = "Utf8Test.lean",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//sdk/vx/tcb/unicode:utf8"],
 )

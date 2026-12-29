@@ -246,12 +246,8 @@ pub static CLASSES_THAT_ALLOW_TOPOLOGICAL_PATH: phf::Set<&'static str> = phf_set
 // LINT.IfChange(devfs_transition_allowlist)
 pub static TRANSITION_ALLOWLIST: phf::Set<&'static str> = phf_set! {
     "acpi",
-    "audio-input",
-    "audio-output",
-    "codec",
     "cpu-ctrl",
     "ctap",
-    "dai",
     "driver_runner_test",
     "ethernet-impl",
     "goldfish-address-space",

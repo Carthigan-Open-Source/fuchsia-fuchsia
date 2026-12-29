@@ -226,15 +226,15 @@ def _emit_bazel2gn_findings(ctx, diagnostics, subrepo_prefix = ""):
 # Reports a warning when a BUILD.bazel file keeps bazel2gn-only attributes or
 # `# @bazel2gn:*` annotations even though no sibling bazel2gn-managed BUILD.gn
 # exists.
-_bazel_migration_unused_bazel2gn_metadata = make_bazel_lint_check(
-    "bazel_migration_unused_bazel2gn_metadata",
+_bazel_migration_no_unused_bazel2gn_metadata = make_bazel_lint_check(
+    "bazel_migration_no_unused_bazel2gn_metadata",
     applies_to_globs = ["BUILD.bazel"],
     sibling_trigger_globs = ["BUILD.gn"],
 )
 
 def register_bazel_migration_checks():
     # LINT.IfChange(register_migration_lint_checks)
-    shac.register_check(_bazel_migration_unused_bazel2gn_metadata)
+    shac.register_check(_bazel_migration_no_unused_bazel2gn_metadata)
 
     # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)
     shac.register_check(shac.check(_enforce_bazel_build_file_for_new_fidl_library))

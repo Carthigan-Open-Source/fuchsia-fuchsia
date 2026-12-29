@@ -95,7 +95,7 @@ class CpuAndSystemSampler(MetricSampler):
 
     def sample(self, ts_us: int, elapsed: float | None) -> Iterator[TraceEvent]:
         try:
-            with open(self._proc_dir / "stat", "r") as f:
+            with open(self._proc_dir / "stat") as f:
                 lines = f.readlines()
         except IOError:
             return
@@ -220,7 +220,7 @@ class MemorySampler(MetricSampler):
 
     def sample(self, ts_us: int, elapsed: float | None) -> Iterator[TraceEvent]:
         try:
-            with open(self._proc_dir / "meminfo", "r") as f:
+            with open(self._proc_dir / "meminfo") as f:
                 lines = f.readlines()
         except IOError:
             return
@@ -266,7 +266,7 @@ class DiskIoAndPagingSampler(MetricSampler):
 
     def sample(self, ts_us: int, elapsed: float | None) -> Iterator[TraceEvent]:
         try:
-            with open(self._proc_dir / "vmstat", "r") as f:
+            with open(self._proc_dir / "vmstat") as f:
                 lines = f.readlines()
         except IOError:
             return
@@ -326,7 +326,7 @@ class FileDescriptorSampler(MetricSampler):
 
     def sample(self, ts_us: int, elapsed: float | None) -> Iterator[TraceEvent]:
         try:
-            with open(self._proc_dir / "sys/fs/file-nr", "r") as f:
+            with open(self._proc_dir / "sys/fs/file-nr") as f:
                 content = f.read()
             data = procfs.parse_file_nr(content)
             if data:
@@ -371,7 +371,7 @@ class LoadAverageSampler(MetricSampler):
 
     def sample(self, ts_us: int, elapsed: float | None) -> Iterator[TraceEvent]:
         try:
-            with open(self._proc_dir / "loadavg", "r") as f:
+            with open(self._proc_dir / "loadavg") as f:
                 content = f.read()
             data = procfs.parse_loadavg(content)
             if data:
@@ -409,7 +409,7 @@ class PressureSampler(MetricSampler):
                 if not path.exists():
                     continue
 
-                with open(path, "r") as f:
+                with open(path) as f:
                     lines = f.readlines()
 
                 data = procfs.parse_pressure_file(lines)
@@ -453,7 +453,7 @@ class NetworkSampler(MetricSampler):
 
     def sample(self, ts_us: int, elapsed: float | None) -> Iterator[TraceEvent]:
         try:
-            with open(self._proc_dir / "net/dev", "r") as f:
+            with open(self._proc_dir / "net/dev") as f:
                 lines = f.readlines()
         except IOError:
             return

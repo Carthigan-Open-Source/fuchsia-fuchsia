@@ -1,0 +1,24 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "no_mobly_imports_test",
+    testonly = True,
+    srcs = ["no_mobly_imports_test.py"],
+    # Stub __init__.py files would make directories above each package (e.g.
+    # src/testing/end_to_end/honeydew/, on sys.path via libs' `imports`)
+    # importable as the package, so find_spec() could resolve the wrong one.
+    legacy_create_init = False,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//src/testing/end_to_end/driver_stress_test/driver_stress_lib",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/libs",
+    ],
+)

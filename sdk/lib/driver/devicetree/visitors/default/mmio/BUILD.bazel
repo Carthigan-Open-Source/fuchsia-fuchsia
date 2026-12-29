@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/devicetree:dtb.bzl", "dtb")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mmio",
+    srcs = ["mmio.cc"],
+    hdrs = ["mmio.h"],
+    implementation_deps = ["//sdk/lib/driver/logging/cpp"],
+    includes = ["../../../../../.."],
+    public_configs = ["//sdk/config"],
+    visibility = ["//sdk/lib/driver/devicetree:__subpackages__"],
+    deps = [
+        "//sdk/lib/driver/devicetree/manager:headers",
+        "//sdk/lib/driver/devicetree/visitors:property-parser",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "mmio-visitor-test-bin",
+    srcs = [
+        "test/dts/reg.h",
+        "test/mmio-test.cc",
+    ],
+    deps = [
+        ":mmio",
+        "//sdk/lib/driver/devicetree/testing:visitor-test-helper",
+        "//sdk/lib/driver/devicetree/visitors:registry",
+        "//sdk/lib/driver/devicetree/visitors/default/bind-property",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+dtb(
+    name = "mmio-dtb",
+    srcs = ["test/dts/mmio.dts.S"],
+    hdrs = ["test/dts/reg.h"],
+)
+
+dtb(
+    name = "ranges-dtb",
+    srcs = ["test/dts/ranges.dts.S"],
+    hdrs = ["test/dts/reg.h"],
+)
+
+dtb(
+    name = "not-mmio-dtb",
+    srcs = ["test/dts/not-mmio.dts.S"],
+    hdrs = ["test/dts/reg.h"],
+)
+
+resource(
+    name = "mmio-dtb-files",
+    srcs = [
+        ":mmio-dtb",
+        ":not-mmio-dtb",
+        ":ranges-dtb",
+    ],
+    outputs = ["test-data/{{source_file_part}}"],
+)
+
+fx_unittest_package(
+    name = "mmio-visitor-test",
+    resources = [":mmio-dtb-files"],
+    unit_tests = [":mmio-visitor-test-bin"],
+)

@@ -45,7 +45,7 @@ rustc_library("rust") {
     "//src/devices/adc/drivers/aml-saradc:*",
     "//src/devices/spi/drivers/dw-spi:*",
     "//src/devices/tests/v2/devicetree-config:*",
-    "//vendor/google/*",
+    "//vendor/*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",

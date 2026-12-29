@@ -96,6 +96,9 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
                             UpdateRxBufferParamsCompleter::Sync& completer) override;
   void RequestRxSpace(netdriver::wire::NetworkDeviceIfcRequestRxSpaceRequest* request,
                       fdf::Arena& arena, RequestRxSpaceCompleter::Sync& completer) override;
+  void AttachInterfaceManagementConnector(
+      netdriver::wire::NetworkDeviceIfcAttachInterfaceManagementConnectorRequest* request,
+      fdf::Arena& arena, AttachInterfaceManagementConnectorCompleter::Sync& completer) override;
 
   uint16_t rx_fifo_depth() const;
   uint16_t tx_fifo_depth() const;
@@ -149,7 +152,7 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   // Called by the session when it's no longer running. If the dead session has any outstanding
   // buffers with the device implementation, it'll be kept until all the buffers
   // are safely returned and we own all the buffers again.
-  void NotifyDeadSession();
+  void NotifyDeadSession() __TA_EXCLUDES(rx_lock_, control_lock_);
 
   // FIDL protocol implementation.
   void GetInfo(GetInfoCompleter::Sync& completer) override;
@@ -303,8 +306,16 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   // |ReleaseNextVmo|, if there is an ongoing |ReleaseNextVmo|, these VMOs will be eventually
   // picked up. The callback is called when the last VMO is released or a failure happens earlier
   // in the batch. Returns whether |ReleaseNextVmo| should be called.
+  // When |is_session_teardown| is false, the callback is wrapped to keep |pending_vmo_callbacks_|
+  // non-zero until it finishes and then trigger |PruneDeadSession|.
   [[nodiscard]] bool ReleaseVmosLocked(
-      DataVmoList vmos, fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb)
+      DataVmoList vmos, fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb,
+      bool is_session_teardown = false) __TA_REQUIRES(control_lock_);
+  // Wraps a VMO batch completion callback to keep |pending_vmo_callbacks_| incremented until
+  // |cb| finishes, then decrements the counter and calls |PruneDeadSession| so teardown waits
+  // for in-flight callbacks (and any VMOs they re-queue) before destroying the session.
+  fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> WrapVmoBatchCallbackLocked(
+      fit::callback<void(fit::result<std::tuple<zx_status_t, DataVmoList>>)> cb)
       __TA_REQUIRES(control_lock_);
 
   // Asynchronously starts to prepare the VMOs in the |pending_prepare_vmo_| list until the pending
@@ -352,7 +363,7 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   void PruneDeadSession() __TA_REQUIRES_SHARED(control_lock_);
   // Once |PruneDeadSession| has confirmed all resources have been released, it calls into this
   // to remove the session and continues teardown.
-  void RemoveDeadSession() __TA_EXCLUDES(rx_lock_) __TA_EXCLUDES(control_lock_);
+  void RemoveDeadSession() __TA_EXCLUDES(rx_lock_, tx_lock_, control_lock_);
   // Notifies all sessions that the transmit queue has available spots to take in transmit frames.
   void NotifyTxQueueAvailable() __TA_REQUIRES_SHARED(control_lock_);
 
@@ -365,6 +376,9 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   std::unique_ptr<NetworkDeviceImplBinder> binder_;
   std::optional<fdf::ServerBindingRef<netdriver::NetworkDeviceIfc>> ifc_binding_;
   fdf::WireSharedClient<netdriver::NetworkDeviceImpl> device_impl_;
+  // Tracks whether device_impl_'s teardown observer has fired without resetting
+  // device_impl_ itself, keeping device_impl_ immutable across threads.
+  bool device_impl_torn_down_ __TA_GUARDED(control_lock_) = false;
 
   std::unique_ptr<Session> session_ __TA_GUARDED(control_lock_);
 
@@ -379,6 +393,7 @@ class DeviceInterface : public fidl::WireServer<netdev::Device>,
   DataVmoList unprepared_vmos_ __TA_GUARDED(control_lock_);
   DataVmoList pending_prepare_vmos_ __TA_GUARDED(control_lock_);
   DataVmoList pending_release_vmos_ __TA_GUARDED(control_lock_);
+  size_t pending_vmo_callbacks_ __TA_GUARDED(control_lock_) = 0;
   BindingList bindings_ __TA_GUARDED(control_lock_);
 
   PortWatcher::List port_watchers_ __TA_GUARDED(control_lock_);

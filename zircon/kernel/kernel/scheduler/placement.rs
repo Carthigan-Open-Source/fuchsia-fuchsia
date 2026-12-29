@@ -7,7 +7,7 @@
 use super::power::lookup_power_cost;
 use super::profile::{
     AffinityType, EffectiveProfile, NO_RESERVATION_CPU, QueueDisposition, SchedDiscipline,
-    SchedulerState,
+    SchedulerState, ThreadProfile,
 };
 use super::run_queue::{
     DequeueResult, RunQueue, find_earliest_eligible_thread, pin_fifo_run_queue, pin_run_queue,
@@ -225,7 +225,9 @@ impl Scheduler {
         // SAFETY: `state` belongs to a thread locked exclusively by the caller, and
         // `queue_lock_` is held.
         unsafe {
-            if (*state).state != ThreadState::Ready || !(*state).effective_profile.is_fair() {
+            if (*state).state != ThreadState::Ready
+                || !SchedulerState::profile_ref(state).effective_profile().is_fair()
+            {
                 return false;
             }
             if now < (*state).demand_migration_next_eval_time {
@@ -239,8 +241,7 @@ impl Scheduler {
                 now + DEMAND_MIGRATION_EVAL_INTERVAL + sched_ms(jitter_ms);
         }
 
-        // SAFETY: `queue_lock_` is held by the caller.
-        if unsafe { (*self.tail_ptr()).power_state.power_domain_set().count() } <= 1 {
+        if crate::power_management::power_domain_set().count() <= 1 {
             return false;
         }
 
@@ -663,12 +664,12 @@ impl ThreadDemand {
         let woken_thread_finish_time = woken_state.finish_time;
         // SAFETY: `woken_thread` is valid.
         let woken_thread_tid = unsafe { Thread::tid_ptr(woken_thread) };
-        let is_fifo = woken_state.effective_profile.is_fifo();
-        let fifo_tier = if is_fifo { woken_state.effective_profile.fifo_tier() } else { 0 };
+        let woken_ep = woken_state.effective_profile();
+        let is_fifo = woken_ep.is_fifo();
+        let fifo_tier = if is_fifo { woken_ep.fifo_tier() } else { 0 };
         // A reservation is only consulted for a thread that is still deadline or FIFO scheduled;
         // a thread that became fair while blocked has its record cleared on insertion anyway.
-        let woken_thread_reservation_cpu = if woken_state.effective_profile.is_deadline() || is_fifo
-        {
+        let woken_thread_reservation_cpu = if woken_ep.is_deadline() || is_fifo {
             woken_state.deadline_reservation_cpu
         } else {
             NO_RESERVATION_CPU
@@ -679,11 +680,8 @@ impl ThreadDemand {
         let deadline_wake_affinity = deadline_wake_affinity_enabled();
         let fair_placement_affinity = fair_placement_affinity();
         let mut preferred_cpu = INVALID_CPU;
-        let woken_thread_weight = if woken_state.effective_profile.is_fair() {
-            woken_state.effective_profile.weight
-        } else {
-            SchedWeight::from_raw(0)
-        };
+        let woken_thread_weight =
+            if woken_ep.is_fair() { woken_ep.weight } else { SchedWeight::from_raw(0) };
         // A thread that has never run is treated as belonging to the current CPU's cluster,
         // which is also where the search for it starts.
         let affinity_cpu = if woken_state.last_cpu != INVALID_CPU {
@@ -701,7 +699,7 @@ impl ThreadDemand {
         // policy does not need.
         let (woken_thread_variable_reserved_until, woken_thread_variable_reservation) =
             if (variable_demand_enabled || variable_demand_reservation_enabled())
-                && woken_state.effective_profile.is_fair()
+                && woken_ep.is_fair()
                 && woken_state.variable_reservation_cpu != NO_RESERVATION_CPU
                 && woken_state.variable_reservation_cpu as CpuNum == woken_state.last_cpu
             {
@@ -713,9 +711,9 @@ impl ThreadDemand {
                 (SchedTime::min(), SchedUtilization::from_raw(0))
             };
         let (woken_utilization, woken_variable_utilization) = if is_fifo {
-            (woken_state.effective_profile.fifo_utilization(), SchedUtilization::from_raw(0))
-        } else if woken_state.effective_profile.is_deadline() {
-            (woken_state.effective_profile.deadline().utilization, SchedUtilization::from_raw(0))
+            (woken_ep.fifo_utilization(), SchedUtilization::from_raw(0))
+        } else if woken_ep.is_deadline() {
+            (woken_ep.deadline().utilization, SchedUtilization::from_raw(0))
         } else {
             let estimated = Self::variable_utilization(
                 woken_state.expected_runtime_ns,
@@ -768,7 +766,7 @@ impl ThreadDemand {
                 woken_thread_reserved_utilization,
                 woken_thread_last_cluster,
                 current_thread_cpu: INVALID_CPU,
-                is_fair: woken_state.effective_profile.is_fair(),
+                is_fair: woken_ep.is_fair(),
                 variable_demand_enabled,
                 deadline_wake_affinity,
                 fair_placement_affinity,
@@ -800,9 +798,10 @@ impl ThreadDemand {
         // current thread is running, to allow read-only access to the relevant
         // scheduler state.
         // SAFETY: `scheduler` is valid, interrupts are disabled, and `queue_lock_`
-        // is not already held. We project `current_thread`'s `SchedulerState` and
-        // `EffectiveProfile` via raw pointers because `current_thread`'s lock is not
-        // held here.
+        // is not already held. Holding `queue_lock_` excludes all writers of `current_thread`'s
+        // `profile` (`current_thread` is running on `scheduler`), so `profile_ref` soundly borrows
+        // only `profile`, while other `SchedulerState` fields are projected via raw pointer because
+        // `current_thread`'s lock is not held here.
         let (
             current_utilization,
             current_variable_utilization,
@@ -813,10 +812,10 @@ impl ThreadDemand {
             let _guard = QueueLockGuard::acquire(scheduler);
             (*scheduler).assert_in_scheduler(current_thread);
             let current_state_ptr = Thread::scheduler_state_raw(current_thread);
-            let current_ep_ptr = &raw const (*current_state_ptr).effective_profile;
+            let current_ep = SchedulerState::profile_ref(current_state_ptr).effective_profile();
             debug_assert_eq!((*current_state_ptr).curr_cpu, (*scheduler).this_cpu());
 
-            let curr_discipline = EffectiveProfile::discipline_raw(current_ep_ptr);
+            let curr_discipline = current_ep.discipline();
             // The current thread's runtime estimate is part of its CPU's variable utilization
             // whatever its discipline (see `fair_demand`), so it is latched for both so that
             // `candidate_load` can remove it.
@@ -825,13 +824,13 @@ impl ThreadDemand {
                 variable_demand_enabled,
             );
             let util = if curr_discipline == SchedDiscipline::Fifo {
-                EffectiveProfile::fifo_utilization_raw(current_ep_ptr)
+                current_ep.fifo_utilization()
             } else if curr_discipline == SchedDiscipline::Deadline {
-                EffectiveProfile::deadline_raw(current_ep_ptr).utilization
+                current_ep.deadline().utilization
             } else {
                 SchedUtilization::from_raw(0)
             };
-            let weight = EffectiveProfile::weight_or_raw(current_ep_ptr, SchedWeight::from_raw(0));
+            let weight = current_ep.weight_or(SchedWeight::from_raw(0));
             let cpu = (*current_state_ptr).curr_cpu;
             let is_fair = curr_discipline == SchedDiscipline::Fair;
             (util, variable_util, cpu, is_fair, weight)
@@ -862,7 +861,7 @@ impl ThreadDemand {
             woken_thread_reserved_utilization,
             woken_thread_last_cluster,
             current_thread_cpu,
-            is_fair: woken_state.effective_profile.is_fair() && current_is_fair,
+            is_fair: woken_ep.is_fair() && current_is_fair,
             variable_demand_enabled,
             deadline_wake_affinity,
             fair_placement_affinity,
@@ -1523,11 +1522,10 @@ impl CandidatePlacement {
 
     /// Latches key values from the given CPU, demand, and power domain set.
     ///
-    /// `power_domain_set` is borrowed and `(idle_mask, idle_states)` are snapshotted once per
-    /// `find_target_cpu` search while the local scheduler's `queue_lock_` is held (when an energy
-    /// model is registered), so every candidate and scope-peer check in one search observes a
-    /// consistent snapshot without re-reading remote `PerCpu` cache lines; `active_mask` is the
-    /// snapshot `find_target_cpu` took on entry before acquiring that lock.
+    /// `power_domain_set` is the immortal lock-free global set and `(idle_mask, idle_states)` are
+    /// snapshotted once per `find_target_cpu` search, so every candidate and scope-peer check in
+    /// one search observes a consistent snapshot without re-reading remote `PerCpu` cache lines;
+    /// `active_mask` is the snapshot `find_target_cpu` took on entry.
     ///
     /// # Safety
     /// `cpu_num` must be an initialized CPU number (`< PerCpu::processor_count()`).
@@ -1622,8 +1620,9 @@ impl CandidatePlacement {
                 unsafe { core::ptr::addr_of!((*sched_state).active_thread).read_volatile() };
             if !active.is_null() {
                 unsafe {
-                    let active_ep =
-                        &raw const (*Thread::scheduler_state_raw(active)).effective_profile;
+                    let active_ep = ThreadProfile::effective_profile_ptr(
+                        SchedulerState::profile_ptr(Thread::scheduler_state_raw(active)),
+                    );
                     if EffectiveProfile::discipline_raw(active_ep) == SchedDiscipline::Fifo {
                         candidate.blocking_fifo_tier = EffectiveProfile::fifo_tier_raw(active_ep);
                     } else if EffectiveProfile::discipline_raw(active_ep)
@@ -2067,7 +2066,7 @@ impl Scheduler {
     /// Guarantees that the returned `CpuNum` is an initialized CPU index in
     /// `0..PerCpu::processor_count()` (never `INVALID_CPU`, panicking if no valid
     /// target CPU exists).
-    pub unsafe fn find_target_cpu(thread: *mut Thread, unblock_type: UnblockType) -> CpuNum {
+    pub(super) unsafe fn find_target_cpu(thread: *mut Thread, unblock_type: UnblockType) -> CpuNum {
         let trace = local_ktrace_begin_scope!(COMMON, "find_target");
 
         // Determine the set of CPUs the thread is allowed to run on.
@@ -2120,22 +2119,10 @@ impl Scheduler {
         // target.
         let mut target_queue = CandidatePlacement::empty();
 
-        // Acquire the queue lock of the current CPU to ensure that the power domain
-        // set for the current CPU doesn't change until the search is complete.
-        // TODO(https://fxbug.dev/448191466): Move the energy model into the ZBI and
-        // allocate power domain data structures only during early init, removing
-        // the need for locking or snapshotting.
-        // SAFETY: `current_cpu` is a valid CPU number.
-        let scheduler = unsafe { scheduler_get(current_cpu) };
-        // SAFETY: `scheduler` is valid, interrupts are disabled, and its `queue_lock_`
-        // is not already held.
-        let guard = unsafe { QueueLockGuard::acquire(scheduler) };
-
-        // SAFETY: `guard` holds `scheduler`'s `queue_lock_`, and the loop below performs only
-        // read-only candidate evaluation without mutating `power_state` or releasing `queue_lock_`.
-        let power_state = unsafe { guard.power_state() };
-        let power_level_control_enabled = power_state.is_enabled();
-        let power_domain_set = power_state.power_domain_set();
+        // The global power domain set is write-once and immortal after boot-time registration,
+        // so placement searches consult it lock-free without acquiring `queue_lock_`.
+        let power_domain_set = crate::power_management::power_domain_set();
+        let power_level_control_enabled = power_domain_set.find_by_cpu_num(current_cpu).is_some();
         let idle_mask = peek_idle_mask();
         // Without an energy model no candidate consults per-CPU idle states; skip the remote reads.
         // Include `deep_suspend_mask` so peers powered off in place by a non-idle thread (not in
@@ -2180,8 +2167,6 @@ impl Scheduler {
             }
         }
 
-        drop(guard);
-
         if target_queue.cpu == INVALID_CPU {
             // SAFETY: `thread` is valid.
             unsafe { panic_no_available_cpu(thread, hard_affinity, soft_affinity, active_mask) };
@@ -2213,7 +2198,7 @@ impl Scheduler {
     /// # Safety
     /// The caller must ensure `self` is the current CPU's `Scheduler`, that
     /// interrupts are disabled, and that `self`'s `queue_lock_` is NOT held.
-    pub unsafe fn steal_work(
+    pub(super) unsafe fn steal_work(
         &self,
         now: SchedTime,
         processing_rate: SchedProcessingRate,
@@ -2418,13 +2403,16 @@ impl Scheduler {
                 // run on this CPU. Don't attempt to steal any threads which are
                 // currently in the process of being scheduled.
                 let deadline_predicate = |thread: *mut Thread| -> bool {
-                    // SAFETY: `thread` is enqueued in `scheduler`, whose `queue_lock_` is held.
-                    // We use `EffectiveProfile::deadline_raw` to avoid forming `&EffectiveProfile`
-                    // without `thread`'s lock.
+                    // SAFETY: `thread` is enqueued in `scheduler`, whose `queue_lock_` is held,
+                    // excluding all writers of `profile`; `profile_ref` borrows only `profile`
+                    // without forming `&SchedulerState`.
                     let is_scheduleable = unsafe {
                         let state_ptr = Thread::scheduler_state_raw(thread);
-                        let ep_ptr = &raw const (*state_ptr).effective_profile;
-                        EffectiveProfile::deadline_raw(ep_ptr).utilization <= processing_rate
+                        SchedulerState::profile_ref(state_ptr)
+                            .effective_profile()
+                            .deadline()
+                            .utilization
+                            <= processing_rate
                     };
                     // SAFETY: `thread` is valid and `scheduler`'s `queue_lock_` is held.
                     check_affinity(thread)
@@ -2534,7 +2522,7 @@ impl Scheduler {
                             } else {
                                 SchedUtilization::from_raw(0)
                             },
-                            (*state_ptr).effective_profile.weight,
+                            SchedulerState::profile_ref(state_ptr).effective_profile().weight,
                             core::cmp::max(
                                 source_fair_util - thread_estimate,
                                 SchedUtilization::from_raw(0),
@@ -2654,14 +2642,13 @@ impl Scheduler {
         // Move the `save_state_list` to a local, stack allocated list. This allows us to relinquish
         // the `queue_lock` for the rest of the method.
         //
-        // This runs on every reschedule. `cpp_scheduler_lock_queue` and
-        // `cpp_scheduler_unlock_queue` are inlined across the language boundary, so the common
-        // empty case is one call to `rust_monitored_spinlock_acquire`, a load and test of the list
-        // head, and one call to `rust_monitored_spinlock_release`. Like every `QueueLockGuard`
-        // acquisition, it takes the raw `MonitoredSpinLock`, which lockdep does not validate.
-        // TODO(https://fxbug.dev/537458631)
-        // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock_` is not
-        // held. `_guard` holds `queue_lock_` while checking and moving `save_state_list`.
+        // This runs on every reschedule. `QueueLockGuard` acquires and releases the underlying
+        // `MonitoredSpinLock` inline (without lockdep validation), so the common empty case is
+        // acquire, a load and test of the list head, and release.
+        // TODO(https://fxbug.dev/537458631): Route through lockdep-tracked `KMutexGuard` once
+        // hot-path overhead is acceptable.
+        // SAFETY: `self` is valid, interrupts are disabled, and `queue_lock` is not
+        // held. `_guard` holds `queue_lock` while checking and moving `save_state_list`.
         let local_save_state_list = unsafe {
             let sched_ptr = core::ptr::from_ref(self).cast_mut();
             let _guard = QueueLockGuard::acquire(sched_ptr);
@@ -2788,11 +2775,15 @@ impl Scheduler {
     ///
     /// The caller must ensure that:
     ///
+    /// - `PerCpu::initialize_boot` has completed and the current CPU has a valid, live current
+    ///   `Thread` with an initialized preemption state.
     /// - `this` points to the current CPU's initialized `Scheduler`
     ///   (`(*this).this_cpu() == curr_cpu_num()`).
     /// - Interrupts are disabled.
-    /// - No `ChainLockTransaction`, `queue_lock_`, or `Thread::get_list_lock()` is held
-    ///   (`TA_EXCL(chainlock_transaction_token, queue_lock_)`).
+    /// - No `ChainLockTransaction`, scheduler `queue_lock_`, or `Thread::get_list_lock()` is held
+    ///   (`TA_EXCL(chainlock_transaction_token, queue_lock_)`), and if any migrated thread can
+    ///   target the current CPU without a preemption disable count, `Self::reschedule_mask`'s
+    ///   local-preemption preconditions hold.
     pub(crate) unsafe fn migrate_unpinned_threads(this: *mut Self) {
         let _trace = local_ktrace_begin_scope!(COMMON, "sched_migrate_unpinned");
         let current_cpu = crate::arch_rs::curr_cpu_num();
@@ -2847,71 +2838,73 @@ impl Scheduler {
         // that clears `cpu_deactivating`.
         let current_cpu_mask = cpu_num_to_mask(current_cpu);
 
-        let finish_migrating_thread = |mut dequeue_result: DequeueResult,
-                                       trace_save_state: bool|
-         -> CpuNum {
-            let thread = dequeue_result.thread;
-            debug_assert!(!thread.is_null());
+        let finish_migrating_thread =
+            |mut dequeue_result: DequeueResult, trace_save_state: bool| -> CpuNum {
+                let thread = dequeue_result.thread;
+                debug_assert!(!thread.is_null());
 
-            // SAFETY: `thread` was just dequeued into `QueueDisposition::Stolen` (or
-            // popped from `local_save_state_list`) and cannot be scheduled or exit
-            // before `target.insert` below, so `thread` remains valid.
-            let thread_lock = unsafe { &*thread_get_lock(thread) };
-            single_chain_lock_guard!(
-                _guard,
-                IRQ_SAVE_OPTION,
-                thread_lock,
-                clt_tag!("Scheduler::MigrateUnpinnedThreads")
-            );
+                // SAFETY: `thread` was just dequeued into `QueueDisposition::Stolen` (or
+                // popped from `local_save_state_list`) and cannot be scheduled or exit
+                // before `target.insert` below, so `thread` remains valid.
+                let thread_lock = unsafe { &*thread_get_lock(thread) };
+                single_chain_lock_guard!(
+                    _guard,
+                    IRQ_SAVE_OPTION,
+                    thread_lock,
+                    clt_tag!("Scheduler::MigrateUnpinnedThreads")
+                );
 
-            if trace_save_state && SCHEDULER_QUEUE_TRACING_ENABLED {
-                // SAFETY: `this` is valid, interrupts are disabled, `this`'s
-                // `queue_lock_` is not currently held, and holding both `_guard` and
-                // `_queue_guard` synchronizes `trace_thread_queue_event`.
+                if trace_save_state && SCHEDULER_QUEUE_TRACING_ENABLED {
+                    // SAFETY: `this` is valid, interrupts are disabled, `this`'s
+                    // `queue_lock_` is not currently held, and holding both `_guard` and
+                    // `_queue_guard` synchronizes `trace_thread_queue_event`.
+                    unsafe {
+                        let _queue_guard = QueueLockGuard::acquire(this);
+                        (*this).trace_thread_queue_event(
+                            ktrace::intern_string!("tqe_deque_migrate_unpinned_save_state"),
+                            thread,
+                        );
+                    }
+                }
+
+                // Apply any pending fair variable-to-monotonic timeline conversion now
+                // that `thread`'s lock is held exclusively (skipped automatically if
+                // `thread` transitioned to deadline while `queue_lock_` was dropped).
+                // SAFETY: `thread` is valid, not enqueued in any `RunQueue`, and locked
+                // exclusively by `_guard` with no aliasing references.
+                unsafe { dequeue_result.update_thread_timeline() };
+
+                // Call the Save stage of the thread's migration function if it last ran on
+                // this CPU (`last_cpu` may be `INVALID_CPU` if `thread` has never run or
+                // another CPU if a previous migration is already pending).
+                // SAFETY: `thread` is valid and its lock is held exclusively by `_guard`.
                 unsafe {
-                    let _queue_guard = QueueLockGuard::acquire(this);
-                    (*this).trace_thread_queue_event(
-                        ktrace::intern_string!("tqe_deque_migrate_unpinned_save_state"),
-                        thread,
-                    );
+                    if (*Thread::scheduler_state_raw(thread)).last_cpu == current_cpu {
+                        Thread::call_migrate_fn_locked_ptr(thread, MigrateStage::Save);
+                    }
                 }
-            }
 
-            // Apply any pending fair variable-to-monotonic timeline conversion now
-            // that `thread`'s lock is held exclusively (skipped automatically if
-            // `thread` transitioned to deadline while `queue_lock_` was dropped).
-            // SAFETY: `thread` is valid, not enqueued in any `RunQueue`, and locked
-            // exclusively by `_guard` with no aliasing references.
-            unsafe { dequeue_result.update_thread_timeline() };
-
-            // Call the Save stage of the thread's migration function if it last ran on
-            // this CPU (`last_cpu` may be `INVALID_CPU` if `thread` has never run or
-            // another CPU if a previous migration is already pending).
-            // SAFETY: `thread` is valid and its lock is held exclusively by `_guard`.
-            unsafe {
-                if (*Thread::scheduler_state_raw(thread)).last_cpu == current_cpu {
-                    Thread::call_migrate_fn_locked_ptr(thread, MigrateStage::Save);
+                // SAFETY: `thread` is valid, `ThreadState::Ready`, non-idle, and not
+                // enqueued in any `RunQueue`, with its lock held by `_guard`, no aliasing
+                // references, interrupts disabled, and no `queue_lock_` held. Inside the
+                // callback, `target`'s `queue_lock_` is held.
+                unsafe {
+                    Self::find_active_scheduler_for_thread(thread, |thread, target| {
+                        // Finish the transition and add the thread to the new target queue.
+                        // The Restore stage of the migration function will be called on the
+                        // new CPU the next time the thread becomes scheduled.
+                        debug_assert!(
+                            !core::ptr::eq(core::ptr::from_ref(target), this.cast_const())
+                                || !target.is_scheduler_active_locked()
+                        );
+                        // Sample under `target`'s `queue_lock_` so `insert` cannot move
+                        // `fair_affine_transform` backward.
+                        let insert_now =
+                            SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
+                        target.insert(insert_now, thread, Placement::Migration);
+                    })
                 }
-            }
-
-            let insert_now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-            // SAFETY: `thread` is valid, `ThreadState::Ready`, non-idle, and not
-            // enqueued in any `RunQueue`, with its lock held by `_guard`, no aliasing
-            // references, interrupts disabled, and no `queue_lock_` held. Inside the
-            // callback, `target`'s `queue_lock_` is held.
-            unsafe {
-                Self::find_active_scheduler_for_thread(thread, |thread, target| {
-                    // Finish the transition and add the thread to the new target queue.
-                    // The Restore stage of the migration function will be called on the
-                    // new CPU the next time the thread becomes scheduled.
-                    debug_assert!(
-                        !core::ptr::eq(core::ptr::from_ref(target), this.cast_const())
-                            || !target.is_scheduler_active_locked()
-                    );
-                    target.insert(insert_now, thread, Placement::Migration);
-                })
-            }
-        };
+            };
 
         loop {
             // SAFETY:
@@ -3057,7 +3050,11 @@ impl Scheduler {
 
         drop(_trace);
         if cpus_to_reschedule_mask != 0 {
-            // SAFETY: Interrupts are disabled and no locks are held.
+            // SAFETY: Per the caller's contract, `PerCpu::initialize_boot` has completed, the
+            // current CPU has a live current `Thread` with an initialized preemption state,
+            // interrupts are disabled, no `ChainLockTransaction` or `queue_lock_` is held
+            // (`_queue_guard` above has been dropped), and `Self::reschedule_mask`'s
+            // local-preemption preconditions hold if `current_cpu` is targeted.
             unsafe { Self::reschedule_mask(cpus_to_reschedule_mask) };
         }
     }
@@ -3066,9 +3063,12 @@ impl Scheduler {
     /// is set, the thread will be migrated to satisfy the new constraint.
     ///
     /// # Safety
-    /// The caller must ensure `thread` points to a valid, initialized `Thread`, that
-    /// no `ChainLockTransaction` is active, and that `thread`'s lock is not held
-    /// (`TA_EXCL(chainlock_transaction_token, thread.get_lock())`).
+    /// The caller must ensure `PerCpu::initialize_boot` has completed, the current CPU has a
+    /// valid, live current `Thread` with an initialized preemption state, `thread` points to a
+    /// valid, initialized `Thread`, no `ChainLockTransaction`, `thread` lock, or scheduler
+    /// `queue_lock_` is held (`TA_EXCL(chainlock_transaction_token, thread.get_lock(),
+    /// queue_lock_)`), and either a preemption disable count is non-zero or
+    /// `Self::reschedule_mask`'s active-transaction local-preemption preconditions hold.
     pub unsafe fn set_cpu_affinity(
         thread: *mut Thread,
         affinity: CpuMask,
@@ -3311,7 +3311,12 @@ impl Scheduler {
                     ktrace::end_scope!(trace);
                     // SAFETY: `thread_lock` was acquired above in `token`.
                     unsafe { (*thread_lock).release(token) };
-                    // SAFETY: Interrupts are disabled and `token` now holds 0 locks.
+                    // SAFETY: `PerCpu::initialize_boot` has completed and the current CPU has a
+                    // live current `Thread` with an initialized preemption state per the caller's
+                    // contract. Interrupts are disabled by `IRQ_SAVE_OPTION`, no `queue_lock_` is
+                    // held (`_queue_guard` dropped above), `token` is finalized and holds 0 locks
+                    // after releasing `thread_lock`, and either a preemption disable count is
+                    // non-zero or `Self::reschedule_mask`'s local-preemption preconditions hold.
                     unsafe { Self::reschedule_mask(cpus_to_reschedule_mask) };
                     return TransactionResult::Value(previous_affinity);
                 }
@@ -3319,10 +3324,15 @@ impl Scheduler {
                 // The thread container is a wait queue.
                 // TODO(eieio): Why do we need to synchronize the affinity mask with the
                 // wait queue?
-                if thread_state == ThreadState::Blocked {
-                    // SAFETY: `thread` is in `ThreadState::Blocked` and `thread_lock` is held; this
-                    // function holds `thread`'s lock through the raw `thread_lock` only, so no
-                    // proof or guard for it exists.
+                if matches!(thread_state, ThreadState::Blocked | ThreadState::BlockedReadLock) {
+                    // SAFETY: `thread` is in `ThreadState::Blocked` or
+                    // `ThreadState::BlockedReadLock`, and `thread_lock` is held through the raw
+                    // `thread_lock` only, so no proof or guard for it exists.
+                    // `WaitQueueBase::block_etc_preamble_with_ptr` records a non-null
+                    // `blocking_wait_queue` together with the blocked state under both locks, and
+                    // every exit clears it only while holding `thread_lock` and restoring it or
+                    // changing `state` before releasing `thread_lock`. The wait queue remains live
+                    // while `thread` is blocked in it, and no proof or guard for `wq` exists here.
                     let wq_lock = unsafe {
                         let wq = thread_blocking_wait_queue(thread);
                         debug_assert!(!wq.is_null());
@@ -3337,7 +3347,11 @@ impl Scheduler {
                     }
 
                     ChainLockTransaction::finalize(token);
-                    // SAFETY: Both `thread_lock` and `wq_lock` are held exclusively.
+                    // SAFETY: `state_ptr` points to the valid, initialized `SchedulerState` of
+                    // `thread`. Both `thread_lock` and `wq_lock` (its sole container lock, since
+                    // `thread_lock` stays held across blocking until `thread` leaves its
+                    // scheduler) are held exclusively, excluding concurrent accesses to
+                    // `SchedulerState` (including `effective_profile` and `state` under `wq_lock`).
                     let previous_affinity =
                         unsafe { set_affinity(&mut *state_ptr, affinity, affinity_type) };
 
@@ -3349,7 +3363,14 @@ impl Scheduler {
                     return TransactionResult::Value(previous_affinity);
                 }
 
-                // The thread has no container (e.g. SLEEPING, SUSPENDED).
+                // The thread has no container (`Initial`, `Sleeping`, `Suspended`, or `Death`).
+                debug_assert!(matches!(
+                    thread_state,
+                    ThreadState::Initial
+                        | ThreadState::Sleeping
+                        | ThreadState::Suspended
+                        | ThreadState::Death
+                ));
                 ChainLockTransaction::finalize(token);
                 // SAFETY: `thread_lock` is held exclusively and `thread` has no container.
                 let previous_affinity =

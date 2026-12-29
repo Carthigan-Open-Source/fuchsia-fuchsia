@@ -856,6 +856,7 @@ async fn watch_nonexisting_table<
         &state_proxy,
         fnet_routes_ext::WatcherOptions {
             table_interest: Some(fnet_routes::TableInterest::Only(100)),
+            wake_group: None,
         },
     )
     .expect("failed to create watcher");
@@ -898,6 +899,7 @@ async fn route_watcher_in_specific_table<
             &state,
             fnet_routes_ext::WatcherOptions {
                 table_interest: Some(fnet_routes::TableInterest::Main(fnet_routes::Main)),
+                wake_group: None,
             },
         )
         .expect("failed to watch the main table")
@@ -939,7 +941,8 @@ async fn route_watcher_in_specific_table<
         fnet_routes_ext::event_stream_from_state_with_options::<I>(
             &state,
             fnet_routes_ext::WatcherOptions {
-                table_interest: Some(fnet_routes::TableInterest::Only(user_table_id.get()))
+                table_interest: Some(fnet_routes::TableInterest::Only(user_table_id.get())),
+                wake_group: None,
             }
         )
         .expect("failed to create event stream")

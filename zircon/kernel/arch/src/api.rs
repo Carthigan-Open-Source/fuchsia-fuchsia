@@ -24,21 +24,21 @@ pub type ArchInitFn = unsafe fn();
 pub type ArchLateInitPercpuFn = unsafe fn();
 pub type ArchEnterIdleStateFn = unsafe extern "C" fn();
 
-pub type ArchPrepareUspaceFn<Iframe> = unsafe extern "C" fn(&UserEntryState, *mut Iframe);
-pub type ArchEnterUspaceFn<Iframe> = unsafe extern "C" fn(*const Iframe) -> !;
+pub type ArchPrepareUspaceFn<Iframe> = unsafe fn(&UserEntryState, *mut Iframe);
+pub type ArchEnterUspaceFn<Iframe> = unsafe fn(*const Iframe) -> !;
 
-pub type ArchThreadInitializeFn = unsafe extern "C" fn(*mut core::ffi::c_void, usize);
-pub type ArchThreadConstructFirstFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+pub type ArchThreadInitializeFn = unsafe fn(*mut Thread, usize);
+pub type ArchThreadConstructFirstFn = unsafe fn(*mut Thread);
 pub type ArchContextSwitchFn = unsafe fn(*mut Thread, *mut Thread);
 pub type ArchGetCurrentCompilerThreadPointerFn = unsafe fn() -> *mut u8;
 pub type ArchGetCurrentThreadFn = unsafe fn() -> *mut Thread;
-pub type ArchSaveUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
-pub type ArchRestoreUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+pub type ArchSaveUserStateFn = unsafe fn(*mut Thread);
+pub type ArchRestoreUserStateFn = unsafe fn(*const Thread);
 pub type ArchDumpThreadFn = unsafe fn(*const Thread);
 pub type ArchThreadGetBlockedFpFn = unsafe fn(*const Thread) -> usize;
 pub type ArchSetSuspendedGeneralRegsFn =
-    unsafe extern "C" fn(*mut core::ffi::c_void, GeneralRegsSource, *mut core::ffi::c_void);
-pub type ArchResetSuspendedGeneralRegsFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+    unsafe fn(*mut Thread, GeneralRegsSource, *mut core::ffi::c_void);
+pub type ArchResetSuspendedGeneralRegsFn = unsafe fn(*mut Thread);
 pub type ArchGetInstructionPointerFn =
     unsafe fn(GeneralRegsSource, *const core::ffi::c_void) -> usize;
 pub type ArchSetReturnInstructionPointerFn =
@@ -69,6 +69,11 @@ pub type ArchDcacheLineSizeFn = fn() -> u32;
 pub type ArchIcacheLineSizeFn = fn() -> u32;
 pub type ArchVmFeaturesFn = fn() -> u32;
 
+// Syscall register ABI function pointer type aliases.
+pub type ArchSyscallArgFn<SyscallRegs> = fn(&SyscallRegs) -> u64;
+pub type ArchSyscallNumAndPcFn<SyscallRegs> = fn(&SyscallRegs) -> (u64, u64);
+pub type ArchSetSyscallReturnFn<SyscallRegs> = fn(&mut SyscallRegs, u64);
+
 // Restricted mode function pointer type aliases.
 pub type ArchValidateStatePreRestrictedEntryFn = fn(&zx_restricted_state_t) -> Result<(), Status>;
 pub type ArchSaveStatePreRestrictedEntryFn<NormalState> = fn(&mut NormalState);
@@ -97,6 +102,10 @@ macro_rules! assert_arch_signatures {
             let _: ArchEnterIdleStateFn = $arch::arch_enter_idle_state;
             let _: ArchPrepareUspaceFn<$arch::Iframe> = $arch::arch_prepare_uspace;
             let _: ArchEnterUspaceFn<$arch::Iframe> = $arch::arch_enter_uspace;
+            const fn assert_arch_thread<T: pin_init::Zeroable>() {
+                assert!(!core::mem::needs_drop::<T>());
+            }
+            assert_arch_thread::<$arch::ArchThread>();
             let _: ArchThreadInitializeFn = $arch::arch_thread_initialize;
             let _: ArchThreadConstructFirstFn = $arch::arch_thread_construct_first;
             let _: ArchContextSwitchFn = $arch::arch_context_switch;
@@ -136,6 +145,13 @@ macro_rules! assert_arch_signatures {
             let _: ArchDcacheLineSizeFn = $arch::arch_dcache_line_size;
             let _: ArchIcacheLineSizeFn = $arch::arch_icache_line_size;
             let _: ArchVmFeaturesFn = $arch::arch_vm_features;
+
+            // Syscall register ABI signatures
+            let _: GeneralRegsSource = $arch::SYSCALL_REGS_SOURCE;
+            let _: ArchSyscallArgFn<$arch::SyscallRegs> = $arch::syscall_arg::<0>;
+            let _: ArchSyscallArgFn<$arch::SyscallRegs> = $arch::syscall_arg::<7>;
+            let _: ArchSyscallNumAndPcFn<$arch::SyscallRegs> = $arch::syscall_num_and_pc;
+            let _: ArchSetSyscallReturnFn<$arch::SyscallRegs> = $arch::set_syscall_return;
 
             // Restricted mode signatures
             let _: ArchValidateStatePreRestrictedEntryFn =

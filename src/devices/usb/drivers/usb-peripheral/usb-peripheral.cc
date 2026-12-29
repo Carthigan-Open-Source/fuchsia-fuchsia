@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/listnode.h>
 #include <zircon/types.h>
@@ -142,7 +143,112 @@ struct formatter<fendpoint::wire::EndpointInfo> : formatter<string_view> {
 
 namespace usb_peripheral {
 
+bool UsbPeripheral::Ep0Session::Handle::is_active() const {
+  return state_ && id_ != 0 && state_->pending.contains(id_);
+}
+
+UsbPeripheral::Ep0Session::Completer UsbPeripheral::Ep0Session::Handle::Take() {
+  const uint64_t id = std::exchange(id_, 0);
+  if (!state_ || id == 0) {
+    return nullptr;
+  }
+  auto it = state_->pending.find(id);
+  if (it == state_->pending.end()) {
+    return nullptr;
+  }
+  Completer completer = std::move(it->second);
+  state_->pending.erase(it);
+  return completer;
+}
+
+UsbPeripheral::Ep0Session::EndReason UsbPeripheral::Ep0Session::Handle::end_reason() const {
+  return state_ ? state_->end_reason : EndReason::kActive;
+}
+
+void UsbPeripheral::Ep0Session::Handle::Complete(zx::result<std::vector<uint8_t>> result) {
+  if (Completer completer = Take()) {
+    completer(std::move(result));
+  }
+}
+
+void UsbPeripheral::Ep0Session::Handle::Complete(zx_status_t status) {
+  if (status == ZX_OK) {
+    Complete(zx::ok(std::vector<uint8_t>{}));
+  } else {
+    Complete(zx::error(status));
+  }
+}
+
+UsbPeripheral::Ep0Session::~Ep0Session() { ZX_DEBUG_ASSERT(state_->pending.empty()); }
+
+UsbPeripheral::Ep0Session::Handle UsbPeripheral::Ep0Session::Track(Completer completer) {
+  ZX_DEBUG_ASSERT(completer);
+  const uint64_t id = ++state_->next_id;
+  state_->pending.emplace(id, std::move(completer));
+  return Handle(state_, id);
+}
+
+UsbPeripheral::Ep0Session::Handle UsbPeripheral::Ep0Session::Track(
+    fit::callback<void(zx_status_t)> completer) {
+  ZX_DEBUG_ASSERT(completer);
+  return Track(
+      [completer = std::move(completer)](const zx::result<std::vector<uint8_t>>& result) mutable {
+        completer(result.status_value());
+      });
+}
+
+std::map<uint64_t, UsbPeripheral::Ep0Session::Completer> UsbPeripheral::Ep0Session::Reset(
+    EndReason reason) {
+  ZX_DEBUG_ASSERT(reason != EndReason::kActive);
+  std::shared_ptr<State> old_state = std::exchange(state_, std::make_shared<State>());
+  old_state->end_reason = reason;
+  return std::exchange(old_state->pending, {});
+}
+
+void UsbPeripheral::ResetEp0Session(Ep0EndReason reason) {
+  const zx_status_t abort_status =
+      reason == Ep0EndReason::kIntentionalTeardown ? ZX_ERR_NOT_SUPPORTED : ZX_ERR_CANCELED;
+  // Swap out the session before invoking completers so callbacks observe the new session and
+  // expired handles.
+  std::map<uint64_t, Ep0Session::Completer> pending = ep0_session_.Reset(reason);
+  if (!pending.empty()) {
+    if (reason == Ep0EndReason::kUnexpectedUnbind) {
+      fdf::error(
+          "UsbPeripheral: aborting {} in-flight EP0 request(s) after unexpected function unbind "
+          "(state={})",
+          pending.size(), state_);
+    } else if (reason == Ep0EndReason::kIntentionalTeardown) {
+      fdf::debug(
+          "UsbPeripheral: aborting {} in-flight EP0 request(s) during intentional teardown "
+          "(state={})",
+          pending.size(), state_);
+    }
+  }
+  for (auto& [id, completer] : pending) {
+    if (completer) {
+      completer(zx::error(abort_status));
+    }
+  }
+}
+
+void UsbPeripheral::ClearFunctionEndpoints(size_t function_index) {
+  for (size_t i = 0; i < std::size(endpoint_map_); ++i) {
+    if (endpoint_map_[i] == function_index) {
+      const uint8_t ep_addr = EpIndexToAddress(static_cast<uint8_t>(i));
+      ClearStalledEp(ep_addr);
+      ClearEnabledEp(ep_addr);
+    }
+  }
+}
+
 UsbPeripheral::~UsbPeripheral() {
+  // Abort tracked EP0 completers before stopping `intf_srv_` or destroying `dci_inspect_`, because
+  // `UsbDciInterfaceServer::Control` replies and records Inspect metrics on `this`.
+  ResetEp0Session(Ep0EndReason::kIntentionalTeardown);
+  if (auto pending = std::exchange(pending_set_configuration_, std::nullopt);
+      pending.has_value() && pending->completer) {
+    pending->completer(ZX_ERR_NOT_SUPPORTED);
+  }
   intf_srv_.Stop();
   bindings_.RemoveAll();
   pending_add_functions_completer_ = nullptr;
@@ -190,7 +296,14 @@ void UsbPeripheral::UsbDciCancelAll(uint8_t ep_address, fit::callback<void(zx_st
         }
         if (result->is_error()) {
           zx_status_t status = result->error_value();
-          fdf::error("CancelAll failed (DCI error): {}", zx_status_get_string(status));
+          // `CompleteFunctionsTeardown()` holds `state_` in `kClearingFunctions` or
+          // `kStoppingDriver` via `pending_endpoint_teardowns_` until this callback finishes.
+          if (IsIntentionalTeardown() && IsDciTeardownError(status)) {
+            fdf::debug("CancelAll(0x{:02x}) aborted during intentional teardown: {}", ep_address,
+                       zx_status_get_string(status));
+          } else {
+            fdf::error("CancelAll failed (DCI error): {}", zx_status_get_string(status));
+          }
           if (callback) {
             callback(status);
           }
@@ -221,7 +334,8 @@ void UsbPeripheral::UsbDciEndpointSetStall(uint8_t ep_address,
   fidl::Arena arena;
   dci_.buffer(arena)
       ->EndpointSetStall(ep_address)
-      .Then([this, ep_address, ep_index, seq, callback = std::move(callback)](
+      .Then([this, ep_address, ep_index, seq, end_reason = ep0_session_.end_reason(),
+             callback = std::move(callback)](
                 fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::EndpointSetStall>&
                     result) mutable {
         if (!result.ok()) {
@@ -235,10 +349,16 @@ void UsbPeripheral::UsbDciEndpointSetStall(uint8_t ep_address,
           return;
         }
         if (result->is_error()) {
-          fdf::error("EndpointSetStall(0x{:02x}) failed: {}", ep_address,
-                     zx_status_get_string(result->error_value()));
+          zx_status_t status = result->error_value();
+          if (IsIntentionalTeardownFor(*end_reason) && IsDciTeardownError(status)) {
+            fdf::debug("EndpointSetStall(0x{:02x}) aborted during intentional teardown: {}",
+                       ep_address, zx_status_get_string(status));
+          } else {
+            fdf::error("EndpointSetStall(0x{:02x}) failed: {}", ep_address,
+                       zx_status_get_string(status));
+          }
           if (callback) {
-            callback(result->error_value());
+            callback(status);
           }
           return;
         }
@@ -1266,6 +1386,7 @@ void UsbPeripheral::CheckAndStartController(fit::callback<void(zx_status_t)> cal
           pending_set_configuration_.reset();
         }
         SetState(DeviceState::kWaitForFunctionBind);
+        ResetEp0Session(Ep0EndReason::kDisconnected);
       }
       if (canceled_completer) {
         canceled_completer(ZX_ERR_CANCELED);
@@ -1396,10 +1517,12 @@ void UsbPeripheral::ScheduleUnconfigureBatch(
 // their endpoints cancel in-flight transfers and disable cleanly while the controller is still
 // running, stops the controller (`StopController()`), and transitions back to
 // `kWaitForFunctionBind`.
-void UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complete) {
+void UsbPeripheral::FunctionUnregistered(size_t function_index, bool intentional,
+                                         fit::callback<void()> on_complete) {
   TRACE_DURATION("usb-peripheral", __func__);
   bool should_stop_hardware = false;
   bool wait_for_stop_only = false;
+  bool reset_session = false;
   fit::callback<void(zx_status_t)> canceled_completer;
   fit::callback<void()> immediate_on_complete;
   std::vector<std::shared_ptr<UsbFunction>> functions_to_unconfigure;
@@ -1407,10 +1530,11 @@ void UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complete) {
   if (state_ == DeviceState::kStarting || state_ == DeviceState::kPeripheralReady ||
       state_ == DeviceState::kHostConnected) {
     fdf::info(
-        "UsbPeripheral: Function unregistered (Deconfigure); taking peripheral offline "
+        "UsbPeripheral: Function unregistered ({}); taking peripheral offline "
         "(state {} -> kUnregisteringFunction -> kWaitForFunctionBind)",
-        state_);
+        intentional ? "Deconfigure" : "channel closed", state_);
     SetState(DeviceState::kUnregisteringFunction);
+    reset_session = true;
     configuration_ = 0;
     ClearAllStalledEps();
     ClearAllEnabledEps();
@@ -1429,7 +1553,14 @@ void UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complete) {
             ClearAllStalledEps();
             ClearAllEnabledEps();
             if (state_ == DeviceState::kUnregisteringFunction) {
+              const bool was_intentional = intentional_unregister_;
               SetState(DeviceState::kWaitForFunctionBind);
+              if (was_intentional) {
+                // Close the teardown-window session so late non-EP0 DCI replies (such as
+                // EndpointSetStall issued during unregistration) still log expected teardown
+                // errors at debug severity.
+                ResetEp0Session(Ep0EndReason::kIntentionalTeardown);
+              }
             }
             if (on_complete) {
               on_complete();
@@ -1454,11 +1585,32 @@ void UsbPeripheral::FunctionUnregistered(fit::callback<void()> on_complete) {
     wait_for_stop_only = true;
     immediate_on_complete = std::move(on_complete);
   } else {
+    if (state_ == DeviceState::kWaitForFunctionBind) {
+      // Advance this function's endpoint fences without disturbing sibling functions, because the
+      // controller is not running and does not sweep all endpoints here.
+      ClearFunctionEndpoints(function_index);
+      configuration_ = 0;
+      if (auto pending = std::exchange(pending_set_configuration_, std::nullopt)) {
+        canceled_completer = std::move(pending->completer);
+      }
+      reset_session = true;
+    }
     immediate_on_complete = std::move(on_complete);
   }
 
+  if (intentional && state_ == DeviceState::kUnregisteringFunction) {
+    intentional_unregister_ = true;
+    reset_session = true;
+  }
+
+  const bool intentional_teardown = intentional || IsIntentionalTeardown();
+  if (reset_session) {
+    ResetEp0Session(intentional_teardown ? Ep0EndReason::kIntentionalTeardown
+                                         : Ep0EndReason::kUnexpectedUnbind);
+  }
+
   if (canceled_completer) {
-    canceled_completer(ZX_ERR_CANCELED);
+    canceled_completer(intentional_teardown ? ZX_ERR_NOT_SUPPORTED : ZX_ERR_CANCELED);
   }
 
   if (wait_for_stop_only) {
@@ -1623,6 +1775,9 @@ void UsbPeripheral::StopController(fit::callback<void(zx_status_t)> callback) {
 void UsbPeripheral::SetState(DeviceState state) {
   fdf::info("UsbPeripheral: State transition {} -> {}", state_, state);
   state_ = state;
+  if (state_ != DeviceState::kUnregisteringFunction) {
+    intentional_unregister_ = false;
+  }
   dci_inspect_.UpdateState(std::format("{}", state));
 }
 
@@ -2589,9 +2744,15 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
   fdf::info("Configuration {}", configuration);
 
   if (IsStoppingOrClearing()) {
-    fdf::warn("SetConfiguration({}) rejected: peripheral is stopping or clearing (state={}).",
-              configuration, state_);
-    completer(ZX_ERR_BAD_STATE);
+    if (IsIntentionalTeardown()) {
+      fdf::debug("SetConfiguration({}) rejected during intentional teardown (state={}).",
+                 configuration, state_);
+      completer(ZX_ERR_NOT_SUPPORTED);
+    } else {
+      fdf::warn("SetConfiguration({}) rejected: peripheral is stopping or clearing (state={}).",
+                configuration, state_);
+      completer(ZX_ERR_BAD_STATE);
+    }
     return;
   }
   if (configuration > configurations_.size()) {
@@ -2640,6 +2801,7 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
   configuring_functions_ = true;
   fdescriptor::UsbSpeed speed = speed_;
   std::array<uint64_t, USB_MAX_EPS> ep_reset_gen_snapshot = ep_reset_gen_;
+  Ep0Session::Handle handle = ep0_session_.Track(std::move(completer));
 
   std::vector<fpromise::promise<void, zx_status_t>> promises;
   promises.reserve(functions_to_configure.size());
@@ -2667,7 +2829,7 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
 
   auto join_task =
       fpromise::join_promise_vector(std::move(promises))
-          .then([this, configuration, ep_reset_gen_snapshot, completer = std::move(completer)](
+          .then([this, configuration, ep_reset_gen_snapshot, handle = std::move(handle)](
                     fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>&
                         results) mutable {
             zx_status_t final_status = ZX_OK;
@@ -2675,7 +2837,6 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
               for (auto& res : results.value()) {
                 if (res.is_error()) {
                   final_status = res.error();
-                  fdf::error("Failed to set configuration: {}", zx_status_get_string(final_status));
                   break;
                 }
               }
@@ -2685,9 +2846,16 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
 
             std::vector<uint8_t> eps_to_clear;
             std::set<uint8_t> previously_stalled_eps;
-            if (IsStoppingOrClearing() || unconfiguring_functions_) {
-              final_status = ZX_ERR_CANCELED;
-            } else if (final_status == ZX_OK) {
+            if (!handle.is_active()) {
+              fdf::debug("SetConfiguration({}) aborted after session reset (state={})",
+                         configuration, state_);
+            } else if (final_status != ZX_OK) {
+              fdf::error("Failed to set configuration: {}", zx_status_get_string(final_status));
+            } else {
+              // Take this request's completer before resetting the session so other in-flight EP0
+              // requests abort without aborting this SET_CONFIGURATION, and keep
+              // `pending_set_configuration_` intact for `finalize`.
+              Ep0Session::Completer cb = handle.Take();
               configuration_ = configuration;
               dci_inspect_.RecordSetConfiguration(configuration);
 
@@ -2725,29 +2893,37 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
                 std::fill(std::begin(configurations_[configuration_ - 1].alternate_setting),
                           std::end(configurations_[configuration_ - 1].alternate_setting), 0);
               }
+
+              ResetEp0Session(Ep0EndReason::kReconfigured);
+              handle = ep0_session_.Track(std::move(cb));
             }
 
             // Keep configuring_functions_ = true and pending_set_configuration_ intact until
             // ClearEndpointStalls finishes so overlapping SetConfiguration calls stay serialized
             // and disconnects/teardowns can cancel pending_set_configuration_.
-            auto finalize = [this, completer = std::move(completer), final_status]() mutable {
-              zx_status_t status = final_status;
+            auto finalize = [this, handle = std::move(handle), final_status] mutable {
               std::optional<PendingSetConfiguration> next_set_config;
               fit::callback<void(zx_status_t)> canceled_next_completer;
+              zx_status_t canceled_next_status = ZX_ERR_CANCELED;
               configuring_functions_ = false;
-              if (IsStoppingOrClearing() || unconfiguring_functions_) {
-                status = ZX_ERR_CANCELED;
-                if (pending_set_configuration_.has_value()) {
+              // Prior disconnects, FunctionUnregistered(), ClearFunctions(), and start failures
+              // already discarded any queued request from older sessions. Only cancel a pending
+              // request if teardown is currently active; leave it for
+              // OnDisconnectUnconfigureComplete() if a disconnect unconfigure batch is still in
+              // flight.
+              if (pending_set_configuration_.has_value()) {
+                if (IsStoppingOrClearing()) {
                   canceled_next_completer = std::move(pending_set_configuration_->completer);
+                  canceled_next_status = TeardownCancelStatus();
+                  pending_set_configuration_.reset();
+                } else if (!unconfiguring_functions_) {
+                  next_set_config = std::move(pending_set_configuration_);
                   pending_set_configuration_.reset();
                 }
-              } else if (pending_set_configuration_.has_value()) {
-                next_set_config = std::move(pending_set_configuration_);
-                pending_set_configuration_.reset();
               }
-              completer(status);
+              handle.Complete(final_status);
               if (canceled_next_completer) {
-                canceled_next_completer(ZX_ERR_CANCELED);
+                canceled_next_completer(canceled_next_status);
               }
               if (next_set_config.has_value()) {
                 SetConfiguration(next_set_config->configuration,
@@ -2755,7 +2931,7 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
               }
             };
 
-            if (final_status == ZX_OK && !eps_to_clear.empty()) {
+            if (!eps_to_clear.empty()) {
               ClearEndpointStalls(std::move(eps_to_clear), std::move(previously_stalled_eps),
                                   std::move(finalize));
               return;
@@ -2812,74 +2988,75 @@ void UsbPeripheral::SetInterface(uint8_t interface, uint8_t alt_setting,
 
   auto func_idx = function->function_index();
   std::array<uint64_t, USB_MAX_EPS> ep_reset_gen_snapshot = ep_reset_gen_;
-  fpromise::bridge<zx_status_t, void> bridge;
-  function->SetInterface(interface, alt_setting,
-                         [completer = std::move(bridge.completer)](zx_status_t status) mutable {
-                           completer.complete_ok(status);
-                         });
+  Ep0Session::Handle handle = ep0_session_.Track(std::move(completer));
+  std::weak_ptr<UsbFunction> weak_function = function;
+  // Pass the handle directly (without an fpromise::bridge) so a peer-closed response completes
+  // synchronously before on_fidl_error() resets the session with ZX_ERR_CANCELED.
+  function->SetInterface(
+      interface, alt_setting,
+      [this, weak_function = std::move(weak_function), interface, alt_setting, target_config,
+       func_idx, ep_reset_gen_snapshot, handle = std::move(handle)](zx_status_t status) mutable {
+        if (!handle.is_active()) {
+          return;
+        }
+        if (status != ZX_OK) {
+          handle.Complete(status);
+          return;
+        }
+        std::shared_ptr<UsbFunction> function = weak_function.lock();
+        if (!function || configuration_ != target_config || configuration_ == 0 ||
+            configuration_ > configurations_.size()) {
+          handle.Complete(TeardownCancelStatus());
+          return;
+        }
+        // USB 2.0 § 9.4.5: A SetInterface request for an interface resets the halt
+        // status and data toggle sequence to 0 for each endpoint associated with that
+        // interface.
+        std::optional<std::vector<uint8_t>> iface_eps =
+            function->GetEndpointsForInterface(interface, alt_setting);
 
-  auto task =
-      bridge.consumer.promise_or(fpromise::ok(ZX_ERR_CANCELED))
-          .then([this, function, interface, alt_setting, target_config, func_idx,
-                 ep_reset_gen_snapshot, completer = std::move(completer)](
-                    fpromise::result<zx_status_t, void>& result) mutable {
-            zx_status_t status = result.is_ok() ? result.value() : ZX_ERR_CANCELED;
-            if (status == ZX_OK) {
-              // USB 2.0 § 9.4.5: A SetInterface request for an interface resets the halt
-              // status and data toggle sequence to 0 for each endpoint associated with that
-              // interface.
-              std::optional<std::vector<uint8_t>> iface_eps =
-                  function->GetEndpointsForInterface(interface, alt_setting);
+        std::vector<uint8_t> eps_to_clear;
+        std::set<uint8_t> previously_stalled_eps;
+        configurations_[configuration_ - 1].alternate_setting[interface] = alt_setting;
 
-              std::vector<uint8_t> eps_to_clear;
-              std::set<uint8_t> previously_stalled_eps;
-              if (configuration_ == target_config && configuration_ > 0 &&
-                  configuration_ <= configurations_.size()) {
-                configurations_[configuration_ - 1].alternate_setting[interface] = alt_setting;
-
-                std::vector<uint8_t> candidate_eps;
-                if (iface_eps.has_value()) {
-                  candidate_eps = std::move(*iface_eps);
-                } else {
-                  // Fallback ONLY if descriptors are genuinely missing (e.g. mock test
-                  // functions). Start from ep_idx = 1 since Endpoint 0 (control pipe) is
-                  // never assigned to functions.
-                  for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
-                    if (ep_idx != 16 && endpoint_map_[ep_idx] == func_idx) {
-                      candidate_eps.push_back(EpIndexToAddress(static_cast<uint8_t>(ep_idx)));
-                    }
-                  }
-                }
-                // Erase each endpoint from stalled_eps_ before calling DCI so USB 2.0 § 9.4.5
-                // protocol halt state is cleared even if DCI fails. Always issue
-                // EndpointClearStall for endpoints still in stalled_eps_, and only issue it as a
-                // fallback for enabled endpoints that the function did not already re-initialize
-                // (via DisableEndpoint + ConfigureEndpoint) or clear itself.
-                for (uint8_t ep_addr : candidate_eps) {
-                  const bool was_stalled = stalled_eps_.contains(ep_addr);
-                  if (was_stalled) {
-                    previously_stalled_eps.insert(ep_addr);
-                  }
-                  ClearStalledEp(ep_addr);
-                  std::optional<uint8_t> ep_idx = TryEndpointAddressToIndex(ep_addr);
-                  if (was_stalled || (ep_idx.has_value() && *ep_idx != 0 && *ep_idx != 16 &&
-                                      enabled_eps_[*ep_idx] &&
-                                      ep_reset_gen_[*ep_idx] == ep_reset_gen_snapshot[*ep_idx])) {
-                    eps_to_clear.push_back(ep_addr);
-                  }
-                }
-              }
-              if (!eps_to_clear.empty()) {
-                ClearEndpointStalls(
-                    std::move(eps_to_clear), std::move(previously_stalled_eps),
-                    [completer = std::move(completer), status]() mutable { completer(status); });
-                return;
-              }
+        std::vector<uint8_t> candidate_eps;
+        if (iface_eps.has_value()) {
+          candidate_eps = std::move(*iface_eps);
+        } else {
+          // Fallback ONLY if descriptors are genuinely missing (e.g. mock test
+          // functions). Start from ep_idx = 1 since Endpoint 0 (control pipe) is
+          // never assigned to functions.
+          for (size_t ep_idx = 1; ep_idx < std::size(endpoint_map_); ++ep_idx) {
+            if (ep_idx != 16 && endpoint_map_[ep_idx] == func_idx) {
+              candidate_eps.push_back(EpIndexToAddress(static_cast<uint8_t>(ep_idx)));
             }
-            completer(status);
-          });
-
-  executor_->schedule_task(std::move(task).wrap_with(scope_));
+          }
+        }
+        // Erase each endpoint from stalled_eps_ before calling DCI so USB 2.0 § 9.4.5
+        // protocol halt state is cleared even if DCI fails. Always issue
+        // EndpointClearStall for endpoints still in stalled_eps_, and only issue it as a
+        // fallback for enabled endpoints that the function did not already re-initialize
+        // (via DisableEndpoint + ConfigureEndpoint) or clear itself.
+        for (uint8_t ep_addr : candidate_eps) {
+          const bool was_stalled = stalled_eps_.contains(ep_addr);
+          if (was_stalled) {
+            previously_stalled_eps.insert(ep_addr);
+          }
+          ClearStalledEp(ep_addr);
+          std::optional<uint8_t> ep_idx = TryEndpointAddressToIndex(ep_addr);
+          if (was_stalled ||
+              (ep_idx.has_value() && *ep_idx != 0 && *ep_idx != 16 && enabled_eps_[*ep_idx] &&
+               ep_reset_gen_[*ep_idx] == ep_reset_gen_snapshot[*ep_idx])) {
+            eps_to_clear.push_back(ep_addr);
+          }
+        }
+        if (!eps_to_clear.empty()) {
+          ClearEndpointStalls(std::move(eps_to_clear), std::move(previously_stalled_eps),
+                              [handle = std::move(handle)] mutable { handle.Complete(ZX_OK); });
+          return;
+        }
+        handle.Complete(ZX_OK);
+      });
 }
 
 zx::result<size_t> UsbPeripheral::AddFunction(UsbConfiguration& config, FunctionDescriptor desc) {
@@ -2905,14 +3082,23 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
         "UsbPeripheral::ClearFunctions: deferring until in-flight AddFunctionDevices completes "
         "(stopping={})",
         stopping_driver);
-    if (!pending_clear_after_add_.has_value()) {
+    const bool first_deferral = !pending_clear_after_add_.has_value();
+    if (first_deferral) {
       pending_clear_after_add_.emplace();
+      configuration_ = 0;
     }
     if (stopping_driver) {
       pending_clear_after_add_->stopping_driver = true;
     }
     if (callback) {
       pending_clear_after_add_->callbacks.push_back(std::move(*callback));
+    }
+    if (first_deferral) {
+      auto pending_set_config = std::exchange(pending_set_configuration_, std::nullopt);
+      ResetEp0Session(Ep0EndReason::kIntentionalTeardown);
+      if (pending_set_config.has_value() && pending_set_config->completer) {
+        pending_set_config->completer(ZX_ERR_NOT_SUPPORTED);
+      }
     }
     return;
   }
@@ -2922,6 +3108,11 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
     SetState(DeviceState::kStoppingDriver);
     if (prev_state == DeviceState::kNoConfiguration && !clear_in_progress_ &&
         pending_endpoint_teardowns_ == 0) {
+      auto pending_set_config = std::exchange(pending_set_configuration_, std::nullopt);
+      ResetEp0Session(Ep0EndReason::kIntentionalTeardown);
+      if (pending_set_config.has_value() && pending_set_config->completer) {
+        pending_set_config->completer(ZX_ERR_NOT_SUPPORTED);
+      }
       if (callback && *callback) {
         (*callback)();
       }
@@ -2937,6 +3128,9 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
   if (clear_in_progress_ || prev_state == DeviceState::kClearingFunctions ||
       prev_state == DeviceState::kStoppingDriver) {
     fdf::info("Already in process of clearing the functions (state={})", state_);
+    if (stopping_driver) {
+      ResetEp0Session(Ep0EndReason::kIntentionalTeardown);
+    }
     CheckAllFunctionsCleared();
     return;
   }
@@ -2975,8 +3169,9 @@ void UsbPeripheral::ClearFunctions(std::optional<fit::callback<void()>> callback
       },
       /*prioritize_callback=*/false, &immediate_callbacks);
 
+  ResetEp0Session(Ep0EndReason::kIntentionalTeardown);
   if (canceled_completer) {
-    canceled_completer(ZX_ERR_CANCELED);
+    canceled_completer(TeardownCancelStatus());
   }
 
   ScheduleUnconfigureBatch(std::move(functions_to_unconfigure), std::move(immediate_callbacks));
@@ -3031,7 +3226,7 @@ void UsbPeripheral::CompleteFunctionsTeardown(std::vector<std::weak_ptr<UsbFunct
     }
 
     if (canceled_completer) {
-      canceled_completer(ZX_ERR_CANCELED);
+      canceled_completer(TeardownCancelStatus());
     }
 
     auto finish_removal = [this, to_teardown = std::move(to_teardown)]() {
@@ -3093,6 +3288,7 @@ void UsbPeripheral::CheckAllFunctionsCleared() {
   functions_.clear();
   resource_release_generations_.clear();
   config_generation_++;  // Increment configuration generation fence.
+  const bool intentional_teardown = IsIntentionalTeardown();
   if (state_ != DeviceState::kStoppingDriver) {
     if (configurations_.empty() || !on_all_functions_cleared_.empty()) {
       SetState(DeviceState::kNoConfiguration);
@@ -3100,6 +3296,8 @@ void UsbPeripheral::CheckAllFunctionsCleared() {
       SetState(DeviceState::kWaitForFunctionBind);
     }
   }
+  ResetEp0Session(intentional_teardown ? Ep0EndReason::kIntentionalTeardown
+                                       : Ep0EndReason::kUnexpectedUnbind);
   bool send_event = listener_.is_valid();
   std::vector<fit::callback<void()>> callbacks = std::move(on_all_functions_cleared_);
   on_all_functions_cleared_.clear();
@@ -3225,51 +3423,55 @@ void UsbPeripheral::FinishAddFunctionDevices() {
   }
 }
 
-void UsbPeripheral::DispatchControlToFunctions(
-    const fdescriptor::wire::UsbSetup& setup, std::vector<uint8_t> write_data,
-    std::vector<std::shared_ptr<UsbFunction>> functions, size_t index, bool is_device_recipient,
-    fit::callback<void(zx::result<std::vector<uint8_t>>)> completer) {
-  while (index < functions.size() && !functions[index]) {
+void UsbPeripheral::DispatchControlToFunctions(const fdescriptor::wire::UsbSetup& setup,
+                                               std::vector<uint8_t> write_data,
+                                               std::vector<std::weak_ptr<UsbFunction>> functions,
+                                               size_t index, bool is_device_recipient,
+                                               Ep0Session::Handle handle) {
+  std::shared_ptr<UsbFunction> function;
+  while (index < functions.size()) {
+    function = functions[index].lock();
+    if (function) {
+      break;
+    }
     ++index;
   }
-  if (index >= functions.size()) {
+  if (!function) {
     if (is_device_recipient) {
       fdf::debug(
           "CommonControl: USB_RECIP_DEVICE request {:#02X} (req: {:#02X}) not handled by any function",
           setup.bm_request_type, setup.b_request);
     }
-    completer(zx::error(ZX_ERR_NOT_SUPPORTED));
+    handle.Complete(zx::error(ZX_ERR_NOT_SUPPORTED));
     return;
   }
 
-  std::shared_ptr<UsbFunction> function = functions[index];
   std::vector<uint8_t> next_write_data;
   if (is_device_recipient && index + 1 < functions.size()) {
     next_write_data = write_data;
   }
-  fpromise::bridge<zx::result<std::vector<uint8_t>>, void> bridge;
+  // Pass the handle and weak pointers directly (without an fpromise::bridge) so a peer-closed
+  // response completes synchronously before on_fidl_error() resets the session, and the FIDL
+  // ResponseContext never extends a UsbFunction's lifetime.
   function->Control(
       setup, write_data,
-      [completer = std::move(bridge.completer)](zx::result<std::vector<uint8_t>> result) mutable {
-        completer.complete_ok(std::move(result));
+      [this, setup, write_data = std::move(next_write_data), functions = std::move(functions),
+       index, is_device_recipient,
+       handle = std::move(handle)](UsbFunction::ControlResult outcome) mutable {
+        if (!handle.is_active()) {
+          return;
+        }
+        // Stop on fatal FIDL transport errors (including peer-close epitaphs) because FIDL runs
+        // ReleaseResponseContexts() before on_fidl_error() resets the session; otherwise a failed
+        // function interface would forward to the next function or collapse into
+        // ZX_ERR_NOT_SUPPORTED.
+        if (outcome.result.is_ok() || !is_device_recipient || outcome.transport_error) {
+          handle.Complete(std::move(outcome.result));
+          return;
+        }
+        DispatchControlToFunctions(setup, std::move(write_data), std::move(functions), index + 1,
+                                   is_device_recipient, std::move(handle));
       });
-
-  auto task =
-      bridge.consumer.promise_or(fpromise::ok(zx::error(ZX_ERR_CANCELED)))
-          .then([this, setup, write_data = std::move(next_write_data),
-                 functions = std::move(functions), index, is_device_recipient,
-                 completer = std::move(completer)](
-                    fpromise::result<zx::result<std::vector<uint8_t>>, void>& res) mutable {
-            zx::result<std::vector<uint8_t>> result =
-                res.is_ok() ? std::move(res.value()) : zx::error(ZX_ERR_CANCELED);
-            if (result.is_ok() || !is_device_recipient) {
-              completer(std::move(result));
-              return;
-            }
-            DispatchControlToFunctions(setup, std::move(write_data), std::move(functions),
-                                       index + 1, is_device_recipient, std::move(completer));
-          });
-  executor_->schedule_task(std::move(task).wrap_with(scope_));
 }
 
 void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
@@ -3369,7 +3571,7 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
         completer(zx::error(ZX_ERR_BAD_STATE));
         return;
       }
-      std::vector<std::shared_ptr<UsbFunction>> funcs_to_call;
+      std::vector<std::weak_ptr<UsbFunction>> funcs_to_call;
       const auto& configuration = configurations_[configuration_ - 1];
       for (size_t function_index : configuration.functions) {
         if (function_index < functions_.size() && functions_[function_index]) {
@@ -3377,9 +3579,10 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
         }
       }
 
-      DispatchControlToFunctions(
-          setup, std::vector<uint8_t>(write_buffer.begin(), write_buffer.end()),
-          std::move(funcs_to_call), 0, /*is_device_recipient=*/true, std::move(completer));
+      DispatchControlToFunctions(setup,
+                                 std::vector<uint8_t>(write_buffer.begin(), write_buffer.end()),
+                                 std::move(funcs_to_call), 0, /*is_device_recipient=*/true,
+                                 ep0_session_.Track(std::move(completer)));
       return;
     }
     case fidl::ToUnderlying(fdescriptor::RequestRecipient::kInterface): {
@@ -3445,8 +3648,8 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
 
       if (function) {
         DispatchControlToFunctions(
-            setup, std::vector<uint8_t>(write_buffer.begin(), write_buffer.end()),
-            {std::move(function)}, 0, /*is_device_recipient=*/false, std::move(completer));
+            setup, std::vector<uint8_t>(write_buffer.begin(), write_buffer.end()), {function}, 0,
+            /*is_device_recipient=*/false, ep0_session_.Track(std::move(completer)));
         return;
       }
       break;
@@ -3511,14 +3714,10 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
           completer(zx::error(ZX_ERR_NOT_SUPPORTED));
           return;
         }
-        UsbDciEndpointSetStall(ep_addr,
-                               [completer = std::move(completer)](zx_status_t status) mutable {
-                                 if (status != ZX_OK) {
-                                   completer(zx::error(status));
-                                 } else {
-                                   completer(zx::ok(std::vector<uint8_t>()));
-                                 }
-                               });
+        Ep0Session::Handle handle = ep0_session_.Track(std::move(completer));
+        UsbDciEndpointSetStall(ep_addr, [handle = std::move(handle)](zx_status_t status) mutable {
+          handle.Complete(status);
+        });
         return;
       }
       if (request_type == kStandardEndpointOut &&
@@ -3528,15 +3727,21 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
           return;
         }
         if (!is_ep0) {
+          Ep0Session::Handle handle = ep0_session_.Track(std::move(completer));
           UsbDciEndpointClearStall(
-              ep_addr, [ep_addr, completer = std::move(completer)](zx_status_t status) mutable {
+              ep_addr, [this, ep_addr, handle = std::move(handle)](zx_status_t status) mutable {
                 if (status != ZX_OK) {
-                  fdf::error("CommonControl: EndpointClearStall(0x{:02x}) failed: {}", ep_addr,
-                             zx_status_get_string(status));
-                  completer(zx::error(status));
-                  return;
+                  if (IsIntentionalTeardownFor(handle.end_reason()) && IsDciTeardownError(status)) {
+                    fdf::debug(
+                        "CommonControl: EndpointClearStall(0x{:02x}) aborted during intentional "
+                        "teardown: {}",
+                        ep_addr, zx_status_get_string(status));
+                  } else {
+                    fdf::error("CommonControl: EndpointClearStall(0x{:02x}) failed: {}", ep_addr,
+                               zx_status_get_string(status));
+                  }
                 }
-                completer(zx::ok(std::vector<uint8_t>()));
+                handle.Complete(status);
               });
           return;
         }
@@ -3549,8 +3754,8 @@ void UsbPeripheral::CommonControl(const fdescriptor::wire::UsbSetup& setup,
       // delegate to the function driver for the endpoint
       if (function) {
         DispatchControlToFunctions(
-            setup, std::vector<uint8_t>(write_buffer.begin(), write_buffer.end()),
-            {std::move(function)}, 0, /*is_device_recipient=*/false, std::move(completer));
+            setup, std::vector<uint8_t>(write_buffer.begin(), write_buffer.end()), {function}, 0,
+            /*is_device_recipient=*/false, ep0_session_.Track(std::move(completer)));
         return;
       }
       break;
@@ -3607,7 +3812,7 @@ void UsbPeripheral::OnHostConnectionChanged(bool connected, fit::callback<void()
         state_ == DeviceState::kPeripheralReady)) {
     fdf::info("Host disconnected event ignored in state {}", state_);
     if (canceled_completer) {
-      canceled_completer(ZX_ERR_CANCELED);
+      canceled_completer(TeardownCancelStatus());
     }
     if (on_complete) {
       on_complete();
@@ -3630,8 +3835,10 @@ void UsbPeripheral::OnHostConnectionChanged(bool connected, fit::callback<void()
       },
       /*prioritize_callback=*/true, &immediate_callbacks);
 
+  ResetEp0Session(IsIntentionalTeardown() ? Ep0EndReason::kIntentionalTeardown
+                                          : Ep0EndReason::kDisconnected);
   if (canceled_completer) {
-    canceled_completer(ZX_ERR_CANCELED);
+    canceled_completer(TeardownCancelStatus());
   }
 
   ScheduleUnconfigureBatch(std::move(functions_to_unconfigure), std::move(immediate_callbacks));
@@ -3667,7 +3874,7 @@ void UsbPeripheral::OnDisconnectUnconfigureComplete(fit::callback<void()> on_com
   }
 
   if (canceled_task_completer) {
-    canceled_task_completer(ZX_ERR_CANCELED);
+    canceled_task_completer(TeardownCancelStatus());
   }
 
   if (pending_set_config.has_value()) {

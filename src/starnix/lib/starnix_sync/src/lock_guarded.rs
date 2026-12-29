@@ -7,6 +7,7 @@ use crate::{
     MappedLockDepWriteGuard, MappedMutexGuard, MutexGuard, RwLockWriteGuard, RwSeqLockGuard,
 };
 use atomic_bitflags::{AtomicBitflags, AtomicFlags};
+use crossbeam_utils::atomic::AtomicCell;
 use fuchsia_rcu::{
     RcuArc, RcuBox, RcuDroppable, RcuDroppableArc, RcuOptionArc, RcuOptionBox, RcuReadGuard,
     RcuReadScope, RcuWeak,
@@ -19,6 +20,7 @@ use std::sync::atomic::{
     AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Weak};
+use zerocopy::{Immutable, IntoBytes};
 
 /// A wrapper around an RCU or atomic primitive `T` whose updates are serialized by an external
 /// lock guarding state `S`, while reads remain lock-free.
@@ -224,6 +226,116 @@ impl<T: AtomicRead, S> LockGuarded<T, S> {
     }
 }
 
+/// A lock-free atomic cell wrapper for small `Copy` types stored inside [`LockGuarded`].
+///
+/// Constructors require `Copy + zerocopy::IntoBytes + zerocopy::Immutable` (ruling out padding
+/// bytes, interior mutability, pointers, and destructors) and assert
+/// `AtomicCell::<T>::is_lock_free()` at compile time, ensuring reads and writes use native
+/// hardware atomics and never fall back to a hidden global lock table.
+#[repr(transparent)]
+pub struct LockFreeAtomicCell<T>(AtomicCell<T>);
+
+// SAFETY: `AtomicCell::drop` only drops `T` in place without locking or blocking.
+unsafe impl<T: RcuDroppable> RcuDroppable for LockFreeAtomicCell<T> {}
+
+impl<T: Copy + IntoBytes + Immutable> LockFreeAtomicCell<T> {
+    /// Creates a new `LockFreeAtomicCell` initialized with `val`.
+    #[inline(always)]
+    pub const fn new(val: T) -> Self {
+        const {
+            assert!(
+                AtomicCell::<T>::is_lock_free(),
+                "LockFreeAtomicCell requires a lock-free type",
+            );
+        }
+        Self(AtomicCell::new(val))
+    }
+}
+
+impl<T> LockFreeAtomicCell<T> {
+    /// Consumes the cell and returns the contained value.
+    #[inline(always)]
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+
+    /// Stores `val` into the cell with `Ordering::Release` ordering.
+    #[inline(always)]
+    pub fn store(&self, val: T) {
+        self.0.store(val);
+    }
+
+    /// Stores `val` into the cell and returns the previous value with `Ordering::AcqRel` ordering.
+    #[inline(always)]
+    pub fn swap(&self, val: T) -> T {
+        self.0.swap(val)
+    }
+}
+
+impl<T: Default> LockFreeAtomicCell<T> {
+    /// Takes the value out of the cell, leaving `T::default()` in its place, with
+    /// `Ordering::AcqRel` ordering.
+    #[inline(always)]
+    pub fn take(&self) -> T {
+        self.0.take()
+    }
+}
+
+impl<T: Copy> LockFreeAtomicCell<T> {
+    /// Loads a value from the cell with `Ordering::Acquire` ordering.
+    #[inline(always)]
+    pub fn load(&self) -> T {
+        self.0.load()
+    }
+}
+
+impl<T: Copy + Eq> LockFreeAtomicCell<T> {
+    /// Stores `new` into the cell if the current value equals `current`, returning `Ok(previous)`
+    /// with `Ordering::AcqRel` ordering on success or `Err(previous)` with `Ordering::Acquire`
+    /// ordering on failure.
+    #[inline(always)]
+    pub fn compare_exchange(&self, current: T, new: T) -> Result<T, T> {
+        self.0.compare_exchange(current, new)
+    }
+
+    /// Updates the cell by applying `f` to the loaded value (`Ordering::Acquire`) until `f`
+    /// returns `None` or the exchange succeeds (`Ordering::AcqRel` on success, `Ordering::Acquire`
+    /// on failure). Returns `Ok(previous)` on success or `Err(previous)` if `f` returns `None`.
+    /// The closure `f` may be called multiple times on concurrent updates.
+    #[inline(always)]
+    pub fn fetch_update<F: FnMut(T) -> Option<T>>(&self, f: F) -> Result<T, T> {
+        self.0.fetch_update(f)
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> std::fmt::Debug for LockFreeAtomicCell<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LockFreeAtomicCell").field(&self.0.load()).finish()
+    }
+}
+
+impl<T: Copy + Default + IntoBytes + Immutable> Default for LockFreeAtomicCell<T> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: Copy + IntoBytes + Immutable> From<T> for LockFreeAtomicCell<T> {
+    #[inline(always)]
+    fn from(val: T) -> Self {
+        Self::new(val)
+    }
+}
+
+impl<T: Copy, S> LockGuarded<LockFreeAtomicCell<T>, S> {
+    /// Loads a value with `Ordering::Acquire` ordering without acquiring the write lock.
+    #[inline(always)]
+    pub fn load(&self) -> T {
+        self.inner.load()
+    }
+}
+
 impl<T: Send + Sync + 'static, S> LockGuarded<RcuArc<T>, S> {
     /// Reads the contents of the underlying [`RcuArc`] without acquiring the update lock.
     ///
@@ -380,6 +492,7 @@ mod tests {
         struct NonDroppableState(PhantomData<*mut ()>);
 
         assert_rcu_droppable::<LockGuarded<RcuArray<u32>, NonDroppableState>>();
+        assert_rcu_droppable::<LockGuarded<LockFreeAtomicCell<u32>, NonDroppableState>>();
     }
 
     #[::fuchsia::test]
@@ -507,5 +620,62 @@ mod tests {
 
         let default_field: LockGuarded<AtomicTestFlags, State> = LockGuarded::default();
         assert_eq!(default_field.load(Ordering::Relaxed), TestFlags::empty());
+    }
+
+    #[::fuchsia::test]
+    fn test_lock_guarded_lock_free_atomic_cell() {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, IntoBytes, Immutable)]
+        #[repr(transparent)]
+        struct Value(u64);
+
+        struct State;
+
+        fn generic_load<T: Copy, S>(cell: &LockGuarded<LockFreeAtomicCell<T>, S>) -> T {
+            cell.load()
+        }
+
+        // Verify that a multi-word type is rejected as non-lock-free by `AtomicCell`, which
+        // `LockFreeAtomicCell` constructors enforce via a compile-time `const` assertion.
+        assert!(!AtomicCell::<[u64; 3]>::is_lock_free());
+
+        let state: LockDepRwLock<State, LevelA> = LockDepRwLock::new(State);
+        let cell_field: LockGuarded<LockFreeAtomicCell<Value>, State> =
+            LockGuarded::new(LockFreeAtomicCell::new(Value(10)));
+
+        assert_eq!(cell_field.load(), Value(10));
+        assert_eq!(generic_load(&cell_field), Value(10));
+        let cell_dbg = format!("{cell_field:?}");
+        assert!(
+            cell_dbg.contains("inner: LockFreeAtomicCell(Value(10))"),
+            "unexpected debug: {cell_dbg}",
+        );
+
+        {
+            let write_guard = state.write();
+            let write = cell_field.write(&write_guard);
+            assert_eq!(format!("{:?}", &*write), "LockFreeAtomicCell(Value(10))");
+            assert_eq!(write.load(), Value(10));
+            write.store(Value(20));
+            assert_eq!(write.swap(Value(30)), Value(20));
+            assert_eq!(write.compare_exchange(Value(99), Value(40)), Err(Value(30)));
+            assert_eq!(write.compare_exchange(Value(30), Value(40)), Ok(Value(30)));
+            assert_eq!(write.fetch_update(|_| None), Err(Value(40)));
+            assert_eq!(write.fetch_update(|v| Some(Value(v.0 + 5))), Ok(Value(40)));
+            assert_eq!(write.take(), Value(45));
+            assert_eq!(write.load(), Value(0));
+            write.store(Value(40));
+        }
+
+        assert_eq!(cell_field.load(), Value(40));
+
+        let mut default_cell: LockGuarded<LockFreeAtomicCell<Value>, State> =
+            LockGuarded::default();
+        assert_eq!(default_cell.load(), Value(0));
+        default_cell.get_mut().store(Value(55));
+        assert_eq!(default_cell.into_inner().into_inner(), Value(55));
+
+        let from_cell: LockGuarded<LockFreeAtomicCell<Value>, State> =
+            LockGuarded::new(LockFreeAtomicCell::from(Value(77)));
+        assert_eq!(from_cell.into_inner().into_inner(), Value(77));
     }
 }

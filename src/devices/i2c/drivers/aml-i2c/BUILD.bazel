@@ -5,14 +5,16 @@
 load(
     "@rules_fuchsia//fuchsia:defs.bzl",
     "fuchsia_cc_driver",
-    "fuchsia_cc_test",
     "fuchsia_driver_bind_bytecode",
     "fuchsia_driver_component",
     "fuchsia_package",
-    "fuchsia_unittest_package",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -26,6 +28,7 @@ fuchsia_driver_bind_bytecode(
     name = "aml-i2c-bind",
     output = "aml-i2c.bindbc",
     rules = ":aml-i2c-dml.bind",
+    tags = ["manual"],
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
     ],
@@ -35,6 +38,8 @@ fx_cc_library(
     name = "common",
     srcs = [
         "aml-i2c.cc",
+    ],
+    hdrs = [
         "aml-i2c.h",
         "aml-i2c-regs.h",
     ],
@@ -44,24 +49,43 @@ fx_cc_library(
     ],
     deps = [
         "//src/devices/lib/amlogic",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
-        "@fuchsia_sdk//pkg/driver_component_cpp",
-        "@fuchsia_sdk//pkg/driver_logging_cpp",
-        "@fuchsia_sdk//pkg/driver_metadata_cpp",
-        "@fuchsia_sdk//pkg/driver_mmio_cpp",
-        "@fuchsia_sdk//pkg/driver_platform_device_cpp",
-        "@fuchsia_sdk//pkg/driver_runtime",
-        "@fuchsia_sdk//pkg/hwreg",
-        "@fuchsia_sdk//pkg/trace",
-        "@fuchsia_sdk//pkg/zx",
-    ],
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": [
+            "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
+            "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+            "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+            "//sdk/lib/driver/component/cpp",
+            "//sdk/lib/driver/logging/cpp",
+            "//sdk/lib/driver/metadata/cpp",
+            "//sdk/lib/driver/mmio/cpp",
+            "//sdk/lib/driver/platform-device/cpp",
+            "//sdk/lib/driver/runtime:driver_runtime",
+            "//zircon/system/ulib/hwreg",
+            "//zircon/system/ulib/trace",
+            "//zircon/system/ulib/zx",
+        ],
+        "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
+            "@fuchsia_sdk//fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
+            "@fuchsia_sdk//fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+            "@fuchsia_sdk//fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+            "@fuchsia_sdk//pkg/driver_component_cpp",
+            "@fuchsia_sdk//pkg/driver_logging_cpp",
+            "@fuchsia_sdk//pkg/driver_metadata_cpp",
+            "@fuchsia_sdk//pkg/driver_mmio_cpp",
+            "@fuchsia_sdk//pkg/driver_platform_device_cpp",
+            "@fuchsia_sdk//pkg/driver_runtime",
+            "@fuchsia_sdk//pkg/hwreg",
+            "@fuchsia_sdk//pkg/trace",
+            "@fuchsia_sdk//pkg/zx",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 fuchsia_cc_driver(
     name = "aml-i2c-driver",
     output_name = "aml-i2c",
+    tags = ["manual"],
     deps = [
         ":common",
     ],
@@ -72,6 +96,7 @@ fuchsia_driver_component(
     bind_bytecode = ":aml-i2c-bind",
     driver_lib = ":aml-i2c-driver",
     manifest = ":aml-i2c-dml.cml",
+    tags = ["manual"],
 )
 
 fuchsia_package(
@@ -80,11 +105,14 @@ fuchsia_package(
     components = [":component"],
     fuchsia_api_level = "HEAD",
     package_repository_name = "fuchsia.com",
-    visibility = ["//visibility:public"],
+    visibility = [
+        "//boards/vim3:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 # Tests
-fuchsia_cc_test(
+fx_cc_test_binary(
     name = "aml-i2c-test-bin",
     srcs = [
         "aml-i2c-test.cc",
@@ -93,25 +121,40 @@ fuchsia_cc_test(
         # TODO(https://fxbug.dev/477786942): Fix -Wconversion warnings and remove.
         "-Wno-conversion",
     ],
+    tags = ["manual"],
     deps = [
         ":common",
+        "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
+        "//sdk/fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/fake-mmio-reg/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
-        "@com_google_googletest//:gtest_main",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
-        "@fuchsia_sdk//fidl/fuchsia.hardware.i2cimpl:fuchsia.hardware.i2cimpl_cpp",
-        "@fuchsia_sdk//pkg/async_patterns_testing_cpp",
-        "@fuchsia_sdk//pkg/driver_fake_mmio_reg_cpp",
-        "@fuchsia_sdk//pkg/driver_fake_platform_device_cpp",
-        "@fuchsia_sdk//pkg/driver_mmio_cpp",
-        "@fuchsia_sdk//pkg/driver_testing_cpp",
-        "@fuchsia_sdk//pkg/zx",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
     ],
 )
 
-fuchsia_unittest_package(
+fx_unittest_component(
+    name = "aml-i2c-test-component",
+    binary = ":aml-i2c-test-bin",
+    component_name = "aml-i2c-test-bin",
+    tags = ["manual"],
+)
+
+fx_package(
     name = "aml-i2c-test-package",
     package_name = "aml-i2c-test",
-    fuchsia_api_level = "HEAD",
-    unit_tests = [":aml-i2c-test-bin"],
-    visibility = ["//visibility:public"],
+    tags = ["manual"],
+    test_components = [":aml-i2c-test-component"],
+)
+
+fx_test(
+    name = "aml-i2c-test",
+    max_log_severity = "ERROR",
+    package = ":aml-i2c-test-package",
 )

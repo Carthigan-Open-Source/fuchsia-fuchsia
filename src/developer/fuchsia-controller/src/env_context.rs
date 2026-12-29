@@ -414,7 +414,7 @@ impl EnvContext {
         for attempt in 0..=MAX_RECONNECT_ATTEMPTS {
             let conn = self.invariant_check().await?;
             let t = Duration::from_secs_f64(self.context.get(ffx_config::keys::PROXY_TIMEOUT)?);
-            let rcs_res = timeout::timeout(t, conn.rcs_proxy_fdomain())
+            let rcs_res = timeout::timeout(t, conn.rcs_proxy())
                 .await
                 .map_err(|_| {
                     anyhow::anyhow!(
@@ -686,9 +686,8 @@ mod tests {
             )
             .unwrap(),
         );
-        let healthy_conn = Arc::new(Connection::from_fdomain_client(
-            fdomain_local::local_client_fdomain(|_channel| {}),
-        ));
+        let healthy_conn =
+            Arc::new(Connection::from_fdomain_client(fdomain_local::local_client(|_channel| {})));
         let env_ctx_clone = Arc::clone(&env_ctx);
         let healthy_conn_clone = Arc::clone(&healthy_conn);
         let stale_conn =

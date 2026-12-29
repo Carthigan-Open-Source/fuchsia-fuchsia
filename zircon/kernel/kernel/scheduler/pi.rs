@@ -21,7 +21,7 @@ use crate::kconcurrent::{
 };
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
-use crate::kernel::thread::Thread;
+use crate::kernel::thread::{Thread, eager_resched_disable_count, preempt_disable_count};
 use crate::kernel::types::{INVALID_CPU, cpu_num_to_mask};
 use crate::kernel::wait_queue::WaitQueueBase;
 use crate::ktrace;
@@ -57,7 +57,7 @@ pub(super) trait PiNodeState {
     /// join propagating through intermediate queue nodes is counted once.
     const IS_THREAD: bool;
     /// The node's current effective profile (base profile combined with any
-    /// inherited profile), as of the last `apply_thread_profile_update`.
+    /// inherited profile).
     fn effective_profile(&self) -> EffectiveProfile;
     /// Start of the node's current activation period (eligible time). For
     /// deadline nodes this is `finish_time - relative deadline`.
@@ -104,7 +104,7 @@ fn debug_assert_pi_start_before_finish<N: PiNodeState>(
 impl PiNodeState for SchedulerState {
     const IS_THREAD: bool = true;
     fn effective_profile(&self) -> EffectiveProfile {
-        self.effective_profile
+        *self.effective_profile()
     }
     fn start_time(&self) -> SchedTime {
         self.start_time
@@ -229,7 +229,8 @@ unsafe fn owq_inherited_state(owq: &OwnedWaitQueue) -> NonNull<WaitQueueInherite
 // 1.6) Either re-insert the thread into its scheduler's run queue (if it was
 //      READY AND in the queue) or adjust its scheduler's preemption time (if it
 //      was RUNNING).
-// 1.7) Trigger a reschedule of the thread's CPU.
+// 1.7) Release the scheduler's queue lock, then trigger a reschedule of the
+//      thread's CPU.
 // 2) If the target is either an OwnedWaitQueue, or a thread which is not
 //    active:
 // 2.1) Recompute the target's effective profile, adjust the target's position
@@ -240,12 +241,22 @@ unsafe fn owq_inherited_state(owq: &OwnedWaitQueue) -> NonNull<WaitQueueInherite
 /// Common priority inheritance handler for a target `Thread`.
 ///
 /// # Safety
-/// - `thread` must point to a valid, initialized `Thread` whose lock is held
-///   exclusively by an active `ChainLockTransaction`
-///   (`TA_REQ(chainlock_transaction_token, thread->get_lock())`).
-/// - Preemption and interrupts must be disabled (`preempt_disabled_token`; `QueueLockGuard`
-///   requires interrupts disabled), and no scheduler `queue_lock_` may be held
+/// The caller must ensure that:
+/// - `PerCpu::initialize_boot` and first-thread construction have completed on the calling CPU, so
+///   the current CPU has a valid, live current `Thread` with an initialized preemption state.
+/// - `thread` points to a valid, initialized `Thread` whose lock is held exclusively by an active
+///   `ChainLockTransaction` (`TA_REQ(chainlock_transaction_token, thread->get_lock())`). The
+///   transaction need not be finalized and may hold additional `ChainLock`s (for example, the rest
+///   of a PI chain).
+/// - Interrupts are disabled (`QueueLockGuard` and `Scheduler::reschedule_mask` require interrupts
+///   disabled), preemption is disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`, not merely a timeslice
+///   extension, so `Scheduler::reschedule_mask` defers local preemption while `thread`'s lock
+///   remains held; `EagerReschedDisable` is not required), and no scheduler `queue_lock_` is held
 ///   (`TA_EXCL(queue_lock_)`).
+/// - `update_dynamic_params` preserves interrupts disabled, a non-zero preemption disable count,
+///   `thread`'s held `ChainLock`, and the set of held scheduler `queue_lock_`s (neither releasing
+///   `scheduler`'s nor acquiring another).
 /// - If `thread` is blocked in a wait queue, that wait queue's lock must also
 ///   be held in the active `ChainLockTransaction`.
 /// - No other `ChainLockProof` or guard for `thread`, or for the wait queue it is blocked in, may
@@ -260,6 +271,10 @@ unsafe fn pi_common_thread<F>(
     F: FnOnce(&mut SchedulerState, &EffectiveProfile, &EffectiveProfile, PiTargetContext),
 {
     let _trace = local_ktrace_begin_scope!(COMMON, "Pi::Common(Thread)");
+    debug_assert!(
+        preempt_disable_count() > 0 || eager_resched_disable_count() > 0,
+        "pi_common_thread requires preemption disabled via a disable count",
+    );
     // SAFETY: `thread` is valid and its lock is held by the caller.
     let state_ptr = unsafe { Thread::scheduler_state_raw(thread) };
     // SAFETY: `thread`'s lock is held exclusively by the caller.
@@ -275,8 +290,12 @@ unsafe fn pi_common_thread<F>(
         // SAFETY: `curr_cpu` is a valid CPU number, interrupts are disabled, and
         // `queue_lock_` is not already held.
         let scheduler = unsafe { scheduler_get(curr_cpu) };
-        let _guard = unsafe { QueueLockGuard::acquire(scheduler) };
-        // SAFETY: `scheduler`'s `queue_lock_` and `thread`'s lock are held.
+        let queue_guard = unsafe { QueueLockGuard::acquire(scheduler) };
+        // SAFETY: `scheduler` is non-null, aligned, live, and initialized (from
+        // `scheduler_get(curr_cpu)`), `queue_guard` holds its `queue_lock_` on the current CPU,
+        // `thread` is valid and its lock is held by the caller, and no live `&mut` aliases
+        // `scheduler`'s state/run queues or any queued or active thread's `Thread`,
+        // `ThreadProfile`, `SchedulerState`, or `SchedulerQueueState`.
         unsafe {
             (*scheduler).validate_invariants();
             (*scheduler).assert_in_scheduler(thread);
@@ -325,8 +344,10 @@ unsafe fn pi_common_thread<F>(
                 SchedDuration::from_raw(0),
             );
             // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
+            let was_deadline =
+                unsafe { SchedulerState::profile_ref(state_ptr).effective_profile().is_deadline() };
             let scaled_actual_runtime_ns = unsafe {
-                if (*state_ptr).effective_profile.is_deadline() {
+                if was_deadline {
                     (*scheduler).scale_down(actual_runtime_ns)
                 } else {
                     actual_runtime_ns
@@ -342,7 +363,7 @@ unsafe fn pi_common_thread<F>(
                     now.mono_time,
                     thread,
                     false,
-                    (*state_ptr).effective_profile.is_deadline(),
+                    was_deadline,
                     actual_runtime_ns,
                 );
                 (*state_ptr).runtime_ns += actual_runtime_ns;
@@ -371,12 +392,12 @@ unsafe fn pi_common_thread<F>(
         // Atomically apply the profile input update and recompute the effective profile
         // while `thread` is unlinked from any run queue and both locks are held.
         // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
-        let old_ep = unsafe { (*state_ptr).effective_profile };
+        let old_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held, `thread` is
         // unlinked from any run queue or wait queue, and no `SchedulerState` borrow is live.
         unsafe { SchedulerState::apply_thread_profile_update(thread, update) };
         // SAFETY: `thread`'s lock and `scheduler`'s `queue_lock_` are held.
-        let new_ep = unsafe { (*state_ptr).effective_profile };
+        let new_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
 
         // Update the scheduler bookkeeping, if necessary.
         let mut bandwidth_demand_changed = false;
@@ -539,17 +560,39 @@ unsafe fn pi_common_thread<F>(
         // SAFETY: `thread` is valid and both `thread`'s lock and `queue_lock_` are held.
         debug_assert!(disposition == unsafe { thread_disposition(thread) });
 
+        // Validate invariants while holding `queue_lock_`, then release the
+        // leaf lock before rescheduling.
+        // SAFETY: `scheduler` is non-null, aligned, live, and initialized (from
+        // `scheduler_get(curr_cpu)`), `queue_guard` holds its `queue_lock_` on
+        // the current CPU (preserved by `update_dynamic_params`), and no live
+        // `&mut` aliases `scheduler`'s state/run queues or any queued or active
+        // thread's `Thread`, `ThreadProfile`, `SchedulerState`, or
+        // `SchedulerQueueState` (the `&mut *state_ptr` passed to
+        // `update_dynamic_params` has ended).
+        unsafe { (*scheduler).validate_invariants() };
+        drop(queue_guard);
+
         // Reschedule to reflect the updated state.
-        // SAFETY: `scheduler`'s `queue_lock_` and `thread`'s lock are held.
+        // SAFETY: Per `pi_common_thread`'s contract (preserved across
+        // `update_dynamic_params`), `PerCpu::initialize_boot` has completed,
+        // the current CPU has a valid, live current `Thread` with an
+        // initialized preemption state, interrupts are disabled, and
+        // preemption is disabled via a disable count
+        // (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`).
+        // Therefore `reschedule_mask` defers local preemption and cannot enter
+        // `preempt` or `preempt_locked` while `thread`'s lock (and any other
+        // locks in the possibly unfinalized transaction) remain held. No
+        // `queue_lock_` was held on entry per `TA_EXCL(queue_lock_)`,
+        // `update_dynamic_params` acquired none, and `drop(queue_guard)` above
+        // released `scheduler`'s `queue_lock_`.
         unsafe {
-            Scheduler::reschedule_mask(cpu_num_to_mask((*state_ptr).curr_cpu));
-            (*scheduler).validate_invariants();
-        };
+            Scheduler::reschedule_mask(cpu_num_to_mask(curr_cpu));
+        }
     } else {
         // The target thread is not runnable; update its profile and wait-queue position
         // (if blocked) atomically while unlinked from any container.
         // SAFETY: `thread`'s lock is held exclusively by the caller.
-        let old_ep = unsafe { (*state_ptr).effective_profile };
+        let old_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread` is valid and its lock is held by the caller.
         let wq = unsafe { thread_blocking_wait_queue(thread) };
         if !wq.is_null() {
@@ -570,7 +613,7 @@ unsafe fn pi_common_thread<F>(
             unsafe { SchedulerState::apply_thread_profile_update(thread, update) };
         }
         // SAFETY: `thread`'s lock is held exclusively by the caller.
-        let new_ep = unsafe { (*state_ptr).effective_profile };
+        let new_ep = unsafe { *SchedulerState::profile_ref(state_ptr).effective_profile() };
         // SAFETY: `thread`'s lock is held exclusively and no other reference to
         // `*state_ptr` is active during `update_dynamic_params`.
         update_dynamic_params(
@@ -1184,7 +1227,11 @@ pub(super) fn update_base_profile_changed_dynamic_params<T: PiNodeState>(
 /// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
 ///   (and the lock of any wait queue `target` is blocked in) are held by an active
 ///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held.
 unsafe fn pi_upstream_thread_base_profile_changed_thread(
     upstream: *const Thread,
     target: *mut Thread,
@@ -1201,7 +1248,8 @@ unsafe fn pi_upstream_thread_base_profile_changed_thread(
     // 3) Handle any updates to the target's dynamic scheduling parameters (e.g.,
     //    start time, finish time, time slice remaining).
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: Forwarded from the caller.
+    // SAFETY: Forwarded from the caller; the closure does not alter IRQ, disable-count, or lock
+    // state.
     unsafe {
         pi_common_thread(
             target,
@@ -1251,7 +1299,11 @@ unsafe fn pi_upstream_thread_base_profile_changed_owq(target: &OwnedWaitQueue) {
 /// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
 ///   (and the lock of any wait queue `target` is blocked in) are held by an active
 ///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held.
 unsafe fn pi_join_thread_thread(
     upstream: *const Thread,
     target: *mut Thread,
@@ -1259,7 +1311,8 @@ unsafe fn pi_join_thread_thread(
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: Forwarded from the caller; `upstream` and `target` are distinct threads.
+    // SAFETY: Forwarded from the caller; `upstream` and `target` are distinct threads, and the
+    // closure does not alter IRQ, disable-count, or lock state.
     unsafe {
         pi_common_thread(
             target,
@@ -1320,7 +1373,11 @@ unsafe fn pi_join_thread_owq(upstream: *const Thread, target: &OwnedWaitQueue) {
 /// # Safety
 /// - `target` must point to a valid, initialized `Thread`, and `upstream`, `target`, and any wait
 ///   queue `target` is blocked in must have their locks held by an active `ChainLockTransaction`.
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held.
 /// - No conflicting `ChainLockProof` or live borrow of `target`'s `SchedulerState` or `upstream`'s
 ///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
 ///   may exist across the call.
@@ -1330,7 +1387,8 @@ unsafe fn pi_join_owq_thread(
     new_ipv: &InheritedProfileValues,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: join");
-    // SAFETY: Forwarded from the caller; `upstream_iss` and `target_state` are disjoint subobjects.
+    // SAFETY: Forwarded from the caller; `upstream_iss` and `target_state` are disjoint
+    // subobjects, and the closure does not alter IRQ, disable-count, or lock state.
     unsafe {
         pi_common_thread(
             target,
@@ -1390,7 +1448,11 @@ unsafe fn pi_join_owq_owq(upstream: &OwnedWaitQueue, target: &OwnedWaitQueue) {
 /// - `upstream` and `target` must point to distinct, valid, initialized `Thread`s whose locks
 ///   (and the lock of any wait queue `target` is blocked in) are held by an active
 ///   `ChainLockTransaction`, with no conflicting borrow of either thread's `SchedulerState`.
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held.
 unsafe fn pi_split_thread_thread(
     upstream: *mut Thread,
     target: *mut Thread,
@@ -1398,7 +1460,8 @@ unsafe fn pi_split_thread_thread(
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
     debug_assert!(!core::ptr::eq(upstream, target));
-    // SAFETY: Forwarded from the caller; `upstream` and `target` are distinct threads.
+    // SAFETY: Forwarded from the caller; `upstream` and `target` are distinct threads, and the
+    // closure does not alter IRQ, disable-count, or lock state.
     unsafe {
         pi_common_thread(
             target,
@@ -1463,7 +1526,11 @@ unsafe fn pi_split_thread_owq(
 /// # Safety
 /// - `target` must point to a valid, initialized `Thread`, and `upstream`, `target`, and any wait
 ///   queue `target` is blocked in must have their locks held by an active `ChainLockTransaction`.
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held.
 /// - No conflicting `ChainLockProof` or live borrow of `target`'s `SchedulerState` or `upstream`'s
 ///   `inherited_scheduler_state_storage` `KCell` or pointed-to `WaitQueueInheritedSchedulerState`
 ///   may exist across the call.
@@ -1473,7 +1540,8 @@ unsafe fn pi_split_owq_thread(
     new_ipv: &InheritedProfileValues,
 ) {
     let _trace = local_ktrace_begin_scope!(COMMON, "sched_pi: split");
-    // SAFETY: Forwarded from the caller; `upstream_iss` and `target_state` are disjoint subobjects.
+    // SAFETY: Forwarded from the caller; `upstream_iss` and `target_state` are disjoint
+    // subobjects, and the closure does not alter IRQ, disable-count, or lock state.
     unsafe {
         pi_common_thread(
             target,
@@ -1596,10 +1664,12 @@ unsafe impl PiNode for OwnedWaitQueue {
 ///
 /// # Safety
 ///
-/// The caller must ensure that `thread`'s lock, and every lock in the PI chain downstream of
-/// `thread`, is held by the active transaction, that no scheduler `queue_lock_` is held, that
-/// preemption and interrupts are disabled, and that no conflicting proof or borrow exists across
-/// the call.
+/// The caller must ensure that `PerCpu::initialize_boot` has completed and the current CPU has a
+/// live current `Thread` with an initialized preemption state, that `thread`'s lock and every lock
+/// in the PI chain downstream of `thread` is held by the active transaction, that no scheduler
+/// `queue_lock_` is held, that interrupts are disabled and preemption is disabled via a disable
+/// count (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and that no
+/// conflicting proof or borrow exists across the call.
 #[inline]
 pub unsafe fn thread_base_profile_changed(
     thread: &Thread,
@@ -1608,7 +1678,8 @@ pub unsafe fn thread_base_profile_changed(
 ) {
     assert_transaction_active(clt_token);
     let thread = thread.as_raw();
-    // SAFETY: Forwarded from the caller.
+    // SAFETY: Forwarded from the caller; the closure does not alter IRQ, disable-count, or lock
+    // state.
     unsafe {
         pi_common_thread(
             thread,
@@ -1643,8 +1714,11 @@ pub unsafe fn thread_base_profile_changed(
 /// - `upstream` and `target` must be distinct nodes whose locks, along with every lock in the PI
 ///   chain downstream of `target` (including any wait queue `target` is blocked in), are held by
 ///   the active `ChainLockTransaction`.
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on the
-///   current CPU.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held on the current CPU.
 /// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
 ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
 ///   `WaitQueueInheritedSchedulerState` may exist across the call.
@@ -1681,8 +1755,11 @@ pub unsafe fn upstream_thread_base_profile_changed(
 ///   chain downstream of `target` (including any wait queue `target` is blocked in), are held by
 ///   the active `ChainLockTransaction`. (The transaction need not be finalized;
 ///   `OwnedWaitQueue::assign_owner` propagates before finalizing, as in C++.)
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on the
-///   current CPU.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held on the current CPU.
 /// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
 ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
 ///   `WaitQueueInheritedSchedulerState` may exist across the call.
@@ -1727,8 +1804,11 @@ pub unsafe fn join_node_to_pi_graph<U: PiNode>(
 ///   chain downstream of `target` (including any wait queue `target` is blocked in), are held by
 ///   the active `ChainLockTransaction`. (The transaction need not be finalized;
 ///   `OwnedWaitQueue::assign_owner` propagates before finalizing, as in C++.)
-/// - Interrupts and preemption must be disabled, and no scheduler `queue_lock_` may be held on the
-///   current CPU.
+/// - `PerCpu::initialize_boot` must have completed and the current CPU must have a live current
+///   `Thread` with an initialized preemption state.
+/// - Interrupts must be disabled, preemption must be disabled via a disable count
+///   (`preempt_disable_count() > 0 || eager_resched_disable_count() > 0`), and no scheduler
+///   `queue_lock_` may be held on the current CPU.
 /// - No conflicting `ChainLockProof` or live borrow of `upstream`'s or `target`'s
 ///   `SchedulerState`, `inherited_scheduler_state_storage` `KCell`, or pointed-to
 ///   `WaitQueueInheritedSchedulerState` may exist across the call.

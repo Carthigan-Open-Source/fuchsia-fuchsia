@@ -30,7 +30,7 @@ def add_inputs_from_packages(
     for manifest_path in package_paths:
         inputs.append(manifest_path)
 
-        with open(manifest_path, "r") as f:
+        with open(manifest_path) as f:
             package_manifest = json_load(PackageManifest, f)
 
         for blob in package_manifest.blobs:
@@ -110,7 +110,7 @@ def main() -> int:
     for image_manifest_dir in args.system:
         image_manifest_path = image_manifest_dir + "/assembled_system.json"
         deps.add(image_manifest_path)
-        with open(image_manifest_path, "r") as f:
+        with open(image_manifest_path) as f:
             image_manifest = json.load(f)
             for image in image_manifest["images"]:
                 inputs.append(os.path.join(image_manifest_dir, image["path"]))
@@ -146,7 +146,7 @@ def main() -> int:
                     partitions_config_dir + "/partitions_config.json"
                 )
                 deps.add(partitions_config_path)
-                with open(partitions_config_path, "r") as f:
+                with open(partitions_config_path) as f:
                     partitions = json.load(f)
                     for bootloader in partitions.get(
                         "bootloader_partitions", []

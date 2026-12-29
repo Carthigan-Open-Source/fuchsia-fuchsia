@@ -29,7 +29,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("output_path", type=str)
     args = parser.parse_args(argv)
 
-    with open(args.path_to_config, "r") as file:
+    with open(args.path_to_config) as file:
         try:
             config = json.load(file)
             label: str = config["label"]

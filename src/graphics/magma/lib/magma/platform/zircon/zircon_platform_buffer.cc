@@ -447,6 +447,9 @@ std::unique_ptr<PlatformBuffer> PlatformBuffer::Import(uint32_t handle) {
 }
 
 std::unique_ptr<PlatformBuffer> PlatformBuffer::Import(zx::vmo vmo) {
+  if (!vmo.is_valid())
+    return DRETP(nullptr, "Invalid handle");
+
   uint64_t size;
   // get_size fails if handle is not a VMO
   zx_status_t status = vmo.get_size(&size);

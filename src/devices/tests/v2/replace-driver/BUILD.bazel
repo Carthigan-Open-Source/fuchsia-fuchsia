@@ -1,0 +1,144 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# Reuses the reload-driver target_1 binary and bind rules, so the DML's `name`
+# is "target_1" to keep `meta/bind/target_1.bindbc` as the bind path.
+dml_outputs(
+    name = "target_1_no_colocate-dml",
+    disable_autobind = True,
+    dml = "meta/target_1_no_colocate.dml",
+    driver_name = "target_1_no_colocate",
+)
+
+driver_component(
+    name = "component",
+    testonly = True,
+    dml = ":target_1_no_colocate-dml",
+    deps = [
+        "//src/devices/tests/v2/reload-driver/target-1:bind",
+        "//src/devices/tests/v2/reload-driver/target-1:driver",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    crate_name = "replacedriver_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+        "//sdk/fidl/fuchsia.driver.registrar:fuchsia.driver.registrar_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//sdk/rust/zx",
+        "//src/devices/tests/v2/reload-driver:reloadtest_tools",
+        "//src/devices/tests/v2/reload-driver/fidl:fuchsia.reloaddriver.test_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_component(
+    name = "replacedriver_test_component",
+    binary = ":bin",
+    component_name = "replacedriver_test",
+)
+
+fx_package(
+    name = "replacedriver_test_pkg",
+    package_name = "replacedriver_test",
+    components = [
+        ":component",  # target 1 with colocate = false
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/tests/v2/reload-driver/composite:component",
+        "//src/devices/tests/v2/reload-driver/leaf:component",
+        "//src/devices/tests/v2/reload-driver/left-parent:component",
+        "//src/devices/tests/v2/reload-driver/right-parent:component",
+        "//src/devices/tests/v2/reload-driver/root:component",
+        "//src/devices/tests/v2/reload-driver/target-2:component",
+        "//src/devices/tests/v2/replace-driver/composite-replacement:component",
+        "//src/devices/tests/v2/replace-driver/target-1-replacement:component",
+        "//src/devices/tests/v2/replace-driver/target-2-replacement:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":replacedriver_test_component"],
+)
+
+fx_test(
+    name = "replacedriver_test",
+    max_log_severity = "ERROR",
+    package = ":replacedriver_test_pkg",
+)
+
+fx_unittest_component(
+    name = "replacedriver_test-rust_component",
+    binary = ":bin",
+    component_name = "replacedriver_test-rustdm",
+)
+
+fx_package(
+    name = "replacedriver_test-rust_pkg",
+    package_name = "replacedriver_test-rustdm",
+    components = [
+        ":component",  # target 1 with colocate = false
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/tests/v2/reload-driver/composite:component",
+        "//src/devices/tests/v2/reload-driver/leaf:component",
+        "//src/devices/tests/v2/reload-driver/left-parent:component",
+        "//src/devices/tests/v2/reload-driver/right-parent:component",
+        "//src/devices/tests/v2/reload-driver/root:component",
+        "//src/devices/tests/v2/reload-driver/target-2:component",
+        "//src/devices/tests/v2/replace-driver/composite-replacement:component",
+        "//src/devices/tests/v2/replace-driver/target-1-replacement:component",
+        "//src/devices/tests/v2/replace-driver/target-2-replacement:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":replacedriver_test-rust_component"],
+)
+
+fx_test(
+    name = "replacedriver_test-rust",
+    max_log_severity = "ERROR",
+    package = ":replacedriver_test-rust_pkg",
+)

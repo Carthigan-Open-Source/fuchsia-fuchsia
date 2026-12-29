@@ -207,7 +207,14 @@ void Adapter::GetCam(GetCamCompleter::Sync& completer) {
     completer.ReplyError(status);
     return;
   }
-  completer.ReplySuccess(std::move(dup), banjo_info_.cam.is_extended);
+  fuchsia_hardware_pci_root::wire::Cam cam{
+      .vmo = std::move(dup),
+      .start_bus = banjo_info_.start_bus_num,
+      .end_bus = banjo_info_.end_bus_num,
+      .is_extended = banjo_info_.cam.is_extended,
+  };
+  completer.ReplySuccess(
+      fidl::VectorView<fuchsia_hardware_pci_root::wire::Cam>::FromExternal(&cam, 1));
 }
 
 void Adapter::GetLegacyInterrupt(GetLegacyInterruptRequestView request,

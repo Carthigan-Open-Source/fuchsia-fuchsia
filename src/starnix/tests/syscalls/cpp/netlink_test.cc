@@ -313,6 +313,37 @@ void SetLoopbackIfAddr(in_addr_t addr) {
   ASSERT_EQ(ioctl(fd.get(), SIOCSIFADDR, &ifr), 0) << strerror(errno);
 }
 
+struct IfaAddressAttrs {
+  const void* address = nullptr;
+  size_t address_len = 0;
+  const void* local = nullptr;
+  size_t local_len = 0;
+};
+
+IfaAddressAttrs ParseIfaAddressAttrs(const nlmsghdr* nlh, const ifaddrmsg* ifa) {
+  IfaAddressAttrs attrs;
+  int rta_len = IFA_PAYLOAD(nlh);
+  for (rtattr* rta = IFA_RTA(ifa); RTA_OK(rta, rta_len); rta = RTA_NEXT(rta, rta_len)) {
+    if (rta->rta_type == IFA_ADDRESS) {
+      attrs.address = RTA_DATA(rta);
+      attrs.address_len = RTA_PAYLOAD(rta);
+    } else if (rta->rta_type == IFA_LOCAL) {
+      attrs.local = RTA_DATA(rta);
+      attrs.local_len = RTA_PAYLOAD(rta);
+    }
+  }
+  return attrs;
+}
+
+void ExpectIpv4IfaLocal(const nlmsghdr* nlh, const ifaddrmsg* ifa, const char* expected_ip) {
+  IfaAddressAttrs attrs = ParseIfaAddressAttrs(nlh, ifa);
+  ASSERT_NE(attrs.local, nullptr);
+  ASSERT_EQ(attrs.local_len, sizeof(in_addr));
+  in_addr expected_addr;
+  ASSERT_EQ(inet_pton(AF_INET, expected_ip, &expected_addr), 1);
+  EXPECT_EQ(memcmp(attrs.local, &expected_addr, sizeof(in_addr)), 0);
+}
+
 TEST(RouteNetlinkSocket, AddDropMulticastGroup) {
   // TODO(https://fxbug.dev/317285180) don't skip on baseline
   if (!test_helper::HasSysAdmin()) {
@@ -346,9 +377,11 @@ TEST(RouteNetlinkSocket, AddDropMulticastGroup) {
 
   ASSERT_TRUE(MY_NLMSG_OK(nlmsg, len));
   ASSERT_EQ(nlmsg->nlmsg_type, RTM_DELADDR);
+  ASSERT_GE(nlmsg->nlmsg_len, NLMSG_LENGTH(sizeof(ifaddrmsg)));
   ifaddrmsg* ifa = reinterpret_cast<ifaddrmsg*>(NLMSG_DATA(nlmsg));
   ASSERT_EQ(ifa->ifa_family, AF_INET);
   EXPECT_EQ(ifa->ifa_scope, RT_SCOPE_HOST);
+  ASSERT_NO_FATAL_FAILURE(ExpectIpv4IfaLocal(nlmsg, ifa, "127.0.0.1"));
 
   nlmsg = NLMSG_NEXT(nlmsg, len);
 
@@ -366,9 +399,11 @@ TEST(RouteNetlinkSocket, AddDropMulticastGroup) {
   // Assert that the content of the second message indicates the new loopback
   // address being added.
   ASSERT_EQ(nlmsg->nlmsg_type, RTM_NEWADDR);
+  ASSERT_GE(nlmsg->nlmsg_len, NLMSG_LENGTH(sizeof(ifaddrmsg)));
   ifa = reinterpret_cast<ifaddrmsg*>(NLMSG_DATA(nlmsg));
   ASSERT_EQ(ifa->ifa_family, AF_INET);
   EXPECT_EQ(ifa->ifa_scope, RT_SCOPE_HOST);
+  ASSERT_NO_FATAL_FAILURE(ExpectIpv4IfaLocal(nlmsg, ifa, "127.0.0.2"));
 
   // Now we should have run out of messages.
   nlmsg = NLMSG_NEXT(nlmsg, len);
@@ -662,6 +697,66 @@ TEST_F(RouteNetlinkSocketTestWithInterface, GetAddrScope) {
   for (const auto& entry : added_addrs) {
     EXPECT_TRUE(entry.seen) << "missing address " << entry.addr;
   }
+}
+
+TEST_F(NetlinkRouteTest, GetAddrIfaLocal) {
+  const uint32_t lo_index = if_nametoindex("lo");
+  ASSERT_GT(lo_index, 0u);
+
+  test_helper::NetlinkEncoder dump_encoder(RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP);
+  dump_encoder.Write(ifaddrmsg{.ifa_family = AF_UNSPEC});
+  ASSERT_THAT(SendMsg(dump_encoder), SyscallSucceeds());
+
+  in_addr expected_lo_v4;
+  ASSERT_EQ(inet_pton(AF_INET, "127.0.0.1", &expected_lo_v4), 1);
+  in6_addr expected_lo_v6;
+  ASSERT_EQ(inet_pton(AF_INET6, "::1", &expected_lo_v6), 1);
+
+  bool lo_v4_seen = false;
+  bool lo_v6_seen = false;
+  bool done = false;
+  alignas(nlmsghdr) char buf[8192];
+  while (!done) {
+    ssize_t len = recv(nl_sock_.get(), buf, sizeof(buf), 0);
+    ASSERT_GT(len, 0) << strerror(errno);
+    for (nlmsghdr* nlh = reinterpret_cast<nlmsghdr*>(buf); MY_NLMSG_OK(nlh, len);
+         nlh = NLMSG_NEXT(nlh, len)) {
+      if (nlh->nlmsg_type == NLMSG_DONE) {
+        done = true;
+        break;
+      }
+      ASSERT_NE(nlh->nlmsg_type, NLMSG_ERROR);
+      ASSERT_EQ(nlh->nlmsg_type, RTM_NEWADDR);
+
+      ASSERT_GE(nlh->nlmsg_len, NLMSG_LENGTH(sizeof(ifaddrmsg)));
+      const ifaddrmsg* ifa = reinterpret_cast<const ifaddrmsg*>(NLMSG_DATA(nlh));
+      if (ifa->ifa_index != lo_index) {
+        continue;
+      }
+      IfaAddressAttrs attrs = ParseIfaAddressAttrs(nlh, ifa);
+
+      if (ifa->ifa_family == AF_INET) {
+        ASSERT_NE(attrs.address, nullptr);
+        ASSERT_EQ(attrs.address_len, sizeof(in_addr));
+        ASSERT_NE(attrs.local, nullptr);
+        ASSERT_EQ(attrs.local_len, sizeof(in_addr));
+        if (memcmp(attrs.address, &expected_lo_v4, sizeof(in_addr)) == 0) {
+          EXPECT_EQ(memcmp(attrs.local, &expected_lo_v4, sizeof(in_addr)), 0);
+          lo_v4_seen = true;
+        }
+      } else if (ifa->ifa_family == AF_INET6) {
+        ASSERT_NE(attrs.address, nullptr);
+        ASSERT_EQ(attrs.address_len, sizeof(in6_addr));
+        EXPECT_EQ(attrs.local, nullptr);
+        if (memcmp(attrs.address, &expected_lo_v6, sizeof(in6_addr)) == 0) {
+          lo_v6_seen = true;
+        }
+      }
+    }
+  }
+
+  EXPECT_TRUE(lo_v4_seen);
+  EXPECT_TRUE(lo_v6_seen);
 }
 
 INSTANTIATE_TEST_SUITE_P(

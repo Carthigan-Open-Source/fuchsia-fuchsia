@@ -8,6 +8,8 @@
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 
+#include <algorithm>
+
 namespace scenic_impl {
 
 HealthInspector::HealthInspector(
@@ -61,6 +63,14 @@ bool HealthInspector::CheckReceivingVsyncsWhenDisplayIsOn(inspect::Node& node,
     return true;  // No display, assume OK.
   }
 
+  if (!default_display->vsync_ticks_requested()) {
+    // Hardware VSync ticks are intentionally disabled on VRR displays while no `VsyncSource`
+    // client holds demand.
+    // TODO(https://fxbug.dev/593202974): Rely on Coordinator latch-based stall detection for
+    // wedged displays when hardware VSync ticks are not requested.
+    return true;
+  }
+
   // Vsyncs are expected at 60fps, but we use a longer grace period to avoid false positives.
   constexpr zx::duration kGracePeriod = zx::sec(2);
 
@@ -69,12 +79,9 @@ bool HealthInspector::CheckReceivingVsyncsWhenDisplayIsOn(inspect::Node& node,
     return true;  // Still within grace period since display was powered on.
   }
 
-  auto vsync_timing = default_display->vsync_timing();
-  if (!vsync_timing) {
-    return true;  // No vsync timing, assume OK.
-  }
-  const zx::time_monotonic last_vsync = vsync_timing->last_vsync_time();
-  const zx::duration delta = now - last_vsync;
+  const zx::time_monotonic baseline = std::max(default_display->last_vsync_tick_time(),
+                                               default_display->vsync_ticks_requested_since());
+  const zx::duration delta = now - baseline;
 
   const bool healthy = delta < kGracePeriod;
   if (!healthy) {

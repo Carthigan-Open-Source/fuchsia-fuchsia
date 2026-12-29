@@ -5,25 +5,21 @@
 use anyhow::{Context as _, Error, format_err};
 use async_helpers::maybe_stream::MaybeStream;
 use battery_client::{BatteryClient, BatteryInfo, BatteryLevel};
-use fasync::TimeoutExt;
 use fidl::endpoints;
 use fidl_fuchsia_bluetooth_avrcp as avrcp;
 use fidl_fuchsia_media as media;
 use fidl_fuchsia_media_sessions2 as sessions2;
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, DurationExt};
 use fuchsia_bluetooth::types::PeerId;
 use fuchsia_inspect::{self as inspect, Property};
 use fuchsia_inspect_contrib::inspect_log;
 use fuchsia_inspect_contrib::nodes::BoundedListNode;
 use fuchsia_inspect_derive::{AttachError, Inspect};
-use futures::{StreamExt, select};
+use futures::channel::mpsc;
+use futures::{FutureExt, StreamExt, select_biased};
 use log::{debug, info, trace};
 use mediasession_types::ValidPlayerStatus;
-use zx::MonotonicDuration;
-
-// Typically, AVRCP peer responds to requests within 0.2s.
-// We wait for ~2x longer to give ample time for peer to respond.
-const INITIAL_AVRCP_RESPONSE_WAIT_TIME: MonotonicDuration = MonotonicDuration::from_millis(500);
+use std::pin::pin;
 
 /// Interval to poll Get Play Status on the remote AVRCP peer.
 const AVRCP_GET_PLAY_STATUS_POLL_INTERVAL: zx::MonotonicDuration =
@@ -136,8 +132,16 @@ impl AvrcpRelay {
         mut player_request_stream: sessions2::PlayerRequestStream,
         mut battery_client: MaybeStream<BatteryClient>,
     ) -> Result<(), Error> {
-        let (controller, browse_controller) =
-            connect_avrcp(&mut avrcp, peer_id).await.context("getting controller from AVRCP")?;
+        let mut last_player_status = ValidPlayerStatus {
+            duration: None,
+            is_live: false,
+            player_state: sessions2::PlayerState::Idle,
+            timeline_function: None,
+            repeat_mode: sessions2::RepeatMode::Single,
+            shuffle_on: false,
+            content_type: sessions2::ContentType::Audio,
+            error: None,
+        };
 
         let mut staged_info = Some(sessions2::PlayerInfoDelta {
             local: Some(true),
@@ -150,89 +154,113 @@ impl AvrcpRelay {
                 ),
                 ..Default::default()
             }),
+            player_status: Some(last_player_status.clone().into()),
             ..Default::default()
         });
 
         let mut hanging_watcher = None;
+        let (panel_command_tx, panel_command_rx) = mpsc::unbounded();
 
-        let mut last_player_status = ValidPlayerStatus {
-            duration: None,
-            is_live: false,
-            player_state: sessions2::PlayerState::Idle,
-            timeline_function: None,
-            repeat_mode: sessions2::RepeatMode::Single,
-            shuffle_on: false,
-            content_type: sessions2::ContentType::Audio,
-            error: None,
+        // Service incoming `WatchInfoChange` requests concurrently while connecting AVRCP and
+        // querying initial metadata/play status so `mediasession` can publish the session
+        // immediately even when AVRCP browse/control setup is slow or times out.
+        let (controller, browse_controller, initial_metadata, setup_status) = {
+            let mut avrcp_setup_fut = pin!(
+                async {
+                    let (controller, browse_controller) = connect_avrcp(&mut avrcp, peer_id)
+                        .await
+                        .context("getting controller from AVRCP")?;
+                    let mut initial_delta = sessions2::PlayerInfoDelta::default();
+                    let mut setup_status = last_player_status.clone();
+                    // Fetch initial media attributes and play status, avoiding exiting the relay
+                    // on protocol error or peer timeout.
+                    if let Err(e) =
+                        update_attributes(&controller, &mut initial_delta, &mut setup_status).await
+                    {
+                        info!(e:%, peer_id:%; "Failed to update initial attributes");
+                    }
+                    if let Err(e) = update_status(&controller, &mut setup_status).await {
+                        info!(e:%, peer_id:%; "Failed to update initial play status");
+                    }
+                    Ok::<_, Error>((
+                        controller,
+                        browse_controller,
+                        initial_delta.metadata,
+                        setup_status,
+                    ))
+                }
+                .fuse()
+            );
+
+            loop {
+                let mut player_request_fut = player_request_stream.next();
+                select_biased! {
+                    request = player_request_fut => {
+                        let Some(request) = request else {
+                            trace!("Player request stream is closed, quitting AVRCP.");
+                            return Ok(());
+                        };
+                        let request = request.context("request from player")?;
+                        if let Some(cmd) = self.player_request_to_avrcp_command(
+                            peer_id,
+                            request,
+                            &mut hanging_watcher,
+                        )? {
+                            let _ = panel_command_tx.unbounded_send(cmd);
+                        }
+                        maybe_send_staged_info(&mut staged_info, &mut hanging_watcher)?;
+                    }
+                    setup_res = avrcp_setup_fut => break setup_res?,
+                }
+            }
         };
 
-        // Get the initial Media Attributes and status
-        let mut building = staged_info.as_mut().unwrap();
-        // TODO(https://fxbug.dev/42119160): sometimes these initially fail
-        // with "Protocol Error" or because we don't get any response from
-        // the peer.  Avoid exiting the relay for now.
-        if let Err(e) = update_attributes(&controller, &mut building, &mut last_player_status)
-            .on_timeout(INITIAL_AVRCP_RESPONSE_WAIT_TIME, || Err(Error::msg("timed out")))
-            .await
-        {
-            info!(e:%, peer_id:%; "Failed to update initial attributes");
+        let status_changed = setup_status != last_player_status;
+        last_player_status = setup_status;
+        if let Some(metadata) = initial_metadata {
+            staged_info.get_or_insert_default().metadata = Some(metadata);
         }
-        if let Err(e) = update_status(&controller, &mut last_player_status)
-            .on_timeout(INITIAL_AVRCP_RESPONSE_WAIT_TIME, || Err(Error::msg("timed out")))
-            .await
-        {
-            info!(e:%, peer_id:%; "Failed to update initial play status");
+        if status_changed {
+            staged_info.get_or_insert_default().player_status =
+                Some(last_player_status.clone().into());
         }
-        building.player_status = Some(last_player_status.clone().into());
         self.update_player_status_inspect(&last_player_status);
         self.battery_watcher_active.set(battery_client.is_some());
 
+        maybe_send_staged_info(&mut staged_info, &mut hanging_watcher)?;
+
         let mut avrcp_notify_stream = controller.take_event_stream();
-        let mut status_update_interval =
-            fasync::Interval::new(AVRCP_GET_PLAY_STATUS_POLL_INTERVAL).fuse();
+        let mut panel_commands =
+            pin!(panel_command_rx.then(|cmd| controller.send_command(cmd)).fuse());
+        let mut status_update_timer =
+            pin!(fasync::Timer::new(AVRCP_GET_PLAY_STATUS_POLL_INTERVAL.after_now()).fuse());
 
         loop {
             let mut player_request_fut = player_request_stream.next();
+            let mut panel_command_fut = panel_commands.select_next_some();
             let mut avrcp_notify_fut = avrcp_notify_stream.next();
-            let mut update_status_fut = status_update_interval.next();
             let mut battery_client_fut = battery_client.next();
 
-            select! {
+            select_biased! {
                 request = player_request_fut => {
                     let Some(request) = request else {
                         trace!("Player request stream is closed, quitting AVRCP.");
                         break;
                     };
                     let request = request.context("request from player")?;
-                    self.record_recent_player_request(&request);
-                    match request {
-                        sessions2::PlayerRequest::WatchInfoChange { responder } => {
-                            if let Some(_) = hanging_watcher.take() {
-                                return Err(format_err!("Concurrent watches issued: not allowed"));
-                            }
-                            hanging_watcher = Some(responder);
-                        }
-                        sessions2::PlayerRequest::Pause { .. } => {
-                            let _ = controller.send_command(avrcp::AvcPanelCommand::Pause).await;
-                        },
-                        sessions2::PlayerRequest::Play { .. } => {
-                            let _ = controller.send_command(avrcp::AvcPanelCommand::Play).await;
-                        },
-                        sessions2::PlayerRequest::Stop { .. } => {
-                            let _ = controller.send_command(avrcp::AvcPanelCommand::Stop).await;
-                        },
-                        sessions2::PlayerRequest::NextItem { .. } => {
-                            let _ = controller.send_command(avrcp::AvcPanelCommand::Forward).await;
-                        },
-                        sessions2::PlayerRequest::PrevItem { .. } => {
-                            let _ = controller.send_command(avrcp::AvcPanelCommand::Backward).await;
-                        },
-                        sessions2::PlayerRequest::BindVolumeControl { .. } => {
-                            // Drop incoming channel, we don't support this interface.
-                        },
-                        x => info!(peer_id:%; "unhandled player request {x:?}"),
+                    if let Some(cmd) = self.player_request_to_avrcp_command(
+                        peer_id,
+                        request,
+                        &mut hanging_watcher,
+                    )? {
+                        let _ = panel_command_tx.unbounded_send(cmd);
                     }
                 }
+                res = panel_command_fut => match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => debug!(peer_id:%, e:?; "AVRCP panel command failed"),
+                    Err(e) => info!(peer_id:%, e:?; "FIDL error sending AVRCP panel command"),
+                },
                 event = avrcp_notify_fut => {
                     if event.is_none() {
                         info!(peer_id:%; "AVRCP relay stop: notification stream end");
@@ -250,8 +278,8 @@ impl AvrcpRelay {
 
                     if let Some(true) = notification.available_players_changed {
                         let res = browse_controller
-                                .get_media_player_items(0, avrcp::MAX_MEDIA_PLAYER_ITEMS.into())
-                                .await;
+                            .get_media_player_items(0, avrcp::MAX_MEDIA_PLAYER_ITEMS.into())
+                            .await;
                         match res {
                             Ok(Ok(players)) => {
                                 debug!(peer_id:%; "Media players: {players:?}");
@@ -278,16 +306,21 @@ impl AvrcpRelay {
                         notification.track_id.is_some() ||
                         notification.addressed_player.is_some() {
                         let mut building = staged_info.get_or_insert_default();
-                        if let Err(e) = update_attributes(&controller, &mut building, &mut last_player_status).await {
+                        if let Err(e) =
+                            update_attributes(&controller, &mut building, &mut last_player_status)
+                                .await
+                        {
                             info!(peer_id:%, e:?; "Couldn't update AVRCP attributes");
                         }
                         player_status_updated = true;
 
                     }
 
-                    if notification.status.is_some() {
+                    if let Some(status) = notification.status {
                         if let Err(e) = update_status(&controller, &mut last_player_status).await {
                             info!(peer_id:%, e:?; "Error updating AVRCP status (notification)");
+                            last_player_status.player_state = player_state_from_avrcp(status);
+                            last_player_status.timeline_function = None;
                         }
                         player_status_updated = true;
                     }
@@ -302,13 +335,20 @@ impl AvrcpRelay {
                     // Notify that the notification is handled so we can receive another one.
                     let _ = controller.notify_notification_handled().context("acknowledging notification")?;
                 }
-                _event = update_status_fut => {
-                    if let Err(e) = update_status(&controller, &mut last_player_status).await {
-                        info!(peer_id:%, e:?; "Error updating AVRCP status (interval)");
+                () = status_update_timer => {
+                    match update_status(&controller, &mut last_player_status).await {
+                        Ok(()) => {
+                            let building = staged_info.get_or_insert_default();
+                            building.player_status = Some(last_player_status.clone().into());
+                            self.update_player_status_inspect(&last_player_status);
+                        }
+                        Err(e) => {
+                            info!(peer_id:%, e:?; "Error updating AVRCP status (interval)");
+                        }
                     }
-                    let building = staged_info.get_or_insert_default();
-                    building.player_status = Some(last_player_status.clone().into());
-                    self.update_player_status_inspect(&last_player_status);
+                    status_update_timer.set(
+                        fasync::Timer::new(AVRCP_GET_PLAY_STATUS_POLL_INTERVAL.after_now()).fuse(),
+                    );
                 }
                 update = battery_client_fut => {
                     match update {
@@ -327,13 +367,54 @@ impl AvrcpRelay {
                 complete => unreachable!(),
             }
 
-            if staged_info.is_some() && hanging_watcher.is_some() {
-                trace!("Sending watcher info: {:?}", staged_info.as_ref().unwrap());
-                hanging_watcher.take().unwrap().send(&staged_info.take().unwrap())?;
-            }
+            maybe_send_staged_info(&mut staged_info, &mut hanging_watcher)?;
         }
         Ok(())
     }
+
+    fn player_request_to_avrcp_command(
+        &mut self,
+        peer_id: PeerId,
+        request: sessions2::PlayerRequest,
+        hanging_watcher: &mut Option<sessions2::PlayerWatchInfoChangeResponder>,
+    ) -> Result<Option<avrcp::AvcPanelCommand>, Error> {
+        self.record_recent_player_request(&request);
+        match request {
+            sessions2::PlayerRequest::WatchInfoChange { responder } => {
+                if hanging_watcher.replace(responder).is_some() {
+                    return Err(format_err!("Concurrent watches issued: not allowed"));
+                }
+                Ok(None)
+            }
+            sessions2::PlayerRequest::Pause { .. } => Ok(Some(avrcp::AvcPanelCommand::Pause)),
+            sessions2::PlayerRequest::Play { .. } => Ok(Some(avrcp::AvcPanelCommand::Play)),
+            sessions2::PlayerRequest::Stop { .. } => Ok(Some(avrcp::AvcPanelCommand::Stop)),
+            sessions2::PlayerRequest::NextItem { .. } => Ok(Some(avrcp::AvcPanelCommand::Forward)),
+            sessions2::PlayerRequest::PrevItem { .. } => Ok(Some(avrcp::AvcPanelCommand::Backward)),
+            sessions2::PlayerRequest::BindVolumeControl { .. } => {
+                // Drop incoming channel, we don't support this interface.
+                Ok(None)
+            }
+            x => {
+                info!(peer_id:%; "unhandled player request {x:?}");
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn maybe_send_staged_info(
+    staged_info: &mut Option<sessions2::PlayerInfoDelta>,
+    hanging_watcher: &mut Option<sessions2::PlayerWatchInfoChangeResponder>,
+) -> Result<(), Error> {
+    if staged_info.is_some()
+        && let Some(watcher) = hanging_watcher.take()
+        && let Some(info) = staged_info.take()
+    {
+        trace!("Sending watcher info: {:?}", info);
+        watcher.send(&info)?;
+    }
+    Ok(())
 }
 
 async fn update_attributes(
@@ -448,10 +529,9 @@ mod tests {
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fidl::endpoints::RequestStream;
     use fidl_fuchsia_power_battery as fpower;
-    use fuchsia_async::DurationExt;
     use fuchsia_inspect_derive::WithInspect;
     use futures::Future;
-    use std::pin::{Pin, pin};
+    use std::pin::Pin;
     use test_battery_manager::TestBatteryManager;
 
     fn setup_media_relay()
@@ -482,7 +562,8 @@ mod tests {
         let peer_id = PeerId(1);
 
         let mut setup_fut = pin!(TestBatteryManager::make_battery_client_with_test_manager());
-        let (battery_client, test_battery_manager) = exec.run_singlethreaded(&mut setup_fut);
+        let (battery_client, test_battery_manager) =
+            exec.run_until_stalled(&mut setup_fut).expect("battery client setup should complete");
 
         let relay = AvrcpRelay::default();
         let relay_fut =
@@ -492,28 +573,49 @@ mod tests {
     }
 
     #[track_caller]
+    fn expect_get_media_attributes(
+        exec: &mut fasync::TestExecutor,
+        controller_requests: &mut avrcp::ControllerRequestStream,
+    ) -> avrcp::ControllerGetMediaAttributesResponder {
+        match exec.run_until_stalled(&mut controller_requests.next()) {
+            Poll::Ready(Some(Ok(avrcp::ControllerRequest::GetMediaAttributes { responder }))) => {
+                responder
+            }
+            x => panic!("Expected a GetMediaAttributes request, got {:?}", x),
+        }
+    }
+
+    #[track_caller]
+    fn expect_get_play_status(
+        exec: &mut fasync::TestExecutor,
+        controller_requests: &mut avrcp::ControllerRequestStream,
+    ) -> avrcp::ControllerGetPlayStatusResponder {
+        match exec.run_until_stalled(&mut controller_requests.next()) {
+            Poll::Ready(Some(Ok(avrcp::ControllerRequest::GetPlayStatus { responder }))) => {
+                responder
+            }
+            x => panic!("Expected a GetPlayStatus request, got {:?}", x),
+        }
+    }
+
+    #[track_caller]
     fn expect_media_attributes_request(
         exec: &mut fasync::TestExecutor,
         controller_requests: &mut avrcp::ControllerRequestStream,
     ) {
         // Should ask for the current media info and the status to return the correct results.
-        match exec.run_until_stalled(&mut controller_requests.next()).expect("should be ready") {
-            Some(Ok(avrcp::ControllerRequest::GetMediaAttributes { responder })) => {
-                responder
-                    .send(Ok(&avrcp::MediaAttributes {
-                        title: Some("Might Be Right".to_string()),
-                        artist_name: Some("White Reaper".to_string()),
-                        album_name: Some("You Deserve Love".to_string()),
-                        track_number: Some("7".to_string()),
-                        total_number_of_tracks: Some("10".to_string()),
-                        genre: Some("Alternative".to_string()),
-                        playing_time: Some("237000".to_string()),
-                        ..Default::default()
-                    }))
-                    .expect("should have succeeded");
-            }
-            x => panic!("Expected a GetMediaAttributes request, got {:?}", x),
-        }
+        expect_get_media_attributes(exec, controller_requests)
+            .send(Ok(&avrcp::MediaAttributes {
+                title: Some("Might Be Right".to_string()),
+                artist_name: Some("White Reaper".to_string()),
+                album_name: Some("You Deserve Love".to_string()),
+                track_number: Some("7".to_string()),
+                total_number_of_tracks: Some("10".to_string()),
+                genre: Some("Alternative".to_string()),
+                playing_time: Some("237000".to_string()),
+                ..Default::default()
+            }))
+            .expect("should have succeeded");
     }
 
     #[track_caller]
@@ -521,19 +623,14 @@ mod tests {
         exec: &mut fasync::TestExecutor,
         controller_requests: &mut avrcp::ControllerRequestStream,
     ) {
-        match exec.run_until_stalled(&mut controller_requests.next()).expect("should be ready") {
-            Some(Ok(avrcp::ControllerRequest::GetPlayStatus { responder })) => {
-                responder
-                    .send(Ok(&avrcp::PlayStatus {
-                        song_length: Some(237000),
-                        song_position: Some(1000),
-                        playback_status: Some(avrcp::PlaybackStatus::Playing),
-                        ..Default::default()
-                    }))
-                    .expect("should have succeeded");
-            }
-            x => panic!("Expected a GetPlayStatus request, got {:?}", x),
-        }
+        expect_get_play_status(exec, controller_requests)
+            .send(Ok(&avrcp::PlayStatus {
+                song_length: Some(237000),
+                song_position: Some(1000),
+                playback_status: Some(avrcp::PlaybackStatus::Playing),
+                ..Default::default()
+            }))
+            .expect("should have succeeded");
     }
 
     #[track_caller]
@@ -631,33 +728,17 @@ mod tests {
             setup_avrcp(&mut relay_fut, &mut exec, avrcp_requests);
 
         // We should have sent an initial get media attributes request to the peer.
-        let _request = exec
-            .run_until_stalled(&mut controller_request_stream.next())
-            .expect("should be ready")
-            .expect("should be some")
-            .expect("should be ok");
-
-        // Imitate peer ignoring our request.
-        // Advance time past the max amount of time we would wait for a response back.
-        exec.set_fake_time(
-            (INITIAL_AVRCP_RESPONSE_WAIT_TIME + MonotonicDuration::from_micros(10)).after_now(),
-        );
-        let _ = exec.wake_expired_timers();
+        // Imitate bt-avrcp timing out after the peer ignores our request.
+        expect_get_media_attributes(&mut exec, &mut controller_request_stream)
+            .send(Err(avrcp::ControllerError::TimedOut))
+            .expect("should send timeout");
         assert!(exec.run_until_stalled(&mut relay_fut).is_pending());
 
         // We should have sent an initial get status request to the peer.
-        let _request = exec
-            .run_until_stalled(&mut controller_request_stream.next())
-            .expect("should be ready")
-            .expect("should be some")
-            .expect("should be ok");
-
-        // Imitate peer ignoring our request.
-        // Advance time past the max amount of time we would wait for a response back.
-        exec.set_fake_time(
-            (INITIAL_AVRCP_RESPONSE_WAIT_TIME + MonotonicDuration::from_micros(10)).after_now(),
-        );
-        let _ = exec.wake_expired_timers();
+        // Imitate bt-avrcp timing out after the peer ignores our request.
+        expect_get_play_status(&mut exec, &mut controller_request_stream)
+            .send(Err(avrcp::ControllerError::TimedOut))
+            .expect("should send timeout");
         assert!(exec.run_until_stalled(&mut relay_fut).is_pending());
 
         // Even when the initial AVRCP requests were not answered by the peer, we should
@@ -854,38 +935,28 @@ mod tests {
         assert!(exec.run_until_stalled(&mut relay_fut).is_pending());
 
         // Should ask for the current media info and the status to return the correct results.
-        match exec.run_until_stalled(&mut controller_requests.next()) {
-            Poll::Ready(Some(Ok(avrcp::ControllerRequest::GetMediaAttributes { responder }))) => {
-                responder
-                    .send(Ok(&avrcp::MediaAttributes {
-                        title: Some("Moneygrabber".to_string()),
-                        artist_name: Some("Fitz and the Tantrums".to_string()),
-                        album_name: Some("Pickin' Up the Pieces".to_string()),
-                        track_number: Some("4".to_string()),
-                        total_number_of_tracks: Some("11".to_string()),
-                        genre: Some("Alternative".to_string()),
-                        playing_time: Some("189000".to_string()),
-                        ..Default::default()
-                    }))
-                    .expect("should have sent");
-            }
-            x => panic!("Expected a GetMediaAttributes request, got {:?}", x),
-        }
+        expect_get_media_attributes(&mut exec, &mut controller_requests)
+            .send(Ok(&avrcp::MediaAttributes {
+                title: Some("Moneygrabber".to_string()),
+                artist_name: Some("Fitz and the Tantrums".to_string()),
+                album_name: Some("Pickin' Up the Pieces".to_string()),
+                track_number: Some("4".to_string()),
+                total_number_of_tracks: Some("11".to_string()),
+                genre: Some("Alternative".to_string()),
+                playing_time: Some("189000".to_string()),
+                ..Default::default()
+            }))
+            .expect("should have sent");
         assert!(exec.run_until_stalled(&mut relay_fut).is_pending());
 
-        match exec.run_until_stalled(&mut controller_requests.next()) {
-            Poll::Ready(Some(Ok(avrcp::ControllerRequest::GetPlayStatus { responder }))) => {
-                responder
-                    .send(Ok(&avrcp::PlayStatus {
-                        song_length: Some(189000),
-                        song_position: Some(1000),
-                        playback_status: Some(avrcp::PlaybackStatus::Paused),
-                        ..Default::default()
-                    }))
-                    .expect("should have sent");
-            }
-            x => panic!("Expected a GetPlayStatus request, got {:?}", x),
-        };
+        expect_get_play_status(&mut exec, &mut controller_requests)
+            .send(Ok(&avrcp::PlayStatus {
+                song_length: Some(189000),
+                song_position: Some(1000),
+                playback_status: Some(avrcp::PlaybackStatus::Paused),
+                ..Default::default()
+            }))
+            .expect("should have sent");
         assert!(exec.run_until_stalled(&mut relay_fut).is_pending());
 
         // After the AVRCP requests, the info should have the delta.
@@ -934,17 +1005,12 @@ mod tests {
         assert!(exec.run_until_stalled(&mut relay_fut).is_pending());
 
         // Should ask for the current media info and the status to return the correct results.
-        match exec.run_until_stalled(&mut controller_requests.next()) {
-            Poll::Ready(Some(Ok(avrcp::ControllerRequest::GetMediaAttributes { responder }))) => {
-                responder
-                    .send(Ok(&avrcp::MediaAttributes {
-                        title: Some("some track".to_string()),
-                        ..Default::default()
-                    }))
-                    .expect("should have sent");
-            }
-            x => panic!("Expected a GetMediaAttributes request, got {:?}", x),
-        }
+        expect_get_media_attributes(&mut exec, &mut controller_requests)
+            .send(Ok(&avrcp::MediaAttributes {
+                title: Some("some track".to_string()),
+                ..Default::default()
+            }))
+            .expect("should have sent");
         assert!(exec.run_until_stalled(&mut relay_fut).is_pending());
     }
 
@@ -1329,5 +1395,342 @@ mod tests {
                 },
             }
         });
+    }
+
+    #[fuchsia::test]
+    fn watch_info_change_published_before_slow_avrcp_setup() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7000));
+
+        let (player_client, avrcp_requests, relay_fut) = setup_media_relay();
+        let mut relay_fut = pin!(relay_fut);
+
+        // mediasession issues WatchInfoChange immediately upon Publish, before AVRCP setup
+        // (GetControllerForTarget / GetBrowseControllerForTarget / initial queries) completes.
+        let mut initial_watch_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay should stay active");
+
+        let initial_delta = exec
+            .run_until_stalled(&mut initial_watch_fut)
+            .expect("initial WatchInfoChange should complete without waiting for AVRCP setup")
+            .expect("initial WatchInfoChange FIDL call should succeed");
+        assert_eq!(initial_delta.local, Some(true));
+        assert!(initial_delta.player_capabilities.is_some());
+        assert_eq!(
+            initial_delta.player_status.expect("initial status should exist").player_state,
+            Some(sessions2::PlayerState::Idle)
+        );
+
+        // Issue the follow-up hanging WatchInfoChange before finishing AVRCP setup.
+        let mut updated_watch_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay should stay active");
+        exec.run_until_stalled(&mut updated_watch_fut)
+            .expect_pending("follow-up watch should wait for AVRCP metadata/status");
+
+        let _streams = finish_relay_setup(&mut relay_fut, &mut exec, avrcp_requests);
+
+        let updated_delta = exec
+            .run_until_stalled(&mut updated_watch_fut)
+            .expect("follow-up WatchInfoChange should complete once AVRCP setup finishes")
+            .expect("follow-up WatchInfoChange FIDL call should succeed");
+        assert!(updated_delta.metadata.is_some());
+        assert_eq!(
+            updated_delta.player_status.expect("updated status should exist").player_state,
+            Some(sessions2::PlayerState::Playing)
+        );
+    }
+
+    #[fuchsia::test]
+    fn metadata_only_initial_setup_omits_unchanged_player_status() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7000));
+
+        let (player_client, avrcp_requests, relay_fut) = setup_media_relay();
+        let mut relay_fut = pin!(relay_fut);
+
+        // Consume initial Idle info before AVRCP setup finishes.
+        let mut initial_watch_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        let _initial = exec
+            .run_until_stalled(&mut initial_watch_fut)
+            .expect("initial WatchInfoChange ready")
+            .expect("initial WatchInfoChange ok");
+
+        let mut follow_up_watch_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let (mut controller_requests, _browse_requests) =
+            setup_avrcp(&mut relay_fut, &mut exec, avrcp_requests);
+
+        expect_get_media_attributes(&mut exec, &mut controller_requests)
+            .send(Ok(&avrcp::MediaAttributes {
+                title: Some("Track".to_string()),
+                ..Default::default()
+            }))
+            .expect("send media attributes");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        expect_get_play_status(&mut exec, &mut controller_requests)
+            .send(Err(avrcp::ControllerError::TimedOut))
+            .expect("send timeout");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let delta = exec
+            .run_until_stalled(&mut follow_up_watch_fut)
+            .expect("metadata-only follow-up delta should be sent")
+            .expect("watch ok");
+        assert!(delta.metadata.is_some());
+        assert_eq!(delta.player_status, None);
+    }
+
+    #[fuchsia::test]
+    fn panel_commands_queued_during_avrcp_setup_are_replayed() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7000));
+
+        let (player_client, avrcp_requests, relay_fut) = setup_media_relay();
+        let mut relay_fut = pin!(relay_fut);
+
+        // Consume initial Idle info and issue a Play command before AVRCP connects.
+        let mut initial_watch_fut = player_client.watch_info_change();
+        player_client.play().expect("play should send");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        let _initial = exec
+            .run_until_stalled(&mut initial_watch_fut)
+            .expect("initial WatchInfoChange ready")
+            .expect("initial WatchInfoChange ok");
+
+        // Follow-up WatchInfoChange should stay pending when initial AVRCP queries time out
+        // without changing metadata or status.
+        let mut follow_up_watch_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let (mut controller_requests, _browse_requests) =
+            setup_avrcp(&mut relay_fut, &mut exec, avrcp_requests);
+
+        expect_get_media_attributes(&mut exec, &mut controller_requests)
+            .send(Err(avrcp::ControllerError::TimedOut))
+            .expect("send timeout");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        expect_get_play_status(&mut exec, &mut controller_requests)
+            .send(Err(avrcp::ControllerError::TimedOut))
+            .expect("send timeout");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        exec.run_until_stalled(&mut follow_up_watch_fut)
+            .expect_pending("follow-up WatchInfoChange must remain pending when nothing changed");
+
+        // The Play command buffered during AVRCP setup is now replayed to the controller.
+        expect_panel_command(&mut exec, &mut controller_requests, avrcp::AvcPanelCommand::Play);
+    }
+
+    #[fuchsia::test]
+    fn watch_info_change_prioritized_over_hanging_avrcp_notification() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7000));
+
+        // Run multiple trials so unbiased pseudo-random `select!` cannot pass by luck.
+        for _ in 0..16 {
+            let (player_client, avrcp_requests, relay_fut) = setup_media_relay();
+            let mut relay_fut = pin!(relay_fut);
+            exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+            let (controller_requests, _browse_requests) =
+                finish_relay_setup(&mut relay_fut, &mut exec, avrcp_requests);
+
+            // Queue BOTH an AVRCP notification (whose handler awaits GetMediaAttributes) and a
+            // WatchInfoChange request while the relay is parked in its main loop.
+            controller_requests
+                .control_handle()
+                .send_on_notification(
+                    7000,
+                    &avrcp::Notification { track_id: Some(42), ..Default::default() },
+                )
+                .expect("notification should send");
+            let mut watch_info_fut = player_client.watch_info_change();
+
+            exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+            let delta = exec
+                .run_until_stalled(&mut watch_info_fut)
+                .expect("WatchInfoChange must not be starved behind hanging AVRCP notification")
+                .expect("WatchInfoChange should succeed");
+            assert_eq!(delta.local, Some(true));
+        }
+    }
+
+    #[fuchsia::test]
+    fn in_loop_avrcp_timeouts_fall_back_and_recover() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7000));
+
+        let (player_client, avrcp_requests, relay_fut) = setup_media_relay();
+        let mut relay_fut = pin!(relay_fut);
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let (mut controller_requests, _browse_requests) =
+            finish_relay_setup(&mut relay_fut, &mut exec, avrcp_requests);
+
+        let mut watch_info_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        let _initial = exec
+            .run_until_stalled(&mut watch_info_fut)
+            .expect("initial watch ready")
+            .expect("watch ok");
+
+        // Trigger a notification that issues GetMediaAttributes and GetPlayStatus, and simulate
+        // bt-avrcp returning TimedOut for both in the main loop.
+        controller_requests
+            .control_handle()
+            .send_on_notification(
+                9000,
+                &avrcp::Notification {
+                    status: Some(avrcp::PlaybackStatus::Paused),
+                    ..Default::default()
+                },
+            )
+            .expect("should send notification");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        expect_get_media_attributes(&mut exec, &mut controller_requests)
+            .send(Err(avrcp::ControllerError::TimedOut))
+            .expect("send timeout");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay should handle attrs timeout");
+
+        expect_get_play_status(&mut exec, &mut controller_requests)
+            .send(Err(avrcp::ControllerError::TimedOut))
+            .expect("send timeout");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay should handle status timeout");
+
+        match exec.run_until_stalled(&mut controller_requests.next()) {
+            Poll::Ready(Some(Ok(avrcp::ControllerRequest::NotifyNotificationHandled {
+                ..
+            }))) => {}
+            x => panic!("Expected NotifyNotificationHandled, got {:?}", x),
+        }
+
+        // Even though GetPlayStatus timed out, the relay should fall back to notification.status
+        // so mediasession observes the transition to Paused without a stale timeline.
+        let mut watch_info_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        let delta = exec
+            .run_until_stalled(&mut watch_info_fut)
+            .expect("notified status fallback should be staged")
+            .expect("watch ok");
+        let status = delta.player_status.expect("player status should be present");
+        assert_eq!(status.player_state, Some(sessions2::PlayerState::Paused));
+        assert_eq!(status.timeline_function, None);
+
+        // Verify the relay still services subsequent Player commands.
+        player_client.pause().expect("pause request should send");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        expect_panel_command(&mut exec, &mut controller_requests, avrcp::AvcPanelCommand::Pause);
+    }
+
+    #[fuchsia::test]
+    fn slow_status_poll_does_not_starve_battery_or_emit_redundant_status() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7000));
+
+        let (player_client, avrcp_requests, relay_fut, test_battery_manager) =
+            setup_media_relay_with_battery_manager(&mut exec);
+        let mut relay_fut = pin!(relay_fut);
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let (mut controller_requests, _browse_requests) =
+            finish_relay_setup(&mut relay_fut, &mut exec, avrcp_requests);
+
+        // Consume the initial PlayerInfoDelta and park a hanging WatchInfoChange.
+        let mut watch_info_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        let _initial = exec
+            .run_until_stalled(&mut watch_info_fut)
+            .expect("initial watch ready")
+            .expect("watch ok");
+        let mut follow_up_watch_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        exec.run_until_stalled(&mut follow_up_watch_fut)
+            .expect_pending("follow-up watch should hang");
+
+        // Trigger the periodic GetPlayStatus poll after one poll interval.
+        exec.set_fake_time(AVRCP_GET_PLAY_STATUS_POLL_INTERVAL.after_now());
+        let _ = exec.wake_expired_timers();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let poll_responder = expect_get_play_status(&mut exec, &mut controller_requests);
+
+        // Simulate bt-avrcp timing out slightly past the 2s poll interval while a battery update
+        // arrives concurrently.
+        exec.set_fake_time(
+            (AVRCP_GET_PLAY_STATUS_POLL_INTERVAL + zx::MonotonicDuration::from_millis(100))
+                .after_now(),
+        );
+        let _ = exec.wake_expired_timers();
+        poll_responder.send(Err(avrcp::ControllerError::TimedOut)).expect("send timeout");
+
+        let update = fpower::BatteryInfo {
+            status: Some(fpower::BatteryStatus::Ok),
+            level_status: Some(fpower::LevelStatus::Low),
+            level_percent: Some(33f32),
+            ..Default::default()
+        };
+        let update_fut = pin!(test_battery_manager.send_update(update));
+        let (res, mut relay_fut) = run_while(&mut exec, relay_fut, update_fut);
+        assert_matches!(res, Ok(_));
+
+        // The failed poll must neither emit an unchanged PlayerStatus delta nor immediately fire a
+        // catch-up GetPlayStatus ahead of the battery update.
+        exec.run_until_stalled(&mut follow_up_watch_fut)
+            .expect_pending("failed status poll must not emit unchanged PlayerStatus delta");
+        expect_inform_battery_status_command(
+            &mut exec,
+            &mut controller_requests,
+            avrcp::BatteryStatus::Normal,
+        );
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        exec.run_until_stalled(&mut controller_requests.next())
+            .expect_pending("next status poll must wait a full interval after completion");
+    }
+
+    #[fuchsia::test]
+    fn in_flight_panel_command_does_not_block_watch_and_preserves_order() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(7000));
+
+        let (player_client, avrcp_requests, relay_fut) = setup_media_relay();
+        let mut relay_fut = pin!(relay_fut);
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let (mut controller_requests, _browse_requests) =
+            finish_relay_setup(&mut relay_fut, &mut exec, avrcp_requests);
+
+        // Queue two panel commands; only the first should be in flight on AVRCP.
+        player_client.pause().expect("pause should send");
+        player_client.play().expect("play should send");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+
+        let pause_responder = match exec.run_until_stalled(&mut controller_requests.next()) {
+            Poll::Ready(Some(Ok(avrcp::ControllerRequest::SendCommand {
+                command: avrcp::AvcPanelCommand::Pause,
+                responder,
+            }))) => responder,
+            x => panic!("Expected SendCommand(Pause), got {:?}", x),
+        };
+        exec.run_until_stalled(&mut controller_requests.next())
+            .expect_pending("second panel command must wait until first completes");
+
+        // WatchInfoChange must still be serviced while SendCommand(Pause) is pending.
+        let mut watch_info_fut = player_client.watch_info_change();
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        let delta = exec
+            .run_until_stalled(&mut watch_info_fut)
+            .expect("WatchInfoChange should not be blocked by in-flight panel command")
+            .expect("watch ok");
+        assert_eq!(delta.local, Some(true));
+
+        // Completing the first command (even with TimedOut) dispatches the queued Play next.
+        pause_responder.send(Err(avrcp::ControllerError::TimedOut)).expect("send timeout");
+        exec.run_until_stalled(&mut relay_fut).expect_pending("relay active");
+        expect_panel_command(&mut exec, &mut controller_requests, avrcp::AvcPanelCommand::Play);
     }
 }

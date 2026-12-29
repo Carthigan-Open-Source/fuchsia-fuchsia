@@ -7,7 +7,7 @@ use crate::verifier::Verifier;
 use crate::{BlockInfo, DeviceInfo};
 use fidl::endpoints::create_proxy;
 use fidl_fuchsia_storage_block as fblock;
-use mapping::{Extent, Extents, MappingCommand, RawMappingCommand};
+use mapping::{Extent, Extents, ExtentsRef, MappingPayload, RawMappingCommand};
 use std::borrow::Cow;
 use std::sync::Arc;
 use vmo_fifo::{Alignment, SyncSender};
@@ -76,23 +76,14 @@ pub async fn open_mapped_vmo(
     let encoded_extents = Extents::try_new(&extents, 0).unwrap();
     let mut sender =
         SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256).unwrap();
-    let mut payload = sender.reserve_payload(8).unwrap();
-    for (mut chunk, val) in
-        payload.data().chunks_mut(8).zip(Extents::encode_extents(&encoded_extents))
-    {
-        chunk.copy_from_slice(&val.to_le_bytes());
-    }
-    let cmd = MappingCommand::Mappings {
-        key,
-        offset: payload.offset() as u32,
+    MappingPayload::Blob {
         stored_size: PAGE_SIZE,
         uncompressed_size: PAGE_SIZE,
-        device_offset: 0,
-        metadata_count: 0,
-        extent_count: 1,
-        encrypted: false,
-    };
-    payload.commit(cmd.into()).unwrap();
+        data_extents: encoded_extents.as_ref(),
+        metadata_extents: ExtentsRef::EMPTY,
+    }
+    .send_sync(&mut sender, key)
+    .unwrap();
 
     (session_proxy, paged_vmo)
 }

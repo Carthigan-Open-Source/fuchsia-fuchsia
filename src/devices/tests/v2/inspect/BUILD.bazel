@@ -1,0 +1,179 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.inspect.test",
+    testonly = True,
+    srcs = ["inspect.test.fidl"],
+)
+
+dml_outputs(
+    name = "root-dml",
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "root.bindbc",
+    dml = ":root-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "root-driver",
+    testonly = True,
+    srcs = ["root-driver.cc"],
+    output_name = "inspect-root",
+    deps = [
+        ":fuchsia.inspect.test_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/tests/v2/inspect/bind:fuchsia.inspect_cpp",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "root",
+    testonly = True,
+    component_name = "root",
+    dml = ":root-dml",
+    visibility = ["//src/devices/tests/v2:__pkg__"],
+    deps = [
+        ":bind",
+        ":root-driver",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    crate_name = "inspect_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.inspect.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust:rust_no_driver_manager",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "inspect_bin",
+)
+
+_TEST_MANIFEST_INCLUDES = [
+    "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+    "//sdk/lib/inspect:client.shard",
+    "//sdk/lib/sys/component:realm_builder.shard",
+    "//sdk/lib/syslog:client.shard",
+    "//src/sys/test_runners/rust:default.shard.cml",
+]
+
+fx_component_manifest(
+    name = "package_manifest",
+    testonly = True,
+    component_name = "compat-driver-inspect-test",
+    includes = _TEST_MANIFEST_INCLUDES,
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "package_component",
+    compiled_manifest = ":package_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "compat-driver-inspect-test",
+    testonly = True,
+    components = [
+        ":root",
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":package_component"],
+)
+
+fx_test(
+    name = "compat-driver-inspect-test",
+    package = ":package",
+)
+
+fx_component_manifest(
+    name = "package_rust_manifest",
+    testonly = True,
+    component_name = "compat-driver-inspect-test-rustdm",
+    includes = _TEST_MANIFEST_INCLUDES,
+    manifest = "meta/test.cml",
+)
+
+fx_test_component(
+    name = "package_rust_component",
+    compiled_manifest = ":package_rust_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "package-rust",
+    package_name = "compat-driver-inspect-test-rustdm",
+    testonly = True,
+    components = [
+        ":root",
+        "//sdk/lib/driver_test_realm:driver_manager_test_rust",
+        "//src/devices/misc/drivers/test-parent",
+    ] + DRIVER_TEST_REALM_COMPONENTS_NO_DRIVER_MANAGER,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":package_rust_component"],
+)
+
+fx_test(
+    name = "compat-driver-inspect-test-rustdm",
+    package = ":package-rust",
+)

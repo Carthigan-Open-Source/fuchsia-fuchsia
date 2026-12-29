@@ -110,7 +110,7 @@ void SimpleRxBufferEstimator::CancelTimer(const zx::port& port, uint64_t key) {
     LOGF_ERROR("failed to cancel the timer for Rx buffer management: %s",
                zx_status_get_string(status));
   }
-  if (zx_status_t status = port.cancel(timer_, key);
+  if (zx_status_t status = port.cancel_key(0u, key);
       status != ZX_OK && status != ZX_ERR_NOT_FOUND) {
     LOGF_ERROR("failed to cancel port wait for Rx buffer management: %s",
                zx_status_get_string(status));

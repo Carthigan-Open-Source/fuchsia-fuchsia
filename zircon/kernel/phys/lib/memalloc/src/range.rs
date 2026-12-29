@@ -17,7 +17,7 @@ use core::cmp::Ordering;
 use core::fmt::{self, Display, Formatter, Write};
 use core::iter::Peekable;
 use core::mem::offset_of;
-use core::slice;
+use core::{ptr, slice};
 
 use zr::static_assert;
 
@@ -39,6 +39,22 @@ macro_rules! define_type_enum {
                     $(#[$variant_attr])*
                     $variant = bindings::memalloc_Type::[<k $variant>] as u64,
                 )*
+            }
+
+            impl $name {
+                /// All variants in declaration order.
+                pub(crate) const ALL: &[Self] = &[$(Self::$variant),*];
+
+                /// Maps a variant to its dense index in `0..Self::COUNT`.
+                pub(crate) const fn index(self) -> usize {
+                    #[repr(usize)]
+                    enum Index {
+                        $($variant,)*
+                    }
+                    match self {
+                        $(Self::$variant => Index::$variant as usize,)*
+                    }
+                }
             }
         }
     };
@@ -143,6 +159,8 @@ static_assert!(size_of::<Type>() == size_of::<bindings::memalloc_Type>());
 static_assert!(align_of::<Type>() == align_of::<bindings::memalloc_Type>());
 
 impl Type {
+    /// Total number of variants.
+    pub(crate) const COUNT: usize = Self::ALL.len();
     /// Memalloc reserves the discriminant values above 2^32 to enumerate its own types.
     pub const MIN_ALLOCATED_VALUE: u64 = bindings::memalloc_kMinAllocatedTypeValue;
 
@@ -241,18 +259,18 @@ impl Range {
     /// Sanitize a mutable slice of [`zbi::MemRange`] in-place and view it as `&mut [Range]`.
     pub fn slice_from_zbi_mem_ranges(ranges: &mut [zbi::MemRange]) -> &mut [Self] {
         for range in ranges.iter_mut() {
-            range.length = range.paddr.saturating_add(range.length) - range.paddr;
-            range.reserved = 0;
+            let ty = match range.r#type {
+                zbi::MemType::RAM => Type::FreeRam,
+                zbi::MemType::PERIPHERAL => Type::Peripheral,
+                _ => Type::Reserved,
+            };
+            let converted = Range::new(range.paddr, range.length, ty);
+            // SAFETY: `Range` and `zbi::MemRange` have identical size and alignment with no
+            // padding, and `zbi::MemRange` is valid for any initialized bit pattern.
+            unsafe { ptr::from_mut(range).cast::<Range>().write(converted) };
         }
-        // Safety:
-        //
-        // `Range` and `zbi::MemRange` have identical size, alignment, and field offsets
-        //  (verified by `static_assert!` above).
-        //
-        // Every `zbi::MemType` value with `reserved == 0` in the upper 32 bits is a
-        // valid [`Type`].
-        //
-        // `paddr + length` does not overflow.
+        // SAFETY: Every element in `ranges` was overwritten with a valid `Range`, and `Range` has
+        // the same size and alignment as `zbi::MemRange`.
         unsafe { slice::from_raw_parts_mut(ranges.as_mut_ptr().cast::<Range>(), ranges.len()) }
     }
 
@@ -302,23 +320,19 @@ impl Range {
     }
 }
 
-impl PartialOrd for Range {
-    /// Order ranges lexicographically.
+impl Ord for Range {
+    /// Order ranges lexicographically by start address, then size, then [`Type`] discriminant.
     ///
-    /// Comparisons are not type sensitive unless both the start address and size are equal to each
-    /// other, in which case different types yields a `None`.
+    /// When both start and end are equal, the range with the lower [`Type`] discriminant orders
+    /// first.
+    fn cmp(&self, other: &Range) -> Ordering {
+        (self.addr, self.size, self.ty as u64).cmp(&(other.addr, other.size, other.ty as u64))
+    }
+}
+
+impl PartialOrd for Range {
     fn partial_cmp(&self, other: &Range) -> Option<Ordering> {
-        match (self.addr.cmp(&other.addr), self.size.cmp(&other.size)) {
-            (Ordering::Equal, Ordering::Equal) => {
-                if self.ty == other.ty {
-                    Some(Ordering::Equal)
-                } else {
-                    None
-                }
-            }
-            (Ordering::Equal, size_ord) => Some(size_ord),
-            (addr_ord, _) => Some(addr_ord),
-        }
+        Some(self.cmp(other))
     }
 }
 
@@ -733,25 +747,32 @@ mod tests {
         assert_eq!(b.partial_cmp(&a), Some(Ordering::Greater));
     }
 
-    // Identical bounds compare `Equal` if types match, or `None` if types differ.
+    // Identical bounds compare `Equal` if types match, or by `Type` discriminant if types differ.
     //
     // a: [   FreeRam   )
     // b: [   FreeRam   )
     // c: [  Peripheral )
+    // d: [   Kernel    )
     //
-    // a == b
-    // a == c is undefined.
+    // a == b < c < d
     #[test]
     fn range_test_partial_cmp_eq() {
         let a = Range::new(0, 0x1000, Type::FreeRam);
         let b = Range::new(0, 0x1000, Type::FreeRam);
         let c = Range::new(0, 0x1000, Type::Peripheral);
+        let d = Range::new(0, 0x1000, Type::Kernel);
+        assert_eq!(a.cmp(&b), Ordering::Equal);
         assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
-        assert_eq!(a.partial_cmp(&c), None);
+        assert_eq!(a.cmp(&c), Ordering::Less);
+        assert_eq!(c.cmp(&a), Ordering::Greater);
+        assert_eq!(a.partial_cmp(&c), Some(Ordering::Less));
+        assert_eq!(c.partial_cmp(&a), Some(Ordering::Greater));
+        assert_eq!(c.cmp(&d), Ordering::Less);
+        assert_eq!(d.cmp(&c), Ordering::Greater);
     }
 
-    // [`Range::slice_from_zbi_mem_ranges`] zeroes `reserved`, saturates overflowing lengths, and
-    // casts in-place.
+    // [`Range::slice_from_zbi_mem_ranges`] zeroes `reserved`, saturates overflowing lengths,
+    // normalizes unknown types to `Type::Reserved`, and casts in-place.
     #[test]
     fn range_test_from_zbi_ranges() {
         fn check_ranges(ranges: &[Range]) {
@@ -761,6 +782,8 @@ mod tests {
                     Range::new(0, 0x1000, Type::FreeRam),
                     Range::new(0x1000, 0x1000, Type::Peripheral),
                     Range::new(u64::MAX - 1, 1, Type::Reserved),
+                    Range::new(0x2000, 0x1000, Type::Reserved),
+                    Range::new(0x3000, 0x1000, Type::Reserved),
                 ]
             );
         }
@@ -783,6 +806,18 @@ mod tests {
                 length: 0x1000,
                 r#type: zbi::MemType::RESERVED,
                 reserved: u32::MAX,
+            },
+            zbi::MemRange {
+                paddr: 0x2000,
+                length: 0x1000,
+                r#type: zbi::MemType::from_raw(0),
+                reserved: 0,
+            },
+            zbi::MemRange {
+                paddr: 0x3000,
+                length: 0x1000,
+                r#type: zbi::MemType::from_raw(4),
+                reserved: 0,
             },
         ];
 

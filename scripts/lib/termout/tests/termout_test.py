@@ -10,6 +10,8 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 import contextlib
+import functools
+import operator
 import termios
 import unittest
 import unittest.mock as mock
@@ -108,7 +110,8 @@ class TestTermout(unittest.TestCase):
     def test_init_when_stdin_not_atty(self) -> None:
         """Test that init() succeeds and suspends echo safely when stdin is not a TTY."""
         with mock.patch(
-            "os.isatty", side_effect=lambda fd: fd == sys.stdout.fileno()
+            "os.isatty",
+            side_effect=functools.partial(operator.eq, sys.stdout.fileno()),
         ):
             with mock.patch.dict("os.environ", {"TERM": "xterm"}):
                 with mock.patch(

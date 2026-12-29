@@ -65,8 +65,10 @@ impl String {
         }
     }
 
-    fn write_dec_integer(&mut self, value: u128) {
-        let mut digits = [0u8; 39];
+    // Format in `u64` rather than `u128` so `% 10` and `/= 10` stay in 64-bit arithmetic and never
+    // lower to `__udivti3` / `__umodti3` (which LLVM emits under `-Copt-level=s` and `z`).
+    fn write_dec_integer(&mut self, value: u64) {
+        let mut digits = [0u8; 20];
         let mut len = 0;
         let mut rem = value;
         loop {
@@ -95,8 +97,12 @@ impl String {
             self.push_byte(b'-');
         }
 
-        let absolute_value = raw_i.unsigned_abs();
-        let integral_value = if FRAC >= 128 { 0 } else { absolute_value >> FRAC };
+        // Fixed enforces `size_of::<I>() <= 8`, so `unsigned_abs()` fits in `u64`.
+        let absolute_value: u64 = raw_i
+            .unsigned_abs()
+            .try_into()
+            .expect("Fixed-point types larger than 64 bits are not supported");
+        let integral_value = if FRAC >= 64 { 0 } else { absolute_value >> FRAC };
 
         self.write_dec_integer(integral_value);
 
@@ -110,7 +116,7 @@ impl String {
             let max_stop = self.buffer.len() - 1;
             let stop = if requested_stop < max_stop { requested_stop } else { max_stop };
 
-            let mut remaining_value = absolute_value;
+            let mut remaining_value = u128::from(absolute_value);
             let frac_mask = (1u128 << FRAC) - 1;
 
             let mut pos = start_pos;
@@ -154,18 +160,27 @@ impl String {
         }
 
         // Since I is at most 64 bits, unsigned_abs() fits losslessly in u64.
-
-        let absolute_value = raw_i.unsigned_abs();
-        let integral_value = if FRAC >= 128 { 0 } else { absolute_value >> FRAC };
+        let absolute_value: u64 = raw_i
+            .unsigned_abs()
+            .try_into()
+            .expect("Fixed-point types larger than 64 bits are not supported");
+        let integral_value = if FRAC >= 64 { 0 } else { absolute_value >> FRAC };
 
         self.write_dec_integer(integral_value);
         self.push_byte(sign);
 
-        let frac_mask = if FRAC >= 128 { !0u128 } else { (1u128 << FRAC) - 1 };
+        let frac_mask = if FRAC >= 64 { !0u64 } else { (1u64 << FRAC) - 1 };
         self.write_dec_integer(absolute_value & frac_mask);
         self.push_byte(b'/');
 
-        self.write_dec_integer(1u128 << FRAC);
+        if FRAC == 64 {
+            // 2^64 is the only rational denominator that exceeds u64::MAX.
+            for &b in b"18446744073709551616" {
+                self.push_byte(b);
+            }
+        } else {
+            self.write_dec_integer(1u64 << FRAC);
+        }
     }
 
     fn write_hex<I, const FRAC: usize>(&mut self, value: Fixed<I, FRAC>)

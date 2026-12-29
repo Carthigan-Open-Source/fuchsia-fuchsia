@@ -8,7 +8,7 @@ import json
 import sys
 import unittest
 from io import StringIO
-from typing import Any, Dict, Self
+from typing import Any, Self
 from unittest.mock import AsyncMock, Mock, patch
 
 from async_utils.command import StderrEvent, StdoutEvent, TerminationEvent
@@ -247,7 +247,7 @@ class TestDapFramework(unittest.IsolatedAsyncioTestCase):
         captured_exceptions = []
 
         def custom_handler(
-            loop: asyncio.AbstractEventLoop, context: Dict[str, Any]
+            loop: asyncio.AbstractEventLoop, context: dict[str, Any]
         ) -> None:
             captured_exceptions.append(context)
 
@@ -278,7 +278,7 @@ class TestDapFramework(unittest.IsolatedAsyncioTestCase):
         captured_exceptions = []
 
         def custom_handler(
-            loop: asyncio.AbstractEventLoop, context: Dict[str, Any]
+            loop: asyncio.AbstractEventLoop, context: dict[str, Any]
         ) -> None:
             captured_exceptions.append(context)
 

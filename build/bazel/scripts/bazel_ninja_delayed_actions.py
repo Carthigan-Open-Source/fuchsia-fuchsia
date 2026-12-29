@@ -314,7 +314,7 @@ def compute_sources_by_owner(
     requested_targets: T.Iterable[str],
     extra_targets_by_owner: dict[TargetWithPlatform, list[str]],
     platform_label: str,
-) -> dict[TargetWithPlatform, list[str]]:
+) -> dict[TargetWithPlatform, set[str]]:
     """Maps each requested Bazel target to the source files it is accountable for.
 
     `buildfiles_genquery` keys all build-file inputs for an action by its
@@ -337,8 +337,8 @@ def compute_sources_by_owner(
     ) = _build_owner_lookup(
         requested_targets, extra_targets_by_owner, platform_label
     )
-    sources_by_owner: dict[TargetWithPlatform, list[str]] = {
-        owner: [] for owner in requested_owners
+    sources_by_owner: dict[TargetWithPlatform, set[str]] = {
+        owner: set() for owner in requested_owners
     }
     for target, sources in source_files.items():
         owner = _resolve_target_owner(
@@ -347,7 +347,7 @@ def compute_sources_by_owner(
             requested_owner_by_qualified,
             extra_target_to_owner_map,
         )
-        sources_by_owner[owner].extend(sources)
+        sources_by_owner[owner].update(sources)
     return sources_by_owner
 
 
@@ -829,7 +829,7 @@ def _execute_delayed_actions(
                 )
                 compile_commands: list[dict[str, T.Any]] = []
                 if compdb_file.exists() and compdb_file.stat().st_size > 0:
-                    with open(compdb_file, "r") as f:
+                    with open(compdb_file) as f:
                         compile_commands = json.load(f)
                 compile_commands.extend(
                     bazel_compdb_utils.compdb_for_labels(
@@ -871,7 +871,7 @@ def _execute_delayed_actions(
                     rust_project_file.exists()
                     and rust_project_file.stat().st_size > 0
                 ):
-                    with open(rust_project_file, "r") as f:
+                    with open(rust_project_file) as f:
                         base_rust_project = json.load(f)
 
                 if "sysroot" not in base_rust_project:
@@ -921,6 +921,9 @@ def _execute_delayed_actions(
             except ValueError as e:
                 raise bazel_action_impl.BazelActionError(str(e)) from e
 
+            # Cache os.path.relpath() across owners in this batch since targets
+            # share most source paths (e.g. ~39k unique across >2M entries).
+            rebased_source_cache: dict[str, str] = {}
             for owner, sources in sources_by_owner.items():
                 # An action succeeded only if Bazel reported every one of its
                 # targets as built. Bazel doesn't report targets that it never
@@ -969,6 +972,7 @@ def _execute_delayed_actions(
                     depfile.add_output(output)
 
                 # And all the sources for the target.
+                rebased_sources: list[str] = []
                 for source in sources:
                     # Don't include our @gn_targets generated BUILD.bazel files as
                     # inputs for the depfile, because they're created on the fly.
@@ -978,7 +982,12 @@ def _execute_delayed_actions(
                         )
                         and source.endswith("BUILD.bazel")
                     ):
-                        depfile.add_input(source)
+                        rebased = rebased_source_cache.get(source)
+                        if rebased is None:
+                            rebased = os.path.relpath(source)
+                            rebased_source_cache[source] = rebased
+                        rebased_sources.append(rebased)
+                depfile.deps.update(rebased_sources)
 
                 # The file listing extra command line targets is written by
                 # `regenerator.py`, so it can't be one of the action's GN

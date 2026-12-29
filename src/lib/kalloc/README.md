@@ -46,11 +46,13 @@ unsafe {
 
 ### Fallible `Box`
 
-`kalloc` provides a custom `Box` type that supports fallible allocation for
-both sized types and slices.
+`kalloc` provides a custom `Box` type. Its fallible constructors, for both sized
+types and slices, are extension traits that callers import with
+`use kalloc::prelude::*;`.
 
 ```rust
-use kalloc::boxed::Box;
+use kalloc::Box;
+use kalloc::prelude::*;
 
 // Sized type
 if let Ok(b) = Box::<u32>::try_new(42) {
@@ -62,6 +64,12 @@ if let Ok(b) = Box::<[u32]>::try_new_uninit_slice(10) {
     assert_eq!(b.len(), 10);
 }
 ```
+
+Assume a `Box` is non-aliasing (unique): for `T: Unpin`, moving or passing it
+asserts unique access to its contents (`T: !Unpin` suppresses unique retags on
+move, as required for pinned self-referential types), and nothing may write
+through the pointer from `Box::as_ptr` except inside an `UnsafeCell`. Writers
+use `Box::as_mut_ptr`.
 
 ### `Allocator` Trait
 

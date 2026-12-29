@@ -193,6 +193,7 @@ fn test_decimal_string() {
     assert_eq!(format!("{:.1}", Fixed::<i32, 0>::min()), "-2147483648.0");
 
     assert_eq!(format!("{:.1}", Fixed::<u64, 0>::min()), "0.0");
+    assert_eq!(format!("{:.1}", Fixed::<u64, 0>::max()), "18446744073709551615.0");
     assert_eq!(format!("{:.10}", Fixed::<u64, 32>::max()), "4294967295.9999999997");
     assert_eq!(format!("{:.10}", Fixed::<u64, 64>::max()), "0.9999999999");
     assert_eq!(format!("{:.1}", Fixed::<i64, 0>::min()), "-9223372036854775808.0");
@@ -212,6 +213,11 @@ fn test_rational_string() {
 
     assert_eq!(format!("{}", Fixed::<u32, 32>::max().rational()), "0+4294967295/4294967296");
     assert_eq!(format!("{}", Fixed::<i32, 31>::max().rational()), "0+2147483647/2147483648");
+    assert_eq!(format!("{}", Fixed::<u64, 0>::max().rational()), "18446744073709551615+0/1");
+    assert_eq!(
+        format!("{}", Fixed::<u64, 64>::max().rational()),
+        "0+18446744073709551615/18446744073709551616"
+    );
 }
 
 #[test]
@@ -267,6 +273,60 @@ fn test_approximate_unit_conversion() {
 
     // Verify round_half_to_even boundary case for MIN:
     assert_eq!(crate::utility::round_half_to_even::<i64>(i64::MIN, 63), i64::MIN);
+
+    // Verify the saturation thresholds of round_half_to_even at half of the 128-bit limits.
+    let half_max = i128::MAX / 2;
+    let half_min = i128::MIN / 2;
+    assert_eq!(crate::utility::round_half_to_even::<i128>(half_max, 128), 0);
+    assert_eq!(crate::utility::round_half_to_even::<i128>(half_max + 1, 128), i128::MAX);
+    assert_eq!(crate::utility::round_half_to_even::<i128>(half_min, 128), 0);
+    assert_eq!(crate::utility::round_half_to_even::<i128>(half_min - 1, 128), i128::MIN);
+    assert_eq!(crate::utility::round_half_to_even::<i128>(half_min, 127), 0);
+    assert_eq!(crate::utility::round_half_to_even::<i128>(half_min - 1, 127), i128::MIN);
+
+    // Verify precision-reducing format conversions across unsigned, signed/mixed, and approximate
+    // unit formats (including negative odd inputs where truncating division differs from shifting).
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<u64, 32>::from_raw(1)).raw_value(), 0);
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<u64, 32>::from_raw(3)).raw_value(), 2);
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<u64, 32>::max()).raw_value(), i64::MAX);
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<i64, 32>::from_raw(-1)).raw_value(), 0);
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<i64, 32>::from_raw(-3)).raw_value(), -2);
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<i64, 32>::from_raw(-5)).raw_value(), -2);
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<i64, 32>::min()).raw_value(), i64::MIN >> 1);
+    assert_eq!(Fixed::<i8, 6>::from_fixed(Fixed::<i8, 7>::from_raw(-3)).raw_value(), -1);
+    assert_eq!(Fixed::<i8, 5>::from_fixed(Fixed::<i8, 7>::from_raw(-7)).raw_value(), -2);
+    assert_eq!(Fixed::<i64, 31>::from_fixed(Fixed::<i64, 63>::min()).raw_value(), -(1i64 << 31));
+    assert_eq!(Fixed::<u64, 0>::from_fixed(Fixed::<u64, 64>::max()).raw_value(), 1);
+    assert_eq!(Fixed::<u8, 7>::from_fixed(Fixed::<u8, 8>::from_raw(3)).raw_value(), 1);
+    assert_eq!((Fixed::<i32, 0>::from_integer(1) + Fixed::<i32, 2>::from_raw(-6)).raw_value(), -1);
+}
+
+#[test]
+fn test_mul_to_127_and_128_bit_shifts() {
+    // 127-bit shift (maximum in-range shift for u128::checked_shr): Q0.64 * Q1.63 -> Q64.0.
+    let half = Fixed::<u64, 64>::from_raw(1u64 << 63);
+    let one = Fixed::<u64, 63>::from_raw(1u64 << 63);
+    let just_over_one = Fixed::<u64, 63>::from_raw((1u64 << 63) + 1);
+    // Exact 0.5 rounds half-to-even to 0; strictly above 0.5 rounds to 1 (1u128 << 127 >> 127).
+    assert_eq!(half.mul_to::<u64, 63, u64, 0>(one).raw_value(), 0);
+    assert_eq!(half.mul_to::<u64, 63, u64, 0>(just_over_one).raw_value(), 1);
+    assert_eq!(
+        Fixed::<u64, 64>::max().mul_to::<u64, 63, u64, 0>(Fixed::<u64, 63>::max()).raw_value(),
+        1
+    );
+    // Signed negative product with a 127-bit shift: ~(1.0) * (-1.0) -> -1.
+    assert_eq!(
+        Fixed::<u64, 64>::max().mul_to::<i64, 63, i64, 0>(Fixed::<i64, 63>::min()).raw_value(),
+        -1
+    );
+
+    // 128-bit shift (exercises the `.unwrap_or(0)` fallback): Q0.64 * Q0.64 -> Q64.0.
+    // `max * max` rounds to `u128::MAX` before the shift, so a wrapping shift would not return 0.
+    assert_eq!(
+        Fixed::<u64, 64>::max().mul_to::<u64, 64, u64, 0>(Fixed::<u64, 64>::max()).raw_value(),
+        0
+    );
+    assert_eq!(half.mul_to::<u64, 64, u64, 0>(half).raw_value(), 0);
 }
 
 #[test]

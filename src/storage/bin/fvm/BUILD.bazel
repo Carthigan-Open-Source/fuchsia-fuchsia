@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "fvm",
+    srcs = ["main.cc"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit",
+        "//src/storage/blobfs",
+        "//src/storage/fvm",
+        "//src/storage/lib/range",
+        "//src/storage/minfs",
+        "//src/storage/volume_image/adapter:commands",
+        "//src/storage/volume_image/ftl:ftl-image",
+        "//src/storage/volume_image/ftl:ftl-raw-nand-image-writer",
+        "//src/storage/volume_image/ftl:raw-nand-image",
+        "//src/storage/volume_image/fvm:fvm-sparse-image",
+        "//src/storage/volume_image/fvm:fvm-unpack",
+        "//src/storage/volume_image/utils:fd-io",
+        "//zircon/system/ulib/fbl",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)

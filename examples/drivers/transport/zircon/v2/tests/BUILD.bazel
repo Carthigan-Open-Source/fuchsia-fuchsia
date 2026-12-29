@@ -7,8 +7,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# Binaries do not export public headers in GN.
-# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "child-driver-test",
     srcs = [
@@ -16,7 +14,6 @@ fx_cc_test_binary(
         "//examples/drivers/transport/zircon/v2:child-driver.cc",
         "//examples/drivers/transport/zircon/v2:child-driver.h",
     ],
-    gn_output_name = "zircon_transport_example_test",
     deps = [
         "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
         "//sdk/lib/driver/component/cpp",

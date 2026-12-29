@@ -25,8 +25,6 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# Only consumed by Bazel fx_package(":pkg") below.
-# @bazel2gn:skip
 fx_cc_binary(
     name = "main",
     srcs = ["main.cc"],

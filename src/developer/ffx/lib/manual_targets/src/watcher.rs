@@ -101,6 +101,29 @@ where
     )
 }
 
+pub fn recommended_watcher_with_initial_scan_done<F, D>(
+    context: &EnvironmentContext,
+    event_handler: F,
+    on_initial_scan_done: D,
+) -> ManualTargetWatcher
+where
+    F: ManualTargetEventHandler,
+    D: FnOnce() + Send + 'static,
+{
+    ManualTargetWatcher::new_with_initial_scan_done(
+        event_handler,
+        Config::new_from_context(context),
+        TcpOpenManualTargetTester {},
+        Duration::from_secs(1),
+        Some(Box::new(on_initial_scan_done)),
+    )
+}
+
+enum DiscoveryMessage {
+    Event(ManualTargetEvent),
+    InitialScanDone(Box<dyn FnOnce() + Send + 'static>),
+}
+
 pub struct ManualTargetWatcher {
     // Task for the discovery loop
     discovery_task: Option<Task<()>>,
@@ -115,11 +138,32 @@ impl ManualTargetWatcher {
         W: ManualTargets + 'static,
         O: ManualTargetTester,
     {
+        Self::new_with_initial_scan_done(event_handler, finder, opener, interval, None)
+    }
+
+    fn new_with_initial_scan_done<F, W, O>(
+        event_handler: F,
+        finder: W,
+        opener: O,
+        interval: Duration,
+        on_initial_scan_done: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) -> Self
+    where
+        F: ManualTargetEventHandler,
+        W: ManualTargets + 'static,
+        O: ManualTargetTester,
+    {
         let mut res = Self { discovery_task: None, drain_task: None };
 
-        let (sender, receiver) = async_channel::bounded::<ManualTargetEvent>(1);
+        let (sender, receiver) = async_channel::bounded::<DiscoveryMessage>(1);
 
-        res.discovery_task.replace(Task::local(discovery_loop(sender, finder, opener, interval)));
+        res.discovery_task.replace(Task::local(discovery_loop(
+            sender,
+            finder,
+            opener,
+            interval,
+            on_initial_scan_done,
+        )));
         res.drain_task.replace(Task::local(handle_events_loop(receiver, event_handler)));
 
         res
@@ -190,10 +234,11 @@ where
 }
 
 async fn discovery_loop<F, O>(
-    events_out: async_channel::Sender<ManualTargetEvent>,
+    events_out: async_channel::Sender<DiscoveryMessage>,
     finder: F,
     mut opener: O,
     discovery_interval: Duration,
+    mut on_initial_scan_done: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) -> ()
 where
     F: ManualTargets,
@@ -216,7 +261,9 @@ where
                 if targets.contains(target) {
                     targets.remove(&target);
                     log::trace!("Sening lost event for target: {}", target);
-                    let _ = events_out.send(ManualTargetEvent::Lost(target.clone())).await;
+                    let _ = events_out
+                        .send(DiscoveryMessage::Event(ManualTargetEvent::Lost(target.clone())))
+                        .await;
                     log::trace!("Sent lost event for target: {}", target);
                 }
                 continue;
@@ -225,7 +272,12 @@ where
             log::trace!("Inserting new target: {}", target);
             if targets.insert(target.clone()) {
                 log::trace!("Sending discovered event for target: {}", target);
-                let _ = events_out.send(ManualTargetEvent::Discovered(target.clone(), state)).await;
+                let _ = events_out
+                    .send(DiscoveryMessage::Event(ManualTargetEvent::Discovered(
+                        target.clone(),
+                        state,
+                    )))
+                    .await;
                 log::trace!("Sent discovered event for target: {}", target);
             }
         }
@@ -236,8 +288,14 @@ where
         for target in missing_targets {
             targets.remove(&target);
             log::trace!("Sening lost event for target: {}", target);
-            let _ = events_out.send(ManualTargetEvent::Lost(target.clone())).await;
+            let _ = events_out
+                .send(DiscoveryMessage::Event(ManualTargetEvent::Lost(target.clone())))
+                .await;
             log::trace!("Sent lost event for target: {}", target);
+        }
+
+        if let Some(done) = on_initial_scan_done.take() {
+            let _ = events_out.send(DiscoveryMessage::InitialScanDone(done)).await;
         }
 
         log::trace!("discovery loop... waiting for {:#?}", discovery_interval);
@@ -245,14 +303,20 @@ where
     }
 }
 
-async fn handle_events_loop<F>(receiver: async_channel::Receiver<ManualTargetEvent>, mut handler: F)
+async fn handle_events_loop<F>(receiver: async_channel::Receiver<DiscoveryMessage>, mut handler: F)
 where
     F: ManualTargetEventHandler,
 {
-    loop {
-        let event = receiver.recv().await.expect("ManualTargetEvent stream closed?");
-        log::trace!("Event loop received event: {:#?}", event);
-        handler.handle_event(event);
+    while let Ok(msg) = receiver.recv().await {
+        match msg {
+            DiscoveryMessage::Event(event) => {
+                log::trace!("Event loop received event: {:#?}", event);
+                handler.handle_event(event);
+            }
+            DiscoveryMessage::InitialScanDone(done) => {
+                done();
+            }
+        }
     }
 }
 
@@ -594,5 +658,39 @@ mod test {
         let _ = t.target_state("1.2.3.4:22".parse().expect("bad socketaddr parse")).await;
         let duration = start.elapsed();
         assert!(duration < MANUAL_CONNECT_TIMEOUT * 2);
+    }
+
+    #[fuchsia::test]
+    async fn test_manual_target_watcher_signals_initial_scan_done() -> anyhow::Result<()> {
+        let empty_signal = Arc::new(Mutex::new(false));
+        let mut map = Map::new();
+        map.insert("127.0.0.1:8022".to_string(), json!(null));
+        let finder = TestManualTargets {
+            inner_mocks: Mutex::new(vec![Mock::new(map)]),
+            is_empty: empty_signal,
+        };
+        let mut target_to_is_live = HashMap::new();
+        target_to_is_live.insert(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8022)),
+            ManualTargetState::Product,
+        );
+        let (sender, mut queue) = unbounded::<ManualTargetEvent>();
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        let _watcher = ManualTargetWatcher::new_with_initial_scan_done(
+            move |res: ManualTargetEvent| {
+                let _ = sender.unbounded_send(res);
+            },
+            finder,
+            TestManualTargetTester { target_to_is_live },
+            Duration::from_secs(60),
+            Some(Box::new(move || {
+                let _ = done_tx.send(());
+            })),
+        );
+
+        done_rx.await.expect("InitialScanDone should fire after initial scan");
+        let ev = queue.try_recv().expect("initial target event should be queued before done");
+        assert!(matches!(ev, ManualTargetEvent::Discovered(_, ManualTargetState::Product)));
+        Ok(())
     }
 }

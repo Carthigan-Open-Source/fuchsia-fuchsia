@@ -43,6 +43,7 @@ void RecordReadBarrier() {
 #include <lib/zx/vmo.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
+#include <zircon/rights.h>
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
 
@@ -114,8 +115,11 @@ TEST(MmioBuffer, CreateInit) {
   ASSERT_EQ(ZX_ERR_OUT_OF_RANGE, create_status((vmo_sz / 2) + 1, vmo_sz / 2, DuplicateVmo(vmo),
                                                ZX_CACHE_POLICY_UNCACHED));
 
-  // |vmo| is invalid
-  ASSERT_EQ(ZX_ERR_BAD_HANDLE, create_status(0, vmo_sz, zx::vmo(), ZX_CACHE_POLICY_UNCACHED));
+  // |vmo| lacks required rights (e.g. ZX_RIGHT_MAP).
+  zx::vmo no_rights_vmo;
+  ASSERT_OK(vmo.duplicate(ZX_RIGHT_NONE, &no_rights_vmo));
+  ASSERT_EQ(ZX_ERR_ACCESS_DENIED,
+            create_status(0, vmo_sz, std::move(no_rights_vmo), ZX_CACHE_POLICY_UNCACHED));
   // |cache_policy| is invalid.
   ASSERT_EQ(ZX_ERR_INVALID_ARGS,
             create_status(0, vmo_sz, DuplicateVmo(vmo), ZX_CACHE_POLICY_MASK + 1));
@@ -263,7 +267,9 @@ TEST(MmioBuffer, TestMmioBufferWithVmo) {
   size_t size = zx_system_get_page_size();
   ASSERT_OK(zx::vmo::create(size, 0, &vmo));
 
-  ASSERT_DEATH(fdf_testing::CreateMmioBuffer(zx::vmo(ZX_HANDLE_INVALID)), "");
+  zx::vmo no_rights_vmo;
+  ASSERT_OK(vmo.duplicate(ZX_RIGHT_NONE, &no_rights_vmo));
+  ASSERT_DEATH(fdf_testing::CreateMmioBuffer(std::move(no_rights_vmo)), "");
 
   auto buffer = fdf_testing::CreateMmioBuffer(std::move(vmo));
   ASSERT_EQ(size, buffer.get_size());

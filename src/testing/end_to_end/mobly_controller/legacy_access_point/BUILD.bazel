@@ -44,10 +44,6 @@ py_library(
         "ap_lib/wireless_network_management.py",
     ],
     imports = [".."],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # legacy_access_point and remove "no-pyrefly". GN still type checks this
-    # library with mypy.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
     deps = [

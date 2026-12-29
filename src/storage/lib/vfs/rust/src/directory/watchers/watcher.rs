@@ -11,11 +11,19 @@ use crate::execution_scope::ExecutionScope;
 use flex_fuchsia_io as fio;
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::{FutureExt, select};
+use static_assertions::const_assert_eq;
+
+enum WatcherCommand {
+    Send(Vec<u8>),
+    Close,
+}
+
+const_assert_eq!(std::mem::size_of::<WatcherCommand>(), std::mem::size_of::<Vec<u8>>());
 
 #[derive(Clone)]
 pub struct Controller {
     mask: fio::WatchMask,
-    messages: UnboundedSender<Vec<u8>>,
+    messages: UnboundedSender<WatcherCommand>,
 }
 
 impl Controller {
@@ -31,7 +39,7 @@ impl Controller {
     ) -> Controller {
         use futures::StreamExt as _;
 
-        let (sender, mut receiver) = mpsc::unbounded::<Vec<u8>>();
+        let (sender, mut receiver) = mpsc::unbounded::<WatcherCommand>();
         let done = CallOnDrop(Some(done));
         let task = async move {
             #[cfg(not(feature = "fdomain"))]
@@ -47,7 +55,7 @@ impl Controller {
             loop {
                 select! {
                     command = receiver.next() => match command {
-                        Some(message) => {
+                        Some(WatcherCommand::Send(message)) => {
                             #[cfg(not(feature = "fdomain"))]
                             let result = watcher.channel().write(&*message, &mut []);
                             #[cfg(feature = "fdomain")]
@@ -56,7 +64,7 @@ impl Controller {
                                 break;
                             }
                         },
-                        None => break,
+                        Some(WatcherCommand::Close) | None => break,
                     },
                     _ = recv_msg => {
                         // We do not expect any messages to be received over the watcher connection.
@@ -85,7 +93,7 @@ impl Controller {
             return;
         }
 
-        if self.messages.unbounded_send(buffer()).is_ok() {
+        if self.messages.unbounded_send(WatcherCommand::Send(buffer())).is_ok() {
             return;
         }
 
@@ -109,12 +117,21 @@ impl Controller {
 
         while producer.prepare_for_next_buffer() {
             let buffer = producer.buffer();
-            if self.messages.unbounded_send(buffer).is_err() {
+            if self.messages.unbounded_send(WatcherCommand::Send(buffer)).is_err() {
                 return false;
             }
         }
 
         true
+    }
+
+    /// Closes the watcher connection and unregisters it from the directory.
+    ///
+    /// `fuchsia.io/DirectoryWatcher` uses a raw packed byte stream rather than standard FIDL
+    /// messages, so errors cannot be reported with a FIDL epitaph; closing the channel
+    /// (`PEER_CLOSED`) is how errors are signaled to the client.
+    pub fn close(&self) {
+        let _ = self.messages.unbounded_send(WatcherCommand::Close);
     }
 }
 

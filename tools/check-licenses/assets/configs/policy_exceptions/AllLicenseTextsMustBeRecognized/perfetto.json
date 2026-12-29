@@ -1,13 +1,5 @@
 {
     "policy_exceptions": {
-        "AllLicenseTextsMustBeRecognized": [
-            {
-                "bug": "b/585200385",
-                "description": "Migrated from legacy _config.json",
-                "paths": [
-                    "third_party/perfetto/src/MODULE_LICENSE_APACHE2"
-                ]
-            }
-        ]
+        "AllLicenseTextsMustBeRecognized": []
     }
 }

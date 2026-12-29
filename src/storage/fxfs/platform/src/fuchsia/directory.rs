@@ -6,8 +6,9 @@ use crate::fuchsia::device::BlockServer;
 use crate::fuchsia::dirent_cache::DirentCacheKey;
 use crate::fuchsia::errors::map_to_status;
 use crate::fuchsia::file::{FlushType, FxFile};
-use crate::fuchsia::node::{FxNode, GetResult, OpenedNode};
+use crate::fuchsia::node::{FxNode, GetResult, OpenedNode, TryOpenResult};
 use crate::fuchsia::symlink::FxSymlink;
+use crate::fuchsia::verity_file::FxFsVerityFile;
 use crate::fuchsia::volume::{FxVolume, PurgeAction, RootDir};
 use anyhow::{Error, bail};
 use either::{Left, Right};
@@ -44,6 +45,12 @@ use vfs::{ObjectRequest, ObjectRequestRef, ProtocolsExt, ToObjectRequest, attrib
 
 // We use the top-bit of `open_count` to indicate that the directory needs to be purged.
 const TO_BE_PURGED: u64 = 1 << 63;
+
+/// Returns the on-disk case-preserved UTF-8 name when present, or `fallback` if the entry did not
+/// exist. A UTF-8 `fuchsia.io` request cannot match a non-UTF-8 stored entry.
+fn case_preserved_utf8_name(stored: Option<&[u8]>, fallback: &str) -> String {
+    stored.and_then(|b| std::str::from_utf8(b).ok()).unwrap_or(fallback).to_owned()
+}
 
 struct ReplaceWithPurgeResult<'a> {
     transaction: Transaction<'a>,
@@ -135,155 +142,186 @@ impl FxDirectory {
                 current_node.into_any().downcast::<FxDirectory>().map_err(|_| FxfsError::NotDir)?;
             let name = path.next().unwrap();
 
-            // Create the transaction here if we might need to create the object so that we have a
-            // lock in place.
-            let keys = lock_keys![LockKey::object(
-                store.store_object_id(),
-                current_dir.directory.object_id()
-            )];
             let create_object = last_segment
                 && matches!(
                     protocols.creation_mode(),
                     vfs::CreationMode::AllowExisting | vfs::CreationMode::Always
                 );
-            let transaction_or_guard = if create_object {
-                Left(store.new_transaction(keys, Options::default()).await?)
-            } else {
-                // When child objects are created, the object is created along with the
-                // directory entry in the same transaction, and so we need to hold a read lock
-                // over the lookup and open calls.
-                Right(fs.lock_manager().read_lock(keys).await)
-            };
-
             let is_casefold = current_dir.directory.dir_type().is_casefold();
-            let child_descriptor = {
-                match self.directory.owner().dirent_cache().lookup(&(
-                    current_dir.object_id(),
-                    name,
-                    is_casefold,
-                )) {
-                    Some(node) => {
-                        let desc = node.object_descriptor();
-                        Some((node, desc))
+            current_node = loop {
+                // Create the transaction here if we might need to create the object so that we have
+                // a lock in place.
+                let keys = lock_keys![LockKey::object(
+                    store.store_object_id(),
+                    current_dir.directory.object_id()
+                )];
+                let transaction_or_guard = if create_object {
+                    Left(store.new_transaction(keys, Options::default()).await?)
+                } else {
+                    // When child objects are created, the object is created along with the
+                    // directory entry in the same transaction, and so we need to hold a read lock
+                    // over the lookup and open calls.
+                    Right(fs.lock_manager().read_lock(keys).await)
+                };
+
+                let child_descriptor = {
+                    match self.directory.owner().dirent_cache().lookup(&(
+                        current_dir.object_id(),
+                        name,
+                        is_casefold,
+                    )) {
+                        Some(node) => {
+                            let desc = node.object_descriptor();
+                            Some((node, desc))
+                        }
+                        None => {
+                            if let Some((object_id, object_descriptor, locked)) =
+                                current_dir.directory.lookup(name).await?
+                            {
+                                let child_node = self
+                                    .volume()
+                                    .get_or_load_node(
+                                        object_id,
+                                        object_descriptor.clone(),
+                                        Some(current_dir.clone()),
+                                    )
+                                    .await?;
+                                // Do not add a locked encrypted child to the dirent cache. That
+                                // way, if a user opens a locked directory, unlocks the directory,
+                                // and then reopens the directory, fxfs does not return the cached
+                                // locked node.
+                                if !locked {
+                                    self.directory.owner().dirent_cache().insert(
+                                        DirentCacheKey::new(
+                                            current_dir.object_id(),
+                                            name.to_owned(),
+                                            is_casefold,
+                                        ),
+                                        child_node.clone(),
+                                    );
+                                }
+                                Some((child_node, object_descriptor))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+
+                match child_descriptor {
+                    Some((child_node, object_descriptor)) => {
+                        if transaction_or_guard.is_left()
+                            && protocols.creation_mode() == vfs::CreationMode::Always
+                        {
+                            bail!(FxfsError::AlreadyExists);
+                        }
+                        if last_segment {
+                            if protocols.create_unnamed_temporary_in_directory_path() {
+                                if !matches!(object_descriptor, ObjectDescriptor::Directory) {
+                                    bail!(FxfsError::WrongType);
+                                }
+                                let dir = child_node
+                                    .into_any()
+                                    .downcast::<FxDirectory>()
+                                    .map_err(|_| FxfsError::Inconsistent)?;
+                                return dir
+                                    .create_unnamed_temporary_file(request.create_attributes())
+                                    .await;
+                            }
+
+                            match object_descriptor {
+                                ObjectDescriptor::Directory => {
+                                    if !protocols.is_node() && !protocols.is_dir_allowed() {
+                                        if protocols.is_file_allowed() {
+                                            bail!(FxfsError::NotFile)
+                                        } else {
+                                            bail!(FxfsError::WrongType)
+                                        }
+                                    }
+                                }
+                                ObjectDescriptor::File => {
+                                    if !protocols.is_node() && !protocols.is_file_allowed() {
+                                        if protocols.is_dir_allowed() {
+                                            bail!(FxfsError::NotDir)
+                                        } else {
+                                            bail!(FxfsError::WrongType)
+                                        }
+                                    }
+                                }
+                                ObjectDescriptor::Symlink => {
+                                    if !protocols.is_node() && !protocols.is_symlink_allowed() {
+                                        bail!(FxfsError::WrongType)
+                                    }
+                                }
+                                ObjectDescriptor::Volume => bail!(FxfsError::Inconsistent),
+                            }
+
+                            // We must make sure to take an open-count whilst we are holding a read
+                            // lock.
+                            match OpenedNode::try_new(child_node) {
+                                TryOpenResult::Opened(opened) => return Ok(opened),
+                                TryOpenResult::VerityTransition(child_node) => {
+                                    // `child_node` is an `FxFile` with `VERITY_TRANSITION` set:
+                                    // either `enable_verity` is in progress or it just finished
+                                    // replacing the cached node with `FxFsVerityFile`. Release the
+                                    // directory lock/transaction before waiting so we do not block
+                                    // unrelated directory operations during Merkle-tree hashing,
+                                    // then wait for the transition (if still active) and retry the
+                                    // lookup to pick up the replacement `FxFsVerityFile` (or the
+                                    // original `FxFile` if `enable_verity` failed and rolled back).
+                                    //
+                                    // We intentionally do not swap a `NodeCache` `Placeholder` in
+                                    // for the `FxFile` during `enable_verity`:
+                                    // - Callers such as `open_file_by_id` and `rename_impl` call
+                                    //   `NodeCache::get_or_reserve(object_id)` while holding
+                                    //   `LockKey::object(object_id)`, whereas `enable_verity`
+                                    //   acquires `LockKey::object(object_id)` for its flush and
+                                    //   verity transactions, which would AB-BA deadlock against a
+                                    //   placeholder.
+                                    // - `NodeCache::get` (used by `unlink` / `rename` commit
+                                    //   callbacks to mark open files `TO_BE_PURGED`) panics if it
+                                    //   encounters a `Placeholder`. Leaving `FxFile` in `NodeCache`
+                                    //   until `commit_with_callback` lets concurrent unlinks mark
+                                    //   it normally and preserves cache state on rollback.
+                                    drop(transaction_or_guard);
+                                    self.volume().wait_for_verity_transition(child_node).await;
+                                    continue;
+                                }
+                            }
+                        }
+                        break child_node;
                     }
                     None => {
-                        if let Some((object_id, object_descriptor, locked)) =
-                            current_dir.directory.lookup(name).await?
-                        {
-                            let child_node = self
-                                .volume()
-                                .get_or_load_node(
-                                    object_id,
-                                    object_descriptor.clone(),
-                                    Some(current_dir.clone()),
+                        if let Left(mut transaction) = transaction_or_guard {
+                            let new_node = current_dir
+                                .create_child(
+                                    &mut transaction,
+                                    name,
+                                    protocols.create_directory(),
+                                    request.create_attributes(),
                                 )
                                 .await?;
-                            // Do not add a locked encrypted child to the dirent cache. That way, if
-                            // a user opens a locked directory, unlocks the directory, and then
-                            // reopens the directory, fxfs does not return the cached locked node.
-                            if !locked {
-                                self.directory.owner().dirent_cache().insert(
-                                    DirentCacheKey::new(
-                                        current_dir.object_id(),
-                                        name.to_owned(),
-                                        is_casefold,
-                                    ),
-                                    child_node.clone(),
-                                );
+                            if let GetResult::Placeholder(p) =
+                                self.volume().cache().get_or_reserve(new_node.object_id()).await
+                            {
+                                return transaction
+                                    .commit_with_callback(|_| {
+                                        p.commit(&new_node);
+                                        current_dir.did_add(name, Some(new_node.clone()));
+                                        // NOTE: We don't take the open count until here in case the
+                                        // transaction fails.
+                                        OpenedNode::new(new_node)
+                                    })
+                                    .await;
+                            } else {
+                                // We created a node, but the object ID was already used in the
+                                // cache, which suggests a object ID was reused (which would either
+                                // be a bug or corruption).
+                                bail!(FxfsError::Inconsistent);
                             }
-                            Some((child_node, object_descriptor))
                         } else {
-                            None
+                            bail!(FxfsError::NotFound);
                         }
-                    }
-                }
-            };
-
-            match child_descriptor {
-                Some((child_node, object_descriptor)) => {
-                    if transaction_or_guard.is_left()
-                        && protocols.creation_mode() == vfs::CreationMode::Always
-                    {
-                        bail!(FxfsError::AlreadyExists);
-                    }
-                    if last_segment {
-                        if protocols.create_unnamed_temporary_in_directory_path() {
-                            if !matches!(object_descriptor, ObjectDescriptor::Directory) {
-                                bail!(FxfsError::WrongType);
-                            }
-                            let dir = child_node
-                                .into_any()
-                                .downcast::<FxDirectory>()
-                                .map_err(|_| FxfsError::Inconsistent)?;
-                            return dir
-                                .create_unnamed_temporary_file(request.create_attributes())
-                                .await;
-                        }
-
-                        match object_descriptor {
-                            ObjectDescriptor::Directory => {
-                                if !protocols.is_node() && !protocols.is_dir_allowed() {
-                                    if protocols.is_file_allowed() {
-                                        bail!(FxfsError::NotFile)
-                                    } else {
-                                        bail!(FxfsError::WrongType)
-                                    }
-                                }
-                            }
-                            ObjectDescriptor::File => {
-                                if !protocols.is_node() && !protocols.is_file_allowed() {
-                                    if protocols.is_dir_allowed() {
-                                        bail!(FxfsError::NotDir)
-                                    } else {
-                                        bail!(FxfsError::WrongType)
-                                    }
-                                }
-                            }
-                            ObjectDescriptor::Symlink => {
-                                if !protocols.is_node() && !protocols.is_symlink_allowed() {
-                                    bail!(FxfsError::WrongType)
-                                }
-                            }
-                            ObjectDescriptor::Volume => bail!(FxfsError::Inconsistent),
-                        }
-                    }
-                    current_node = child_node;
-                    if last_segment {
-                        // We must make sure to take an open-count whilst we are holding a read
-                        // lock.
-                        return Ok(OpenedNode::new(current_node));
-                    }
-                }
-                None => {
-                    if let Left(mut transaction) = transaction_or_guard {
-                        let new_node = current_dir
-                            .create_child(
-                                &mut transaction,
-                                name,
-                                protocols.create_directory(),
-                                request.create_attributes(),
-                            )
-                            .await?;
-                        if let GetResult::Placeholder(p) =
-                            self.volume().cache().get_or_reserve(new_node.object_id()).await
-                        {
-                            return transaction
-                                .commit_with_callback(|_| {
-                                    p.commit(&new_node);
-                                    current_dir.did_add(name, Some(new_node.clone()));
-                                    // NOTE: We don't take the open count until here in case the
-                                    // transaction fails.
-                                    OpenedNode::new(new_node)
-                                })
-                                .await;
-                        } else {
-                            // We created a node, but the object ID was already used in the cache,
-                            // which suggests a object ID was reused (which would either be a bug or
-                            // corruption).
-                            bail!(FxfsError::Inconsistent);
-                        }
-                    } else {
-                        bail!(FxfsError::NotFound);
                     }
                 }
             };
@@ -475,7 +513,7 @@ impl FxDirectory {
         }
 
         let mut transaction = replace_context.transaction;
-        let actual_dst_name = replace_context.dst_name.as_deref().unwrap_or(name).to_owned();
+        let actual_dst_name = case_preserved_utf8_name(replace_context.dst_name.as_deref(), name);
 
         if let Some((dst_id, dst_descriptor)) = replace_context.dst_id_and_descriptor.as_ref() {
             if !matches!(dst_descriptor, ObjectDescriptor::File | ObjectDescriptor::Symlink) {
@@ -543,13 +581,22 @@ impl FxDirectory {
     }
 
     async fn flush_cached_file_if_dirty(&self, object_id: u64) -> Result<(), zx::Status> {
-        if let Some(file) = self.volume().cache().get_file(object_id)
-            && file.needs_flush()
-            && let Some(opened) = file.into_opened_node()
-        {
-            FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+        loop {
+            let Some(file) = self.volume().cache().get_file(object_id) else {
+                return Ok(());
+            };
+            if !file.needs_flush() {
+                return Ok(());
+            }
+            if let Some(opened) = file.clone().into_opened_node() {
+                FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+                return Ok(());
+            }
+            if !file.is_verity_transition() {
+                return Ok(());
+            }
+            self.volume().wait_for_verity_transition(file).await;
         }
-        Ok(())
     }
 
     async fn link_impl(
@@ -638,7 +685,7 @@ impl FxDirectory {
             let replace_context = self
                 .directory
                 .acquire_context_for_replace(
-                    src.map(|(dir, name)| (dir.directory(), name)),
+                    src.map(|(dir, name)| (dir.directory(), name.as_bytes())),
                     dst,
                     borrow_metadata_space,
                     &[],
@@ -692,16 +739,25 @@ impl FxDirectory {
                 if flushed_src_id != Some(moved_id)
                     && let Ok(file) = moved_node.clone().into_any().downcast::<FxFile>()
                     && file.needs_flush()
-                    && let Some(opened) = file.into_opened_node()
                 {
-                    // Flush dirty data before replacing so a rename-over-existing sequence cannot
-                    // leave a zero-length destination after a power loss. Drop `replace_context`
-                    // (transaction locks and `truncate_guard`) first because
-                    // `PagedObjectHandle::flush` acquires `TruncateGuard` before `LockKey::object`.
-                    drop(replace_context);
-                    FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
-                    flushed_src_id = Some(moved_id);
-                    continue;
+                    if let Some(opened) = file.clone().into_opened_node() {
+                        // Flush dirty data before replacing so a rename-over-existing sequence
+                        // cannot leave a zero-length destination after a power loss. Drop
+                        // `replace_context` (transaction locks and `truncate_guard`) first because
+                        // `PagedObjectHandle::flush` acquires `TruncateGuard` before
+                        // `LockKey::object`.
+                        drop(replace_context);
+                        FxFile::flush(&opened, FlushType::Sync).await.map_err(map_to_status)?;
+                        flushed_src_id = Some(moved_id);
+                        continue;
+                    } else if file.is_verity_transition() {
+                        // An in-flight `enable_verity` is flushing dirty data before committing
+                        // (or rolling back). Drop `replace_context` first so `enable_verity` can
+                        // acquire `LockKey::object`, wait for the transition to finish, and retry.
+                        drop(replace_context);
+                        src_dir.volume().wait_for_verity_transition(moved_node).await;
+                        continue;
+                    }
                 }
 
                 if let ObjectDescriptor::Directory = moved_descriptor {
@@ -718,7 +774,7 @@ impl FxDirectory {
                 // Use name from the replace_context if available (which preserves case-folding
                 // info). `src_name` comes from user supplied name which may have different case.
                 let actual_src_name =
-                    replace_context.src_name.as_deref().unwrap_or(src_name).to_owned();
+                    case_preserved_utf8_name(replace_context.src_name.as_deref(), src_name);
                 (Some(moved_node), actual_src_name)
             } else {
                 let (_child_id, object_descriptor) =
@@ -732,7 +788,8 @@ impl FxDirectory {
 
             // Use name from the replace_context if available (which preserves case-folding info).
             // `dst` is user supplied name and may have different case.
-            let actual_dst_name = replace_context.dst_name.as_deref().unwrap_or(dst).to_owned();
+            let actual_dst_name =
+                case_preserved_utf8_name(replace_context.dst_name.as_deref(), dst);
 
             // Closed files (flushed on close via `SyncMode::PreClose`), symlinks, and empty
             // directories typically have their last strong `Arc<dyn FxNode>` held by
@@ -754,7 +811,7 @@ impl FxDirectory {
             let mut transaction = replace_context.transaction;
             let replace_result = directory::replace_child_with_purge(
                 &mut transaction,
-                src.map(|(dir, name)| (dir.directory(), name)),
+                src.map(|(dir, name)| (dir.directory(), name.as_bytes())),
                 (self.directory(), dst),
                 can_purge,
             )
@@ -881,6 +938,9 @@ impl FxDirectory {
                     let server = BlockServer::new(file, request.take().into_channel());
                     scope.spawn(server.run());
                     Ok(())
+                } else if node.is::<FxFsVerityFile>() {
+                    log::error!("Tried to expose a verified file as a block device.");
+                    Err(zx::Status::NOT_SUPPORTED)
                 } else {
                     Err(zx::Status::NOT_FILE)
                 }
@@ -929,14 +989,11 @@ impl FxNode for FxDirectory {
         ObjectDescriptor::Directory
     }
 
-    fn mark_to_be_purged(self: Arc<Self>) {
+    fn mark_to_be_purged(self: Arc<Self>) -> PurgeAction {
         self.set_deleted();
         let old = self.open_count.fetch_or(TO_BE_PURGED, Ordering::Relaxed);
         assert!(old & TO_BE_PURGED == 0);
-        if old == 0 {
-            let store = self.store();
-            store.filesystem().queue_tombstone_object(store.store_object_id(), self.object_id());
-        }
+        if old == 0 { PurgeAction::PurgeNow } else { PurgeAction::Defer }
     }
 }
 
@@ -1234,6 +1291,9 @@ impl VfsDirectory for FxDirectory {
         } else if node.is::<FxFile>() {
             let file = node.downcast::<FxFile>().unwrap_or_else(|_| unreachable!());
             FxFile::create_connection_async(file, scope, flags, object_request).await
+        } else if node.is::<FxFsVerityFile>() {
+            let file = node.downcast::<FxFsVerityFile>().unwrap_or_else(|_| unreachable!());
+            FxFsVerityFile::create_connection_async(file, scope, flags, object_request).await
         } else if node.is::<FxSymlink>() {
             let symlink = node.downcast::<FxSymlink>().unwrap_or_else(|_| unreachable!());
             object_request
@@ -1303,24 +1363,31 @@ impl VfsDirectory for FxDirectory {
                 ObjectDescriptor::Volume => return Err(zx::Status::IO_DATA_INTEGRITY),
             };
 
-            let info = EntryInfo::new(object_id, entry_type);
-            match sink.append(&info, &name) {
-                AppendResult::Ok(new_sink) => sink = new_sink,
-                AppendResult::Sealed(sealed) => {
-                    // We did *not* add the current entry to the sink (e.g. because the sink was
-                    // full), so mark |name| as the next position so that it's the first entry we
-                    // process on a subsequent call of read_dirents.
-                    // Note that entries inserted between the previous entry and this entry before
-                    // the next call to read_dirents would not be included in the results (but
-                    // there's no requirement to include them anyways).
-                    return Ok((
-                        iter.traversal_position(
-                            |name| TraversalPosition::Name(name.to_string()),
-                            |bytes| TraversalPosition::Bytes(bytes),
-                        )
-                        .unwrap(),
-                        sealed,
-                    ));
+            // `fuchsia.io` directory entries must be valid UTF-8; skip raw non-UTF-8 entries
+            // when served over legacy `fuchsia.io`.
+            if let Ok(name_str) = std::str::from_utf8(name) {
+                let info = EntryInfo::new(object_id, entry_type);
+                match sink.append(&info, name_str) {
+                    AppendResult::Ok(new_sink) => sink = new_sink,
+                    AppendResult::Sealed(sealed) => {
+                        // We did *not* add the current entry to the sink (e.g. because the sink
+                        // was full), so mark |name| as the next position so that it's the first
+                        // entry we process on a subsequent call of read_dirents.
+                        // Note that entries inserted between the previous entry and this entry
+                        // before the next call to read_dirents would not be included in the
+                        // results (but there's no requirement to include them anyways).
+                        return Ok((
+                            iter.traversal_position(
+                                |pos_name| {
+                                    debug_assert_eq!(pos_name, name_str.as_bytes());
+                                    TraversalPosition::Name(name_str.to_string())
+                                },
+                                |bytes| TraversalPosition::Bytes(bytes),
+                            )
+                            .unwrap(),
+                            sealed,
+                        ));
+                    }
                 }
             }
             iter.advance().await.map_err(map_to_status)?;
@@ -1357,8 +1424,7 @@ impl VfsDirectory for FxDirectory {
                     Ok(iter) => iter,
                     Err(e) => {
                         error!(error:? = e; "Failed to iterate directory for watch");
-                        // TODO(https://fxbug.dev/294073384): This really should close the watcher
-                        // connection with an epitaph so that the watcher knows.
+                        controller.close();
                         return;
                     }
                 };
@@ -1369,11 +1435,15 @@ impl VfsDirectory for FxDirectory {
                     return;
                 }
                 while let Some((name, _, _)) = iter.get() {
-                    if !controller.send_event(&mut SingleNameEventProducer::existing(name)) {
-                        return;
+                    if let Ok(name_str) = std::str::from_utf8(name) {
+                        if !controller.send_event(&mut SingleNameEventProducer::existing(name_str))
+                        {
+                            return;
+                        }
                     }
                     if let Err(e) = iter.advance().await {
                         error!(error:? = e; "Failed to iterate directory for watch");
+                        controller.close();
                         return;
                     }
                 }
@@ -1407,12 +1477,16 @@ mod tests {
     use fidl::endpoints::{ClientEnd, Proxy, create_proxy};
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
-    use fuchsia_fs::directory::{DirEntry, DirentKind, WatchEvent, WatchMessage, Watcher};
+    use fuchsia_fs::directory::{
+        DirEntry, DirentKind, WatchEvent, WatchMessage, Watcher, WatcherStreamError,
+    };
     use fuchsia_fs::file;
     use futures::{StreamExt, join};
     use fxfs::filesystem::SyncOptions;
-    use fxfs::object_store::transaction::{LockKey, lock_keys};
-    use fxfs::object_store::{MAX_INLINE_XATTR_SIZE, ObjectKey, ObjectValue, Timestamp};
+    use fxfs::object_store::transaction::{LockKey, Mutation, Options, TransactionSink, lock_keys};
+    use fxfs::object_store::{
+        Directory, MAX_INLINE_XATTR_SIZE, ObjectDescriptor, ObjectKey, ObjectValue, Timestamp,
+    };
     use fxfs_crypt_common::CryptBase;
     use fxfs_crypto::{FSCRYPT_PADDING, WrappingKeyId};
     use std::os::fd::AsRawFd;
@@ -2141,8 +2215,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2274,8 +2349,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2411,8 +2487,9 @@ mod tests {
         let _ = parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2461,8 +2538,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2582,8 +2660,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2681,8 +2760,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2815,8 +2895,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2827,8 +2908,9 @@ mod tests {
         parent_2
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2950,8 +3032,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -2962,8 +3045,9 @@ mod tests {
         parent_2
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3103,8 +3187,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3115,8 +3200,9 @@ mod tests {
         parent_2
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID_2,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID_2),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3189,8 +3275,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3263,8 +3350,9 @@ mod tests {
         parent_1
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3369,7 +3457,7 @@ mod tests {
             .map_err(zx::Status::err_from_raw)
             .expect("get_attributes failed");
         assert_eq!(
-            mutable_attributes.encryption_policy.map(|p| p.key_identifier),
+            mutable_attributes.encryption_policy.and_then(|p| p.key_identifier),
             Some(WRAPPING_KEY_ID)
         );
         assert_eq!(
@@ -3409,8 +3497,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3496,8 +3585,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3593,8 +3683,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3695,8 +3786,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3805,8 +3897,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -3888,8 +3981,9 @@ mod tests {
         .await;
         dir.update_attributes(&fio::MutableNodeAttributes {
             encryption_policy: Some(fio::FscryptPolicy {
-                key_identifier: key_id,
-                flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                key_identifier: Some(key_id),
+                flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                ..Default::default()
             }),
             ..Default::default()
         })
@@ -4202,8 +4296,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -4310,8 +4405,9 @@ mod tests {
         parent
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -4362,8 +4458,10 @@ mod tests {
             .add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into())
             .expect("Failed to add wrapping key");
         let expected_policy = fio::FscryptPolicy {
-            key_identifier: WRAPPING_KEY_ID,
-            flags: fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+            key_identifier: Some(WRAPPING_KEY_ID),
+            flags: Some(fio::FscryptPolicyFlags::PAD_16 | fio::FscryptPolicyFlags::IV_INO_LBLK_64),
+            filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
+            ..Default::default()
         };
         parent
             .update_attributes(&fio::MutableNodeAttributes {
@@ -4427,6 +4525,77 @@ mod tests {
         close_dir_checked(locked_child).await;
         close_dir_checked(locked_parent).await;
         new_fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_update_encryption_policy_missing_key_and_default_flags() {
+        let fixture = TestFixture::new().await;
+        let crypt: Arc<CryptBase> = fixture.crypt().unwrap();
+        crypt
+            .add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into())
+            .expect("Failed to add wrapping key");
+        let root = fixture.root();
+        let dir = open_dir_checked(
+            &root,
+            "foo",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            Default::default(),
+        )
+        .await;
+
+        assert_eq!(
+            dir.update_attributes(&fio::MutableNodeAttributes {
+                encryption_policy: Some(fio::FscryptPolicy {
+                    flags: Some(fio::FscryptPolicyFlags::PAD_16),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("FIDL call failed")
+            .expect_err("update_attributes without key_identifier should fail"),
+            zx::Status::INVALID_ARGS.into_raw(),
+        );
+        let (mutable_attrs, _) = dir
+            .get_attributes(fio::NodeAttributesQuery::ENCRYPTION_POLICY)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(mutable_attrs.encryption_policy, None);
+
+        dir.update_attributes(&fio::MutableNodeAttributes {
+            encryption_policy: Some(fio::FscryptPolicy {
+                key_identifier: Some(WRAPPING_KEY_ID),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("FIDL call failed")
+        .map_err(zx::ok)
+        .expect("update_attributes with omitted flags failed");
+        let (mutable_attrs, _) = dir
+            .get_attributes(fio::NodeAttributesQuery::ENCRYPTION_POLICY)
+            .await
+            .expect("FIDL call failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes failed");
+        assert_eq!(
+            mutable_attrs.encryption_policy,
+            Some(fio::FscryptPolicy {
+                key_identifier: Some(WRAPPING_KEY_ID),
+                flags: Some(fio::FscryptPolicyFlags::empty()),
+                filenames_mode: Some(fio::FscryptFilenamesMode::Aes256Cts),
+                ..Default::default()
+            })
+        );
+
+        close_dir_checked(dir).await;
+        fixture.close().await;
     }
 
     #[fuchsia::test]
@@ -6741,8 +6910,9 @@ mod tests {
         fscrypt_dir
             .update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -6920,8 +7090,9 @@ mod tests {
             }
             dir.update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: WRAPPING_KEY_ID,
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some(WRAPPING_KEY_ID),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -7073,6 +7244,104 @@ mod tests {
         fixture.close().await;
     }
 
+    #[test_case(true; "iter_error")]
+    #[test_case(false; "advance_error")]
+    #[fuchsia::test]
+    async fn test_watch_initial_iteration_error_closes_watcher(corrupt_first_entry: bool) {
+        let fixture = TestFixture::new().await;
+        let crypt: Arc<CryptBase> = fixture.crypt().unwrap();
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).expect("Failed to add key");
+        let root = fixture.root();
+
+        let dir = create_encrypted_dir(root, "enc", WRAPPING_KEY_ID).await;
+
+        if !corrupt_first_entry {
+            let file = open_file_checked(
+                &dir,
+                "foo",
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            close_file_checked(file).await;
+        }
+
+        let (_mutable, immutable) = dir
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let dir_id = immutable.id.unwrap();
+
+        // Inject an encrypted child with an invalid ciphertext length (254 bytes is neither a
+        // multiple of FSCRYPT_PADDING nor MAX_FILENAME_LEN, so decryption always fails, and
+        // `[0xff; 254]` sorts strictly after any valid 16-byte ciphertext for `"foo"`).
+        let store = fixture.volume().volume().store();
+        let bad_key = ObjectKey::encrypted_child(dir_id, vec![0xff; 254], None);
+        let mut txn = store
+            .filesystem()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        txn.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                bad_key.clone(),
+                ObjectValue::child(999, ObjectDescriptor::File),
+            ),
+        );
+        txn.commit().await.expect("commit failed");
+
+        let mut watcher = Watcher::new(&dir).await.expect("Watcher::new failed");
+        if !corrupt_first_entry {
+            assert_watch_event(&mut watcher, WatchEvent::EXISTING, ".").await;
+            assert_watch_event(&mut watcher, WatchEvent::EXISTING, "foo").await;
+        }
+        assert_matches!(
+            watcher.next().await,
+            Some(Err(WatcherStreamError::ChannelRead(zx::Status::PEER_CLOSED)))
+        );
+        assert_matches!(watcher.next().await, None);
+
+        // The watcher controller must have been unregistered before closing the channel.
+        let dir_node = fixture
+            .volume()
+            .volume()
+            .cache()
+            .get(dir_id)
+            .expect("dir not in cache")
+            .into_any()
+            .downcast::<FxDirectory>()
+            .expect("node is not FxDirectory");
+        assert!(dir_node.watchers.lock().is_empty());
+        drop(dir_node);
+
+        // Remove the injected bad entry so teardown fsck passes cleanly.
+        let mut txn = store
+            .filesystem()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        txn.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(bad_key, ObjectValue::None),
+        );
+        txn.commit().await.expect("commit failed");
+
+        drop(watcher);
+        close_dir_checked(dir).await;
+        fixture.close().await;
+    }
+
     #[fuchsia::test]
     async fn test_update_attributes_borrowing_on_full_disk() {
         let fixture = TestFixture::new().await;
@@ -7126,8 +7395,9 @@ mod tests {
         };
         let encryption_attrs = fio::MutableNodeAttributes {
             encryption_policy: Some(fio::FscryptPolicy {
-                key_identifier: WRAPPING_KEY_ID,
-                flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                key_identifier: Some(WRAPPING_KEY_ID),
+                flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -7464,8 +7734,9 @@ mod tests {
         assert_eq!(
             dir.update_attributes(&fio::MutableNodeAttributes {
                 encryption_policy: Some(fio::FscryptPolicy {
-                    key_identifier: [1; 16],
-                    flags: fxfs::object_store::LEGACY_FSCRYPT_FLAGS,
+                    key_identifier: Some([1; 16]),
+                    flags: Some(fxfs::object_store::LEGACY_FSCRYPT_FLAGS),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
@@ -8241,6 +8512,136 @@ mod tests {
         assert_eq!(store.graveyard_count(), 0);
         assert!(!fixture.volume().volume().cache().contains_key(symlink_id));
 
+        fixture.close().await;
+    }
+
+    /// Inserts child files with arbitrary raw byte names directly into Fxfs (bypassing UTF-8-only
+    /// `fuchsia.io`) for tests that verify how legacy `fuchsia.io` handles non-UTF-8 entries.
+    async fn create_raw_child_files(
+        fixture: &TestFixture,
+        dir_proxy: &fio::DirectoryProxy,
+        names: &[&[u8]],
+    ) {
+        let (_, immutable) = dir_proxy
+            .get_attributes(fio::NodeAttributesQuery::ID)
+            .await
+            .expect("FIDL call failed")
+            .expect("get_attributes failed");
+        let dir_id = immutable.id.unwrap();
+        let store = fixture.volume().volume().store();
+        let dir = Directory::open(store, dir_id).await.expect("open dir failed");
+        let mut txn = fixture
+            .fs()
+            .clone()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dir_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        for name in names {
+            dir.create_child_file(&mut txn, *name).await.expect("create non-utf8 child failed");
+        }
+        txn.commit().await.expect("commit failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_read_dirents_skips_non_utf8() {
+        let fixture = TestFixture::new().await;
+        let root = fixture.root();
+        let parent = open_dir_checked(
+            &root,
+            "mixed",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            Default::default(),
+        )
+        .await;
+
+        for name in ["a", "c", "e"] {
+            let file = open_file_checked(
+                &parent,
+                name,
+                fio::Flags::FLAG_MAYBE_CREATE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            close_file_checked(file).await;
+        }
+
+        create_raw_child_files(&fixture, &parent, &[b"b\xff", b"d\xfe", b"z\xff"]).await;
+
+        // Each call fits two 1-byte names, forcing pagination across skipped non-UTF-8 entries.
+        const BUFFER_SIZE: u64 = fio::DIRENT_HEADER_SIZE + 2;
+        let parse_entries = |buf: &[u8]| {
+            fuchsia_fs::directory::parse_dir_entries(buf)
+                .into_iter()
+                .map(|res| res.expect("Failed to parse entry"))
+                .collect::<Vec<_>>()
+        };
+
+        let (status, buf) = parent.read_dirents(2 * BUFFER_SIZE).await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("read_dirents failed");
+        assert_eq!(
+            parse_entries(&buf),
+            vec![
+                DirEntry { name: ".".to_owned(), kind: DirentKind::Directory },
+                DirEntry { name: "a".to_owned(), kind: DirentKind::File },
+            ]
+        );
+
+        let (status, buf) = parent.read_dirents(2 * BUFFER_SIZE).await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("read_dirents failed");
+        assert_eq!(
+            parse_entries(&buf),
+            vec![
+                DirEntry { name: "c".to_owned(), kind: DirentKind::File },
+                DirEntry { name: "e".to_owned(), kind: DirentKind::File },
+            ]
+        );
+
+        let (status, buf) = parent.read_dirents(2 * BUFFER_SIZE).await.expect("FIDL call failed");
+        zx::Status::ok(status).expect("read_dirents failed");
+        assert_eq!(parse_entries(&buf), Vec::<DirEntry>::new());
+
+        // `register_watcher` must also skip non-UTF-8 entries on `WatchMask::EXISTING`.
+        let mut watcher = Watcher::new(&parent).await.expect("Watcher::new failed");
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, ".").await;
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, "a").await;
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, "c").await;
+        assert_watch_event(&mut watcher, WatchEvent::EXISTING, "e").await;
+        assert_watch_event(&mut watcher, WatchEvent::IDLE, "").await;
+        drop(watcher);
+
+        // A directory holding only non-UTF-8 entries looks empty over `fuchsia.io`, yet unlinking
+        // it must still fail with `NOT_EMPTY`.
+        let non_utf8_only = open_dir_checked(
+            &root,
+            "non_utf8_only",
+            fio::Flags::FLAG_MAYBE_CREATE
+                | fio::PERM_READABLE
+                | fio::PERM_WRITABLE
+                | fio::Flags::PROTOCOL_DIRECTORY,
+            Default::default(),
+        )
+        .await;
+        create_raw_child_files(&fixture, &non_utf8_only, &[b"only\xff"]).await;
+        assert_eq!(
+            fuchsia_fs::directory::readdir(&non_utf8_only).await.expect("readdir failed"),
+            Vec::<DirEntry>::new()
+        );
+        close_dir_checked(non_utf8_only).await;
+        assert_eq!(
+            root.unlink("non_utf8_only", &fio::UnlinkOptions::default())
+                .await
+                .expect("FIDL call failed")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::NOT_EMPTY)
+        );
+
+        close_dir_checked(parent).await;
         fixture.close().await;
     }
 }

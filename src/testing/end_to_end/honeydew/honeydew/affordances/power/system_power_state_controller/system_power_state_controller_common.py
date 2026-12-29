@@ -13,6 +13,9 @@ from typing import Any
 import fuchsia_inspect
 from honeydew import affordances_capable, errors
 from honeydew.affordances.power.system_power_state_controller import (
+    errors as system_power_state_controller_errors,
+)
+from honeydew.affordances.power.system_power_state_controller import (
     system_power_state_controller as system_power_state_controller_interface,
 )
 from honeydew.transports.ffx import ffx as ffx_transport
@@ -242,7 +245,7 @@ class SystemPowerStateControllerCommon(
             suspend_resume_stats_after["success_count"]
             <= suspend_resume_stats_before["success_count"]
         ):
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Based on SAG inspect data, '{suspend_state}' followed "
                 f"by '{resume_mode}' operation didn't succeed on "
                 f"'{self._device_name}', expected "
@@ -316,7 +319,7 @@ class SystemPowerStateControllerCommon(
                 actual_suspend_resume_duration_nano_sec / 1e9, 4
             )
 
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Based on {inspect_data_src} inspect data, '{suspend_state}' followed by "
                 f"'{resume_mode}' operation took "
                 f"'{actual_suspend_resume_duration_sec} seconds' on "
@@ -368,6 +371,6 @@ class SystemPowerStateControllerCommon(
                 dict[str, int], sag_inspect_root_data["suspend_stats"]
             )
         except errors.InspectError as err:
-            raise system_power_state_controller_interface.SystemPowerStateControllerError(
+            raise system_power_state_controller_errors.SystemPowerStateControllerError(
                 f"Failed to read SAG inspect data from {self._device_name}"
             ) from err

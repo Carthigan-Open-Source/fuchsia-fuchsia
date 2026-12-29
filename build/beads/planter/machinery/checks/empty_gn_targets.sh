@@ -192,19 +192,58 @@ def parse_group(node):
     )
 
 
-def collect_groups(block, out):
+# GN built-in functions with block bodies that do not define build targets.
+NON_TARGET_BLOCK_FUNCS = (
+    "config",
+    "declare_args",
+    "foreach",
+    "group",
+    "pool",
+    "set_defaults",
+    "template",
+    "toolchain",
+)
+
+
+def parse_target_name(node):
+    """Returns the string literal name of a non-group target FUNCTION node, or None."""
+    kids = node.get("child") or []
+    if (
+        len(kids) < 2
+        or kids[0].get("type") != "LIST"
+        or kids[1].get("type") != "BLOCK"
+    ):
+        return None
+    name_nodes = kids[0].get("child") or []
+    if not name_nodes or name_nodes[0].get("type") != "LITERAL":
+        return None
+    raw = name_nodes[0].get("value", "")
+    if not (raw.startswith('"') and raw.endswith('"')):
+        return None
+    return raw.strip('"')
+
+
+def collect_groups(block, out, non_group_targets):
     for node in block.get("child") or []:
         kind = node.get("type")
-        if kind == "FUNCTION" and node.get("value") == "group":
-            g = parse_group(node)
-            if g:
-                out[g.name] = g
+        if kind == "FUNCTION":
+            fn_name = node.get("value")
+            if fn_name == "group":
+                g = parse_group(node)
+                if g:
+                    prev = out.get(g.name)
+                    if prev is None or (prev.empty and not prev.opted_out):
+                        out[g.name] = g
+            elif fn_name not in NON_TARGET_BLOCK_FUNCS:
+                tname = parse_target_name(node)
+                if tname:
+                    non_group_targets.add(tname)
         elif kind == "CONDITION":
             for sub in (node.get("child") or [])[1:]:
                 if sub.get("type") == "BLOCK":
-                    collect_groups(sub, out)
+                    collect_groups(sub, out, non_group_targets)
                 elif sub.get("type") == "CONDITION":
-                    collect_groups({"child": [sub]}, out)
+                    collect_groups({"child": [sub]}, out, non_group_targets)
 
 
 def parse(content):
@@ -214,7 +253,13 @@ def parse(content):
     if tree is None:
         return None
     groups = {}
-    collect_groups(tree, groups)
+    non_group_targets = set()
+    collect_groups(tree, groups, non_group_targets)
+    # A fallback `group("foo") {}` in an `else` branch paired with a non-group
+    # target of the same name (such as `bazel_fuchsia_package("foo")` guarded by
+    # `if (current_toolchain == default_toolchain)`) is not an emptied group.
+    for name in non_group_targets:
+        groups.pop(name, None)
     statements = [
         n
         for n in tree.get("child") or []

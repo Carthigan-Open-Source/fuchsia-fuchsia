@@ -115,19 +115,24 @@ class DisplayTest : public gtest::RealLoopFixture {
     return layer_id;
   }
 
-  // Wait until a vsync is received with a stamp that is >= `target_stamp`.  Return
-  // `ZX_ERR_TIMED_OUT` if no such vsync is received before `timeout` elapses.
+  // Wait until a config latch is received with a stamp that is >= `target_stamp`.  Return
+  // `ZX_ERR_TIMED_OUT` if no such latch is received before `timeout` elapses.
   zx::result<> WaitForVsync(display::WireConfigStamp target_stamp, zx::duration timeout) {
+    auto* display = display_manager_->default_display();
+    if (const auto last = display->last_latched_config_stamp_for_testing();
+        last.has_value() && last->value >= target_stamp.value) {
+      return zx::ok();
+    }
     std::optional<display::WireConfigStamp> received_stamp;
-    auto vsync_callback_id = display_manager_->default_display()->AddVsyncCallback(
-        [&](display::DisplayId, zx::time, display::WireConfigStamp displayed_config_stamp) {
-          received_stamp = displayed_config_stamp;
+    auto callback_id = display->AddConfigLatchedCallback(
+        [&](display::DisplayId, zx::time_monotonic, display::WireConfigStamp latched_config_stamp) {
+          received_stamp = latched_config_stamp;
         });
 
     bool success = RunLoopWithTimeoutOrUntil(
         [&]() { return received_stamp && received_stamp->value >= target_stamp.value; }, timeout);
 
-    display_manager_->default_display()->RemoveVsyncCallback(vsync_callback_id);
+    display->RemoveConfigLatchedCallback(callback_id);
 
     if (success) {
       return zx::ok();

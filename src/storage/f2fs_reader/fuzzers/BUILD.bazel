@@ -37,7 +37,7 @@ fuzzer_component(
     deps = [":f2fs_reader_fuzzer"],
 )
 
-# Stays private per bazel_test_visibility while GN dual-builds f2fs_reader-fuzzers-gn via bazel2gn (see build/bazel/rules/fuzzing/README.md).
+# Stays private per bazel_no_test_visibility while GN dual-builds f2fs_reader-fuzzers-gn via bazel2gn (see build/bazel/rules/fuzzing/README.md).
 fuzzer_package(
     name = "f2fs_reader-fuzzers",
     resources = ["//src/storage/f2fs_reader/testdata:images"],

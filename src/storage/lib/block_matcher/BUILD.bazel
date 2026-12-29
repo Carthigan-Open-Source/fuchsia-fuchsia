@@ -19,10 +19,13 @@ rustc_library(
         "//src/storage/stress-tests/utils:__pkg__",
     ],
     deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
         "//sdk/fidl/fuchsia.storage.partitions:fuchsia.storage.partitions_rust",
         "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
         "//src/storage/lib/fs_management/rust:fs_management",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",

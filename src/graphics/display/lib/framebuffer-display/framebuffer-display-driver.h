@@ -10,6 +10,7 @@
 #include <lib/fdf/cpp/dispatcher.h>
 
 #include <memory>
+#include <optional>
 
 #include "src/graphics/display/lib/api-protocols/cpp/display-engine-events-fidl.h"
 #include "src/graphics/display/lib/api-protocols/cpp/display-engine-fidl-adapter.h"
@@ -61,6 +62,8 @@ class FramebufferDisplayDriver : public fdf::DriverBase2 {
   std::unique_ptr<display::DisplayEngineFidlAdapter> engine_fidl_adapter_;
 
   fidl::WireSyncClient<fuchsia_driver_framework::NodeController> node_controller_;
+
+  std::optional<fdf::StopCompleter> stop_completer_;
 };
 
 }  // namespace framebuffer_display

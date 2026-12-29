@@ -636,7 +636,8 @@ impl Node {
 
     /// Creates and keeps track of a `BlobProperty` with the given `name` and `payload_size`
     /// (in bytes, excluding the 32-byte `"BLOB"` header) for the lifetime of the node,
-    /// invoking `initialize` to populate it.
+    /// invoking `initialize` to populate it within an [`atomic_update`][Self::atomic_update]
+    /// transaction so readers do not observe an uninitialized blob.
     ///
     /// The content of this property type is opaque to the diagnostics and forensics systems.
     pub fn record_blob_property<'a, F>(
@@ -647,9 +648,11 @@ impl Node {
     ) where
         F: FnOnce(&BlobProperty),
     {
-        let property = self.create_blob_property(name.into(), payload_size);
-        initialize(&property);
-        self.record(property);
+        self.atomic_update(move |n| {
+            let property = n.create_blob_property(name.into(), payload_size);
+            initialize(&property);
+            n.record(property);
+        });
     }
 
     /// Add a bool property to this node.
