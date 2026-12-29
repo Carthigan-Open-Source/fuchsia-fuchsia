@@ -134,7 +134,8 @@ class NodeManager {
   zx_status_t RecoverInodePage(NodePage &page);
 
   // Check whether the given nid is within node id range.
-  zx_status_t CheckNidRange(const nid_t &nid) const { return nid < max_nid_; }
+  bool CheckNidRange(const nid_t &nid) const { return nid < max_nid_; }
+  bool IsValidNid(nid_t nid) const;
 
   zx::result<nid_t> AllocNid() __TA_EXCLUDES(free_nid_tree_lock_);
   zx::result<nid_t> GetNextFreeNid() __TA_EXCLUDES(free_nid_tree_lock_);
@@ -175,9 +176,11 @@ class NodeManager {
 
  private:
   void NodeInfoFromRawNat(NodeInfo &ni, RawNatEntry &raw_ne);
+  // Refreshes and validates the NAT entry for |nid| while its |page| lock is held.
+  zx::result<NodeInfo> GetValidatedNodeInfo(nid_t nid, const LockedPage &page);
   // If the node page at |start| doesn't hit in the cache, do readahead node pages
-  // from |start| in |parent|.
-  zx::result<LockedPage> GetNextNodePage(LockedPage &parent, size_t start);
+  // from |start| in |parent|. Consumes and releases |parent| before locking child pages.
+  zx::result<LockedPage> GetNextNodePage(LockedPage parent, size_t start);
   friend class MapTester;
   pgoff_t CurrentNatAddr(nid_t start);
   bool IsUpdatedNatPage(nid_t start);
@@ -197,7 +200,7 @@ class NodeManager {
   void CacheNatEntry(nid_t nid, RawNatEntry &raw_entry);
   int TryToFreeNats(int nr_shrink);
 
-  void BuildFreeNids() __TA_EXCLUDES(free_nid_tree_lock_) __TA_EXCLUDES(build_lock_);
+  zx_status_t BuildFreeNids() __TA_EXCLUDES(free_nid_tree_lock_) __TA_EXCLUDES(build_lock_);
   zx::result<> LookupFreeNidList(nid_t n) __TA_REQUIRES(free_nid_tree_lock_);
   void RemoveFreeNid(nid_t nid) __TA_EXCLUDES(free_nid_tree_lock_);
   void RemoveFreeNidUnsafe(nid_t nid) __TA_REQUIRES(free_nid_tree_lock_);

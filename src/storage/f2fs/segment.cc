@@ -110,6 +110,9 @@ static int UpdateSitsInCursum(SummaryBlock &raw_summary, int i) {
 
 int LookupJournalInCursum(SummaryBlock &sum, JournalType type, uint32_t val, int alloc) {
   if (type == JournalType::kNatJournal) {
+    if (!sum.HasValidNatJournal()) {
+      return -1;
+    }
     for (int i = 0; i < NatsInCursum(sum); ++i) {
       if (NidInJournal(sum, i) == val)
         return i;
@@ -117,6 +120,9 @@ int LookupJournalInCursum(SummaryBlock &sum, JournalType type, uint32_t val, int
     if (alloc && NatsInCursum(sum) < static_cast<int>(kNatJournalEntries))
       return UpdateNatsInCursum(sum, 1);
   } else if (type == JournalType::kSitJournal) {
+    if (!sum.HasValidSitJournal()) {
+      return -1;
+    }
     for (int i = 0; i < SitsInCursum(sum); ++i) {
       if (SegnoInJournal(sum, i) == val)
         return i;

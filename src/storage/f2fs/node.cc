@@ -4,13 +4,15 @@
 
 #include "src/storage/f2fs/node.h"
 
+#include <algorithm>
+#include <array>
+
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/bcache.h"
 #include "src/storage/f2fs/f2fs.h"
 #include "src/storage/f2fs/file_cache.h"
 #include "src/storage/f2fs/inspect.h"
-#include "src/storage/f2fs/node.h"
 #include "src/storage/f2fs/node_page.h"
 #include "src/storage/f2fs/segment.h"
 #include "src/storage/f2fs/superblock_info.h"
@@ -97,7 +99,15 @@ void NodeManager::SetToNextNat(nid_t start_nid) {
     nat_bitmap_.SetOne(ToMsbFirst(block_off));
 }
 
+bool NodeManager::IsValidNid(nid_t nid) const {
+  return nid != 0 && nid != superblock_info_.GetNodeIno() && nid != superblock_info_.GetMetaIno() &&
+         CheckNidRange(nid);
+}
+
 zx::result<LockedPage> NodeManager::GetCurrentNatPage(nid_t nid) {
+  if (!CheckNidRange(nid)) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
   LockedPage out;
   pgoff_t index = CurrentNatAddr(nid);
   if (zx_status_t ret = fs_->GetMetaPage(index, &out); ret != ZX_OK) {
@@ -107,6 +117,9 @@ zx::result<LockedPage> NodeManager::GetCurrentNatPage(nid_t nid) {
 }
 
 zx::result<LockedPage> NodeManager::GetNextNatPage(nid_t nid) {
+  if (!CheckNidRange(nid)) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
   pgoff_t src_off = CurrentNatAddr(nid);
   pgoff_t dst_off = NextNatAddr(src_off);
 
@@ -264,8 +277,10 @@ int NodeManager::TryToFreeNats(int nr_shrink) {
   return nr_shrink;
 }
 
-// This function returns always success
 zx_status_t NodeManager::GetNodeInfo(nid_t nid, NodeInfo &out) {
+  if (!IsValidNid(nid)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
   nid_t start_nid = StartNid(nid);
   RawNatEntry ne;
   int i;
@@ -306,29 +321,36 @@ zx_status_t NodeManager::GetNodeInfo(nid_t nid, NodeInfo &out) {
   return ZX_OK;
 }
 
+static bool IsValidChildNode(const NodePage &child, nid_t ino, size_t expected_ofs, bool is_leaf) {
+  return !child.IsInode() && child.InoOfNode() == ino && child.OfsOfNode() == expected_ofs &&
+         child.IsDnode() == is_leaf;
+}
+
 zx::result<LockedPage> NodeManager::FindLockedDnodePage(NodePath &path) {
   const size_t level = path.depth;
   const size_t (&offset)[kMaxNodeBlockLevel] = path.offset_in_node;
+  const size_t (&noffset)[kMaxNodeBlockLevel] = path.node_offset;
+  std::array<nid_t, kMaxNodeDepth> visited = {path.ino};
   LockedPage node_page;
   if (zx_status_t err = GetNodePage(path.ino, &node_page); err != ZX_OK) {
     return zx::error(err);
   }
-  // Ensure the root of the node path is an Inode.
   if (!node_page.GetPage<NodePage>().IsInode()) {
     return zx::error(ZX_ERR_NOT_FOUND);
   }
 
   for (size_t i = 0; i < level; ++i) {
-    zx::result page = GetNextNodePage(node_page, offset[i]);
+    zx::result page = GetNextNodePage(std::move(node_page), offset[i]);
     if (page.is_error()) {
       return page.take_error();
     }
-    // Ensure intermediate nodes are IndirectNodes and leaf nodes are DirectNodes.
-    if ((*page).GetPage<NodePage>().IsInode() ||
-        (i == level - 1 && !(*page).GetPage<NodePage>().IsDnode()) ||
-        (i < level - 1 && (*page).GetPage<NodePage>().IsDnode())) {
+    const NodePage &child = (*page).GetPage<NodePage>();
+    const nid_t child_nid = child.NidOfNode();
+    if (std::find(visited.begin(), visited.begin() + i + 1, child_nid) != visited.begin() + i + 1 ||
+        !IsValidChildNode(child, path.ino, noffset[i + 1], i == level - 1)) {
       return zx::error(ZX_ERR_NOT_FOUND);
     }
+    visited[i + 1] = child_nid;
     node_page = std::move(*page);
   }
   return zx::ok(std::move(node_page));
@@ -338,12 +360,7 @@ zx::result<LockedPage> NodeManager::GetLockedDnodePage(NodePath &node_path, bool
   size_t level = node_path.depth;
   const size_t (&offset)[kMaxNodeBlockLevel] = node_path.offset_in_node;
   const size_t (&noffset)[kMaxNodeBlockLevel] = node_path.node_offset;
-  std::vector<nid_t> new_nids;
-  auto truncate_nodes = fit::defer([&] {
-    for (const nid_t nid : new_nids) {
-      TruncateNode(nid);
-    }
-  });
+  std::array<nid_t, kMaxNodeDepth> visited = {node_path.ino};
 
   LockedPage node_page;
   if (zx_status_t err = GetNodePage(node_path.ino, &node_page); err != ZX_OK) {
@@ -357,82 +374,127 @@ zx::result<LockedPage> NodeManager::GetLockedDnodePage(NodePath &node_path, bool
   for (size_t i = 0; i < level; ++i) {
     nid_t nid = parent.GetPage<NodePage>().GetNid(offset[i]);
     if (!nid) {
-      // alloc new node
-      zx::result allocated = AllocNid();
-      if (allocated.is_error()) {
-        return zx::error(ZX_ERR_NO_SPACE);
+      // Pre-allocate all remaining levels before linking into |parent| so that a
+      // failure at a deeper level leaves no dangling NIDs or orphaned dirty pages.
+      std::vector<LockedPage> new_pages;
+      new_pages.reserve(level - i);
+      auto rollback = fit::defer([&] {
+        for (auto &new_page : new_pages) {
+          const nid_t new_nid = new_page.GetPage<NodePage>().NidOfNode();
+          TruncateNode(new_nid);
+          new_page.WaitOnWriteback();
+          new_page.Invalidate();
+          new_page.reset();
+          AddFreeNid(new_nid);
+        }
+      });
+
+      for (size_t j = i; j < level; ++j) {
+        zx::result allocated = AllocNid();
+        if (allocated.is_error()) {
+          return allocated.take_error();
+        }
+        const nid_t new_nid = *allocated;
+        zx::result page = NewNodePage(node_path.ino, new_nid, is_dir, noffset[j + 1]);
+        if (page.is_error()) {
+          if (page.error_value() != ZX_ERR_IO_DATA_INTEGRITY) {
+            AddFreeNid(new_nid);
+          }
+          return page.take_error();
+        }
+        new_pages.push_back(std::move(*page));
       }
-      nid = *allocated;
-      zx::result page = NewNodePage(node_path.ino, nid, is_dir, noffset[i + 1]);
-      if (page.is_error()) {
-        AddFreeNid(nid);
-        return page.take_error();
-      }
-      new_nids.push_back(nid);
-      node_page = std::move(*page);
+
+      rollback.cancel();
       parent.WaitOnWriteback();
-      parent.GetPage<NodePage>().SetNid(offset[i], nid);
+      parent.GetPage<NodePage>().SetNid(offset[i], new_pages[0].GetPage<NodePage>().NidOfNode());
       parent.SetDirty();
-      ++node_path.num_new_nodes;
-    } else {
-      zx::result page = GetNextNodePage(parent, offset[i]);
-      if (page.is_error()) {
-        return page.take_error();
+      for (size_t k = 0; k + 1 < new_pages.size(); ++k) {
+        new_pages[k].WaitOnWriteback();
+        new_pages[k].GetPage<NodePage>().SetNid(offset[i + k + 1],
+                                                new_pages[k + 1].GetPage<NodePage>().NidOfNode());
+        new_pages[k].SetDirty();
       }
-      // Ensure intermediate nodes are IndirectNodes and leaf nodes are DirectNodes.
-      if ((*page).GetPage<NodePage>().IsInode() ||
-          (i == level - 1 && !(*page).GetPage<NodePage>().IsDnode()) ||
-          (i < level - 1 && (*page).GetPage<NodePage>().IsDnode())) {
-        return zx::error(ZX_ERR_NOT_FOUND);
-      }
-      node_page = std::move(*page);
+      node_path.num_new_nodes += static_cast<block_t>(new_pages.size());
+      return zx::ok(std::move(new_pages.back()));
     }
-    parent = std::move(node_page);
+
+    if (std::find(visited.begin(), visited.begin() + i + 1, nid) != visited.begin() + i + 1) {
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
+    zx::result page = GetNextNodePage(std::move(parent), offset[i]);
+    if (page.is_error()) {
+      return page.take_error();
+    }
+    if (!IsValidChildNode((*page).GetPage<NodePage>(), node_path.ino, noffset[i + 1],
+                          i == level - 1)) {
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
+    visited[i + 1] = nid;
+    parent = std::move(*page);
   }
-  truncate_nodes.cancel();
   return zx::ok(std::move(parent));
 }
 
 void NodeManager::TruncateNode(nid_t nid) {
   NodeInfo ni;
-  GetNodeInfo(nid, ni);
-  ZX_ASSERT(ni.blk_addr != kNullAddr);
+  if (zx_status_t ret = GetNodeInfo(nid, ni); ret != ZX_OK) {
+    FX_LOGS(WARNING) << "Failed to get node info for nid " << nid << ": "
+                     << zx_status_get_string(ret);
+    superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+    return;
+  }
+  if (ni.blk_addr == kNullAddr) {
+    FX_LOGS(WARNING) << "Attempting to truncate already-free node " << nid;
+    superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+    return;
+  }
 
-  if (ni.blk_addr != kNullAddr && ni.blk_addr != kNewAddr) {
-    fs_->GetSegmentManager().InvalidateBlocks(ni.blk_addr);
+  if (ni.blk_addr != kNewAddr) {
+    if (fs_->GetSegmentManager().IsValidMainBlockAddress(ni.blk_addr)) {
+      fs_->GetSegmentManager().InvalidateBlocks(ni.blk_addr);
+    } else {
+      FX_LOGS(WARNING) << "Node " << nid << " has invalid block address " << ni.blk_addr;
+      superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+    }
   }
   // Deallocate node address
-  superblock_info_.DecValidNodeCount(1);
+  if (!superblock_info_.TryDecValidNodeCount(1)) {
+    FX_LOGS(WARNING) << "Invalid node/block count while truncating node " << nid;
+    superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+  }
   SetNodeAddr(ni, kNullAddr);
   superblock_info_.SetDirty();
 }
 
 zx::result<LockedPage> NodeManager::NewNodePage(nid_t ino, nid_t nid, bool is_dir, size_t ofs) {
   NodeInfo old_ni, new_ni;
+  if (zx_status_t ret = GetNodeInfo(nid, old_ni); ret != ZX_OK) {
+    return zx::error(ret);
+  }
+  if (old_ni.blk_addr != kNullAddr) {
+    return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
+  }
+
   LockedPage page;
   if (zx_status_t ret = fs_->GetNodeVnode().GrabLockedPage(nid, &page); ret != ZX_OK) {
     return zx::error(ZX_ERR_NO_MEMORY);
   }
 
-  GetNodeInfo(nid, old_ni);
+  if (!superblock_info_.TryReserveNodeSpace(/*is_inode=*/ino == nid)) {
+    page->ClearUptodate();
+    fs_->GetInspectTree().OnOutOfSpace();
+    return zx::error(ZX_ERR_NO_SPACE);
+  }
 
   page->SetUptodate();
   page.Zero();
   page.GetPage<NodePage>().FillNodeFooter(nid, ino, ofs);
 
   // Reinitialize old_ni with new node page
-  ZX_ASSERT(old_ni.blk_addr == kNullAddr);
   new_ni = old_ni;
   new_ni.ino = ino;
 
-  if (!superblock_info_.IncValidNodeCount(1)) {
-    page->ClearUptodate();
-    fs_->GetInspectTree().OnOutOfSpace();
-    return zx::error(ZX_ERR_NO_SPACE);
-  }
-  if (ino == nid) {
-    superblock_info_.IncValidInodeCount();
-  }
   SetNodeAddr(new_ni, kNewAddr);
   page.SetDirty();
   page.GetPage<NodePage>().SetColdNode(is_dir);
@@ -455,103 +517,203 @@ static zx::result<> VerifyNodeFooter(const NodeInfo &ni, NodePage &page) {
   return zx::ok();
 }
 
+zx::result<NodeInfo> NodeManager::GetValidatedNodeInfo(nid_t nid, const LockedPage &page) {
+  NodeInfo ni;
+  if (zx_status_t ret = GetNodeInfo(nid, ni); ret != ZX_OK) {
+    return zx::error(ret);
+  }
+  if (ni.blk_addr == kNullAddr) {
+    return zx::ok(ni);
+  }
+  if (ni.blk_addr != kNewAddr && !fs_->GetSegmentManager().IsValidMainBlockAddress(ni.blk_addr)) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+  if (!page->IsUptodate() && ni.blk_addr == kNewAddr) {
+    return zx::error(ZX_ERR_IO_DATA_INTEGRITY);
+  }
+  return zx::ok(ni);
+}
+
 zx::result<std::vector<LockedPage>> NodeManager::GetNodePages(const std::vector<nid_t> &nids) {
+  if (nids.empty()) {
+    return zx::ok(std::vector<LockedPage>{});
+  }
+  const nid_t primary_nid = nids[0];
+  if (!IsValidNid(primary_nid)) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // Fast path: handle primary_nid under a single page lock when up-to-date, kNullAddr, or sole NID.
+  {
+    LockedPage primary_page;
+    if (zx_status_t ret = fs_->GetNodeVnode().GrabLockedPage(primary_nid, &primary_page);
+        ret != ZX_OK) {
+      return zx::error(ret);
+    }
+    zx::result primary_ni = GetValidatedNodeInfo(primary_nid, primary_page);
+    if (primary_ni.is_error()) {
+      return primary_ni.take_error();
+    }
+    const bool is_null = primary_ni->blk_addr == kNullAddr;
+    if (is_null || primary_page->IsUptodate() || nids.size() == 1) {
+      if (is_null) {
+        primary_page->ClearUptodate();
+      } else {
+        if (!primary_page->IsUptodate()) {
+          if (auto status = fs_->MakeReadOperation(primary_page, primary_ni->blk_addr);
+              status.is_error()) {
+            FX_LOGS(ERROR) << "failed to read node page. " << status.status_string();
+            return status.take_error();
+          }
+        }
+        if (auto ret = VerifyNodeFooter(*primary_ni, primary_page.GetPage<NodePage>());
+            ret.is_error()) {
+          return ret.take_error();
+        }
+      }
+      std::vector<LockedPage> result;
+      result.push_back(std::move(primary_page));
+      return zx::ok(std::move(result));
+    }
+  }
+
+  // Deduplicate and sort NIDs ascending to prevent self-deadlock and AB-BA lock-order inversion.
+  std::vector<nid_t> batch_nids = {primary_nid};
+  for (size_t i = 1; i < nids.size(); ++i) {
+    if (nids[i] != primary_nid && IsValidNid(nids[i])) {
+      batch_nids.push_back(nids[i]);
+    }
+  }
+  std::sort(batch_nids.begin(), batch_nids.end());
+  batch_nids.erase(std::unique(batch_nids.begin(), batch_nids.end()), batch_nids.end());
+
   std::vector<LockedPage> pages;
   std::vector<block_t> addrs;
   std::vector<NodeInfo> infos;
-  bool need_io = false;
-  for (auto nid : nids) {
-    NodeInfo ni;
-    GetNodeInfo(nid, ni);
+  size_t primary_idx = 0;
+  for (const nid_t nid : batch_nids) {
+    const bool is_primary = nid == primary_nid;
     LockedPage page;
     if (zx_status_t ret = fs_->GetNodeVnode().GrabLockedPage(nid, &page); ret != ZX_OK) {
-      return zx::error(ret);
+      if (is_primary) {
+        return zx::error(ret);
+      }
+      continue;
     }
-    if (ni.blk_addr == kNullAddr) {
+    if (!is_primary && page->IsUptodate()) {
+      continue;
+    }
+    zx::result ni = GetValidatedNodeInfo(nid, page);
+    if (ni.is_error()) {
+      if (is_primary) {
+        return ni.take_error();
+      }
+      continue;
+    }
+    if (ni->blk_addr == kNullAddr) {
+      if (!is_primary) {
+        continue;
+      }
       page->ClearUptodate();
-    } else if (ni.blk_addr == kNewAddr) {
-      page->SetUptodate();
     }
+    if (is_primary) {
+      primary_idx = pages.size();
+    }
+    addrs.push_back(page->IsUptodate() ? kNullAddr : ni->blk_addr);
+    infos.push_back(*ni);
     pages.push_back(std::move(page));
-    addrs.push_back(ni.blk_addr);
-    infos.push_back(ni);
-    if (!need_io && (pages[0]->IsUptodate() || ni.blk_addr == kNullAddr)) {
-      break;
-    }
-    need_io = true;
   }
 
-  if (need_io) {
-    auto status = fs_->MakeReadOperations(pages, addrs);
-    if (status.is_error()) {
+  if (!pages[primary_idx]->IsUptodate() && addrs[primary_idx] != kNullAddr) {
+    if (auto status = fs_->MakeReadOperations(pages, addrs); status.is_error()) {
       FX_LOGS(ERROR) << "failed to read node pages. " << status.status_string();
       return status.take_error();
     }
   }
 
   for (size_t i = 0; i < pages.size(); ++i) {
-    // A page without contents carries no footer to compare against.
     if (!pages[i]->IsUptodate()) {
       continue;
     }
     if (auto ret = VerifyNodeFooter(infos[i], pages[i].GetPage<NodePage>()); ret.is_error()) {
-      return ret.take_error();
+      if (i == primary_idx) {
+        return ret.take_error();
+      }
+      if (!pages[i]->IsDirty()) {
+        pages[i]->ClearUptodate();
+      }
     }
   }
 
+  if (primary_idx != 0) {
+    std::swap(pages[0], pages[primary_idx]);
+  }
   return zx::ok(std::move(pages));
 }
 
 zx_status_t NodeManager::GetNodePage(nid_t nid, LockedPage *out) {
-  NodeInfo ni;
-  GetNodeInfo(nid, ni);
-  if (ni.blk_addr == kNullAddr) {
-    return ZX_ERR_NOT_FOUND;
+  if (!IsValidNid(nid)) {
+    return ZX_ERR_OUT_OF_RANGE;
   }
   LockedPage page;
   if (zx_status_t ret = fs_->GetNodeVnode().GrabLockedPage(nid, &page); ret != ZX_OK) {
     return ret;
   }
-  if (page->IsUptodate() || ni.blk_addr == kNewAddr) {
-    page->SetUptodate();
-  } else {
-    auto status = fs_->MakeReadOperation(page, ni.blk_addr);
+  zx::result ni = GetValidatedNodeInfo(nid, page);
+  if (ni.is_error()) {
+    return ni.error_value();
+  }
+  if (ni->blk_addr == kNullAddr) {
+    return ZX_ERR_NOT_FOUND;
+  }
+  if (!page->IsUptodate()) {
+    auto status = fs_->MakeReadOperation(page, ni->blk_addr);
     if (status.is_error()) {
       return status.error_value();
     }
   }
 
-  if (auto ret = VerifyNodeFooter(ni, page.GetPage<NodePage>()); ret.is_error()) {
+  if (auto ret = VerifyNodeFooter(*ni, page.GetPage<NodePage>()); ret.is_error()) {
     return ret.error_value();
   }
   *out = std::move(page);
   return ZX_OK;
 }
 
-zx::result<LockedPage> NodeManager::GetNextNodePage(LockedPage &node_page, size_t start) {
+zx::result<LockedPage> NodeManager::GetNextNodePage(LockedPage node_page, size_t start) {
   NodePage &parent = node_page.GetPage<NodePage>();
+  const nid_t parent_nid = parent.NidOfNode();
+  const nid_t parent_ino = parent.InoOfNode();
   size_t max_offset = kNidsPerBlock;
   if (parent.IsInode()) {
     max_offset = kNodeDir1Block + kNidsPerInode;
   }
+  if (start >= max_offset) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
   std::vector<nid_t> nids;
   for (size_t i = start; i < max_offset && nids.size() < kDefaultNodeReadSize; ++i) {
     nid_t nid = parent.GetNid(i);
-    if (!nid) {
+    if (!nid || nid == parent_nid) {
       if (i == start) {
         return zx::error(ZX_ERR_NOT_FOUND);
       }
       continue;
     }
-
+    if (i > start && !IsValidNid(nid)) {
+      continue;
+    }
     nids.push_back(nid);
   }
-  ZX_DEBUG_ASSERT(nids.size());
+  // Release parent before locking child/readahead pages to avoid self-deadlock on cycles
+  // and AB-BA lock-order inversion with concurrent GetNodePages() callers.
+  node_page.reset();
+  ZX_DEBUG_ASSERT(!nids.empty());
   zx::result pages = GetNodePages(nids);
   if (pages.is_error()) {
     return pages.take_error();
   }
-  if (!(*pages)[0]->IsUptodate()) {
+  if (!(*pages)[0]->IsUptodate() || (*pages)[0].GetPage<NodePage>().InoOfNode() != parent_ino) {
     return zx::error(ZX_ERR_NOT_FOUND);
   }
   return zx::ok(std::move((*pages)[0]));
@@ -591,6 +753,9 @@ zx::result<> NodeManager::LookupFreeNidList(nid_t n) {
 }
 
 int NodeManager::AddFreeNid(nid_t nid) {
+  if (!IsValidNid(nid) || nid == superblock_info_.GetRootIno()) {
+    return 0;
+  }
   std::lock_guard free_nid_lock(free_nid_tree_lock_);
   // We have enough free nids.
   if (free_nid_tree_.size() > 2 * kMaxFreeNids) {
@@ -624,9 +789,14 @@ int NodeManager::ScanNatPage(Page &nat_page, nid_t start_nid) {
     ++start_nid;
   }
 
-  for (uint32_t i = start_nid % kNatEntryPerBlock; i < kNatEntryPerBlock; ++i, ++start_nid) {
+  for (uint32_t i = start_nid % kNatEntryPerBlock; i < kNatEntryPerBlock && start_nid < max_nid_;
+       ++i, ++start_nid) {
     blk_addr = nat_blk->entries[i].block_addr;
-    ZX_ASSERT(blk_addr != kNewAddr);
+    if (blk_addr == kNewAddr) {
+      FX_LOGS(WARNING) << "Corrupted NAT entry with kNewAddr for nid " << start_nid;
+      superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+      continue;
+    }
     if (blk_addr == kNullAddr) {
       free_nids += AddFreeNid(start_nid);
     }
@@ -634,17 +804,28 @@ int NodeManager::ScanNatPage(Page &nat_page, nid_t start_nid) {
   return free_nids;
 }
 
-void NodeManager::BuildFreeNids() {
+zx_status_t NodeManager::BuildFreeNids() {
+  if (max_nid_ == 0) {
+    return ZX_ERR_BAD_STATE;
+  }
+  zx_status_t scan_status = ZX_OK;
   {
     std::lock_guard lock(build_lock_);
-    nid_t nid = next_scan_nid_, init_scan_nid = next_scan_nid_;
+    nid_t nid = next_scan_nid_;
+    if (nid >= max_nid_) {
+      nid = 0;
+    }
+    nid_t init_scan_nid = nid;
     bool is_cycled = false;
     uint64_t free_nids = 0;
 
     RaNatPages(nid);
     while (true) {
       zx::result page = GetCurrentNatPage(nid);
-      ZX_ASSERT(page.is_ok());
+      if (page.is_error()) {
+        scan_status = page.error_value();
+        break;
+      }
       free_nids += ScanNatPage(**page, nid);
 
       nid += (kNatEntryPerBlock - (nid % kNatEntryPerBlock));
@@ -662,11 +843,20 @@ void NodeManager::BuildFreeNids() {
 
   // find free nids from current sum_pages
   fs_->GetSegmentManager().GetSummaryBlock(CursegType::kCursegHotData, [&](SummaryBlock &sum) {
+    if (!sum.HasValidNatJournal()) {
+      FX_LOGS(WARNING) << "Invalid NAT journal entry count " << NatsInCursum(sum);
+      superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+      return ZX_OK;
+    }
     int n_nats = NatsInCursum(sum);
-    ZX_DEBUG_ASSERT(n_nats <= static_cast<int>(kNatJournalEntries));
     for (int i = 0; i < n_nats; ++i) {
       block_t addr = NatInJournal(sum, i).block_addr;
       nid_t nid = NidInJournal(sum, i);
+      if (!IsValidNid(nid)) {
+        FX_LOGS(WARNING) << "Invalid nid " << nid << " in NAT journal";
+        superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+        continue;
+      }
       if (addr == kNullAddr) {
         AddFreeNid(nid);
       } else {
@@ -687,47 +877,58 @@ void NodeManager::BuildFreeNids() {
       ++iter;
     }
   }
+  return scan_status;
 }
 
-// If this function returns success, caller can obtain a new nid
-// from second parameter of this function.
-// The returned nid could be used ino as well as nid when inode is created.
+// If this function returns success, caller can obtain a new nid.
+// The returned nid could be used as ino as well as nid when an inode is created.
 zx::result<nid_t> NodeManager::AllocNid() {
-  do {
-    if (!GetFreeNidCount()) {
-      // scan NAT in order to build free nid tree
-      BuildFreeNids();
-      if (!GetFreeNidCount()) {
-        fs_->GetInspectTree().OnOutOfSpace();
-        return zx::error(ZX_ERR_NO_SPACE);
+  while (true) {
+    {
+      std::lock_guard lock(free_nid_tree_lock_);
+      if (!free_nid_tree_.empty()) {
+        auto free_nid = free_nid_tree_.begin();
+        nid_t nid = *free_nid;
+        free_nid_tree_.erase(free_nid);
+        return zx::ok(nid);
       }
     }
-    // We check free nid counts again since previous check is racy as
-    // we didn't hold free_nid_tree_lock. So other thread
-    // could consume all of free nids.
-  } while (!GetFreeNidCount());
-
-  std::lock_guard lock(free_nid_tree_lock_);
-  ZX_ASSERT(!free_nid_tree_.empty());
-  auto free_nid = free_nid_tree_.begin();
-  nid_t nid = *free_nid;
-  free_nid_tree_.erase(free_nid);
-  return zx::ok(nid);
+    // scan NAT in order to build free nid tree
+    if (zx_status_t err = BuildFreeNids(); err != ZX_OK) {
+      return zx::error(err);
+    }
+    if (!GetFreeNidCount()) {
+      fs_->GetInspectTree().OnOutOfSpace();
+      return zx::error(ZX_ERR_NO_SPACE);
+    }
+  }
 }
 
 zx_status_t NodeManager::RecoverInodePage(NodePage &page) {
   nid_t ino = page.InoOfNode();
-  NodeInfo old_node_info, new_node_info;
-  LockedPage ipage;
+  if (ino < superblock_info_.GetRootIno() || !IsValidNid(ino)) {
+    return ZX_ERR_IO_DATA_INTEGRITY;
+  }
 
+  NodeInfo old_node_info, new_node_info;
+  if (zx_status_t ret = GetNodeInfo(ino, old_node_info); ret != ZX_OK) {
+    return ret;
+  }
+  if (old_node_info.blk_addr != kNullAddr) {
+    return ZX_ERR_IO_DATA_INTEGRITY;
+  }
+
+  LockedPage ipage;
   if (zx_status_t ret = fs_->GetNodeVnode().GrabLockedPage(ino, &ipage); ret != ZX_OK) {
     return ret;
   }
 
+  if (!superblock_info_.TryReserveNodeSpace(/*is_inode=*/true)) {
+    return ZX_ERR_NO_SPACE;
+  }
+
   // Should not use this inode from free nid tree
   RemoveFreeNid(ino);
-
-  GetNodeInfo(ino, old_node_info);
 
   ipage.Zero();
   ipage.GetPage<NodePage>().FillNodeFooter(ino, ino, 0);
@@ -743,9 +944,7 @@ zx_status_t NodeManager::RecoverInodePage(NodePage &page) {
   new_node_info = old_node_info;
   new_node_info.ino = ino;
 
-  ZX_ASSERT(superblock_info_.IncValidNodeCount(1));
   SetNodeAddr(new_node_info, kNewAddr);
-  superblock_info_.IncValidInodeCount();
   ipage.SetDirty();
   return ZX_OK;
 }
@@ -753,8 +952,12 @@ zx_status_t NodeManager::RecoverInodePage(NodePage &page) {
 bool NodeManager::FlushNatsInJournal() {
   bool flushed = false;
   fs_->GetSegmentManager().SetSummaryBlock(CursegType::kCursegHotData, [&](SummaryBlock &sum) {
+    if (!sum.HasValidNatJournal()) {
+      FX_LOGS(WARNING) << "Invalid NAT journal entry count " << NatsInCursum(sum);
+      superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+      return ZX_OK;
+    }
     int n_nats = NatsInCursum(sum);
-    ZX_DEBUG_ASSERT(n_nats <= static_cast<int>(kNatJournalEntries));
     {
       fs::SharedLock nat_lock(nat_tree_lock_);
       size_t dirty_nat_cnt = dirty_nat_list_.size_slow();
@@ -767,6 +970,11 @@ bool NodeManager::FlushNatsInJournal() {
       NatEntry *cache_entry = nullptr;
       RawNatEntry raw_entry = NatInJournal(sum, i);
       nid_t nid = NidInJournal(sum, i);
+      if (!IsValidNid(nid)) {
+        FX_LOGS(WARNING) << "Skipping invalid nid " << nid << " in NAT journal";
+        superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+        continue;
+      }
 
       while (!cache_entry) {
         std::lock_guard nat_lock(nat_tree_lock_);
@@ -817,11 +1025,18 @@ zx_status_t NodeManager::FlushNatEntries() {
           ++iter;
 
           nid = cache_entry->GetNid();
+          if (!IsValidNid(nid)) {
+            FX_LOGS(WARNING) << "Dropping invalid dirty NAT entry for nid " << nid;
+            superblock_info_.SetCpFlags(CpFlag::kCpErrorFlag);
+            ClearNatCacheDirty(*cache_entry);
+            DelFromNatCache(*cache_entry);
+            continue;
+          }
 
           if (cache_entry->GetBlockAddress() == kNewAddr)
             continue;
 
-          if (!flushed) {
+          if (!flushed && !superblock_info_.TestCpFlags(CpFlag::kCpErrorFlag)) {
             // if there is room for nat enries in curseg->sumpage
             offset = LookupJournalInCursum(sum, JournalType::kNatJournal, nid, 1);
           }
@@ -896,11 +1111,19 @@ zx_status_t NodeManager::FlushNatEntries() {
 zx_status_t NodeManager::InitNodeManager() {
   const Superblock &sb = superblock_info_.GetSuperblock();
 
-  // segment_count_nat includes pair segment so divide to 2
-  uint32_t nat_segs = sb.segment_count_nat / 2;
-  uint32_t nat_blocks = nat_segs << sb.log_blocks_per_seg;
+  // segment_count_nat includes pair segment so divide by 2
+  const uint64_t nat_segs = sb.segment_count_nat.get() / 2;
+  const uint64_t nat_blocks = nat_segs << sb.log_blocks_per_seg.get();
+  const uint64_t total_nat_blocks = uint64_t{sb.segment_count_nat.get()}
+                                    << sb.log_blocks_per_seg.get();
+  auto nat_end = safemath::CheckAdd<uint64_t>(sb.nat_blkaddr.get(), total_nat_blocks);
+  if (!nat_end.IsValid() || (fs_ != nullptr && nat_end.ValueOrDie() > fs_->GetBc().Maxblk())) {
+    return ZX_ERR_BAD_STATE;
+  }
+
   nat_blkaddr_ = sb.nat_blkaddr;
-  max_nid_ = kNatEntryPerBlock * nat_blocks;
+  max_nid_ = safemath::checked_cast<nid_t>(
+      safemath::CheckMul<uint64_t>(kNatEntryPerBlock, nat_blocks).ValueOrDie());
   {
     std::lock_guard lock(build_lock_);
     next_scan_nid_ = superblock_info_.GetCheckpoint().next_free_nid;
@@ -922,8 +1145,7 @@ zx_status_t NodeManager::BuildNodeManager() {
     return err;
   }
 
-  BuildFreeNids();
-  return ZX_OK;
+  return BuildFreeNids();
 }
 
 NodeManager::~NodeManager() {

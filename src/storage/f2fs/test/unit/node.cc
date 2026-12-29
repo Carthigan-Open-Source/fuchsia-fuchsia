@@ -6,7 +6,9 @@
 #include <lib/async-loop/default.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <initializer_list>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1665,6 +1667,428 @@ TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYS
   ASSERT_EQ(vnode->TruncateInodeBlocks(double_indirect_index), ZX_OK);
   vnode->SetBlockCount(0);
   fs().SyncFs();
+}
+
+void DrainFreeNidsAndResetScan(NodeManager &nm) {
+  while (nm.GetFreeNidCount() > 0) {
+    ASSERT_TRUE(nm.AllocNid().is_ok());
+  }
+  nm.SetNextScanNid(0);
+}
+
+TEST_F(NodeManagerTest, RejectsInvalidNidsAndCorruptedJournal) TA_NO_THREAD_SAFETY_ANALYSIS {
+  NodeManager &nm = fs().GetNodeManager();
+  SuperblockInfo &sbi = fs().GetSuperblockInfo();
+  const nid_t max_nid = nm.GetMaxNid();
+
+  NodeInfo ni;
+  for (nid_t bad : {nid_t{0}, sbi.GetNodeIno(), sbi.GetMetaIno(), max_nid, max_nid + 100}) {
+    EXPECT_EQ(nm.GetNodeInfo(bad, ni), ZX_ERR_OUT_OF_RANGE);
+    EXPECT_EQ(nm.AddFreeNid(bad), 0);
+  }
+  EXPECT_EQ(nm.AddFreeNid(sbi.GetRootIno()), 0);
+  EXPECT_GT(nm.GetNextFreeNid().value(), sbi.GetRootIno());
+
+  // Inject sentinel NID 0 and OOB NID into NAT journal.
+  SummaryBlock *sum = fs().GetSegmentManager().CURSEG_I(CursegType::kCursegHotData)->sum_blk.get();
+  const int base = NatsInCursum(*sum);
+  RawNatEntry zero_nat = {.version = 0, .ino = 0, .block_addr = kNullAddr};
+  RawNatEntry oob_nat = {.version = 0, .ino = max_nid + 100, .block_addr = 4500};
+  SetNidInJournal(*sum, base, 0);
+  SetNatInJournal(*sum, base, zero_nat);
+  SetNidInJournal(*sum, base + 1, max_nid + 100);
+  SetNatInJournal(*sum, base + 1, oob_nat);
+  UpdateNatsInCursum(*sum, 2);
+
+  ASSERT_NO_FATAL_FAILURE(DrainFreeNidsAndResetScan(nm));
+  zx::result allocated = nm.AllocNid();
+  ASSERT_TRUE(allocated.is_ok());
+  EXPECT_GT(*allocated, sbi.GetRootIno());
+  EXPECT_LT(*allocated, max_nid);
+  EXPECT_TRUE(sbi.TestCpFlags(CpFlag::kCpErrorFlag));
+  sbi.ClearCpFlags(CpFlag::kCpErrorFlag);
+
+  std::vector<TestFile> files;
+  std::vector<uint32_t> inos;
+  CreateFiles(root(), "journal_flush_", files, inos, kNatJournalEntries);
+  ASSERT_TRUE(nm.FlushNatsInJournal());
+  EXPECT_TRUE(sbi.TestCpFlags(CpFlag::kCpErrorFlag));
+  EXPECT_FALSE(MapTester::IsCachedNat(nm, 0));
+  EXPECT_FALSE(MapTester::IsCachedNat(nm, max_nid + 100));
+  EXPECT_EQ(NatsInCursum(*sum), 0);
+
+  // Overflowed n_nats is rejected by LookupJournalInCursum, FlushNatsInJournal, and BuildFreeNids.
+  sum->n_nats = static_cast<uint16_t>(kNatJournalEntries + 1);
+  EXPECT_EQ(LookupJournalInCursum(*sum, JournalType::kNatJournal, root()->Ino(), 0), -1);
+  EXPECT_EQ(LookupJournalInCursum(*sum, JournalType::kNatJournal, root()->Ino(), 1), -1);
+  sbi.ClearCpFlags(CpFlag::kCpErrorFlag);
+  EXPECT_FALSE(nm.FlushNatsInJournal());
+  EXPECT_TRUE(sbi.TestCpFlags(CpFlag::kCpErrorFlag));
+
+  sbi.ClearCpFlags(CpFlag::kCpErrorFlag);
+  ASSERT_NO_FATAL_FAILURE(DrainFreeNidsAndResetScan(nm));
+  ASSERT_TRUE(nm.AllocNid().is_ok());
+  EXPECT_TRUE(sbi.TestCpFlags(CpFlag::kCpErrorFlag));
+
+  sum->n_nats = 0;
+  sbi.ClearCpFlags(CpFlag::kCpErrorFlag);
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
+}
+
+TEST(NodeManagerMountTest, RejectsInvalidNatRegion) {
+  auto test_corrupt_sb = [](auto mutate, bool check_backup_fallback) {
+    F2fsTestEnv env({.mount = false, .fsck_on_exit = false});
+    BcacheMapper &bc = env.device();
+    zx::result sb = LoadSuperblock(bc);
+    ASSERT_TRUE(sb.is_ok());
+    BlockBuffer<Superblock> corrupted;
+    std::memcpy(corrupted.get(), (*sb).get(), sizeof(Superblock));
+    mutate(*corrupted, bc);
+
+    BlockBuffer block;
+    std::memcpy(block.bytes().subspan<kSuperOffset, sizeof(Superblock)>().data(), corrupted.get(),
+                sizeof(Superblock));
+    ASSERT_EQ(bc.Writeblk(0, block.get()), ZX_OK);
+    if (check_backup_fallback) {
+      EXPECT_TRUE(LoadSuperblock(bc).is_ok());
+    }
+    ASSERT_EQ(bc.Writeblk(1, block.get()), ZX_OK);
+    EXPECT_EQ(LoadSuperblock(bc).status_value(), ZX_ERR_INVALID_ARGS);
+
+    zx::result vfs = ComponentRunner::CreateRunner(env.loop().dispatcher());
+    ASSERT_TRUE(vfs.is_ok());
+    EXPECT_EQ(
+        F2fs::Create(nullptr, env.TakeDevice(), env.mount_options(), (*vfs).get()).status_value(),
+        ZX_ERR_INVALID_ARGS);
+  };
+
+  // Overlapping NAT/SSA region (also exercises fallback to backup superblock on block 1).
+  test_corrupt_sb([](Superblock &sb, BcacheMapper &) { sb.nat_blkaddr = sb.ssa_blkaddr; }, true);
+  // NAT region past Maxblk() with valid NAT/SSA ordering.
+  test_corrupt_sb(
+      [](Superblock &sb, BcacheMapper &bc) {
+        const uint64_t total_nat = uint64_t{sb.segment_count_nat.get()}
+                                   << sb.log_blocks_per_seg.get();
+        sb.nat_blkaddr = safemath::checked_cast<uint32_t>(bc.Maxblk());
+        sb.ssa_blkaddr = safemath::checked_cast<uint32_t>(bc.Maxblk() + total_nat);
+      },
+      false);
+}
+
+TEST_F(NodeManagerTest, ScanNatPageAndBuildFreeNidsHandleCorruptionAndIoErrors)
+TA_NO_THREAD_SAFETY_ANALYSIS {
+  NodeManager &nm = fs().GetNodeManager();
+  SuperblockInfo &sbi = fs().GetSuperblockInfo();
+
+  // Corrupted kNewAddr in on-disk NAT block sets kCpErrorFlag instead of asserting.
+  const block_t nat_blk = static_cast<block_t>(MapTester::GetCurrentNatAddr(nm, 0));
+  BlockBuffer<NatBlock> orig_nat, bad_nat;
+  ASSERT_EQ(fs().GetBc().Readblk(nat_blk, orig_nat.get()), ZX_OK);
+  std::memcpy(bad_nat.get(), orig_nat.get(), sizeof(NatBlock));
+  bad_nat->entries[100].block_addr = kNewAddr;
+  ASSERT_EQ(fs().GetBc().Writeblk(nat_blk, bad_nat.get()), ZX_OK);
+  fs().GetMetaVnode().InvalidatePages();
+
+  ASSERT_NO_FATAL_FAILURE(DrainFreeNidsAndResetScan(nm));
+  ASSERT_TRUE(nm.AllocNid().is_ok());
+  EXPECT_TRUE(sbi.TestCpFlags(CpFlag::kCpErrorFlag));
+  ASSERT_EQ(fs().GetBc().Writeblk(nat_blk, orig_nat.get()), ZX_OK);
+  fs().GetMetaVnode().InvalidatePages();
+  sbi.ClearCpFlags(CpFlag::kCpErrorFlag);
+
+  auto fail_nat_block = [&](block_t blk) {
+    ASSERT_NO_FATAL_FAILURE(DrainFreeNidsAndResetScan(nm));
+    fs().GetMetaVnode().Writeback(true, true);
+    fs().GetMetaVnode().InvalidatePages();
+    const uint64_t sector = static_cast<uint64_t>(blk) * kDefaultSectorsPerBlock;
+    env_.SetDeviceHook([sector](const BlockFifoRequest &req, const zx::vmo *) {
+      return req.dev_offset == sector ? ZX_ERR_IO : ZX_OK;
+    });
+    EXPECT_EQ(nm.AllocNid().status_value(), ZX_ERR_IO);
+    env_.SetDeviceHook(nullptr);
+    sbi.ClearCpFlags(CpFlag::kCpErrorFlag);
+  };
+
+  // Fault first NAT block.
+  ASSERT_NO_FATAL_FAILURE(fail_nat_block(nat_blk));
+  EXPECT_TRUE(nm.AllocNid().is_ok());
+
+  // Fault second NAT block while an uncheckpointed NID exists in the first block; BuildFreeNids()
+  // must still prune nat_cache_ before returning ZX_ERR_IO.
+  TestFile uncheckpointed = root().CreateFile("uncheckpointed_nid_file");
+  ASSERT_TRUE(uncheckpointed);
+  const nid_t uncheckpointed_ino = uncheckpointed->Ino();
+  ASSERT_LT(uncheckpointed_ino, kNatEntryPerBlock);
+  const block_t second_nat_blk =
+      static_cast<block_t>(MapTester::GetCurrentNatAddr(nm, kNatEntryPerBlock));
+  ASSERT_NE(second_nat_blk, nat_blk);
+  ASSERT_NO_FATAL_FAILURE(fail_nat_block(second_nat_blk));
+  ASSERT_GT(nm.GetFreeNidCount(), 0u);
+  while (nm.GetFreeNidCount() > 0) {
+    zx::result next = nm.AllocNid();
+    ASSERT_TRUE(next.is_ok());
+    EXPECT_NE(*next, uncheckpointed_ino);
+  }
+}
+
+TEST_F(NodeManagerTest, RecoverInodePageAndNodeAddressValidation) TA_NO_THREAD_SAFETY_ANALYSIS {
+  NodeManager &nm = fs().GetNodeManager();
+  SuperblockInfo &sbi = fs().GetSuperblockInfo();
+
+  // RecoverInodePage rejects invalid/allocated NIDs and out-of-space counts without asserting.
+  {
+    LockedPage scratch;
+    ASSERT_EQ(fs().GetNodeVnode().GrabLockedPage(nm.GetMaxNid() + 10, &scratch), ZX_OK);
+    auto cleanup = fit::defer([&] {
+      scratch.WaitOnWriteback();
+      scratch.Invalidate();
+    });
+    scratch.Zero();
+    NodePage &crafted = scratch.GetPage<NodePage>();
+    for (nid_t bad : {nid_t{0}, nm.GetMaxNid(), sbi.GetRootIno()}) {
+      crafted.FillNodeFooter(bad, bad, 0);
+      EXPECT_EQ(nm.RecoverInodePage(crafted), ZX_ERR_IO_DATA_INTEGRITY);
+    }
+    LockedPage root_page;
+    ASSERT_EQ(nm.GetNodePage(sbi.GetRootIno(), &root_page), ZX_OK);
+    EXPECT_GT(root_page->GetAddress<Node>()->i.i_size.get(), uint64_t{0});
+
+    const nid_t free_ino = nm.AllocNid().value();
+    nm.AddFreeNid(free_ino);
+    crafted.FillNodeFooter(free_ino, free_ino, 0);
+    const block_t saved_blocks = sbi.GetValidBlockCount();
+    sbi.SetValidBlockCount(sbi.GetTotalBlockCount());
+    EXPECT_EQ(nm.RecoverInodePage(crafted), ZX_ERR_NO_SPACE);
+    sbi.SetValidBlockCount(saved_blocks);
+    const nid_t saved_nodes = sbi.GetValidNodeCount();
+    sbi.SetValidNodeCount(sbi.GetMaxNodeCount());
+    EXPECT_EQ(nm.RecoverInodePage(crafted), ZX_ERR_NO_SPACE);
+    sbi.SetValidNodeCount(saved_nodes);
+  }
+
+  // GetNodePage / GetNodePages reject non-main addresses and uncached kNewAddr.
+  TestFile file = root().CreateFile("invalid_blk_addr_file");
+  ASSERT_TRUE(file);
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
+  const nid_t file_ino = file->Ino();
+  block_t orig_addr = kNullAddr;
+  MapTester::GetCachedNatEntryBlockAddress(nm, file_ino, orig_addr);
+  fs().GetNodeVnode().InvalidatePages();
+
+  constexpr block_t kNonMainAddr = 10;
+  for (auto [addr, expected] : std::initializer_list<std::pair<block_t, zx_status_t>>{
+           {kNonMainAddr, ZX_ERR_OUT_OF_RANGE}, {kNewAddr, ZX_ERR_IO_DATA_INTEGRITY}}) {
+    MapTester::SetCachedNatEntryBlockAddress(nm, file_ino, addr);
+    LockedPage page;
+    EXPECT_EQ(nm.GetNodePage(file_ino, &page), expected);
+    EXPECT_EQ(nm.GetNodePages({file_ino}).status_value(), expected);
+  }
+  MapTester::SetCachedNatEntryBlockAddress(nm, file_ino, orig_addr);
+
+  // TruncateNode tolerates non-main address, zero valid_node_count, kNullAddr, and OOB NID.
+  TestFile orphan = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(orphan && orphan->NewInodePage().is_ok());
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
+  const nid_t orphan_ino = orphan->Ino();
+  MapTester::SetCachedNatEntryBlockAddress(nm, orphan_ino, kNonMainAddr);
+  const nid_t saved_nodes = sbi.GetValidNodeCount();
+  sbi.SetValidNodeCount(0);
+  for (nid_t nid : {orphan_ino, orphan_ino, nm.GetMaxNid()}) {
+    nm.TruncateNode(nid);
+    EXPECT_TRUE(sbi.TestCpFlags(CpFlag::kCpErrorFlag));
+    sbi.ClearCpFlags(CpFlag::kCpErrorFlag);
+  }
+  sbi.SetValidNodeCount(saved_nodes);
+  orphan->SetBlockCount(0);
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
+}
+
+TEST_F(NodeManagerTest, AllocationRollbackAndCollidingNidGuards) TA_NO_THREAD_SAFETY_ANALYSIS {
+  NodeManager &nm = fs().GetNodeManager();
+
+  // Already-allocated NID returned by AllocNid must not be purged or re-freed.
+  // Create existing first so it takes the lowest user NID (4) and AddFreeNid(existing_ino)
+  // always makes it the next NID returned by AllocNid().
+  TestFile existing = root().CreateFile("existing_live_file");
+  TestFile target = root().CreateFile("rollback_target");
+  ASSERT_TRUE(existing && target);
+  const nid_t existing_ino = existing->Ino();
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
+
+  auto inject_collision = [&](NodeManager &mgr) {
+    ASSERT_EQ(mgr.AddFreeNid(existing_ino), 1);
+    ASSERT_EQ(mgr.GetNextFreeNid().value(), existing_ino);
+  };
+  EXPECT_EQ(nm.NewNodePage(existing_ino, existing_ino, false, 0).status_value(),
+            ZX_ERR_IO_DATA_INTEGRITY);
+
+  inject_collision(nm);
+  zx::result path = target->GetNodePath(kAddrsPerInode);
+  ASSERT_TRUE(path.is_ok());
+  EXPECT_EQ(nm.GetLockedDnodePage(*path, false).status_value(), ZX_ERR_IO_DATA_INTEGRITY);
+  EXPECT_GT(nm.GetNextFreeNid().value(), existing_ino);
+
+  inject_collision(nm);
+  std::vector<uint8_t> big_xattr(256, 0x42);
+  EXPECT_EQ(
+      target->SetExtendedAttribute(XattrIndex::kUser, "big_xattr", big_xattr, XattrOption::kCreate),
+      ZX_ERR_IO_DATA_INTEGRITY);
+  EXPECT_EQ(target->XattrNid(), 0u);
+  EXPECT_GT(nm.GetNextFreeNid().value(), existing_ino);
+
+  // Dir::CreateWithMode must preserve existing live node whether uncached or cached.
+  existing.Close();
+  target.Close();
+  env_.Remount();
+  NodeManager &rnm = fs().GetNodeManager();
+  SuperblockInfo &rsbi = fs().GetSuperblockInfo();
+  NodeInfo orig_ni, after_ni;
+  ASSERT_EQ(rnm.GetNodeInfo(existing_ino, orig_ni), ZX_OK);
+  const nid_t saved_nodes = rsbi.GetValidNodeCount();
+  const nid_t saved_inodes = rsbi.GetValidInodeCount();
+
+  TestFile reopened;
+  for (const char *name : {"colliding_uncached", "colliding_cached"}) {
+    inject_collision(rnm);
+    EXPECT_EQ(root()->Create(name, fs::CreationType::kFile).status_value(),
+              ZX_ERR_IO_DATA_INTEGRITY);
+    EXPECT_GT(rnm.GetNextFreeNid().value(), existing_ino);
+    ASSERT_EQ(rnm.GetNodeInfo(existing_ino, after_ni), ZX_OK);
+    EXPECT_EQ(after_ni.blk_addr, orig_ni.blk_addr);
+    EXPECT_EQ(rsbi.GetValidNodeCount(), saved_nodes);
+    EXPECT_EQ(rsbi.GetValidInodeCount(), saved_inodes);
+    if (!reopened) {
+      reopened = root().OpenFile("existing_live_file");
+      ASSERT_TRUE(reopened);
+      EXPECT_EQ(reopened->Ino(), existing_ino);
+    }
+  }
+  reopened.Close();
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
+
+  // Multi-level allocation failure in GetLockedDnodePage rolls back cleanly without dangling NID.
+  {
+    TestFile vnode = env_.CreateFileWithoutParent();
+    ASSERT_TRUE(vnode && vnode->NewInodePage().is_ok());
+    const nid_t init_nodes = rsbi.GetValidNodeCount();
+    const block_t saved_blocks = rsbi.GetValidBlockCount();
+    rsbi.SetValidBlockCount(rsbi.GetTotalBlockCount() - 1);
+    zx::result l2_path = vnode->GetNodePath(kLevel2Index);
+    ASSERT_TRUE(l2_path.is_ok());
+    EXPECT_EQ(rnm.GetLockedDnodePage(*l2_path, false).status_value(), ZX_ERR_NO_SPACE);
+    rsbi.SetValidBlockCount(saved_blocks);
+    EXPECT_EQ(l2_path->num_new_nodes, 0u);
+    EXPECT_EQ(rsbi.GetValidNodeCount(), init_nodes);
+    LockedPage ipage;
+    ASSERT_EQ(rnm.GetNodePage(vnode->Ino(), &ipage), ZX_OK);
+    EXPECT_EQ(ipage.GetPage<NodePage>().GetNid(kNodeInd1Block), 0u);
+    ipage.reset();
+    ASSERT_EQ(fs().SyncFs(), ZX_OK);
+    LockedPage dnode_page;
+    ASSERT_EQ(GetLockedDnodePage(*vnode, kLevel2Index, &dnode_page), ZX_OK);
+    dnode_page.reset();
+    ASSERT_EQ(vnode->TruncateInodeBlocks(kLevel2Index), ZX_OK);
+    vnode->SetBlockCount(0);
+    ASSERT_EQ(fs().SyncFs(), ZX_OK);
+  }
+}
+
+TEST_F(NodeManagerTest, GetNodePagesDeduplicatesAndHandlesCyclesAndHardLinkReadahead)
+TA_NO_THREAD_SAFETY_ANALYSIS {
+  // 1. Clean-volume hard-link readahead must not self-deadlock.
+  nid_t linked_ino = 0;
+  {
+    TestFile file_a = root().CreateFile("hardlink_a");
+    ASSERT_TRUE(file_a);
+    linked_ino = file_a->Ino();
+    ASSERT_EQ(root()->Link("hardlink_b", fbl::RefPtr<File>(file_a.get())), ZX_OK);
+  }
+  env_.Remount();
+  {
+    fbl::RefPtr<fs::Vnode> vnode;
+    ASSERT_EQ(root()->Lookup("hardlink_a", &vnode), ZX_OK);
+    EXPECT_EQ(fbl::RefPtr<VnodeF2fs>::Downcast(std::move(vnode))->Ino(), linked_ino);
+  }
+
+  // 2. Direct GetNodePages() deduplication, descending-order sorting, and invalid readahead.
+  NodeManager &nm = fs().GetNodeManager();
+  nid_t ino1 = 0, ino2 = 0;
+  {
+    TestFile f1 = root().CreateFile("ra_file_1");
+    TestFile f2 = root().CreateFile("ra_file_2");
+    ASSERT_TRUE(f1 && f2);
+    ino1 = f1->Ino();
+    ino2 = f2->Ino();
+  }
+  ASSERT_EQ(fs().SyncFs(), ZX_OK);
+  fs().GetNodeVnode().InvalidatePages();
+  zx::result p1 = nm.GetNodePages({ino1, ino1});
+  ASSERT_TRUE(p1.is_ok() && p1->size() == 1u);
+  EXPECT_EQ((*p1)[0].GetPage<NodePage>().NidOfNode(), ino1);
+  p1->clear();
+  fs().GetNodeVnode().InvalidatePages();
+  zx::result p2 = nm.GetNodePages({ino2, ino1, ino2, nm.GetMaxNid() + 100});
+  ASSERT_TRUE(p2.is_ok() && p2->size() == 2u);
+  EXPECT_EQ((*p2)[0].GetPage<NodePage>().NidOfNode(), ino2);
+  p2->clear();
+
+  // 3. Self cycles in inode and indirect nodes return ZX_ERR_NOT_FOUND without deadlocking.
+  {
+    auto set_nid = [&](nid_t page_nid, size_t off, nid_t val) {
+      LockedPage page;
+      ASSERT_EQ(nm.GetNodePage(page_nid, &page), ZX_OK);
+      page.WaitOnWriteback();
+      page.GetPage<NodePage>().SetNid(off, val);
+      page.SetDirty();
+    };
+    TestFile cycle_file = env_.CreateFileWithoutParent();
+    ASSERT_TRUE(cycle_file && cycle_file->NewInodePage().is_ok());
+    ASSERT_NO_FATAL_FAILURE(set_nid(cycle_file->Ino(), kNodeDir1Block, cycle_file->Ino()));
+    zx::result path = cycle_file->GetNodePath(kAddrsPerInode);
+    ASSERT_TRUE(path.is_ok());
+    EXPECT_EQ(nm.FindLockedDnodePage(*path).status_value(), ZX_ERR_NOT_FOUND);
+    EXPECT_EQ(nm.GetLockedDnodePage(*path, false).status_value(), ZX_ERR_NOT_FOUND);
+    ASSERT_NO_FATAL_FAILURE(set_nid(cycle_file->Ino(), kNodeDir1Block, 0));
+
+    Level2Tree tree;
+    ASSERT_NO_FATAL_FAILURE(BuildLevel2Tree(*cycle_file, &tree));
+    ASSERT_NO_FATAL_FAILURE(
+        set_nid(tree.indirect_nid, tree.path.offset_in_node[1], tree.indirect_nid));
+    EXPECT_EQ(nm.FindLockedDnodePage(tree.path).status_value(), ZX_ERR_NOT_FOUND);
+    EXPECT_EQ(nm.GetLockedDnodePage(tree.path, false).status_value(), ZX_ERR_NOT_FOUND);
+    ASSERT_NO_FATAL_FAILURE(
+        set_nid(tree.indirect_nid, tree.path.offset_in_node[1], tree.direct_nid));
+    ASSERT_EQ(cycle_file->TruncateInodeBlocks(kLevel2Index), ZX_OK);
+    cycle_file->SetBlockCount(0);
+    ASSERT_EQ(fs().SyncFs(), ZX_OK);
+  }
+
+  // 4. Corrupted primary de.ino in inline directory exercises FindInInlineDir() error path cleanly.
+  {
+    TestDir subdir = root().CreateDir("corrupt_ra_dir");
+    TestFile bad = subdir.CreateFile("bad_entry");
+    TestFile good = subdir.CreateFile("good_entry");
+    ASSERT_TRUE(subdir && bad && good);
+    const nid_t bad_ino = bad->Ino();
+    bad.Close();
+    good.Close();
+    LockedPage ipage;
+    ASSERT_EQ(nm.GetNodePage(subdir->Ino(), &ipage), ZX_OK);
+    ipage.WaitOnWriteback();
+    for (DirEntry &de : subdir->GetInodeLayout().InlineDentries(ipage->GetAddress<Node>()->i)) {
+      if (de.ino == bad_ino) {
+        de.ino = nm.GetMaxNid() + 100;
+        break;
+      }
+    }
+    ipage.SetDirty();
+  }
+  env_.Remount();
+  TestDir subdir = root().OpenDir("corrupt_ra_dir");
+  ASSERT_TRUE(subdir);
+  fbl::RefPtr<fs::Vnode> vnode;
+  EXPECT_EQ(subdir->Lookup("bad_entry", &vnode), ZX_ERR_NOT_FOUND);
+  EXPECT_EQ(subdir->Lookup("good_entry", &vnode), ZX_OK);
 }
 
 }  // namespace
