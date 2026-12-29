@@ -3,9 +3,7 @@
 // found in the LICENSE file.
 
 use bt_channel::Channel;
-use futures::SinkExt;
 use futures::future::Future;
-use futures::stream::StreamExt;
 use log::{info, trace, warn};
 use packet_encoding::{Decodable, Encodable};
 
@@ -15,7 +13,7 @@ use crate::header::{
 };
 use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket, SetPathFlags};
 pub use crate::transport::TransportType;
-use crate::transport::max_packet_size_from_transport;
+use crate::transport::{ObexTransport, max_packet_size_from_transport};
 
 /// Defines an interface for handling OBEX requests. All profiles & services should implement this
 /// interface.
@@ -183,10 +181,8 @@ pub struct ObexServer<C> {
     /// The active operation is cleaned up lazily when a request to start a new operation is
     /// received, or eagerly when an ABORT request is received.
     active_operation: Option<Box<dyn ServerOperation>>,
-    /// The data channel that is used to read & write OBEX packets.
-    channel: C,
-    /// The type of transport used for the OBEX connection (RFCOMM or L2CAP).
-    type_: TransportType,
+    /// The underlying RFCOMM or L2CAP transport for this OBEX session.
+    transport: ObexTransport<C>,
     /// The handler provided by the application profile. This handler should implement the
     /// operations defined in OBEX 1.5 and will be used to provide a response to an incoming
     /// request made by the remote OBEX client.
@@ -203,12 +199,12 @@ impl<C: Channel> ObexServer<C> {
 
     pub fn new(channel: C, type_: TransportType, handler: Box<dyn ObexServerHandler>) -> Self {
         let max_packet_size = max_packet_size_from_transport(channel.max_tx_packet_size());
+        let transport = ObexTransport::new(channel, type_);
         Self {
             connected: ConnectionStatus::default(),
             max_packet_size,
             active_operation: None,
-            channel,
-            type_,
+            transport,
             handler,
         }
     }
@@ -232,14 +228,11 @@ impl<C: Channel> ObexServer<C> {
     /// Encodes and sends the OBEX `data` to the remote peer.
     /// Returns Error if the send operation could not be completed.
     async fn send(&mut self, data: impl Encodable<Error = PacketError>) -> Result<(), Error> {
-        let mut buf = vec![0; data.encoded_len()];
-        if buf.len() > self.max_packet_size as usize {
-            return Err(Error::packet_too_large(buf.len(), self.max_packet_size as usize));
+        let len = data.encoded_len();
+        if len > usize::from(self.max_packet_size) {
+            return Err(Error::packet_too_large(len, usize::from(self.max_packet_size)));
         }
-
-        data.encode(&mut buf[..])?;
-        self.channel.send(buf).await.map_err(Error::io)?;
-        Ok(())
+        self.transport.send(data).await
     }
 
     /// Includes a description only if it fits in both the OBEX session and transport limits.
@@ -257,7 +250,7 @@ impl<C: Channel> ObexServer<C> {
                 ResponsePacket::new_no_data(code, headers)
             }
         };
-        let max_size = usize::from(self.max_packet_size).min(self.channel.max_tx_packet_size());
+        let max_size = usize::from(self.max_packet_size).min(self.transport.max_tx_packet_size());
         let response = new_response(headers);
         if response.encoded_len() <= max_size {
             return response;
@@ -363,10 +356,10 @@ impl<C: Channel> ObexServer<C> {
 
         let op: Box<dyn ServerOperation> = match code {
             OpCode::Get | OpCode::GetFinal => {
-                Box::new(GetOperation::new(self.max_packet_size, self.type_.srm_supported()))
+                Box::new(GetOperation::new(self.max_packet_size, self.transport.srm_supported()))
             }
             OpCode::Put | OpCode::PutFinal => {
-                Box::new(PutOperation::new(self.type_.srm_supported()))
+                Box::new(PutOperation::new(self.transport.srm_supported()))
             }
             _ => unreachable!("only called from `Self::multistep_request`"),
         };
@@ -478,7 +471,7 @@ impl<C: Channel> ObexServer<C> {
 
     pub fn run(mut self) -> impl Future<Output = Result<(), Error>> {
         async move {
-            while let Some(packet) = self.channel.next().await {
+            while let Some(packet) = self.transport.next_raw().await {
                 match packet {
                     Ok(bytes) => {
                         let responses = self.receive_packet(bytes).await?;
@@ -528,6 +521,7 @@ mod tests {
     use async_utils::PollExt;
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::types::Channel;
+    use futures::{SinkExt, StreamExt};
     use std::pin::pin;
     use std::task::Poll;
 

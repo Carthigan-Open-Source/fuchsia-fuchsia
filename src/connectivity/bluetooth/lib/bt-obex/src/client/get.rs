@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use bt_channel::Channel;
-use futures::SinkExt;
 use log::trace;
 
 use crate::client::SrmOperation;
@@ -309,6 +308,7 @@ mod tests {
     use async_utils::PollExt;
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::types::Channel;
+    use futures::SinkExt;
     use std::pin::pin;
 
     use crate::header::SingleResponseModeParameters;

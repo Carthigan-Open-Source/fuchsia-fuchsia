@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use bt_channel::Channel;
-use futures::SinkExt;
 use log::trace;
 use packet_encoding::Encodable;
 
