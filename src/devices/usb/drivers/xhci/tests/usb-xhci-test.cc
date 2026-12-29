@@ -9579,6 +9579,251 @@ TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
   }
 }
 
+TEST_F(XhciMmioHarness, UsbHciHubDeviceAddedValidationAndRouteStringClamping) {
+  // UsbHciHubDeviceAdded() must reject halted/stopping controllers, invalid
+  // IDs/ports (0 and > 255), invalid speeds, unconfigured/disconnecting parent
+  // hubs, and hub_depth >= 5, while saturating Route String port nibbles > 15
+  // to 15.
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(static_cast<uint32_t>(xhci->DeviceStateCount()), 1,
+                                           USB_SPEED_FULL),
+                ZX_ERR_INVALID_ARGS);
+
+  // Valid-range unallocated slot must reject with ZX_ERR_IO_NOT_PRESENT.
+  EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(3, 1, USB_SPEED_FULL), ZX_ERR_IO_NOT_PRESENT);
+
+  FakeUsbDevice non_hub = ConnectDevice(1, USB_SPEED_HIGH);
+  EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(non_hub.device_id, 1, USB_SPEED_FULL),
+                ZX_ERR_IO_NOT_PRESENT);
+
+  TestHub root_hub = ConnectConfiguredHub(/*root_port=*/2, /*num_ports=*/255);
+  ASSERT_TRUE(root_hub.state);
+
+  // Check halted/stopping guards against a live configured hub (so an
+  // unallocated slot cannot shadow the guard), both synchronously and lazily
+  // after UsbHciHubDeviceAddedAsync() builds its promise. Keep halt_ctrl in the
+  // outer test scope because its destructor calls AllowHaltAfterReads(0)
+  // without restoring FakeDevice's default USBSTS callback.
+  auto halt_ctrl = InstallHaltStatusControl();
+  {
+    bool enumerated = false;
+    SetEnumerateDeviceListener(
+        [&enumerated](uint8_t, const std::optional<HubInfo>&) { enumerated = true; });
+    auto clear_enum_listener = fit::defer([this] { SetEnumerateDeviceListener(nullptr); });
+
+    xhci->SetRunningForTesting(false);
+    EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(root_hub.id, 1, USB_SPEED_FULL),
+                  ZX_ERR_IO_NOT_PRESENT);
+    xhci->SetRunningForTesting(true);
+
+    // Build promise while running, then stop before running it to verify
+    // deferred evaluation and the IsHaltedOrStopping() guard.
+    auto deferred_stopped = xhci->UsbHciHubDeviceAddedAsync(root_hub.id, 1, USB_SPEED_FULL);
+    xhci->SetRunningForTesting(false);
+    EXPECT_STATUS(xhci->RunSynchronously(0, std::move(deferred_stopped)), ZX_ERR_IO_NOT_PRESENT);
+    xhci->SetRunningForTesting(true);
+
+    // Hold USBSTS.HCHalted == 0 while clearing USBCMD.ENABLE so this exercises
+    // the stopping-before-halt state rather than already-halted.
+    auto deferred_stopping = xhci->UsbHciHubDeviceAddedAsync(root_hub.id, 1, USB_SPEED_FULL);
+    SetControllerEnabled(false);
+    auto restore_enable = fit::defer([this] { SetControllerEnabled(true); });
+    ASSERT_TRUE(xhci->Running());
+    ASSERT_FALSE(xhci->IsControllerHalted());
+    ASSERT_TRUE(xhci->IsHaltedOrStopping());
+    EXPECT_STATUS(xhci->RunSynchronously(0, std::move(deferred_stopping)), ZX_ERR_IO_NOT_PRESENT);
+    restore_enable.call();
+    EXPECT_FALSE(enumerated);
+  }
+  ASSERT_FALSE(xhci->IsHaltedOrStopping());
+
+  // Tier-2 hub with parent HubInfo populated but hub_configured == false must
+  // reject UsbHciHubDeviceAdded().
+  const uint8_t unconfigured_tier2_slot = AttachHubChild(root_hub.state, 1, 2);
+  EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(UsbXhci::SlotIdToDeviceId(unconfigured_tier2_slot), 1,
+                                           USB_SPEED_HIGH),
+                ZX_ERR_IO_NOT_PRESENT);
+
+  EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(root_hub.id, 0, USB_SPEED_FULL), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(root_hub.id, 256, USB_SPEED_FULL), ZX_ERR_INVALID_ARGS);
+  for (usb_speed_t bad_speed : {static_cast<usb_speed_t>(USB_SPEED_UNDEFINED), usb_speed_t{6},
+                                usb_speed_t{16}, std::numeric_limits<usb_speed_t>::max()}) {
+    EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(root_hub.id, 1, bad_speed), ZX_ERR_INVALID_ARGS);
+  }
+  {
+    std::optional<uint8_t> captured_port;
+    std::optional<HubInfo> captured_hub_info;
+    SetEnumerateDeviceListener(
+        [&captured_port, &captured_hub_info](uint8_t port, const std::optional<HubInfo>& hub_info) {
+          captured_port = port;
+          captured_hub_info = hub_info;
+        });
+    auto clear_enum_listener = fit::defer([this] { SetEnumerateDeviceListener(nullptr); });
+
+    for (usb_speed_t valid_speed : {USB_SPEED_LOW, USB_SPEED_SUPER, USB_SPEED_ENHANCED_SUPER}) {
+      captured_port.reset();
+      captured_hub_info.reset();
+      EXPECT_OK(xhci->UsbHciHubDeviceAdded(root_hub.id, 1, valid_speed));
+      EXPECT_EQ(captured_port, std::optional<uint8_t>(1u));
+      ASSERT_TRUE(captured_hub_info.has_value());
+      EXPECT_EQ(captured_hub_info->speed, valid_speed);
+    }
+
+    captured_port.reset();
+    captured_hub_info.reset();
+    EXPECT_OK(xhci->UsbHciHubDeviceAdded(root_hub.id, 255, USB_SPEED_FULL));
+    EXPECT_EQ(captured_port, std::optional<uint8_t>(255u));
+    ASSERT_TRUE(captured_hub_info.has_value());
+    EXPECT_EQ(captured_hub_info->parent_port_number, 255u);
+    EXPECT_EQ(captured_hub_info->route_string, 15u);
+
+    captured_port.reset();
+    captured_hub_info.reset();
+    EXPECT_OK(xhci->UsbHciHubDeviceAdded(root_hub.id, 16, USB_SPEED_FULL));
+    EXPECT_EQ(captured_port, std::optional<uint8_t>(16u));
+    ASSERT_TRUE(captured_hub_info.has_value());
+    EXPECT_EQ(captured_hub_info->parent_port_number, 16u);
+    EXPECT_EQ(captured_hub_info->route_string, 15u);
+    EXPECT_EQ(captured_hub_info->hub_state.get(), root_hub.state.get());
+
+    captured_port.reset();
+    captured_hub_info.reset();
+    EXPECT_OK(xhci->UsbHciHubDeviceAdded(root_hub.id, 15, USB_SPEED_FULL));
+    EXPECT_EQ(captured_port, std::optional<uint8_t>(15u));
+    ASSERT_TRUE(captured_hub_info.has_value());
+    EXPECT_EQ(captured_hub_info->parent_port_number, 15u);
+    EXPECT_EQ(captured_hub_info->route_string, 15u);
+
+    // hub_depth 1..4 shift the new nibble by hub_depth * 4 bits.
+    {
+      fbl::AutoLock _(&root_hub.state->transaction_lock());
+      std::optional<HubInfo>& hub = root_hub.state->GetHubLocked();
+      ASSERT_TRUE(hub.has_value());
+      hub->route_string = 0x5u;
+      hub->hub_depth = 1;
+    }
+    captured_port.reset();
+    captured_hub_info.reset();
+    EXPECT_OK(xhci->UsbHciHubDeviceAdded(root_hub.id, 3, USB_SPEED_HIGH));
+    EXPECT_EQ(captured_port, std::optional<uint8_t>(3u));
+    ASSERT_TRUE(captured_hub_info.has_value());
+    EXPECT_EQ(captured_hub_info->route_string, 0x35u);
+    EXPECT_EQ(captured_hub_info->hub_depth, 1u);
+
+    {
+      fbl::AutoLock _(&root_hub.state->transaction_lock());
+      std::optional<HubInfo>& hub = root_hub.state->GetHubLocked();
+      ASSERT_TRUE(hub.has_value());
+      hub->route_string = 0x1234u;
+      hub->hub_depth = 4;
+    }
+    captured_port.reset();
+    captured_hub_info.reset();
+    EXPECT_OK(xhci->UsbHciHubDeviceAdded(root_hub.id, 2, USB_SPEED_HIGH));
+    EXPECT_EQ(captured_port, std::optional<uint8_t>(2u));
+    ASSERT_TRUE(captured_hub_info.has_value());
+    EXPECT_EQ(captured_hub_info->route_string, 0x21234u);
+    EXPECT_EQ(captured_hub_info->hub_depth, 4u);
+
+    captured_port.reset();
+    captured_hub_info.reset();
+    EXPECT_OK(xhci->UsbHciHubDeviceAdded(root_hub.id, 16, USB_SPEED_HIGH));
+    EXPECT_EQ(captured_port, std::optional<uint8_t>(16u));
+    ASSERT_TRUE(captured_hub_info.has_value());
+    EXPECT_EQ(captured_hub_info->parent_port_number, 16u);
+    EXPECT_EQ(captured_hub_info->route_string, 0xF1234u);
+    EXPECT_EQ(captured_hub_info->hub_depth, 4u);
+  }
+  for (uint8_t bad_depth : {uint8_t{5}, uint8_t{6}}) {
+    {
+      fbl::AutoLock _(&root_hub.state->transaction_lock());
+      std::optional<HubInfo>& hub = root_hub.state->GetHubLocked();
+      ASSERT_TRUE(hub.has_value());
+      hub->hub_depth = bad_depth;
+    }
+    EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(root_hub.id, 1, USB_SPEED_FULL), ZX_ERR_INVALID_ARGS);
+  }
+  {
+    fbl::AutoLock _(&root_hub.state->transaction_lock());
+    root_hub.state->GetHubLocked()->hub_depth = 0;
+    root_hub.state->Disconnect();
+  }
+  EXPECT_STATUS(xhci->UsbHciHubDeviceAdded(root_hub.id, 1, USB_SPEED_FULL), ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(XhciMmioHarness, AddressDeviceRejectsNullHubStateWithoutTtInfo) {
+  // Null hub_state without tt_info for a Low-/Full-Speed device behind a
+  // High-Speed hub must return ZX_ERR_INVALID_ARGS instead of dereferencing
+  // null or leaving PARENT_HUB_SLOT_ID/PORT unset, while pre-populated tt_info
+  // succeeds cleanly.
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  const uint8_t null_hub_slot = AllocateSlot();
+  xhci->SetDeviceInformation(null_hub_slot, 3, std::nullopt);
+  HubInfo null_hub = {};
+  null_hub.hub_state = nullptr;
+  null_hub.hub_speed = USB_SPEED_HIGH;
+  null_hub.rh_port = 3;
+  for (usb_speed_t ls_or_fs : {USB_SPEED_LOW, USB_SPEED_FULL}) {
+    null_hub.speed = ls_or_fs;
+    EXPECT_STATUS(
+        xhci->RunSynchronously(0, xhci->AddressDeviceCommand(null_hub_slot, 3, null_hub, true)),
+        ZX_ERR_INVALID_ARGS);
+    auto state = xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(null_hub_slot));
+    ASSERT_TRUE(state);
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_EQ(state->GetInputContext(), nullptr);
+    EXPECT_EQ(state->GetDeviceContext(), nullptr);
+    EXPECT_FALSE(state->GetEndpoint().transfer_ring().active());
+  }
+
+  null_hub.speed = USB_SPEED_LOW;
+  null_hub.tt_info = tt_info_t{.tt_slot_id = 7, .tt_port_number = 2, .multi_tt = true};
+  ASSERT_OK(
+      xhci->RunSynchronously(0, xhci->AddressDeviceCommand(null_hub_slot, 3, null_hub, true)));
+  {
+    auto state = xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(null_hub_slot));
+    ASSERT_TRUE(state);
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_NE(state->GetInputContext(), nullptr);
+    const SlotContext slot_ctx =
+        ReadSlotContext(*state->GetInputContext(), xhci->slot_size_bytes());
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), 7u);
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 2u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
+  }
+
+  // Caller-provided tt_info must also be preserved (not overwritten) when a
+  // non-null High-Speed hub_state is present.
+  TestHub hs_hub = ConnectConfiguredHub(/*root_port=*/2, /*num_ports=*/4, /*multi_tt=*/false);
+  ASSERT_TRUE(hs_hub.state);
+  const uint8_t preset_tt_slot = AllocateSlot();
+  xhci->SetDeviceInformation(preset_tt_slot, 2, std::nullopt);
+  HubInfo preset_hub = {};
+  preset_hub.hub_state = hs_hub.state;
+  preset_hub.speed = USB_SPEED_FULL;
+  preset_hub.hub_speed = USB_SPEED_HIGH;
+  preset_hub.parent_port_number = 4;
+  preset_hub.rh_port = 2;
+  preset_hub.multi_tt = false;
+  preset_hub.tt_info = tt_info_t{.tt_slot_id = 9, .tt_port_number = 3, .multi_tt = true};
+  ASSERT_OK(
+      xhci->RunSynchronously(0, xhci->AddressDeviceCommand(preset_tt_slot, 2, preset_hub, true)));
+  {
+    auto state = xhci->GetDeviceState(UsbXhci::SlotIdToDeviceId(preset_tt_slot));
+    ASSERT_TRUE(state);
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_NE(state->GetInputContext(), nullptr);
+    const SlotContext slot_ctx =
+        ReadSlotContext(*state->GetInputContext(), xhci->slot_size_bytes());
+    EXPECT_EQ(slot_ctx.PARENT_HUB_SLOT_ID(), 9u);
+    EXPECT_EQ(slot_ctx.PARENT_PORT_NUMBER(), 3u);
+    EXPECT_EQ(slot_ctx.MULTI_TT(), 1u);
+  }
+}
+
 TEST(XhciStartFailureTest, StartFailureCleansUpDdkInteractionDispatcher) {
   // Without pdev or pci in the incoming namespace (enforced via SetServiceValidator),
   // UsbXhci::Start() creates ddk_interaction_dispatcher_ and then returns ZX_ERR_IO_INVALID. DFv2

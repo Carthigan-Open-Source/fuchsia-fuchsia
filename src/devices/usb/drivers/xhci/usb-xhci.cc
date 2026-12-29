@@ -66,6 +66,19 @@ uint32_t Log2(uint32_t value) { return 31 - __builtin_clz(value); }
 
 uint32_t RoundUp(uint32_t dividend, uint32_t divisor) { return 1 + (dividend - 1) / divisor; }
 
+bool IsValidUsbSpeed(usb_speed_t speed) {
+  switch (static_cast<fdescriptor::UsbSpeed>(speed)) {
+    case fdescriptor::UsbSpeed::kFull:
+    case fdescriptor::UsbSpeed::kLow:
+    case fdescriptor::UsbSpeed::kHigh:
+    case fdescriptor::UsbSpeed::kSuper:
+    case fdescriptor::UsbSpeed::kEnhancedSuper:
+      return true;
+    default:
+      return false;
+  }
+}
+
 Endpoint* GetEndpointForAddressLocked(DeviceState& state, uint8_t ep_address)
     __TA_REQUIRES(state.transaction_lock()) {
   ZX_DEBUG_ASSERT(UsbXhci::IsValidEndpointAddress(ep_address));
@@ -908,34 +921,63 @@ void UsbXhci::ResetPort(uint16_t port) {
 fpromise::promise<void, zx_status_t> UsbXhci::UsbHciHubDeviceAddedAsync(uint32_t device_id,
                                                                         uint32_t port,
                                                                         usb_speed_t speed) {
-  auto state = GetDeviceState(device_id);
-  if (!state) {
-    fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
-    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
-  }
-  // Acquire a slot
-  HubInfo hub;
-  {
-    fbl::AutoLock _(&state->transaction_lock());
-    hub.hub_state = state;
-    hub.speed = speed;
-    hub.parent_port_number = static_cast<uint8_t>(port);
-    if (state->GetHubLocked()) {
-      hub.multi_tt = state->GetHubLocked()->multi_tt;
-      hub.route_string = (state->GetHubLocked()->route_string) |
-                         ((port) << (state->GetHubLocked()->hub_depth * 4));
-      hub.hub_depth = static_cast<uint8_t>(state->GetHubLocked()->hub_depth);
-      hub.hub_speed = static_cast<uint8_t>(state->GetHubLocked()->speed);
-      hub.rh_port = state->GetHubLocked()->rh_port;
-      hub.tt_info = state->GetHubLocked()->tt_info;
-    }
-  }
-  fdf::info(
-      "Hub found: Speed: {}, Port: {}, Parent port:{} "
-      "Route String:{}, Multi_tt:{}, Device ID:{}",
-      hub.hub_speed, port, hub.parent_port_number, hub.route_string, hub.multi_tt, device_id);
+  return fpromise::make_promise([this, device_id, port,
+                                 speed]() -> fpromise::promise<void, zx_status_t> {
+           if (IsHaltedOrStopping()) {
+             return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+           }
+           if (!IsValidDeviceId(device_id) || port == 0 ||
+               port > std::numeric_limits<uint8_t>::max() || !IsValidUsbSpeed(speed)) {
+             return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
+           }
+           auto state = GetDeviceState(device_id);
+           if (!state) {
+             fdf::warn("UsbHciHubDeviceAddedAsync called for inactive hub device_id {}", device_id);
+             return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+           }
+           // Acquire a slot
+           HubInfo hub;
+           {
+             fbl::AutoLock _(&state->transaction_lock());
+             const std::optional<HubInfo>& parent_hub = state->GetHubLocked();
+             if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
+                 !parent_hub || !parent_hub->hub_configured) {
+               return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+             }
+             // Per Intel xHCI 1.2 §6.2.2 Table 6-4, SlotContext's 20-bit
+             // Route String holds 5 tiers of 4-bit port fields.
+             constexpr uint8_t kRouteStringTiers = 5;
+             constexpr uint32_t kRouteStringBitsPerTier = 4;
+             constexpr uint32_t kMaxRouteStringPort = 15;
+             if (parent_hub->hub_depth >= kRouteStringTiers) {
+               return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
+             }
+             hub.speed = speed;
+             hub.parent_port_number = static_cast<uint8_t>(port);
+             hub.multi_tt = parent_hub->multi_tt;
+             const uint32_t shift =
+                 static_cast<uint32_t>(parent_hub->hub_depth) * kRouteStringBitsPerTier;
+             // Saturate ports > 15 to 15 (driver policy, matching Linux
+             // usb_alloc_dev) so >15-port hubs cannot overflow adjacent
+             // 4-bit nibbles.
+             const uint32_t route_port = std::min<uint32_t>(port, kMaxRouteStringPort);
+             hub.route_string = parent_hub->route_string | (route_port << shift);
+             hub.hub_depth = parent_hub->hub_depth;
+             hub.hub_speed = static_cast<uint8_t>(parent_hub->speed);
+             hub.rh_port = parent_hub->rh_port;
+             hub.tt_info = parent_hub->tt_info;
+           }
+           hub.hub_state = std::move(state);
+           fdf::info(
+               "Hub found: Speed: {}, Port: {}, Parent port:{} "
+               "Route String:{}, Multi_tt:{}, Device ID:{}",
+               hub.hub_speed, port, hub.parent_port_number, hub.route_string, hub.multi_tt,
+               device_id);
 
-  return EnumerateDevice(this, static_cast<uint8_t>(port), std::make_optional(hub));
+           return EnumerateDevice(this, static_cast<uint8_t>(port),
+                                  std::make_optional(std::move(hub)));
+         })
+      .box();
 }
 
 fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_id,
