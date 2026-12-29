@@ -214,7 +214,7 @@ pub enum OptionWatchStreamError {
 /// yielded as Some(Err(...)).
 pub async fn create_watcher_stream(
     provider: &fnet_ndp::RouterAdvertisementOptionWatcherProviderProxy,
-    params: &fnet_ndp::RouterAdvertisementOptionWatcherParams,
+    params: fnet_ndp::RouterAdvertisementOptionWatcherParams,
 ) -> Option<
     Result<
         impl futures::Stream<Item = Result<OptionWatchStreamItem, OptionWatchStreamError>> + use<>,
@@ -222,7 +222,7 @@ pub async fn create_watcher_stream(
     >,
 > {
     let (proxy, server_end) = fidl::endpoints::create_proxy::<fnet_ndp::OptionWatcherMarker>();
-    if let Err(e) = provider.new_router_advertisement_option_watcher(server_end, &params) {
+    if let Err(e) = provider.new_router_advertisement_option_watcher(server_end, params) {
         return Some(Err(e));
     }
     match proxy.probe().await {
@@ -406,7 +406,7 @@ mod test {
             }
         };
         let client_fut = async move {
-            match create_watcher_stream(&provider, &Default::default()).await {
+            match create_watcher_stream(&provider, Default::default()).await {
                 None => None,
                 Some(Err(fidl::Error::ClientChannelClosed {
                     epitaph: fidl::Epitaph::Explicit(result),

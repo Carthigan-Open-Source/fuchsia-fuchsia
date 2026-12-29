@@ -1774,7 +1774,7 @@ async fn shutdown_with_open_resources_ndp_watcher() {
             stack.connect_proxy::<fnet_ndp::RouterAdvertisementOptionWatcherProviderMarker>();
         let (watcher, server_end) = fidl::endpoints::create_proxy();
         provider
-            .new_router_advertisement_option_watcher(server_end, &Default::default())
+            .new_router_advertisement_option_watcher(server_end, Default::default())
             .expect("calling new_router_advertisement_option_watcher");
         watcher.probe().await.expect("calling probe");
         [

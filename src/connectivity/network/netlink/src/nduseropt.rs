@@ -101,7 +101,7 @@ impl NduseroptWorker {
         assert!(self.stream.is_none());
         let stream = fnet_ndp_ext::create_watcher_stream(
             &self.provider,
-            &fnet_ndp::RouterAdvertisementOptionWatcherParams {
+            fnet_ndp::RouterAdvertisementOptionWatcherParams {
                 interest_types: Some(USEROPTS.to_vec()),
                 interest_interface_id: None,
                 ..Default::default()
