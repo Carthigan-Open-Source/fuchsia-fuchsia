@@ -197,11 +197,15 @@ async fn test_filtering_udp(
     // packet filter netcfg configuration files.
     const SENDER_PORT: u16 = 1234;
     const RECEIVER_PORT: u16 = 8080;
+    const SENDER_IPV4_ADDR: fnet::Ipv4Address = fidl_ip_v4!("192.0.2.1");
+    const RECEIVER_IPV4_ADDR: fnet::Ipv4Address = fidl_ip_v4!("192.0.2.2");
+    const IPV4_PREFIX_LEN: u8 = 24;
 
     async fn setup_filtering_iface<'a>(
         network: &'a netemul::TestNetwork<'a>,
         realm: &'a netemul::TestRealm<'a>,
         port: u16,
+        ipv4_addr: fnet::Ipv4Address,
         name: String,
         port_class: fhardware_network::PortClass,
     ) -> (netemul::TestEndpoint<'a>, SocketAddr) {
@@ -222,17 +226,6 @@ async fn test_filtering_udp(
         // Make sure the Netstack got the new device added.
         let (interface_state, if_id, _if_name) = verify_interface_added(&realm).await;
 
-        // Get the link local address for the interface.
-        let link_local_addr = interfaces::wait_for_v6_ll(&interface_state, if_id)
-            .await
-            .expect("netstack should have assigned a linklocal addr");
-        let ep_addr = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
-            link_local_addr.into(),
-            port,
-            0,
-            if_id.try_into().unwrap(),
-        ));
-
         // Since this interface is installed via netcfg, we need to query into
         // fnet_root to get the Control handle to avoid flakes due to NUD failures.
         let root_interfaces = realm
@@ -245,6 +238,40 @@ async fn test_filtering_udp(
             .get_admin(if_id, interface_control_server_end)
             .expect("create root interfaces connection");
         apply_nud_flake_workaround(&interface_control).await.expect("nud flake workaround");
+
+        let ep_addr = if port_class == fhardware_network::PortClass::WlanAp {
+            // IPv6 is disabled on WLAN AP interfaces, so configure an IPv4
+            // address instead of waiting for an IPv6 link-local address.
+            let address_state_provider = interfaces::add_address_wait_assigned(
+                &interface_control,
+                fnet::Subnet {
+                    addr: fnet::IpAddress::Ipv4(ipv4_addr),
+                    prefix_len: IPV4_PREFIX_LEN,
+                },
+                fnet_interfaces_admin::AddressParameters {
+                    initial_properties: None,
+                    temporary: None,
+                    add_subnet_route: Some(true),
+                    perform_dad: None,
+                    __source_breaking: fidl::marker::SourceBreaking,
+                },
+            )
+            .await
+            .expect("add IPv4 address");
+            address_state_provider.detach().expect("detach address");
+
+            SocketAddr::from((ipv4_addr.addr, port))
+        } else {
+            let link_local_addr = interfaces::wait_for_v6_ll(&interface_state, if_id)
+                .await
+                .expect("netstack should have assigned a linklocal addr");
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                link_local_addr.into(),
+                port,
+                0,
+                if_id.try_into().unwrap(),
+            ))
+        };
 
         (ep, ep_addr)
     }
@@ -271,6 +298,7 @@ async fn test_filtering_udp(
         &eth_network,
         &sender_realm,
         SENDER_PORT,
+        SENDER_IPV4_ADDR,
         format!("sender-eth-ep"),
         port_class,
     )
@@ -298,6 +326,7 @@ async fn test_filtering_udp(
         &eth_network,
         &receiver_realm,
         RECEIVER_PORT,
+        RECEIVER_IPV4_ADDR,
         format!("receiver-eth-ep"),
         port_class,
     )
@@ -1236,6 +1265,64 @@ async fn test_forwarding(name: &str) {
         },
     )
     .await;
+}
+
+#[netstack_test]
+#[test_case(fhardware_network::PortClass::WlanAp, false; "wlan_ap")]
+#[test_case(fhardware_network::PortClass::WlanClient, true; "wlan_client")]
+async fn test_ipv6_enabled_by_port_class(
+    name: &str,
+    port_class: fhardware_network::PortClass,
+    expected_ipv6_enabled: bool,
+) {
+    let sandbox = netemul::TestSandbox::new().expect("create sandbox");
+    let realm = sandbox
+        .create_netstack_realm_with::<Netstack3, _, _>(
+            name,
+            [
+                KnownServiceProvider::Manager {
+                    config: ManagerConfig::Empty,
+                    use_dhcp_server: true,
+                    socket_proxy_type: SocketProxyType::None,
+                },
+                KnownServiceProvider::DhcpClient,
+                KnownServiceProvider::DhcpServer { persistent: false },
+                KnownServiceProvider::DnsResolver,
+                KnownServiceProvider::FakeClock,
+            ],
+        )
+        .expect("create netstack realm");
+
+    let network = sandbox.create_network(name).await.expect("create network");
+    let _ep = publish_device_service(
+        &network,
+        &realm,
+        "ep".to_string(),
+        Some(fnetemul_network::EndpointConfig {
+            mtu: netemul::DEFAULT_MTU,
+            mac: None,
+            port_class,
+            checksum_offload: false,
+        }),
+    )
+    .await;
+
+    let (_interface_state, if_id, _if_name) = verify_interface_added(&realm).await;
+
+    let control = realm
+        .interface_control(if_id)
+        .expect("connect to fuchsia.net.interfaces.admin/Control for new interface");
+
+    let fnet_interfaces_admin::Configuration { ipv4, ipv6, .. } = control
+        .get_configuration()
+        .await
+        .expect("get_configuration FIDL error")
+        .expect("get_configuration error");
+
+    assert_eq!(ipv4.expect("missing ipv4").enabled, Some(true));
+    assert_eq!(ipv6.expect("missing ipv6").enabled, Some(expected_ipv6_enabled));
+
+    realm.shutdown().await.expect("failed to shutdown realm");
 }
 
 #[netstack_test]
