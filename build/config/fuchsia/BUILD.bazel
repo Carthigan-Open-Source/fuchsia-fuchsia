@@ -95,10 +95,9 @@ build_flags(
 # LINT.ThenChange(BUILD.gn:compiler_fuchsia_api_level)
 
 # LINT.IfChange(max-page-size)
-# NOTE: This assumes is_gcc == false in Bazel.
 compiler_build_flags(
     name = "max-page-size",
-    linker_flags = ["-zmax-page-size={}".format(experimental_elf_page_size)] if int(experimental_elf_page_size) != 4096 else [],
+    linker_flags = ["-zmax-page-size={}".format(experimental_elf_page_size)] if int(experimental_elf_page_size) != 0 else [],
     visibility = ["//visibility:public"],
 )
 # LINT.ThenChange(BUILD.gn:max-page-size)
