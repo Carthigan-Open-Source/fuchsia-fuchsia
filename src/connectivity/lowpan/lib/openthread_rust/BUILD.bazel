@@ -126,6 +126,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:num-traits",
+        "//third_party/rust_crates/vendor:scopeguard",
         "//third_party/rust_crates/vendor:static_assertions",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",

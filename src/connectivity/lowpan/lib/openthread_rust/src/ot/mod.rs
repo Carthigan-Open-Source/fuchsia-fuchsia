@@ -174,6 +174,7 @@ pub trait InstanceInterface:
     + Thread
     + BackboneRouter
     + BorderRouter
+    + SrpClient
     + SrpServer
     + MessageBuffer
     + Radio

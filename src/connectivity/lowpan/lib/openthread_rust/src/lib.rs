@@ -38,7 +38,8 @@ pub mod prelude {
     pub use ot::{
         BackboneRouter as _, BorderRouter as _, Boxable as _, ChannelMonitor as _, Dnssd as _,
         DnssdExt as _, IntoOtError as _, Ip6 as _, Link as _, MessageBuffer as _, OtCastable as _,
-        Reset as _, SrpServer as _, State as _, Tasklets as _, Thread as _, Udp as _, Uptime as _,
+        Reset as _, SrpClient as _, SrpServer as _, State as _, Tasklets as _, Thread as _,
+        Udp as _, Uptime as _,
     };
 
     pub use ot::TaskletsStreamExt as _;
@@ -62,7 +63,7 @@ pub(crate) mod prelude_internal {
     pub use ot::types::*;
     pub use ot::{
         BackboneRouter, BorderRouter, Boxable, Error, Instance, InstanceInterface, Ip6, Link,
-        Message, MessageBuffer, Platform, Result, SrpServer, Tasklets, Thread,
+        Message, MessageBuffer, Platform, Result, SrpClient, SrpServer, Tasklets, Thread,
     };
     pub use static_assertions as sa;
     pub use std::ffi::{CStr, CString};

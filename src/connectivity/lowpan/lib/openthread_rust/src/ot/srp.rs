@@ -745,3 +745,679 @@ impl SrpServerLeaseConfig {
         })
     }
 }
+
+/// Represents the lifecycle state of an SRP client host or service entry.
+///
+/// Functional equivalent of [`otsys::otSrpClientItemState`](crate::otsys::otSrpClientItemState).
+#[derive(Debug, Copy, Clone, Eq, Ord, PartialOrd, PartialEq, num_derive::FromPrimitive)]
+#[allow(missing_docs)]
+pub enum SrpClientItemState {
+    ToAdd = OT_SRP_CLIENT_ITEM_STATE_TO_ADD as isize,
+    Adding = OT_SRP_CLIENT_ITEM_STATE_ADDING as isize,
+    ToRefresh = OT_SRP_CLIENT_ITEM_STATE_TO_REFRESH as isize,
+    Refreshing = OT_SRP_CLIENT_ITEM_STATE_REFRESHING as isize,
+    ToRemove = OT_SRP_CLIENT_ITEM_STATE_TO_REMOVE as isize,
+    Removing = OT_SRP_CLIENT_ITEM_STATE_REMOVING as isize,
+    Registered = OT_SRP_CLIENT_ITEM_STATE_REGISTERED as isize,
+    Removed = OT_SRP_CLIENT_ITEM_STATE_REMOVED as isize,
+}
+
+/// Represents the SRP client counters.
+///
+/// Functional equivalent of [`otsys::otSrpClientCounters`](crate::otsys::otSrpClientCounters).
+#[derive(Debug, Default, Copy, Clone)]
+#[repr(transparent)]
+pub struct SrpClientCounters(pub otSrpClientCounters);
+impl_ot_castable!(SrpClientCounters, otSrpClientCounters);
+
+impl SrpClientCounters {
+    /// Number of successful SRP updates acknowledged by the server.
+    pub fn success(&self) -> u32 {
+        self.0.mSuccess
+    }
+
+    /// Number of SRP updates rejected due to a duplicate name conflict.
+    pub fn rejected_duplicate(&self) -> u32 {
+        self.0.mRejectedDuplicate
+    }
+
+    /// Number of SRP updates rejected due to a security/signature error.
+    pub fn rejected_security(&self) -> u32 {
+        self.0.mRejectedSecurity
+    }
+
+    /// Number of SRP updates rejected for other server errors.
+    pub fn rejected_other(&self) -> u32 {
+        self.0.mRejectedOther
+    }
+
+    /// Number of SRP update requests that timed out waiting for a server response.
+    pub fn timeouts(&self) -> u32 {
+        self.0.mTimeouts
+    }
+}
+
+/// Owned snapshot of the SRP client's host info.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SrpClientHostSnapshot {
+    /// Configured host name, if set.
+    pub name: Option<String>,
+    /// Current registration state of the host.
+    pub state: SrpClientItemState,
+}
+
+/// Owned snapshot of a service configured on the SRP client.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SrpClientServiceSnapshot {
+    /// Service instance label.
+    pub instance_name: String,
+    /// Service type name (e.g. `_test._udp`).
+    pub service_name: String,
+    /// Subtype labels registered for this service.
+    pub subtypes: Vec<String>,
+    /// Service port number.
+    pub port: u16,
+    /// Current registration state of the service.
+    pub state: SrpClientItemState,
+}
+
+sa::const_assert_eq!(std::mem::offset_of!(otSrpClientBuffersServiceEntry, mService), 0);
+
+/// OpenThread SRP client callback that frees removed service entries back to the
+/// `otSrpClientBuffers` pool.
+///
+/// # Safety
+///
+/// `context` must be a valid `*mut otInstance` pointer for the instance that registered this
+/// callback, and every node reachable from `removed_services` must be an unlinked
+/// `otSrpClientBuffersServiceEntry` previously allocated from that instance's buffer pool.
+unsafe extern "C" fn free_removed_srp_client_services(
+    error: otError,
+    _host_info: *const otSrpClientHostInfo,
+    _services: *const otSrpClientService,
+    mut removed_services: *const otSrpClientService,
+    context: *mut std::os::raw::c_void,
+) {
+    match Error::from(error).into_result() {
+        Ok(()) => {}
+        Err(err) => debug!(err:?; "SRP client callback reported error"),
+    }
+    let instance = context as *mut otInstance;
+    while !removed_services.is_null() {
+        // SAFETY: `removed_services` points to an `otSrpClientBuffersServiceEntry` whose first
+        // field (`#[repr(C)]`, verified by `const_assert_eq!` above) is `mService`. Read `mNext`
+        // before freeing.
+        let next = unsafe { (*removed_services).mNext };
+        let entry = removed_services as *mut otSrpClientBuffersServiceEntry;
+        // SAFETY: `instance` is the `otInstance` registered in
+        // `register_srp_client_cleanup_callback` and `entry` was allocated from its
+        // `otSrpClientBuffers` pool and unlinked by OpenThread.
+        unsafe { otSrpClientBuffersFreeService(instance, entry) };
+        removed_services = next;
+    }
+}
+
+/// Client Methods from the [OpenThread SRP Module][1].
+///
+/// [1]: https://openthread.io/reference/group/api-srp
+pub trait SrpClient {
+    /// Returns whether the SRP client is currently running.
+    fn srp_client_is_running(&self) -> bool;
+
+    /// Returns whether SRP client auto-start mode is enabled.
+    fn srp_client_is_auto_start_mode_enabled(&self) -> bool;
+
+    /// Enables or disables SRP client auto-start mode.
+    fn srp_client_set_auto_start_mode(&self, enabled: bool);
+
+    /// Stops the SRP client without clearing configured host or service entries.
+    ///
+    /// Also turns off auto-start mode, so the client will not restart automatically until
+    /// `srp_client_set_auto_start_mode(true)` is called.
+    fn srp_client_stop(&self);
+
+    /// Returns the currently selected SRP server socket address (unspecified if stopped).
+    ///
+    /// # Panics
+    ///
+    /// Panics if OpenThread returns a null server address pointer.
+    fn srp_client_get_server_address(&self) -> SockAddr;
+
+    /// Sets the requested SRP lease interval in seconds.
+    fn srp_client_set_lease_interval(&self, interval_secs: u32);
+
+    /// Sets the requested SRP key-lease interval in seconds.
+    fn srp_client_set_key_lease_interval(&self, interval_secs: u32);
+
+    /// Validates inputs up front and sets the SRP client host name and IPv6 addresses using
+    /// OpenThread's persisted buffers.
+    ///
+    /// Host name and addresses are applied in separate OpenThread calls without rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidArgs` if `name` is empty or exceeds the OpenThread host-name buffer
+    /// or if `addresses` is empty, `Error::NoBufs` if `addresses` exceeds the OpenThread
+    /// host-address buffer capacity, or `Error::InvalidState` if the host is not in `ToAdd` or
+    /// `Removed` state.
+    fn srp_client_set_host(&self, name: &CStr, addresses: &[Ip6Address]) -> Result;
+
+    /// Allocates a service entry from OpenThread's buffer pool and registers it with the client.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NoBufs` if the service or subtype buffer pool is exhausted,
+    /// `Error::InvalidArgs` if names/subtypes are empty or exceed the entry string buffers, or
+    /// `Error::Already` if a matching service is already added.
+    fn srp_client_add_service(
+        &self,
+        instance_name: &CStr,
+        service_name: &CStr,
+        subtypes: &[&CStr],
+        port: u16,
+    ) -> Result;
+
+    /// Marks a service for removal (unregistration) with the SRP server.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if no matching service exists on the client.
+    fn srp_client_remove_service(&self, instance_name: &CStr, service_name: &CStr) -> Result;
+
+    /// Immediately removes a service locally without notifying the SRP server and frees its entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if no matching service exists on the client.
+    fn srp_client_clear_service(&self, instance_name: &CStr, service_name: &CStr) -> Result;
+
+    /// Marks the host and all its services for removal (unregistration) with the SRP server.
+    ///
+    /// Note: if the host is still in `ToAdd` (not yet registered) and `send_unreg_to_server` is
+    /// `false`, OpenThread removes the host immediately but leaves its services in `ToRemove`, so
+    /// they remain allocated in the buffer pool until `srp_client_clear_host_and_services()` (or
+    /// `srp_client_clear_service()`) is called. On a stopped client, that same path also
+    /// transitions OpenThread's internal state to running (`Updated`), preventing auto-start from
+    /// selecting a server until the client is stopped and auto-start is re-enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Already` if the host is already removed.
+    fn srp_client_remove_host_and_services(
+        &self,
+        remove_key_lease: bool,
+        send_unreg_to_server: bool,
+    ) -> Result;
+
+    /// Immediately clears the host and all services locally and frees all pooled service entries.
+    fn srp_client_clear_host_and_services(&self);
+
+    /// Returns a snapshot of the SRP client's current host name and state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if OpenThread reports an unrecognized `otSrpClientItemState` value.
+    fn srp_client_get_host_info(&self) -> SrpClientHostSnapshot;
+
+    /// Returns snapshots of all services currently configured on the SRP client.
+    ///
+    /// # Panics
+    ///
+    /// Panics if OpenThread reports a null service or instance name pointer, or an unrecognized
+    /// `otSrpClientItemState` value.
+    fn srp_client_get_services(&self) -> Vec<SrpClientServiceSnapshot>;
+
+    /// Returns the SRP client update counters.
+    ///
+    /// # Panics
+    ///
+    /// Panics if OpenThread returns a null counters pointer.
+    fn srp_client_get_counters(&self) -> SrpClientCounters;
+}
+
+impl<T: SrpClient + Boxable> SrpClient for ot::Box<T> {
+    fn srp_client_is_running(&self) -> bool {
+        self.as_ref().srp_client_is_running()
+    }
+
+    fn srp_client_is_auto_start_mode_enabled(&self) -> bool {
+        self.as_ref().srp_client_is_auto_start_mode_enabled()
+    }
+
+    fn srp_client_set_auto_start_mode(&self, enabled: bool) {
+        self.as_ref().srp_client_set_auto_start_mode(enabled)
+    }
+
+    fn srp_client_stop(&self) {
+        self.as_ref().srp_client_stop()
+    }
+
+    fn srp_client_get_server_address(&self) -> SockAddr {
+        self.as_ref().srp_client_get_server_address()
+    }
+
+    fn srp_client_set_lease_interval(&self, interval_secs: u32) {
+        self.as_ref().srp_client_set_lease_interval(interval_secs)
+    }
+
+    fn srp_client_set_key_lease_interval(&self, interval_secs: u32) {
+        self.as_ref().srp_client_set_key_lease_interval(interval_secs)
+    }
+
+    fn srp_client_set_host(&self, name: &CStr, addresses: &[Ip6Address]) -> Result {
+        self.as_ref().srp_client_set_host(name, addresses)
+    }
+
+    fn srp_client_add_service(
+        &self,
+        instance_name: &CStr,
+        service_name: &CStr,
+        subtypes: &[&CStr],
+        port: u16,
+    ) -> Result {
+        self.as_ref().srp_client_add_service(instance_name, service_name, subtypes, port)
+    }
+
+    fn srp_client_remove_service(&self, instance_name: &CStr, service_name: &CStr) -> Result {
+        self.as_ref().srp_client_remove_service(instance_name, service_name)
+    }
+
+    fn srp_client_clear_service(&self, instance_name: &CStr, service_name: &CStr) -> Result {
+        self.as_ref().srp_client_clear_service(instance_name, service_name)
+    }
+
+    fn srp_client_remove_host_and_services(
+        &self,
+        remove_key_lease: bool,
+        send_unreg_to_server: bool,
+    ) -> Result {
+        self.as_ref().srp_client_remove_host_and_services(remove_key_lease, send_unreg_to_server)
+    }
+
+    fn srp_client_clear_host_and_services(&self) {
+        self.as_ref().srp_client_clear_host_and_services()
+    }
+
+    fn srp_client_get_host_info(&self) -> SrpClientHostSnapshot {
+        self.as_ref().srp_client_get_host_info()
+    }
+
+    fn srp_client_get_services(&self) -> Vec<SrpClientServiceSnapshot> {
+        self.as_ref().srp_client_get_services()
+    }
+
+    fn srp_client_get_counters(&self) -> SrpClientCounters {
+        self.as_ref().srp_client_get_counters()
+    }
+}
+
+impl Instance {
+    fn find_srp_client_service(
+        &self,
+        instance_name: &CStr,
+        service_name: &CStr,
+    ) -> Option<*mut otSrpClientService> {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        let mut ptr = unsafe { otSrpClientGetServices(self.as_ot_ptr()) };
+        while !ptr.is_null() {
+            // SAFETY: `otSrpClientGetServices` returns a valid OpenThread-managed linked list.
+            let svc = unsafe { &*ptr };
+            // SAFETY: Non-NULL `mInstanceName` is a valid NUL-terminated C string owned by
+            // OpenThread for the duration of this borrow.
+            let inst_matches = !svc.mInstanceName.is_null()
+                && unsafe { CStr::from_ptr(svc.mInstanceName) } == instance_name;
+            // SAFETY: Non-NULL `mName` is a valid NUL-terminated C string owned by OpenThread for
+            // the duration of this borrow.
+            let name_matches =
+                !svc.mName.is_null() && unsafe { CStr::from_ptr(svc.mName) } == service_name;
+            if inst_matches && name_matches {
+                return Some(ptr as *mut otSrpClientService);
+            }
+            ptr = svc.mNext;
+        }
+        None
+    }
+
+    /// Registers the cleanup callback once during `Instance::new()` so removed service entries are
+    /// freed before any CLI session starts.
+    ///
+    /// Called only at instance creation because `otCliInit` registers OpenThread's CLI SRP client
+    /// callback once on first CLI initialization and `srp client callback enable` does not
+    /// re-register it; once installed, the CLI callback takes over and still frees removed entries
+    /// to the same `otSrpClientBuffers` pool.
+    pub(crate) fn register_srp_client_cleanup_callback(&self) {
+        // SAFETY: `self.as_ot_ptr()` remains valid for the lifetime of the OpenThread instance.
+        unsafe {
+            otSrpClientSetCallback(
+                self.as_ot_ptr(),
+                Some(free_removed_srp_client_services),
+                self.as_ot_ptr() as *mut std::os::raw::c_void,
+            );
+        }
+    }
+}
+
+impl SrpClient for Instance {
+    fn srp_client_is_running(&self) -> bool {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        unsafe { otSrpClientIsRunning(self.as_ot_ptr()) }
+    }
+
+    fn srp_client_is_auto_start_mode_enabled(&self) -> bool {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        unsafe { otSrpClientIsAutoStartModeEnabled(self.as_ot_ptr()) }
+    }
+
+    fn srp_client_set_auto_start_mode(&self, enabled: bool) {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer; a NULL callback disables
+        // auto-start notifications.
+        unsafe {
+            if enabled {
+                otSrpClientEnableAutoStartMode(self.as_ot_ptr(), None, std::ptr::null_mut());
+            } else {
+                otSrpClientDisableAutoStartMode(self.as_ot_ptr());
+            }
+        }
+    }
+
+    fn srp_client_stop(&self) {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        unsafe { otSrpClientStop(self.as_ot_ptr()) }
+    }
+
+    fn srp_client_get_server_address(&self) -> SockAddr {
+        // SAFETY: `otSrpClientGetServerAddress` always returns a non-NULL pointer.
+        *unsafe { SockAddr::ref_from_ot_ptr(otSrpClientGetServerAddress(self.as_ot_ptr())) }
+            .expect("otSrpClientGetServerAddress returned null")
+    }
+
+    fn srp_client_set_lease_interval(&self, interval_secs: u32) {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        unsafe { otSrpClientSetLeaseInterval(self.as_ot_ptr(), interval_secs) }
+    }
+
+    fn srp_client_set_key_lease_interval(&self, interval_secs: u32) {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        unsafe { otSrpClientSetKeyLeaseInterval(self.as_ot_ptr(), interval_secs) }
+    }
+
+    fn srp_client_set_host(&self, name: &CStr, addresses: &[Ip6Address]) -> Result {
+        if name.to_bytes().is_empty() || addresses.is_empty() {
+            return Err(Error::InvalidArgs);
+        }
+        if !matches!(
+            self.srp_client_get_host_info().state,
+            SrpClientItemState::ToAdd | SrpClientItemState::Removed
+        ) {
+            return Err(Error::InvalidState);
+        }
+        let bytes = name.to_bytes_with_nul();
+        let mut buf_size: u16 = 0;
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer and `buf_size` is a valid
+        // out-parameter.
+        let host_buf =
+            unsafe { otSrpClientBuffersGetHostNameString(self.as_ot_ptr(), &mut buf_size) };
+        if host_buf.is_null() || bytes.len() > usize::from(buf_size) {
+            return Err(Error::InvalidArgs);
+        }
+        let mut array_len: u8 = 0;
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer and `array_len` is a valid
+        // out-parameter.
+        let addr_array =
+            unsafe { otSrpClientBuffersGetHostAddressesArray(self.as_ot_ptr(), &mut array_len) };
+        if addr_array.is_null() || addresses.len() > usize::from(array_len) {
+            return Err(Error::NoBufs);
+        }
+        let count = u8::try_from(addresses.len()).map_err(|_| Error::NoBufs)?;
+
+        // SAFETY: `host_buf` is a non-NULL, initialized `buf_size`-byte buffer owned by
+        // `otInstance`, accessed exclusively while the slice is live.
+        let host_slice =
+            unsafe { std::slice::from_raw_parts_mut(host_buf.cast::<u8>(), usize::from(buf_size)) };
+        host_slice[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `addr_array` is a non-NULL, aligned, initialized array of `array_len`
+        // `otIp6Address` entries owned by `otInstance`, accessed exclusively while live.
+        let addr_slice =
+            unsafe { std::slice::from_raw_parts_mut(addr_array, usize::from(array_len)) };
+        for (dst, &addr) in addr_slice.iter_mut().zip(addresses) {
+            *dst = addr.into_ot();
+        }
+
+        // SAFETY: `host_buf` is NUL-terminated, owned by OpenThread's `otSrpClientBuffers` pool,
+        // and persists for the lifetime of `otInstance`.
+        Error::from(unsafe { otSrpClientSetHostName(self.as_ot_ptr(), host_buf) }).into_result()?;
+        // SAFETY: `addr_array` holds `count` initialized addresses, is owned by OpenThread's
+        // `otSrpClientBuffers` pool, and persists for the lifetime of `otInstance`.
+        Error::from(unsafe { otSrpClientSetHostAddresses(self.as_ot_ptr(), addr_array, count) })
+            .into()
+    }
+
+    fn srp_client_add_service(
+        &self,
+        instance_name: &CStr,
+        service_name: &CStr,
+        subtypes: &[&CStr],
+        port: u16,
+    ) -> Result {
+        if instance_name.to_bytes().is_empty()
+            || service_name.to_bytes().is_empty()
+            || subtypes.iter().any(|s| s.to_bytes().is_empty())
+        {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        let entry = unsafe { otSrpClientBuffersAllocateService(self.as_ot_ptr()) };
+        if entry.is_null() {
+            return Err(Error::NoBufs);
+        }
+        let instance = self.as_ot_ptr();
+        let guard = scopeguard::guard(entry, |entry| {
+            // SAFETY: `entry` was allocated from `instance`'s `otSrpClientBuffers` pool and has
+            // not been handed off to OpenThread.
+            unsafe { otSrpClientBuffersFreeService(instance, entry) };
+        });
+
+        let inst_bytes = instance_name.to_bytes_with_nul();
+        let mut inst_size: u16 = 0;
+        // SAFETY: `entry` was allocated by `otSrpClientBuffersAllocateService` and `inst_size` is
+        // a valid out-parameter.
+        let inst_buf =
+            unsafe { otSrpClientBuffersGetServiceEntryInstanceNameString(entry, &mut inst_size) };
+        if inst_buf.is_null() || inst_bytes.len() > usize::from(inst_size) {
+            return Err(Error::InvalidArgs);
+        }
+        // SAFETY: `inst_buf` is a non-NULL, zero-initialized `inst_size`-byte buffer exclusively
+        // owned via `guard`.
+        let inst_slice = unsafe {
+            std::slice::from_raw_parts_mut(inst_buf.cast::<u8>(), usize::from(inst_size))
+        };
+        inst_slice[..inst_bytes.len()].copy_from_slice(inst_bytes);
+
+        let svc_bytes = service_name.to_bytes_with_nul();
+        let total_svc_len = subtypes
+            .iter()
+            .try_fold(svc_bytes.len(), |acc, s| acc.checked_add(s.to_bytes_with_nul().len()))
+            .ok_or(Error::InvalidArgs)?;
+        let mut svc_size: u16 = 0;
+        // SAFETY: `entry` is valid and `svc_size` is a valid out-parameter.
+        let svc_buf =
+            unsafe { otSrpClientBuffersGetServiceEntryServiceNameString(entry, &mut svc_size) };
+        if svc_buf.is_null() || total_svc_len > usize::from(svc_size) {
+            return Err(Error::InvalidArgs);
+        }
+        {
+            // SAFETY: `svc_buf` is a non-NULL, zero-initialized `svc_size`-byte buffer exclusively
+            // owned via `guard`.
+            let svc_slice = unsafe {
+                std::slice::from_raw_parts_mut(svc_buf.cast::<u8>(), usize::from(svc_size))
+            };
+            svc_slice[..svc_bytes.len()].copy_from_slice(svc_bytes);
+            let mut offset = svc_bytes.len();
+            for sub in subtypes {
+                let sub_bytes = sub.to_bytes_with_nul();
+                svc_slice[offset..offset + sub_bytes.len()].copy_from_slice(sub_bytes);
+                offset += sub_bytes.len();
+            }
+        }
+
+        if !subtypes.is_empty() {
+            let mut array_len: u16 = 0;
+            // SAFETY: `entry` is valid and `array_len` is a valid out-parameter.
+            let sub_array =
+                unsafe { otSrpClientBuffersGetSubTypeLabelsArray(entry, &mut array_len) };
+            // Reserve the trailing slot for the required `NULL` sentinel.
+            if sub_array.is_null()
+                || subtypes.len().checked_add(1).is_none_or(|n| n > usize::from(array_len))
+            {
+                return Err(Error::NoBufs);
+            }
+            // SAFETY: `sub_array` is a non-NULL, aligned, zero-initialized array of `array_len`
+            // pointers exclusively owned via `guard`.
+            let sub_slice =
+                unsafe { std::slice::from_raw_parts_mut(sub_array, usize::from(array_len)) };
+            let mut offset = svc_bytes.len();
+            for (idx, sub) in subtypes.iter().enumerate() {
+                // SAFETY: `offset < total_svc_len <= svc_size` and the `svc_slice` borrow has
+                // ended, so `svc_buf.add(offset)` points to the NUL-terminated subtype string.
+                sub_slice[idx] = unsafe { svc_buf.add(offset) };
+                offset += sub.to_bytes_with_nul().len();
+            }
+            sub_slice[subtypes.len()] = null();
+        }
+
+        // SAFETY: `entry` is valid and exclusively owned until `otSrpClientAddService` succeeds.
+        unsafe {
+            (*entry).mService.mPort = port;
+            (*entry).mService.mNumTxtEntries = 0;
+        }
+        // SAFETY: `self.as_ot_ptr()` is valid and `entry` is an initialized
+        // `otSrpClientBuffersServiceEntry` whose `mService` field is at offset 0 (asserted above);
+        // casting `entry` directly preserves full allocation provenance for later freeing.
+        Error::from(unsafe {
+            otSrpClientAddService(self.as_ot_ptr(), entry.cast::<otSrpClientService>())
+        })
+        .into_result()?;
+
+        // OpenThread now tracks `entry` until removal/clear; do not free it on return.
+        let _entry = scopeguard::ScopeGuard::into_inner(guard);
+        Ok(())
+    }
+
+    fn srp_client_remove_service(&self, instance_name: &CStr, service_name: &CStr) -> Result {
+        let svc =
+            self.find_srp_client_service(instance_name, service_name).ok_or(Error::NotFound)?;
+        // SAFETY: `self.as_ot_ptr()` is valid and `svc` came from `otSrpClientGetServices` on this
+        // instance.
+        Error::from(unsafe { otSrpClientRemoveService(self.as_ot_ptr(), svc) }).into()
+    }
+
+    fn srp_client_clear_service(&self, instance_name: &CStr, service_name: &CStr) -> Result {
+        let svc =
+            self.find_srp_client_service(instance_name, service_name).ok_or(Error::NotFound)?;
+        // SAFETY: `self.as_ot_ptr()` is valid and `svc` came from `otSrpClientGetServices` on this
+        // instance.
+        Error::from(unsafe { otSrpClientClearService(self.as_ot_ptr(), svc) }).into_result()?;
+        // SAFETY: `otSrpClientClearService` unlinks `svc` without invoking the removal callback.
+        // The cast is valid because every `otSrpClientService` added on this instance (via these
+        // bindings or the OpenThread CLI) is allocated from `otSrpClientBuffers`, with `mService`
+        // at offset 0 (asserted above).
+        unsafe {
+            otSrpClientBuffersFreeService(
+                self.as_ot_ptr(),
+                svc as *mut otSrpClientBuffersServiceEntry,
+            );
+        }
+        Ok(())
+    }
+
+    fn srp_client_remove_host_and_services(
+        &self,
+        remove_key_lease: bool,
+        send_unreg_to_server: bool,
+    ) -> Result {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        Error::from(unsafe {
+            otSrpClientRemoveHostAndServices(
+                self.as_ot_ptr(),
+                remove_key_lease,
+                send_unreg_to_server,
+            )
+        })
+        .into()
+    }
+
+    fn srp_client_clear_host_and_services(&self) {
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer; clearing detaches all
+        // services from OpenThread before freeing the buffer pool.
+        unsafe {
+            otSrpClientClearHostAndServices(self.as_ot_ptr());
+            otSrpClientBuffersFreeAllServices(self.as_ot_ptr());
+        }
+    }
+
+    fn srp_client_get_host_info(&self) -> SrpClientHostSnapshot {
+        // SAFETY: `otSrpClientGetHostInfo` always returns a non-NULL pointer.
+        let info = unsafe { &*otSrpClientGetHostInfo(self.as_ot_ptr()) };
+        let name = if info.mName.is_null() {
+            None
+        } else {
+            // SAFETY: Non-NULL `mName` is a valid NUL-terminated C string owned by OpenThread.
+            Some(unsafe { CStr::from_ptr(info.mName) }.to_string_lossy().into_owned())
+        };
+        let state = SrpClientItemState::from_u32(info.mState)
+            .unwrap_or_else(|| panic!("unknown otSrpClientItemState: {}", info.mState));
+        SrpClientHostSnapshot { name, state }
+    }
+
+    fn srp_client_get_services(&self) -> Vec<SrpClientServiceSnapshot> {
+        let mut services = Vec::new();
+        // SAFETY: `self.as_ot_ptr()` is a valid `otInstance` pointer.
+        let mut ptr = unsafe { otSrpClientGetServices(self.as_ot_ptr()) };
+        while !ptr.is_null() {
+            // SAFETY: `otSrpClientGetServices` returns a valid OpenThread-managed linked list.
+            let svc = unsafe { &*ptr };
+            assert!(!svc.mInstanceName.is_null(), "SRP client service mInstanceName is null");
+            // SAFETY: Non-NULL `mInstanceName` is a valid NUL-terminated C string owned by
+            // OpenThread.
+            let instance_name =
+                unsafe { CStr::from_ptr(svc.mInstanceName) }.to_string_lossy().into_owned();
+            assert!(!svc.mName.is_null(), "SRP client service mName is null");
+            // SAFETY: Non-NULL `mName` is a valid NUL-terminated C string owned by OpenThread.
+            let service_name = unsafe { CStr::from_ptr(svc.mName) }.to_string_lossy().into_owned();
+            let mut subtypes = Vec::new();
+            if !svc.mSubTypeLabels.is_null() {
+                let mut sub_ptr = svc.mSubTypeLabels;
+                loop {
+                    // SAFETY: Non-NULL `mSubTypeLabels` points to a NULL-terminated array of valid
+                    // NUL-terminated C strings owned by OpenThread.
+                    let label = unsafe { *sub_ptr };
+                    if label.is_null() {
+                        break;
+                    }
+                    // SAFETY: `label` is a non-NULL NUL-terminated C string from `mSubTypeLabels`.
+                    subtypes.push(unsafe { CStr::from_ptr(label) }.to_string_lossy().into_owned());
+                    // SAFETY: `sub_ptr` has not reached the terminating NULL element, so advancing
+                    // by one stays within the NULL-terminated array.
+                    sub_ptr = unsafe { sub_ptr.add(1) };
+                }
+            }
+            let state = SrpClientItemState::from_u32(svc.mState)
+                .unwrap_or_else(|| panic!("unknown otSrpClientItemState: {}", svc.mState));
+            services.push(SrpClientServiceSnapshot {
+                instance_name,
+                service_name,
+                subtypes,
+                port: svc.mPort,
+                state,
+            });
+            ptr = svc.mNext;
+        }
+        services
+    }
+
+    fn srp_client_get_counters(&self) -> SrpClientCounters {
+        // SAFETY: `otSrpClientGetCounters` always returns a non-NULL pointer.
+        *unsafe { SrpClientCounters::ref_from_ot_ptr(otSrpClientGetCounters(self.as_ot_ptr())) }
+            .expect("otSrpClientGetCounters returned null")
+    }
+}

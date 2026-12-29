@@ -1546,3 +1546,90 @@ async fn test_srp_server_enable_and_lease_config() {
         assert_eq!(invalid, Err(ZxStatus::INVALID_ARGS));
     });
 }
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_clear_service_reuses_buffer_pool() {
+    use openthread::ot::SrpClient as _;
+    use std::ffi::CString;
+
+    const MAX_PROBE_ENTRIES: usize = 128;
+
+    with_ot_driver(|driver| {
+        let driver_state = driver.driver_state.lock();
+        let ot = &driver_state.ot_instance;
+        let host = c"ot-pool-host";
+        let service = c"_test._udp";
+        let addr = ot::Ip6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        ot.srp_client_set_host(host, &[addr]).expect("SRP client host is accepted");
+
+        let mut capacity = None;
+        for idx in 0..MAX_PROBE_ENTRIES {
+            let instance = CString::new(format!("svc{idx}")).expect("instance name has no NUL");
+            let port = 12340 + u16::try_from(idx).expect("service index fits in u16");
+            match ot.srp_client_add_service(&instance, service, &[], port) {
+                Ok(()) => {}
+                Err(ot::Error::NoBufs) => {
+                    capacity = Some(idx);
+                    break;
+                }
+                Err(err) => panic!("unexpected error filling pool at index {idx}: {err:?}"),
+            }
+        }
+        let capacity = capacity.expect("SRP client service pool exhausts within probe limit");
+        assert!(capacity > 0, "SRP client service pool has at least one entry");
+
+        for idx in 0..capacity {
+            let instance = CString::new(format!("svc{idx}")).expect("instance name has no NUL");
+            ot.srp_client_clear_service(&instance, service)
+                .expect("clearing queued SRP client service succeeds");
+        }
+
+        for idx in 0..(capacity + 2) {
+            let instance = CString::new(format!("reuse{idx}")).expect("instance name has no NUL");
+            let port = 12500 + u16::try_from(idx).expect("service index fits in u16");
+            ot.srp_client_add_service(&instance, service, &[], port)
+                .expect("re-adding SRP client service after clear succeeds");
+            ot.srp_client_clear_service(&instance, service)
+                .expect("clearing re-added SRP client service succeeds");
+        }
+        assert_eq!(ot.srp_client_get_services(), vec![]);
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_srp_client_preserves_cli_callback() {
+    use openthread::ot::{Cli as _, SrpClient as _};
+    use std::ffi::CString;
+
+    with_ot_driver(|driver| {
+        let driver_state = driver.driver_state.lock();
+        let ot = &driver_state.ot_instance;
+        let output = Arc::new(Mutex::new(String::new()));
+        let captured = Arc::clone(&output);
+        ot.cli_init(move |line| {
+            captured.lock().push_str(&line.to_string_lossy());
+        });
+
+        let enable_cmd =
+            CString::new("srp client callback enable").expect("CLI command has no interior NUL");
+        ot.cli_input_line(&enable_cmd);
+        {
+            let mut buf = output.lock();
+            assert!(buf.contains("Done"), "expected Done enabling CLI callback, got: {buf:?}");
+            buf.clear();
+        }
+
+        let addr = ot::Ip6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        ot.srp_client_set_host(c"ot-cli-host", &[addr]).expect("SRP client host is accepted");
+        ot.srp_client_add_service(c"svc0", c"_test._udp", &[], 12345)
+            .expect("SRP client service is accepted");
+        ot.srp_client_remove_host_and_services(false, false)
+            .expect("removing queued SRP client host succeeds");
+
+        let buf = output.lock();
+        assert!(
+            buf.contains("SRP client callback - error:OK") && buf.contains("ot-cli-host"),
+            "expected SRP client callback event in CLI output, got: {buf:?}"
+        );
+    });
+}
