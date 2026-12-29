@@ -30,16 +30,16 @@ void CppPhysMain(void* flat_devicetree_blob, arch::EarlyTicks ticks) {
   boot_shim::DevicetreeChosenNodeMatcher<> chosen("devicetree-test-main", stdout);
   ZX_ASSERT(devicetree::Match(fdt, chosen));
 
-  BootOptions& boot_options = BootOptions::GetMut();
+  BootOptions* boot_options = rust_boot_options_get_mut();
 
   if (auto uart_config = chosen.uart_config()) {
-    *rust_boot_options_serial_mut(&boot_options) = *uart_config;
+    *rust_boot_options_serial_mut(boot_options) = *uart_config;
   }
 
   EarlyBootZbiBytes early_zbi_bytes{chosen.ramdisk()};
   EarlyBootZbi early_zbi{&early_zbi_bytes};
   SetBootOptions(boot_options, early_zbi, chosen.cmdline().value_or(""));
-  gPhysStdout.set_uart(*rust_boot_options_serial(&boot_options));
+  gPhysStdout.set_uart(*rust_boot_options_serial(boot_options));
   const ArchInitInfo init_info = ArchInitFromZbi(early_zbi);
 
   // Early boot may have filled the screen with logs. Add a newline to

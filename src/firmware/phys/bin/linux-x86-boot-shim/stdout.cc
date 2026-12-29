@@ -16,17 +16,17 @@
 // Legacy loaders like QEMU provide no means of information about the
 // serial port, just the command line.  So parse it just for kernel.serial.
 void UartFromCmdLine(ktl::string_view cmdline, uart::all::Config<>& uart_config) {
-  BootOptions& boot_opts = BootOptions::GetMut();
-  *rust_boot_options_serial_mut(&boot_opts) = uart_config;
+  BootOptions* boot_opts = rust_boot_options_get_mut();
+  *rust_boot_options_serial_mut(boot_opts) = uart_config;
 
   // `console=` command-line option will override settings provided by ACPI or ZBI items,
   // and this option will be overriden by `kernel.serial=` option.
   if (auto tty = boot_shim::TtyFromCmdline(cmdline)) {
     if (auto legacy_uart = LegacyUartFromTty(*tty)) {
-      *rust_boot_options_serial_mut(&boot_opts) = *legacy_uart;
+      *rust_boot_options_serial_mut(boot_opts) = *legacy_uart;
     }
   }
 
   SetBootOptionsWithoutEntropy(boot_opts, {}, cmdline);
-  uart_config = *rust_boot_options_serial(&boot_opts);
+  uart_config = *rust_boot_options_serial(boot_opts);
 }

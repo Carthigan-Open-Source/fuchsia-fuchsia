@@ -176,7 +176,7 @@ void InitMemory(const void* dtb, ktl::optional<EarlyBootZbi> zbi, const ArchInit
     ranges = ktl::span{range_storage}.subspan(0, written);
   }
 
-  BootOptions& boot_options = BootOptions::GetMut();
+  BootOptions* boot_options = rust_boot_options_get_mut();
 
   // If the chosen matcher did not find a serial console setting, keep whatever
   // current setting was in place before calling InitMemory. That's often the
@@ -184,12 +184,12 @@ void InitMemory(const void* dtb, ktl::optional<EarlyBootZbi> zbi, const ArchInit
   //
   // TODO(https://fxbug.dev/397523685): Match operation returns a config and matcher stores a config
   // instead of a driver object.
-  *rust_boot_options_serial_mut(&boot_options) =
+  *rust_boot_options_serial_mut(boot_options) =
       chosen.uart_config().value_or(gPhysStdout.uart().config());
   EarlyBootZbiBytes early_zbi_bytes{chosen.ramdisk()};
   SetBootOptionsWithoutEntropy(boot_options, EarlyBootZbi{&early_zbi_bytes},
                                chosen.cmdline().value_or(""));
-  gPhysStdout.set_uart(*rust_boot_options_serial(&boot_options));
+  gPhysStdout.set_uart(*rust_boot_options_serial(boot_options));
 
   InitMemoryFromRanges(ranges, special_ranges, init_info, aspace);
 

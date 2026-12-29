@@ -71,7 +71,7 @@ std::optional<Tty> TtyFromCmdline(std::string_view cmdline) {
 
   // console=ttyTYPENNNN,arg2,arg3
   std::string_view index_str = arg.substr(index_start, arg.substr(index_start).find_first_of(", "));
-  auto index = BootOptions::ParseInt(index_str);
+  auto index = BootOptionsParseInt(index_str);
   if (!index) {
     return std::nullopt;
   }
