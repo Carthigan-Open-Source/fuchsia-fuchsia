@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(":fuchsia_fidl_cc_library_tags_test.bzl", "fuchsia_fidl_cc_library_tags_test_suite")
+
+fuchsia_fidl_cc_library_tags_test_suite(
+    name = "cc_library_tags_tests",
+)
+
+test_suite(
+    name = "tests",
+    tests = [
+        ":cc_library_tags_tests",
+    ],
+    visibility = ["//:__pkg__"],
+)

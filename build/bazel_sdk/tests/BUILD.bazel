@@ -18,6 +18,7 @@ test_suite(
         "//fuchsia/debug_symbols:tests",
         "//fuchsia/devicetree:tests",
         "//fuchsia/drivers:tests",
+        "//fuchsia/fidl:tests",
         "//fuchsia/packaging:tests",
         "//fuchsia/utils:tests",
         "//fuchsia/workflows:tests",
