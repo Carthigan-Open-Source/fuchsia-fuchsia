@@ -93,7 +93,6 @@ func NewFFXStrictClient(ctx context.Context, ffxPath, outputsDir, repoName strin
 			"fastboot.flash.timeout_rate":     "1",
 			"fastboot.flash.min_timeout_secs": "600",
 			"proactive_log.enabled":           false,
-			"overnet.cso":                     "only",
 			"repository.default":              repoName,
 			"repository.server.enabled":       false,
 			"log.level":                       "Debug",
