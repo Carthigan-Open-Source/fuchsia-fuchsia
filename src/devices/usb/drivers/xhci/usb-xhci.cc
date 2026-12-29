@@ -2400,10 +2400,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
         // We can now move everything off of the transfer ring starting at the dequeue pointer
         Endpoint::ScopedTransferCompletion completion_guard;
         fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
-        zx_paddr_t new_ptr_phys = 0;
+        std::optional<zx::result<CRCR>> new_dequeue_ptr;
         Endpoint* ep = nullptr;
         {
-          TRB* new_ptr = nullptr;
           fbl::AutoLock _(&state->transaction_lock());
           ep = GetEndpointForAddressLocked(*state, ep_address);
           if (!IsDeviceStateInstalled(device_id, state.get()) || state->IsDisconnecting() ||
@@ -2419,13 +2418,12 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
             }
             auto& transfer_ring = ep->transfer_ring();
             trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
-            for (auto& trb : trbs) {
-              new_ptr = trb.trb;
-              auto control = Control::FromTRB(trb.trb);
-              control.set_Cycle(!control.Cycle());
-            }
-            if (new_ptr) {
-              new_ptr_phys = transfer_ring.VirtToPhys(new_ptr + 1);
+            if (!trbs.is_empty()) {
+              // Capture the enqueue pointer and PCS under transaction_lock()
+              // before CompleteCanceledTrbs() without expanding the ring so
+              // re-entrant queues cannot move SetTRDequeuePointer past them
+              // (endpoint doorbell fencing is tracked separately).
+              new_dequeue_ptr = transfer_ring.PeekEnqueueCommandRingControlRegister(CapLength());
             }
           }
         }
@@ -2433,13 +2431,15 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
         trbs.clear();
         completion_guard = {};
 
-        if (!new_ptr_phys) {
+        if (!new_dequeue_ptr.has_value()) {
           return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
         }
+        if (new_dequeue_ptr->is_error()) {
+          return fpromise::make_error_promise<zx_status_t>(new_dequeue_ptr->error_value());
+        }
 
-        // It's possible that the dequeue pointer was in the middle of a multi-TRB TD when we
-        // stopped. If this is the case, we need to adjust the dequeue pointer to point to the
-        // index of the first TRB that we know about.
+        // Advance the hardware dequeue pointer and DCS past the drained TDs to
+        // the enqueue snapshot captured above.
         TRBPromise dequeue_promise;
         {
           fbl::AutoLock _(&state->transaction_lock());
@@ -2451,7 +2451,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
           SetTRDequeuePointer cmd;
           cmd.set_ENDPOINT(XhciEndpointIndex(ep_address) + 1);
           cmd.set_SLOT(state->GetSlot());
-          cmd.ptr = new_ptr_phys;
+          cmd.SetPtr(new_dequeue_ptr->value());
           auto context = command_ring_.AllocateContext();
           if (!context) {
             return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);

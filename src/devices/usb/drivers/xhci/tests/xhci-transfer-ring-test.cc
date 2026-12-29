@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -645,6 +646,98 @@ TEST_F(TransferRingHarness, DestructorWithPendingTRBReleasesSlabContextSafely) {
     ASSERT_TRUE(context);
     ASSERT_OK(local_ring.AddTRB(TRB(), std::move(context)));
   }
+}
+
+TEST_F(TransferRingHarness, PeekEnqueueCommandRingControlRegisterWrapsAndTogglesRcs) {
+  TransferRing* ring = this->ring();
+  const size_t trb_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  const size_t usable_per_segment = trb_per_segment - 1;
+
+  auto initial = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(initial.status_value());
+  EXPECT_TRUE(initial->RCS());
+  EXPECT_EQ(initial->reg_value() & 0xeULL, 0u);
+  TRB* const segment_start = ring->PhysToVirt(initial->PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  // Fill and complete across two full Link-TRB wraps to verify RCS toggles
+  // true -> false -> true and PTR() lands on segment_start (not the Link TRB).
+  for (bool expected_rcs_after_wrap : {false, true}) {
+    for (size_t i = 0; i < usable_per_segment; ++i) {
+      auto ctx = ring->AllocateContext();
+      ASSERT_NE(ctx, nullptr);
+      ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx)));
+      std::unique_ptr<TRBContext> completed;
+      ASSERT_OK(ring->CompleteTRB(segment_start + i, &completed));
+      ASSERT_NE(completed, nullptr);
+    }
+    auto wrapped = ring->PeekEnqueueCommandRingControlRegister(0);
+    ASSERT_OK(wrapped.status_value());
+    TRB* const wrapped_trb = ring->PhysToVirt(wrapped->PTR());
+    ASSERT_EQ(wrapped_trb, segment_start);
+    EXPECT_EQ(wrapped->RCS(), expected_rcs_after_wrap);
+    EXPECT_NE(Control::FromTRB(wrapped_trb).Type(), Control::Link);
+  }
+}
+
+TEST_F(TransferRingHarness, PeekEnqueueCommandRingControlRegisterDoesNotExpandRing) {
+  TransferRing* ring = this->ring();
+  const size_t trb_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  const size_t trb_per_segment_no_alloc = trb_per_segment - 3;
+
+  auto initial = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(initial.status_value());
+  TRB* const segment_start = ring->PhysToVirt(initial->PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  // Fill to the expansion threshold without completing TRBs, then detach so any
+  // expansion attempt fails with ZX_ERR_BAD_STATE. PeekEnqueue must succeed
+  // without mutating or expanding, while PeekCommandRingControlRegister fails.
+  for (size_t i = 0; i < trb_per_segment_no_alloc; ++i) {
+    auto ctx = ring->AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx)));
+  }
+  ring->DetachEventRing();
+  auto at_threshold = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(at_threshold.status_value());
+  EXPECT_EQ(ring->PhysToVirt(at_threshold->PTR()), segment_start + trb_per_segment_no_alloc);
+  EXPECT_TRUE(at_threshold->RCS());
+  EXPECT_STATUS(ring->PeekCommandRingControlRegister(0).status_value(), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(ring->TakePendingTRBs().size_slow(), trb_per_segment_no_alloc);
+}
+
+TEST_F(TransferRingHarness, PeekEnqueueCommandRingControlRegisterRejectsInvalidStates) {
+  TransferRing uninit_ring;
+  EXPECT_STATUS(uninit_ring.PeekEnqueueCommandRingControlRegister(0).status_value(),
+                ZX_ERR_BAD_STATE);
+
+  TransferRing* ring = this->ring();
+  const size_t link_index = (zx_system_get_page_size() / sizeof(TRB)) - 1;
+  auto initial = ring->PeekEnqueueCommandRingControlRegister(0);
+  ASSERT_OK(initial.status_value());
+  TRB* const segment_start = ring->PhysToVirt(initial->PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  // Reject unmapped, misaligned, and Link-TRB enqueue pointers.
+  const TransferRing::State saved = ring->SaveState();
+  TRB unmapped{};
+  ring->Restore(TransferRing::State{.trbs = &unmapped, .pcs = saved.pcs});
+  EXPECT_STATUS(ring->PeekEnqueueCommandRingControlRegister(0).status_value(), ZX_ERR_BAD_STATE);
+
+  for (uintptr_t offset : {uintptr_t{1}, uintptr_t{4}, uintptr_t{8}}) {
+    ring->Restore(TransferRing::State{
+        .trbs = reinterpret_cast<TRB*>(reinterpret_cast<uintptr_t>(saved.trbs) + offset),
+        .pcs = saved.pcs});
+    EXPECT_STATUS(ring->PeekEnqueueCommandRingControlRegister(0).status_value(), ZX_ERR_BAD_STATE);
+  }
+
+  ring->Restore(TransferRing::State{.trbs = segment_start + link_index, .pcs = saved.pcs});
+  EXPECT_STATUS(ring->PeekEnqueueCommandRingControlRegister(0).status_value(), ZX_ERR_BAD_STATE);
+  ring->Restore(saved);
+
+  ASSERT_OK(ring->Deinit());
+  EXPECT_STATUS(ring->PeekEnqueueCommandRingControlRegister(0).status_value(), ZX_ERR_BAD_STATE);
 }
 
 }  // namespace

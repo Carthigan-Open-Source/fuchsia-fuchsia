@@ -119,8 +119,13 @@ class TransferRing {
   // Would be pointless to hold the mutex here.
   CRCR phys(uint8_t cap_length);
   // Retrieves command ring control register value of the next TRB that would be returned
-  // by AllocateTRB.
+  // by AllocateTRB (expanding the ring if fewer than two slots remain after
+  // the enqueue pointer).
   zx::result<CRCR> PeekCommandRingControlRegister(uint8_t cap_length);
+  // Retrieves the current enqueue pointer and PCS without mutating or expanding
+  // the ring. Returns ZX_ERR_BAD_STATE when the ring is inactive, unmapped,
+  // misaligned, or parked on a Link TRB.
+  zx::result<CRCR> PeekEnqueueCommandRingControlRegister(uint8_t cap_length);
   zx_paddr_t VirtToPhys(TRB* trb);
   zx_paddr_t VirtToPhysLocked(TRB* trb) __TA_REQUIRES(mutex_);
   TRB* PhysToVirt(zx_paddr_t paddr);

@@ -382,6 +382,26 @@ zx::result<CRCR> TransferRing::TransferRing::PeekCommandRingControlRegister(uint
   return zx::ok(cr);
 }
 
+zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegister(uint8_t cap_length) {
+  fbl::AutoLock l(&mutex_);
+  if (!trbs_) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  const zx_paddr_t enqueue_phys = VirtToPhysLocked(trbs_);
+  // Per xHCI 1.2 Section 6.4.3.9, SetTRDequeuePointer encodes a 16-byte-aligned
+  // pointer in bits 63:4 and DCS in bit 0. Segments are page-aligned, so
+  // 16-byte physical alignment also guarantees TRB virtual alignment.
+  if (!enqueue_phys || (enqueue_phys & 0xf) != 0) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  if (Control::FromTRB(trbs_).Type() == Control::Link) {
+    return zx::error(ZX_ERR_BAD_STATE);
+  }
+  CRCR cr = CRCR::Get(cap_length).FromValue(enqueue_phys);
+  cr.set_RCS(pcs_);
+  return zx::ok(cr);
+}
+
 zx_paddr_t TransferRing::VirtToPhys(TRB* trb) {
   fbl::AutoLock l(&mutex_);
   return VirtToPhysLocked(trb);
