@@ -39,6 +39,7 @@
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_function_breakpoint.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_handles.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_launch.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_libs.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_next.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_pause.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_process.h"
@@ -357,6 +358,14 @@ void DebugAdapterContext::Init() {
         DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
             << "ZxdbAspaceRequest received";
         OnRequestZxdbAspace(this, req, std::move(callback));
+      });
+
+  dap_->registerHandler(
+      [this, func](const dap::ZxdbLibsRequest& req,
+                   std::function<void(dap::ResponseOrError<dap::ZxdbLibsResponse>)> callback) {
+        DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
+            << "ZxdbLibsRequest received";
+        OnRequestZxdbLibs(this, req, std::move(callback));
       });
 
   dap_->registerHandler(
