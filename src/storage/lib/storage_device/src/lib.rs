@@ -38,8 +38,134 @@ pub mod pinned_buffer_allocator;
 pub mod file_backed_device;
 
 pub mod fake_device;
+pub mod fake_zoned_device;
 
 pub mod ranged_device;
+
+/// Geometry of a hybrid conventional + host-managed sequential zoned block device.
+///
+/// Bytes `[0, conventional_size)` support random-access reads, writes, overwrites, and trim.
+/// Starting at `conventional_size`, `zone_count` sequential-write-required zones are spaced by
+/// `zone_stride` bytes, each exposing `zone_capacity <= zone_stride` writable bytes (any trailing
+/// `[zone_capacity, zone_stride)` gap is unreadable and unwritable).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZonedDeviceInfo {
+    /// Size in bytes of the random-access conventional region `[0, conventional_size)`. Must be
+    /// block-aligned; may be `0` for a pure sequential zoned device.
+    pub conventional_size: u64,
+    /// Distance in bytes between consecutive sequential zone start offsets (`>= zone_capacity`,
+    /// non-zero, block-aligned).
+    pub zone_stride: u64,
+    /// Writable capacity in bytes of each sequential zone (`0 < zone_capacity <= zone_stride`,
+    /// block-aligned).
+    pub zone_capacity: u64,
+    /// Number of sequential-write-required zones starting at `conventional_size`.
+    pub zone_count: u32,
+    /// Maximum active (`Open` + `Closed`) sequential zones allowed simultaneously by the device.
+    /// Under ZUFS (JESD220H 13.4.23.3), both `Open` and `Closed` zones count toward this limit;
+    /// `0` means unlimited.
+    pub max_open_zones: u32,
+}
+
+impl ZonedDeviceInfo {
+    /// Returns the total addressable byte span (`conventional_size + zone_count * zone_stride`),
+    /// including any trailing unwritable gap bytes between `zone_capacity` and `zone_stride`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the computation overflows `u64`.
+    pub fn total_size(&self) -> u64 {
+        self.zone_stride
+            .checked_mul(self.zone_count as u64)
+            .and_then(|z| self.conventional_size.checked_add(z))
+            .expect("ZonedDeviceInfo::total_size overflow")
+    }
+
+    /// Returns the total writable byte capacity (`conventional_size + zone_count * zone_capacity`),
+    /// excluding unwritable gap bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the computation overflows `u64`.
+    pub fn total_writable_bytes(&self) -> u64 {
+        self.zone_capacity
+            .checked_mul(self.zone_count as u64)
+            .and_then(|z| self.conventional_size.checked_add(z))
+            .expect("ZonedDeviceInfo::total_writable_bytes overflow")
+    }
+
+    /// Returns `true` if `phys_offset` falls inside the random-access conventional region.
+    pub fn is_conventional(&self, phys_offset: u64) -> bool {
+        phys_offset < self.conventional_size
+    }
+
+    /// Returns the physical start byte offset of sequential zone `zone_index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `zone_index >= self.zone_count` or if the offset overflows `u64`.
+    pub fn zone_start(&self, zone_index: u32) -> u64 {
+        let zone_count = self.zone_count;
+        assert!(
+            zone_index < zone_count,
+            "zone_index ({zone_index}) out of range (zone_count={zone_count})"
+        );
+        self.zone_stride
+            .checked_mul(zone_index as u64)
+            .and_then(|off| self.conventional_size.checked_add(off))
+            .expect("ZonedDeviceInfo::zone_start overflow")
+    }
+
+    /// Returns the exclusive physical byte offset of the writable portion of `zone_index`
+    /// (`zone_start(zone_index) + zone_capacity`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `zone_index >= self.zone_count` or if the offset overflows `u64`.
+    pub fn zone_writable_end(&self, zone_index: u32) -> u64 {
+        self.zone_start(zone_index)
+            .checked_add(self.zone_capacity)
+            .expect("ZonedDeviceInfo::zone_writable_end overflow")
+    }
+
+    /// Maps a physical byte offset in `[conventional_size, total_size)` to its sequential zone
+    /// index (returning `Some(zone_index)` for trailing `[zone_capacity, zone_stride)` gap offsets
+    /// as well), or returns `None` if `phys_offset` is conventional, out of range, or `zone_stride`
+    /// is `0`.
+    pub fn zone_index(&self, phys_offset: u64) -> Option<u32> {
+        let rel = phys_offset.checked_sub(self.conventional_size)?;
+        let idx = rel.checked_div(self.zone_stride)?;
+        u32::try_from(idx).ok().filter(|&i| i < self.zone_count)
+    }
+}
+
+/// ZBC-2 condition of a sequential-write-required zone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZoneCondition {
+    /// Zone contains no written data (`write_pointer == start`).
+    Empty,
+    /// Zone is currently open for sequential writes (collapses ZBC-2 implicit and explicit open).
+    Open,
+    /// Zone holds partial data and is not currently open (typically after reboot or power loss).
+    Closed,
+    /// Zone has been written or finished to capacity (`start + capacity`).
+    Full,
+}
+
+/// Snapshot descriptor for a single sequential-write-required zone returned by
+/// [`Device::report_zones`].
+///
+/// Per-device zone geometry (`zone_start`, `zone_stride`, `zone_capacity`) lives in
+/// [`ZonedDeviceInfo`]; descriptors are ordered by zone index `0..zone_count`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ZoneDescriptor {
+    /// Absolute physical byte offset where the next sequential write must begin. Under ZBC-2,
+    /// hardware may report an invalid sentinel value when `condition == ZoneCondition::Full`;
+    /// callers should treat a `Full` zone as written up to `info.zone_writable_end(zone_index)`.
+    pub write_pointer: u64,
+    /// Current ZBC-2 condition of this zone.
+    pub condition: ZoneCondition,
+}
 
 #[async_trait]
 /// Device is an abstract representation of an underlying block device.
@@ -156,6 +282,40 @@ pub trait Device: Send + Sync {
     #[cfg(target_os = "fuchsia")]
     async fn register_key(&self, _key_token: zx::EventPair) -> Result<u8, zx::Status> {
         Err(zx::Status::NOT_SUPPORTED)
+    }
+
+    /// Returns zoned geometry if this device exposes a hybrid conventional + sequential zoned
+    /// layout, or `None` for standard random-access devices.
+    ///
+    /// Wrappers implementing [`Device`] around an inner device must either forward the zoned
+    /// methods (`zoned_info`, `report_zones`, `finish_zone`, `reset_zone`) or reject zoned inner
+    /// devices (as [`ranged_device::RangedDevice::new`] does).
+    fn zoned_info(&self) -> Option<ZonedDeviceInfo> {
+        None
+    }
+
+    /// Reports the current descriptor (condition and hardware write pointer) for every sequential
+    /// zone, ordered by zone index `0..zone_count`.
+    ///
+    /// Returns `Err` by default on non-zoned devices.
+    async fn report_zones(&self) -> Result<Vec<ZoneDescriptor>, Error> {
+        bail!("Zoned operations not supported");
+    }
+
+    /// Finishes a sequential zone, advancing its write pointer to `start + capacity` (`Full`) and
+    /// releasing any open-zone slot. Idempotent on zones that are already `Full`.
+    ///
+    /// Returns `Err` by default on non-zoned devices.
+    async fn finish_zone(&self, _zone_index: u32) -> Result<(), Error> {
+        bail!("Zoned operations not supported");
+    }
+
+    /// Resets a sequential zone's write pointer back to `start` (`Empty`), discarding all contents
+    /// and releasing any open-zone slot. Idempotent on zones that are already `Empty`.
+    ///
+    /// Returns `Err` by default on non-zoned devices.
+    async fn reset_zone(&self, _zone_index: u32) -> Result<(), Error> {
+        bail!("Zoned operations not supported");
     }
 }
 

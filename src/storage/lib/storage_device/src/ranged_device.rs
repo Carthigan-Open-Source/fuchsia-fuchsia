@@ -21,8 +21,9 @@ pub struct RangedDevice {
 
 impl RangedDevice {
     /// Creates a new RangedDevice covering the given byte range of the source device.
-    /// The range must be block-aligned.
+    /// The range must be block-aligned. Zoned source devices are not supported.
     pub fn new(source: Arc<dyn Device>, range: Range<u64>) -> Result<Self, Error> {
+        ensure!(source.zoned_info().is_none(), "RangedDevice does not support zoned devices");
         let block_size = source.block_size() as u64;
         ensure!(range.start % block_size == 0, "range.start must be block aligned");
         ensure!(range.end % block_size == 0, "range.end must be block aligned");
@@ -391,5 +392,24 @@ mod tests {
         let mut data = [0u8; 512];
         read_buffer.copy_to_slice(&mut data);
         assert_eq!(data, [3; 512]);
+    }
+
+    #[fuchsia::test]
+    async fn test_ranged_device_rejects_zoned_device() {
+        use crate::ZonedDeviceInfo;
+        use crate::fake_zoned_device::FakeZonedDevice;
+
+        let info = ZonedDeviceInfo {
+            conventional_size: 8192,
+            zone_stride: 8192,
+            zone_capacity: 8192,
+            zone_count: 2,
+            max_open_zones: 2,
+        };
+        let device: Arc<dyn Device> = Arc::new(FakeZonedDevice::new(4096, info));
+        assert!(
+            RangedDevice::new(device, 0..4096).is_err(),
+            "RangedDevice::new must reject zoned source devices"
+        );
     }
 }
