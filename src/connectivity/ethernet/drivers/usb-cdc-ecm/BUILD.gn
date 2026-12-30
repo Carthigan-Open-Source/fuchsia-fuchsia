@@ -181,6 +181,35 @@ fuchsia_unittest_package("usb-cdc-ecm-unittest-package") {
   }
 }
 
+test("usb-cdc-ecm-unplug-log-unittest") {
+  public = []
+  sources = [ "usb-cdc-ecm-unplug-log-unittest.cc" ]
+  deps = [
+    ":usb-cdc-ecm-common",
+    ":usb-cdc-ecm-test-fixture",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/fit",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/public",
+  ]
+}
+
+fuchsia_unittest_package("usb-cdc-ecm-unplug-log-unittest-package") {
+  package_name = "usb-cdc-ecm-unplug-log-unittest"
+  deps = [ ":usb-cdc-ecm-unplug-log-unittest" ]
+
+  # Enforce that unplug disconnect paths emit neither WARN nor ERROR logs.
+  test_specs = {
+    log_settings = {
+      max_severity = "INFO"
+    }
+  }
+}
+
 fuchsia_library_fuzzer("usb-cdc-ecm-descriptor-fuzzer") {
   sources = [ "usb-cdc-ecm-descriptor-fuzzer.cc" ]
   deps = [
@@ -262,5 +291,6 @@ group("tests") {
     ":usb-cdc-ecm-fuzzers",
     ":usb-cdc-ecm-integration-test",
     ":usb-cdc-ecm-unittest-package",
+    ":usb-cdc-ecm-unplug-log-unittest-package",
   ]
 }
