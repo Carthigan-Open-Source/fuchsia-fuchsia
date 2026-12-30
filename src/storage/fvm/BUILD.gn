@@ -352,6 +352,7 @@ rustc_library("fvm_lib") {
   edition = "2024"
   visibility = [
     ":*",
+    "//src/storage/bin/fvm:*",
     "//src/storage/fvm/*",
   ]
   deps = [

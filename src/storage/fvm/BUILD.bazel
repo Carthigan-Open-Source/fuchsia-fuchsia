@@ -152,7 +152,10 @@ rustc_library(
         "src/metadata.rs",
     ],
     edition = "2024",
-    visibility = ["//src/storage/fvm:__subpackages__"],
+    visibility = [
+        "//src/storage/bin/fvm:__pkg__",
+        "//src/storage/fvm:__subpackages__",
+    ],
     deps = [
         "//sdk/rust/zx-status",
         "//third_party/rust_crates/vendor:anyhow",
