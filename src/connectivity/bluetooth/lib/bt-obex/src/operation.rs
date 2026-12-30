@@ -406,6 +406,52 @@ decodable_enum! {
     }
 }
 
+impl ResponseCode {
+    /// Returns true if this is a 2xx success response code. See OBEX 1.5 Section 3.2.1.
+    pub fn is_success(&self) -> bool {
+        match self {
+            Self::Ok
+            | Self::Created
+            | Self::Accepted
+            | Self::NonAuthoritativeInformation
+            | Self::NoContent
+            | Self::ResetContent
+            | Self::PartialContent => true,
+            Self::Continue
+            | Self::MultipleChoices
+            | Self::MovedPermanently
+            | Self::MovedTemporarily
+            | Self::SeeOther
+            | Self::NotModified
+            | Self::UseProxy
+            | Self::BadRequest
+            | Self::Unauthorized
+            | Self::PaymentRequired
+            | Self::Forbidden
+            | Self::NotFound
+            | Self::MethodNotAllowed
+            | Self::NotAcceptable
+            | Self::ProxyAuthenticationRequired
+            | Self::RequestTimeOut
+            | Self::Conflict
+            | Self::Gone
+            | Self::LengthRequired
+            | Self::PreconditionFailed
+            | Self::RequestedEntityTooLarge
+            | Self::RequestedUrlTooLarge
+            | Self::UnsupportedMediaType
+            | Self::InternalServerError
+            | Self::NotImplemented
+            | Self::BadGateway
+            | Self::ServiceUnavailable
+            | Self::GatewayTimeout
+            | Self::HttpVersionNotSupported
+            | Self::DatabaseFull
+            | Self::DatabaseLocked => false,
+        }
+    }
+}
+
 /// An OBEX response packet.
 /// Defined in OBEX 1.5 Section 3.2.
 pub type ResponsePacket = Packet<ResponseCode>;

@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 use async_trait::async_trait;
+use futures::future;
+use futures::stream::{self, BoxStream, Stream, StreamExt};
+use std::fmt;
 
 use crate::header::{Header, HeaderSet};
 use crate::operation::ResponseCode;
@@ -20,24 +23,47 @@ pub fn new_operation_error(code: ResponseCode, reason: &str) -> ObexOperationErr
 pub type ObexResult<T> = Result<T, ObexOperationError>;
 
 /// Response returned by [`ObexServerHandler::get_data`] when accepting a GET request.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// `headers` are the informational headers describing the payload. They are sent in the first
+/// response packet, as required by MAP v1.4.2 Section 6.3.2 and BIP v1.2.1 Section 5.2.3, and must
+/// not include `Body` or `EndOfBody`. `ObexServer` splits the payload into packets and adds those
+/// headers.
 pub struct GetResponse {
-    /// Informational headers for the initial GET response packet. Must not include `Body` or
-    /// `EndOfBody` headers; `ObexServer` constructs those from `data`.
-    pub headers: HeaderSet,
-    /// Optional payload to send in `Body`/`EndOfBody` headers.
-    /// If `None`, the server sends a headers-only response without `Body` or `EndOfBody`;
-    /// `Some(vec![])` sends a zero-length `EndOfBody`.
-    pub data: Option<Vec<u8>>,
+    pub(super) headers: HeaderSet,
+    /// The chunks of the payload, or None if the response has no payload.
+    pub(super) body: Option<BoxStream<'static, ObexResult<Vec<u8>>>>,
+}
+
+impl fmt::Debug for GetResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GetResponse")
+            .field("headers", &self.headers)
+            .field("has_body", &self.body.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl GetResponse {
-    pub fn new(data: Vec<u8>, headers: HeaderSet) -> Self {
-        Self { headers, data: Some(data) }
+    /// A response without a payload, e.g. for a PBAP or MAP request with `MaxListCount = 0`.
+    pub fn headers_only(headers: HeaderSet) -> Self {
+        Self { headers, body: None }
     }
 
-    pub fn headers_only(headers: HeaderSet) -> Self {
-        Self { headers, data: None }
+    /// A response with a payload that is already in memory.
+    pub fn data(headers: HeaderSet, data: Vec<u8>) -> Self {
+        Self::stream(headers, stream::once(future::ready(Ok(data))))
+    }
+
+    /// A response with a payload that is read from `stream` as it is sent, so that a large payload
+    /// doesn't need to be in memory.
+    ///
+    /// Each item is the next chunk of the payload, of any size. An `Err` ends the operation and is
+    /// sent to the peer. The server drops `stream` when the operation ends.
+    pub fn stream(
+        headers: HeaderSet,
+        stream: impl Stream<Item = ObexResult<Vec<u8>>> + Send + 'static,
+    ) -> Self {
+        Self { headers, body: Some(stream.boxed()) }
     }
 }
 
