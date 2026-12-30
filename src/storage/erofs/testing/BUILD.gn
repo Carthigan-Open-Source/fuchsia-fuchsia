@@ -39,6 +39,7 @@ resource("simple_erofs_image") {
     ":*",
     "//src/starnix/modules/erofs:*",
     "//src/storage/erofs/*",
+    "//src/storage/fxfs/test:*",
   ]
 }
 
@@ -54,5 +55,6 @@ resource("simple_raw_files") {
     ":*",
     "//src/starnix/modules/erofs:*",
     "//src/storage/erofs/*",
+    "//src/storage/fxfs/test:*",
   ]
 }

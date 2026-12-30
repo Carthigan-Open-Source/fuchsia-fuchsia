@@ -99,6 +99,8 @@ class UsbXhci : public fdf::DriverBase2,
   void ConnectToEndpoint(ConnectToEndpointRequest& request,
                          ConnectToEndpointCompleter::Sync& completer) override;
   void Control(ControlRequest& request, ControlCompleter::Sync& completer) override;
+  void CancelControl(CancelControlRequest& request,
+                     CancelControlCompleter::Sync& completer) override;
   void SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) override;
   // Stubs for FIDL HCI
   void GetMaxDeviceCount(GetMaxDeviceCountCompleter::Sync& completer) override {
@@ -194,6 +196,17 @@ class UsbXhci : public fdf::DriverBase2,
       uint32_t device_id, uint8_t ep_address,
       const fbl::RefPtr<DeviceState>& expected_state = nullptr);
   fpromise::promise<void, zx_status_t> UsbHciCancelAllAsync(uint32_t device_id, uint8_t ep_address);
+  // Enumerates a device attached to |port| of hub |device_id|. Evaluates
+  // lazily; callers must call it only while UsbXhci is initialized, schedule
+  // it on kPrimaryInterrupter, and complete or destroy the returned promise
+  // before Stop() begins (or before UsbXhci is destroyed if Stop() is not
+  // called). Returns ZX_ERR_IO_NOT_PRESENT if the controller is halted or
+  // stopping or the hub slot is absent, uninstalled, disconnecting, or
+  // unconfigured; ZX_ERR_INVALID_ARGS on invalid device_id, port outside
+  // [1, 255], speed outside UsbSpeed [kFull..kEnhancedSuper], or
+  // hub_depth >= 5; or any error from EnumerateDevice().
+  fpromise::promise<void, zx_status_t> UsbHciHubDeviceAddedAsync(uint32_t device_id, uint32_t port,
+                                                                 usb_speed_t speed);
 
   bool Running() const;
 
@@ -212,6 +225,14 @@ class UsbXhci : public fdf::DriverBase2,
 
   TRBPromise EnableSlotCommand();
 
+  // Issues Address Device (BSR=0 or BSR=1). Keeps any pre-populated tt_info;
+  // returns ZX_ERR_INVALID_ARGS on invalid slot_id or if a Low-/Full-Speed
+  // device behind a High-Speed hub lacks both hub_state and tt_info,
+  // ZX_ERR_IO_NOT_PRESENT if the slot is absent or disconnecting or the
+  // controller is halted or stopping, ZX_ERR_NO_MEMORY on command-context
+  // allocation failure or DMA addresses exceeding 32 bits on 32-bit
+  // controllers, or an error from InitializeSlotBuffer(), Endpoint::Init(),
+  // InitializeOutputContextBuffer(), or TrySubmitCommand().
   TRBPromise AddressDeviceCommand(uint8_t slot_id, uint8_t port_id, std::optional<HubInfo> hub_info,
                                   bool bsr);
 
@@ -762,8 +783,6 @@ class UsbXhci : public fdf::DriverBase2,
   // UsbHci Helper Functions
   // Queues a control request
   void UsbHciControlRequestQueue(Request request);
-  fpromise::promise<void, zx_status_t> UsbHciHubDeviceAddedAsync(uint32_t device_id, uint32_t port,
-                                                                 usb_speed_t speed);
 
   // InterrupterMapping: finds an interrupter. Currently finds the interrupter with the least
   // pressure.

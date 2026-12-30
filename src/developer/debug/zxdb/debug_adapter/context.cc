@@ -39,6 +39,7 @@
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_function_breakpoint.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_handles.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_launch.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_libs.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_next.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_pause.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_process.h"
@@ -46,6 +47,7 @@
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_stacktrace.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_step_in.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_step_out.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_sym_stat.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_terminate.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_threads.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_tracepoint.h"
@@ -351,12 +353,26 @@ void DebugAdapterContext::Init() {
     return OnRequestZxdbProcess(this, req);
   });
 
+  dap_->registerHandler([this, func](const dap::ZxdbSymStatRequest& req) {
+    DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
+        << "ZxdbSymStatRequest received";
+    return OnRequestZxdbSymStat(this, req);
+  });
+
   dap_->registerHandler(
       [this, func](const dap::ZxdbAspaceRequest& req,
                    std::function<void(dap::ResponseOrError<dap::ZxdbAspaceResponse>)> callback) {
         DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
             << "ZxdbAspaceRequest received";
         OnRequestZxdbAspace(this, req, std::move(callback));
+      });
+
+  dap_->registerHandler(
+      [this, func](const dap::ZxdbLibsRequest& req,
+                   std::function<void(dap::ResponseOrError<dap::ZxdbLibsResponse>)> callback) {
+        DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
+            << "ZxdbLibsRequest received";
+        OnRequestZxdbLibs(this, req, std::move(callback));
       });
 
   dap_->registerHandler(

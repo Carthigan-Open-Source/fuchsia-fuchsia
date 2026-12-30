@@ -97,7 +97,7 @@ _check_component_name_test = analysistest.make(
     },
 )
 
-def _coverage_shard_test_impl(ctx):
+def _debugdata_shard_test_impl(ctx):
     env = analysistest.begin(ctx)
 
     actions = analysistest.target_actions(env)
@@ -106,7 +106,7 @@ def _coverage_shard_test_impl(ctx):
     asserts.equals(env, 1, len(compile_actions))
     compile_argv = compile_actions[0].argv
 
-    if not ctx.attr.expect_merge:
+    if not ctx.attr.expected_shard:
         asserts.equals(env, 0, len(merge_actions))
         asserts.true(
             env,
@@ -125,8 +125,8 @@ def _coverage_shard_test_impl(ctx):
     asserts.equals(env, ctx.file.source_manifest.path, merge_srcs[0])
     asserts.true(
         env,
-        merge_srcs[1].endswith("/coverage.shard.cml"),
-        "Expected the SDK coverage shard, got: {}".format(merge_srcs[1]),
+        merge_srcs[1].endswith("/" + ctx.attr.expected_shard),
+        "Expected the SDK's {}, got: {}".format(ctx.attr.expected_shard, merge_srcs[1]),
     )
 
     asserts.true(
@@ -150,25 +150,28 @@ def _coverage_shard_test_impl(ctx):
 _ENABLED_FEATURES_FLAG = str(Label("@rules_fuchsia//fuchsia_rules_common/build_flags:enabled_features"))
 _FUCHSIA_X64_PLATFORM = str(Label("@rules_fuchsia//fuchsia/constraints/platforms:fuchsia_x64"))
 
-def _coverage_config_settings(enabled_features, features = []):
-    """Returns settings that select coverage only through the arguments."""
+def _debugdata_config_settings(enabled_features, features = [], collect_code_coverage = False):
+    """Returns settings that select a variant only through the arguments."""
     return {
         # Without a Fuchsia platform, the target under test is incompatible
         # and Bazel skips the test.
         "//command_line_option:platforms": _FUCHSIA_X64_PLATFORM,
-        "//command_line_option:collect_code_coverage": False,
+        "//command_line_option:collect_code_coverage": collect_code_coverage,
         "//command_line_option:features": features,
         _ENABLED_FEATURES_FLAG: enabled_features,
     }
 
-def _make_coverage_shard_test(enabled_features, features = []):
+def _make_debugdata_shard_test(enabled_features, **kwargs):
     return analysistest.make(
-        _coverage_shard_test_impl,
+        _debugdata_shard_test_impl,
         attrs = {
-            "expect_merge": attr.bool(mandatory = True),
+            "expected_shard": attr.string(
+                doc = "The file name of the merged shard, or empty if nothing is merged.",
+                mandatory = True,
+            ),
             "source_manifest": attr.label(allow_single_file = [".cml"], mandatory = True),
         },
-        config_settings = _coverage_config_settings(enabled_features, features),
+        config_settings = _debugdata_config_settings(enabled_features, **kwargs),
     )
 
 def _coverage_shard_conflict_test_impl(ctx):
@@ -189,15 +192,19 @@ _coverage_shard_conflict_test = analysistest.make(
     attrs = {
         "expected_cm_file_names": attr.string_list(mandatory = True),
     },
-    config_settings = _coverage_config_settings(["coverage"]),
+    config_settings = _debugdata_config_settings(["coverage"]),
 )
 
-_no_features_shard_test = _make_coverage_shard_test([])
-_coverage_shard_test = _make_coverage_shard_test(["coverage"])
-_coverage_cts_shard_test = _make_coverage_shard_test(["coverage-cts"])
-_coverage_rust_shard_test = _make_coverage_shard_test(["coverage-rust"])
-_bazel_feature_shard_test = _make_coverage_shard_test([], features = ["coverage"])
-_disabled_bazel_feature_shard_test = _make_coverage_shard_test(["coverage"], features = ["-coverage"])
+_no_features_shard_test = _make_debugdata_shard_test([])
+_coverage_shard_test = _make_debugdata_shard_test(["coverage"])
+_coverage_cts_shard_test = _make_debugdata_shard_test(["coverage-cts"])
+_coverage_rust_shard_test = _make_debugdata_shard_test(["coverage-rust"])
+_bazel_feature_shard_test = _make_debugdata_shard_test([], features = ["coverage"])
+_disabled_bazel_feature_shard_test = _make_debugdata_shard_test(["coverage"], features = ["-coverage"])
+_profile_shard_test = _make_debugdata_shard_test(["profile"])
+_profile_rust_shard_test = _make_debugdata_shard_test(["profile-rust"])
+_profile_and_coverage_shard_test = _make_debugdata_shard_test(["profile"], collect_code_coverage = True)
+_disabled_profile_shard_test = _make_debugdata_shard_test(["profile"], features = ["-profile"])
 
 def _test_provider():
     make_fake_component_manifest(
@@ -418,25 +425,25 @@ def _test_coverage_shard():
         name = "check_coverage_shard_not_merged_without_features",
         target_under_test = ":component_manifest_for_coverage_shard",
         source_manifest = "meta/foo.cml",
-        expect_merge = False,
+        expected_shard = "",
     )
     _coverage_shard_test(
         name = "check_coverage_shard_merged_for_coverage",
         target_under_test = ":component_manifest_for_coverage_shard",
         source_manifest = "meta/foo.cml",
-        expect_merge = True,
+        expected_shard = "coverage.shard.cml",
     )
     _coverage_cts_shard_test(
         name = "check_coverage_shard_merged_for_coverage_cts",
         target_under_test = ":component_manifest_for_coverage_shard",
         source_manifest = "meta/foo.cml",
-        expect_merge = True,
+        expected_shard = "coverage.shard.cml",
     )
     _coverage_rust_shard_test(
         name = "check_coverage_shard_merged_for_coverage_rust",
         target_under_test = ":component_manifest_for_coverage_shard",
         source_manifest = "meta/foo.cml",
-        expect_merge = True,
+        expected_shard = "coverage.shard.cml",
     )
 
     # `--features` turns coverage on or off, like in the C++ toolchain.
@@ -444,13 +451,13 @@ def _test_coverage_shard():
         name = "check_coverage_shard_merged_for_bazel_feature",
         target_under_test = ":component_manifest_for_coverage_shard",
         source_manifest = "meta/foo.cml",
-        expect_merge = True,
+        expected_shard = "coverage.shard.cml",
     )
     _disabled_bazel_feature_shard_test(
         name = "check_coverage_shard_not_merged_for_disabled_bazel_feature",
         target_under_test = ":component_manifest_for_coverage_shard",
         source_manifest = "meta/foo.cml",
-        expect_merge = False,
+        expected_shard = "",
     )
 
     # A plain `.cml` file is compiled by a target that `fuchsia_component()`
@@ -464,7 +471,7 @@ def _test_coverage_shard():
         name = "check_coverage_shard_merged_for_uncompiled_cml_manifest_file",
         target_under_test = ":component_for_coverage_shard_ensure_compiled_manifest",
         source_manifest = "meta/foo.cml",
-        expect_merge = True,
+        expected_shard = "coverage.shard.cml",
     )
 
     # Merged manifests in one package must not conflict. The two targets above
@@ -507,12 +514,49 @@ def _test_coverage_shard():
         ],
     )
 
-# Entry point from the BUILD file; macro for running each test case's macro and
-# declaring a test suite that wraps them together.
+def _test_profile_shard():
+    fuchsia_component_manifest(
+        name = "component_manifest_for_profile_shard",
+        src = "meta/foo.cml",
+    )
+    _profile_shard_test(
+        name = "check_profile_shard_merged_for_profile",
+        target_under_test = ":component_manifest_for_profile_shard",
+        source_manifest = "meta/foo.cml",
+        expected_shard = "profile.shard.cml",
+    )
+    _profile_rust_shard_test(
+        name = "check_profile_shard_merged_for_profile_rust",
+        target_under_test = ":component_manifest_for_profile_shard",
+        source_manifest = "meta/foo.cml",
+        expected_shard = "profile.shard.cml",
+    )
+
+    # The profile shard wins if coverage is also enabled.
+    _profile_and_coverage_shard_test(
+        name = "check_profile_shard_merged_for_profile_and_coverage",
+        target_under_test = ":component_manifest_for_profile_shard",
+        source_manifest = "meta/foo.cml",
+        expected_shard = "profile.shard.cml",
+    )
+    _disabled_profile_shard_test(
+        name = "check_profile_shard_not_merged_for_disabled_bazel_feature",
+        target_under_test = ":component_manifest_for_profile_shard",
+        source_manifest = "meta/foo.cml",
+        expected_shard = "",
+    )
+
 def fuchsia_component_test_suite(name, **kwargs):
+    """Declares every test case in this file and a test suite that wraps them.
+
+    Args:
+        name: The name of the test suite.
+        **kwargs: Additional arguments for the test suite.
+    """
     _test_provider()
     _test_setting_component_names()
     _test_coverage_shard()
+    _test_profile_shard()
 
     native.test_suite(
         name = name,
@@ -538,6 +582,12 @@ def fuchsia_component_test_suite(name, **kwargs):
             ":check_coverage_shard_merged_for_bazel_feature",
             ":check_coverage_shard_not_merged_for_disabled_bazel_feature",
             ":check_coverage_shard_merged_without_conflicts",
+
+            # _test_profile_shard
+            ":check_profile_shard_merged_for_profile",
+            ":check_profile_shard_merged_for_profile_rust",
+            ":check_profile_shard_merged_for_profile_and_coverage",
+            ":check_profile_shard_not_merged_for_disabled_bazel_feature",
         ],
         **kwargs
     )

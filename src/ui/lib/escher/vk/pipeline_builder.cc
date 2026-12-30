@@ -23,8 +23,14 @@ static Hash GenerateHash(const void* bytes, size_t num_bytes) {
 
 PipelineBuilder::PipelineBuilder(vk::Device device) : device_(device), weak_factory_(this) {
   FX_DCHECK(device);
+  TRACE_DURATION("gfx", "PipelineBuilder[constructor]");
 
-  // There is no StorePipelineCacheDataCallback, so hash will never be computed again.
+  // Always create an in-process `vk::PipelineCache` even without persistence so repeated pipeline
+  // creation calls (for example during `WarmPipelineCache()`) share compiled shader and pipeline
+  // state instead of recompiling from scratch each time.
+  cache_ = ESCHER_CHECKED_VK_RESULT(device_.createPipelineCache(vk::PipelineCacheCreateInfo{}));
+
+  // There is no `StorePipelineCacheDataCallback`, so `hash_` will never be computed again.
   hash_.val = 0;
 }
 

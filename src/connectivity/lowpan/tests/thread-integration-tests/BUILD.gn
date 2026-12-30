@@ -11,5 +11,6 @@ group("tests") {
     "baseline:tests",
     "common:tests",
     "nat64:tests",
+    "srp:tests",
   ]
 }

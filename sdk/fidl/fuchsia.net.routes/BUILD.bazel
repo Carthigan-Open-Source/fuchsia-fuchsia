@@ -22,6 +22,7 @@ fidl_library(
     deps = [
         "//sdk/fidl/fuchsia.net",
         "//sdk/fidl/fuchsia.net.matchers",
+        "//sdk/fidl/fuchsia.net.resources",
         "//zircon/vdso/zx",
     ],
 )

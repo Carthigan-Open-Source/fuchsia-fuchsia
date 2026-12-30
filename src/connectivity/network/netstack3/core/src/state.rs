@@ -5,9 +5,12 @@
 //! Structs containing the entire stack state.
 
 use lock_order::lock::UnlockedAccess;
+use net_types::ip::{Ip, Ipv4, Ipv6};
 use netstack3_base::{BuildableCoreContext, ContextProvider, CoreTimerContext, CtxPair};
+use netstack3_device::ipsec::IpsecWeakDeviceId;
 use netstack3_device::{DeviceId, DeviceLayerState};
 use netstack3_ip::icmp::IcmpState;
+use netstack3_ip::ipsec::IpsecState;
 use netstack3_ip::{self as ip, IpLayerIpExt, IpLayerTimerId, IpStateInner, Ipv4State, Ipv6State};
 
 use crate::api::CoreApi;
@@ -43,8 +46,12 @@ impl StackStateBuilder {
     pub fn build_with_ctx<BC: BindingsContext>(self, bindings_ctx: &mut BC) -> StackState<BC> {
         StackState {
             transport: self.transport.build_with_ctx(bindings_ctx),
-            ipv4: self.ipv4.build::<StackState<BC>, _, _>(bindings_ctx),
-            ipv6: self.ipv6.build::<StackState<BC>, _, _>(bindings_ctx),
+            ip: IpLayerState {
+                ipv4: self.ipv4.build::<StackState<BC>, _, _>(bindings_ctx),
+                ipv6: self.ipv6.build::<StackState<BC>, _, _>(bindings_ctx),
+                ipsec_v4: Default::default(),
+                ipsec_v6: Default::default(),
+            },
             device: Default::default(),
         }
     }
@@ -57,11 +64,18 @@ impl<BC: BindingsContext> BuildableCoreContext<BC> for StackState<BC> {
     }
 }
 
+/// The state associated with the IP layer.
+pub(crate) struct IpLayerState<BT: BindingsTypes> {
+    pub(crate) ipv4: Ipv4State<DeviceId<BT>, BT>,
+    pub(crate) ipv6: Ipv6State<DeviceId<BT>, BT>,
+    pub(crate) ipsec_v4: IpsecState<Ipv4, IpsecWeakDeviceId<BT>, BT>,
+    pub(crate) ipsec_v6: IpsecState<Ipv6, IpsecWeakDeviceId<BT>, BT>,
+}
+
 /// The state associated with the network stack.
 pub struct StackState<BT: BindingsTypes> {
     pub(crate) transport: TransportLayerState<BT>,
-    pub(crate) ipv4: Ipv4State<DeviceId<BT>, BT>,
-    pub(crate) ipv6: Ipv6State<DeviceId<BT>, BT>,
+    pub(crate) ip: IpLayerState<BT>,
     pub(crate) device: DeviceLayerState<BT>,
 }
 
@@ -75,11 +89,15 @@ impl<BT: BindingsTypes> StackState<BT> {
     }
 
     pub(crate) fn inner_ip_state<I: IpLayerIpExt>(&self) -> &IpStateInner<I, DeviceId<BT>, BT> {
-        I::map_ip((), |()| &self.ipv4.inner, |()| &self.ipv6.inner)
+        I::map_ip((), |()| &self.ip.ipv4.inner, |()| &self.ip.ipv6.inner)
     }
 
     pub(crate) fn inner_icmp_state<I: IpLayerIpExt>(&self) -> &IcmpState<I, BT> {
-        I::map_ip((), |()| &self.ipv4.icmp.inner, |()| &self.ipv6.icmp.inner)
+        I::map_ip((), |()| &self.ip.ipv4.icmp.inner, |()| &self.ip.ipv6.icmp.inner)
+    }
+
+    pub(crate) fn ipsec_state<I: Ip>(&self) -> &IpsecState<I, IpsecWeakDeviceId<BT>, BT> {
+        I::map_ip((), |()| &self.ip.ipsec_v4, |()| &self.ip.ipsec_v6)
     }
 }
 
@@ -94,11 +112,11 @@ impl<BT: BindingsTypes> StackState<BT> {
     }
     /// Accessor for IPv4 state.
     pub fn ipv4(&self) -> &Ipv4State<DeviceId<BT>, BT> {
-        &self.ipv4
+        &self.ip.ipv4
     }
     /// Accessor for IPv6 state.
     pub fn ipv6(&self) -> &Ipv6State<DeviceId<BT>, BT> {
-        &self.ipv6
+        &self.ip.ipv6
     }
     /// Accessor for device state.
     pub fn device(&self) -> &DeviceLayerState<BT> {

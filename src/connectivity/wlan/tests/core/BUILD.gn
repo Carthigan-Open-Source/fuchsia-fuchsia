@@ -2,88 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/host.gni")
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/python/python_mobly_test.gni")
-import("//build/testing/environments.gni")
-import("//build/testing/host_test_data.gni")
 import("./test_lists.gni")
 
 assert(is_host, "WLAN end-to-end tests only supported for host testing")
-
-python_mobly_test("create_ap_iface_with_null_mac_test") {
-  main_source = "CreateApIfaceWithNullMacTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("create_ap_iface_with_particular_mac_test") {
-  main_source = "CreateApIfaceWithParticularMacTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("create_client_iface_with_null_mac_test") {
-  main_source = "CreateClientIfaceWithNullMacTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("create_client_iface_with_particular_mac_test") {
-  main_source = "CreateClientIfaceWithParticularMacTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("create_client_iface_with_invalid_mac_test") {
-  main_source = "CreateClientIfaceWithInvalidMacTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("country_code_test") {
-  main_source = "CountryCodeTest.py"
-  libraries = [
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("connect_to_ap_test") {
-  main_source = "ConnectToApTest.py"
-  libraries = [
-    "//src/connectivity/wlan/tests/common",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-  ]
-}
-
-python_mobly_test("association_rejection_test") {
-  main_source = "AssociationRejectionTest.py"
-  libraries = [
-    "//src/connectivity/wlan/tests/common",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-  ]
-}
 
 python_mobly_test("firmware_power_modes_test") {
   main_source = "FirmwarePowerModesTest.py"
@@ -108,64 +31,6 @@ python_mobly_test("firmware_power_modes_test") {
   produces_perf_results = true
 }
 
-python_mobly_test("phy_existence_test") {
-  main_source = "PhyExistenceTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("phy_reset_test") {
-  main_source = "PhyResetTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
-}
-
-python_mobly_test("roam_request_test") {
-  main_source = "RoamRequestTest.py"
-  libraries = [
-    "//src/connectivity/wlan/tests/common",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-  ]
-}
-
-# Excludes the expected fail permutations, which take significantly longer to
-# run.
-python_mobly_test("roam_request_test_should_succeed") {
-  main_source = "RoamRequestTest.py"
-  libraries = [
-    "//src/connectivity/wlan/tests/common",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-  ]
-  test_cases = [ "re:.*should_succeed" ]
-  timeout_secs = 400
-}
-
-python_mobly_test("sar_setting_test") {
-  main_source = "SARSettingTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-  ]
-}
-
 python_mobly_test("scan_test") {
   main_source = "ScanTest.py"
   libraries = [
@@ -182,14 +47,6 @@ python_mobly_test("scan_test") {
   data_sources = [ "//src/tests/end_to_end/perf/expected_metric_names/fuchsia.wlan.test_scan_while_connected.txt" ]
 
   produces_perf_results = true
-}
-
-python_mobly_test("driver_restart_test") {
-  main_source = "DriverRestartTest.py"
-  libraries = [
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-  ]
 }
 
 _throughput_odpm_data_sources = [
@@ -291,51 +148,6 @@ foreach(profile, _testbed_qualification_profiles) {
     }
     test_cases = [ "re:^test_${profile.name}_.*" ]
   }
-}
-
-python_mobly_test("phy_compliance_ac_test") {
-  main_source = "PhyCompliance11ACTest.py"
-  libraries = [
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
-  ]
-}
-
-python_mobly_test("phy_compliance_n_test") {
-  main_source = "PhyCompliance11NTest.py"
-  libraries = [
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
-  ]
-}
-
-python_mobly_test("phy_compliance_abg_test") {
-  main_source = "PhyComplianceABGTest.py"
-  libraries = [
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
-    "//sdk/fidl/fuchsia.wlan.device.service:fuchsia.wlan.device.service_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_host_test_data",
-    "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_host_test_data",
-    "//src/testing/end_to_end/honeydew",
-    "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
-    "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
-  ]
 }
 
 python_mobly_test("rvr_test_2g_tx") {
@@ -495,4 +307,97 @@ group("tests_for_fyi_performance") {
 group("tests_for_fyi_long") {
   testonly = true
   public_deps = core_tests_for_fyi_long  # Edit in test_lists.gni
+}
+
+# Mobly E2E tests defined in BUILD.bazel. These suites keep the GN labels
+# that other GN targets (including downstream vendor bundles) reference.
+bazel_test_suite("create_ap_iface_with_null_mac_test") {
+  tests = [
+    "//src/connectivity/wlan/tests/core:create_ap_iface_with_null_mac_test",
+  ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("create_ap_iface_with_particular_mac_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:create_ap_iface_with_particular_mac_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("create_client_iface_with_null_mac_test") {
+  tests = [
+    "//src/connectivity/wlan/tests/core:create_client_iface_with_null_mac_test",
+  ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("create_client_iface_with_particular_mac_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:create_client_iface_with_particular_mac_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("create_client_iface_with_invalid_mac_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:create_client_iface_with_invalid_mac_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("country_code_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:country_code_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("connect_to_ap_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:connect_to_ap_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("association_rejection_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:association_rejection_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("phy_existence_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:phy_existence_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("phy_reset_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:phy_reset_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("roam_request_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:roam_request_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+# The Bazel name of this test ends in `_test`, unlike its GN label.
+bazel_test_suite("roam_request_test_should_succeed") {
+  tests =
+      [ "//src/connectivity/wlan/tests/core:roam_request_should_succeed_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("sar_setting_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:sar_setting_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("driver_restart_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:driver_restart_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("phy_compliance_ac_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:phy_compliance_ac_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("phy_compliance_n_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:phy_compliance_n_test" ]
+  test_kinds = [ "e2e" ]
+}
+
+bazel_test_suite("phy_compliance_abg_test") {
+  tests = [ "//src/connectivity/wlan/tests/core:phy_compliance_abg_test" ]
+  test_kinds = [ "e2e" ]
 }

@@ -12,14 +12,12 @@ class Command(BaseCommand):
     """CLI command definition for `modules`."""
 
     COMMAND_NAME = COMMAND_NAME
-    ALIASES = ["libs", "sym-stat", "sym_stat"]
 
     @staticmethod
     def register_cli(subparsers: Any) -> None:
         """Registers the `modules` subparser and arguments."""
         mod_parser = subparsers.add_parser(
             Command.COMMAND_NAME,
-            aliases=Command.ALIASES,
             help=(
                 "List loaded .so modules, base addresses, Build IDs, and DWARF"
                 " symbol status"

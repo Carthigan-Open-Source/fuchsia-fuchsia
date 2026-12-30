@@ -1208,6 +1208,7 @@ async fn route_table_is_cleaned_up_after_rules_and_routes_deleted<
             state,
             fnet_routes_ext::WatcherOptions {
                 table_interest: Some(fnet_routes::TableInterest::All(fnet_routes::All)),
+                wake_group: None,
             },
         )
         .expect("get routes watcher")
@@ -1698,6 +1699,7 @@ async fn netlink_add_routes_in_local_table<I: FidlRouteIpExt + FidlRouteAdminIpE
             &state,
             fnet_routes_ext::WatcherOptions {
                 table_interest: Some(fnet_routes::TableInterest::Only(table_id.get())),
+                wake_group: None,
             },
         )
         .expect("convert to stream")

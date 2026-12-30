@@ -271,7 +271,7 @@ The kernel must accept every supported version.
   information once in the newest internal form, then convert it to the
   requested version before you copy it out. See the handling of
   `ZX_INFO_VMO_V1`, `ZX_INFO_VMO_V2`, and `ZX_INFO_VMO_V3` in
-  [`object_info.rs`][object-info-rs] and the `vmo_info_to_version` and
+  [`object_info.rs`][object-info-rs] and the `vmo_info_version_bytes` and
   `MapsInfoVersion` helpers in [`memory_stats.rs`][memory-stats-rs].
 * **Input structs** (for example, `zx_clock_update()` arguments or
   `zx_job_set_policy()` policies): Decode the version from the version channel,

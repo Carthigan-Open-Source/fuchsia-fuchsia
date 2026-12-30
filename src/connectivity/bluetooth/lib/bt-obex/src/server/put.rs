@@ -142,7 +142,7 @@ impl ServerOperation for PutOperation {
                 };
                 let response =
                     ResponsePacket::new_no_data(ResponseCode::Continue, response_headers);
-                Ok(OperationRequest::single_response(response))
+                Ok(OperationRequest::SendPacket(response))
             }
             State::Request { headers, staged_data } if code == OpCode::PutFinal => {
                 // A final PUT request may contain an EndOfBody header specifying user data (among
@@ -174,16 +174,16 @@ impl ServerOperation for PutOperation {
         }
     }
 
-    fn handle_application_response(
+    fn handle_application_result(
         &mut self,
-        response: Result<ApplicationResponse, ObexOperationError>,
-    ) -> Result<Vec<ResponsePacket>, Error> {
+        result: Result<ApplicationResponse, ObexOperationError>,
+    ) -> Result<Option<ResponsePacket>, Error> {
         // Only expect a response when all request packets have been received.
         if !matches!(self.state, State::RequestPhaseComplete) {
             return Err(Error::operation(OpCode::Put, "invalid state"));
         }
 
-        let response = match response {
+        let response = match result {
             Ok(ApplicationResponse::Put(response_headers)) => {
                 ResponsePacket::new_no_data(ResponseCode::Ok, response_headers)
             }
@@ -199,7 +199,7 @@ impl ServerOperation for PutOperation {
             }
         };
         self.state = State::Complete;
-        Ok(vec![response])
+        Ok(Some(response))
     }
 }
 
@@ -210,7 +210,14 @@ mod tests {
     use assert_matches::assert_matches;
 
     use crate::header::HeaderIdentifier;
-    use crate::server::test_utils::expect_single_packet;
+
+    #[track_caller]
+    fn expect_packet(request: OperationRequest) -> ResponsePacket {
+        let OperationRequest::SendPacket(packet) = request else {
+            panic!("Expected outgoing packet, got: {request:?}");
+        };
+        packet
+    }
 
     #[fuchsia::test]
     fn single_stage_put_success() {
@@ -234,11 +241,12 @@ mod tests {
 
         // Application accepts and returns informational headers in the final response.
         let response_headers = HeaderSet::from_header(Header::name("assigned_handle"));
-        let responses = operation
-            .handle_application_response(ApplicationResponse::accept_put(response_headers.clone()))
-            .expect("valid response");
-        assert_eq!(*responses[0].code(), ResponseCode::Ok);
-        assert_eq!(responses[0].headers(), &response_headers);
+        let response = operation
+            .handle_application_result(ApplicationResponse::accept_put(response_headers.clone()))
+            .expect("valid response")
+            .expect("immediate response");
+        assert_eq!(*response.code(), ResponseCode::Ok);
+        assert_eq!(response.headers(), &response_headers);
         assert!(operation.is_complete());
     }
 
@@ -252,7 +260,7 @@ mod tests {
         let headers1 = HeaderSet::from_header(Header::name("random file".into()));
         let request1 = RequestPacket::new_put(headers1);
         let response1 = operation.handle_peer_request(request1).expect("valid request");
-        let response_packet1 = expect_single_packet(response1);
+        let response_packet1 = expect_packet(response1);
         assert_eq!(*response_packet1.code(), ResponseCode::Continue);
         assert!(!operation.is_complete());
 
@@ -262,7 +270,7 @@ mod tests {
         let headers2 = HeaderSet::from_header(Header::Body(body2));
         let request2 = RequestPacket::new_put(headers2);
         let response2 = operation.handle_peer_request(request2).expect("valid request");
-        let response_packet2 = expect_single_packet(response2);
+        let response_packet2 = expect_packet(response2);
         assert_eq!(*response_packet2.code(), ResponseCode::Continue);
         assert!(!operation.is_complete());
 
@@ -281,11 +289,11 @@ mod tests {
         assert!(!operation.is_complete());
 
         // Simulate application accepting - expect a single outgoing packet acknowledging the PUT.
-        let responses4 = operation
-            .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new()))
-            .expect("valid response");
-        assert_eq!(responses4.len(), 1);
-        assert_eq!(*responses4[0].code(), ResponseCode::Ok);
+        let response = operation
+            .handle_application_result(ApplicationResponse::accept_put(HeaderSet::new()))
+            .expect("valid response")
+            .expect("immediate response");
+        assert_eq!(*response.code(), ResponseCode::Ok);
         assert!(operation.is_complete());
     }
 
@@ -300,7 +308,7 @@ mod tests {
                 .unwrap();
         let request1 = RequestPacket::new_put(headers1);
         let response1 = operation.handle_peer_request(request1).expect("valid request");
-        let response_packet1 = expect_single_packet(response1);
+        let response_packet1 = expect_packet(response1);
         assert_eq!(*response_packet1.code(), ResponseCode::Continue);
         assert!(!operation.is_complete());
 
@@ -318,11 +326,11 @@ mod tests {
         assert!(!operation.is_complete());
 
         // Simulate application accepting - expect a single outgoing packet acknowledging the PUT.
-        let responses3 = operation
-            .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new()))
-            .expect("valid response");
-        assert_eq!(responses3.len(), 1);
-        assert_eq!(*responses3[0].code(), ResponseCode::Ok);
+        let response = operation
+            .handle_application_result(ApplicationResponse::accept_put(HeaderSet::new()))
+            .expect("valid response")
+            .expect("immediate response");
+        assert_eq!(*response.code(), ResponseCode::Ok);
         assert!(operation.is_complete());
     }
 
@@ -341,7 +349,7 @@ mod tests {
         .unwrap();
         let request1 = RequestPacket::new_put(headers1);
         let response1 = operation.handle_peer_request(request1).expect("valid request");
-        let response_packet1 = expect_single_packet(response1);
+        let response_packet1 = expect_packet(response1);
         assert_eq!(*response_packet1.code(), ResponseCode::Continue);
         let received_srm = response_packet1
             .headers()
@@ -373,11 +381,11 @@ mod tests {
         assert!(!operation.is_complete());
 
         // Simulate application accepting - expect a single outbound packet acknowledging the PUT.
-        let responses4 = operation
-            .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new()))
-            .expect("valid response");
-        assert_eq!(responses4.len(), 1);
-        assert_eq!(*responses4[0].code(), ResponseCode::Ok);
+        let response = operation
+            .handle_application_result(ApplicationResponse::accept_put(HeaderSet::new()))
+            .expect("valid response")
+            .expect("immediate response");
+        assert_eq!(*response.code(), ResponseCode::Ok);
         assert!(operation.is_complete());
     }
 
@@ -387,10 +395,12 @@ mod tests {
 
         let headers = HeaderSet::from_header(Header::Description("not allowed".into()));
         let reject = Err((ResponseCode::Forbidden, headers));
-        let response_packets =
-            operation.handle_application_response(reject).expect("valid response");
-        assert_eq!(*response_packets[0].code(), ResponseCode::Forbidden);
-        assert!(response_packets[0].headers().contains_header(&HeaderIdentifier::Description));
+        let response = operation
+            .handle_application_result(reject)
+            .expect("valid response")
+            .expect("immediate response");
+        assert_eq!(*response.code(), ResponseCode::Forbidden);
+        assert!(response.headers().contains_header(&HeaderIdentifier::Description));
         assert!(operation.is_complete());
     }
 
@@ -415,8 +425,7 @@ mod tests {
         // Receiving a response before the request phase is complete is an Error.
         let mut operation = PutOperation::new(/*srm_supported=*/ false);
         assert_matches!(
-            operation
-                .handle_application_response(ApplicationResponse::accept_put(HeaderSet::new())),
+            operation.handle_application_result(ApplicationResponse::accept_put(HeaderSet::new())),
             Err(Error::OperationError { .. })
         );
 
@@ -424,7 +433,7 @@ mod tests {
         let mut operation = PutOperation::new_at_state(State::RequestPhaseComplete);
         let invalid = ApplicationResponse::accept_get(vec![], HeaderSet::new());
         assert_matches!(
-            operation.handle_application_response(invalid),
+            operation.handle_application_result(invalid),
             Err(Error::OperationError { .. })
         );
     }
@@ -441,10 +450,10 @@ mod tests {
 
         // Application accepts delete request and returns optional response headers.
         let response_headers = HeaderSet::from_header(Header::Description("deleted".into()));
-        let final_responses = operation
-            .handle_application_response(ApplicationResponse::accept_put(response_headers.clone()))
-            .expect("valid application response");
-        let final_response = final_responses.first().expect("one response");
+        let final_response = operation
+            .handle_application_result(ApplicationResponse::accept_put(response_headers.clone()))
+            .expect("valid application response")
+            .expect("immediate response");
         assert_eq!(*final_response.code(), ResponseCode::Ok);
         assert_eq!(final_response.headers(), &response_headers);
         assert!(operation.is_complete());
@@ -478,7 +487,7 @@ mod tests {
         let headers1 = HeaderSet::from_header(Header::Body(body1));
         let request1 = RequestPacket::new_put(headers1);
         let response1 = operation.handle_peer_request(request1).expect("valid request");
-        let response_packet1 = expect_single_packet(response1);
+        let response_packet1 = expect_packet(response1);
         assert_eq!(*response_packet1.code(), ResponseCode::Continue);
         assert!(!operation.is_complete());
 

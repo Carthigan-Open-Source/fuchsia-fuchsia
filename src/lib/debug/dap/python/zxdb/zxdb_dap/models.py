@@ -482,4 +482,111 @@ class ZxdbHandlesResponse(Response):
     )
 
 
+class ZxdbModuleInfo(DapBaseModel):
+    """Module information returned by `zxdb.Libs` request.
+
+    Attributes:
+        load_address: Load address of the module (`int64_t` cast from
+            `uint64_t` base address).
+        name: Name of the module.
+        build_id: ELF build ID of the module.
+    """
+
+    load_address: int = 0
+    name: str
+    build_id: str
+
+
+class ZxdbLibsArguments(DapBaseModel):
+    """Arguments for `zxdb.Libs` request.
+
+    Attributes:
+        process_id: Positive process ID (KOID) to query modules for.
+        reload: Optional flag to force reloading symbols from the target
+            (defaults to False on the server when omitted).
+    """
+
+    process_id: int = Field(gt=0)
+    reload: bool | None = None
+
+
+class ZxdbLibsResponseBody(DapBaseModel):
+    """Body of response to `zxdb.Libs` request.
+
+    Attributes:
+        modules: List of loaded modules sorted by ascending load address.
+    """
+
+    modules: list[ZxdbModuleInfo] = Field(default_factory=list)
+
+
+class ZxdbLibsResponse(Response):
+    """Response to `zxdb.Libs` request."""
+
+    body: ZxdbLibsResponseBody
+
+
+class ZxdbSymbolIndexStatus(DapBaseModel):
+    """Symbol index status entry returned by `zxdb.SymStat`.
+
+    Attributes:
+        source_path: Path to the symbol index source (directory or ids.txt).
+        files_indexed: Number of indexed files (0 when `is_folder` is True).
+        is_folder: Whether the source is a `.build-id` folder rather than an
+            index file.
+    """
+
+    source_path: str = ""
+    files_indexed: int = 0
+    is_folder: bool = False
+
+
+class ZxdbModuleSymbolStatus(DapBaseModel):
+    """Per-module symbol status entry returned by `zxdb.SymStat`.
+
+    Attributes:
+        name: Module or shared library name.
+        base: Module load base address.
+        build_id: ELF build ID string.
+        is_downloading: Whether symbols are currently being downloaded.
+        symbols_loaded: Whether symbols are loaded for the module.
+        symbol_file: Local path to the loaded symbol file, if any.
+        files_indexed: Number of source files indexed for the module.
+        functions_indexed: Number of functions indexed for the module.
+    """
+
+    name: str = ""
+    base: int = 0
+    build_id: str = ""
+    is_downloading: bool = False
+    symbols_loaded: bool = False
+    symbol_file: str = ""
+    files_indexed: int = 0
+    functions_indexed: int = 0
+
+
+class ZxdbSymStatArguments(DapBaseModel):
+    """Arguments for `zxdb.SymStat` request.
+
+    Attributes:
+        process_id: Optional process ID (KOID) to include module symbol status
+            for.
+    """
+
+    process_id: int | None = None
+
+
+class ZxdbSymStatResponseBody(DapBaseModel):
+    """Body of response to `zxdb.SymStat` request."""
+
+    index_status: list[ZxdbSymbolIndexStatus] = Field(default_factory=list)
+    modules: list[ZxdbModuleSymbolStatus] = Field(default_factory=list)
+
+
+class ZxdbSymStatResponse(Response):
+    """Response to `zxdb.SymStat` request."""
+
+    body: ZxdbSymStatResponseBody
+
+
 AsyncTaskNode.model_rebuild()

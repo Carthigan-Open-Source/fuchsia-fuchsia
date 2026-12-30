@@ -13,6 +13,7 @@ use fidl_fuchsia_bluetooth_sys::{
 use fuchsia_async as fasync;
 use fuchsia_bluetooth::types::io_capabilities::{InputCapability, OutputCapability};
 use fuchsia_bluetooth::types::{HostId, HostInfo, Peer, PeerId, addresses_to_custom_string};
+use fuchsia_bluetooth::util::SanitizedStr;
 use fuchsia_component::client::connect_to_protocol;
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
@@ -68,7 +69,7 @@ async fn get_hosts(state: &Mutex<State>) -> Result<String, Error> {
             addresses_to_custom_string(&host.addresses, "\n"),
             host.active.to_string(),
             format!("{:?}", host.technology),
-            host.local_name.clone().unwrap_or_else(|| "(unknown)".to_string()),
+            SanitizedStr(host.local_name.as_deref().unwrap_or("(unknown)")).to_string(),
             host.discoverable.to_string(),
             host.discovering.to_string(),
         ]);
@@ -1495,5 +1496,125 @@ mod tests {
         assert_eq!(handler.handle(Cmd::ListPeers, &[]).await.unwrap(), ReplControl::Continue);
         assert_eq!(handler.handle(Cmd::Controller, &[]).await.unwrap(), ReplControl::Continue);
         assert!(handler.handle(Cmd::SetController, &[]).await.is_err());
+    }
+
+    fn contains_unsafe_terminal_char_except_newline_and_tab(s: &str) -> bool {
+        s.chars().any(|c| {
+            if matches!(c, '\n' | '\t') {
+                return false;
+            }
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+    }
+
+    #[fuchsia::test]
+    async fn test_get_hosts_and_active_host_sanitize_local_name() {
+        let dirty = "Host\nFakeRow\r\x1b[2J\x1b]0;pwn\x07\0\x7f\u{0085}\u{009b}31m\u{2028}\u{2029}\u{202e}x\u{2066}y";
+        let benign = "Jürgen's \"Host\" 日本語 🎧";
+        let mut state = State::new();
+        state.hosts.push(custom_host(
+            HostId(0xbeef),
+            Address::Public([0x11, 0x00, 0x55, 0x7E, 0xDE, 0xAD]),
+            true,
+            false,
+            false,
+            Some(dirty.to_string()),
+        ));
+        state.hosts.push(custom_host(
+            HostId(0xabcd),
+            Address::Random([0x22, 0x00, 0x55, 0x7E, 0xDE, 0xAD]),
+            false,
+            false,
+            true,
+            Some(benign.to_string()),
+        ));
+        let state = Mutex::new(state);
+
+        let table = get_hosts(&state).await.unwrap();
+        // Title row, header separator, and 2 host rows (newlines in local_name must not split rows).
+        assert_eq!(table.lines().count(), 4, "unexpected table:\n{table}");
+        assert!(
+            !contains_unsafe_terminal_char_except_newline_and_tab(&table),
+            "unsafe char in:\n{table:?}"
+        );
+        assert!(table.contains(
+            r"Host\nFakeRow\r\u{1b}[2J\u{1b}]0;pwn\u{7}\u{0}\u{7f}\u{85}\u{9b}31m\u{2028}\u{2029}\u{202e}x\u{2066}y"
+        ));
+        assert!(table.contains(benign));
+
+        let active = get_active_host(&state).await.unwrap();
+        assert_eq!(active.lines().count(), 8, "unexpected active host:\n{active}");
+        assert!(
+            !contains_unsafe_terminal_char_except_newline_and_tab(&active),
+            "unsafe char in:\n{active:?}"
+        );
+        assert!(active.contains(
+            r"Host\nFakeRow\r\u{1b}[2J\u{1b}]0;pwn\u{7}\u{0}\u{7f}\u{85}\u{9b}31m\u{2028}\u{2029}\u{202e}x\u{2066}y"
+        ));
+        assert_eq!(state.lock().hosts[0].local_name.as_deref(), Some(dirty));
+    }
+
+    #[fuchsia::test]
+    fn test_get_peers_and_get_peer_sanitize_name() {
+        let dirty = "Buds\n\tBonded:\t\ttrue\r\x1b[2J\x1b]0;spoof\x07\0\x7f\u{0085}\u{009b}31m\u{2028}\u{2029}\u{202e}spoof\u{2066}";
+        let expected_escaped = r"Buds\n\tBonded:\t\ttrue\r\u{1b}[2J\u{1b}]0;spoof\u{7}\u{0}\u{7f}\u{85}\u{9b}31m\u{2028}\u{2029}\u{202e}spoof\u{2066}";
+        let benign = "Jürgen's \"Pixel\" Buds";
+        let mut state = State::new();
+        let _ = state.peers.insert(
+            PeerId(0xbeef),
+            named_peer(
+                PeerId(0xbeef),
+                Address::Public([0x11, 0x00, 0x55, 0x7E, 0xDE, 0xAD]),
+                Some(dirty.to_string()),
+            ),
+        );
+        let _ = state.peers.insert(
+            PeerId(0xabcd),
+            named_peer(
+                PeerId(0xabcd),
+                Address::Public([0x22, 0x00, 0x55, 0x7E, 0xDE, 0xAD]),
+                Some(benign.to_string()),
+            ),
+        );
+        let state = Mutex::new(state);
+
+        let show = get_peers(&[], &state, true);
+        assert!(
+            !contains_unsafe_terminal_char_except_newline_and_tab(&show),
+            "unsafe char in:\n{show:?}"
+        );
+        assert!(show.contains(expected_escaped));
+        assert!(show.contains(benign));
+
+        let single = get_peer(&["000000000000beef"], &state);
+        assert!(
+            !contains_unsafe_terminal_char_except_newline_and_tab(&single),
+            "unsafe char in:\n{single:?}"
+        );
+        assert!(single.contains(expected_escaped));
+        // Summary fields remain unspoofed (10 lines for Peer with name + appearance).
+        assert_eq!(single.lines().count(), 10, "unexpected peer output:\n{single}");
+
+        let list = get_peers(&[], &state, false);
+        assert!(
+            !contains_unsafe_terminal_char_except_newline_and_tab(&list),
+            "unsafe char in:\n{list:?}"
+        );
+        // Summary line, title row, header separator, and 2 peer rows.
+        assert_eq!(list.lines().count(), 5, "unexpected list output:\n{list}");
+
+        // Filtering still matches against the unsanitized stored peer name (including raw '\n').
+        assert!(get_peers(&["Buds\n"], &state, true).contains("Showing 1/2 peers\n"));
+        assert_eq!(state.lock().peers.get(&PeerId(0xbeef)).unwrap().name.as_deref(), Some(dirty));
     }
 }

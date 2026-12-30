@@ -54,8 +54,16 @@ type ServiceInstancePublicationOptions = table {
     /// default value is both IPv4 and IPv6.
     2: ip_versions IpVersions;
 
-    /// Whether a probe for conflicting instances should be performed prior to publishing the
-    /// instance. If this value is not supplied, probing is performed.
+    /// Ignored. Probing for conflicting instances is always performed prior to
+    /// publishing the instance, even if this field is set to `false`, to
+    /// enforce RFC 6762 conflict resolution.
+    ///
+    /// # Deprecation
+    ///
+    /// Omit this field. Probing is always performed, and this field will be
+    /// removed in a future API level.
+    // TODO(https://fxbug.dev/601322672): Remove `perform_probe`.
+    @available(deprecated=NEXT, note="Probing is always performed; omit this field.")
     3: perform_probe bool;
 };
 

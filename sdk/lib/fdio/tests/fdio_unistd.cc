@@ -349,6 +349,28 @@ TEST(UnistdTest, ReadAndWriteWithNegativeOffsets) {
   ASSERT_EQ(EINVAL, errno, "%s", strerror(errno));
 }
 
+TEST(UnistdTest, PreadvIovecNegative) {
+  std::string filename = TestTempDirPath() + "/preadv-iovec-negative-test";
+  fbl::unique_fd fd(open(filename.c_str(), O_CREAT | O_RDWR, 0666));
+  ASSERT_TRUE(fd, "open %d: %s", errno, strerror(errno));
+  struct iovec iov = {};
+  errno = 0;
+  ASSERT_EQ(-1, preadv(fd.get(), &iov, -1, 0));
+  ASSERT_EQ(EINVAL, errno, "%s", strerror(errno));
+  errno = 0;
+  ASSERT_EQ(-1, preadv(fd.get(), nullptr, -1, 0));
+  ASSERT_EQ(EINVAL, errno, "%s", strerror(errno));
+}
+
+TEST(UnistdTest, PreadvIovecZero) {
+  std::string filename = TestTempDirPath() + "/preadv-iovec-zero-test";
+  fbl::unique_fd fd(open(filename.c_str(), O_CREAT | O_RDWR, 0666));
+  ASSERT_TRUE(fd, "open %d: %s", errno, strerror(errno));
+  struct iovec iov = {};
+  ASSERT_EQ(0, preadv(fd.get(), &iov, 0, 0), "preadv %d: %s", errno, strerror(errno));
+  ASSERT_EQ(0, preadv(fd.get(), nullptr, 0, 0), "preadv %d: %s", errno, strerror(errno));
+}
+
 TEST(UnistdTest, PreadvIovecMaxSize) {
   std::string filename = TestTempDirPath() + "/preadv-iovec-max-size-test";
   fbl::unique_fd fd(open(filename.c_str(), O_CREAT | O_RDWR, 0666));
@@ -376,6 +398,28 @@ TEST(UnistdTest, PreadvIovecTooLarge) {
   }
   ASSERT_EQ(-1, preadv(fd.get(), iovec.data(), static_cast<int>(iovec.size()), 0));
   ASSERT_EQ(EINVAL, errno, "%s", strerror(errno));
+}
+
+TEST(UnistdTest, PwritevIovecNegative) {
+  std::string filename = TestTempDirPath() + "/pwritev-iovec-negative-test";
+  fbl::unique_fd fd(open(filename.c_str(), O_CREAT | O_RDWR, 0666));
+  ASSERT_TRUE(fd, "open %d: %s", errno, strerror(errno));
+  struct iovec iov = {};
+  errno = 0;
+  ASSERT_EQ(-1, pwritev(fd.get(), &iov, -1, 0));
+  ASSERT_EQ(EINVAL, errno, "%s", strerror(errno));
+  errno = 0;
+  ASSERT_EQ(-1, pwritev(fd.get(), nullptr, -1, 0));
+  ASSERT_EQ(EINVAL, errno, "%s", strerror(errno));
+}
+
+TEST(UnistdTest, PwritevIovecZero) {
+  std::string filename = TestTempDirPath() + "/pwritev-iovec-zero-test";
+  fbl::unique_fd fd(open(filename.c_str(), O_CREAT | O_RDWR, 0666));
+  ASSERT_TRUE(fd, "open %d: %s", errno, strerror(errno));
+  struct iovec iov = {};
+  ASSERT_EQ(0, pwritev(fd.get(), &iov, 0, 0), "pwritev %d: %s", errno, strerror(errno));
+  ASSERT_EQ(0, pwritev(fd.get(), nullptr, 0, 0), "pwritev %d: %s", errno, strerror(errno));
 }
 
 TEST(UnistdTest, PwritevIovecMaxSize) {

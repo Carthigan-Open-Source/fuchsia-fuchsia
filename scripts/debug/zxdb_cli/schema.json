@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "zxdb-cli Protocol Schema",
     "description": "JSON schema for requests and responses in the zxdb-cli UDS protocol",
-    "version": 26,
+    "version": 28,
     "requests": {
         "$defs": {
             "AspaceRequest": {
@@ -874,6 +874,60 @@
                 "title": "HelloRequest",
                 "type": "object"
             },
+            "LibsRequest": {
+                "description": "Request loaded modules (libraries) for a process.",
+                "properties": {
+                    "command": {
+                        "const": "libs",
+                        "default": "libs",
+                        "title": "Command",
+                        "type": "string"
+                    },
+                    "last_seen_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Last Seen Seq"
+                    },
+                    "ack_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Ack Seq"
+                    },
+                    "pid": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Pid"
+                    },
+                    "reload": {
+                        "default": false,
+                        "title": "Reload",
+                        "type": "boolean"
+                    }
+                },
+                "title": "LibsRequest",
+                "type": "object"
+            },
             "MemReadRequest": {
                 "description": "Read memory from a target process or stack frame.",
                 "properties": {
@@ -1430,6 +1484,55 @@
                 "title": "StopRequest",
                 "type": "object"
             },
+            "SymStatRequest": {
+                "description": "Request symbol index and process module symbol status.",
+                "properties": {
+                    "command": {
+                        "const": "sym-stat",
+                        "default": "sym-stat",
+                        "title": "Command",
+                        "type": "string"
+                    },
+                    "last_seen_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Last Seen Seq"
+                    },
+                    "ack_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Ack Seq"
+                    },
+                    "pid": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Pid"
+                    }
+                },
+                "title": "SymStatRequest",
+                "type": "object"
+            },
             "ThreadsRequest": {
                 "description": "Request list of threads.",
                 "properties": {
@@ -1907,6 +2010,7 @@
                 "get-state": "#/$defs/GetStateRequest",
                 "handles": "#/$defs/HandlesRequest",
                 "hello": "#/$defs/HelloRequest",
+                "libs": "#/$defs/LibsRequest",
                 "mem-read": "#/$defs/MemReadRequest",
                 "modules": "#/$defs/ModulesRequest",
                 "next": "#/$defs/NextRequest",
@@ -1915,6 +2019,7 @@
                 "start": "#/$defs/StartRequest",
                 "step-in": "#/$defs/StepInRequest",
                 "stop": "#/$defs/StopRequest",
+                "sym-stat": "#/$defs/SymStatRequest",
                 "threads": "#/$defs/ThreadsRequest",
                 "tracepoint": "#/$defs/TracepointRequest",
                 "variables": "#/$defs/VariablesRequest",
@@ -1967,6 +2072,9 @@
                 "$ref": "#/$defs/HelloRequest"
             },
             {
+                "$ref": "#/$defs/LibsRequest"
+            },
+            {
                 "$ref": "#/$defs/MemReadRequest"
             },
             {
@@ -1989,6 +2097,9 @@
             },
             {
                 "$ref": "#/$defs/StopRequest"
+            },
+            {
+                "$ref": "#/$defs/SymStatRequest"
             },
             {
                 "$ref": "#/$defs/ThreadsRequest"
@@ -2762,6 +2873,53 @@
                 "title": "HandlesResponse",
                 "type": "object"
             },
+            "LibModuleEntry": {
+                "additionalProperties": false,
+                "description": "Information about a loaded module in the target process.",
+                "properties": {
+                    "load_address": {
+                        "title": "Load Address",
+                        "type": "string"
+                    },
+                    "name": {
+                        "title": "Name",
+                        "type": "string"
+                    },
+                    "build_id": {
+                        "title": "Build Id",
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "load_address",
+                    "name",
+                    "build_id"
+                ],
+                "title": "LibModuleEntry",
+                "type": "object"
+            },
+            "LibsResponse": {
+                "additionalProperties": false,
+                "description": "Response containing loaded modules for a process.",
+                "properties": {
+                    "process_id": {
+                        "title": "Process Id",
+                        "type": "integer"
+                    },
+                    "modules": {
+                        "items": {
+                            "$ref": "#/$defs/LibModuleEntry"
+                        },
+                        "title": "Modules",
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "process_id"
+                ],
+                "title": "LibsResponse",
+                "type": "object"
+            },
             "MemReadResponse": {
                 "additionalProperties": false,
                 "description": "Structured response for the mem-read command.",
@@ -2911,6 +3069,54 @@
                     "base"
                 ],
                 "title": "ModuleEntry",
+                "type": "object"
+            },
+            "ModuleSymbolStatus": {
+                "additionalProperties": false,
+                "description": "Symbol loading status for a process module.",
+                "properties": {
+                    "name": {
+                        "default": "",
+                        "title": "Name",
+                        "type": "string"
+                    },
+                    "base": {
+                        "default": "0x0",
+                        "title": "Base",
+                        "type": "string"
+                    },
+                    "build_id": {
+                        "default": "",
+                        "title": "Build Id",
+                        "type": "string"
+                    },
+                    "is_downloading": {
+                        "default": false,
+                        "title": "Is Downloading",
+                        "type": "boolean"
+                    },
+                    "symbols_loaded": {
+                        "default": false,
+                        "title": "Symbols Loaded",
+                        "type": "boolean"
+                    },
+                    "symbol_file": {
+                        "default": "",
+                        "title": "Symbol File",
+                        "type": "string"
+                    },
+                    "files_indexed": {
+                        "default": 0,
+                        "title": "Files Indexed",
+                        "type": "integer"
+                    },
+                    "functions_indexed": {
+                        "default": 0,
+                        "title": "Functions Indexed",
+                        "type": "integer"
+                    }
+                },
+                "title": "ModuleSymbolStatus",
                 "type": "object"
             },
             "ModulesResponse": {
@@ -3079,6 +3285,63 @@
                     "column"
                 ],
                 "title": "StackFrame",
+                "type": "object"
+            },
+            "SymStatResponse": {
+                "additionalProperties": false,
+                "description": "Response containing symbol index status and process module symbol status.",
+                "properties": {
+                    "process_id": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Process Id"
+                    },
+                    "index_status": {
+                        "items": {
+                            "$ref": "#/$defs/SymbolIndexStatus"
+                        },
+                        "title": "Index Status",
+                        "type": "array"
+                    },
+                    "modules": {
+                        "items": {
+                            "$ref": "#/$defs/ModuleSymbolStatus"
+                        },
+                        "title": "Modules",
+                        "type": "array"
+                    }
+                },
+                "title": "SymStatResponse",
+                "type": "object"
+            },
+            "SymbolIndexStatus": {
+                "additionalProperties": false,
+                "description": "Status of a symbol index source.",
+                "properties": {
+                    "source_path": {
+                        "default": "",
+                        "title": "Source Path",
+                        "type": "string"
+                    },
+                    "files_indexed": {
+                        "default": 0,
+                        "title": "Files Indexed",
+                        "type": "integer"
+                    },
+                    "is_folder": {
+                        "default": false,
+                        "title": "Is Folder",
+                        "type": "boolean"
+                    }
+                },
+                "title": "SymbolIndexStatus",
                 "type": "object"
             },
             "ThreadEntry": {
@@ -3506,6 +3769,9 @@
                         "$ref": "#/$defs/ModulesResponse"
                     },
                     {
+                        "$ref": "#/$defs/LibsResponse"
+                    },
+                    {
                         "$ref": "#/$defs/AspaceResponse"
                     },
                     {
@@ -3525,6 +3791,9 @@
                     },
                     {
                         "$ref": "#/$defs/DiagnoseHangResponse"
+                    },
+                    {
+                        "$ref": "#/$defs/SymStatResponse"
                     },
                     {
                         "additionalProperties": true,

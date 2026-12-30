@@ -394,7 +394,6 @@
             "kernel_debug_broker.cm",
             "ktrace_provider.cm",
             "lib_loader_runner_cache.cm",
-            "overnetstack.cm",
             "ptysvc.cm",
             "realm_builder_server.cm",
             "remote",

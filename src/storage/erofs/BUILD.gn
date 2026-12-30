@@ -50,6 +50,7 @@ rustc_library("erofs") {
     "//src/starnix/modules/erofs:*",
     "//src/storage/erofs/component:*",
     "//src/storage/erofs/serializer:*",
+    "//src/storage/fxfs/test:*",
   ]
   deps = [
     "//sdk/rust/zx",

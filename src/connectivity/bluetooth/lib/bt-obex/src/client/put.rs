@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use bt_channel::Channel;
-use futures::SinkExt;
 use log::trace;
 use packet_encoding::Encodable;
 
@@ -48,8 +47,6 @@ pub struct PutOperation<'a, C> {
     transport: &'a mut ObexTransport<C>,
     /// Status of the operation.
     status: Status,
-    /// Maximum outbound OBEX packet size in bytes.
-    max_tx_packet_size: u16,
     /// The status of SRM for this operation. By default, SRM will be enabled if the transport
     /// supports it. However, it may be disabled if the peer requests to disable it.
     srm: SingleResponseMode,
@@ -59,16 +56,11 @@ pub struct PutOperation<'a, C> {
 }
 
 impl<'a, C: Channel> PutOperation<'a, C> {
-    pub(crate) fn new(
-        headers: HeaderSet,
-        transport: &'a mut ObexTransport<C>,
-        max_tx_packet_size: u16,
-    ) -> Self {
+    pub(crate) fn new(headers: HeaderSet, transport: &'a mut ObexTransport<C>) -> Self {
         let srm = transport.srm_supported().into();
         Self {
             transport,
             status: Status::NotStarted(headers),
-            max_tx_packet_size,
             srm,
             peer_srmp: SrmpState::default(),
         }
@@ -154,10 +146,6 @@ impl<'a, C: Channel> PutOperation<'a, C> {
         } else {
             (OpCode::Put, RequestPacket::new_put(headers), ResponseCode::Continue)
         };
-        let max_tx_packet_size = usize::from(self.max_tx_packet_size);
-        if request.encoded_len() > max_tx_packet_size {
-            return Err(Error::packet_too_large(request.encoded_len(), max_tx_packet_size));
-        }
         trace!("Making outgoing PUT request: {request:?}");
         self.transport.send(request).await?;
         trace!("Successfully made PUT request");
@@ -192,7 +180,7 @@ impl<'a, C: Channel> PutOperation<'a, C> {
     ) -> Result<HeaderSet, Error> {
         let (mut headers, requested_srm) = self.prepare_request_headers(headers, true)?;
 
-        let max_packet = usize::from(self.max_tx_packet_size);
+        let max_packet = usize::from(self.transport.max_tx_packet_size());
         let packet_base = RequestPacket::MIN_PACKET_SIZE + headers.encoded_len();
         if packet_base > max_packet {
             return Err(Error::packet_too_large(packet_base, max_packet));
@@ -299,10 +287,6 @@ impl<'a, C: Channel> PutOperation<'a, C> {
             return Err(Error::operation(opcode, "can't abort PUT that hasn't started"));
         }
         let request = RequestPacket::new_abort(headers);
-        let max_tx_packet_size = usize::from(self.max_tx_packet_size);
-        if request.encoded_len() > max_tx_packet_size {
-            return Err(Error::packet_too_large(request.encoded_len(), max_tx_packet_size));
-        }
         trace!(request:?; "Making outgoing {opcode:?} request");
         self.transport.send(request).await?;
         trace!("Successfully made {opcode:?} request");
@@ -435,11 +419,9 @@ mod tests {
         initial_headers: Vec<Header>,
         max_packet_size: u16,
     ) -> PutOperation<'_, C> {
-        PutOperation::new(
-            HeaderSet::from_headers(initial_headers).unwrap(),
-            transport,
-            max_packet_size,
-        )
+        transport.cap_max_tx_packet_size(max_packet_size);
+        assert_eq!(transport.max_tx_packet_size(), max_packet_size);
+        PutOperation::new(HeaderSet::from_headers(initial_headers).unwrap(), transport)
     }
 
     #[test_case(Transport::Socket ; "socket")]

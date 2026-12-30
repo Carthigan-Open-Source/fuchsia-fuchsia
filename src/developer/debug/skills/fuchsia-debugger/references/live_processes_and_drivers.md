@@ -73,9 +73,9 @@ On transport-sensitive driver hosts, use these non-pausing workflows:
   ```
 
 - Query session and process state with non-pausing commands: `driver-list`,
-  `get-state`, `threads`, `modules`, `aspace`, `handles`, `console` without
-  `-t`, and address-only `mem-read` without `-t`. Note that `modules` switches a
-  weak attach to a strong attach.
+  `get-state`, `threads`, `modules`, `libs`, `aspace`, `handles`, `console`
+  without `-t`, and address-only `mem-read` without `-t`. Note that `modules`
+  and `libs` switch a weak attach to a strong attach.
 - Sample variables, expressions, or backtraces with `tracepoint` probes at a
   code location or a `-w 0x...` hex address (see [Breakpoints, watchpoints, and
   tracepoints](breakpoints_watchpoints_and_tracepoints.md)).
@@ -98,9 +98,9 @@ fx debug cli attach --driver my_driver --wait --weak
 
 ## Inspect a live process without thread pauses
 
-`modules`, `aspace`, `handles`, and address-only `mem-read` return structured
-JSON and do not pause target threads. When you attach to multiple processes,
-pass `-p <pid>` (`--pid`) to select the target process KOID:
+`modules`, `libs`, `aspace`, `handles`, and address-only `mem-read` return
+structured JSON and do not pause target threads. When you attach to multiple
+processes, pass `-p <pid>` (`--pid`) to select the target process KOID:
 
 ```posix-terminal
 # Inspect loaded modules/DSOs, virtual memory mappings, and Zircon handles
@@ -114,9 +114,13 @@ fx debug cli mem-read 0x7ffee1234000 -s 32
 
 Account for these side effects and performance behaviors:
 
-- `modules` (aliases `libs`, `sym-stat`) requests the module list from
-  `debug_agent`, which switches a weak attach (`--weak`) to a strong attach.
-  Pass `-r` (`--reload`) to reload symbols.
+- `modules` and `libs` request the module list from `debug_agent` via
+  `zxdb.Libs`, which switches a weak attach (`--weak`) to a strong attach. Pass
+  `-r` (`--reload`) to reload symbols. `modules` merges symbol status from
+  `zxdb.SymStat` and supports `-f` (`--filter`); `libs` returns the raw module
+  list (`load_address`, `name`, `build_id`). Use `sym-stat` (`sym-stat [-p
+  <pid>]`) to inspect symbol index sources and per-module symbol status directly
+  via `zxdb.SymStat`.
 - `handles` queries the handle table in one `zxdb.Handles` DAP request and
   always returns full handle rights, related/peer-owner KOIDs, and VMO
   metadata. Narrow results with `--handle <val>` or `-k <koid>` (mutually

@@ -6,7 +6,6 @@
 
 #include <lib/fit/defer.h>
 
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -21,6 +20,7 @@
 #include "src/ui/lib/escher/resources/resource.h"
 #include "src/ui/lib/escher/resources/resource_recycler.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
+#include "src/ui/lib/escher/test/vk/noop_compute_pipeline_info.h"
 #include "src/ui/lib/escher/test/vk/vulkan_tester.h"
 #include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
 #include "src/ui/lib/escher/vk/buffer.h"
@@ -1030,80 +1030,23 @@ VK_TEST_F(CommandBufferTest, NeedsCleanupTracksPendingPipelineCacheData) {
   auto* env = test::EscherEnvironment::GetGlobalTestEnvironment();
   Escher local_escher(env->GetVulkanDevice());
   const vk::Device vk_device = local_escher.vk_device();
+  const test::NoopComputePipelineInfo compute_pipeline(vk_device);
 
-  // Minimal valid SPIR-V 1.0 compute shader: `layout(local_size_x = 1) in; void main() {}`.
-  constexpr auto kWord = [](uint32_t count, uint32_t opcode) { return (count << 16u) | opcode; };
-  constexpr uint32_t kOpMemoryModel = 14;
-  constexpr uint32_t kOpEntryPoint = 15;
-  constexpr uint32_t kOpExecutionMode = 16;
-  constexpr uint32_t kOpCapability = 17;
-  constexpr uint32_t kOpTypeVoid = 19;
-  constexpr uint32_t kOpTypeFunction = 33;
-  constexpr uint32_t kOpFunction = 54;
-  constexpr uint32_t kOpFunctionEnd = 56;
-  constexpr uint32_t kOpLabel = 248;
-  constexpr uint32_t kOpReturn = 253;
-  constexpr std::array<uint32_t, 35> kNoopComputeSpirv = {
-      0x07230203u,
-      0x00010000u,
-      0u,
-      5u,
-      0u,
-      kWord(2, kOpCapability),
-      1u,  // Shader
-      kWord(3, kOpMemoryModel),
-      0u,
-      1u,  // Logical, GLSL450
-      kWord(5, kOpEntryPoint),
-      5u,
-      3u,
-      0x6e69616du,
-      0u,  // GLCompute, %3, "main"
-      kWord(6, kOpExecutionMode),
-      3u,
-      17u,
-      1u,
-      1u,
-      1u,  // %3, LocalSize 1 1 1
-      kWord(2, kOpTypeVoid),
-      1u,  // %1 = void
-      kWord(3, kOpTypeFunction),
-      2u,
-      1u,  // %2 = void()
-      kWord(5, kOpFunction),
-      1u,
-      3u,
-      0u,
-      2u,  // %3 = fn None %2 -> %1
-      kWord(2, kOpLabel),
-      4u,  // %4
-      kWord(1, kOpReturn),
-      kWord(1, kOpFunctionEnd),
-  };
-
-  vk::ShaderModuleCreateInfo module_info({}, kNoopComputeSpirv.size() * sizeof(uint32_t),
-                                         kNoopComputeSpirv.data());
-  vk::ShaderModule shader_module =
-      ESCHER_CHECKED_VK_RESULT(vk_device.createShaderModule(module_info));
-  auto destroy_module = fit::defer([&] { vk_device.destroyShaderModule(shader_module); });
-
-  vk::PipelineLayout pipeline_layout =
-      ESCHER_CHECKED_VK_RESULT(vk_device.createPipelineLayout(vk::PipelineLayoutCreateInfo()));
-  auto destroy_layout = fit::defer([&] { vk_device.destroyPipelineLayout(pipeline_layout); });
-
-  vk::PipelineShaderStageCreateInfo stage_info({}, vk::ShaderStageFlagBits::eCompute, shader_module,
-                                               "main");
-  vk::ComputePipelineCreateInfo pipeline_info({}, stage_info, pipeline_layout);
-
-  // Without a store callback, building a pipeline leaves both flags false.
+  // Without a store callback, `PipelineBuilder` still creates an in-process `vk::PipelineCache`,
+  // while building a pipeline leaves both pending-cleanup flags false.
   local_escher.set_pipeline_builder(std::make_unique<PipelineBuilder>(vk_device));
+  EXPECT_TRUE(local_escher.pipeline_builder()->cache_for_test());
   EXPECT_FALSE(local_escher.pipeline_builder()->has_pending_pipeline_cache_data());
   EXPECT_FALSE(local_escher.NeedsCleanup());
 
-  vk::Pipeline uncached_pipeline =
-      local_escher.pipeline_builder()->BuildComputePipeline(pipeline_info, /*do_logging=*/false);
-  auto destroy_uncached = fit::defer([&] { vk_device.destroyPipeline(uncached_pipeline); });
-  ASSERT_TRUE(uncached_pipeline);
+  vk::Pipeline non_persisted_pipeline = local_escher.pipeline_builder()->BuildComputePipeline(
+      compute_pipeline.create_info(), /*do_logging=*/false);
+  auto destroy_non_persisted =
+      fit::defer([&] { vk_device.destroyPipeline(non_persisted_pipeline); });
+  ASSERT_TRUE(non_persisted_pipeline);
+  EXPECT_FALSE(local_escher.pipeline_builder()->has_pending_pipeline_cache_data());
+  EXPECT_FALSE(local_escher.NeedsCleanup());
+  EXPECT_TRUE(local_escher.Cleanup());
   EXPECT_FALSE(local_escher.pipeline_builder()->has_pending_pipeline_cache_data());
   EXPECT_FALSE(local_escher.NeedsCleanup());
 
@@ -1120,8 +1063,8 @@ VK_TEST_F(CommandBufferTest, NeedsCleanupTracksPendingPipelineCacheData) {
   EXPECT_FALSE(local_escher.pipeline_builder()->has_pending_pipeline_cache_data());
   EXPECT_FALSE(local_escher.NeedsCleanup());
 
-  vk::Pipeline cached_pipeline =
-      local_escher.pipeline_builder()->BuildComputePipeline(pipeline_info, /*do_logging=*/false);
+  vk::Pipeline cached_pipeline = local_escher.pipeline_builder()->BuildComputePipeline(
+      compute_pipeline.create_info(), /*do_logging=*/false);
   auto destroy_cached = fit::defer([&] { vk_device.destroyPipeline(cached_pipeline); });
   ASSERT_TRUE(cached_pipeline);
   EXPECT_TRUE(local_escher.pipeline_builder()->has_pending_pipeline_cache_data());

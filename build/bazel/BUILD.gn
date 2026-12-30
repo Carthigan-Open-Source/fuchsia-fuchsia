@@ -781,6 +781,20 @@ generated_file("gn_build_variables_for_bazel") {
   # LINT.ThenChange(//build/config/sanitizers/sanitizer_default_options.gni:sanitizer_default_options)
   # END sanitizer_default_options.gni
 
+  # LINT.IfChange(fidl_api_coverage)
+  declaration = "//build/fidl/toolchain.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "fidl_api_coverage"
+      value = fidl_api_coverage
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//build/fidl/toolchain.gni)
+
   # LINT.IfChange(exclude_testonly_syscalls)
   declaration = "//zircon/vdso/vdso.gni"
   import(declaration)

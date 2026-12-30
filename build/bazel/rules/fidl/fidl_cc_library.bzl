@@ -5,6 +5,7 @@
 """An fx_cc_library backed by a FIDL library."""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
+load("@fuchsia_build_info//:args.bzl", "fidl_api_coverage")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/cpp:hlcpp_visibility.bzl", "get_hlcpp_visibility")
 
@@ -503,26 +504,18 @@ def _generate_fidl_cc_bindings_impl(ctx):
     for driver_header in ctx.attr.generated_driver_header_files:
         driver_headers.append(ctx.actions.declare_file(dir + "/" + driver_header))
 
+    args = ctx.actions.args()
+    args.add("--json", ir)
+    args.add("--clang-format-path", ctx.executable._clang_format)
+    args.add("--root", paths.join(ctx.bin_dir.path, ctx.label.workspace_root, ctx.label.package, root_path))
+
+    # TODO(https://fxbug.dev/454977301): Support caller-specified experiments.
+    if fidl_api_coverage and ctx.attr.bindings_flavor == "cpp":
+        args.add("--experiment", "api_coverage")
+
     ctx.actions.run(
         executable = ctx.executable.fidlgen_tool,
-        arguments = [
-            "--json",
-            ir.path,
-            "--clang-format-path",
-            ctx.executable._clang_format.path,
-            "--root",
-            paths.join(ctx.bin_dir.path, ctx.label.workspace_root, ctx.label.package, root_path),
-
-            # TODO(https://fxbug.dev/454977301): Support experiments.
-            # if (defined(invoker.experiments)) {
-            #     foreach(experiment, invoker.experiments) {
-            #         args += [
-            #         "--experiment",
-            #         experiment,
-            #         ]
-            #     }
-            # }
-        ],
+        arguments = [args],
         inputs = [ir, ctx.executable._clang_format],
         outputs = headers + sources + testing_headers + conversion_headers + driver_headers,
         mnemonic = "FidlGenCc",

@@ -54,6 +54,11 @@ Public headers expose these symbol classes, factories, and evaluators:
   `zxdb::VariableLocation`, `zxdb::VisitScopes`, and symbol name helpers in
   `symbol_utils.h` (`zxdb::GetSymbolScopePrefix`, `zxdb::NameHasTemplate`,
   `zxdb::StripTemplate`, `zxdb::AddTemplateParameterToName`).
+- `zxdb::SearchSymbols`, `zxdb::ProcessSymbolSearchResult`,
+  `zxdb::ModuleSymbolSearchResult`: Process-wide symbol index search that
+  returns the `::`-joined name, scope depth, and last-component offset of each
+  matching symbol, with an optional regex filter and result limit
+  (`symbol_search.h`).
 
 ## Invariants
 

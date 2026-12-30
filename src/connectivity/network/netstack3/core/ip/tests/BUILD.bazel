@@ -21,6 +21,7 @@ rustc_test(
         "src/gmp.rs",
         "src/gro_gso.rs",
         "src/icmp.rs",
+        "src/ipsec.rs",
         "src/lib.rs",
         "src/socket.rs",
     ],

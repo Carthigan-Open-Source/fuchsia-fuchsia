@@ -18,7 +18,7 @@ cc_library(
         {{deps}}
         {{fidl_deps}}
     ],
-    strip_include_prefix = "{{relative_include_dir}}",
+    includes = ["{{relative_include_dir}}"],
     target_compatible_with = COMPATIBILITY.FUCHSIA_CONDITION,
 )
 

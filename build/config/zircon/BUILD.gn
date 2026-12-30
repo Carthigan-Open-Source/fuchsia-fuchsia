@@ -223,14 +223,6 @@ compiler_config("nolibc-nostartfiles") {
 
 # LINT.ThenChange(BUILD.bazel:nolibc)
 
-# LINT.IfChange(data_sections)
-config("data_sections") {
-  cflags = [ "-fdata-sections" ]
-  ldflags = cflags
-}
-
-# LINT.ThenChange(BUILD.bazel:data_sections)
-
 # LINT.IfChange(assert_levels)
 # The 'default_assert_level' will point to one of the assert_level_<n> values
 # below. This allows targets or toolchains to opt out from the default and

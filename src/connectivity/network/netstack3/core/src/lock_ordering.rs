@@ -150,6 +150,9 @@ pub struct NudConfig<I>(PhantomData<I>, !);
 pub struct IpState<I>(PhantomData<I>, !);
 pub struct IpStatePmtuCache<I>(PhantomData<I>, !);
 pub struct IpStateFragmentCache<I>(PhantomData<I>, !);
+// Lock level attributed to the IPsec Security Association Database for inbound
+// Security Associations.
+pub struct IpsecInboundSad<I>(PhantomData<I>, !);
 pub struct IpStateRulesTable<I>(PhantomData<I>, !);
 pub struct IpStateRoutingTables<I>(PhantomData<I>, !);
 pub struct IpStateRoutingTable<I>(PhantomData<I>, !);
@@ -269,6 +272,8 @@ impl_lock_after!(IpState<Ipv4> => IpStatePmtuCache<Ipv4>);
 impl_lock_after!(IpState<Ipv6> => IpStatePmtuCache<Ipv6>);
 impl_lock_after!(IpState<Ipv4> => IpStateFragmentCache<Ipv4>);
 impl_lock_after!(IpState<Ipv6> => IpStateFragmentCache<Ipv6>);
+impl_lock_after!(IpState<Ipv4> => IpsecInboundSad<Ipv4>);
+impl_lock_after!(IpState<Ipv6> => IpsecInboundSad<Ipv6>);
 
 impl_lock_after!(IpState<Ipv6> => LoopbackTxQueue);
 impl_lock_after!(LoopbackTxQueue => LoopbackRxQueue);

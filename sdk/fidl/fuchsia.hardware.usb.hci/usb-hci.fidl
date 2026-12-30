@@ -120,6 +120,24 @@ open protocol UsbHci {
     }) -> (struct {
         read vector<uint8>:MAX_CONTROL_REQUEST_LEN;
     }) error zx.Status;
+
+    /// Cancels all pending control transfers on endpoint 0 for the specified device.
+    ///
+    /// Replies only after the host controller has stopped endpoint 0 and replied to all canceled
+    /// [`Control`] requests (typically with `ZX_ERR_CANCELED`, or `ZX_ERR_IO_NOT_PRESENT` if
+    /// disconnecting). Calling this when no control transfers are pending is a no-op and returns
+    /// `ZX_OK`.
+    ///
+    /// * error:
+    ///     * `ZX_ERR_INVALID_ARGS` if `device_id` is invalid.
+    ///     * `ZX_ERR_IO_NOT_PRESENT` if the device is not present or the controller is stopped.
+    ///     * `ZX_ERR_IO` if canceling failed due to a transient hardware or controller error
+    ///       (callers may retry).
+    ///     * `ZX_ERR_NOT_SUPPORTED` if the controller does not support canceling control
+    ///       transfers.
+    flexible CancelControl(struct {
+        device_id uint32;
+    }) -> () error zx.Status;
 };
 
 /// Equivalent to banjo UsbBusInterface

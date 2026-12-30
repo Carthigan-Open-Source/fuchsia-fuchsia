@@ -416,8 +416,10 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
     return ZX_ERR_BAD_STATE;
   }
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   token_++;
   trbs_ = hci_->GetTestHarness<EndpointHarness>()->CreateTRB();
+  SetDequeueTrbLocked(trbs_);
   static_assert(sizeof(uint64_t) == sizeof(this));
   trbs_->ptr = reinterpret_cast<uint64_t>(this);
   trbs_->status = pcs_;
@@ -426,8 +428,13 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
 }
 zx_status_t TransferRing::DeinitIfActive() {
   fbl::AutoLock _(&mutex_);
+  if (!trbs_) {
+    return ZX_OK;
+  }
   trbs_ = nullptr;
+  SetDequeueTrbLocked(nullptr);
   isochronous_ = false;
+  resynchronize_.store(false, std::memory_order_release);
   return ZX_OK;
 }
 zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext>& context,

@@ -913,7 +913,7 @@ impl Broker {
         level_dependencies: Vec<fpb::LevelDependency>,
     ) -> Result<ElementID, AddElementError> {
         fuchsia_trace::duration!("power-broker", "Broker::add_element");
-        if valid_levels.len() < 1 {
+        if valid_levels.is_empty() || !valid_levels.contains(&initial_current_level) {
             return Err(AddElementError::Invalid);
         }
         let id = self.catalog.topology.add_element(name, &valid_levels)?;
@@ -2543,7 +2543,17 @@ mod tests {
 
         let mut expected_idx = 0;
 
-        for child_node in events_node.children.iter().rev() {
+        let sorted_children: Vec<_> = events_node
+            .children
+            .iter()
+            .sorted_by_key(|child| {
+                child.name.parse::<usize>().unwrap_or_else(|_| {
+                    panic!("non-numeric Inspect event entry name: {:?}", child.name)
+                })
+            })
+            .collect();
+
+        for child_node in &sorted_children {
             if expected_idx >= expected_events.len() {
                 break;
             }
@@ -2564,7 +2574,7 @@ mod tests {
 
         if expected_idx != expected_events.len() {
             println!("--- INSPECT EVENTS RECORDED ---");
-            for child_node in events_node.children.iter().rev() {
+            for child_node in &sorted_children {
                 println!("Event: {:?}", child_node);
             }
             println!("---------------------------------");
@@ -8709,5 +8719,38 @@ mod tests {
         broker.update_current_level(element_c, ZERO);
         broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, lease.id);
+    }
+
+    #[fuchsia::test]
+    async fn test_add_element_invalid_initial_level_leaves_no_orphan() {
+        for (name, initial_level, valid_levels) in [("BAD", 99, vec![0, 1]), ("EMPTY", 0, vec![])] {
+            let inspect = fuchsia_inspect::Inspector::default();
+            let mut broker = Broker::new(inspect.root().create_child("test"));
+            let initial_count = broker.catalog.topology.elements.len();
+
+            let res = broker.add_element(name, initial_level, valid_levels, vec![]);
+
+            assert!(matches!(res, Err(AddElementError::Invalid)), "{name}: got {res:?}");
+            assert_eq!(
+                broker.catalog.topology.elements.len(),
+                initial_count,
+                "{name}: invalid add_element must not leave orphaned elements"
+            );
+            let unsatisfiable_element_id = broker.get_unsatisfiable_element_id();
+            assert_data_tree!(inspect, root: contains {
+                test: contains {
+                    topology: contains {
+                        events: {
+                            "0": contains {},
+                        },
+                        "fuchsia.inspect.Graph": contains {
+                            topology: {
+                                unsatisfiable_element_id.to_string() => contains {},
+                            },
+                        },
+                    },
+                },
+            });
+        }
     }
 }

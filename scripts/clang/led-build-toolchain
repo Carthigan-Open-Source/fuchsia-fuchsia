@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+# allow-non-vendored-python
+# Must run outside a Fuchsia checkout (e.g., from an LLVM or Rust checkout) and
+# preserve caller env (LED_BIN, LUCI_CONTEXT, GIT_SSH_COMMAND, HTTPS_PROXY),
+# which fuchsia-vendored-python / scripts/hermetic-env reject or strip.
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import sys
+
+import led_toolchain
+
+if __name__ == "__main__":
+    sys.exit(led_toolchain.build_toolchain_main())

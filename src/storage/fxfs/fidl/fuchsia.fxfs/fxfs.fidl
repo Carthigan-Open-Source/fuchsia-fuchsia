@@ -553,9 +553,9 @@ type SyncMode = strict enum {
 ///   (`ReadAttribute`).
 ///
 /// Object RPCs (`GetBackingMemory`, `WriteAttribute`, `ReadAttribute`, `Truncate`, `Allocate`,
-/// `Sync`, `EnableVerity`, `GetVerityDescriptor`) and `Close` return `ZX_ERR_BAD_STATE` once the
-/// transaction FIFO is closed or closing (except `QueryFilesystem`, which continues reporting
-/// volume metadata).
+/// `Sync`, `TakeModified`, `EnableVerity`, `GetVerityDescriptor`) and `Close` return
+/// `ZX_ERR_BAD_STATE` once the transaction FIFO is closed or closing (except `QueryFilesystem`,
+/// which continues reporting volume metadata).
 closed protocol RemoteVolume {
     /// Allocates between `1` and `count` unused object IDs for the remote volume.
     ///
@@ -640,6 +640,9 @@ closed protocol RemoteVolume {
 
     /// Resizes the primary data attribute of `object_id` to `length` bytes after draining any
     /// pending FIFO entries referencing `object_id`.
+    ///
+    /// On success, clears `TakeModified` state for `object_id`; callers are expected to update
+    /// `mtime`/`ctime` after `Truncate` succeeds.
     strict Truncate(struct {
         object_id uint64;
         length uint64;
@@ -647,6 +650,10 @@ closed protocol RemoteVolume {
 
     /// Allocates disk space (e.g. `fallocate`) for the primary data attribute of `object_id`
     /// after draining any pending FIFO entries referencing `object_id`.
+    ///
+    /// When extending the file size, clears `TakeModified` state for `object_id` on success
+    /// (callers are expected to update `mtime`/`ctime` on size extension); in-bounds allocations
+    /// leave `TakeModified` state untouched.
     strict Allocate(struct {
         object_id uint64;
         offset uint64;
@@ -669,6 +676,36 @@ closed protocol RemoteVolume {
         object_id uint64;
         mode SyncMode;
     }) -> () error zx.Status;
+
+    /// Queries and resets Zircon's pager-backed VMO `modified` bit for the primary data VMO of
+    /// `object_id`, preserving unconsumed modification state across pager flushes while the VMO
+    /// remains cached.
+    ///
+    /// Clients must call `TakeModified` before releasing their last writable-mapped child VMO;
+    /// once all child VMOs are closed and dirty pages are flushed, server-side eviction of the
+    /// clean VMO does not preserve any unconsumed `modified` bit.
+    ///
+    /// The kernel `modified` bit is set by any VMO data write (such as writable `mmap` or
+    /// `zx::Stream::write`) since creation or the previous reset. `Truncate` and size-extending
+    /// `Allocate` clear this state on success; callers that set an explicit `mtime` (e.g.
+    /// `utimensat`) must serialize `utimensat` with `zx::Stream::write` and call `TakeModified`
+    /// before committing the transaction updating the timestamps (discarding `TakeModified` only
+    /// when setting `mtime`, not `UTIME_OMIT`) to avoid a TOCTOU race where earlier or concurrent
+    /// VMO writes lose updates or later clobber the explicit timestamp.
+    ///
+    /// Drains any pending FIFO entries referencing `object_id` before querying. Returns `false` for
+    /// directories, symlinks, fs-verity files, read-only mounts, and uncached or unmodified files
+    /// after verifying `object_id` exists.
+    ///
+    /// ## Error
+    ///
+    /// - `ZX_ERR_INVALID_ARGS` if `object_id` is invalid or reserved.
+    /// - `ZX_ERR_NOT_FOUND` if `object_id` does not exist or is being purged.
+    strict TakeModified(struct {
+        object_id uint64;
+    }) -> (struct {
+        modified bool;
+    }) error zx.Status;
 
     /// Enables fs-verity on the primary data attribute of `object_id` after draining any pending
     /// FIFO entries referencing `object_id`.

@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <thread>
 
 #include <fbl/unique_fd.h>
@@ -183,8 +184,8 @@ TEST_F(Pipe, Pipe) {
         {
             .fd = fds()[0].get(),
 #if defined(__Fuchsia__)
-            // TODO(https://fxbug.dev/42123845): For Linux parity, pipe wait_begin needs to always wait
-            // on ZXIO_SIGNAL_PEER_CLOSED and wait_end needs to set POLLHUP on seeing this.
+            // TODO(https://fxbug.dev/42123845): For Linux parity, pipe wait_begin needs to always
+            // wait on ZXIO_SIGNAL_PEER_CLOSED and wait_end needs to set POLLHUP on seeing this.
             .events = POLLIN,
 #endif
         },
@@ -230,6 +231,38 @@ TEST(Poll, ManyPipesNoEvents) {
   };
 
   EXPECT_EQ(poll(pfds, std::size(pfds), 5), 0, "error: %s", strerror(errno));
+}
+
+TEST(Poll, ManyFds) {
+  int pipe_fds[2];
+  ASSERT_SUCCESS(pipe(pipe_fds));
+  fbl::unique_fd read_end(pipe_fds[0]);
+  fbl::unique_fd write_end(pipe_fds[1]);
+
+  char c = 'a';
+  ASSERT_EQ(write(write_end.get(), &c, sizeof(c)), ssize_t(sizeof(c)), "%s", strerror(errno));
+
+  // Exceed the inline stack buffer capacity to exercise heap fallback.
+  constexpr size_t kNumFds = 64;
+  std::array<struct pollfd, kNumFds> pfds;
+  for (size_t i = 0; i < kNumFds; ++i) {
+    if (i < kNumFds / 2) {
+      pfds[i] = {.fd = read_end.get(), .events = POLLIN};
+    } else {
+      pfds[i] = {.fd = write_end.get(), .events = POLLOUT};
+    }
+  }
+
+  constexpr int kTimeout = 10000;
+  EXPECT_EQ(poll(pfds.data(), pfds.size(), kTimeout), static_cast<int>(kNumFds), "%s",
+            strerror(errno));
+  for (size_t i = 0; i < kNumFds; ++i) {
+    if (i < kNumFds / 2) {
+      EXPECT_EQ(pfds[i].revents, POLLIN);
+    } else {
+      EXPECT_EQ(pfds[i].revents, POLLOUT);
+    }
+  }
 }
 
 }  // namespace

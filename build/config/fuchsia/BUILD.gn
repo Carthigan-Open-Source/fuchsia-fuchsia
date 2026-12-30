@@ -159,8 +159,7 @@ config("compiler_fuchsia_api_level") {
 
 # LINT.IfChange(max-page-size)
 compiler_config("max-page-size") {
-  default_size = experimental_elf_page_size == default_elf_page_size
-  if (!default_size || is_gcc) {
+  if (experimental_elf_page_size != 0) {
     linker_flags = [ "-zmax-page-size=$experimental_elf_page_size" ]
   }
 }

@@ -196,7 +196,11 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
     // downstream Low-/Full-Speed traffic via Single-TT or per-port Multi-TT split transactions.
     const bool is_ls_or_fs = (speed == fuchsia_hardware_usb_descriptor::UsbSpeed::kLow) ||
                              (speed == fuchsia_hardware_usb_descriptor::UsbSpeed::kFull);
-    if (is_ls_or_fs && (hub_info->hub_speed == fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh)) {
+    if (is_ls_or_fs && (hub_info->hub_speed == fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh) &&
+        !hub_info->tt_info.has_value()) {
+      if (!hub_info->hub_state) {
+        return ZX_ERR_INVALID_ARGS;
+      }
       hub_info->tt_info.emplace(tt_info_t{
           .tt_slot_id = hub_info->hub_state->GetSlot(),
           .tt_port_number = port_id,

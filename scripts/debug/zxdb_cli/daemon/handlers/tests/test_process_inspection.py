@@ -11,8 +11,10 @@ from daemon.tests.helpers import DaemonTestCase
 from pydap.client import DapError
 from shared.protocol.aspace import AspaceRequest, AspaceResponse
 from shared.protocol.handles import HandlesRequest, HandlesResponse
+from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
+from shared.protocol.sym_stat import SymStatRequest, SymStatResponse
 from zxdb_dap import (
     ZxdbAddressRegion,
     ZxdbAspaceArguments,
@@ -23,6 +25,15 @@ from zxdb_dap import (
     ZxdbHandlesResponse,
     ZxdbHandlesResponseBody,
     ZxdbHandleVmoInfo,
+    ZxdbLibsArguments,
+    ZxdbLibsResponse,
+    ZxdbLibsResponseBody,
+    ZxdbModuleInfo,
+    ZxdbModuleSymbolStatus,
+    ZxdbSymbolIndexStatus,
+    ZxdbSymStatArguments,
+    ZxdbSymStatResponse,
+    ZxdbSymStatResponseBody,
 )
 
 
@@ -43,51 +54,7 @@ class TestProcessInspectionHandlers(DaemonTestCase):
             cmd = args.command
             executed_commands.append(cmd)
             resp = Mock(success=True)
-            if cmd == "process 1 libs":
-                resp.body = Mock(
-                    output=(
-                        "  Load address  Name\n"
-                        " 0x40050123000  libxhci.so\n"
-                        " 0x40080200000  libdriver_runtime.so\n"
-                    )
-                )
-            elif cmd == "process 2 libs":
-                resp.body = Mock(
-                    output=(
-                        "  Load address  Name\n" " 0x50010000000  libother.so\n"
-                    )
-                )
-            elif cmd == "process 1 sym-stat":
-                resp.body = Mock(
-                    output=(
-                        "Symbol index status\n\n"
-                        "Process 1 symbol status\n\n"
-                        "  libxhci.so\n"
-                        "    Base: 0x40050123000\n"
-                        "    Build ID: 4a8f19c2\n"
-                        "    Symbols loaded: Yes\n"
-                        "    Symbol file: /build-id/4a/8f19c2.debug\n"
-                        "    Source files indexed: 42\n"
-                        "    Symbols indexed: 318\n\n"
-                        "  libdriver_runtime.so\n"
-                        "    Base: 0x40080200000\n"
-                        "    Build ID: 99aabbcc\n"
-                        "    Symbols loaded: No\n\n"
-                        '  👉 Use "libs" to refresh the module list\n'
-                    )
-                )
-            elif cmd == "process 2 sym-stat":
-                resp.body = Mock(
-                    output=(
-                        "Symbol index status\n\n"
-                        "Process 2 symbol status\n\n"
-                        "  libother.so\n"
-                        "    Base: 0x50010000000\n"
-                        "    Build ID: deadbeef\n"
-                        "    Symbols loaded: Yes\n"
-                    )
-                )
-            elif cmd.startswith("process 1 mem-read --size=16 -- "):
+            if cmd.startswith("process 1 mem-read --size=16 -- "):
                 resp.body = Mock(
                     output=(
                         "0x7ffee1234000:  01 02 03 04 05 06 07 08-09 0a 0b 0c"
@@ -157,6 +124,104 @@ class TestProcessInspectionHandlers(DaemonTestCase):
             )
 
         mock_dap_client.zxdb_aspace = AsyncMock(side_effect=aspace_side_effect)
+
+        async def sym_stat_side_effect(
+            args: ZxdbSymStatArguments,
+        ) -> ZxdbSymStatResponse:
+            modules: list[ZxdbModuleSymbolStatus]
+            if args.process_id == 48291:
+                modules = [
+                    ZxdbModuleSymbolStatus(
+                        name="libxhci.so",
+                        base=0x40050123000,
+                        build_id="4a8f19c2",
+                        symbols_loaded=True,
+                        symbol_file="/build-id/4a/8f19c2.debug",
+                        files_indexed=42,
+                        functions_indexed=318,
+                    ),
+                    ZxdbModuleSymbolStatus(
+                        name="libdriver_runtime.so",
+                        base=0x40080200000,
+                        build_id="99aabbcc",
+                        symbols_loaded=False,
+                    ),
+                ]
+            elif args.process_id == 99999:
+                modules = [
+                    ZxdbModuleSymbolStatus(
+                        name="libother.so",
+                        base=0x50010000000,
+                        build_id="deadbeef",
+                        symbols_loaded=True,
+                    ),
+                ]
+            else:
+                modules = []
+            return ZxdbSymStatResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.SymStat",
+                body=ZxdbSymStatResponseBody(modules=modules),
+            )
+
+        mock_dap_client.zxdb_sym_stat = AsyncMock(
+            side_effect=sym_stat_side_effect
+        )
+
+        async def libs_side_effect(
+            args: ZxdbLibsArguments,
+        ) -> ZxdbLibsResponse:
+            modules: list[ZxdbModuleInfo]
+            if args.process_id == 48291:
+                modules = [
+                    ZxdbModuleInfo(
+                        load_address=0x40050123000,
+                        name="libxhci.so",
+                        build_id="4a8f19c2",
+                    ),
+                    ZxdbModuleInfo(
+                        load_address=0x40080200000,
+                        name="libdriver_runtime.so",
+                        build_id="99aabbcc",
+                    ),
+                ]
+            elif args.process_id == 99999:
+                modules = [
+                    ZxdbModuleInfo(
+                        load_address=0x50010000000,
+                        name="libother.so",
+                        build_id="deadbeef",
+                    ),
+                ]
+            else:
+                modules = []
+            return ZxdbLibsResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Libs",
+                body=ZxdbLibsResponseBody(modules=modules),
+            )
+
+        mock_dap_client.zxdb_libs = AsyncMock(side_effect=libs_side_effect)
+
+        # 1. modules (filtered and unfiltered, verifying loaded and unloaded fields)
+        mod_all_resp = await daemon.registry.handle("modules", ModulesRequest())
+        self.assertTrue(mod_all_resp.success)
+        assert isinstance(mod_all_resp.body, ModulesResponse)
+        self.assertEqual(mod_all_resp.body.pid, 48291)
+        self.assertEqual(len(mod_all_resp.body.modules), 2)
+        unloaded = mod_all_resp.body.modules[1]
+        self.assertEqual(unloaded.name, "libdriver_runtime.so")
+        self.assertEqual(unloaded.build_id, "99aabbcc")
+        self.assertFalse(unloaded.symbols_loaded)
+        self.assertIsNone(unloaded.symbol_file)
+        self.assertIsNone(unloaded.files_indexed)
+        self.assertIsNone(unloaded.functions_indexed)
 
         async def handles_side_effect(
             args: ZxdbHandlesArguments,
@@ -338,8 +403,6 @@ class TestProcessInspectionHandlers(DaemonTestCase):
         self.assertEqual(
             executed_commands,
             [
-                "process 2 libs",
-                "process 2 sym-stat",
                 "process 2 mem-read --size=8 -- $rsp - 8",
             ],
         )
@@ -626,6 +689,450 @@ class TestAspaceHandler(DaemonTestCase):
         resp = await daemon.registry.handle("aspace", AspaceRequest(pid=1001))
         self.assertFalse(resp.success)
         self.assertIn("Failed to get address space", resp.message or "")
+
+
+class TestLibsHandler(DaemonTestCase):
+    def _make_daemon(self, pids: list[int] | None = None) -> Daemon:
+        daemon = Daemon(port=15678)
+        daemon.zxdb_writer = Mock()
+        for pid in pids or []:
+            daemon.get_or_create_process(pid, name=f"proc_{pid}")
+        return daemon
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_libs_connection_and_process_errors(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        mock_dap_client.zxdb_libs = AsyncMock()
+
+        # Disconnected daemon.
+        disconnected = Daemon(port=15678)
+        resp_disc = await disconnected.registry.handle("libs", LibsRequest())
+        self.assertFalse(resp_disc.success)
+        self.assertIn("Not connected", resp_disc.message or "")
+
+        # No active processes.
+        empty = self._make_daemon()
+        resp_empty = await empty.registry.handle("libs", LibsRequest())
+        self.assertFalse(resp_empty.success)
+        self.assertEqual(resp_empty.message, "No active processes found")
+
+        # Unknown explicit PID.
+        single = self._make_daemon(pids=[1001])
+        resp_unknown = await single.registry.handle(
+            "libs", LibsRequest(pid=9999)
+        )
+        self.assertFalse(resp_unknown.success)
+        self.assertEqual(resp_unknown.message, "Process 9999 not found")
+
+        # Multiple active processes without explicit PID.
+        multi = self._make_daemon(pids=[1001, 1002])
+        resp_multi = await multi.registry.handle("libs", LibsRequest())
+        self.assertFalse(resp_multi.success)
+        self.assertIn("Multiple processes active", resp_multi.message or "")
+        mock_dap_client.zxdb_libs.assert_not_called()
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_libs_success_and_reload(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(pids=[1001])
+
+        # Signed int64 representation of high-bit uint64 0xffffffff80002000.
+        high_bit_int64 = -2147475456
+        mock_dap_client.zxdb_libs = AsyncMock(
+            return_value=ZxdbLibsResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                command="zxdb.Libs",
+                success=True,
+                body=ZxdbLibsResponseBody(
+                    modules=[
+                        ZxdbModuleInfo(
+                            load_address=0,
+                            name="zero.so",
+                            build_id="",
+                        ),
+                        ZxdbModuleInfo(
+                            load_address=0x1000,
+                            name="main_bin",
+                            build_id="abcd1234",
+                        ),
+                        ZxdbModuleInfo(
+                            load_address=high_bit_int64,
+                            name="libc.so",
+                            build_id="ef567890",
+                        ),
+                    ]
+                ),
+            )
+        )
+
+        # Single-process default omits reload (None on DAP wire).
+        resp = await daemon.registry.handle("libs", LibsRequest())
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_libs.assert_awaited_once_with(
+            ZxdbLibsArguments(process_id=1001, reload=None)
+        )
+        assert isinstance(resp.body, LibsResponse)
+        self.assertEqual(resp.body.process_id, 1001)
+        self.assertEqual(
+            resp.body.modules,
+            [
+                LibModuleEntry(load_address="0x0", name="zero.so", build_id=""),
+                LibModuleEntry(
+                    load_address="0x1000", name="main_bin", build_id="abcd1234"
+                ),
+                LibModuleEntry(
+                    load_address="0xffffffff80002000",
+                    name="libc.so",
+                    build_id="ef567890",
+                ),
+            ],
+        )
+
+        # Explicit PID with reload=True forwards reload=True and handles empty list.
+        mock_dap_client.zxdb_libs = AsyncMock(
+            return_value=ZxdbLibsResponse(
+                seq=2,
+                type="response",
+                request_seq=2,
+                command="zxdb.Libs",
+                success=True,
+                body=ZxdbLibsResponseBody(modules=[]),
+            )
+        )
+        resp_reload = await daemon.registry.handle(
+            "libs", LibsRequest(pid=1001, reload=True)
+        )
+        self.assertTrue(resp_reload.success)
+        mock_dap_client.zxdb_libs.assert_awaited_once_with(
+            ZxdbLibsArguments(process_id=1001, reload=True)
+        )
+        assert isinstance(resp_reload.body, LibsResponse)
+        self.assertEqual(resp_reload.body.modules, [])
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_libs_dap_errors(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(pids=[1001])
+
+        mock_dap_client.zxdb_libs = AsyncMock(
+            return_value=ZxdbLibsResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                command="zxdb.Libs",
+                success=False,
+                message="Process not found",
+                body=ZxdbLibsResponseBody(modules=[]),
+            )
+        )
+        resp_fail = await daemon.registry.handle("libs", LibsRequest(pid=1001))
+        self.assertFalse(resp_fail.success)
+        self.assertEqual(resp_fail.message, "Process not found")
+
+        mock_dap_client.zxdb_libs = AsyncMock(
+            side_effect=DapError("DAP request zxdb.Libs failed")
+        )
+        resp_err = await daemon.registry.handle("libs", LibsRequest(pid=1001))
+        self.assertFalse(resp_err.success)
+        self.assertIn("Failed to get libraries", resp_err.message or "")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_modules_preserves_libs_build_id_and_formats_high_bit_addr(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(pids=[1001])
+
+        # Signed int64 representation of 0xffffffff80002000.
+        high_bit_int64 = -2147475456
+        mock_dap_client.zxdb_libs = AsyncMock(
+            return_value=ZxdbLibsResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                command="zxdb.Libs",
+                success=True,
+                body=ZxdbLibsResponseBody(
+                    modules=[
+                        ZxdbModuleInfo(
+                            load_address=0x40050123000,
+                            name="libxhci.so",
+                            build_id="4a8f19c2",
+                        ),
+                        ZxdbModuleInfo(
+                            load_address=high_bit_int64,
+                            name="vdso.so",
+                            build_id="feedface",
+                        ),
+                    ]
+                ),
+            )
+        )
+        # zxdb.SymStat omits Build ID for libxhci.so and does not list vdso.so.
+        mock_dap_client.zxdb_sym_stat = AsyncMock(
+            return_value=ZxdbSymStatResponse(
+                seq=2,
+                type="response",
+                request_seq=2,
+                success=True,
+                command="zxdb.SymStat",
+                body=ZxdbSymStatResponseBody(
+                    modules=[
+                        ZxdbModuleSymbolStatus(
+                            name="libxhci.so",
+                            base=0x40050123000,
+                            build_id="",
+                            symbols_loaded=False,
+                        )
+                    ]
+                ),
+            )
+        )
+
+        resp = await daemon.registry.handle(
+            "modules", ModulesRequest(pid=1001, force_reload=True)
+        )
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_libs.assert_awaited_once_with(
+            ZxdbLibsArguments(process_id=1001, reload=True)
+        )
+        assert isinstance(resp.body, ModulesResponse)
+        self.assertEqual(len(resp.body.modules), 2)
+        self.assertEqual(resp.body.modules[0].name, "libxhci.so")
+        self.assertEqual(resp.body.modules[0].base, "0x40050123000")
+        self.assertEqual(resp.body.modules[0].build_id, "4a8f19c2")
+        self.assertFalse(resp.body.modules[0].symbols_loaded)
+        self.assertEqual(resp.body.modules[1].name, "vdso.so")
+        self.assertEqual(resp.body.modules[1].base, "0xffffffff80002000")
+        self.assertEqual(resp.body.modules[1].build_id, "feedface")
+
+
+class TestSymStatHandler(DaemonTestCase):
+    @staticmethod
+    def _make_daemon(*, connected: bool = True) -> Daemon:
+        daemon = Daemon(port=15678)
+        daemon.zxdb_writer = Mock() if connected else None
+        return daemon
+
+    async def test_handle_sym_stat_not_connected(self) -> None:
+        daemon = self._make_daemon(connected=False)
+        resp = await daemon.registry.handle("sym-stat", SymStatRequest())
+        self.assertFalse(resp.success)
+        self.assertIn("Not connected to zxdb DAP server", resp.message or "")
+
+    async def test_handle_sym_stat_ambiguous_processes(self) -> None:
+        daemon = self._make_daemon()
+        daemon.get_or_create_process(1001, name="proc1")
+        daemon.get_or_create_process(1002, name="proc2")
+        resp = await daemon.registry.handle("sym-stat", SymStatRequest())
+        self.assertFalse(resp.success)
+        self.assertIn(
+            "Multiple processes active; please specify a PID with --pid / -p",
+            resp.message or "",
+        )
+
+    async def test_handle_sym_stat_pid_not_found(self) -> None:
+        daemon = self._make_daemon()
+        daemon.get_or_create_process(1001, name="proc1")
+        resp = await daemon.registry.handle(
+            "sym-stat", SymStatRequest(pid=9999)
+        )
+        self.assertFalse(resp.success)
+        self.assertIn("Process 9999 not found", resp.message or "")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_stat_zero_processes_returns_index_status(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon()
+
+        mock_dap_client.zxdb_sym_stat = AsyncMock(
+            return_value=ZxdbSymStatResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.SymStat",
+                body=ZxdbSymStatResponseBody(
+                    index_status=[
+                        ZxdbSymbolIndexStatus(
+                            source_path="/fake/.build-id",
+                            files_indexed=0,
+                            is_folder=True,
+                        )
+                    ],
+                ),
+            )
+        )
+
+        resp = await daemon.registry.handle("sym-stat", SymStatRequest())
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_sym_stat.assert_called_once_with(
+            ZxdbSymStatArguments(process_id=None)
+        )
+        assert isinstance(resp.body, SymStatResponse)
+        self.assertIsNone(resp.body.process_id)
+        self.assertEqual(len(resp.body.index_status), 1)
+        self.assertEqual(resp.body.modules, [])
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_stat_success_single_process(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon()
+        daemon.get_or_create_process(1001, name="proc1")
+
+        # Signed 64-bit two's-complement of 0xffffffff80002000 from C++ int64_t.
+        signed_high_addr = 0xFFFFFFFF80002000 - (1 << 64)
+        mock_dap_resp = ZxdbSymStatResponse(
+            seq=1,
+            type="response",
+            request_seq=1,
+            success=True,
+            command="zxdb.SymStat",
+            body=ZxdbSymStatResponseBody(
+                index_status=[
+                    ZxdbSymbolIndexStatus(
+                        source_path="/fake/.build-id",
+                        files_indexed=0,
+                        is_folder=True,
+                    )
+                ],
+                modules=[
+                    ZxdbModuleSymbolStatus(
+                        name="zero.so",
+                        base=0,
+                        build_id="0000",
+                        is_downloading=False,
+                        symbols_loaded=False,
+                    ),
+                    ZxdbModuleSymbolStatus(
+                        name="proc1.cm",
+                        base=signed_high_addr,
+                        build_id="abcd",
+                        is_downloading=False,
+                        symbols_loaded=True,
+                        symbol_file="/fake/proc1.debug",
+                        files_indexed=3,
+                        functions_indexed=40,
+                    ),
+                ],
+            ),
+        )
+        mock_dap_client.zxdb_sym_stat = AsyncMock(return_value=mock_dap_resp)
+
+        resp = await daemon.registry.handle("sym-stat", SymStatRequest())
+        self.assertTrue(resp.success)
+        mock_dap_client.zxdb_sym_stat.assert_called_once_with(
+            ZxdbSymStatArguments(process_id=1001)
+        )
+        assert isinstance(resp.body, SymStatResponse)
+        self.assertEqual(resp.body.process_id, 1001)
+        self.assertEqual(len(resp.body.index_status), 1)
+        self.assertEqual(len(resp.body.modules), 2)
+        self.assertEqual(resp.body.modules[0].name, "zero.so")
+        self.assertEqual(resp.body.modules[0].base, "0x0")
+        self.assertEqual(resp.body.modules[1].name, "proc1.cm")
+        self.assertEqual(resp.body.modules[1].base, "0xffffffff80002000")
+        self.assertEqual(resp.body.modules[1].functions_indexed, 40)
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_stat_unsuccessful_and_error(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon()
+        daemon.get_or_create_process(1001, name="proc1")
+
+        mock_dap_client.zxdb_sym_stat = AsyncMock(
+            return_value=ZxdbSymStatResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=False,
+                command="zxdb.SymStat",
+                message="Process not found",
+                body=ZxdbSymStatResponseBody(),
+            )
+        )
+        resp = await daemon.registry.handle(
+            "sym-stat", SymStatRequest(pid=1001)
+        )
+        self.assertFalse(resp.success)
+        self.assertEqual(resp.message, "Process not found")
+
+        mock_dap_client.zxdb_sym_stat = AsyncMock(
+            side_effect=DapError("DAP request zxdb.SymStat failed")
+        )
+        err_resp = await daemon.registry.handle(
+            "sym-stat", SymStatRequest(pid=1001)
+        )
+        self.assertFalse(err_resp.success)
+        self.assertIn("Failed to get symbol status", err_resp.message or "")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_modules_falls_back_to_libs_on_sym_stat_dap_error(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon()
+        daemon.get_or_create_process(1001, name="proc1")
+
+        mock_dap_client.zxdb_libs = AsyncMock(
+            return_value=ZxdbLibsResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.Libs",
+                body=ZxdbLibsResponseBody(
+                    modules=[
+                        ZxdbModuleInfo(
+                            load_address=0x40050123000,
+                            name="libxhci.so",
+                            build_id="",
+                        )
+                    ]
+                ),
+            )
+        )
+        mock_dap_client.zxdb_sym_stat = AsyncMock(
+            side_effect=DapError("Process not found")
+        )
+
+        resp = await daemon.registry.handle("modules", ModulesRequest(pid=1001))
+        self.assertTrue(resp.success)
+        assert isinstance(resp.body, ModulesResponse)
+        self.assertEqual(len(resp.body.modules), 1)
+        self.assertEqual(resp.body.modules[0].name, "libxhci.so")
+        self.assertEqual(resp.body.modules[0].base, "0x40050123000")
+        self.assertIsNone(resp.body.modules[0].build_id)
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_modules_skips_sym_stat_when_pid_is_none(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon()
+
+        mock_dap_client.zxdb_libs = AsyncMock()
+        mock_dap_client.zxdb_sym_stat = AsyncMock()
+
+        resp = await daemon.registry.handle("modules", ModulesRequest())
+        self.assertFalse(resp.success)
+        self.assertIn("No active processes found", resp.message or "")
+        mock_dap_client.zxdb_libs.assert_not_called()
+        mock_dap_client.zxdb_sym_stat.assert_not_called()
 
 
 class TestHandlesHandler(DaemonTestCase):

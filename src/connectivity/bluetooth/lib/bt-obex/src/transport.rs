@@ -3,18 +3,16 @@
 // found in the LICENSE file.
 
 use bt_channel::Channel;
-use futures::stream::TryStreamExt;
+use futures::{SinkExt, StreamExt};
 use log::{info, trace};
 use packet_encoding::Encodable;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use crate::error::{Error, PacketError};
 use crate::operation::{MAX_PACKET_SIZE, MIN_MAX_PACKET_SIZE, OpCode, ResponsePacket};
 
 /// Returns the maximum packet size that will be used for the OBEX session.
 /// `transport_max` is the maximum size that the underlying transport (e.g. L2CAP, RFCOMM) supports.
-pub fn max_packet_size_from_transport(transport_max: usize) -> u16 {
+fn max_packet_size_from_transport(transport_max: usize) -> u16 {
     let bounded = transport_max.clamp(MIN_MAX_PACKET_SIZE, MAX_PACKET_SIZE);
     bounded.try_into().expect("bounded by u16 max")
 }
@@ -41,42 +39,91 @@ impl TransportType {
 
 /// Holds the underlying RFCOMM or L2CAP transport for an OBEX session.
 #[derive(Debug)]
-pub struct ObexTransport<C> {
+pub(crate) struct ObexTransport<C> {
     /// The L2CAP or RFCOMM connection to the remote peer.
     channel: C,
     /// The type of transport used in the OBEX connection.
     type_: TransportType,
+    /// Maximum inbound OBEX packet size in bytes advertised in CONNECT (OBEX v1.5 §3.4.1.4).
+    max_rx_packet_size: u16,
+    /// Maximum outbound OBEX packet size in bytes. Initialized from the underlying channel's TX
+    /// cap and bounded by the peer's advertised max packet size during CONNECT.
+    max_tx_packet_size: u16,
 }
 
 impl<C: Channel> ObexTransport<C> {
-    pub fn new(channel: C, type_: TransportType) -> Self {
-        Self { channel, type_ }
+    pub(crate) fn new(channel: C, type_: TransportType) -> Self {
+        let transport_max_tx = channel.max_tx_packet_size();
+        let max_rx_packet_size = max_packet_size_from_transport(transport_max_tx);
+        let max_tx_packet_size = u16::try_from(transport_max_tx).unwrap_or(u16::MAX);
+        Self { channel, type_, max_rx_packet_size, max_tx_packet_size }
     }
 
     /// Returns true if this transport supports the Single Response Mode (SRM) feature.
-    pub fn srm_supported(&self) -> bool {
+    pub(crate) fn srm_supported(&self) -> bool {
         self.type_.srm_supported()
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         self.channel.is_closed()
+    }
+
+    pub(crate) fn max_rx_packet_size(&self) -> u16 {
+        self.max_rx_packet_size
+    }
+
+    pub(crate) fn max_tx_packet_size(&self) -> u16 {
+        self.max_tx_packet_size
+    }
+
+    /// Bounds the outbound packet limit to `min(channel_max_tx, peer_max_rx_packet_size)` without
+    /// changing the local RX limit (OBEX v1.5 Section 3.4.1.3).
+    pub(crate) fn cap_max_tx_packet_size(&mut self, peer_max_rx_packet_size: u16) {
+        let transport_max_tx = u16::try_from(self.channel.max_tx_packet_size()).unwrap_or(u16::MAX);
+        self.max_tx_packet_size = transport_max_tx.min(peer_max_rx_packet_size);
+        trace!(peer_max_rx_packet_size; "Max TX packet size set to {}", self.max_tx_packet_size);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_rx_packet_size(&mut self, max_rx_packet_size: u16) {
+        self.max_rx_packet_size = max_rx_packet_size;
+    }
+
+    /// Encodes and sends an OBEX packet over the underlying channel.
+    /// Returns `Error::PacketTooLarge` if the encoded packet exceeds `max_tx_packet_size`.
+    pub(crate) async fn send(
+        &mut self,
+        data: impl Encodable<Error = PacketError>,
+    ) -> Result<(), Error> {
+        let len = data.encoded_len();
+        let max_tx = usize::from(self.max_tx_packet_size);
+        if len > max_tx {
+            return Err(Error::packet_too_large(len, max_tx));
+        }
+        let mut buf = vec![0; len];
+        data.encode(&mut buf[..])?;
+        self.channel.send(buf).await.map_err(Error::io)
+    }
+
+    /// Receives the next raw OBEX packet from the underlying channel.
+    /// Returns `None` if the channel has been closed.
+    pub(crate) async fn next_raw(&mut self) -> Option<Result<Vec<u8>, Error>> {
+        if self.channel.is_terminated() {
+            return None;
+        }
+        self.channel.next().await.map(|res| res.map_err(Error::io))
     }
 
     /// Attempts to receive and parse an OBEX response packet from the `channel`.
     /// Returns the parsed packet on success, Error otherwise.
-    // TODO(https://fxbug.dev/42076096): Make this more generic to decode either request or response packets
-    // when OBEX Server functionality is needed.
-    pub async fn receive_response(&mut self, code: OpCode) -> Result<ResponsePacket, Error> {
-        if self.channel.is_terminated() {
-            return Err(Error::PeerDisconnected);
-        }
-
-        match self.channel.try_next().await.map_err(Error::io)? {
-            Some(raw_data) => {
+    pub(crate) async fn receive_response(&mut self, code: OpCode) -> Result<ResponsePacket, Error> {
+        match self.next_raw().await {
+            Some(Ok(raw_data)) => {
                 let decoded = ResponsePacket::decode(&raw_data[..], code)?;
                 trace!("Received response: {decoded:?}");
                 Ok(decoded)
             }
+            Some(Err(e)) => Err(e),
             None => {
                 info!("OBEX transport closed");
                 Err(Error::PeerDisconnected)
@@ -85,46 +132,16 @@ impl<C: Channel> ObexTransport<C> {
     }
 }
 
-impl<C, T> futures::sink::Sink<T> for ObexTransport<C>
-where
-    C: Channel,
-    T: Encodable<Error = PacketError>,
-{
-    type Error = Error;
-
-    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        Pin::new(&mut this.channel).poll_ready(cx).map_err(Error::io)
-    }
-
-    fn start_send(self: Pin<&mut Self>, data: T) -> Result<(), Self::Error> {
-        let mut buf = vec![0; data.encoded_len()];
-        data.encode(&mut buf[..])?;
-        let this = self.get_mut();
-        Pin::new(&mut this.channel).start_send(buf).map_err(Error::io)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        Pin::new(&mut this.channel).poll_flush(cx).map_err(Error::io)
-    }
-
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        let this = self.get_mut();
-        Pin::new(&mut this.channel).poll_close(cx).map_err(Error::io)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_utils {
     use super::*;
     use bt_channel_test_support::{Transport, create_test_channels};
     use fuchsia_bluetooth::types::Channel as FuchsiaChannel;
-    use futures::SinkExt;
 
     use async_test_helpers::expect_stream_item;
     use fuchsia_async as fasync;
     use packet_encoding::Decodable;
+    use std::task::Poll;
 
     use crate::operation::RequestPacket;
 
@@ -245,16 +262,16 @@ pub(crate) mod test_utils {
 mod tests {
     use super::*;
     use bt_channel_test_support::Transport;
-    use futures::SinkExt;
     use test_case::test_case;
 
     use assert_matches::assert_matches;
 
     use async_utils::PollExt;
     use fuchsia_async as fasync;
-    use std::pin::pin;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll};
 
-    use crate::header::HeaderSet;
+    use crate::header::{Header, HeaderSet};
     use crate::operation::{RequestPacket, ResponseCode};
     use crate::transport::test_utils::{
         TestPacket, expect_code, expect_request_and_reply, new_transport,
@@ -403,7 +420,87 @@ mod tests {
         }
 
         let mut transport = ObexTransport::new(FailingChannel, TransportType::L2cap);
+        assert_matches!(transport.next_raw().await, Some(Err(Error::IOError(_))));
         assert_matches!(transport.receive_response(OpCode::Connect).await, Err(Error::IOError(_)));
         assert_matches!(transport.send(TestPacket(1)).await, Err(Error::IOError(_)));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    async fn next_raw_reads_packet_and_none_when_closed(transport: Transport) {
+        let (mut transport, mut remote) = new_transport(transport, /* srm_supported */ false);
+
+        remote.send(vec![0x01, 0x02, 0x03]).await.expect("send raw bytes");
+        assert_matches!(transport.next_raw().await, Some(Ok(bytes)) if bytes == vec![0x01, 0x02, 0x03]);
+
+        drop(remote);
+        assert_matches!(transport.next_raw().await, None);
+        // Polling again after termination still yields None cleanly.
+        assert_matches!(transport.next_raw().await, None);
+    }
+
+    #[fuchsia::test]
+    fn max_packet_size_calculation() {
+        // Value in [255, 65535] should be kept.
+        let transport_max = 1000;
+        assert_eq!(max_packet_size_from_transport(transport_max), 1000);
+
+        // Lower bound should be enforced.
+        let transport_max_small = 40;
+        assert_eq!(max_packet_size_from_transport(transport_max_small), 255);
+
+        // Upper bound should be enforced.
+        let transport_max_large = 700000;
+        assert_eq!(max_packet_size_from_transport(transport_max_large), u16::MAX);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    async fn send_exceeds_max_tx_packet_size_is_error(transport: Transport) {
+        let (mut transport, _remote) = new_transport(transport, /* srm_supported */ false);
+        transport.cap_max_tx_packet_size(255);
+
+        let large_header = Header::Description("A".repeat(300).into());
+        let request = RequestPacket::new_put(HeaderSet::from_header(large_header));
+        assert_matches!(
+            transport.send(request).await,
+            Err(Error::PacketTooLarge { size: 608, max: 255 })
+        );
+    }
+
+    #[fuchsia::test]
+    async fn packet_size_limits_initialized_and_bounded_by_channel() {
+        let (local, _remote) =
+            bt_channel_test_support::create_test_channels_with_max_tx(Transport::Fidl, 127);
+        let mut transport = ObexTransport::new(local, TransportType::Rfcomm);
+        // RX limit clamps up to MIN_MAX_PACKET_SIZE; TX limit preserves the raw channel cap.
+        assert_eq!(transport.max_rx_packet_size(), MIN_MAX_PACKET_SIZE as u16);
+        assert_eq!(transport.max_tx_packet_size(), 127);
+
+        // Capping TX does not raise above channel TX or alter RX.
+        transport.cap_max_tx_packet_size(500);
+        assert_eq!(transport.max_rx_packet_size(), MIN_MAX_PACKET_SIZE as u16);
+        assert_eq!(transport.max_tx_packet_size(), 127);
+
+        transport.cap_max_tx_packet_size(100);
+        assert_eq!(transport.max_rx_packet_size(), MIN_MAX_PACKET_SIZE as u16);
+        assert_eq!(transport.max_tx_packet_size(), 100);
+
+        // A subsequent CONNECT retry with a larger peer limit is still bounded only by the
+        // channel TX cap, not poisoned by an earlier smaller limit.
+        transport.cap_max_tx_packet_size(120);
+        assert_eq!(transport.max_rx_packet_size(), MIN_MAX_PACKET_SIZE as u16);
+        assert_eq!(transport.max_tx_packet_size(), 120);
+
+        // Channel TX > u16::MAX saturates at u16::MAX.
+        let (local, _remote) = bt_channel_test_support::create_test_channels_with_max_tx(
+            Transport::Fidl,
+            usize::from(u16::MAX) + 100,
+        );
+        let transport = ObexTransport::new(local, TransportType::L2cap);
+        assert_eq!(transport.max_rx_packet_size(), u16::MAX);
+        assert_eq!(transport.max_tx_packet_size(), u16::MAX);
     }
 }

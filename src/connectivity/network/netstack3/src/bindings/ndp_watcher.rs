@@ -49,9 +49,17 @@ pub(crate) async fn serve(
         .try_fold(sink, |mut sink, req| async move {
             let fnet_ndp::RouterAdvertisementOptionWatcherProviderRequest::
             NewRouterAdvertisementOptionWatcher {
-                option_watcher, params, control_handle: _
-            }  = req;
-            let interest = match Interest::try_from(params) {
+                option_watcher,
+                params:
+                    fnet_ndp::RouterAdvertisementOptionWatcherParams {
+                        interest_types,
+                        interest_interface_id,
+                        wake_group,
+                        __source_breaking: _,
+                    },
+                control_handle: _,
+            } = req;
+            let interest = match Interest::try_from(interest_types, interest_interface_id) {
                 Ok(interest) => interest,
                 Err(InterfaceIdMustBeNonZeroError) => {
                     option_watcher.close_with_epitaph(zx::Status::INVALID_ARGS).unwrap_or_log(
@@ -60,6 +68,13 @@ pub(crate) async fn serve(
                     return Ok(sink);
                 }
             };
+            if wake_group.is_some() {
+                // TODO(https://fxbug.dev/598612572): Support wake groups.
+                option_watcher
+                    .close_with_epitaph(zx::Status::NOT_SUPPORTED)
+                    .unwrap_or_log("failed to write NotSupported epitaph for NDP option watcher");
+                return Ok(sink);
+            }
             sink.add_watcher(option_watcher.into_stream(), interest).await?;
             Ok(sink)
         })
@@ -189,13 +204,9 @@ impl Interest {
     }
 
     pub(crate) fn try_from(
-        params: fnet_ndp::RouterAdvertisementOptionWatcherParams,
+        interest_types: Option<Vec<OptionType>>,
+        interest_interface_id: Option<u64>,
     ) -> Result<Self, InterfaceIdMustBeNonZeroError> {
-        let fnet_ndp::RouterAdvertisementOptionWatcherParams {
-            interest_types,
-            interest_interface_id,
-            __source_breaking: _,
-        } = params;
         let interface_id = match interest_interface_id {
             None => None,
             Some(id) => Some(BindingId::new(id).ok_or(InterfaceIdMustBeNonZeroError)?),

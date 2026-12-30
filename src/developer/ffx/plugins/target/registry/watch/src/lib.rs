@@ -58,9 +58,6 @@ impl FfxMain for WatchTool {
     type Writer = VerifiedMachineWriter<WatchOutput>;
 
     async fn main(self, mut writer: Self::Writer) -> Result<(), RegistryError> {
-        if !self.context.is_strict() {
-            return Err(RegistryError::RequiresStrict);
-        }
         self.watch(&mut writer).await
     }
 }
@@ -116,7 +113,9 @@ impl WatchTool {
 // Parses `watch` queries, which must be serial numbers or nodenames.
 fn parse_watch_queries(queries: &[String]) -> Result<Vec<TargetInfoQuery>, RegistryError> {
     if queries.is_empty() {
-        return Err(RegistryError::NoQueries);
+        return Err(RegistryError::NoQueries(
+            "Pass a serial number (`id:<serial>`) or nodename for each target to watch.",
+        ));
     }
     queries
         .iter()
@@ -200,7 +199,9 @@ mod test {
                 TargetInfoQuery::NodenameOrId("fuchsia-emulator".to_string()),
             ]
         );
-        assert_matches!(parse_watch_queries(&[]), Err(RegistryError::NoQueries));
+        let empty_err = parse_watch_queries(&[]).unwrap_err();
+        assert_matches!(empty_err, RegistryError::NoQueries(_));
+        assert!(!empty_err.to_string().contains("--all"));
         for address in ["127.0.0.1:8022", "usb:cid:3"] {
             let err = parse_watch_queries(&strings(&["id:SERIAL-A", address])).unwrap_err();
             assert_matches!(err, RegistryError::AddressQuery(q) if q == address);
@@ -292,5 +293,20 @@ mod test {
 
         assert_matches!(err, RegistryError::AddressQuery(_));
         assert_eq!(buffers.into_stdout_str(), "");
+    }
+
+    #[fuchsia::test]
+    async fn test_watch_allows_non_strict() {
+        let env = ffx_config::test_init().unwrap();
+        let tool = WatchTool {
+            cmd: WatchCommand { queries: strings(&["127.0.0.1:8022"]) },
+            context: env.context.clone(),
+        };
+        let buffers = TestBuffers::default();
+        let writer = VerifiedMachineWriter::new_test(None, &buffers);
+
+        let err = tool.main(writer).await.unwrap_err();
+
+        assert_matches!(err, RegistryError::AddressQuery(_));
     }
 }

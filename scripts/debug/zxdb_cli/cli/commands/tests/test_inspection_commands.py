@@ -17,9 +17,11 @@ from shared.protocol.driver_list import DriverListRequest
 from shared.protocol.evaluate import EvaluateRequest
 from shared.protocol.get_state import GetStateRequest
 from shared.protocol.handles import HandlesRequest
+from shared.protocol.libs import LibsRequest
 from shared.protocol.mem_read import MemReadRequest
 from shared.protocol.modules import ModulesRequest
 from shared.protocol.stack_trace import StackTraceRequest
+from shared.protocol.sym_stat import SymStatRequest
 from shared.protocol.threads import ThreadsRequest
 from shared.protocol.variables import VariablesRequest
 from shared.protocol.wait_for_event import WaitForEventRequest
@@ -649,6 +651,41 @@ class TestInspectionCommands(CLITestCase):
         )
 
     @patch("cli.cli.send_command")
+    async def test_sym_stat_command_default(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["sym-stat"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(SymStatRequest(pid=None))
+
+    @patch("cli.cli.send_command")
+    async def test_sym_stat_command_with_flags(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["sym-stat", "-p", "1234"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(SymStatRequest(pid=1234))
+
+    @patch("cli.cli.send_command")
+    async def test_sym_stat_command_aliases(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        for alias in ["sym_stat", "symStat"]:
+            mock_send.reset_mock()
+            exit_code = await main([alias, "--pid", "1234"])
+            self.assertEqual(exit_code, 0)
+            mock_send.assert_called_once_with(SymStatRequest(pid=1234))
+
+    @patch("cli.cli.send_command")
+    async def test_json_option_sym_stat(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "sym-stat", "pid": 1234}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(SymStatRequest(pid=1234))
+
+    @patch("cli.cli.send_command")
     async def test_process_inspection_commands(self, mock_send: Mock) -> None:
         mock_send.return_value = 0
 
@@ -735,6 +772,30 @@ class TestInspectionCommands(CLITestCase):
         mock_send.assert_called_once_with(
             DiagnoseHangRequest(pid=48291, auto_resume=False)
         )
+
+    @patch("cli.cli.send_command")
+    async def test_libs_command(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["libs"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(LibsRequest(pid=None, reload=False))
+
+        mock_send.reset_mock()
+        exit_code = await main(["libs", "-p", "1234", "-r"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(LibsRequest(pid=1234, reload=True))
+
+        mock_send.reset_mock()
+        exit_code = await main(["libs", "--pid", "1234", "--reload"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(LibsRequest(pid=1234, reload=True))
+
+        mock_send.reset_mock()
+        exit_code = await main(
+            ["--json", '{"command": "libs", "pid": 1234, "reload": true}']
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(LibsRequest(pid=1234, reload=True))
 
 
 if __name__ == "__main__":

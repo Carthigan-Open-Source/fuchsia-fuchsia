@@ -218,7 +218,7 @@ impl<BT: BindingsTypes, D: DeviceStateSpec, L>
 
 impl<BT: BindingsTypes, L> CounterContext<NdpCounters> for CoreCtx<'_, BT, L> {
     fn counters(&self) -> &NdpCounters {
-        &self.unlocked_access::<crate::lock_ordering::UnlockedState>().ipv6.icmp.ndp_counters
+        &self.unlocked_access::<crate::lock_ordering::UnlockedState>().ip.ipv6.icmp.ndp_counters
     }
 }
 
@@ -230,7 +230,11 @@ impl<
 > InnerIcmpv4Context<BC> for CoreCtx<'_, BC, L>
 {
     fn should_send_timestamp_reply(&self) -> bool {
-        self.unlocked_access::<crate::lock_ordering::UnlockedState>().ipv4.icmp.send_timestamp_reply
+        self.unlocked_access::<crate::lock_ordering::UnlockedState>()
+            .ip
+            .ipv4
+            .icmp
+            .send_timestamp_reply
     }
 }
 

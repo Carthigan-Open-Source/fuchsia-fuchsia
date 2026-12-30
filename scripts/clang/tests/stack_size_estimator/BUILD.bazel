@@ -24,9 +24,9 @@ host_py_test(
     name = "stack_estimator_test",
     srcs = [
         "stack_estimator_test.py",
-        "//scripts:clang/stack_size_estimator/call_graph.py",
-        "//scripts:clang/stack_size_estimator/graph.py",
-        "//scripts:clang/stack_size_estimator/stack_estimator.py",
+        "//scripts/clang/stack_size_estimator:call_graph.py",
+        "//scripts/clang/stack_size_estimator:graph.py",
+        "//scripts/clang/stack_size_estimator:stack_estimator.py",
     ],
     imports = ["../../stack_size_estimator"],
     main = "stack_estimator_test.py",

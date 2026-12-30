@@ -98,6 +98,14 @@ impl BlobBuffer {
         self.container.block_at_unchecked_mut::<inspect_format::Header>(BlockIndex::HEADER)
     }
 
+    /// Returns the read-only payload slice (`32..32 + payload_size_bytes`), excluding both the
+    /// 32-byte `"BLOB"` header and any trailing page-alignment padding bytes.
+    pub(crate) fn payload_slice(&self) -> &[u8] {
+        self.container
+            .get_slice_at(BLOB_HEADER_SIZE_BYTES, self.payload_size_bytes)
+            .expect("payload slice within container bounds")
+    }
+
     /// Returns the mutable payload slice (`32..32 + payload_size_bytes`), excluding both the
     /// 32-byte `"BLOB"` header and any trailing page-alignment padding bytes.
     pub(crate) fn payload_slice_mut(&mut self) -> &mut [u8] {

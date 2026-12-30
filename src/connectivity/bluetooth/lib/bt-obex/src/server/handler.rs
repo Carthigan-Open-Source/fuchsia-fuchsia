@@ -3,12 +3,15 @@
 // found in the LICENSE file.
 
 use async_trait::async_trait;
+use futures::future;
+use futures::stream::{self, BoxStream, Stream, StreamExt};
+use std::fmt;
 
 use crate::header::{Header, HeaderSet};
 use crate::operation::ResponseCode;
 
 /// An operation can be rejected with a `ResponseCode` and optional headers describing the
-/// reason for rejection.w
+/// reason for rejection.
 pub type ObexOperationError = (ResponseCode, HeaderSet);
 
 /// Helper function for creating an [ObexOperationError] with the specified [ResponseCode]
@@ -20,24 +23,47 @@ pub fn new_operation_error(code: ResponseCode, reason: &str) -> ObexOperationErr
 pub type ObexResult<T> = Result<T, ObexOperationError>;
 
 /// Response returned by [`ObexServerHandler::get_data`] when accepting a GET request.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// `headers` are the informational headers describing the payload. They are sent in the first
+/// response packet, as required by MAP v1.4.2 Section 6.3.2 and BIP v1.2.1 Section 5.2.3, and must
+/// not include `Body` or `EndOfBody`. `ObexServer` splits the payload into packets and adds those
+/// headers.
 pub struct GetResponse {
-    /// Informational headers for the initial GET response packet. Must not include `Body` or
-    /// `EndOfBody` headers; `ObexServer` constructs those from `data`.
-    pub headers: HeaderSet,
-    /// Optional payload to send in `Body`/`EndOfBody` headers.
-    /// If `None`, the server sends a headers-only response without `Body` or `EndOfBody`;
-    /// `Some(vec![])` sends a zero-length `EndOfBody`.
-    pub data: Option<Vec<u8>>,
+    pub(super) headers: HeaderSet,
+    /// The chunks of the payload, or None if the response has no payload.
+    pub(super) body: Option<BoxStream<'static, ObexResult<Vec<u8>>>>,
+}
+
+impl fmt::Debug for GetResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GetResponse")
+            .field("headers", &self.headers)
+            .field("has_body", &self.body.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl GetResponse {
-    pub fn new(data: Vec<u8>, headers: HeaderSet) -> Self {
-        Self { headers, data: Some(data) }
+    /// A response without a payload, e.g. for a PBAP or MAP request with `MaxListCount = 0`.
+    pub fn headers_only(headers: HeaderSet) -> Self {
+        Self { headers, body: None }
     }
 
-    pub fn headers_only(headers: HeaderSet) -> Self {
-        Self { headers, data: None }
+    /// A response with a payload that is already in memory.
+    pub fn data(headers: HeaderSet, data: Vec<u8>) -> Self {
+        Self::stream(headers, stream::once(future::ready(Ok(data))))
+    }
+
+    /// A response with a payload that is read from `stream` as it is sent, so that a large payload
+    /// doesn't need to be in memory.
+    ///
+    /// Each item is the next chunk of the payload, of any size. An `Err` ends the operation and is
+    /// sent to the peer. The server drops `stream` when the operation ends.
+    pub fn stream(
+        headers: HeaderSet,
+        stream: impl Stream<Item = ObexResult<Vec<u8>>> + Send + 'static,
+    ) -> Self {
+        Self { headers, body: Some(stream.boxed()) }
     }
 }
 
@@ -112,11 +138,13 @@ pub(crate) mod test_utils {
     use super::*;
 
     use fuchsia_sync::Mutex;
+    use futures::channel::oneshot;
     use std::sync::Arc;
 
     #[derive(Default)]
     struct TestApplicationProfileInner {
         generic_response: Option<ObexResult<HeaderSet>>,
+        disconnect_blocker: Option<oneshot::Receiver<()>>,
         get_response: Option<ObexResult<GetResponse>>,
         put_response: Option<ObexResult<HeaderSet>>,
         delete_response: Option<ObexResult<HeaderSet>>,
@@ -137,6 +165,12 @@ pub(crate) mod test_utils {
 
         pub fn set_response(&self, response: ObexResult<HeaderSet>) {
             (*self.inner.lock()).generic_response = Some(response);
+        }
+
+        pub fn block_disconnect(&self) -> oneshot::Sender<()> {
+            let (tx, rx) = oneshot::channel();
+            (*self.inner.lock()).disconnect_blocker = Some(rx);
+            tx
         }
 
         pub fn set_get_response(&self, response: GetResponse) {
@@ -179,12 +213,19 @@ pub(crate) mod test_utils {
         async fn disconnect(&mut self, _headers: HeaderSet) -> HeaderSet {
             // Disconnect cannot be rejected so just take the response headers if they exist or
             // default to returning an empty HeaderSet.
-            let mut inner = self.inner.lock();
-            inner.request_count += 1;
-            match inner.generic_response.take() {
-                Some(Ok(headers)) => headers,
-                _ => HeaderSet::new(),
+            let (blocker, response) = {
+                let mut inner = self.inner.lock();
+                inner.request_count += 1;
+                let response = match inner.generic_response.take() {
+                    Some(Ok(headers)) => headers,
+                    _ => HeaderSet::new(),
+                };
+                (inner.disconnect_blocker.take(), response)
+            };
+            if let Some(blocker) = blocker {
+                let _ = blocker.await;
             }
+            response
         }
 
         async fn set_path(

@@ -52,6 +52,11 @@ void UsbXhci::Control(ControlRequest& request, ControlCompleter::Sync& completer
   completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
 }
 
+void UsbXhci::CancelControl(CancelControlRequest& request,
+                            CancelControlCompleter::Sync& completer) {
+  completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
+}
+
 void UsbXhci::SetInterface(SetInterfaceRequest& request, SetInterfaceCompleter::Sync& completer) {
   completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
 }

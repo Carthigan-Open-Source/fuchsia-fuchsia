@@ -574,6 +574,23 @@ func showCoverageData(ctx context.Context, mergedProfileFile string, covFile str
 	return nil
 }
 
+// relativeToWorkingDir returns dir relative to the current working directory.
+//
+// llvm-cov export writes file names under -compilation-dir as given. Consumers
+// of coverage.json look files up by relative path, so an absolute directory
+// would break them.
+func relativeToWorkingDir(dir string) (string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Rel(cwd, abs)
+}
+
 // exportCoverageData exports coverage data by invoking llvm-cov export command.
 func exportCoverageData(ctx context.Context, mergedProfileFile string, covFile string, tempDir string) error {
 	// Make the export directory.
@@ -601,6 +618,13 @@ func exportCoverageData(ctx context.Context, mergedProfileFile string, covFile s
 	}
 	if skipFunctions {
 		args = append(args, "-skip-functions")
+	}
+	if compilationDir != "" {
+		relDir, err := relativeToWorkingDir(compilationDir)
+		if err != nil {
+			return fmt.Errorf("resolving compilation dir %q: %w", compilationDir, err)
+		}
+		args = append(args, "-compilation-dir", relDir)
 	}
 	for _, remapping := range pathRemapping {
 		args = append(args, "-path-equivalence", remapping)

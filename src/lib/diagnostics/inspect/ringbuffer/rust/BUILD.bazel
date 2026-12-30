@@ -12,7 +12,7 @@ package(default_applicable_licenses = ["//:license"])
 alias(
     name = "rust",
     actual = ":inspect-ringbuffer",
-    visibility = ["//src/lib/diagnostics:__subpackages__"],
+    visibility = ["//:__subpackages__"],
 )
 
 rustc_library(

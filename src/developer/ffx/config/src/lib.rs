@@ -31,7 +31,11 @@ pub use aliases::is_analytics_disabled;
 pub use api::ConfigError;
 pub use api::query::{ConfigQuery, ConfigQueryBuilder, SelectMode};
 
-pub use environment::{Environment, EnvironmentContext, TestEnv, test_env, test_init};
+pub use environment::{
+    ConfigQueryObserver, Environment, EnvironmentContext, ObservedQuery, TestEnv, test_env,
+    test_init,
+};
+pub use nested::nested_set_key;
 pub use paths::get_state_base as get_state_base_path;
 pub use sdk::{self, Sdk, SdkRoot};
 pub use storage::{AssertNoEnv, AssertNoEnvError, Config, ConfigMap};

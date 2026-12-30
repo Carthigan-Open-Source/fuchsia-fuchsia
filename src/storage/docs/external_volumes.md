@@ -4,9 +4,11 @@ This document describes the design of out-of-process ("external" or "remote") Fx
 major alternatives considered, and decisions made during iteration. Readers should be familiar with
 [Fxfs](/docs/concepts/filesystems/fxfs.md) and its LSM-tree and journaling architecture.
 
-> **Implementation Status:** Core server mounting, layer vending, `transaction_fifo`, and V68
-> format splits have landed. Remaining server write-path semantics are tracked in
-> `https://fxbug.dev/581829884`, and client-side write support in
+> **Implementation Status:** Core server mounting, layer vending, `transaction_fifo`, V68 format
+> splits, inline `Purge`, `SyncMode`/`syncfs`, FIFO journal headroom, per-object draining,
+> `GetVerityDescriptor`, and `TakeModified` are implemented in Fxfs. Remaining server validation,
+> hardening, and quota reconciliation are tracked in `https://fxbug.dev/581829884` and
+> `https://fxbug.dev/562121082`, and client-side write support in
 > [`//src/storage/fxfs/remote_volume`](/src/storage/fxfs/remote_volume) (currently read-only) is
 > tracked in `https://fxbug.dev/570053552`.
 
@@ -372,18 +374,22 @@ and make the client the sole writer of `mtime` and `ctime`:
 ```
 
 Because `MANAGE_TIMESTAMPS = false` also stops background flushes from consuming Zircon's kernel VMO
-modified flag (`was_vmo_modified`), `RemoteVolume.TakeModified` can query and reset that kernel flag
-directly (and `RemoteNodeCache` latches any unconsumed flag across clean VMO eviction, clearing it
-on `TakeModified`, `EnableVerity`, and `Purge`). This detects writable `mmap` modifications even
-after background writeback has cleaned or evicted the pages, without spuriously bumping timestamps
-on unmodified `PROT_WRITE` mappings.
+modified flag (`was_vmo_modified`), `RemoteVolume.TakeModified` queries and resets that kernel flag
+directly on the cached `RemoteVmo`. This detects writable `mmap` modifications even after background
+writeback has cleaned the pages, without spuriously bumping timestamps on unmodified `PROT_WRITE`
+mappings. Because the server does not retain `modified` state across clean VMO eviction (avoiding
+unbounded per-volume tracking for ordinary `zx::Stream::write` files), clients must call
+`TakeModified` before releasing their last writable-mapped child VMO.
 
 `Truncate` and size-extending `Allocate` also reset `TakeModified` state on success so a subsequent
 query does not mistake kernel `set_stream_size` updates for `mmap` writes (safe because the client
 updates `mtime` on completion, covering racing `mmap` writes; in-bounds `Allocate` leaves
 `TakeModified` untouched). Conversely, because `zx::Stream::write` flips the same kernel modified
-bit without an Fxfs RPC, callers committing an explicit `mtime` (e.g., `utimensat(2)`) must drain
-`TakeModified` beforehand so earlier `zx::Stream::write` or `mmap` writes cannot clobber it later.
+bit without an Fxfs RPC, callers committing an explicit `mtime` (e.g., `utimensat(2)`) must
+serialize `utimensat` with `zx::Stream::write` and drain `TakeModified` before committing the
+transaction updating the timestamps (discarding `TakeModified` only when setting `mtime`, not
+`UTIME_OMIT`) to avoid a TOCTOU race where earlier or concurrent `zx::Stream::write` or `mmap`
+writes lose updates or later clobber the explicit timestamp.
 
 `RemoteVolume.Sync` supports two modes (succeeding as a no-op on read-only mounts after
 verifying `object_id` exists):
@@ -590,14 +596,17 @@ On in-process volumes, pager writeback consumes Zircon's kernel VMO modified fla
 `MANAGE_TIMESTAMPS = false` on `FxRemoteVolume` both stops writeback from clobbering client-driven
 timestamps and preserves that kernel modified flag across background flushes.
 
-`RemoteVolume.TakeModified` can then query and reset the kernel flag directly (with
-`RemoteNodeCache` latching any unconsumed modified state across clean VMO eviction until cleared by
-`TakeModified`, `EnableVerity`, or `Purge`), detecting writable `mmap` modifications after
-background writeback has cleaned the pages without spuriously updating timestamps on unmodified
-`PROT_WRITE` mappings. `Truncate` and size-extending `Allocate` reset `TakeModified` state on
-success (leaving in-bounds `Allocate` untouched), and callers setting an explicit `mtime`
-(`utimensat(2)`) drain `TakeModified` beforehand so earlier stream or `mmap` writes do not later
-clobber the explicit timestamp (matching in-process `PagedObjectHandle::update_attributes`).
+`RemoteVolume.TakeModified` queries and resets the kernel flag directly on the cached `RemoteVmo`,
+detecting writable `mmap` modifications after background writeback has cleaned the pages without
+spuriously updating timestamps on unmodified `PROT_WRITE` mappings. To avoid unbounded server-side
+tracking for ordinary `zx::Stream::write` files, clean VMO eviction does not preserve an unconsumed
+`modified` bit; clients must drain `TakeModified` before releasing their last writable-mapped child
+VMO. `Truncate` and size-extending `Allocate` reset `TakeModified` state on success (leaving
+in-bounds `Allocate` untouched), and callers setting an explicit `mtime` (`utimensat(2)`) serialize
+`utimensat` with `zx::Stream::write` and drain `TakeModified` before committing the transaction
+updating the timestamps (discarding `TakeModified` only when setting `mtime`, not `UTIME_OMIT`) so
+earlier or concurrent stream or `mmap` writes do not lose updates or later clobber the explicit
+timestamp (matching in-process `PagedObjectHandle::update_attributes`).
 
 ### `SyncMode` (`DATA_ONLY` vs. `FULL`)
 

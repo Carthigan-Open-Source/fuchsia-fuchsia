@@ -36,6 +36,7 @@
 //! 3. The cache evicts the inactive blob and closes its mapping session with Fxfs, reclaiming
 //!    driver extent tracking and kernel pager resources.
 
+mod compressed_child;
 mod delivery;
 mod profile;
 
@@ -142,6 +143,9 @@ struct CachedBlob {
     // Set when `evict` or `clear_cache` explicitly closes `vmo_key` on `mapping_session`,
     // suppressing the fire-and-forget close spawned by `Drop`.
     closed: AtomicBool,
+    // Set once a read-only handle to `vmo` has been registered on the parent `MapperSession` for
+    // compressed EROFS child zmap lookups.
+    vmo_registered: AtomicBool,
 }
 
 // RAII guard retaining a `CachedBlob` in `Cache` across `FileSession`s and inline-tail reads.
@@ -186,10 +190,21 @@ impl CachedBlob {
 
 impl Drop for CachedBlob {
     fn drop(&mut self) {
+        let cache = self.cache.upgrade();
+        if self.vmo_registered.load(Ordering::Acquire)
+            && let Some(cache) = &cache
+        {
+            // Detach before `close_vmo` so any handle `block_server`'s `"child-pager"` thread
+            // already cloned cannot fault on an expired `vmo_key` and hang; `detach_vmo`
+            // synchronously fails in-flight and future reads with `ZX_ERR_BAD_STATE` and emits
+            // `ZX_PAGER_VMO_COMPLETE`.
+            let _ = cache.pager.detach_vmo(&self.vmo);
+            let _ = cache.mapper_session.close_vmo(self.vmo_key);
+        }
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(cache) = self.cache.upgrade() {
+        if let Some(cache) = cache {
             let session = cache.mapping_session.clone();
             let vmo_key = self.vmo_key;
             cache.scope.spawn(async move {
@@ -514,6 +529,7 @@ impl PendingEntry {
                     pages_supplied,
                     evicted: AtomicBool::new(evicted),
                     closed: AtomicBool::new(false),
+                    vmo_registered: AtomicBool::new(false),
                 });
 
                 cached.registration.receiver().blob.set(Arc::downgrade(&cached)).expect(
@@ -607,6 +623,7 @@ enum CacheLookup {
 pub(crate) struct Cache {
     state: Mutex<CacheState>,
     pub(crate) mapping_session: fmapping::MappingSessionProxy,
+    mapper_session: fblock::MapperSessionProxy,
     pager: Arc<zx::Pager>,
     port: zx::Port,
     delivery_vmo: zx::Vmo,
@@ -618,6 +635,10 @@ pub(crate) struct Cache {
     // thread ever blocks on an evicted or unsupplied parent VMO page.
     inline_tail_queue: Mutex<InlineTailQueue>,
     page_fault_counter: PageFaultCounter,
+    // Set when the root `mapper_session` peer closes (e.g. block driver unbind) so all registered
+    // parent VMOs are detached synchronously and subsequent `RegisterVmo` completions cannot leave
+    // an attached VMO behind.
+    mapper_session_closed: AtomicBool,
 }
 
 const MAX_POOLED_TRANSFER_VMOS: usize = 8;
@@ -630,6 +651,7 @@ fn status_from_error(err: &Error) -> zx::Status {
 impl Cache {
     fn new(
         mapping_session: fmapping::MappingSessionProxy,
+        mapper_session: fblock::MapperSessionProxy,
         pager: Arc<zx::Pager>,
         port: zx::Port,
         delivery_vmo: zx::Vmo,
@@ -640,6 +662,7 @@ impl Cache {
         Self {
             state: Mutex::new(CacheState::default()),
             mapping_session,
+            mapper_session,
             pager,
             port,
             delivery_vmo,
@@ -648,6 +671,31 @@ impl Cache {
             transfer_vmos: Mutex::new(Vec::new()),
             inline_tail_queue: Mutex::new(InlineTailQueue::default()),
             page_fault_counter,
+            mapper_session_closed: AtomicBool::new(false),
+        }
+    }
+
+    // Detaches all parent VMOs currently registered on `mapper_session` when the root session
+    // closes (e.g. block driver unbind), synchronously failing any in-flight `"child-pager"`
+    // `parent_vmo.read()` with `ZX_ERR_BAD_STATE` so driver teardown cannot hang.
+    fn detach_registered_vmos(&self) {
+        self.mapper_session_closed.store(true, Ordering::SeqCst);
+        let registered: Vec<Arc<CachedBlob>> = {
+            let state = self.state.lock();
+            state
+                .blob_states_by_key
+                .values()
+                .filter_map(|blob_state| match blob_state {
+                    BlobState::Ready { blob, .. } => Some(blob),
+                    BlobState::Failed(failed) => Some(&failed.blob),
+                    BlobState::Opening(_) => None,
+                })
+                .filter(|blob| blob.vmo_registered.load(Ordering::SeqCst))
+                .cloned()
+                .collect()
+        };
+        for blob in registered {
+            let _ = self.pager.detach_vmo(&blob.vmo);
         }
     }
 
@@ -729,6 +777,31 @@ impl Cache {
             return Ok(None);
         }
         bail!("Unknown child VMO {child_key}");
+    }
+
+    // Looks up `child_key` and its backing parent blob under a single `self.state` lock,
+    // returning `Ok(None)` if `child_key` was previously allocated and has since been closed, or
+    // `Err` if `child_key` is invalid.
+    fn lookup_child_and_parent_for_delivery(
+        &self,
+        child_key: u64,
+    ) -> Result<Option<(Arc<ChildVmo>, Option<DeliveryBlob>)>, Error> {
+        let state = self.state.lock();
+        let Some(child_vmo) = state.child_vmos.get(&child_key).cloned() else {
+            if state.is_expired_key(child_key) {
+                return Ok(None);
+            }
+            bail!("Unknown child VMO {child_key}");
+        };
+        let parent_key = child_vmo.parent_key;
+        let parent = match state.blob_states_by_key.get(&parent_key) {
+            Some(BlobState::Ready { blob, .. }) => Some(DeliveryBlob::Ready(blob.clone())),
+            Some(BlobState::Failed(failed)) => {
+                Some(DeliveryBlob::Failed(failed.blob.clone(), failed.status))
+            }
+            Some(BlobState::Opening(_)) | None => None,
+        };
+        Ok(Some((child_vmo, parent)))
     }
 
     // Borrows an unbounded temporary transfer VMO from `self.transfer_vmos`, or creates a new one
@@ -1676,6 +1749,14 @@ impl delivery::DeliveryQueueProvider for Cache {
         Ok(())
     }
 
+    fn deliver_child_compressed_pages(
+        &self,
+        data: delivery::ChildCompressedData<'_>,
+        worker: &mut delivery::CompressedWorkerState,
+    ) -> Result<(), Error> {
+        compressed_child::deliver_child_compressed_pages(self, data, worker)
+    }
+
     // Supplies an inline-tail page to the child VMO from the parent blob VMO, limiting inline-tail
     // processing to at most one delivery worker thread at a time so the remaining workers stay free
     // to service incoming parent `Data` commands if reading the parent VMO faults.
@@ -1720,15 +1801,66 @@ impl delivery::DeliveryQueueProvider for Cache {
 struct SharedChildSession {
     child_port: zx::Port,
 
+    // Parent `MapperSession` proxy used to register/unregister read-only parent VMO handles for
+    // compressed child zmap lookups.
+    parent_session: fblock::MapperSessionProxy,
+
     // Retained to keep the driver's child session threads alive and detect peer closure.
     driver_session: fblock::MapperSessionProxy,
 
     // Guarded by an async mutex because reserving and committing FIFO space may await slot
     // retirement when the ring is full.
     sender: AsyncMutex<vmo_fifo::AsyncSender<mapping::RawMappingCommand>>,
+
+    // Serializes the slow-path `RegisterVmo` RPC on `parent_session` when concurrent
+    // `FileSession`s race on the first compressed child for a parent `CachedBlob`, ensuring no
+    // session pushes `MappingPayload::ChildCompressed` before `RegisterVmo` completes.
+    register_vmo_lock: AsyncMutex<()>,
 }
 
 impl SharedChildSession {
+    // Lazily registers a read-only handle to `parent.vmo` on `parent_session` at most once for
+    // `parent`'s lifetime in `Cache`.
+    async fn ensure_parent_vmo_registered(
+        &self,
+        cache: &Cache,
+        parent: &CachedBlob,
+    ) -> Result<(), zx::Status> {
+        if cache.mapper_session_closed.load(Ordering::Acquire) {
+            return Err(zx::Status::PEER_CLOSED);
+        }
+        if parent.vmo_registered.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.register_vmo_lock.lock().await;
+        if cache.mapper_session_closed.load(Ordering::Acquire) {
+            return Err(zx::Status::PEER_CLOSED);
+        }
+        if parent.vmo_registered.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Duplicate a read-only handle (`READ | BASIC`) rather than creating a `REFERENCE` child
+        // VMO to avoid allocating an extra kernel VMO object or blocking `ZX_VMO_ZERO_CHILDREN`.
+        // The handle stays registered for `parent`'s cache lifetime and is detached and dropped
+        // when `parent` is evicted (`CachedBlob::drop` calls `detach_vmo` + `CloseVmo`) or if
+        // `mapper_session` closes (driver unbind).
+        let read_only_parent_vmo =
+            parent.vmo.duplicate_handle(zx::Rights::READ | zx::Rights::BASIC)?;
+        self.parent_session
+            .register_vmo(parent.vmo_key, read_only_parent_vmo)
+            .await
+            .map_err(|_| zx::Status::PEER_CLOSED)?
+            .map_err(zx::Status::err_from_raw)?;
+        // Pair `SeqCst` store/load with `Cache::detach_registered_vmos` so a `mapper_session`
+        // close racing with this RPC reply never leaves an attached parent VMO behind.
+        parent.vmo_registered.store(true, Ordering::SeqCst);
+        if cache.mapper_session_closed.load(Ordering::SeqCst) {
+            let _ = cache.pager.detach_vmo(&parent.vmo);
+            return Err(zx::Status::PEER_CLOSED);
+        }
+        Ok(())
+    }
+
     // Encodes `encoded_extents` into the shared child mapping VMO and pushes a `Child`
     // payload command associating `key` (with logical byte size `stored_size`) with `parent_key`.
     async fn send_child_mappings(
@@ -1748,6 +1880,20 @@ impl SharedChildSession {
         Ok(())
     }
 
+    // Serializes `spec` into the shared child mapping VMO and pushes a `ChildCompressed` payload
+    // command associating `key` with `parent_key`.
+    async fn send_child_compressed_mappings(
+        &self,
+        key: u64,
+        parent_key: u64,
+        spec: &erofs_zmap::ErofsZmapSpec,
+    ) -> Result<(), zx::Status> {
+        let payload = mapping::MappingPayload::child_compressed(parent_key, spec);
+        let mut sender = self.sender.lock().await;
+        payload.send_async(&mut sender, key).await.map_err(|_| zx::Status::INTERNAL)?;
+        Ok(())
+    }
+
     // Notifies the block driver that the child VMO `key` has been closed so its extent mappings
     // can be discarded.
     async fn send_close_blob(&self, key: u64) {
@@ -1761,6 +1907,35 @@ impl SharedChildSession {
 //
 // `size` may be unaligned while `extents` have `BLOCK_SIZE`-aligned logical lengths, so the
 // extents' total logical length only needs to be at least `size` (and may be 0 when `size == 0`).
+// Allocates a child pager VMO and key, pushes its mapping command via `send_mappings`, and
+// registers it in `cache` and `child_keys` before returning the read-only client handle.
+async fn create_and_register_child_vmo<F, Fut>(
+    cache: &Cache,
+    pager: &zx::Pager,
+    shared_child: &SharedChildSession,
+    parent_key: u64,
+    size: u64,
+    read_only_rights: zx::Rights,
+    child_keys: &mut HashSet<u64>,
+    send_mappings: F,
+) -> Result<(u64, zx::Vmo), zx::Status>
+where
+    F: FnOnce(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), zx::Status>>,
+{
+    let key = cache.state.lock().generate_key();
+    let vmo = pager.create_vmo(zx::VmoOptions::empty(), &shared_child.child_port, key, size)?;
+    let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
+    let vmo = vmo.replace_handle(read_only_rights)?;
+
+    // `vmo` has not been sent to the client yet, so no page faults can arrive for `key` before
+    // `register_child_vmo` runs below.
+    send_mappings(key).await?;
+    cache.register_child_vmo(parent_key, key, dup, size);
+    child_keys.insert(key);
+    Ok((key, vmo))
+}
+
 fn decode_file_extents(
     size: u64,
     parent_len: u64,
@@ -2021,6 +2196,7 @@ impl BlobPagerAndVerifier {
             PageFaultCounter::new().context("Failed to create PageFaultCounter")?;
         let cache = Arc::new(Cache::new(
             mapping_session,
+            mapper_session.clone(),
             pager,
             port,
             delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?,
@@ -2030,6 +2206,14 @@ impl BlobPagerAndVerifier {
         ));
         let _delivery_processor =
             delivery::DeliveryQueueProcessor::spawn(receiver, cache.clone(), delivery_vmo)?;
+        let cache_weak = Arc::downgrade(&cache);
+        let session_for_watch = mapper_session.clone();
+        scope.spawn(async move {
+            let _ = session_for_watch.on_closed().await;
+            if let Some(cache) = cache_weak.upgrade() {
+                cache.detach_registered_vmos();
+            }
+        });
 
         Ok(Self {
             _delivery_processor,
@@ -2111,8 +2295,10 @@ impl BlobPagerAndVerifier {
             );
             Arc::new(SharedChildSession {
                 child_port,
+                parent_session: self.mapper_session.clone(),
                 driver_session,
                 sender: AsyncMutex::new(sender),
+                register_vmo_lock: AsyncMutex::new(()),
             })
         });
         if shared.driver_session.is_closed() {
@@ -2152,24 +2338,53 @@ impl BlobPagerAndVerifier {
                                 return Err(zx::Status::OUT_OF_RANGE);
                             }
                             let encoded_extents = decode_file_extents(size, parent_len, &extents)?;
-                            let key = cache.state.lock().generate_key();
-                            let vmo = pager.create_vmo(
-                                zx::VmoOptions::empty(),
-                                &shared_child.child_port,
-                                key,
+                            create_and_register_child_vmo(
+                                &cache,
+                                &pager,
+                                &shared_child,
+                                parent_key,
                                 size,
+                                read_only_rights,
+                                &mut child_keys,
+                                |key| {
+                                    shared_child.send_child_mappings(
+                                        key,
+                                        parent_key,
+                                        size,
+                                        &encoded_extents,
+                                    )
+                                },
+                            )
+                            .await
+                        }
+                        .await;
+                        let _ = responder.send(res.map_err(zx::Status::into_raw));
+                    }
+                    fmapping::FileSessionRequest::CreateCompressedVmo { size, spec, responder } => {
+                        let res = async {
+                            if size > MAX_CHILD_VMO_SIZE {
+                                return Err(zx::Status::OUT_OF_RANGE);
+                            }
+                            let zmap_spec = compressed_child::decode_erofs_compressed_spec(
+                                size, parent_len, &spec,
                             )?;
-                            let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-                            let vmo = vmo.replace_handle(read_only_rights)?;
-
-                            // `vmo` has not been sent to the client yet, so no page faults can
-                            // arrive for `key` before `register_child_vmo` runs below.
                             shared_child
-                                .send_child_mappings(key, parent_key, size, &encoded_extents)
+                                .ensure_parent_vmo_registered(&cache, &retained_parent)
                                 .await?;
-                            cache.register_child_vmo(parent_key, key, dup, size);
-                            child_keys.insert(key);
-                            Ok((key, vmo))
+                            create_and_register_child_vmo(
+                                &cache,
+                                &pager,
+                                &shared_child,
+                                parent_key,
+                                size,
+                                read_only_rights,
+                                &mut child_keys,
+                                |key| {
+                                    shared_child
+                                        .send_child_compressed_mappings(key, parent_key, &zmap_spec)
+                                },
+                            )
+                            .await
                         }
                         .await;
                         let _ = responder.send(res.map_err(zx::Status::into_raw));
@@ -2283,6 +2498,7 @@ mod tests {
     use futures::channel::{mpsc, oneshot};
     use futures::{StreamExt as _, TryStreamExt};
     use mapping::{DeliveryCommand, RawDeliveryCommand};
+    use std::sync::atomic::AtomicUsize;
     use test_case::test_case;
     use vfs::ToObjectRequest as _;
     use vfs::file::StreamIoConnection;
@@ -2303,6 +2519,9 @@ mod tests {
         mapper_task: fasync::Task<()>,
         close_signal: Option<oneshot::Receiver<()>>,
         child_mapping_vmo: Option<oneshot::Receiver<zx::Vmo>>,
+        registered_vmos: Arc<Mutex<HashMap<u64, zx::Vmo>>>,
+        register_vmo_calls: Arc<AtomicUsize>,
+        close_vmo_calls: Arc<AtomicUsize>,
         delivery_vmo: zx::Vmo,
         pub valid_root: [u8; 32],
         pub valid_leaves: Vec<u8>,
@@ -2386,6 +2605,13 @@ mod tests {
 
             let (tx_delivery, rx_delivery) = oneshot::channel();
             let (child_mapping_tx, child_mapping_rx) = oneshot::channel();
+            let registered_vmos: Arc<Mutex<HashMap<u64, zx::Vmo>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let register_vmo_calls = Arc::new(AtomicUsize::new(0));
+            let close_vmo_calls = Arc::new(AtomicUsize::new(0));
+            let registered_for_task = registered_vmos.clone();
+            let reg_calls_for_task = register_vmo_calls.clone();
+            let close_calls_for_task = close_vmo_calls.clone();
             let mapper_task = fasync::Task::spawn(async move {
                 let mut child_mapping_tx = Some(child_mapping_tx);
                 let mut child_sessions = Vec::new();
@@ -2402,20 +2628,35 @@ mod tests {
                     while let Some(request) =
                         session_stream.try_next().await.expect("try_next failed")
                     {
-                        if let fblock::MapperSessionRequest::OpenChildSession {
-                            session: child_session,
-                            mapping_vmo,
-                            options,
-                            ..
-                        } = request
-                        {
-                            assert_eq!(options.parent_key, None);
-                            assert!(options.port.is_some());
-                            assert!(options.delivery_queue.is_none());
-                            child_sessions.push(child_session);
-                            if let Some(tx) = child_mapping_tx.take() {
-                                let _ = tx.send(mapping_vmo);
+                        match request {
+                            fblock::MapperSessionRequest::OpenChildSession {
+                                session: child_session,
+                                mapping_vmo,
+                                options,
+                                ..
+                            } => {
+                                assert_eq!(options.parent_key, None);
+                                assert!(options.port.is_some());
+                                assert!(options.delivery_queue.is_none());
+                                child_sessions.push(child_session);
+                                if let Some(tx) = child_mapping_tx.take() {
+                                    let _ = tx.send(mapping_vmo);
+                                }
                             }
+                            fblock::MapperSessionRequest::RegisterVmo { key, vmo, responder } => {
+                                reg_calls_for_task.fetch_add(1, Ordering::Relaxed);
+                                registered_for_task.lock().insert(key, vmo);
+                                let _ = responder.send(Ok(()));
+                            }
+                            fblock::MapperSessionRequest::CloseVmo { key, .. } => {
+                                close_calls_for_task.fetch_add(1, Ordering::Relaxed);
+                                registered_for_task.lock().remove(&key);
+                            }
+                            fblock::MapperSessionRequest::Close { responder } => {
+                                let _ = responder.send(Ok(()));
+                                break;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2435,6 +2676,9 @@ mod tests {
                 mapper_task,
                 close_signal: Some(close_rx),
                 child_mapping_vmo: Some(child_mapping_rx),
+                registered_vmos,
+                register_vmo_calls,
+                close_vmo_calls,
                 delivery_vmo: rx_delivery
                     .await
                     .expect("rx_delivery wait failed")
@@ -5424,8 +5668,11 @@ mod tests {
 
         let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty()).unwrap());
         let port = zx::Port::create();
+        let (mapper_session, _mapper_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
         let cache = Arc::new(Cache::new(
             mapping_session,
+            mapper_session,
             pager,
             port,
             delivery_vmo,
@@ -5971,8 +6218,11 @@ mod tests {
         let pager =
             Arc::new(zx::Pager::create(zx::PagerOptions::empty()).expect("Pager::create failed"));
         let port = zx::Port::create();
+        let (mapper_session, _mapper_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
         let cache = Arc::new(Cache::new(
             mapping_session,
+            mapper_session,
             pager,
             port,
             delivery_vmo,
@@ -7586,6 +7836,839 @@ mod tests {
         drop(parent_reopen);
         drop(child_vmo);
         drop(parent_vmo);
+        env.teardown().await;
+    }
+
+    // Minimal valid raw LZ4 block encoder for repeating `val` `len` times (`len >= 16`).
+    fn encode_lz4_rle_block(val: u8, len: usize) -> Vec<u8> {
+        assert!(len >= 16);
+        let match_len = len - 6;
+        let mut out = Vec::new();
+        let extra = match_len - 4;
+        if extra < 15 {
+            out.push((1u8 << 4) | (extra as u8));
+            out.push(val);
+            out.extend_from_slice(&1u16.to_le_bytes());
+        } else {
+            out.push(0x1f);
+            out.push(val);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            let mut rem = extra - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.push(0x50);
+        out.extend_from_slice(&[val; 5]);
+        out
+    }
+
+    #[fuchsia::test]
+    async fn test_file_session_create_compressed_vmo_and_parent_vmo_registration() {
+        let mut env = TestEnv::new(64 * 1024).await;
+        let parent_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+
+        let (session1, server1) = fidl::endpoints::create_proxy::<fmapping::FileSessionMarker>();
+        env.pager_and_verifier
+            .open_child_session(&env.valid_root, server1)
+            .expect("open_child_session 1");
+        let (session2, server2) = fidl::endpoints::create_proxy::<fmapping::FileSessionMarker>();
+        env.pager_and_verifier
+            .open_child_session(&env.valid_root, server2)
+            .expect("open_child_session 2");
+
+        let child_mapping_vmo = env.child_mapping_vmo.take().unwrap().await.expect("mapping vmo");
+        let child_receiver = vmo_fifo::Receiver::<mapping::RawMappingCommand>::new(
+            child_mapping_vmo,
+            mapping::PENDING_COMMANDS_CAPACITY,
+        )
+        .expect("child Receiver");
+
+        // Invalid specs must be rejected BEFORE registering `parent_vmo`.
+        let bad_specs = [
+            // Invalid block_size
+            (
+                8192u64,
+                fmapping::ErofsCompressedSpec {
+                    image_offset: 0,
+                    zmap_offset: 4096,
+                    zmap_length: 16,
+                    block_size: 3000,
+                    layout: fmapping::ErofsZmapLayout::Full,
+                    zero_padding: true,
+                },
+            ),
+            // Wrong zmap_length
+            (
+                8192u64,
+                fmapping::ErofsCompressedSpec {
+                    image_offset: 0,
+                    zmap_offset: 4096,
+                    zmap_length: 8,
+                    block_size: 4096,
+                    layout: fmapping::ErofsZmapLayout::Full,
+                    zero_padding: true,
+                },
+            ),
+            // Zmap extends past parent_len (64 KiB)
+            (
+                8192u64,
+                fmapping::ErofsCompressedSpec {
+                    image_offset: 0,
+                    zmap_offset: 64 * 1024 - 8,
+                    zmap_length: 16,
+                    block_size: 4096,
+                    layout: fmapping::ErofsZmapLayout::Full,
+                    zero_padding: true,
+                },
+            ),
+        ];
+        for (size, bad_spec) in bad_specs {
+            assert_eq!(
+                session1.create_compressed_vmo(size, &bad_spec).await.unwrap().unwrap_err(),
+                zx::Status::INVALID_ARGS.into_raw()
+            );
+        }
+        assert_eq!(env.register_vmo_calls.load(Ordering::Relaxed), 0);
+
+        // Valid spec (also testing non-4096 block_size = 512!). Racing concurrent first calls
+        // across `session1` and `session2` must serialize `RegisterVmo` so only one FIDL call is
+        // issued for the parent `CachedBlob`.
+        let valid_spec = fmapping::ErofsCompressedSpec {
+            image_offset: 0,
+            zmap_offset: 4096,
+            zmap_length: 64, // 8 lclusters * 8B for Full layout
+            block_size: 512,
+            layout: fmapping::ErofsZmapLayout::Full,
+            zero_padding: true,
+        };
+        let (res1, res2) = futures::future::join(
+            session1.create_compressed_vmo(4096, &valid_spec),
+            session2.create_compressed_vmo(4096, &valid_spec),
+        )
+        .await;
+        let (key1, vmo1) = res1.unwrap().expect("create_compressed_vmo 1");
+        let (key2, vmo2) = res2.unwrap().expect("create_compressed_vmo 2");
+        assert!(!vmo1.basic_info().unwrap().rights.contains(zx::Rights::WRITE));
+        assert!(!vmo2.basic_info().unwrap().rights.contains(zx::Rights::WRITE));
+        assert_eq!(env.register_vmo_calls.load(Ordering::Relaxed), 1);
+        let cloned_reg_vmo = {
+            let reg = env.registered_vmos.lock();
+            let reg_vmo = reg.get(&TEST_VMO_KEY).expect("parent VMO should be registered");
+            let rights = reg_vmo.basic_info().unwrap().rights;
+            assert!(rights.contains(zx::Rights::READ));
+            assert!(!rights.contains(zx::Rights::WRITE));
+            reg_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
+        };
+
+        // Subsequent calls on an existing session reuse the cached registration lock-free.
+        let (key1b, vmo1b) = session1
+            .create_compressed_vmo(4096, &valid_spec)
+            .await
+            .unwrap()
+            .expect("create_compressed_vmo 1b");
+        assert_eq!(env.register_vmo_calls.load(Ordering::Relaxed), 1);
+
+        // Drain the 3 `ChildCompressed` payload commands from the child mapping FIFO.
+        let mut seen_keys = HashSet::new();
+        for _ in 0..3 {
+            let msg = child_receiver.claim().expect("claim ChildCompressed");
+            match mapping::MappingCommand::decode(&msg).unwrap() {
+                mapping::MappingCommand::Payload {
+                    key,
+                    payload:
+                        mapping::MappingPayload::ChildCompressed { parent_key, stored_size, .. },
+                } => {
+                    seen_keys.insert(key);
+                    assert_eq!(parent_key, TEST_VMO_KEY);
+                    assert_eq!(stored_size, 4096);
+                }
+                other => panic!("unexpected mapping cmd: {other:?}"),
+            }
+            msg.pop().expect("pop ChildCompressed");
+        }
+        assert_eq!(seen_keys, HashSet::from([key1, key1b, key2]));
+
+        // Dropping both sessions while `parent_vmo` keeps `CachedBlob` alive leaves the parent VMO
+        // registered, so a later session reuses it without another `RegisterVmo` RPC.
+        drop(session1);
+        let closed_keys = HashSet::from([
+            claim_close_blob(&child_receiver).await,
+            claim_close_blob(&child_receiver).await,
+        ]);
+        assert_eq!(closed_keys, HashSet::from([key1, key1b]));
+        drop(session2);
+        assert_eq!(claim_close_blob(&child_receiver).await, key2);
+        assert_eq!(env.close_vmo_calls.load(Ordering::Relaxed), 0);
+
+        let (session3, server3) = fidl::endpoints::create_proxy::<fmapping::FileSessionMarker>();
+        env.pager_and_verifier
+            .open_child_session(&env.valid_root, server3)
+            .expect("open_child_session 3");
+        let (key3, vmo3) = session3
+            .create_compressed_vmo(4096, &valid_spec)
+            .await
+            .unwrap()
+            .expect("create_compressed_vmo 3");
+        assert_eq!(env.register_vmo_calls.load(Ordering::Relaxed), 1);
+        let msg = child_receiver.claim().expect("claim ChildCompressed 3");
+        msg.pop().expect("pop ChildCompressed 3");
+        drop(session3);
+        assert_eq!(claim_close_blob(&child_receiver).await, key3);
+        assert_eq!(env.close_vmo_calls.load(Ordering::Relaxed), 0);
+
+        // Dropping `parent_vmo` lets `ZX_VMO_ZERO_CHILDREN` fire (confirming the duplicated
+        // read-only handle does not block eviction), dropping `CachedBlob`, detaching the VMO from
+        // the pager, and sending `CloseVmo`. Even while a cloned driver handle (`cloned_reg_vmo`)
+        // remains alive, reads fail synchronously with `ZX_ERR_BAD_STATE` and
+        // `ZX_PAGER_VMO_COMPLETE` is emitted instead of hanging on an expired `vmo_key`.
+        drop((vmo1, vmo1b, vmo2, vmo3, parent_vmo));
+        env.close_signal.take().expect("Missing close signal").await.expect("close failed");
+        while env.close_vmo_calls.load(Ordering::Relaxed) == 0 {
+            fasync::Timer::new(zx::MonotonicDuration::from_millis(5)).await;
+        }
+        assert_eq!(env.close_vmo_calls.load(Ordering::Relaxed), 1);
+        assert!(env.registered_vmos.lock().is_empty());
+        assert_eq!(cloned_reg_vmo.read(&mut [0u8; 4096], 0), Err(zx::Status::BAD_STATE));
+        let complete_packet = env
+            .pager_and_verifier
+            .cache
+            .port
+            .wait(zx::MonotonicInstant::INFINITE_PAST)
+            .expect("expected ZX_PAGER_VMO_COMPLETE after detach_vmo");
+        assert_eq!(complete_packet.key(), TEST_VMO_KEY);
+        let zx::PacketContents::Pager(pager_packet) = complete_packet.contents() else {
+            panic!("expected pager packet, got {:?}", complete_packet.contents());
+        };
+        assert_eq!(pager_packet.command(), ZX_PAGER_VMO_COMPLETE);
+        drop(cloned_reg_vmo);
+
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_deliver_child_compressed_pages_end_to_end_and_errors() {
+        // Parent blob of 96 KiB (3 x 32 KiB Merkle chunks):
+        // - Chunk 0 (0..32768): offset 0..4096 holds zero-padded LZ4 block decompressing to
+        //   8192 bytes of 0x5A; offset 4096..8192 holds corrupt LZ4 bytes (Merkle-valid!).
+        // - Chunk 2 (65536..98304): offset 0..4096 holds plain bytes 0x3C.
+        let chunk_size = 32 * 1024usize;
+        let mut blob_data = vec![0u8; 3 * chunk_size];
+        let lz4_good = encode_lz4_rle_block(0x5A, 8192);
+        let pad_start = 4096 - lz4_good.len();
+        blob_data[pad_start..4096].copy_from_slice(&lz4_good);
+        blob_data[4096..8192].fill(0xFF); // valid Merkle bytes, invalid LZ4 stream
+        blob_data[2 * chunk_size..2 * chunk_size + 4096].fill(0x3C);
+
+        let env = TestEnv::new_with_data(blob_data.clone()).await;
+        let parent_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo");
+        let cache = &env.pager_and_verifier.cache;
+        cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&env.valid_leaves[..]), chunk_size)
+            .expect("register_blob");
+
+        // Register a compressed child VMO of unaligned size 15_000 bytes (4 pages: 0..16384):
+        // - 0..8192: CompressedLz4 (0x5A) from run 0 offset 0..4096
+        // - 8192..12288: Sparse (0x00)
+        // - 12288..15000: Plain (0x3C) from run 1 offset 0..2712 (tail 15000..16384 zeroed)
+        let child_size = 15_000u64;
+        let child_key = 9001u64;
+        let child_port = zx::Port::create();
+        let child_vmo = cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, child_key, child_size)
+            .expect("create child VMO");
+        cache.register_child_vmo(
+            TEST_VMO_KEY,
+            child_key,
+            child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            child_size,
+        );
+
+        let mut sender = env.delivery_sender();
+
+        // 1. Happy path: K=2 disjoint verified parent runs (chunk 0 + chunk 2).
+        let reader_vmo = child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let reader_thread = std::thread::spawn(move || {
+            let mut out = vec![0u8; 16384];
+            reader_vmo.read(&mut out, 0).expect("child read failed");
+            out
+        });
+        let packet = child_port.wait(zx::MonotonicInstant::INFINITE).expect("wait child port");
+        assert_eq!(packet.key(), child_key);
+
+        let runs = [
+            erofs_zmap::RawParentRun::new(0, chunk_size as u32),
+            erofs_zmap::RawParentRun::new((2 * chunk_size) as u64, chunk_size as u32),
+        ];
+        let extents = [
+            erofs_zmap::RawWindowExtent::compressed_lz4(8192, 0, 4096),
+            erofs_zmap::RawWindowExtent::sparse(4096),
+            erofs_zmap::RawWindowExtent::plain(2712, chunk_size as u32),
+        ];
+        let header = erofs_zmap::CompressedWindowHeader::new(2, 3, true, 0);
+        let mut meta_page = [0u8; erofs_zmap::METADATA_PAGE_SIZE];
+        erofs_zmap::encode_window_metadata(&header, &runs, &extents, &mut meta_page).unwrap();
+
+        let total_len = 2 * chunk_size + erofs_zmap::METADATA_PAGE_SIZE;
+        let mut payload = sender.reserve_payload(total_len).expect("reserve_payload");
+        let off = payload.offset();
+        payload.data().subslice_mut(0..chunk_size).copy_from_slice(&blob_data[0..chunk_size]);
+        payload
+            .data()
+            .subslice_mut(chunk_size..2 * chunk_size)
+            .copy_from_slice(&blob_data[2 * chunk_size..3 * chunk_size]);
+        payload.data().subslice_mut(2 * chunk_size..total_len).copy_from_slice(&meta_page);
+        payload
+            .commit(
+                DeliveryCommand::ChildCompressedData {
+                    child_key,
+                    offset: off,
+                    length: total_len as u32,
+                    child_target_offset: 0,
+                    child_length: 16384,
+                }
+                .into(),
+            )
+            .expect("commit ChildCompressedData");
+
+        let out = fasync::unblock(move || reader_thread.join().unwrap()).await;
+        assert_eq!(&out[0..8192], &vec![0x5Au8; 8192][..]);
+        assert_eq!(&out[8192..12288], &vec![0u8; 4096][..]);
+        assert_eq!(&out[12288..15000], &vec![0x3Cu8; 2712][..]);
+        assert_eq!(&out[15000..16384], &vec![0u8; 1384][..]);
+
+        // Verify page fault metrics recorded the 4 supplied pages.
+        assert_eq!(cache.page_fault_counter.read_faults(Ordering::Relaxed), 4);
+        assert_eq!(cache.page_fault_counter.read_refaults(Ordering::Relaxed), 0);
+
+        // Verify COW clone of the compressed child VMO reads identical data.
+        let cow = child_vmo
+            .create_child(zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE, 0, child_size)
+            .expect("create COW clone");
+        let mut cow_buf = vec![0u8; 4096];
+        cow.read(&mut cow_buf, 0).expect("read COW clone");
+        assert_eq!(cow_buf, vec![0x5Au8; 4096]);
+        drop(cow);
+
+        // 2. Error cases on a fresh child VMO:
+        //    (a) Merkle corruption -> ZX_ERR_IO_DATA_INTEGRITY
+        //    (b) Corrupt LZ4 stream (on Merkle-valid bytes) -> ZX_ERR_IO_DATA_INTEGRITY
+        //    (c) Driver I/O error propagation -> ZX_ERR_IO
+        let err_key = 9002u64;
+        let err_vmo = cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, err_key, 3 * 4096)
+            .expect("create err child VMO");
+        cache.register_child_vmo(
+            TEST_VMO_KEY,
+            err_key,
+            err_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            3 * 4096,
+        );
+
+        // (a) Page 0: Merkle corruption (flip 1 byte in chunk 0).
+        let r0 = spawn_reader_expect_error(&err_vmo, 0, 4096, zx::Status::IO_DATA_INTEGRITY);
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        let bad_run = [erofs_zmap::RawParentRun::new(0, chunk_size as u32)];
+        let bad_ext = [erofs_zmap::RawWindowExtent::compressed_lz4(8192, 0, 4096)];
+        let bad_hdr = erofs_zmap::CompressedWindowHeader::new(1, 1, true, 0);
+        erofs_zmap::encode_window_metadata(&bad_hdr, &bad_run, &bad_ext, &mut meta_page).unwrap();
+        let mut corrupt_chunk = blob_data[0..chunk_size].to_vec();
+        corrupt_chunk[0] ^= 0x01;
+        let len1 = chunk_size + erofs_zmap::METADATA_PAGE_SIZE;
+        let mut payload = sender.reserve_payload(len1).unwrap();
+        let off = payload.offset();
+        payload.data().subslice_mut(0..chunk_size).copy_from_slice(&corrupt_chunk);
+        payload.data().subslice_mut(chunk_size..len1).copy_from_slice(&meta_page);
+        payload
+            .commit(
+                DeliveryCommand::ChildCompressedData {
+                    child_key: err_key,
+                    offset: off,
+                    length: len1 as u32,
+                    child_target_offset: 0,
+                    child_length: 4096,
+                }
+                .into(),
+            )
+            .unwrap();
+        r0.wait_and_verify().await;
+
+        // (b) Page 1: Valid Merkle chunk 0, pointing at corrupt LZ4 block at offset 4096.
+        let r1 = spawn_reader_expect_error(&err_vmo, 4096, 4096, zx::Status::IO_DATA_INTEGRITY);
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        let bad_lz4_ext = [erofs_zmap::RawWindowExtent::compressed_lz4(4096, 4096, 4096)];
+        let bad_lz4_hdr = erofs_zmap::CompressedWindowHeader::new(1, 1, false, 4096);
+        erofs_zmap::encode_window_metadata(&bad_lz4_hdr, &bad_run, &bad_lz4_ext, &mut meta_page)
+            .unwrap();
+        let mut payload = sender.reserve_payload(len1).unwrap();
+        let off = payload.offset();
+        payload.data().subslice_mut(0..chunk_size).copy_from_slice(&blob_data[0..chunk_size]);
+        payload.data().subslice_mut(chunk_size..len1).copy_from_slice(&meta_page);
+        payload
+            .commit(
+                DeliveryCommand::ChildCompressedData {
+                    child_key: err_key,
+                    offset: off,
+                    length: len1 as u32,
+                    child_target_offset: 4096,
+                    child_length: 4096,
+                }
+                .into(),
+            )
+            .unwrap();
+        r1.wait_and_verify().await;
+
+        // (c) Page 2: Driver I/O error propagation via `DeliveryCommand::FailRange`.
+        let r2 = spawn_reader_expect_error(&err_vmo, 8192, 4096, zx::Status::IO);
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        sender
+            .push(
+                RawDeliveryCommand::from(DeliveryCommand::FailRange {
+                    key: err_key,
+                    target_offset: 8192,
+                    length: 4096,
+                    status: zx::Status::IO,
+                })
+                .with_trace_flow_id(0xDEAD),
+            )
+            .unwrap();
+        r2.wait_and_verify().await;
+
+        // 3. Large (> 1 MiB) highly-compressible window succeeds across bounded transfer chunks.
+        let large_key = 9003u64;
+        let large_size = (compressed_child::MAX_COMPRESSED_CHILD_WINDOW_BYTES as u64) + 512 * 1024;
+        let large_vmo = cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, large_key, large_size)
+            .expect("create large child VMO");
+        cache.register_child_vmo(
+            TEST_VMO_KEY,
+            large_key,
+            large_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            large_size,
+        );
+        let large_vmo_reader = large_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let large_reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; large_size as usize];
+            large_vmo_reader.read(&mut buf, 0).expect("read >1 MiB compressed child VMO");
+            buf
+        });
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+
+        let large_runs = [erofs_zmap::RawParentRun::new(0, chunk_size as u32)];
+        // Repeat the same verified 8 KiB LZ4 extent (at offset 0 in chunk 0) 192 times = 1.5 MiB.
+        let num_extents = (large_size / 8192) as usize;
+        let large_extents =
+            vec![erofs_zmap::RawWindowExtent::compressed_lz4(8192, 0, 4096); num_extents];
+        let large_header = erofs_zmap::CompressedWindowHeader::new(1, num_extents as u16, true, 0);
+        erofs_zmap::encode_window_metadata(
+            &large_header,
+            &large_runs,
+            &large_extents,
+            &mut meta_page,
+        )
+        .unwrap();
+        let mut payload = sender.reserve_payload(len1).unwrap();
+        let off = payload.offset();
+        payload.data().subslice_mut(0..chunk_size).copy_from_slice(&blob_data[0..chunk_size]);
+        payload.data().subslice_mut(chunk_size..len1).copy_from_slice(&meta_page);
+        payload
+            .commit(
+                DeliveryCommand::ChildCompressedData {
+                    child_key: large_key,
+                    offset: off,
+                    length: len1 as u32,
+                    child_target_offset: 0,
+                    child_length: large_size as u32,
+                }
+                .into(),
+            )
+            .unwrap();
+        let large_out = fasync::unblock(move || large_reader.join().unwrap()).await;
+        assert_eq!(large_out.len(), large_size as usize);
+        assert!(large_out.iter().all(|&b| b == 0x5A));
+
+        cache.unregister_child_vmo(child_key);
+        cache.unregister_child_vmo(err_key);
+        cache.unregister_child_vmo(large_key);
+        drop(child_vmo);
+        drop(err_vmo);
+        drop(large_vmo);
+        drop(parent_vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_deliver_child_compressed_pages_worker_vmo_zero_idle_committed_bytes() {
+        // Parent blob of 64 KiB (2 x 32 KiB Merkle chunks):
+        // - 0..4096: zero-padded LZ4 block decompressing to 8 KiB of 0x5A
+        // - 4096..8192: zero-padded LZ4 block decompressing to 128 KiB of 0x7E (exercises large
+        //   VMO-backed `VmoScratch` > 64 KiB without heap allocations)
+        // - 8192..12288: corrupt LZ4 bytes (Merkle-valid)
+        let chunk_size = 32 * 1024usize;
+        let mut blob_data = vec![0u8; 2 * chunk_size];
+        let lz4_8k = encode_lz4_rle_block(0x5A, 8192);
+        blob_data[4096 - lz4_8k.len()..4096].copy_from_slice(&lz4_8k);
+        let lz4_128k = encode_lz4_rle_block(0x7E, 128 * 1024);
+        assert!(lz4_128k.len() <= 4096);
+        blob_data[8192 - lz4_128k.len()..8192].copy_from_slice(&lz4_128k);
+        blob_data[8192..12288].fill(0xFF);
+
+        let blob_size = blob_data.len() as u64;
+        let (root, leaf_hashes) =
+            fuchsia_merkle::MerkleRootBuilder::new(Vec::new()).complete(&blob_data);
+        let valid_root: [u8; 32] = root.into();
+        let mut valid_leaves = Vec::new();
+        for hash in &leaf_hashes {
+            valid_leaves.extend_from_slice(hash.as_bytes());
+        }
+
+        let (mapping_session, mut session_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fmapping::MappingSessionMarker>();
+        let scope = fasync::Scope::new();
+        let _mapping_task = fasync::Task::spawn(async move {
+            while let Ok(Some(request)) = session_stream.try_next().await {
+                match request {
+                    fmapping::MappingSessionRequest::Open { responder, .. } => {
+                        let _ = responder.send(Ok(blob_size));
+                    }
+                    fmapping::MappingSessionRequest::Close { responder, .. } => {
+                        let _ = responder.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let delivery_vmo = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE).unwrap();
+        let mut sender = SyncSender::<RawDeliveryCommand>::new(
+            delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let payload_region_offset = receiver.payload_region_offset() as u64;
+
+        let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty()).unwrap());
+        let port = zx::Port::create();
+        let (mapper_session, _mapper_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
+        let cache = Arc::new(Cache::new(
+            mapping_session,
+            mapper_session,
+            pager,
+            port,
+            delivery_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            scope.to_handle(),
+            0,
+            PageFaultCounter::new().unwrap(),
+        ));
+
+        let parent_vmo = cache.open_vmo(&valid_root).await.expect("open_vmo");
+        cache
+            .register_blob(TEST_VMO_KEY, PtrByteSlice::from(&valid_leaves[..]), chunk_size)
+            .expect("register_blob");
+
+        let mut worker = delivery::CompressedWorkerState::new();
+        assert_eq!(worker.committed_bytes(), 0);
+
+        let child_port = zx::Port::create();
+        let child_key = 9101u64;
+        let child_size = 256 * 1024u64;
+        let child_vmo = cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, child_key, child_size)
+            .expect("create child VMO");
+        cache.register_child_vmo(
+            TEST_VMO_KEY,
+            child_key,
+            child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            child_size,
+        );
+
+        let push_and_deliver = |sender: &mut SyncSender<RawDeliveryCommand>,
+                                worker: &mut delivery::CompressedWorkerState,
+                                run_data: &[u8],
+                                header: &erofs_zmap::CompressedWindowHeader,
+                                runs: &[erofs_zmap::RawParentRun],
+                                extents: &[erofs_zmap::RawWindowExtent],
+                                target_offset: u64,
+                                target_len: u32| {
+            let mut meta_page = [0u8; erofs_zmap::METADATA_PAGE_SIZE];
+            erofs_zmap::encode_window_metadata(header, runs, extents, &mut meta_page).unwrap();
+            let total_len = run_data.len() + erofs_zmap::METADATA_PAGE_SIZE;
+            let mut payload = sender.reserve_payload(total_len).unwrap();
+            let off = payload.offset();
+            payload.data().subslice_mut(0..run_data.len()).copy_from_slice(run_data);
+            payload.data().subslice_mut(run_data.len()..total_len).copy_from_slice(&meta_page);
+            payload
+                .commit(
+                    DeliveryCommand::ChildCompressedData {
+                        child_key,
+                        offset: off,
+                        length: total_len as u32,
+                        child_target_offset: target_offset,
+                        child_length: target_len,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            let msg = receiver.claim().unwrap();
+            cache.deliver_child_compressed_pages(
+                delivery::ChildCompressedData::new(
+                    msg,
+                    child_key,
+                    off,
+                    total_len as u32,
+                    target_offset,
+                    target_len,
+                ),
+                worker,
+            )
+        };
+
+        let runs = [erofs_zmap::RawParentRun::new(0, chunk_size as u32)];
+
+        // 1. Partial boundary decompression of a 128 KiB compressed extent into a single 4 KiB
+        //    page at offset 4096 (exercises `VmoScratch` > 64 KiB + coalesced decommit).
+        let reader_vmo = child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut out = vec![0u8; 4096];
+            reader_vmo.read(&mut out, 4096).expect("partial 128 KiB boundary read");
+            out
+        });
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        let hdr_partial = erofs_zmap::CompressedWindowHeader::new(1, 1, true, 0);
+        let ext_partial = [erofs_zmap::RawWindowExtent::compressed_lz4(128 * 1024, 4096, 4096)];
+        push_and_deliver(
+            &mut sender,
+            &mut worker,
+            &blob_data[..chunk_size],
+            &hdr_partial,
+            &runs,
+            &ext_partial,
+            4096,
+            4096,
+        )
+        .expect("partial 128 KiB delivery failed");
+        let out = fasync::unblock(move || reader.join().unwrap()).await;
+        assert_eq!(out, vec![0x7Eu8; 4096]);
+        assert_eq!(worker.committed_bytes(), 0, "worker VMO must be decommitted after VmoScratch");
+        assert!(
+            delivery_vmo.info().unwrap().committed_bytes <= payload_region_offset,
+            "delivery VMO payload must be transferred out cleanly"
+        );
+
+        // 2. Error after `VmoScratch` commits pages: head extent succeeds via `VmoScratch`, tail
+        //    extent has corrupt LZ4 bytes -> must fail cleanly and decommit staging, scratch, and
+        //    transfer regions.
+        let r_err =
+            spawn_reader_expect_error(&child_vmo, 128 * 1024, 8192, zx::Status::IO_DATA_INTEGRITY);
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        let hdr_err = erofs_zmap::CompressedWindowHeader::new(1, 2, true, 128 * 1024 - 4096);
+        let ext_err = [
+            erofs_zmap::RawWindowExtent::compressed_lz4(8192, 0, 4096),
+            erofs_zmap::RawWindowExtent::compressed_lz4(4096, 8192, 4096),
+        ];
+        assert!(
+            push_and_deliver(
+                &mut sender,
+                &mut worker,
+                &blob_data[..chunk_size],
+                &hdr_err,
+                &runs,
+                &ext_err,
+                128 * 1024,
+                8192,
+            )
+            .is_err()
+        );
+        r_err.wait_and_verify().await;
+        assert_eq!(
+            worker.committed_bytes(),
+            0,
+            "worker VMO must retain 0 committed bytes after decompress error"
+        );
+
+        // 3. Merkle verification failure -> must decommit staging cleanly.
+        let r_merkle =
+            spawn_reader_expect_error(&child_vmo, 192 * 1024, 4096, zx::Status::IO_DATA_INTEGRITY);
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        let mut corrupt_chunk = blob_data[..chunk_size].to_vec();
+        corrupt_chunk[0] ^= 0x01;
+        let hdr_merkle = erofs_zmap::CompressedWindowHeader::new(1, 1, true, 192 * 1024);
+        let ext_merkle = [erofs_zmap::RawWindowExtent::compressed_lz4(8192, 0, 4096)];
+        assert!(
+            push_and_deliver(
+                &mut sender,
+                &mut worker,
+                &corrupt_chunk,
+                &hdr_merkle,
+                &runs,
+                &ext_merkle,
+                192 * 1024,
+                4096,
+            )
+            .is_err()
+        );
+        r_merkle.wait_and_verify().await;
+        assert_eq!(
+            worker.committed_bytes(),
+            0,
+            "worker VMO must retain 0 committed bytes after Merkle error"
+        );
+
+        // 4. Invalid payloads (`<= METADATA_PAGE_SIZE` with committed pages, and out-of-bounds
+        //    `> MAX_COMPRESSED_STAGING_BYTES`) are rejected with `IO_DATA_INTEGRITY`, decommit
+        //    valid `delivery_vmo` pages, and leave 0 bytes committed in the worker VMO.
+        let r_small =
+            spawn_reader_expect_error(&child_vmo, 200 * 1024, 4096, zx::Status::IO_DATA_INTEGRITY);
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        let meta_only_len = erofs_zmap::METADATA_PAGE_SIZE;
+        let mut payload = sender.reserve_payload(meta_only_len).unwrap();
+        let off = payload.offset();
+        payload.data().subslice_mut(0..4096).fill(0xAB);
+        payload
+            .commit(
+                DeliveryCommand::ChildCompressedData {
+                    child_key,
+                    offset: off,
+                    length: meta_only_len as u32,
+                    child_target_offset: 200 * 1024,
+                    child_length: 4096,
+                }
+                .into(),
+            )
+            .unwrap();
+        let msg = receiver.claim().unwrap();
+        let err = cache
+            .deliver_child_compressed_pages(
+                delivery::ChildCompressedData::new(
+                    msg,
+                    child_key,
+                    off,
+                    meta_only_len as u32,
+                    200 * 1024,
+                    4096,
+                ),
+                &mut worker,
+            )
+            .unwrap_err();
+        assert_eq!(status_from_error(&err), zx::Status::IO_DATA_INTEGRITY);
+        r_small.wait_and_verify().await;
+        assert_eq!(worker.committed_bytes(), 0);
+        assert!(
+            delivery_vmo.info().unwrap().committed_bytes <= payload_region_offset,
+            "invalid payload must be decommitted from delivery VMO"
+        );
+
+        let r_big =
+            spawn_reader_expect_error(&child_vmo, 204 * 1024, 4096, zx::Status::IO_DATA_INTEGRITY);
+        let _ = child_port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+        let oversized_len = (compressed_child::MAX_COMPRESSED_STAGING_BYTES + 4096) as u32;
+        sender
+            .push(
+                DeliveryCommand::ChildCompressedData {
+                    child_key,
+                    offset: 0,
+                    length: oversized_len,
+                    child_target_offset: 204 * 1024,
+                    child_length: 4096,
+                }
+                .into(),
+            )
+            .unwrap();
+        let msg = receiver.claim().unwrap();
+        let err = cache
+            .deliver_child_compressed_pages(
+                delivery::ChildCompressedData::new(
+                    msg,
+                    child_key,
+                    0,
+                    oversized_len,
+                    204 * 1024,
+                    4096,
+                ),
+                &mut worker,
+            )
+            .unwrap_err();
+        assert_eq!(status_from_error(&err), zx::Status::IO_DATA_INTEGRITY);
+        r_big.wait_and_verify().await;
+        assert_eq!(worker.committed_bytes(), 0);
+
+        cache.unregister_child_vmo(child_key);
+        drop(child_vmo);
+        drop(parent_vmo);
+    }
+
+    #[fuchsia::test]
+    async fn test_mapper_session_close_detaches_registered_parent_vmos() {
+        let mut env = TestEnv::new_with_data(vec![0x33u8; 64 * 1024]).await;
+        let _parent_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo");
+
+        let (session, server) = fidl::endpoints::create_proxy::<fmapping::FileSessionMarker>();
+        env.pager_and_verifier
+            .open_child_session(&env.valid_root, server)
+            .expect("open_child_session");
+        let valid_spec = fmapping::ErofsCompressedSpec {
+            image_offset: 0,
+            zmap_offset: 4096,
+            zmap_length: 8,
+            block_size: 4096,
+            layout: fmapping::ErofsZmapLayout::Full,
+            zero_padding: true,
+        };
+        let (_key, _child_vmo) = session
+            .create_compressed_vmo(4096, &valid_spec)
+            .await
+            .unwrap()
+            .expect("create_compressed_vmo");
+        let cloned_reg_vmo = env
+            .registered_vmos
+            .lock()
+            .get(&TEST_VMO_KEY)
+            .expect("parent VMO registered")
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .unwrap();
+
+        // Simulate block driver unbind by dropping the server-side `MapperSession` task while
+        // `_parent_vmo`, `session`, and `cloned_reg_vmo` are still alive.
+        let mapper_task = std::mem::replace(&mut env.mapper_task, fasync::Task::spawn(async {}));
+        let _ = mapper_task.abort().await;
+
+        let complete_packet = loop {
+            match env.pager_and_verifier.cache.port.wait(zx::MonotonicInstant::INFINITE_PAST) {
+                Ok(packet) => break packet,
+                Err(zx::Status::TIMED_OUT) => {
+                    fasync::Timer::new(zx::MonotonicDuration::from_millis(5)).await;
+                }
+                Err(status) => panic!("unexpected port wait status: {status:?}"),
+            }
+        };
+        assert_eq!(complete_packet.key(), TEST_VMO_KEY);
+        let zx::PacketContents::Pager(pager_packet) = complete_packet.contents() else {
+            panic!("expected pager packet, got {:?}", complete_packet.contents());
+        };
+        assert_eq!(pager_packet.command(), ZX_PAGER_VMO_COMPLETE);
+        assert_eq!(cloned_reg_vmo.read(&mut [0u8; 4096], 0), Err(zx::Status::BAD_STATE));
+        assert_eq!(
+            session.create_compressed_vmo(4096, &valid_spec).await.unwrap(),
+            Err(zx::Status::PEER_CLOSED.into_raw())
+        );
+
+        drop((cloned_reg_vmo, _child_vmo, session, _parent_vmo));
         env.teardown().await;
     }
 }

@@ -91,9 +91,9 @@ TEST_F(StartupAnnotationsTest, Values_FilesPresent) {
       {kBuildCommitDatePath, "commit-date"},
       {kBuildMinUtcStampPath, "1748946819"},
       {kTestCompilationModePath, "compilation-mode"},
-      {kCurrentBuildPlatformVersionPath, "current-platform-version"},
+      {kBuildPlatformVersionPath, "current-platform-version"},
       {kPreviousBuildPlatformVersionPath, "previous-platform-version"},
-      {kCurrentBuildProductVersionPath, "current-product-version"},
+      {kBuildProductVersionPath, "current-product-version"},
       {kPreviousBuildProductVersionPath, "previous-product-version"},
       {kCurrentBootIdPath, "current-boot-id"},
       {kPreviousBootIdPath, "previous-boot-id"},
@@ -184,6 +184,54 @@ TEST_F(StartupAnnotationsTest, BackstopTime_Invalid) {
 
   EXPECT_THAT(startup_annotations,
               Contains(Pair(kBuildPlatformBackstopKey, ErrorOrString(Error::kBadValue))));
+}
+
+TEST_F(StartupAnnotationsTest, BuildVersionsIgnoresStaleDataFiles) {
+  ScopedMemFsManager memfs_manager;
+
+  memfs_manager.Create("/config/build-info");
+  memfs_manager.Create("/data");
+
+  WriteFiles({
+      {kBuildPlatformVersionPath, "current-platform-version"},
+      {kBuildProductVersionPath, "current-product-version"},
+      {kCurrentBuildPlatformVersionPath, "stale-platform-version"},
+      {kCurrentBuildProductVersionPath, "stale-product-version"},
+  });
+
+  const FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kOom,
+                                              GracefulShutdownAction::kReboot);
+  const Annotations startup_annotations =
+      GetStartupAnnotations(final_shutdown_info, SpontaneousRebootReason::kSpontaneous,
+                            /*compilation_mode_path=*/kTestCompilationModePath);
+
+  EXPECT_THAT(startup_annotations,
+              Contains(Pair(kBuildPlatformVersionKey, ErrorOrString("current-platform-version"))));
+  EXPECT_THAT(startup_annotations,
+              Contains(Pair(kBuildProductVersionKey, ErrorOrString("current-product-version"))));
+}
+
+TEST_F(StartupAnnotationsTest, BuildVersionsMissingWhenOnlyDataFilesPresent) {
+  ScopedMemFsManager memfs_manager;
+
+  memfs_manager.Create("/config/build-info");
+  memfs_manager.Create("/data");
+
+  WriteFiles({
+      {kCurrentBuildPlatformVersionPath, "stale-platform-version"},
+      {kCurrentBuildProductVersionPath, "stale-product-version"},
+  });
+
+  const FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kOom,
+                                              GracefulShutdownAction::kReboot);
+  const Annotations startup_annotations =
+      GetStartupAnnotations(final_shutdown_info, SpontaneousRebootReason::kSpontaneous,
+                            /*compilation_mode_path=*/kTestCompilationModePath);
+
+  EXPECT_THAT(startup_annotations,
+              Contains(Pair(kBuildPlatformVersionKey, ErrorOrString(Error::kFileReadFailure))));
+  EXPECT_THAT(startup_annotations,
+              Contains(Pair(kBuildProductVersionKey, ErrorOrString(Error::kFileReadFailure))));
 }
 
 }  // namespace

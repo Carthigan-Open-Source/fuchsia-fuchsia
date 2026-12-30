@@ -129,7 +129,9 @@ void ProcessSymbols::InjectModuleForTesting(const std::string& name, const std::
   modules_[loaded_ptr->load_address()] = std::move(info);
 
   // Issue notifications.
-  target_symbols_->AddModule(loaded_ptr->module_symbols_ref());
+  if (loaded_ptr->module_symbols_ref()) {
+    target_symbols_->AddModule(loaded_ptr->module_symbols_ref());
+  }
   notifications_->DidLoadModuleSymbols(loaded_ptr);
 }
 

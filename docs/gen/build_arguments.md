@@ -3962,17 +3962,22 @@ From //build/assembly/tools/assembly/BUILD.gn:16
 **TODO(https://fxbug.dev/42107211):** This is _extremely experimental_ and
 **must not** be set for production (including SDK) builds.
 
-This is the ELF ABI maximum page size.  It can always be increased (by
-powers of two) while staying ABI-compatible, but never decreased; any
-increases likely affect storage and memory sizes.  Binaries linked by
-this GN build will be compatible with ELF loading on a system that at
-runtime actually uses page sizes as big as this, as well as anything
-smaller down to 4k.  No system that uses page sizes larger than this
-will be able to load any ELF binaries produced by this build.
+This is the ELF ABI maximum page size.  When 0 (the default), the
+toolchain's per-architecture psABI default takes effect without passing
+`-zmax-page-size=`.  Set this to an explicit power-of-two integer (e.g.,
+4096, 16384, 65536) to override the toolchain default in either direction.
 
-**Current value (from the default):** `4096`
+It can always be increased (by powers of two) while staying
+ABI-compatible, but never decreased; any increases likely affect storage
+and memory sizes.  Binaries linked by this build will be compatible with
+ELF loading on a system that at runtime actually uses page sizes as big as
+this, as well as anything smaller down to 4k.  No system that uses page
+sizes larger than this will be able to load any ELF binaries produced by
+this build.
 
-From //build/config/fuchsia/elf_page_size.gni:20
+**Current value (from the default):** `0`
+
+From //build/config/fuchsia/elf_page_size.gni:22
 
 ### experimental_force_enable_new_wakeup_accounting
 

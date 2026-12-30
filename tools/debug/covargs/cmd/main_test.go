@@ -536,6 +536,86 @@ func TestSupportsExclusionMarkersFlag(t *testing.T) {
 	}
 }
 
+func TestExportCompilationDir(t *testing.T) {
+	checkoutDir := t.TempDir()
+	buildDir := filepath.Join(checkoutDir, "out", "default")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		workingDir     string
+		compilationDir string
+		want           []string
+	}{
+		{
+			name:           "absolute path, run from build dir",
+			workingDir:     buildDir,
+			compilationDir: buildDir,
+			want:           []string{"."},
+		},
+		{
+			name:           "absolute path, run from checkout",
+			workingDir:     checkoutDir,
+			compilationDir: buildDir,
+			want:           []string{"out/default"},
+		},
+		{
+			name:           "relative path",
+			workingDir:     checkoutDir,
+			compilationDir: "out/default",
+			want:           []string{"out/default"},
+		},
+		{
+			name:           "unset",
+			workingDir:     buildDir,
+			compilationDir: "",
+			want:           nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saveAndResetDiffGlobals(t)
+			origLLVMCov := llvmCov
+			origCompilationDir := compilationDir
+			t.Cleanup(func() {
+				llvmCov = origLLVMCov
+				compilationDir = origCompilationDir
+			})
+
+			argsLog := filepath.Join(t.TempDir(), "args.log")
+			llvmCov = writeFakeTool(t, fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+`, argsLog))
+			compilationDir = tc.compilationDir
+			coverageReport = false
+			reportDir = t.TempDir()
+			tempDir := t.TempDir()
+			t.Chdir(tc.workingDir)
+
+			covFile := filepath.Join(tempDir, "llvm-cov.rsp")
+			if err := exportCoverageData(context.Background(), "merged.profdata", covFile, tempDir); err != nil {
+				t.Fatalf("exportCoverageData() failed: %s", err)
+			}
+
+			loggedBytes, err := os.ReadFile(argsLog)
+			if err != nil {
+				t.Fatalf("reading args log: %s", err)
+			}
+			args := strings.Split(strings.TrimSpace(string(loggedBytes)), "\n")
+			var got []string
+			for i, arg := range args {
+				if arg == "-compilation-dir" && i+1 < len(args) {
+					got = append(got, args[i+1])
+				}
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("-compilation-dir values in %q mismatch (-want +got):\n%s", args, diff)
+			}
+		})
+	}
+}
+
 func TestLLVMCovExclusionMarkersFlag(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

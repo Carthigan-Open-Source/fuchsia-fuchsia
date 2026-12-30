@@ -1081,3 +1081,293 @@ async fn test_corrupted_blob_metadata_fails_and_recovers_on_overwrite() -> Resul
     env.shutdown().await?;
     Ok(())
 }
+
+// End-to-end test of compressed EROFS child VMO paging through the full stack:
+// `erofs::VolumeMapper` -> `FileSession.CreateCompressedVmo` -> `BlobPagerAndVerifier` ->
+// `block_server` (`"child-pager"` + `"pager"` + `Verifier`) -> Fxfs.
+//
+// Exercises both compact (`simple_lz4.erofs` at a non-zero APEX-style `file_offset` in an
+// uncompressed Fxblob) and full (`simple_lz4_legacy.erofs` in a Type1 compressed Fxblob) zmaps
+// starting from a completely cold parent VMO (guaranteeing evicted-zmap fault re-entry concurrently
+// with `ChildInlineTail` faults).
+#[fuchsia::test(threads = 4)]
+async fn test_erofs_compressed_child_paging_end_to_end() -> Result<(), Error> {
+    let env = TestPartitionEnv::new().await?;
+
+    let expected_files: Vec<(&str, Vec<u8>)> =
+        ["file1", "mixed_compression", "photosynthesis", "quantum"]
+            .into_iter()
+            .map(|name| {
+                let bytes = std::fs::read(format!("/pkg/data/simple/{name}"))
+                    .with_context(|| format!("read expected {name}"))?;
+                Ok((name, bytes))
+            })
+            .collect::<Result<_, Error>>()?;
+
+    let compact_erofs_bytes =
+        std::fs::read("/pkg/data/simple_lz4.erofs").context("read simple_lz4.erofs")?;
+    let legacy_erofs_bytes = std::fs::read("/pkg/data/simple_lz4_legacy.erofs")
+        .context("read simple_lz4_legacy.erofs")?;
+
+    // Embed `simple_lz4.erofs` at a 4 KiB offset inside an uncompressed blob (simulating an APEX
+    // container where the EROFS image starts at a non-zero offset).
+    let compact_file_offset = 4096u64;
+    let mut compact_blob_bytes = vec![0xA5u8; compact_file_offset as usize];
+    compact_blob_bytes.extend_from_slice(&compact_erofs_bytes);
+    let compact_blob = TestBlob::new_uncompressed(compact_blob_bytes);
+    env.write_blob(&compact_blob).await.context("write compact EROFS blob")?;
+
+    // Store `simple_lz4_legacy.erofs` inside a Type1 chunked-compressed Fxblob.
+    let legacy_blob = TestBlob::new_type1_compressed(legacy_erofs_bytes.clone());
+    env.write_blob(&legacy_blob).await.context("write legacy EROFS blob")?;
+
+    async fn wait_for_faults(
+        blob_pager: &BlobPagerAndVerifier,
+        min_faults: u64,
+        context: &str,
+    ) -> Result<(), Error> {
+        let counter = blob_pager.page_fault_counter();
+        async {
+            loop {
+                if counter.read_faults(Ordering::Relaxed) >= min_faults {
+                    return Ok::<(), Error>(());
+                }
+                fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        .on_timeout(std::time::Duration::from_secs(30), || {
+            Err(anyhow!(
+                "{context}: timed out waiting for at least {min_faults} page faults (got {})",
+                counter.read_faults(Ordering::Relaxed)
+            ))
+        })
+        .await
+    }
+
+    let page_size = zx::system_get_page_size() as u64;
+    for (label, blob_hash, erofs_bytes, file_offset, expected_compressed_layout) in [
+        (
+            "compact_lz4_offset_4k",
+            compact_blob.hash,
+            compact_erofs_bytes,
+            compact_file_offset,
+            erofs::InodeDataLayout::CompressedCompact,
+        ),
+        (
+            "legacy_lz4_type1_blob",
+            legacy_blob.hash,
+            legacy_erofs_bytes,
+            0u64,
+            erofs::InodeDataLayout::CompressedFull,
+        ),
+    ] {
+        // Use a fresh `BlobPagerAndVerifier` per case so `page_fault_counter` starts at 0 with no
+        // carry-over from the previous iteration.
+        let blob_pager = BlobPagerAndVerifier::new(&env.mapping_provider, &env.mapper_proxy)
+            .await
+            .with_context(|| format!("{label}: create BlobPagerAndVerifier"))?;
+        let faults_before = blob_pager.page_fault_counter().read_faults(Ordering::Relaxed);
+        assert_eq!(faults_before, 0, "{label}: fresh BlobPagerAndVerifier must start at 0 faults");
+
+        let root_hash = <[u8; 32]>::from(blob_hash);
+        // Opening `parent_vmo` registers the blob without faulting any pages, so the zmap pages
+        // in `parent_vmo` start completely unpopulated when `"child-pager"` reads them.
+        // Note: `create_vmo` returns a `REFERENCE` child VMO whose `committed_bytes` is always 0
+        // in Zircon, so we verify coldness via `page_fault_counter` rather than `parent_vmo.info()`.
+        let parent_vmo = blob_pager
+            .create_vmo(&root_hash)
+            .await
+            .with_context(|| format!("{label}: create parent VMO"))?;
+        assert!(
+            parent_vmo.info()?.flags.contains(zx::VmoInfoFlags::PAGER_BACKED),
+            "{label}: parent_vmo must be pager-backed"
+        );
+
+        let (session, session_server) =
+            fidl::endpoints::create_sync_proxy::<fidl_fuchsia_storage_mapping::FileSessionMarker>();
+        blob_pager
+            .open_child_session(&root_hash, session_server)
+            .map_err(Error::from)
+            .with_context(|| format!("{label}: open_child_session"))?;
+
+        let erofs_fs = Arc::new(
+            erofs::ErofsFilesystem::new(Arc::new(erofs::readers::VecReader::new(erofs_bytes)))
+                .with_context(|| format!("{label}: parse EROFS"))?,
+        );
+        let mapper = Arc::new(erofs::VolumeMapper::new(session, file_offset));
+
+        let root = erofs_fs.root_node();
+        let mut child_vmos = Vec::new();
+        let mut mixed_node = None;
+        for (name, expected) in &expected_files {
+            let Some(erofs::Node::File(file_node)) =
+                erofs_fs.lookup(&root, name).with_context(|| format!("{label}: lookup({name})"))?
+            else {
+                bail!("{label}: {name} is missing or not a file");
+            };
+            if *name == "file1" {
+                assert_eq!(
+                    file_node.data_layout(),
+                    erofs::InodeDataLayout::FlatInline,
+                    "{label}: expected file1 to use FlatInline layout"
+                );
+            } else if *name == "mixed_compression" {
+                assert_eq!(
+                    file_node.data_layout(),
+                    expected_compressed_layout,
+                    "{label}: unexpected EROFS data layout for {name}"
+                );
+                mixed_node = Some(file_node.clone());
+            }
+            let mapper_clone = mapper.clone();
+            let erofs_fs_clone = erofs_fs.clone();
+            // `get_or_create_vmo` uses a synchronous FIDL proxy served on the current executor,
+            // so run it on a blocking thread while this async task drives `BlobPagerAndVerifier`.
+            let vmo = fasync::unblock(move || {
+                mapper_clone.get_or_create_vmo(&erofs_fs_clone, &file_node)
+            })
+            .await
+            .map_err(Error::from)
+            .with_context(|| format!("{label}: get_or_create_vmo({name})"))?;
+            let vmo_info = vmo.info()?;
+            assert!(
+                vmo_info.flags.contains(zx::VmoInfoFlags::PAGER_BACKED),
+                "{label}: child VMO for {name} must be pager-backed"
+            );
+            assert_eq!(
+                vmo_info.committed_bytes, 0,
+                "{label}: child VMO for {name} must start uncommitted"
+            );
+            child_vmos.push((*name, vmo, expected.clone()));
+        }
+        assert_eq!(
+            blob_pager.page_fault_counter().read_faults(Ordering::Relaxed),
+            faults_before,
+            "{label}: neither create_vmo nor get_or_create_vmo may fault pages"
+        );
+        let expected_child_pages: u64 = child_vmos
+            .iter()
+            .map(|(_, _, expected)| (expected.len() as u64).div_ceil(page_size))
+            .sum();
+
+        // Fault all files concurrently (compressed files + FlatInline `file1`) against the cold
+        // parent VMO to verify concurrent zmap fault re-entry and `ChildInlineTail` progress.
+        let mut handles = Vec::new();
+        for (name, vmo, expected) in &child_vmos {
+            let vmo_dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
+            let expected = expected.clone();
+            let name = *name;
+            let label = label.to_string();
+            handles.push(fasync::unblock(move || -> Result<(), Error> {
+                let mut buf = vec![0u8; expected.len()];
+                vmo_dup
+                    .read(&mut buf, 0)
+                    .map_err(Error::from)
+                    .with_context(|| format!("{label}: read {name}"))?;
+                ensure!(buf == expected, "{label}: content mismatch for {name}");
+                Ok(())
+            }));
+        }
+        // Await every blocking reader before returning an error so `blob_pager` is never dropped
+        // while another worker is mid-fault.
+        let mut first_err = None;
+        for handle in handles {
+            if let Err(err) = handle.await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        for (name, vmo, _) in &child_vmos {
+            assert!(
+                vmo.info()?.committed_bytes > 0,
+                "{label}: child VMO for {name} must commit pages on read"
+            );
+        }
+        // Expect at least all child pages plus >= 1 cold parent zmap page fault.
+        wait_for_faults(
+            &blob_pager,
+            faults_before + expected_child_pages + 1,
+            &format!("{label}: child reads"),
+        )
+        .await?;
+
+        // Verify `DONT_NEED` hints succeed on both parent and child VMOs, then open a fresh
+        // `FileSession` and child VMO for `mixed_compression` so the second read is guaranteed to
+        // fault fresh uncommitted child pages across a second session on the same parent blob.
+        let parent_size = parent_vmo.get_size()?;
+        parent_vmo
+            .op_range(zx::VmoOp::DONT_NEED, 0, parent_size)
+            .with_context(|| format!("{label}: DONT_NEED on parent_vmo"))?;
+        let (mixed_name, mixed_vmo, mixed_expected) = child_vmos
+            .iter()
+            .find(|(name, _, _)| *name == "mixed_compression")
+            .expect("mixed_compression present");
+        mixed_vmo
+            .op_range(zx::VmoOp::DONT_NEED, 0, mixed_vmo.get_size()?)
+            .with_context(|| format!("{label}: DONT_NEED on {mixed_name}"))?;
+
+        let (session2, session2_server) =
+            fidl::endpoints::create_sync_proxy::<fidl_fuchsia_storage_mapping::FileSessionMarker>();
+        blob_pager
+            .open_child_session(&root_hash, session2_server)
+            .map_err(Error::from)
+            .with_context(|| format!("{label}: open second child session"))?;
+        let mapper2 = Arc::new(erofs::VolumeMapper::new(session2, file_offset));
+        let mixed_node = mixed_node.expect("mixed_compression node");
+        let mapper2_clone = mapper2.clone();
+        let erofs_fs_clone = erofs_fs.clone();
+        let fresh_mixed_vmo =
+            fasync::unblock(move || mapper2_clone.get_or_create_vmo(&erofs_fs_clone, &mixed_node))
+                .await
+                .map_err(Error::from)
+                .with_context(|| format!("{label}: fresh get_or_create_vmo({mixed_name})"))?;
+        let fresh_info = fresh_mixed_vmo.info()?;
+        assert!(
+            fresh_info.flags.contains(zx::VmoInfoFlags::PAGER_BACKED),
+            "{label}: fresh child VMO for {mixed_name} must be pager-backed"
+        );
+        assert_eq!(
+            fresh_info.committed_bytes, 0,
+            "{label}: fresh child VMO for {mixed_name} must start uncommitted"
+        );
+        let faults_before_fresh = blob_pager.page_fault_counter().read_faults(Ordering::Relaxed);
+        let expected_fresh_pages = (mixed_expected.len() as u64).div_ceil(page_size);
+        let expected_clone = mixed_expected.clone();
+        let mixed_name = *mixed_name;
+        let fresh_mixed_vmo_dup = fresh_mixed_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
+        fasync::unblock(move || -> Result<(), Error> {
+            let mut buf = vec![0u8; expected_clone.len()];
+            fresh_mixed_vmo_dup
+                .read(&mut buf, 0)
+                .map_err(Error::from)
+                .with_context(|| format!("{label}: read fresh {mixed_name}"))?;
+            ensure!(buf == expected_clone, "{label}: fresh read mismatch for {mixed_name}");
+            Ok(())
+        })
+        .await?;
+        assert!(
+            fresh_mixed_vmo.info()?.committed_bytes > 0,
+            "{label}: fresh child VMO for {mixed_name} must commit pages on read"
+        );
+        wait_for_faults(
+            &blob_pager,
+            faults_before_fresh + expected_fresh_pages,
+            &format!("{label}: fresh {mixed_name}"),
+        )
+        .await?;
+
+        drop(fresh_mixed_vmo);
+        drop(mapper2);
+        drop(child_vmos);
+        drop(mapper);
+        drop(parent_vmo);
+        drop(blob_pager);
+    }
+
+    env.shutdown().await?;
+    Ok(())
+}

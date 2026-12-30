@@ -7,26 +7,28 @@
 `//src/developer/debug/zxdb/debug_adapter/handlers` implements Debug Adapter
 Protocol (DAP) request handlers and custom `zxdb` extensions. These handlers
 manage target attach and launch, thread stepping, breakpoints and watchpoints,
-stack and async backtraces, variable scopes, expression evaluation, and raw
-console command execution.
+stack and async backtraces, loaded module queries, variable scopes, expression
+evaluation, and raw console command execution.
 
 ## Interface
 
 Public headers group DAP request records and handlers into these areas:
 
 - Target attach, launch, and process queries (`request_aspace.h`,
-  `request_attach.h`, `request_handles.h`, `request_launch.h`,
+  `request_attach.h`, `request_handles.h`, `request_launch.h`, `request_libs.h`,
   `request_process.h`, `request_terminate.h`, `request_zxdb_detach.h`):
   `dap::AttachRequestZxdb`,
   `zxdb::OnRequestAttach(DebugAdapterContext*, const dap::AttachRequestZxdb&)`,
-  `dap::LaunchRequestZxdb`, `zxdb::SplitDapCommand(const dap::string&,
-  dap::array<dap::string>&)`, `zxdb::OnRequestLaunch(DebugAdapterContext*, const
-  dap::LaunchRequestZxdb&)`, `dap::ZxdbAddressRegion`, `dap::ZxdbAspaceRequest`,
-  `dap::ZxdbAspaceResponse`, `zxdb::OnRequestZxdbAspace`,
-  `dap::ZxdbHandleVmoInfo`, `dap::ZxdbHandleInfo`, `dap::ZxdbHandlesRequest`,
-  `dap::ZxdbHandlesResponse`, `zxdb::OnRequestZxdbHandles`,
-  `dap::ZxdbProcessInfo`, `dap::ZxdbProcessRequest`, `dap::ZxdbProcessResponse`,
-  and `zxdb::OnRequestZxdbProcess(DebugAdapterContext*, const
+  `dap::LaunchRequestZxdb`,
+  `zxdb::SplitDapCommand(const dap::string&, dap::array<dap::string>&)`,
+  `zxdb::OnRequestLaunch(DebugAdapterContext*, const dap::LaunchRequestZxdb&)`,
+  `dap::ZxdbAddressRegion`, `dap::ZxdbAspaceRequest`, `dap::ZxdbAspaceResponse`,
+  `zxdb::OnRequestZxdbAspace`, `dap::ZxdbHandleVmoInfo`, `dap::ZxdbHandleInfo`,
+  `dap::ZxdbHandlesRequest`, `dap::ZxdbHandlesResponse`,
+  `zxdb::OnRequestZxdbHandles`, `dap::ZxdbModuleInfo`, `dap::ZxdbLibsRequest`,
+  `dap::ZxdbLibsResponse`, `zxdb::OnRequestZxdbLibs`, `dap::ZxdbProcessInfo`,
+  `dap::ZxdbProcessRequest`, `dap::ZxdbProcessResponse`, and
+  `zxdb::OnRequestZxdbProcess(DebugAdapterContext*, const
   dap::ZxdbProcessRequest&)`.
 - Execution control and thread stepping (`request_continue.h`,
   `request_pause.h`, `request_next.h`, `request_step_in.h`,
@@ -55,6 +57,11 @@ Public headers group DAP request records and handlers into these areas:
   `zxdb::OnRequestVariables`, `zxdb::OnRequestEvaluate`,
   `dap::ZxdbConsoleCommandRequest`, `dap::ZxdbConsoleCommandResponse`, and
   `zxdb::OnRequestZxdbConsoleCommand`.
+- Symbol status queries (`request_sym_stat.h`): `dap::ZxdbSymbolIndexStatus`,
+  `dap::ZxdbModuleSymbolStatus`, `dap::ZxdbSymStatRequest`,
+  `dap::ZxdbSymStatResponse`, and
+  `zxdb::OnRequestZxdbSymStat(DebugAdapterContext*, const
+  dap::ZxdbSymStatRequest&)`.
 
 ## Invariants
 
@@ -86,6 +93,8 @@ Handler implementations must preserve these invariants:
   and requires `processId > 0` when present.
 - `OnRequestZxdbAspace` requires `req.processId > 0`, and requires
   `req.address >= 0` when present.
+- `OnRequestZxdbLibs` requires `req.processId > 0` and returns modules sorted by
+  ascending load address.
 - `OnRequestZxdbProcess` requires `req.pid > 0` when present.
 - `OnRequestZxdbConsoleCommand` validates `req.frameId` via
   `DebugAdapterContext::FrameforId` when present, and returns a DAP error if
@@ -93,6 +102,7 @@ Handler implementations must preserve these invariants:
 - `OnRequestZxdbHandles` requires `req.processId > 0`, rejects requests that set
   both `handleValue` and `koid`, and requires `handleValue > 0` and `koid > 0`
   when present.
+- `OnRequestZxdbSymStat` requires `req.processId > 0` when present.
 - `OnRequestEvaluate` requires `req.frameId`, rejects `"hover"` requests, and
   evaluates `req.expression` directly via `EvalExpression` without mutating
   `ConsoleContext` selections or running console verbs.
@@ -128,12 +138,17 @@ Executing DAP request handlers produces these session and IPC side effects:
   `RunInTerminal` support.
 - Sends `RemoteAPI::LoadInfoHandleTable` IPC requests when serving
   `OnRequestZxdbHandles`.
+- Sends `RemoteAPI::Modules` IPC requests (and reloads process symbols when
+  `req.reload` is `true`) when serving `OnRequestZxdbLibs`.
 - Updates `ConsoleContext` active selections and runs console commands via
   `Console::ProcessInputLine` during `OnRequestZxdbConsoleCommand` calls.
 - Triggers asynchronous address space queries (`Process::GetAspace`), stack
   syncing (`Stack::EnsureFrames`), async task tree syncing
   (`AsyncTaskTree::Sync`), and expression evaluation (`EvalExpression`,
   `FillFormatNodeValue`, `FillFormatNodeDescription`).
+- Refreshes the symbol index (`BuildIDIndex::ClearCache` and
+  `BuildIDIndex::GetStatus`) and clears cached 404/not-found download failures
+  (`DownloadManager::ClearFailedDownloads`) during `OnRequestZxdbSymStat` calls.
 
 ## Verification
 

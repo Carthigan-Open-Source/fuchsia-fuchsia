@@ -9,6 +9,8 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <string>
 #include <unordered_set>
 #include <utility>
 
@@ -24,70 +26,186 @@ namespace forensics::feedback {
 namespace {
 
 using ::testing::TestParamInfo;
+using ::testing::TestWithParam;
 using ::testing::ValuesIn;
 
-TEST(FinalShutdownInfoTest, NotParseable) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kNotParseable);
+struct UngracefulTestParam {
+  std::string test_name;
+  FinalShutdownReason reason;
+  SpontaneousRebootReason spontaneous_reboot_reason;
+  std::optional<std::string> critical_process;
+  cobalt::LastRebootReason expected_cobalt_reason;
+  std::optional<fuchsia_feedback::RebootReason> expected_fidl_reboot_reason;
+  std::string expected_crash_signature;
+  std::string expected_crash_program_name;
+  std::string expected_snapshot_annotation_reason;
+};
 
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(), cobalt::LastRebootReason::kUnknown);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-reboot-log-not-parseable");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "reboot-log");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(), std::nullopt);
+class FinalShutdownInfoUngracefulTest : public TestWithParam<UngracefulTestParam> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    WithVariousReasons, FinalShutdownInfoUngracefulTest,
+    ValuesIn<UngracefulTestParam>({
+        {
+            .test_name = "NotParseable",
+            .reason = FinalShutdownReason::kNotParseable,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kUnknown,
+            .expected_fidl_reboot_reason = std::nullopt,
+            .expected_crash_signature = "fuchsia-reboot-log-not-parseable",
+            .expected_crash_program_name = "reboot-log",
+            .expected_snapshot_annotation_reason = "not parseable",
+        },
+        {
+            .test_name = "Spontaneous",
+            .reason = FinalShutdownReason::kSpontaneousReboot,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kBriefPowerLoss,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kBriefPowerLoss,
+            .expected_crash_signature = "fuchsia-spontaneous-reboot",
+            .expected_crash_program_name = "device",
+            .expected_snapshot_annotation_reason = "spontaneous",
+        },
+        {
+            .test_name = "BriefPowerLoss",
+            .reason = FinalShutdownReason::kSpontaneousReboot,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kBriefPowerLoss,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kBriefPowerLoss,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kBriefPowerLoss,
+            .expected_crash_signature = "fuchsia-brief-power-loss",
+            .expected_crash_program_name = "device",
+            .expected_snapshot_annotation_reason = "brief loss of power",
+        },
+        {
+            .test_name = "HardReset",
+            .reason = FinalShutdownReason::kSpontaneousReboot,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kHardReset,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kBriefPowerLoss,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kBriefPowerLoss,
+            .expected_crash_signature = "fuchsia-hard-reset",
+            .expected_crash_program_name = "device",
+            .expected_snapshot_annotation_reason = "hard reset",
+        },
+        {
+            .test_name = "KernelPanic",
+            .reason = FinalShutdownReason::kKernelPanic,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kKernelPanic,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kKernelPanic,
+            .expected_crash_signature = "fuchsia-kernel-panic",
+            .expected_crash_program_name = "kernel",
+            .expected_snapshot_annotation_reason = "kernel panic",
+        },
+        {
+            .test_name = "OOM",
+            .reason = FinalShutdownReason::kOom,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kSystemOutOfMemory,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSystemOutOfMemory,
+            .expected_crash_signature = "fuchsia-oom",
+            .expected_crash_program_name = "system",
+            .expected_snapshot_annotation_reason = "system out of memory",
+        },
+        {
+            .test_name = "HardwareWatchdogTimeout",
+            .reason = FinalShutdownReason::kHwWatchdog,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kHardwareWatchdogTimeout,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kHardwareWatchdogTimeout,
+            .expected_crash_signature = "fuchsia-hw-watchdog-timeout",
+            .expected_crash_program_name = "device",
+            .expected_snapshot_annotation_reason = "hardware watchdog timeout",
+        },
+        {
+            .test_name = "UserHardReset",
+            .reason = FinalShutdownReason::kUserHardReset,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kUserHardReset,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kUserHardReset,
+            .expected_crash_signature = "fuchsia-hard-reset-user-requested",
+            .expected_crash_program_name = "device",
+            .expected_snapshot_annotation_reason = "user request hard reset",
+        },
+        {
+            .test_name = "SoftwareWatchdogTimeout",
+            .reason = FinalShutdownReason::kSwWatchdog,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kSoftwareWatchdogTimeout,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kSoftwareWatchdogTimeout,
+            .expected_crash_signature = "fuchsia-sw-watchdog-timeout",
+            .expected_crash_program_name = "system",
+            .expected_snapshot_annotation_reason = "software watchdog timeout",
+        },
+        {
+            .test_name = "Brownout",
+            .reason = FinalShutdownReason::kBrownout,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kBrownout,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kBrownout,
+            .expected_crash_signature = "fuchsia-brownout",
+            .expected_crash_program_name = "device",
+            .expected_snapshot_annotation_reason = "brownout",
+        },
+        {
+            .test_name = "RootJobTerminationNoCriticalProcess",
+            .reason = FinalShutdownReason::kRootJobTermination,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = std::nullopt,
+            .expected_cobalt_reason = cobalt::LastRebootReason::kRootJobTermination,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kRootJobTermination,
+            .expected_crash_signature = "fuchsia-root-job-termination",
+            .expected_crash_program_name = "system",
+            .expected_snapshot_annotation_reason = "root job termination",
+        },
+        {
+            .test_name = "RootJobTerminationWithCriticalProcess",
+            .reason = FinalShutdownReason::kRootJobTermination,
+            .spontaneous_reboot_reason = SpontaneousRebootReason::kSpontaneous,
+            .critical_process = "critical_process",
+            .expected_cobalt_reason = cobalt::LastRebootReason::kRootJobTermination,
+            .expected_fidl_reboot_reason = fuchsia_feedback::RebootReason::kRootJobTermination,
+            .expected_crash_signature = "fuchsia-reboot-critical_process-terminated",
+            .expected_crash_program_name = "system",
+            .expected_snapshot_annotation_reason = "root job termination",
+        },
+    }),
+    [](const TestParamInfo<UngracefulTestParam>& info) { return info.param.test_name; });
+
+TEST_P(FinalShutdownInfoUngracefulTest, CheckProperties) {
+  const UngracefulTestParam& param = GetParam();
+  const FinalShutdownInfo final_shutdown_info(param.reason, /*uptime=*/std::nullopt,
+                                              /*runtime=*/std::nullopt, param.critical_process);
+
+  EXPECT_TRUE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), param.expected_cobalt_reason);
+  EXPECT_EQ(final_shutdown_info.ToCrashSignature(param.spontaneous_reboot_reason),
+            param.expected_crash_signature);
+  EXPECT_EQ(final_shutdown_info.ToCrashProgramName(), param.expected_crash_program_name);
+  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), param.expected_fidl_reboot_reason);
+  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(param.spontaneous_reboot_reason),
+            param.expected_snapshot_annotation_reason);
 }
 
 TEST(FinalShutdownInfoTest, Cold) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info = std::make_unique<FinalShutdownInfo>(
-      FinalShutdownReason::kCold, GracefulShutdownAction::kPoweroff);
+  const FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kCold,
+                                              GracefulShutdownAction::kPoweroff);
 
-  EXPECT_FALSE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(), cobalt::LastRebootReason::kCold);
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(), fuchsia_feedback::RebootReason::kCold);
-  EXPECT_EQ(final_shutdown_info->ToGracefulShutdownAction(), GracefulShutdownAction::kPoweroff);
-}
-
-TEST(FinalShutdownInfoTest, Spontaneous) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kSpontaneousReboot);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kBriefPowerLoss);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-spontaneous-reboot");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "device");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kBriefPowerLoss);
-}
-
-TEST(FinalShutdownInfoTest, BriefPowerLoss) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kSpontaneousReboot);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kBriefPowerLoss);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kBriefPowerLoss),
-            "fuchsia-brief-power-loss");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "device");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kBriefPowerLoss);
-}
-
-TEST(FinalShutdownInfoTest, HardReset) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kSpontaneousReboot);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kBriefPowerLoss);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kHardReset),
-            "fuchsia-hard-reset");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "device");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kBriefPowerLoss);
+  EXPECT_FALSE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), cobalt::LastRebootReason::kCold);
+  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), fuchsia_feedback::RebootReason::kCold);
+  EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), GracefulShutdownAction::kPoweroff);
+  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kSpontaneous),
+            "cold");
 }
 
 TEST(FinalShutdownInfoTest, SpontaneousDuringShutdown) {
@@ -110,118 +228,15 @@ TEST(FinalShutdownInfoTest, SpontaneousDuringShutdown) {
             fuchsia_feedback::RebootReason::kSpontaneousRebootDuringShutdown);
   EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(),
             GracefulShutdownAction::kRebootToBootloader);
+  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kSpontaneous),
+            "spontaneous during shutdown");
+  EXPECT_EQ(
+      final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kBriefPowerLoss),
+      "brief loss of power during shutdown");
+  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kHardReset),
+            "hard reset during shutdown");
   EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationGracefulAction(),
             ErrorOrString("reboot to bootloader"));
-}
-
-TEST(FinalShutdownInfoTest, KernelPanic) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kKernelPanic);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kKernelPanic);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-kernel-panic");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "kernel");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kKernelPanic);
-}
-
-TEST(FinalShutdownInfoTest, OOM) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kOom);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kSystemOutOfMemory);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-oom");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "system");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kSystemOutOfMemory);
-}
-
-TEST(FinalShutdownInfoTest, HardwareWatchdogTimeout) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kHwWatchdog);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kHardwareWatchdogTimeout);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-hw-watchdog-timeout");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "device");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kHardwareWatchdogTimeout);
-}
-
-TEST(FinalShutdownInfoTest, UserHardReset) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kUserHardReset);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-hard-reset-user-requested");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "device");
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kUserHardReset);
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kUserHardReset);
-}
-
-TEST(FinalShutdownInfoTest, SoftwareWatchdogTimeout) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kSwWatchdog);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kSoftwareWatchdogTimeout);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-sw-watchdog-timeout");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "system");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kSoftwareWatchdogTimeout);
-}
-
-TEST(FinalShutdownInfoTest, Brownout) {
-  std::unique_ptr<FinalShutdownInfo> final_shutdown_info =
-      std::make_unique<FinalShutdownInfo>(FinalShutdownReason::kBrownout);
-
-  EXPECT_TRUE(final_shutdown_info->IsCrash());
-  EXPECT_EQ(final_shutdown_info->ToCobaltLastRebootReason(), cobalt::LastRebootReason::kBrownout);
-  EXPECT_EQ(final_shutdown_info->ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-brownout");
-  EXPECT_EQ(final_shutdown_info->ToCrashProgramName(), "device");
-  EXPECT_EQ(final_shutdown_info->ToFidlRebootReason(), fuchsia_feedback::RebootReason::kBrownout);
-}
-
-TEST(FinalShutdownInfoTest, RootJobTerminationNoCriticalProcess) {
-  FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kRootJobTermination);
-
-  EXPECT_TRUE(final_shutdown_info.IsCrash());
-  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kRootJobTermination);
-  EXPECT_EQ(final_shutdown_info.ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-root-job-termination");
-  EXPECT_EQ(final_shutdown_info.ToCrashProgramName(), "system");
-  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kRootJobTermination);
-}
-
-TEST(FinalShutdownInfoTest, RootJobTerminationWithCriticalProcess) {
-  const FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kRootJobTermination,
-                                              /*uptime=*/std::nullopt, /*runtime=*/std::nullopt,
-                                              "critical_process");
-
-  EXPECT_TRUE(final_shutdown_info.IsCrash());
-  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(),
-            cobalt::LastRebootReason::kRootJobTermination);
-  EXPECT_EQ(final_shutdown_info.ToCrashSignature(SpontaneousRebootReason::kSpontaneous),
-            "fuchsia-reboot-critical_process-terminated");
-  EXPECT_EQ(final_shutdown_info.ToCrashProgramName(), "system");
-  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(),
-            fuchsia_feedback::RebootReason::kRootJobTermination);
 }
 
 struct GracefulNoReportTestParams {
@@ -233,8 +248,7 @@ struct GracefulNoReportTestParams {
   std::string expected_snapshot_annotation_reason;
 };
 
-class FinalShutdownInfoGracefulNoReportTest
-    : public testing::TestWithParam<GracefulNoReportTestParams> {};
+class FinalShutdownInfoGracefulNoReportTest : public TestWithParam<GracefulNoReportTestParams> {};
 
 std::vector<GracefulNoReportTestParams> GracefulNoReportTestCases() {
   return {
@@ -350,7 +364,7 @@ struct GracefulTestParams {
   std::string expected_snapshot_annotation_reason;
 };
 
-class FinalShutdownInfoGracefulTest : public testing::TestWithParam<GracefulTestParams> {};
+class FinalShutdownInfoGracefulTest : public TestWithParam<GracefulTestParams> {};
 
 std::vector<GracefulTestParams> GracefulTestCases() {
   return {
@@ -557,7 +571,7 @@ TEST_P(FinalShutdownInfoGracefulTest, CheckProperties) {
             params.expected_snapshot_annotation_reason);
 }
 
-TEST(FinalShutdownInfoGracefulTest, InferredFdr) {
+TEST(FinalShutdownInfoTest, InferredFdr) {
   const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
       HwShutdownReason::kWarm, ZirconShutdownReason::kNoCrash,
       /*graceful_shutdown_info=*/std::nullopt,
@@ -884,37 +898,6 @@ TEST(FinalShutdownInfoTest, BrownoutWithoutGracefulShutdownInfo) {
   EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "BROWNOUT");
   EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), cobalt::LastRebootReason::kBrownout);
   EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), fuchsia_feedback::RebootReason::kBrownout);
-}
-
-TEST(FinalShutdownInfoTest, LastRebootReasonAnnotationSpontaneous) {
-  const FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kSpontaneousReboot);
-  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kSpontaneous),
-            "spontaneous");
-}
-
-TEST(FinalShutdownInfoTest, LastRebootReasonAnnotationBriefPowerLoss) {
-  const FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kSpontaneousReboot);
-  EXPECT_EQ(
-      final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kBriefPowerLoss),
-      "brief loss of power");
-}
-
-TEST(FinalShutdownInfoTest, LastRebootReasonAnnotationHardReset) {
-  const FinalShutdownInfo final_shutdown_info(FinalShutdownReason::kSpontaneousReboot);
-  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kHardReset),
-            "hard reset");
-}
-
-TEST(FinalShutdownInfoTest, LastRebootReasonAnnotationDuringShutdown) {
-  const FinalShutdownInfo final_shutdown_info(
-      FinalShutdownReason::kSpontaneousRebootDuringShutdown);
-  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kSpontaneous),
-            "spontaneous during shutdown");
-  EXPECT_EQ(
-      final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kBriefPowerLoss),
-      "brief loss of power during shutdown");
-  EXPECT_EQ(final_shutdown_info.ToSnapshotAnnotationReason(SpontaneousRebootReason::kHardReset),
-            "hard reset during shutdown");
 }
 
 TEST(FinalShutdownInfoTest, JsonSerializationWithCriticalProcess) {

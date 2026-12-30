@@ -61,6 +61,7 @@ from shared.protocol.handles import (
     HandleVmoInfo,
 )
 from shared.protocol.hello import HelloRequest
+from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import (
     MemoryRowEntry,
     MemReadRequest,
@@ -82,6 +83,12 @@ from shared.protocol.stack_trace import (
 from shared.protocol.start import StartRequest
 from shared.protocol.step_in import StepInRequest
 from shared.protocol.stop import StopRequest
+from shared.protocol.sym_stat import (
+    ModuleSymbolStatus,
+    SymbolIndexStatus,
+    SymStatRequest,
+    SymStatResponse,
+)
 from shared.protocol.threads import (
     ThreadEntry,
     ThreadsRequest,
@@ -111,6 +118,7 @@ RequestType = Annotated[
     | GetStateRequest
     | HandlesRequest
     | HelloRequest
+    | LibsRequest
     | MemReadRequest
     | ModulesRequest
     | NextRequest
@@ -119,6 +127,7 @@ RequestType = Annotated[
     | StartRequest
     | StepInRequest
     | StopRequest
+    | SymStatRequest
     | ThreadsRequest
     | TracepointRequest
     | VariablesRequest
@@ -135,6 +144,7 @@ ResponseType = (
     | ProcessStackTraceResponse
     | AsyncBacktraceResponse
     | ModulesResponse
+    | LibsResponse
     | AspaceResponse
     | HandlesResponse
     | MemReadResponse
@@ -142,6 +152,7 @@ ResponseType = (
     | TracepointResponse
     | ThreadsResponse
     | DiagnoseHangResponse
+    | SymStatResponse
     | dict[str, Any]
     | None
 )
@@ -166,6 +177,9 @@ __all__ = [
     "HandleInfo",
     "HandlesRequest",
     "HandlesResponse",
+    "LibModuleEntry",
+    "LibsRequest",
+    "LibsResponse",
     "HandleVmoInfo",
     "MemoryRowEntry",
     "MemReadRequest",
@@ -182,6 +196,9 @@ __all__ = [
     "DiagnoseHangRequest",
     "DiagnoseHangResponse",
     "ThreadHangClassification",
+    "ModuleSymbolStatus",
+    "SymbolIndexStatus",
+    "SymStatResponse",
     "PROTOCOL_VERSION",
     "serialize",
     "make_request",
@@ -208,6 +225,7 @@ __all__ = [
     "StartRequest",
     "StepInRequest",
     "StopRequest",
+    "SymStatRequest",
     "ThreadsRequest",
     "ThreadsResponse",
     "TracepointRequest",

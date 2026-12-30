@@ -85,6 +85,7 @@ _COMMON_SRCS = [
     "src/filter/integration.rs",
     "src/ip/base.rs",
     "src/ip/device.rs",
+    "src/ip/ipsec.rs",
     "src/ip/multicast_forwarding.rs",
     "src/ip/raw.rs",
     "src/lib.rs",

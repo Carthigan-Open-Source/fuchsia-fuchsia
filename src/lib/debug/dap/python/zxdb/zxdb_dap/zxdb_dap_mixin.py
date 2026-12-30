@@ -18,10 +18,14 @@ from zxdb_dap.models import (
     ZxdbConsoleCommandResponse,
     ZxdbHandlesArguments,
     ZxdbHandlesResponse,
+    ZxdbLibsArguments,
+    ZxdbLibsResponse,
     ZxdbPauseArguments,
     ZxdbSetTracepointsArguments,
     ZxdbSetTracepointsResponse,
     ZxdbStackTraceResponse,
+    ZxdbSymStatArguments,
+    ZxdbSymStatResponse,
     ZxdbThreadsResponse,
     ZxdbTracepointSpec,
 )
@@ -216,6 +220,24 @@ class ZxdbDapMixin:
         resp = await self._send_request("zxdb.SetTracepoints", args)
         return ZxdbSetTracepointsResponse.model_validate(resp)
 
+    async def zxdb_sym_stat(
+        self: SupportsSendRequest,
+        args: ZxdbSymStatArguments | None = None,
+    ) -> ZxdbSymStatResponse:
+        """Sends a custom zxdb.SymStat request.
+
+        Args:
+            args: Optional arguments containing process_id.
+
+        Returns:
+            ZxdbSymStatResponse: Response containing symbol index status and
+                module symbol status.
+        """
+        resp = await self._send_request(
+            "zxdb.SymStat", args or ZxdbSymStatArguments()
+        )
+        return ZxdbSymStatResponse.model_validate(resp)
+
     async def zxdb_handles(
         self: SupportsSendRequest,
         args: ZxdbHandlesArguments,
@@ -232,3 +254,20 @@ class ZxdbDapMixin:
         """
         resp = await self._send_request("zxdb.Handles", args)
         return ZxdbHandlesResponse.model_validate(resp)
+
+    async def zxdb_libs(
+        self: SupportsSendRequest,
+        args: ZxdbLibsArguments,
+    ) -> ZxdbLibsResponse:
+        """Sends a custom zxdb.Libs request.
+
+        Args:
+            args: Arguments containing positive process_id and optional reload
+                flag.
+
+        Returns:
+            ZxdbLibsResponse: Response containing loaded module information
+                sorted by ascending load address.
+        """
+        resp = await self._send_request("zxdb.Libs", args)
+        return ZxdbLibsResponse.model_validate(resp)

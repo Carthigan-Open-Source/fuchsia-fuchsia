@@ -4,6 +4,7 @@
 
 """A rust_library backed by a FIDL library."""
 
+load("@fuchsia_build_info//:args.bzl", "fidl_api_coverage")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 visibility("private")
@@ -223,6 +224,8 @@ def _fidlgen_rust_impl(ctx):
         rustfmt_config.path,
     ]
 
+    if fidl_api_coverage:
+        arguments.append("--api-coverage=true")
     if ctx.attr.common:
         arguments.append("--common")
     if ctx.attr.fdomain:

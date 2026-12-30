@@ -42,6 +42,7 @@ fidl("fuchsia.net.routes") {
   public_deps = [
     "//sdk/fidl/fuchsia.net",
     "//sdk/fidl/fuchsia.net.matchers",
+    "//sdk/fidl/fuchsia.net.resources",
     "//zircon/vdso/zx",
   ]
 }

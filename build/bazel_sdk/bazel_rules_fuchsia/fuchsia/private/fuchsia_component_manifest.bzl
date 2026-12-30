@@ -34,6 +34,10 @@ _COMMON_CMC_ATTRIBUTES = {
     "_sdk_coverage_shard": attr.label(
         default = "@fuchsia_sdk//pkg/sys/testing:coverage",
     ),
+    # Like `_sdk_coverage_shard`, but for profile builds.
+    "_sdk_profile_shard": attr.label(
+        default = "@fuchsia_sdk//pkg/sys/testing:profile",
+    ),
 }
 
 def _component_name_from_cml_file(cml_file):
@@ -87,9 +91,11 @@ fuchsia_component_manifest_shard = rule(
     },
 )
 
-def _is_coverage_enabled(ctx):
-    # The Fuchsia platform build selects coverage variants (`coverage`,
-    # `coverage-cts` and `coverage-rust`) with `enabled_features`, not with
+def _get_debugdata_shard(ctx):
+    """Returns the shard that lets a component publish its profiles, or `None`."""
+
+    # The Fuchsia platform build selects coverage and profile variants (such as
+    # `coverage-rust` or `profile`) with `enabled_features`, not with
     # `--collect_code_coverage`. Bazel's own feature settings, such as
     # `--features`, can also turn a variant on or off, as they do for the C++
     # toolchain and for `feature_flag()`.
@@ -99,10 +105,21 @@ def _is_coverage_enabled(ctx):
         for feature in enabled_features + ctx.features
         if feature not in ctx.disabled_features
     ]
-    return (
-        ctx.configuration.coverage_enabled or
-        "coverage" in compute_active_gn_variant_tags(active_features)
-    )
+    variant_tags = compute_active_gn_variant_tags(active_features)
+
+    # LINT.IfChange(debugdata_merge)
+    if "profile" in variant_tags:
+        shard = ctx.attr._sdk_profile_shard
+    elif ctx.configuration.coverage_enabled or "coverage" in variant_tags:
+        shard = ctx.attr._sdk_coverage_shard
+    else:
+        return None
+
+    # LINT.ThenChange(
+    #   //build/bazel/rules/components/fx_component.bzl:debugdata_merge,
+    #   //tools/cmc/build/cml.gni:debugdata_merge,
+    # )
+    return shard[FuchsiaComponentManifestShardInfo].file
 
 def _merged_manifest_name(manifest_in):
     """Returns an output name that is unique to the original manifest.
@@ -123,18 +140,18 @@ def _compile_component_manifest(ctx, manifest_in, component_name, includes_in):
     # use a dict to eliminate duplicate include paths
     include_path_dict = {}
 
-    if _is_coverage_enabled(ctx):
+    debugdata_shard = _get_debugdata_shard(ctx)
+    if debugdata_shard:
         # The merged manifest is written to another directory, so keep resolving
         # includes that are relative to the original manifest.
         include_path_dict[manifest_in.dirname] = 1
 
-        coverage_shard = ctx.attr._sdk_coverage_shard[FuchsiaComponentManifestShardInfo]
         manifest_in = merge_component_manifests(
             ctx = ctx,
             cmc_tool = sdk.cmc,
             srcs = [
                 manifest_in,
-                coverage_shard.file,
+                debugdata_shard,
             ],
             output_name = _merged_manifest_name(manifest_in),
             toolchain = FUCHSIA_TOOLCHAIN_DEFINITION,

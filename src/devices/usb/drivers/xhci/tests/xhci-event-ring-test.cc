@@ -18,6 +18,7 @@
 
 #include <array>
 #include <atomic>
+#include <optional>
 #include <queue>
 #include <thread>
 #include <vector>
@@ -578,6 +579,7 @@ class EventRingHarness : public ::testing::Test {
   }
 
   zx_status_t CompleteTRB(TRB* trb, std::unique_ptr<TRBContext>* context) {
+    ++complete_trb_count_;
     if (pending_contexts_.is_empty()) {
       return ZX_ERR_CANCELED;
     }
@@ -618,6 +620,46 @@ class EventRingHarness : public ::testing::Test {
 
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBs() {
     return std::move(pending_contexts_);
+  }
+
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TakePendingTRBsUntil(TRB* /*end*/) {
+    ++take_pending_trbs_until_count_;
+    return {};
+  }
+
+  void RecordTakePendingTRBs(bool advance_dequeue) {
+    ++take_pending_trbs_count_;
+    last_take_pending_advance_dequeue_ = advance_dequeue;
+  }
+
+  void RecordPhysToVirt() { ++phys_to_virt_count_; }
+
+  void EnqueuePendingFidlRequest(usb::EndpointType ep_type) {
+    usb::FidlRequest req(ep_type);
+    req->defer_completion() = false;
+    auto ctx = AllocateContext();
+    ctx->trb = trb();
+    ctx->request.emplace(std::move(req));
+    AddContext(std::move(ctx));
+  }
+
+  void AddTransferEvent(uint8_t endpoint_id, uint32_t completion_code, zx_paddr_t trb_ptr) {
+    TransferEvent evt{};
+    evt.ptr = trb_ptr;
+    Control::FromTRB(&evt).set_Type(Control::TransferEvent).ToTrb(&evt);
+    evt.set_SlotID(1);
+    evt.set_EndpointID(endpoint_id);
+    evt.set_CompletionCode(completion_code);
+    evt.set_TransferLength(0);
+    AddTRB(evt);
+  }
+
+  size_t complete_trb_count() const { return complete_trb_count_; }
+  size_t take_pending_trbs_count() const { return take_pending_trbs_count_; }
+  size_t take_pending_trbs_until_count() const { return take_pending_trbs_until_count_; }
+  size_t phys_to_virt_count() const { return phys_to_virt_count_; }
+  std::optional<bool> last_take_pending_advance_dequeue() const {
+    return last_take_pending_advance_dequeue_;
   }
 
   void SetCompletion(TRB* expected) { expected_completion_ = expected; }
@@ -863,6 +905,11 @@ class EventRingHarness : public ::testing::Test {
   size_t port_sc_write_count_ = 0;
   size_t port_sc_read_count_ = 0;
   std::vector<ERDP> erdp_writes_;
+  size_t complete_trb_count_ = 0;
+  size_t take_pending_trbs_count_ = 0;
+  size_t take_pending_trbs_until_count_ = 0;
+  size_t phys_to_virt_count_ = 0;
+  std::optional<bool> last_take_pending_advance_dequeue_;
   using AllocatorTraits = fbl::InstancedSlabAllocatorTraits<std::unique_ptr<TRBContext>, 4096U>;
   using AllocatorType = fbl::SlabAllocator<AllocatorTraits>;
   AllocatorType trb_context_allocator_;
@@ -995,6 +1042,8 @@ zx_status_t TransferRing::Init(size_t page_size, const zx::bti& bti, EventRing* 
   fbl::AutoLock _(&mutex_);
   hci_ = hci;
   trbs_ = reinterpret_cast<TRB*>(kFakeTrbVirt);
+  SetDequeueTrbLocked(trbs_);
+  resynchronize_.store(false, std::memory_order_release);
   stalled_ = false;
   return ZX_OK;
 }
@@ -1005,22 +1054,32 @@ zx_status_t TransferRing::HandleShortPacket(TRB* short_trb, size_t short_length,
 }
 
 fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBsUntil(TRB* end) {
-  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> empty;
-  return empty;
+  return hci_->GetTestHarness<EventRingHarness>()->TakePendingTRBsUntil(end);
 }
 
-fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs() {
-  return hci_->GetTestHarness<EventRingHarness>()->TakePendingTRBs();
+fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> TransferRing::TakePendingTRBs(
+    bool advance_dequeue) {
+  {
+    fbl::AutoLock _(&mutex_);
+    resynchronize_.store(false, std::memory_order_release);
+    if (advance_dequeue) {
+      SetDequeueTrbLocked(trbs_);
+    }
+  }
+  auto* harness = hci_->GetTestHarness<EventRingHarness>();
+  harness->RecordTakePendingTRBs(advance_dequeue);
+  return harness->TakePendingTRBs();
 }
 
 TRB* TransferRing::PhysToVirt(zx_paddr_t paddr) {
+  auto* harness = hci_->GetTestHarness<EventRingHarness>();
+  harness->RecordPhysToVirt();
   if (paddr >= kFirstFakeCmdTrb && paddr < kFirstFakeCmdTrb + sizeof(TRB)) {
-    auto* base =
-        reinterpret_cast<uint8_t*>(hci_->GetTestHarness<EventRingHarness>()->first_fake_cmd_trb());
+    auto* base = reinterpret_cast<uint8_t*>(harness->first_fake_cmd_trb());
     return reinterpret_cast<TRB*>(base + (paddr - kFirstFakeCmdTrb));
   }
   if (paddr == kSecondFakeCmdTrb) {
-    return hci_->GetTestHarness<EventRingHarness>()->second_fake_cmd_trb();
+    return harness->second_fake_cmd_trb();
   }
   return (paddr == kFakeTrb) ? reinterpret_cast<TRB*>(kFakeTrbVirt) : nullptr;
 }
@@ -1035,7 +1094,12 @@ zx_status_t TransferRing::CompleteCommandTRB(TRB* trb, std::unique_ptr<TRBContex
 
 zx_status_t TransferRing::DeinitIfActive() {
   fbl::AutoLock _(&mutex_);
+  if (!trbs_) {
+    return ZX_OK;
+  }
   trbs_ = nullptr;
+  SetDequeueTrbLocked(nullptr);
+  resynchronize_.store(false, std::memory_order_release);
   return ZX_OK;
 }
 
@@ -1145,6 +1209,7 @@ TEST_F(EventRingHarness, NormalStall) {
   ASSERT_EQ(transfer_len, 0UL);
   ASSERT_EQ(trailing_status, ZX_ERR_IO_REFUSED);
   ASSERT_EQ(trailing_len, 0UL);
+  EXPECT_EQ(last_take_pending_advance_dequeue(), std::optional<bool>(true));
 }
 
 TEST_F(EventRingHarness, StallWithNullTrbPointerAndEmptyRequestContexts) {
@@ -2148,6 +2213,12 @@ TEST_F(EventRingHarness, MissedServiceErrorOnAlreadyDrainedRingDoesNotCrash) {
 
   Interrupt();
   EXPECT_FALSE(shutdown_called());
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_FALSE(state->GetEndpoint(0).transfer_ring().resynchronize());
+  }
 }
 
 TEST_F(EventRingHarness, ShortPacketOnAlreadyDrainedRingWhenHaltedOrDisconnectingDoesNotCrash) {
@@ -3946,6 +4017,384 @@ TEST_F(EventRingHarness, TransferEventCompletionScopeBlocksWaitForTransferComple
   EXPECT_OK(completion_state.transfer_status);
   completion_state.wait_done.Wait();
   join_waiter.call();
+}
+
+void ExpectSingleCompletion(const fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint>& client,
+                            zx_status_t expected_status) {
+  StallEventHandler handler;
+  ASSERT_TRUE(handler.HandleOneEvent(client).ok());
+  ASSERT_EQ(handler.completions.size(), 1u);
+  ASSERT_TRUE(handler.completions[0].status().has_value());
+  EXPECT_STATUS(*handler.completions[0].status(), expected_status);
+}
+
+void ExpectNoCompletion(const fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint>& client) {
+  zx_signals_t observed = 0;
+  EXPECT_EQ(client.channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite_past(), &observed),
+            ZX_ERR_TIMED_OUT);
+}
+
+bool RingResynchronize(const fbl::RefPtr<DeviceState>& state, uint8_t ep_idx) {
+  fbl::AutoLock _(&state->transaction_lock());
+  return state->GetEndpoint(ep_idx).transfer_ring().resynchronize();
+}
+
+TEST_F(EventRingHarness, NonIsochronousStoppedPreservesPendingTrbsAndHandlesIdle) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+
+  auto ep0_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto bulk_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto intr_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  TRB* fake_trb = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_TRUE(state->GetEndpoint().transfer_ring().active());
+    ASSERT_OK(state->GetEndpoint().Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                           std::move(ep0_endpoints.server), state));
+    ASSERT_OK(state->GetEndpoint(0).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(bulk_endpoints.server), state));
+    ASSERT_OK(state->GetEndpoint(1).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(intr_endpoints.server), state));
+    ASSERT_FALSE(state->GetEndpoint().transfer_ring().IsIsochronous());
+    ASSERT_FALSE(state->GetEndpoint(0).transfer_ring().IsIsochronous());
+    ASSERT_FALSE(state->GetEndpoint(1).transfer_ring().IsIsochronous());
+    fake_trb = state->GetEndpoint(0).transfer_ring().PhysToVirt(kFakeTrb);
+    state->GetEndpoint(0).transfer_ring().set_resynchronize(true);
+  }
+
+  struct EndpointCase {
+    const char* name;
+    uint8_t endpoint_id;
+    usb::EndpointType ep_type;
+    const fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint>* client;
+  };
+  const EndpointCase endpoints[] = {
+      {"ep0", 1, usb::EndpointType::CONTROL, &ep0_endpoints.client},
+      {"bulk", 2, usb::EndpointType::BULK, &bulk_endpoints.client},
+      {"interrupt", 3, usb::EndpointType::INTERRUPT, &intr_endpoints.client},
+  };
+  const uint32_t codes[] = {
+      CommandCompletionEvent::Stopped,
+      CommandCompletionEvent::StoppedLengthInvalid,
+      CommandCompletionEvent::StoppedShortPacket,
+  };
+
+  SetCompletion(fake_trb);
+  const size_t initial_phys_to_virt = phys_to_virt_count();
+  for (const EndpointCase& ep_case : endpoints) {
+    for (uint32_t code : codes) {
+      for (zx_paddr_t trb_ptr : {kFakeTrb, zx_paddr_t{0}}) {
+        for (bool enqueue_pending : {false, true}) {
+          SCOPED_TRACE(testing::Message() << ep_case.name << " code=" << code << " ptr=" << trb_ptr
+                                          << " pending=" << enqueue_pending);
+          if (enqueue_pending) {
+            EnqueuePendingFidlRequest(ep_case.ep_type);
+          }
+          AddTransferEvent(ep_case.endpoint_id, code, trb_ptr);
+          Interrupt();
+          ExpectNoCompletion(*ep_case.client);
+          EXPECT_EQ(phys_to_virt_count(), initial_phys_to_virt);
+          EXPECT_EQ(complete_trb_count(), 0u);
+          EXPECT_EQ(take_pending_trbs_count(), 0u);
+          EXPECT_EQ(take_pending_trbs_until_count(), 0u);
+          if (enqueue_pending) {
+            EXPECT_EQ(TakePendingTRBs().size_slow(), 1u);
+          }
+        }
+      }
+    }
+  }
+
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    EXPECT_TRUE(state->GetEndpoint(0).transfer_ring().resynchronize());
+    EXPECT_TRUE(state->GetEndpoint(0).transfer_ring().TakePendingTRBs().is_empty());
+    EXPECT_FALSE(state->GetEndpoint(0).transfer_ring().resynchronize());
+  }
+  EXPECT_FALSE(shutdown_called());
+
+  ep0_endpoints.client.reset();
+  bulk_endpoints.client.reset();
+  intr_endpoints.client.reset();
+  driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(EventRingHarness, MissedServiceErrorSetsResynchronizeBeforeRequestComplete) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+  Endpoint* ep = nullptr;
+  TransferRing* ring = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ep = &state->GetEndpoint(0);
+    ring = &ep->transfer_ring();
+    ring->SetIsochronous();
+  }
+
+  enum class CallbackState { kPending, kCompleted, kAborted };
+  CallbackState callback_state = CallbackState::kPending;
+  std::optional<TestRequest> request;
+  // resynchronize_ is armed before releasing transaction_lock() and calling
+  // RequestComplete(), so draining inside the callback clears it without being
+  // overwritten on return.
+  ASSERT_OK(AllocateRequest(&request, /*device_id=*/1, /*data_size=*/64, /*endpoint=*/1,
+                            [&callback_state, &state](TestRequest req) {
+                              if (callback_state == CallbackState::kAborted) {
+                                return;
+                              }
+                              callback_state = CallbackState::kCompleted;
+                              EXPECT_STATUS(req.request()->response.status,
+                                            ZX_ERR_IO_MISSED_DEADLINE);
+                              fbl::AutoLock _(&state->transaction_lock());
+                              TransferRing& ep_ring = state->GetEndpoint(0).transfer_ring();
+                              EXPECT_TRUE(ep_ring.resynchronize());
+                              EXPECT_TRUE(ep_ring.TakePendingTRBs().is_empty());
+                              EXPECT_FALSE(ep_ring.resynchronize());
+                            }));
+  ASSERT_TRUE(request.has_value());
+  auto ctx = AllocateContext();
+  ctx->trb = trb();
+  ctx->request = Borrow(std::move(*request));
+  AddContext(std::move(ctx));
+  auto drain_if_uncompleted = fit::defer([&] {
+    if (callback_state == CallbackState::kPending) {
+      callback_state = CallbackState::kAborted;
+      for (auto& pending : TakePendingTRBs()) {
+        if (pending.request.has_value()) {
+          ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*pending.request));
+        }
+      }
+    }
+  });
+
+  SetCompletion(nullptr);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::MissedServiceError, 0);
+  Interrupt();
+
+  EXPECT_EQ(callback_state, CallbackState::kCompleted);
+  EXPECT_FALSE(shutdown_called());
+  EXPECT_FALSE(ring->resynchronize());
+}
+
+TEST_F(EventRingHarness, MissedServiceErrorResynchronizeIsIsolatedPerRing) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+
+  auto isoch_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto bulk_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto isoch2_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  TRB* fake_trb = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    state->GetEndpoint(0).transfer_ring().SetIsochronous();
+    state->GetEndpoint(2).transfer_ring().SetIsochronous();
+    ASSERT_OK(state->GetEndpoint(0).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(isoch_endpoints.server), state));
+    ASSERT_OK(state->GetEndpoint(1).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(bulk_endpoints.server), state));
+    ASSERT_OK(state->GetEndpoint(2).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(isoch2_endpoints.server), state));
+    fake_trb = state->GetEndpoint(0).transfer_ring().PhysToVirt(kFakeTrb);
+  }
+
+  EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+  SetCompletion(nullptr);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::MissedServiceError, 0);
+  Interrupt();
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectSingleCompletion(isoch_endpoints.client, ZX_ERR_IO_MISSED_DEADLINE));
+  EXPECT_TRUE(RingResynchronize(state, 0));
+  EXPECT_FALSE(RingResynchronize(state, 1));
+  EXPECT_FALSE(RingResynchronize(state, 2));
+  EXPECT_EQ(TakePendingTRBs().size_slow(), 0u);
+
+  // Bulk DCI 3 Success must neither inherit nor clear DCI 2's resynchronize_.
+  EnqueuePendingFidlRequest(usb::EndpointType::BULK);
+  SetCompletion(fake_trb);
+  AddTransferEvent(/*endpoint_id=*/3, CommandCompletionEvent::Success, kFakeTrb);
+  Interrupt();
+  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(bulk_endpoints.client, ZX_OK));
+  EXPECT_EQ(take_pending_trbs_until_count(), 0u);
+  EXPECT_TRUE(RingResynchronize(state, 0));
+  EXPECT_EQ(TakePendingTRBs().size_slow(), 0u);
+
+  // Isoch DCI 4 Stopped must leave its TD and DCI 2's resynchronize_ intact.
+  const size_t before_stopped_phys_to_virt = phys_to_virt_count();
+  EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+  AddTransferEvent(/*endpoint_id=*/4, CommandCompletionEvent::Stopped, kFakeTrb);
+  Interrupt();
+  ExpectNoCompletion(isoch2_endpoints.client);
+  EXPECT_EQ(phys_to_virt_count(), before_stopped_phys_to_virt);
+  EXPECT_EQ(take_pending_trbs_until_count(), 0u);
+  EXPECT_TRUE(RingResynchronize(state, 0));
+  EXPECT_EQ(TakePendingTRBs().size_slow(), 1u);
+
+  // DCI 2 Success resynchronizes once; a follow-up Success does not.
+  EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::Success, kFakeTrb);
+  Interrupt();
+  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(isoch_endpoints.client, ZX_OK));
+  EXPECT_EQ(take_pending_trbs_until_count(), 1u);
+  EXPECT_FALSE(RingResynchronize(state, 0));
+
+  EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::Success, kFakeTrb);
+  Interrupt();
+  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(isoch_endpoints.client, ZX_OK));
+  EXPECT_EQ(take_pending_trbs_until_count(), 1u);
+  EXPECT_FALSE(RingResynchronize(state, 0));
+  EXPECT_FALSE(shutdown_called());
+
+  isoch_endpoints.client.reset();
+  bulk_endpoints.client.reset();
+  isoch2_endpoints.client.reset();
+  driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(EventRingHarness, IsochronousStoppedPreservesPendingTrbsAndResynchronize) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+
+  auto isoch_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto isoch2_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  TRB* fake_trb = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    state->GetEndpoint(0).transfer_ring().SetIsochronous();
+    state->GetEndpoint(2).transfer_ring().SetIsochronous();
+    ASSERT_OK(state->GetEndpoint(0).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(isoch_endpoints.server), state));
+    ASSERT_OK(state->GetEndpoint(2).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(isoch2_endpoints.server), state));
+    fake_trb = state->GetEndpoint(0).transfer_ring().PhysToVirt(kFakeTrb);
+  }
+  struct IsochTarget {
+    uint8_t dci;
+    uint8_t ep_idx;
+    const fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint>* client;
+  };
+  const IsochTarget targets[] = {
+      {2, 0, &isoch_endpoints.client},
+      {4, 2, &isoch2_endpoints.client},
+  };
+  struct StoppedCase {
+    const char* name;
+    uint32_t code;
+    zx_paddr_t trb_ptr;
+  };
+  size_t expected_resyncs = 0;
+  for (const StoppedCase& c : {
+           StoppedCase{"stopped", CommandCompletionEvent::Stopped, kFakeTrb},
+           StoppedCase{"stopped_length_invalid_null_ptr",
+                       CommandCompletionEvent::StoppedLengthInvalid, 0},
+           StoppedCase{"stopped_length_invalid_non_null_ptr",
+                       CommandCompletionEvent::StoppedLengthInvalid, kFakeTrb},
+           StoppedCase{"stopped_short_packet", CommandCompletionEvent::StoppedShortPacket,
+                       kFakeTrb},
+       }) {
+    SCOPED_TRACE(c.name);
+    for (const IsochTarget& t : targets) {
+      EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+      SetCompletion(nullptr);
+      AddTransferEvent(t.dci, CommandCompletionEvent::MissedServiceError, 0);
+      Interrupt();
+      ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(*t.client, ZX_ERR_IO_MISSED_DEADLINE));
+      EXPECT_TRUE(RingResynchronize(state, t.ep_idx));
+    }
+    EXPECT_EQ(TakePendingTRBs().size_slow(), 0u);
+
+    // Stopped* leaves pending TDs and resynchronize_ intact without calling
+    // PhysToVirt(), TakePendingTRBsUntil(), or OnCompletion().
+    const size_t before_phys_to_virt = phys_to_virt_count();
+    EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+    SetCompletion(fake_trb);
+    AddTransferEvent(/*endpoint_id=*/2, c.code, c.trb_ptr);
+    Interrupt();
+    ExpectNoCompletion(isoch_endpoints.client);
+    EXPECT_EQ(phys_to_virt_count(), before_phys_to_virt);
+    EXPECT_EQ(take_pending_trbs_until_count(), expected_resyncs);
+    EXPECT_TRUE(RingResynchronize(state, 0));
+    EXPECT_TRUE(RingResynchronize(state, 2));
+
+    // Draining DCI 2 (as UsbHciCancelAllAsync() does) clears only DCI 2's
+    // resynchronize_ and returns the unpopped TD from the shared fake queue.
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      EXPECT_EQ(state->GetEndpoint(0).transfer_ring().TakePendingTRBs().size_slow(), 1u);
+    }
+    EXPECT_FALSE(RingResynchronize(state, 0));
+    EXPECT_TRUE(RingResynchronize(state, 2));
+
+    // DCI 4 Success still resynchronizes once and clears DCI 4.
+    EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+    AddTransferEvent(/*endpoint_id=*/4, CommandCompletionEvent::Success, kFakeTrb);
+    Interrupt();
+    ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(isoch2_endpoints.client, ZX_OK));
+    ++expected_resyncs;
+    EXPECT_EQ(take_pending_trbs_until_count(), expected_resyncs);
+    EXPECT_FALSE(RingResynchronize(state, 2));
+  }
+
+  // If CancelAll does not drain (e.g., canceled promise or ring-token
+  // mismatch), a later Success on DCI 2 still sees resynchronize_ and
+  // resynchronizes once.
+  EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+  SetCompletion(nullptr);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::MissedServiceError, 0);
+  Interrupt();
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectSingleCompletion(isoch_endpoints.client, ZX_ERR_IO_MISSED_DEADLINE));
+  SetCompletion(fake_trb);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::Stopped, kFakeTrb);
+  Interrupt();
+  EXPECT_TRUE(RingResynchronize(state, 0));
+  EnqueuePendingFidlRequest(usb::EndpointType::ISOCHRONOUS);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::Success, kFakeTrb);
+  Interrupt();
+  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(isoch_endpoints.client, ZX_OK));
+  ++expected_resyncs;
+  EXPECT_EQ(take_pending_trbs_until_count(), expected_resyncs);
+  EXPECT_FALSE(RingResynchronize(state, 0));
+  EXPECT_FALSE(shutdown_called());
+
+  isoch_endpoints.client.reset();
+  isoch2_endpoints.client.reset();
+  driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(EventRingHarness, LostTrbDrainsWithoutAdvancingDequeuePointer) {
+  InitSlot(1);
+  auto state = driver_test().driver()->GetDeviceState(0);
+  ASSERT_TRUE(state);
+
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_OK(state->GetEndpoint(0).Connect(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                            std::move(endpoints.server), state));
+  }
+
+  EnqueuePendingFidlRequest(usb::EndpointType::BULK);
+  EnqueuePendingFidlRequest(usb::EndpointType::BULK);
+
+  // Trigger CompleteTRB() -> ZX_ERR_IO ("Lost a TRB!") and verify
+  // TakePendingTRBs(false) is used.
+  SetCompletion(nullptr);
+  AddTransferEvent(/*endpoint_id=*/2, CommandCompletionEvent::Success, kFakeTrb);
+  Interrupt();
+
+  EXPECT_EQ(last_take_pending_advance_dequeue(), std::optional<bool>(false));
+  for (size_t i = 0; i < 2; ++i) {
+    ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(endpoints.client, ZX_ERR_IO));
+  }
+
+  endpoints.client.reset();
+  driver_test().runtime().RunUntilIdle();
 }
 
 }  // namespace

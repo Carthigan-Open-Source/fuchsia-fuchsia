@@ -104,14 +104,6 @@ type Option struct {
 	// IsolateDir is used.
 	PublicSSH []string
 
-	// EnableCSO enables circuit-switched-overnet.
-	// If set to false, the ffx default value is used.
-	//
-	// Note: This option is only used to write the default ffx config when
-	// initializing an empty isolate directory. Otherwise, the existing config in
-	// IsolateDir is used.
-	EnableCSO bool
-
 	// FfxConfig is a map of configuration key-values to pass via "--config key=value".
 	FfxConfig map[string]string
 }
@@ -155,8 +147,7 @@ func (f *Ffx) setupDefaultConfig(ctx context.Context, configPath string, opt Opt
 		return err
 	}
 
-	socketPath := filepath.Join(f.Dir, "ascendd")
-	err := writeConfigFile(configPath, opt, socketPath)
+	err := writeConfigFile(configPath, opt)
 	if err != nil {
 		return err
 	}
@@ -316,11 +307,7 @@ func (f *Ffx) Flash(ctx context.Context, target, productDir, pubKeyPath string) 
 	return err
 }
 
-func writeConfigFile(configPath string, opt Option, socketPath string) error {
-	overnet := map[string]string{"socket": socketPath}
-	if opt.EnableCSO {
-		overnet["cso"] = "enabled"
-	}
+func writeConfigFile(configPath string, opt Option) error {
 	ssh := map[string][]string{}
 	if len(opt.PrivateSSH) > 0 {
 		ssh["priv"] = opt.PrivateSSH
@@ -329,7 +316,6 @@ func writeConfigFile(configPath string, opt Option, socketPath string) error {
 		ssh["pub"] = opt.PublicSSH
 	}
 	data := map[string]any{
-		"overnet": overnet,
 		"proxy": map[string]int{
 			"timeout_secs": 60,
 		},
@@ -543,7 +529,6 @@ func (f *Ffx) SetupFfx(ctx context.Context, repoName string) error {
 		{"config", "set", "fastboot.flash.timeout_rate", "1"},
 		{"config", "set", "fastboot.flash.min_timeout_secs", "600"},
 		{"config", "set", "proactive_log.enabled", "false"},
-		{"config", "set", "overnet.cso", "only"},
 		{"config", "set", "repository.default", repoName},
 		{"config", "set", "repository.server.enabled", "false"},
 	}

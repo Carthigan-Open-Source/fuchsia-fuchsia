@@ -1012,7 +1012,7 @@ class TestUsbSoakSystemLoadStress(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.enterContext(
-            mock.patch.object(soak, "_exercise_overnet_ffx", mock.AsyncMock())
+            mock.patch.object(soak, "_exercise_ffx", mock.AsyncMock())
         )
         return sample_kmem_mock
 

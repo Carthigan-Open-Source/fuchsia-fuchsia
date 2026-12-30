@@ -993,6 +993,26 @@ impl<S: LocalHandleOwner> Directory<S> {
         directory_has_children(self.store().tree(), self.object_id(), self.dir_type()).await
     }
 
+    /// Validates `name` and returns its child `ObjectKey` in this directory, encrypting and hashing
+    /// it when the directory is encrypted. Returns `FxfsError::NoKey` if the directory is locked.
+    async fn make_child_key(&self, name: &[u8]) -> Result<ObjectKey, Error> {
+        validate_child_name(name)?;
+        let dir_type = self.dir_type();
+        if dir_type.is_encrypted() {
+            let cipher = self.get_fscrypt_key().await?.into_cipher().ok_or(FxfsError::NoKey)?;
+            let encrypted_name = encrypt_filename(&*cipher, self.object_id(), name)?;
+            let hash_code = if dir_type.is_casefold() {
+                Some(cipher.hash_code_casefold(name))
+            } else {
+                cipher.hash_code(encrypted_name.as_bytes(), name)
+            };
+            Ok(ObjectKey::encrypted_child(self.object_id(), encrypted_name, hash_code))
+        } else {
+            Ok(ObjectKey::try_child(self.object_id(), name, dir_type)
+                .ok_or(FxfsError::InvalidArgs)?)
+        }
+    }
+
     pub async fn create_child_dir(
         &self,
         transaction: &mut Transaction<'_>,
@@ -1011,45 +1031,8 @@ impl<S: LocalHandleOwner> Directory<S> {
 
         let handle =
             Directory::create_with_options(transaction, self.owner(), self.dir_type()).await?;
-        if self.dir_type().is_encrypted() {
-            let fscrypt_key =
-                self.get_fscrypt_key().await?.into_cipher().ok_or(FxfsError::NoKey)?;
-            let encrypted_name = encrypt_filename(&*fscrypt_key, self.object_id(), name)?;
-            let hash_code = if self.dir_type().is_casefold() {
-                Some(fscrypt_key.hash_code_casefold(name))
-            } else {
-                fscrypt_key.hash_code(encrypted_name.as_bytes(), name)
-            };
-            transaction.add(
-                self.store().store_object_id(),
-                Mutation::replace_or_insert_object(
-                    ObjectKey::encrypted_child(self.object_id(), encrypted_name, hash_code),
-                    ObjectValue::child(handle.object_id(), ObjectDescriptor::Directory),
-                ),
-            );
-        } else {
-            let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
-                .ok_or(FxfsError::InvalidArgs)?;
-            transaction.add(
-                self.store().store_object_id(),
-                Mutation::replace_or_insert_object(
-                    key,
-                    ObjectValue::child(handle.object_id(), ObjectDescriptor::Directory),
-                ),
-            );
-        }
-        let now = Timestamp::now();
-        self.update_dir_attributes_internal(
-            transaction,
-            self.object_id(),
-            MutableAttributesInternal {
-                sub_dirs: 1,
-                modification_time: Some(now.as_nanos()),
-                change_time: Some(now),
-                ..Default::default()
-            },
-        )
-        .await?;
+        self.insert_child(transaction, name, handle.object_id(), ObjectDescriptor::Directory)
+            .await?;
         self.inherit_project_id_in_txn(transaction, handle.object_id()).await?;
         Ok(handle)
     }
@@ -1060,55 +1043,8 @@ impl<S: LocalHandleOwner> Directory<S> {
         name: impl AsRef<[u8]>,
         handle: &DataObjectHandle<S>,
     ) -> Result<(), Error> {
-        self.add_child_file_inner(transaction, name.as_ref(), handle).await
-    }
-
-    async fn add_child_file_inner<'a>(
-        &self,
-        transaction: &mut Transaction<'a>,
-        name: &[u8],
-        handle: &DataObjectHandle<S>,
-    ) -> Result<(), Error> {
-        ensure!(!self.is_deleted(), FxfsError::Deleted);
-        validate_child_name(name)?;
-        if self.dir_type().is_encrypted() {
-            let fscrypt_key =
-                self.get_fscrypt_key().await?.into_cipher().ok_or(FxfsError::NoKey)?;
-            let encrypted_name = encrypt_filename(&*fscrypt_key, self.object_id(), name)?;
-            let hash_code = if self.dir_type().is_casefold() {
-                Some(fscrypt_key.hash_code_casefold(name))
-            } else {
-                fscrypt_key.hash_code(encrypted_name.as_bytes(), name)
-            };
-            transaction.add(
-                self.store().store_object_id(),
-                Mutation::replace_or_insert_object(
-                    ObjectKey::encrypted_child(self.object_id(), encrypted_name, hash_code),
-                    ObjectValue::child(handle.object_id(), ObjectDescriptor::File),
-                ),
-            );
-        } else {
-            let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
-                .ok_or(FxfsError::InvalidArgs)?;
-            transaction.add(
-                self.store().store_object_id(),
-                Mutation::replace_or_insert_object(
-                    key,
-                    ObjectValue::child(handle.object_id(), ObjectDescriptor::File),
-                ),
-            );
-        }
-        let now = Timestamp::now();
-        self.update_dir_attributes_internal(
-            transaction,
-            self.object_id(),
-            MutableAttributesInternal {
-                modification_time: Some(now.as_nanos()),
-                change_time: Some(now),
-                ..Default::default()
-            },
-        )
-        .await
+        self.insert_child(transaction, name.as_ref(), handle.object_id(), ObjectDescriptor::File)
+            .await
     }
 
     /// Inherits the parent directory's project ID for a newly created child object
@@ -1165,7 +1101,7 @@ impl<S: LocalHandleOwner> Directory<S> {
         let fscrypt_info = self.fscrypt_info();
         let handle =
             ObjectStore::create_object(self.owner(), transaction, options, fscrypt_info).await?;
-        self.add_child_file_inner(transaction, name, &handle).await?;
+        self.add_child_file(transaction, name, &handle).await?;
         self.inherit_project_id_in_txn(transaction, handle.object_id()).await?;
         Ok(handle)
     }
@@ -1209,7 +1145,7 @@ impl<S: LocalHandleOwner> Directory<S> {
     ) -> Result<u64, Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
         ensure!(link.len() <= MAX_SYMLINK_LEN, FxfsError::BadPath);
-        validate_child_name(name)?;
+        let child_key = self.make_child_key(name).await?;
         let store = self.store();
         let store_id = store.store_object_id();
         let reserved_symlink_id = store.get_next_object_id(transaction).await?;
@@ -1234,14 +1170,6 @@ impl<S: LocalHandleOwner> Directory<S> {
                     let keys = vec![(FSCRYPT_KEY_ID, key)];
                     let ciphers = vec![(FSCRYPT_KEY_ID, CipherHolder::Cipher(cipher.clone()))];
 
-                    let dir_key =
-                        self.get_fscrypt_key().await?.into_cipher().ok_or(FxfsError::NoKey)?;
-                    let encrypted_name = encrypt_filename(&*dir_key, self.object_id(), name)?;
-                    let hash_code = if self.dir_type().is_casefold() {
-                        Some(dir_key.hash_code_casefold(name))
-                    } else {
-                        dir_key.hash_code(encrypted_name.as_bytes(), name)
-                    };
                     cipher.encrypt_symlink(symlink_id, &mut link)?;
 
                     let object_value = if inline {
@@ -1290,13 +1218,6 @@ impl<S: LocalHandleOwner> Directory<S> {
                             )
                             .await?;
                     }
-                    transaction.add(
-                        store_id,
-                        Mutation::replace_or_insert_object(
-                            ObjectKey::encrypted_child(self.object_id(), encrypted_name, hash_code),
-                            ObjectValue::child(symlink_id, ObjectDescriptor::Symlink),
-                        ),
-                    );
                     Some(Arc::new(ciphers.into()))
                 } else {
                     return Err(anyhow!("No crypt"));
@@ -1358,18 +1279,17 @@ impl<S: LocalHandleOwner> Directory<S> {
                         )
                         .await?;
                 }
-                let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
-                    .ok_or(FxfsError::InvalidArgs)?;
-                transaction.add(
-                    store_id,
-                    Mutation::replace_or_insert_object(
-                        key,
-                        ObjectValue::child(symlink_id, ObjectDescriptor::Symlink),
-                    ),
-                );
                 None
             }
         };
+
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                child_key,
+                ObjectValue::child(symlink_id, ObjectDescriptor::Symlink),
+            ),
+        );
 
         if let Some(cipher_set) = cipher_set {
             // Note that it's possible that this entry gets inserted into the key manager but this
@@ -1486,32 +1406,12 @@ impl<S: LocalHandleOwner> Directory<S> {
         timestamp: Timestamp,
     ) -> Result<(), Error> {
         ensure!(!self.is_deleted(), FxfsError::Deleted);
-        validate_child_name(name)?;
         let sub_dirs_delta = if descriptor == ObjectDescriptor::Directory { 1 } else { 0 };
-        if self.dir_type().is_encrypted() {
-            let fscrypt_key =
-                self.get_fscrypt_key().await?.into_cipher().ok_or(FxfsError::NoKey)?;
-            let encrypted_name = encrypt_filename(&*fscrypt_key, self.object_id(), name)?;
-            let hash_code = if self.dir_type().is_casefold() {
-                Some(fscrypt_key.hash_code_casefold(name))
-            } else {
-                fscrypt_key.hash_code(encrypted_name.as_bytes(), name)
-            };
-            transaction.add(
-                self.store().store_object_id(),
-                Mutation::replace_or_insert_object(
-                    ObjectKey::encrypted_child(self.object_id(), encrypted_name, hash_code),
-                    ObjectValue::child(object_id, descriptor),
-                ),
-            );
-        } else {
-            let key = ObjectKey::try_child(self.object_id(), name, self.dir_type())
-                .ok_or(FxfsError::InvalidArgs)?;
-            transaction.add(
-                self.store().store_object_id(),
-                Mutation::replace_or_insert_object(key, ObjectValue::child(object_id, descriptor)),
-            );
-        }
+        let key = self.make_child_key(name).await?;
+        transaction.add(
+            self.store().store_object_id(),
+            Mutation::replace_or_insert_object(key, ObjectValue::child(object_id, descriptor)),
+        );
         self.update_dir_attributes_internal(
             transaction,
             self.object_id(),
@@ -2089,36 +1989,11 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
     };
     let store_id = dst.0.store().store_object_id();
 
-    let new_value = match src {
-        Some((id, descriptor)) => ObjectValue::child(id, descriptor),
-        None => ObjectValue::None,
-    };
-    let new_key = if matches!(new_value, ObjectValue::None) {
-        None
-    } else if dst.0.dir_type().is_encrypted() {
-        match dst.0.get_fscrypt_key().await? {
-            CipherHolder::Cipher(cipher) => {
-                let encrypted_dst_name = encrypt_filename(&*cipher, dst.0.object_id(), dst.1)?;
-                let dst_hash_code = if dst.0.dir_type().is_casefold() {
-                    Some(cipher.hash_code_casefold(dst.1))
-                } else {
-                    cipher.hash_code(encrypted_dst_name.as_bytes(), dst.1)
-                };
-                Some(ObjectKey::encrypted_child(
-                    dst.0.object_id(),
-                    encrypted_dst_name,
-                    dst_hash_code,
-                ))
-            }
-            CipherHolder::Unavailable => {
-                bail!(FxfsError::NoKey);
-            }
+    let new_entry = match src {
+        Some((id, descriptor)) => {
+            Some((dst.0.make_child_key(dst.1).await?, ObjectValue::child(id, descriptor)))
         }
-    } else {
-        Some(
-            ObjectKey::try_child(dst.0.object_id(), dst.1, dst.0.dir_type())
-                .ok_or(FxfsError::InvalidArgs)?,
-        )
+        None => None,
     };
 
     let result = match deleted_id_and_descriptor {
@@ -2214,12 +2089,12 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
     };
 
     if let Some(dst_key) = dst_key
-        && new_key.as_ref() != Some(&dst_key)
+        && new_entry.as_ref().map(|(key, _)| key) != Some(&dst_key)
     {
         transaction.add(store_id, Mutation::replace_or_insert_object(dst_key, ObjectValue::None));
     }
 
-    if let Some(new_key) = new_key {
+    if let Some((new_key, new_value)) = new_entry {
         transaction.add(store_id, Mutation::replace_or_insert_object(new_key, new_value));
     }
     dst.0
@@ -2864,6 +2739,78 @@ mod tests {
             assert!(FxfsError::NoKey.matches(&err), "unexpected error: {err:?}");
         }
         fs.close().await.expect("Close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_create_symlink_in_locked_directory() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let crypt = Arc::new(new_insecure_crypt());
+        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).expect("add_wrapping_key failed");
+        let dir_id = {
+            let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_volume
+                .new_volume(
+                    "test",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone() as Arc<dyn Crypt>),
+                            ..StoreOptions::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed");
+            let dir = Directory::open(&store, store.root_directory_object_id())
+                .await
+                .expect("open failed");
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new transaction failed");
+            dir.set_wrapping_key(&mut transaction, WRAPPING_KEY_ID)
+                .await
+                .expect("set_wrapping_key failed");
+            transaction.commit().await.expect("commit failed");
+            crypt.forget_wrapping_key(&WRAPPING_KEY_ID).expect("forget_wrapping_key failed");
+            dir.object_id()
+        };
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+
+        let fs = FxFilesystem::open(device).await.expect("open failed");
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_volume
+            .volume(
+                "test",
+                StoreOptions { crypt: Some(crypt as Arc<dyn Crypt>), ..StoreOptions::default() },
+            )
+            .await
+            .expect("volume failed");
+        {
+            let dir = Directory::open(&store, dir_id).await.expect("open failed");
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new transaction failed");
+            let err = dir
+                .create_symlink(&mut transaction, b"target", "link")
+                .await
+                .expect_err("create_symlink should fail in a locked directory");
+            assert!(FxfsError::NoKey.matches(&err), "unexpected error: {err:?}");
+            assert!(transaction.is_empty());
+        }
+        fs.close().await.expect("close failed");
     }
 
     #[fuchsia::test]

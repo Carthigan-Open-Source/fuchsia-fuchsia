@@ -1569,8 +1569,14 @@ TEST_F(MdnsUnitTests, DeprecatedPublishServiceInstanceSynchronousError) {
       /*perform_probe=*/false,
       MakeUnwritableHandle<fuchsia::net::mdns::PublicationResponder>(&peer),
       [&callback_called](fuchsia::net::mdns::Publisher_PublishServiceInstance_Result result) {
+        EXPECT_TRUE(result.is_response());
         callback_called = true;
       });
+  // Probing is enforced even when |perform_probe| is false, so wait for the probe to complete and
+  // trigger the initial |OnPublication| call.
+  RunLoopUntilIdle();
+  EXPECT_FALSE(callback_called);
+  RunLoopUntil([&callback_called] { return callback_called; });
   RunLoopUntilIdle();
   EXPECT_TRUE(callback_called);
 
@@ -1582,6 +1588,104 @@ TEST_F(MdnsUnitTests, DeprecatedPublishServiceInstanceSynchronousError) {
   Publisher publisher;
   EXPECT_TRUE(under_test().PublishServiceInstance(kServiceName, kInstanceName, Media::kBoth,
                                                   IpVersions::kBoth, false, &publisher));
+
+  under_test().Stop();
+  RunLoopUntilIdle();
+}
+
+namespace {
+
+class TestDeprecatedPublicationResponder : public fuchsia::net::mdns::PublicationResponder {
+ public:
+  void OnPublication(fuchsia::net::mdns::PublicationCause publication_cause,
+                     fidl::StringPtr subtype, std::vector<fuchsia::net::IpAddress> source_addresses,
+                     OnPublicationCallback callback) override {
+    ++on_publication_count_;
+    auto publication = std::make_unique<fuchsia::net::mdns::Publication>();
+    publication->port = 1234;
+    callback(std::move(publication));
+  }
+
+  size_t on_publication_count() const { return on_publication_count_; }
+
+ private:
+  size_t on_publication_count_ = 0;
+};
+
+}  // namespace
+
+// Tests that the deprecated |Publisher| protocol ignores |perform_probe=false| and rejects a
+// conflicting instance on the subnet without emitting announcement or goodbye records.
+TEST_F(MdnsUnitTests, DeprecatedPublishServiceInstanceAlwaysProbes) {
+  SetHasInterfaces(true);
+  Start(false);
+  RunLoopUntilIdle();
+  ExpectSendMessageNotCalled();
+
+  sys::ComponentContext context(sys::ServiceDirectory::CreateFromNamespace());
+  MdnsDeprecatedServiceImpl service_impl(under_test(), &context);
+  service_impl.OnReady();
+
+  TestDeprecatedPublicationResponder responder;
+  fuchsia::net::mdns::PublicationResponderHandle responder_handle;
+  fidl::Binding<fuchsia::net::mdns::PublicationResponder> responder_binding(
+      &responder, responder_handle.NewRequest());
+
+  std::optional<fuchsia::net::mdns::Publisher_PublishServiceInstance_Result> publish_result;
+  service_impl.PublishServiceInstance(
+      kServiceName.to_string(), kInstanceName,
+      fuchsia::net::mdns::Media::WIRED | fuchsia::net::mdns::Media::WIRELESS,
+      /*perform_probe=*/false, std::move(responder_handle),
+      [&publish_result](fuchsia::net::mdns::Publisher_PublishServiceInstance_Result result) {
+        publish_result = std::move(result);
+      });
+
+  responder_binding.events().Reannounce();
+
+  RunLoopUntilIdle();
+  EXPECT_FALSE(publish_result.has_value());
+  EXPECT_EQ(0u, responder.on_publication_count());
+
+  RunLoopUntil([this] { return send_message_called(); });
+  DnsMessage probe =
+      ExpectSendMessageCalled(ReplyAddress::Multicast(Media::kBoth, IpVersions::kBoth));
+  EXPECT_FALSE(probe.header_.response());
+  ASSERT_EQ(1u, probe.questions_.size());
+  EXPECT_EQ(kInstanceFullName, probe.questions_[0]->name_);
+  EXPECT_EQ(DnsType::kAny, probe.questions_[0]->type_);
+  EXPECT_TRUE(probe.questions_[0]->unicast_response_);
+  EXPECT_TRUE(probe.answers_.empty());
+  EXPECT_TRUE(probe.additionals_.empty());
+  ASSERT_EQ(1u, probe.authorities_.size());
+  EXPECT_EQ(kInstanceFullName, probe.authorities_[0]->name_);
+  EXPECT_EQ(DnsType::kSrv, probe.authorities_[0]->type_);
+  EXPECT_EQ(kLocalHostFullName, probe.authorities_[0]->srv_.target_);
+  EXPECT_FALSE(publish_result.has_value());
+  EXPECT_EQ(0u, responder.on_publication_count());
+
+  // Simulate a conflicting SRV record from another host on the subnet.
+  auto conflict = std::make_unique<DnsMessage>();
+  conflict->header_.SetResponse(true);
+  conflict->header_.SetAuthoritativeAnswer(true);
+  auto srv = std::make_shared<DnsResource>(kInstanceFullName, DnsType::kSrv);
+  srv->srv_.port_ = inet::IpPort::From_uint16_t(4321);
+  srv->srv_.target_ = DnsName("other-host.local.");
+  conflict->answers_.push_back(std::move(srv));
+  conflict->UpdateCounts();
+  ReceiveMessage(std::move(conflict), kReplyAddress);
+
+  RunLoopUntil([&publish_result] { return publish_result.has_value(); });
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(publish_result.has_value());
+  ASSERT_TRUE(publish_result->is_err());
+  EXPECT_EQ(fuchsia::net::mdns::Error::ALREADY_PUBLISHED_ON_SUBNET, publish_result->err());
+  EXPECT_EQ(0u, responder.on_publication_count());
+  ExpectSendMessageNotCalled();
+
+  responder_binding.Close(ZX_ERR_PEER_CLOSED);
+  RunLoopUntilIdle();
+  ExpectSendMessageNotCalled();
 
   under_test().Stop();
   RunLoopUntilIdle();

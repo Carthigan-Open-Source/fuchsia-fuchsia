@@ -147,7 +147,7 @@ devicetree::ScanState DevicetreeChosenNodeMatcherBase::OnNode(
       constexpr std::string_view kSerialPrefix = "serial";
       if (prop.name.starts_with(kSerialPrefix)) {
         std::string_view index_str = prop.name.substr(kSerialPrefix.size());
-        auto index = BootOptions::ParseInt(index_str);
+        auto index = BootOptionsParseInt(index_str);
         if (index && *index >= 0 && static_cast<size_t>(*index) < serial_aliases_.size()) {
           size_t idx = static_cast<size_t>(*index);
           serial_aliases_[idx] = prop.value.AsString().value_or("");

@@ -85,9 +85,6 @@ idk_cc_shared_library_zx(
     ],
     api_area = "Kernel",
     category = "partner",
-    copts = [
-        "-Wno-vla-cxx-extension",
-    ],
     idk_name = "fdio",
     implementation_deps = [
         ":cleanpath",

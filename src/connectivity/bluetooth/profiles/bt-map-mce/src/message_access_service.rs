@@ -5,9 +5,9 @@
 use bt_map::{
     Error, MAP_SUPPORTED_FEATURES_TAG_ID, MapSupportedFeatures, NOTIFICATION_STATUS_TAG_ID,
 };
-use bt_obex::ObexError;
 use bt_obex::client::*;
 use bt_obex::header::{Header, HeaderSet};
+use bt_obex::{ObexError, TransportType};
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_map as fidl_map;
 use fuchsia_bluetooth::types::Channel;

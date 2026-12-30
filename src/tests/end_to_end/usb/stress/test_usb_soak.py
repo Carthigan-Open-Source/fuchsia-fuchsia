@@ -515,7 +515,7 @@ def _raise_highest_severity(results: list[Any]) -> None:
 class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
     """End-to-end multi-epoch soak test for USB composite peripheral functions.
 
-    Validates stability across CDC Ethernet, Starnix ADB, and Overnet/FFX
+    Validates stability across CDC Ethernet, Starnix ADB, and FFX
     traffic with periodic controlled USB disconnect/reconnect cycles, DWC3
     IRQ storm detection, and kernel memory growth monitoring.
 
@@ -891,8 +891,8 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                 except Exception:
                     pass
 
-    async def _exercise_overnet_ffx(self) -> None:
-        """Verifies host-target communication over Overnet/FFX."""
+    async def _exercise_ffx(self) -> None:
+        """Verifies host-target communication over FFX."""
         output = await asyncio.to_thread(self.dut.ffx.run, ["target", "show"])
         asserts.assert_true(bool(output), "Empty output from ffx target show")
 
@@ -1338,7 +1338,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                             tasks: list[Any] = [
                                 self._exercise_cdc_network(),
                                 self._exercise_adb_transfer(),
-                                self._exercise_overnet_ffx(),
+                                self._exercise_ffx(),
                             ]
                             if mem_active and memory_churn_mib > 0:
                                 tasks.append(

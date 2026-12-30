@@ -30,6 +30,10 @@ Nothing is written unless every query matches exactly one target.",
     )
 )]
 pub struct SetCommand {
+    #[argh(switch)]
+    /// register all currently reachable targets instead of explicit queries
+    pub all: bool,
+
     #[argh(positional)]
     /// targets to register: serial numbers (`id:<serial>`), nodenames, or addresses
     pub queries: Vec<String>,

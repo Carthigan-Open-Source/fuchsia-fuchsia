@@ -31,6 +31,39 @@ type FileExtent = flexible union {
     3: inline_tail_offset uint64;
 };
 
+/// Encoding layout of an EROFS compressed inode's logical cluster index (zmap) table.
+type ErofsZmapLayout = flexible enum : uint8 {
+    /// Legacy full index (`EROFS_INODE_FLAT_COMPRESSION_LEGACY`): each logical cluster is
+    /// encoded as an 8-byte `z_erofs_lcluster_index` storing cluster type, offset, and a full
+    /// 32-bit physical block address (or `delta0`/`delta1` for non-head clusters).
+    FULL = 1;
+
+    /// Compact 4-byte index (`EROFS_INODE_FLAT_COMPRESSION` without 2B packs): packs 2 logical
+    /// clusters per 8-byte pack with a shared 32-bit base physical block address (4 bytes per
+    /// logical cluster).
+    COMPACT_4B = 2;
+
+    /// Compact 2-byte index (`EROFS_INODE_FLAT_COMPRESSION` with 2B packs): packs 16 logical
+    /// clusters per 32-byte pack with a shared 32-bit base physical block address (2 bytes per
+    /// logical cluster), using 8-byte 4B packs for any unaligned leading/trailing clusters.
+    COMPACT_2B = 3;
+};
+
+/// Metadata locating a compressed EROFS inode's zmap table within its backing file.
+type ErofsCompressedSpec = struct {
+    /// Byte offset in the backing file where the EROFS image begins (`fsoffset`).
+    image_offset uint64;
+    /// Byte offset in the backing file where the inode's zmap table starts.
+    zmap_offset uint64;
+    /// Exact byte length of the zmap table.
+    zmap_length uint32;
+    /// EROFS block size in bytes (power of two in `512..=4096`).
+    block_size uint32;
+    layout ErofsZmapLayout;
+    /// True if `EROFS_FEATURE_INCOMPAT_ZERO_PADDING` is set in the EROFS superblock.
+    zero_padding bool;
+};
+
 @discoverable
 open protocol FileMapper {
     /// Opens a [`FileSession`] backed by the file identified by `file_token`
@@ -52,6 +85,17 @@ open protocol FileSession {
     flexible CreateVmo(struct {
         size uint64;
         extents vector<FileExtent>:MAX_FILE_EXTENTS;
+    }) -> (resource struct {
+        key uint64;
+        vmo zx.Handle:VMO;
+    }) error zx.Status;
+
+    /// Creates a read-only pager-backed VMO of `size` bytes backed by a compressed EROFS file
+    /// described by `spec` within the session's backing file, returning its session `key` and
+    /// VMO handle.
+    flexible CreateCompressedVmo(struct {
+        size uint64;
+        spec ErofsCompressedSpec;
     }) -> (resource struct {
         key uint64;
         vmo zx.Handle:VMO;

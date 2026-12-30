@@ -4,30 +4,48 @@
 
 #include "src/ui/scenic/lib/flatland/image_formats.h"
 
+#include <array>
+
 namespace flatland {
 
 namespace {
 
 // This list includes some exotic formats based on product needs - for example, to prevent nasty
-// gralloc errors in system logs. At this time there is sufficient test coverage to ensure these
-// formats are supported on all target platforms; however it's unclear how we would handle a
-// platform that does not support one or more formats.
-const std::vector<vk::Format> kSupportedClientImageFormats = {
-    vk::Format::eR8G8B8A8Srgb,           vk::Format::eB8G8R8A8Srgb,
-    vk::Format::eA2B10G10R10UnormPack32, vk::Format::eR8Unorm,
-    vk::Format::eG8B8R83Plane420Unorm,   vk::Format::eR5G6B5UnormPack16,
-    vk::Format::eG8B8R82Plane420Unorm};
+// gralloc errors in system logs. Entries are ordered by sysmem preference: `YV12` is placed after
+// `I420` and `NV12` so multi-format clients (such as Android `YCBCR_420_888`) keep their existing
+// preference order, while `YV12`-only clients (such as software video decoders) can negotiate
+// `YV12` on Vulkan ICDs that support it. ICDs that do not support `YV12` skip the `YV12`
+// constraint entry when setting buffer collection constraints.
+constexpr std::array<VulkanSysmemFormat, 8> kSupportedClientImageFormats = {{
+    {.vk_format = vk::Format::eR8G8B8A8Srgb},
+    {.vk_format = vk::Format::eB8G8R8A8Srgb},
+    {.vk_format = vk::Format::eA2B10G10R10UnormPack32},
+    {.vk_format = vk::Format::eR8Unorm},
+    {.vk_format = vk::Format::eG8B8R83Plane420Unorm},
+    {.vk_format = vk::Format::eR5G6B5UnormPack16},
+    {.vk_format = vk::Format::eG8B8R82Plane420Unorm},
+    {
+        .vk_format = vk::Format::eG8B8R83Plane420Unorm,
+        .sysmem_pixel_format = fuchsia_images2::PixelFormat::kYv12,
+    },
+}};
 
-const std::vector<vk::Format> kSupportedClientYuvImageFormats = {vk::Format::eG8B8R83Plane420Unorm,
-                                                                 vk::Format::eG8B8R82Plane420Unorm};
+constexpr std::array<VulkanSysmemFormat, 3> kSupportedClientYuvImageFormats = {{
+    {.vk_format = vk::Format::eG8B8R83Plane420Unorm},
+    {.vk_format = vk::Format::eG8B8R82Plane420Unorm},
+    {
+        .vk_format = vk::Format::eG8B8R83Plane420Unorm,
+        .sysmem_pixel_format = fuchsia_images2::PixelFormat::kYv12,
+    },
+}};
 
 }  // namespace
 
-const std::vector<vk::Format>& SupportedClientImageFormats() {
+std::span<const VulkanSysmemFormat> SupportedClientImageFormats() {
   return kSupportedClientImageFormats;
 }
 
-const std::vector<vk::Format>& SupportedClientYuvImageFormats() {
+std::span<const VulkanSysmemFormat> SupportedClientYuvImageFormats() {
   return kSupportedClientYuvImageFormats;
 }
 

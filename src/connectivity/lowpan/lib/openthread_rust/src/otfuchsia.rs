@@ -18,6 +18,7 @@ impl From<ot::Error> for ZxStatus {
             ot::Error::InvalidState => ZxStatus::BAD_STATE,
             ot::Error::NoBufs => ZxStatus::NO_MEMORY,
             ot::Error::NotFound => ZxStatus::NOT_FOUND,
+            ot::Error::Already => ZxStatus::ALREADY_EXISTS,
             other => {
                 warn!("Unable to convert {:?} to zx::Status, will use INTERNAL", other);
                 ZxStatus::INTERNAL

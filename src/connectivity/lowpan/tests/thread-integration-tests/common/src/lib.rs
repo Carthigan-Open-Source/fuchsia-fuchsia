@@ -10,7 +10,10 @@
 //! * Thread Border Routers ([`ThreadNodeKind::BorderRouter`]) also have a WLAN client interface.
 //!   All of them are on one netemul network, standing for the home WLAN, and route between it and
 //!   the Thread network.
-//! * Thread-only nodes ([`ThreadNodeKind::ThreadOnly`]) have no interface besides the LoWPAN one.
+//! * Thread-only nodes ([`ThreadNodeKind::ThreadOnly`]) have no interface besides the LoWPAN one
+//!   and operate as router-capable Full Thread Devices.
+//! * Thread end devices ([`ThreadNodeKind::EndDevice`]) likewise have no WLAN interface, and run
+//!   in non-router `"rn"` mode so they stay children of a router or border router.
 //!
 //! It can also run Wi-Fi nodes ([`WifiNode`]): a netstack alone, with a WLAN client interface on
 //! that same network.
@@ -36,13 +39,20 @@
 mod medium;
 mod node;
 mod realm;
+pub mod srp;
 mod test_services;
 pub mod utilities;
 mod wifi_node;
 mod wlan_router;
 
-pub use node::{LOWPAN_INTERFACE_NAME, Nat64Prefix, Node, OperationalDataset, ThreadNodeKind};
-pub use realm::{RouteKind, WLAN_INTERFACE_NAME, wait_for_ipv6_route};
+pub use node::{
+    FavoredPrefix, FavoredPrefixes, LOWPAN_INTERFACE_NAME, Nat64Prefix, Node, OperationalDataset,
+    ThreadNodeKind, parse_ipv6_prefix,
+};
+pub use realm::{
+    RouteKind, WLAN_INTERFACE_NAME, wait_for_ipv6_address, wait_for_ipv6_route,
+    wait_for_preferred_ipv6_addresses,
+};
 pub use test_services::{MasqueradeInstance, TestServices};
 pub use wifi_node::WifiNode;
 pub use wlan_router::{INTERNET_HOST_V4, INTERNET_HOST_V6, WLAN_ROUTER_PREFIX, WlanRouterOptions};
@@ -86,6 +96,11 @@ impl ThreadTestNetworkBuilder {
     /// Adds a Thread-only node named `name`.
     pub fn add_thread_node(self, name: impl Into<String>) -> Self {
         self.add_node(name, ThreadNodeKind::ThreadOnly)
+    }
+
+    /// Adds a Thread end device (Minimal End Device, link mode `"rn"`) named `name`.
+    pub fn add_end_device_node(self, name: impl Into<String>) -> Self {
+        self.add_node(name, ThreadNodeKind::EndDevice)
     }
 
     /// Adds a node of `kind` named `name`. Names must be unique.

@@ -429,6 +429,11 @@ void FakeHci::Control(ControlRequest& request, ControlCompleter::Sync& completer
   UsbHciRequestQueue(req->take(), &complete_cb);
 }
 
+void FakeHci::CancelControl(CancelControlRequest& request,
+                            CancelControlCompleter::Sync& completer) {
+  completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
+}
+
 void FakeHci::handle_unknown_method(
     fidl::UnknownMethodMetadata<fuchsia_hardware_usb_hci::UsbHci> metadata,
     fidl::UnknownMethodCompleter::Sync& completer) {}

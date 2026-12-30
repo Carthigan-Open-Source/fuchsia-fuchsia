@@ -1123,7 +1123,7 @@ impl File for FxFile {
         // NB: FILE_BIG is used so the error converts to EFBIG when passed through starnix, which
         // is the required error code when the requested range is larger than the file size.
         let range = offset..offset.checked_add(length).ok_or(Status::FILE_BIG)?;
-        self.handle.allocate(range).await.map_err(map_to_status)
+        self.handle.allocate(range).await.map(|_| ()).map_err(map_to_status)
     }
 
     async fn sync(&self, mode: SyncMode) -> Result<(), Status> {
@@ -2445,13 +2445,8 @@ mod tests {
 
             // Release the truncate lock to unblock the writing, wait for the flush to complete.
             std::mem::drop(truncate_guard);
-            const MAX_WAIT: Duration = Duration::from_secs(10);
-            let wait_increments = Duration::from_millis(100);
-            let mut total_waited = Duration::ZERO;
             while file_obj.background_flush_running.load(std::sync::atomic::Ordering::Relaxed) {
-                total_waited += wait_increments;
-                assert!(total_waited < MAX_WAIT);
-                fasync::Timer::new(wait_increments).await;
+                fasync::Timer::new(Duration::from_millis(100)).await;
             }
         }
 
@@ -5942,13 +5937,8 @@ mod tests {
             assert_eq!(file_obj.open_count(), 1);
 
             drop(truncate_guard);
-            const MAX_WAIT: Duration = Duration::from_secs(10);
-            let wait_increment = Duration::from_millis(10);
-            let mut total_waited = Duration::ZERO;
             while file_obj.background_flush_running.load(atomic::Ordering::Acquire) {
-                total_waited += wait_increment;
-                assert!(total_waited < MAX_WAIT, "Timed out waiting for background flush");
-                fasync::Timer::new(wait_increment).await;
+                fasync::Timer::new(Duration::from_millis(10)).await;
             }
 
             assert_eq!(file_obj.open_count(), 0);

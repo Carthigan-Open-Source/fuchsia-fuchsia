@@ -26,7 +26,8 @@ class PipelineBuilder {
       fit::function<void(const vk::GraphicsPipelineCreateInfo* graphics_info,
                          const vk::ComputePipelineCreateInfo* compute_info)>;
 
-  // Create a pipeline builder which doesn't use a VkPipelineCache.
+  // Create a pipeline builder with an empty in-process `vk::PipelineCache` and no persistence
+  // callback.
   PipelineBuilder(vk::Device device);
   // Create a pipeline builder which creates a VkPipelineCache, which is used to accelerate pipeline
   // building. |store_data_callback| will be invoked during |MaybeStorePipelineCacheData()|, but
@@ -54,6 +55,8 @@ class PipelineBuilder {
   bool has_pending_pipeline_cache_data() const {
     return created_pipeline_since_last_store_ && store_data_callback_;
   }
+
+  vk::PipelineCache cache_for_test() const { return cache_; }
 
   fxl::WeakPtr<PipelineBuilder> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
 

@@ -313,9 +313,16 @@ pub(crate) async fn serve_state_v6(
 // Serve a single client of the `WatcherV4` or `WatcherV6` protocol.
 async fn serve_route_watcher<I: fnet_routes_ext::FidlRouteIpExt>(
     server_end: fidl::endpoints::ServerEnd<I::WatcherMarker>,
-    fnet_routes_ext::WatcherOptions { table_interest }: fnet_routes_ext::WatcherOptions,
+    fnet_routes_ext::WatcherOptions { table_interest, wake_group }: fnet_routes_ext::WatcherOptions,
     dispatcher: RouteUpdateDispatcher<I>,
 ) -> Result<(), ServeWatcherError> {
+    if wake_group.is_some() {
+        // TODO(https://fxbug.dev/598612569): Support wake groups.
+        server_end
+            .close_with_epitaph(zx::Status::NOT_SUPPORTED)
+            .unwrap_or_log("failed to write NotSupported epitaph for routes watcher");
+        return Ok(());
+    }
     let client_interest = match table_interest {
         Some(fnet_routes::TableInterest::Main(fnet_routes::Main)) => {
             RouteTableInterest::Only { table_id: routes::main_table_id::<I>().into() }

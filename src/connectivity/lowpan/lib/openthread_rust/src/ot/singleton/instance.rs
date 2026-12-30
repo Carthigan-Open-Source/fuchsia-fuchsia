@@ -64,7 +64,7 @@ impl Instance {
     ///
     /// If called twice without dropping the first instance, this method will panic.
     pub fn new<T: Platform + 'static>(platform: T) -> ot::Box<Instance> {
-        unsafe {
+        let instance: ot::Box<Instance> = unsafe {
             // OpenThread is inherently thread-unsafe, just as `set_singleton()` is below.
             // For singleton instances it only makes sense to call this method once.
             InstanceBacking::set_singleton(InstanceBacking::new(platform));
@@ -72,7 +72,9 @@ impl Instance {
             // The ot::Box will take ownership of the instance
             // pointer and manage its lifetime.
             ot::Box::from_ot_ptr(otInstanceInitSingle()).unwrap()
-        }
+        };
+        instance.register_srp_client_cleanup_callback();
+        instance
     }
 }
 

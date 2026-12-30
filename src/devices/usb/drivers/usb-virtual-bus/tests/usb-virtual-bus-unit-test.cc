@@ -3641,5 +3641,129 @@ TEST_F(UsbVirtualBusTest, UsbHciControlCanceledOnDisableTest) {
   EXPECT_EQ(control_status, ZX_ERR_IO_NOT_PRESENT);
 }
 
+TEST_F(UsbVirtualBusTest, UsbHciCancelControlValidationAndIdleTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::SyncClient<fhci::UsbHci> hci_client(std::move(*hci_client_end));
+
+  // Invalid device_id is rejected with ZX_ERR_INVALID_ARGS.
+  {
+    auto res = hci_client->CancelControl({{.device_id = 1}});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Calling CancelControl when no control transfers are pending is a no-op returning ZX_OK.
+  {
+    auto res = hci_client->CancelControl({{.device_id = 0}});
+    ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+  }
+
+  // Disconnected bus rejects CancelControl with ZX_ERR_IO_NOT_PRESENT.
+  {
+    auto disc_res = virtual_bus().sync()->Disconnect();
+    ASSERT_TRUE(disc_res.ok());
+    ASSERT_EQ(disc_res->status, ZX_OK);
+
+    auto res = hci_client->CancelControl({{.device_id = 0}});
+    ASSERT_TRUE(res.is_error());
+    ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+    EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+  }
+}
+
+TEST_F(UsbVirtualBusTest, UsbHciCancelControlCancelsPendingControlBeforeReplyingTest) {
+  EnableAndConnect();
+
+  auto hci_client_end = driver_test().Connect<fhci::UsbHciService::Device>();
+  ASSERT_TRUE(hci_client_end.is_ok());
+  fidl::Client<fhci::UsbHci> hci_client(std::move(*hci_client_end),
+                                        fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  constexpr uint16_t kInLen = 8;
+  bool control_done = false;
+  bool cancel_done = false;
+  bool control_completed_before_cancel = false;
+  zx_status_t control_status = ZX_OK;
+
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(kInLen),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        if (result.is_error() && result.error_value().is_domain_error()) {
+          control_status = result.error_value().domain_error();
+        } else if (result.is_error()) {
+          ADD_FAILURE() << result.error_value().FormatDescription();
+          control_status = result.error_value().framework_error().status();
+        } else {
+          ADD_FAILURE() << "Expected Control to fail with ZX_ERR_CANCELED";
+        }
+        control_done = true;
+      });
+
+  // Wait for FakeDci to receive and park the Control call.
+  libsync::Completion* wait = nullptr;
+  driver_test().RunInEnvironmentTypeContext(
+      [&wait](TestEnvironment& env) { wait = &env.dci_.wait_for_control(); });
+  wait->Wait();
+
+  // CancelControl over FIDL must reply ZX_ERR_CANCELED to the pending Control call strictly
+  // before replying ZX_OK to CancelControl.
+  hci_client->CancelControl({{.device_id = 0}})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::CancelControl>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        control_completed_before_cancel = control_done;
+        cancel_done = true;
+      });
+
+  driver_test().runtime().RunUntil([&] { return control_done && cancel_done; });
+  EXPECT_EQ(control_status, ZX_ERR_CANCELED);
+  EXPECT_TRUE(control_completed_before_cancel);
+
+  // A late reply from FakeDci for the cancelled transfer must be safely ignored.
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.dci_.ReplyStoredControl(std::vector<uint8_t>(kInLen, 0x5A));
+  });
+
+  // A subsequent control transfer must still succeed.
+  bool second_done = false;
+  std::vector<uint8_t> second_read;
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) { env.dci_.ExpectControl(); });
+  hci_client
+      ->Control({{
+          .device_id = 0,
+          .setup = fdescriptor::UsbSetup()
+                       .bm_request_type(kStandardDeviceIn)
+                       .b_request(fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor))
+                       .w_value(usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice))
+                       .w_index(0)
+                       .w_length(kInLen),
+          .write = {},
+      }})
+      .ThenExactlyOnce([&](fidl::Result<fhci::UsbHci::Control>& result) {
+        EXPECT_TRUE(result.is_ok()) << result.error_value().FormatDescription();
+        if (result.is_ok()) {
+          second_read = std::move(result->read());
+        }
+        second_done = true;
+      });
+  driver_test().runtime().RunUntil([&] { return second_done; });
+  ASSERT_EQ(second_read.size(), kInLen);
+  for (uint8_t i = 0; i < kInLen; ++i) {
+    EXPECT_EQ(second_read[i], i);
+  }
+}
+
 }  // namespace
 }  // namespace usb_virtual_bus

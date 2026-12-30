@@ -2,8 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+mod compressed_child;
+
 use crate::verifier::Verifier;
 use anyhow::Error;
+use compressed_child::{CompressedChildResources, DirectCompressedRunTarget};
 use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
 use fidl::endpoints::{ControlHandle as _, RequestStream as _, ServerEnd};
 use fidl_fuchsia_storage_block as fblock;
@@ -13,8 +16,8 @@ use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::TryStreamExt as _;
 use mapping::reader::{BlockService, ChildBlockService, MAX_READ_BUFFER_SIZE};
 use mapping::{
-    DeliveryAlignment, DeliveryHandler, Files, PENDING_COMMANDS_CAPACITY, PagePrecommit,
-    PageRequest, RawMappingCommand, process_mapping_command,
+    BLOCK_SIZE, DeliveryAlignment, DeliveryHandler, File, Files, PENDING_COMMANDS_CAPACITY,
+    PagePrecommit, PageRequest, RawMappingCommand, Transform, process_mapping_command,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -50,18 +53,31 @@ where
 const TRANSFER_BUFFER_POOL_SIZE: usize = MAX_READ_BUFFER_SIZE * 16;
 
 struct PagedVmo {
-    vmo: zx::Vmo,
+    vmo: Arc<zx::Vmo>,
     options: fblock::CreateVmoOptions,
 }
 
 /// Services page faults directly using a [`zx::Pager`] owned by the driver mapper session.
 #[derive(Clone)]
 pub struct DirectPager {
+    /// Zircon pager backing all directly-paged root and child VMOs in this session.
     pager: Arc<zx::Pager>,
+    /// Default Zircon port receiving page requests for root VMOs created via `create_vmo` (child
+    /// sessions supply their own port via `create_vmo_on_port`).
     port: Arc<zx::Port>,
+    /// Active directly-paged VMOs keyed by pager port key, paired with their `CreateVmoOptions`.
     vmos: Arc<Mutex<HashMap<u64, Arc<PagedVmo>>>>,
+    /// Monotonic generator for unique pager port keys within this `DirectPager`.
     next_key: Arc<AtomicU64>,
+    /// Private trusted (`ZX_RIGHT_TRANSFER` stripped) VMO-backed pool providing temporary output
+    /// pages supplied to the kernel via `zx_pager_supply_pages`.
     transfer_allocator: Arc<BufferAllocator>,
+    /// Unbounded zero-filled VMO supplied instead of failing page faults on VMOs created with
+    /// `CreateVmoOptions::SUPPLY_ZEROES_ON_ERROR` (which signals `USER_0` and returns zeroes).
+    zero_vmo: Arc<zx::Vmo>,
+    /// Lazily initialized trusted staging pool (`SplittableBuffer` backing) and bounded LZ4
+    /// boundary scratch pool for compressed EROFS child deliveries.
+    compressed_resources: Arc<CompressedChildResources>,
 }
 
 impl DirectPager {
@@ -75,16 +91,26 @@ impl DirectPager {
         transfer_pool_size: usize,
     ) -> Self {
         debug_assert!(transfer_pool_size.is_power_of_two());
+        // `transfer_allocator` is private to `DirectPager` and its VMO is only passed locally to
+        // `zx_pager_supply_pages` (which requires `ZX_RIGHT_READ | ZX_RIGHT_WRITE`, not
+        // `ZX_RIGHT_TRANSFER`), so `BufferSource::new_trusted` lets compressed child deliveries
+        // decompress directly into the transfer buffer without an intermediate `Vec<u8>` + memcpy.
         let transfer_allocator = Arc::new(BufferAllocator::new(
             page_size().into(),
-            BufferSource::new(transfer_pool_size),
+            BufferSource::new_trusted(transfer_pool_size),
         ));
+        let zero_vmo = Arc::new(
+            zx::Vmo::create_with_opts(zx::VmoOptions::UNBOUNDED, 0)
+                .expect("failed to create unbounded zero VMO"),
+        );
         Self {
             pager,
             port: Arc::new(port),
             vmos: Arc::new(Mutex::new(HashMap::new())),
             next_key: Arc::new(AtomicU64::new(1)),
             transfer_allocator,
+            zero_vmo,
+            compressed_resources: Arc::new(CompressedChildResources::default()),
         }
     }
 
@@ -93,14 +119,23 @@ impl DirectPager {
         size: u64,
         options: fblock::CreateVmoOptions,
     ) -> Result<(u64, zx::Vmo), zx::Status> {
+        self.create_vmo_on_port(&self.port, size, options)
+    }
+
+    pub fn create_vmo_on_port(
+        &self,
+        port: &zx::Port,
+        size: u64,
+        options: fblock::CreateVmoOptions,
+    ) -> Result<(u64, zx::Vmo), zx::Status> {
         let key = self.next_key.fetch_add(1, Ordering::Relaxed);
-        let vmo = self.pager.create_vmo(zx::VmoOptions::empty(), &self.port, key, size)?;
+        let vmo = self.pager.create_vmo(zx::VmoOptions::empty(), port, key, size)?;
         let dup = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        self.vmos.lock().insert(key, Arc::new(PagedVmo { vmo: dup, options }));
+        self.vmos.lock().insert(key, Arc::new(PagedVmo { vmo: Arc::new(dup), options }));
         Ok((key, vmo))
     }
 
-    fn get_vmo(&self, key: u64) -> Option<Arc<PagedVmo>> {
+    fn get_paged_vmo(&self, key: u64) -> Option<Arc<PagedVmo>> {
         self.vmos.lock().get(&key).cloned()
     }
 
@@ -117,9 +152,7 @@ impl DirectPager {
         }
         if paged_vmo.options.contains(fblock::CreateVmoOptions::SUPPLY_ZEROES_ON_ERROR) {
             let _ = paged_vmo.vmo.signal(zx::Signals::empty(), zx::Signals::USER_0);
-            if let Ok(zero_vmo) = zx::Vmo::create_with_opts(zx::VmoOptions::UNBOUNDED, 0) {
-                let _ = self.pager.supply_pages(&paged_vmo.vmo, range, &zero_vmo, 0);
-            }
+            let _ = self.pager.supply_pages(&paged_vmo.vmo, range, &self.zero_vmo, 0);
         } else {
             let _ = self.pager.op_range(
                 zx::PagerOp::Fail(mapping::pager_fail_status(status)),
@@ -127,6 +160,23 @@ impl DirectPager {
                 range,
             );
         }
+    }
+}
+
+/// Returns the least common multiple of `align` and a power-of-two `unit` (`max(BLOCK_SIZE,
+/// page_size)`), falling back to `unit` if `align == 0` or `align` on `u64` overflow.
+fn align_lcm_with_pow2(align: u64, unit: u64) -> u64 {
+    debug_assert!(unit.is_power_of_two());
+    if align == 0 {
+        return unit;
+    }
+    let shift = unit.trailing_zeros().saturating_sub(align.trailing_zeros());
+    align.checked_mul(1u64 << shift).unwrap_or(align)
+}
+
+fn end_page_fault_flow(trace_flow_id: u64) {
+    if trace_flow_id != 0 {
+        fuchsia_trace::flow_end!("storage", "page_fault", trace_flow_id.into());
     }
 }
 
@@ -145,10 +195,70 @@ impl DeliveryHandler for DirectPager {
             original_range: original_range.clone(),
             read_range: original_range,
             committed_len: 0,
-            transfer: None,
+            target: DirectPageTarget::Direct(None),
             failure_status: zx::Status::IO,
             trace_flow_id: 0,
         }
+    }
+
+    fn deliver_child_sparse(
+        &self,
+        child_key: u64,
+        child_target_offset: u64,
+        child_length: u64,
+        trace_flow_id: u64,
+    ) -> Result<(), Error> {
+        if child_length > 0
+            && let Some(paged_vmo) = self.get_paged_vmo(child_key)
+        {
+            let range = child_target_offset..child_target_offset + child_length;
+            if let Err(status) =
+                self.pager.supply_pages(&paged_vmo.vmo, range.clone(), &self.zero_vmo, 0)
+            {
+                self.fail_paged_vmo(&paged_vmo, range, status);
+            }
+        }
+        end_page_fault_flow(trace_flow_id);
+        Ok(())
+    }
+
+    /// Direct-mode parents have no external Merkle verifier, so unverified plain or encrypted
+    /// parents only need block/page alignment (avoiding the 32 KiB read amplification required by
+    /// `Verifier`). Compressed and fsverity parents align to the least common multiple of their
+    /// verification/chunk alignment and `max(BLOCK_SIZE, page_size())` so every planned parent run
+    /// covers complete decode/verify units while remaining page-aligned.
+    fn child_parent_alignment(&self, parent_file: &File) -> u64 {
+        let unit = std::cmp::max(BLOCK_SIZE, page_size().get());
+        match parent_file.transform() {
+            Transform::None | Transform::Encrypted(_) => unit,
+            Transform::Compressed(_) | Transform::Fsverity { .. } => {
+                align_lcm_with_pow2(parent_file.verification_alignment(), unit)
+            }
+        }
+    }
+
+    fn begin_child_compressed_delivery(
+        self: &Arc<Self>,
+        child_key: u64,
+        child_range: Range<u64>,
+        header: erofs_zmap::CompressedWindowHeader,
+        runs: &[erofs_zmap::RawParentRun],
+        extents: erofs_zmap::PlannedWindowExtents,
+        child_file_size: u64,
+        trace_flow_id: u64,
+        on_request: impl FnMut(DirectPageRequest),
+    ) -> Result<(), Error> {
+        compressed_child::begin_delivery(
+            self,
+            child_key,
+            child_range,
+            header,
+            runs,
+            extents,
+            child_file_size,
+            trace_flow_id,
+            on_request,
+        )
     }
 
     fn prepare_register_blob(
@@ -160,7 +270,7 @@ impl DeliveryHandler for DirectPager {
     }
 
     fn fail_page_request(&self, key: u64, status: zx::Status, range: Range<u64>) {
-        if let Some(paged_vmo) = self.get_vmo(key) {
+        if let Some(paged_vmo) = self.get_paged_vmo(key) {
             self.fail_paged_vmo(&paged_vmo, range, status);
         }
     }
@@ -171,24 +281,17 @@ impl DeliveryHandler for DirectPager {
         status: zx::Status,
         mut requests: Vec<DirectPageRequest>,
     ) {
-        if let Some(paged_vmo) = self.get_vmo(key) {
+        if let Some(paged_vmo) = self.get_paged_vmo(key) {
             if paged_vmo.options.contains(fblock::CreateVmoOptions::SUPPLY_ZEROES_ON_ERROR) {
                 // Avoid zero-supplying `0..size`, which inserts non-evictable page markers
                 // across the entire VMO in Zircon. Zero-supply only each queued request's
                 // uncommitted range with a single unbounded zero VMO; subsequent faults arrive
                 // via `fail_page_request`.
                 let _ = paged_vmo.vmo.signal(zx::Signals::empty(), zx::Signals::USER_0);
-                let zero_vmo = if requests.is_empty() {
-                    None
-                } else {
-                    zx::Vmo::create_with_opts(zx::VmoOptions::UNBOUNDED, 0).ok()
-                };
                 for req in &mut requests {
                     let range = req.take_uncommitted_range();
-                    if !range.is_empty()
-                        && let Some(aux) = zero_vmo.as_ref()
-                    {
-                        let _ = self.pager.supply_pages(&paged_vmo.vmo, range, aux, 0);
+                    if !range.is_empty() {
+                        let _ = self.pager.supply_pages(&paged_vmo.vmo, range, &self.zero_vmo, 0);
                     }
                 }
             } else if let Ok(size) = paged_vmo.vmo.get_size()
@@ -206,6 +309,10 @@ impl DeliveryHandler for DirectPager {
         }
     }
 
+    fn get_vmo(&self, key: u64) -> Option<Arc<zx::Vmo>> {
+        self.vmos.lock().get(&key).map(|paged_vmo| Arc::clone(&paged_vmo.vmo))
+    }
+
     fn is_known_key(&self, key: u64) -> bool {
         self.vmos.lock().contains_key(&key)
     }
@@ -215,6 +322,14 @@ impl DeliveryHandler for DirectPager {
     }
 }
 
+/// Delivery target for a [`DirectPageRequest`].
+enum DirectPageTarget {
+    /// Direct page supply into a paged VMO via a lazily allocated transfer buffer.
+    Direct(Option<OwnedBuffer>),
+    /// Parent run staged into a shared compressed-child delivery buffer.
+    CompressedRun(DirectCompressedRunTarget),
+}
+
 /// Implementation of [`PageRequest`] for direct driver page supplies to the kernel pager.
 pub struct DirectPageRequest {
     pager: Arc<DirectPager>,
@@ -222,12 +337,30 @@ pub struct DirectPageRequest {
     original_range: Range<u64>,
     read_range: Range<u64>,
     committed_len: usize,
-    transfer: Option<OwnedBuffer>,
+    target: DirectPageTarget,
     failure_status: zx::Status,
     trace_flow_id: u64,
 }
 
 impl DirectPageRequest {
+    fn new_compressed_run(
+        pager: Arc<DirectPager>,
+        key: u64,
+        run_range: Range<u64>,
+        run: DirectCompressedRunTarget,
+    ) -> Self {
+        Self {
+            pager,
+            key,
+            original_range: run_range.clone(),
+            read_range: run_range,
+            committed_len: 0,
+            target: DirectPageTarget::CompressedRun(run),
+            failure_status: zx::Status::IO,
+            trace_flow_id: 0,
+        }
+    }
+
     // Returns the uncommitted portion of `original_range` and disarms subsequent `Drop` handling.
     fn take_uncommitted_range(&mut self) -> Range<u64> {
         let uncommitted_start = std::cmp::max(
@@ -238,6 +371,14 @@ impl DirectPageRequest {
         self.original_range.start = end;
         uncommitted_start..end
     }
+
+    #[cfg(test)]
+    fn transfer(&self) -> Option<&OwnedBuffer> {
+        match &self.target {
+            DirectPageTarget::Direct(buf) => buf.as_ref(),
+            DirectPageTarget::CompressedRun(_) => None,
+        }
+    }
 }
 
 impl DataBuffer for DirectPageRequest {
@@ -246,11 +387,15 @@ impl DataBuffer for DirectPageRequest {
     }
 
     fn mut_ptr_slice(&mut self) -> MutPtrByteSlice<'_> {
-        let total_len = (self.read_range.end - self.read_range.start) as usize;
-        let remaining = total_len.saturating_sub(self.committed_len);
-        match &mut self.transfer {
-            Some(buf) => buf.as_mut_ptr_slice().subslice_mut(self.committed_len..total_len),
-            None => {
+        match &mut self.target {
+            DirectPageTarget::CompressedRun(run) => run.mut_ptr_slice(self.committed_len),
+            DirectPageTarget::Direct(Some(buf)) => {
+                let total_len = (self.read_range.end - self.read_range.start) as usize;
+                buf.as_mut_ptr_slice().subslice_mut(self.committed_len..total_len)
+            }
+            DirectPageTarget::Direct(None) => {
+                let total_len = (self.read_range.end - self.read_range.start) as usize;
+                let remaining = total_len.saturating_sub(self.committed_len);
                 assert_eq!(remaining, 0, "prepare must be called before accessing mut_ptr_slice");
                 MutPtrByteSlice::from(&mut [][..])
             }
@@ -258,24 +403,33 @@ impl DataBuffer for DirectPageRequest {
     }
 
     fn commit(&mut self, size: usize) -> Result<(), ChunkedArchiveError> {
-        if size == 0 {
-            return Ok(());
-        }
+        let buf = match &mut self.target {
+            DirectPageTarget::CompressedRun(run) => {
+                return run.commit(&mut self.committed_len, size, &mut self.failure_status);
+            }
+            DirectPageTarget::Direct(transfer) => {
+                if size == 0 {
+                    return Ok(());
+                }
+                transfer.as_mut()
+            }
+        };
+
         let aligned_size = page_size().align_up(size as u64).unwrap() as usize;
-        if let Some(paged_vmo) = self.pager.get_vmo(self.key) {
+        if let Some(paged_vmo) = self.pager.get_paged_vmo(self.key) {
             let offset = self.read_range.start + self.committed_len as u64;
-            let buf = self.transfer.as_mut().expect("prepare must be called before commit");
+            let buf = buf.expect("prepare must be called before commit");
             if aligned_size > size {
                 buf.as_mut_ptr_slice()
                     .subslice_mut(self.committed_len + size..self.committed_len + aligned_size)
                     .fill(0);
             }
-            let transfer_vmo = buf.vmo().expect("transfer allocator must be VMO-backed");
+            let transfer_vmo = self.pager.transfer_allocator.buffer_source().vmo();
             let transfer_offset = (buf.range().start + self.committed_len) as u64;
             if let Err(error) = self.pager.pager.supply_pages(
                 &paged_vmo.vmo,
                 offset..offset + aligned_size as u64,
-                &transfer_vmo,
+                transfer_vmo,
                 transfer_offset,
             ) {
                 log::error!(error:?; "DirectPageRequest::commit: supply_pages failed");
@@ -294,7 +448,14 @@ impl PageRequest for DirectPageRequest {
         read_range: Range<u64>,
         _delivery_alignment: DeliveryAlignment,
     ) -> Result<(), ChunkedArchiveError> {
-        assert!(self.transfer.is_none(), "prepare must only be called once");
+        let transfer = match &mut self.target {
+            DirectPageTarget::CompressedRun(run) => {
+                return run.prepare(&self.read_range, &read_range, &mut self.failure_status);
+            }
+            DirectPageTarget::Direct(transfer) => transfer,
+        };
+
+        assert!(transfer.is_none(), "prepare must only be called once");
         self.read_range = read_range;
         let len = (self.read_range.end - self.read_range.start) as usize;
         if len == 0 {
@@ -308,7 +469,7 @@ impl PageRequest for DirectPageRequest {
             return Err(ChunkedArchiveError::IntegrityError);
         }
 
-        self.transfer = Some(self.pager.transfer_allocator.allocate_buffer_sync_owned(alloc_len));
+        *transfer = Some(self.pager.transfer_allocator.allocate_buffer_sync_owned(alloc_len));
         Ok(())
     }
 
@@ -322,9 +483,18 @@ impl PageRequest for DirectPageRequest {
     }
 
     fn split_at(&mut self, mid: u64) -> Self {
-        assert!(self.transfer.is_none(), "split_at must be called before prepare");
         assert!(mid > self.original_range.start && mid < self.original_range.end);
         let head_range = self.original_range.start..mid;
+        let head_len = (mid - head_range.start) as usize;
+        let head_target = match &mut self.target {
+            DirectPageTarget::Direct(transfer) => {
+                assert!(transfer.is_none(), "split_at must be called before prepare");
+                DirectPageTarget::Direct(None)
+            }
+            DirectPageTarget::CompressedRun(run) => {
+                DirectPageTarget::CompressedRun(run.split_at(head_len))
+            }
+        };
         self.original_range.start = mid;
         self.read_range.start = mid;
         DirectPageRequest {
@@ -333,35 +503,51 @@ impl PageRequest for DirectPageRequest {
             original_range: head_range.clone(),
             read_range: head_range,
             committed_len: 0,
-            transfer: None,
+            target: head_target,
             failure_status: self.failure_status,
             trace_flow_id: 0,
         }
     }
 
     fn precommit(&self) -> PagePrecommit {
-        let len = (self.read_range.end - self.read_range.start) as usize;
-        match &self.transfer {
-            Some(buf) => PagePrecommit::new(
-                buf.as_ptr() as usize,
-                len,
-                Arc::clone(&self.pager.transfer_allocator) as Arc<dyn Send + Sync>,
-            ),
-            None => PagePrecommit::default(),
+        match &self.target {
+            DirectPageTarget::CompressedRun(run) => run.precommit(),
+            DirectPageTarget::Direct(Some(buf)) => {
+                let len = (self.read_range.end - self.read_range.start) as usize;
+                PagePrecommit::new(
+                    buf.as_ptr() as usize,
+                    len,
+                    Arc::clone(&self.pager.transfer_allocator) as Arc<dyn Send + Sync>,
+                )
+            }
+            DirectPageTarget::Direct(None) => PagePrecommit::default(),
         }
     }
 
     fn set_failure_status(&mut self, status: zx::Status) {
         self.failure_status = status;
     }
+
+    fn disarm(mut self) {
+        assert!(
+            matches!(self.target, DirectPageTarget::Direct(_)),
+            "disarm is only supported on direct page requests"
+        );
+        self.original_range.start = self.original_range.end;
+    }
 }
 
 impl Drop for DirectPageRequest {
     fn drop(&mut self) {
-        let range = self.take_uncommitted_range();
-        if !range.is_empty() {
-            if let Some(paged_vmo) = self.pager.get_vmo(self.key) {
-                self.pager.fail_paged_vmo(&paged_vmo, range, self.failure_status);
+        match &mut self.target {
+            DirectPageTarget::CompressedRun(run) => run.on_drop(self.failure_status),
+            DirectPageTarget::Direct(_) => {
+                let range = self.take_uncommitted_range();
+                if !range.is_empty()
+                    && let Some(paged_vmo) = self.pager.get_paged_vmo(self.key)
+                {
+                    self.pager.fail_paged_vmo(&paged_vmo, range, self.failure_status);
+                }
             }
         }
     }
@@ -559,10 +745,20 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
     files: Arc<Files<dyn BlockService, D>>,
     session_pager: SessionPager,
 ) -> Result<(), Error> {
-    // Declare `_close_guard` after `scope` so dropping this future closes `service` (blocking
-    // parent and child reads) before `scope` cancels child tasks.
+    // Declare `close_guard` after `scope` so dropping this future closes `service` (blocking new
+    // parent and child reads) and clears verifier-registered VMOs before `scope` cancels child
+    // tasks. `DirectPager` intentionally does not detach VMOs here so already in-flight block
+    // reads can finish supplying/failing pages during shutdown (its `zx::Pager` drops and detaches
+    // once in-flight requests complete; if multi-parent child sessions are later enabled on
+    // `DirectPager`, teardown must detach only after in-flight parent reads drain).
     let scope = fasync::Scope::new();
-    let _close_guard = scopeguard::guard(&service, |service| service.close());
+    let mut close_guard =
+        Some(scopeguard::guard((&service, &session_pager), |(service, session_pager)| {
+            service.close();
+            if let SessionPager::Verifier(parent_files) = session_pager {
+                parent_files.delivery_handler().clear_registered_vmos();
+            }
+        }));
     let mut active_recording: Option<(fblock::RecordingControlHandle, fasync::JoinHandle<()>)> =
         None;
     let mut stream = session.into_stream();
@@ -577,11 +773,26 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
                 };
                 responder.send(res.map_err(zx::Status::into_raw))?;
             }
-            fblock::MapperSessionRequest::CloseVmo { key, .. } => {
-                if let SessionPager::Direct(direct_pager) = &session_pager {
-                    direct_pager.close_vmo(key);
-                }
+            fblock::MapperSessionRequest::RegisterVmo { key, vmo, responder } => {
+                // Only root external-verifier sessions need VMO registration: `DirectPager`
+                // already owns its VMOs locally, whereas in verifier sessions the external
+                // verifier owns the parent blob VMO and registers a read-only handle here so
+                // child sessions can read verified EROFS zmap metadata without re-hashing.
+                let res = match &session_pager {
+                    SessionPager::Verifier(parent_files) => {
+                        parent_files.delivery_handler().register_vmo(key, vmo)
+                    }
+                    SessionPager::Direct(_) | SessionPager::Child => Err(zx::Status::NOT_SUPPORTED),
+                };
+                responder.send(res.map_err(zx::Status::into_raw))?;
             }
+            fblock::MapperSessionRequest::CloseVmo { key, .. } => match &session_pager {
+                SessionPager::Direct(direct_pager) => direct_pager.close_vmo(key),
+                SessionPager::Verifier(parent_files) => {
+                    parent_files.delivery_handler().unregister_vmo(key);
+                }
+                SessionPager::Child => {}
+            },
             fblock::MapperSessionRequest::OpenChildSession {
                 session,
                 mapping_vmo,
@@ -713,7 +924,9 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
                 responder.send(Ok(()))?;
             }
             fblock::MapperSessionRequest::Close { responder } => {
-                service.close();
+                // Close `service` and clear verifier-registered VMOs before sending `Ok(())` so
+                // callers observe dropped VMO handles once `Close` returns.
+                drop(close_guard.take());
                 responder.send(Ok(()))?;
                 break;
             }
@@ -721,8 +934,9 @@ async fn run_mapper_session_loop<D: DeliveryHandler>(
         }
     }
 
-    // Close `service` before canceling/awaiting child tasks on peer-close as well as `Close`.
-    drop(_close_guard);
+    // Close `service` and clear registered VMOs before canceling/awaiting child tasks on
+    // peer-close as well as `Close`.
+    drop(close_guard.take());
     scope.cancel().await;
     Ok(())
 }
@@ -1148,6 +1362,10 @@ mod tests {
                 requests: Vec<DirectPageRequest>,
             ) {
                 self.inner.fail_blob_transition(key, status, requests);
+            }
+
+            fn get_vmo(&self, key: u64) -> Option<Arc<zx::Vmo>> {
+                self.inner.get_vmo(key)
             }
 
             fn is_known_key(&self, key: u64) -> bool {
@@ -2069,7 +2287,7 @@ mod tests {
         second
             .prepare(page_size as u64..(page_size * 3) as u64, DeliveryAlignment::None)
             .expect("second prepare failed");
-        assert_ne!(second.transfer.as_ref().unwrap().range().start, 0);
+        assert_ne!(second.transfer().unwrap().range().start, 0);
         second.mut_ptr_slice().subslice_mut(0..page_size).fill(0xCD);
         second.mut_ptr_slice().subslice_mut(page_size..page_size * 2).fill(0xEF);
         second.commit(page_size).expect("commit first page of second request");
@@ -2088,7 +2306,7 @@ mod tests {
         reused
             .prepare(0..page_size as u64, DeliveryAlignment::None)
             .expect("reused prepare failed");
-        assert_eq!(reused.transfer.as_ref().unwrap().range().start, 0);
+        assert_eq!(reused.transfer().unwrap().range().start, 0);
         reused.mut_ptr_slice().subslice_mut(0..16).fill(0x55);
         reused.commit(16).expect("unaligned commit failed");
         drop(reused);
@@ -2418,5 +2636,279 @@ mod tests {
             assert!(commands.is_empty(), "expected no delivery commands, got {commands:?}");
             assert_eq!(service.read_calls.load(Ordering::SeqCst), 2);
         }
+    }
+
+    // Minimal valid raw LZ4 block encoder for repeating byte `val` `len` times (`len >= 16`).
+    fn encode_lz4_rle_block(val: u8, len: usize) -> Vec<u8> {
+        assert!(len >= 16);
+        let match_len = len - 6; // 1 initial literal + match + 5 trailing literals
+        let mut out = Vec::new();
+        let extra = match_len - 4;
+        if extra < 15 {
+            out.push((1u8 << 4) | (extra as u8));
+            out.push(val);
+            out.extend_from_slice(&1u16.to_le_bytes());
+        } else {
+            out.push(0x1f);
+            out.push(val);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            let mut rem = extra - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.push(0x50); // 5 trailing literals, 0 match
+        out.extend_from_slice(&[val; 5]);
+        out
+    }
+
+    #[fuchsia::test]
+    async fn test_direct_pager_child_compressed_with_evicted_zmap_and_fidl_register() {
+        // Build a parent image containing a compressed EROFS file:
+        // - zmap (Full, 4 lclusters) at offset 4096 (block 1)
+        // - lcn 0..2 (0..8192): CompressedLz4 -> block 4 (0x41 repeated 8192 times, zero-padded)
+        // - lcn 2 (8192..12288): Sparse
+        // - lcn 3 (12288..15000): Plain -> block 6 (0x77 repeated)
+        let bs = 4096usize;
+        let file_size = 15_000u64;
+        let mut parent_data = vec![0u8; 16 * bs];
+
+        let encode_full_entry = |advise: u16, ofs: u16, data_union: [u8; 4]| -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[0..2].copy_from_slice(&advise.to_le_bytes());
+            b[2..4].copy_from_slice(&ofs.to_le_bytes());
+            b[4..8].copy_from_slice(&data_union);
+            b
+        };
+        let zmap_bytes: Vec<u8> = [
+            encode_full_entry(1, 0, 4u32.to_le_bytes()), // Head1 -> blk 4
+            encode_full_entry(2, 0, [1, 0, 0, 0]),       // NonHead, delta0 = 1
+            encode_full_entry(0, 0, 0u32.to_le_bytes()), // Plain blk 0 -> Sparse
+            encode_full_entry(0, 0, 6u32.to_le_bytes()), // Plain -> blk 6
+        ]
+        .concat();
+        parent_data[4096..4096 + 32].copy_from_slice(&zmap_bytes);
+
+        let lz4_bytes = encode_lz4_rle_block(0x41, 8192);
+        let pad_start = 4 * bs + (bs - lz4_bytes.len());
+        parent_data[pad_start..5 * bs].copy_from_slice(&lz4_bytes);
+        parent_data[6 * bs..7 * bs].fill(0x77);
+
+        let service = Arc::new(FakeBlockService::new(parent_data.clone()));
+        let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty()).unwrap());
+        let parent_port = zx::Port::create();
+        let child_port = zx::Port::create();
+
+        let direct_pager = Arc::new(DirectPager::new(
+            pager.clone(),
+            parent_port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        ));
+        let parent_files = Arc::new(Files::new_with_shared_handler(
+            service.clone() as Arc<dyn BlockService>,
+            direct_pager.clone(),
+            parent_port,
+        ));
+        let child_files = Files::new_child(
+            service.clone() as Arc<dyn BlockService>,
+            child_port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            parent_files.clone(),
+        );
+
+        let (parent_key, parent_vmo) = direct_pager
+            .create_vmo(parent_data.len() as u64, fblock::CreateVmoOptions::empty())
+            .expect("create parent VMO");
+        let (child_key, child_vmo) = direct_pager
+            .create_vmo_on_port(&child_port, file_size, fblock::CreateVmoOptions::empty())
+            .expect("create child VMO");
+
+        let parent_map_vmo = zx::Vmo::create(65536).unwrap();
+        let parent_map_vmo_rx = parent_map_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let mut parent_sender =
+            SyncSender::<RawMappingCommand>::new(parent_map_vmo, vmo_fifo::Alignment::SIZE_8B, 16)
+                .unwrap();
+        let parent_receiver =
+            Arc::new(Receiver::<RawMappingCommand>::new(parent_map_vmo_rx, 16).unwrap());
+        let parent_extents =
+            Extents::try_new(&[Extent::new(0..parent_data.len() as u64, Some(0))], 0).unwrap();
+        MappingPayload::Blob {
+            stored_size: parent_data.len() as u64,
+            uncompressed_size: parent_data.len() as u64,
+            data_extents: parent_extents.as_ref(),
+            metadata_extents: ExtentsRef::EMPTY,
+        }
+        .send_sync(&mut parent_sender, parent_key)
+        .unwrap();
+        process_mapping_command(parent_receiver.claim().unwrap(), &parent_receiver, &parent_files)
+            .expect("process parent Blob payload");
+
+        // `DirectPager::create_vmo` already tracks `parent_vmo` in `DirectPager::vmos`, so child
+        // zmap reads look it up via `DeliveryHandler::get_vmo` with zero separate registration
+        // while its zmap page at offset 4096 is STILL UNCOMMITTED (simulating an evicted zmap!).
+        drop(parent_vmo);
+
+        let spec = erofs_zmap::ErofsZmapSpec {
+            image_offset: 0,
+            zmap_offset: 4096,
+            zmap_length: 32,
+            file_size,
+            block_size: 4096,
+            layout: erofs_zmap::ZmapLayout::Full,
+            zero_padding: true,
+        };
+        let child_map_vmo = zx::Vmo::create(65536).unwrap();
+        let child_map_vmo_rx = child_map_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let mut child_sender =
+            SyncSender::<RawMappingCommand>::new(child_map_vmo, vmo_fifo::Alignment::SIZE_8B, 16)
+                .unwrap();
+        let child_receiver =
+            Arc::new(Receiver::<RawMappingCommand>::new(child_map_vmo_rx, 16).unwrap());
+        MappingPayload::child_compressed(parent_key, &spec)
+            .send_sync(&mut child_sender, child_key)
+            .unwrap();
+        process_mapping_command(child_receiver.claim().unwrap(), &child_receiver, &child_files)
+            .expect("process ChildCompressed payload");
+
+        // Spawn BOTH separate pager threads ("pager" and "child-pager") so reading the evicted
+        // zmap page from `parent_vmo` on "child-pager" faults onto "pager" without deadlocking.
+        let _parent_thread = parent_files.spawn_pager_thread("test-pager");
+        let _child_thread = child_files.spawn_pager_thread("test-child-pager");
+
+        let read_res = fasync::unblock(move || {
+            let mut buf = vec![0u8; file_size as usize];
+            child_vmo.read(&mut buf, 0).expect("read compressed child VMO failed");
+            buf
+        })
+        .await;
+
+        assert_eq!(&read_res[0..8192], &vec![0x41u8; 8192][..]);
+        assert_eq!(&read_res[8192..12288], &vec![0u8; 4096][..]);
+        assert_eq!(&read_res[12288..15000], &vec![0x77u8; 15000 - 12288][..]);
+
+        // Also verify `MapperSession.RegisterVmo` / `CloseVmo` over FIDL:
+        // accepted on root verifier session (rejecting handles without `READ`), rejected on child
+        // and direct-pager sessions (`NOT_SUPPORTED`).
+        let handler = Arc::new(FakeHandler);
+        let (root_proxy, root_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let root_mapping_vmo = zx::Vmo::create(65536).unwrap();
+        let delivery_queue = zx::Vmo::create(DELIVERY_VMO_SIZE).unwrap();
+        let root_fut = serve_mapper_session(
+            handler.clone(),
+            service.clone(),
+            root_server,
+            root_mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            Some(zx::Port::create()),
+            Some(delivery_queue),
+        )
+        .expect("serve root verifier session");
+        let root_task = fasync::Task::spawn(async move {
+            let _ = root_fut.await;
+        });
+
+        let dummy_vmo = zx::Vmo::create(4096).unwrap();
+        let read_only_rights = zx::Rights::READ | zx::Rights::BASIC;
+        assert_eq!(
+            root_proxy
+                .register_vmo(1, dummy_vmo.duplicate_handle(zx::Rights::BASIC).unwrap())
+                .await
+                .unwrap(),
+            Err(zx::Status::ACCESS_DENIED.into_raw())
+        );
+        root_proxy
+            .register_vmo(1, dummy_vmo.duplicate_handle(read_only_rights).unwrap())
+            .await
+            .unwrap()
+            .expect("register_vmo on root session should succeed");
+
+        let (child_proxy, child_server) = create_proxy::<fblock::MapperSessionMarker>();
+        root_proxy
+            .open_child_session(
+                child_server,
+                zx::Vmo::create(65536).unwrap(),
+                fblock::ChildSessionOptions {
+                    port: Some(zx::Port::create()),
+                    ..Default::default()
+                },
+            )
+            .expect("open_child_session");
+        assert_eq!(
+            child_proxy
+                .register_vmo(1, dummy_vmo.duplicate_handle(read_only_rights).unwrap())
+                .await
+                .unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        root_proxy.close_vmo(1).expect("close_vmo");
+        // Register a child VMO on key 2 and verify `MapperSession.Close` drops it BEFORE replying.
+        let close_check_child = dummy_vmo
+            .create_child(zx::VmoChildOptions::REFERENCE, 0, 0)
+            .expect("create reference child");
+        root_proxy
+            .register_vmo(2, close_check_child.duplicate_handle(read_only_rights).unwrap())
+            .await
+            .unwrap()
+            .expect("register_vmo key 2 should succeed");
+        drop(close_check_child);
+        assert_eq!(
+            dummy_vmo
+                .wait_one(zx::Signals::VMO_ZERO_CHILDREN, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+        child_proxy.close().await.unwrap().expect("close child");
+        root_proxy.close().await.unwrap().expect("close root");
+        assert!(
+            dummy_vmo
+                .wait_one(zx::Signals::VMO_ZERO_CHILDREN, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result()
+                .is_ok()
+        );
+        root_task.await;
+
+        let (direct_proxy, direct_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let direct_fut = serve_mapper_session(
+            handler,
+            service,
+            direct_server,
+            zx::Vmo::create(65536).unwrap(),
+            None,
+            None,
+        )
+        .expect("serve direct session");
+        let direct_task = fasync::Task::spawn(async move {
+            let _ = direct_fut.await;
+        });
+        let (direct_key, direct_vmo) = direct_proxy
+            .create_vmo(4096, fblock::CreateVmoOptions::empty())
+            .await
+            .unwrap()
+            .expect("create_vmo on direct session");
+        direct_proxy.close_vmo(direct_key).expect("close_vmo on direct session");
+        // Flush the one-way `close_vmo` with a two-way call while the session is still live so the
+        // `BAD_STATE` check below proves `CloseVmo` itself detached the VMO rather than pager
+        // teardown on session close.
+        assert_eq!(
+            direct_proxy
+                .register_vmo(1, dummy_vmo.duplicate_handle(read_only_rights).unwrap())
+                .await
+                .unwrap(),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+        // Closing a `DirectPager` VMO detaches it so any outstanding reader fails synchronously
+        // instead of hanging.
+        assert_eq!(direct_vmo.read(&mut [0u8; 4096], 0), Err(zx::Status::BAD_STATE));
+        direct_proxy.close().await.unwrap().expect("close direct");
+        direct_task.await;
+    }
+
+    #[fuchsia::test]
+    fn test_align_lcm_with_pow2() {
+        assert_eq!(align_lcm_with_pow2(8192, 16384), 16384);
+        assert_eq!(align_lcm_with_pow2(48 * 1024, 64 * 1024), 192 * 1024);
+        assert_eq!(align_lcm_with_pow2(32 * 1024, 64 * 1024), 64 * 1024);
+        assert_eq!(align_lcm_with_pow2(32 * 1024, 4096), 32 * 1024);
+        assert_eq!(align_lcm_with_pow2(152 * 1024, 16 * 1024), 304 * 1024);
+        assert_eq!(align_lcm_with_pow2(0, 4096), 4096);
     }
 }

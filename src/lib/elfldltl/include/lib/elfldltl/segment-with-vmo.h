@@ -297,6 +297,11 @@ class SegmentWithVmo {
           if (!MakeMutable(diag, segment, vmo->borrow())) [[unlikely]] {
             return false;
           }
+          if (!segment.vmo()) [[unlikely]] {
+            // MakeMutable failed but Diagnostics said to keep going.
+            // No sense also reporting the failure to zero the invalid handle.
+            return true;
+          }
 
           const uint64_t zero_offset = segment.filesz() - zero_size;
           zx_status_t status = ZeroVmo(segment.vmo().borrow(), zero_offset, zero_size);

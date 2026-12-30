@@ -133,7 +133,18 @@ pub(crate) fn nested_get<'a>(
     })
 }
 
-/// Find `key` in `cur`, then recurisively search for the `remaining_keys` through the nested
+/// Sets `value` at the dotted configuration `key` inside `root`, creating intermediate objects as
+/// needed. Returns `true` if `root` was modified, or `false` if `key` is empty or already holds
+/// the same value.
+pub fn nested_set_key(root: &mut Map<String, Value>, key: &str, value: Value) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = key.split('.').collect();
+    nested_set(root, parts[0], &parts[1..], value)
+}
+
+/// Find `key` in `cur`, then recursively search for the `remaining_keys` through the nested
 /// object for the position to insert, creating Object entries as it goes if necessary (including
 /// overwriting leaf values in the way). Sets the value if not already set to the same value,
 /// and returns true if it did (or false if it already existed as the same value).
@@ -270,5 +281,14 @@ mod tests {
             }
         });
         assert_eq!(res.unwrap(), Some(json!({"a": 2, "b": [3, 4]})));
+    }
+
+    #[test]
+    fn test_nested_set_key() {
+        let mut root = Map::new();
+        assert!(!nested_set_key(&mut root, "", json!(1)));
+        assert!(nested_set_key(&mut root, "a.b.c", json!(1)));
+        assert!(!nested_set_key(&mut root, "a.b.c", json!(1)));
+        assert_eq!(Value::Object(root), json!({"a": {"b": {"c": 1}}}));
     }
 }

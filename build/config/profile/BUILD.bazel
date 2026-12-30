@@ -15,7 +15,6 @@ load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_
 package(default_applicable_licenses = ["//:license"])
 
 exports_files([
-    "instrumentation_data.cml",
     "llvm_profile_counter_bias.ld",
 ])
 

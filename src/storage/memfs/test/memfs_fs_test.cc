@@ -13,6 +13,7 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <string>
@@ -118,6 +119,7 @@ class MemfsFilesystem : public fs_test::FilesystemImpl<MemfsFilesystem> {
         .in_memory = true,
         .is_case_sensitive = true,
         .is_journaled = false,
+        .max_file_size = static_cast<int64_t>(memfs::GetMaxFileSize()),
         .name = "memfs",
         .supports_hard_links = true,
         .supports_mmap = true,

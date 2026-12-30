@@ -247,6 +247,32 @@ TEST_F(RedactorTest, DoesNotRedactFloatingPointNumbers) {
   EXPECT_EQ(Redact("1234567890123456"), "<REDACTED-HEX: 2>");
 }
 
+TEST_F(RedactorTest, DoesNotRedactRustSharedLibraryNames) {
+  EXPECT_EQ(
+      Redact(
+          "[05342.229]: {{{module:0x1:libstd-4bbc60187a344c73.so:elf:29462bf96a73916e8375e5505664d6f2da478878}}}"),
+      "[05342.229]: {{{module:0x1:libstd-4bbc60187a344c73.so:elf:29462bf96a73916e8375e5505664d6f2da478878}}}");
+  EXPECT_EQ(Redact("{{{module:0x1:libstd-4bbc60187a344c73.so:elf:1234567890abcdef}}}"),
+            "{{{module:0x1:libstd-4bbc60187a344c73.so:elf:1234567890abcdef}}}");
+  EXPECT_EQ(Redact("libstd-4bbc60187a344c73.so"), "libstd-4bbc60187a344c73.so");
+  EXPECT_EQ(Redact("/lib/libstd-4bbc60187a344c73.so"), "/lib/libstd-4bbc60187a344c73.so");
+  EXPECT_EQ(Redact("libvfs-1234567890abcdef.so"), "libvfs-1234567890abcdef.so");
+  EXPECT_EQ(Redact("librustc_driver-897e90da9cc472c4.so"), "librustc_driver-897e90da9cc472c4.so");
+  EXPECT_EQ(Redact("libstd-4bbc60187a344c73.so.1"), "libstd-4bbc60187a344c73.so.1");
+  EXPECT_EQ(Redact("1234567890abcdef libstd-4bbc60187a344c73.so fedcba0987654321"),
+            "<REDACTED-HEX: 1> libstd-4bbc60187a344c73.so <REDACTED-HEX: 2>");
+  EXPECT_EQ(Redact("libstd-4BBC60187A344C73.so"), "libstd-<REDACTED-HEX: 3>.so");
+  EXPECT_EQ(Redact("libstd-4bbc60187a344c73"), "libstd-<REDACTED-HEX: 4>");
+  EXPECT_EQ(Redact("libstd-4bbc60187a344c73.socket"), "libstd-<REDACTED-HEX: 4>.socket");
+  EXPECT_EQ(Redact("lib-4bbc60187a344c73.so"), "lib-<REDACTED-HEX: 4>.so");
+  EXPECT_EQ(Redact("std-4bbc60187a344c73.so"), "std-<REDACTED-HEX: 4>.so");
+  EXPECT_EQ(Redact("notlibstd-4bbc60187a344c73.so"), "notlibstd-<REDACTED-HEX: 4>.so");
+  EXPECT_EQ(Redact("4bbc60187a344c73.so"), "<REDACTED-HEX: 4>.so");
+  EXPECT_EQ(Redact("libfoo-1234567890abcdef-4bbc60187a344c73.so"),
+            "libfoo-<REDACTED-HEX: 1>-<REDACTED-HEX: 4>.so");
+  EXPECT_EQ(Redact("libstd-1234567890abcdef1234567890abcdef.so"), "libstd-<REDACTED-HEX: 5>.so");
+}
+
 TEST_F(RedactorTest, RedactsIpv4InFidl) {
   EXPECT_EQ(Redact("ipv4 fidl debug: Ipv4Address { addr: [1, 255, FF, FF] }"),
             "ipv4 fidl debug: Ipv4Address { <REDACTED-IPV4: 1> }");

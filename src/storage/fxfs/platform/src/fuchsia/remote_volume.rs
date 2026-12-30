@@ -1931,7 +1931,16 @@ impl FxRemoteVolume {
         let (scope_guard, vmo) =
             self.open_data_vmo_for_mutation(object_id, zx::Status::ACCESS_DENIED).await?;
         let res = match vmo.paged_handle() {
-            Some(handle) => handle.truncate(length).await.map_err(map_to_status),
+            Some(handle) => {
+                let res = handle.truncate(length).await.map_err(map_to_status);
+                if res.is_ok() {
+                    // `Truncate` expects the caller to update `mtime`/`ctime` on success, so clear
+                    // any kernel `modified` flag raised by `set_stream_size` (and any prior flag
+                    // covered by that timestamp update).
+                    let _ = handle.take_modified();
+                }
+                res
+            }
             None => Err(zx::Status::ACCESS_DENIED),
         };
         drop(vmo);
@@ -1963,7 +1972,17 @@ impl FxRemoteVolume {
         let (_scope_guard, vmo) =
             self.open_data_vmo_for_mutation(object_id, zx::Status::ACCESS_DENIED).await?;
         let res = match vmo.paged_handle() {
-            Some(handle) => handle.allocate(offset..end).await.map_err(map_to_status),
+            Some(handle) => match handle.allocate(offset..end).await.map_err(map_to_status) {
+                Ok(extended) => {
+                    if extended {
+                        // Extending the file expects the caller to update `mtime`/`ctime`, so
+                        // clear any kernel `modified` flag raised by `set_stream_size`.
+                        let _ = handle.take_modified();
+                    }
+                    Ok(())
+                }
+                Err(status) => Err(status),
+            },
             None => Err(zx::Status::ACCESS_DENIED),
         };
         drop(vmo);
@@ -2085,6 +2104,46 @@ impl FxRemoteVolume {
             self.try_replenish_credits().await;
         }
         Ok(())
+    }
+
+    #[trace("oid" => object_id)]
+    async fn handle_take_modified(&self, object_id: u64) -> Result<bool, zx::Status> {
+        self.validate_remote_object_id(object_id)?;
+        self.drain_for_object(object_id).await?;
+        let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+        let read_only = self.store.filesystem().options().read_only;
+        loop {
+            match self.node_cache.get_if_cached(object_id)? {
+                Some(TryOpenResult::Opened(vmo)) => {
+                    if read_only || vmo.is_verity() {
+                        return Ok(false);
+                    }
+                    let Some(handle) = vmo.paged_handle() else {
+                        return Ok(false);
+                    };
+                    return match handle.take_modified() {
+                        Ok(modified) => Ok(modified),
+                        Err(_) if vmo.is_verity() || vmo.is_verity_transition() => Ok(false),
+                        Err(status) => Err(status),
+                    };
+                }
+                Some(TryOpenResult::VerityTransition(vmo)) => {
+                    self.wait_for_verity_transition(vmo).await;
+                }
+                None => {
+                    self.store
+                        .tree()
+                        .find_map(&ObjectKey::object(object_id), |item| {
+                            matches!(item.value, ObjectValue::Object { .. }).then_some(())
+                        })
+                        .await
+                        .map_err(map_to_status)?
+                        .flatten()
+                        .ok_or(zx::Status::NOT_FOUND)?;
+                    return Ok(false);
+                }
+            }
+        }
     }
 
     #[trace("oid" => object_id)]
@@ -2305,6 +2364,14 @@ impl FxRemoteVolume {
                             let _ = responder.send(res);
                         },
                         move |this| async move { this.handle_sync(object_id, mode).await },
+                    );
+                }
+                Ok(ffxfs::RemoteVolumeRequest::TakeModified { object_id, responder }) => {
+                    self.spawn_rpc(
+                        move |res| {
+                            let _ = responder.send(res);
+                        },
+                        move |this| async move { this.handle_take_modified(object_id).await },
                     );
                 }
                 Ok(ffxfs::RemoteVolumeRequest::EnableVerity { object_id, options, responder }) => {

@@ -22,6 +22,7 @@ resource(
     visibility = [
         "//src/starnix/modules/erofs:__pkg__",
         "//src/storage/erofs:__subpackages__",
+        "//src/storage/fxfs/test:__pkg__",
     ],
 )
 
@@ -38,5 +39,6 @@ resource(
     visibility = [
         "//src/starnix/modules/erofs:__pkg__",
         "//src/storage/erofs:__subpackages__",
+        "//src/storage/fxfs/test:__pkg__",
     ],
 )

@@ -15,6 +15,7 @@ use netstack3_base::sync::RwLock;
 use netstack3_base::{
     ChecksumOffloadSpec, Device, DeviceIdContext, Inspectable, Inspector, NeverBuffer,
 };
+use netstack3_ip::ipsec::IpsecDeviceMarker;
 
 use crate::internal::base::{DeviceLayerTypes, DeviceReceiveFrameSpec};
 use crate::internal::id::{BaseDeviceId, BasePrimaryDeviceId, BaseWeakDeviceId};
@@ -43,6 +44,8 @@ pub type IpsecPrimaryDeviceId<BT> = BasePrimaryDeviceId<IpsecDevice, BT>;
 pub enum IpsecDevice {}
 
 impl Device for IpsecDevice {}
+
+impl IpsecDeviceMarker for IpsecDevice {}
 
 impl<BT> DeviceBufferSpec<BT> for IpsecDevice {
     type TxBuffer = NeverBuffer;

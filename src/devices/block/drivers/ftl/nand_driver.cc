@@ -131,9 +131,9 @@ const char* NandDriverImpl::Init() {
 const char* NandDriverImpl::Attach(const ftl::Volume* ftl_volume) {
   ftl::VolumeOptions options = {
       .num_blocks = info_.num_blocks,
-      // This should be 2%, but that is of the whole device, not just this partition.
-      // TODO(https://fxbug.dev/42115225): This value should be provided by the stack. For now, use
-      // 2% for small disks (likely tests).
+      // This should be 2% of the whole device, not just this partition. FTL only targets a single
+      // raw NAND configuration where 41 blocks is sufficient, so use that fixed limit for large
+      // devices and 2% of the partition for small disks (likely tests).
       .max_bad_blocks = info_.num_blocks > 1000 ? 41 : info_.num_blocks / 50,
       .block_size = info_.page_size * info_.pages_per_block,
       .page_size = info_.page_size,

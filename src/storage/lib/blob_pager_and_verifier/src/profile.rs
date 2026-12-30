@@ -649,8 +649,11 @@ mod tests {
         let pager = Arc::new(zx::Pager::create(zx::PagerOptions::empty()).unwrap());
         let port = zx::Port::create();
         let port_dup = port.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let (mapper_session, _mapper_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
         let cache = Arc::new(Cache::new(
             mapping_session,
+            mapper_session,
             pager.clone(),
             port,
             zx::Vmo::create(page_size().get()).unwrap(),

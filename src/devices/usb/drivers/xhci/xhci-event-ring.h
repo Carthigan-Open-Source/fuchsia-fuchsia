@@ -234,7 +234,6 @@ class EventRing {
 
   uint16_t interrupter_;
   bool reevaluate_ = false;
-  bool resynchronize_ = false;
 
   // inspect properties do not allow us to read the values we have published,
   // nor do they provide any sort of "max" functionality (only add, subtract,

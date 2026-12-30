@@ -105,7 +105,7 @@ def fuchsia_fidl_cc_library(name, library, binding_type = "cpp_wire", deps = [],
             ":%s" % impl_name,
         ],
         # This is necessary in order to locate generated headers.
-        strip_include_prefix = gen_name + "." + binding_type,
+        includes = [gen_name + "." + binding_type],
         deps = _typed_deps(deps, binding_type) + [
             "@fuchsia_sdk//pkg/fidl_cpp_wire",
             "@fuchsia_sdk//pkg/fidl_cpp_v2",

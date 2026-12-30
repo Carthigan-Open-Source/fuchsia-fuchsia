@@ -413,6 +413,65 @@ async fn data_stats_inspect() {
     fixture.tear_down().await;
 }
 
+#[fuchsia::test]
+async fn data_stats_inspect_deep_directory_tree() {
+    let mut builder = new_builder();
+    builder.with_disk().format_volumes(volumes_spec()).format_data(data_fs_spec());
+    let fixture = builder.build().await;
+
+    fixture.check_fs_type("data", data_fs_type()).await;
+    fixture.check_test_data_file().await;
+
+    // Create a directory chain deeper than fshost's inspect traversal depth cap.
+    let mut dir = fixture.dir("data", fio::PERM_READABLE | fio::PERM_WRITABLE);
+    for _ in 0..80 {
+        dir = fuchsia_fs::directory::open_directory(
+            &dir,
+            "d",
+            fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .await
+        .expect("create nested directory");
+    }
+    drop(dir);
+
+    let selector = format!("realm_builder\\:{}/test-fshost:root", fixture.realm.root.child_name());
+    let inspector = ArchiveReader::inspect()
+        .add_selector(selector)
+        .snapshot()
+        .await
+        .expect("inspect snapshot failed")
+        .into_iter()
+        .next()
+        .and_then(|result| result.payload)
+        .expect("expected one inspect hierarchy");
+
+    assert_data_tree!(inspector, root: contains {
+        data_stats: contains {
+            stats: contains {},
+            data: contains {
+                truncated: true,
+                ssh: {
+                    authorized_keys: {
+                        size: 11u64,
+                        storage_size: NonZeroUintProperty,
+                    },
+                    config: {
+                        size: 0u64,
+                        storage_size: 0u64,
+                    },
+                    size: 11u64,
+                    storage_size: NonZeroUintProperty,
+                },
+                size: 11u64,
+                storage_size: NonZeroUintProperty,
+            },
+        },
+    });
+
+    fixture.tear_down().await;
+}
+
 #[cfg(feature = "fxblob")]
 mod fxblob {
     use super::*;
