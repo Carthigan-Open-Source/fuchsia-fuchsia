@@ -195,7 +195,16 @@ stopping the daemon.
    fx debug cli tracepoint --clear
    ```
 
-15. **Stop the daemon**:
+15. **List loaded libraries** (`libs`):
+   ```bash
+   fx debug cli libs -p 1234
+   ```
+   Output:
+   ```
+   {"success": true, "body": {"process_id": 1234, "modules": [{"load_address": "0x1000", "name": "cobalt.cm", "build_id": "abcd1234"}]}}
+   ```
+
+16. **Stop the daemon**:
    ```bash
    fx debug cli stop
    ```
@@ -348,7 +357,16 @@ For programmatic environments or agents, the same operations can be invoked via 
    }
    ```
 
-15. **Stop the daemon**:
+15. **List loaded libraries**:
+   ```bash
+   fx debug cli --json '{"command": "libs", "pid": 1234}'
+   ```
+   Output:
+   ```
+   {"success": true, "body": {"process_id": 1234, "modules": [{"load_address": "0x1000", "name": "cobalt.cm", "build_id": "abcd1234"}]}}
+   ```
+
+16. **Stop the daemon**:
    ```bash
    fx debug cli --json '{"command": "stop"}'
    ```
@@ -372,6 +390,7 @@ For programmatic environments or agents, the same operations can be invoked via 
 | `continue` | `continue <thread_id>` | `continue` |
 | `stack-trace` | `stack-trace (-t <id> \| -p <pid>) [-r] [--force-remote-unwind] [--unwinder <name>]` | `stack-trace` |
 | `modules` | `modules [-p <pid>] [-f <filter>] [-r]` | `modules` |
+| `libs` | `libs [-p <pid>] [-r]` | `libs` |
 | `aspace` | `aspace [<addr>] [-p <pid>] [-f <filter>]` | `aspace` |
 | `handles` | `handles [-p <pid>] [-f <filter>] [--handle <val> \| -k <koid>]` | `handles` |
 | `mem-read` | `mem-read <addr> [-s <size>] [-p <pid>] [-t <id>]` | `mem-read` |

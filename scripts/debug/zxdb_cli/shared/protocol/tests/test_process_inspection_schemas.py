@@ -28,6 +28,7 @@ from shared.protocol.handles import (
     HandlesResponse,
     HandleVmoInfo,
 )
+from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
 from shared.tests.helpers import ProtocolTestCase
@@ -301,6 +302,63 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
         self.assertEqual(
             DiagnoseHangRequest.response_type, DiagnoseHangResponse
         )
+
+    def test_libs_request_schema(self) -> None:
+        default_req = LibsRequest()
+        self.assertEqual(default_req.command, "libs")
+        self.assertIsNone(default_req.pid)
+        self.assertFalse(default_req.reload)
+        self.assertEqual(LibsRequest.response_type, LibsResponse)
+
+        req = make_request({"command": "libs", "pid": 1234, "reload": True})
+        self.assertIsInstance(req, LibsRequest)
+        assert isinstance(req, LibsRequest)
+        self.assertEqual(req.pid, 1234)
+        self.assertTrue(req.reload)
+
+    def test_libs_response_schema(self) -> None:
+        resp_model = LibsResponse(
+            process_id=1234,
+            modules=[
+                LibModuleEntry(
+                    load_address="0xffffffff80002000",
+                    name="main_bin",
+                    build_id="abcd1234",
+                )
+            ],
+        )
+        wire = serialize(Response(success=True, body=resp_model))
+        raw = json.loads(wire)["body"]
+        self.assertEqual(raw["process_id"], 1234)
+        self.assertEqual(len(raw["modules"]), 1)
+        self.assertEqual(
+            raw["modules"][0]["load_address"], "0xffffffff80002000"
+        )
+        self.assertEqual(raw["modules"][0]["name"], "main_bin")
+        self.assertEqual(raw["modules"][0]["build_id"], "abcd1234")
+        self.assertNotIn("loadAddress", raw["modules"][0])
+        self.assertNotIn("buildId", raw["modules"][0])
+
+        decoded = deserialize_response(wire, LibsRequest(pid=1234))
+        self.assertTrue(decoded.success)
+        self.assertEqual(decoded.body, resp_model)
+
+        self.assertEqual(
+            LibModuleEntry(
+                load_address="0x0", name="zero.so", build_id=""
+            ).load_address,
+            "0x0",
+        )
+        for bad_addr in ("", "4096", "0x", "0x10000000000000000", 4096, True):
+            with self.assertRaises(ValidationError):
+                LibModuleEntry.model_validate(
+                    {"load_address": bad_addr, "name": "a.so", "build_id": "1"}
+                )
+
+        with self.assertRaises(ValidationError):
+            LibModuleEntry.model_validate(
+                {"loadAddress": "0x1000", "name": "a.so", "buildId": "1"}
+            )
 
 
 if __name__ == "__main__":

@@ -237,6 +237,7 @@ if (is_host) {
       "handlers/get_state.py",
       "handlers/handles.py",
       "handlers/hello.py",
+      "handlers/libs.py",
       "handlers/mem_read.py",
       "handlers/modules.py",
       "handlers/next_req.py",

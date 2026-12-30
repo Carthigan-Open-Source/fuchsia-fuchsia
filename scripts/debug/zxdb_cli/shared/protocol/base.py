@@ -3,9 +3,10 @@
 # found in the LICENSE file.
 
 import functools
+import re
 import typing
 from collections.abc import Mapping, Sequence
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Final, Generic, TypeVar
 
 from pydantic import (
     AliasChoices,
@@ -16,11 +17,32 @@ from pydantic import (
     field_validator,
 )
 
-PROTOCOL_VERSION = 26
+PROTOCOL_VERSION = 27
 
 THREAD_ID_ALIAS = AliasChoices("thread_id", "threadId")
 
+HEX_UINT64_RE: Final = re.compile(r"^0[xX][0-9a-fA-F]+$")
+MAX_UINT64: Final = (1 << 64) - 1
+
 T_Resp = TypeVar("T_Resp")
+
+
+def format_hex_uint64(val: int) -> str:
+    """Formats a signed or unsigned 64-bit integer as a 0x-prefixed hex string."""
+    return f"0x{val & MAX_UINT64:x}"
+
+
+def validate_hex_uint64(value: str, field_name: str) -> str:
+    """Validates that `value` is a `0x`-prefixed unsigned 64-bit hex string."""
+    if not HEX_UINT64_RE.fullmatch(value):
+        raise ValueError(
+            f"{field_name} must be a 0x-prefixed hex string, got {value!r}"
+        )
+    if int(value, 16) > MAX_UINT64:
+        raise ValueError(
+            f"{field_name} exceeds 64-bit unsigned range: {value!r}"
+        )
+    return value
 
 
 def _normalize_event_thread_ids(

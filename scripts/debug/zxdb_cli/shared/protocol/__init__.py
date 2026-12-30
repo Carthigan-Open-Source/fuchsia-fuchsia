@@ -61,6 +61,7 @@ from shared.protocol.handles import (
     HandleVmoInfo,
 )
 from shared.protocol.hello import HelloRequest
+from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import (
     MemoryRowEntry,
     MemReadRequest,
@@ -111,6 +112,7 @@ RequestType = Annotated[
     | GetStateRequest
     | HandlesRequest
     | HelloRequest
+    | LibsRequest
     | MemReadRequest
     | ModulesRequest
     | NextRequest
@@ -135,6 +137,7 @@ ResponseType = (
     | ProcessStackTraceResponse
     | AsyncBacktraceResponse
     | ModulesResponse
+    | LibsResponse
     | AspaceResponse
     | HandlesResponse
     | MemReadResponse
@@ -166,6 +169,9 @@ __all__ = [
     "HandleInfo",
     "HandlesRequest",
     "HandlesResponse",
+    "LibModuleEntry",
+    "LibsRequest",
+    "LibsResponse",
     "HandleVmoInfo",
     "MemoryRowEntry",
     "MemReadRequest",

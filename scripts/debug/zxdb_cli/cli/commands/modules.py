@@ -12,7 +12,7 @@ class Command(BaseCommand):
     """CLI command definition for `modules`."""
 
     COMMAND_NAME = COMMAND_NAME
-    ALIASES = ["libs", "sym-stat", "sym_stat"]
+    ALIASES = ["sym-stat", "sym_stat"]
 
     @staticmethod
     def register_cli(subparsers: Any) -> None:

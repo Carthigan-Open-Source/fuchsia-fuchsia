@@ -90,6 +90,7 @@ if (is_host) {
       "commands/finish.py",
       "commands/get_state.py",
       "commands/handles.py",
+      "commands/libs.py",
       "commands/location_utils.py",
       "commands/mem_read.py",
       "commands/modules.py",

@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "zxdb-cli Protocol Schema",
     "description": "JSON schema for requests and responses in the zxdb-cli UDS protocol",
-    "version": 26,
+    "version": 27,
     "requests": {
         "$defs": {
             "AspaceRequest": {
@@ -872,6 +872,60 @@
                     "version"
                 ],
                 "title": "HelloRequest",
+                "type": "object"
+            },
+            "LibsRequest": {
+                "description": "Request loaded modules (libraries) for a process.",
+                "properties": {
+                    "command": {
+                        "const": "libs",
+                        "default": "libs",
+                        "title": "Command",
+                        "type": "string"
+                    },
+                    "last_seen_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Last Seen Seq"
+                    },
+                    "ack_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Ack Seq"
+                    },
+                    "pid": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Pid"
+                    },
+                    "reload": {
+                        "default": false,
+                        "title": "Reload",
+                        "type": "boolean"
+                    }
+                },
+                "title": "LibsRequest",
                 "type": "object"
             },
             "MemReadRequest": {
@@ -1907,6 +1961,7 @@
                 "get-state": "#/$defs/GetStateRequest",
                 "handles": "#/$defs/HandlesRequest",
                 "hello": "#/$defs/HelloRequest",
+                "libs": "#/$defs/LibsRequest",
                 "mem-read": "#/$defs/MemReadRequest",
                 "modules": "#/$defs/ModulesRequest",
                 "next": "#/$defs/NextRequest",
@@ -1965,6 +2020,9 @@
             },
             {
                 "$ref": "#/$defs/HelloRequest"
+            },
+            {
+                "$ref": "#/$defs/LibsRequest"
             },
             {
                 "$ref": "#/$defs/MemReadRequest"
@@ -2762,6 +2820,53 @@
                 "title": "HandlesResponse",
                 "type": "object"
             },
+            "LibModuleEntry": {
+                "additionalProperties": false,
+                "description": "Information about a loaded module in the target process.",
+                "properties": {
+                    "load_address": {
+                        "title": "Load Address",
+                        "type": "string"
+                    },
+                    "name": {
+                        "title": "Name",
+                        "type": "string"
+                    },
+                    "build_id": {
+                        "title": "Build Id",
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "load_address",
+                    "name",
+                    "build_id"
+                ],
+                "title": "LibModuleEntry",
+                "type": "object"
+            },
+            "LibsResponse": {
+                "additionalProperties": false,
+                "description": "Response containing loaded modules for a process.",
+                "properties": {
+                    "process_id": {
+                        "title": "Process Id",
+                        "type": "integer"
+                    },
+                    "modules": {
+                        "items": {
+                            "$ref": "#/$defs/LibModuleEntry"
+                        },
+                        "title": "Modules",
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "process_id"
+                ],
+                "title": "LibsResponse",
+                "type": "object"
+            },
             "MemReadResponse": {
                 "additionalProperties": false,
                 "description": "Structured response for the mem-read command.",
@@ -3504,6 +3609,9 @@
                     },
                     {
                         "$ref": "#/$defs/ModulesResponse"
+                    },
+                    {
+                        "$ref": "#/$defs/LibsResponse"
                     },
                     {
                         "$ref": "#/$defs/AspaceResponse"

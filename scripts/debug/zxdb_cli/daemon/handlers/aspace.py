@@ -12,6 +12,7 @@ from shared.protocol.aspace import (
     AspaceRequest,
     AspaceResponse,
 )
+from shared.protocol.base import format_hex_uint64
 from zxdb_dap import ZxdbAddressRegion, ZxdbAspaceArguments
 
 __all__ = ["COMMAND_NAME", "handle"]
@@ -20,13 +21,8 @@ if TYPE_CHECKING:
     from daemon.daemon import Daemon
 
 _MAX_DAP_INT64 = (1 << 63) - 1
-_UINT64_MASK = (1 << 64) - 1
 _HEX_ADDR_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
 _DEC_ADDR_RE = re.compile(r"^[0-9]+$")
-
-
-def _format_hex_address(val: int) -> str:
-    return f"0x{val & _UINT64_MASK:x}"
 
 
 def _parse_address(raw: str | None) -> tuple[int | None, str | None]:
@@ -53,7 +49,7 @@ def _parse_address(raw: str | None) -> tuple[int | None, str | None]:
 def _to_region_entry(region: ZxdbAddressRegion) -> AddressRegionEntry:
     return AddressRegionEntry(
         name=region.name,
-        base=_format_hex_address(region.base),
+        base=format_hex_uint64(region.base),
         size=region.size,
         depth=region.depth,
         mmu_flags=region.mmu_flags,

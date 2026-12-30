@@ -5,19 +5,18 @@
 import re
 from typing import TYPE_CHECKING, Final
 
-from shared.protocol.base import Response
+from shared.protocol.base import Response, format_hex_uint64
 from shared.protocol.modules import (
     COMMAND_NAME,
     ModuleEntry,
     ModulesRequest,
     ModulesResponse,
 )
-from zxdb_dap import ZxdbConsoleCommandArguments
+from zxdb_dap import ZxdbConsoleCommandArguments, ZxdbLibsArguments
 
 __all__ = [
     "COMMAND_NAME",
     "handle",
-    "parse_libs_output",
     "parse_sym_stat_output",
 ]
 
@@ -28,17 +27,6 @@ if TYPE_CHECKING:
 # 2 spaces, while per-module key-value attributes are indented by 4 spaces.
 _SYM_MODULE_INDENT: Final[str] = "  "
 _SYM_ATTR_INDENT: Final[str] = "    "
-
-_LIBS_ROW_RE = re.compile(
-    r"""
-    ^\s*
-    (?P<base>0x[0-9a-fA-F]+)      # Module load address in hex
-    \s+
-    (?P<name>\S.*?)               # Module or shared library name
-    \s*$
-    """,
-    re.VERBOSE,
-)
 
 _PROCESS_SYM_HEADER_RE = re.compile(r"^\s*Process\s+\d+\s+symbol status\s*$")
 _SYM_BASE_RE = re.compile(r"^\s*Base:\s*(?P<base>0x[0-9a-fA-F]+)\s*$")
@@ -59,21 +47,6 @@ _SYM_FILES_INDEXED_RE = re.compile(
     r"^\s*Source files indexed:\s*(?P<count>\d+)\s*$"
 )
 _SYM_FUNCS_INDEXED_RE = re.compile(r"^\s*Symbols indexed:\s*(?P<count>\d+)\s*$")
-
-
-def parse_libs_output(text: str) -> list[ModuleEntry]:
-    """Parses `zxdb` `libs` table output into `ModuleEntry` items."""
-    entries: list[ModuleEntry] = []
-    for line in text.splitlines():
-        m = _LIBS_ROW_RE.match(line)
-        if m:
-            entries.append(
-                ModuleEntry(
-                    name=m.group("name").strip(),
-                    base=m.group("base").lower(),
-                )
-            )
-    return entries
 
 
 def _build_module_entry(
@@ -165,13 +138,13 @@ def parse_sym_stat_output(text: str) -> list[ModuleEntry]:
 def _merge_module_entries(
     libs_entries: list[ModuleEntry], sym_entries: list[ModuleEntry]
 ) -> list[ModuleEntry]:
-    """Merges `libs` and `sym-stat` module entries by base address."""
+    """Merges `zxdb.Libs` and `sym-stat` module entries by base address."""
     by_base: dict[str, ModuleEntry] = {e.base.lower(): e for e in libs_entries}
     for sym in sym_entries:
         key = sym.base.lower()
         if key in by_base:
             existing = by_base[key]
-            existing.build_id = sym.build_id
+            existing.build_id = sym.build_id or existing.build_id
             existing.symbols_loaded = sym.symbols_loaded
             existing.symbol_file = sym.symbol_file
             existing.files_indexed = sym.files_indexed
@@ -188,7 +161,7 @@ def _merge_module_entries(
 async def handle(
     daemon: Daemon, req: ModulesRequest
 ) -> Response[ModulesResponse]:
-    """Handles a `modules` request by combining `libs` and `sym-stat` output."""
+    """Handles a `modules` request by combining `zxdb.Libs` and `sym-stat` output."""
     if not daemon.zxdb_writer:
         return Response(
             success=False, message="Not connected to zxdb DAP server"
@@ -197,31 +170,30 @@ async def handle(
     pid, err = daemon.resolve_process_id(req.pid)
     if err is not None:
         return Response(success=False, message=err)
-
-    libs_cmd = daemon.scope_console_command(
-        "libs --reload" if req.force_reload else "libs", pid
-    )
+    if pid is None:
+        return Response(success=False, message="No active processes found")
 
     try:
-        libs_resp = await daemon.dap_client.zxdb_console_command(
-            ZxdbConsoleCommandArguments(
-                command=libs_cmd,
+        libs_resp = await daemon.dap_client.zxdb_libs(
+            ZxdbLibsArguments(
+                process_id=pid,
+                reload=True if req.force_reload else None,
             )
         )
-        if not libs_resp.success or libs_resp.body is None:
+        if not libs_resp.success:
             return Response(
                 success=False,
                 message=libs_resp.message or "Failed to query modules via libs",
             )
 
-        libs_text = libs_resp.body.output or ""
-        libs_entries = parse_libs_output(libs_text)
-        if (
-            not libs_entries
-            and "Load address" not in libs_text
-            and libs_text.strip()
-        ):
-            return Response(success=False, message=libs_text.strip())
+        libs_entries = [
+            ModuleEntry(
+                name=m.name,
+                base=format_hex_uint64(m.load_address),
+                build_id=m.build_id or None,
+            )
+            for m in libs_resp.body.modules
+        ]
 
         sym_resp = await daemon.dap_client.zxdb_console_command(
             ZxdbConsoleCommandArguments(

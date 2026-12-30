@@ -35,6 +35,7 @@ py_library(
         "protocol/get_state.py",
         "protocol/handles.py",
         "protocol/hello.py",
+        "protocol/libs.py",
         "protocol/mem_read.py",
         "protocol/modules.py",
         "protocol/next_request.py",
