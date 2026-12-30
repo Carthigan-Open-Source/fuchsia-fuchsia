@@ -5,6 +5,7 @@
 #include "src/devices/usb/drivers/xhci/xhci-transfer-ring.h"
 
 #include <lib/dma-buffer/buffer.h>
+#include <lib/fit/defer.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
@@ -1001,6 +1002,506 @@ TEST_F(TransferRingHarness, LifecycleOperationsResetResynchronize) {
   ring->TakeBuffersAndDeinitIfActive(&taken);
   EXPECT_FALSE(ring->resynchronize());
   EXPECT_FALSE(taken.is_empty());
+}
+
+TEST_F(TransferRingHarness, AssignContextSnapshotCancelRetiresPrefixAndAdvancesDequeue) {
+  auto ring = this->ring();
+  auto cleanup_pending = fit::defer([ring] { (void)ring->TakePendingTRBs(); });
+
+  // Production USB endpoints enqueue multi-TRB TDs via AllocateTRB() +
+  // AssignContext() rather than AddTRB(). Verify PeekEnqueueSnapshot() and
+  // CompleteCancelToSnapshot() operate on AssignContext() pending_seq entries
+  // and advance dequeue_trb_ to the post-snapshot TD boundary.
+  auto enqueue_multi_trb_td = [&] -> TRB* {
+    TRB* first = nullptr;
+    TRB* second = nullptr;
+    EXPECT_OK(ring->AllocateTRB(&first, nullptr));
+    EXPECT_OK(ring->AllocateTRB(&second, nullptr));
+    auto ctx = ring->AllocateContext();
+    EXPECT_TRUE(ctx);
+    if (!first || !second || !ctx) {
+      return nullptr;
+    }
+    EXPECT_OK(ring->AssignContext(second, ctx, first));
+    return second;
+  };
+
+  TRB* td1_last = enqueue_multi_trb_td();
+  ASSERT_NE(td1_last, nullptr);
+  auto first_snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(first_snap.is_ok());
+  EXPECT_EQ(first_snap->last_pending_seq, 1u);
+
+  TRB* td2_last = enqueue_multi_trb_td();
+  ASSERT_NE(td2_last, nullptr);
+
+  auto snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap.is_ok());
+  EXPECT_EQ(snap->last_pending_seq, 2u);
+  EXPECT_TRUE(snap->crcr.RCS());
+  TRB* const snap_virt = ring->PhysToVirt(snap->crcr.PTR());
+  ASSERT_NE(snap_virt, nullptr);
+
+  TRB* td3_last = enqueue_multi_trb_td();
+  ASSERT_NE(td3_last, nullptr);
+
+  auto cancel_trbs = ring->CompleteCancelToSnapshot(*snap, /*advance_dequeue=*/true);
+  ASSERT_EQ(cancel_trbs.size_slow(), 2u);
+  EXPECT_EQ(cancel_trbs.front().trb, td1_last);
+  EXPECT_EQ(cancel_trbs.back().trb, td2_last);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap_virt);
+  EXPECT_TRUE(ring->HasPendingTRBsForTesting());
+
+  // The remaining pending entry must be td3_last and complete cleanly.
+  std::unique_ptr<TRBContext> completed;
+  ASSERT_OK(ring->CompleteTRB(td3_last, &completed));
+  ASSERT_TRUE(completed);
+  EXPECT_EQ(completed->trb, td3_last);
+  EXPECT_FALSE(ring->HasPendingTRBsForTesting());
+}
+
+TEST_F(TransferRingHarness, CompleteCancelToSnapshotRejectsInvalidTargetsAndRetiresPrefix) {
+  auto ring = this->ring();
+  auto cleanup_pending = fit::defer([ring] { (void)ring->TakePendingTRBs(); });
+  auto add_trb = [ring] {
+    auto ctx = ring->AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx)));
+  };
+  const size_t trb_per_segment = zx_system_get_page_size() / sizeof(TRB);
+  // Leave 3 usable slots before the Link TRB so queueing one post-snapshot
+  // TRB stays in segment 0 rather than expanding the ring.
+  const size_t initial_trbs = trb_per_segment - 4;
+
+  auto initial_peek = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(initial_peek.is_ok());
+  EXPECT_EQ(initial_peek->last_pending_seq, 0u);
+  TRB* const segment_start = ring->PhysToVirt(initial_peek->crcr.PTR());
+  ASSERT_NE(segment_start, nullptr);
+
+  for (size_t i = 0; i < initial_trbs; ++i) {
+    ASSERT_NO_FATAL_FAILURE(add_trb());
+  }
+
+  // PeekEnqueueSnapshot captures PCS == 1 (RCS == 1) so SetPtr() sets DCS=1.
+  auto snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap.is_ok());
+  EXPECT_TRUE(snap->crcr.RCS());
+  EXPECT_EQ(snap->last_pending_seq, initial_trbs);
+  TRB* const snap_virt = ring->PhysToVirt(snap->crcr.PTR());
+  ASSERT_NE(snap_virt, nullptr);
+  SetTRDequeuePointer dcs1_cmd;
+  dcs1_cmd.SetPtr(snap->crcr);
+  EXPECT_EQ(dcs1_cmd.DCS(), 1u);
+
+  // Zero last_pending_seq does not drain, advance dequeue_trb_, or clear
+  // resynchronize_ even with valid PTR.
+  auto zero_seq_snap = *snap;
+  zero_seq_snap.last_pending_seq = 0;
+  ring->set_resynchronize(true);
+  EXPECT_TRUE(ring->CompleteCancelToSnapshot(zero_seq_snap, /*advance_dequeue=*/true).is_empty());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), segment_start);
+  EXPECT_TRUE(ring->resynchronize());
+  ring->set_resynchronize(false);
+
+  // Enqueue a post-snapshot TRB before completing cancel: only snapshot
+  // prefix retires, resynchronize_ clears, and post-snapshot TRB remains.
+  ASSERT_NO_FATAL_FAILURE(add_trb());
+  ring->set_resynchronize(true);
+  auto cancel_trbs = ring->CompleteCancelToSnapshot(*snap, /*advance_dequeue=*/true);
+  EXPECT_EQ(cancel_trbs.size_slow(), initial_trbs);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap_virt);
+  EXPECT_FALSE(ring->resynchronize());
+  EXPECT_TRUE(ring->HasPendingTRBsForTesting());
+
+  // Add the remaining 2 usable TRBs to cross Link TRB and wrap with PCS=0
+  // without segment expansion (proving dequeue_trb_ advanced to snap PTR).
+  ASSERT_NO_FATAL_FAILURE(add_trb());
+  auto partial_snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(partial_snap.is_ok());
+  ASSERT_NO_FATAL_FAILURE(add_trb());
+  auto wrapped_snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(wrapped_snap.is_ok());
+  EXPECT_EQ(ring->PhysToVirt(wrapped_snap->crcr.PTR()), segment_start);
+  EXPECT_FALSE(wrapped_snap->crcr.RCS());
+  SetTRDequeuePointer dcs0_cmd;
+  dcs0_cmd.SetPtr(wrapped_snap->crcr);
+  EXPECT_EQ(dcs0_cmd.DCS(), 0u);
+
+  // advance_dequeue == false retires the prefix without advancing dequeue_trb_
+  // and keeps resynchronize_ set while trailing entries remain.
+  ring->set_resynchronize(true);
+  auto partial_no_adv = ring->CompleteCancelToSnapshot(*partial_snap, /*advance_dequeue=*/false);
+  EXPECT_EQ(partial_no_adv.size_slow(), 2u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap_virt);
+  EXPECT_TRUE(ring->HasPendingTRBsForTesting());
+  EXPECT_TRUE(ring->resynchronize());
+
+  // Emptying pending_trbs_ with advance_dequeue == false clears resynchronize_
+  // without advancing dequeue_trb_.
+  auto no_advance_trbs = ring->CompleteCancelToSnapshot(*wrapped_snap, /*advance_dequeue=*/false);
+  EXPECT_EQ(no_advance_trbs.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap_virt);
+  EXPECT_FALSE(ring->HasPendingTRBsForTesting());
+  EXPECT_FALSE(ring->resynchronize());
+  EXPECT_FALSE(ring->IsDequeueAtEnqueueForTesting());
+
+  // Zero, unmapped, cross-ring, Link-TRB, unchanged-target, mismatched
+  // dequeue_generation, and inactive (null trbs_) states fail target
+  // validation without advancing dequeue_trb_, updating
+  // last_cancel_dequeue_seq_, or clearing resynchronize_ when no TRBs retire.
+  ring->set_resynchronize(true);
+  auto expect_rejected = [&](const char* label, const TransferRing::EnqueueSnapshot& candidate) {
+    SCOPED_TRACE(label);
+    EXPECT_TRUE(ring->CompleteCancelToSnapshot(candidate, /*advance_dequeue=*/true).is_empty());
+    EXPECT_EQ(ring->dequeue_trb_for_testing(), snap_virt);
+    EXPECT_TRUE(ring->resynchronize());
+  };
+  auto bad_snap = *wrapped_snap;
+  bad_snap.crcr = CRCR::Get(0).FromValue(0);
+  expect_rejected("zero_phys", bad_snap);
+  ASSERT_EQ(ring->PhysToVirt(0x1000), nullptr);
+  bad_snap.crcr = CRCR::Get(0).FromValue(0x1000);
+  expect_rejected("unmapped_phys", bad_snap);
+  zx_paddr_t other_ring_phys = 0;
+  {
+    auto other_state = driver_test().driver()->GetDeviceState(1);
+    ASSERT_TRUE(other_state);
+    fbl::AutoLock _(&other_state->transaction_lock());
+    auto other_snap = other_state->GetEndpoint(0).transfer_ring().PeekEnqueueSnapshot(0);
+    ASSERT_OK(other_snap.status_value());
+    other_ring_phys = other_snap->crcr.PTR();
+  }
+  ASSERT_NE(other_ring_phys, 0u);
+  EXPECT_EQ(ring->PhysToVirt(other_ring_phys), nullptr);
+  bad_snap.crcr = CRCR::Get(0).FromValue(other_ring_phys);
+  expect_rejected("other_ring_phys", bad_snap);
+  bad_snap.crcr = CRCR::Get(0).FromValue(ring->VirtToPhys(segment_start + trb_per_segment - 1));
+  expect_rejected("link_trb", bad_snap);
+  bad_snap.crcr = CRCR::Get(0).FromValue(ring->VirtToPhys(snap_virt));
+  expect_rejected("unchanged_target", bad_snap);
+  auto future_gen_snap = *wrapped_snap;
+  ++future_gen_snap.dequeue_generation;
+  expect_rejected("future_gen", future_gen_snap);
+  const TransferRing::State saved_state = ring->SaveState();
+  ring->Restore(TransferRing::State{.trbs = nullptr, .pcs = saved_state.pcs});
+  expect_rejected("inactive_ring", *wrapped_snap);
+  ring->Restore(saved_state);
+  EXPECT_FALSE(ring->IsDequeueAtEnqueueForTesting());
+
+  auto final_advance = ring->CompleteCancelToSnapshot(*wrapped_snap, /*advance_dequeue=*/true);
+  EXPECT_TRUE(final_advance.is_empty());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), segment_start);
+  EXPECT_FALSE(ring->resynchronize());
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+
+  // PeekEnqueueSnapshot() when !AvailableSlots(2) must NOT expand the ring;
+  // subsequent AddTRB() (AllocInternal()) expands the ring and overwrites the
+  // snapshotted slot with a Control::Link TRB, which CompleteCancelToSnapshot()
+  // must reject for dequeue advancement.
+  const size_t fill_to_expand = trb_per_segment - 3;
+  for (size_t i = 0; i < fill_to_expand; ++i) {
+    ASSERT_NO_FATAL_FAILURE(add_trb());
+  }
+  auto expand_snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(expand_snap.is_ok());
+  TRB* const expand_slot = ring->PhysToVirt(expand_snap->crcr.PTR());
+  ASSERT_NE(expand_slot, nullptr);
+  EXPECT_NE(Control::FromTRB(expand_slot).Type(), Control::Link);
+
+  ASSERT_NO_FATAL_FAILURE(add_trb());
+  EXPECT_EQ(Control::FromTRB(expand_slot).Type(), Control::Link);
+
+  ring->set_resynchronize(true);
+  auto expand_trbs = ring->CompleteCancelToSnapshot(*expand_snap, /*advance_dequeue=*/true);
+  EXPECT_EQ(expand_trbs.size_slow(), fill_to_expand);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), segment_start);
+  EXPECT_TRUE(ring->HasPendingTRBsForTesting());
+  EXPECT_TRUE(ring->resynchronize());
+}
+
+TEST_F(TransferRingHarness, CompleteCancelToSnapshotRespectsDequeueGeneration) {
+  auto ring = this->ring();
+  auto cleanup_pending = fit::defer([ring] { (void)ring->TakePendingTRBs(); });
+  auto enqueue_trb = [ring](TRB** out_trb = nullptr) {
+    auto peek = ring->PeekEnqueueSnapshot(0);
+    ASSERT_TRUE(peek.is_ok());
+    TRB* const slot = ring->PhysToVirt(peek->crcr.PTR());
+    ASSERT_NE(slot, nullptr);
+    auto ctx = ring->AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring->AddTRB(TRB(), std::move(ctx)));
+    if (out_trb != nullptr) {
+      *out_trb = slot;
+    }
+  };
+
+  // 1a. FIFO overlapping snapshots advance monotonically; duplicates no-op.
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto fifo_snap1 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(fifo_snap1.is_ok());
+  TRB* const fifo_virt1 = ring->PhysToVirt(fifo_snap1->crcr.PTR());
+  ASSERT_NE(fifo_virt1, nullptr);
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto fifo_snap2 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(fifo_snap2.is_ok());
+  TRB* const fifo_virt2 = ring->PhysToVirt(fifo_snap2->crcr.PTR());
+  ASSERT_NE(fifo_virt2, nullptr);
+
+  auto fifo_trbs1 = ring->CompleteCancelToSnapshot(*fifo_snap1, /*advance_dequeue=*/true);
+  EXPECT_EQ(fifo_trbs1.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), fifo_virt1);
+  EXPECT_FALSE(ring->IsDequeueAtEnqueueForTesting());
+
+  auto fifo_trbs2 = ring->CompleteCancelToSnapshot(*fifo_snap2, /*advance_dequeue=*/true);
+  EXPECT_EQ(fifo_trbs2.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), fifo_virt2);
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+
+  ring->set_resynchronize(true);
+  EXPECT_TRUE(ring->CompleteCancelToSnapshot(*fifo_snap2, /*advance_dequeue=*/true).is_empty());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), fifo_virt2);
+  EXPECT_TRUE(ring->resynchronize());
+  ring->set_resynchronize(false);
+
+  // 1b. Out-of-order overlapping snapshots cannot rewind dequeue_trb_.
+  // Enqueue two TRBs before snap1 so snap1->last_pending_seq is more than
+  // one past 1a's watermark (last_cancel_dequeue_seq_ must jump, not ++).
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto snap1 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap1.is_ok());
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto snap2 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap2.is_ok());
+  TRB* const snap2_virt = ring->PhysToVirt(snap2->crcr.PTR());
+  ASSERT_NE(snap2_virt, nullptr);
+
+  auto trbs2 = ring->CompleteCancelToSnapshot(*snap2, /*advance_dequeue=*/true);
+  EXPECT_EQ(trbs2.size_slow(), 3u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap2_virt);
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+
+  auto trbs1 = ring->CompleteCancelToSnapshot(*snap1, /*advance_dequeue=*/true);
+  EXPECT_TRUE(trbs1.is_empty());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap2_virt);
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+
+  // 2. Concurrent CompleteTRB increments dequeue_generation_ so a stale
+  // snapshot still drains prefix entries without moving dequeue_trb_.
+  TRB* trb_for_complete = nullptr;
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb(&trb_for_complete));
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto snap3 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap3.is_ok());
+  std::unique_ptr<TRBContext> completed;
+  ASSERT_OK(ring->CompleteTRB(trb_for_complete, &completed));
+  TRB* const deq_after_complete = ring->dequeue_trb_for_testing();
+  auto post_complete_cancel = ring->CompleteCancelToSnapshot(*snap3, /*advance_dequeue=*/true);
+  EXPECT_EQ(post_complete_cancel.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), deq_after_complete);
+  EXPECT_FALSE(ring->HasPendingTRBsForTesting());
+
+  // 3. TakePendingTRBsUntil() and TakePendingTRBs(true) bump generation too.
+  TRB* trb_for_until = nullptr;
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb(&trb_for_until));
+  auto snap4 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap4.is_ok());
+  auto partial = ring->TakePendingTRBsUntil(trb_for_until);
+  EXPECT_EQ(partial.size_slow(), 1u);
+  TRB* const deq_after_until = ring->dequeue_trb_for_testing();
+  auto post_until_cancel = ring->CompleteCancelToSnapshot(*snap4, /*advance_dequeue=*/true);
+  EXPECT_EQ(post_until_cancel.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), deq_after_until);
+
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto snap5 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap5.is_ok());
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto drained = ring->TakePendingTRBs(/*advance_dequeue=*/true);
+  EXPECT_EQ(drained.size_slow(), 2u);
+  TRB* const deq_after_drain = ring->dequeue_trb_for_testing();
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+  auto post_drain_cancel = ring->CompleteCancelToSnapshot(*snap5, /*advance_dequeue=*/true);
+  EXPECT_TRUE(post_drain_cancel.is_empty());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), deq_after_drain);
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+
+  // 4. CompleteCommandTRB() also bumps dequeue_generation_.
+  TRB* trb_for_cmd = nullptr;
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb(&trb_for_cmd));
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto snap6 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap6.is_ok());
+  std::unique_ptr<TRBContext> cmd_completed;
+  ASSERT_OK(ring->CompleteCommandTRB(trb_for_cmd, &cmd_completed));
+  TRB* const deq_after_cmd = ring->dequeue_trb_for_testing();
+  auto post_cmd_complete_cancel = ring->CompleteCancelToSnapshot(*snap6, /*advance_dequeue=*/true);
+  EXPECT_EQ(post_cmd_complete_cancel.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), deq_after_cmd);
+
+  // 5. CompleteTRB() failure (ZX_ERR_IO) preserves dequeue_generation_.
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto snap7 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap7.is_ok());
+  TRB* const snap7_virt = ring->PhysToVirt(snap7->crcr.PTR());
+  std::unique_ptr<TRBContext> failed_completed;
+  EXPECT_STATUS(ring->CompleteTRB(nullptr, &failed_completed), ZX_ERR_IO);
+  auto post_fail_cancel = ring->CompleteCancelToSnapshot(*snap7, /*advance_dequeue=*/true);
+  EXPECT_EQ(post_fail_cancel.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap7_virt);
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+
+  // 6. TakePendingTRBs(/*advance_dequeue=*/false) preserves
+  // dequeue_generation_.
+  ASSERT_NO_FATAL_FAILURE(enqueue_trb());
+  auto snap8 = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(snap8.is_ok());
+  TRB* const snap8_virt = ring->PhysToVirt(snap8->crcr.PTR());
+  EXPECT_EQ(ring->TakePendingTRBs(/*advance_dequeue=*/false).size_slow(), 1u);
+  EXPECT_FALSE(ring->IsDequeueAtEnqueueForTesting());
+  auto post_no_adv_drain = ring->CompleteCancelToSnapshot(*snap8, /*advance_dequeue=*/true);
+  EXPECT_TRUE(post_no_adv_drain.is_empty());
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), snap8_virt);
+  EXPECT_TRUE(ring->IsDequeueAtEnqueueForTesting());
+}
+
+TEST_F(TransferRingHarness, CompleteCancelToSnapshotRespectsRingTokenAcrossReinit) {
+  auto ring = this->ring();
+  auto cleanup_pending = fit::defer([ring] { (void)ring->TakePendingTRBs(); });
+  auto add_trb = [](TransferRing& target) {
+    auto ctx = target.AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(target.AddTRB(TRB(), std::move(ctx)));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(add_trb(*ring));
+  auto old_snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(old_snap.is_ok());
+
+  ring->set_resynchronize(true);
+  ring->set_stall(true);
+  ASSERT_OK(ring->Deinit());
+  EXPECT_FALSE(ring->resynchronize());
+  EXPECT_FALSE(ring->stalled());
+  EXPECT_FALSE(ring->active());
+  EXPECT_STATUS(ring->PeekEnqueueSnapshot(0).status_value(), ZX_ERR_BAD_STATE);
+  auto old_drain = ring->CompleteCancelToSnapshot(*old_snap, /*advance_dequeue=*/true);
+  EXPECT_EQ(old_drain.size_slow(), 1u);
+  EXPECT_EQ(ring->dequeue_trb_for_testing(), nullptr);
+
+  // Re-initialize with a fresh ring_token and queue a new-generation TRB.
+  ring->set_resynchronize(true);
+  ASSERT_OK(ring->Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                       /*is_32bit=*/false, /*mmio=*/nullptr, driver_test().driver()));
+  EXPECT_FALSE(ring->resynchronize());
+  TRB* const gen2_deq = ring->dequeue_trb_for_testing();
+  ASSERT_NO_FATAL_FAILURE(add_trb(*ring));
+  auto new_snap = ring->PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(new_snap.is_ok());
+  ASSERT_NE(new_snap->ring_token, old_snap->ring_token);
+
+  // Forged stale or future ring_token with valid new-generation fields must be
+  // rejected without draining, clearing resynchronize_, or moving dequeue.
+  for (uint64_t bad_token : {old_snap->ring_token, new_snap->ring_token + 1}) {
+    SCOPED_TRACE(bad_token);
+    auto forged_snap = *new_snap;
+    forged_snap.ring_token = bad_token;
+    ring->set_resynchronize(true);
+    EXPECT_TRUE(ring->CompleteCancelToSnapshot(forged_snap, /*advance_dequeue=*/true).is_empty());
+    EXPECT_TRUE(ring->resynchronize());
+    EXPECT_TRUE(ring->HasPendingTRBsForTesting());
+    EXPECT_EQ(ring->dequeue_trb_for_testing(), gen2_deq);
+    EXPECT_FALSE(ring->IsDequeueAtEnqueueForTesting());
+  }
+
+  // Multi-generation un-drained orphans (gen1 + gen2 across reinit to gen3):
+  // PeekEnqueueSnapshot() on a newly initialized ring holding prior-gen orphans
+  // reports last_pending_seq == 0, and CompleteCancelToSnapshot(gen2_snap) on
+  // gen3 drains both gen1 and gen2 orphans up to gen2_snap->last_pending_seq
+  // without touching trailing gen2 or gen3 entries or gen3 resynchronize_.
+  TransferRing multi_ring;
+  auto cleanup_multi = fit::defer([&multi_ring] {
+    (void)multi_ring.TakePendingTRBs();
+    (void)multi_ring.DeinitIfActive();
+  });
+  ASSERT_OK(multi_ring.Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                            /*is_32bit=*/false, /*mmio=*/nullptr, driver_test().driver()));
+  ASSERT_NO_FATAL_FAILURE(add_trb(multi_ring));
+  ASSERT_OK(multi_ring.Deinit());
+
+  ASSERT_OK(multi_ring.Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                            /*is_32bit=*/false, /*mmio=*/nullptr, driver_test().driver()));
+  auto gen2_before_enqueue = multi_ring.PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(gen2_before_enqueue.is_ok());
+  EXPECT_EQ(gen2_before_enqueue->last_pending_seq, 0u);
+  ASSERT_NO_FATAL_FAILURE(add_trb(multi_ring));
+  auto gen2_snap = multi_ring.PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(gen2_snap.is_ok());
+  EXPECT_EQ(gen2_snap->last_pending_seq, 2u);
+  ASSERT_NO_FATAL_FAILURE(add_trb(multi_ring));
+  auto gen2_full_snap = multi_ring.PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(gen2_full_snap.is_ok());
+  ASSERT_OK(multi_ring.Deinit());
+
+  ASSERT_OK(multi_ring.Init(zx_system_get_page_size(), driver_test().driver()->bti(), &event_ring(),
+                            /*is_32bit=*/false, /*mmio=*/nullptr, driver_test().driver()));
+  auto gen3_before_enqueue = multi_ring.PeekEnqueueSnapshot(0);
+  ASSERT_TRUE(gen3_before_enqueue.is_ok());
+  EXPECT_EQ(gen3_before_enqueue->last_pending_seq, 0u);
+  TRB* const gen3_deq = multi_ring.dequeue_trb_for_testing();
+  ASSERT_NO_FATAL_FAILURE(add_trb(multi_ring));
+  multi_ring.set_resynchronize(true);
+  auto orphan_trbs = multi_ring.CompleteCancelToSnapshot(*gen2_snap, /*advance_dequeue=*/true);
+  ASSERT_EQ(orphan_trbs.size_slow(), 2u);
+  EXPECT_EQ(orphan_trbs.front().pending_seq, 1u);
+  EXPECT_EQ(orphan_trbs.back().pending_seq, 2u);
+  EXPECT_EQ(multi_ring.dequeue_trb_for_testing(), gen3_deq);
+  EXPECT_TRUE(multi_ring.resynchronize());
+  EXPECT_EQ(multi_ring.TakePendingTRBs().size_slow(), 2u);
+
+  // Stale-token drain on an empty ring terminates cleanly as a no-op.
+  multi_ring.set_resynchronize(true);
+  EXPECT_TRUE(
+      multi_ring.CompleteCancelToSnapshot(*gen2_full_snap, /*advance_dequeue=*/true).is_empty());
+  EXPECT_TRUE(multi_ring.resynchronize());
+}
+
+TEST_F(TransferRingHarness, PeekEnqueueSnapshotMatchesCrcrAndRejectsInvalidStates) {
+  constexpr uint8_t kCapLength = 0x20;
+  TransferRing uninit_ring;
+  EXPECT_STATUS(uninit_ring.PeekEnqueueSnapshot(kCapLength).status_value(), ZX_ERR_BAD_STATE);
+
+  TransferRing* ring = this->ring();
+  const auto peek = ring->PeekEnqueueCommandRingControlRegister(kCapLength);
+  ASSERT_OK(peek.status_value());
+  const auto snap = ring->PeekEnqueueSnapshot(kCapLength);
+  ASSERT_OK(snap.status_value());
+  EXPECT_EQ(snap->crcr.reg_addr(), CRCR::Get(kCapLength).addr());
+  EXPECT_EQ(snap->crcr.reg_addr(), peek->reg_addr());
+  EXPECT_EQ(snap->crcr.reg_value(), peek->reg_value());
+  EXPECT_EQ(snap->dequeue_generation, ring->dequeue_generation());
+  EXPECT_EQ(snap->ring_token, ring->token());
+
+  const size_t link_index = (zx_system_get_page_size() / sizeof(TRB)) - 1;
+  TRB* const segment_start = ring->PhysToVirt(peek->PTR());
+  ASSERT_NE(segment_start, nullptr);
+  const TransferRing::State saved = ring->SaveState();
+
+  TRB unmapped{};
+  ring->Restore(TransferRing::State{.trbs = &unmapped, .pcs = saved.pcs});
+  EXPECT_STATUS(ring->PeekEnqueueSnapshot(0).status_value(), ZX_ERR_BAD_STATE);
+
+  ring->Restore(TransferRing::State{
+      .trbs = reinterpret_cast<TRB*>(reinterpret_cast<uintptr_t>(saved.trbs) + 4),
+      .pcs = saved.pcs});
+  EXPECT_STATUS(ring->PeekEnqueueSnapshot(0).status_value(), ZX_ERR_BAD_STATE);
+
+  ring->Restore(TransferRing::State{.trbs = segment_start + link_index, .pcs = saved.pcs});
+  EXPECT_STATUS(ring->PeekEnqueueSnapshot(0).status_value(), ZX_ERR_BAD_STATE);
+  ring->Restore(saved);
 }
 
 }  // namespace

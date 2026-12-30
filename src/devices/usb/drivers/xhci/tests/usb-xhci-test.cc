@@ -2158,8 +2158,7 @@ zx::result<CRCR> TransferRing::TransferRing::PeekCommandRingControlRegister(uint
   return zx::ok(cr);
 }
 
-zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegister(uint8_t cap_length) {
-  fbl::AutoLock l(&mutex_);
+zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegisterLocked(uint8_t cap_length) {
   if (!trbs_ || !trb_start_phys_ || !hci_) {
     return zx::error(ZX_ERR_BAD_STATE);
   }
@@ -2193,20 +2192,29 @@ zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegister(uint8_t cap
   return zx::ok(cr);
 }
 
+// Resolves exact FakeTRB::phys() harness-wide; unmapped-page and cross-ring
+// address rejection, plus sub-page offset translation, are covered by
+// xhci-transfer-ring-unittest.
+TRB* TransferRing::PhysToVirtLocked(zx_paddr_t paddr) {
+  if (!trbs_ || !hci_) {
+    return nullptr;
+  }
+  FakeTRB* const fake_trb = hci_->GetTestHarness<XhciHarness>()->FindTRBByPhys(paddr);
+  if (!fake_trb) {
+    return nullptr;
+  }
+  return fake_trb->contig.empty() ? static_cast<TRB*>(fake_trb) : fake_trb->contig.data();
+}
+
 void TransferRing::AdvanceDequeueIfUnchanged(uint64_t expected_generation,
                                              zx_paddr_t dequeue_phys) {
   fbl::AutoLock l(&mutex_);
-  if (!trbs_ || !hci_ || dequeue_generation_ != expected_generation || !dequeue_phys ||
+  if (!trbs_ || dequeue_generation_ != expected_generation || !dequeue_phys ||
       (dequeue_phys & 0xf) != 0) {
     return;
   }
-  FakeTRB* const fake_trb = hci_->GetTestHarness<XhciHarness>()->FindTRBByPhys(dequeue_phys);
-  if (!fake_trb) {
-    return;
-  }
-  TRB* const target =
-      fake_trb->contig.empty() ? static_cast<TRB*>(fake_trb) : fake_trb->contig.data();
-  if (Control::FromTRB(target).Type() == Control::Link || dequeue_trb_ == target) {
+  TRB* const target = PhysToVirtLocked(dequeue_phys);
+  if (!target || Control::FromTRB(target).Type() == Control::Link || dequeue_trb_ == target) {
     return;
   }
   SetDequeueTrbLocked(target);
@@ -2234,6 +2242,7 @@ zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext>& c
     return ZX_ERR_INVALID_ARGS;
   }
   context->trb = trb;
+  context->pending_seq = ++next_pending_seq_;
   pending_trbs_.push_back(std::move(context));
   return ZX_OK;
 }
@@ -2301,6 +2310,7 @@ zx_status_t TransferRing::AddTRB(const TRB& trb, std::unique_ptr<TRBContext> con
   alloc_trb->status = trb.status;
   context->token = token_;
   context->trb = alloc_trb;
+  context->pending_seq = ++next_pending_seq_;
   pending_trbs_.push_back(std::move(context));
   return ZX_OK;
 }
@@ -3805,6 +3815,12 @@ TEST_F(XhciMmioHarness, CancelAllAsyncSetTRDequeuePointerUsesCapturedEnqueueAndD
     EXPECT_EQ(deq_trb.ptr & ~0xfULL, expected.PTR());
     EXPECT_EQ(deq_trb.DCS(), static_cast<uint64_t>(pcs));
     EXPECT_EQ(deq_trb.SCT(), 0u);
+    // The queue_reentrantly cases model pre-completion snapshot ordering only;
+    // on real hardware the re-entrant doorbell restarts the Stopped endpoint
+    // (causing SetTRDequeuePointer Context State Error per xHCI 1.2 §4.6.10
+    // and allowing DMA into already-completed request buffers) until doorbell
+    // fencing lands in https://fxrev.dev/2061172 and request pinning lands in
+    // https://fxrev.dev/2011901.
     if (queue_reentrantly) {
       EXPECT_TRUE(reentrant->second_queued.load(std::memory_order_acquire));
       const zx_paddr_t after_ptr = reentrant->post_reentrant_ptr.load(std::memory_order_acquire);
@@ -4230,6 +4246,101 @@ TEST_F(XhciCancelAllDequeueTest, SkipsDequeueAdvanceOnRingLifecycleChange) {
     fbl::AutoLock _(&state->transaction_lock());
     ASSERT_OK(state->GetEndpoint(0).transfer_ring().DeinitIfActive());
   }));
+}
+
+TEST_F(XhciCancelAllDequeueTest, CompleteCancelToSnapshotUsesFakePhysToVirt) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  constexpr uint32_t kDevId = 0;
+  EnableEndpoint(kDevId, kEpAddr, false);
+  xhci->RunUntilIdle();
+  auto state = xhci->GetDeviceState(kDevId);
+  ASSERT_TRUE(state);
+
+  auto first = QueueTrackedRequest(kDevId, kEpAddr, xhci);
+  auto drain_all = fit::defer([&] { DrainPending(state); });
+  zx::result<TransferRing::EnqueueSnapshot> snap = zx::error(ZX_ERR_INTERNAL);
+  TRB* initial_deq = nullptr;
+  TRB* expected_deq = nullptr;
+  uint64_t initial_gen = 0;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto& ring = state->GetEndpoint(0).transfer_ring();
+    initial_gen = ring.dequeue_generation();
+    initial_deq = ring.dequeue_trb_for_testing();
+    expected_deq = ring.SaveState().trbs;
+    snap = ring.PeekEnqueueSnapshot(0);
+    ring.set_resynchronize(true);
+  }
+  ASSERT_OK(snap.status_value());
+  EXPECT_EQ(snap->last_pending_seq, 1u);
+  EXPECT_NE(expected_deq, initial_deq);
+
+  auto second = QueueTrackedRequest(kDevId, kEpAddr, xhci);
+  Endpoint* ep = nullptr;
+  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> retired;
+  bool resync_after = true;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ep = &state->GetEndpoint(0);
+    retired = ep->transfer_ring().CompleteCancelToSnapshot(*snap, /*advance_dequeue=*/true);
+    resync_after = ep->transfer_ring().resynchronize();
+  }
+  size_t retired_count = 0;
+  while (auto ctx = retired.pop_front()) {
+    ++retired_count;
+    if (ctx->request.has_value()) {
+      ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(*ctx->request));
+    }
+  }
+  EXPECT_EQ(retired_count, 1u);
+  EXPECT_TRUE(first->done.signaled());
+  EXPECT_STATUS(first->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+  EXPECT_FALSE(second->done.signaled());
+  EXPECT_FALSE(resync_after);
+
+  RingDeqState after = ReadRingDeq(state);
+  EXPECT_EQ(after.deq, expected_deq);
+  EXPECT_EQ(after.gen, initial_gen);
+  EXPECT_FALSE(after.at_enq);
+
+  EXPECT_EQ(DrainPending(state), 1u);
+  EXPECT_TRUE(second->done.signaled());
+  EXPECT_STATUS(second->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+
+  // Exercise AddTRB()'s sequence assignment, unmapped lookup, and non-contig
+  // FakeTRB resolution through the inline CompleteCancelToSnapshot() path.
+  zx::result<TransferRing::EnqueueSnapshot> add_snap = zx::error(ZX_ERR_INTERNAL);
+  TRB* add_deq = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto& ring = state->GetEndpoint(0).transfer_ring();
+    auto ctx = ring.AllocateContext();
+    ASSERT_NE(ctx, nullptr);
+    ASSERT_OK(ring.AddTRB(TRB{}, std::move(ctx)));
+    add_deq = ring.SaveState().trbs;
+    add_snap = ring.PeekEnqueueSnapshot(0);
+  }
+  ASSERT_OK(add_snap.status_value());
+  EXPECT_EQ(add_snap->last_pending_seq, 3u);
+  EXPECT_NE(add_deq, expected_deq);
+
+  ASSERT_EQ(FindTRBByPhys(0x1000), nullptr);
+  TransferRing::EnqueueSnapshot unmapped = *add_snap;
+  unmapped.crcr = CRCR::Get(0).FromValue(0x1000);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    auto& ring = state->GetEndpoint(0).transfer_ring();
+    EXPECT_EQ(ring.CompleteCancelToSnapshot(unmapped, /*advance_dequeue=*/true).size_slow(), 1u);
+    EXPECT_EQ(ring.dequeue_trb_for_testing(), expected_deq);
+    EXPECT_TRUE(ring.CompleteCancelToSnapshot(*add_snap, /*advance_dequeue=*/true).is_empty());
+  }
+  after = ReadRingDeq(state);
+  EXPECT_EQ(after.deq, add_deq);
+  EXPECT_EQ(after.gen, initial_gen);
+
+  drain_all.cancel();
 }
 
 TEST_F(XhciMmioHarness, CancelAllAsyncReturnsErrorAfterCompletingOnPeekFailure) {

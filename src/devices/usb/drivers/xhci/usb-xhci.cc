@@ -2404,11 +2404,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
             // We can now move everything off of the transfer ring starting at the dequeue pointer
             Endpoint::ScopedTransferCompletion completion_guard;
             fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
-            struct DequeueSnapshot {
-              CRCR crcr;
-              uint64_t dequeue_generation;
-            };
-            std::optional<zx::result<DequeueSnapshot>> new_dequeue;
+            std::optional<zx::result<TransferRing::EnqueueSnapshot>> new_dequeue;
             Endpoint* ep = nullptr;
             {
               fbl::AutoLock _(&state->transaction_lock());
@@ -2427,21 +2423,17 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
                 auto& transfer_ring = ep->transfer_ring();
                 trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
                 if (!trbs.is_empty()) {
-                  // Capture the enqueue pointer, PCS, and dequeue generation under
-                  // transaction_lock() before CompleteCanceledTrbs() without
-                  // expanding the ring so re-entrant queues cannot move
-                  // SetTRDequeuePointer past them (endpoint doorbell fencing is
-                  // tracked separately).
-                  zx::result<CRCR> enqueue =
-                      transfer_ring.PeekEnqueueCommandRingControlRegister(CapLength());
-                  if (enqueue.is_error()) {
-                    new_dequeue = enqueue.take_error();
-                  } else {
-                    new_dequeue = zx::ok(DequeueSnapshot{
-                        .crcr = enqueue.value(),
-                        .dequeue_generation = transfer_ring.dequeue_generation(),
-                    });
-                  }
+                  // Capture enqueue pointer, PCS, and dequeue generation under
+                  // transaction_lock() and a single TransferRing::mutex_ lock
+                  // before CompleteCanceledTrbs() without expanding the ring so
+                  // re-entrant queues cannot move SetTRDequeuePointer past them
+                  // (endpoint doorbell fencing is tracked separately).
+                  // Draining above leaves last_pending_seq == 0; only crcr
+                  // and dequeue_generation are used below.
+                  // TODO(https://fxrev.dev/2011901): Snapshot before
+                  // draining for CompleteCancelToSnapshot() and retire
+                  // AdvanceDequeueIfUnchanged().
+                  new_dequeue = transfer_ring.PeekEnqueueSnapshot(CapLength());
                 }
               }
             }

@@ -202,6 +202,7 @@ zx_status_t TransferRing::AddTRB(const TRB& trb, std::unique_ptr<TRBContext> con
     return ZX_ERR_BAD_STATE;
   }
   context->trb = trbs_;
+  context->pending_seq = ++next_pending_seq_;
   control = Control::Get().FromValue(trb.control);
   control.set_Cycle(pcs_);
   trbs_->ptr = trb.ptr;
@@ -273,6 +274,7 @@ zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext>& c
   context->first_trb = first_trb;
   context->trb = trb;
   context->setup_trb = setup_trb;
+  context->pending_seq = ++next_pending_seq_;
   pending_trbs_.push_back(std::move(context));
   return ZX_OK;
 }
@@ -384,8 +386,7 @@ zx::result<CRCR> TransferRing::TransferRing::PeekCommandRingControlRegister(uint
   return zx::ok(cr);
 }
 
-zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegister(uint8_t cap_length) {
-  fbl::AutoLock l(&mutex_);
+zx::result<CRCR> TransferRing::PeekEnqueueCommandRingControlRegisterLocked(uint8_t cap_length) {
   if (!trbs_) {
     return zx::error(ZX_ERR_BAD_STATE);
   }
