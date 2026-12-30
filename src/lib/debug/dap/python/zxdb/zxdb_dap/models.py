@@ -482,4 +482,48 @@ class ZxdbHandlesResponse(Response):
     )
 
 
+class ZxdbModuleInfo(DapBaseModel):
+    """Module information returned by `zxdb.Libs` request.
+
+    Attributes:
+        load_address: Load address of the module (`int64_t` cast from
+            `uint64_t` base address).
+        name: Name of the module.
+        build_id: ELF build ID of the module.
+    """
+
+    load_address: int = 0
+    name: str
+    build_id: str
+
+
+class ZxdbLibsArguments(DapBaseModel):
+    """Arguments for `zxdb.Libs` request.
+
+    Attributes:
+        process_id: Positive process ID (KOID) to query modules for.
+        reload: Optional flag to force reloading symbols from the target
+            (defaults to False on the server when omitted).
+    """
+
+    process_id: int = Field(gt=0)
+    reload: bool | None = None
+
+
+class ZxdbLibsResponseBody(DapBaseModel):
+    """Body of response to `zxdb.Libs` request.
+
+    Attributes:
+        modules: List of loaded modules sorted by ascending load address.
+    """
+
+    modules: list[ZxdbModuleInfo] = Field(default_factory=list)
+
+
+class ZxdbLibsResponse(Response):
+    """Response to `zxdb.Libs` request."""
+
+    body: ZxdbLibsResponseBody
+
+
 AsyncTaskNode.model_rebuild()

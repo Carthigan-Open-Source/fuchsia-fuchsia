@@ -19,6 +19,9 @@ from zxdb_dap import (
     ZxdbDapClient,
     ZxdbDetachArguments,
     ZxdbHandlesArguments,
+    ZxdbLibsArguments,
+    ZxdbLibsResponse,
+    ZxdbModuleInfo,
     ZxdbPauseArguments,
     ZxdbProcessArguments,
     ZxdbProcessStoppedEvent,
@@ -1623,6 +1626,181 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DapError) as cm:
             await send_task
         self.assertIn("Process not found", str(cm.exception))
+
+    async def test_zxdb_libs(self) -> None:
+        """Tests sending zxdb.Libs request with reload=True and parsing modules."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbLibsArguments(process_id=1001, reload=True)
+
+        send_task = asyncio.create_task(client.zxdb_libs(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.Libs")
+        self.assertEqual(
+            req_val["arguments"],
+            {
+                "processId": 1001,
+                "reload": True,
+            },
+        )
+
+        # Signed int64 representation of high-bit uint64 0xffffffff80002000.
+        high_bit_int64 = -2147475456
+        response: dict[str, Any] = {
+            "seq": 36,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.Libs",
+            "body": {
+                "modules": [
+                    {
+                        "loadAddress": 4096,
+                        "name": "main_bin",
+                        "buildId": "abcd1234",
+                    },
+                    {
+                        "loadAddress": 0x40050123000,
+                        "name": "libc.so",
+                        "buildId": "ef567890",
+                    },
+                    {
+                        "loadAddress": high_bit_int64,
+                        "name": "kernel_vdso.so",
+                        "buildId": "feedface",
+                    },
+                ]
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(len(resp.body.modules), 3)
+        self.assertEqual(resp.body.modules[0].load_address, 4096)
+        self.assertEqual(resp.body.modules[0].name, "main_bin")
+        self.assertEqual(resp.body.modules[0].build_id, "abcd1234")
+        self.assertEqual(resp.body.modules[1].load_address, 0x40050123000)
+        self.assertEqual(resp.body.modules[1].name, "libc.so")
+        self.assertEqual(resp.body.modules[1].build_id, "ef567890")
+        self.assertEqual(resp.body.modules[2].load_address, high_bit_int64)
+        self.assertEqual(resp.body.modules[2].name, "kernel_vdso.so")
+        self.assertEqual(resp.body.modules[2].build_id, "feedface")
+
+    async def test_zxdb_libs_default_reload_and_false(self) -> None:
+        """Tests zxdb.Libs with reload omitted and with explicit reload=False."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbLibsArguments(process_id=1001)
+
+        send_task = asyncio.create_task(client.zxdb_libs(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.Libs")
+        self.assertEqual(req_val["arguments"], {"processId": 1001})
+        self.assertNotIn("reload", req_val["arguments"])
+
+        response: dict[str, Any] = {
+            "seq": 37,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.Libs",
+            "body": {"modules": list[dict[str, Any]]()},
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.body.modules, [])
+
+        # Explicit reload=False is serialized on the wire.
+        explicit_false = ZxdbLibsArguments(process_id=1001, reload=False)
+        self.assertEqual(
+            explicit_false.dump_dap(),
+            {"processId": 1001, "reload": False},
+        )
+
+    async def test_zxdb_libs_validation_and_failure(self) -> None:
+        """Tests validation and DAP error handling for zxdb.Libs."""
+        bad_args_cases: tuple[dict[str, Any], ...] = (
+            {},
+            {"process_id": 0},
+            {"process_id": -1},
+        )
+        for bad_args in bad_args_cases:
+            with self.assertRaises(ValidationError, msg=str(bad_args)):
+                ZxdbLibsArguments.model_validate(bad_args)
+
+        # Default loadAddress is 0 when omitted.
+        default_mod = ZxdbModuleInfo.model_validate(
+            {"name": "default.so", "buildId": "0000"}
+        )
+        self.assertEqual(default_mod.load_address, 0)
+
+        for bad_mod in (
+            {"loadAddress": 4096, "name": "a.so"},
+            {"loadAddress": 4096, "buildId": "1"},
+        ):
+            with self.assertRaises(ValidationError, msg=str(bad_mod)):
+                ZxdbModuleInfo.model_validate(bad_mod)
+
+        # Omitting body raises ValidationError (no synthetic default factory).
+        for success in (True, False):
+            with self.assertRaises(ValidationError):
+                ZxdbLibsResponse.model_validate(
+                    {
+                        "seq": 38,
+                        "type": "response",
+                        "request_seq": 1,
+                        "success": success,
+                        "command": "zxdb.Libs",
+                    }
+                )
+
+        # Wire error response raises DapError.
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbLibsArguments(process_id=9999)
+
+        send_task = asyncio.create_task(client.zxdb_libs(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        response: dict[str, Any] = {
+            "seq": 39,
+            "type": "response",
+            "request_seq": seq,
+            "success": False,
+            "command": "zxdb.Libs",
+            "message": "Process not found",
+        }
+
+        feed_dap_response(reader, response)
+
+        with self.assertRaises(DapError) as ctx:
+            await send_task
+        self.assertIn("Process not found", str(ctx.exception))
 
 
 if __name__ == "__main__":
