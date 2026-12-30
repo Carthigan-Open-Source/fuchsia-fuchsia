@@ -114,7 +114,7 @@ pub enum LogDirHandling {
 pub const LOG_DIR: &str = "log.dir";
 const LOG_ROTATIONS: &str = "log.rotations";
 const LOG_ROTATE_SIZE: &str = "log.rotate_size";
-const LOG_ENABLED: &str = "log.enabled";
+pub const LOG_ENABLED: &str = "log.enabled";
 const LOG_TARGET_LEVELS: &str = "log.target_levels";
 pub const LOG_LEVEL: &str = "log.level";
 

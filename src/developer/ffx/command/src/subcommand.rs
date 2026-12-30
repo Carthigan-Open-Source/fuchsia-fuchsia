@@ -81,6 +81,10 @@ pub(crate) struct SubToolManifestEntry {
 // LINT.ThenChange(//src/developer/ffx/build/ffx_tool.gni:subtool_manifest)
 
 impl ToolRunner for ExternalSubTool {
+    fn logs_strict_equivalent(&self) -> bool {
+        false
+    }
+
     fn run<'a>(self: Box<Self>, _metrics: MetricsSession) -> LocalBoxFuture<'a, Result<ExitStatus>>
     where
         Self: 'a,

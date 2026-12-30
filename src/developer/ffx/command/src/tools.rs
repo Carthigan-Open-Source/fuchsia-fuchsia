@@ -58,6 +58,13 @@ pub trait ToolRunner {
     ) -> LocalBoxFuture<'a, Result<ExitStatus, Error>>
     where
         Self: 'a;
+
+    /// Whether [`crate::run`] should log the strict-equivalent command after this runner
+    /// returns on non-strict invocations. Non-subtool runners (such as metadata queries and
+    /// `exec()` wrappers for external subtools) return `false`.
+    fn logs_strict_equivalent(&self) -> bool {
+        true
+    }
 }
 
 /// Implements discovering and loading the subtools a particular ffx binary

@@ -18,6 +18,7 @@ mod args_info;
 mod describe;
 mod ffx;
 mod metrics;
+mod strict_equivalent;
 mod subcommand;
 mod tools;
 
@@ -231,6 +232,13 @@ pub fn init_cmd(exe_kind: ExecutableKind) -> Result<InitializedCmd> {
 /// If we're able to load the command and initialize the config without error, then `ctx_out` will
 /// be set to `Some(_)`.
 pub async fn run<T: ToolSuite>(icmd: InitializedCmd) -> Result<ExitStatus> {
+    run_with_strict_logger::<T>(icmd, |line| log::info!("{line}")).await
+}
+
+async fn run_with_strict_logger<T: ToolSuite>(
+    icmd: InitializedCmd,
+    log_strict: impl FnOnce(String),
+) -> Result<ExitStatus> {
     let InitializedCmd { cmd, context, help_state } = icmd;
     let app = &cmd.global;
 
@@ -402,11 +410,19 @@ pub async fn run<T: ToolSuite>(icmd: InitializedCmd) -> Result<ExitStatus> {
     log::info!("with context: {kind:#?}", kind = context.env_kind());
 
     let stamp = stamp_file(&app.stamp)?;
+    let should_log_strict =
+        !app.strict && !app.schema && tool.as_ref().is_some_and(|t| t.logs_strict_equivalent());
     let res = match tool {
         Some(tool) => tool.run(metrics).await,
         // since we didn't run a subtool, do the metrics ourselves
         None => Err(cmd.no_handler_help(metrics, &tools).await?),
     };
+
+    if should_log_strict {
+        if let Some(strict_cmd) = crate::strict_equivalent::build_strict_command(&cmd, &context) {
+            log_strict(strict_cmd.format_log_line());
+        }
+    }
 
     // Write to our stamp file if it was requested
     if let Some(mut stamp) = stamp {
@@ -759,5 +775,122 @@ mod test {
 
         let res_empty = run::<DummyToolSuite>(make_icmd(&["ffx"])).await;
         assert!(matches!(res_empty, Err(Error::Help { code: 0, .. })));
+    }
+
+    struct StrictLogTestRunner {
+        outcome_ok: bool,
+        log_strict: bool,
+    }
+
+    impl ToolRunner for StrictLogTestRunner {
+        fn logs_strict_equivalent(&self) -> bool {
+            self.log_strict
+        }
+
+        fn run<'a>(
+            self: Box<Self>,
+            _metrics: MetricsSession,
+        ) -> LocalBoxFuture<'a, Result<ExitStatus>>
+        where
+            Self: 'a,
+        {
+            Box::pin(async move {
+                if self.outcome_ok {
+                    Ok(ExitStatus::from_raw(0))
+                } else {
+                    Err(user_error!("subtool failed"))
+                }
+            })
+        }
+    }
+
+    struct StrictLogTestSuite;
+
+    impl ToolSuite for StrictLogTestSuite {
+        fn from_env(_env: &EnvironmentContext) -> Result<Self> {
+            Ok(Self)
+        }
+
+        fn global_command_list() -> &'static [&'static argh::CommandInfo] {
+            &[]
+        }
+
+        async fn get_args_info(&self) -> Result<CliArgsInfo> {
+            Ok(CliArgsInfo::default())
+        }
+
+        async fn try_from_args(
+            &self,
+            cmd: &FfxCommandLine,
+        ) -> Result<Option<Box<dyn ToolRunner + '_>>> {
+            match cmd.subcmd_iter().next() {
+                Some("ok-cmd") => {
+                    Ok(Some(Box::new(StrictLogTestRunner { outcome_ok: true, log_strict: true })))
+                }
+                Some("err-cmd") => {
+                    Ok(Some(Box::new(StrictLogTestRunner { outcome_ok: false, log_strict: true })))
+                }
+                Some("parse-err") => Err(Error::Config(anyhow::anyhow!("bad flag"))),
+                Some("metadata-cmd") => {
+                    Ok(Some(Box::new(StrictLogTestRunner { outcome_ok: true, log_strict: false })))
+                }
+                Some("help-cmd") => Err(Error::Help {
+                    command: cmd.command.clone(),
+                    output: "help".to_string(),
+                    code: 0,
+                }),
+                _ => Ok(None),
+            }
+        }
+
+        async fn try_runner_from_name(
+            &self,
+            cmd: &FfxCommandLine,
+        ) -> Result<Option<Box<dyn ToolRunner + '_>>> {
+            self.try_from_args(cmd).await
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_run_emits_strict_equivalent_only_for_non_strict_subtool_runs() {
+        let isolate_dir = tempfile::tempdir().expect("tempdir");
+        let make_icmd = |args: &[&str], strict: bool| {
+            let mut cmd = FfxCommandLine::new(None, args).expect("parse cmdline");
+            if !strict {
+                cmd.global.isolate_dir = Some(isolate_dir.path().to_owned());
+            }
+            cmd.global.config.push(format!("{}=false", ffx_config::logging::LOG_ENABLED));
+            let context = cmd.global.load_context(ExecutableKind::Test).expect("load context");
+            InitializedCmd { cmd, context, help_state: HelpState::None }
+        };
+
+        for (args, strict, expect_ok, expect_log) in [
+            (&["ffx", "ok-cmd"][..], false, true, true),
+            (&["ffx", "err-cmd"][..], false, false, true),
+            (&["ffx", "--strict", "--machine", "raw", "ok-cmd"][..], true, true, false),
+            (&["ffx", "--machine", "json", "--schema", "ok-cmd"][..], false, true, false),
+            (&["ffx", "metadata-cmd"][..], false, true, false),
+            (&["ffx", "help-cmd", "--help"][..], false, false, false),
+            (&["ffx", "parse-err"][..], false, false, false),
+            (&["ffx", "unknown-cmd"][..], false, false, false),
+        ] {
+            let mut logs = Vec::new();
+            let res =
+                run_with_strict_logger::<StrictLogTestSuite>(make_icmd(args, strict), |line| {
+                    logs.push(line);
+                })
+                .await;
+            assert_eq!(res.is_ok(), expect_ok, "args: {args:?}");
+            if expect_log {
+                assert_eq!(logs.len(), 1, "args: {args:?}");
+                assert!(
+                    logs[0].starts_with("Strict equivalent: ffx --strict "),
+                    "got: {}",
+                    logs[0]
+                );
+            } else {
+                assert!(logs.is_empty(), "unexpected logs for {args:?}: {logs:?}");
+            }
+        }
     }
 }

@@ -59,6 +59,10 @@ impl FhoEnvironment {
             if basename == ffx_config::logging::LOG_BASENAME {
                 return Ok(());
             }
+            // If logging is disabled, no action is needed.
+            if !ffx_config::logging::is_enabled(&self.context) {
+                return Ok(());
+            }
             // If the log was specified on the command line, no action is needed
             if self.ffx.global.log_destination.is_some() {
                 return Ok(());
@@ -102,5 +106,39 @@ impl FhoEnvironment {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    async fn test_update_log_file_skips_when_logging_disabled() {
+        let log_dir = tempfile::tempdir().expect("tempdir");
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::logging::LOG_DIR, log_dir.path().to_str().unwrap())
+            .runtime_config("log.enabled", false)
+            .build()
+            .expect("test env");
+        let fho_env = FhoEnvironment::new_with_args(&env.context, &["ffx", "repo", "start"]);
+
+        // An empty basename would return a bug error if logging were enabled; returning Ok proves
+        // the `is_enabled` check short-circuits before validation or switching.
+        fho_env.update_log_file(Some(String::new())).expect("should skip when logging disabled");
+        fho_env.update_log_file(Some("repo_devhost".to_string())).expect("update log file");
+        assert!(!log_dir.path().join("repo_devhost.log").exists());
+    }
+
+    #[fuchsia::test]
+    async fn test_update_log_file_rejects_empty_basename_when_logging_enabled() {
+        let log_dir = tempfile::tempdir().expect("tempdir");
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::logging::LOG_DIR, log_dir.path().to_str().unwrap())
+            .build()
+            .expect("test env");
+        let fho_env = FhoEnvironment::new_with_args(&env.context, &["ffx", "repo", "start"]);
+
+        assert!(fho_env.update_log_file(Some(String::new())).is_err());
     }
 }
