@@ -22,6 +22,20 @@ pub const CHANNEL: u8 = 15;
 /// How often tests poll a node's state that they can't watch, such as its telemetry.
 pub const POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(20);
 
+/// Polls `check` every [`POLL_INTERVAL`] until it returns `Some(value)`.
+pub async fn poll_until<T, F, Fut>(mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    loop {
+        if let Some(value) = check().await {
+            return value;
+        }
+        fasync::Timer::new(fasync::MonotonicInstant::after(POLL_INTERVAL)).await;
+    }
+}
+
 /// How long [`RealmExt::ping_until_answered`] waits for a reply to a ping: well above a round trip
 /// over the simulated medium, even on a loaded host.
 const PING_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);

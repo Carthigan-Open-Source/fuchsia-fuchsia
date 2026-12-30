@@ -17,6 +17,7 @@ use fidl_fuchsia_io as fio;
 use fidl_fuchsia_lowpan as flowpan;
 use fidl_fuchsia_lowpan_device as flowpan_device;
 use fidl_fuchsia_lowpan_experimental as flowpan_experimental;
+use fidl_fuchsia_lowpan_test as flowpan_test;
 use fidl_fuchsia_lowpan_thread as flowpan_thread;
 use fidl_fuchsia_net as fnet;
 use fidl_fuchsia_net_ext::TryIntoExt as _;
@@ -37,8 +38,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// Name of the LoWPAN interface `lowpan-ot-driver` registers (its default).
 pub const LOWPAN_INTERFACE_NAME: &str = "lowpan0";
 
-/// The default route's subnet, which every Thread-only node routes to its LoWPAN interface: see
-/// [`ThreadNodeKind::ThreadOnly`].
+/// The default route's subnet, which every non-BR Thread node routes to its LoWPAN interface: see
+/// [`ThreadNodeKind::ThreadOnly`] and [`ThreadNodeKind::EndDevice`].
 const DEFAULT_ROUTE: Subnet<net_types::ip::Ipv6Addr> = net_subnet_v6!("::/0");
 
 /// Child names inside a node realm.
@@ -134,16 +135,24 @@ const LOWPAN_OT_DRIVER_LINK_MODE_CONFIG: &str = "fuchsia.lowpan.driver.LinkMode"
 /// The link mode of a router-capable Full Thread Device, in `ot-ctl mode` notation.
 const ROUTER_LINK_MODE: &str = "rdn";
 
+/// The link mode of a non-router Minimal End Device, in `ot-ctl mode` notation.
+const END_DEVICE_LINK_MODE: &str = "rn";
+
 /// The kind of a Thread node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadNodeKind {
     /// Thread Border Router: its netstack has a WLAN client interface on the network's LAN, which
     /// `lowpan-ot-driver` picks as the backbone interface.
     BorderRouter,
-    /// Thread-only node: no interface besides the LoWPAN one, so no backbone. Stands for a Thread
-    /// end device. The fixture gives it a default route through its LoWPAN interface, so that its
-    /// netstack hands OpenThread the packets to off-mesh hosts.
+    /// Thread-only node (router-capable Full Thread Device): no interface besides the LoWPAN one,
+    /// so no backbone. The fixture gives it a default route through its LoWPAN interface, so that
+    /// its netstack hands OpenThread the packets to off-mesh hosts.
     ThreadOnly,
+    /// Thread end device (Minimal End Device, link mode `"rn"`): no WLAN interface, stays a child
+    /// of its parent router/BR and never upgrades to router or forms its own partition. Like
+    /// [`ThreadNodeKind::ThreadOnly`], the fixture gives it a default route through its LoWPAN
+    /// interface.
+    EndDevice,
 }
 
 fn protocol_dep(child: &str, protocol: &str) -> fnetemul::Capability {
@@ -164,8 +173,13 @@ fn protocol_deps<'a>(
 /// The children of a node realm.
 fn realm_children(
     node_id: rfsim::NodeId,
+    kind: ThreadNodeKind,
     test_services_dir: ClientEnd<fio::DirectoryMarker>,
 ) -> Vec<fnetemul::ChildDef> {
+    let link_mode = match kind {
+        ThreadNodeKind::BorderRouter | ThreadNodeKind::ThreadOnly => ROUTER_LINK_MODE,
+        ThreadNodeKind::EndDevice => END_DEVICE_LINK_MODE,
+    };
     vec![
         fnetemul::ChildDef {
             source: Some(fnetemul::ChildSource::Mock(test_services_dir)),
@@ -253,7 +267,7 @@ fn realm_children(
                 fnetemul::ChildConfigValue {
                     capability: LOWPAN_OT_DRIVER_LINK_MODE_CONFIG.to_string(),
                     value: fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::String(
-                        ROUTER_LINK_MODE.to_string(),
+                        link_mode.to_string(),
                     )),
                 },
             ]),
@@ -269,7 +283,8 @@ pub struct Node<'a> {
     node_id: rfsim::NodeId,
     // Dropped first: the interface holds a clone of `realm`.
     wlan_interface: Option<netemul::TestInterface<'a>>,
-    // Held to keep a Thread-only node's default route installed: see `ThreadNodeKind::ThreadOnly`.
+    // Held to keep a non-BR node's default route installed: see `ThreadNodeKind::ThreadOnly` and
+    // `ThreadNodeKind::EndDevice`.
     _off_mesh_route: Option<fnet_routes_admin::RouteSetV6Proxy>,
     realm: netemul::TestRealm<'a>,
     // Dropped after `realm`, so the realm's mock child is served until the realm is shut down.
@@ -294,7 +309,7 @@ impl<'a> Node<'a> {
             TestServices::serve(name.to_string(), medium, filter_control)
                 .context("serving test-services")?;
         let realm = sandbox
-            .create_realm(name.to_string(), realm_children(node_id, test_services_dir))
+            .create_realm(name.to_string(), realm_children(node_id, kind, test_services_dir))
             .context("creating realm")?;
         realm
             .connect_to_protocol_with_server_end(filter_control_server)
@@ -323,7 +338,7 @@ impl<'a> Node<'a> {
                     .context("enabling IPv4 forwarding on the WLAN interface")?;
                 Some(interface)
             }
-            ThreadNodeKind::ThreadOnly => None,
+            ThreadNodeKind::ThreadOnly | ThreadNodeKind::EndDevice => None,
         };
 
         realm
@@ -333,7 +348,7 @@ impl<'a> Node<'a> {
 
         let off_mesh_route = match kind {
             ThreadNodeKind::BorderRouter => None,
-            ThreadNodeKind::ThreadOnly => Some(
+            ThreadNodeKind::ThreadOnly | ThreadNodeKind::EndDevice => Some(
                 route_off_mesh_through_thread(&realm)
                     .await
                     .context("routing off-mesh traffic through the Thread network")?,
@@ -356,7 +371,7 @@ impl<'a> Node<'a> {
         &self.name
     }
 
-    /// Whether the node is a Thread Border Router or a Thread-only node.
+    /// Whether the node is a Thread Border Router, Thread-only router, or Thread end device.
     pub fn kind(&self) -> ThreadNodeKind {
         self.kind
     }
@@ -371,7 +386,7 @@ impl<'a> Node<'a> {
         &self.realm
     }
 
-    /// The WLAN client interface of a Thread Border Router, `None` for a Thread-only node.
+    /// The WLAN client interface of a Thread Border Router, `None` for non-BR Thread nodes.
     pub fn wlan_interface(&self) -> Option<&netemul::TestInterface<'a>> {
         self.wlan_interface.as_ref()
     }
@@ -420,9 +435,20 @@ impl<'a> Node<'a> {
         self.realm.stop_child_component(child::MDNS).await.context("stopping mdns")
     }
 
+    /// Connects to `fuchsia.lowpan.test.DeviceTest` on the node's LoWPAN interface.
+    #[track_caller]
+    pub fn connect_device_test(&self) -> flowpan_test::DeviceTestProxy {
+        let connector = self.connect_to_lowpanservice::<flowpan_test::DeviceTestConnectorMarker>();
+        let (proxy, server) = fidl::endpoints::create_proxy::<flowpan_test::DeviceTestMarker>();
+        connector
+            .connect(LOWPAN_INTERFACE_NAME, server)
+            .unwrap_or_else(|e| panic!("DeviceTestConnector.Connect on {:?}: {e:?}", self.name));
+        proxy
+    }
+
     /// Connects to `fuchsia.lowpan.experimental.TelemetryProvider` on the node's LoWPAN interface.
     #[track_caller]
-    fn connect_telemetry(&self) -> flowpan_experimental::TelemetryProviderProxy {
+    pub fn connect_telemetry_provider(&self) -> flowpan_experimental::TelemetryProviderProxy {
         let connector = self
             .connect_to_lowpanservice::<flowpan_experimental::TelemetryProviderConnectorMarker>();
         let (proxy, server) =
@@ -482,7 +508,6 @@ impl<'a> Node<'a> {
             nat64: nat64.map(|favored| parse_favored("NAT64", favored)),
         }
     }
-
     /// Connects to `fuchsia.lowpan.device.Device` on the node's LoWPAN interface.
     #[track_caller]
     pub fn connect_lowpan_device(&self) -> flowpan_device::DeviceProxy {
@@ -633,7 +658,7 @@ impl<'a> Node<'a> {
         &self,
         mut matches: impl FnMut(flowpan_experimental::NetworkData) -> Option<T>,
     ) -> T {
-        let provider = self.connect_telemetry();
+        let provider = self.connect_telemetry_provider();
         loop {
             let flowpan_experimental::Telemetry { network_data, .. } =
                 provider.get_telemetry().await.unwrap_or_else(|e| {

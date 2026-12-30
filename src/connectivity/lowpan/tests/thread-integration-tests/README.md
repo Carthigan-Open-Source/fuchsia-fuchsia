@@ -15,6 +15,7 @@ Hermetic multi-node Thread integration tests.
     and other hosts. The manual tests go to suites of their own, in other directories.
   * `nat64/`: NAT64 tests, where Thread nodes reach IPv4 hosts through a Thread Border Router's
     NAT64 translator.
+  * `srp/`: Service Registration Protocol (SRP) tests.
 
 ```
 fx test //src/connectivity/lowpan/tests/thread-integration-tests
