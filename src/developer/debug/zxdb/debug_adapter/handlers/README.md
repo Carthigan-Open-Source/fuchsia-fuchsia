@@ -62,6 +62,9 @@ Public headers group DAP request records and handlers into these areas:
   `dap::ZxdbSymStatResponse`, and
   `zxdb::OnRequestZxdbSymStat(DebugAdapterContext*, const
   dap::ZxdbSymStatRequest&)`.
+- Symbol search queries (`request_sym_search.h`):
+  `dap::ZxdbModuleSymbolSearchResults`, `dap::ZxdbSymSearchRequest`,
+  `dap::ZxdbSymSearchResponse`, and `zxdb::OnRequestZxdbSymSearch`.
 
 ## Invariants
 
@@ -103,6 +106,11 @@ Handler implementations must preserve these invariants:
   both `handleValue` and `koid`, and requires `handleValue > 0` and `koid > 0`
   when present.
 - `OnRequestZxdbSymStat` requires `req.processId > 0` when present.
+- `OnRequestZxdbSymSearch` requires `req.processId > 0`, a valid attached
+  process, and a valid regular expression when `req.pattern` is non-empty. The
+  pattern matches the `::`-joined name of each symbol. It returns `::`-joined
+  names, capped at `kSymSearchDefaultLimit` (200) matches across loaded modules
+  sorted by name, unless `req.all` is `true`.
 - `OnRequestEvaluate` requires `req.frameId`, rejects `"hover"` requests, and
   evaluates `req.expression` directly via `EvalExpression` without mutating
   `ConsoleContext` selections or running console verbs.
