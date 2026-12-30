@@ -8,9 +8,12 @@ load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_comp
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//build/json:validate_json.bzl", "validate_json5")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -173,6 +176,7 @@ rustc_test(
         "//third_party/rust_crates/vendor:serde_derive",
         "//third_party/rust_crates/vendor:strum_macros",
     ],
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":cpu-manager-config-lib",
@@ -309,4 +313,67 @@ fx_package(
     package_name = "cpu-manager",
     components = [":component"],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# `bazel2gn` does not translate `validate_json5()`; the matching GN
+# `node_config()` targets stay above the sentinel for the dual-built test
+# package.
+# LINT.IfChange(node_configs)
+# @bazel2gn:skip
+validate_json5(
+    name = "astro_validate_json",
+    data = "//src/power/cpu-manager/node_config:astro_node_config.json5",
+    schema = "//src/power/cpu-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "astro",
+    src = "//src/power/cpu-manager/node_config:astro_node_config.json5",
+    dest = "config/astro_node_config.json5",
+    validations = [":astro_validate_json"],
+)
+
+# @bazel2gn:skip
+validate_json5(
+    name = "sherlock_validate_json",
+    data = "//src/power/cpu-manager/node_config:sherlock_node_config.json5",
+    schema = "//src/power/cpu-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "sherlock",
+    src = "//src/power/cpu-manager/node_config:sherlock_node_config.json5",
+    dest = "config/sherlock_node_config.json5",
+    validations = [":sherlock_validate_json"],
+)
+
+# @bazel2gn:skip
+validate_json5(
+    name = "vim3_validate_json",
+    data = "//src/power/cpu-manager/node_config:vim3_node_config.json5",
+    schema = "//src/power/cpu-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "vim3",
+    src = "//src/power/cpu-manager/node_config:vim3_node_config.json5",
+    dest = "config/vim3_node_config.json5",
+    validations = [":vim3_validate_json"],
+)
+
+# LINT.ThenChange(BUILD.gn:node_configs)
+
+fx_unittest_package(
+    name = "cpu-manager-tests_test",
+    package_name = "cpu-manager-tests",
+    max_log_severity = "ERROR",
+    resources = [
+        ":astro",
+        ":sherlock",
+        ":vim3",
+    ],
+    unit_tests = [":bin_test"],
 )
