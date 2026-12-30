@@ -421,7 +421,7 @@
     <project name="protobuf-gn"
              path="build/secondary/third_party/protobuf"
              remote="https://fuchsia.googlesource.com/protobuf-gn"
-             revision="44eb6ac3c8d2a598c226b9217168f1e10825cf6d"
+             revision="d7c69bb7600697e935258784a5ad638265b31f58"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="third_party/github.com/wolever/parameterized"
              path="third_party/parameterized/src"
