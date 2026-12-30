@@ -937,6 +937,11 @@ impl<K: FuzzyHash> LayerData<K> {
         if total_size < MINIMUM_LAYER_FILE_BLOCKS * block_size {
             return Err(anyhow!(FxfsError::Inconsistent).context("Layer file too short"));
         }
+        if !block_size.is_aligned(total_size) {
+            return Err(anyhow!(FxfsError::Inconsistent).context(format!(
+                "Layer file size {total_size} not a multiple of block size {block_size}"
+            )));
+        }
         let last_block_offset = total_size
             .checked_sub(block_size.get())
             .ok_or(FxfsError::Inconsistent)
@@ -980,21 +985,38 @@ impl<K: FuzzyHash> LayerData<K> {
 
     async fn open(handle: &Arc<dyn LayerObject>) -> Result<Self, Error> {
         let handle_block_size = handle.block_size();
+        let total_size = handle.get_size();
+        if total_size < handle_block_size.get() {
+            return Err(anyhow!(FxfsError::Inconsistent).context("Layer file too short"));
+        }
         let mut buffer = handle.allocate_buffer(handle_block_size.get() as usize).await;
-        handle.read_aligned(0, buffer.as_mut()).await.context("Failed to read first block")?;
+        let bytes_read =
+            handle.read_aligned(0, buffer.as_mut()).await.context("Failed to read first block")?;
+        if bytes_read < handle_block_size.get() as usize {
+            return Err(anyhow!(FxfsError::Inconsistent).context("Short read on header block"));
+        }
         let (version, block_size, last_block_offset) =
-            Self::parse_header(buffer.as_ptr_slice(), handle_block_size, handle.get_size())?;
+            Self::parse_header(buffer.as_ptr_slice(), handle_block_size, total_size)?;
 
         let bs = block_size.get() as usize;
-        handle
+        let mut buffer = if bs > buffer.len() {
+            std::mem::drop(buffer);
+            handle.allocate_buffer(bs).await
+        } else {
+            buffer
+        };
+        let bytes_read = handle
             .read_aligned(last_block_offset, buffer.subslice_mut(0..bs))
             .await
             .context("Failed to read layer info")?;
+        if bytes_read < bs {
+            return Err(anyhow!(FxfsError::Inconsistent).context("Short read on layer info block"));
+        }
         let (layer_info, bloom_filter_offset, seek_offset) = Self::parse_layer_info(
             buffer.subslice(0..bs).as_ptr_slice(),
             version,
             block_size,
-            handle.get_size(),
+            total_size,
         )?;
         std::mem::drop(buffer);
 
@@ -1671,7 +1693,7 @@ impl<W: WriteBytes, K: Key, V: LayerValue> PersistentLayerWriter<W, K, V> {
         bloom_filter_size_bytes: usize,
         seek_table_len: usize,
     ) -> Result<(), Error> {
-        let block_size = self.writer.block_size().get() as usize;
+        let block_size = self.block_size.get() as usize;
         let (bloom_filter_seed, bloom_filter_num_hashes) =
             self.bloom_filter.as_ref().map_or((0, 0), |f| (f.seed(), f.num_hashes()));
         let layer_info = LayerInfo {
@@ -1689,8 +1711,7 @@ impl<W: WriteBytes, K: Key, V: LayerValue> PersistentLayerWriter<W, K, V> {
 
         // We want the LayerInfo to be at the end of the last block.  That might require creating a
         // new block if we don't have enough room.
-        let avail_in_block =
-            block_size - (seek_table_len as u64 % self.writer.block_size()) as usize;
+        let avail_in_block = block_size - (seek_table_len as u64 % self.block_size) as usize;
         let to_skip = if avail_in_block < actual_len {
             block_size + avail_in_block - actual_len
         } else {
@@ -1838,8 +1859,8 @@ impl std::ops::DerefMut for LayerWriterBufItemCount {
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockSize, BloomFilterOptions, FxfsError, LayerData, NUM_HEADER_BLOCKS, PersistentLayer,
-        PersistentLayerWriter, SyncPersistentLayer,
+        BlockSize, BloomFilterOptions, FxfsError, LayerData, LayerHeader, NUM_HEADER_BLOCKS,
+        PERSISTENT_LAYER_MAGIC, PersistentLayer, PersistentLayerWriter, SyncPersistentLayer,
     };
     use crate::filesystem::{DriverPager, FxFilesystemBuilder, MAX_BLOCK_SIZE};
     use crate::lsm_tree::LayerIterator;
@@ -1861,7 +1882,7 @@ mod tests {
         StoreOptions,
     };
     use crate::round::round_up;
-    use crate::serialized_types::OLD_KEY_SERIALIZATION_VERSION;
+    use crate::serialized_types::{LATEST_VERSION, OLD_KEY_SERIALIZATION_VERSION, Versioned};
     use crate::testing::fake_object::{FakeObject, FakeObjectHandle};
     use crate::testing::writer::Writer;
     use anyhow::Error;
@@ -3069,6 +3090,119 @@ mod tests {
             iter.advance().await.expect("advance");
         }
         assert!(iter.get().is_none());
+    }
+
+    #[fuchsia::test]
+    async fn test_layer_block_size_larger_than_handle_block_size() {
+        const HANDLE_BLOCK_SIZE: BlockSize = BlockSize::SIZE_4KIB;
+        const LAYER_BLOCK_SIZE: BlockSize = BlockSize::SIZE_8KIB;
+        const ITEM_COUNT: i32 = 2000;
+
+        let object = Arc::new(FakeObject::new());
+        let handle = FakeObjectHandle::new_with_block_size(object.clone(), HANDLE_BLOCK_SIZE);
+        {
+            let mut writer = PersistentLayerWriter::<_, i32, i32>::new(
+                Writer::new(&handle).await,
+                Some(BloomFilterOptions { num_items: ITEM_COUNT as usize }),
+                LAYER_BLOCK_SIZE,
+            )
+            .await
+            .expect("writer new");
+            for i in 0..ITEM_COUNT {
+                writer.write(Item::new(i * 2, i * 2).as_item_ref()).await.expect("write failed");
+            }
+            writer.complete().await.expect("flush failed");
+        }
+        assert!(LAYER_BLOCK_SIZE.is_aligned(handle.get_size()));
+
+        // `LayerData::open` must reallocate its buffer when the layer block size exceeds the
+        // handle block size.
+        {
+            let layer = PersistentLayer::<i32, i32>::open(handle).await.expect("open failed");
+            let mut iter = layer.seek(Bound::Unbounded).await.expect("seek failed");
+            for i in 0..ITEM_COUNT {
+                let ItemRef { key, value, .. } = iter.get().expect("missing item");
+                assert_eq!((key, value), (&(i * 2), &(i * 2)));
+                iter.advance().await.expect("advance failed");
+            }
+            assert!(iter.get().is_none());
+        }
+
+        // A file whose size is aligned to `handle_block_size` but not `block_size` must fail with
+        // `Inconsistent` on both async and slice open paths.
+        let unaligned_size = object.get_size() - HANDLE_BLOCK_SIZE.get();
+        let unaligned_handle = FakeObjectHandle::new_with_block_size(object, HANDLE_BLOCK_SIZE);
+        unaligned_handle.truncate(unaligned_size).await.expect("truncate failed");
+        let mut copy_buf = unaligned_handle.allocate_buffer(unaligned_size as usize).await;
+        unaligned_handle.read_aligned(0, copy_buf.as_mut()).await.expect("read failed");
+        let unaligned_slice = copy_buf.subslice(..).to_vec();
+        drop(copy_buf);
+
+        let err = PersistentLayer::<i32, i32>::open(unaligned_handle)
+            .await
+            .err()
+            .expect("unaligned layer should fail");
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+        let unaligned_slice_obj: Arc<dyn LayerObject> = Arc::new(SliceLayerObject {
+            handle: FakeObjectHandle::new_with_block_size(
+                Arc::new(FakeObject::new()),
+                HANDLE_BLOCK_SIZE,
+            ),
+            slice: unaligned_slice,
+            io_error: AtomicBool::new(false),
+            purged: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        let err = LayerData::<i32>::open_from_slice(&unaligned_slice_obj)
+            .err()
+            .expect("unaligned slice layer should fail");
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+    }
+
+    #[fuchsia::test]
+    async fn test_corrupted_header_larger_block_size_returns_error() {
+        const HANDLE_BLOCK_SIZE: BlockSize = BlockSize::SIZE_4KIB;
+
+        // Create a valid 4 KiB layer that is 4 blocks (16 KiB = 2 * 8 KiB) long:
+        // header + 1 data block + 1 bloom filter block + 1 seek/info block.
+        let handle =
+            FakeObjectHandle::new_with_block_size(Arc::new(FakeObject::new()), HANDLE_BLOCK_SIZE);
+        {
+            let mut writer = PersistentLayerWriter::<_, i32, i32>::new(
+                Writer::new(&handle).await,
+                Some(BloomFilterOptions { num_items: 10 }),
+                HANDLE_BLOCK_SIZE,
+            )
+            .await
+            .expect("writer new");
+            for i in 0..10 {
+                writer.write(Item::new(i, i).as_item_ref()).await.expect("write failed");
+            }
+            writer.complete().await.expect("flush failed");
+        }
+        assert_eq!(handle.get_size(), 4 * HANDLE_BLOCK_SIZE.get());
+
+        // Corrupt block 0 to claim an 8 KiB layer block size (> handle_block_size).
+        let mut header_bytes = vec![0u8; HANDLE_BLOCK_SIZE.get() as usize];
+        {
+            let mut cursor = std::io::Cursor::new(&mut header_bytes[..]);
+            LATEST_VERSION.serialize_into(&mut cursor).expect("serialize version");
+            LayerHeader { magic: *PERSISTENT_LAYER_MAGIC, block_size: BlockSize::SIZE_8KIB.get() }
+                .serialize_into(&mut cursor)
+                .expect("serialize header");
+        }
+        let mut buf = handle.allocate_buffer(header_bytes.len()).await;
+        buf.as_mut_ptr_slice().copy_from_slice(&header_bytes);
+        handle.write_or_append(Some(0), buf.as_ref()).await.expect("overwrite header");
+        drop(buf);
+
+        // Opening must return an error cleanly instead of panicking on buffer subslice bounds.
+        let err = PersistentLayer::<i32, i32>::open(handle)
+            .await
+            .err()
+            .expect("corrupted header block_size should fail");
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
     }
 
     #[fuchsia::test]
