@@ -9,6 +9,7 @@ if (is_host) {
     main_source = "architecture_test.py"
     tracked_gn_files = [
       "//src/connectivity/wlan/tests/common/BUILD.gn",
+      "//src/connectivity/wlan/tests/core/BUILD.bazel",
       "//src/connectivity/wlan/tests/core/BUILD.gn",
       "//src/connectivity/wlan/tests/utils/BUILD.gn",
       "//src/connectivity/wlan/tests/wlancfg/BUILD.bazel",

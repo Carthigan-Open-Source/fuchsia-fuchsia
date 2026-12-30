@@ -1,0 +1,181 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+python_mobly_test(
+    name = "create_ap_iface_with_null_mac_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "CreateApIfaceWithNullMacTest.py",
+)
+
+python_mobly_test(
+    name = "create_ap_iface_with_particular_mac_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "CreateApIfaceWithParticularMacTest.py",
+)
+
+python_mobly_test(
+    name = "create_client_iface_with_null_mac_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "CreateClientIfaceWithNullMacTest.py",
+)
+
+python_mobly_test(
+    name = "create_client_iface_with_particular_mac_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "CreateClientIfaceWithParticularMacTest.py",
+)
+
+python_mobly_test(
+    name = "create_client_iface_with_invalid_mac_test",
+    libraries = ["//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test"],
+    main = "CreateClientIfaceWithInvalidMacTest.py",
+)
+
+python_mobly_test(
+    name = "country_code_test",
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "CountryCodeTest.py",
+)
+
+python_mobly_test(
+    name = "connect_to_ap_test",
+    libraries = [
+        "//src/connectivity/wlan/tests/common",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "ConnectToApTest.py",
+)
+
+python_mobly_test(
+    name = "association_rejection_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_python",
+        "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_python",
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_python",
+        "//src/connectivity/wlan/tests/common",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "AssociationRejectionTest.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (unbound-name in AssociationRejectionTest.py) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+)
+
+python_mobly_test(
+    name = "phy_existence_test",
+    libraries = ["//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test"],
+    main = "PhyExistenceTest.py",
+)
+
+python_mobly_test(
+    name = "phy_reset_test",
+    libraries = ["//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test"],
+    main = "PhyResetTest.py",
+)
+
+python_mobly_test(
+    name = "roam_request_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_python",
+        "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_python",
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_python",
+        "//src/connectivity/wlan/tests/common",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "RoamRequestTest.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (missing-attribute on ConnectTransaction event unions in
+    # RoamRequestTest.py) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+)
+
+# Excludes the expected fail permutations, which take significantly longer to
+# run.
+python_mobly_test(
+    name = "roam_request_should_succeed_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_python",
+        "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_python",
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_python",
+        "//src/connectivity/wlan/tests/common",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "RoamRequestTest.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (missing-attribute on ConnectTransaction event unions in
+    # RoamRequestTest.py) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    test_cases = ["re:.*should_succeed"],
+    timeout_secs = 400,
+)
+
+python_mobly_test(
+    name = "sar_setting_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_python",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+    ],
+    main = "SARSettingTest.py",
+)
+
+python_mobly_test(
+    name = "driver_restart_test",
+    libraries = ["//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test"],
+    main = "DriverRestartTest.py",
+)
+
+python_mobly_test(
+    name = "phy_compliance_ac_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "PhyCompliance11ACTest.py",
+)
+
+python_mobly_test(
+    name = "phy_compliance_n_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "PhyCompliance11NTest.py",
+)
+
+python_mobly_test(
+    name = "phy_compliance_abg_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.internal:fuchsia.wlan.internal_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "PhyComplianceABGTest.py",
+)

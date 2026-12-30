@@ -37,7 +37,6 @@ group("per_test_timeout_allowlist") {
   # the test only in postsubmit on a builder that supports running slower tests.
   visibility = [
     # TODO(olivernewman): Trim down this list.
-    "//src/connectivity/wlan/tests/core:roam_request_test_should_succeed",
     "//src/firmware/paver/test:*",
     "//src/testing/end_to_end/honeydew/honeydew/transports/fastboot/tests/functional_tests:fastboot_test",
     "//src/testing/end_to_end/honeydew/honeydew/transports/fastboot/tests/functional_tests:fastboot_using_serial_test",
