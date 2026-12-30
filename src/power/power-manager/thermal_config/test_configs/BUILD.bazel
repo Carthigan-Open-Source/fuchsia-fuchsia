@@ -9,5 +9,8 @@ exports_files(
         "invalid_test_config.json5",
         "valid_test_config.json5",
     ],
-    visibility = ["//src/power/power-manager/thermal_config/validator:__pkg__"],
+    visibility = [
+        "//src/power/power-manager/thermal_config/template_tests:__pkg__",
+        "//src/power/power-manager/thermal_config/validator:__pkg__",
+    ],
 )

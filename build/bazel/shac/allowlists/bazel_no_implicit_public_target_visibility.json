@@ -135,15 +135,7 @@
             "bug": "https://fxbug.dev/570203009"
         },
         {
-            "path": "src/power/cpu-manager/node_config/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
             "path": "src/power/metrics-logger/config/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009"
-        },
-        {
-            "path": "src/power/power-manager/node_config/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },
         {
