@@ -11,7 +11,9 @@ use storage_ptr_slice::PtrByteSlice;
 use storage_units::page_size;
 use zx;
 
-fn is_payload_in_bounds(payload_size: usize, offset: u32, length: u32) -> bool {
+pub use crate::compressed_child::{ChildCompressedData, CompressedWorkerState};
+
+pub fn is_payload_in_bounds(payload_size: usize, offset: u32, length: u32) -> bool {
     (offset as usize).checked_add(length as usize).is_some_and(|end| end <= payload_size)
 }
 
@@ -358,6 +360,17 @@ pub trait DeliveryQueueProvider: Send + Sync + 'static {
     ) -> Result<(), Error> {
         unreachable!()
     }
+
+    /// Verifies compressed EROFS parent runs against the parent blob's Merkle tree, decompresses
+    /// the logical window into `worker`'s pre-mapped transfer VMO, and supplies the resulting
+    /// pages to the child VMO.
+    fn deliver_child_compressed_pages(
+        &self,
+        _data: ChildCompressedData<'_>,
+        _worker: &mut CompressedWorkerState,
+    ) -> Result<(), Error> {
+        unreachable!()
+    }
 }
 
 /// A simple in-memory `DeliveryQueueProvider` for testing delivery without Merkle verification.
@@ -491,6 +504,7 @@ impl DeliveryQueueProcessor {
         if let Err(error) = fuchsia_scheduler::set_role_for_this_thread(DELIVERY_THREAD_ROLE) {
             log::warn!(error:?; "Failed to set delivery thread role");
         }
+        let mut compressed_worker = CompressedWorkerState::new();
         while let Ok((msg, maybe_cmd)) = receiver.claim_with(|msg| {
             match DeliveryCommand::try_from(**msg) {
                 // Process `RegisterBlob` and `FailBlob` transitions (including synchronous
@@ -522,7 +536,8 @@ impl DeliveryQueueProcessor {
             }
         }) {
             if let Some(cmd) = maybe_cmd
-                && let Err(error) = Self::handle_delivery(cmd, msg, &receiver, &*provider)
+                && let Err(error) =
+                    Self::handle_delivery(cmd, msg, &receiver, &*provider, &mut compressed_worker)
             {
                 log::warn!(error:?; "Failed to handle delivery command");
             }
@@ -534,6 +549,7 @@ impl DeliveryQueueProcessor {
         raw_msg: vmo_fifo::Message<'_, RawDeliveryCommand>,
         receiver: &vmo_fifo::Receiver<RawDeliveryCommand>,
         provider: &dyn DeliveryQueueProvider,
+        compressed_worker: &mut CompressedWorkerState,
     ) -> Result<(), Error> {
         match cmd {
             DeliveryCommand::Data { key, target_offset, length, offset } => {
@@ -559,7 +575,11 @@ impl DeliveryQueueProcessor {
                 unreachable!("FailBlob is handled inside claim_with")
             }
             DeliveryCommand::FailRange { key, target_offset, length, status } => {
+                let trace_flow_id = raw_msg.trace_flow_id;
                 drop(raw_msg);
+                if trace_flow_id != 0 {
+                    storage_trace::flow_end!("storage", "page_fault", trace_flow_id.into());
+                }
                 provider.fail_range(key, target_offset, length, status)
             }
             DeliveryCommand::ChildData {
@@ -612,8 +632,31 @@ impl DeliveryQueueProcessor {
                     receiver,
                 )
             }
-            DeliveryCommand::ChildCompressedData { .. } => {
-                bail!("ChildCompressedData delivery is not yet implemented")
+            DeliveryCommand::ChildCompressedData {
+                child_key,
+                offset,
+                length,
+                child_target_offset,
+                child_length,
+            } => {
+                storage_trace::duration!(
+                    "storage",
+                    "deliver_child_compressed_pages",
+                    "key" => child_key,
+                    "offset" => child_target_offset,
+                    "len" => child_length
+                );
+                provider.deliver_child_compressed_pages(
+                    ChildCompressedData::new(
+                        raw_msg,
+                        child_key,
+                        offset,
+                        length,
+                        child_target_offset,
+                        child_length,
+                    ),
+                    compressed_worker,
+                )
             }
         }
     }
