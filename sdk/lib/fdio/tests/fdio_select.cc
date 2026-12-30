@@ -3,6 +3,10 @@
 // found in the LICENSE file.
 
 #include <sys/select.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <zxtest/zxtest.h>
@@ -123,6 +127,42 @@ TEST(Select, SelectNegative) {
     EXPECT_EQ(select(0, &readfds, &writefds, &exceptfds, &timeout), -1);
     EXPECT_ERRNO(EINVAL);
   }
+}
+
+TEST(Select, ManyFds) {
+  int pipe_fds[2];
+  ASSERT_SUCCESS(pipe(pipe_fds));
+  fbl::unique_fd read_end(pipe_fds[0]);
+  fbl::unique_fd write_end(pipe_fds[1]);
+
+  // Duplicate enough descriptors to exceed the inline stack buffer capacity and exercise
+  // heap fallback in select().
+  constexpr size_t kDupCount = 40;
+  std::vector<fbl::unique_fd> dups;
+  dups.reserve(kDupCount);
+  int max_fd = read_end.get();
+  for (size_t i = 0; i < kDupCount; ++i) {
+    fbl::unique_fd dup_fd(dup(read_end.get()));
+    ASSERT_TRUE(dup_fd.is_valid(), "%s", strerror(errno));
+    max_fd = std::max(max_fd, dup_fd.get());
+    dups.push_back(std::move(dup_fd));
+  }
+  ASSERT_LT(max_fd, FD_SETSIZE);
+
+  char c = 'a';
+  ASSERT_EQ(write(write_end.get(), &c, sizeof(c)), ssize_t(sizeof(c)), "%s", strerror(errno));
+
+  fd_set readfds;
+  FD_ZERO(&readfds);
+  FD_SET(read_end.get(), &readfds);
+  FD_SET(max_fd, &readfds);
+
+  struct timeval timeout = {
+      .tv_sec = 10,
+  };
+  EXPECT_EQ(select(max_fd + 1, &readfds, nullptr, nullptr, &timeout), 2, "%s", strerror(errno));
+  EXPECT_TRUE(FD_ISSET(read_end.get(), &readfds));
+  EXPECT_TRUE(FD_ISSET(max_fd, &readfds));
 }
 
 }  // namespace

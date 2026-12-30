@@ -448,29 +448,6 @@ class SpawnActions {
   size_t action_count_;
 };
 
-// Bounds-checking helper for populating an array of |T| of predefined capacity.
-template <typename T>
-class Inserter {
- public:
-  Inserter(T* data, size_t capacity) : data_(data), capacity_(capacity) {}
-
-  T* AddNext() {
-    ZX_DEBUG_ASSERT(used_ < capacity_);
-    size_t idx = used_;
-    used_++;
-    return &data_[idx];
-  }
-
-  auto vector_view() { return fidl::VectorView<T>::FromExternal(data_, used_); }
-
-  size_t used() const { return used_; }
-
- private:
-  T* data_;
-  size_t used_ = 0;
-  size_t capacity_;
-};
-
 zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Launcher>& launcher,
                                        size_t handle_capacity, uint32_t flags, zx_handle_t job,
                                        zx::channel ldsvc, zx_handle_t utc_clock, size_t name_count,
@@ -479,14 +456,10 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
   // TODO(abarth): In principle, we should chunk array into separate
   // messages if we exceed ZX_CHANNEL_MAX_MSG_HANDLES.
 
-  // VLAs cannot have zero size.
-  fprocess::wire::HandleInfo handle_infos_storage[std::max(handle_capacity, 1UL)];
-  fprocess::wire::NameInfo names_storage[std::max(name_count, 1UL)];
-  // VLAs cannot be initialized.
-  memset(handle_infos_storage, 0, sizeof(handle_infos_storage));
-  memset(names_storage, 0, sizeof(names_storage));
-  Inserter handle_infos(handle_infos_storage, handle_capacity);
-  Inserter names(names_storage, name_count);
+  std::vector<fprocess::wire::HandleInfo> handle_infos;
+  handle_infos.reserve(handle_capacity);
+  std::vector<fprocess::wire::NameInfo> names;
+  names.reserve(name_count);
 
   std::bitset<FDIO_MAX_FD> fds_in_use;
   auto check_fd = [&fds_in_use](int fd) -> zx_status_t {
@@ -502,23 +475,27 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
   };
 
   if ((flags & FDIO_SPAWN_CLONE_JOB) != 0) {
-    auto* handle_info = handle_infos.AddNext();
-    handle_info->id = PA_JOB_DEFAULT;
-    if (zx_status_t status = zx_handle_duplicate(job, ZX_RIGHT_SAME_RIGHTS,
-                                                 handle_info->handle.reset_and_get_address());
+    zx::handle duplicated_job;
+    if (zx_status_t status =
+            zx_handle_duplicate(job, ZX_RIGHT_SAME_RIGHTS, duplicated_job.reset_and_get_address());
         status != ZX_OK) {
       report_error(err_msg, "failed to duplicate job: %d (%s)", status,
                    zx_status_get_string(status));
       return status;
     }
+    handle_infos.push_back({
+        .handle = std::move(duplicated_job),
+        .id = PA_JOB_DEFAULT,
+    });
   }
 
   // ldsvc may be valid if flags contains FDIO_SPAWN_DEFAULT_LDSVC or if a ldsvc was obtained
   // through handling a '#!resolve' directive.
   if (ldsvc.is_valid()) {
-    auto* handle_info = handle_infos.AddNext();
-    handle_info->id = PA_LDSVC_LOADER;
-    handle_info->handle = std::move(ldsvc);
+    handle_infos.push_back({
+        .handle = std::move(ldsvc),
+        .id = PA_LDSVC_LOADER,
+    });
   }
 
   for (; action.has_next(); ++action) {
@@ -535,9 +512,10 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
                        action.index(), status);
           return status;
         }
-        auto* handle_info = handle_infos.AddNext();
-        handle_info->id = PA_HND(PA_FD, action->fd.target_fd);
-        handle_info->handle.reset(fd_handle);
+        handle_infos.push_back({
+            .handle = zx::handle(fd_handle),
+            .id = PA_HND(PA_FD, action->fd.target_fd),
+        });
         break;
       }
       case FDIO_SPAWN_ACTION_TRANSFER_FD: {
@@ -553,16 +531,17 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
                        action->fd.local_fd, action.index(), status);
           return status;
         }
-        auto* handle_info = handle_infos.AddNext();
-        handle_info->id = PA_HND(PA_FD, action->fd.target_fd);
-        handle_info->handle.reset(fd_handle);
+        handle_infos.push_back({
+            .handle = zx::handle(fd_handle),
+            .id = PA_HND(PA_FD, action->fd.target_fd),
+        });
         break;
       }
       case FDIO_SPAWN_ACTION_ADD_NS_ENTRY: {
-        auto* name = names.AddNext();
-        auto path = action->ns.prefix;
-        name->path = fidl::StringView::FromExternal(path);
-        name->directory = fidl::ClientEnd<fio::Directory>(zx::channel(action->ns.handle));
+        names.push_back({
+            .path = fidl::StringView::FromExternal(action->ns.prefix),
+            .directory = fidl::ClientEnd<fio::Directory>(zx::channel(action->ns.handle)),
+        });
         break;
       }
       case FDIO_SPAWN_ACTION_ADD_HANDLE: {
@@ -574,9 +553,10 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
             return status;
           }
         }
-        auto* handle_info = handle_infos.AddNext();
-        handle_info->id = action->h.id;
-        handle_info->handle.reset(action->h.handle);
+        handle_infos.push_back({
+            .handle = zx::handle(action->h.handle),
+            .id = action->h.id,
+        });
         break;
       }
       default: {
@@ -604,16 +584,16 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
                      zx_status_get_string(status));
         return status;
       }
-      auto* handle_info = handle_infos.AddNext();
-      handle_info->id = PA_HND(PA_FD, fd);
-      handle_info->handle.reset(fd_handle);
+      handle_infos.push_back({
+          .handle = zx::handle(fd_handle),
+          .id = PA_HND(PA_FD, fd),
+      });
     }
   }
 
   if ((flags & FDIO_SPAWN_CLONE_UTC_CLOCK) != 0) {
     if (utc_clock != ZX_HANDLE_INVALID) {
-      auto* handle_info = handle_infos.AddNext();
-      handle_info->id = PA_CLOCK_UTC;
+      zx::handle duplicated_utc_clock;
       if (zx_status_t status = zx_handle_duplicate(
               utc_clock,
               // Don't restrict UTC clock rights when spawning a process.
@@ -625,17 +605,24 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
               // rights explicitly.
               //
               // Either way, `spawn` should not need to be the arbiter.
-              ZX_RIGHT_SAME_RIGHTS, handle_info->handle.reset_and_get_address());
+              ZX_RIGHT_SAME_RIGHTS, duplicated_utc_clock.reset_and_get_address());
           status != ZX_OK) {
         report_error(err_msg, "failed to clone UTC clock: %d (%s)", status,
                      zx_status_get_string(status));
         return status;
       }
+      handle_infos.push_back({
+          .handle = std::move(duplicated_utc_clock),
+          .id = PA_CLOCK_UTC,
+      });
     }
   }
 
-  ZX_DEBUG_ASSERT(handle_infos.used() <= handle_capacity);
-  if (zx_status_t status = launcher->AddHandles(handle_infos.vector_view()).status();
+  ZX_DEBUG_ASSERT(handle_infos.size() <= handle_capacity);
+  if (zx_status_t status =
+          launcher
+              ->AddHandles(fidl::VectorView<fprocess::wire::HandleInfo>::FromExternal(handle_infos))
+              .status();
       status != ZX_OK) {
     report_error(err_msg, "failed to send handles: %d (%s)", status, zx_status_get_string(status));
     return status;
@@ -643,16 +630,19 @@ zx_status_t send_handles_and_namespace(const fidl::WireSyncClient<fprocess::Laun
 
   if (flat) {
     for (size_t i = 0; i < flat->count; i++) {
-      auto* name = names.AddNext();
-      auto path = flat->path[i];
-      name->path = fidl::StringView::FromExternal(path);
-      name->directory = fidl::ClientEnd<fio::Directory>(zx::channel(flat->handle[i]));
+      names.push_back({
+          .path = fidl::StringView::FromExternal(flat->path[i]),
+          .directory = fidl::ClientEnd<fio::Directory>(zx::channel(flat->handle[i])),
+      });
       flat->handle[i] = ZX_HANDLE_INVALID;
     }
   }
 
-  ZX_DEBUG_ASSERT(names.used() == name_count);
-  if (zx_status_t status = launcher->AddNames(names.vector_view()).status(); status != ZX_OK) {
+  ZX_DEBUG_ASSERT(names.size() == name_count);
+  if (zx_status_t status =
+          launcher->AddNames(fidl::VectorView<fprocess::wire::NameInfo>::FromExternal(names))
+              .status();
+      status != ZX_OK) {
     report_error(err_msg, "failed send namespace: %d (%s)", status, zx_status_get_string(status));
     return status;
   }

@@ -4,6 +4,7 @@
 
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <fbl/unique_fd.h>
@@ -98,6 +99,26 @@ TEST(MemFDTest, Truncate) {
             ssize_t(sizeof(payload1)), "%s", strerror(errno));
   EXPECT_EQ(memcmp(buffer, zeros, sizeof(payload1)), 0);
 }
+
+namespace {
+
+TEST(MemFDTest, PreadvIovecZero) {
+  fbl::unique_fd fd(memfd_create(nullptr, 0));
+  ASSERT_TRUE(fd.is_valid(), "%s", strerror(errno));
+  struct iovec iov = {};
+  EXPECT_EQ(preadv(fd.get(), &iov, 0, 0), 0, "%s", strerror(errno));
+  EXPECT_EQ(preadv(fd.get(), nullptr, 0, 0), 0, "%s", strerror(errno));
+}
+
+TEST(MemFDTest, PwritevIovecZero) {
+  fbl::unique_fd fd(memfd_create(nullptr, 0));
+  ASSERT_TRUE(fd.is_valid(), "%s", strerror(errno));
+  struct iovec iov = {};
+  EXPECT_EQ(pwritev(fd.get(), &iov, 0, 0), 0, "%s", strerror(errno));
+  EXPECT_EQ(pwritev(fd.get(), nullptr, 0, 0), 0, "%s", strerror(errno));
+}
+
+}  // namespace
 
 TEST(MemFDTest, MMap) {
   const size_t kSize = 256;

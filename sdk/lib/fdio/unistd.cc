@@ -34,11 +34,14 @@
 #include <zircon/processargs.h>
 #include <zircon/syscalls.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <thread>
 #include <utility>
 #include <variant>
 
+#include <fbl/alloc_checker.h>
+#include <fbl/inline_array.h>
 #include <fbl/string_buffer.h>
 #include <safemath/checked_math.h>
 
@@ -837,13 +840,15 @@ ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
   return sendmsg(fd, &msg, 0);
 }
 
+constexpr size_t kInlineIovcnt = 16;
+
 __EXPORT
 ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
   zx_off_t zx_offset;
   if (!safemath::CheckedNumeric(offset).AssignIfValid(&zx_offset)) {
     return ERRNO(EINVAL);
   }
-  if (iovcnt > IOV_MAX) {
+  if (iovcnt < 0 || iovcnt > IOV_MAX) {
     return ERRNO(EINVAL);
   }
   const fdio_ptr io = fdio_global_state().fd_to_io(fd);
@@ -853,9 +858,16 @@ ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
   const bool blocking = (io->ioflag() & IOFLAG_NONBLOCK) == 0;
   const zx::time deadline = zx::deadline_after(io->rcvtimeo());
 
-  zx_iovec_t zx_iov[iovcnt];
+  fbl::AllocChecker ac;
+  // Allocate at least 1 element so zx_iov.get() is non-null even when iovcnt == 0,
+  // since zx_stream_readv_at rejects a null vector pointer with ZX_ERR_INVALID_ARGS.
+  fbl::InlineArray<zx_iovec_t, kInlineIovcnt> zx_iov(
+      &ac, std::max<size_t>(static_cast<size_t>(iovcnt), 1));
+  if (!ac.check()) {
+    return ERRNO(ENOMEM);
+  }
   for (int i = 0; i < iovcnt; ++i) {
-    zx_iov[i] = {
+    zx_iov[static_cast<size_t>(i)] = {
         .buffer = iov[i].iov_base,
         .capacity = iov[i].iov_len,
     };
@@ -863,8 +875,8 @@ ssize_t preadv(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
 
   for (;;) {
     size_t actual;
-    zx_status_t status =
-        zxio_readv_at(&io->zxio_storage().io, zx_offset, zx_iov, iovcnt, 0, &actual);
+    zx_status_t status = zxio_readv_at(&io->zxio_storage().io, zx_offset, zx_iov.get(),
+                                       static_cast<size_t>(iovcnt), 0, &actual);
     if (status == ZX_ERR_SHOULD_WAIT && blocking) {
       status = fdio_wait(io, FDIO_EVT_READABLE, deadline, nullptr);
       if (status == ZX_OK) {
@@ -887,7 +899,7 @@ ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
   if (!safemath::CheckedNumeric(offset).AssignIfValid(&zx_offset)) {
     return ERRNO(EINVAL);
   }
-  if (iovcnt > IOV_MAX) {
+  if (iovcnt < 0 || iovcnt > IOV_MAX) {
     return ERRNO(EINVAL);
   }
   const fdio_ptr io = fdio_global_state().fd_to_io(fd);
@@ -897,9 +909,16 @@ ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
   const bool blocking = (io->ioflag() & IOFLAG_NONBLOCK) == 0;
   const zx::time deadline = zx::deadline_after(io->sndtimeo());
 
-  zx_iovec_t zx_iov[iovcnt];
+  fbl::AllocChecker ac;
+  // Allocate at least 1 element so zx_iov.get() is non-null even when iovcnt == 0,
+  // since zx_stream_writev_at rejects a null vector pointer with ZX_ERR_INVALID_ARGS.
+  fbl::InlineArray<zx_iovec_t, kInlineIovcnt> zx_iov(
+      &ac, std::max<size_t>(static_cast<size_t>(iovcnt), 1));
+  if (!ac.check()) {
+    return ERRNO(ENOMEM);
+  }
   for (int i = 0; i < iovcnt; ++i) {
-    zx_iov[i] = {
+    zx_iov[static_cast<size_t>(i)] = {
         .buffer = iov[i].iov_base,
         .capacity = iov[i].iov_len,
     };
@@ -907,8 +926,8 @@ ssize_t pwritev(int fd, const struct iovec* iov, int iovcnt, off_t offset) {
 
   for (;;) {
     size_t actual;
-    zx_status_t status =
-        zxio_writev_at(&io->zxio_storage().io, zx_offset, zx_iov, iovcnt, 0, &actual);
+    zx_status_t status = zxio_writev_at(&io->zxio_storage().io, zx_offset, zx_iov.get(),
+                                        static_cast<size_t>(iovcnt), 0, &actual);
     if (status == ZX_ERR_SHOULD_WAIT && blocking) {
       status = fdio_wait(io, FDIO_EVT_WRITABLE, deadline, nullptr);
       if (status == ZX_OK) {
@@ -1939,6 +1958,8 @@ mode_t umask(mode_t mask) {
 
 // TODO: getrlimit(RLIMIT_NOFILE, ...)
 constexpr size_t kMaxPollNfds = 1024;
+// Inline stack capacity for poll/select wait buffers before falling back to heap allocation.
+constexpr size_t kInlineWaitNfds = 32;
 
 __EXPORT
 int ppoll(struct pollfd* fds, nfds_t n, const struct timespec* timeout_ts,
@@ -1968,18 +1989,27 @@ int ppoll(struct pollfd* fds, nfds_t n, const struct timespec* timeout_ts,
     return 0;
   }
 
-  // TODO(https://fxbug.dev/42150923): investigate VLA alternatives.
-  fdio_ptr ios[n];
+  fbl::AllocChecker ac;
+  fbl::InlineArray<fdio_ptr, kInlineWaitNfds> ios(&ac, n);
+  if (!ac.check()) {
+    return ERRNO(ENOMEM);
+  }
   // |items| is the set of handles to wait on and will contain up to |n| entries. Some
   // FDs do not contain a handle or do not have any applicable Zircon signals, so we
   // won't populate an entry in |items| for these FDs. Thus |items| may have fewer
   // entries than |n|.
-  zx_wait_item_t items[n];
+  fbl::InlineArray<zx_wait_item_t, kInlineWaitNfds> items(&ac, n);
+  if (!ac.check()) {
+    return ERRNO(ENOMEM);
+  }
   // |nitems| tracks the number of populated entries in |items|.
   size_t nitems = 0;
   // |items_set| keeps track of which entries in |fds| have a corresponding
   // entry in |items|. It is true for FDs that have an entry in |items|.
-  bool items_set[n];
+  fbl::InlineArray<bool, kInlineWaitNfds> items_set(&ac, n);
+  if (!ac.check()) {
+    return ERRNO(ENOMEM);
+  }
 
   fdio_state_t& gstate = fdio_global_state();
   for (nfds_t i = 0; i < n; ++i) {
@@ -2017,8 +2047,8 @@ int ppoll(struct pollfd* fds, nfds_t n, const struct timespec* timeout_ts,
   }
 
   if (nitems != 0) {
-    const zx_status_t status =
-        zx::handle::wait_many(items, static_cast<uint32_t>(nitems), zx::deadline_after(timeout));
+    const zx_status_t status = zx::handle::wait_many(items.get(), static_cast<uint32_t>(nitems),
+                                                     zx::deadline_after(timeout));
     // pending signals could be reported on ZX_ERR_TIMED_OUT case as well
     if (status != ZX_OK && status != ZX_ERR_TIMED_OUT) {
       return ERROR(status);
@@ -2081,9 +2111,15 @@ int select(int n, fd_set* __restrict rfds, fd_set* __restrict wfds, fd_set* __re
     return 0;
   }
 
-  // TODO(https://fxbug.dev/42150923): investigate VLA alternatives.
-  fdio_ptr ios[n];
-  zx_wait_item_t items[n];
+  fbl::AllocChecker ac;
+  fbl::InlineArray<fdio_ptr, kInlineWaitNfds> ios(&ac, static_cast<size_t>(n));
+  if (!ac.check()) {
+    return ERRNO(ENOMEM);
+  }
+  fbl::InlineArray<zx_wait_item_t, kInlineWaitNfds> items(&ac, static_cast<size_t>(n));
+  if (!ac.check()) {
+    return ERRNO(ENOMEM);
+  }
   size_t nitems = 0;
 
   fdio_state_t& gstate = fdio_global_state();
@@ -2096,7 +2132,7 @@ int select(int n, fd_set* __restrict rfds, fd_set* __restrict wfds, fd_set* __re
     if (efds && FD_ISSET(fd, efds))
       events |= POLLERR;
 
-    auto& io = ios[fd];
+    auto& io = ios[static_cast<size_t>(fd)];
     if (events == 0) {
       io = nullptr;
       continue;
@@ -2120,8 +2156,8 @@ int select(int n, fd_set* __restrict rfds, fd_set* __restrict wfds, fd_set* __re
     ++nitems;
   }
 
-  const zx_status_t status =
-      zx::handle::wait_many(items, static_cast<uint32_t>(nitems), zx::deadline_after(timeout));
+  const zx_status_t status = zx::handle::wait_many(items.get(), static_cast<uint32_t>(nitems),
+                                                   zx::deadline_after(timeout));
   // pending signals could be reported on ZX_ERR_TIMED_OUT case as well
   if (status != ZX_OK && status != ZX_ERR_TIMED_OUT) {
     return ERROR(status);
@@ -2130,7 +2166,7 @@ int select(int n, fd_set* __restrict rfds, fd_set* __restrict wfds, fd_set* __re
   int nfds = 0;
   size_t j = 0;
   for (int fd = 0; fd < n; fd++) {
-    auto io = ios[fd];
+    auto io = ios[static_cast<size_t>(fd)];
     if (io == nullptr) {
       // skip an invalid entry
       continue;
