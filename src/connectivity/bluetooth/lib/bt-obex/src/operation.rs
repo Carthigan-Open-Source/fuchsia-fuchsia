@@ -41,6 +41,16 @@ bitflags! {
     }
 }
 
+impl SetPathFlags {
+    /// Parses the 2-byte optional data (`flags`, reserved `constants`) of a `SETPATH` request.
+    pub(crate) fn decode(buf: &[u8]) -> Result<Self, PacketError> {
+        let [flags, _constants] = buf else {
+            return Err(PacketError::DataLength);
+        };
+        Ok(Self::from_bits_truncate(*flags))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(u8)]
 pub enum OpCode {
@@ -271,6 +281,28 @@ where
 {
     fn from(value: Packet<T>) -> Self {
         value.headers
+    }
+}
+
+/// Optional 4-byte payload carried in OBEX CONNECT request and response packets.
+/// Defined in OBEX 1.5 Section 3.4.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectData {
+    pub version: u8,
+    pub flags: u8,
+    pub max_packet_size: u16,
+}
+
+impl ConnectData {
+    pub(crate) fn decode(buf: &[u8]) -> Result<Self, PacketError> {
+        let [version, flags, max_hi, max_lo] = buf else {
+            return Err(PacketError::DataLength);
+        };
+        Ok(Self {
+            version: *version,
+            flags: *flags,
+            max_packet_size: u16::from_be_bytes([*max_hi, *max_lo]),
+        })
     }
 }
 
@@ -1009,5 +1041,49 @@ mod tests {
         // DataLength must also take precedence over BufferTooSmall for a max-wire-sized buffer.
         let mut wire_buf = vec![0; MAX_PACKET_SIZE];
         assert_matches!(oversized_req.encode(&mut wire_buf), Err(PacketError::DataLength));
+    }
+
+    #[fuchsia::test]
+    fn decode_connect_data_and_errors() {
+        let req = RequestPacket::new_connect(0x1234, HeaderSet::new());
+        assert_eq!(
+            ConnectData::decode(req.data()).expect("valid connect data"),
+            ConnectData {
+                version: OBEX_PROTOCOL_VERSION_NUMBER,
+                flags: 0,
+                max_packet_size: 0x1234,
+            }
+        );
+
+        let resp = ResponsePacket::new_connect(ResponseCode::Ok, 0x2000, HeaderSet::new());
+        assert_eq!(
+            ConnectData::decode(resp.data()).expect("valid connect data"),
+            ConnectData {
+                version: OBEX_PROTOCOL_VERSION_NUMBER,
+                flags: 0,
+                max_packet_size: 0x2000,
+            }
+        );
+
+        assert_matches!(ConnectData::decode(&[]), Err(PacketError::DataLength));
+        assert_matches!(ConnectData::decode(&[0x10, 0x00]), Err(PacketError::DataLength));
+        assert_matches!(
+            ConnectData::decode(&[0x10, 0x00, 0x12, 0x34, 0x56]),
+            Err(PacketError::DataLength)
+        );
+    }
+
+    #[fuchsia::test]
+    fn decode_set_path_flags_and_errors() {
+        let flags = SetPathFlags::BACKUP | SetPathFlags::DONT_CREATE;
+        let req = RequestPacket::new_set_path(flags, HeaderSet::new()).expect("valid setpath");
+        assert_eq!(SetPathFlags::decode(req.data()).expect("valid flags"), flags);
+
+        // Unknown/reserved upper bits are truncated.
+        assert_eq!(SetPathFlags::decode(&[0xff, 0x00]).expect("valid flags"), SetPathFlags::all());
+
+        assert_matches!(SetPathFlags::decode(&[]), Err(PacketError::DataLength));
+        assert_matches!(SetPathFlags::decode(&[0x01]), Err(PacketError::DataLength));
+        assert_matches!(SetPathFlags::decode(&[0x01, 0x00, 0x00]), Err(PacketError::DataLength));
     }
 }
