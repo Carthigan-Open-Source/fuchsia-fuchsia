@@ -20,9 +20,11 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -5082,6 +5084,14 @@ TEST(ProcfsMemoryStatsTest, MemoryStatsStayConsistentWhileMappingsChange) {
   EXPECT_EQ(churn_failures.load(), 0);
 }
 
+void ExpectMappingClean(const test_helper::MemoryMappingExt& entry, std::string_view label) {
+  EXPECT_EQ(entry.pss_dirty, 0u) << label;
+  EXPECT_EQ(entry.private_dirty, 0u) << label;
+  EXPECT_EQ(entry.shared_dirty, 0u) << label;
+  EXPECT_EQ(entry.anonymous, 0u) << label;
+  EXPECT_EQ(entry.private_clean + entry.shared_clean, entry.rss) << label;
+}
+
 TEST_F(ProcTestBase, SmapsPrivateAnonAndForkCowAccounting) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   const size_t page_kb = page_size / 1024;
@@ -5333,6 +5343,47 @@ TEST_F(ProcTestBase, SmapsPrivateFileCowAccounting) {
     });
     EXPECT_TRUE(helper.WaitForChildren());
   }
+}
+
+TEST_F(ProcTestBase, SmapsElfTextAndVdsoAccounting) {
+  // Fault in `[vdso]` and `[vvar]` so they have resident pages to verify in `/proc/self/smaps`.
+  struct timespec ts = {};
+  ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &ts), SyscallSucceeds());
+  fbl::unique_fd exe_fd(open((proc_path() + "/self/exe").c_str(), O_RDONLY));
+  ASSERT_TRUE(exe_fd.is_valid()) << strerror(errno);
+  // Flush freshly built test binary pages to disk so Linux host runs report `.text` as clean.
+  (void)fsync(exe_fd.get());
+  struct statfs sfs = {};
+  ASSERT_THAT(fstatfs(exe_fd.get(), &sfs), SyscallSucceeds());
+  const bool exe_is_tmpfs = static_cast<uint64_t>(sfs.f_type) == TMPFS_MAGIC;
+  ASSERT_FALSE(test_helper::IsStarnix() && exe_is_tmpfs);
+
+  std::string self_smaps;
+  ASSERT_TRUE(files::ReadFileToString(proc_path() + "/self/smaps", &self_smaps));
+  auto all_entries = test_helper::parse_memory_mappings_ext(self_smaps);
+  ASSERT_TRUE(all_entries.has_value());
+
+  const auto text_addr = reinterpret_cast<uintptr_t>(&ExpectMappingClean);
+  const test_helper::MemoryMappingExt* text_entry = nullptr;
+  bool found_vdso = false;
+  for (const auto& entry : *all_entries) {
+    if (entry.start <= text_addr && text_addr < entry.end) {
+      text_entry = &entry;
+    }
+    if (entry.pathname == "[vdso]") {
+      found_vdso = true;
+      EXPECT_GT(entry.rss, 0u) << entry.pathname;
+      ExpectMappingClean(entry, entry.pathname);
+    } else if (entry.pathname == "[vvar]") {
+      ExpectMappingClean(entry, entry.pathname);
+    }
+  }
+  ASSERT_NE(text_entry, nullptr);
+  EXPECT_GT(text_entry->rss, 0u);
+  if (!exe_is_tmpfs) {
+    ExpectMappingClean(*text_entry, "readonly ELF .text");
+  }
+  ASSERT_TRUE(found_vdso);
 }
 
 TEST_F(ProcTest, DeviceTreeSymlinkMatchesSysfs) {

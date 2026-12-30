@@ -43,6 +43,9 @@ const DIRECT_WRITE_THRESHOLD: usize = 4096;
 pub struct MemoryRegularNode {
     /// The memory that backs this file.
     memory: Arc<MemoryObject>,
+    /// Whether this node backs shared memory (`tmpfs` or `memfd`), as opposed to a pre-populated
+    /// read-only or synthetic file created via [`Self::from_memory`].
+    is_shmem: bool,
     /// Optional shadow-process VMAR pin keeping the backing VMO in Zircon's
     /// `HIGH_PRIORITY` page queue (e.g., for `tmpfs -o noswap`).
     _pin: Option<Arc<PinnedMapping>>,
@@ -87,6 +90,7 @@ impl MemoryRegularNode {
             .get::<ShmemRegistry>()
             .register_memory(MemoryObject::from(vmo).with_zx_name(b"starnix:vfs"));
         let mut node = Self::from_memory(Arc::new(memory));
+        node.is_shmem = true;
         node._pin = pin;
         node
     }
@@ -94,15 +98,25 @@ impl MemoryRegularNode {
     /// Create a new file node based on an existing VMO.
     /// Attempts to open the file for writing will fail unless [`memory`] has both
     /// the `WRITE` and `RESIZE` rights.
+    ///
+    /// Unlike [`Self::new`] and [`Self::new_pinned`], the returned node has `is_shmem() == false`
+    /// so read-only or synthetic files (such as `/sys/fs/selinux/status`) are classified as clean
+    /// file mappings rather than shmem in `/proc/[pid]/smaps`.
     pub fn from_memory(memory: Arc<MemoryObject>) -> Self {
         Self {
             memory,
+            is_shmem: false,
             _pin: None,
             read_only_memory: OnceCell::new(),
             read_exec_memory: OnceCell::new(),
             write_exec_memory: OnceCell::new(),
             xattrs: MemoryXattrStorage::default(),
         }
+    }
+
+    /// Returns whether this node represents `tmpfs` or `memfd` shared memory.
+    pub fn is_shmem(&self) -> bool {
+        self.is_shmem
     }
 
     /// Returns the cached read-only handle (without WRITE or RESIZE rights) to the backing
