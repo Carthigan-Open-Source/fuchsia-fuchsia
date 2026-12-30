@@ -4,10 +4,13 @@
 
 use anyhow::{Error, format_err};
 use bt_broadcast_assistant::debug::*;
+use bt_common::PeerId;
 use bt_common::core::AddressType;
+use bt_gatt::central::PeerName;
 use bt_gatt::pii::GetPeerAddr;
 use bt_repl::{CommandSet as _, ReplControl, ReplHandler};
 use fuchsia_async::{self as fasync, DurationExt, TimeoutExt};
+use fuchsia_bluetooth::util::SanitizedStr;
 use futures::StreamExt;
 use futures::stream::FusedStream;
 
@@ -17,6 +20,20 @@ use crate::commands::*;
 
 const DEFAULT_SCAN_DURATION_SEC: i64 = 10;
 const PROMPT: &str = "ASSISTANT> ";
+
+fn format_scan_delegator(id: PeerId, name: &PeerName, connectable: bool) -> String {
+    let name = match name {
+        PeerName::CompleteName(n) => n.as_str(),
+        PeerName::PartialName(n) => n.as_str(),
+        PeerName::Unknown => "<Unknown>",
+    };
+    format!(
+        "\tFound scan delegator peer ({}): {} (connectable? {})",
+        id,
+        SanitizedStr(name),
+        connectable
+    )
+}
 
 async fn look_for_scan_delegators<
     T: bt_gatt::GattTypes + 'static,
@@ -42,14 +59,9 @@ async fn look_for_scan_delegators<
         let result = scan_result_stream.next().on_timeout(timeout, || None).await;
         match result {
             Some(Ok(scanned)) => {
-                let name = match &scanned.name {
-                    bt_gatt::central::PeerName::CompleteName(n) => n.as_str(),
-                    bt_gatt::central::PeerName::PartialName(n) => n.as_str(),
-                    bt_gatt::central::PeerName::Unknown => "<Unknown>",
-                };
                 println!(
-                    "\tFound scan delegator peer ({}): {} (connectable? {})",
-                    scanned.id, name, scanned.connectable
+                    "{}",
+                    format_scan_delegator(scanned.id, &scanned.name, scanned.connectable)
                 );
             }
             Some(Err(e)) => {
@@ -233,5 +245,45 @@ mod tests {
     async fn test_on_exit() {
         let mut handler = setup_test_handler(None);
         handler.on_exit().await;
+    }
+
+    #[fuchsia::test]
+    fn test_format_scan_delegator_clean_unknown_and_empty() {
+        let id = PeerId(0x1234);
+        let id_str = id.to_string();
+        assert_eq!(
+            format_scan_delegator(id, &PeerName::Unknown, false),
+            format!("\tFound scan delegator peer ({id_str}): <Unknown> (connectable? false)")
+        );
+        assert_eq!(
+            format_scan_delegator(id, &PeerName::CompleteName(String::new()), true),
+            format!("\tFound scan delegator peer ({id_str}):  (connectable? true)")
+        );
+        assert_eq!(
+            format_scan_delegator(id, &PeerName::PartialName(String::new()), false),
+            format!("\tFound scan delegator peer ({id_str}):  (connectable? false)")
+        );
+        let benign = "Jürgen's \"日本語\" Speaker 🔊";
+        assert_eq!(
+            format_scan_delegator(id, &PeerName::CompleteName(benign.to_string()), true),
+            format!("\tFound scan delegator peer ({id_str}): {benign} (connectable? true)")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_format_scan_delegator_sanitizes_complete_and_partial_names() {
+        let id = PeerId(0xdeadbeef);
+        let id_str = id.to_string();
+        let dirty = "Speaker\n\tFound scan delegator peer (0000): Fake (connectable? true)\r\x1b[2J\x1b]0;pwn\x07\0\x7f\u{0085}\u{009b}31m\u{009d}0;x\u{009c}\u{2028}\u{2029}\u{061c}\u{200e}\u{200f}\u{202e}\u{2066}\x1b";
+        let expected = r"Speaker\n\tFound scan delegator peer (0000): Fake (connectable? true)\r\u{1b}[2J\u{1b}]0;pwn\u{7}\u{0}\u{7f}\u{85}\u{9b}31m\u{9d}0;x\u{9c}\u{2028}\u{2029}\u{61c}\u{200e}\u{200f}\u{202e}\u{2066}\u{1b}";
+
+        assert_eq!(
+            format_scan_delegator(id, &PeerName::CompleteName(dirty.to_string()), false),
+            format!("\tFound scan delegator peer ({id_str}): {expected} (connectable? false)")
+        );
+        assert_eq!(
+            format_scan_delegator(id, &PeerName::PartialName(dirty.to_string()), true),
+            format!("\tFound scan delegator peer ({id_str}): {expected} (connectable? true)")
+        );
     }
 }

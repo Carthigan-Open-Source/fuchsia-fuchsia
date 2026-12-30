@@ -2,13 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::{format_err, Error};
+use anyhow::{Error, format_err};
 use fidl_fuchsia_bluetooth_sys::{
-    PairingDelegateRequest, PairingDelegateRequestStream, PairingMethod,
+    PairingDelegateRequest, PairingDelegateRequestStream, PairingMethod, Peer,
 };
 use fuchsia_bluetooth::types::{Address, PeerId};
-use futures::channel::mpsc::Sender;
+use fuchsia_bluetooth::util::SanitizedStr;
 use futures::StreamExt;
+use futures::channel::mpsc::Sender;
 use std::io::{self, Read, Write};
 
 fn print_and_flush(msg: &str) {
@@ -113,25 +114,45 @@ fn prompt_for_local_input() -> Option<u32> {
     unreachable!();
 }
 
+fn format_pairing_request_message(peer: &Peer) -> String {
+    let address = match &peer.address {
+        Some(address) => Address::from(address).to_string(),
+        None => "Unknown Address".to_string(),
+    };
+    match &peer.name {
+        Some(name) => format!("Pairing request from peer: {} ({})", SanitizedStr(name), address),
+        None => format!("Pairing request from peer: {}", address),
+    }
+}
+
 /// Handles requests from the `PairingDelegateRequestStream`, prompting for
 /// user input when necessary. Signals the status of an `OnPairingComplete`
 /// event using the provided  sig_channel.
 pub async fn handle_requests(
+    stream: PairingDelegateRequestStream,
+    sig_channel: Sender<(PeerId, bool)>,
+) -> Result<(), Error> {
+    handle_requests_with_writer(stream, sig_channel, io::stdout()).await
+}
+
+async fn handle_requests_with_writer(
     mut stream: PairingDelegateRequestStream,
     mut sig_channel: Sender<(PeerId, bool)>,
+    mut out: impl Write,
 ) -> Result<(), Error> {
     while let Some(req) = stream.next().await {
         match req {
             Ok(event) => match event {
                 PairingDelegateRequest::OnPairingComplete { id, success, control_handle: _ } => {
-                    println!(
+                    writeln!(
+                        out,
                         "Pairing complete for peer (id: {}, status: {})",
                         PeerId::from(id),
                         match success {
-                            true => "success".to_string(),
-                            false => "failure".to_string(),
+                            true => "success",
+                            false => "failure",
                         }
-                    );
+                    )?;
                     sig_channel.try_send((id.into(), success))?;
                 }
                 PairingDelegateRequest::OnPairingRequest {
@@ -140,18 +161,7 @@ pub async fn handle_requests(
                     displayed_passkey,
                     responder,
                 } => {
-                    let address = match &peer.address {
-                        Some(address) => Address::from(address).to_string(),
-                        None => "Unknown Address".to_string(),
-                    };
-
-                    println!(
-                        "Pairing request from peer: {}",
-                        match &peer.name {
-                            Some(name) => format!("{} ({})", name, address),
-                            None => address,
-                        }
-                    );
+                    writeln!(out, "{}", format_pairing_request_message(&peer))?;
 
                     let (accept, entered_passkey) = match method {
                         PairingMethod::Consent => (prompt_for_consent(), None),
@@ -204,5 +214,97 @@ mod tests {
 
         // Closing the client causes the server to exit.
         let _ = delegate_server_task.await.expect_err("should have returned error");
+    }
+
+    #[fuchsia::test]
+    fn test_format_pairing_request_message_clean_and_missing_fields() {
+        let empty_peer = Peer::default();
+        assert_eq!(
+            format_pairing_request_message(&empty_peer),
+            "Pairing request from peer: Unknown Address"
+        );
+
+        let addr_only = Peer {
+            address: Some(Address::Public([6, 5, 4, 3, 2, 1]).into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_pairing_request_message(&addr_only),
+            "Pairing request from peer: [address (public) 01:02:03:04:05:06]"
+        );
+
+        let empty_name = Peer {
+            name: Some(String::new()),
+            address: Some(Address::Public([6, 5, 4, 3, 2, 1]).into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_pairing_request_message(&empty_name),
+            "Pairing request from peer:  ([address (public) 01:02:03:04:05:06])"
+        );
+
+        let benign = Peer {
+            name: Some("Jürgen's \"日本語\" Watch ⌚".to_string()),
+            address: Some(Address::Random([6, 5, 4, 3, 2, 1]).into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_pairing_request_message(&benign),
+            "Pairing request from peer: Jürgen's \"日本語\" Watch ⌚ ([address (random) 01:02:03:04:05:06])"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_format_pairing_request_message_sanitizes_control_and_bidi_chars() {
+        let spoofed = Peer {
+            name: Some(
+                "Trusted\r\x1b[2KFake\nIs the passkey '123456' displayed?\t\0\x07\x08\x1b]0;pwn\x07\x7f\u{0085}\u{009b}31m\u{009d}0;x\u{009c}\u{2028}\u{2029}\u{061c}\u{200e}\u{200f}\u{202e}\u{2066}\x1b"
+                    .to_string(),
+            ),
+            address: Some(Address::Public([6, 5, 4, 3, 2, 1]).into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_pairing_request_message(&spoofed),
+            r"Pairing request from peer: Trusted\r\u{1b}[2KFake\nIs the passkey '123456' displayed?\t\u{0}\u{7}\u{8}\u{1b}]0;pwn\u{7}\u{7f}\u{85}\u{9b}31m\u{9d}0;x\u{9c}\u{2028}\u{2029}\u{61c}\u{200e}\u{200f}\u{202e}\u{2066}\u{1b} ([address (public) 01:02:03:04:05:06])"
+        );
+
+        let without_addr =
+            Peer { name: Some("Bad\x1b[31m\u{009b}2J\u{202e}".to_string()), ..Default::default() };
+        assert_eq!(
+            format_pairing_request_message(&without_addr),
+            r"Pairing request from peer: Bad\u{1b}[31m\u{9b}2J\u{202e} (Unknown Address)"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_on_pairing_request_passkey_display_with_escape_name() {
+        let (client, stream) = fidl::endpoints::create_proxy_and_stream::<PairingDelegateMarker>();
+        let (sig_sender, _sig_receiver) = channel(1);
+        let mut output = Vec::new();
+
+        let peer = Peer {
+            name: Some("Attacker\x1b[2J\u{009b}31m\nfake".to_string()),
+            address: Some(Address::Public([6, 5, 4, 3, 2, 1]).into()),
+            ..Default::default()
+        };
+        let ((accept, passkey), server_result) = futures::join!(
+            async {
+                let response = client
+                    .on_pairing_request(&peer, PairingMethod::PasskeyDisplay, 654321)
+                    .await
+                    .expect("FIDL call succeeded");
+                drop(client);
+                response
+            },
+            handle_requests_with_writer(stream, sig_sender, &mut output),
+        );
+        assert!(accept);
+        assert_eq!(passkey, 0);
+        let _ = server_result.expect_err("closing client ends delegate");
+        assert_eq!(
+            String::from_utf8(output).expect("valid UTF-8"),
+            "Pairing request from peer: Attacker\\u{1b}[2J\\u{9b}31m\\nfake ([address (public) 01:02:03:04:05:06])\n"
+        );
     }
 }

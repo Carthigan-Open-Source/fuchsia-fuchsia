@@ -4,6 +4,7 @@
 
 use anyhow::{Error, format_err};
 use fuchsia_async as fasync;
+use fuchsia_bluetooth::util::SanitizedStr;
 use fuchsia_sync::Mutex;
 use futures::StreamExt;
 use num_traits::Num;
@@ -840,12 +841,14 @@ async fn do_vcs<T: bt_gatt::GattTypes>(
     Ok(())
 }
 
-/// Attempt to decode the value as a utf-8 string, replacing any invalid byte sequences with '.'
-/// characters. Returns an empty string if there are not any valid utf-8 characters.
+/// Attempt to decode the value as a UTF-8 string, replacing any invalid byte sequences with '.'
+/// characters and escaping unsafe display/terminal characters. Returns an empty string if there
+/// are not any valid UTF-8 characters.
 fn decoded_string_value(value: &[u8]) -> String {
     let decoded_value = String::from_utf8_lossy(value);
-    if decoded_value.chars().any(|c| c != '�') {
-        decoded_value.replace("�", ".")
+    if decoded_value.chars().any(|c| c != char::REPLACEMENT_CHARACTER) {
+        let replaced = decoded_value.replace(char::REPLACEMENT_CHARACTER, ".");
+        SanitizedStr(&replaced).to_string()
     } else {
         String::new()
     }
@@ -1056,5 +1059,63 @@ mod tests {
         };
         // The notification should immediately receive a flow control response.
         notifier.on_notification(&notification_value).await.expect("on_notification");
+    }
+
+    #[fuchsia::test]
+    fn test_decoded_string_value_empty_invalid_and_benign() {
+        assert_eq!(decoded_string_value(b""), "");
+        assert_eq!(decoded_string_value(&[0xff]), "");
+        assert_eq!(decoded_string_value(&[0xff, 0xfe, 0x80]), "");
+        // Literal UTF-8 U+FFFD replacement character is treated the same as invalid UTF-8.
+        assert_eq!(decoded_string_value("\u{FFFD}".as_bytes()), "");
+        // Overlong UTF-8 sequences are invalid and do not decode into control characters.
+        assert_eq!(decoded_string_value(&[0xc0, 0x8a]), "");
+        assert_eq!(decoded_string_value(&[0xc0, 0x9b, b'A']), "..A");
+        // UTF-16 surrogate half bytes are invalid UTF-8.
+        assert_eq!(decoded_string_value(&[0xed, 0xa0, 0x80, b'A']), "...A");
+
+        assert_eq!(decoded_string_value(b"plain-123"), "plain-123");
+        assert_eq!(
+            decoded_string_value("Jürgen's \"日本語\" Buds \\ 👨‍👩‍👧‍👦".as_bytes()),
+            "Jürgen's \"日本語\" Buds \\ 👨‍👩‍👧‍👦"
+        );
+        assert_eq!(decoded_string_value(b"\xffhello\xfe"), ".hello.");
+    }
+
+    #[fuchsia::test]
+    fn test_decoded_string_value_escapes_terminal_and_bidi_sequences() {
+        assert_eq!(decoded_string_value(b"\x1b[2J\x1b[H"), r"\u{1b}[2J\u{1b}[H");
+        assert_eq!(decoded_string_value(b"\x1b]0;spoof\x07"), r"\u{1b}]0;spoof\u{7}");
+        assert_eq!(decoded_string_value(b"\x1b]52;c;YWJj\x1b\\"), r"\u{1b}]52;c;YWJj\u{1b}\");
+        assert_eq!(
+            decoded_string_value(b"a\rb\nc\td\x00e\x07f\x08g\x7fh"),
+            r"a\rb\nc\td\u{0}e\u{7}f\u{8}g\u{7f}h"
+        );
+        // All-control valid UTF-8 sequences remain escaped rather than emitted raw.
+        assert_eq!(decoded_string_value(&[0x01, 0x02, 0x03]), r"\u{1}\u{2}\u{3}");
+        assert_eq!(decoded_string_value(&[0x00]), r"\u{0}");
+        // Invalid UTF-8 adjacent to ESC and literal U+FFFD adjacent to ESC.
+        assert_eq!(
+            decoded_string_value(b"\xff\x1b[31mred\x1b[0m\xfe"),
+            r".\u{1b}[31mred\u{1b}[0m."
+        );
+        assert_eq!(decoded_string_value("\u{FFFD}\x1b[2K".as_bytes()), r".\u{1b}[2K");
+        // C1 control characters (full UTF-8) vs truncated C1 UTF-8 bytes.
+        assert_eq!(
+            decoded_string_value("x\u{0085}\u{009b}31m\u{009d}0;t\u{009c}y".as_bytes()),
+            r"x\u{85}\u{9b}31m\u{9d}0;t\u{9c}y"
+        );
+        assert_eq!(decoded_string_value(&[0xc2, b'3', b'1', b'm']), ".31m");
+        assert_eq!(decoded_string_value(&[0x9b, b'3', b'1', b'm']), ".31m");
+        assert_eq!(decoded_string_value(&[0xc2, 0xff, 0x9b]), "");
+        // Unicode line/paragraph separators and BiDi controls vs truncated BiDi UTF-8.
+        assert_eq!(
+            decoded_string_value(
+                "a\u{2028}b\u{2029}c\u{061c}\u{200e}\u{200f}\u{202e}d\u{202c}\u{2066}e\u{2069}"
+                    .as_bytes()
+            ),
+            r"a\u{2028}b\u{2029}c\u{61c}\u{200e}\u{200f}\u{202e}d\u{202c}\u{2066}e\u{2069}"
+        );
+        assert_eq!(decoded_string_value(&[0xe2, 0x80, b'a', b'b', b'c']), ".abc");
     }
 }

@@ -11,6 +11,7 @@ use crate::error::Error;
 #[cfg(target_os = "fuchsia")]
 use crate::inspect::{DebugExt, InspectData, Inspectable, IsInspectable, ToProperty};
 use crate::types::{Address, HostId, addresses_to_custom_string};
+use crate::util::SanitizedStr;
 
 /// `HostInfo` contains informational parameters and state for a bt-host device.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +98,11 @@ impl fmt::Display for HostInfo {
         writeln!(fmt, "\taddresses:\t{}", addresses_to_custom_string(&self.addresses, "\n\t\t\t"))?;
         writeln!(fmt, "\tactive:\t{}", self.active)?;
         writeln!(fmt, "\ttechnology:\t{:?}", self.technology)?;
-        writeln!(fmt, "\tlocal name:\t{}", self.local_name.as_deref().unwrap_or("(unknown)"))?;
+        writeln!(
+            fmt,
+            "\tlocal name:\t{}",
+            SanitizedStr(self.local_name.as_deref().unwrap_or("(unknown)"))
+        )?;
         writeln!(fmt, "\tdiscoverable:\t{}", self.discoverable)?;
         writeln!(fmt, "\tdiscovering:\t{}", self.discovering)
     }
@@ -167,11 +172,14 @@ pub fn example_host(id: HostId, active: bool, discoverable: bool) -> fsys::HostI
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use diagnostics_assertions::assert_data_tree;
     use fidl_fuchsia_bluetooth as fbt;
     use fuchsia_inspect as inspect;
+    use proptest::option;
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::util::is_unsafe_display_char;
 
     #[test]
     fn from_fidl_id_not_present() {
@@ -333,5 +341,70 @@ mod tests {
                 discovering: 1u64
             }
         });
+    }
+
+    fn base_host(local_name: Option<String>) -> HostInfo {
+        HostInfo {
+            id: HostId(1),
+            technology: fsys::TechnologyType::LowEnergy,
+            addresses: vec![Address::Public([6, 5, 4, 3, 2, 1])],
+            active: false,
+            local_name,
+            discoverable: false,
+            discovering: true,
+        }
+    }
+
+    #[test]
+    fn host_info_display_clean_none_and_empty_name() {
+        let unknown = base_host(None);
+        assert_eq!(unknown.to_string().lines().count(), 8);
+        assert_eq!(unknown.to_string().lines().nth(5), Some("\tlocal name:\t(unknown)"));
+
+        let empty = base_host(Some(String::new()));
+        assert_eq!(empty.to_string().lines().count(), 8);
+        assert_eq!(empty.to_string().lines().nth(5), Some("\tlocal name:\t"));
+
+        let benign = base_host(Some(r#"Jürgen's "Host" 日本語 \ 🚀"#.to_string()));
+        assert_eq!(
+            benign.to_string().lines().nth(5),
+            Some("\tlocal name:\tJürgen's \"Host\" 日本語 \\ 🚀")
+        );
+    }
+
+    #[test]
+    fn host_info_display_sanitizes_local_name_and_preserves_raw_field() {
+        let raw_name = "host\n\tactive:\ttrue\r\x1b[31mred\x1b[0m\x1b]0;t\x07\0\x7f\u{0085}\u{009b}2J\u{2028}\u{2029}\u{061c}\u{200e}\u{200f}\u{202e}x\u{202c}\u{2066}y\u{2069}\x1b";
+        let fidl_host = fsys::HostInfo {
+            local_name: Some(raw_name.to_string()),
+            ..example_host(HostId(1), false, false)
+        };
+        let info = HostInfo::try_from(fidl_host).expect("valid HostInfo");
+        let rendered = info.to_string();
+
+        assert_eq!(rendered.lines().count(), 8);
+        assert_eq!(
+            rendered.lines().nth(5),
+            Some(concat!(
+                "\tlocal name:\t",
+                r"host\n\tactive:\ttrue\r\u{1b}[31mred\u{1b}[0m\u{1b}]0;t\u{7}\u{0}\u{7f}\u{85}\u{9b}2J\u{2028}\u{2029}\u{61c}\u{200e}\u{200f}\u{202e}x\u{202c}\u{2066}y\u{2069}\u{1b}",
+            ))
+        );
+        assert_eq!(info.local_name.as_deref(), Some(raw_name));
+    }
+
+    proptest! {
+        #[test]
+        fn host_info_display_never_emits_unsafe_local_name_chars(
+            local_name in option::of("(?s:.*)")
+        ) {
+            let info = base_host(local_name);
+            let rendered = info.to_string();
+            let mut lines = rendered.split_terminator('\n');
+            prop_assert_eq!(lines.clone().count(), 8);
+            let name_line = lines.nth(5).expect("local name line present");
+            let payload = name_line.strip_prefix("\tlocal name:\t").expect("local name prefix");
+            prop_assert!(!payload.chars().any(is_unsafe_display_char));
+        }
     }
 }

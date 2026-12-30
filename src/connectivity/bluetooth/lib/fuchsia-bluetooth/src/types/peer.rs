@@ -15,6 +15,7 @@ use crate::error::Error;
 #[cfg(target_os = "fuchsia")]
 use crate::inspect::*;
 use crate::types::{Address, PeerId, Uuid};
+use crate::util::SanitizedStr;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Peer {
@@ -156,7 +157,7 @@ impl fmt::Display for Peer {
         writeln!(fmt, "\tAddress:\t{}", self.address)?;
         writeln!(fmt, "\tTechnology:\t{:?}", self.technology)?;
         if let Some(name) = &self.name {
-            writeln!(fmt, "\tName:\t\t{}", name)?;
+            writeln!(fmt, "\tName:\t\t{}", SanitizedStr(name))?;
         }
         if let Some(appearance) = &self.appearance {
             writeln!(fmt, "\tAppearance:\t{:?}", appearance)?;
@@ -228,12 +229,13 @@ impl From<&Peer> for fsys::Peer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use fidl_fuchsia_bluetooth as fbt;
     use proptest::collection::vec;
     use proptest::option;
     use proptest::prelude::*;
+
+    use super::*;
+    use crate::util::is_unsafe_display_char;
 
     #[test]
     fn try_from_sys_id_not_present() {
@@ -387,5 +389,105 @@ mod tests {
         let non_bluetooth_device = [0x0A; 16];
         let _ = audio_stream_id_to_peer(&non_bluetooth_device)
             .expect_err("should have failed to convert");
+    }
+
+    fn base_peer(name: Option<String>) -> Peer {
+        Peer {
+            id: PeerId(0x1bc18fc31e3b0092),
+            address: Address::Public([6, 5, 4, 3, 2, 1]),
+            technology: fsys::TechnologyType::DualMode,
+            connected: false,
+            bonded: false,
+            name,
+            appearance: None,
+            device_class: None,
+            rssi: None,
+            tx_power: None,
+            le_services: vec![],
+            bredr_services: vec![],
+        }
+    }
+
+    #[test]
+    fn peer_display_clean_none_and_empty_name() {
+        let unnamed = base_peer(None);
+        assert_eq!(
+            unnamed.to_string(),
+            concat!(
+                "Peer:\n",
+                "\tId:\t\t1bc18fc31e3b0092\n",
+                "\tAddress:\t[address (public) 01:02:03:04:05:06]\n",
+                "\tTechnology:\tDualMode\n",
+                "\tConnected:\tfalse\n",
+                "\tBonded:\t\tfalse\n",
+                "\tLE Services:\t[]\n",
+                "\tBR/EDR Serv.:\t[]\n",
+            )
+        );
+
+        let empty = base_peer(Some(String::new()));
+        assert!(empty.to_string().contains("\tName:\t\t\n"));
+        assert_eq!(empty.to_string().lines().count(), 9);
+
+        let benign = base_peer(Some(r#"Jürgen's "日本語" Buds \ 👨‍👩‍👧‍👦"#.to_string()));
+        let rendered = benign.to_string();
+        assert!(rendered.contains("\tName:\t\tJürgen's \"日本語\" Buds \\ 👨‍👩‍👧‍👦\n"));
+        assert_eq!(format!("{benign:#}"), rendered);
+    }
+
+    #[test]
+    fn peer_display_sanitizes_name_and_preserves_raw_field() {
+        let raw_name = "Legit\n\tConnected:\ttrue\r\n\tBonded:\t\ttrue\t\0\x07\x08\x1b[2J\x1b]0;pwn\x07\x1b]52;c;YWJj\x1b\\\x7f\u{0085}\u{009b}31m\u{009d}0;x\u{009c}\u{2028}\u{2029}\u{061c}\u{200e}\u{200f}\u{202e}spoof\u{202c}\u{2066}rtl\u{2069}\x1b";
+        let fidl_peer = fsys::Peer {
+            id: Some(fbt::PeerId { value: 0xdeadbeef }),
+            address: Some(fbt::Address {
+                type_: fbt::AddressType::Public,
+                bytes: [6, 5, 4, 3, 2, 1],
+            }),
+            technology: Some(fsys::TechnologyType::Classic),
+            connected: Some(false),
+            bonded: Some(false),
+            name: Some(raw_name.to_string()),
+            ..Default::default()
+        };
+        let peer = Peer::try_from(fidl_peer).expect("valid Peer");
+        let rendered = peer.to_string();
+
+        assert_eq!(rendered.lines().count(), 9);
+        assert_eq!(
+            rendered.lines().nth(4),
+            Some(concat!(
+                "\tName:\t\t",
+                r"Legit\n\tConnected:\ttrue\r\n\tBonded:\t\ttrue\t\u{0}\u{7}\u{8}\u{1b}[2J\u{1b}]0;pwn\u{7}\u{1b}]52;c;YWJj\u{1b}\\u{7f}\u{85}\u{9b}31m\u{9d}0;x\u{9c}\u{2028}\u{2029}\u{61c}\u{200e}\u{200f}\u{202e}spoof\u{202c}\u{2066}rtl\u{2069}\u{1b}",
+            ))
+        );
+        assert_eq!(format!("{peer:#}"), rendered);
+        // Raw field stays unmodified for programmatic callers and FIDL roundtrips.
+        assert_eq!(peer.name.as_deref(), Some(raw_name));
+
+        let max_esc = "\x1b".repeat(fbt::MAX_DEVICE_NAME_LENGTH as usize);
+        let max_peer = base_peer(Some(max_esc));
+        assert_eq!(
+            max_peer.to_string().lines().nth(4),
+            Some(format!("\tName:\t\t{}", r"\u{1b}".repeat(fbt::MAX_DEVICE_NAME_LENGTH as usize)))
+                .as_deref()
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn peer_display_never_emits_unsafe_name_chars(name in option::of("(?s:.*)")) {
+            let has_name = name.is_some();
+            let peer = base_peer(name);
+            let rendered = peer.to_string();
+            let expected_lines = if has_name { 9 } else { 8 };
+            let mut lines = rendered.split_terminator('\n');
+            prop_assert_eq!(lines.clone().count(), expected_lines);
+            if has_name {
+                let name_line = lines.nth(4).expect("name line present");
+                let payload = name_line.strip_prefix("\tName:\t\t").expect("name prefix");
+                prop_assert!(!payload.chars().any(is_unsafe_display_char));
+            }
+        }
     }
 }
