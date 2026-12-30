@@ -1057,7 +1057,8 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_add_dependency_required_element_removed_while_provisional_lease_pending() {
+    fn test_add_dependency_required_element_removed_while_provisional_lease_pending() {
+        let mut executor = fuchsia_async::TestExecutor::new();
         let svc = Rc::new(BrokerSvc::new(StuckDetector::new(0, false, None, None)));
         let token_a = fpb::DependencyToken::create();
 
@@ -1094,9 +1095,13 @@ mod tests {
             ..Default::default()
         });
 
-        // Poll once so `handle_element_control_request` acquires the provisional lease on A(1)
-        // and suspends waiting for it to reach `LeaseStatus::Satisfied`.
-        assert!(futures::poll!(&mut add_dep_fut).is_pending());
+        // Drive `control_task` until `handle_element_control_request` acquires the provisional
+        // lease on A(1) and suspends waiting for it to reach `LeaseStatus::Satisfied`.
+        assert!(executor.run_until_stalled(&mut add_dep_fut).is_pending());
+        assert_eq!(
+            svc.broker.borrow().get_required_level(&element_a),
+            Some(IndexedPowerLevel::from_same_level_and_index(1))
+        );
 
         // Remove A while the provisional lease on A(1) is still pending. This drops and vacates
         // the provisional lease and closes its status channel.
@@ -1104,11 +1109,13 @@ mod tests {
 
         // `AddDependency` must return an error without panicking when attempting to drop the
         // already-dropped provisional lease.
-        let res = add_dep_fut.await.expect("FIDL call should not fail with peer closed");
+        let res = executor
+            .run_singlethreaded(add_dep_fut)
+            .expect("FIDL call should not fail with peer closed");
         assert_eq!(res, Err(fpb::ModifyDependencyError::NotAuthorized));
 
         drop(element_control_proxy);
-        control_task.await.expect("run_element_control failed");
+        executor.run_singlethreaded(control_task).expect("run_element_control failed");
     }
 
     #[fuchsia::test]
