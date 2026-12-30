@@ -91,6 +91,64 @@ pub async fn setup_tbr_ed_and_wifi<'a>(
     (network, ed_omr)
 }
 
+/// Builds a 1-BR (`tbr-1`) Thread network with `end_devices` and an optional mDNS-enabled Wi-Fi
+/// node where `tbr-1`'s SRP server is already running before the end devices attach, avoiding
+/// OpenThread's 10s server-start TX jitter.
+///
+/// Returns the network and each end device's OMR address in the same order as `end_devices`.
+pub async fn setup_srp_network<'a, const N: usize>(
+    sandbox: &'a netemul::TestSandbox,
+    end_devices: [&str; N],
+    wifi_mdns: Option<&str>,
+) -> (ThreadTestNetwork<'a>, [Ipv6Addr; N]) {
+    let mut builder = ThreadTestNetwork::builder().add_border_router_node("tbr-1");
+    for name in end_devices {
+        builder = builder.add_end_device_node(name);
+    }
+    if let Some(wifi_name) = wifi_mdns {
+        builder = builder.add_wifi_node_with_mdns(wifi_name);
+    }
+    let network = builder.build(sandbox).await;
+    let tbr = network.node("tbr-1");
+
+    tbr.wait_for_lowpan_device().await;
+    for name in end_devices {
+        network.node(name).wait_for_lowpan_device().await;
+    }
+
+    info!("forming Thread network on tbr-1");
+    tbr.form_network(&provisioning_params()).await;
+    tbr.wait_for_role(flowpan_device::Role::Leader).await;
+    if let Some(wifi_name) = wifi_mdns {
+        let ((), _wifi_addr) = futures::join!(
+            wait_for_srp_server_state(tbr, flowpan_experimental::SrpServerState::Running),
+            network.wifi_node(wifi_name).wait_for_routable_address(),
+        );
+    } else {
+        wait_for_srp_server_state(tbr, flowpan_experimental::SrpServerState::Running).await;
+    }
+
+    let dataset = tbr.active_dataset().await;
+    if !end_devices.is_empty() {
+        info!("joining {end_devices:?} to tbr-1's network");
+        for name in end_devices {
+            network.node(name).join_network(&dataset).await;
+        }
+    }
+    let omrs_vec = futures::future::join_all(end_devices.iter().map(|&name| async {
+        let ed = network.node(name);
+        let ((), omr) = futures::join!(
+            ed.wait_for_role(flowpan_device::Role::EndDevice),
+            ed.wait_for_off_mesh_routable_address(),
+        );
+        omr
+    }))
+    .await;
+    let omrs: [Ipv6Addr; N] =
+        omrs_vec.try_into().expect("OMR address count matches end device count");
+    (network, omrs)
+}
+
 /// Waits until `node`'s SRP client host reaches `expected_state`.
 pub async fn wait_for_srp_client_host_state(
     node: &Node<'_>,
@@ -185,11 +243,10 @@ pub async fn wait_for_srp_client_rejection(node: &Node<'_>, instance: &str, prev
     .await
 }
 
-async fn find_srp_server_service_on(
+async fn srp_server_services_on(
     provider: &flowpan_experimental::TelemetryProviderProxy,
     br_name: &str,
-    full_name: &str,
-) -> Option<flowpan_experimental::SrpServerService> {
+) -> Vec<flowpan_experimental::SrpServerService> {
     let telemetry = provider
         .get_telemetry()
         .await
@@ -197,16 +254,29 @@ async fn find_srp_server_service_on(
     let srp_server_info = telemetry
         .srp_server_info
         .unwrap_or_else(|| panic!("Telemetry.srp_server_info missing on {br_name:?}"));
-    let services = srp_server_info
+    srp_server_info
         .services
-        .unwrap_or_else(|| panic!("SrpServerInfo.services missing on {br_name:?}"));
-    services.into_iter().find(|entry| {
+        .unwrap_or_else(|| panic!("SrpServerInfo.services missing on {br_name:?}"))
+}
+
+async fn find_srp_server_service_on(
+    provider: &flowpan_experimental::TelemetryProviderProxy,
+    br_name: &str,
+    full_name: &str,
+) -> Option<flowpan_experimental::SrpServerService> {
+    srp_server_services_on(provider, br_name).await.into_iter().find(|entry| {
         let name = entry
             .instance_name
             .as_deref()
             .unwrap_or_else(|| panic!("SrpServerService.instance_name missing on {br_name:?}"));
         name.eq_ignore_ascii_case(full_name)
     })
+}
+
+/// Returns all services currently reported by `br`'s SRP server telemetry.
+pub async fn srp_server_services(br: &Node<'_>) -> Vec<flowpan_experimental::SrpServerService> {
+    let provider = br.connect_telemetry_provider();
+    srp_server_services_on(&provider, br.name()).await
 }
 
 /// Finds a service entry in `br`'s SRP server telemetry matching `full_name` (case-insensitive).

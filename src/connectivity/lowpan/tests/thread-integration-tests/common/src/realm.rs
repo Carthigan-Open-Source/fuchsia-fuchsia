@@ -37,7 +37,8 @@ const NETSTACK_URL: &str = "netstack-debug#meta/netstack3-debug.cm";
 const MDNS_URL: &str = "mdns#meta/mdns.cm";
 
 /// Protocols `mdns` exposes to a realm when tests connect to it directly.
-const MDNS_PROTOCOLS: &[&str] = &["fuchsia.net.mdns.ProxyHostPublisher"];
+const MDNS_PROTOCOLS: &[&str] =
+    &["fuchsia.net.mdns.ProxyHostPublisher", "fuchsia.net.mdns.ServiceSubscriber2"];
 
 /// What netstack exposes to the realm. A subset of what it serves: the protocols the node
 /// components and the fixture use.

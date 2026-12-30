@@ -35,6 +35,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 rustc_library("thread_testing_common") {
   testonly = true
   sources = [
+    "src/dnssd.rs",
     "src/lib.rs",
     "src/medium.rs",
     "src/node.rs",
@@ -67,6 +68,7 @@ rustc_library("thread_testing_common") {
     "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
     "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
     "//sdk/fidl/fuchsia.net.masquerade:fuchsia.net.masquerade_rust",
+    "//sdk/fidl/fuchsia.net.mdns:fuchsia.net.mdns_rust",
     "//sdk/fidl/fuchsia.net.resources:fuchsia.net.resources_rust",
     "//sdk/fidl/fuchsia.net.root:fuchsia.net.root_rust",
     "//sdk/fidl/fuchsia.net.routes:fuchsia.net.routes_rust",
@@ -94,6 +96,7 @@ rustc_library("thread_testing_common") {
     "//src/lib/network/packet",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:hickory-proto",
     "//third_party/rust_crates:log",
   ]
   deps += [ ":client_includes" ]
@@ -101,6 +104,7 @@ rustc_library("thread_testing_common") {
 if (is_fuchsia) {
   rustc_test("thread_testing_common_test") {
     sources = [
+      "src/dnssd.rs",
       "src/lib.rs",
       "src/medium.rs",
       "src/node.rs",
@@ -128,6 +132,7 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",
              "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
              "//sdk/fidl/fuchsia.net.masquerade:fuchsia.net.masquerade_rust",
+             "//sdk/fidl/fuchsia.net.mdns:fuchsia.net.mdns_rust",
              "//sdk/fidl/fuchsia.net.resources:fuchsia.net.resources_rust",
              "//sdk/fidl/fuchsia.net.root:fuchsia.net.root_rust",
              "//sdk/fidl/fuchsia.net.routes:fuchsia.net.routes_rust",
@@ -155,6 +160,7 @@ if (is_fuchsia) {
              "//src/lib/network/packet",
              "//third_party/rust_crates:anyhow",
              "//third_party/rust_crates:futures",
+             "//third_party/rust_crates:hickory-proto",
              "//third_party/rust_crates:log",
            ] +
            [

@@ -36,6 +36,7 @@
 //! `client.shard.cml` to generated test manifests (`fuchsia_unittest_package`).
 //! Tests end with [`ThreadTestNetwork::shutdown`]; dropping the network without it panics.
 
+pub mod dnssd;
 mod medium;
 mod node;
 mod realm;
