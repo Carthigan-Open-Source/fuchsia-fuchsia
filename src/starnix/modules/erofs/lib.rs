@@ -736,12 +736,14 @@ mod tests {
         session_closed_tx: Option<mpsc::SyncSender<()>>,
         options: FileSystemOptions,
     ) -> FileSystemHandle {
-        let (expected_file1, expected_photosynthesis) = if fail_create_vmo {
-            (Vec::new(), Vec::new())
+        let (expected_file1, expected_photosynthesis, expected_mixed) = if fail_create_vmo {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
             (
                 std::fs::read("/pkg/data/simple/file1").expect("read file1"),
                 std::fs::read("/pkg/data/simple/photosynthesis").expect("read photosynthesis"),
+                std::fs::read("/pkg/data/simple/mixed_compression")
+                    .expect("read mixed_compression"),
             )
         };
 
@@ -766,6 +768,28 @@ mod tests {
                                 vmo.write(&expected_file1, 0).unwrap();
                             } else if size == expected_photosynthesis.len() as u64 {
                                 vmo.write(&expected_photosynthesis, 0).unwrap();
+                            }
+                            let _ = responder.send(Ok((key, vmo)));
+                        }
+                        FileSessionRequest::CreateCompressedVmo { size, spec, responder } => {
+                            create_vmo_count.fetch_add(1, Ordering::Relaxed);
+                            if fail_create_vmo {
+                                let _ = responder.send(Err(zx::Status::IO.into_raw()));
+                                continue;
+                            }
+                            assert_eq!(spec.image_offset, 4096);
+                            assert_eq!(spec.block_size, 4096);
+                            assert!(spec.zmap_length > 0);
+                            assert!(spec.zmap_offset >= spec.image_offset);
+                            let key = next_key;
+                            next_key += 1;
+                            let vmo = zx::Vmo::create(size).unwrap();
+                            if size == expected_mixed.len() as u64 {
+                                vmo.write(&expected_mixed, 0).unwrap();
+                            } else if size == expected_photosynthesis.len() as u64 {
+                                vmo.write(&expected_photosynthesis, 0).unwrap();
+                            } else if size == expected_file1.len() as u64 {
+                                vmo.write(&expected_file1, 0).unwrap();
                             }
                             let _ = responder.send(Ok((key, vmo)));
                         }
@@ -1031,9 +1055,8 @@ mod tests {
             assert_eq!(n, expected_photosynthesis.len());
             assert_eq!(buf.data(), expected_photosynthesis.as_slice());
 
-            // Test compressed file (`mixed_compression` in `simple_lz4.erofs`), which is
-            // decompressed in-process into an anonymous VMO without calling
-            // `FileSession.CreateVmo`.
+            // Test compressed file (`mixed_compression` in `simple_lz4.erofs`), which is mapped
+            // via `FileSession.CreateCompressedVmo` and cached across opens.
             let expected_mixed = std::fs::read("/pkg/data/simple/mixed_compression")
                 .expect("read mixed_compression");
             let lz4_vmo_count = Arc::new(AtomicUsize::new(0));
@@ -1046,11 +1069,25 @@ mod tests {
             let mixed_file = lookup_node(current_task, &lz4_ns.root(), b"mixed_compression")
                 .open(current_task, OpenFlags::RDONLY)
                 .expect("open mixed_compression");
-            assert_eq!(lz4_vmo_count.load(Ordering::Relaxed), 0);
+            assert_eq!(lz4_vmo_count.load(Ordering::Relaxed), 1);
             let mut buf = VecOutputBuffer::new(expected_mixed.len() + 64);
             let n = mixed_file.read(current_task, &mut buf).expect("read mixed_compression");
             assert_eq!(n, expected_mixed.len());
             assert_eq!(buf.data(), expected_mixed.as_slice());
+
+            let mixed_mem = mixed_file
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("get_memory mixed_compression");
+            assert_eq!(
+                mixed_mem.read_to_vec(0, expected_mixed.len() as u64).unwrap(),
+                expected_mixed
+            );
+
+            // Re-opening the same compressed file must reuse the cached VMO.
+            let _mixed_file2 = lookup_node(current_task, &lz4_ns.root(), b"mixed_compression")
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("reopen mixed_compression");
+            assert_eq!(lz4_vmo_count.load(Ordering::Relaxed), 1);
         })
         .await;
     }

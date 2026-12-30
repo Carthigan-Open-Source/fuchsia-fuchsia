@@ -34,6 +34,7 @@ rustc_test(
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-runtime",
+        "//src/storage/erofs",
         "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_rust",
         "//src/storage/fidl/fuchsia.storage.mapping:fuchsia.storage.mapping_rust",
         "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
@@ -79,7 +80,11 @@ fx_test_component(
     name = "fxfs-mapper-integration-test-component",
     compiled_manifest = ":fxfs-mapper-integration-test-manifest",
     test_type = "storage",
-    deps = [":fxfs_mapper_integration_test_packaged_bin"],
+    deps = [
+        ":fxfs_mapper_integration_test_packaged_bin",
+        "//src/storage/erofs/testing:simple_erofs_image",
+        "//src/storage/erofs/testing:simple_raw_files",
+    ],
 )
 
 fx_package(
