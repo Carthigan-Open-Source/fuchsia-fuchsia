@@ -385,6 +385,7 @@ class TestExecution:
         package_resolution_cache: PackageResolutionCache | None = None,
         *,
         output_index_counter: Iterator[int] | None = None,
+        registered_targets_path: str | None = None,
     ) -> None:
         """Initialize the test execution wrapper.
 
@@ -401,6 +402,9 @@ class TestExecution:
                 package pre-resolution and scoping output directories.
             output_index_counter: Optional explicit counter for output
                 subdirectory numbering.
+            registered_targets_path: Optional path to the per-run `targets.json`
+                registry exported to E2E tests via
+                `FUCHSIA_TEST_FFX_REGISTERED_TARGETS`.
         """
         self._test = test
         self._exec_env = exec_env
@@ -408,6 +412,7 @@ class TestExecution:
         self._run_suffix = run_suffix
         self._device_env = device_env
         self._package_resolution_cache = package_resolution_cache
+        self._registered_targets_path = registered_targets_path
         self._cached_host_runner: host_runner.HostTestRunner | None = None
         self._host_runner_resolved = False
         if self._flags.artifact_output_directory is not None:
@@ -891,6 +896,11 @@ class TestExecution:
                     env["FUCHSIA_SSH_PORT"] = None
                 case _:
                     typing.assert_never(self._device_env.target_address)
+
+        if self._test.is_e2e_test() and self._registered_targets_path:
+            env[
+                environment.FUCHSIA_TEST_FFX_REGISTERED_TARGETS
+            ] = self._registered_targets_path
 
         if self._exec_env.usb_socket_path:
             env.update(

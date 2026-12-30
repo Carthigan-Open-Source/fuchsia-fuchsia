@@ -1060,6 +1060,89 @@ class TestHostRunner(unittest.TestCase):
             host_runner._MAX_GTEST_FILTER_ARG_LENGTH + 20,
         )
 
+    def test_is_multi_device_test(self) -> None:
+        """Verify `--multi-device` detection across GN/Bazel wrappers and extra_args."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp)
+            _write_fixture_files(
+                out_dir,
+                {
+                    "gn_multi.sh": (
+                        "#!/bin/bash\nset -e\n"
+                        "  exec env PYTHONUNBUFFERED=1 host_x64/mobly_test_parser "
+                        "'host_x64/mobly_driver' '--multi-device' \"$@\"\n"
+                    ),
+                    "bazel_multi.sh": (
+                        "#!/bin/bash\nset -e\n"
+                        'cd -- "$(dirname "${BASH_SOURCE[0]}")/t.runtime_dir"\n'
+                        'exec env PYTHONUNBUFFERED=1 "./mobly_test_parser" --multi-device "$@"\n'
+                    ),
+                    "single.sh": (
+                        "#!/bin/bash\nset -e\n"
+                        "# --multi-device in a comment must not match\n"
+                        'exec env PYTHONUNBUFFERED=1 "./mobly_test_parser" --flag=foo--multi-device "$@"\n'
+                    ),
+                    "elf_bin": b"\x7fELF\x02\x01\x01\x00--multi-device\x00",
+                },
+            )
+
+            def _make_e2e(path: str) -> test_list_file.Test:
+                return test_list_file.Test(
+                    tests_json_file.TestEntry(
+                        tests_json_file.TestSection(
+                            path, f"//{path}", "linux", path=path
+                        ),
+                        environments=[
+                            tests_json_file.EnvironmentEntry(
+                                dimensions=tests_json_file.DimensionsEntry(
+                                    device_type="AEMU"
+                                )
+                            )
+                        ],
+                    ),
+                    test_list_file.TestListEntry(path, []),
+                )
+
+            self.assertTrue(
+                host_runner.is_multi_device_test(
+                    _make_e2e("gn_multi.sh"), str(out_dir)
+                )
+            )
+            self.assertTrue(
+                host_runner.is_multi_device_test(
+                    _make_e2e("bazel_multi.sh"), str(out_dir)
+                )
+            )
+            self.assertFalse(
+                host_runner.is_multi_device_test(
+                    _make_e2e("single.sh"), str(out_dir)
+                )
+            )
+            self.assertTrue(
+                host_runner.is_multi_device_test(
+                    _make_e2e("single.sh"),
+                    str(out_dir),
+                    extra_args=("--multi-device",),
+                )
+            )
+            self.assertFalse(
+                host_runner.is_multi_device_test(
+                    _make_e2e("elf_bin"), str(out_dir)
+                )
+            )
+            self.assertFalse(
+                host_runner.is_multi_device_test(
+                    _make_e2e("missing.sh"), str(out_dir)
+                )
+            )
+            self.assertFalse(
+                host_runner.is_multi_device_test(
+                    _make_host_test("gn_multi.sh"),
+                    str(out_dir),
+                    extra_args=("--multi-device",),
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

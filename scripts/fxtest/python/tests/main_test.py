@@ -81,6 +81,15 @@ def _read_json(path: str) -> Any:
     return json.loads(_read_text(path))
 
 
+def _extract_registered_targets_path(cmd_args: Sequence[Any]) -> str | None:
+    for i in range(len(cmd_args) - 1):
+        if cmd_args[i] == "-c":
+            arg = str(cmd_args[i + 1])
+            if arg.startswith("target.registered_targets="):
+                return arg.split("=", 1)[1]
+    return None
+
+
 def _make_cmd_output(
     return_code: int = 0,
     stdout: str = "",
@@ -900,6 +909,40 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                 res = await async_handler(*cmd_args, **kwargs)
                 if res is not None:
                     return res
+            if return_code == 0 and "registry" in cmd_args:
+                reg_path = (
+                    _extract_registered_targets_path(cmd_args)
+                    or "/tmp/mock-targets.json"
+                )
+                if "set" in cmd_args:
+                    return _make_cmd_output(
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "path": reg_path,
+                                "targets": [
+                                    {
+                                        "nodename": "foo",
+                                        "id": None,
+                                        "address": "127.0.0.1:8080",
+                                    }
+                                ],
+                            }
+                        )
+                        + "\n",
+                    )
+                if "watch" in cmd_args:
+                    watching = (
+                        json.dumps(
+                            {"watching": {"path": reg_path, "queries": ["foo"]}}
+                        )
+                        + "\n"
+                    )
+                    if (on_event := kwargs.get("on_event")) is not None:
+                        on_event(command.StdoutEvent(watching.encode()))
+                    if (abort_sig := kwargs.get("abort_signal")) is not None:
+                        await abort_sig.wait()
+                    return _make_cmd_output(0, stdout=watching)
             return _make_cmd_output(
                 return_code, stdout=stdout, was_timeout=was_timeout
             )
@@ -6815,3 +6858,222 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("disabled", err)
         self.assertIn("fx ffx gce stop session-gce-vm", err)
         self.assertIn("fx -t <target>", err)
+
+    # --- Family 17: E2E Per-Run Target Registry ---
+
+    @parameterized.expand(
+        (
+            ("host_only", ("--host",)),
+            ("device_only", ("--device",)),
+            ("default_skips_e2e", ()),
+        )
+    )
+    @mock.patch.object(
+        main.target_registry.TargetRegistry, "start", autospec=True
+    )
+    async def test_target_registry_not_started_for_non_e2e_runs(
+        self,
+        _name: str,
+        extra_flags: Sequence[str],
+        mock_start: mock.AsyncMock,
+    ) -> None:
+        """Non-E2E runs do not start TargetRegistry or export FUCHSIA_TEST_FFX_REGISTERED_TARGETS."""
+        seen_envs: list[dict[str, Any]] = []
+
+        async def handler(
+            *_cmd_args: Any, **kwargs: Any
+        ) -> command.CommandOutput:
+            if kwargs.get("env"):
+                seen_envs.append(dict(kwargs["env"]))
+            return _make_cmd_output(0)
+
+        self._mock_run_command(0, async_handler=handler)
+        self._setup_device_defaults()
+        ret = await self._run_simple(*extra_flags, no_build=True)
+        self.assertEqual(ret, 0)
+        mock_start.assert_not_awaited()
+        for env in seen_envs:
+            self.assertNotIn(
+                environment.FUCHSIA_TEST_FFX_REGISTERED_TARGETS, env
+            )
+
+    async def test_target_registry_e2e_mixed_run_end_to_end_lifecycle(
+        self,
+    ) -> None:
+        """E2E run starts registry before tests, scopes env var to E2E tests, and cleans up after."""
+        registry_path_seen: str | None = None
+        watch_abort_signal: asyncio.Event | None = None
+        e2e_saw_active_watch = False
+        envs_by_cmd: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+        async def handler(
+            *cmd_args: Any, **kwargs: Any
+        ) -> command.CommandOutput | None:
+            nonlocal registry_path_seen, watch_abort_signal, e2e_saw_active_watch
+            argv = tuple(str(a) for a in cmd_args)
+            if "registry" in argv:
+                if "set" in argv:
+                    registry_path_seen = _extract_registered_targets_path(argv)
+                elif "watch" in argv:
+                    watch_abort_signal = kwargs["abort_signal"]
+                return None
+            if any("example_e2e_test" in a for a in argv):
+                e2e_saw_active_watch = (
+                    watch_abort_signal is not None
+                    and not watch_abort_signal.is_set()
+                )
+            if kwargs.get("env") is not None:
+                envs_by_cmd.append((argv, dict(kwargs["env"])))
+            return _make_cmd_output(0)
+
+        self._mock_run_command(0, async_handler=handler)
+        self._setup_device_defaults()
+        ret = await self._run_simple("--e2e", no_build=True)
+
+        self.assertEqual(ret, 0)
+        self.assertTrue(e2e_saw_active_watch)
+        assert watch_abort_signal is not None
+        self.assertTrue(watch_abort_signal.is_set())
+        assert registry_path_seen is not None
+        self.assertFalse(os.path.exists(os.path.dirname(registry_path_seen)))
+        e2e_envs = [
+            env
+            for argv, env in envs_by_cmd
+            if any("example_e2e_test" in a for a in argv)
+        ]
+        self.assertEqual(len(e2e_envs), 1)
+        self.assertEqual(
+            e2e_envs[0].get(environment.FUCHSIA_TEST_FFX_REGISTERED_TARGETS),
+            registry_path_seen,
+        )
+        non_e2e_envs = [
+            env
+            for argv, env in envs_by_cmd
+            if any(
+                m in a
+                for a in argv
+                for m in ("bar_test", "baz_test", "foo-test")
+            )
+        ]
+        self.assertTrue(non_e2e_envs)
+        for env in non_e2e_envs:
+            self.assertNotIn(
+                environment.FUCHSIA_TEST_FFX_REGISTERED_TARGETS, env
+            )
+
+    def _mock_target_registry_start(
+        self, path: str
+    ) -> tuple[mock.MagicMock, mock.AsyncMock]:
+        fake_reg = mock.create_autospec(
+            main.target_registry.TargetRegistry, instance=True, spec_set=True
+        )
+        fake_reg.path = path
+        mock_start = mock.create_autospec(
+            main.target_registry.TargetRegistry.start, return_value=fake_reg
+        )
+        self._start_patch(
+            main.target_registry.TargetRegistry, "start", mock_start
+        )
+        return fake_reg, mock_start
+
+    @parameterized.expand(
+        (
+            ("wrapper_flag", True, ()),
+            ("cli_extra_args", False, ("--", "--multi-device")),
+        )
+    )
+    async def test_target_registry_multi_device_e2e_allows_missing_default(
+        self, _name: str, write_wrapper: bool, cli_suffix: Sequence[str]
+    ) -> None:
+        """Multi-device E2E passes multi_device=True and succeeds without a default target."""
+        if write_wrapper:
+            _write_text(
+                os.path.join(self.out_dir, "host_x64/example_e2e_test"),
+                "#!/bin/bash\nset -e\n"
+                "  exec env PYTHONUNBUFFERED=1 host_x64/mobly_test_parser "
+                "'host_x64/mobly_driver' '--multi-device' \"$@\"\n",
+            )
+        self._setup_device_defaults()
+        self._get_device_env_mock.side_effect = execution.DeviceConfigError(
+            "no default device"
+        )
+        self._mock_run_command(0)
+        fake_reg, mock_start = self._mock_target_registry_start(
+            "/tmp/fake-multi/targets.json"
+        )
+        ret = await self._run_simple("--only-e2e", *cli_suffix, no_build=True)
+        self.assertEqual(ret, 0)
+        mock_start.assert_awaited_once()
+        self.assertTrue(mock_start.call_args.kwargs["multi_device"])
+        self.assertIsNone(mock_start.call_args.kwargs["single_target_query"])
+        fake_reg.stop.assert_awaited_once()
+
+    async def test_target_registry_forwards_single_device_target(
+        self,
+    ) -> None:
+        """Single-device E2E forwards formatted target_address to TargetRegistry.start."""
+        self._setup_device_defaults()
+        self._get_device_env_mock.return_value = environment.DeviceEnvironment(
+            target_address=environment.NetworkAddress("fe80::1%eth0", 22),
+            name="my-target",
+            private_key_path="/keys/fuchsia_ed25519",
+        )
+        self._mock_run_command(0)
+        fake_reg, mock_start = self._mock_target_registry_start(
+            "/tmp/fake-single/targets.json"
+        )
+        ret = await self._run_simple("--only-e2e", no_build=True)
+        self.assertEqual(ret, 0)
+        kwargs = mock_start.call_args.kwargs
+        self.assertFalse(kwargs["multi_device"])
+        self.assertEqual(kwargs["single_target_query"], "[fe80::1%eth0]:22")
+        fake_reg.stop.assert_awaited_once()
+
+    async def test_target_registry_setup_failure_and_sigint_teardown(
+        self,
+    ) -> None:
+        """TargetRegistryError fails run with exit code 1; SIGINT stops active registry."""
+        self._setup_device_defaults()
+        test_started = asyncio.Event()
+
+        # 1. Setup error fails fast without running tests.
+        self._mock_run_command(0)
+        with mock.patch.object(
+            main.target_registry.TargetRegistry,
+            "start",
+            autospec=True,
+            side_effect=main.target_registry.TargetRegistryError(
+                "registry boom"
+            ),
+        ):
+            ret_err = await self._run_simple("--only-e2e", no_build=True)
+        self.assertEqual(ret_err, 1)
+
+        # 2. SIGINT during E2E test triggers TargetRegistry.stop().
+        async def blocking_e2e(
+            *cmd_args: Any, **kwargs: Any
+        ) -> command.CommandOutput:
+            if any("example_e2e_test" in str(a) for a in cmd_args):
+                test_started.set()
+                await kwargs["abort_signal"].wait()
+                return _make_cmd_output(-15)
+            return _make_cmd_output(0)
+
+        self._mock_run_command(0, async_handler=blocking_e2e)
+        fake_reg, _ = self._mock_target_registry_start(
+            "/tmp/fake-sigint/targets.json"
+        )
+        end_event = asyncio.Event()
+        async_main = main.AsyncMain(
+            args.parse_args(["--simple", "--no-build", "--only-e2e"]),
+            [],
+            event.EventRecorder(),
+            end_event,
+            asyncio.Event(),
+        )
+        run_task = asyncio.create_task(async_main.main())
+        await asyncio.wait_for(test_started.wait(), timeout=5.0)
+        end_event.set()
+        ret_sigint = await asyncio.wait_for(run_task, timeout=10.0)
+        self.assertEqual(ret_sigint, 1)
+        fake_reg.stop.assert_awaited_once()

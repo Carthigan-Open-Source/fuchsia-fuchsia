@@ -206,6 +206,7 @@ def _make_test_execution(
     device_env: environment.DeviceEnvironment | None = None,
     package_resolution_cache: execution.PackageResolutionCache | None = None,
     output_index_counter: Iterator[int] | None = None,
+    registered_targets_path: str | None = None,
 ) -> tuple[execution.TestExecution, args.Flags]:
     parsed_flags = args.parse_args(list(cli_flags))
     return (
@@ -216,6 +217,7 @@ def _make_test_execution(
             device_env=device_env,
             package_resolution_cache=package_resolution_cache,
             output_index_counter=output_index_counter,
+            registered_targets_path=registered_targets_path,
         ),
         parsed_flags,
     )
@@ -1001,6 +1003,52 @@ class TestExecution(_ExecutionTestCase):
                 "FUCHSIA_NODENAME": "fuchsia-emulator",
                 "FUCHSIA_TEST_FFX_USB_SOCKET_PATH": "/tmp/usb.sock",
             },
+        )
+
+    def test_registered_targets_env_exported_only_for_e2e_tests(self) -> None:
+        reg_path = "/tmp/fxtest-reg/targets.json"
+        device_env = environment.DeviceEnvironment(
+            target_address=environment.NetworkAddress("127.0.0.1", 8022),
+            name="fuchsia-emulator",
+            private_key_path="/path/to/key",
+        )
+        e2e_test, _ = _make_test_execution(
+            _make_test_entry(
+                os_name="linux", path="host_x64/foo_e2e", is_e2e=True
+            ),
+            device_env=device_env,
+            registered_targets_path=reg_path,
+        )
+        self.assertEqual(
+            (e2e_test.environment() or {}).get(
+                environment.FUCHSIA_TEST_FFX_REGISTERED_TARGETS
+            ),
+            reg_path,
+        )
+
+        host_test, _ = _make_test_execution(
+            _make_test_entry(
+                os_name="linux", path="host_x64/foo_host", is_e2e=False
+            ),
+            registered_targets_path=reg_path,
+        )
+        self.assertNotIn(
+            environment.FUCHSIA_TEST_FFX_REGISTERED_TARGETS,
+            host_test.environment() or {},
+        )
+
+        device_test, _ = _make_test_execution(
+            _make_test_entry(
+                os_name="fuchsia",
+                package_url="fuchsia-pkg://fuchsia.com/foo#meta/foo.cm",
+                execution_entry=_make_component_execution_entry(),
+            ),
+            device_env=device_env,
+            registered_targets_path=reg_path,
+        )
+        self.assertNotIn(
+            environment.FUCHSIA_TEST_FFX_REGISTERED_TARGETS,
+            device_test.environment() or {},
         )
 
     @parameterized.expand(

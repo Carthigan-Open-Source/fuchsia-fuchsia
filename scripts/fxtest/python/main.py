@@ -35,6 +35,7 @@ import event
 import execution
 import find_affected
 import gce
+import host_runner
 import log
 import package_repository
 import package_server
@@ -42,6 +43,7 @@ import selection
 import selection_types
 import statusinfo
 import summary
+import target_registry
 import termout
 import test_list_file
 import tests_json_file
@@ -674,6 +676,7 @@ class AsyncMain:
 
         self._package_server_task: asyncio.Task[typing.Any] | None = None
         self._package_server_event: asyncio.Event | None = None
+        self._target_registry: target_registry.TargetRegistry | None = None
         self._agent_dir: str | None = None
         self._agent_log_dir: str | None = None
         self._agent_log_counter: int = 0
@@ -710,7 +713,17 @@ class AsyncMain:
         return self._agent_log_dir
 
     async def _teardown_resources(self) -> None:
-        """Tear down all ephemeral resources (emulator, GCE target, package server) created by this run."""
+        """Tear down all ephemeral resources (target registry, emulator, GCE target, package server) created by this run."""
+        try:
+            if self._target_registry is not None:
+                registry = self._target_registry
+                self._target_registry = None
+                await registry.stop()
+        finally:
+            await self._teardown_target_and_server_resources()
+
+    async def _teardown_target_and_server_resources(self) -> None:
+        """Tear down temporary package server, emulator, GCE target, and on-demand test dir."""
         try:
             if self._package_server_event and self._package_server_task:
                 package_server_task = self._package_server_task
@@ -1350,6 +1363,9 @@ class AsyncMain:
                 tests_passed = await self._run_all_tests(selections)
             except execution.DeviceConfigError as e:
                 await end_execution(f"Failed to get device configuration: {e}")
+                return 1
+            except target_registry.TargetRegistryError as e:
+                await end_execution(f"Failed to set up target registry: {e}")
                 return 1
 
             if not tests_passed:
@@ -2706,10 +2722,23 @@ class AsyncMain:
             return False
 
         device_environment: environment.DeviceEnvironment | None = None
-        has_runnable_e2e = flags.e2e and tests.has_e2e_test()
-        needs_device_probe = any(
-            t.is_pure_device_test() or (t.is_e2e_test() and flags.e2e)
-            for t in tests.selected
+        has_multi_device_e2e = False
+        has_single_device_e2e = False
+        if flags.e2e:
+            for t in tests.selected:
+                if not t.is_e2e_test():
+                    continue
+                if host_runner.is_multi_device_test(
+                    t, exec_env.out_dir, flags.extra_args
+                ):
+                    has_multi_device_e2e = True
+                else:
+                    has_single_device_e2e = True
+                if has_multi_device_e2e and has_single_device_e2e:
+                    break
+        has_runnable_e2e = has_multi_device_e2e or has_single_device_e2e
+        needs_device_probe = has_runnable_e2e or any(
+            t.is_pure_device_test() for t in tests.selected
         )
         if needs_device_probe:
             try:
@@ -2719,14 +2748,46 @@ class AsyncMain:
                     )
                 )
             except execution.DeviceConfigError as e:
-                # Allow missing device configuration error if we don't have end
-                # to end tests. This allows us to run against devices that don't
-                # have an SSH address (like USB and vsock).
+                # Allow missing device configuration error if we don't have
+                # single-device end to end tests. This allows us to run against
+                # devices that don't have an SSH address (like USB and vsock),
+                # and allows multi-device E2E runs without a single default
+                # target configured.
                 # TODO(https://fxbug.dev/417777659): Remove this allowance once
                 # we have a good strategy for how to forward non-ssh-connected
                 # devices.
-                if has_runnable_e2e:
+                if has_single_device_e2e:
                     raise e
+
+        if has_runnable_e2e:
+            if not has_multi_device_e2e:
+                assert device_environment is not None
+                single_target_query = (
+                    device_environment.target_address.ffx_target()
+                )
+            else:
+                single_target_query = None
+            gce_invocation_state = self._gce_manager.invocation_state
+            self._target_registry = await target_registry.TargetRegistry.start(
+                exec_env,
+                recorder=recorder,
+                single_target_query=single_target_query,
+                multi_device=has_multi_device_e2e,
+                emu_instance_dir=(
+                    self._emu_instance_dir.name
+                    if self._emu_instance_dir is not None
+                    else None
+                ),
+                gce_instance_dir=(
+                    gce_invocation_state.instance_dir.name
+                    if gce_invocation_state is not None
+                    else None
+                ),
+                abort_signal=self._end_execution_request_event,
+            )
+            registered_targets_path = self._target_registry.path
+        else:
+            registered_targets_path = None
 
         test_group = recorder.emit_test_group(len(tests.selected) * flags.count)
 
@@ -2769,6 +2830,9 @@ class AsyncMain:
                         None if not test.needs_device() else device_environment
                     ),
                     package_resolution_cache=package_resolution_cache,
+                    registered_targets_path=(
+                        registered_targets_path if test.is_e2e_test() else None
+                    ),
                 )
                 for i in range(flags.count)
             ]
