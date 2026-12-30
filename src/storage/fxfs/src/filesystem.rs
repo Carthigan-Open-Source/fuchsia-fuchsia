@@ -691,7 +691,7 @@ impl FxFilesystemBuilder {
             }
 
             if !read_only {
-                filesystem.allocator().ensure_free_space()?;
+                filesystem.allocator().init_free_space().await?;
 
                 // This can fail if a filesystem is created and truncated to a size
                 // that doesn't leave enough free space for metadata reservations.
@@ -3907,5 +3907,175 @@ mod tests {
         fs.close().await.expect("close failed");
         assert!(has_bar, "bar wasn't replayed");
         assert!(has_foo, "foo was lost but bar, created after it, survived");
+    }
+
+    #[fuchsia::test]
+    async fn test_mount_truncated_and_grown_device() {
+        const ORIGINAL_BLOCKS: u64 = 16384; // 8 MiB at 512 B blocks.
+        let device = DeviceHolder::new(FakeDevice::new(ORIGINAL_BLOCKS, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let block_size = fs.block_size().get();
+
+        let (high_object_id, high_range) = {
+            let root_store = fs.root_store();
+            let root_dir = Directory::open(&root_store, root_store.root_directory_object_id())
+                .await
+                .expect("open root dir");
+            let mut txn = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction");
+            let spacer = root_dir.create_child_file(&mut txn, "spacer").await.expect("spacer");
+            let high = root_dir.create_child_file(&mut txn, "high").await.expect("high");
+            txn.commit().await.expect("commit");
+
+            // Push `high`'s extent past the first 3 MiB, then truncate `spacer` so total
+            // `allocated_bytes` is well below the shrunk device size while `high` lives past it.
+            let mut spacer_buf = spacer.allocate_buffer(64 * 1024).await;
+            spacer_buf.fill(0x11);
+            for _ in 0..48 {
+                spacer.write_or_append(None, spacer_buf.as_ref()).await.expect("write spacer");
+            }
+            let mut high_buf = high.allocate_buffer(64 * 1024).await;
+            high_buf.fill(0x5a);
+            high.write_or_append(None, high_buf.as_ref()).await.expect("write high");
+            spacer.truncate(0).await.expect("truncate spacer");
+            fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.expect("sync");
+            // Compact so `high`'s extent and allocation live in persisted layer files rather than
+            // pending journal `DataChecksums` records, exercising `Allocator::rebuild_strategy`
+            // and `fsck` on mount.
+            fs.journal().force_compact().await.expect("force_compact");
+
+            let extents = high.device_extents().await.expect("device_extents");
+            let range = extents
+                .iter()
+                .max_by_key(|e| e.device_range().end)
+                .expect("high has extent")
+                .device_range()
+                .clone();
+            assert!(range.end - range.start >= 2 * block_size);
+            (high.object_id(), range)
+        };
+
+        let allocated_bytes = fs.allocator().get_allocated_bytes();
+        let max_offset = fs.allocator().maximum_offset();
+        fs.close().await.expect("close failed");
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let original_size = device.size();
+        let mut full_buf = device.allocate_buffer(original_size as usize).await;
+        device.read(0, full_buf.as_mut()).await.expect("read device");
+        let full_image = full_buf.to_vec();
+
+        // Confirm `allocated_bytes` fits comfortably within the truncated sizes below so this
+        // specifically exercises out-of-bounds extent rejection rather than total-bytes overflow.
+        let shrunk_before_high = high_range.start - block_size;
+        let shrunk_straddle_high = high_range.start + block_size;
+        assert!(
+            allocated_bytes < shrunk_before_high,
+            "expected allocated_bytes ({allocated_bytes}) < shrunk_before_high ({shrunk_before_high})"
+        );
+        assert!(shrunk_straddle_high < high_range.end);
+
+        let device_from_bytes = |bytes: &[u8]| {
+            DeviceHolder::new(
+                FakeDevice::from_image(bytes, TEST_DEVICE_BLOCK_SIZE).expect("from_image"),
+            )
+        };
+
+        // 1. Shrinking the device before or across a live allocated extent must fail writable
+        // mount cleanly with `FxfsError::Inconsistent`, and must fail `fsck_before_open` and
+        // read-only `fsck`.
+        for shrunk_size in [shrunk_before_high, shrunk_straddle_high] {
+            let truncated = &full_image[..shrunk_size as usize];
+
+            let err = FxFilesystem::open(device_from_bytes(truncated))
+                .await
+                .map(|_| ())
+                .expect_err("writable open should reject truncated device");
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+
+            let err = FxFilesystemBuilder::new()
+                .fsck_before_open(true)
+                .open(device_from_bytes(truncated))
+                .await
+                .map(|_| ())
+                .expect_err("fsck_before_open should reject truncated device");
+            assert!(err.to_string().contains("Fsck failed"), "unexpected error: {err:?}");
+
+            let ro_fs = FxFilesystemBuilder::new()
+                .read_only(true)
+                .open(device_from_bytes(truncated))
+                .await
+                .expect("read-only open for fsck");
+            fsck(ro_fs.clone()).await.expect_err("fsck should reject truncated device");
+            ro_fs.close().await.expect("close ro_fs");
+        }
+
+        // 2. Truncating unused tail past all allocations (as `make-blob-image` does) must still
+        // mount and pass fsck.
+        let trimmed_size = max_offset + 1024 * 1024;
+        assert!(trimmed_size < original_size);
+        {
+            let trimmed_fs =
+                FxFilesystem::open(device_from_bytes(&full_image[..trimmed_size as usize]))
+                    .await
+                    .expect("open trimmed unused-tail image failed");
+            fsck(trimmed_fs.clone()).await.expect("fsck trimmed image failed");
+            let handle = ObjectStore::open_object(
+                &trimmed_fs.root_store(),
+                high_object_id,
+                HandleOptions::default(),
+            )
+            .await
+            .expect("open high");
+            let data = handle.contents(64 * 1024).await.expect("read high");
+            assert_eq!(data.len(), 64 * 1024);
+            assert!(data.iter().all(|&b| b == 0x5a));
+            trimmed_fs.close().await.expect("close trimmed_fs");
+        }
+
+        // 3. Growing the block device must still mount, expose the new capacity, allow writes,
+        // and pass fsck.
+        let grown_size = original_size + 4 * 1024 * 1024;
+        let mut grown_image = full_image;
+        grown_image.resize(grown_size as usize, 0);
+        {
+            let grown_fs =
+                FxFilesystem::open(device_from_bytes(&grown_image)).await.expect("open grown fs");
+            assert_eq!(grown_fs.get_info().total_bytes, grown_size);
+            let root_store = grown_fs.root_store();
+            let root_dir = Directory::open(&root_store, root_store.root_directory_object_id())
+                .await
+                .expect("open root dir");
+            let mut txn = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction");
+            let extra = root_dir.create_child_file(&mut txn, "extra").await.expect("extra");
+            txn.commit().await.expect("commit");
+            let mut buf = extra.allocate_buffer(64 * 1024).await;
+            buf.fill(0xa5);
+            // Write enough data (8 MiB) to exceed the original device capacity and allocate into
+            // the newly grown region.
+            for _ in 0..128 {
+                extra.write_or_append(None, buf.as_ref()).await.expect("write extra");
+            }
+            let extra_extents = extra.device_extents().await.expect("extra device_extents");
+            assert!(
+                extra_extents.iter().any(|e| e.device_range().end > original_size),
+                "expected writes to allocate into grown region past {original_size}: \
+                 {extra_extents:?}"
+            );
+            fsck(grown_fs.clone()).await.expect("fsck grown fs failed");
+            grown_fs.close().await.expect("close grown_fs");
+        }
     }
 }

@@ -642,6 +642,46 @@ async fn test_allocation_exceeds_device_size() {
 }
 
 #[fuchsia::test]
+async fn test_inverted_and_oob_allocation_without_halt_on_error() {
+    let make_ranges: [fn(u64, BlockSize) -> std::ops::Range<u64>; 3] = [
+        |end, bs| end..end - bs.get(),
+        // Aligned to MIN_BLOCK_SIZE so Extent deserialization succeeds, but misaligned to the
+        // filesystem block size so both MisalignedAllocation and MalformedAllocation fire.
+        |end, bs| end + MIN_BLOCK_SIZE.get()..end - bs.get() + MIN_BLOCK_SIZE.get(),
+        |end, bs| end + bs.get()..end + 2 * bs.get(),
+    ];
+    for make_range in make_ranges {
+        let mut test = FsckTest::new().await;
+        let bs = test.filesystem().block_size();
+        let end = bs.align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT);
+        let range = make_range(end, bs);
+        let misaligned = !bs.is_aligned(&range);
+        inject_allocator_item(&mut test, range, 1).await;
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions { halt_on_error: false, ..Default::default() })
+            .await
+            .expect_err("Fsck should fail");
+        assert!(
+            test.errors()
+                .iter()
+                .any(|e| matches!(e, FsckIssue::Error(FsckError::MalformedAllocation(..)))),
+            "expected MalformedAllocation, got {:?}",
+            test.errors()
+        );
+        if misaligned {
+            assert!(
+                test.errors()
+                    .iter()
+                    .any(|e| matches!(e, FsckIssue::Error(FsckError::MisalignedAllocation(..)))),
+                "expected MisalignedAllocation, got {:?}",
+                test.errors()
+            );
+        }
+    }
+}
+
+#[fuchsia::test]
 async fn test_misaligned_extent_in_child_store() {
     let mut test = FsckTest::new().await;
 
@@ -739,6 +779,83 @@ async fn test_malformed_extent_in_child_store() {
     .await
     .expect_err("Fsck should fail");
     assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::MalformedExtent(..))]);
+}
+
+#[fuchsia::test]
+async fn test_extent_exceeds_device_size_in_child_store() {
+    for overflow in [false, true] {
+        let mut test = FsckTest::new().await;
+
+        let store_id = {
+            let fs = test.filesystem();
+            let bs = fs.block_size();
+            let root_volume = root_volume(fs.clone()).await.unwrap();
+            let store = root_volume
+                .new_volume(
+                    "vol",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(test.get_crypt()),
+                            ..StoreOptions::default()
+                        },
+                        ..NewChildStoreOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            let root_dir = Directory::open(&store, store.root_directory_object_id())
+                .await
+                .expect("open root dir");
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let handle = root_dir
+                .create_child_file(&mut transaction, "file")
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.expect("commit failed");
+
+            let mut buf = handle.allocate_buffer(bs.get() as usize).await;
+            buf.fill(0xab);
+            handle.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
+
+            let device_offset = if overflow {
+                bs.align_down(u64::MAX)
+            } else {
+                bs.align_down(TEST_DEVICE_BLOCK_SIZE * TEST_DEVICE_BLOCK_COUNT)
+            };
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            transaction.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::extent(handle.object_id(), AttributeId::DATA, 0..bs.get()),
+                    ObjectValue::Extent(ExtentValue::new_raw(device_offset, VOLUME_DATA_KEY_ID)),
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+            store.store_object_id()
+        };
+
+        test.remount().await.expect("Remount failed");
+        test.run(TestOptions {
+            halt_on_error: true,
+            volume_store_id: Some(store_id),
+            ..Default::default()
+        })
+        .await
+        .expect_err("Fsck should fail");
+        assert_matches!(test.errors()[..], [FsckIssue::Error(FsckError::MalformedExtent(..))]);
+    }
 }
 
 #[fuchsia::test]

@@ -1305,6 +1305,7 @@ impl<'a> ScannedStore<'a> {
         range: &Range<u64>,
         device_offset: u64,
         bs: BlockSize,
+        device_size: u64,
         is_overwrite_extent: bool,
     ) -> Result<(), Error> {
         if !bs.is_aligned(range) {
@@ -1380,8 +1381,18 @@ impl<'a> ScannedStore<'a> {
                 device_offset,
             ))?;
         }
+        let Some(device_end) = device_offset.checked_add(len).filter(|&end| end <= device_size)
+        else {
+            self.fsck.error(FsckError::MalformedExtent(
+                self.store_id,
+                object_id,
+                range.clone(),
+                device_offset,
+            ))?;
+            return Ok(());
+        };
         let item = Item::new(
-            AllocatorKey { device_range: Extent(device_offset..device_offset + len) },
+            AllocatorKey { device_range: Extent(device_offset..device_end) },
             AllocatorValue::Abs { count: 1, owner_object_id: self.store_id },
         );
         let lower_bound: AllocatorKey = item.key.lower_bound_for_merge_into();
@@ -1523,6 +1534,7 @@ async fn scan_extents_and_directory_children<'a>(
     result: &mut FsckResult,
 ) -> Result<(), Error> {
     let bs = store.block_size();
+    let device_size = store.device().size();
     let layer_set = store.tree().layer_set();
     let mut merger = layer_set.merger();
     let mut iter = merger.query(Query::FullScan).await?;
@@ -1570,6 +1582,7 @@ async fn scan_extents_and_directory_children<'a>(
                         extent_key,
                         *device_offset,
                         bs,
+                        device_size,
                         is_overwrite_extent,
                     )?;
                 };

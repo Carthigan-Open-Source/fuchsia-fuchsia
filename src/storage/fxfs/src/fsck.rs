@@ -813,7 +813,7 @@ impl<'a> Fsck<'a> {
         .expect("filter failed");
         let mut observed_allocations =
             CoalescingIterator::new(self.allocations.seek(Bound::Unbounded)).await?;
-        let mut observed_owner_allocated_bytes = BTreeMap::new();
+        let mut observed_owner_allocated_bytes: BTreeMap<u64, u64> = BTreeMap::new();
         let mut extra_allocations: Vec<errors::Allocation> = vec![];
         let bs = filesystem.block_size();
         let device_size = filesystem.device().size();
@@ -822,8 +822,13 @@ impl<'a> Fsck<'a> {
             let r = &allocation.key.device_range;
             if !bs.is_aligned(r) {
                 self.error(FsckError::MisalignedAllocation(allocation.into()))?;
-            } else if r.start >= r.end || r.end > device_size {
+            }
+            if r.start >= r.end || r.end > device_size {
                 self.error(FsckError::MalformedAllocation(allocation.into()))?;
+                if r.start >= r.end {
+                    stored_allocations.advance().await?;
+                    continue;
+                }
             }
             let owner_object_id = match allocation.value {
                 AllocatorValue::None => INVALID_OBJECT_ID,
@@ -832,15 +837,17 @@ impl<'a> Fsck<'a> {
 
             // 'None' allocator values represent free space so should be ignored here.
             if allocation.value != &AllocatorValue::None {
-                if r.start > previous_allocation_end {
-                    let size = r.start - previous_allocation_end;
+                let start = r.start.min(device_size);
+                if start > previous_allocation_end {
+                    let size = start - previous_allocation_end;
                     result.fragmentation.free_space
                         [FragmentationStats::get_histogram_bucket_for_size(size)] += 1;
                 }
-                previous_allocation_end = r.end;
+                previous_allocation_end = r.end.min(device_size).max(previous_allocation_end);
             }
 
-            *observed_owner_allocated_bytes.entry(owner_object_id).or_insert(0) += r.end - r.start;
+            let entry = observed_owner_allocated_bytes.entry(owner_object_id).or_insert(0);
+            *entry = entry.saturating_add(r.end - r.start);
             if !store_object_ids.contains(&owner_object_id) {
                 if filesystem.object_manager().store(owner_object_id).is_none() {
                     self.error(FsckError::AllocationForNonexistentOwner(allocation.into()))?;
@@ -889,7 +896,8 @@ impl<'a> Fsck<'a> {
             observed_allocations.advance().await?;
             continue;
         }
-        let expected_allocated_bytes = observed_owner_allocated_bytes.values().sum::<u64>();
+        let expected_allocated_bytes =
+            observed_owner_allocated_bytes.values().copied().fold(0u64, u64::saturating_add);
         self.verbose(format!(
             "Found {} bytes allocated (expected {} bytes). Total device size is {} bytes.",
             allocator.get_allocated_bytes(),
