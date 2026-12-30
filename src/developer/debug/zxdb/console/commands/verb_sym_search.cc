@@ -4,19 +4,18 @@
 
 #include "src/developer/debug/zxdb/console/commands/verb_sym_search.h"
 
-#include "src/developer/debug/shared/regex.h"
+#include <optional>
+#include <string_view>
+
 #include "src/developer/debug/zxdb/client/process.h"
 #include "src/developer/debug/zxdb/client/target.h"
 #include "src/developer/debug/zxdb/console/command.h"
 #include "src/developer/debug/zxdb/console/console.h"
 #include "src/developer/debug/zxdb/console/verbs.h"
 #include "src/developer/debug/zxdb/format/output_buffer.h"
-#include "src/developer/debug/zxdb/symbols/index.h"
-#include "src/developer/debug/zxdb/symbols/loaded_module_symbols.h"
-#include "src/developer/debug/zxdb/symbols/module_symbol_status.h"
 #include "src/developer/debug/zxdb/symbols/process_symbols.h"
+#include "src/developer/debug/zxdb/symbols/symbol_search.h"
 #include "src/lib/fxl/strings/ascii.h"
-#include "src/lib/fxl/strings/join_strings.h"
 #include "src/lib/fxl/strings/string_printf.h"
 
 namespace zxdb {
@@ -47,8 +46,8 @@ const char kSymSearchHelp[] = R"(
 Arguments
 
   <regexp>
-      Case insensitive regular expression. Uses the POSIX Extended Regular
-      Expression syntax. This regexp will be compared with every symbol. Any
+      Case insensitive regular expression. Uses the RE2 syntax. This regexp
+      will be compared with the full "::"-joined name of every symbol. Any
       successful matches will be included in the output.
 
       NOTE: Currently using both regexp and unfold (-u) result in the scoping
@@ -115,49 +114,6 @@ struct CaseInsensitiveCompare {
   }
 };
 
-std::string CreateSymbolName(const Command& cmd, const std::vector<std::string>& names,
-                             int indent_level) {
-  if (cmd.HasSwitch(kSymSearchUnfold))
-    return fxl::StringPrintf("%*s%s", indent_level, "", names.back().c_str());
-  return fxl::JoinStrings(names, "::");
-}
-
-struct DumpModuleContext {
-  std::vector<std::string>* names = nullptr;
-  std::vector<std::string>* output = nullptr;
-  debug::Regex* regex = nullptr;  // nullptr if no filter is defined.
-};
-
-// Returns true if the list was truncated.
-bool DumpModule(const Command& cmd, const IndexNode& node, DumpModuleContext* context,
-                int indent_level = 0) {
-  // Root node doesn't have a name, so it's not printed.
-  bool root = context->names->empty();
-  if (!root) {
-    auto name = CreateSymbolName(cmd, *context->names, indent_level);
-    if (!context->regex || context->regex->Match(name)) {
-      context->output->push_back(std::move(name));
-    }
-  }
-
-  if (!cmd.HasSwitch(kSymSearchListAll) && context->output->size() >= kSymSearchListLimit)
-    return true;
-
-  // Root should not indent forward.
-  indent_level = root ? 0 : indent_level + 2;
-  for (int i = 0; i < static_cast<int>(IndexNode::Kind::kEndPhysical); i++) {
-    const IndexNode::Map& map = node.MapForKind(static_cast<IndexNode::Kind>(i));
-    for (const auto& [child_name, child] : map) {
-      context->names->push_back(child_name);
-      if (DumpModule(cmd, child, context, indent_level))
-        return true;
-      context->names->pop_back();
-    }
-  }
-
-  return false;
-}
-
 void RunVerbSymSearch(const Command& cmd, fxl::RefPtr<CommandContext> cmd_context) {
   if (cmd.args().size() > 1)
     return cmd_context->ReportError(Err("Too many arguments. See \"help sym-search\"."));
@@ -166,69 +122,45 @@ void RunVerbSymSearch(const Command& cmd, fxl::RefPtr<CommandContext> cmd_contex
   if (!process)
     return cmd_context->ReportError(Err("No process is running."));
 
-  ProcessSymbols* process_symbols = process->GetSymbols();
-  auto process_status = process_symbols->GetStatus();
-
-  // We sort them alphabetically in order to ensure all runs return the same
-  // result.
-  std::sort(process_status.begin(), process_status.end(),
-            [](const ModuleSymbolStatus& lhs, const ModuleSymbolStatus& rhs) {
-              return lhs.name < rhs.name;
-            });
-
-  debug::Regex regex;
+  std::string_view pattern;
   if (cmd.args().size() == 1) {
-    if (!regex.Init(cmd.args().front())) {
-      return cmd_context->ReportError(
-          Err("Could not initialize regex %s.", cmd.args().front().c_str()));
-    }
+    pattern = cmd.args().front();
   }
 
-  // The collected symbols that pass the filter.
-  std::vector<std::string> dump;
-  // Marks where within the dump vector each module ends.
-  std::vector<std::pair<ModuleSymbolStatus, size_t>> module_symbol_indices;
-  bool truncated = false;
-  for (auto& module_status : process_status) {
-    if (!module_status.symbols)
-      continue;
-
-    const auto& index = module_status.symbols->module_symbols()->GetIndex();
-    const auto& root = index.root();
-
-    std::vector<std::string> names;
-    size_t size_before = dump.size();
-
-    DumpModuleContext dump_context;
-    dump_context.names = &names;
-    dump_context.output = &dump;
-    dump_context.regex = regex.valid() ? &regex : nullptr;
-    truncated = DumpModule(cmd, root, &dump_context);
-
-    // Only track this module if symbols were actually added.
-    if (size_before < dump.size())
-      module_symbol_indices.push_back({module_status, dump.size()});
-    if (truncated)
-      break;
+  ErrOr<ProcessSymbolSearchResult> result = SearchSymbols(
+      *process->GetSymbols(), pattern,
+      cmd.HasSwitch(kSymSearchListAll) ? std::nullopt : std::optional<size_t>(kSymSearchListLimit));
+  if (result.has_error()) {
+    cmd_context->ReportError(result.err());
+    return;
   }
 
-  size_t current_index = 0;
-  for (const auto& [module_info, limit] : module_symbol_indices) {
-    cmd_context->Output(
-        OutputBuffer(Syntax::kHeading, fxl::StringPrintf("%s\n\n", module_info.name.c_str())));
+  const bool unfold = cmd.HasSwitch(kSymSearchUnfold);
+  size_t match_count = 0;
+  for (const auto& module_result : result.value().modules) {
+    cmd_context->Output(OutputBuffer(
+        Syntax::kHeading, fxl::StringPrintf("%s\n\n", module_result.module_name.c_str())));
 
-    while (current_index < limit) {
-      cmd_context->Output(dump[current_index]);
-      current_index++;
+    for (const SymbolSearchMatch& match : module_result.matches) {
+      if (unfold) {
+        // Indent each symbol by two spaces per enclosing scope and print only its last component.
+        int indent = static_cast<int>(2 * match.depth);
+        cmd_context->Output(
+            fxl::StringPrintf("%*s%s", indent, "", match.name.c_str() + match.leaf_offset));
+      } else {
+        cmd_context->Output(match.name);
+      }
     }
+    match_count += module_result.matches.size();
     cmd_context->Output("\n");
   }
 
-  if (truncated) {
+  if (result.value().truncated) {
+    // Truncation only happens without --all, so the result count equals the default limit.
     cmd_context->Output(fxl::StringPrintf(
-        "Limiting results to %lu. Make a more specific filter or use --all.", dump.size()));
+        "Limiting results to %zu. Make a more specific filter or use --all.", kSymSearchListLimit));
   } else {
-    cmd_context->Output(fxl::StringPrintf("Displaying %zu entries.", dump.size()));
+    cmd_context->Output(fxl::StringPrintf("Displaying %zu entries.", match_count));
   }
 }
 
