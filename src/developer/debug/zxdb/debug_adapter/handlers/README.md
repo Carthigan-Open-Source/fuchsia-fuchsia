@@ -57,6 +57,11 @@ Public headers group DAP request records and handlers into these areas:
   `zxdb::OnRequestVariables`, `zxdb::OnRequestEvaluate`,
   `dap::ZxdbConsoleCommandRequest`, `dap::ZxdbConsoleCommandResponse`, and
   `zxdb::OnRequestZxdbConsoleCommand`.
+- Symbol status queries (`request_sym_stat.h`): `dap::ZxdbSymbolIndexStatus`,
+  `dap::ZxdbModuleSymbolStatus`, `dap::ZxdbSymStatRequest`,
+  `dap::ZxdbSymStatResponse`, and
+  `zxdb::OnRequestZxdbSymStat(DebugAdapterContext*, const
+  dap::ZxdbSymStatRequest&)`.
 
 ## Invariants
 
@@ -97,6 +102,7 @@ Handler implementations must preserve these invariants:
 - `OnRequestZxdbHandles` requires `req.processId > 0`, rejects requests that set
   both `handleValue` and `koid`, and requires `handleValue > 0` and `koid > 0`
   when present.
+- `OnRequestZxdbSymStat` requires `req.processId > 0` when present.
 - `OnRequestEvaluate` requires `req.frameId`, rejects `"hover"` requests, and
   evaluates `req.expression` directly via `EvalExpression` without mutating
   `ConsoleContext` selections or running console verbs.
@@ -140,6 +146,9 @@ Executing DAP request handlers produces these session and IPC side effects:
   syncing (`Stack::EnsureFrames`), async task tree syncing
   (`AsyncTaskTree::Sync`), and expression evaluation (`EvalExpression`,
   `FillFormatNodeValue`, `FillFormatNodeDescription`).
+- Refreshes the symbol index (`BuildIDIndex::ClearCache` and
+  `BuildIDIndex::GetStatus`) and clears cached 404/not-found download failures
+  (`DownloadManager::ClearFailedDownloads`) during `OnRequestZxdbSymStat` calls.
 
 ## Verification
 

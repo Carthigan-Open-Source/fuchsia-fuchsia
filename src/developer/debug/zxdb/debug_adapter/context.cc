@@ -47,6 +47,7 @@
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_stacktrace.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_step_in.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_step_out.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_sym_stat.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_terminate.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_threads.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_tracepoint.h"
@@ -350,6 +351,12 @@ void DebugAdapterContext::Init() {
     DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
         << "ZxdbProcessRequest received";
     return OnRequestZxdbProcess(this, req);
+  });
+
+  dap_->registerHandler([this, func](const dap::ZxdbSymStatRequest& req) {
+    DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
+        << "ZxdbSymStatRequest received";
+    return OnRequestZxdbSymStat(this, req);
   });
 
   dap_->registerHandler(
