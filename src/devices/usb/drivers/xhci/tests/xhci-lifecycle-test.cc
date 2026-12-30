@@ -781,7 +781,7 @@ TEST(XhciLifecycleTest, StartFailsWithoutPdevOrPciDoesNotStartDdkInteractionDisp
     ASSERT_TRUE(alive_token);
     EXPECT_TRUE(alive_token->load(std::memory_order_acquire));
   }
-  // ~UsbXhci() early return (!mmio_.has_value() || !HasDeviceState()) still
+  // ~UsbXhci() early return (!mmio_.has_value() || !HasPendingDma()) still
   // clears alive_token_.
   EXPECT_FALSE(alive_token->load(std::memory_order_acquire));
 }
@@ -1048,6 +1048,71 @@ TEST(XhciLifecycleTest, Ep0QueueRejectsInactiveRingAndReplacedDeviceState) {
   ASSERT_OK(driver_test.StopDriver());
   active_old_state.reset();
   inactive_old_state.reset();
+}
+
+TEST(XhciLifecycleTest, UnhaltedDeviceStateDestructionQuarantinesRingAndContextBuffersUntilStop) {
+  // Declare device refs before driver_test so an early ASSERT_* tears down
+  // UsbXhci first and ~DeviceState() does not block in DisableSlotCommand().
+  fbl::RefPtr<DeviceState> state;
+  fbl::RefPtr<DeviceState> ring_only_state;
+  fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+  ASSERT_OK(driver_test.StartDriverWithCustomStartArgs(
+      [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); }));
+  auto stop_driver = fit::defer([&driver_test] { (void)driver_test.StopDriver(); });
+
+  UsbXhci* driver = driver_test.driver();
+  // Register a FIDL bus interface so UsbXhci sets USBCMD.ENABLE = 1 (clearing
+  // HCHalted) and signals bringup_.
+  fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHciInterface> bus_server_end;
+  ASSERT_NO_FATAL_FAILURE(RegisterBusInterface(driver_test, &bus_server_end));
+  ASSERT_FALSE(driver->IsControllerHalted());
+
+  auto get_pmo_count = [&] -> uint64_t {
+    zx_info_bti_t info{};
+    EXPECT_OK(driver->bti().get_info(ZX_INFO_BTI, &info, sizeof(info), nullptr, nullptr));
+    return info.pmo_count;
+  };
+  const uint64_t pmo_baseline = get_pmo_count();
+
+  ASSERT_NO_FATAL_FAILURE(SetupAddressedStateWithActiveEndpoint(driver, &state));
+  const uint64_t pmo_with_slot = get_pmo_count();
+  EXPECT_EQ(pmo_with_slot, pmo_baseline + 4u);
+
+  // Mark the driver stopped while hardware stays unhalted (USBCMD.ENABLE == 1,
+  // HCHalted == 0) so ~DeviceState() quarantines all 4 buffers on UsbXhci and
+  // keeps all 4 real dma_buffer BTI PMOs pinned.
+  {
+    auto restore_running = fit::defer([driver] { driver->SetRunningForTesting(true); });
+    driver->SetRunningForTesting(false);
+    state.reset();
+  }
+  EXPECT_EQ(driver->QuarantinedEntryCountForTesting(), 4u);
+  EXPECT_EQ(get_pmo_count(), pmo_with_slot);
+
+  // Also verify a ring-buffers-only slot (no contexts, requests, or VMOs) is
+  // quarantined and keeps its real BTI PMO pinned until StopDriver().
+  driver->SetDeviceInformation(2, 2, std::nullopt);
+  ring_only_state = driver->TakeDeviceState(UsbXhci::SlotIdToDeviceId(2));
+  ASSERT_TRUE(ring_only_state);
+  {
+    fbl::AutoLock _(&ring_only_state->transaction_lock());
+    ASSERT_OK(ring_only_state->InitEndpoint(0x81, &driver->interrupter(0).ring(), nullptr));
+  }
+  EXPECT_EQ(get_pmo_count(), pmo_with_slot + 1u);
+  {
+    auto restore_running = fit::defer([driver] { driver->SetRunningForTesting(true); });
+    driver->SetRunningForTesting(false);
+    ring_only_state.reset();
+  }
+  EXPECT_EQ(driver->QuarantinedEntryCountForTesting(), 5u);
+  EXPECT_EQ(get_pmo_count(), pmo_with_slot + 1u);
+
+  // StopDriver() halts the controller and releases/unpins quarantined buffers.
+  bus_server_end.reset();
+  stop_driver.cancel();
+  ASSERT_OK(driver_test.StopDriver());
+  EXPECT_EQ(driver->QuarantinedEntryCountForTesting(), 0u);
+  EXPECT_EQ(get_pmo_count(), pmo_baseline);
 }
 
 }  // namespace
