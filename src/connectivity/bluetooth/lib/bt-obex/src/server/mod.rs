@@ -35,7 +35,7 @@ use put::PutOperation;
 
 /// Represents a request to be handled by the OBEX Server during a multi-step operation.
 #[derive(Debug)]
-pub enum OperationRequest {
+enum OperationRequest {
     /// Send a response packet to the remote peer.
     SendPacket(ResponsePacket),
     /// Reject the request with a library-generated reason that can be sent to the peer.
@@ -55,7 +55,7 @@ pub enum OperationRequest {
 
 /// Represents a response from the upper layer application during a multi-step operation.
 #[derive(Debug)]
-pub enum ApplicationResponse {
+enum ApplicationResponse {
     /// The application responded successfully to get GET information request by providing
     /// informational headers.
     GetInfo(HeaderSet),
@@ -88,7 +88,7 @@ impl ApplicationResponse {
 /// needs the profile to act, the server calls the profile and passes its result to
 /// [`Self::handle_application_result`]. A single profile result can produce several OBEX packets.
 #[async_trait]
-pub trait ServerOperation: Send {
+trait ServerOperation: Send {
     /// Returns the current SRM mode of the operation.
     fn srm_status(&self) -> SingleResponseMode;
 

@@ -199,7 +199,7 @@ enum SrmState {
 }
 
 /// Represents an in-progress GET operation.
-pub struct GetOperation {
+pub(super) struct GetOperation {
     /// The maximum number of bytes that can be allocated to headers in the GetOperation. This
     /// includes informational headers and data headers.
     max_headers_size: u16,
@@ -214,7 +214,7 @@ pub struct GetOperation {
 impl GetOperation {
     /// `max_packet_size` is the max number of bytes that can fit in a single packet.
     /// Returns `Error::PacketTooLarge` if `max_packet_size` cannot fit the minimum response header.
-    pub fn new(max_packet_size: u16, srm_supported: bool) -> Result<Self, Error> {
+    pub(super) fn new(max_packet_size: u16, srm_supported: bool) -> Result<Self, Error> {
         let max_headers_size = max_packet_size
             .checked_sub(ResponsePacket::MIN_PACKET_SIZE as u16)
             .ok_or_else(|| {
