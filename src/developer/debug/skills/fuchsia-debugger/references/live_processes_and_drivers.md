@@ -114,11 +114,13 @@ fx debug cli mem-read 0x7ffee1234000 -s 32
 
 Account for these side effects and performance behaviors:
 
-- `modules` (aliases `sym-stat`, `sym_stat`) and `libs` request the module list
-  from `debug_agent` via `zxdb.Libs`, which switches a weak attach (`--weak`) to
-  a strong attach. Pass `-r` (`--reload`) to reload symbols. `modules` merges
-  symbol status from `sym-stat` and supports `-f` (`--filter`); `libs` returns
-  the raw module list (`load_address`, `name`, `build_id`).
+- `modules` and `libs` request the module list from `debug_agent` via
+  `zxdb.Libs`, which switches a weak attach (`--weak`) to a strong attach. Pass
+  `-r` (`--reload`) to reload symbols. `modules` merges symbol status from
+  `zxdb.SymStat` and supports `-f` (`--filter`); `libs` returns the raw module
+  list (`load_address`, `name`, `build_id`). Use `sym-stat` (`sym-stat [-p
+  <pid>]`) to inspect symbol index sources and per-module symbol status directly
+  via `zxdb.SymStat`.
 - `handles` queries the handle table in one `zxdb.Handles` DAP request and
   always returns full handle rights, related/peer-owner KOIDs, and VMO
   metadata. Narrow results with `--handle <val>` or `-k <koid>` (mutually

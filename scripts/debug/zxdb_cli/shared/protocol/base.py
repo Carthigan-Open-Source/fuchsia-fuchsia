@@ -17,7 +17,7 @@ from pydantic import (
     field_validator,
 )
 
-PROTOCOL_VERSION = 27
+PROTOCOL_VERSION = 28
 
 THREAD_ID_ALIAS = AliasChoices("thread_id", "threadId")
 

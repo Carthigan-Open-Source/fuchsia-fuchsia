@@ -113,8 +113,9 @@ also accepts `--max-matching-frames`. In `--json` requests, you can omit
 
 | Subcommand (aliases) | CLI syntax | `--json` payload |
 | --- | --- | --- |
-| `modules` (`sym-stat`, `sym_stat`) | `modules [-p <pid>] [-f/--filter <filter>] [-r/--reload]` | `{"command": "modules", "pid": <opt_pid>, "filter": "<opt_substr>", "force_reload": <opt_bool>}` |
+| `modules` | `modules [-p <pid>] [-f/--filter <filter>] [-r/--reload]` | `{"command": "modules", "pid": <opt_pid>, "filter": "<opt_substr>", "force_reload": <opt_bool>}` |
 | `libs` | `libs [-p <pid>] [-r/--reload]` | `{"command": "libs", "pid": <opt_pid>, "reload": <opt_bool>}` |
+| `sym-stat` (`sym_stat`, `symStat`) | `sym-stat [-p <pid>]` | `{"command": "sym-stat", "pid": <opt_pid>}` |
 | `aspace` (`as`) | `aspace [<addr>] [-p <pid>] [-f/--filter <filter>]` | `{"command": "aspace", "pid": <opt_pid>, "address": "<opt_addr>", "filter": "<opt_substr>"}` |
 | `handles` (`handle`) | `handles [-p <pid>] [-f/--filter <filter>] [--handle <val> \| -k <koid>]` | `{"command": "handles", "pid": <opt_pid>, "filter": "<opt_substr>", "handle": <opt_handle>, "koid": <opt_koid>}` (`"handle"` and `"koid"` are mutually exclusive) |
 | `mem-read` (`x`, `mem_read`, `memRead`) | `mem-read <addr_or_expr> [-s <bytes>] [-p <pid>] [-t <tid> [--frame-index <idx>]]` | `{"command": "mem-read", "address": "<addr_or_expr>", "size": <opt_bytes>, "pid": <opt_pid>, "thread_id": <opt_tid>, "frame_index": <opt_idx>}` |

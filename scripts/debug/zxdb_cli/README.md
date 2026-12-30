@@ -204,7 +204,16 @@ stopping the daemon.
    {"success": true, "body": {"process_id": 1234, "modules": [{"load_address": "0x1000", "name": "cobalt.cm", "build_id": "abcd1234"}]}}
    ```
 
-16. **Stop the daemon**:
+16. **Check symbol status** (`sym-stat`):
+   ```bash
+   fx debug cli sym-stat -p 1234
+   ```
+   Output:
+   ```
+   {"success": true, "body": {"process_id": 1234, "index_status": [{"source_path": "/path/to/.build-id", "files_indexed": 0, "is_folder": true}], "modules": [{"name": "cobalt.cm", "base": "0x1000", "build_id": "abcd1234", "is_downloading": false, "symbols_loaded": true, "symbol_file": "/path/to/cobalt.debug", "files_indexed": 10, "functions_indexed": 200}]}}
+   ```
+
+17. **Stop the daemon**:
    ```bash
    fx debug cli stop
    ```
@@ -366,7 +375,16 @@ For programmatic environments or agents, the same operations can be invoked via 
    {"success": true, "body": {"process_id": 1234, "modules": [{"load_address": "0x1000", "name": "cobalt.cm", "build_id": "abcd1234"}]}}
    ```
 
-16. **Stop the daemon**:
+16. **Check symbol status**:
+   ```bash
+   fx debug cli --json '{"command": "sym-stat", "pid": 1234}'
+   ```
+   Output:
+   ```
+   {"success": true, "body": {"process_id": 1234, "index_status": [{"source_path": "/path/to/.build-id", "files_indexed": 0, "is_folder": true}], "modules": [{"name": "cobalt.cm", "base": "0x1000", "build_id": "abcd1234", "is_downloading": false, "symbols_loaded": true, "symbol_file": "/path/to/cobalt.debug", "files_indexed": 10, "functions_indexed": 200}]}}
+   ```
+
+17. **Stop the daemon**:
    ```bash
    fx debug cli --json '{"command": "stop"}'
    ```
@@ -391,6 +409,7 @@ For programmatic environments or agents, the same operations can be invoked via 
 | `stack-trace` | `stack-trace (-t <id> \| -p <pid>) [-r] [--force-remote-unwind] [--unwinder <name>]` | `stack-trace` |
 | `modules` | `modules [-p <pid>] [-f <filter>] [-r]` | `modules` |
 | `libs` | `libs [-p <pid>] [-r]` | `libs` |
+| `sym-stat` | `sym-stat [-p <pid>]` | `sym-stat` |
 | `aspace` | `aspace [<addr>] [-p <pid>] [-f <filter>]` | `aspace` |
 | `handles` | `handles [-p <pid>] [-f <filter>] [--handle <val> \| -k <koid>]` | `handles` |
 | `mem-read` | `mem-read <addr> [-s <size>] [-p <pid>] [-t <id>]` | `mem-read` |

@@ -31,6 +31,12 @@ from shared.protocol.handles import (
 from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
+from shared.protocol.sym_stat import (
+    ModuleSymbolStatus,
+    SymbolIndexStatus,
+    SymStatRequest,
+    SymStatResponse,
+)
 from shared.tests.helpers import ProtocolTestCase
 
 
@@ -179,6 +185,92 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
         assert empty_resp.body is not None
         self.assertEqual(empty_resp.body.process_id, 1234)
         self.assertEqual(empty_resp.body.regions, [])
+
+    def test_sym_stat_request_schema(self) -> None:
+        default_req = SymStatRequest()
+        self.assertEqual(default_req.command, "sym-stat")
+        self.assertIsNone(default_req.pid)
+        self.assertEqual(SymStatRequest.response_type, SymStatResponse)
+
+        pid_req = SymStatRequest(pid=1234)
+        self.assertEqual(pid_req.pid, 1234)
+
+        parsed_pid = make_request({"command": "sym-stat", "pid": 1234})
+        self.assertIsInstance(parsed_pid, SymStatRequest)
+        assert isinstance(parsed_pid, SymStatRequest)
+        self.assertEqual(parsed_pid.pid, 1234)
+
+    def test_sym_stat_response_schema(self) -> None:
+        resp = SymStatResponse(
+            process_id=1234,
+            index_status=[
+                SymbolIndexStatus(
+                    source_path="/path/to/.build-id",
+                    files_indexed=0,
+                    is_folder=True,
+                )
+            ],
+            modules=[
+                ModuleSymbolStatus(
+                    name="libfoo.so",
+                    base="0xffffffff80002000",
+                    build_id="deadbeef",
+                    is_downloading=False,
+                    symbols_loaded=True,
+                    symbol_file="/path/to/libfoo.so.debug",
+                    files_indexed=5,
+                    functions_indexed=50,
+                )
+            ],
+        )
+        serialized = serialize(Response(success=True, body=resp))
+        wire = json.loads(serialized)
+        body = wire["body"]
+        self.assertEqual(body["process_id"], 1234)
+        self.assertEqual(
+            body["index_status"],
+            [
+                {
+                    "source_path": "/path/to/.build-id",
+                    "files_indexed": 0,
+                    "is_folder": True,
+                }
+            ],
+        )
+        self.assertEqual(
+            body["modules"],
+            [
+                {
+                    "name": "libfoo.so",
+                    "base": "0xffffffff80002000",
+                    "build_id": "deadbeef",
+                    "is_downloading": False,
+                    "symbols_loaded": True,
+                    "symbol_file": "/path/to/libfoo.so.debug",
+                    "files_indexed": 5,
+                    "functions_indexed": 50,
+                }
+            ],
+        )
+
+        roundtrip = deserialize_response(serialized, SymStatRequest())
+        self.assertTrue(roundtrip.success)
+        self.assertEqual(roundtrip.body, resp)
+
+        camel_json_line = (
+            '{"success": true, "message": null, "events": null, "body": '
+            '{"process_id": 1234, "index_status": [{"sourcePath": "/a"}]}}'
+        )
+        with self.assertRaises(ValidationError):
+            deserialize_response(camel_json_line, SymStatRequest())
+
+        self.assertEqual(ModuleSymbolStatus().base, "0x0")
+        for bad_base in ("", "1000", "0x", "0x10000000000000000", 0x1000, True):
+            with self.assertRaises(ValidationError):
+                ModuleSymbolStatus.model_validate({"base": bad_base})
+
+        with self.assertRaises(ValidationError):
+            ModuleSymbolStatus.model_validate({"buildId": "deadbeef"})
 
     def test_handles_request_schema(self) -> None:
         default_req = HandlesRequest()
