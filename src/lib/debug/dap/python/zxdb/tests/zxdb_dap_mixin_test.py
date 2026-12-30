@@ -28,6 +28,7 @@ from zxdb_dap import (
     ZxdbProcessStoppedEvent,
     ZxdbSetTracepointsArguments,
     ZxdbStackTraceArguments,
+    ZxdbSymSearchArguments,
     ZxdbSymStatArguments,
     ZxdbThread,
     ZxdbThreadEvent,
@@ -1423,6 +1424,146 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DapError) as cm:
             await send_task
         self.assertIn("Tracepoint id must be positive.", str(cm.exception))
+
+    async def test_zxdb_sym_search(self) -> None:
+        """Tests sending zxdb.SymSearch request and parsing integer baseAddress."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymSearchArguments(
+            process_id=1234,
+            pattern="my_func",
+            all=True,
+        )
+
+        send_task = asyncio.create_task(client.zxdb_sym_search(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.SymSearch")
+        self.assertEqual(req_val["arguments"]["processId"], 1234)
+        self.assertEqual(req_val["arguments"]["pattern"], "my_func")
+        self.assertTrue(req_val["arguments"]["all"])
+
+        signed_high_addr = 0xFFFFFFFF80002000 - (1 << 64)
+        response: dict[str, Any] = {
+            "seq": 24,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.SymSearch",
+            "body": {
+                "modules": [
+                    {
+                        "moduleName": "libfoo.so",
+                        "baseAddress": 0x1000,
+                        "matches": [
+                            "foo::my_func",
+                            "foo::my_func_helper",
+                        ],
+                    },
+                    {
+                        "moduleName": "zircon.elf",
+                        "baseAddress": signed_high_addr,
+                        "matches": ["kernel::my_func"],
+                    },
+                ],
+                "truncated": False,
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(len(resp.body.modules), 2)
+        self.assertEqual(resp.body.modules[0].module_name, "libfoo.so")
+        self.assertEqual(resp.body.modules[0].base_address, 0x1000)
+        self.assertEqual(
+            resp.body.modules[0].matches,
+            ["foo::my_func", "foo::my_func_helper"],
+        )
+        self.assertEqual(resp.body.modules[1].module_name, "zircon.elf")
+        self.assertEqual(resp.body.modules[1].base_address, signed_high_addr)
+        self.assertEqual(resp.body.modules[1].matches, ["kernel::my_func"])
+        self.assertFalse(resp.body.truncated)
+
+    async def test_zxdb_sym_search_defaults_and_truncated(self) -> None:
+        """Tests minimal zxdb.SymSearch args and truncated=True response."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymSearchArguments(process_id=1234)
+
+        send_task = asyncio.create_task(client.zxdb_sym_search(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.SymSearch")
+        self.assertEqual(req_val["arguments"], {"processId": 1234})
+
+        response: dict[str, Any] = {
+            "seq": 25,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.SymSearch",
+            "body": {
+                "modules": [
+                    {
+                        "moduleName": "app.elf",
+                        "baseAddress": 0x2000,
+                        "matches": ["main"],
+                    }
+                ],
+                "truncated": True,
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertTrue(resp.body.truncated)
+        self.assertEqual(resp.body.modules[0].base_address, 0x2000)
+
+    async def test_zxdb_sym_search_error(self) -> None:
+        """Tests zxdb.SymSearch error response handling."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymSearchArguments(process_id=9999)
+
+        send_task = asyncio.create_task(client.zxdb_sym_search(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        response: dict[str, Any] = {
+            "seq": 26,
+            "type": "response",
+            "request_seq": seq,
+            "success": False,
+            "command": "zxdb.SymSearch",
+            "message": "Process not found",
+        }
+
+        feed_dap_response(reader, response)
+
+        with self.assertRaises(DapError) as ctx:
+            await send_task
+        self.assertIn("Process not found", str(ctx.exception))
 
     async def test_zxdb_handles_all(self) -> None:
         """Tests sending zxdb.Handles request and parsing handle and VMO records."""
