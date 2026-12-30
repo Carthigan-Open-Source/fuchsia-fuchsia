@@ -884,9 +884,7 @@ impl Header {
             | SessionParameters(b) => b.len(),
             AuthenticationChallenge(challenge) => challenge.encoded_len(),
             AuthenticationResponse(response) => response.encoded_len(),
-            ApplicationParameters(params) => params.0.iter().fold(0, |acc, param| {
-                acc + TagLengthValue::MIN_TRIPLET_LENGTH_BYTES + param.1.len()
-            }),
+            ApplicationParameters(params) => params.encoded_len(),
             Type(mime_type) => mime_type.len(),
             TimeIso8601(time) => time.len(),
             WanUuid(uuid) => uuid.as_bytes().len(),
@@ -1056,7 +1054,6 @@ impl Header {
         }
 
         let data = &buf[start_idx..decoded_len];
-        let mut out_buf = vec![0; data_length];
         let header: Result<Self, PacketError> = match id {
             HeaderIdentifier::Count => {
                 Ok(Header::Count(u32::from_be_bytes(data[..].try_into().unwrap())))
@@ -1080,26 +1077,11 @@ impl Header {
                 Ok(Header::Time4Byte(parsed.naive_utc()))
             }
             HeaderIdentifier::Description => Ok(Header::Description(ObexString::try_from(data)?)),
-            HeaderIdentifier::Target => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::Target(out_buf))
-            }
-            HeaderIdentifier::Http => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::Http(out_buf))
-            }
-            HeaderIdentifier::Body => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::Body(out_buf))
-            }
-            HeaderIdentifier::EndOfBody => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::EndOfBody(out_buf))
-            }
-            HeaderIdentifier::Who => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::Who(out_buf))
-            }
+            HeaderIdentifier::Target => Ok(Header::Target(data.to_vec())),
+            HeaderIdentifier::Http => Ok(Header::Http(data.to_vec())),
+            HeaderIdentifier::Body => Ok(Header::Body(data.to_vec())),
+            HeaderIdentifier::EndOfBody => Ok(Header::EndOfBody(data.to_vec())),
+            HeaderIdentifier::Who => Ok(Header::Who(data.to_vec())),
             HeaderIdentifier::ConnectionId => Ok(Header::ConnectionId(
                 ConnectionIdentifier::try_from(u32::from_be_bytes(data[..].try_into().unwrap()))?,
             )),
@@ -1118,14 +1100,8 @@ impl Header {
             HeaderIdentifier::WanUuid => {
                 Ok(Header::WanUuid(Uuid::from_slice(data).map_err(|_| PacketError::DataLength)?))
             }
-            HeaderIdentifier::ObjectClass => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::ObjectClass(out_buf))
-            }
-            HeaderIdentifier::SessionParameters => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::SessionParameters(out_buf))
-            }
+            HeaderIdentifier::ObjectClass => Ok(Header::ObjectClass(data.to_vec())),
+            HeaderIdentifier::SessionParameters => Ok(Header::SessionParameters(data.to_vec())),
             HeaderIdentifier::SessionSequenceNumber => {
                 Ok(Header::SessionSequenceNumber(buf[start_idx]))
             }
@@ -1145,8 +1121,7 @@ impl Header {
                 )))
             }
             HeaderIdentifier::User(identifier) => {
-                out_buf.copy_from_slice(&data[..]);
-                Ok(Header::User(UserDefinedHeader { identifier, value: out_buf }))
+                Ok(Header::User(UserDefinedHeader { identifier, value: data.to_vec() }))
             }
         };
         Ok((header?, decoded_len))

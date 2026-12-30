@@ -204,29 +204,30 @@ impl<'a, C: Channel> GetOperation<'a, C> {
         self.srm = next_srm;
         self.local_srmp = next_local_srmp;
 
-        let mut request = RequestPacket::new_get_final(headers);
-        let mut first_request = true;
+        let mut initial_request = Some(RequestPacket::new_get_final(headers));
         let mut body = vec![];
         let mut all_headers = HeaderSet::new();
         loop {
             // Always send the initial `GetFinal` request. Send subsequent `GetFinal` requests when
             // SRM is disabled or when either side paused SRM via SRMP `Wait`.
-            if first_request
-                || self.srm != SingleResponseMode::Enable
-                || self.local_srmp.is_waiting()
-                || self.peer_srmp.is_waiting()
-            {
-                trace!(request:?; "Making outgoing GET final request");
-                self.transport.send(request.clone()).await?;
-                trace!("Successfully made GET final request");
-                if !first_request {
+            let packet = match initial_request.take() {
+                Some(initial) => Some(initial),
+                None if self.srm != SingleResponseMode::Enable
+                    || self.local_srmp.is_waiting()
+                    || self.peer_srmp.is_waiting() =>
+                {
                     // Subsequent auto-generated GetFinal packets omit SRMP Wait so the server
                     // resumes streaming remaining response packets under SRM.
                     self.local_srmp.mark_inactive();
+                    // All subsequent GetFinal requests will not contain any headers.
+                    Some(RequestPacket::new_get_final(HeaderSet::new()))
                 }
-                // All subsequent GetFinal requests will not contain any headers.
-                request = RequestPacket::new_get_final(HeaderSet::new());
-                first_request = false;
+                None => None,
+            };
+            if let Some(packet) = packet {
+                trace!(request:? = packet; "Making outgoing GET final request");
+                self.transport.send(packet).await?;
+                trace!("Successfully made GET final request");
             }
             let response = self.transport.receive_response(OpCode::GetFinal).await?;
             let (final_packet, response_headers, mut response_body) =

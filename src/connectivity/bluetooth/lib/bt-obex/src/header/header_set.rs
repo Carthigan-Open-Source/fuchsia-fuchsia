@@ -33,7 +33,9 @@ impl HeaderSet {
     }
 
     pub fn from_header(header: Header) -> Self {
-        Self::from_headers(vec![header]).expect("single header always valid")
+        let mut set = Self::new();
+        let _ = set.ids.insert(header.identifier(), header);
+        set
     }
 
     /// Returns true if the provided `id` must be encoded in a particular order in the OBEX packet.
