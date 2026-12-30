@@ -1,0 +1,254 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:python_mobly_test.bzl", "python_mobly_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+python_mobly_test(
+    name = "regulatory_recovery_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "RegulatoryRecoveryTest.py",
+)
+
+python_mobly_test(
+    name = "start_stop_client_connections_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "StartStopClientConnectionsTest.py",
+)
+
+python_mobly_test(
+    name = "suggest_ap_mac_address_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_python",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+        "//sdk/fidl/fuchsia.wlan.product.deprecatedconfiguration:fuchsia.wlan.product.deprecatedconfiguration_python",
+    ],
+    main = "SuggestApMacAddressTest.py",
+)
+
+python_mobly_test(
+    name = "soft_ap_lifecycle_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "SoftApLifecycleTest.py",
+)
+
+python_mobly_test(
+    name = "connection_stress_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/legacy_access_point",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "ConnectionStressTest.py",
+)
+
+python_mobly_test(
+    name = "hidden_networks_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "HiddenNetworksTest.py",
+)
+
+python_mobly_test(
+    name = "policy_scan_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "PolicyScanTest.py",
+)
+
+python_mobly_test(
+    name = "misc_scenario_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "MiscScenarioTest.py",
+)
+
+python_mobly_test(
+    name = "saved_networks_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "SavedNetworksTest.py",
+)
+
+python_mobly_test(
+    name = "regulatory_compliance_test",
+    libraries = ["//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test"],
+    main = "regulatory_compliance_test.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-argument-type for name_func in regulatory_compliance_test.py) and
+    # remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+)
+
+python_mobly_test(
+    name = "target_security_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "TargetSecurityTest.py",
+    timeout_secs = 900,
+)
+
+python_mobly_test(
+    name = "vape_interop_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "VapeInteropTest.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (bad-override-mutable-attribute on VapeInteropTest.access_point) and
+    # remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    timeout_secs = 600,
+)
+
+python_mobly_test(
+    name = "policy_initiated_roam_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "PolicyInitiatedRoamTest.py",
+)
+
+python_mobly_test(
+    name = "ping_test",
+    libraries = [
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "PingTest.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
+    # (implicit-any-lambda in PingTest.py) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+)
+
+python_mobly_test(
+    name = "beacon_loss_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "BeaconLossTest.py",
+    timeout_secs = 360,
+)
+
+python_mobly_test(
+    name = "channel_switch_without_soft_ap_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "ChannelSwitchTest.py",
+    test_cases = ["re:(?!.*with_soft_ap).*"],
+)
+
+python_mobly_test(
+    name = "channel_switch_with_soft_ap_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "ChannelSwitchTest.py",
+    test_cases = ["re:.*with_soft_ap.*"],
+)
+
+python_mobly_test(
+    name = "wireless_network_management_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "WirelessNetworkManagementTest.py",
+)
+
+python_mobly_test(
+    name = "bss_transition_management_test",
+    libraries = [
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_python",
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+    ],
+    main = "BssTransitionManagementTest.py",
+)
+
+python_mobly_test(
+    name = "reboot_soft_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "RebootTest.py",
+    test_cases = ["re:test_soft_reboot_.*"],
+)
+
+python_mobly_test(
+    name = "reboot_hard_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "RebootTest.py",
+    test_cases = ["re:test_hard_reboot_.*"],
+    timeout_secs = 650,
+)
+
+python_mobly_test(
+    name = "suspend_resume_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "SuspendResumeTest.py",
+)
+
+python_mobly_test(
+    name = "security_type_test",
+    libraries = [
+        "//sdk/fidl/fuchsia.wlan.policy:fuchsia.wlan.policy_python",
+        "//src/testing/end_to_end/honeydew",
+        "//src/testing/end_to_end/mobly_base_tests:fuchsia_wlan_base_test",
+        "//src/testing/end_to_end/mobly_controller/legacy_access_point",
+        "//src/testing/end_to_end/mobly_controller/openwrt_access_point:openwrt_access_point",
+    ],
+    main = "SecurityTypeTest.py",
+    timeout_secs = 480,
+)

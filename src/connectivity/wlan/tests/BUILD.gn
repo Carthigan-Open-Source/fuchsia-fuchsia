@@ -11,6 +11,7 @@ if (is_host) {
       "//src/connectivity/wlan/tests/common/BUILD.gn",
       "//src/connectivity/wlan/tests/core/BUILD.gn",
       "//src/connectivity/wlan/tests/utils/BUILD.gn",
+      "//src/connectivity/wlan/tests/wlancfg/BUILD.bazel",
       "//src/connectivity/wlan/tests/wlancfg/BUILD.gn",
       "//src/connectivity/wlan/tests/wlancfg/wmm_testing/BUILD.gn",
       "//src/connectivity/wlan/tests/wlanix/BUILD.gn",

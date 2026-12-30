@@ -26,6 +26,10 @@ package_group(
         # Rule tests verifying that `python_mobly_test(timeout_secs = ...)`
         # reaches `host_test()`.
         "//build/bazel/rules/host_tests/tests/python_mobly_test",
+        # Long-running WLAN policy E2E tests: beacon_loss_test,
+        # reboot_hard_test, security_type_test, target_security_test and
+        # vape_interop_test, like in BUILD.gn.
+        "//src/connectivity/wlan/tests/wlancfg",
         # Formal verification host tests that invoke Lean/Aeneas/Charon proofs.
         "//src/starnix/lib/ebpf/verification",
         "//src/sys/pkg/lib/fuchsia-merkle/verification",
