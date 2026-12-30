@@ -12,7 +12,6 @@ use anyhow::{Context as _, format_err};
 use async_utils::hanging_get::client::HangingGetStream;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker};
 use fidl_fuchsia_component_decl as fdecl;
-use fidl_fuchsia_device as fdevice;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_lowpan as flowpan;
 use fidl_fuchsia_lowpan_device as flowpan_device;
@@ -44,7 +43,6 @@ const DEFAULT_ROUTE: Subnet<net_types::ip::Ipv6Addr> = net_subnet_v6!("::/0");
 
 /// Child names inside a node realm.
 mod child {
-    pub(super) const MDNS: &str = "mdns";
     pub(super) const LOWPANSERVICE: &str = "lowpanservice";
     pub(super) const OT_RCP: &str = "ot-rcp";
     pub(super) const LOWPAN_OT_DRIVER: &str = "lowpan-ot-driver";
@@ -52,7 +50,6 @@ mod child {
 
 /// Subpackage component URLs, relative to the test package.
 mod url {
-    pub(super) const MDNS: &str = "mdns#meta/mdns.cm";
     pub(super) const LOWPANSERVICE: &str = "lowpanservice#meta/lowpanservice.cm";
     pub(super) const OT_RCP: &str = "ot-rcp-fuchsia#meta/ot-rcp-fuchsia.cm";
     pub(super) const LOWPAN_OT_DRIVER: &str = "lowpan-ot-driver#meta/lowpan-ot-driver.cm";
@@ -155,19 +152,11 @@ pub enum ThreadNodeKind {
     EndDevice,
 }
 
-fn protocol_dep(child: &str, protocol: &str) -> fnetemul::Capability {
-    fnetemul::Capability::ChildDep(fnetemul::ChildDep {
-        name: Some(child.to_string()),
-        capability: Some(fnetemul::ExposedCapability::Protocol(protocol.to_string())),
-        ..Default::default()
-    })
-}
-
 fn protocol_deps<'a>(
     child: &'a str,
     protocols: &'a [&'a str],
 ) -> impl Iterator<Item = fnetemul::Capability> + 'a {
-    protocols.iter().map(move |protocol| protocol_dep(child, protocol))
+    protocols.iter().map(move |protocol| realm::protocol_dep(child, protocol))
 }
 
 /// The children of a node realm.
@@ -188,23 +177,7 @@ fn realm_children(
             ..Default::default()
         },
         realm::netstack_child(),
-        fnetemul::ChildDef {
-            source: Some(fnetemul::ChildSource::Component(url::MDNS.to_string())),
-            name: Some(child::MDNS.to_string()),
-            uses: Some(fnetemul::ChildUses::Capabilities(
-                [
-                    realm::log_sink(),
-                    protocol_dep(realm::NETSTACK_CHILD, "fuchsia.net.interfaces.State"),
-                    protocol_dep(realm::NETSTACK_CHILD, "fuchsia.posix.socket.Provider"),
-                    protocol_dep(
-                        test_services::COMPONENT_NAME,
-                        fdevice::NameProviderMarker::PROTOCOL_NAME,
-                    ),
-                ]
-                .into(),
-            )),
-            ..Default::default()
-        },
+        realm::mdns_child(test_services::COMPONENT_NAME),
         fnetemul::ChildDef {
             source: Some(fnetemul::ChildSource::Component(url::LOWPANSERVICE.to_string())),
             name: Some(child::LOWPANSERVICE.to_string()),
@@ -217,7 +190,10 @@ fn realm_children(
             name: Some(child::OT_RCP.to_string()),
             uses: Some(fnetemul::ChildUses::Capabilities(vec![
                 realm::log_sink(),
-                protocol_dep(test_services::COMPONENT_NAME, rfsim::MediumMarker::PROTOCOL_NAME),
+                realm::protocol_dep(
+                    test_services::COMPONENT_NAME,
+                    rfsim::MediumMarker::PROTOCOL_NAME,
+                ),
             ])),
             config_values: Some(vec![fnetemul::ChildConfigValue {
                 capability: OT_RCP_NODE_ID_CONFIG.to_string(),
@@ -245,7 +221,7 @@ fn realm_children(
                 })))
                 .chain(protocol_deps(realm::NETSTACK_CHILD, DRIVER_PROTOCOLS_FROM_NETSTACK))
                 .chain(protocol_deps(child::LOWPANSERVICE, DRIVER_PROTOCOLS_FROM_LOWPANSERVICE))
-                .chain(protocol_deps(child::MDNS, DRIVER_PROTOCOLS_FROM_MDNS))
+                .chain(protocol_deps(realm::MDNS_CHILD, DRIVER_PROTOCOLS_FROM_MDNS))
                 .chain(protocol_deps(
                     test_services::COMPONENT_NAME,
                     DRIVER_PROTOCOLS_FROM_TEST_SERVICES,
@@ -432,7 +408,7 @@ impl<'a> Node<'a> {
 
     /// Stops the node's `mdns`.
     pub(crate) async fn stop_mdns(&self) -> Result<(), anyhow::Error> {
-        self.realm.stop_child_component(child::MDNS).await.context("stopping mdns")
+        self.realm.stop_child_component(realm::MDNS_CHILD).await.context("stopping mdns")
     }
 
     /// Connects to `fuchsia.lowpan.test.DeviceTest` on the node's LoWPAN interface.

@@ -471,6 +471,28 @@ async fn serve_prefix_control(mut stream: fnet_dhcpv6::PrefixControlRequestStrea
     }
 }
 
+/// Serves only `fuchsia.device.NameProvider` into a realm (e.g. a Wi-Fi node running `mdns`).
+pub(crate) struct NameProviderService {
+    _scope: fasync::Scope,
+}
+
+impl NameProviderService {
+    pub(crate) fn serve(
+        host_name: String,
+    ) -> Result<(Self, ClientEnd<fio::DirectoryMarker>), anyhow::Error> {
+        let (dir, server_end) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
+        let mut fs = ServiceFs::new();
+        let _: &mut ServiceFsDir<'_, _> =
+            fs.dir("svc").add_fidl_service(|stream: fdevice::NameProviderRequestStream| stream);
+        let _: &mut ServiceFs<_> = fs.serve_connection(server_end)?;
+        let scope = fasync::Scope::new_with_name(format!("name-provider-{host_name}"));
+        let _: fasync::JoinHandle<()> = scope.spawn(fs.for_each_concurrent(None, move |stream| {
+            serve_name_provider(stream, host_name.clone())
+        }));
+        Ok((Self { _scope: scope }, dir))
+    }
+}
+
 async fn serve_name_provider(mut stream: fdevice::NameProviderRequestStream, host_name: String) {
     while let Some(request) = stream.next().await {
         match request {
