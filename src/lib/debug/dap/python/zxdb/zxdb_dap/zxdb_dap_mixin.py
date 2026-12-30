@@ -24,6 +24,8 @@ from zxdb_dap.models import (
     ZxdbSetTracepointsArguments,
     ZxdbSetTracepointsResponse,
     ZxdbStackTraceResponse,
+    ZxdbSymStatArguments,
+    ZxdbSymStatResponse,
     ZxdbThreadsResponse,
     ZxdbTracepointSpec,
 )
@@ -217,6 +219,24 @@ class ZxdbDapMixin:
             args = ZxdbSetTracepointsArguments(tracepoints=list(args))
         resp = await self._send_request("zxdb.SetTracepoints", args)
         return ZxdbSetTracepointsResponse.model_validate(resp)
+
+    async def zxdb_sym_stat(
+        self: SupportsSendRequest,
+        args: ZxdbSymStatArguments | None = None,
+    ) -> ZxdbSymStatResponse:
+        """Sends a custom zxdb.SymStat request.
+
+        Args:
+            args: Optional arguments containing process_id.
+
+        Returns:
+            ZxdbSymStatResponse: Response containing symbol index status and
+                module symbol status.
+        """
+        resp = await self._send_request(
+            "zxdb.SymStat", args or ZxdbSymStatArguments()
+        )
+        return ZxdbSymStatResponse.model_validate(resp)
 
     async def zxdb_handles(
         self: SupportsSendRequest,

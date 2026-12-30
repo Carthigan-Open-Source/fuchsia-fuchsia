@@ -22,11 +22,13 @@ from zxdb_dap import (
     ZxdbLibsArguments,
     ZxdbLibsResponse,
     ZxdbModuleInfo,
+    ZxdbModuleSymbolStatus,
     ZxdbPauseArguments,
     ZxdbProcessArguments,
     ZxdbProcessStoppedEvent,
     ZxdbSetTracepointsArguments,
     ZxdbStackTraceArguments,
+    ZxdbSymStatArguments,
     ZxdbThread,
     ZxdbThreadEvent,
     ZxdbThreadsResponse,
@@ -1620,6 +1622,151 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
                 "request_seq": seq,
                 "success": False,
                 "command": "zxdb.Handles",
+                "message": "Process not found",
+            },
+        )
+        with self.assertRaises(DapError) as cm:
+            await send_task
+        self.assertIn("Process not found", str(cm.exception))
+
+    async def test_zxdb_sym_stat_default(self) -> None:
+        """Tests sending zxdb.SymStat with default arguments and parsing response."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+
+        send_task = asyncio.create_task(client.zxdb_sym_stat())
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.SymStat")
+        self.assertEqual(req_val.get("arguments", {}), {})
+
+        response: dict[str, Any] = {
+            "seq": 17,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.SymStat",
+            "body": {
+                "indexStatus": [
+                    {
+                        "sourcePath": "/path/to/.build-id",
+                        "filesIndexed": 0,
+                        "isFolder": True,
+                    },
+                    {
+                        "sourcePath": "/path/to/ids.txt",
+                        "filesIndexed": 42,
+                        "isFolder": False,
+                    },
+                ],
+                "modules": [
+                    {
+                        "name": "my_module.so",
+                        "base": 0x1000,
+                        "buildId": "abcd1234",
+                        "isDownloading": False,
+                        "symbolsLoaded": True,
+                        "symbolFile": "/path/to/my_module.so.debug",
+                        "filesIndexed": 10,
+                        "functionsIndexed": 200,
+                    }
+                ],
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(len(resp.body.index_status), 2)
+        self.assertEqual(
+            resp.body.index_status[0].source_path, "/path/to/.build-id"
+        )
+        self.assertEqual(resp.body.index_status[0].files_indexed, 0)
+        self.assertTrue(resp.body.index_status[0].is_folder)
+        self.assertEqual(
+            resp.body.index_status[1].source_path, "/path/to/ids.txt"
+        )
+        self.assertEqual(resp.body.index_status[1].files_indexed, 42)
+        self.assertFalse(resp.body.index_status[1].is_folder)
+        self.assertEqual(len(resp.body.modules), 1)
+        self.assertEqual(resp.body.modules[0].name, "my_module.so")
+        self.assertEqual(resp.body.modules[0].base, 0x1000)
+        self.assertEqual(resp.body.modules[0].build_id, "abcd1234")
+        self.assertFalse(resp.body.modules[0].is_downloading)
+        self.assertTrue(resp.body.modules[0].symbols_loaded)
+        self.assertEqual(
+            resp.body.modules[0].symbol_file, "/path/to/my_module.so.debug"
+        )
+        self.assertEqual(resp.body.modules[0].files_indexed, 10)
+        self.assertEqual(resp.body.modules[0].functions_indexed, 200)
+
+    async def test_zxdb_sym_stat_with_process_id(self) -> None:
+        """Tests sending zxdb.SymStat with processId."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymStatArguments(process_id=1234)
+
+        send_task = asyncio.create_task(client.zxdb_sym_stat(args))
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.SymStat")
+        self.assertEqual(req_val["arguments"]["processId"], 1234)
+
+        feed_dap_response(
+            reader,
+            {
+                "seq": 18,
+                "type": "response",
+                "request_seq": seq,
+                "success": True,
+                "command": "zxdb.SymStat",
+                "body": {
+                    "indexStatus": list[dict[str, Any]](),
+                    "modules": list[dict[str, Any]](),
+                },
+            },
+        )
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.body.modules, [])
+
+    async def test_zxdb_sym_stat_failure(self) -> None:
+        """Tests default base and DAP error handling for zxdb.SymStat."""
+        self.assertEqual(ZxdbModuleSymbolStatus().base, 0)
+        self.assertEqual(ZxdbModuleSymbolStatus(base=0x1000).base, 0x1000)
+
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymStatArguments(process_id=9999)
+
+        send_task = asyncio.create_task(client.zxdb_sym_stat(args))
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        feed_dap_response(
+            reader,
+            {
+                "seq": 20,
+                "type": "response",
+                "request_seq": seq,
+                "success": False,
+                "command": "zxdb.SymStat",
                 "message": "Process not found",
             },
         )
