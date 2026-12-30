@@ -297,13 +297,23 @@ pub struct TagLengthValue(Vec<TypeValue>);
 impl TagLengthValue {
     /// Minimum data length of a single triplet includes the tag and length byte.
     const MIN_TRIPLET_LENGTH_BYTES: usize = 2;
+    /// Maximum encoded payload length that fits inside an OBEX byte-sequence header
+    /// (excluding the 3-byte header identifier and length prefix; OBEX v1.5 Section 2.1).
+    pub const MAX_ENCODED_LEN: usize =
+        u16::MAX as usize - Header::MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES;
 
     pub fn iter(&self) -> std::slice::Iter<'_, (u8, Vec<u8>)> {
         self.0.iter()
     }
 
-    pub fn append(&mut self, mut other: Self) {
+    /// Appends TLVs from `other` into this collection, returning `Err(PacketError::DataLength)`
+    /// without modifying `self` if the combined TLVs would exceed [`Self::MAX_ENCODED_LEN`].
+    pub fn try_append(&mut self, mut other: Self) -> Result<(), PacketError> {
+        if self.encoded_len().saturating_add(other.encoded_len()) > Self::MAX_ENCODED_LEN {
+            return Err(PacketError::DataLength);
+        }
         self.0.append(&mut other.0);
+        Ok(())
     }
 }
 
@@ -323,13 +333,20 @@ impl Encodable for TagLengthValue {
     }
 
     fn encode(&self, buf: &mut [u8]) -> core::result::Result<(), Self::Error> {
-        if buf.len() < self.encoded_len() {
+        // Each TLV triplet encodes its value length in a single byte (max u8::MAX). Validate up
+        // front so oversized values fail with `DataLength` before checking or mutating `buf`.
+        if self.0.iter().any(|(_, value)| u8::try_from(value.len()).is_err()) {
+            return Err(PacketError::DataLength);
+        }
+        let encoded_len = self.encoded_len();
+        if buf.len() < encoded_len {
             return Err(PacketError::BufferTooSmall);
         }
         let mut start_index = 0;
         for (tag, value) in &self.0 {
+            let value_len = u8::try_from(value.len()).map_err(|_| PacketError::DataLength)?;
             buf[start_index] = *tag;
-            buf[start_index + 1] = value.len() as u8;
+            buf[start_index + 1] = value_len;
             buf[start_index + 2..start_index + 2 + value.len()].copy_from_slice(value.as_slice());
             start_index += 2 + value.len();
         }
@@ -899,7 +916,15 @@ impl Encodable for Header {
     }
 
     fn encode(&self, buf: &mut [u8]) -> Result<(), Self::Error> {
-        if buf.len() < self.encoded_len() {
+        let encoded_len = self.encoded_len();
+        let variable_len = match self.identifier().encoding() {
+            HeaderEncoding::Text | HeaderEncoding::Bytes => {
+                // OBEX 1.5 Section 2.1: text/byte-sequence header length is a 2-byte unsigned int.
+                Some(u16::try_from(encoded_len).map_err(|_| PacketError::DataLength)?)
+            }
+            _ => None,
+        };
+        if buf.len() < encoded_len {
             return Err(PacketError::BufferTooSmall);
         }
 
@@ -907,14 +932,13 @@ impl Encodable for Header {
         buf[0] = (&self.identifier()).into();
 
         // Optionally encode the payload length if it is a variable length payload.
-        let start_index = match self.identifier().encoding() {
-            HeaderEncoding::Text | HeaderEncoding::Bytes => {
-                let data_length_bytes = (self.encoded_len() as u16).to_be_bytes();
+        let start_index = match variable_len {
+            Some(len) => {
                 buf[Self::MIN_HEADER_LENGTH_BYTES..Self::MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES]
-                    .copy_from_slice(&data_length_bytes);
+                    .copy_from_slice(&len.to_be_bytes());
                 Self::MIN_UNICODE_OR_BYTE_SEQ_LENGTH_BYTES
             }
-            _ => Self::MIN_HEADER_LENGTH_BYTES,
+            None => Self::MIN_HEADER_LENGTH_BYTES,
         };
 
         // Encode the payload.
@@ -2230,5 +2254,42 @@ mod tests {
         // Truncated response body.
         let buf = [0x4E, 0x00, 0x05, 0x11, 0x22];
         assert_matches!(Header::decode(&buf), Err(PacketError::DataLength));
+    }
+
+    #[fuchsia::test]
+    fn tlv_value_exceeding_u8_max_fails_encode() {
+        let tlv = TagLengthValue::from(vec![(0x01, vec![0; 256])]);
+        let mut buf = vec![0; tlv.encoded_len()];
+        assert_matches!(tlv.encode(&mut buf), Err(PacketError::DataLength));
+
+        // DataLength must take precedence over BufferTooSmall without mutating earlier bytes.
+        let multi = TagLengthValue::from(vec![(0x01, vec![0xaa]), (0x02, vec![0; 256])]);
+        let mut small_buf = vec![0; 3];
+        assert_matches!(multi.encode(&mut small_buf), Err(PacketError::DataLength));
+        assert_eq!(small_buf[0], 0);
+    }
+
+    #[fuchsia::test]
+    fn tlv_try_append_enforces_max_encoded_len() {
+        let mut base = TagLengthValue::from(vec![(0x01, vec![0xaa])]);
+        base.try_append(TagLengthValue::from(vec![(0x02, vec![0xbb])])).expect("fits under cap");
+        assert_eq!(base, TagLengthValue::from(vec![(0x01, vec![0xaa]), (0x02, vec![0xbb])]));
+
+        let oversized = TagLengthValue::from(vec![(0x03, vec![0; 255]); 260]);
+        assert_matches!(base.try_append(oversized), Err(PacketError::DataLength));
+        assert_eq!(base, TagLengthValue::from(vec![(0x01, vec![0xaa]), (0x02, vec![0xbb])]));
+    }
+
+    #[fuchsia::test]
+    fn header_exceeding_u16_max_fails_encode() {
+        let header = Header::Body(vec![0; usize::from(u16::MAX)]);
+        let mut buf = vec![0; header.encoded_len()];
+        assert_matches!(header.encode(&mut buf), Err(PacketError::DataLength));
+
+        // Even with a max-wire-sized buffer, DataLength must take precedence over BufferTooSmall
+        // without mutating `buf[0]`.
+        let mut max_wire_buf = vec![0; usize::from(u16::MAX)];
+        assert_matches!(header.encode(&mut max_wire_buf), Err(PacketError::DataLength));
+        assert_eq!(max_wire_buf[0], 0);
     }
 }

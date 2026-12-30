@@ -7,7 +7,7 @@ use log::trace;
 
 use crate::client::SrmOperation;
 use crate::error::{Error, PacketError};
-use crate::header::{Header, HeaderIdentifier, HeaderSet, SingleResponseMode, SrmpState};
+use crate::header::{HeaderIdentifier, HeaderSet, SingleResponseMode, SrmpState};
 use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket};
 use crate::transport::ObexTransport;
 
@@ -133,19 +133,6 @@ impl<'a, C: Channel> GetOperation<'a, C> {
         // packets.
         let _ = src.remove(&HeaderIdentifier::SingleResponseMode);
         let _ = src.remove(&HeaderIdentifier::SingleResponseModeParameters);
-        // Concatenate ApplicationParameters TLVs split across multi-packet responses.
-        if let Some(Header::ApplicationParameters(src_params)) =
-            src.remove(&HeaderIdentifier::ApplicationParameters)
-        {
-            let merged = match dst.remove(&HeaderIdentifier::ApplicationParameters) {
-                Some(Header::ApplicationParameters(mut dst_params)) => {
-                    dst_params.append(src_params);
-                    dst_params
-                }
-                _ => src_params,
-            };
-            dst.add(Header::ApplicationParameters(merged))?;
-        }
         dst.try_append(src)
     }
 
@@ -311,7 +298,7 @@ mod tests {
     use futures::SinkExt;
     use std::pin::pin;
 
-    use crate::header::SingleResponseModeParameters;
+    use crate::header::{Header, SingleResponseModeParameters};
     use crate::transport::test_utils::{
         expect_code, expect_request, expect_request_and_reply, new_transport, reply,
     };

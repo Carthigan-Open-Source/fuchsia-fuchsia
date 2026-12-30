@@ -50,6 +50,10 @@ impl TryFrom<&[u8]> for ObexString {
         if src.len() == 0 {
             return Ok(Self(String::new()));
         }
+        // OBEX 1.5 Section 2.1: Unicode text is encoded as 2-byte UTF-16BE code units.
+        if src.len() % 2 != 0 {
+            return Err(PacketError::DataLength);
+        }
 
         let unicode_array = src
             .chunks_exact(2)
@@ -136,5 +140,16 @@ mod tests {
         assert_eq!(s.as_ref(), "hello");
         assert_eq!(format!("{s}"), "hello");
         assert_eq!(s.to_string(), "hello");
+    }
+
+    #[fuchsia::test]
+    fn obex_string_odd_byte_length_is_error() {
+        let buf = [0x00, 0x61, 0x00];
+        let converted = ObexString::try_from(&buf[..]);
+        assert_matches!(converted, Err(PacketError::DataLength));
+
+        // Null-terminated `"a\0"` followed by a trailing odd byte must fail rather than truncate.
+        let trailing_odd = [0x00, 0x61, 0x00, 0x00, 0xff];
+        assert_matches!(ObexString::try_from(&trailing_odd[..]), Err(PacketError::DataLength));
     }
 }

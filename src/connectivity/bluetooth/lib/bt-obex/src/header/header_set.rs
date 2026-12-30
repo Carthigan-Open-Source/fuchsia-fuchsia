@@ -72,22 +72,36 @@ impl HeaderSet {
         self.ids.get(id)
     }
 
-    /// Attempts to add the `header` to the HeaderSet.
-    /// Returns `Ok` if the header was successfully added, Error if the header is incompatible with
-    /// the existing headers in the set or if a different value already exists for the requested
-    /// `header`.
+    /// Attempts to add `header` to the `HeaderSet`.
+    ///
+    /// As a local policy permitted by OBEX v1.5 Section 2.1 (which leaves repeated non-Body
+    /// headers undefined), adding a header identical to the existing entry is a no-op, and adding a
+    /// distinct `Header::ApplicationParameters` appends its TLVs onto the existing entry. Note that
+    /// equality compares the entire accumulated `ApplicationParameters` TLV list (so `[A, B]` +
+    /// `[A]` appends to `[A, B, A]`). Returns `Error::AlreadyExists` for other conflicting
+    /// headers, `Error::IncompatibleHeaders` if `header` is incompatible with this set, or
+    /// `Error::Packet(PacketError::DataLength)` if merged `ApplicationParameters` would exceed
+    /// `TagLengthValue::MAX_ENCODED_LEN`.
     pub fn add(&mut self, header: Header) -> Result<(), Error> {
         let id = header.identifier();
-        // Cannot add the same header to the collection. If the underlying value is the same then
-        // `add` is a no-op.
-        match self.get(&id) {
-            Some(h) if *h == header => return Ok(()),
-            Some(_h) => return Err(Error::AlreadyExists(id)),
-            None => {}
-        }
+        // Reject conflicting headers; by local policy permitted by OBEX v1.5 Section 2.1, identical
+        // headers (including identical full accumulated ApplicationParameters TLV lists) are no-ops.
+        let header = match (self.ids.get_mut(&id), header) {
+            (Some(existing), incoming) if *existing == incoming => return Ok(()),
+            (
+                Some(Header::ApplicationParameters(existing)),
+                Header::ApplicationParameters(incoming),
+            ) => {
+                // Local policy: append distinct ApplicationParameters TLVs up to
+                // TagLengthValue::MAX_ENCODED_LEN (bounded by the 2-byte header length field).
+                return existing.try_append(incoming).map_err(Into::into);
+            }
+            (Some(_), _) => return Err(Error::AlreadyExists(id)),
+            (None, header) => header,
+        };
 
         // Check for any incompatibilities.
-        // Listed on a per-header bases in OBEX 1.5 Section 2.2.
+        // Listed on a per-header basis in OBEX 1.5 Section 2.2.
         use HeaderIdentifier::*;
         match id {
             ConnectionId if self.contains_header(&Target) => {
@@ -108,10 +122,12 @@ impl HeaderSet {
         Ok(())
     }
 
-    /// Attempts to combine `HeaderSet`s together by modifying the current collection. Returns Ok on
-    /// success, Error otherwise.
+    /// Combines `other` into this collection by applying [`Self::add`] for each header in `other`.
+    ///
+    /// Returns the same errors as [`Self::add`]. On error, headers processed earlier from `other`
+    /// may remain in `self`.
     pub fn try_append(&mut self, other: HeaderSet) -> Result<(), Error> {
-        for (_, header) in other.ids.into_iter() {
+        for header in other.ids.into_values() {
             self.add(header)?;
         }
         Ok(())
@@ -695,5 +711,56 @@ mod tests {
         let expected: TagLengthValue = vec![(0x01, vec![0x0a, 0x00])].into();
         headers.add(Header::ApplicationParameters(expected.clone())).expect("add app params");
         assert_eq!(headers.application_parameters(), Some(&expected));
+    }
+
+    #[fuchsia::test]
+    fn add_and_decode_merge_distinct_application_parameters_and_dedup_identical() {
+        let p1 = Header::ApplicationParameters(vec![(0x01, vec![0x00, 0x0a])].into());
+        let p2 = Header::ApplicationParameters(vec![(0x02, vec![0x00, 0x05])].into());
+        let mut set = HeaderSet::from_header(p1.clone());
+        // Adding identical ApplicationParameters is a no-op (does not duplicate TLVs).
+        set.add(p1).expect("identical application parameters is no-op");
+        set.add(p2).expect("distinct application parameters merges");
+        let expected = Header::ApplicationParameters(
+            vec![(0x01, vec![0x00, 0x0a]), (0x02, vec![0x00, 0x05])].into(),
+        );
+        assert_eq!(set.get(&HeaderIdentifier::ApplicationParameters), Some(&expected));
+
+        // Single-packet wire decode uses the same merge rule across multiple 0x4C headers.
+        let wire = [
+            0x4c, 0x00, 0x07, 0x01, 0x02, 0x00, 0x0a, // ApplicationParameters (tag 0x01)
+            0x4c, 0x00, 0x07, 0x02, 0x02, 0x00, 0x05, // ApplicationParameters (tag 0x02)
+        ];
+        let decoded = HeaderSet::decode(&wire).expect("multiple 0x4c headers merge on decode");
+        assert_eq!(decoded.get(&HeaderIdentifier::ApplicationParameters), Some(&expected));
+    }
+
+    #[fuchsia::test]
+    fn try_append_merges_application_parameters_and_dedups_identical() {
+        let p1 = Header::ApplicationParameters(vec![(0x01, vec![0x00, 0x0a])].into());
+        let mut headers1 = HeaderSet::from_header(p1.clone());
+        // Repeating identical ApplicationParameters across packets must not duplicate TLVs.
+        headers1.try_append(HeaderSet::from_header(p1)).expect("identical append is no-op");
+        let headers2 = HeaderSet::from_header(Header::ApplicationParameters(
+            vec![(0x02, vec![0x00, 0x05])].into(),
+        ));
+        headers1.try_append(headers2).expect("merge application parameters");
+        assert_eq!(
+            headers1.get(&HeaderIdentifier::ApplicationParameters),
+            Some(&Header::ApplicationParameters(
+                vec![(0x01, vec![0x00, 0x0a]), (0x02, vec![0x00, 0x05])].into(),
+            ))
+        );
+    }
+
+    #[fuchsia::test]
+    fn try_append_rejects_oversized_application_parameters() {
+        let existing = Header::ApplicationParameters(vec![(0x01, vec![0; 255]); 200].into());
+        let mut headers1 = HeaderSet::from_header(existing.clone());
+        let headers2 = HeaderSet::from_header(Header::ApplicationParameters(
+            vec![(0x02, vec![0; 255]); 100].into(),
+        ));
+        assert_matches!(headers1.try_append(headers2), Err(Error::Packet(PacketError::DataLength)));
+        assert_eq!(headers1.get(&HeaderIdentifier::ApplicationParameters), Some(&existing));
     }
 }

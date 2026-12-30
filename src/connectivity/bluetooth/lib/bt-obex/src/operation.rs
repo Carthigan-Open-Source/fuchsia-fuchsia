@@ -238,14 +238,16 @@ where
     }
 
     fn encode(&self, buf: &mut [u8]) -> Result<(), Self::Error> {
-        if buf.len() < self.encoded_len() {
+        let encoded_len = self.encoded_len();
+        // Per OBEX 1.5 Section 3.1, the first byte contains the opcode and bytes 1,2 contain
+        // the packet length - this includes the opcode / length fields.
+        let packet_length = u16::try_from(encoded_len).map_err(|_| PacketError::DataLength)?;
+        if buf.len() < encoded_len {
             return Err(PacketError::BufferTooSmall);
         }
 
-        // Per OBEX 1.5 Section 3.1, the first byte contains the opcode and bytes 1,2 contain
-        // the packet length - this includes the opcode / length fields.
         buf[0] = (&self.code).into();
-        let packet_length_bytes = (self.encoded_len() as u16).to_be_bytes();
+        let packet_length_bytes = packet_length.to_be_bytes();
         buf[1..Self::MIN_PACKET_SIZE].copy_from_slice(&packet_length_bytes[..]);
 
         // Encode the optional request data for relevant operations.
@@ -353,6 +355,11 @@ impl Decodable for RequestPacket {
 
         if buf.len() < packet_length.into() {
             return Err(PacketError::BufferTooSmall);
+        }
+        // Reject trailing bytes and declared lengths below MIN_PACKET_SIZE (since
+        // `buf.len() >= MIN_PACKET_SIZE`).
+        if buf.len() > packet_length.into() {
+            return Err(PacketError::DataLength);
         }
         // Decode the optional response data and headers.
         Self::decode_body(&buf[Self::MIN_PACKET_SIZE..], code, code.request_data_length())
@@ -511,6 +518,11 @@ impl ResponsePacket {
 
         if buf.len() < packet_length.into() {
             return Err(PacketError::BufferTooSmall);
+        }
+        // Reject trailing bytes and declared lengths below MIN_PACKET_SIZE (since
+        // `buf.len() >= MIN_PACKET_SIZE`).
+        if buf.len() > packet_length.into() {
+            return Err(PacketError::DataLength);
         }
         // Decode the optional response data and headers.
         Self::decode_body(&buf[Self::MIN_PACKET_SIZE..], code, request.response_data_length())
@@ -952,5 +964,50 @@ mod tests {
         ];
         let decoded = ResponsePacket::decode(&setpath_response[..], OpCode::SetPath);
         assert_matches!(decoded, Err(_));
+    }
+
+    #[fuchsia::test]
+    fn decode_rejects_under_minimum_or_trailing_packet_bytes() {
+        // Declared packet_length < MIN_PACKET_SIZE (3).
+        assert_matches!(RequestPacket::decode(&[0xff, 0x00, 0x02]), Err(PacketError::DataLength));
+        assert_matches!(
+            ResponsePacket::decode(&[0xa0, 0x00, 0x02], OpCode::Abort),
+            Err(PacketError::DataLength)
+        );
+
+        // Trailing bytes beyond declared packet_length.
+        assert_matches!(
+            RequestPacket::decode(&[0xff, 0x00, 0x03, 0x00]),
+            Err(PacketError::DataLength)
+        );
+        assert_matches!(
+            ResponsePacket::decode(&[0xa0, 0x00, 0x03, 0x00], OpCode::Abort),
+            Err(PacketError::DataLength)
+        );
+    }
+
+    #[fuchsia::test]
+    fn encode_packet_exceeding_u16_max_fails() {
+        // Maximum encodable packet: header fits in u16::MAX - MIN_PACKET_SIZE (total == 65,535).
+        let max_req =
+            RequestPacket::new_put_final(HeaderSet::from_header(Header::EndOfBody(vec![
+                0;
+                MAX_PACKET_SIZE - Header::BODY_PREFIX_LENGTH_BYTES - RequestPacket::MIN_PACKET_SIZE
+            ])));
+        assert_eq!(max_req.encoded_len(), MAX_PACKET_SIZE);
+        let mut max_buf = vec![0; MAX_PACKET_SIZE];
+        assert_matches!(max_req.encode(&mut max_buf), Ok(()));
+
+        // Header alone fits in u16::MAX (65,535), but the packet overflows (65,538 > u16::MAX).
+        let oversized_req = RequestPacket::new_put_final(HeaderSet::from_header(
+            Header::EndOfBody(vec![0; MAX_PACKET_SIZE - Header::BODY_PREFIX_LENGTH_BYTES]),
+        ));
+        assert_eq!(oversized_req.encoded_len(), MAX_PACKET_SIZE + RequestPacket::MIN_PACKET_SIZE);
+        let mut oversized_buf = vec![0; oversized_req.encoded_len()];
+        assert_matches!(oversized_req.encode(&mut oversized_buf), Err(PacketError::DataLength));
+
+        // DataLength must also take precedence over BufferTooSmall for a max-wire-sized buffer.
+        let mut wire_buf = vec![0; MAX_PACKET_SIZE];
+        assert_matches!(oversized_req.encode(&mut wire_buf), Err(PacketError::DataLength));
     }
 }
