@@ -148,16 +148,6 @@ async fn build_ssh_command_with_ssh_path(
     build_ssh_command_with_ssh_config(ssh_path, addr, &mut config, command, env).await
 }
 
-pub async fn build_ssh_command_with_env(
-    ssh_path: &str,
-    addr: ScopedSocketAddr,
-    env: &EnvironmentContext,
-    command: Vec<&str>,
-) -> Result<Command, SshCommandError> {
-    let mut ssh_config = SshConfig::new()?;
-    build_ssh_command_with_ssh_config_and_env(ssh_path, addr, &mut ssh_config, command, env).await
-}
-
 pub async fn build_ssh_command_with_ssh_config(
     ssh_path: &str,
     addr: ScopedSocketAddr,
@@ -621,11 +611,9 @@ pub async fn get_ssh_host_address(
     env: &EnvironmentContext,
 ) -> Result<crate::parse::HostAddr, SshError> {
     let args = vec!["echo", "$SSH_CONNECTION"];
-    let mut ssh = tokio::process::Command::from(
-        build_ssh_command_with_env(ssh_path, addr, env, args)
-            .await
-            .map_err(|e| SshError::Unknown(e.to_string()))?,
-    );
+    let mut ssh = build_ssh_command_with_ssh_path(ssh_path, addr, args, env)
+        .await
+        .map_err(|e| SshError::Unknown(e.to_string()))?;
 
     let ssh_cmd = ssh
         .stdout(std::process::Stdio::piped())

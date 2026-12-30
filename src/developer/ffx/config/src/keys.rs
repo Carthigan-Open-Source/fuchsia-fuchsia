@@ -9,6 +9,11 @@
 /// The default target to communicate with if no target is specified.
 pub const TARGET_DEFAULT_KEY: &str = "target.default";
 
+// LINT.IfChange
+/// The timeout, in seconds, for establishing a connection to a target.
+pub const TARGET_CONNECT_TIMEOUT_SECS: &str = "target.connect_timeout_secs";
+// LINT.ThenChange(../../docs/configuration.md, ../../data/config.json)
+
 /// The timeout used before giving up on attempting to connect to a FIDL proxy.
 pub const PROXY_TIMEOUT: &'static str = "proxy.timeout_secs";
 

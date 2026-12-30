@@ -260,9 +260,18 @@ ffx config env get
     |                                         | are served for ssh key             |
     |                                         | verification. Defaults to 9797     |
     | `ssh.connect_timeout`                   | SSH ConnectTimeout (in seconds).   |
-    |                                         | Defaults to `20` seconds.          |
+    |                                         | Defaults to `20` seconds. Target   |
+    |                                         | connections default to             |
+    |                                         | `target.connect_timeout_secs`,     |
+    |                                         | which bounds total elapsed connect |
+    |                                         | time (raise both for a longer      |
+    |                                         | timeout).                          |
     | `ssh.connection_attempts`               | SSH ConnectionAttempts.            |
-    |                                         | Defaults to `3`.                   |
+    |                                         | Defaults to `3`. Target            |
+    |                                         | connections default to `1`. Total  |
+    |                                         | elapsed time across all SSH        |
+    |                                         | attempts is bounded by             |
+    |                                         | `target.connect_timeout_secs`.     |
     | `ssh.controlmaster.dir`                 | Directory for control sockets.     |
     |                                         | Defaults to                        |
     |                                         | `${XDG_RUNTIME_DIR}/ffx`.          |
@@ -276,6 +285,16 @@ ffx config env get
     | `ssh.keepalive_timeout`                 | Time for an ssh connection to wait |
     |                                         | before timing out.                 |
     |                                         | Defaults to `20` seconds.          |
+    | `target.connect_timeout_secs`           | Timeout (in seconds) for           |
+    |                                         | establishing a target connection   |
+    |                                         | (transport connect, handshake, and |
+    |                                         | identity verification). Bounds     |
+    |                                         | total elapsed time across all SSH  |
+    |                                         | retries (configured via            |
+    |                                         | `ssh.connect_timeout` and          |
+    |                                         | `ssh.connection_attempts`). Must   |
+    |                                         | be in `(0, 2147483647]`. Defaults  |
+    |                                         | to `10` seconds.                   |
     | `target.discovery_cache_dir`            | Directory containing the discovery |
     |                                         | cache. Defaults to "$CACHE".       |
     | `target.host_pipe_ssh_timeout`          | Time the target waits for an       |

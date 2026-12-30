@@ -12,15 +12,18 @@ use async_channel::Sender;
 use ffx_command_error::FfxContext as _;
 use ffx_config::{EnvironmentContext, TryFromEnvContext};
 use ffx_futures::LocalBoxFuture;
+use ffx_ssh::config::SshConfig;
 use ffx_ssh::ssh::{
     ManageSshControlMasterError, SpawnControlMasterError, SshCommandError, SshError,
-    build_ssh_command_with_env,
+    build_ssh_command_with_ssh_config,
 };
 use fuchsia_async::Task;
 use netext::ScopedSocketAddr;
-use nix::sys::signal::Signal::SIGKILL;
-use nix::sys::signal::kill;
+use nix::errno::Errno;
+#[cfg(not(target_os = "linux"))]
 use nix::sys::wait::waitpid;
+#[cfg(target_os = "linux")]
+use nix::sys::wait::{Id, WaitPidFlag, waitid};
 use nix::unistd::Pid;
 use safe_string::TermSafe;
 use std::fmt::Debug;
@@ -337,10 +340,21 @@ async fn make_ssh_command(
     args: Vec<&str>,
 ) -> Result<tokio::process::Command, SshCommandError> {
     let ssh_path: String = env_context.get("ssh.path").unwrap_or_else(|_| "ssh".to_string());
-    let ssh = tokio::process::Command::from(
-        build_ssh_command_with_env(&ssh_path, target, env_context, args).await?,
-    );
-    Ok(ssh)
+    // Align default SSH connect behavior on target connections with `target.connect_timeout_secs`
+    // and single-attempt semantics while leaving `default_ssh_config` (shared with `ffx target
+    // ssh`) unchanged. `build_ssh_command_with_ssh_config` still applies explicit
+    // `ssh.connect_timeout` and `ssh.connection_attempts` overrides to the `ssh` command, while
+    // `Resolution::connect_new` bounds total elapsed time across all attempts with
+    // `target.connect_timeout_secs`.
+    let mut ssh_config = SshConfig::new()?;
+    let connect_timeout = crate::resolve::target_connect_timeout(env_context);
+    let connect_timeout_secs = connect_timeout
+        .as_secs()
+        .saturating_add(u64::from(connect_timeout.subsec_nanos() > 0))
+        .clamp(1, i32::MAX as u64);
+    ssh_config.set("ConnectTimeout", connect_timeout_secs.to_string())?;
+    ssh_config.set("ConnectionAttempts", "1")?;
+    build_ssh_command_with_ssh_config(&ssh_path, target, &mut ssh_config, args, env_context).await
 }
 
 async fn spawn_ssh_command(
@@ -348,7 +362,8 @@ async fn spawn_ssh_command(
     label: &str,
 ) -> Result<Child, TargetConnectionError> {
     log::debug!("SshConnector starting {label} invoking: {ssh:?}");
-    let ssh_cmd = ssh.stdout(Stdio::piped()).stdin(Stdio::piped()).stderr(Stdio::piped());
+    let ssh_cmd =
+        ssh.stdout(Stdio::piped()).stdin(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     Ok(ssh_cmd.spawn().bug_context("spawning ssh command").map_err(anyhow::Error::from)?)
 }
 
@@ -434,6 +449,39 @@ impl TransportConnector for SshConnector {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn reap_killed_ssh_child(name: &str, pid: Pid, cmd: &mut Child) {
+    // Wait with WNOWAIT so `cmd.try_wait()` performs the actual reap and records exit status
+    // inside `tokio::process::Child`, preventing a duplicate wait on drop if the PID is reused.
+    loop {
+        match waitid(Id::Pid(pid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+            Ok(_) => break,
+            Err(Errno::EINTR) => continue,
+            Err(e) => {
+                log::warn!("failed to clean up {name} FidlPipe command: {:?}", e);
+                break;
+            }
+        }
+    }
+    if let Err(e) = cmd.try_wait() {
+        log::warn!("failed to reap {name} FidlPipe command: {:?}", e);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reap_killed_ssh_child(name: &str, pid: Pid, _cmd: &mut Child) {
+    loop {
+        match waitpid(pid, None) {
+            Ok(_) => break,
+            Err(Errno::EINTR) => continue,
+            Err(e) => {
+                log::warn!("failed to clean up {name} FidlPipe command: {:?}", e);
+                break;
+            }
+        }
+    }
+}
+
 impl Drop for SshConnector {
     fn drop(&mut self) {
         for (name, mut cmd) in self
@@ -443,35 +491,39 @@ impl Drop for SshConnector {
             .map(|x| ("Overnet", x))
             .chain(self.fdomain_cmd.take().into_iter().map(|x| ("FDomain", x)))
         {
-            let pid = Pid::from_raw(cmd.id().unwrap() as i32);
             match cmd.try_wait() {
                 Ok(Some(result)) => {
                     log::info!("{name} FidlPipe exited with {}", result);
+                    continue;
                 }
-                Ok(None) => {
-                    let _ = kill(pid, SIGKILL)
-                        .map_err(|e| log::warn!("failed to kill {name} FidlPipe command: {:?}", e));
-                    let _ = waitpid(pid, None).map_err(|e| {
-                        log::warn!("failed to clean up {name} FidlPipe command: {:?}", e)
-                    });
-                }
+                Ok(None) => {}
                 Err(e) => {
-                    log::warn!("failed to soft-wait FidlPipe command: {:?}", e);
-                    let _ = kill(pid, SIGKILL)
-                        .map_err(|e| log::warn!("failed to kill {name} FidlPipe command: {:?}", e));
-                    let _ = waitpid(pid, None).map_err(|e| {
-                        log::warn!("failed to clean up {name} FidlPipe command: {:?}", e)
-                    });
+                    log::warn!("failed to soft-wait {name} FidlPipe command: {:?}", e);
                 }
+            }
+            let Some(raw_pid) = cmd.id().and_then(|id| i32::try_from(id).ok()) else {
+                continue;
             };
+            if let Err(e) = cmd.start_kill() {
+                log::warn!("failed to kill {name} FidlPipe command: {:?}", e);
+                if let Err(reap_err) = cmd.try_wait() {
+                    log::warn!("failed to reap {name} FidlPipe command: {:?}", reap_err);
+                }
+                continue;
+            }
+            reap_killed_ssh_child(name, Pid::from_raw(raw_pid), &mut cmd);
         }
     }
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
-    use ffx_config::environment::TestEnvBuilder;
+    use ffx_config::environment::{ExecutableKind, TestEnvBuilder};
+    use ffx_config::keys::TARGET_CONNECT_TIMEOUT_SECS;
+    use ffx_ssh::ssh::{CONNECT_TIMEOUT_CONFIG, CONNECTION_ATTEMPTS_CONFIG, build_ssh_command};
+    use nix::sys::signal::kill;
+    use nix::sys::wait::{WaitPidFlag, waitpid};
     use std::fs::File;
     use std::path::PathBuf;
 
@@ -506,7 +558,7 @@ mod test {
     // writing. Tests run in parallel threads, and a process that another test forks inherits
     // any open file descriptor until it execs, so a script written here could still be open
     // for writing when the test runs it, which fails with ETXTBSY ("Text file busy").
-    fn write_mock_ssh(dir: &tempfile::TempDir, content: &str) -> PathBuf {
+    pub(crate) fn write_mock_ssh(dir: &tempfile::TempDir, content: &str) -> PathBuf {
         let path = dir.path().join("ssh");
         let status = std::process::Command::new("sh")
             .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#, "sh"])
@@ -882,5 +934,148 @@ esac
             "unexpected control character in Debug output: {rendered:?}"
         );
         assert!(rendered.contains(&display), "unexpected Debug output: {rendered:?}");
+    }
+
+    fn ssh_option_args(cmd: &tokio::process::Command) -> Vec<String> {
+        cmd.as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "-o").then(|| pair[1].clone()))
+            .collect()
+    }
+
+    #[fuchsia::test]
+    async fn test_make_ssh_command_connect_timeout_defaults_and_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let priv_key_path = tmp.path().join("fake_key");
+        File::create(&priv_key_path).unwrap();
+        let key_str = priv_key_path.to_str().unwrap();
+        let addr = ScopedSocketAddr::from_socket_addr("127.0.0.1:2201".parse().unwrap()).unwrap();
+
+        let cases: &[(Option<f64>, Option<u64>, Option<u64>, u64, u64)] = &[
+            (None, None, None, 10, 1),
+            (Some(25.0), None, None, 25, 1),
+            (Some(2.2), None, None, 3, 1),
+            (Some(0.05), None, None, 1, 1),
+            (Some(i32::MAX as f64), None, None, i32::MAX as u64, 1),
+            (Some(1e19), None, None, 10, 1),
+            (Some(25.0), Some(2), Some(4), 2, 4),
+            (None, Some(2), None, 2, 1),
+        ];
+
+        for &(target_timeout, ssh_timeout, ssh_attempts, expected_timeout, expected_attempts) in
+            cases
+        {
+            let mut builder = TestEnvBuilder::default()
+                .user_config("ssh.priv", key_str)
+                .user_config("ssh.controlmaster.mode", "none");
+            if let Some(secs) = target_timeout {
+                builder = builder.runtime_config(TARGET_CONNECT_TIMEOUT_SECS, secs);
+            }
+            if let Some(secs) = ssh_timeout {
+                builder = builder.runtime_config(CONNECT_TIMEOUT_CONFIG, secs);
+            }
+            if let Some(attempts) = ssh_attempts {
+                builder = builder.runtime_config(CONNECTION_ATTEMPTS_CONFIG, attempts);
+            }
+            let env = builder.build().unwrap();
+            let opts = ssh_option_args(
+                &make_ssh_command(addr.clone(), &env.context, vec![]).await.unwrap(),
+            );
+            assert!(
+                opts.contains(&format!("ConnectTimeout={expected_timeout}")),
+                "case=({target_timeout:?}, {ssh_timeout:?}, {ssh_attempts:?}): {opts:?}"
+            );
+            assert!(
+                opts.contains(&format!("ConnectionAttempts={expected_attempts}")),
+                "case=({target_timeout:?}, {ssh_timeout:?}, {ssh_attempts:?}): {opts:?}"
+            );
+            if target_timeout.is_none() && ssh_timeout.is_none() && ssh_attempts.is_none() {
+                assert!(opts.contains(&"ServerAliveInterval=1".to_string()), "{opts:?}");
+                assert!(opts.contains(&"ServerAliveCountMax=20".to_string()), "{opts:?}");
+                // `build_ssh_command` (used by `ffx target ssh`) keeps `default_ssh_config`.
+                let interactive_opts = ssh_option_args(
+                    &build_ssh_command(&env.context, addr.clone(), vec![]).await.unwrap(),
+                );
+                assert!(
+                    interactive_opts.contains(&"ConnectTimeout=20".to_string()),
+                    "{interactive_opts:?}"
+                );
+                assert!(
+                    interactive_opts.contains(&"ConnectionAttempts=3".to_string()),
+                    "{interactive_opts:?}"
+                );
+            }
+        }
+
+        let strict_runtime = serde_json::json!({
+            "ssh": {
+                "priv": key_str,
+                "controlmaster": { "mode": "none" },
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, strict_runtime).unwrap();
+        let strict_opts =
+            ssh_option_args(&make_ssh_command(addr, &strict_ctx, vec![]).await.unwrap());
+        assert!(strict_opts.contains(&"ConnectTimeout=10".to_string()), "{strict_opts:?}");
+        assert!(strict_opts.contains(&"ConnectionAttempts=1".to_string()), "{strict_opts:?}");
+    }
+
+    #[fuchsia::test]
+    async fn test_ssh_connector_drop_kills_and_reaps_in_flight_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("ssh.pid");
+        let pid_file_str = pid_file.to_str().unwrap();
+        let mock_ssh_script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{pid_file_str}.tmp'\nmv '{pid_file_str}.tmp' '{pid_file_str}'\nexec sleep 3600\n"
+        );
+        let ssh_path = write_mock_ssh(&tmp, &mock_ssh_script);
+        let priv_key_path = tmp.path().join("fake_key");
+        File::create(&priv_key_path).unwrap();
+
+        let test_env = TestEnvBuilder::default()
+            .user_config("ssh.path", ssh_path.to_str().unwrap())
+            .user_config("ssh.priv", priv_key_path.to_str().unwrap())
+            .user_config("ssh.controlmaster.mode", "none")
+            .build()
+            .unwrap();
+        let addr: SocketAddr = "127.0.0.1:2201".parse().unwrap();
+        let mut connector =
+            SshConnector::new(ScopedSocketAddr::from_socket_addr(addr).unwrap(), &test_env.context)
+                .unwrap();
+
+        let pid = {
+            let mut connect_fut = std::pin::pin!(connector.connect());
+            let wait_for_pid = async {
+                loop {
+                    if let Ok(contents) = std::fs::read_to_string(&pid_file)
+                        && let Ok(raw_pid) = contents.trim().parse::<i32>()
+                    {
+                        return Pid::from_raw(raw_pid);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                res = &mut connect_fut => panic!("expected stalled ssh connect, got {res:?}"),
+                pid = wait_for_pid => pid,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    panic!("timed out waiting for mock ssh script to record its PID")
+                }
+            }
+        };
+        drop(connector);
+
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH), "ssh child {pid} still exists or is zombie");
+        assert_eq!(
+            waitpid(pid, Some(WaitPidFlag::WNOHANG)),
+            Err(Errno::ECHILD),
+            "ssh child {pid} was not reaped"
+        );
     }
 }
