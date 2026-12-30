@@ -107,6 +107,7 @@ rust_driver(
         "//src/lib/fidl/rust_next/fidl_next",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:zerocopy",
@@ -138,7 +139,6 @@ rustc_test(
         "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
         "//src/connectivity/lib/net-declare",
         "//src/lib/fuchsia",
-        "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )
