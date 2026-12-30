@@ -19,7 +19,7 @@ use crate::operation::OpCode;
 /// Typed OBEX authentication headers and digest helpers.
 mod auth;
 /// A collection of Headers sent & received in an OBEX packet.
-pub mod header_set;
+pub(crate) mod header_set;
 /// Definition of an OBEX-specific String type used in Headers.
 mod obex_string;
 
