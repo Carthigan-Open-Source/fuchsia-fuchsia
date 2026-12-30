@@ -138,11 +138,13 @@ pub(crate) mod test_utils {
     use super::*;
 
     use fuchsia_sync::Mutex;
+    use futures::channel::oneshot;
     use std::sync::Arc;
 
     #[derive(Default)]
     struct TestApplicationProfileInner {
         generic_response: Option<ObexResult<HeaderSet>>,
+        disconnect_blocker: Option<oneshot::Receiver<()>>,
         get_response: Option<ObexResult<GetResponse>>,
         put_response: Option<ObexResult<HeaderSet>>,
         delete_response: Option<ObexResult<HeaderSet>>,
@@ -163,6 +165,12 @@ pub(crate) mod test_utils {
 
         pub fn set_response(&self, response: ObexResult<HeaderSet>) {
             (*self.inner.lock()).generic_response = Some(response);
+        }
+
+        pub fn block_disconnect(&self) -> oneshot::Sender<()> {
+            let (tx, rx) = oneshot::channel();
+            (*self.inner.lock()).disconnect_blocker = Some(rx);
+            tx
         }
 
         pub fn set_get_response(&self, response: GetResponse) {
@@ -205,12 +213,19 @@ pub(crate) mod test_utils {
         async fn disconnect(&mut self, _headers: HeaderSet) -> HeaderSet {
             // Disconnect cannot be rejected so just take the response headers if they exist or
             // default to returning an empty HeaderSet.
-            let mut inner = self.inner.lock();
-            inner.request_count += 1;
-            match inner.generic_response.take() {
-                Some(Ok(headers)) => headers,
-                _ => HeaderSet::new(),
+            let (blocker, response) = {
+                let mut inner = self.inner.lock();
+                inner.request_count += 1;
+                let response = match inner.generic_response.take() {
+                    Some(Ok(headers)) => headers,
+                    _ => HeaderSet::new(),
+                };
+                (inner.disconnect_blocker.take(), response)
+            };
+            if let Some(blocker) = blocker {
+                let _ = blocker.await;
             }
+            response
         }
 
         async fn set_path(
