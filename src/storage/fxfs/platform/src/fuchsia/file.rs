@@ -1280,7 +1280,7 @@ mod tests {
     use futures::future::join_all;
     use futures::{FutureExt, join};
     use fxfs::errors::FxfsError;
-    use fxfs::filesystem::SyncOptions;
+    use fxfs::filesystem::{MAX_FILE_SIZE, SyncOptions};
     use fxfs::fsck::fsck;
     use fxfs::hooks::Hooks;
     use fxfs::object_handle::INVALID_OBJECT_ID;
@@ -2161,6 +2161,86 @@ mod tests {
             .expect("Failed to get VMO");
         vmo.read(&mut data, 0).expect("VMO should be readable");
 
+        close_file_checked(file).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_get_backing_memory_read_past_max_file_size() {
+        let device = {
+            let fixture = TestFixture::new().await;
+            let root = fixture.root();
+            let file = open_file_checked(
+                &root,
+                "foo",
+                fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            file.resize(MAX_FILE_SIZE)
+                .await
+                .expect("resize FIDL failed")
+                .map_err(Status::err_from_raw)
+                .expect("resize failed");
+            file.sync()
+                .await
+                .expect("sync FIDL failed")
+                .map_err(Status::err_from_raw)
+                .expect("sync failed");
+            close_file_checked(file).await;
+            fixture.close().await
+        };
+
+        // Reopen so `FxFile::new` creates the VMO with `initial_size = MAX_FILE_SIZE`, ensuring
+        // `[0, MAX_FILE_SIZE)` dispatches real `ZX_PAGER_VMO_READ` requests through
+        // `default_page_in` while `[MAX_FILE_SIZE, VmObject::MAX_SIZE)` hits Zircon's untracked
+        // zero interval.
+        let fixture =
+            TestFixture::open(device, TestFixtureOptions { format: false, ..Default::default() })
+                .await;
+        let root = fixture.root();
+
+        let file = open_file_checked(
+            &root,
+            "foo",
+            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+            &Default::default(),
+        )
+        .await;
+
+        let vmo = file
+            .get_backing_memory(fio::VmoFlags::READ)
+            .await
+            .expect("Failed to make FIDL call")
+            .map_err(Status::err_from_raw)
+            .expect("Failed to get VMO");
+
+        unblock(move || {
+            let page = page_size().get();
+            let mut buf = [0xffu8; 16];
+            vmo.read(&mut buf, MAX_FILE_SIZE).expect("read at MAX_FILE_SIZE should succeed");
+            assert_eq!(buf, [0u8; 16]);
+
+            buf.fill(0xff);
+            vmo.read(&mut buf, MAX_FILE_SIZE + page)
+                .expect("read past MAX_FILE_SIZE should succeed");
+            assert_eq!(buf, [0u8; 16]);
+
+            // Exercises `FxFile::page_in` -> `default_page_in` up to `MAX_FILE_SIZE` while the
+            // out-of-range tail hits Zircon's untracked zero interval.
+            let mut straddle = vec![0xffu8; (page * 2) as usize];
+            vmo.read(&mut straddle, MAX_FILE_SIZE - page)
+                .expect("read straddling MAX_FILE_SIZE should succeed");
+            assert_eq!(straddle, vec![0u8; (page * 2) as usize]);
+
+            // Reads within MAX_FILE_SIZE continue to succeed via `default_page_in`.
+            buf.fill(0xff);
+            vmo.read(&mut buf, 0).expect("read within MAX_FILE_SIZE should succeed");
+            assert_eq!(buf, [0u8; 16]);
+        })
+        .await;
+
+        assert!(fixture.volume().volume().page_fault_counter().read_faults(Ordering::SeqCst) > 0);
         close_file_checked(file).await;
         fixture.close().await;
     }
