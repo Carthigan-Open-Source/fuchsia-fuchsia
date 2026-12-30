@@ -97,6 +97,16 @@ impl Releasable for LocalReleasers {
 pub struct DelayedReleaser {}
 
 impl DelayedReleaser {
+    /// Returns whether the current thread has any pending delayed releases.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        debug_assert!(
+            RELEASERS.with(|cell| cell.borrow().is_some()),
+            "DelayedReleaser has been finalized"
+        );
+        HAS_PENDING_RELEASERS.with(|flag| flag.get())
+    }
+
     /// Run all current delayed releases for the current thread.
     #[inline]
     pub fn apply(&self, current_task: &CurrentTask) {

@@ -18,12 +18,20 @@ use crate::thread::{
     WeakBinderPeer, generate_dead_replies_for_transactions,
 };
 use assert_matches::assert_matches;
+use fidl_fuchsia_starnix_binder as fbinder;
 use starnix_core::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use starnix_core::signals::{SignalInfo, send_standard_signal};
 use starnix_core::task::{CurrentTask, EventHandler, Waiter};
 use starnix_core::testing::*;
+use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
+use starnix_core::vfs::{
+    Anon, FdFlags, FileObject, FileObjectState, FileOps, fileops_impl_nonseekable,
+    fileops_impl_noop_sync,
+};
 use starnix_types::ownership::{Releasable, WeakRef};
 use starnix_types::user_buffer::UserBuffer;
+use starnix_uapi::errors::Errno;
+use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::signals::SIGUSR1;
 use starnix_uapi::union::struct_with_union_into_bytes;
 use starnix_uapi::user_address::{UserAddress, UserRef};
@@ -33,6 +41,8 @@ use starnix_uapi::{
     binder_transaction_data_sg, binder_uintptr_t, binder_write_read, errno,
     transaction_flags_TF_DEFER_COMPLETE, transaction_flags_TF_ONE_WAY, uapi,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use zerocopy::IntoBytes;
 
 /// Returns a command whose serialized size is `Command::MAX_SIZE`: a transaction carrying a
@@ -1701,6 +1711,310 @@ async fn two_way_reply_is_put_back_on_write_error() {
         assert_eq!(command, uapi::binder_driver_return_protocol_BR_REPLY);
         assert!(proc_a.thread.lock().transactions.is_empty());
         assert!(proc_a.thread.lock().command_queue.is_empty());
+    })
+    .await;
+}
+
+struct CloseTrackerFileOps {
+    on_close: Box<dyn FnOnce() + Send + Sync>,
+}
+
+impl CloseTrackerFileOps {
+    fn flag(closed: Arc<AtomicBool>) -> Self {
+        Self {
+            on_close: Box::new(move || {
+                closed.store(true, Ordering::SeqCst);
+            }),
+        }
+    }
+
+    fn callback(on_close: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self { on_close: Box::new(on_close) }
+    }
+}
+
+impl FileOps for CloseTrackerFileOps {
+    fileops_impl_nonseekable!();
+    fileops_impl_noop_sync!();
+
+    fn read(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _offset: usize,
+        _data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
+        Ok(0)
+    }
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _offset: usize,
+        _data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        Ok(0)
+    }
+
+    fn close(self: Box<Self>, _file: &FileObjectState, _current_task: &CurrentTask) {
+        (self.on_close)();
+    }
+}
+
+#[fuchsia::test]
+async fn write_read_drains_delayed_releaser_before_blocking_on_read() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new(current_task, &device);
+        let receiver = BinderProcessFixture::new_current(current_task, &device);
+        receiver.thread.lock().registration = RegistrationState::Main;
+        receive_two_way_transaction(current_task, &device, &sender, &receiver);
+
+        // Attach an owned FD to the active transaction so `BC_FREE_BUFFER` closes it during the
+        // `BINDER_WRITE_READ` write phase and enqueues its `FileObject` on the delayed releaser.
+        let closed = Arc::new(AtomicBool::new(false));
+        let tracked_file = Anon::new_private_file(
+            current_task,
+            Box::new(CloseTrackerFileOps::flag(Arc::clone(&closed))),
+            OpenFlags::RDWR,
+            "[test:close_tracker]",
+        );
+        let owned_fd =
+            current_task.files().add(current_task, tracked_file, FdFlags::empty()).expect("add fd");
+        let buffer_addr = {
+            let mut proc_state = receiver.proc.lock();
+            let (&addr, active) =
+                proc_state.active_transactions.iter_mut().next().expect("active transaction");
+            active.state.owned_fds.push(owned_fd);
+            addr
+        };
+
+        // Also pass an unused prefetched remote file handle so `ResolvedSourceFiles` drops its
+        // `FileHandle` at the end of the write phase.
+        let (remote_socket, peer_socket) = zx::Socket::create_stream();
+        let prefetched_files = vec![fbinder::FileHandle {
+            handle: Some(remote_socket.into()),
+            flags: Some(fbinder::FileFlags::RIGHT_READABLE),
+            fd: Some(99),
+            ..Default::default()
+        }];
+
+        // Write `BC_FREE_BUFFER` + `BC_REPLY(TF_DEFER_COMPLETE)` and block reading the next
+        // command in a single `BINDER_WRITE_READ` ioctl.
+        let mut write_data = vec![];
+        write_data.extend(uapi::binder_driver_command_protocol_BC_FREE_BUFFER.as_bytes());
+        write_data.extend((buffer_addr.ptr() as binder_uintptr_t).as_bytes());
+        write_data.extend(uapi::binder_driver_command_protocol_BC_REPLY.as_bytes());
+        write_data.extend(struct_with_union_into_bytes!(binder_transaction_data {
+            target.handle: 0,
+            cookie: 0,
+            code: 42,
+            flags: transaction_flags_TF_DEFER_COMPLETE,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size: 0,
+            offsets_size: 0,
+            data.ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1::default(),
+        }));
+        let write_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        current_task.write_memory(write_buffer_addr, &write_data).expect("write commands");
+        let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let write_read_addr = map_object_anywhere(
+            current_task,
+            &binder_write_read {
+                write_size: write_data.len() as u64,
+                write_buffer: write_buffer_addr.ptr() as u64,
+                read_size: *PAGE_SIZE,
+                read_buffer: read_buffer_addr.ptr() as u64,
+                ..binder_write_read::default()
+            },
+        );
+
+        let oneway = QueuedCommand::from(largest_command(current_task, &sender));
+        let thread = std::thread::spawn({
+            let task = current_task.weak_task();
+            let receiver_proc = WeakRef::<BinderProcess>::from(&receiver.proc);
+            let closed = Arc::clone(&closed);
+
+            move || {
+                let task = task.upgrade().expect("task");
+                while !task.read().is_blocked() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                // Observe whether both files dropped during the write phase were released while
+                // `handle_thread_read` is still blocked, then always enqueue `oneway` before
+                // asserting on the main thread so a test failure cannot leave the ioctl blocked.
+                let was_closed = closed.load(Ordering::SeqCst);
+                let peer_signals = peer_socket
+                    .wait_one(zx::Signals::SOCKET_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+                    .to_result();
+                receiver_proc.upgrade().expect("receiver_proc").enqueue_command(oneway);
+                (was_closed, peer_signals)
+            }
+        });
+
+        device
+            .ioctl(
+                current_task,
+                &receiver.proc,
+                None,
+                uapi::BINDER_WRITE_READ,
+                write_read_addr.into(),
+                prefetched_files,
+            )
+            .expect("BINDER_WRITE_READ ioctl");
+        let (was_closed, peer_signals) = thread.join().expect("join");
+        assert!(
+            was_closed,
+            "owned_fd closed by BC_FREE_BUFFER was not released before blocking on read"
+        );
+        let peer_signals =
+            peer_signals.expect("prefetched file handle was not released before blocking on read");
+        assert!(
+            peer_signals.contains(zx::Signals::SOCKET_PEER_CLOSED),
+            "expected SOCKET_PEER_CLOSED, got {peer_signals:?}"
+        );
+
+        let write_read = current_task
+            .read_object(UserRef::<binder_write_read>::new(write_read_addr))
+            .expect("read binder_write_read");
+        assert_eq!(write_read.write_consumed, write_data.len() as u64);
+        assert_eq!(
+            write_read.read_consumed,
+            (std::mem::size_of::<u32>() + Command::MAX_SIZE) as u64
+        );
+        let first_cmd: u32 =
+            current_task.read_object(UserRef::new(read_buffer_addr)).expect("read first cmd");
+        let second_cmd: u32 = current_task
+            .read_object(UserRef::new((read_buffer_addr + std::mem::size_of::<u32>()).unwrap()))
+            .expect("read second cmd");
+        assert_eq!(first_cmd, uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+        assert_eq!(second_cmd, uapi::binder_driver_return_protocol_BR_TRANSACTION_SEC_CTX);
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn write_read_flushes_staged_swap_call_before_draining_delayed_releaser() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let peer = BinderProcessFixture::new(current_task, &device);
+        let server = BinderProcessFixture::new(current_task, &device);
+        let client = BinderProcessFixture::new_current(current_task, &device);
+
+        // Give `client` an active transaction buffer with an owned FD so `BC_FREE_BUFFER` queues
+        // its `FileObject` on the delayed releaser.
+        receive_two_way_transaction(current_task, &device, &peer, &client);
+
+        // Make `server` eligible for `StagedSwap::Call` by marking it deferred-reply-capable and
+        // parking its thread in `available_threads`.
+        server.proc.deferred_reply_capable.store(true, Ordering::Relaxed);
+        server.thread.lock().registration = RegistrationState::Main;
+        let _server_wait_guard = server.thread.lock().begin_wait();
+        assert!(server.thread.lock().is_available());
+        server.proc.available_threads.push(server.thread.weak_self.clone());
+
+        const OBJECT_ADDR: UserAddress = UserAddress::const_from(0x01);
+        let (_, guard) =
+            register_binder_object(&server.proc, OBJECT_ADDR, (OBJECT_ADDR + 1u64).unwrap());
+        let handle = client
+            .proc
+            .lock()
+            .handles
+            .insert_for_transaction(guard, &mut RefCountActions::default_released());
+
+        let dispatched_before_close = Arc::new(AtomicBool::new(false));
+        let tracked_file = Anon::new_private_file(
+            current_task,
+            Box::new(CloseTrackerFileOps::callback({
+                let server_thread = WeakRef::<BinderThread>::from(&server.thread);
+                let client_thread = WeakRef::<BinderThread>::from(&client.thread);
+                let dispatched_before_close = Arc::clone(&dispatched_before_close);
+                move || {
+                    let server_thread = server_thread.upgrade().expect("server_thread");
+                    assert_matches!(
+                        server_thread.lock().command_queue.commands.front(),
+                        Some(QueuedCommand { command: Command::Transaction { data, .. }, .. })
+                            if data.code == 77
+                    );
+                    dispatched_before_close.store(true, Ordering::SeqCst);
+                    client_thread
+                        .upgrade()
+                        .expect("client_thread")
+                        .lock()
+                        .enqueue_command(Command::DeadReply.into());
+                }
+            })),
+            OpenFlags::RDWR,
+            "[test:staged_swap_close_tracker]",
+        );
+        let owned_fd =
+            current_task.files().add(current_task, tracked_file, FdFlags::empty()).expect("add fd");
+        let buffer_addr = {
+            let mut proc_state = client.proc.lock();
+            let (&addr, active) =
+                proc_state.active_transactions.iter_mut().next().expect("active transaction");
+            active.state.owned_fds.push(owned_fd);
+            addr
+        };
+
+        // Batch `BC_FREE_BUFFER` (which queues the file release) followed by a local two-way
+        // `BC_TRANSACTION` (which stages `StagedSwap::Call`) in one `BINDER_WRITE_READ` ioctl.
+        let mut write_data = vec![];
+        write_data.extend(uapi::binder_driver_command_protocol_BC_FREE_BUFFER.as_bytes());
+        write_data.extend((buffer_addr.ptr() as binder_uintptr_t).as_bytes());
+        write_data.extend(uapi::binder_driver_command_protocol_BC_TRANSACTION.as_bytes());
+        write_data.extend(struct_with_union_into_bytes!(binder_transaction_data {
+            target.handle: handle.into(),
+            cookie: 0,
+            code: 77,
+            flags: 0,
+            sender_pid: 0,
+            sender_euid: 0,
+            data_size: 0,
+            offsets_size: 0,
+            data.ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1::default(),
+        }));
+        let write_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        current_task.write_memory(write_buffer_addr, &write_data).expect("write commands");
+        let read_buffer_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
+        let write_read_addr = map_object_anywhere(
+            current_task,
+            &binder_write_read {
+                write_size: write_data.len() as u64,
+                write_buffer: write_buffer_addr.ptr() as u64,
+                read_size: *PAGE_SIZE,
+                read_buffer: read_buffer_addr.ptr() as u64,
+                ..binder_write_read::default()
+            },
+        );
+
+        device
+            .ioctl(
+                current_task,
+                &client.proc,
+                None,
+                uapi::BINDER_WRITE_READ,
+                write_read_addr.into(),
+                Vec::new(),
+            )
+            .expect("BINDER_WRITE_READ ioctl");
+
+        assert!(dispatched_before_close.load(Ordering::SeqCst));
+        assert!(server.proc.available_threads.is_empty());
+        let write_read = current_task
+            .read_object(UserRef::<binder_write_read>::new(write_read_addr))
+            .expect("read binder_write_read");
+        assert_eq!(write_read.write_consumed, write_data.len() as u64);
+        assert_eq!(write_read.read_consumed, (2 * std::mem::size_of::<u32>()) as u64);
+        let first_cmd: u32 =
+            current_task.read_object(UserRef::new(read_buffer_addr)).expect("read first cmd");
+        let second_cmd: u32 = current_task
+            .read_object(UserRef::new((read_buffer_addr + std::mem::size_of::<u32>()).unwrap()))
+            .expect("read second cmd");
+        assert_eq!(first_cmd, uapi::binder_driver_return_protocol_BR_TRANSACTION_COMPLETE);
+        assert_eq!(second_cmd, uapi::binder_driver_return_protocol_BR_DEAD_REPLY);
     })
     .await;
 }

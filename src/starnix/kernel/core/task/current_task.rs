@@ -547,6 +547,10 @@ impl CurrentTask {
         matches!(*self.current_creds.borrow(), CurrentCreds::Overridden(_))
     }
 
+    pub fn has_pending_delayed_releasers(&self) -> bool {
+        self.kernel().delayed_releaser.has_pending()
+    }
+
     pub fn trigger_delayed_releaser(&self) {
         self.kernel().delayed_releaser.apply(self);
     }
