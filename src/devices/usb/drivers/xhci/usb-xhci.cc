@@ -1523,7 +1523,7 @@ void UsbXhci::UsbHciRequestQueue(usb_request_t* usb_request,
       ep = &state->GetEndpoint(ep_index - 1);
     }
   }
-  if (!ep->QueueRequest(std::move(request))) {
+  if (!ep->QueueRequestOnState(*state, std::move(request))) {
     return;
   }
   if (!running_) {

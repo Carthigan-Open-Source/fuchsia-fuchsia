@@ -190,32 +190,50 @@ void Endpoint::OnUnbound(fidl::UnbindInfo info,
   WaitForTransferCompletions();
   usb::EndpointServer::OnUnbound(info, std::move(server_end));
 }
+
+fbl::RefPtr<DeviceState> Endpoint::GetActiveBoundDeviceState() {
+  fbl::RefPtr<DeviceState> owner;
+  {
+    fbl::AutoLock _(&binding_lock_);
+    if (!binding_refs_.empty()) {
+      owner = binding_refs_.back();
+    }
+  }
+  // Fast path; QueueRequestLocked() re-checks under transaction_lock().
+  if (!owner || !hci_->IsDeviceStateInstalled(device_id_, owner.get())) {
+    return nullptr;
+  }
+  return owner;
+}
+
 void Endpoint::QueueRequests(QueueRequestsRequest& request,
                              QueueRequestsCompleter::Sync& completer) {
-  if (!hci_->Running()) {
+  auto complete_all = [&](zx_status_t status) {
     for (auto& req : request.req()) {
-      RequestComplete(ZX_ERR_BAD_STATE, 0, usb::FidlRequest{std::move(req)});
+      RequestComplete(status, 0, usb::FidlRequest{std::move(req)});
     }
+  };
+  if (!hci_->Running()) {
+    complete_all(ZX_ERR_BAD_STATE);
     return;
   }
-  auto state = hci_->GetDeviceState(device_id_);
+  auto state = GetActiveBoundDeviceState();
   if (!state) {
-    for (auto& req : request.req()) {
-      RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, usb::FidlRequest{std::move(req)});
-    }
+    complete_all(ZX_ERR_IO_NOT_PRESENT);
     return;
   }
   bool any_queued = false;
   for (auto& req : request.req()) {
-    any_queued |= QueueRequest(usb::FidlRequest{std::move(req)});
+    any_queued |= QueueRequestOnState(*state, usb::FidlRequest{std::move(req)});
   }
-  if (!any_queued || !hci_->Running() || !hci_->GetDeviceState(device_id_)) {
+  if (!any_queued || !hci_->Running()) {
     return;
   }
   uint8_t slot = 0;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (!hci_->Running() || state->IsDisconnecting() || !state->GetSlot()) {
+    if (!hci_->Running() || state->IsDisconnecting() || !state->GetSlot() ||
+        !transfer_ring_.active() || !hci_->IsDeviceStateInstalled(device_id_, state.get())) {
       return;
     }
     slot = state->GetSlot();
@@ -249,21 +267,17 @@ void Endpoint::CancelAll(CancelAllCompleter::Sync& completer) {
   completer.Reply(fit::ok());
 }
 
-bool Endpoint::QueueRequest(usb::RequestVariant request) {
+bool Endpoint::QueueRequestOnState(DeviceState& state, usb::RequestVariant request) {
+  ZX_DEBUG_ASSERT(state.device_id() == device_id_);
   if (!hci_->Running()) {
     RequestComplete(ZX_ERR_BAD_STATE, 0, std::move(request));
-    return false;
-  }
-  auto state = hci_->GetDeviceState(device_id_);
-  if (!state) {
-    RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(request));
     return false;
   }
   std::optional<usb::RequestVariant> pending_request(std::move(request));
   zx_status_t status = ZX_OK;
   {
-    fbl::AutoLock transaction_lock(&state->transaction_lock());
-    status = LockedQueue::QueueRequestLocked(*this, *state, pending_request);
+    fbl::AutoLock transaction_lock(&state.transaction_lock());
+    status = LockedQueue::QueueRequestLocked(*this, state, pending_request);
   }
   if (status != ZX_OK) {
     RequestComplete(status, 0, std::move(*pending_request));
@@ -277,7 +291,8 @@ zx_status_t Endpoint::LockedQueue::QueueRequestLocked(Endpoint& ep, DeviceState&
   if (!ep.hci_->Running()) {
     return ZX_ERR_BAD_STATE;
   }
-  if (!state.GetSlot() || state.IsDisconnecting()) {
+  if (!state.GetSlot() || state.IsDisconnecting() || !ep.transfer_ring_.active() ||
+      !ep.hci_->IsDeviceStateInstalled(ep.device_id_, &state)) {
     return ZX_ERR_IO_NOT_PRESENT;
   }
   if (unlikely(ep.ep_addr() == 0)) {
@@ -288,9 +303,6 @@ zx_status_t Endpoint::LockedQueue::QueueRequestLocked(Endpoint& ep, DeviceState&
 
 zx_status_t Endpoint::LockedQueue::ControlRequestQueueLocked(
     Endpoint& ep, DeviceState& state, std::optional<usb::RequestVariant>& request) {
-  if (state.IsDisconnecting() || !state.GetSlot()) {
-    return ZX_ERR_IO_NOT_PRESENT;
-  }
   if (ep.transfer_ring_.stalled()) {
     return ZX_ERR_IO_REFUSED;
   }
@@ -590,17 +602,11 @@ zx_status_t Endpoint::LockedQueue::NormalRequestQueueLocked(
     Endpoint& ep, DeviceState& state, std::optional<usb::RequestVariant>& request) {
   UsbRequestState pending_transfer;
   const uint8_t ep_index = XhciEndpointIndex(ep.ep_addr());
-  if (state.IsDisconnecting() || !state.GetSlot()) {
-    return ZX_ERR_IO_NOT_PRESENT;
-  }
   if (ep.transfer_ring_.stalled()) {
     return ZX_ERR_IO_REFUSED;
   }
   if (!state.GetInputContext()) {
     return ZX_ERR_IO_NOT_PRESENT;
-  }
-  if (!ep.transfer_ring_.active()) {
-    return ZX_ERR_INTERNAL;
   }
 
   const auto req_len = GetRequestLength(*request);
@@ -664,14 +670,12 @@ zx_status_t Endpoint::LockedQueue::NormalRequestQueueLocked(
     if (!ep.hci_->Running()) {
       return ZX_ERR_BAD_STATE;
     }
-    if (state.IsDisconnecting() || !state.GetSlot()) {
+    if (state.IsDisconnecting() || !state.GetSlot() || !ep.transfer_ring_.active() ||
+        !ep.hci_->IsDeviceStateInstalled(ep.device_id_, &state)) {
       return ZX_ERR_IO_NOT_PRESENT;
     }
     if (ep.transfer_ring_.stalled()) {
       return ZX_ERR_IO_REFUSED;
-    }
-    if (!ep.transfer_ring_.active()) {
-      return ZX_ERR_INTERNAL;
     }
     if (ep.transfer_ring_.token() != initial_token) {
       return ZX_ERR_CANCELED;

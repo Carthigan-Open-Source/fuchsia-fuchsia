@@ -106,9 +106,12 @@ class Endpoint : public usb::EndpointServer {
 
   TransferRing& transfer_ring() { return transfer_ring_; }
 
-  // Returns true if the request was queued onto the transfer ring, or false if it failed and was
-  // completed synchronously.
-  bool QueueRequest(usb::RequestVariant request);
+  // Enqueues |request| onto this endpoint's transfer ring (or completes it
+  // synchronously with an error if queueing fails). |state| must be the
+  // DeviceState owning this Endpoint (or its test-fixture DeviceState), must
+  // stay alive across the call, and must not have transaction_lock() held.
+  // Returns true if queued; callers are responsible for ringing the doorbell.
+  bool QueueRequestOnState(DeviceState& state, usb::RequestVariant request);
 
   // RAII scope marking an out-of-lock transfer completion (cache flush /
   // RequestComplete) in flight on this endpoint. Production callers hold
@@ -192,6 +195,10 @@ class Endpoint : public usb::EndpointServer {
       completion_drained_.Broadcast();
     }
   }
+
+  // Returns the bound DeviceState if it is still installed at device_id_, or
+  // nullptr otherwise.
+  fbl::RefPtr<DeviceState> GetActiveBoundDeviceState() __TA_EXCLUDES(binding_lock_);
 
   // In addition to usb::EndpointServer::OnUnbound, cancels and disables the endpoint if its
   // transfer ring is still active.

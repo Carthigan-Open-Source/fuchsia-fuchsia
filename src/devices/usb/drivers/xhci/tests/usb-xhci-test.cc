@@ -9997,7 +9997,7 @@ TEST_F(XhciMmioHarness, DeviceStateDestructorDropsPendingFidlRequestAndReleasesS
     fbl::AutoLock _(&pair.child_state->transaction_lock());
     ep0 = &pair.child_state->GetEndpoint();
   }
-  ASSERT_TRUE(ep0->QueueRequest(std::move(fidl_req)));
+  ASSERT_TRUE(ep0->QueueRequestOnState(*pair.child_state, std::move(fidl_req)));
   pair.child_state = xhci->TakeDeviceState(dev_id);
   ASSERT_TRUE(pair.child_state);
   EXPECT_FALSE(weak_sentinel.expired());

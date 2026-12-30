@@ -33,14 +33,17 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <fbl/auto_lock.h>
+#include <fbl/intrusive_double_list.h>
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 
 #include "src/devices/usb/drivers/xhci/registers.h"
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
+#include "src/devices/usb/drivers/xhci/xhci-context.h"
 #include "src/devices/usb/drivers/xhci/xhci-device-state.h"
 #include "src/devices/usb/drivers/xhci/xhci-endpoint.h"
 #include "src/lib/testing/predicates/status.h"
@@ -805,7 +808,7 @@ void RegisterBusInterface(
   *out_server_end = std::move(server_end);
 }
 
-void SetupAddressedStateWithActiveEndpoint(UsbXhci* driver, fbl::RefPtr<DeviceState>* out_state) {
+void FlushInterrupter0(UsbXhci* driver) {
   // Synchronize past Ring0Bringup()'s initial root-port scan on interrupter 0
   // so HandlePortStatusChangeEvent(1) cannot race with synthetic slot 1 setup.
   auto bringup_flushed = std::make_shared<libsync::Completion>();
@@ -813,6 +816,10 @@ void SetupAddressedStateWithActiveEndpoint(UsbXhci* driver, fbl::RefPtr<DeviceSt
       0, zx::clock::get_monotonic(),
       [done = fit::defer([bringup_flushed] { bringup_flushed->Signal(); })] {}));
   bringup_flushed->Wait();
+}
+
+void SetupAddressedStateWithActiveEndpoint(UsbXhci* driver, fbl::RefPtr<DeviceState>* out_state) {
+  ASSERT_NO_FATAL_FAILURE(FlushInterrupter0(driver));
 
   driver->SetDeviceInformation(1, 1, std::nullopt);
   // AddressDeviceCommand() allocates input_context_, device_context_, and the
@@ -900,6 +907,147 @@ TEST(XhciLifecycleTest, DeviceStateDestructionWhileUsbXhciAliveRemovesEventRingP
   ASSERT_TRUE(driver->alive_token()->load(std::memory_order_acquire));
   state.reset();
   EXPECT_EQ(driver->interrupter(0).ring().GetPressure(), pressure_before_reset - 2u);
+}
+
+TEST(XhciLifecycleTest, Ep0QueueRejectsInactiveRingAndReplacedDeviceState) {
+  // Declare external DeviceState refs before driver_test so an early ASSERT_*
+  // tears down UsbXhci first and ~DeviceState() does not block on DisableSlot.
+  fbl::RefPtr<DeviceState> inactive_old_state;
+  fbl::RefPtr<DeviceState> active_old_state;
+  fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+  ASSERT_OK(driver_test.StartDriverWithCustomStartArgs(
+      [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); }));
+  auto stop_driver = fit::defer([&driver_test] { (void)driver_test.StopDriver(); });
+
+  UsbXhci* driver = driver_test.driver();
+  fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHciInterface> bus_server_end;
+  ASSERT_NO_FATAL_FAILURE(RegisterBusInterface(driver_test, &bus_server_end));
+  ASSERT_NO_FATAL_FAILURE(FlushInterrupter0(driver));
+
+  auto drain_and_expect_empty = [](const fbl::RefPtr<DeviceState>& state) {
+    if (!state) {
+      ADD_FAILURE() << "Expected non-null DeviceState when checking EP0 pending TRBs";
+      return;
+    }
+    fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> pending;
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      pending = state->GetEndpoint().transfer_ring().TakePendingTRBs();
+    }
+    EXPECT_TRUE(pending.is_empty());
+    while (!pending.is_empty()) {
+      std::unique_ptr<TRBContext> ctx = pending.pop_front();
+      std::optional<usb::RequestVariant> req = std::move(ctx->request);
+      ctx.reset();
+      if (req.has_value()) {
+        if (auto* banjo_req = std::get_if<Request>(&*req)) {
+          banjo_req->Complete(ZX_ERR_IO_NOT_PRESENT, 0);
+        }
+      }
+    }
+  };
+
+  auto expect_ep0_rejected = [&](auto&& queue_fn, zx_status_t expected,
+                                 const fbl::RefPtr<DeviceState>& primary,
+                                 const fbl::RefPtr<DeviceState>& secondary = nullptr) {
+    std::optional<OwnedRequest> owned_req;
+    ASSERT_OK(OwnedRequest::Alloc(&owned_req, 0, 0, driver->UsbHciGetRequestSize()));
+    owned_req->request()->header.device_id = 0;
+    owned_req->request()->header.ep_address = 0;
+    owned_req->request()->header.length = 0;
+    owned_req->request()->setup = {
+        .bm_request_type = 0x80,
+        .b_request = 0x06,
+        .w_value = 0x0100,
+        .w_index = 0,
+        .w_length = 0,
+    };
+    struct CallbackState {
+      bool called = false;
+      zx_status_t status = ZX_ERR_INTERNAL;
+    } cb_state;
+    const usb_request_complete_callback_t cb = {
+        .callback = [](void* ctx, usb_request_t* req) {
+          auto* st = static_cast<CallbackState*>(ctx);
+          st->called = true;
+          st->status = req->response.status;
+        },
+        .ctx = &cb_state,
+    };
+    queue_fn(owned_req->request(), cb);
+    EXPECT_TRUE(cb_state.called);
+    if (cb_state.called) {
+      EXPECT_STATUS(cb_state.status, expected);
+    }
+    // Drain before owned_req and cb_state leave scope so a regression cannot
+    // leave dangling pointers on teardown.
+    drain_and_expect_empty(primary);
+    if (secondary) {
+      drain_and_expect_empty(secondary);
+    }
+  };
+
+  // 1. Pre-AddressDeviceCommand() window: slot installed, real EP0 ring
+  // inactive (trbs_ == nullptr). Must reject without dereferencing null TRBs.
+  driver->SetDeviceInformation(1, 1, std::nullopt);
+  {
+    auto state = driver->GetDeviceState(0);
+    ASSERT_TRUE(state);
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_FALSE(state->GetEndpoint().transfer_ring().active());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_ep0_rejected(
+      [driver](usb_request_t* req, const usb_request_complete_callback_t& cb) {
+        driver->UsbHciRequestQueue(req, &cb);
+      },
+      ZX_ERR_IO_NOT_PRESENT, driver->GetDeviceState(0)));
+
+  // 2. Slot reuse after ResetHci(): stale inactive EP0 rejected even though a
+  // replacement DeviceState with active slot_ is installed at device_id 0.
+  inactive_old_state = driver->TakeDeviceState(0);
+  ASSERT_TRUE(inactive_old_state);
+  inactive_old_state->ResetHci();
+  driver->SetDeviceInformation(1, 1, std::nullopt);
+  auto address_promise = driver->AddressDeviceCommand(1, 1, std::nullopt, true);
+  Endpoint* inactive_ep0 = nullptr;
+  {
+    fbl::AutoLock _(&inactive_old_state->transaction_lock());
+    inactive_ep0 = &inactive_old_state->GetEndpoint();
+  }
+  ASSERT_TRUE(driver->GetDeviceState(0));
+  ASSERT_NO_FATAL_FAILURE(expect_ep0_rejected(
+      [&](usb_request_t* req, const usb_request_complete_callback_t& cb) {
+        EXPECT_FALSE(inactive_ep0->QueueRequestOnState(*inactive_old_state,
+                                                       Request(req, cb, sizeof(usb_request_t))));
+      },
+      ZX_ERR_IO_NOT_PRESENT, inactive_old_state, driver->GetDeviceState(0)));
+
+  // 3. Slot reuse while the previous DeviceState's EP0 ring is still active:
+  // rejected by IsDeviceStateInstalled() without touching either ring.
+  driver->AbortPendingCommands();
+  address_promise = {};
+  active_old_state = driver->TakeDeviceState(0);
+  ASSERT_TRUE(active_old_state);
+  Endpoint* active_ep0 = nullptr;
+  {
+    fbl::AutoLock _(&active_old_state->transaction_lock());
+    active_ep0 = &active_old_state->GetEndpoint();
+    ASSERT_TRUE(active_ep0->transfer_ring().active());
+  }
+  driver->SetDeviceInformation(1, 1, std::nullopt);
+  ASSERT_TRUE(driver->GetDeviceState(0));
+  ASSERT_NO_FATAL_FAILURE(expect_ep0_rejected(
+      [&](usb_request_t* req, const usb_request_complete_callback_t& cb) {
+        EXPECT_FALSE(active_ep0->QueueRequestOnState(*active_old_state,
+                                                     Request(req, cb, sizeof(usb_request_t))));
+      },
+      ZX_ERR_IO_NOT_PRESENT, active_old_state, driver->GetDeviceState(0)));
+
+  bus_server_end.reset();
+  stop_driver.cancel();
+  ASSERT_OK(driver_test.StopDriver());
+  active_old_state.reset();
+  inactive_old_state.reset();
 }
 
 }  // namespace
