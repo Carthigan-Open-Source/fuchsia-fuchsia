@@ -21,6 +21,7 @@ from shared.protocol.libs import LibsRequest
 from shared.protocol.mem_read import MemReadRequest
 from shared.protocol.modules import ModulesRequest
 from shared.protocol.stack_trace import StackTraceRequest
+from shared.protocol.sym_search import SymSearchRequest
 from shared.protocol.sym_stat import SymStatRequest
 from shared.protocol.threads import ThreadsRequest
 from shared.protocol.variables import VariablesRequest
@@ -796,6 +797,60 @@ class TestInspectionCommands(CLITestCase):
         )
         self.assertEqual(exit_code, 0)
         mock_send.assert_called_once_with(LibsRequest(pid=1234, reload=True))
+
+    @patch("cli.cli.send_command")
+    async def test_sym_search_command_defaults(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["sym-search"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(SymSearchRequest())
+
+    @patch("cli.cli.send_command")
+    async def test_sym_search_command_with_args(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(["sym-search", "my_func", "-p", "1234", "--all"])
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            SymSearchRequest(
+                pattern="my_func",
+                pid=1234,
+                all=True,
+            )
+        )
+
+    @patch("cli.cli.send_command")
+    async def test_sym_search_command_aliases(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        for alias in ["sym_search", "symSearch"]:
+            mock_send.reset_mock()
+            exit_code = await main([alias, "foo", "-a"])
+            self.assertEqual(exit_code, 0)
+            mock_send.assert_called_once_with(
+                SymSearchRequest(pattern="foo", all=True)
+            )
+
+    @patch("cli.cli.send_command")
+    async def test_json_option_sym_search(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        for cmd in ["sym-search", "sym_search", "symSearch"]:
+            mock_send.reset_mock()
+            exit_code = await main(
+                [
+                    "--json",
+                    (
+                        f'{{"command": "{cmd}", "pattern": "bar", "pid": 1234,'
+                        ' "all": true}'
+                    ),
+                ]
+            )
+            self.assertEqual(exit_code, 0)
+            mock_send.assert_called_once_with(
+                SymSearchRequest(
+                    pattern="bar",
+                    pid=1234,
+                    all=True,
+                )
+            )
 
 
 if __name__ == "__main__":

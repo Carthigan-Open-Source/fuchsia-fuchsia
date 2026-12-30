@@ -147,6 +147,7 @@ if (is_host) {
       "protocol/start.py",
       "protocol/step_in.py",
       "protocol/stop.py",
+      "protocol/sym_search.py",
       "protocol/sym_stat.py",
       "protocol/threads.py",
       "protocol/tracepoint.py",

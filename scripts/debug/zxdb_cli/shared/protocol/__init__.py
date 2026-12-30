@@ -83,6 +83,11 @@ from shared.protocol.stack_trace import (
 from shared.protocol.start import StartRequest
 from shared.protocol.step_in import StepInRequest
 from shared.protocol.stop import StopRequest
+from shared.protocol.sym_search import (
+    SymSearchModuleResult,
+    SymSearchRequest,
+    SymSearchResponse,
+)
 from shared.protocol.sym_stat import (
     ModuleSymbolStatus,
     SymbolIndexStatus,
@@ -127,6 +132,7 @@ RequestType = Annotated[
     | StartRequest
     | StepInRequest
     | StopRequest
+    | SymSearchRequest
     | SymStatRequest
     | ThreadsRequest
     | TracepointRequest
@@ -152,6 +158,7 @@ ResponseType = (
     | TracepointResponse
     | ThreadsResponse
     | DiagnoseHangResponse
+    | SymSearchResponse
     | SymStatResponse
     | dict[str, Any]
     | None
@@ -199,6 +206,8 @@ __all__ = [
     "ModuleSymbolStatus",
     "SymbolIndexStatus",
     "SymStatResponse",
+    "SymSearchModuleResult",
+    "SymSearchResponse",
     "PROTOCOL_VERSION",
     "serialize",
     "make_request",
@@ -225,6 +234,7 @@ __all__ = [
     "StartRequest",
     "StepInRequest",
     "StopRequest",
+    "SymSearchRequest",
     "SymStatRequest",
     "ThreadsRequest",
     "ThreadsResponse",

@@ -31,6 +31,11 @@ from shared.protocol.handles import (
 from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
+from shared.protocol.sym_search import (
+    SymSearchModuleResult,
+    SymSearchRequest,
+    SymSearchResponse,
+)
 from shared.protocol.sym_stat import (
     ModuleSymbolStatus,
     SymbolIndexStatus,
@@ -450,6 +455,82 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
         with self.assertRaises(ValidationError):
             LibModuleEntry.model_validate(
                 {"loadAddress": "0x1000", "name": "a.so", "buildId": "1"}
+            )
+
+    def test_sym_search_request_schema(self) -> None:
+        default_req = SymSearchRequest()
+        self.assertEqual(default_req.command, "sym-search")
+        self.assertIsNone(default_req.pattern)
+        self.assertIsNone(default_req.pid)
+        self.assertFalse(default_req.all)
+        self.assertEqual(SymSearchRequest.response_type, SymSearchResponse)
+
+        parsed = make_request(
+            {
+                "command": "sym-search",
+                "pattern": "my_func",
+                "pid": 1234,
+                "all": True,
+            }
+        )
+        self.assertIsInstance(parsed, SymSearchRequest)
+        assert isinstance(parsed, SymSearchRequest)
+        self.assertEqual(parsed.pattern, "my_func")
+        self.assertEqual(parsed.pid, 1234)
+        self.assertTrue(parsed.all)
+
+    def test_sym_search_response_schema(self) -> None:
+        resp = SymSearchResponse(
+            process_id=1234,
+            modules=[
+                SymSearchModuleResult(
+                    module_name="libfoo.so",
+                    base_address="0x1000",
+                    matches=["foo::my_func"],
+                ),
+                SymSearchModuleResult(
+                    module_name="zircon.elf",
+                    base_address="0xffffffff80002000",
+                    matches=["kernel::my_func"],
+                ),
+            ],
+            truncated=True,
+        )
+        wire = serialize(Response(success=True, body=resp))
+        raw = json.loads(wire)
+        self.assertEqual(raw["body"]["process_id"], 1234)
+        self.assertEqual(
+            raw["body"]["modules"],
+            [
+                {
+                    "module_name": "libfoo.so",
+                    "base_address": "0x1000",
+                    "matches": ["foo::my_func"],
+                },
+                {
+                    "module_name": "zircon.elf",
+                    "base_address": "0xffffffff80002000",
+                    "matches": ["kernel::my_func"],
+                },
+            ],
+        )
+        self.assertTrue(raw["body"]["truncated"])
+
+        decoded = deserialize_response(wire, SymSearchRequest(pattern="main"))
+        self.assertTrue(decoded.success)
+        self.assertEqual(decoded.body, resp)
+
+        bad_camel = (
+            '{"success": true, "message": null, "events": null, "body": '
+            '{"process_id": 1234, "modules": [{"moduleName": "libfoo.so", '
+            '"baseAddress": "0x1000"}]}}'
+        )
+        with self.assertRaises(ValidationError):
+            deserialize_response(bad_camel, SymSearchRequest())
+
+        with self.assertRaises(ValidationError):
+            SymSearchModuleResult.model_validate(
+                {"module_name": "libfoo.so", "base_address": 0x1000}
             )
 
 

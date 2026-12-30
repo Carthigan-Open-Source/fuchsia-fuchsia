@@ -73,9 +73,11 @@ On transport-sensitive driver hosts, use these non-pausing workflows:
   ```
 
 - Query session and process state with non-pausing commands: `driver-list`,
-  `get-state`, `threads`, `modules`, `libs`, `aspace`, `handles`, `console`
-  without `-t`, and address-only `mem-read` without `-t`. Note that `modules`
-  and `libs` switch a weak attach to a strong attach.
+  `get-state`, `threads`, `modules`, `libs`, `sym-search`, `aspace`, `handles`,
+  `console` without `-t`, and address-only `mem-read` without `-t`. Note that
+  `modules` and `libs` switch a weak attach to a strong attach. `sym-search`
+  searches only modules with loaded symbols. On a weak attach, it returns no
+  matches until `modules` or `libs` loads the symbols.
 - Sample variables, expressions, or backtraces with `tracepoint` probes at a
   code location or a `-w 0x...` hex address (see [Breakpoints, watchpoints, and
   tracepoints](breakpoints_watchpoints_and_tracepoints.md)).
