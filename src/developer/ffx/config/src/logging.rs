@@ -74,6 +74,23 @@ impl std::str::FromStr for LogDestination {
     }
 }
 
+impl LogDestination {
+    /// Returns the raw CLI argument string for `-o` / `--log-output` (without the
+    /// human-readable `"File: "` prefix used by `Display`), or `None` for internal
+    /// destinations that cannot be passed on the command line.
+    pub fn to_cli_arg(&self) -> Option<String> {
+        match self {
+            Self::Stdout => Some("stdout".to_string()),
+            Self::Stderr => Some("stderr".to_string()),
+            Self::File(path) => path.to_str().map(|s| match s {
+                "stdout" | "stderr" | "-" => format!("./{s}"),
+                _ => s.to_owned(),
+            }),
+            Self::TestWriter | Self::Global => None,
+        }
+    }
+}
+
 impl std::fmt::Display for LogDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let value = match self {
@@ -142,6 +159,16 @@ pub fn reset_log_file() -> std::result::Result<(), LoggingError> {
     Ok(())
 }
 
+/// Returns the path of the active global log file, if default global file logging was
+/// initialized.
+///
+/// This tracks only the default global log file (updated by [`change_log_file`] and
+/// [`reset_log_file`]); passing an explicit [`LogDestination::File`] to [`init`] skips the global
+/// holder, so this still returns `None`.
+pub fn active_log_file() -> Option<PathBuf> {
+    log_file_holder().map(|lfh| lfh.current_path.clone())
+}
+
 // The singleton object that will track the information we need. Along with
 // providing the implementation of the global functions, it can return a
 // resettable Write object that can be stored in the tracing_subscriber's file
@@ -149,12 +176,13 @@ pub fn reset_log_file() -> std::result::Result<(), LoggingError> {
 #[derive(Debug)]
 struct LogFileHolder {
     orig_path: PathBuf,
+    current_path: PathBuf,
     writer: Arc<RwLock<File>>,
 }
 
 impl LogFileHolder {
     fn new(path: PathBuf, f: File) -> Self {
-        Self { orig_path: path, writer: Arc::new(RwLock::new(f)) }
+        Self { orig_path: path.clone(), current_path: path, writer: Arc::new(RwLock::new(f)) }
     }
 
     fn get_resettable_writer(&self) -> ResettableWriter {
@@ -166,6 +194,7 @@ impl LogFileHolder {
         let mut w = self.writer.write().unwrap_or_else(|e| e.into_inner());
         // Replace the writer.  The underlying File will be flushed and closed.
         *w = file;
+        self.current_path = path.to_path_buf();
         Ok(())
     }
 
@@ -650,5 +679,50 @@ mod tests {
         // When log_destination is None and log.dir is unresolvable, init() should succeed gracefully.
         let res = init(&ctx, false, &None);
         assert!(res.is_ok(), "init should succeed even if default log file cannot be initialized");
+    }
+
+    #[test]
+    fn test_log_destination_to_cli_arg() {
+        assert_eq!(LogDestination::Stdout.to_cli_arg(), Some("stdout".to_string()));
+        assert_eq!(LogDestination::Stderr.to_cli_arg(), Some("stderr".to_string()));
+        assert_eq!(
+            LogDestination::File(PathBuf::from("/tmp/my.log")).to_cli_arg(),
+            Some("/tmp/my.log".to_string())
+        );
+        for sentinel in ["stdout", "stderr", "-"] {
+            let arg = LogDestination::File(PathBuf::from(sentinel)).to_cli_arg().unwrap();
+            assert_eq!(arg, format!("./{sentinel}"));
+            assert_eq!(
+                arg.parse::<LogDestination>().unwrap(),
+                LogDestination::File(PathBuf::from(format!("./{sentinel}")))
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = PathBuf::from(OsString::from_vec(vec![b'/', b't', 0xff]));
+            assert_eq!(LogDestination::File(non_utf8).to_cli_arg(), None);
+        }
+        assert_eq!(LogDestination::TestWriter.to_cli_arg(), None);
+        assert_eq!(LogDestination::Global.to_cli_arg(), None);
+    }
+
+    #[test]
+    fn test_log_file_holder_tracks_active_path() {
+        let dir = tempdir().unwrap();
+        let orig = dir.path().join("ffx.log");
+        let switched = dir.path().join("repo_devhost.log");
+
+        let f = open_log_file(&orig).unwrap();
+        let mut holder = LogFileHolder::new(orig.clone(), f);
+        assert_eq!(holder.current_path, orig);
+
+        holder.change_log_file(&switched).unwrap();
+        assert_eq!(holder.current_path, switched);
+        assert!(switched.exists());
+
+        holder.reset_log_file().unwrap();
+        assert_eq!(holder.current_path, orig);
     }
 }

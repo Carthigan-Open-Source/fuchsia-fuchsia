@@ -224,6 +224,30 @@ impl<'a> ConfigQuery<'a> {
         })
     }
 
+    fn convert<T: TryConvert>(
+        &self,
+        ctx: &EnvironmentContext,
+        cv: ConfigValue,
+        file_checked: bool,
+    ) -> Result<T, ConfigError> {
+        let observed = match (self.level, self.name, cv.value()) {
+            (None, Some(name), Some(value)) => {
+                ctx.query_observer().map(|obs| (name, obs, value.clone()))
+            }
+            _ => None,
+        };
+        let val = self.add_key_to_error(T::try_convert(cv))?;
+        if let Some((name, obs, value)) = observed {
+            obs.on_query(crate::ObservedQuery {
+                key: name,
+                select: self.select,
+                file_checked,
+                value,
+            });
+        }
+        Ok(val)
+    }
+
     /// Get an optional value along with its source information, if present.
     pub fn get_optional_with_source<T>(
         &self,
@@ -236,7 +260,7 @@ impl<'a> ConfigQuery<'a> {
         match self.eval_config_value::<T>(context) {
             Ok(cv) => {
                 let source = cv.source.clone();
-                let val = self.add_key_to_error(T::try_convert(cv))?;
+                let val = self.convert(context, cv, false)?;
                 Ok((val, source))
             }
             Err(ConfigError::BadValue { .. }) => {
@@ -249,6 +273,16 @@ impl<'a> ConfigQuery<'a> {
 
     /// Get a value with the normal processing of substitution strings
     pub fn get<T>(&self, context: &EnvironmentContext) -> Result<T, ConfigError>
+    where
+        T: TryConvert + ValueStrategy,
+    {
+        T::validate_query(self)?;
+        let cv = self.eval_config_value::<T>(context)?;
+        self.convert(context, cv, false)
+    }
+
+    /// Get a value with normal processing without notifying the context's query observer.
+    pub fn get_unrecorded<T>(&self, context: &EnvironmentContext) -> Result<T, ConfigError>
     where
         T: TryConvert + ValueStrategy,
     {
@@ -279,7 +313,7 @@ impl<'a> ConfigQuery<'a> {
                 ConfigError::KeyNotFound
             }
         })?;
-        let val = self.add_key_to_error(T::try_convert(cv))?;
+        let val = self.convert(context, cv, false)?;
         Ok((val, source))
     }
 
@@ -292,7 +326,7 @@ impl<'a> ConfigQuery<'a> {
 
         T::validate_query(self)?;
         let cv = self.eval_config_value::<T>(ctx)?.recursive_map(&file_check);
-        self.add_key_to_error(T::try_convert(cv))
+        self.convert(ctx, cv, true)
     }
 
     /// Get a file value along with its source information.
@@ -316,7 +350,7 @@ impl<'a> ConfigQuery<'a> {
                 ConfigError::KeyNotFound
             }
         })?;
-        let val = self.add_key_to_error(T::try_convert(cv))?;
+        let val = self.convert(ctx, cv, true)?;
         Ok((val, source))
     }
 
@@ -382,6 +416,7 @@ mod test {
     use crate::storage::Config;
     use crate::{ConfigMap, EnvironmentContext};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     #[test]
     fn test_strict_query_env_var_failure_message() {
@@ -509,5 +544,112 @@ mod test {
             }
             other => panic!("expected ConfigError::ConversionFailed, got {:?}", other),
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingObserver {
+        events: std::sync::Mutex<Vec<(String, SelectMode, bool, Value)>>,
+    }
+
+    impl RecordingObserver {
+        fn take(&self) -> Vec<(String, SelectMode, bool, Value)> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    impl crate::ConfigQueryObserver for RecordingObserver {
+        fn on_query(&self, query: crate::ObservedQuery<'_>) {
+            self.events.lock().unwrap().push((
+                query.key.to_string(),
+                query.select,
+                query.file_checked,
+                query.value,
+            ));
+        }
+    }
+
+    #[test]
+    fn test_query_observer_notifies_evaluated_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("exists.key");
+        std::fs::write(&existing, "key").unwrap();
+        let missing = dir.path().join("missing.key");
+
+        let env = crate::test_env()
+            .runtime_config("obs.str", "hello")
+            .runtime_config("obs.null_val", Value::Null)
+            .runtime_config("obs.files", serde_json::json!([missing, existing]))
+            .user_config("obs.multi", serde_json::json!(["u1"]))
+            .runtime_config("obs.multi", serde_json::json!(["r1"]))
+            .build()
+            .unwrap();
+        let ctx = &env.context;
+        let observer = Arc::new(RecordingObserver::default());
+        ctx.set_query_observer(Some(observer.clone()));
+
+        assert_eq!(ctx.get::<String, _>("obs.str").unwrap(), "hello");
+        assert_eq!(ctx.get_with_source::<String, _>("obs.str").unwrap().0, "hello");
+        assert_eq!(ctx.get_optional_with_source::<Option<u64>, _>("obs.null_val").unwrap().0, None);
+        assert_eq!(
+            ctx.query("obs.multi")
+                .select(SelectMode::All)
+                .build()
+                .get::<Vec<Value>>(ctx)
+                .unwrap()
+                .len(),
+            2,
+        );
+        assert_eq!(
+            ctx.query("obs.files").build().get_file::<Vec<PathBuf>>(ctx).unwrap(),
+            vec![existing.clone()],
+        );
+        assert_eq!(
+            ctx.query("obs.files").build().get_file_with_source::<Vec<PathBuf>>(ctx).unwrap().0,
+            vec![existing.clone()],
+        );
+
+        let existing_str = existing.to_str().unwrap();
+        assert_eq!(
+            observer.take(),
+            vec![
+                ("obs.str".into(), SelectMode::First, false, serde_json::json!("hello")),
+                ("obs.str".into(), SelectMode::First, false, serde_json::json!("hello")),
+                ("obs.null_val".into(), SelectMode::First, false, Value::Null),
+                ("obs.multi".into(), SelectMode::All, false, serde_json::json!([["r1"], ["u1"]])),
+                ("obs.files".into(), SelectMode::First, true, serde_json::json!([existing_str])),
+                ("obs.files".into(), SelectMode::First, true, serde_json::json!([existing_str])),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_query_observer_skips_unrecorded_and_failed_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::test_env()
+            .runtime_config("obs.str", "hello")
+            .runtime_config("obs.num_bad", "not_a_number")
+            .runtime_config("obs.missing_only", dir.path().join("missing.key").to_str().unwrap())
+            .build()
+            .unwrap();
+        let ctx = &env.context;
+        let observer = Arc::new(RecordingObserver::default());
+        ctx.set_query_observer(Some(observer.clone()));
+
+        let _: String = ctx.query("obs.str").build().get_raw(ctx).unwrap();
+        let _: String = ctx.get_unrecorded("obs.str").unwrap();
+        let _: String =
+            ctx.query("obs.str").level(Some(ConfigLevel::Runtime)).build().get(ctx).unwrap();
+        assert_eq!(ctx.get::<Option<String>, _>("obs.unset").unwrap(), None);
+        assert!(ctx.get::<u64, _>("obs.num_bad").is_err());
+        assert!(
+            ctx.query("obs.str")
+                .select(SelectMode::All)
+                .build()
+                .get_with_source::<Vec<Value>>(ctx)
+                .is_err()
+        );
+        assert!(ctx.query("obs.missing_only").build().get_file::<PathBuf>(ctx).is_err());
+
+        assert!(observer.take().is_empty());
     }
 }

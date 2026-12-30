@@ -12,11 +12,14 @@ use camino::{Utf8Path, Utf8PathBuf};
 use ffx_config_domain::ConfigDomain;
 use fho_metadata::FhoToolMetadata;
 use sdk::{Sdk, SdkRoot};
+use serde_json::Value;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 
@@ -69,6 +72,43 @@ pub enum ContextError {
 /// A name for the type used as an environment variable mapping for isolation override
 pub(crate) type EnvVars = HashMap<String, String>;
 
+/// Metadata and evaluated value passed to [`ConfigQueryObserver::on_query`].
+#[derive(Debug)]
+pub struct ObservedQuery<'a> {
+    pub key: &'a str,
+    pub select: crate::SelectMode,
+    pub file_checked: bool,
+    pub value: Value,
+}
+
+/// Observer notified after a successful named, non-level-scoped configuration query on an
+/// [`EnvironmentContext`].
+///
+/// `query.value` is already evaluated after macro expansion, array handling, and (when
+/// `query.file_checked` is true) file checks. Performing recorded config queries on the same
+/// context inside `on_query` will re-enter the observer; use
+/// [`EnvironmentContext::get_unrecorded`] instead.
+pub trait ConfigQueryObserver: Send + Sync + std::fmt::Debug {
+    fn on_query(&self, query: ObservedQuery<'_>);
+}
+
+/// Wrapper around the optional [`ConfigQueryObserver`] whose `Debug` impl summarizes presence
+/// instead of dumping the observer's internal state into `EnvironmentContext` logs.
+#[derive(Clone, Default)]
+struct QueryObserverSlot(Arc<Mutex<Option<Arc<dyn ConfigQueryObserver>>>>);
+
+impl std::fmt::Debug for QueryObserverSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.try_lock() {
+            Ok(guard) => f.write_str(if guard.is_some() { "Some(..)" } else { "None" }),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                f.write_str(if e.into_inner().is_some() { "Some(..)" } else { "None" })
+            }
+            Err(std::sync::TryLockError::WouldBlock) => f.write_str("<locked>"),
+        }
+    }
+}
+
 /// Contextual information about where this instance of ffx is running
 #[derive(Clone, Debug)]
 pub struct EnvironmentContext {
@@ -83,6 +123,11 @@ pub struct EnvironmentContext {
     override_target_spec: Option<Option<String>>,
     /// if true, do not read or write any environment files.
     pub(crate) no_environment: bool,
+    query_observer: QueryObserverSlot,
+    /// `TypeId`-keyed per-context store holding at most one `Arc<T>` per concrete type (shared
+    /// across clones), letting higher-layer crates attach per-invocation state without adding
+    /// domain types to `ffx_config`.
+    extensions: Arc<Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
 }
 
 impl std::cmp::PartialEq for EnvironmentContext {
@@ -192,6 +237,8 @@ impl EnvironmentContext {
             override_target_spec: None,
             self_path: sdk::invoked_exe_path().expect("determining the ffx executable path"),
             no_environment,
+            query_observer: QueryObserverSlot::default(),
+            extensions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -209,6 +256,8 @@ impl EnvironmentContext {
             override_target_spec: None,
             config: Config::new(None, None, None, runtime_args.clone(), ConfigMap::new()),
             self_path: sdk::invoked_exe_path().expect("determining the ffx executable path"),
+            query_observer: QueryObserverSlot::default(),
+            extensions: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // Since environment variables won't be
@@ -563,6 +612,71 @@ impl EnvironmentContext {
         U: Into<ConfigQueryBuilder<'a>>,
     {
         self.query(with).build().get_optional(self)
+    }
+
+    /// A shorthand for querying a value without notifying any attached [`ConfigQueryObserver`].
+    pub fn get_unrecorded<'a, T, U>(&'a self, with: U) -> Result<T, ConfigError>
+    where
+        T: TryConvert + ValueStrategy,
+        U: Into<ConfigQueryBuilder<'a>>,
+    {
+        self.query(with).build().get_unrecorded(self)
+    }
+
+    /// Attaches or clears a [`ConfigQueryObserver`] invoked after successful named,
+    /// non-level-scoped config queries on this context (and its clones), returning the
+    /// previously attached observer if any.
+    ///
+    /// Do not store a cloned [`EnvironmentContext`] inside an observer or extension: the shared
+    /// `Arc` reference creates an unbreakable cycle.
+    pub fn set_query_observer(
+        &self,
+        observer: Option<Arc<dyn ConfigQueryObserver>>,
+    ) -> Option<Arc<dyn ConfigQueryObserver>> {
+        let mut guard = self.query_observer.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::mem::replace(&mut *guard, observer);
+        drop(guard);
+        prev
+    }
+
+    pub(crate) fn query_observer(&self) -> Option<Arc<dyn ConfigQueryObserver>> {
+        self.query_observer.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Returns the typed extension for `T` previously attached to this context (or any clone).
+    ///
+    /// Extensions are stored in a `TypeId`-keyed map holding at most one `Arc<T>` per concrete
+    /// type, allowing higher-layer crates to attach per-invocation state without adding domain
+    /// types to `ffx_config`.
+    pub fn get_extension<T: Any + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let map = self.extensions.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&TypeId::of::<T>()).and_then(|ext| Arc::clone(ext).downcast::<T>().ok())
+    }
+
+    /// Returns the typed extension for `T`, initializing and storing it via `init` if absent.
+    ///
+    /// Note: `init` runs while `self.extensions` is locked, so calling another `*_extension`
+    /// method on `self` inside `init` will self-deadlock on the non-reentrant `Mutex`.
+    pub fn get_or_insert_extension<T: Any + Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        let mut map = self.extensions.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(init()) as Arc<dyn Any + Send + Sync>);
+        Arc::clone(entry).downcast::<T>().expect("extension type matches TypeId")
+    }
+
+    /// Stores or replaces a typed extension on this context (shared across clones).
+    ///
+    /// Do not store a cloned [`EnvironmentContext`] inside an extension: the shared `Arc`
+    /// reference creates an unbreakable cycle.
+    pub fn set_extension<T: Any + Send + Sync + 'static>(&self, value: T) {
+        let mut map = self.extensions.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = map.insert(TypeId::of::<T>(), Arc::new(value) as Arc<dyn Any + Send + Sync>);
+        drop(map);
+        drop(prev);
     }
 
     /// A shorthand for querying a value and its source information.
@@ -1401,5 +1515,103 @@ mod test {
         .unwrap();
         ctx.self_path = no_version_exe_path;
         assert_eq!(ctx.build_info().build_version, None);
+    }
+
+    #[fuchsia::test]
+    fn test_typed_extensions_shared_across_clones() {
+        #[derive(Debug)]
+        struct Counter(Mutex<u32>);
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Label(&'static str);
+
+        let ctx =
+            EnvironmentContext::no_context(ExecutableKind::Test, ConfigMap::new(), None, true)
+                .unwrap();
+        let cloned = ctx.clone();
+
+        assert!(ctx.get_extension::<Counter>().is_none());
+        let counter = ctx.get_or_insert_extension(|| Counter(Mutex::new(1)));
+        *counter.0.lock().unwrap() = 42;
+
+        // Visible through clones and distinct extension types do not collide.
+        let from_clone = cloned.get_extension::<Counter>().expect("counter extension");
+        assert_eq!(*from_clone.0.lock().unwrap(), 42);
+        assert!(ctx.get_extension::<Label>().is_none());
+
+        cloned.set_extension(Label("first"));
+        assert_eq!(ctx.get_extension::<Label>().as_deref(), Some(&Label("first")));
+        ctx.set_extension(Label("second"));
+        assert_eq!(cloned.get_extension::<Label>().as_deref(), Some(&Label("second")));
+    }
+
+    #[fuchsia::test]
+    fn test_debug_summarizes_query_observer() {
+        #[derive(Debug)]
+        struct SentinelObserver(#[allow(dead_code)] &'static str);
+
+        impl ConfigQueryObserver for SentinelObserver {
+            fn on_query(&self, _query: ObservedQuery<'_>) {}
+        }
+
+        #[derive(Debug)]
+        struct SentinelExt(#[allow(dead_code)] &'static str);
+
+        let ctx =
+            EnvironmentContext::no_context(ExecutableKind::Test, ConfigMap::new(), None, true)
+                .unwrap();
+        assert!(format!("{ctx:?}").contains("query_observer: None"));
+
+        ctx.set_query_observer(Some(Arc::new(SentinelObserver("SECRET_OBSERVER_STATE"))));
+        ctx.set_extension(SentinelExt("SECRET_EXT_STATE"));
+
+        let dbg = format!("{ctx:?}");
+        assert!(dbg.contains("query_observer: Some(..)"), "got: {dbg}");
+        assert!(!dbg.contains("SECRET_OBSERVER_STATE"), "leaked observer state: {dbg}");
+        assert!(!dbg.contains("SECRET_EXT_STATE"), "leaked extension state: {dbg}");
+        assert!(ctx.set_query_observer(None).is_some());
+        assert!(format!("{ctx:?}").contains("query_observer: None"));
+    }
+
+    #[fuchsia::test]
+    fn test_replacing_observer_and_extension_drops_outside_lock() {
+        #[derive(Debug)]
+        struct ReentrantObserver(EnvironmentContext);
+
+        impl ConfigQueryObserver for ReentrantObserver {
+            fn on_query(&self, _query: ObservedQuery<'_>) {}
+        }
+
+        impl Drop for ReentrantObserver {
+            fn drop(&mut self) {
+                let _ = self.0.query_observer();
+            }
+        }
+
+        struct ReentrantExt(Option<EnvironmentContext>);
+
+        impl Drop for ReentrantExt {
+            fn drop(&mut self) {
+                if let Some(ctx) = &self.0 {
+                    let _ = ctx.get_extension::<Self>();
+                }
+            }
+        }
+
+        let ctx =
+            EnvironmentContext::no_context(ExecutableKind::Test, ConfigMap::new(), None, true)
+                .unwrap();
+        let ctx_clone = ctx.clone();
+        ctx.set_query_observer(Some(Arc::new(ReentrantObserver(ctx_clone.clone()))));
+        // Replace and drop the previous observer while the context stays usable.
+        let prev = ctx.set_query_observer(None);
+        drop(prev);
+        assert!(ctx.query_observer().is_none());
+
+        ctx.set_extension(ReentrantExt(Some(ctx_clone)));
+        // Replace with `None` so dropping the previous value re-enters outside the lock without
+        // retaining an `Arc` cycle on `ctx`.
+        ctx.set_extension(ReentrantExt(None));
+        assert!(ctx.get_extension::<ReentrantExt>().is_some());
     }
 }
