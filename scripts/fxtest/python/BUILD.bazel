@@ -26,6 +26,7 @@ _BINARY_SOURCES = [
     "selection_action.py",
     "selection_types.py",
     "summary.py",
+    "target_registry.py",
     "test_list_file.py",
     "tests_json_file.py",
 ]
@@ -143,3 +144,15 @@ _TEST_DATA = {
         "tests_json_file",
     ]
 ]
+
+host_py_test(
+    name = "target_registry_test",
+    srcs = _BINARY_SOURCES + [
+        "main.py",
+        "tests/target_registry_test.py",
+    ],
+    imports = ["."],
+    main = "tests/target_registry_test.py",
+    test_args = ["-v"],
+    deps = _BINARY_DEPS + ["//third_party/parameterized"],
+)
