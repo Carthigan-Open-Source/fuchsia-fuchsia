@@ -65,6 +65,8 @@ Public headers group DAP request records and handlers into these areas:
 - Symbol search queries (`request_sym_search.h`):
   `dap::ZxdbModuleSymbolSearchResults`, `dap::ZxdbSymSearchRequest`,
   `dap::ZxdbSymSearchResponse`, and `zxdb::OnRequestZxdbSymSearch`.
+- Nearest symbol queries (`request_sym_near.h`): `dap::ZxdbSymNearRequest`,
+  `dap::ZxdbSymNearResponse`, and `zxdb::OnRequestZxdbSymNear`.
 
 ## Invariants
 
@@ -111,6 +113,13 @@ Handler implementations must preserve these invariants:
   pattern matches the `::`-joined name of each symbol. It returns `::`-joined
   names, capped at `kSymSearchDefaultLimit` (200) matches across loaded modules
   sorted by name, unless `req.all` is `true`.
+- `OnRequestZxdbSymNear` requires a non-empty `req.expression` and exactly one
+  of `processId` or `frameId`. It evaluates `req.expression` like the console
+  `sym-near` verb, so numeric literals follow zxdb expression rules. With
+  `frameId`, it evaluates in the frame context and the thread must be stopped.
+  With `processId`, it evaluates in the process context and never requires a
+  stopped thread. It returns `address` as `dap::integer` and formats
+  `symbolOffset` as a `0x`-prefixed hex string.
 - `OnRequestEvaluate` requires `req.frameId`, rejects `"hover"` requests, and
   evaluates `req.expression` directly via `EvalExpression` without mutating
   `ConsoleContext` selections or running console verbs.

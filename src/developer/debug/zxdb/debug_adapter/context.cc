@@ -47,6 +47,7 @@
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_stacktrace.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_step_in.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_step_out.h"
+#include "src/developer/debug/zxdb/debug_adapter/handlers/request_sym_near.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_sym_search.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_sym_stat.h"
 #include "src/developer/debug/zxdb/debug_adapter/handlers/request_terminate.h"
@@ -380,6 +381,14 @@ void DebugAdapterContext::Init() {
         DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
             << "ZxdbLibsRequest received";
         OnRequestZxdbLibs(this, req, std::move(callback));
+      });
+
+  dap_->registerHandler(
+      [this, func](const dap::ZxdbSymNearRequest& req,
+                   std::function<void(dap::ResponseOrError<dap::ZxdbSymNearResponse>)> callback) {
+        DEBUG_LOG_WITH_LOCATION(DebugAdapter, debug::FileLineFunction(__FILE__, __LINE__, func))
+            << "ZxdbSymNearRequest received";
+        OnRequestZxdbSymNear(this, req, std::move(callback));
       });
 
   dap_->registerHandler(
