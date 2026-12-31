@@ -263,6 +263,10 @@ bool UsbXhci::DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state) {
   return drained;
 }
 
+// Caller must confirm IsControllerHalted() or a ZX_OK DisableSlotCommand()
+// and issue BarrierBeforeRelease() before draining. clear_dcbaa requires
+// IsControllerHalted() and no prior ZX_OK DisableSlotCommand() (a running
+// xHC may read the entry, and a disabled slot may already be reused).
 void UsbXhci::DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state,
                                                bool clear_dcbaa) {
   if (clear_dcbaa && dcbaa_) {
@@ -291,9 +295,11 @@ bool UsbXhci::DrainDisabledSubtree(
     return state->GetSlot();
   };
 
+  bool any_slot_disabled = false;
   for (size_t i = 0; i < targets.size(); ++i) {
     const zx_status_t err = disable_status(i);
     if (err == ZX_OK) {
+      any_slot_disabled = true;
       continue;
     }
     const uint8_t slot = get_slot(targets[i]);
@@ -315,6 +321,11 @@ bool UsbXhci::DrainDisabledSubtree(
   bool root_drained = false;
   *root_error = ZX_OK;
   const bool controller_halted = IsControllerHalted();
+  if (controller_halted || any_slot_disabled) {
+    // Order prior halt or disable observation to completion before clearing
+    // dcbaa_[slot], completing requests, or unpinning rings.
+    BarrierBeforeRelease();
+  }
   for (size_t i = 0; i < targets.size(); ++i) {
     const zx_status_t err = disable_status(i);
     const bool slot_disabled = err == ZX_OK;
