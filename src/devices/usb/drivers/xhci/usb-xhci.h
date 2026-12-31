@@ -169,6 +169,10 @@ class UsbXhci : public fdf::DriverBase2,
   void UsbHciSetBusInterface(const usb_bus_interface_protocol_t* bus_intf);
   // Retrieves the max number of device slots supported by this host controller
   size_t UsbHciGetMaxDeviceCount();
+  // Enables or disables a non-EP0 endpoint; delegates to the 3-argument
+  // UsbHciEnableEndpoint() overload or UsbHciDisableEndpoint(), except
+  // !running_ returns ZX_ERR_IO_NOT_PRESENT before device_id validation and
+  // invalid device_id returns ZX_ERR_OUT_OF_RANGE.
   zx_status_t UsbHciEnableEndpoint(uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
                                    const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable);
   uint64_t UsbHciGetCurrentFrame();
@@ -192,6 +196,10 @@ class UsbXhci : public fdf::DriverBase2,
   // Queues a request and returns a promise
   fpromise::promise<OwnedRequest, void> UsbHciRequestQueue(OwnedRequest usb_request);
 
+  // Enables a non-EP0 endpoint. Returns ZX_ERR_IO_NOT_PRESENT if
+  // disconnecting, halted, or stopping; otherwise returns ZX_ERR_ALREADY_BOUND
+  // without modifying InputContext if the endpoint is already active (including
+  // while an earlier enable or disable is in flight).
   fpromise::promise<void, zx_status_t> UsbHciEnableEndpoint(
       uint32_t device_id, const usb_endpoint_descriptor_t* ep_desc,
       const usb_ss_ep_comp_descriptor_t* ss_com_desc);

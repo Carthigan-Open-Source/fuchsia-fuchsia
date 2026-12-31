@@ -1890,6 +1890,13 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
     if (state->IsDisconnecting() || IsHaltedOrStopping() || !state->GetInputContext()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
+    // Reject enabling an already-active endpoint (for example, when another
+    // client owns the interface) instead of letting TransferRing::Init() return
+    // ZX_ERR_BAD_STATE and tear down the controller.
+    index = XhciEndpointIndex(ep_desc->b_endpoint_address);
+    if (Endpoint* ep = state->TryGetEndpoint(index - 1); ep && ep->transfer_ring().active()) {
+      return fpromise::make_error_promise<zx_status_t>(ZX_ERR_ALREADY_BOUND);
+    }
     auto context = command_ring_.AllocateContext();
     if (!context) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
@@ -1902,13 +1909,19 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
         ep_desc->b_endpoint_address, &this->interrupter(state->GetInterrupterTarget()).ring(),
         &mmio_.value());
     if (status != ZX_OK) {
+      // Endpoint::Init() returns ZX_ERR_BAD_STATE if Shutdown()/Stop() races
+      // after IsHaltedOrStopping(). ScheduleTask() already ignores BAD_STATE
+      // once !Running(), so map !Running() failures to ZX_ERR_IO_NOT_PRESENT
+      // for a consistent disconnect status while keeping Running() faults.
+      if (!Running()) {
+        status = ZX_ERR_IO_NOT_PRESENT;
+      }
       return fpromise::make_error_promise<zx_status_t>(status);
     }
 
     // Read Input Slot Context (6.2.2) and raise CONTEXT_ENTRIES if needed.
     SlotContext slot_context = ReadSlotContext(input_context, slot_size_bytes_);
     const uint32_t context_entries = slot_context.CONTEXT_ENTRIES();
-    index = XhciEndpointIndex(ep_desc->b_endpoint_address);
     if (index >= context_entries) {
       slot_context.set_CONTEXT_ENTRIES(index + 1);
     }
