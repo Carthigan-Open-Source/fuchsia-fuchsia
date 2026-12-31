@@ -640,4 +640,61 @@ class ZxdbSymStatResponse(Response):
     body: ZxdbSymStatResponseBody
 
 
+class ZxdbSymNearArguments(DapBaseModel):
+    """Arguments for `zxdb.SymNear` request.
+
+    Attributes:
+        expression: Non-empty address expression to evaluate and symbolize
+            in process or stack-frame context, for example `"0x1234"`,
+            `"main"`, or `"$reg(pc)"`. Numeric literals follow zxdb
+            expression rules.
+        process_id: Process ID (KOID) for process-scoped evaluation.
+            Mutually exclusive with `frame_id`.
+        frame_id: DAP stack frame ID for frame-scoped evaluation (the frame's
+            thread must be stopped). Mutually exclusive with `process_id`.
+    """
+
+    expression: str
+    process_id: int | None = None
+    frame_id: int | None = None
+
+    @model_validator(mode="after")
+    def validate_args(self) -> ZxdbSymNearArguments:
+        if not self.expression.strip():
+            raise ValueError("Address expression is required")
+        if (self.process_id is None) == (self.frame_id is None):
+            raise ValueError("Specify exactly one of process_id or frame_id")
+        return self
+
+
+class ZxdbSymNearResponseBody(DapBaseModel):
+    """Body of response to `zxdb.SymNear` request.
+
+    Attributes:
+        address: Resolved 64-bit address as a signed 64-bit DAP integer
+            (two's complement for high kernel addresses).
+        symbol_name: Full name of the nearest symbol if symbolized and named.
+        symbol_offset: `0x`-prefixed hex string of the 64-bit unsigned byte
+            offset from the start of the symbol (for example, `"0x0"` or
+            `"0x24"`), if known.
+        file: Source file path when valid line-table information is available.
+        line: 1-based source line number when valid line-table information is
+            available.
+        column: 1-based source column number when available.
+    """
+
+    address: int
+    symbol_name: str | None = None
+    symbol_offset: str | None = None
+    file: str | None = None
+    line: int | None = None
+    column: int | None = None
+
+
+class ZxdbSymNearResponse(Response):
+    """Response to `zxdb.SymNear` request."""
+
+    body: ZxdbSymNearResponseBody
+
+
 AsyncTaskNode.model_rebuild()

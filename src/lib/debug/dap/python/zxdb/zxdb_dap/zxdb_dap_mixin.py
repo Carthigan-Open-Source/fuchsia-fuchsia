@@ -24,6 +24,8 @@ from zxdb_dap.models import (
     ZxdbSetTracepointsArguments,
     ZxdbSetTracepointsResponse,
     ZxdbStackTraceResponse,
+    ZxdbSymNearArguments,
+    ZxdbSymNearResponse,
     ZxdbSymSearchArguments,
     ZxdbSymSearchResponse,
     ZxdbSymStatArguments,
@@ -289,3 +291,20 @@ class ZxdbDapMixin:
         """
         resp = await self._send_request("zxdb.Libs", args)
         return ZxdbLibsResponse.model_validate(resp)
+
+    async def zxdb_sym_near(
+        self: SupportsSendRequest,
+        args: ZxdbSymNearArguments,
+    ) -> ZxdbSymNearResponse:
+        """Sends a custom zxdb.SymNear request.
+
+        Args:
+            args: Arguments containing an address expression and
+                process_id and/or frame_id scope.
+
+        Returns:
+            ZxdbSymNearResponse: Response containing the resolved integer
+                address and optional symbol and source location details.
+        """
+        resp = await self._send_request("zxdb.SymNear", args)
+        return ZxdbSymNearResponse.model_validate(resp)
