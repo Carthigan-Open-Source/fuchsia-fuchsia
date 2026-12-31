@@ -905,9 +905,22 @@ fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
               RemoveSubtreeFromBusOnDdkDispatcher(root, removable_downstream, root_error);
           if (status != ZX_OK) {
             completer.complete_error(status);
-            return;
+          } else {
+            completer.complete_ok();
           }
-          completer.complete_ok();
+          // Wake kPrimaryInterrupter after resolving the bridge because
+          // synchronous_executor does not wake itself on cross-thread resume.
+          // ZX_ERR_IO_NOT_PRESENT is expected when the interrupter is not
+          // running (before Start(), after StartIrqThread() failure, or after
+          // Stop()); teardown drains executors after
+          // ShutdownDdkInteractionDispatcher().
+          const zx_status_t wake_status =
+              PostDelayedTask(kPrimaryInterrupter, zx::time::infinite_past(),
+                              [this] { RunUntilIdle(kPrimaryInterrupter); });
+          if (wake_status != ZX_OK && wake_status != ZX_ERR_IO_NOT_PRESENT) {
+            fdf::warn("Failed to wake primary interrupter after DeviceOffline: {}",
+                      zx_status_get_string(wake_status));
+          }
         });
         return bridge.consumer.promise_or(fpromise::error(ZX_ERR_IO_NOT_PRESENT));
       })

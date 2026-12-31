@@ -217,7 +217,12 @@ class UsbXhci : public fdf::DriverBase2,
 
   bool Running() const;
 
-  // Offlines a device slot, removing its device node from the topology.
+  // Offlines a device slot, removing its device node from the topology. Callers
+  // should schedule this promise on kPrimaryInterrupter; when the removal
+  // closure runs on ddk_interaction_dispatcher_, it posts a wake to
+  // kPrimaryInterrupter so continuations run without waiting for another IRQ
+  // (if the closure is canceled during teardown, teardown drains executors
+  // afterward).
   fpromise::promise<void, zx_status_t> DeviceOffline(uint32_t slot);
 
   // Onlines a device, publishing a device node in the DDK.

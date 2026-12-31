@@ -1070,6 +1070,35 @@ class XhciHarness : public ::testing::Test {
     }
   }
 
+  using PostDelayedTaskHook =
+      fit::function<std::optional<zx_status_t>(uint16_t, zx::time, fit::closure)>;
+  void SetPostDelayedTaskHook(PostDelayedTaskHook hook) {
+    auto shared = std::make_shared<PostDelayedTaskHook>(std::move(hook));
+    {
+      fbl::AutoLock _(&post_delayed_task_lock_);
+      std::swap(post_delayed_task_hook_, shared);
+    }
+  }
+  void ClearPostDelayedTaskHook() {
+    std::shared_ptr<PostDelayedTaskHook> dropped;
+    {
+      fbl::AutoLock _(&post_delayed_task_lock_);
+      dropped = std::move(post_delayed_task_hook_);
+    }
+  }
+  std::optional<zx_status_t> OnPostDelayedTask(uint16_t interrupter, zx::time deadline,
+                                               fit::closure task) {
+    std::shared_ptr<PostDelayedTaskHook> hook;
+    {
+      fbl::AutoLock _(&post_delayed_task_lock_);
+      hook = post_delayed_task_hook_;
+    }
+    if (!hook || !*hook) {
+      return std::nullopt;
+    }
+    return (*hook)(interrupter, deadline, std::move(task));
+  }
+
   FakeTRB* crcr_next() {
     return FakeTRB::get(driver_test().RunInEnvironmentTypeContext<zx_paddr_t>(
         [](XhciTestEnvironment& env) { return env.fake_device().crcr()->next; }));
@@ -1321,6 +1350,11 @@ class XhciHarness : public ::testing::Test {
   async_dispatcher_t* bus_dispatcher_ = nullptr;
 
  private:
+  // Declared before driver_test_ so ddk_interaction_dispatcher_ stops before
+  // these members are destroyed.
+  fbl::Mutex post_delayed_task_lock_;
+  std::shared_ptr<PostDelayedTaskHook> post_delayed_task_hook_
+      __TA_GUARDED(post_delayed_task_lock_);
   std::optional<fdf_testing::ForegroundDriverTest<XhciTestConfig>> driver_test_;
   fbl::Mutex slot_lock_;
   std::vector<uint8_t> slot_freelist_ __TA_GUARDED(slot_lock_);
@@ -2488,7 +2522,18 @@ fpromise::promise<void, zx_status_t> Interrupter::Timeout(zx::time deadline) {
 }
 
 zx_status_t Interrupter::PostDelayedTask(zx::time deadline, fit::closure task) {
-  return active_ ? ZX_OK : ZX_ERR_IO_NOT_PRESENT;
+  if (!active_) {
+    return ZX_ERR_IO_NOT_PRESENT;
+  }
+  if (hci_) {
+    if (auto* harness = hci_->GetTestHarness<XhciHarness>()) {
+      if (auto status = harness->OnPostDelayedTask(interrupter_, deadline, std::move(task));
+          status.has_value()) {
+        return *status;
+      }
+    }
+  }
+  return ZX_OK;
 }
 
 // Enumerates a device as specified in xHCI section 4.3 starting from step 4
@@ -13181,6 +13226,154 @@ TEST_F(XhciMmioHarness, PostDelayedTaskChecksBoundsAndForwardsToInterrupter) {
   EXPECT_OK(xhci->PostDelayedTask(0, zx::time::infinite(), [] {}));
   xhci->interrupter(0).Stop();
   EXPECT_EQ(xhci->PostDelayedTask(0, zx::time::infinite(), [] {}), ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_F(XhciMmioHarness, DeviceOfflineWakesPrimaryInterrupterOnSuccessAndRemoveError) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  struct WakeCall {
+    uint16_t interrupter;
+    zx::time deadline;
+    fit::closure task;
+  };
+  struct WakeCapture {
+    fbl::Mutex lock;
+    std::vector<WakeCall> calls __TA_GUARDED(lock);
+    std::optional<zx_status_t> status_override __TA_GUARDED(lock);
+    libsync::Completion posted;
+    libsync::Completion release_post;
+  };
+  auto capture = std::make_shared<WakeCapture>();
+  auto clear_wake_hook = fit::defer([this] { ClearPostDelayedTaskHook(); });
+  SetPostDelayedTaskHook([capture](uint16_t interrupter, zx::time deadline,
+                                   fit::closure task) -> std::optional<zx_status_t> {
+    std::optional<zx_status_t> status;
+    {
+      fbl::AutoLock _(&capture->lock);
+      capture->calls.push_back(
+          WakeCall{.interrupter = interrupter, .deadline = deadline, .task = std::move(task)});
+      status = capture->status_override;
+    }
+    capture->posted.Signal();
+    // Block the ddk_interaction_dispatcher_ thread so running the captured wake
+    // task on the test thread deterministically fails if PostDelayedTask() were
+    // moved ahead of completer.complete_*().
+    capture->release_post.Wait();
+    return status;
+  });
+
+  auto run_case = [&](uint8_t port, std::optional<zx_status_t> remove_status,
+                      std::optional<zx_status_t> wake_status_override,
+                      zx_status_t expected_status) {
+    SCOPED_TRACE(static_cast<int>(port));
+    {
+      fbl::AutoLock _(&capture->lock);
+      capture->calls.clear();
+      capture->status_override = wake_status_override;
+      capture->posted.Reset();
+      capture->release_post.Reset();
+    }
+    auto release_post = fit::defer([capture] { capture->release_post.Signal(); });
+
+    const uint8_t slot = AddressRootSlot(port);
+    ASSERT_OK(xhci->DeviceOnline(slot, port, USB_SPEED_HIGH));
+    ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+    bus_.reset_remove_device_calls();
+
+    // Gate RemoveDevice so ddk_interaction_dispatcher_ cannot complete the
+    // bridge before the first RunUntilIdle() returns.
+    auto remove_gate = std::make_shared<libsync::Completion>();
+    auto clear_remove_hook = fit::defer([this] { bus_.clear_remove_device_hook(); });
+    auto release_remove = fit::defer([remove_gate] { remove_gate->Signal(); });
+    bus_.set_remove_device_hook([target_id = slot - 1u, remove_status,
+                                 remove_gate](uint32_t device_id) -> std::optional<zx_status_t> {
+      if (device_id == target_id) {
+        remove_gate->Wait();
+        return remove_status;
+      }
+      return std::nullopt;
+    });
+
+    auto offline = ScheduleDeviceOffline(slot);
+    xhci->RunUntilIdle();
+    EXPECT_FALSE(offline->done.load(std::memory_order_acquire));
+    release_remove.call();
+
+    capture->posted.Wait();
+    EXPECT_FALSE(offline->done.load(std::memory_order_acquire));
+
+    fit::closure wake_task;
+    {
+      fbl::AutoLock _(&capture->lock);
+      ASSERT_EQ(capture->calls.size(), 1u);
+      EXPECT_EQ(capture->calls[0].interrupter, kPrimaryInterrupter);
+      EXPECT_EQ(capture->calls[0].deadline, zx::time::infinite_past());
+      wake_task = std::move(capture->calls[0].task);
+    }
+    ASSERT_TRUE(wake_task);
+    wake_task();
+    EXPECT_TRUE(offline->done.load(std::memory_order_acquire));
+    EXPECT_EQ(offline->is_error.load(std::memory_order_acquire), expected_status != ZX_OK);
+    EXPECT_EQ(offline->status.load(std::memory_order_acquire), expected_status);
+    EXPECT_EQ(bus_.remove_device_calls(), 1u);
+    EXPECT_EQ(bus_.devices().count(slot - 1u), 0u);
+
+    release_post.call();
+    ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+    EXPECT_FALSE(xhci->IsHaltedOrStopping());
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_case(/*port=*/2, std::nullopt, ZX_OK, ZX_OK));
+  ASSERT_NO_FATAL_FAILURE(run_case(/*port=*/3, ZX_ERR_IO, ZX_OK, ZX_ERR_IO));
+  ASSERT_NO_FATAL_FAILURE(run_case(/*port=*/4, std::nullopt, ZX_ERR_INTERNAL, ZX_OK));
+}
+
+TEST_F(XhciMmioHarness, DeviceOfflineHandlesStoppedPrimaryInterrupterWake) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+  const uint8_t slot = AddressRootSlot(2);
+  ASSERT_OK(xhci->DeviceOnline(slot, 2, USB_SPEED_HIGH));
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  bus_.reset_remove_device_calls();
+
+  auto wake_calls = std::make_shared<std::atomic<size_t>>(0);
+  auto clear_wake_hook = fit::defer([this] { ClearPostDelayedTaskHook(); });
+  SetPostDelayedTaskHook([wake_calls](uint16_t, zx::time, fit::closure) {
+    wake_calls->fetch_add(1, std::memory_order_release);
+    return std::optional<zx_status_t>(ZX_OK);
+  });
+
+  auto remove_gate = std::make_shared<libsync::Completion>();
+  auto clear_remove_hook = fit::defer([this] { bus_.clear_remove_device_hook(); });
+  auto release_remove = fit::defer([remove_gate] { remove_gate->Signal(); });
+  bus_.set_remove_device_hook(
+      [target_id = slot - 1u, remove_gate](uint32_t device_id) -> std::optional<zx_status_t> {
+        if (device_id == target_id) {
+          remove_gate->Wait();
+        }
+        return std::nullopt;
+      });
+
+  xhci->interrupter(kPrimaryInterrupter).Stop();
+  auto offline = ScheduleDeviceOffline(slot);
+  // Use the single-interrupter overload because 0-arg RunUntilIdle() skips
+  // stopped interrupters (mirroring DrainUntilQuiescent()).
+  xhci->RunUntilIdle(kPrimaryInterrupter);
+  EXPECT_FALSE(offline->done.load(std::memory_order_acquire));
+  release_remove.call();
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+
+  EXPECT_EQ(wake_calls->load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(bus_.remove_device_calls(), 1u);
+  EXPECT_EQ(bus_.devices().count(slot - 1u), 0u);
+  EXPECT_FALSE(offline->done.load(std::memory_order_acquire));
+
+  xhci->RunUntilIdle(kPrimaryInterrupter);
+  EXPECT_TRUE(offline->done.load(std::memory_order_acquire));
+  EXPECT_FALSE(offline->is_error.load(std::memory_order_acquire));
+  EXPECT_OK(offline->status.load(std::memory_order_acquire));
+  EXPECT_FALSE(xhci->IsHaltedOrStopping());
 }
 
 TEST_F(XhciMmioHarness, HaltControllerSkipsRmwOnSurpriseRemovalAllOnesRead) {
