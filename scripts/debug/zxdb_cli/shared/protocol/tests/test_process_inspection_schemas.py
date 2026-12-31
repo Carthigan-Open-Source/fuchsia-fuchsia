@@ -31,6 +31,7 @@ from shared.protocol.handles import (
 from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
+from shared.protocol.sym_near import SymNearRequest, SymNearResponse
 from shared.protocol.sym_search import (
     SymSearchModuleResult,
     SymSearchRequest,
@@ -532,6 +533,89 @@ class TestProcessInspectionSchemas(ProtocolTestCase):
             SymSearchModuleResult.model_validate(
                 {"module_name": "libfoo.so", "base_address": 0x1000}
             )
+
+    def test_sym_near_request_schema(self) -> None:
+        req = make_request(
+            {
+                "command": "sym-near",
+                "address": "$reg(rax) + 8",
+                "thread_id": 5678,
+                "frame_index": 1,
+            }
+        )
+        self.assertIsInstance(req, SymNearRequest)
+        assert isinstance(req, SymNearRequest)
+        self.assertEqual(SymNearRequest.response_type, SymNearResponse)
+        self.assertEqual(req.address, "$reg(rax) + 8")
+        self.assertIsNone(req.pid)
+        self.assertEqual(req.thread_id, 5678)
+        self.assertEqual(req.frame_index, 1)
+
+        minimal = make_request({"command": "sym-near", "address": "main"})
+        assert isinstance(minimal, SymNearRequest)
+        self.assertIsNone(minimal.pid)
+        self.assertIsNone(minimal.thread_id)
+        self.assertEqual(minimal.frame_index, 0)
+
+        for bad_payload in (
+            {"command": "sym-near"},
+            {"command": "sym-near", "address": ""},
+            {"command": "sym-near", "address": "   "},
+            {"command": "sym-near", "address": " \t\n\r"},
+            {"command": "sym-near", "address": "0x1000", "frame_index": 1},
+            {
+                "command": "sym-near",
+                "address": "0x1000",
+                "thread_id": 5,
+                "frame_index": -1,
+            },
+            {"command": "sym-near", "address": "0x1000", "thread_id": 0},
+            {
+                "command": "sym-near",
+                "address": "0x1000",
+                "pid": 1234,
+                "thread_id": 5,
+            },
+        ):
+            with self.assertRaises(ValidationError, msg=str(bad_payload)):
+                make_request(bad_payload)
+
+    def test_sym_near_response_schema(self) -> None:
+        resp_model = SymNearResponse(
+            address="0xffff800000101024",
+            symbol_name="MyNamespace::MyFunc",
+            symbol_offset="0x24",
+            file="src/main.cc",
+            line=42,
+            column=8,
+        )
+        wire = serialize(Response(success=True, body=resp_model))
+        raw = json.loads(wire)["body"]
+        self.assertEqual(raw["address"], "0xffff800000101024")
+        self.assertEqual(raw["symbol_name"], "MyNamespace::MyFunc")
+        self.assertEqual(raw["symbol_offset"], "0x24")
+        self.assertEqual(raw["file"], "src/main.cc")
+        self.assertEqual(raw["line"], 42)
+        self.assertEqual(raw["column"], 8)
+
+        req = SymNearRequest(address="0xffff800000101024", pid=1234)
+        decoded = deserialize_response(wire, req)
+        self.assertTrue(decoded.success)
+        self.assertEqual(decoded.body, resp_model)
+
+        minimal = SymNearResponse(address="0x0")
+        decoded_min = deserialize_response(
+            serialize(Response(success=True, body=minimal)), req
+        )
+        self.assertEqual(decoded_min.body, minimal)
+
+        # Reject unexpected or camelCase keys.
+        for bad_body in (
+            {"address": "0x101024", "process_id": 1234},
+            {"address": "0x101024", "symbolName": "main"},
+        ):
+            with self.assertRaises(ValidationError, msg=str(bad_body)):
+                SymNearResponse.model_validate(bad_body)
 
 
 if __name__ == "__main__":

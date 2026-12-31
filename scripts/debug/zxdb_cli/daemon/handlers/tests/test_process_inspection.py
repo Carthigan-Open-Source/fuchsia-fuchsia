@@ -9,11 +9,14 @@ from unittest.mock import AsyncMock, Mock, patch
 from daemon.daemon import Daemon
 from daemon.tests.helpers import DaemonTestCase
 from pydap.client import DapError
+from pydap.dap_types import StackFrame
+from pydap.models import StackTraceResponse, StackTraceResponseBody
 from shared.protocol.aspace import AspaceRequest, AspaceResponse
 from shared.protocol.handles import HandlesRequest, HandlesResponse
 from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
+from shared.protocol.sym_near import SymNearRequest, SymNearResponse
 from shared.protocol.sym_search import (
     SymSearchModuleResult,
     SymSearchRequest,
@@ -37,6 +40,9 @@ from zxdb_dap import (
     ZxdbModuleSymbolSearchResults,
     ZxdbModuleSymbolStatus,
     ZxdbSymbolIndexStatus,
+    ZxdbSymNearArguments,
+    ZxdbSymNearResponse,
+    ZxdbSymNearResponseBody,
     ZxdbSymSearchArguments,
     ZxdbSymSearchResponse,
     ZxdbSymSearchResponseBody,
@@ -1503,6 +1509,235 @@ class TestSymSearchHandler(DaemonTestCase):
         )
         self.assertFalse(resp_dap_err.success)
         self.assertIn("Failed to search symbols", resp_dap_err.message or "")
+
+
+class TestSymNearHandler(DaemonTestCase):
+    def _make_daemon(self, pids: list[int] | None = None) -> Daemon:
+        daemon = Daemon(port=15678)
+        daemon.zxdb_writer = Mock()
+        for pid in pids or []:
+            daemon.get_or_create_process(pid, name=f"proc_{pid}")
+        return daemon
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_near_process_scope_errors(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        # Disconnected daemon.
+        disconnected = Daemon(port=15678)
+        resp_disc = await disconnected.registry.handle(
+            "sym-near", SymNearRequest(address="0x1000")
+        )
+        self.assertFalse(resp_disc.success)
+        self.assertIn("Not connected", resp_disc.message or "")
+
+        # No active processes.
+        empty = self._make_daemon()
+        resp_no_proc = await empty.registry.handle(
+            "sym-near", SymNearRequest(address="0x1000")
+        )
+        self.assertFalse(resp_no_proc.success)
+        self.assertEqual(resp_no_proc.message, "No active processes found")
+
+        # Unknown explicit PID.
+        single = self._make_daemon(pids=[1001])
+        resp_unknown_pid = await single.registry.handle(
+            "sym-near", SymNearRequest(address="0x1000", pid=9999)
+        )
+        self.assertFalse(resp_unknown_pid.success)
+        self.assertEqual(resp_unknown_pid.message, "Process 9999 not found")
+
+        # Multiple active processes without explicit PID or thread_id.
+        multi = self._make_daemon(pids=[1001, 1002])
+        resp_multi = await multi.registry.handle(
+            "sym-near", SymNearRequest(address="0x1000")
+        )
+        self.assertFalse(resp_multi.success)
+        self.assertIn("Multiple processes active", resp_multi.message or "")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_near_zero_pause_expression_lookup(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(pids=[1001])
+
+        # A numeric literal passes through unchanged as the DAP expression.
+        mock_dap_client.zxdb_sym_near = AsyncMock(
+            return_value=ZxdbSymNearResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                command="zxdb.SymNear",
+                success=True,
+                body=ZxdbSymNearResponseBody(
+                    address=0x101024,
+                    symbol_name="MyNamespace::MyFunc",
+                    symbol_offset="0x24",
+                    file="src/main.cc",
+                    line=42,
+                    column=8,
+                ),
+            )
+        )
+
+        with patch.object(
+            daemon, "ensure_stopped", new_callable=AsyncMock
+        ) as mock_stop:
+            resp = await daemon.registry.handle(
+                "sym-near", SymNearRequest(address="0x101024")
+            )
+            self.assertTrue(resp.success)
+            mock_stop.assert_not_awaited()
+            mock_dap_client.stack_trace.assert_not_called()
+            mock_dap_client.zxdb_sym_near.assert_awaited_once_with(
+                ZxdbSymNearArguments(
+                    process_id=1001,
+                    expression="0x101024",
+                    frame_id=None,
+                )
+            )
+            assert isinstance(resp.body, SymNearResponse)
+            self.assertEqual(resp.body.address, "0x101024")
+            self.assertEqual(resp.body.symbol_name, "MyNamespace::MyFunc")
+            self.assertEqual(resp.body.symbol_offset, "0x24")
+            self.assertEqual(resp.body.file, "src/main.cc")
+            self.assertEqual(resp.body.line, 42)
+            self.assertEqual(resp.body.column, 8)
+
+        # The signed 64-bit DAP address of a high address is formatted back to
+        # an unsigned 0x hex string.
+        high_addr_signed = 0xFFFF800000101024 - (1 << 64)
+        mock_dap_client.zxdb_sym_near = AsyncMock(
+            return_value=ZxdbSymNearResponse(
+                seq=6,
+                type="response",
+                request_seq=6,
+                command="zxdb.SymNear",
+                success=True,
+                body=ZxdbSymNearResponseBody(
+                    address=high_addr_signed,
+                    symbol_name="KernelFunc",
+                    symbol_offset="0x24",
+                ),
+            )
+        )
+        resp_expr = await daemon.registry.handle(
+            "sym-near", SymNearRequest(pid=1001, address="0x1000 + 4")
+        )
+        self.assertTrue(resp_expr.success)
+        mock_dap_client.zxdb_sym_near.assert_awaited_once_with(
+            ZxdbSymNearArguments(
+                process_id=1001,
+                expression="0x1000 + 4",
+                frame_id=None,
+            )
+        )
+        assert isinstance(resp_expr.body, SymNearResponse)
+        self.assertEqual(resp_expr.body.address, "0xffff800000101024")
+        self.assertEqual(resp_expr.body.symbol_name, "KernelFunc")
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_near_with_thread_frame(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(pids=[1001, 1002])
+
+        mock_dap_client.stack_trace = AsyncMock(
+            return_value=StackTraceResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="stackTrace",
+                body=StackTraceResponseBody(
+                    stack_frames=[
+                        StackFrame(id=10, name="frame0", line=1, column=1),
+                        StackFrame(id=20, name="frame1", line=2, column=1),
+                    ],
+                    total_frames=2,
+                ),
+            )
+        )
+        mock_dap_client.zxdb_sym_near = AsyncMock(
+            return_value=ZxdbSymNearResponse(
+                seq=2,
+                type="response",
+                request_seq=2,
+                command="zxdb.SymNear",
+                success=True,
+                body=ZxdbSymNearResponseBody(
+                    address=0x401234,
+                    symbol_name="foo",
+                    symbol_offset="0x0",
+                ),
+            )
+        )
+        # Thread scope resolves the frame and sends only the frame ID.
+        with patch.object(
+            daemon, "ensure_stopped", new_callable=AsyncMock
+        ) as mock_stop:
+            resp = await daemon.registry.handle(
+                "sym-near",
+                SymNearRequest(
+                    address="$reg(rax)", thread_id=2001, frame_index=1
+                ),
+            )
+            self.assertTrue(resp.success)
+            mock_stop.assert_awaited_once_with(2001)
+            mock_dap_client.zxdb_sym_near.assert_awaited_once_with(
+                ZxdbSymNearArguments(expression="$reg(rax)", frame_id=20)
+            )
+            assert isinstance(resp.body, SymNearResponse)
+            self.assertEqual(resp.body.address, "0x401234")
+            self.assertEqual(resp.body.symbol_offset, "0x0")
+
+        # Out-of-range frame index fails cleanly without invoking zxdb_sym_near.
+        mock_dap_client.zxdb_sym_near.reset_mock()
+        with patch.object(daemon, "ensure_stopped", new_callable=AsyncMock):
+            resp_bad_frame = await daemon.registry.handle(
+                "sym-near",
+                SymNearRequest(address="$rip", thread_id=2001, frame_index=5),
+            )
+            self.assertFalse(resp_bad_frame.success)
+            self.assertIn("out of range", resp_bad_frame.message or "")
+            mock_dap_client.zxdb_sym_near.assert_not_called()
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_near_dap_errors(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(pids=[1001])
+
+        mock_dap_client.zxdb_sym_near = AsyncMock(
+            return_value=ZxdbSymNearResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                command="zxdb.SymNear",
+                success=False,
+                message="Expression did not produce a value.",
+                body=ZxdbSymNearResponseBody(address=0),
+            )
+        )
+        resp_fail = await daemon.registry.handle(
+            "sym-near", SymNearRequest(pid=1001, address="bad_expr")
+        )
+        self.assertFalse(resp_fail.success)
+        self.assertEqual(
+            resp_fail.message, "Expression did not produce a value."
+        )
+
+        mock_dap_client.zxdb_sym_near = AsyncMock(
+            side_effect=DapError("Invalid expression")
+        )
+        resp_err = await daemon.registry.handle(
+            "sym-near", SymNearRequest(pid=1001, address="bad+")
+        )
+        self.assertFalse(resp_err.success)
+        self.assertIn("Invalid expression", resp_err.message or "")
 
 
 if __name__ == "__main__":

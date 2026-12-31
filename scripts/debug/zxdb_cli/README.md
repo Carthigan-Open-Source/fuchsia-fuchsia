@@ -213,7 +213,16 @@ stopping the daemon.
    {"success": true, "body": {"process_id": 1234, "index_status": [{"source_path": "/path/to/.build-id", "files_indexed": 0, "is_folder": true}], "modules": [{"name": "cobalt.cm", "base": "0x1000", "build_id": "abcd1234", "is_downloading": false, "symbols_loaded": true, "symbol_file": "/path/to/cobalt.debug", "files_indexed": 10, "functions_indexed": 200}]}}
    ```
 
-17. **Search symbols in loaded modules** (`sym-search`):
+17. **Resolve symbol near an address** (`sym-near` / `sn`):
+   ```bash
+   fx debug cli sym-near -p 1234 0x101024
+   ```
+   Output:
+   ```
+   {"success": true, "body": {"address": "0x101024", "symbol_name": "main", "symbol_offset": "0x24", "file": "src/main.cc", "line": 42, "column": 8}}
+   ```
+
+18. **Search symbols in loaded modules** (`sym-search`):
    ```bash
    fx debug cli sym-search main
    ```
@@ -222,7 +231,7 @@ stopping the daemon.
    {"success": true, "body": {"process_id": 1001, "modules": [{"module_name": "cobalt.cm", "base_address": "0x1000", "matches": ["main"]}], "truncated": false}}
    ```
 
-18. **Stop the daemon**:
+19. **Stop the daemon**:
    ```bash
    fx debug cli stop
    ```
@@ -393,7 +402,16 @@ For programmatic environments or agents, the same operations can be invoked via 
    {"success": true, "body": {"process_id": 1234, "index_status": [{"source_path": "/path/to/.build-id", "files_indexed": 0, "is_folder": true}], "modules": [{"name": "cobalt.cm", "base": "0x1000", "build_id": "abcd1234", "is_downloading": false, "symbols_loaded": true, "symbol_file": "/path/to/cobalt.debug", "files_indexed": 10, "functions_indexed": 200}]}}
    ```
 
-17. **Search symbols in loaded modules**:
+17. **Resolve symbol near an address**:
+   ```bash
+   fx debug cli --json '{"command": "sym-near", "pid": 1234, "address": "0x101024"}'
+   ```
+   Output:
+   ```
+   {"success": true, "body": {"address": "0x101024", "symbol_name": "main", "symbol_offset": "0x24", "file": "src/main.cc", "line": 42, "column": 8}}
+   ```
+
+18. **Search symbols in loaded modules**:
    ```bash
    fx debug cli --json '{"command": "sym-search", "pattern": "main"}'
    ```
@@ -402,7 +420,7 @@ For programmatic environments or agents, the same operations can be invoked via 
    {"success": true, "body": {"process_id": 1001, "modules": [{"module_name": "cobalt.cm", "base_address": "0x1000", "matches": ["main"]}], "truncated": false}}
    ```
 
-18. **Stop the daemon**:
+19. **Stop the daemon**:
    ```bash
    fx debug cli --json '{"command": "stop"}'
    ```
@@ -429,6 +447,7 @@ For programmatic environments or agents, the same operations can be invoked via 
 | `libs` | `libs [-p <pid>] [-r]` | `libs` |
 | `sym-search` | `sym-search [<pattern>] [-p <pid>] [-a]` | `sym-search` |
 | `sym-stat` | `sym-stat [-p <pid>]` | `sym-stat` |
+| `sym-near` | `sym-near [-p <pid> \| -t <id> [-f <idx>]] <addr_or_expr>` | `sym-near` |
 | `aspace` | `aspace [<addr>] [-p <pid>] [-f <filter>]` | `aspace` |
 | `handles` | `handles [-p <pid>] [-f <filter>] [--handle <val> \| -k <koid>]` | `handles` |
 | `mem-read` | `mem-read <addr> [-s <size>] [-p <pid>] [-t <id>]` | `mem-read` |

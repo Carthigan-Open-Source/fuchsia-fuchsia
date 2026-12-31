@@ -50,6 +50,7 @@ py_library(
         "handlers/start.py",
         "handlers/step_in.py",
         "handlers/stop.py",
+        "handlers/sym_near.py",
         "handlers/sym_search.py",
         "handlers/sym_stat.py",
         "handlers/threads.py",

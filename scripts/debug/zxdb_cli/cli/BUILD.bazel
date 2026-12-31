@@ -39,6 +39,7 @@ py_library(
         "commands/start.py",
         "commands/step_in.py",
         "commands/stop.py",
+        "commands/sym_near.py",
         "commands/sym_search.py",
         "commands/sym_stat.py",
         "commands/threads.py",

@@ -57,8 +57,8 @@ breakpoints (`break`) on that host:
 
 - **Auto-pause without auto-resume:** `pause`, `stack-trace`, `variables`,
   `evaluate`, `async-backtrace`, `watch` (when you set a watchpoint),
-  `console -t`, `mem-read -t`, and `tracepoint -w <expr> -t <tid>` pause active
-  targets and leave them paused.
+  `console -t`, `mem-read -t`, `sym-near -t`, and
+  `tracepoint -w <expr> -t <tid>` pause active targets and leave them paused.
 - **Auto-pause with auto-resume:** `diagnose-hang` pauses active threads briefly
   and resumes them by default (unless you pass `--no-auto-resume` or a thread
   was already paused). Even a brief pause can drop transport links or trigger
@@ -73,11 +73,12 @@ On transport-sensitive driver hosts, use these non-pausing workflows:
   ```
 
 - Query session and process state with non-pausing commands: `driver-list`,
-  `get-state`, `threads`, `modules`, `libs`, `sym-search`, `aspace`, `handles`,
-  `console` without `-t`, and address-only `mem-read` without `-t`. Note that
-  `modules` and `libs` switch a weak attach to a strong attach. `sym-search`
-  searches only modules with loaded symbols. On a weak attach, it returns no
-  matches until `modules` or `libs` loads the symbols.
+  `get-state`, `threads`, `modules`, `libs`, `sym-search`, `sym-near` without
+  `-t`, `aspace`, `handles`, `console` without `-t`, and address-only `mem-read`
+  without `-t`. Note that `modules` and `libs` switch a weak attach to a strong
+  attach. `sym-search` and `sym-near` without `-t` use only loaded symbols. On a
+  weak attach, they return no matches or null symbol fields until `modules` or
+  `libs` loads the symbols.
 - Sample variables, expressions, or backtraces with `tracepoint` probes at a
   code location or a `-w 0x...` hex address (see [Breakpoints, watchpoints, and
   tracepoints](breakpoints_watchpoints_and_tracepoints.md)).

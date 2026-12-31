@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "zxdb-cli Protocol Schema",
     "description": "JSON schema for requests and responses in the zxdb-cli UDS protocol",
-    "version": 29,
+    "version": 30,
     "requests": {
         "$defs": {
             "AspaceRequest": {
@@ -1484,6 +1484,81 @@
                 "title": "StopRequest",
                 "type": "object"
             },
+            "SymNearRequest": {
+                "description": "Request to resolve the nearest symbol to an address or expression.\n\nWithout `thread_id`, `address` is evaluated in process scope (numeric\nliterals and global symbols) and threads are never paused. With\n`thread_id`, `address` is evaluated in that thread's frame, which pauses\nthe thread and allows locals and registers. `pid` and `thread_id` are\nmutually exclusive.",
+                "properties": {
+                    "command": {
+                        "const": "sym-near",
+                        "default": "sym-near",
+                        "title": "Command",
+                        "type": "string"
+                    },
+                    "last_seen_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Last Seen Seq"
+                    },
+                    "ack_seq": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Ack Seq"
+                    },
+                    "address": {
+                        "title": "Address",
+                        "type": "string"
+                    },
+                    "pid": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Pid"
+                    },
+                    "thread_id": {
+                        "anyOf": [
+                            {
+                                "exclusiveMinimum": 0,
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Thread Id"
+                    },
+                    "frame_index": {
+                        "default": 0,
+                        "minimum": 0,
+                        "title": "Frame Index",
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "address"
+                ],
+                "title": "SymNearRequest",
+                "type": "object"
+            },
             "SymSearchRequest": {
                 "description": "Search symbols in loaded modules of a process.",
                 "properties": {
@@ -2085,6 +2160,7 @@
                 "start": "#/$defs/StartRequest",
                 "step-in": "#/$defs/StepInRequest",
                 "stop": "#/$defs/StopRequest",
+                "sym-near": "#/$defs/SymNearRequest",
                 "sym-search": "#/$defs/SymSearchRequest",
                 "sym-stat": "#/$defs/SymStatRequest",
                 "threads": "#/$defs/ThreadsRequest",
@@ -2170,6 +2246,9 @@
             },
             {
                 "$ref": "#/$defs/SymStatRequest"
+            },
+            {
+                "$ref": "#/$defs/SymNearRequest"
             },
             {
                 "$ref": "#/$defs/ThreadsRequest"
@@ -3357,6 +3436,81 @@
                 "title": "StackFrame",
                 "type": "object"
             },
+            "SymNearResponse": {
+                "additionalProperties": false,
+                "description": "Response containing symbol and source location details for an address.",
+                "properties": {
+                    "address": {
+                        "title": "Address",
+                        "type": "string"
+                    },
+                    "symbol_name": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Symbol Name"
+                    },
+                    "symbol_offset": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Symbol Offset"
+                    },
+                    "file": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "File"
+                    },
+                    "line": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Line"
+                    },
+                    "column": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Column"
+                    }
+                },
+                "required": [
+                    "address"
+                ],
+                "title": "SymNearResponse",
+                "type": "object"
+            },
             "SymSearchModuleResult": {
                 "additionalProperties": false,
                 "description": "Per-module symbol search results.",
@@ -3921,6 +4075,9 @@
                     },
                     {
                         "$ref": "#/$defs/SymStatResponse"
+                    },
+                    {
+                        "$ref": "#/$defs/SymNearResponse"
                     },
                     {
                         "additionalProperties": true,
