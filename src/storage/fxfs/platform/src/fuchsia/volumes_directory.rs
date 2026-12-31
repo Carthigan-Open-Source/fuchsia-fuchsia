@@ -6292,9 +6292,9 @@ mod tests {
                             warnings: 1u64,
                             fragmentation: {
                                 extent_size: AnyProperty,
-                                extent_count: AnyProperty,
+                                extra_extents: AnyProperty,
                                 free_space: AnyProperty,
-                                max_extent_count: AnyProperty,
+                                max_extra_extents: AnyProperty,
                                 graveyard_objects: 0u64,
                                 graveyard_extents: 0u64,
                             },
@@ -6334,9 +6334,9 @@ mod tests {
                             warnings: 0u64,
                             fragmentation: {
                                 extent_size: AnyProperty,
-                                extent_count: AnyProperty,
+                                extra_extents: AnyProperty,
                                 free_space: AnyProperty,
-                                max_extent_count: AnyProperty,
+                                max_extra_extents: AnyProperty,
                                 graveyard_objects: 0u64,
                                 graveyard_extents: 0u64,
                             },

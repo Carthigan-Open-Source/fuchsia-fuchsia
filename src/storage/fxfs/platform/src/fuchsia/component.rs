@@ -1345,9 +1345,9 @@ mod tests {
                         warnings: 0u64,
                         fragmentation: {
                             extent_size: AnyProperty,
-                            extent_count: AnyProperty,
+                            extra_extents: AnyProperty,
                             free_space: AnyProperty,
-                            max_extent_count: NonZeroUintProperty,
+                            max_extra_extents: AnyProperty,
                             graveyard_objects: 0u64,
                             graveyard_extents: 0u64,
                         },
@@ -1355,12 +1355,8 @@ mod tests {
                 },
             });
             assert!(
-                histogram_total(
-                    &inspector,
-                    &["fsck", "filesystem", "fragmentation"],
-                    "extent_size"
-                )
-                .await
+                histogram_total(&inspector, &["fsck", "filesystem", "fragmentation"], "free_space")
+                    .await
                     > 0
             );
 
@@ -1377,9 +1373,9 @@ mod tests {
                         warnings: 0u64,
                         fragmentation: {
                             extent_size: AnyProperty,
-                            extent_count: AnyProperty,
+                            extra_extents: AnyProperty,
                             free_space: AnyProperty,
-                            max_extent_count: NonZeroUintProperty,
+                            max_extra_extents: AnyProperty,
                             graveyard_objects: 0u64,
                             graveyard_extents: 0u64,
                         },
@@ -1430,9 +1426,9 @@ mod tests {
                         warnings: 0u64,
                         fragmentation: {
                             extent_size: AnyProperty,
-                            extent_count: AnyProperty,
+                            extra_extents: AnyProperty,
                             free_space: AnyProperty,
-                            max_extent_count: NonZeroUintProperty,
+                            max_extra_extents: AnyProperty,
                             graveyard_objects: 0u64,
                             graveyard_extents: 0u64,
                         },
@@ -1442,9 +1438,9 @@ mod tests {
                             warnings: 0u64,
                             fragmentation: {
                                 extent_size: AnyProperty,
-                                extent_count: AnyProperty,
+                                extra_extents: AnyProperty,
                                 free_space: AnyProperty,
-                                max_extent_count: NonZeroUintProperty,
+                                max_extra_extents: 0u64,
                                 graveyard_objects: 0u64,
                                 graveyard_extents: 0u64,
                             },
@@ -1458,10 +1454,11 @@ mod tests {
                 "extent_size",
             )
             .await;
-            assert!(first_vol_extents > 0);
+            assert_eq!(first_vol_extents, 0);
 
-            // 4. Write another file and re-run both Startup.Check (while Running) and Volume.Check
-            // to verify clean overwrite with updated counts and no duplicate nodes.
+            // 4. Write a fragmented multi-extent file and re-run both Startup.Check (while
+            // Running) and Volume.Check to verify clean overwrite with updated counts and no
+            // duplicate nodes.
             let (vol_dir, vol_server) = fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
             volume_proxy
                 .mount(vol_server, MountOptions::default())
@@ -1479,7 +1476,14 @@ mod tests {
             )
             .await
             .expect("create file b failed");
-            fuchsia_fs::file::write(&file_b, &[2u8; 16384]).await.expect("write file b failed");
+            fuchsia_fs::file::write(&file_b, &[2u8; 4096]).await.expect("write file b part 1");
+            file_b
+                .seek(fio::SeekOrigin::Start, 8192)
+                .await
+                .expect("seek FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("seek failed");
+            fuchsia_fs::file::write(&file_b, &[3u8; 4096]).await.expect("write file b part 2");
             fuchsia_fs::file::close(file_b).await.expect("close file b failed");
             drop(root_dir);
             let vol_admin = connect_to_protocol_at_dir_svc::<AdminMarker>(&vol_dir)
@@ -1511,9 +1515,9 @@ mod tests {
                         warnings: 0u64,
                         fragmentation: {
                             extent_size: AnyProperty,
-                            extent_count: AnyProperty,
+                            extra_extents: AnyProperty,
                             free_space: AnyProperty,
-                            max_extent_count: NonZeroUintProperty,
+                            max_extra_extents: AnyProperty,
                             graveyard_objects: 0u64,
                             graveyard_extents: 0u64,
                         },
@@ -1523,9 +1527,9 @@ mod tests {
                             warnings: 0u64,
                             fragmentation: {
                                 extent_size: AnyProperty,
-                                extent_count: AnyProperty,
+                                extra_extents: AnyProperty,
                                 free_space: AnyProperty,
-                                max_extent_count: NonZeroUintProperty,
+                                max_extra_extents: NonZeroUintProperty,
                                 graveyard_objects: 0u64,
                                 graveyard_extents: 0u64,
                             },
@@ -1547,9 +1551,9 @@ mod tests {
                         warnings: 0u64,
                         fragmentation: {
                             extent_size: AnyProperty,
-                            extent_count: AnyProperty,
+                            extra_extents: AnyProperty,
                             free_space: AnyProperty,
-                            max_extent_count: NonZeroUintProperty,
+                            max_extra_extents: AnyProperty,
                             graveyard_objects: 0u64,
                             graveyard_extents: 0u64,
                         },
@@ -1580,9 +1584,9 @@ mod tests {
                         warnings: 0u64,
                         fragmentation: {
                             extent_size: AnyProperty,
-                            extent_count: AnyProperty,
+                            extra_extents: AnyProperty,
                             free_space: AnyProperty,
-                            max_extent_count: NonZeroUintProperty,
+                            max_extra_extents: AnyProperty,
                             graveyard_objects: 0u64,
                             graveyard_extents: 0u64,
                         },
@@ -1601,12 +1605,8 @@ mod tests {
                 .expect("Stopped Startup.Check FIDL failed")
                 .expect("Stopped Startup.Check failed");
             assert!(
-                histogram_total(
-                    &inspector,
-                    &["fsck", "filesystem", "fragmentation"],
-                    "extent_size"
-                )
-                .await
+                histogram_total(&inspector, &["fsck", "filesystem", "fragmentation"], "free_space")
+                    .await
                     > 0
             );
             {

@@ -7621,9 +7621,157 @@ async fn test_fragmentation_stats_max_and_graveyard() {
     )
     .await
     .expect("fsck_volume");
-    assert_eq!(res.fragmentation.max_extent_count, 5);
+    assert_eq!(res.fragmentation.max_extra_extents, 4);
     assert_eq!(res.fragmentation.graveyard_objects, 2);
     assert_eq!(res.fragmentation.graveyard_extents, 9);
+}
+
+#[fuchsia::test]
+async fn test_fsck_fragmentation_excludes_single_extent_files() {
+    let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
+    let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+    let store_id = {
+        let bs = fs.block_size().get();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store =
+            root_vol.new_volume("vol", NewChildStoreOptions::default()).await.expect("new_volume");
+        let store_id = store.store_object_id();
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open root");
+        let mut txn = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_txn");
+        let tiny_4k_a =
+            root_dir.create_child_file(&mut txn, "tiny_4k_a").await.expect("create tiny_4k_a");
+        let tiny_4k_b =
+            root_dir.create_child_file(&mut txn, "tiny_4k_b").await.expect("create tiny_4k_b");
+        let single_with_xattr = root_dir
+            .create_child_file(&mut txn, "single_with_xattr")
+            .await
+            .expect("create single_with_xattr");
+        let large_with_tail = root_dir
+            .create_child_file(&mut txn, "large_with_tail")
+            .await
+            .expect("create large_with_tail");
+        let mixed_large_and_small = root_dir
+            .create_child_file(&mut txn, "mixed_large_and_small")
+            .await
+            .expect("create mixed_large_and_small");
+        let frag_small =
+            root_dir.create_child_file(&mut txn, "frag_small").await.expect("create frag_small");
+        txn.commit().await.expect("commit");
+
+        // 1. Two unfragmented single-extent 4 KiB files: excluded from `extent_size` and
+        //    `extra_extents`.
+        for f in [&tiny_4k_a, &tiny_4k_b] {
+            let mut buf = f.allocate_buffer(bs as usize).await;
+            buf.fill(0x11);
+            f.write_or_append(Some(0), buf.as_ref()).await.expect("write tiny");
+        }
+
+        // 2. Single-extent 4 KiB data file with a single-extent out-of-line xattr: neither
+        //    attribute has > 1 extent, so both are excluded.
+        {
+            let mut buf = single_with_xattr.allocate_buffer(bs as usize).await;
+            buf.fill(0x22);
+            single_with_xattr.write_or_append(Some(0), buf.as_ref()).await.expect("write xattr");
+            single_with_xattr
+                .set_extended_attribute(
+                    b"user.large".to_vec(),
+                    vec![0x33; crate::object_store::MAX_INLINE_XATTR_SIZE + 64],
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set_extended_attribute");
+        }
+
+        // 3. Multi-extent file with 2 x 512 KiB extents + 1 x 4 KiB tail (separated by holes):
+        //    extents appear in `extent_size`, but `extra = 1 - ceil(4K / 512K) = 0`.
+        let ideal = crate::fsck::IDEAL_EXTENT_SIZE_BYTES;
+        for i in 0..2u64 {
+            let mut buf = large_with_tail.allocate_buffer(ideal as usize).await;
+            buf.fill(0x44);
+            large_with_tail
+                .write_or_append(Some(i * 2 * ideal), buf.as_ref())
+                .await
+                .expect("write large_with_tail 512k");
+        }
+        {
+            let mut buf = large_with_tail.allocate_buffer(bs as usize).await;
+            buf.fill(0x45);
+            large_with_tail
+                .write_or_append(Some(4 * ideal), buf.as_ref())
+                .await
+                .expect("write large_with_tail 4k");
+        }
+
+        // 4. Multi-extent file with 1 x 1 MiB extent + 4 x 4 KiB extents (separated by holes):
+        //    the 1 MiB extent must not mask the small extents, so
+        //    `extra = 4 - ceil(16K / 512K) = 3` (bucket 1: 2..3).
+        let one_mib = 2 * ideal;
+        {
+            let mut buf = mixed_large_and_small.allocate_buffer(one_mib as usize).await;
+            buf.fill(0x50);
+            mixed_large_and_small
+                .write_or_append(Some(0), buf.as_ref())
+                .await
+                .expect("write mixed 1m");
+        }
+        for i in 0..4u64 {
+            let mut buf = mixed_large_and_small.allocate_buffer(bs as usize).await;
+            buf.fill(0x51);
+            mixed_large_and_small
+                .write_or_append(Some(one_mib + (i * 2 + 1) * bs), buf.as_ref())
+                .await
+                .expect("write mixed 4k");
+        }
+
+        // 5. Multi-extent file with 5 x 4 KiB extents (separated by holes):
+        //    `extra = 5 - ceil(20K / 512K) = 4` (bucket 2: 4..7), `max_extra_extents == 4`.
+        for i in 0..5u64 {
+            let mut buf = frag_small.allocate_buffer(bs as usize).await;
+            buf.fill(0x66);
+            frag_small
+                .write_or_append(Some(i * 2 * bs), buf.as_ref())
+                .await
+                .expect("write frag_small 4k");
+        }
+
+        store_id
+    };
+
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+    device.reopen(false);
+    let fs = FxFilesystem::open(device).await.expect("open failed");
+    let res = fsck_volume_with_options(
+        &fs,
+        &FsckOptions { quiet: true, ..Default::default() },
+        store_id,
+        None,
+    )
+    .await
+    .expect("fsck_volume");
+
+    let frag = &res.fragmentation;
+    // 4 KiB extents from multi-extent attributes ONLY:
+    // 1 (large_with_tail) + 4 (mixed_large_and_small) + 5 (frag_small) = 10
+    // (excludes tiny_4k_a, tiny_4k_b, single_with_xattr data & xattr).
+    assert_eq!(frag.extent_size[0], 10);
+    // 512 KiB extents (bucket 7): 2 from `large_with_tail`.
+    assert_eq!(frag.extent_size[7], 2);
+    // 1 MiB extents (bucket 8): 1 from `mixed_large_and_small`.
+    assert_eq!(frag.extent_size[8], 1);
+    // `extra_extents`: only `mixed_large_and_small` (3 -> bucket 1) and `frag_small` (4 -> bucket 2).
+    assert_eq!(frag.extra_extents.iter().sum::<u64>(), 2);
+    assert_eq!(frag.extra_extents[1], 1);
+    assert_eq!(frag.extra_extents[2], 1);
+    assert_eq!(frag.max_extra_extents, 4);
+    fs.close().await.expect("close failed");
 }
 
 #[fuchsia::test]
@@ -8098,14 +8246,14 @@ async fn test_fsck_result_record_inspect() {
     }
 
     let extent_size = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-    let extent_count = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    let extra_extents = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
     let free_space = [0, 3, 0, 5, 0, 7, 0, 9, 0, 11, 0, 13];
     let result = FsckResult {
         fragmentation: FragmentationStats {
             extent_size,
-            extent_count,
+            extra_extents,
             free_space,
-            max_extent_count: 42,
+            max_extra_extents: 42,
             graveyard_objects: 3,
             graveyard_extents: 9,
         },
@@ -8131,11 +8279,11 @@ async fn test_fsck_result_record_inspect() {
     );
     assert_exp_histogram(
         frag,
-        "extent_count",
+        "extra_extents",
         FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.floor,
         FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.initial_step,
         FRAGMENTATION_COUNT_HISTOGRAM_PARAMS.step_multiplier,
-        &extent_count,
+        &extra_extents,
     );
     assert_exp_histogram(
         frag,
@@ -8145,7 +8293,7 @@ async fn test_fsck_result_record_inspect() {
         FRAGMENTATION_SIZE_HISTOGRAM_PARAMS.step_multiplier,
         &free_space,
     );
-    assert_eq!(get_uint(frag, "max_extent_count"), 42);
+    assert_eq!(get_uint(frag, "max_extra_extents"), 42);
     assert_eq!(get_uint(frag, "graveyard_objects"), 3);
     assert_eq!(get_uint(frag, "graveyard_extents"), 9);
 
@@ -8209,10 +8357,7 @@ async fn test_fsck_before_open_with_callbacks() {
         .expect("open should succeed on healthy fs");
     let (frag, warnings) = captured.lock().take().expect("on_result should have been called");
     assert_eq!(warnings, 0);
-    assert!(frag.extent_size.iter().sum::<u64>() > 0);
-    assert!(frag.extent_count.iter().sum::<u64>() > 0);
     assert!(frag.free_space.iter().sum::<u64>() > 0);
-    assert!(frag.max_extent_count > 0);
 
     // Corrupt the filesystem and verify `on_error` fires while `on_result` does not.
     {

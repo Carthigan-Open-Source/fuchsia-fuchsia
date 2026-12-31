@@ -21,8 +21,8 @@ use fxfs::object_store::transaction::{
     LockKey, Options, ReservationOptions, TRANSACTION_METADATA_MAX_AMOUNT, Transaction, lock_keys,
 };
 use fxfs::object_store::{
-    AttributeId, DataObjectHandle, LocalHandleOwner, ObjectStore, RangeType, StoreObjectHandle,
-    Timestamp,
+    AttributeId, DataObjectHandle, LocalHandleOwner, ObjectStore, PagedFlushTrigger,
+    PagedWriteKind, RangeType, StoreObjectHandle, Timestamp,
 };
 use fxfs::range::RangeExt;
 use refaults_vmo::{AtomicBitVec, Growable, PageFaultCounter};
@@ -447,6 +447,10 @@ impl FlushState {
         &self.reservation
     }
 
+    fn flush_type(&self) -> FlushType {
+        self.flush_type
+    }
+
     /// Set the number of dirty pages that expect to be cleaned by the current flush batches,
     /// and the number of reserved pages found past the end of the file. Returns Err if there are
     /// insufficient marked dirty pages or reservation for the flush batches. The use of Result here
@@ -858,7 +862,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
                 return Ok(());
             }
         }
-        self.flush(FlushType::Sync).await
+        self.flush(FlushType::MemoryPressure).await
     }
 
     /// Attempts to mark the page range as dirty. On success, returns the number of current dirty
@@ -1186,15 +1190,27 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
         flush_batches: &mut Vec<FlushBatch>,
         page_size: PageSize,
     ) -> Result<(), Error> {
-        // Leave only committed batches that still need `writeback_end()` on return or error.
+        let initial_previous_content_size = previous_content_size;
+        let trigger = flush_type_to_trigger(flush_state.flush_type());
+        // Leave only committed batches that still need `writeback_end()` on return or error, and
+        // record aggregate stats for all committed dirty runs.
         let mut guard = scopeguard::guard(
-            (0usize, 0usize, flush_batches),
-            |(writeback_ended, num_batches_complete, batches)| {
+            (0usize, 0usize, content_size, flush_batches),
+            |(writeback_ended, num_batches_complete, committed_content_size, batches)| {
+                record_committed_flush_stats(
+                    self.store(),
+                    self.block_size(),
+                    initial_previous_content_size,
+                    committed_content_size,
+                    trigger,
+                    &batches[..num_batches_complete],
+                );
                 batches.truncate(num_batches_complete);
                 batches.drain(..writeback_ended);
             },
         );
-        let (writeback_ended, num_batches_complete, batches_to_flush) = &mut *guard;
+        let (writeback_ended, num_batches_complete, committed_content_size, batches_to_flush) =
+            &mut *guard;
 
         for (i, batch) in batches_to_flush.iter().enumerate() {
             let first_batch = i == 0;
@@ -1246,6 +1262,7 @@ impl<O: PagerOwner> PagedObjectHandle<O> {
                 .await
                 .context("batch add_to_transaction failed")?;
             transaction.commit().await.context("Failed to commit transaction")?;
+            *committed_content_size = content_size;
             if batch.mode != BatchMode::Zero {
                 for range in &batch.ranges {
                     let end = std::cmp::min(range.end, content_size);
@@ -2127,9 +2144,94 @@ impl FlushBatch {
     }
 }
 
+fn flush_type_to_trigger(flush_type: FlushType) -> PagedFlushTrigger {
+    match flush_type {
+        FlushType::Sync => PagedFlushTrigger::Sync,
+        FlushType::Periodic => PagedFlushTrigger::Periodic,
+        FlushType::MemoryPressure | FlushType::Background => PagedFlushTrigger::Pressure,
+        FlushType::LastChance => PagedFlushTrigger::LastChance,
+    }
+}
+
+/// Visits each maximal contiguous dirty run of `mode` across `committed_batches`, coalescing
+/// ranges split across [`FLUSH_BATCH_SIZE`] boundaries (including interleaved cross-mode batches).
+fn for_each_contiguous_run(
+    committed_batches: &[FlushBatch],
+    mode: BatchMode,
+    mut f: impl FnMut(Range<u64>),
+) {
+    let mut pending: Option<Range<u64>> = None;
+    for batch in committed_batches.iter().filter(|b| b.mode == mode && b.dirty_byte_count > 0) {
+        for range in &batch.ranges {
+            if let Some(run) = &mut pending
+                && run.end == range.start
+            {
+                run.end = range.end;
+                continue;
+            }
+            if let Some(prev) = pending.replace(range.clone()) {
+                f(prev);
+            }
+        }
+    }
+    if let Some(run) = pending {
+        f(run);
+    }
+}
+
+/// Records aggregate write-pattern and flush-trigger stats for all committed [`FlushBatch`]es.
+fn record_committed_flush_stats(
+    store: &ObjectStore,
+    block_size: BlockSize,
+    initial_previous_content_size: u64,
+    final_content_size: u64,
+    trigger: PagedFlushTrigger,
+    committed_batches: &[FlushBatch],
+) {
+    if committed_batches.is_empty() {
+        return;
+    }
+    let stats = store.paged_write_stats();
+    let bs = block_size.get();
+    let prev = initial_previous_content_size;
+    let aligned_up_prev = block_size.align_up(prev).unwrap_or(u64::MAX);
+    let aligned_down_prev = block_size.align_down(prev);
+
+    for_each_contiguous_run(committed_batches, BatchMode::Cow, |run| {
+        let len = run.end.saturating_sub(run.start);
+        if len == 0 {
+            return;
+        }
+        let kind = if final_content_size <= bs && prev <= bs {
+            if prev == 0 {
+                PagedWriteKind::SmallFileCreate
+            } else {
+                PagedWriteKind::SmallFileOverwrite
+            }
+        } else if prev == 0 {
+            PagedWriteKind::Initial
+        } else if run.start >= aligned_up_prev {
+            PagedWriteKind::EofAppend
+        } else if final_content_size > prev
+            && run.start == aligned_down_prev
+            && run.end >= aligned_up_prev
+        {
+            PagedWriteKind::TailAppend
+        } else {
+            PagedWriteKind::Overwrite
+        };
+        stats.record_cow_run(kind, len, block_size, trigger);
+    });
+
+    for_each_contiguous_run(committed_batches, BatchMode::Overwrite, |_| {
+        stats.record_overwrite_mode_run();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuchsia::background::BackgroundFlushTarget;
     use crate::fuchsia::directory::FxDirectory;
     use crate::fuchsia::file::FxFile;
     use crate::fuchsia::node::FxNode;
@@ -2143,6 +2245,8 @@ mod tests {
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
     use fuchsia_fs::file;
+    use fuchsia_inspect::Inspector;
+    use fuchsia_inspect::reader::{Property, read as read_inspect};
     use futures::channel::oneshot;
     use futures::join;
     use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
@@ -6830,6 +6934,131 @@ mod tests {
         .await;
         assert_eq!(file::read(&reopened).await.unwrap(), expected);
         close_file_checked(reopened).await;
+        fixture.close().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_paged_write_stats_classification() {
+        let fixture = TestFixture::open(
+            DeviceHolder::new(FakeDevice::new(4096, 4096)),
+            TestFixtureOptions { format: true, encrypted: false, ..Default::default() },
+        )
+        .await;
+        let store = fixture.volume().volume().store().clone();
+        let ps = page_size().get() as usize;
+
+        async fn read_stat(store: &ObjectStore, name: &str) -> u64 {
+            let inspector = Inspector::default();
+            store.paged_write_stats().record_inspect(inspector.root());
+            let hierarchy = read_inspect(&inspector).await.expect("read_inspect");
+            match hierarchy.get_property(name) {
+                Some(Property::Uint(_, v)) => *v,
+                other => panic!("unexpected {name}: {other:?}"),
+            }
+        }
+
+        async fn open_named(fixture: &TestFixture, name: &str) -> (fio::FileProxy, Arc<FxFile>) {
+            let proxy = open_file_checked(
+                fixture.root(),
+                name,
+                fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::PROTOCOL_FILE,
+                &Default::default(),
+            )
+            .await;
+            let dir = fixture.volume().root_dir();
+            let oid = dir.directory().lookup(name).await.expect("lookup").expect("exists").0;
+            let node = fixture
+                .volume()
+                .volume()
+                .get_or_load_node(oid, fxfs::object_store::ObjectDescriptor::File, None)
+                .await
+                .expect("get_or_load_node")
+                .into_any()
+                .downcast::<FxFile>()
+                .expect("FxFile");
+            (proxy, node)
+        }
+
+        // 1. Small <= 4 KiB file create & overwrite (excluded from multi-block counters).
+        let (small_proxy, small_file) = open_named(&fixture, "small").await;
+        file::write(&small_proxy, &vec![0x11; 2048]).await.unwrap();
+        small_file.handle().flush(FlushType::Sync).await.unwrap();
+        assert_eq!(read_stat(&store, "small_file_creates").await, 1);
+        assert_eq!(read_stat(&store, "small_file_overwrites").await, 0);
+
+        // Overwriting the same <= 4 KiB file increments `small_file_overwrites`, not multi-block.
+        small_proxy.seek(fio::SeekOrigin::Start, 0).await.unwrap().unwrap();
+        file::write(&small_proxy, &vec![0x22; 3072]).await.unwrap();
+        small_file.handle().flush(FlushType::Periodic).await.unwrap();
+        assert_eq!(read_stat(&store, "small_file_overwrites").await, 1);
+        assert_eq!(read_stat(&store, "overwrite_4k").await, 0);
+        assert_eq!(read_stat(&store, "periodic_small_overwrites").await, 0);
+
+        // 2. Multi-block initial write spanning > FLUSH_BATCH_SIZE (512 KiB + 4 KiB): coalesced
+        //    across batches into a single `initial_large` run (no spurious 4 KiB tail count).
+        let (large_proxy, large_file) = open_named(&fixture, "large").await;
+        let large_bytes = FLUSH_BATCH_SIZE as usize + ps;
+        file::write(&large_proxy, &vec![0x33; large_bytes]).await.unwrap();
+        large_file.handle().flush(FlushType::Sync).await.unwrap();
+        assert_eq!(read_stat(&store, "initial_large").await, 1);
+        assert_eq!(read_stat(&store, "initial_4k").await, 0);
+        assert_eq!(read_stat(&store, "initial_small").await, 0);
+
+        // 3. Multi-block file: EOF append (Sync), partial tail-block append (Periodic),
+        //    and scattered 4 KiB CoW overwrites (MemoryPressure).
+        let (multi_proxy, multi_file) = open_named(&fixture, "multi").await;
+        file::write(&multi_proxy, &vec![0x44; 2 * ps]).await.unwrap();
+        multi_file.handle().flush(FlushType::Sync).await.unwrap();
+        assert_eq!(read_stat(&store, "initial_small").await, 1);
+
+        // Pure EOF append of 1000 bytes past block-aligned 8 KiB -> `eof_append_4k` + `sync`.
+        file::write(&multi_proxy, &vec![0x55; 1000]).await.unwrap();
+        multi_file.handle().flush(FlushType::Sync).await.unwrap();
+        assert_eq!(read_stat(&store, "eof_append_4k").await, 1);
+        assert_eq!(read_stat(&store, "sync_small_appends").await, 1);
+
+        // Partial tail-block append of 500 bytes inside page 2 (8192..12288), flushed through
+        // `FxVolume::flush_periodic` -> `tail_append_4k` + `periodic_small_appends`.
+        file::write(&multi_proxy, &vec![0x66; 500]).await.unwrap();
+        BackgroundFlushTarget::flush_periodic(fixture.volume().volume().as_ref()).await;
+        assert_eq!(read_stat(&store, "tail_append_4k").await, 1);
+        assert_eq!(read_stat(&store, "periodic_small_appends").await, 1);
+
+        // Overwrite page 0 (0..4096) without growing file -> `overwrite_4k` + `pressure`.
+        multi_proxy.seek(fio::SeekOrigin::Start, 0).await.unwrap().unwrap();
+        file::write(&multi_proxy, &vec![0x77; 100]).await.unwrap();
+        multi_file.handle().minimize_memory().await.unwrap();
+        assert_eq!(read_stat(&store, "overwrite_4k").await, 1);
+        assert_eq!(read_stat(&store, "pressure_small_overwrites").await, 1);
+
+        // 4. Interleaved CoW and Overwrite batches spanning > FLUSH_BATCH_SIZE each:
+        //    [0..516 KiB) is CoW and [516 KiB..1032 KiB) is preallocated Overwrite. `FlushBatches`
+        //    emits `[Cow(0..512K), Overwrite(516K..1028K), Cow(512K..516K), Overwrite(1028K..1032K)]`;
+        //    both runs must coalesce across the interleaved batches into 1 `overwrite_large`
+        //    (since `allocate` already set file size to 1032 KiB) and 1 `overwrite_mode_runs`,
+        //    with zero spurious 4 KiB counts.
+        let (mixed_proxy, mixed_file) = open_named(&fixture, "mixed").await;
+        let run_len = FLUSH_BATCH_SIZE + ps as u64;
+        mixed_proxy
+            .allocate(run_len, run_len, fio::AllocateMode::empty())
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .unwrap();
+        file::write(&mixed_proxy, &vec![0x88; (2 * run_len) as usize]).await.unwrap();
+        mixed_file.handle().flush(FlushType::Sync).await.unwrap();
+        assert_eq!(read_stat(&store, "overwrite_large").await, 1);
+        assert_eq!(read_stat(&store, "overwrite_4k").await, 1);
+        assert_eq!(read_stat(&store, "sync_small_overwrites").await, 0);
+        assert_eq!(read_stat(&store, "overwrite_mode_runs").await, 1);
+
+        for proxy in [small_proxy, large_proxy, multi_proxy, mixed_proxy] {
+            close_file_checked(proxy).await;
+        }
+        drop((small_file, large_file, multi_file, mixed_file, store));
         fixture.close().await;
     }
 }

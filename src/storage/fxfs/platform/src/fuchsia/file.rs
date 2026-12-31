@@ -118,10 +118,19 @@ enum IncrementOpenCountError {
 /// The type of the flush to reflect the caller intent.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum FlushType {
-    /// The default sync type. This flushes everything it can and if there are errors then it
-    /// stops early and will try to flush the rest later.
+    /// Explicit synchronous flush (`fsync`/`fdatasync`/`syncfs` or structural sync). Flushes
+    /// everything it can and if there are errors then it stops early and will try to flush the
+    /// rest later.
     #[default]
     Sync,
+
+    /// Periodic background volume timer flush. Same writeback semantics as `Sync`, distinguished
+    /// for flush-trigger telemetry.
+    Periodic,
+
+    /// Memory-pressure reclamation or dirty-byte ceiling drain (`minimize_memory`). Same writeback
+    /// semantics as `Sync`, distinguished for flush-trigger telemetry.
+    MemoryPressure,
 
     /// When the file is being closed and the flush needs to clean everything up. If there are
     /// errors then it will still return all resources even if that means data loss.

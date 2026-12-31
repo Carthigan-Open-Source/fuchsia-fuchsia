@@ -1392,7 +1392,7 @@ impl BackgroundFlushTarget for FxVolume {
     }
 
     async fn flush_periodic(&self) {
-        self.flush_all_files(FlushType::Sync).await;
+        self.flush_all_files(FlushType::Periodic).await;
         self.dirent_cache.recycle_stale_files();
     }
 

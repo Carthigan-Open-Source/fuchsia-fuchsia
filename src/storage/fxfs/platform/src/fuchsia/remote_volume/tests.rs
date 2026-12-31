@@ -11,6 +11,8 @@ use crate::fuchsia::pager::{PageInRange, PagerBacked as _};
 use crate::fuchsia::volume::READ_AHEAD_SIZE;
 use block_server_testing::DeviceMapper;
 use fidl::endpoints::create_proxy;
+use fuchsia_inspect::Inspector;
+use fuchsia_inspect::reader::{Property, read as read_inspect};
 use fxfs::filesystem::{FlushReason, ForceMajor, FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
 use fxfs::hooks::Hooks;
@@ -7956,5 +7958,36 @@ async fn test_take_modified_truncate_allocate_and_explicit_mtime_drain() {
     assert_eq!(env.proxy.take_modified(stream_id).await.unwrap(), Ok(true));
     drop(stream_vmo);
 
+    env.close_and_fsck().await;
+}
+
+#[fuchsia::test]
+async fn test_remote_volume_flush_periodic_records_periodic_stats() {
+    let env = TestEnv::new().await;
+    let file_id = env.client.alloc_object_id().await;
+    env.client.write_tx(&env.client.make_create_file_tx(file_id, "periodic_file")).unwrap();
+    let vmo = env.get_vmo(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE).await.unwrap();
+
+    // Initial 8 KiB write flushed via explicit sync.
+    stream_write(&vmo, 0, &[0x11; 8192]).await;
+    env.sync(file_id).await.unwrap();
+
+    // 4 KiB EOF append flushed via `FxRemoteVolume::flush_periodic`.
+    stream_write(&vmo, 8192, &[0x22; 4096]).await;
+    BackgroundFlushTarget::flush_periodic(env.remote_vol.as_ref()).await;
+
+    let inspector = Inspector::default();
+    env.store.paged_write_stats().record_inspect(inspector.root());
+    let hierarchy = read_inspect(&inspector).await.expect("read_inspect");
+    let get = |name: &str| match hierarchy.get_property(name) {
+        Some(Property::Uint(_, v)) => *v,
+        other => panic!("unexpected {name}: {other:?}"),
+    };
+    assert_eq!(get("initial_small"), 1);
+    assert_eq!(get("eof_append_4k"), 1);
+    assert_eq!(get("periodic_small_appends"), 1);
+    assert_eq!(get("sync_small_appends"), 0);
+
+    drop(vmo);
     env.close_and_fsck().await;
 }

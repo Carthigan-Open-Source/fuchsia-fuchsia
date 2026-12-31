@@ -865,6 +865,7 @@ pub struct ObjectStore {
     /// eliminated by read-side extent merging.
     mergeable_read_extents: AtomicU64,
     graveyard_entries: AtomicU64,
+    paged_write_stats: PagedWriteStats,
 
     // Contains the last object ID and, optionally, a cipher to be used when generating new object
     // IDs.
@@ -925,6 +926,187 @@ pub trait RemoteStoreHooks: Send + Sync {
     }
 }
 
+/// Threshold below which a paged write run is classified as small (128 KiB, matching
+/// `READ_AHEAD_SIZE`).
+pub const SMALL_WRITE_THRESHOLD_BYTES: u64 = 128 * 1024;
+
+/// Classification of a coalesced CoW dirty write run in `PagedObjectHandle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagedWriteKind {
+    /// First write to a `<= block_size` file (`prev_size == 0 && final_size <= block_size`).
+    SmallFileCreate,
+    /// Overwrite of an existing `<= block_size` file (`prev_size > 0 && final_size <= block_size`).
+    SmallFileOverwrite,
+    /// Initial write to a multi-block file (`prev_size == 0 && final_size > block_size`).
+    Initial,
+    /// Pure EOF append to an existing multi-block file (`run.start >= align_up(prev_size)`).
+    EofAppend,
+    /// Append starting in the partial tail block of an existing file (`final_size > prev_size`).
+    TailAppend,
+    /// In-place CoW overwrite of previously written blocks in a multi-block file.
+    Overwrite,
+}
+
+/// Caller trigger for a `PagedObjectHandle` flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagedFlushTrigger {
+    /// Explicit caller sync (`fsync`/`fdatasync`/`syncfs`/structural flush).
+    Sync,
+    /// Periodic background flush timer.
+    Periodic,
+    /// Memory-pressure reclamation or dirty-byte ceiling / heavy-writer background flush.
+    Pressure,
+    /// Final shutdown flush (`LastChance`).
+    LastChance,
+}
+
+#[derive(Debug, Default)]
+struct SizeBandCounters {
+    single_block: AtomicU64,
+    small: AtomicU64,
+    large: AtomicU64,
+}
+
+impl SizeBandCounters {
+    fn record(&self, len: u64, block_size: u64) {
+        let counter = if len <= block_size {
+            &self.single_block
+        } else if len < SMALL_WRITE_THRESHOLD_BYTES {
+            &self.small
+        } else {
+            &self.large
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.single_block.load(Ordering::Relaxed) == 0
+            && self.small.load(Ordering::Relaxed) == 0
+            && self.large.load(Ordering::Relaxed) == 0
+    }
+
+    fn record_inspect(&self, node: &fuchsia_inspect::Node, prefix: &str) {
+        node.record_uint(format!("{prefix}_4k"), self.single_block.load(Ordering::Relaxed));
+        node.record_uint(format!("{prefix}_small"), self.small.load(Ordering::Relaxed));
+        node.record_uint(format!("{prefix}_large"), self.large.load(Ordering::Relaxed));
+    }
+}
+
+#[derive(Debug, Default)]
+struct TriggerCounters {
+    small_appends: AtomicU64,
+    small_overwrites: AtomicU64,
+}
+
+impl TriggerCounters {
+    fn record(&self, kind: PagedWriteKind) {
+        match kind {
+            PagedWriteKind::EofAppend | PagedWriteKind::TailAppend => {
+                self.small_appends.fetch_add(1, Ordering::Relaxed);
+            }
+            PagedWriteKind::Overwrite => {
+                self.small_overwrites.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_inspect(&self, node: &fuchsia_inspect::Node, prefix: &str) {
+        node.record_uint(
+            format!("{prefix}_small_appends"),
+            self.small_appends.load(Ordering::Relaxed),
+        );
+        node.record_uint(
+            format!("{prefix}_small_overwrites"),
+            self.small_overwrites.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Per-store aggregate counters classifying paged file flushes so small `<= 4 KiB` single-block
+/// files are separated from multi-block appends and CoW overwrites, and small multi-block writes
+/// are attributed to their flush trigger.
+#[derive(Debug, Default)]
+pub struct PagedWriteStats {
+    small_file_creates: AtomicU64,
+    small_file_overwrites: AtomicU64,
+    initial: SizeBandCounters,
+    eof_append: SizeBandCounters,
+    tail_append: SizeBandCounters,
+    overwrite: SizeBandCounters,
+    sync: TriggerCounters,
+    periodic: TriggerCounters,
+    pressure: TriggerCounters,
+    overwrite_mode_runs: AtomicU64,
+}
+
+impl PagedWriteStats {
+    /// Records one coalesced CoW dirty run of `len` bytes.
+    pub fn record_cow_run(
+        &self,
+        kind: PagedWriteKind,
+        len: u64,
+        block_size: BlockSize,
+        trigger: PagedFlushTrigger,
+    ) {
+        let block_size = block_size.get();
+        let band = match kind {
+            PagedWriteKind::SmallFileCreate => {
+                self.small_file_creates.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            PagedWriteKind::SmallFileOverwrite => {
+                self.small_file_overwrites.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            PagedWriteKind::Initial => &self.initial,
+            PagedWriteKind::EofAppend => &self.eof_append,
+            PagedWriteKind::TailAppend => &self.tail_append,
+            PagedWriteKind::Overwrite => &self.overwrite,
+        };
+        band.record(len, block_size);
+        if len < SMALL_WRITE_THRESHOLD_BYTES {
+            match trigger {
+                PagedFlushTrigger::Sync => self.sync.record(kind),
+                PagedFlushTrigger::Periodic => self.periodic.record(kind),
+                PagedFlushTrigger::Pressure => self.pressure.record(kind),
+                PagedFlushTrigger::LastChance => {}
+            }
+        }
+    }
+
+    /// Records one coalesced `BatchMode::Overwrite` (in-place preallocated) dirty run.
+    pub fn record_overwrite_mode_run(&self) {
+        self.overwrite_mode_runs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.small_file_creates.load(Ordering::Relaxed) == 0
+            && self.small_file_overwrites.load(Ordering::Relaxed) == 0
+            && self.initial.is_empty()
+            && self.eof_append.is_empty()
+            && self.tail_append.is_empty()
+            && self.overwrite.is_empty()
+            && self.overwrite_mode_runs.load(Ordering::Relaxed) == 0
+    }
+
+    pub fn record_inspect(&self, node: &fuchsia_inspect::Node) {
+        node.record_uint("small_file_creates", self.small_file_creates.load(Ordering::Relaxed));
+        node.record_uint(
+            "small_file_overwrites",
+            self.small_file_overwrites.load(Ordering::Relaxed),
+        );
+        self.initial.record_inspect(node, "initial");
+        self.eof_append.record_inspect(node, "eof_append");
+        self.tail_append.record_inspect(node, "tail_append");
+        self.overwrite.record_inspect(node, "overwrite");
+        self.sync.record_inspect(node, "sync");
+        self.periodic.record_inspect(node, "periodic");
+        self.pressure.record_inspect(node, "pressure");
+        node.record_uint("overwrite_mode_runs", self.overwrite_mode_runs.load(Ordering::Relaxed));
+    }
+}
+
 #[derive(Clone, Default)]
 struct ObjectStoreCounters {
     mutations_applied: u64,
@@ -964,6 +1146,7 @@ impl ObjectStore {
             logical_write_ops: AtomicU64::new(0),
             mergeable_read_extents: AtomicU64::new(0),
             graveyard_entries: AtomicU64::new(0),
+            paged_write_stats: PagedWriteStats::default(),
             last_object_id: Mutex::new(last_object_id),
             flush_callback: Mutex::new(None),
             remote_store_hooks: Mutex::new(None),
@@ -1013,6 +1196,7 @@ impl ObjectStore {
             logical_write_ops: AtomicU64::new(0),
             mergeable_read_extents: AtomicU64::new(0),
             graveyard_entries: AtomicU64::new(0),
+            paged_write_stats: PagedWriteStats::default(),
             last_object_id: Mutex::new(LastObjectId::Unencrypted { id: 0 }),
             flush_callback: Mutex::new(None),
             remote_store_hooks: Mutex::new(None),
@@ -1326,6 +1510,9 @@ impl ObjectStore {
             self.mergeable_read_extents.load(Ordering::Relaxed),
         );
         root.record_uint("graveyard_entries", self.graveyard_entries.load(Ordering::Relaxed));
+        if !self.paged_write_stats.is_empty() {
+            root.record_child("paged_writes", |n| self.paged_write_stats.record_inspect(n));
+        }
         {
             let last_object_id = self.last_object_id.lock();
             root.record_uint("object_id_hi", last_object_id.id().unwrap_or(0) >> 32);
@@ -1341,6 +1528,10 @@ impl ObjectStore {
 
     pub fn device(&self) -> &Arc<dyn Device> {
         &self.device
+    }
+
+    pub fn paged_write_stats(&self) -> &PagedWriteStats {
+        &self.paged_write_stats
     }
 
     pub fn block_size(&self) -> BlockSize {
@@ -4811,8 +5002,9 @@ mod tests {
         HandleOptions, LastObjectId, LastObjectIdInfo, LockKey, LockState,
         MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS, MAX_FAST_LOW_32_BIT_ID_ATTEMPTS,
         MAX_STORE_INFO_SERIALIZED_SIZE, Mutation, NewChildStoreOptions, OBJECT_ID_HI_MASK,
-        ObjectEncryptionOptions, ObjectStore, ObjectStoreMutation, ObjectStoreTrait, ProjectId,
-        RootDigest, StoreInfo, StoreOptions, VOLUME_DATA_KEY_ID,
+        ObjectEncryptionOptions, ObjectStore, ObjectStoreMutation, ObjectStoreTrait,
+        PagedFlushTrigger, PagedWriteKind, ProjectId, RootDigest, SMALL_WRITE_THRESHOLD_BYTES,
+        StoreInfo, StoreOptions, VOLUME_DATA_KEY_ID,
     };
     use crate::drop_event::DropEvent;
     use crate::errors::FxfsError;
@@ -4853,6 +5045,8 @@ mod tests {
     use assert_matches::assert_matches;
     use async_trait::async_trait;
     use fuchsia_async as fasync;
+    use fuchsia_inspect::Inspector;
+    use fuchsia_inspect::reader::{Property, read as read_inspect};
     use fuchsia_sync::Mutex;
     use futures::channel::oneshot;
     use futures::{FutureExt, join};
@@ -10418,5 +10612,126 @@ mod tests {
         drop(reopened_store);
         drop(reopened_vol);
         reopened.close().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_paged_write_stats_inspect() {
+        let fs = test_filesystem().await;
+        let store = fs.root_store();
+        let block_size = store.block_size();
+        let bs = block_size.get();
+
+        // When no paged writes have been recorded, `paged_writes` child is omitted.
+        let inspector = Inspector::default();
+        store.record_data(inspector.root());
+        let hierarchy = read_inspect(&inspector).await.expect("read_inspect");
+        assert!(hierarchy.get_child("paged_writes").is_none());
+
+        let stats = store.paged_write_stats();
+        stats.record_cow_run(
+            PagedWriteKind::SmallFileCreate,
+            bs,
+            block_size,
+            PagedFlushTrigger::Sync,
+        );
+        stats.record_cow_run(
+            PagedWriteKind::SmallFileOverwrite,
+            bs,
+            block_size,
+            PagedFlushTrigger::Periodic,
+        );
+        stats.record_cow_run(PagedWriteKind::Initial, bs, block_size, PagedFlushTrigger::Sync);
+        stats.record_cow_run(PagedWriteKind::Initial, 4 * bs, block_size, PagedFlushTrigger::Sync);
+        stats.record_cow_run(
+            PagedWriteKind::Initial,
+            SMALL_WRITE_THRESHOLD_BYTES,
+            block_size,
+            PagedFlushTrigger::Sync,
+        );
+        stats.record_cow_run(PagedWriteKind::EofAppend, bs, block_size, PagedFlushTrigger::Sync);
+        stats.record_cow_run(
+            PagedWriteKind::EofAppend,
+            4 * bs,
+            block_size,
+            PagedFlushTrigger::Periodic,
+        );
+        stats.record_cow_run(
+            PagedWriteKind::EofAppend,
+            SMALL_WRITE_THRESHOLD_BYTES,
+            block_size,
+            PagedFlushTrigger::Sync,
+        );
+        stats.record_cow_run(
+            PagedWriteKind::TailAppend,
+            bs,
+            block_size,
+            PagedFlushTrigger::Pressure,
+        );
+        stats.record_cow_run(
+            PagedWriteKind::TailAppend,
+            2 * bs,
+            block_size,
+            PagedFlushTrigger::LastChance,
+        );
+        stats.record_cow_run(
+            PagedWriteKind::TailAppend,
+            SMALL_WRITE_THRESHOLD_BYTES,
+            block_size,
+            PagedFlushTrigger::Periodic,
+        );
+        stats.record_cow_run(PagedWriteKind::Overwrite, bs, block_size, PagedFlushTrigger::Sync);
+        stats.record_cow_run(
+            PagedWriteKind::Overwrite,
+            3 * bs,
+            block_size,
+            PagedFlushTrigger::Periodic,
+        );
+        stats.record_cow_run(
+            PagedWriteKind::Overwrite,
+            bs,
+            block_size,
+            PagedFlushTrigger::Pressure,
+        );
+        stats.record_cow_run(
+            PagedWriteKind::Overwrite,
+            SMALL_WRITE_THRESHOLD_BYTES,
+            block_size,
+            PagedFlushTrigger::Sync,
+        );
+        stats.record_overwrite_mode_run();
+
+        let inspector = Inspector::default();
+        store.record_data(inspector.root());
+        let hierarchy = read_inspect(&inspector).await.expect("read_inspect");
+        let pw = hierarchy.get_child("paged_writes").expect("missing paged_writes child");
+        let get = |name: &str| match pw.get_property(name) {
+            Some(Property::Uint(_, v)) => *v,
+            other => panic!("unexpected {name}: {other:?}"),
+        };
+        assert_eq!(get("small_file_creates"), 1);
+        assert_eq!(get("small_file_overwrites"), 1);
+        assert_eq!(get("initial_4k"), 1);
+        assert_eq!(get("initial_small"), 1);
+        assert_eq!(get("initial_large"), 1);
+        assert_eq!(get("eof_append_4k"), 1);
+        assert_eq!(get("eof_append_small"), 1);
+        assert_eq!(get("eof_append_large"), 1);
+        assert_eq!(get("tail_append_4k"), 1);
+        assert_eq!(get("tail_append_small"), 1);
+        assert_eq!(get("tail_append_large"), 1);
+        assert_eq!(get("overwrite_4k"), 2);
+        assert_eq!(get("overwrite_small"), 1);
+        assert_eq!(get("overwrite_large"), 1);
+        // Trigger counters cover only small (< 128 KiB) multi-block appends/overwrites, excluding
+        // small files, initial writes, >= 128 KiB writes, and LastChance.
+        assert_eq!(get("sync_small_appends"), 1);
+        assert_eq!(get("periodic_small_appends"), 1);
+        assert_eq!(get("pressure_small_appends"), 1);
+        assert_eq!(get("sync_small_overwrites"), 1);
+        assert_eq!(get("periodic_small_overwrites"), 1);
+        assert_eq!(get("pressure_small_overwrites"), 1);
+        assert_eq!(get("overwrite_mode_runs"), 1);
+
+        fs.close().await.unwrap();
     }
 }

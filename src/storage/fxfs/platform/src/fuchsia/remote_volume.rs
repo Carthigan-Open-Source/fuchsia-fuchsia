@@ -2469,7 +2469,7 @@ impl BackgroundFlushTarget for FxRemoteVolume {
     }
 
     async fn flush_periodic(&self) {
-        self.flush_all_files(FlushType::Sync).await;
+        self.flush_all_files(FlushType::Periodic).await;
     }
 
     async fn minimize_memory(&self) {
