@@ -108,6 +108,32 @@ void CompleteCanceledTrbs(Endpoint* ep, fbl::DoublyLinkedList<std::unique_ptr<TR
   }
 }
 
+uint32_t MaxActiveContextEntriesLocked(DeviceState& state, uint8_t exclude_index)
+    __TA_REQUIRES(state.transaction_lock()) {
+  for (uint8_t i = kMaxEndpoints - 2; i >= 1; --i) {
+    if (i == exclude_index) {
+      continue;
+    }
+    if (Endpoint* ep = state.TryGetEndpoint(i - 1); ep && ep->transfer_ring().active()) {
+      return i + 1;
+    }
+  }
+  return 1;
+}
+
+void RestoreEnableEndpointInputContext(const dma_buffer::PagedBuffer& input_context,
+                                       size_t slot_size_bytes, uint8_t index,
+                                       uint32_t context_entries) {
+  WriteInputControlContext(input_context, {.drop_flags = 0, .add_flags = 0});
+  const EndpointContext cleared_ep = {};
+  WriteEndpointContext(input_context, slot_size_bytes, index, cleared_ep);
+  SlotContext slot_context = ReadSlotContext(input_context, slot_size_bytes);
+  slot_context.set_CONTEXT_ENTRIES(context_entries);
+  WriteSlotContext(input_context, slot_size_bytes, slot_context);
+  // Order uncached InputContext rollback before releasing transaction_lock().
+  DataMemoryBarrier();
+}
+
 // Computes the interval value for a specified endpoint.
 int ComputeInterval(const usb_endpoint_descriptor_t* ep, usb_speed_t speed) {
   uint8_t interval = ep->b_interval;
@@ -1851,19 +1877,22 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
   if (!IsValidEndpointAddress(ep_desc->b_endpoint_address) || ep_desc->b_endpoint_address == 0) {
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_INVALID_ARGS);
   }
-  auto context = command_ring_.AllocateContext();
   auto state = GetDeviceState(device_id);
   if (!state) {
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
     return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
   }
-  TRB trb;
-  uint32_t context_entries;
-  uint8_t index;
+  uint8_t index = 0;
+  uint64_t ring_token = 0;
+  TRBPromise enable_promise;
   {
     fbl::AutoLock _(&state->transaction_lock());
     if (state->IsDisconnecting() || IsHaltedOrStopping() || !state->GetInputContext()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+    }
+    auto context = command_ring_.AllocateContext();
+    if (!context) {
+      return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
     }
     const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
 
@@ -1878,11 +1907,12 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
 
     // Read Input Slot Context (6.2.2) and raise CONTEXT_ENTRIES if needed.
     SlotContext slot_context = ReadSlotContext(input_context, slot_size_bytes_);
-    context_entries = slot_context.CONTEXT_ENTRIES();
+    const uint32_t context_entries = slot_context.CONTEXT_ENTRIES();
     index = XhciEndpointIndex(ep_desc->b_endpoint_address);
     if (index >= context_entries) {
       slot_context.set_CONTEXT_ENTRIES(index + 1);
     }
+    ring_token = state->GetEndpoint(index - 1).transfer_ring().token();
     EndpointContext endpoint_context = {};
     CRCR trb_phys = state->GetEndpoint(index - 1).transfer_ring().phys(cap_length_);
     // Initialize endpoint context (4.3.6): CErr (0 for isoch, else 3),
@@ -1925,35 +1955,67 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
     WriteSlotContext(input_context, slot_size_bytes_, slot_context);
     WriteInputControlContext(input_context,
                              {.drop_flags = 0, .add_flags = 1u | (1u << (index + 1))});
+    TRB trb;
     trb.ptr = input_context.phys()[0];
     Control::Get()
         .FromValue((device_id + 1) << 24)
         .set_Type(Control::ConfigureEndpointCommand)
         .ToTrb(&trb);
+    // Order uncached InputContext writes before publishing the command TRB
+    // (lock order: transaction_lock_ -> command_ring_.mutex_, matching
+    // UsbHciDisableEndpoint() and SubmitEp0ContextCommand()).
+    DataMemoryBarrier();
+    zx::result<TRBPromise> submit_result = TrySubmitCommand(trb, std::move(context));
+    if (submit_result.is_error()) {
+      // transaction_lock_ was held continuously from InitEndpoint(), so no
+      // requests could queue on the ring and no TRB drain is needed. No TRB was
+      // published or doorbell rung (same-slot InputContext serialization for
+      // concurrent commands lands in https://fxrev.dev/2060972).
+      RestoreEnableEndpointInputContext(input_context, slot_size_bytes_, index, context_entries);
+      state->GetEndpoint(index - 1).transfer_ring().DeinitIfActive();
+      return fpromise::make_error_promise<zx_status_t>(submit_result.error_value());
+    }
+    enable_promise = std::move(submit_result.value());
   }
   // TODO(https://fxbug.dev/42109415): Implement async support
-  DataMemoryBarrier();
-  return SubmitCommand(trb, std::move(context))
+  return enable_promise
       .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::result<void, zx_status_t> {
         auto free_buffers = fit::defer([=, this] {
-          fbl::AutoLock _(&state->transaction_lock());
-          if (!state->IsDisconnecting() && state->GetInputContext()) {
-            const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
-            WriteInputControlContext(input_context, {.drop_flags = 0, .add_flags = 0});
-            const EndpointContext cleared_ep = {};
-            WriteEndpointContext(input_context, slot_size_bytes_, index, cleared_ep);
-            SlotContext slot_context = ReadSlotContext(input_context, slot_size_bytes_);
-            slot_context.set_CONTEXT_ENTRIES(context_entries);
-            WriteSlotContext(input_context, slot_size_bytes_, slot_context);
+          Endpoint::ScopedTransferCompletion completion_guard;
+          fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
+          Endpoint* ep = nullptr;
+          {
+            fbl::AutoLock _(&state->transaction_lock());
+            ep = state->TryGetEndpoint(index - 1);
+            if (!ep || !ep->transfer_ring().active() || ep->transfer_ring().token() != ring_token) {
+              return;
+            }
+            // Order the prior IsControllerHalted() or command-completion read
+            // before rewriting InputContext, draining queued requests, or
+            // unpinning DMA (RestoreEnableEndpointInputContext() adds a
+            // trailing barrier before unlocking and unpinning).
+            BarrierBeforeRelease();
+            if (!state->IsDisconnecting() && state->GetInputContext()) {
+              // An in-flight UsbHciDisableEndpoint() on a higher endpoint keeps
+              // its ring active() until completion calls Deinit(), so a
+              // FIFO-earlier enable failure still counts it (matching prior
+              // snapshot behavior) until same-slot InputContext commands are
+              // serialized (https://fxrev.dev/2060972).
+              RestoreEnableEndpointInputContext(*state->GetInputContext(), slot_size_bytes_, index,
+                                                MaxActiveContextEntriesLocked(*state, index));
+            }
+            trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
+            ep->transfer_ring().DeinitIfActive();
           }
-          state->GetEndpoint(index - 1).transfer_ring().Deinit();
+          CompleteCanceledTrbs(ep, trbs);
         });
         if (result.is_error()) {
           if (result.error() == ZX_ERR_IO_NOT_PRESENT && !IsControllerHalted()) {
-            // Leave InputContext and TransferRing pinned when stopping or unable to submit
-            // commands on an unhalted controller; ResetAllDevices() / ~DeviceState() tear them
-            // down once halted (or BTI quarantine on self-termination).
+            // Leave InputContext and TransferRing pinned when an in-flight
+            // command is aborted on an unhalted controller; ResetAllDevices() /
+            // ~DeviceState() tear them down once halted (or BTI quarantine on
+            // self-termination).
             free_buffers.cancel();
           }
           return fpromise::error(result.error());
@@ -2022,17 +2084,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
     // for EP0 if no non-EP0 endpoints remain active), per xHCI 1.2 section 6.2.2.2.
     SlotContext slot_context = ReadSlotContext(input_context, slot_size_bytes_);
     prev_context_entries = slot_context.CONTEXT_ENTRIES();
-    uint32_t max_context_entries = 1;
-    for (uint8_t i = kMaxEndpoints - 2; i >= 1; --i) {
-      if (i == index) {
-        continue;
-      }
-      if (Endpoint* ep = state->TryGetEndpoint(i - 1); ep && ep->transfer_ring().active()) {
-        max_context_entries = i + 1;
-        break;
-      }
-    }
-    slot_context.set_CONTEXT_ENTRIES(max_context_entries);
+    slot_context.set_CONTEXT_ENTRIES(MaxActiveContextEntriesLocked(*state, index));
     WriteSlotContext(input_context, slot_size_bytes_, slot_context);
     WriteInputControlContext(input_context, {.drop_flags = 1u << (index + 1), .add_flags = 1});
     TRB trb;

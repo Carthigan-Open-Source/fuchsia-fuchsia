@@ -7979,6 +7979,562 @@ TEST_F(XhciMmioHarness, HighBandwidthAndSuperSpeedInterruptEsitPayload) {
   }
 }
 
+TEST_F(XhciMmioHarness, EnableEndpointReturnsNoMemoryOnAllocateContextFailure) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+
+  constexpr uint8_t kBulkOutEp = 0x02;
+  const uint8_t ep_idx = static_cast<uint8_t>(XhciEndpointIndex(kBulkOutEp) - 1);
+  usb_endpoint_descriptor_t ep_desc = {};
+  ep_desc.b_length = sizeof(ep_desc);
+  ep_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  ep_desc.b_endpoint_address = kBulkOutEp;
+  ep_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  ep_desc.w_max_packet_size = htole16(512);
+
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    WriteInputControlContext(*state->GetInputContext(), {.drop_flags = 0x55u, .add_flags = 0xaau});
+  }
+  xhci->GetCommandRing()->SetFailAllocateContextForTesting(true);
+  auto clear_alloc_fail =
+      fit::defer([xhci] { xhci->GetCommandRing()->SetFailAllocateContextForTesting(false); });
+  EXPECT_STATUS(xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr, true),
+                ZX_ERR_NO_MEMORY);
+
+  auto assert_untouched = [&] {
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_acquire), 0u);
+    fbl::AutoLock _(&state->transaction_lock());
+    const InputControlContext control = ReadInputControlContext(*state->GetInputContext());
+    EXPECT_EQ(control.drop_flags, 0x55u);
+    EXPECT_EQ(control.add_flags, 0xaau);
+    EXPECT_EQ(state->TryGetEndpoint(ep_idx), nullptr);
+  };
+  assert_untouched();
+
+  // Verify the locked availability guard beats AllocateContext() OOM on the
+  // 3-argument overload (which has no outer running_ check).
+  {
+    SCOPED_TRACE("stopping (!running_) + OOM");
+    xhci->SetRunningForTesting(false);
+    auto restore_running = fit::defer([xhci] { xhci->SetRunningForTesting(true); });
+    auto outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr));
+    EXPECT_TRUE(outcome->done);
+    EXPECT_STATUS(outcome->status, ZX_ERR_IO_NOT_PRESENT);
+    assert_untouched();
+  }
+  {
+    SCOPED_TRACE("halted (!USBCMD.ENABLE) + OOM");
+    SetControllerEnabled(false);
+    auto restore_enable = fit::defer([this] { SetControllerEnabled(true); });
+    auto outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr));
+    EXPECT_TRUE(outcome->done);
+    EXPECT_STATUS(outcome->status, ZX_ERR_IO_NOT_PRESENT);
+    assert_untouched();
+  }
+  {
+    SCOPED_TRACE("disconnecting + OOM");
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      state->Disconnect();
+    }
+    auto outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr));
+    EXPECT_TRUE(outcome->done);
+    EXPECT_STATUS(outcome->status, ZX_ERR_IO_NOT_PRESENT);
+    assert_untouched();
+  }
+  clear_alloc_fail.call();
+}
+
+TEST_F(XhciMmioHarness, EnableEndpointRollsBackSynchronouslyOnPreSubmitFailure) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+
+  constexpr uint8_t kLowerEp = 0x01;
+  const uint32_t expected_context_entries = static_cast<uint32_t>(XhciEndpointIndex(kLowerEp) + 1);
+  usb_endpoint_descriptor_t lower_desc = {};
+  lower_desc.b_length = sizeof(lower_desc);
+  lower_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  lower_desc.b_endpoint_address = kLowerEp;
+  lower_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  lower_desc.w_max_packet_size = htole16(512);
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &lower_desc, nullptr, true));
+  ASSERT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_acquire), 1u);
+
+  constexpr uint8_t kBulkOutEp = 0x02;
+  const uint8_t ep_ctx_idx = XhciEndpointIndex(kBulkOutEp);
+  const uint8_t ep_idx = static_cast<uint8_t>(ep_ctx_idx - 1);
+  usb_endpoint_descriptor_t ep_desc = lower_desc;
+  ep_desc.b_endpoint_address = kBulkOutEp;
+
+  auto clear_add_trb_fail = fit::defer([] {
+    g_fail_add_trb_ring.store(nullptr, std::memory_order_release);
+    g_fail_add_trb_status.store(ZX_ERR_NO_MEMORY, std::memory_order_release);
+  });
+  for (const zx_status_t injected_error : {ZX_ERR_NO_MEMORY, ZX_ERR_IO_NOT_PRESENT}) {
+    SCOPED_TRACE(zx_status_get_string(injected_error));
+    ASSERT_FALSE(xhci->IsControllerHalted());
+    g_fail_add_trb_status.store(injected_error, std::memory_order_release);
+    g_fail_add_trb_ring.store(xhci->GetCommandRing(), std::memory_order_release);
+
+    // Use the 3-argument async overload and inspect state before scheduling the
+    // returned promise to prove pre-submit rollback runs synchronously under
+    // transaction_lock() rather than in an async .then() continuation.
+    auto promise = xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr);
+    g_fail_add_trb_ring.store(nullptr, std::memory_order_release);
+    EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_acquire), 1u);
+    {
+      fbl::AutoLock _(&state->transaction_lock());
+      const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+      const InputControlContext control = ReadInputControlContext(input_context);
+      const SlotContext slot_ctx = ReadSlotContext(input_context, xhci->slot_size_bytes());
+      const EndpointContext ep_ctx =
+          ReadEndpointContext(input_context, xhci->slot_size_bytes(), ep_ctx_idx);
+      EXPECT_EQ(control.drop_flags, 0u);
+      EXPECT_EQ(control.add_flags, 0u);
+      EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), expected_context_entries);
+      EXPECT_EQ(ep_ctx.EP_TYPE(), EndpointContext::Invalid);
+      Endpoint* ep = state->TryGetEndpoint(ep_idx);
+      ASSERT_NE(ep, nullptr);
+      EXPECT_FALSE(ep->transfer_ring().active());
+    }
+    EXPECT_STATUS(xhci->RunSynchronously(0, std::move(promise)), injected_error);
+  }
+  clear_add_trb_fail.call();
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr, true));
+  EXPECT_EQ(doorbell->configure_endpoint_commands.load(std::memory_order_acquire), 2u);
+}
+
+TEST_F(XhciMmioHarness, EnableEndpointHoldsTransactionLockAcrossTrySubmitCommand) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+
+  constexpr uint8_t kBulkOutEp = 0x02;
+  const uint8_t ep_idx = static_cast<uint8_t>(XhciEndpointIndex(kBulkOutEp) - 1);
+  usb_endpoint_descriptor_t ep_desc = {};
+  ep_desc.b_length = sizeof(ep_desc);
+  ep_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  ep_desc.b_endpoint_address = kBulkOutEp;
+  ep_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  ep_desc.w_max_packet_size = htole16(512);
+
+  CommandCompletionEvent success_event;
+  success_event.set_CompletionCode(CommandCompletionEvent::Success);
+  uint32_t cmd_count = 0;
+  uint32_t last_cmd_type = 0;
+  int trylock_result = thrd_error;
+  auto clear_probe_listener = fit::defer([this] { SetDoorbellListener([](uint8_t, uint8_t) {}); });
+  SetDoorbellListener([&](uint8_t db, uint8_t /*target*/) {
+    if (db != 0) {
+      return;
+    }
+    // Probe transaction_lock() from another thread while TrySubmitCommand()
+    // rings doorbell 0; C11 mtx_trylock lacks a __TA_TRY_ACQUIRE annotation.
+    std::thread probe([state, &trylock_result] __TA_NO_THREAD_SAFETY_ANALYSIS {
+      trylock_result = mtx_trylock(state->transaction_lock().GetInternal());
+      if (trylock_result == thrd_success) {
+        mtx_unlock(state->transaction_lock().GetInternal());
+      }
+    });
+    probe.join();
+    for (auto& cmd : xhci->GetCommandRing()->TakePendingTRBs()) {
+      ++cmd_count;
+      if (cmd.trb) {
+        last_cmd_type = Control::FromTRB(cmd.trb).Type();
+      }
+      if (cmd.completer.has_value()) {
+        cmd.completer->complete_ok(&success_event);
+      }
+    }
+  });
+
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr, true));
+  clear_probe_listener.call();
+  EXPECT_EQ(cmd_count, 1u);
+  EXPECT_EQ(last_cmd_type, static_cast<uint32_t>(Control::ConfigureEndpointCommand));
+  EXPECT_EQ(trylock_result, thrd_busy);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    Endpoint* ep = state->TryGetEndpoint(ep_idx);
+    ASSERT_NE(ep, nullptr);
+    EXPECT_TRUE(ep->transfer_ring().active());
+  }
+}
+
+TEST_F(XhciMmioHarness, EnableEndpointFailureCancelsQueuedRequests) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+
+  constexpr uint8_t kBulkOutEp = 0x02;
+  const uint8_t ep_ctx_idx = XhciEndpointIndex(kBulkOutEp);
+  const uint8_t ep_idx = static_cast<uint8_t>(ep_ctx_idx - 1);
+  usb_endpoint_descriptor_t ep_desc = {};
+  ep_desc.b_length = sizeof(ep_desc);
+  ep_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  ep_desc.b_endpoint_address = kBulkOutEp;
+  ep_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  ep_desc.w_max_packet_size = htole16(512);
+
+  std::unique_ptr<TRBContext> enable_cmd;
+  std::shared_ptr<AsyncOutcome> outcome;
+  {
+    auto release_hold = HoldCommands(doorbell);
+    outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &ep_desc, nullptr));
+    EXPECT_FALSE(outcome->done);
+    ASSERT_TRUE(doorbell->command_queued.signaled());
+    auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+    ASSERT_FALSE(pending.is_empty());
+    enable_cmd = pending.pop_front();
+    ASSERT_TRUE(pending.is_empty());
+    ASSERT_TRUE(enable_cmd->completer.has_value());
+  }
+
+  Endpoint* ep = nullptr;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    ep = state->TryGetEndpoint(ep_idx);
+    ASSERT_NE(ep, nullptr);
+    ASSERT_TRUE(ep->transfer_ring().active());
+  }
+
+  // Queue a request while ConfigureEndpoint is still in flight and verify
+  // rollback both cancels it and holds ScopedTransferCompletion across
+  // RequestComplete().
+  struct CompletionState {
+    CompletionState(Endpoint* endpoint, fbl::Mutex* lock) : ep(endpoint), transaction_lock(lock) {}
+    Endpoint* ep;
+    fbl::Mutex* transaction_lock;
+    libsync::Completion in_callback;
+    libsync::Completion wait_done;
+    std::atomic<bool> callback_ran{false};
+    std::atomic<bool> transaction_lock_unlocked{false};
+    std::atomic<bool> aborted{false};
+    std::atomic<zx_status_t> status{ZX_OK};
+    std::atomic<zx_off_t> actual{1};
+  };
+  auto completion = std::make_shared<CompletionState>(ep, &state->transaction_lock());
+  std::thread waiter([completion] {
+    completion->in_callback.Wait();
+    if (!completion->aborted.load(std::memory_order_acquire)) {
+      completion->ep->WaitForTransferCompletions();
+    }
+    completion->wait_done.Signal();
+  });
+  auto join_waiter = fit::defer([&] {
+    completion->aborted.store(true, std::memory_order_release);
+    completion->in_callback.Signal();
+    if (waiter.joinable()) {
+      waiter.join();
+    }
+  });
+
+  std::optional<TestRequest> request;
+  ASSERT_OK(AllocateRequest(&request, dev.device_id, 64, kBulkOutEp, [completion](TestRequest req) {
+    if (completion->aborted.load(std::memory_order_acquire)) {
+      return;
+    }
+    completion->transaction_lock_unlocked.store(IsMutexUnlocked(*completion->transaction_lock),
+                                                std::memory_order_release);
+    completion->status.store(req.request()->response.status, std::memory_order_release);
+    completion->actual.store(req.request()->response.actual, std::memory_order_release);
+    completion->callback_ran.store(true, std::memory_order_release);
+    completion->in_callback.Signal();
+    completion->ep->WaitForTransferCompletionWaiterForTesting();
+    EXPECT_FALSE(completion->wait_done.signaled());
+  }));
+  ASSERT_TRUE(request.has_value());
+  RequestQueue(std::move(*request));
+  ASSERT_FALSE(completion->callback_ran.load(std::memory_order_acquire));
+
+  CommandCompletionEvent bandwidth_error;
+  bandwidth_error.set_CompletionCode(CommandCompletionEvent::BandwidthError);
+  enable_cmd->completer->complete_ok(&bandwidth_error);
+  xhci->RunUntilIdle();
+
+  EXPECT_TRUE(outcome->done);
+  EXPECT_STATUS(outcome->status, ZX_ERR_NO_RESOURCES);
+  ASSERT_TRUE(completion->callback_ran.load(std::memory_order_acquire));
+  EXPECT_TRUE(completion->transaction_lock_unlocked.load(std::memory_order_acquire));
+  EXPECT_STATUS(completion->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+  EXPECT_EQ(completion->actual.load(std::memory_order_acquire), 0u);
+  completion->wait_done.Wait();
+  join_waiter.call();
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const InputControlContext control = ReadInputControlContext(input_context);
+    const SlotContext slot_ctx = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    const EndpointContext ep_ctx =
+        ReadEndpointContext(input_context, xhci->slot_size_bytes(), ep_ctx_idx);
+    EXPECT_EQ(control.drop_flags, 0u);
+    EXPECT_EQ(control.add_flags, 0u);
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 1u);
+    EXPECT_EQ(ep_ctx.EP_TYPE(), EndpointContext::Invalid);
+    EXPECT_FALSE(ep->transfer_ring().active());
+  }
+}
+
+TEST_F(XhciMmioHarness, EnableEndpointFailureAfterDisablePreservesInputContext) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+
+  constexpr uint8_t kBulkOutEp = 0x02;
+  const uint8_t ep_idx = static_cast<uint8_t>(XhciEndpointIndex(kBulkOutEp) - 1);
+  usb_endpoint_descriptor_t first_desc = {};
+  first_desc.b_length = sizeof(first_desc);
+  first_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  first_desc.b_endpoint_address = kBulkOutEp;
+  first_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  first_desc.w_max_packet_size = htole16(512);
+
+  std::unique_ptr<TRBContext> first_enable_cmd;
+  std::shared_ptr<AsyncOutcome> first_outcome;
+  {
+    auto release_hold = HoldCommands(doorbell);
+    first_outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &first_desc, nullptr));
+    EXPECT_FALSE(first_outcome->done);
+    ASSERT_TRUE(doorbell->command_queued.signaled());
+    auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+    ASSERT_FALSE(pending.is_empty());
+    first_enable_cmd = pending.pop_front();
+    ASSERT_TRUE(pending.is_empty());
+    ASSERT_TRUE(first_enable_cmd->completer.has_value());
+  }
+
+  uint64_t ring_token = 0;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    Endpoint* ep = state->TryGetEndpoint(ep_idx);
+    ASSERT_NE(ep, nullptr);
+    ASSERT_TRUE(ep->transfer_ring().active());
+    ring_token = ep->transfer_ring().token();
+  }
+
+  // Disable without re-enabling (active() becomes false while token() stays
+  // equal to ring_token), then seed distinct InputContext values.
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &first_desc, nullptr, false));
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    Endpoint* ep = state->TryGetEndpoint(ep_idx);
+    ASSERT_NE(ep, nullptr);
+    ASSERT_FALSE(ep->transfer_ring().active());
+    ASSERT_EQ(ep->transfer_ring().token(), ring_token);
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    WriteInputControlContext(input_context, {.drop_flags = 0x55u, .add_flags = 0xaau});
+  }
+
+  // Failing the stale enable must return early because !active() and leave
+  // InputContext untouched.
+  first_enable_cmd->completer->complete_ok(&doorbell->error_event);
+  xhci->RunUntilIdle();
+
+  EXPECT_TRUE(first_outcome->done);
+  EXPECT_STATUS(first_outcome->status, ZX_ERR_IO);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    const InputControlContext control = ReadInputControlContext(*state->GetInputContext());
+    EXPECT_EQ(control.drop_flags, 0x55u);
+    EXPECT_EQ(control.add_flags, 0xaau);
+  }
+}
+
+TEST_F(XhciMmioHarness, EnableEndpointFailureAfterReenablePreservesReplacementRing) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+
+  constexpr uint8_t kBulkOutEp = 0x02;
+  const uint8_t ep_ctx_idx = XhciEndpointIndex(kBulkOutEp);
+  const uint8_t ep_idx = static_cast<uint8_t>(ep_ctx_idx - 1);
+  usb_endpoint_descriptor_t first_desc = {};
+  first_desc.b_length = sizeof(first_desc);
+  first_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  first_desc.b_endpoint_address = kBulkOutEp;
+  first_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  first_desc.w_max_packet_size = htole16(512);
+
+  std::unique_ptr<TRBContext> first_enable_cmd;
+  std::shared_ptr<AsyncOutcome> first_outcome;
+  {
+    auto release_hold = HoldCommands(doorbell);
+    first_outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &first_desc, nullptr));
+    EXPECT_FALSE(first_outcome->done);
+    ASSERT_TRUE(doorbell->command_queued.signaled());
+    auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+    ASSERT_FALSE(pending.is_empty());
+    first_enable_cmd = pending.pop_front();
+    ASSERT_TRUE(pending.is_empty());
+    ASSERT_TRUE(first_enable_cmd->completer.has_value());
+  }
+
+  uint64_t old_token = 0;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    Endpoint* ep = state->TryGetEndpoint(ep_idx);
+    ASSERT_NE(ep, nullptr);
+    ASSERT_TRUE(ep->transfer_ring().active());
+    old_token = ep->transfer_ring().token();
+  }
+
+  // Tear down the first ring and re-enable the endpoint with a replacement ring
+  // while the first ConfigureEndpoint command is still pending.
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &first_desc, nullptr, false));
+  usb_endpoint_descriptor_t replacement_desc = first_desc;
+  replacement_desc.w_max_packet_size = htole16(64);
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &replacement_desc, nullptr, true));
+
+  uint64_t new_token = 0;
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    Endpoint* ep = state->TryGetEndpoint(ep_idx);
+    ASSERT_NE(ep, nullptr);
+    ASSERT_TRUE(ep->transfer_ring().active());
+    new_token = ep->transfer_ring().token();
+  }
+  EXPECT_NE(new_token, old_token);
+
+  auto replacement_req = QueueTrackedRequest(dev.device_id, kBulkOutEp, xhci);
+  ASSERT_FALSE(replacement_req->done.signaled());
+
+  // Failing the stale first enable must not roll back InputContext, cancel the
+  // replacement ring's request, or deinit the replacement transfer ring.
+  first_enable_cmd->completer->complete_ok(&doorbell->error_event);
+  xhci->RunUntilIdle();
+
+  EXPECT_TRUE(first_outcome->done);
+  EXPECT_STATUS(first_outcome->status, ZX_ERR_IO);
+  EXPECT_FALSE(replacement_req->done.signaled());
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    const dma_buffer::PagedBuffer& input_context = *state->GetInputContext();
+    const SlotContext slot_ctx = ReadSlotContext(input_context, xhci->slot_size_bytes());
+    const EndpointContext ep_ctx =
+        ReadEndpointContext(input_context, xhci->slot_size_bytes(), ep_ctx_idx);
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), static_cast<uint32_t>(ep_ctx_idx + 1));
+    EXPECT_EQ(ep_ctx.MAX_PACKET_SIZE(), 64u);
+    Endpoint* ep = state->TryGetEndpoint(ep_idx);
+    ASSERT_NE(ep, nullptr);
+    EXPECT_TRUE(ep->transfer_ring().active());
+    EXPECT_EQ(ep->transfer_ring().token(), new_token);
+  }
+
+  // Cleanly disable the replacement endpoint so its queued request completes.
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &replacement_desc, nullptr, false));
+  EXPECT_TRUE(replacement_req->done.signaled());
+  EXPECT_STATUS(replacement_req->status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+}
+
+TEST_F(XhciMmioHarness, EnableEndpointFailureRecomputesContextEntriesFromActiveRings) {
+  UsbXhci* xhci = driver_test().driver();
+  auto doorbell = InstallCommandDoorbellListener();
+
+  FakeUsbDevice dev = ConnectDevice(1, USB_SPEED_HIGH);
+  ASSERT_OK(xhci->FlushDdkCallbacksForTesting());
+  fbl::RefPtr<DeviceState> state = xhci->GetDeviceState(dev.device_id);
+  ASSERT_TRUE(state);
+
+  constexpr uint8_t kLowEp = 0x02;
+  constexpr uint8_t kHighEp = 0x04;
+  const uint8_t high_ctx_idx = XhciEndpointIndex(kHighEp);
+  usb_endpoint_descriptor_t low_desc = {};
+  low_desc.b_length = sizeof(low_desc);
+  low_desc.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+  low_desc.b_endpoint_address = kLowEp;
+  low_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
+  low_desc.w_max_packet_size = htole16(512);
+  usb_endpoint_descriptor_t high_desc = low_desc;
+  high_desc.b_endpoint_address = kHighEp;
+
+  CommandCompletionEvent bandwidth_error;
+  bandwidth_error.set_CompletionCode(CommandCompletionEvent::BandwidthError);
+
+  // 1. Downward clobber: low EP starts with CONTEXT_ENTRIES == 1, high EP is
+  // enabled while low EP is in flight, then low EP fails. Rollback must keep
+  // CONTEXT_ENTRIES at high_ctx_idx + 1 rather than restoring stale 1.
+  std::unique_ptr<TRBContext> low_cmd;
+  std::shared_ptr<AsyncOutcome> low_outcome;
+  {
+    auto release_hold = HoldCommands(doorbell);
+    low_outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &low_desc, nullptr));
+    ASSERT_TRUE(doorbell->command_queued.signaled());
+    auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+    ASSERT_FALSE(pending.is_empty());
+    low_cmd = pending.pop_front();
+    ASSERT_TRUE(pending.is_empty());
+    ASSERT_TRUE(low_cmd->completer.has_value());
+    EXPECT_FALSE(low_outcome->done);
+  }
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &high_desc, nullptr, true));
+  low_cmd->completer->complete_ok(&bandwidth_error);
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(low_outcome->done);
+  EXPECT_STATUS(low_outcome->status, ZX_ERR_NO_RESOURCES);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    const SlotContext slot_ctx =
+        ReadSlotContext(*state->GetInputContext(), xhci->slot_size_bytes());
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), static_cast<uint32_t>(high_ctx_idx + 1));
+  }
+
+  // 2. Upward resurrection (non-FIFO completion/continuation): high EP is
+  // active (CONTEXT_ENTRIES == high + 1), low EP starts enabling, and high EP's
+  // disable completes (calling Deinit()) before low EP's rollback runs.
+  // Rollback must lower CONTEXT_ENTRIES to 1 rather than restoring stale
+  // high_ctx_idx + 1. (In FIFO order, while high EP's disable is still in
+  // flight, its ring remains active() so rollback still counts it.)
+  {
+    auto release_hold = HoldCommands(doorbell);
+    low_outcome = ScheduleAsync(xhci->UsbHciEnableEndpoint(dev.device_id, &low_desc, nullptr));
+    ASSERT_TRUE(doorbell->command_queued.signaled());
+    auto pending = xhci->GetCommandRing()->TakePendingTRBs();
+    ASSERT_FALSE(pending.is_empty());
+    low_cmd = pending.pop_front();
+    ASSERT_TRUE(pending.is_empty());
+    ASSERT_TRUE(low_cmd->completer.has_value());
+    EXPECT_FALSE(low_outcome->done);
+  }
+  ASSERT_OK(xhci->UsbHciEnableEndpoint(dev.device_id, &high_desc, nullptr, false));
+  low_cmd->completer->complete_ok(&bandwidth_error);
+  xhci->RunUntilIdle();
+  EXPECT_TRUE(low_outcome->done);
+  EXPECT_STATUS(low_outcome->status, ZX_ERR_NO_RESOURCES);
+  {
+    fbl::AutoLock _(&state->transaction_lock());
+    const SlotContext slot_ctx =
+        ReadSlotContext(*state->GetInputContext(), xhci->slot_size_bytes());
+    EXPECT_EQ(slot_ctx.CONTEXT_ENTRIES(), 1u);
+  }
+}
+
 TEST_F(XhciMmioHarness, InitializesInputControlContextForAddressDeviceAndSetMaxPacketSize) {
   UsbXhci* xhci = driver_test().driver();
   EXPECT_STATUS(xhci->RunSynchronously(0, xhci->AddressDeviceCommand(0, 1)), ZX_ERR_INVALID_ARGS);
@@ -14007,9 +14563,9 @@ TEST_F(XhciHCHaltedTimeoutHarness, UsbHciEnableEndpointCommandRingFailureRollsBa
   ep_out_desc.bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk);
   ep_out_desc.w_max_packet_size = htole16(512);
 
-  // Inject a non-disconnect command error (mirroring a pre-doorbell AddTRB() failure such as
-  // ZX_ERR_NO_MEMORY) on a healthy, unhalted controller; rollback must restore InputContext and
-  // deinit transfer_ring() so retrying UsbHciEnableEndpoint() succeeds.
+  // Inject a non-disconnect async command error (such as ZX_ERR_NO_MEMORY) on a
+  // healthy, unhalted controller; rollback must restore InputContext and deinit
+  // transfer_ring() so retrying UsbHciEnableEndpoint() succeeds.
   doorbell->next_command_error.store(ZX_ERR_NO_MEMORY, std::memory_order_release);
 
   EXPECT_STATUS(
