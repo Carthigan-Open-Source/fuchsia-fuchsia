@@ -1485,10 +1485,14 @@ impl<'a> ScannedStore<'a> {
     }
 }
 
-// Scans extents and directory child entries in the store, emitting synthesized allocations into
-// |fsck.allocations|, updating the sizes for files in |scanned| and performing checks on directory
-// children.
-// TODO(https://fxbug.dev/294053037): Roll the extent scanning back into main function.
+// Second pass over the store to scan extents and directory child entries, emitting synthesized
+// allocations into `fsck.allocations`, updating the sizes for files in `scanned`, and performing
+// checks on directory children.
+//
+// This intentionally runs after `scan_store`'s object scan and graveyard scan: directory child
+// checks require all parent and child objects to already be populated in `scanned.objects` (to
+// avoid buffering edges in memory), and `process_extent` / fragmentation stats rely on graveyard
+// membership and `tombstoned_attributes` from the graveyard scan.
 async fn scan_extents_and_directory_children<'a>(
     store: &ObjectStore,
     scanned: &mut ScannedStore<'a>,
