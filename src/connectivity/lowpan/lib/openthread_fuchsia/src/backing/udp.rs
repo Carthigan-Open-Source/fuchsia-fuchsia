@@ -45,19 +45,20 @@ pub(crate) fn poll_ot_udp_socket(
                     info.set_host_interface(true);
                 } else if ot_udp_socket.get_netif_id() == ot::NetifIdentifier::Thread {
                     info.set_host_interface(false);
-                } else if let Some(host_iface) = unsafe {
-                    // SAFETY: This method (`poll`) is guaranteed to only be called from the same
-                    //         thread that OpenThread is being serviced on, which is ultimately
-                    //         the sole requirement for `PlatformBacking::as_ref()` to be
-                    //         considered safe.
-                    PlatformBacking::as_ref().lookup_netif_index(ot::NetifIdentifier::Backbone)
-                } {
+                } else {
+                    // SAFETY: Called in a serialized OpenThread context while `PlatformBacking` is
+                    //         initialized (see b/319328255).
+                    let thread_iface = unsafe {
+                        PlatformBacking::as_ref().lookup_netif_index(ot::NetifIdentifier::Thread)
+                    };
                     let scope_id = sock_addr.scope_id();
+                    let is_host = is_host_interface_from_scope_id(scope_id, thread_iface);
                     debug!(
                         tag = "udp";
-                        "inbound scope_id = {}, host_iface = {}", scope_id, host_iface
+                        "inbound scope_id = {}, thread_iface = {:?}, is_host_interface = {}",
+                        scope_id, thread_iface, is_host
                     );
-                    info.set_host_interface(scope_id == host_iface);
+                    info.set_host_interface(is_host);
                 }
 
                 // TODO(https://fxbug.dev/42175223): Set hop count. Figure out how to get this info.
@@ -134,6 +135,42 @@ fn default_multicast_hop_limit(netif: ot::NetifIdentifier) -> u8 {
         BACKBONE_MULTICAST_HOP_LIMIT
     } else {
         DEFAULT_HOP_LIMIT
+    }
+}
+
+/// Returns whether a packet received on an `Unspecified` socket should be treated as arriving
+/// on a host (non-Thread) interface.
+///
+/// Fails closed (`true`) when the Thread interface index is unknown/zero or when `scope_id` is 0
+/// (GUA/ULA traffic), so packets from host/backbone interfaces are never misclassified as Thread
+/// traffic. Thread GUA/ULA packets on `Unspecified` sockets also map to `true` until
+/// `IPV6_PKTINFO` is plumbed; `send_scope_netif` only consults `is_host_interface` when
+/// `dest_needs_scope` is true.
+fn is_host_interface_from_scope_id(
+    scope_id: u32,
+    thread_netif_index: Option<ot::NetifIndex>,
+) -> bool {
+    match thread_netif_index {
+        Some(thread_ifindex) if thread_ifindex != ot::NETIF_INDEX_UNSPECIFIED => {
+            scope_id != thread_ifindex
+        }
+        _ => true,
+    }
+}
+
+/// Resolves the interface index to pass to `SO_BINDTOIFINDEX` for `net_if_id`.
+///
+/// Returns `Some(NETIF_INDEX_UNSPECIFIED)` to unbind for `Unspecified`, or `None` when a required
+/// `Thread` or `Backbone` interface index is unset or zero.
+fn resolve_bind_netif_index(
+    net_if_id: ot::NetifIdentifier,
+    lookup: impl FnOnce(ot::NetifIdentifier) -> Option<ot::NetifIndex>,
+) -> Option<ot::NetifIndex> {
+    match net_if_id {
+        ot::NetifIdentifier::Unspecified => Some(ot::NETIF_INDEX_UNSPECIFIED),
+        ot::NetifIdentifier::Thread | ot::NetifIdentifier::Backbone => {
+            lookup(net_if_id).filter(|index| *index != ot::NETIF_INDEX_UNSPECIFIED)
+        }
     }
 }
 
@@ -359,69 +396,97 @@ impl UdpSocketHelpers for ot::UdpSocket<'_> {
         let previous_netif_id = self.get_netif_id();
         let socket = self.get_async_udp_socket().ok_or(ot::Error::Failed)?;
 
-        if net_if_id == ot::NetifIdentifier::Backbone {
-            // Like ot-br-posix, bind the socket to the backbone interface, so that it doesn't
-            // receive packets from other interfaces, and make sure that multicast traffic from
-            // it (e.g. Backbone TMF messages sent to `ff32:40:<prefix>::3`) egresses via the
-            // backbone interface.
-            //
-            // SAFETY: Must only be called from the same thread that OpenThread is running on.
-            //         This is guaranteed by the only caller of this method.
-            let platform_backing = unsafe { PlatformBacking::as_ref() };
-            let backbone_index = platform_backing
-                .lookup_netif_index(ot::NetifIdentifier::Backbone)
-                .filter(|index| *index != ot::NETIF_INDEX_UNSPECIFIED)
+        // Mirror OpenThread's POSIX port (`otPlatUdpBindToNetif`): bind `Thread` and `Backbone`
+        // sockets to their respective interfaces via `SO_BINDTOIFINDEX` (and unbind with 0 for
+        // `Unspecified`), and preserve backbone multicast option setup/reset on transitions.
+        //
+        // SAFETY: Called in a serialized OpenThread context while `PlatformBacking` is initialized
+        //         (see b/319328255).
+        let platform_backing = unsafe { PlatformBacking::as_ref() };
+        let target_index =
+            resolve_bind_netif_index(net_if_id, |id| platform_backing.lookup_netif_index(id))
                 .ok_or_else(|| {
                     warn!(
                         tag = "udp";
-                        "otPlatUdp:{:?}: No backbone interface, cannot bind to backbone",
-                        self.as_ot_ptr()
+                        "otPlatUdp:{:?}: No {:?} interface, cannot bind to netif",
+                        self.as_ot_ptr(),
+                        net_if_id
                     );
                     ot::Error::InvalidArgs
                 })?;
 
-            bind_to_interface_index(socket.as_ref(), backbone_index).map_err(|err| {
-                error!(tag = "udp"; "Error binding to interface {backbone_index}: {:?}", err);
-                ot::Error::Failed
-            })?;
-            socket.as_ref().set_multicast_if_v6(backbone_index).map_err(|err| {
-                error!(tag = "udp"; "Error setting multicast if to {backbone_index}: {:?}", err);
-                ot::Error::Failed
-            })?;
-            socket.as_ref().set_multicast_hops_v6(BACKBONE_MULTICAST_HOP_LIMIT.into()).map_err(
-                |err| {
+        let previous_index = resolve_bind_netif_index(previous_netif_id, |id| {
+            platform_backing.lookup_netif_index(id)
+        });
+        let raw_socket = socket.as_ref();
+
+        bind_to_interface_index(raw_socket, target_index).map_err(|err| {
+            error!(tag = "udp"; "Error binding to interface {target_index}: {:?}", err);
+            ot::Error::Failed
+        })?;
+
+        let apply_multicast = || -> ot::Result {
+            if net_if_id == ot::NetifIdentifier::Backbone {
+                // Make sure multicast traffic from backbone sockets (e.g. Backbone TMF messages
+                // sent to `ff32:40:<prefix>::3`) egresses via the backbone interface with hop
+                // limit 1.
+                raw_socket.set_multicast_if_v6(target_index).map_err(|err| {
+                    error!(tag = "udp"; "Error setting multicast if to {target_index}: {:?}", err);
+                    ot::Error::Failed
+                })?;
+                raw_socket.set_multicast_hops_v6(BACKBONE_MULTICAST_HOP_LIMIT.into()).map_err(
+                    |err| {
+                        error!(
+                            tag = "udp";
+                            "Error setting multicast hops to {BACKBONE_MULTICAST_HOP_LIMIT}: {:?}",
+                            err
+                        );
+                        ot::Error::Failed
+                    },
+                )?;
+                raw_socket.set_multicast_loop_v6(false).map_err(|err| {
+                    error!(tag = "udp"; "Error disabling multicast loop: {:?}", err);
+                    ot::Error::Failed
+                })?;
+            } else if previous_netif_id == ot::NetifIdentifier::Backbone {
+                // Undo the backbone-specific multicast options.
+                raw_socket.set_multicast_if_v6(ot::NETIF_INDEX_UNSPECIFIED).map_err(|err| {
+                    error!(tag = "udp"; "Error resetting multicast if: {:?}", err);
+                    ot::Error::Failed
+                })?;
+                raw_socket.set_multicast_hops_v6(DEFAULT_HOP_LIMIT.into()).map_err(|err| {
                     error!(
                         tag = "udp";
-                        "Error setting multicast hops to {BACKBONE_MULTICAST_HOP_LIMIT}: {:?}",
+                        "Error setting multicast hops to {DEFAULT_HOP_LIMIT}: {:?}",
                         err
                     );
                     ot::Error::Failed
-                },
-            )?;
-            socket.as_ref().set_multicast_loop_v6(false).map_err(|err| {
-                error!(tag = "udp"; "Error disabling multicast loop: {:?}", err);
-                ot::Error::Failed
-            })?;
-        } else if previous_netif_id == ot::NetifIdentifier::Backbone {
-            // Undo the backbone-specific options.
-            bind_to_interface_index(socket.as_ref(), ot::NETIF_INDEX_UNSPECIFIED).map_err(
-                |err| {
-                    error!(tag = "udp"; "Error unbinding from interface: {:?}", err);
-                    ot::Error::Failed
-                },
-            )?;
-            socket.as_ref().set_multicast_if_v6(ot::NETIF_INDEX_UNSPECIFIED).map_err(|err| {
-                error!(tag = "udp"; "Error resetting multicast if: {:?}", err);
-                ot::Error::Failed
-            })?;
-            socket.as_ref().set_multicast_hops_v6(DEFAULT_HOP_LIMIT.into()).map_err(|err| {
-                error!(
-                    tag = "udp";
-                    "Error setting multicast hops to {DEFAULT_HOP_LIMIT}: {:?}",
-                    err
-                );
-                ot::Error::Failed
-            })?;
+                })?;
+            }
+            Ok(())
+        };
+
+        if let Err(err) = apply_multicast() {
+            // Best-effort rollback so the socket binding does not drift from `self.netif_id`.
+            if let Some(prev_index) = previous_index {
+                if let Err(rb_err) = bind_to_interface_index(raw_socket, prev_index) {
+                    warn!(tag = "udp"; "Rollback bind to interface {prev_index} failed: {rb_err:?}");
+                }
+                let prev_mcast_if = if previous_netif_id == ot::NetifIdentifier::Backbone {
+                    prev_index
+                } else {
+                    ot::NETIF_INDEX_UNSPECIFIED
+                };
+                if let Err(rb_err) = raw_socket.set_multicast_if_v6(prev_mcast_if) {
+                    warn!(tag = "udp"; "Rollback multicast if to {prev_mcast_if} failed: {rb_err:?}");
+                }
+            }
+            if let Err(rb_err) = raw_socket
+                .set_multicast_hops_v6(default_multicast_hop_limit(previous_netif_id).into())
+            {
+                warn!(tag = "udp"; "Rollback multicast hops failed: {rb_err:?}");
+            }
+            return Err(err);
         }
 
         self.set_netif_id(net_if_id);
@@ -864,5 +929,33 @@ mod test {
             default_multicast_hop_limit(ot::NetifIdentifier::Unspecified),
             DEFAULT_HOP_LIMIT
         );
+    }
+
+    #[test]
+    fn test_resolve_bind_netif_index() {
+        use ot::NetifIdentifier::*;
+
+        assert_eq!(
+            resolve_bind_netif_index(Unspecified, |_| panic!("unexpected lookup")),
+            Some(ot::NETIF_INDEX_UNSPECIFIED)
+        );
+        assert_eq!(resolve_bind_netif_index(Thread, |_| Some(7)), Some(7));
+        assert_eq!(resolve_bind_netif_index(Thread, |_| Some(ot::NETIF_INDEX_UNSPECIFIED)), None);
+        assert_eq!(resolve_bind_netif_index(Thread, |_| None), None);
+        assert_eq!(resolve_bind_netif_index(Backbone, |_| Some(3)), Some(3));
+        assert_eq!(resolve_bind_netif_index(Backbone, |_| Some(ot::NETIF_INDEX_UNSPECIFIED)), None);
+        assert_eq!(resolve_bind_netif_index(Backbone, |_| None), None);
+    }
+
+    #[test]
+    fn test_is_host_interface_from_scope_id() {
+        assert!(!is_host_interface_from_scope_id(7, Some(7)));
+        assert!(is_host_interface_from_scope_id(3, Some(7)));
+        assert!(is_host_interface_from_scope_id(1, Some(7)));
+        // GUA/ULA (scope_id == 0) and unknown/zero Thread interface fail closed.
+        assert!(is_host_interface_from_scope_id(0, Some(7)));
+        assert!(is_host_interface_from_scope_id(7, None));
+        assert!(is_host_interface_from_scope_id(0, Some(0)));
+        assert!(is_host_interface_from_scope_id(0, None));
     }
 }
