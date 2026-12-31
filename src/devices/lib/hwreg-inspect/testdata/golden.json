@@ -1,0 +1,29 @@
+{
+    "root": {
+        "ChannelReg": {
+            "0": {
+                "active": true,
+                "level": 3,
+                "raw": 49
+            },
+            "1": {
+                "active": false,
+                "level": 12,
+                "raw": 192
+            }
+        },
+        "StatusReg": {
+            "count": 42,
+            "enabled": true,
+            "error": false,
+            "mode": 5,
+            "raw": 2687107921
+        },
+        "WideReg": {
+            "high_flag": true,
+            "low_id": 48879,
+            "raw": 9223673527829839599,
+            "span_value": 305419896
+        }
+    }
+}
