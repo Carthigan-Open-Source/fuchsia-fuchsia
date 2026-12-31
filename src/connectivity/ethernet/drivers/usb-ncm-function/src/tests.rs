@@ -8,9 +8,16 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 
-use fidl::endpoints::{ControlHandle as _, Proxy as _, RequestStream, create_proxy_and_stream};
+use fdf_component::ServiceOffer;
+use fdf_component::testing::harness::TestHarness;
+use fidl::endpoints::{Proxy as _, RequestStream, create_proxy_and_stream};
+use fidl_fuchsia_boot_metadata as fboot_metadata;
 use fidl_fuchsia_hardware_usb_request as fusb_request;
-use fuchsia_async::{JoinHandle, MonotonicInstant, Scope, TestExecutor};
+use fidl_fuchsia_net as fnet;
+use fidl_next::{Responder, ServerEnd};
+use fidl_next_fuchsia_driver_metadata as fdf_metadata;
+use fuchsia_async::{CancelableJoinHandle, JoinHandle, MonotonicInstant, Scope, TestExecutor};
+use fuchsia_component::server::ServiceFs;
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures::channel::oneshot;
@@ -68,7 +75,9 @@ struct MockEndpointState {
     fail_cancel_all: Option<zx::Status>,
     pause_cancel_all: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     queued_tx: UnboundedSender<QueuedTransfer>,
+    queued_rx_ids: UnboundedSender<VmoId>,
     control_handle: Option<fusb_endpoint::EndpointControlHandle>,
+    close_tx: Option<oneshot::Sender<oneshot::Sender<()>>>,
 }
 
 #[derive(Default)]
@@ -80,6 +89,8 @@ struct MockFunctionFaults {
     configured_endpoints: Vec<EndpointAddress>,
     disabled_endpoints: Vec<EndpointAddress>,
     deconfigure_count: usize,
+    deconfigure_entered: Option<oneshot::Sender<()>>,
+    deconfigure_gate: Option<oneshot::Receiver<()>>,
 }
 
 struct MockUsbOptions {
@@ -106,15 +117,47 @@ struct MockUsbHarness {
     iface_proxy: fusb_function::UsbFunctionInterfaceProxy,
     int_rx: UnboundedReceiver<QueuedTransfer>,
     int_ep_state: Arc<Mutex<MockEndpointState>>,
-    int_ep_task: JoinHandle<()>,
     faults: Arc<Mutex<MockFunctionFaults>>,
     allocated_mac_str: String,
 }
 
+async fn set_configured(iface_proxy: &fusb_function::UsbFunctionInterfaceProxy, configured: bool) {
+    assert_eq!(
+        iface_proxy
+            .set_configured(configured, fusb_descriptor::UsbSpeed::High)
+            .await
+            .expect("fidl"),
+        Ok(())
+    );
+}
+
+async fn set_data_alt(
+    iface_proxy: &fusb_function::UsbFunctionInterfaceProxy,
+    alt: AlternateSetting,
+) {
+    assert_eq!(
+        iface_proxy.set_interface(DEFAULT_DATA_INTF.get(), alt.get()).await.expect("set_interface"),
+        Ok(())
+    );
+}
+
+async fn configure_and_bring_online(iface_proxy: &fusb_function::UsbFunctionInterfaceProxy) {
+    set_configured(iface_proxy, true).await;
+    set_data_alt(iface_proxy, DATA_ALT_ONLINE).await;
+}
+
+async fn close_endpoint(ep_state: &Arc<Mutex<MockEndpointState>>) {
+    let close_tx = ep_state.lock().close_tx.take().expect("close_tx");
+    let (ack_tx, ack_rx) = oneshot::channel();
+    close_tx.send(ack_tx).expect("close endpoint stream");
+    ack_rx.await.expect("endpoint stream closed");
+}
+
 fn make_mock_ep_state(
     supports_scatter_gather: bool,
-) -> (Arc<Mutex<MockEndpointState>>, UnboundedReceiver<QueuedTransfer>) {
+) -> (Arc<Mutex<MockEndpointState>>, UnboundedReceiver<QueuedTransfer>, UnboundedReceiver<VmoId>) {
     let (queued_tx, tx_rx) = mpsc::unbounded();
+    let (queued_rx_ids, rx_ids_rx) = mpsc::unbounded();
     let state = Arc::new(Mutex::new(MockEndpointState {
         vmos: HashMap::new(),
         in_flight: Vec::new(),
@@ -123,9 +166,149 @@ fn make_mock_ep_state(
         fail_cancel_all: None,
         pause_cancel_all: None,
         queued_tx,
+        queued_rx_ids,
         control_handle: None,
+        close_tx: None,
     }));
-    (state, tx_rx)
+    (state, tx_rx, rx_ids_rx)
+}
+
+#[derive(Clone)]
+struct MockUsbFunctionBackend {
+    comm_intf: InterfaceNumber,
+    data_intf: InterfaceNumber,
+    int_ep_state: Arc<Mutex<MockEndpointState>>,
+    bulk_out_ep_state: Arc<Mutex<MockEndpointState>>,
+    bulk_in_ep_state: Arc<Mutex<MockEndpointState>>,
+    faults: Arc<Mutex<MockFunctionFaults>>,
+    cfg_tx: UnboundedSender<(fusb_function::UsbFunctionInterfaceProxy, String)>,
+    ep_scope: ScopeHandle,
+}
+
+fn spawn_mock_usb_function(
+    mut func_stream: fusb_function::UsbFunctionRequestStream,
+    backend: MockUsbFunctionBackend,
+) {
+    let ep_scope = backend.ep_scope.clone();
+    let _: JoinHandle<()> = backend.ep_scope.spawn(async move {
+        let mut mac_str = String::new();
+        while let Some(req) = func_stream.try_next().await.expect("UsbFunction request stream") {
+            match req {
+                fusb_function::UsbFunctionRequest::AllocResources {
+                    interface_count,
+                    endpoints,
+                    strings,
+                    responder,
+                } => {
+                    assert_eq!(interface_count, DescriptorBuilder::INTERFACE_COUNT);
+                    let [int_res, out_res, in_res]: [_; 3] =
+                        endpoints.try_into().expect("expected int, bulk out, bulk in EPs");
+                    let [mac_str_arg] = strings.as_slice() else {
+                        panic!("expected 1 MAC string descriptor, got {}", strings.len());
+                    };
+                    mac_str = mac_str_arg.clone();
+
+                    spawn_mock_endpoint(
+                        int_res.endpoint.expect("int ep server").into_stream(),
+                        Arc::clone(&backend.int_ep_state),
+                        true,
+                        &ep_scope,
+                    );
+                    spawn_mock_endpoint(
+                        out_res.endpoint.expect("out ep server").into_stream(),
+                        Arc::clone(&backend.bulk_out_ep_state),
+                        false,
+                        &ep_scope,
+                    );
+                    spawn_mock_endpoint(
+                        in_res.endpoint.expect("in ep server").into_stream(),
+                        Arc::clone(&backend.bulk_in_ep_state),
+                        true,
+                        &ep_scope,
+                    );
+
+                    responder
+                        .send(Ok((
+                            &[backend.comm_intf.get(), backend.data_intf.get()],
+                            &[MOCK_INT_IN_EP.get(), MOCK_BULK_OUT_EP.get(), MOCK_BULK_IN_EP.get()],
+                            &[MOCK_MAC_STR_IDX.get()],
+                        )))
+                        .expect("send AllocResources response");
+                }
+                fusb_function::UsbFunctionRequest::Configure { iface, responder, .. } => {
+                    backend
+                        .cfg_tx
+                        .unbounded_send((iface.into_proxy(), mac_str.clone()))
+                        .expect("send Configure observation");
+                    responder.send(Ok(())).expect("send Configure response");
+                }
+                fusb_function::UsbFunctionRequest::ConfigureEndpoint {
+                    endpoint_address,
+                    responder,
+                    ..
+                } => {
+                    let pause = backend.faults.lock().pause_configure_endpoint.take();
+                    if let Some((entered_tx, resume_rx)) = pause {
+                        entered_tx.send(()).expect("signal ConfigureEndpoint entered");
+                        resume_rx.await.expect("resume ConfigureEndpoint");
+                    }
+                    let ep_addr = EndpointAddress::try_from(endpoint_address)
+                        .expect("valid endpoint address");
+                    let reply = {
+                        let mut f = backend.faults.lock();
+                        f.configured_endpoints.push(ep_addr);
+                        match f.fail_configure_endpoint {
+                            Some((target, status)) if target == ep_addr => {
+                                f.fail_configure_endpoint = None;
+                                Err(status.into_raw())
+                            }
+                            _ => Ok(()),
+                        }
+                    };
+                    responder.send(reply).expect("send ConfigureEndpoint response");
+                }
+                fusb_function::UsbFunctionRequest::DisableEndpoint {
+                    endpoint_address,
+                    responder,
+                } => {
+                    let pause = backend.faults.lock().pause_disable_endpoint.take();
+                    if let Some((entered_tx, resume_rx)) = pause {
+                        entered_tx.send(()).expect("signal DisableEndpoint entered");
+                        resume_rx.await.expect("resume DisableEndpoint");
+                    }
+                    let ep_addr = EndpointAddress::try_from(endpoint_address)
+                        .expect("valid endpoint address");
+                    let reply = {
+                        let mut f = backend.faults.lock();
+                        f.disabled_endpoints.push(ep_addr);
+                        match f.fail_disable_endpoint {
+                            Some((target, status)) if target == ep_addr => {
+                                f.fail_disable_endpoint = None;
+                                Err(status.into_raw())
+                            }
+                            _ => Ok(()),
+                        }
+                    };
+                    responder.send(reply).expect("send DisableEndpoint response");
+                }
+                fusb_function::UsbFunctionRequest::Deconfigure { responder } => {
+                    let (entered, gate) = {
+                        let mut f = backend.faults.lock();
+                        f.deconfigure_count += 1;
+                        (f.deconfigure_entered.take(), f.deconfigure_gate.take())
+                    };
+                    if let Some(tx) = entered {
+                        tx.send(()).expect("signal Deconfigure entered");
+                    }
+                    if let Some(rx) = gate {
+                        rx.await.expect("resume Deconfigure");
+                    }
+                    responder.send(Ok(())).expect("send Deconfigure response");
+                }
+                other => panic!("unexpected UsbFunction request: {other:?}"),
+            }
+        }
+    });
 }
 
 impl MockUsbHarness {
@@ -136,150 +319,38 @@ impl MockUsbHarness {
     async fn with_options(options: MockUsbOptions) -> Self {
         let MockUsbOptions { base_mac, comm_intf, data_intf, supports_scatter_gather } = options;
         let base_mac = UnicastAddr::new(base_mac).expect("test MAC must be unicast");
-        let intf_nums = [comm_intf.get(), data_intf.get()];
 
         let mock_scope = Scope::new_with_name("mock-usb-ncm-function");
-        let mock_scope_handle = mock_scope.to_handle();
         let driver_scope = Scope::new_with_name("driver-usb-ncm-function");
 
-        let (func_proxy, mut func_stream) =
+        let (func_proxy, func_stream) =
             create_proxy_and_stream::<fusb_function::UsbFunctionMarker>();
-
-        let (int_ep_state, int_rx) = make_mock_ep_state(supports_scatter_gather);
-        let (bulk_out_ep_state, _bulk_out_rx) = make_mock_ep_state(supports_scatter_gather);
-        let (bulk_in_ep_state, _bulk_in_rx) = make_mock_ep_state(supports_scatter_gather);
-
+        let (int_ep_state, int_rx, _int_ids_rx) = make_mock_ep_state(supports_scatter_gather);
+        let (bulk_out_ep_state, _bulk_out_rx, _bulk_out_ids_rx) =
+            make_mock_ep_state(supports_scatter_gather);
+        let (bulk_in_ep_state, _bulk_in_rx, _bulk_in_ids_rx) =
+            make_mock_ep_state(supports_scatter_gather);
         let faults = Arc::new(Mutex::new(MockFunctionFaults::default()));
-        let faults_clone = Arc::clone(&faults);
-
         let (cfg_tx, mut cfg_rx) = mpsc::unbounded();
-        let int_state_clone = Arc::clone(&int_ep_state);
-        let out_state_clone = Arc::clone(&bulk_out_ep_state);
-        let in_state_clone = Arc::clone(&bulk_in_ep_state);
-        let ep_scope = mock_scope_handle.clone();
-
-        let _: JoinHandle<()> = mock_scope.spawn(async move {
-            let mut mac_str = String::new();
-            let mut int_ep_task = None;
-            while let Some(req) = func_stream.try_next().await.expect("UsbFunction request stream")
-            {
-                match req {
-                    fusb_function::UsbFunctionRequest::AllocResources {
-                        interface_count,
-                        endpoints,
-                        strings,
-                        responder,
-                    } => {
-                        assert_eq!(interface_count, DescriptorBuilder::INTERFACE_COUNT);
-                        let [int_res, out_res, in_res]: [_; 3] =
-                            endpoints.try_into().expect("expected int, bulk out, bulk in EPs");
-                        let [mac_str_arg] = strings.as_slice() else {
-                            panic!("expected 1 MAC string descriptor, got {}", strings.len());
-                        };
-                        mac_str = mac_str_arg.clone();
-
-                        int_ep_task = Some(spawn_mock_endpoint(
-                            int_res.endpoint.expect("int ep server").into_stream(),
-                            Arc::clone(&int_state_clone),
-                            &ep_scope,
-                        ));
-                        let _: JoinHandle<()> = spawn_mock_endpoint(
-                            out_res.endpoint.expect("out ep server").into_stream(),
-                            Arc::clone(&out_state_clone),
-                            &ep_scope,
-                        );
-                        let _: JoinHandle<()> = spawn_mock_endpoint(
-                            in_res.endpoint.expect("in ep server").into_stream(),
-                            Arc::clone(&in_state_clone),
-                            &ep_scope,
-                        );
-
-                        responder
-                            .send(Ok((
-                                &intf_nums,
-                                &[
-                                    MOCK_INT_IN_EP.get(),
-                                    MOCK_BULK_OUT_EP.get(),
-                                    MOCK_BULK_IN_EP.get(),
-                                ],
-                                &[MOCK_MAC_STR_IDX.get()],
-                            )))
-                            .expect("send AllocResources response");
-                    }
-                    fusb_function::UsbFunctionRequest::Configure { iface, responder, .. } => {
-                        cfg_tx
-                            .unbounded_send((
-                                iface.into_proxy(),
-                                mac_str.clone(),
-                                int_ep_task.take().expect("int_ep_task"),
-                            ))
-                            .expect("send Configure observation");
-                        responder.send(Ok(())).expect("send Configure response");
-                    }
-                    fusb_function::UsbFunctionRequest::ConfigureEndpoint {
-                        endpoint_address,
-                        responder,
-                        ..
-                    } => {
-                        let pause = faults_clone.lock().pause_configure_endpoint.take();
-                        if let Some((entered_tx, resume_rx)) = pause {
-                            entered_tx.send(()).expect("signal ConfigureEndpoint entered");
-                            resume_rx.await.expect("resume ConfigureEndpoint");
-                        }
-                        let ep_addr = EndpointAddress::try_from(endpoint_address)
-                            .expect("valid endpoint address");
-                        let reply = {
-                            let mut f = faults_clone.lock();
-                            f.configured_endpoints.push(ep_addr);
-                            match f.fail_configure_endpoint {
-                                Some((target, status)) if target == ep_addr => {
-                                    f.fail_configure_endpoint = None;
-                                    Err(status.into_raw())
-                                }
-                                _ => Ok(()),
-                            }
-                        };
-                        responder.send(reply).expect("send ConfigureEndpoint response");
-                    }
-                    fusb_function::UsbFunctionRequest::DisableEndpoint {
-                        endpoint_address,
-                        responder,
-                    } => {
-                        let pause = faults_clone.lock().pause_disable_endpoint.take();
-                        if let Some((entered_tx, resume_rx)) = pause {
-                            entered_tx.send(()).expect("signal DisableEndpoint entered");
-                            resume_rx.await.expect("resume DisableEndpoint");
-                        }
-                        let ep_addr = EndpointAddress::try_from(endpoint_address)
-                            .expect("valid endpoint address");
-                        let reply = {
-                            let mut f = faults_clone.lock();
-                            f.disabled_endpoints.push(ep_addr);
-                            match f.fail_disable_endpoint {
-                                Some((target, status)) if target == ep_addr => {
-                                    f.fail_disable_endpoint = None;
-                                    Err(status.into_raw())
-                                }
-                                _ => Ok(()),
-                            }
-                        };
-                        responder.send(reply).expect("send DisableEndpoint response");
-                    }
-                    fusb_function::UsbFunctionRequest::Deconfigure { responder } => {
-                        faults_clone.lock().deconfigure_count += 1;
-                        responder.send(Ok(())).expect("send Deconfigure response");
-                    }
-                    other => panic!("unexpected UsbFunction request: {other:?}"),
-                }
-            }
-        });
+        spawn_mock_usb_function(
+            func_stream,
+            MockUsbFunctionBackend {
+                comm_intf,
+                data_intf,
+                int_ep_state: Arc::clone(&int_ep_state),
+                bulk_out_ep_state,
+                bulk_in_ep_state,
+                faults: Arc::clone(&faults),
+                cfg_tx,
+                ep_scope: mock_scope.to_handle(),
+            },
+        );
 
         let _: InitializedFunction =
             init_with_function(func_proxy, base_mac, driver_scope.to_handle())
                 .await
                 .expect("init_with_function");
-        let (iface_proxy, allocated_mac_str, int_ep_task) =
-            cfg_rx.next().await.expect("Configure called");
+        let (iface_proxy, allocated_mac_str) = cfg_rx.next().await.expect("Configure called");
 
         Self {
             _mock_scope: mock_scope,
@@ -287,7 +358,6 @@ impl MockUsbHarness {
             iface_proxy,
             int_rx,
             int_ep_state,
-            int_ep_task,
             faults,
             allocated_mac_str,
         }
@@ -322,11 +392,29 @@ fn make_completion(
 fn spawn_mock_endpoint(
     mut stream: fusb_endpoint::EndpointRequestStream,
     state: Arc<Mutex<MockEndpointState>>,
+    is_in_ep: bool,
     scope: &ScopeHandle,
-) -> JoinHandle<()> {
-    state.lock().control_handle = Some(stream.control_handle());
-    scope.spawn(async move {
-        while let Some(req) = stream.try_next().await.expect("Endpoint request stream") {
+) {
+    let (close_tx, mut close_rx) = oneshot::channel::<oneshot::Sender<()>>();
+    {
+        let mut guard = state.lock();
+        guard.control_handle = Some(stream.control_handle());
+        guard.close_tx = Some(close_tx);
+    }
+    let _: JoinHandle<()> = scope.spawn(async move {
+        let mut close_ack = None;
+        loop {
+            let next_req = futures::select! {
+                res = close_rx => {
+                    state.lock().control_handle = None;
+                    close_ack = res.ok();
+                    break;
+                }
+                res = stream.try_next() => res,
+            };
+            let Some(req) = next_req.expect("Endpoint request stream") else {
+                break;
+            };
             match req {
                 fusb_endpoint::EndpointRequest::GetInfo { responder } => {
                     let sg = state.lock().supports_scatter_gather;
@@ -367,13 +455,18 @@ fn spawn_mock_endpoint(
                         let vmo_id = VmoId::new(region.vmo_id.expect("vmo_id"));
                         let size = usize::try_from(region.size.expect("size")).unwrap();
                         guard.in_flight.push(vmo_id);
-                        let vmo = guard.vmos.get(&vmo_id).expect("vmo");
-                        let mut data = vec![0u8; size];
-                        vmo.read(&mut data, 0).expect("read vmo");
-                        guard
-                            .queued_tx
-                            .unbounded_send(QueuedTransfer { vmo_id, data })
-                            .expect("send queued transfer");
+                        if is_in_ep {
+                            let vmo = guard.vmos.get(&vmo_id).expect("vmo");
+                            let mut data = vec![0u8; size];
+                            vmo.read(&mut data, 0).expect("read vmo");
+                            // Observation receiver may be dropped by tests that do not read it.
+                            let _: Result<(), mpsc::TrySendError<_>> =
+                                guard.queued_tx.unbounded_send(QueuedTransfer { vmo_id, data });
+                        } else {
+                            // Observation receiver may be dropped by tests that do not read it.
+                            let _: Result<(), mpsc::TrySendError<_>> =
+                                guard.queued_rx_ids.unbounded_send(vmo_id);
+                        }
                     }
                 }
                 fusb_endpoint::EndpointRequest::UnregisterVmos { vmo_ids, responder } => {
@@ -427,7 +520,11 @@ fn spawn_mock_endpoint(
                 other => panic!("unexpected Endpoint request: {other:?}"),
             }
         }
-    })
+        drop(stream);
+        if let Some(ack_tx) = close_ack {
+            ack_tx.send(()).expect("send endpoint close ack");
+        }
+    });
 }
 
 fn complete_endpoint_request(
@@ -1175,10 +1272,12 @@ async fn test_stop_interrupts_inflight_set_interface() {
     let set_iface_fut =
         harness.iface_proxy.set_interface(DEFAULT_DATA_INTF.get(), DATA_ALT_ONLINE.get());
     entered_rx.await.expect("ConfigureEndpoint reached");
+    let driver_scope_handle = harness.driver_scope.to_handle();
     let mut stop_task = pin!(harness.driver_scope.cancel());
     // Stop cancels the in-flight `SetInterface` without waiting for `ConfigureEndpoint`, while
     // teardown waits behind the paused call before releasing the scope guard.
     assert!(futures::poll!(&mut stop_task).is_pending());
+    assert!(driver_scope_handle.is_cancelled());
     assert_eq!(set_iface_fut.await.expect("fidl"), Err(zx::Status::CANCELED.into_raw()));
     assert!(futures::poll!(&mut stop_task).is_pending());
     resume_tx.send(()).expect("resume ConfigureEndpoint");
@@ -1677,8 +1776,7 @@ async fn test_set_configured_retries_pending_disable_and_rejects_closed_int_ep()
     // Closing the Interrupt IN endpoint causes a subsequent SetConfigured(true) to fail with
     // PEER_CLOSED. Wait for the mock task to drop `stream` so the channel is closed before
     // issuing the control barrier (Rust FIDL `shutdown` only wakes the stream task).
-    harness.int_ep_state.lock().control_handle.take().expect("control_handle").shutdown();
-    harness.int_ep_task.await;
+    close_endpoint(&harness.int_ep_state).await;
     // Synchronize past the endpoint stream close via a control request, which waits for the
     // actor loop to process pending biased int_events first.
     let get_format = fusb_descriptor::UsbSetup {
@@ -1740,4 +1838,114 @@ fn test_cancel_all_failure_quarantines_in_flight() {
     let mut remaining_vmos: Vec<VmoId> = harness.int_ep_state.lock().vmos.keys().copied().collect();
     remaining_vmos.sort_by_key(|id| id.get());
     assert_eq!(remaining_vmos, vec![speed.vmo_id, conn.vmo_id]);
+}
+
+struct StaticMacMetadataHandler {
+    persisted: Vec<u8>,
+    scope: ScopeHandle,
+}
+
+impl fdf_metadata::ServiceHandler for StaticMacMetadataHandler {
+    fn metadata(&self, server_end: ServerEnd<fdf_metadata::Metadata>) {
+        let persisted = self.persisted.clone();
+        let _: CancelableJoinHandle<_> =
+            server_end.spawn_on(StaticMacMetadataServer { persisted }, &self.scope);
+    }
+}
+
+struct StaticMacMetadataServer {
+    persisted: Vec<u8>,
+}
+
+impl fdf_metadata::MetadataServerHandler for StaticMacMetadataServer {
+    async fn get_persisted_metadata(
+        &mut self,
+        responder: Responder<fdf_metadata::metadata::GetPersistedMetadata>,
+    ) {
+        responder
+            .respond(self.persisted.as_slice())
+            .send_immediately()
+            .expect("send persisted MAC metadata");
+    }
+}
+
+struct FakeUsbEnv {
+    _mock_scope: Scope,
+    base_mac: UnicastAddr<Mac>,
+    backend: MockUsbFunctionBackend,
+    cfg_rx: UnboundedReceiver<(fusb_function::UsbFunctionInterfaceProxy, String)>,
+}
+
+impl FakeUsbEnv {
+    fn new(base_mac: Mac) -> Self {
+        let base_mac = UnicastAddr::new(base_mac).expect("test MAC must be unicast");
+        let mock_scope = Scope::new_with_name("mock-usb-ncm-env");
+        let (int_ep_state, _int_rx, _int_ids_rx) = make_mock_ep_state(true);
+        let (bulk_out_ep_state, _bulk_out_rx, _bulk_out_ids_rx) = make_mock_ep_state(true);
+        let (bulk_in_ep_state, _bulk_in_rx, _bulk_in_ids_rx) = make_mock_ep_state(true);
+        let faults = Arc::new(Mutex::new(MockFunctionFaults::default()));
+        let (cfg_tx, cfg_rx) = mpsc::unbounded();
+        let backend = MockUsbFunctionBackend {
+            comm_intf: DEFAULT_COMM_INTF,
+            data_intf: DEFAULT_DATA_INTF,
+            int_ep_state,
+            bulk_out_ep_state,
+            bulk_in_ep_state,
+            faults,
+            cfg_tx,
+            ep_scope: mock_scope.to_handle(),
+        };
+        Self { _mock_scope: mock_scope, base_mac, backend, cfg_rx }
+    }
+
+    fn make_harness(&self) -> TestHarness<UsbNcmDriver> {
+        let mut service_fs = ServiceFs::new();
+        let backend = self.backend.clone();
+        let usb_offer = ServiceOffer::<fusb_function::UsbFunctionServiceMarker>::new()
+            .add_default_named(
+                &mut service_fs,
+                "default",
+                move |req: fusb_function::UsbFunctionServiceRequest| {
+                    let fusb_function::UsbFunctionServiceRequest::Device(stream) = req;
+                    spawn_mock_usb_function(stream, backend.clone());
+                },
+            )
+            .build_zircon_offer();
+
+        let persisted = fidl::persist(&fboot_metadata::MacAddressMetadata {
+            mac_address: Some(fnet::MacAddress { octets: self.base_mac.bytes() }),
+            __source_breaking: fidl::marker::SourceBreaking,
+        })
+        .expect("persist test MacAddressMetadata");
+        let mac_offer = ServiceOffer::<fdf_metadata::Service>::new_with_name(
+            <fboot_metadata::MacAddressMetadata as fidl::Serializable>::SERIALIZABLE_NAME,
+        )
+        .add_default_named_next(
+            &mut service_fs,
+            "default",
+            StaticMacMetadataHandler { persisted, scope: self._mock_scope.to_handle() },
+        )
+        .build_zircon_offer_next();
+
+        TestHarness::<UsbNcmDriver>::new()
+            .set_driver_incoming(service_fs)
+            .add_offer(usb_offer)
+            .add_offer(mac_offer)
+    }
+
+    async fn take_iface_proxy(&mut self) -> fusb_function::UsbFunctionInterfaceProxy {
+        let (iface_proxy, _) = self.cfg_rx.next().await.expect("Configure called");
+        iface_proxy
+    }
+}
+
+#[fuchsia::test]
+async fn driver_starts_and_stops_cleanly() {
+    let mut env = FakeUsbEnv::new(TEST_MAC);
+    let mut harness = env.make_harness();
+    let started = harness.start_driver().await.expect("start_driver");
+    let iface_proxy = env.take_iface_proxy().await;
+    configure_and_bring_online(&iface_proxy).await;
+    set_data_alt(&iface_proxy, DATA_ALT_OFFLINE).await;
+    started.stop_driver().await;
 }
