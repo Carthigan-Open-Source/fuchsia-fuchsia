@@ -19,22 +19,13 @@ declare_args() {
   # exfiltrating instrumentation data from a target system.
   generate_cuckoo_tests = false
 
-  # Run tests against the common set of kernel images that are useful for
-  # testing outside of eng. This controls the default value of
-  # extra_kernel_test_images.
+  # TODO(https://fxbug.dev/562626906): Deprecated no-op; remove once external
+  # callers (e.g., integration) stop setting this build arg.
   use_common_extra_kernel_test_images = false
-}
 
-declare_args() {
-  # Each kernel_zbi_test() will stamp out a zbi_test() per entry in the provided
-  # list of kernel images; this list unconditionally extends that selection.
-  # This enables devs and builders to introduce more kinds of tests in the GN
-  # graph without affecting gen times by default.
+  # TODO(https://fxbug.dev/562626906): Deprecated no-op; remove once external
+  # callers (e.g., integration) stop setting this build arg.
   extra_kernel_test_images = []
-
-  if (use_common_extra_kernel_test_images) {
-    extra_kernel_test_images = [ "eng.lk_debug_level_0" ]
-  }
 }
 
 # When false, cuckoo product bundles are defined under subtargets
@@ -81,6 +72,31 @@ default_test_vmzircon_label =
 
 # The kernel image with the most development options enabled.
 default_kernel_test_image = "eng"
+
+# The fixed set of extra kernel images that kernel_zbi_test() targets always
+# run against by default in addition to `default_kernel_test_image`.
+#
+# Each entry is a scope with:
+#   * name (string): directory name under //zircon/kernel/image.
+#   * unit_tests_enabled (bool): whether the image's switchset enables the
+#     kernel shell and built-in unit tests (so kernel_shell_script_test()
+#     targets may run against it).
+common_extra_kernel_test_images = [
+  {
+    name = "eng.lk_debug_level_0"
+    unit_tests_enabled = false
+  },
+  {
+    name = "eng.experimental"
+    unit_tests_enabled = true
+  },
+]
+
+# The default list of kernel images for kernel_zbi_test().
+default_kernel_test_images = [ default_kernel_test_image ]
+foreach(_entry, common_extra_kernel_test_images) {
+  default_kernel_test_images += [ _entry.name ]
+}
 
 template("_cuckoo_product_bundle") {
   assert(current_toolchain == default_toolchain)
@@ -218,7 +234,8 @@ template("_cuckoo_product_bundle") {
 #      //zircon/kernel/image as directory names - to define the kernel ZBI test
 #      for: a zbi_test() instance will be stamped out for each listed image.
 #    - Type: list(string)
-#    - Default: `[ default_kernel_test_image ] + extra_kernel_test_images`
+#    - Default: `default_kernel_test_images` (`[ default_kernel_test_image ]`
+#      plus each entry's `name` in `common_extra_kernel_test_images`)
 #
 # See zbi_test() for additional parameters.
 #
@@ -233,7 +250,7 @@ template("kernel_zbi_test") {
                            "kernel_images",
                          ])
   if (!defined(kernel_images)) {
-    kernel_images = [ default_kernel_test_image ] + extra_kernel_test_images
+    kernel_images = default_kernel_test_images
   }
   if (!defined(generate_cuckoo)) {
     generate_cuckoo = generate_cuckoo_tests
