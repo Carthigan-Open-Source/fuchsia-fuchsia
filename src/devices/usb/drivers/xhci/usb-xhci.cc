@@ -269,11 +269,10 @@ bool UsbXhci::DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state) {
 // xHC may read the entry, and a disabled slot may already be reused).
 void UsbXhci::DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state,
                                                bool clear_dcbaa) {
-  if (clear_dcbaa && dcbaa_) {
+  if (clear_dcbaa) {
     fbl::AutoLock _(&state->transaction_lock());
-    if (const uint8_t slot = state->GetSlot(); IsValidSlotId(slot)) {
-      dcbaa_[slot] = 0;
-    }
+    ClearDcbaaEntryIfMatches(state->GetSlot(), DcbaaClearPolicy::kContextPinned,
+                             state->GetDeviceContextPhysLocked());
   }
   (void)DrainDeviceTransferRings(state);
   state->ResetHci();
@@ -422,8 +421,10 @@ zx_status_t UsbXhci::RemoveSubtreeFromBusOnDdkDispatcher(
 
 fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
     DeviceState& state, fbl::RefPtr<DeviceState> keep_alive) {
+  ZX_ASSERT(!keep_alive || keep_alive.get() == &state);
   uint8_t slot = 0;
   uint8_t port = 0;
+  zx_paddr_t expected_dcbaa = 0;
   bool connected_to_hub = false;
   {
     fbl::AutoLock lock(&state.transaction_lock());
@@ -464,6 +465,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
     }
     slot = state.GetSlot();
     port = state.GetPort();
+    expected_dcbaa = state.GetDeviceContextPhysLocked();
     // A hub attached directly to a root hub port also has HubInfo, but it still owns the root
     // port's slot. Only devices downstream of an external hub have a non-zero parent port.
     connected_to_hub =
@@ -486,9 +488,14 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
       GetPortState(port).slot_id = 0;
     }
   }
-  if (!running_) {
-    if (dcbaa_ && IsValidSlotId(slot) && IsControllerHalted()) {
-      dcbaa_[slot] = 0;
+  const DcbaaClearPolicy clear_policy =
+      keep_alive ? DcbaaClearPolicy::kContextPinned : DcbaaClearPolicy::kRequireEmptySlot;
+  if (IsHaltedOrStopping()) {
+    if (IsControllerHalted()) {
+      // Order the USBSTS.HCH read before clearing dcbaa_[slot] (the helper
+      // issues a post-store barrier before any subsequent unpin).
+      BarrierBeforeRelease();
+      ClearDcbaaEntryIfMatches(slot, clear_policy, expected_dcbaa);
     }
     state.CompleteSlotDisable(ZX_ERR_IO_NOT_PRESENT);
     signal.cancel();
@@ -505,20 +512,24 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
   }
 
   return SubmitCommand(cmd, std::move(context))
-      .then([this, keep_alive = std::move(keep_alive), slot,
+      .then([this, keep_alive = std::move(keep_alive), slot, expected_dcbaa, clear_policy,
              signal = std::move(signal)](fpromise::result<TRB*, zx_status_t>& result) mutable
                 -> fpromise::result<void, zx_status_t> {
         zx_status_t status = ZX_OK;
         if (result.is_error()) {
           status = result.error();
+          if (status == ZX_ERR_IO_NOT_PRESENT && IsControllerHalted()) {
+            // Order the USBSTS.HCH read before clearing dcbaa_[slot] (the
+            // helper issues a post-store barrier before any subsequent unpin).
+            BarrierBeforeRelease();
+            ClearDcbaaEntryIfMatches(slot, clear_policy, expected_dcbaa);
+          }
         } else {
           TRB* trb = result.value();
           auto* completion_event = static_cast<CommandCompletionEvent*>(trb);
           if (completion_event->CompletionCode() == CommandCompletionEvent::Success ||
               completion_event->CompletionCode() == CommandCompletionEvent::SlotNotEnabledError) {
-            if (dcbaa_ && IsValidSlotId(slot)) {
-              dcbaa_[slot] = 0;
-            }
+            ClearDcbaaEntryIfMatches(slot, clear_policy, expected_dcbaa);
           } else {
             status = ZX_ERR_IO;
           }
@@ -691,8 +702,8 @@ TRBPromise UsbXhci::AddressDeviceCommand(uint8_t slot_id, uint8_t port_id,
     fdf::error("{} expects that slot is in use. state should not be nullptr", __func__);
     return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
   }
-  return state->AddressDeviceCommand(this, slot_id, port_id, hub_info, dcbaa_, InterrupterMapping(),
-                                     &command_ring_, &mmio_.value(), bsr);
+  return state->AddressDeviceCommand(this, slot_id, port_id, std::move(hub_info),
+                                     InterrupterMapping(), &command_ring_, &mmio_.value(), bsr);
 }
 
 void UsbXhci::SetDeviceInformation(uint8_t slot, uint8_t port, const std::optional<HubInfo>& hub) {
@@ -1488,6 +1499,7 @@ void UsbXhci::QuarantineDeviceStateDma(uint8_t slot, QuarantinedDma dma) {
     quarantined_dma_.ring_buffers.splice(quarantined_dma_.ring_buffers.end(), dma.ring_buffers);
     append(quarantined_dma_.pending_requests, dma.pending_requests);
     append(quarantined_dma_.pinned_vmos, dma.pinned_vmos);
+    append(quarantined_dma_.dcbaa_entries, dma.dcbaa_entries);
   }
   // Re-check halt state after dropping quarantine_lock_ so entries deposited
   // concurrently with a DrainPendingOnce() halt transition do not stay pinned.
@@ -1509,6 +1521,11 @@ bool UsbXhci::ReleaseQuarantinedDeviceStateDma() {
   {
     fbl::AutoLock _(&quarantine_lock_);
     released = std::exchange(quarantined_dma_, {});
+  }
+  // Clear matching dcbaa_[slot] entries while released.context_buffers keeps
+  // the quarantined Device Context pages pinned (before ~QuarantinedDma()).
+  for (const auto& [slot, phys] : released.dcbaa_entries) {
+    ClearDcbaaEntryIfMatches(slot, DcbaaClearPolicy::kContextPinned, phys);
   }
   const bool drained_requests = !released.pending_requests.empty();
   for (auto& req : released.pending_requests) {
@@ -3021,7 +3038,7 @@ zx_status_t UsbXhci::HciFinalize() {
     fdf::error("xHC using 32bit mode but dcbaa buffer address overflows 32bits");
     return ZX_ERR_INTERNAL;
   }
-  dcbaa_ = static_cast<uint64_t*>(dcbaa_buffer_->virt());
+  uint64_t* dcbaa = static_cast<uint64_t*>(dcbaa_buffer_->virt());
   fbl::AllocChecker ac;
   HCSPARAMS2 hcsparams2 = HCSPARAMS2::Get().ReadFrom(&mmio_.value());
   auto ist = hcsparams2.IST();
@@ -3079,9 +3096,13 @@ zx_status_t UsbXhci::HciFinalize() {
       }
       scratchpad_buffer_array[i] = scratchpad_buffers_[i]->phys();
     }
-    dcbaa_[0] = scratchpad_buffer_array_->phys()[0];
+    dcbaa[0] = scratchpad_buffer_array_->phys()[0];
   } else {
-    dcbaa_[0] = 0;
+    dcbaa[0] = 0;
+  }
+  {
+    fbl::AutoLock _(&device_state_lock_);
+    dcbaa_ = dcbaa;
   }
   max_slots_ = hcsparams1.MaxSlots();
   slot_size_bytes_ = hcc_.CSZ() == 1 ? 64 : 32;
@@ -3109,7 +3130,7 @@ zx_status_t UsbXhci::HciFinalize() {
   // TODO: Change this based on P state (performance states) for power management
   for (uint16_t i = 0; i < irq_count_; i++) {
     status = interrupter(i).Init(i, page_size, &mmio_.value(), offset, 1 << hcsparams2.ERST_MAX(),
-                                 doorbell_offset_, this, hcc_, dcbaa_);
+                                 doorbell_offset_, this, hcc_);
     if (status != ZX_OK) {
       fdf::error("interrupter({}).Init(): {}", i, zx_status_get_string(status));
       return ZX_ERR_INTERNAL;

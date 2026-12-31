@@ -97,7 +97,7 @@ class EventRing {
                    uint32_t erst_max, ERSTSZ erst_size, ERDP erdp_reg, IMAN iman_reg,
                    uint8_t cap_length, HCSPARAMS1 hcs_params_1, CommandRing* command_ring,
                    DoorbellOffset doorbell_offset, UsbXhci* hci, HCCPARAMS1 hcc_params_1,
-                   uint64_t* dcbaa, uint16_t interrupter, inspect::Node* interrupter_node);
+                   uint16_t interrupter, inspect::Node* interrupter_node);
   // Disable thread safety analysis here.
   // We don't need to hold the mutex just to read the ERST
   // paddr, as this will never change (it is effectively a constant).
@@ -248,12 +248,6 @@ class EventRing {
   CommandRing* command_ring_;
   DoorbellOffset doorbell_offset_;
   HCCPARAMS1 hcc_params_1_;
-
-  // Device context base address array
-  // This is a pointer into the buffer
-  // owned by UsbXhci, which this is a child of.
-  // When xHCI shuts down, this pointer will be invalid.
-  uint64_t* dcbaa_;
 
   uint16_t interrupter_;
   bool reevaluate_ = false;

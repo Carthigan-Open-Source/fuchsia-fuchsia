@@ -24,11 +24,13 @@
 #include <lib/fpromise/promise.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/inspect.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/profile.h>
 #include <lib/zx/result.h>
 #include <unistd.h>
 #include <zircon/assert.h>
+#include <zircon/types.h>
 
 #include <atomic>
 #include <limits>
@@ -223,7 +225,26 @@ class UsbXhci : public fdf::DriverBase2,
 
   void CreateDeviceInspectNode(uint32_t slot, uint16_t vendor_id, uint16_t product_id);
 
-  // Disables a slot
+  // Disables a slot. Pass an owning |keep_alive| when available (a non-null
+  // |keep_alive| must point to |state|, enforced by ZX_ASSERT) so this call
+  // uses kContextPinned (both on the synchronous IsHaltedOrStopping() early
+  // exit and in async continuations) and keeps |state|'s Device Context pinned
+  // while clearing dcbaa_[slot] and signaling waiters. Passing nullptr is
+  // reserved for ~DeviceState() (refcount 0): it selects kRequireEmptySlot,
+  // skips CompleteSlotDisable() on async completion or drop (leaving
+  // slot_disabled_ and queued waiters unsignaled), and leaves the caller
+  // responsible for pinning and clearing the entry before releasing the
+  // context.
+  //
+  // Treats Success and SlotNotEnabledError completion codes as success. Fails
+  // with ZX_ERR_IO_NOT_PRESENT if the controller is halted or stopping, the
+  // command is aborted, or (with a null |keep_alive|) a Disable Slot is
+  // already in flight; ZX_ERR_BAD_STATE if no command context is available;
+  // the command ring's status if the TRB cannot be queued; ZX_ERR_IO if
+  // Disable Slot completes with any other completion code; and ZX_OK as the
+  // error value if the DeviceState is missing or invalid
+  // (https://fxbug.dev/42067447). Callers that join an earlier Disable Slot
+  // receive its result.
   fpromise::promise<void, zx_status_t> DisableSlotCommand(uint32_t slot_id);
   fpromise::promise<void, zx_status_t> DisableSlotCommand(
       DeviceState& state, fbl::RefPtr<DeviceState> keep_alive = nullptr);
@@ -374,6 +395,67 @@ class UsbXhci : public fdf::DriverBase2,
     }
   }
 
+  // Publishes dcbaa_[slot] = phys under leaf lock device_state_lock_ iff
+  // |slot| is valid, dcbaa_ is initialized, |phys| is non-zero, and |expected|
+  // is non-null and still the installed DeviceState for |slot|. Otherwise
+  // returns false without modifying dcbaa_[slot].
+  [[nodiscard]] bool SetDcbaaEntryIfMatches(uint8_t slot, const DeviceState* expected,
+                                            zx_paddr_t phys) __TA_EXCLUDES(device_state_lock_) {
+    if (!expected || !IsValidSlotId(slot) || phys == 0) {
+      return false;
+    }
+    fbl::AutoLock _(&device_state_lock_);
+    const uint32_t device_id = SlotIdToDeviceId(slot);
+    if (!dcbaa_ || device_id >= device_state_.size() ||
+        device_state_[device_id].get() != expected) {
+      return false;
+    }
+    dcbaa_[slot] = phys;
+    // Order the uncached DCBAA store before the Address Device doorbell write.
+    WriteDataSynchronizationBarrier();
+    return true;
+  }
+
+  enum class DcbaaClearPolicy : uint8_t {
+    // Caller keeps the Device Context page pinned across this call so no
+    // replacement can alias |expected_phys| (including across concurrent
+    // ResetAllDevices(), because DeviceState::ResetHci() leaves
+    // device_context_ pinned until ~DeviceState()); clear whenever
+    // dcbaa_[slot] still equals |expected_phys| even if an unaddressed
+    // replacement is installed.
+    kContextPinned,
+    // Defense-in-depth policy for DisableSlotCommand() without an owning
+    // |keep_alive| (from ~DeviceState()), where the caller cannot guarantee
+    // the context page stays pinned across the continuation
+    // (RunSynchronously() may return early); clear only while
+    // device_state_[slot - 1] is empty.
+    kRequireEmptySlot,
+  };
+
+  // Clears dcbaa_[slot] = 0 under leaf lock device_state_lock_ iff |slot| is
+  // valid, dcbaa_ is initialized, |expected_phys| is non-zero, dcbaa_[slot]
+  // still holds |expected_phys|, and |policy| is satisfied. Callers must first
+  // confirm hardware is done with the entry (never enqueued, Disable Slot
+  // completed with Success or SlotNotEnabledError, or IsControllerHalted()
+  // followed by BarrierBeforeRelease()).
+  void ClearDcbaaEntryIfMatches(uint8_t slot, DcbaaClearPolicy policy, zx_paddr_t expected_phys)
+      __TA_EXCLUDES(device_state_lock_) {
+    if (!IsValidSlotId(slot) || expected_phys == 0) {
+      return;
+    }
+    fbl::AutoLock _(&device_state_lock_);
+    const uint32_t device_id = SlotIdToDeviceId(slot);
+    if (!dcbaa_ || (policy == DcbaaClearPolicy::kRequireEmptySlot &&
+                    device_id < device_state_.size() && device_state_[device_id] != nullptr)) {
+      return;
+    }
+    if (dcbaa_[slot] == expected_phys) {
+      dcbaa_[slot] = 0;
+      // Complete uncached DCBAA clear before unpinning the Device Context page.
+      BarrierBeforeRelease();
+    }
+  }
+
   size_t DeviceStateCount() const {
     fbl::AutoLock _(&device_state_lock_);
     return device_state_.size();
@@ -393,12 +475,16 @@ class UsbXhci : public fdf::DriverBase2,
     // must be freed before ~TransferRing().
     std::vector<usb::RequestVariant> pending_requests;
     std::vector<std::shared_ptr<const void>> pinned_vmos;
+    // (slot, device_context_phys) metadata for context_buffers; cleared via
+    // ClearDcbaaEntryIfMatches(kContextPinned) before unpinning on release.
+    std::vector<std::pair<uint8_t, zx_paddr_t>> dcbaa_entries;
 
     bool empty() const {
       return context_buffers.empty() && ring_buffers.is_empty() && pending_requests.empty() &&
-             pinned_vmos.empty();
+             pinned_vmos.empty() && dcbaa_entries.empty();
     }
 
+    // Counts owned DMA resources only; excludes dcbaa_entries metadata.
     size_t entry_count() const {
       return context_buffers.size() + ring_buffers.size_slow() + pending_requests.size() +
              pinned_vmos.size();
@@ -410,7 +496,8 @@ class UsbXhci : public fdf::DriverBase2,
   // unhalted without a confirmed Disable Slot completion. Re-checks halt state
   // after unlocking and may release/complete callbacks inline, so callers must
   // hold no locks across this call.
-  void QuarantineDeviceStateDma(uint8_t slot, QuarantinedDma dma) __TA_EXCLUDES(quarantine_lock_);
+  void QuarantineDeviceStateDma(uint8_t slot, QuarantinedDma dma)
+      __TA_EXCLUDES(quarantine_lock_, device_state_lock_);
 
   // Completes an aborted Banjo request with ZX_ERR_IO_NOT_PRESENT and drops a
   // FidlRequest (releasing its handles/shared VMO pins without re-entering
@@ -743,10 +830,11 @@ class UsbXhci : public fdf::DriverBase2,
   bool HasPendingDma() const __TA_EXCLUDES(quarantine_lock_) {
     return HasDeviceState() || HasQuarantinedDma();
   }
-  // Completes and frees quarantined DMA buffers/VMOs/requests. Caller must
-  // confirm IsControllerHalted() and issue BarrierBeforeRelease() first.
-  // Returns true if any quarantined pending requests were drained.
-  bool ReleaseQuarantinedDeviceStateDma() __TA_EXCLUDES(quarantine_lock_);
+  // Clears matching dcbaa_[slot] entries and completes/frees quarantined DMA
+  // buffers, VMOs, and requests. Caller must confirm IsControllerHalted() and
+  // issue BarrierBeforeRelease() first. Returns true if any quarantined pending
+  // requests were drained.
+  bool ReleaseQuarantinedDeviceStateDma() __TA_EXCLUDES(quarantine_lock_, device_state_lock_);
   void FinalizeTeardown() __TA_EXCLUDES(quarantine_lock_) {
     // Callers with mmio_ and HasPendingDma() halt (or self-terminate) and drain
     // first, or Stop() already did (stopped_cleanly_); !mmio_ never quarantines
@@ -891,7 +979,7 @@ class UsbXhci : public fdf::DriverBase2,
 
   // Pointer to the start of the device context base address array
   // See xHCI section 6.1 for more information.
-  uint64_t* dcbaa_;
+  uint64_t* dcbaa_ __TA_GUARDED(device_state_lock_) = nullptr;
 
   // IO buffer for the device context base address array
   std::unique_ptr<dma_buffer::PagedBuffer> dcbaa_buffer_;
@@ -946,8 +1034,8 @@ class UsbXhci : public fdf::DriverBase2,
   // Runtime register offset (see xHCI section 5.3.8)
   RuntimeRegisterOffset runtime_offset_;
 
-  // Leaf lock guarding device_state_. Never hold across transaction_lock_, callbacks, or
-  // DeviceState destruction.
+  // Leaf lock guarding device_state_, dcbaa_, and its slot entries. Never hold
+  // across transaction_lock_, callbacks, or DeviceState destruction.
   mutable fbl::Mutex device_state_lock_;
 
   // Status information on connected devices

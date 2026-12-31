@@ -10,6 +10,7 @@
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
+#include <zircon/types.h>
 
 #include <atomic>
 #include <memory>
@@ -94,21 +95,27 @@ DeviceState::~DeviceState() {
   }
 
   UsbXhci::QuarantinedDma dma;
+  std::unique_ptr<dma_buffer::PagedBuffer> device_context_to_release;
+  zx_paddr_t device_context_phys = 0;
   fbl::RefPtr<DeviceState> parent_hub;
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> drained_trbs;
   {
     fbl::AutoLock _(&transaction_lock_);
     disconnecting_ = true;
+    device_context_phys = GetDeviceContextPhysLocked();
     if (quarantine_dma) {
       if (input_context_) {
         dma.context_buffers.push_back(std::move(input_context_));
       }
       if (device_context_) {
         dma.context_buffers.push_back(std::move(device_context_));
+        if (device_context_phys != 0) {
+          dma.dcbaa_entries.emplace_back(slot, device_context_phys);
+        }
       }
     } else {
       input_context_.reset();
-      device_context_.reset();
+      device_context_to_release = std::move(device_context_);
     }
     if (hub_.has_value()) {
       // hub_state is the only HubInfo member with non-trivial destruction.
@@ -160,6 +167,13 @@ DeviceState::~DeviceState() {
     }
     hci_->QuarantineDeviceStateDma(slot, std::move(dma));
   } else {
+    // Clear dcbaa_[slot] while device_context_to_release keeps this Device
+    // Context pinned, before unpinning it or dropping parent_hub.
+    if (hci_alive) {
+      hci_->ClearDcbaaEntryIfMatches(slot, UsbXhci::DcbaaClearPolicy::kContextPinned,
+                                     device_context_phys);
+    }
+    device_context_to_release.reset();
     CompleteAbortedRequests(std::move(drained_trbs));
   }
   parent_hub.reset();
@@ -283,8 +297,7 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
 }
 
 zx_status_t DeviceState::InitializeOutputContextBuffer(
-    const UsbXhci& hci, uint8_t slot_id, uint64_t* dcbaa,
-    std::unique_ptr<dma_buffer::PagedBuffer>* out) {
+    UsbXhci& hci, uint8_t slot_id, std::unique_ptr<dma_buffer::PagedBuffer>* out) {
   // Allocate an output device context data structure (6.2.1)
   // Update the DCBAA entry for this slot.
   std::unique_ptr<dma_buffer::PagedBuffer> output_context_buffer;
@@ -297,15 +310,15 @@ zx_status_t DeviceState::InitializeOutputContextBuffer(
   if (hci.Is32BitController() && (output_context_buffer->phys()[0] >= UINT32_MAX)) {
     return ZX_ERR_NO_MEMORY;
   }
-  dcbaa[slot_id] = output_context_buffer->phys()[0];
-  // Order uncached DCBAA store before later TRB publication.
-  DataMemoryBarrier();
+  if (!hci.SetDcbaaEntryIfMatches(slot_id, this, output_context_buffer->phys()[0])) {
+    return ZX_ERR_IO_NOT_PRESENT;
+  }
   *out = std::move(output_context_buffer);
   return ZX_OK;
 }
 
 TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t port,
-                                             std::optional<HubInfo> hub_info, uint64_t* dcbaa,
+                                             std::optional<HubInfo> hub_info,
                                              uint16_t interrupter_target, CommandRing* command_ring,
                                              fdf::MmioBuffer* mmio, bool bsr) {
   // Declare old_parent_hub before transaction_lock_ so any replaced parent
@@ -351,17 +364,21 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
         .box();
   }
 
-  const uint64_t previous_dcbaa = dcbaa[slot];
-  status = InitializeOutputContextBuffer(*hci, slot, dcbaa, &output_context_buffer);
+  status = InitializeOutputContextBuffer(*hci, slot, &output_context_buffer);
   if (status != ZX_OK) {
-    fdf::error("Failed to initialize output context buffer: {}", zx_status_get_string(status));
+    if (status == ZX_ERR_IO_NOT_PRESENT) {
+      fdf::debug(
+          "Aborted output context initialization for slot {}: {} (slot displaced or inactive)",
+          slot, zx_status_get_string(status));
+    } else {
+      fdf::error("Failed to initialize output context buffer: {}", zx_status_get_string(status));
+    }
     return fpromise::make_error_promise(status);
   }
-  auto restore_dcbaa = fit::defer([dcbaa, slot, previous_dcbaa] {
-    dcbaa[slot] = previous_dcbaa;
-    // Complete restoring dcbaa[slot] before unpinning output_context_buffer and
-    // releasing transaction_lock_.
-    BarrierBeforeRelease();
+  // Clear dcbaa_[slot] (if still this context) before releasing
+  // output_context_buffer and transaction_lock_ on any later failure.
+  auto clear_dcbaa = fit::defer([hci, slot, phys = output_context_buffer->phys()[0]] {
+    hci->ClearDcbaaEntryIfMatches(slot, UsbXhci::DcbaaClearPolicy::kContextPinned, phys);
   });
 
   // Issue an address device command for the device slot
@@ -375,9 +392,9 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
   // command_ring_.AddTRB().
   DataMemoryBarrier();
 
-  // Publish port_state.slot_id alongside dcbaa[slot] before TrySubmitCommand()
-  // so a concurrent port-disconnect IRQ sees the slot, and roll both back if
-  // TrySubmitCommand() fails pre-enqueue.
+  // Publish port_state.slot_id alongside dcbaa_[slot] before TrySubmitCommand()
+  // so a concurrent port-disconnect IRQ sees the slot. On pre-enqueue
+  // TrySubmitCommand() failure, restore the port slot and clear dcbaa_[slot].
   uint8_t previous_port_slot_id = 0;
   if (!hub_info.has_value()) {
     fbl::AutoLock l(&hci->port_state_mutex());
@@ -401,7 +418,7 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
     return fpromise::make_error_promise(submit_result.error_value());
   }
   restore_port_slot.cancel();
-  restore_dcbaa.cancel();
+  clear_dcbaa.cancel();
   deinit_tr.cancel();
   if (hub_.has_value()) {
     old_parent_hub = std::move(hub_->hub_state);

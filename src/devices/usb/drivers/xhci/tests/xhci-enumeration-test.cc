@@ -502,7 +502,7 @@ zx_status_t EventRing::Init(size_t page_size, const zx::bti& bti, fdf::MmioBuffe
                             bool is_32bit, uint32_t erst_max, ERSTSZ erst_size, ERDP erdp_reg,
                             IMAN iman_reg, uint8_t cap_length, HCSPARAMS1 hcs_params_1,
                             CommandRing* command_ring, DoorbellOffset doorbell_offset, UsbXhci* hci,
-                            HCCPARAMS1 hcc_params_1, uint64_t* dcbaa, uint16_t interrupter,
+                            HCCPARAMS1 hcc_params_1, uint16_t interrupter,
                             inspect::Node* interrupter_node) {
   hci_ = hci;
   interrupter_ = interrupter;
@@ -518,13 +518,13 @@ void EventRing::RunUntilIdle() { executor_.run_until_idle(); }
 // Interrupter Methods
 zx_status_t Interrupter::Init(uint16_t interrupter, size_t page_size, fdf::MmioBuffer* buffer,
                               const RuntimeRegisterOffset& offset, uint32_t erst_max,
-                              DoorbellOffset doorbell_offset, UsbXhci* hci, HCCPARAMS1 hcc_params_1,
-                              uint64_t* dcbaa) {
+                              DoorbellOffset doorbell_offset, UsbXhci* hci,
+                              HCCPARAMS1 hcc_params_1) {
   interrupter_ = interrupter;
   hci_ = hci;
   return event_ring_.Init(page_size, hci->bti(), buffer, /*is_32bit=*/false, erst_max, {}, {}, {},
                           /*cap_length=*/0, {}, /*command_ring=*/nullptr, doorbell_offset, hci,
-                          hcc_params_1, dcbaa, interrupter, /*interrupter_node=*/nullptr);
+                          hcc_params_1, interrupter, /*interrupter_node=*/nullptr);
 }
 
 zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset,
@@ -737,7 +737,7 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
   buffer_factory_ = std::move(buffer_factory);
 
   interrupters_ = fbl::MakeArray<Interrupter>(1);
-  if (zx_status_t status = interrupters_[0].Init(0, 0, nullptr, {}, 0, {}, this, {}, nullptr);
+  if (zx_status_t status = interrupters_[0].Init(0, 0, nullptr, {}, 0, {}, this, {});
       status != ZX_OK) {
     return zx::error(status);
   }

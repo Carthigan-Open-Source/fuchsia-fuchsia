@@ -2433,7 +2433,7 @@ zx_status_t EventRing::Init(size_t page_size, const zx::bti& bti, fdf::MmioBuffe
                             bool is_32bit, uint32_t erst_max, ERSTSZ erst_size, ERDP erdp_reg,
                             IMAN iman_reg, uint8_t cap_length, HCSPARAMS1 hcs_params_1,
                             CommandRing* command_ring, DoorbellOffset doorbell_offset, UsbXhci* hci,
-                            HCCPARAMS1 hcc_params_1, uint64_t* dcbaa, uint16_t interrupter,
+                            HCCPARAMS1 hcc_params_1, uint16_t interrupter,
                             inspect::Node* interrupter_node) {
   fbl::AutoLock _(&segment_mutex_);
   erdp_reg_ = erdp_reg;
@@ -2449,7 +2449,6 @@ zx_status_t EventRing::Init(size_t page_size, const zx::bti& bti, fdf::MmioBuffe
   doorbell_offset_ = doorbell_offset;
   hci_ = hci;
   hcc_params_1_ = hcc_params_1;
-  dcbaa_ = dcbaa;
   static_assert(sizeof(zx_paddr_t) == sizeof(this));
   erdp_phys_ = reinterpret_cast<zx_paddr_t>(this);
   interrupter_ = interrupter;
@@ -2461,8 +2460,8 @@ size_t EventRing::GetPressure() { return 0; }
 
 zx_status_t Interrupter::Init(uint16_t interrupter, size_t page_size, fdf::MmioBuffer* buffer,
                               const RuntimeRegisterOffset& offset, uint32_t erst_max,
-                              DoorbellOffset doorbell_offset, UsbXhci* hci, HCCPARAMS1 hcc_params_1,
-                              uint64_t* dcbaa) {
+                              DoorbellOffset doorbell_offset, UsbXhci* hci,
+                              HCCPARAMS1 hcc_params_1) {
   interrupter_ = interrupter;
   hci_ = hci;
   return ZX_OK;
@@ -8289,6 +8288,9 @@ void SeedInputContextSentinel(UsbXhci* xhci, const fbl::RefPtr<DeviceState>& sta
   WriteEndpointContext(input_context, xhci->slot_size_bytes(), 0, sentinel.ep0);
 }
 
+// 64-byte-aligned Device Context address that no live context uses.
+constexpr uint64_t kStaleDcbaaEntry = 0xabcd1000;
+
 void AssertUnaddressedSlotUnchanged(UsbXhci* xhci, const uint64_t* dcbaa, uint8_t unaddressed_slot,
                                     uint8_t unaddressed_port,
                                     const fbl::RefPtr<DeviceState>& unaddressed_state) {
@@ -8640,7 +8642,7 @@ TEST_F(XhciMultiInterrupterMmioHarness,
     SCOPED_TRACE("InitializeOutputContextBuffer OOM");
     EXPECT_STATUS(
         xhci->RunSynchronously(0, child_state->AddressDeviceCommand(
-                                      xhci, child_slot, 1, hub_info, dcbaa, kInterrupterTarget,
+                                      xhci, child_slot, 1, hub_info, kInterrupterTarget,
                                       xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)),
         ZX_ERR_NO_MEMORY);
     EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
@@ -8667,9 +8669,11 @@ TEST_F(XhciMultiInterrupterMmioHarness,
     });
     g_fail_add_trb_status.store(ZX_ERR_NO_MEMORY, std::memory_order_release);
     g_fail_add_trb_ring.store(xhci->GetCommandRing(), std::memory_order_release);
+    // Rollback must clear the published entry, not restore this stale value.
+    dcbaa[child_slot] = kStaleDcbaaEntry;
     EXPECT_STATUS(
         xhci->RunSynchronously(0, child_state->AddressDeviceCommand(
-                                      xhci, child_slot, 1, hub_info, dcbaa, kInterrupterTarget,
+                                      xhci, child_slot, 1, hub_info, kInterrupterTarget,
                                       xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)),
         ZX_ERR_NO_MEMORY);
     EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
@@ -8689,7 +8693,7 @@ TEST_F(XhciMultiInterrupterMmioHarness,
 
   cmd_count.store(0, std::memory_order_release);
   ASSERT_OK(xhci->RunSynchronously(
-      0, child_state->AddressDeviceCommand(xhci, child_slot, 1, hub_info, dcbaa, kInterrupterTarget,
+      0, child_state->AddressDeviceCommand(xhci, child_slot, 1, hub_info, kInterrupterTarget,
                                            xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)));
   EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 1u);
   EXPECT_NE(dcbaa[child_slot], 0u);
@@ -8736,6 +8740,9 @@ TEST_F(XhciMmioHarness, DeviceStateAddressDeviceRollsBackOnHaltBeforeSubmitComma
     USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(0).WriteTo(&mmio.value());
   });
 
+  // Seed a stale entry (e.g., left by a prior un-cleared slot): rollback must
+  // clear the published entry rather than restore the previous raw value.
+  dcbaa[unaddressed_slot] = kStaleDcbaaEntry;
   EXPECT_STATUS(xhci->RunSynchronously(
                     0, xhci->AddressDeviceCommand(unaddressed_slot, 2, std::nullopt, false)),
                 ZX_ERR_IO_NOT_PRESENT);
@@ -8789,7 +8796,7 @@ TEST_F(XhciMmioHarness, DeviceStateHubChildRollsBackTtInfoOnHaltBeforeSubmitComm
   });
   EXPECT_STATUS(
       xhci->RunSynchronously(0, child_state->AddressDeviceCommand(
-                                    xhci, child_slot, 1, hub_info, dcbaa, /*interrupter_target=*/0,
+                                    xhci, child_slot, 1, hub_info, /*interrupter_target=*/0,
                                     xhci->GetCommandRing(), &mmio.value(), /*bsr=*/false)),
       ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 0u);
@@ -8809,7 +8816,7 @@ TEST_F(XhciMmioHarness, DeviceStateHubChildRollsBackTtInfoOnHaltBeforeSubmitComm
 
   USBCMD::Get(cap_length).ReadFrom(&mmio.value()).set_ENABLE(1).WriteTo(&mmio.value());
   ASSERT_OK(xhci->RunSynchronously(
-      0, child_state->AddressDeviceCommand(xhci, child_slot, 1, hub_info, dcbaa,
+      0, child_state->AddressDeviceCommand(xhci, child_slot, 1, hub_info,
                                            /*interrupter_target=*/0, xhci->GetCommandRing(),
                                            &mmio.value(), /*bsr=*/false)));
   EXPECT_EQ(cmd_count.load(std::memory_order_acquire), 1u);
@@ -9865,9 +9872,9 @@ TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwa
 
   // Once Shutdown(ZX_OK) sets !running_, halts the controller, and drains pending commands (before
   // StopDriver() calls ResetAllDevices()), an already in-flight DisableSlotCommand and its queued
-  // waiter complete with ZX_ERR_IO_NOT_PRESENT (leaving dcbaa_[slot] non-zero), while
-  // DisableSlotCommand on an un-started slot takes the !running_ early-exit path (clearing
-  // dcbaa_[slot], signaling slot_disabled_, and returning ZX_ERR_IO_NOT_PRESENT). Calling
+  // waiter complete with ZX_ERR_IO_NOT_PRESENT (clearing dcbaa_[slot] once halted), while
+  // DisableSlotCommand on an un-started slot takes the IsHaltedOrStopping() early-exit path
+  // (clearing dcbaa_[slot], signaling slot_disabled_, and returning ZX_ERR_IO_NOT_PRESENT). Calling
   // DisableSlotCommand on an already completed DeviceState returns its cached status without
   // clobbering a reused dcbaa_[slot] entry.
   const uint8_t stop_slot = AllocateSlot();
@@ -9899,7 +9906,7 @@ TEST_F(XhciMmioHarness, ConcurrentDisableSlotAndDeviceOfflineAwaitInFlightHardwa
   EXPECT_TRUE(stop_waiter->done);
   EXPECT_STATUS(stop_waiter->status, ZX_ERR_IO_NOT_PRESENT);
   EXPECT_TRUE(stop_state->slot_disabled_.signaled());
-  EXPECT_NE(dcbaa[stop_slot], 0u);
+  EXPECT_EQ(dcbaa[stop_slot], 0u);
   EXPECT_STATUS(
       xhci->RunSynchronously(0, xhci->DisableSlotCommand(*unstarted_state, unstarted_state)),
       ZX_ERR_IO_NOT_PRESENT);
@@ -10926,6 +10933,981 @@ TEST_F(XhciMmioHarness, DeviceStateDestructorAfterUsbXhciDestroyedCompletesPendi
   // CompleteAbortedRequests() invokes UsbXhci::Control()'s completion callback
   // after ~DriverBase2() cleared the global logger.
   external_state.reset();
+}
+
+// All tests in DcbaaGuardTest drive doorbell 0 synchronously on the foreground
+// test thread (no background worker threads or ConnectDevice() calls), so
+// fixture callback state needs no cross-thread synchronization.
+class DcbaaGuardTest : public XhciMmioHarness {
+ public:
+  void SetUp() override {
+    XhciMmioHarness::SetUp();
+    dcbaa_ = GetDcbaa();
+    ASSERT_NE(dcbaa_, nullptr);
+    success_event_.set_CompletionCode(CommandCompletionEvent::Success);
+    not_enabled_event_.set_CompletionCode(CommandCompletionEvent::SlotNotEnabledError);
+    error_event_.set_CompletionCode(CommandCompletionEvent::UndefinedError);
+    disable_response_ = &success_event_;
+    SetDoorbellListener([this](uint8_t doorbell, uint8_t /*target*/) {
+      if (doorbell != 0) {
+        return;
+      }
+      for (auto& cmd : driver_test().driver()->GetCommandRing()->TakePendingTRBs()) {
+        const bool is_disable_slot =
+            cmd.trb && Control::FromTRB(cmd.trb).Type() == Control::DisableSlot;
+        if (is_disable_slot) {
+          ++disable_slot_commands_;
+        }
+        if (is_disable_slot && on_disable_slot_ && on_disable_slot_(cmd.completer)) {
+          continue;
+        }
+        if (hold_disable_ && is_disable_slot) {
+          EXPECT_FALSE(held_disable_completer_.has_value());
+          held_disable_completer_ = std::move(cmd.completer);
+          continue;
+        }
+        if (cmd.completer.has_value()) {
+          cmd.completer->complete_ok(is_disable_slot ? disable_response_ : &success_event_);
+        }
+      }
+    });
+  }
+
+  void TearDown() override {
+    SetDoorbellListener([](uint8_t, uint8_t) {});
+    hold_disable_ = false;
+    on_disable_slot_ = nullptr;
+    disable_response_ = &success_event_;
+    if (held_disable_completer_.has_value()) {
+      held_disable_completer_->complete_error(ZX_ERR_IO_NOT_PRESENT);
+      held_disable_completer_.reset();
+      if (!stopped_) {
+        xhci()->RunUntilIdle();
+      }
+    }
+    XhciMmioHarness::TearDown();
+  }
+
+ protected:
+  struct HeldReplacePair {
+    fbl::RefPtr<DeviceState> old_state;
+    uint64_t old_dcbaa = 0;
+    fbl::RefPtr<DeviceState> new_state;
+    uint64_t new_dcbaa = 0;
+  };
+
+  struct DcbaaUnpinObservation {
+    uint64_t* dcbaa = nullptr;
+    uint8_t slot = 0;
+    zx_paddr_t target_phys = 0;
+    std::optional<uint64_t> observed_dcbaa;
+  };
+
+  UsbXhci* xhci() { return driver_test().driver(); }
+  uint64_t* dcbaa() { return dcbaa_; }
+
+  fbl::RefPtr<DeviceState> AddressNewStateObservingUnpin(
+      uint8_t slot, uint8_t port, std::shared_ptr<DcbaaUnpinObservation>* out_obs) {
+    auto obs = std::make_shared<DcbaaUnpinObservation>(
+        DcbaaUnpinObservation{.dcbaa = dcbaa_, .slot = slot});
+    auto factory = std::make_unique<ObservingPagedBufferFactory>(obs);
+    ObservingPagedBufferFactory* factory_ptr = factory.get();
+    factory_ptr->SetInner(xhci()->SetBufferFactoryForTesting(std::move(factory)));
+    auto restore_factory = fit::defer(
+        [this, factory_ptr] { xhci()->SetBufferFactoryForTesting(factory_ptr->TakeInner()); });
+    fbl::RefPtr<DeviceState> state = AddressNewState(slot, port);
+    if (state != nullptr) {
+      fbl::AutoLock _(&state->transaction_lock());
+      obs->target_phys = state->GetDeviceContextPhysLocked();
+    }
+    *out_obs = std::move(obs);
+    return state;
+  }
+
+  fbl::RefPtr<DeviceState> InstallUnaddressedState(uint8_t slot, uint8_t port) {
+    xhci()->SetDeviceInformation(slot, port, std::nullopt);
+    return xhci()->GetDeviceState(UsbXhci::SlotIdToDeviceId(slot));
+  }
+
+  fbl::RefPtr<DeviceState> AddressNewState(uint8_t slot, uint8_t port) {
+    xhci()->SetDeviceInformation(slot, port, std::nullopt);
+    EXPECT_OK(
+        xhci()->RunSynchronously(0, xhci()->AddressDeviceCommand(slot, port, std::nullopt, true)));
+    return xhci()->GetDeviceState(UsbXhci::SlotIdToDeviceId(slot));
+  }
+
+  void ResetAndClearState(const fbl::RefPtr<DeviceState>& state) {
+    state->ResetHci();
+    xhci()->ClearDeviceStateIfMatches(state->device_id(), state.get());
+  }
+
+  static void AssertDisableCompletedOk(const fbl::RefPtr<DeviceState>& state) {
+    EXPECT_TRUE(state->slot_disabled_.signaled());
+    fbl::AutoLock _(&state->transaction_lock());
+    ASSERT_TRUE(state->SlotDisableStatusLocked().has_value());
+    EXPECT_OK(*state->SlotDisableStatusLocked());
+  }
+
+  void StartHeldDisableAndReplace(uint8_t slot, bool address_replacement, HeldReplacePair* out) {
+    out->old_state = AddressNewState(slot, 1);
+    ASSERT_TRUE(out->old_state);
+    out->old_dcbaa = dcbaa()[slot];
+    ASSERT_NE(out->old_dcbaa, 0u);
+
+    hold_disable_ = true;
+    xhci()->ScheduleTask(0, xhci()->DisableSlotCommand(*out->old_state, out->old_state));
+    xhci()->RunUntilIdle();
+    ASSERT_TRUE(held_disable_completer_.has_value());
+    hold_disable_ = false;
+
+    if (address_replacement) {
+      out->new_state = AddressNewState(slot, 1);
+      ASSERT_TRUE(out->new_state);
+      out->new_dcbaa = dcbaa()[slot];
+      ASSERT_NE(out->new_dcbaa, 0u);
+      ASSERT_NE(out->new_dcbaa, out->old_dcbaa);
+    } else {
+      out->new_state = InstallUnaddressedState(slot, 1);
+      ASSERT_TRUE(out->new_state);
+      out->new_dcbaa = dcbaa()[slot];
+      ASSERT_EQ(out->new_dcbaa, out->old_dcbaa);
+    }
+  }
+
+  void CompleteHeldDisable(CommandCompletionEvent* event) {
+    ASSERT_TRUE(held_disable_completer_.has_value());
+    held_disable_completer_->complete_ok(event);
+    held_disable_completer_.reset();
+    xhci()->RunUntilIdle();
+  }
+
+  void FailHeldDisable(zx_status_t status) {
+    ASSERT_TRUE(held_disable_completer_.has_value());
+    held_disable_completer_->complete_error(status);
+    held_disable_completer_.reset();
+    xhci()->RunUntilIdle();
+  }
+
+  CommandCompletionEvent* success_event() { return &success_event_; }
+  CommandCompletionEvent* not_enabled_event() { return &not_enabled_event_; }
+  CommandCompletionEvent* error_event() { return &error_event_; }
+  void set_hold_disable(bool hold) {
+    if (hold) {
+      EXPECT_FALSE(held_disable_completer_.has_value());
+    }
+    hold_disable_ = hold;
+  }
+  void set_disable_response(CommandCompletionEvent* response) { disable_response_ = response; }
+  void set_on_disable_slot(
+      fit::function<bool(std::optional<fpromise::completer<TRB*, zx_status_t>>&)> cb) {
+    on_disable_slot_ = std::move(cb);
+  }
+  size_t disable_slot_commands() const { return disable_slot_commands_; }
+  bool has_held_disable() const { return held_disable_completer_.has_value(); }
+
+ private:
+  class ObservingPagedBuffer final : public dma_buffer::PagedBuffer {
+   public:
+    ObservingPagedBuffer(std::unique_ptr<dma_buffer::PagedBuffer> inner,
+                         std::shared_ptr<DcbaaUnpinObservation> obs)
+        : inner_(std::move(inner)), obs_(std::move(obs)) {}
+
+    ~ObservingPagedBuffer() override {
+      if (obs_->target_phys != 0 && inner_->phys()[0] == obs_->target_phys) {
+        obs_->observed_dcbaa = obs_->dcbaa[obs_->slot];
+      }
+    }
+
+    const dma_buffer::Buffer& buffer() const override { return inner_->buffer(); }
+    const zx_paddr_t* phys() const override { return inner_->phys(); }
+
+   private:
+    std::unique_ptr<dma_buffer::PagedBuffer> inner_;
+    std::shared_ptr<DcbaaUnpinObservation> obs_;
+  };
+
+  class ObservingPagedBufferFactory final : public dma_buffer::BufferFactory {
+   public:
+    explicit ObservingPagedBufferFactory(std::shared_ptr<DcbaaUnpinObservation> obs)
+        : obs_(std::move(obs)) {}
+
+    zx_status_t CreateContiguous(
+        const zx::bti& bti, size_t size, uint32_t alignment_log2,
+        dma_buffer::CacheOptions cache_options,
+        std::unique_ptr<dma_buffer::ContiguousBuffer>* out) const override {
+      return inner_->CreateContiguous(bti, size, alignment_log2, cache_options, out);
+    }
+
+    zx_status_t CreatePaged(const zx::bti& bti, size_t size, dma_buffer::CacheOptions cache_options,
+                            std::unique_ptr<dma_buffer::PagedBuffer>* out) const override {
+      zx_status_t status = inner_->CreatePaged(bti, size, cache_options, out);
+      if (status == ZX_OK) {
+        *out = std::make_unique<ObservingPagedBuffer>(std::move(*out), obs_);
+      }
+      return status;
+    }
+
+    void SetInner(std::unique_ptr<dma_buffer::BufferFactory> inner) { inner_ = std::move(inner); }
+    std::unique_ptr<dma_buffer::BufferFactory> TakeInner() { return std::move(inner_); }
+
+   private:
+    std::unique_ptr<dma_buffer::BufferFactory> inner_;
+    std::shared_ptr<DcbaaUnpinObservation> obs_;
+  };
+
+  uint64_t* dcbaa_ = nullptr;
+  CommandCompletionEvent success_event_;
+  CommandCompletionEvent not_enabled_event_;
+  CommandCompletionEvent error_event_;
+  CommandCompletionEvent* disable_response_ = nullptr;
+  fit::function<bool(std::optional<fpromise::completer<TRB*, zx_status_t>>&)> on_disable_slot_;
+  bool hold_disable_ = false;
+  size_t disable_slot_commands_ = 0;
+  std::optional<fpromise::completer<TRB*, zx_status_t>> held_disable_completer_;
+};
+
+TEST_F(DcbaaGuardTest, DisableSlotGuardsDcbaaOnReplacement) {
+  const uint8_t slot = AllocateSlot();
+
+  // Case 1: Stale in-flight DisableSlot completing (Success or
+  // SlotNotEnabledError) after slot reuse must not clobber replacement's
+  // dcbaa_[slot].
+  for (CommandCompletionEvent* event : {success_event(), not_enabled_event()}) {
+    SCOPED_TRACE(event->CompletionCode());
+    HeldReplacePair pair;
+    ASSERT_NO_FATAL_FAILURE(StartHeldDisableAndReplace(slot, /*address_replacement=*/true, &pair));
+
+    ASSERT_NO_FATAL_FAILURE(CompleteHeldDisable(event));
+    AssertDisableCompletedOk(pair.old_state);
+    EXPECT_EQ(dcbaa()[slot], pair.new_dcbaa);
+
+    ASSERT_OK(
+        xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*pair.new_state, pair.new_state)));
+    EXPECT_EQ(dcbaa()[slot], 0u);
+  }
+
+  // Case 1b: When dcbaa_[slot] still holds old_dcbaa because the replacement
+  // has been installed via SetDeviceInformation() but not yet addressed,
+  // kRequireEmptySlot preserves dcbaa_[slot] while a pinned keep_alive
+  // DisableSlot clears old_dcbaa before old_state unpins its Device Context.
+  {
+    SCOPED_TRACE("non-null DisableSlot clears unaddressed replacement's stale old_dcbaa");
+    HeldReplacePair pair;
+    ASSERT_NO_FATAL_FAILURE(StartHeldDisableAndReplace(slot, /*address_replacement=*/false, &pair));
+
+    xhci()->ClearDcbaaEntryIfMatches(slot, UsbXhci::DcbaaClearPolicy::kRequireEmptySlot,
+                                     pair.old_dcbaa);
+    EXPECT_EQ(dcbaa()[slot], pair.old_dcbaa);
+
+    ASSERT_NO_FATAL_FAILURE(CompleteHeldDisable(success_event()));
+    AssertDisableCompletedOk(pair.old_state);
+    EXPECT_EQ(dcbaa()[slot], 0u);
+
+    ResetAndClearState(pair.new_state);
+  }
+
+  // Case 2: Even after replacement is cleared from device_state_ (leaving the
+  // table entry empty while dcbaa_[slot] still holds new_dcbaa), a stale
+  // DisableSlot for old_state must not clear dcbaa_[slot].
+  {
+    SCOPED_TRACE("stale DisableSlot after replacement cleared");
+    HeldReplacePair pair;
+    ASSERT_NO_FATAL_FAILURE(StartHeldDisableAndReplace(slot, /*address_replacement=*/true, &pair));
+    xhci()->ClearDeviceStateIfMatches(pair.new_state->device_id(), pair.new_state.get());
+    ASSERT_EQ(xhci()->GetDeviceState(pair.new_state->device_id()), nullptr);
+
+    ASSERT_NO_FATAL_FAILURE(CompleteHeldDisable(success_event()));
+    AssertDisableCompletedOk(pair.old_state);
+    EXPECT_EQ(dcbaa()[slot], pair.new_dcbaa);
+
+    ASSERT_OK(
+        xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*pair.new_state, pair.new_state)));
+    EXPECT_EQ(dcbaa()[slot], 0u);
+  }
+}
+
+TEST_F(DcbaaGuardTest, DeviceStateDestructorClearsSyncAndGuardsAsyncDcbaa) {
+  const uint8_t slot = AllocateSlot();
+
+  // DisableSlotCommand(*this) (null keep_alive) clears dcbaa_[slot] via
+  // kRequireEmptySlot when the slot is already empty; the next subcase
+  // exercises ~DeviceState()'s kContextPinned fallback.
+  {
+    SCOPED_TRACE("~DeviceState() clears unreplaced slot");
+    fbl::RefPtr<DeviceState> orphan_state = AddressNewState(slot, 1);
+    ASSERT_TRUE(orphan_state);
+    ASSERT_NE(dcbaa()[slot], 0u);
+    xhci()->ClearDeviceStateIfMatches(orphan_state->device_id(), orphan_state.get());
+    orphan_state.reset();
+    EXPECT_EQ(dcbaa()[slot], 0u);
+  }
+
+  // Sync DisableSlot completion inside ~DeviceState() clears old_dcbaa via
+  // kContextPinned before device_context_ unpins, even while an unaddressed
+  // replacement owns device_state_[slot - 1].
+  {
+    SCOPED_TRACE("~DeviceState() sync DisableSlot clears unaddressed replacement's old_dcbaa");
+    std::shared_ptr<DcbaaUnpinObservation> unpin_obs;
+    fbl::RefPtr<DeviceState> old_state = AddressNewStateObservingUnpin(slot, 1, &unpin_obs);
+    ASSERT_TRUE(old_state);
+    const uint64_t old_dcbaa = dcbaa()[slot];
+    ASSERT_NE(old_dcbaa, 0u);
+    fbl::RefPtr<DeviceState> new_state = InstallUnaddressedState(slot, 1);
+    ASSERT_TRUE(new_state);
+    ASSERT_NE(new_state.get(), old_state.get());
+    ASSERT_EQ(dcbaa()[slot], old_dcbaa);
+
+    const size_t disables_before = disable_slot_commands();
+    EXPECT_FALSE(unpin_obs->observed_dcbaa.has_value());
+    old_state.reset();
+    EXPECT_EQ(disable_slot_commands(), disables_before + 1u);
+    EXPECT_EQ(dcbaa()[slot], 0u);
+    ASSERT_TRUE(unpin_obs->observed_dcbaa.has_value());
+    EXPECT_EQ(*unpin_obs->observed_dcbaa, 0u);
+
+    ResetAndClearState(new_state);
+  }
+
+  // Sync DisableSlot completion inside ~DeviceState() preserves an addressed
+  // replacement's dcbaa_[slot] on the non-quarantine path.
+  {
+    SCOPED_TRACE("~DeviceState() preserves addressed replacement's dcbaa");
+    fbl::RefPtr<DeviceState> old_state = AddressNewState(slot, 1);
+    ASSERT_TRUE(old_state);
+    const uint64_t old_dcbaa = dcbaa()[slot];
+    ASSERT_NE(old_dcbaa, 0u);
+    fbl::RefPtr<DeviceState> new_state = AddressNewState(slot, 1);
+    ASSERT_TRUE(new_state);
+    const uint64_t new_dcbaa = dcbaa()[slot];
+    ASSERT_NE(new_dcbaa, 0u);
+    ASSERT_NE(new_dcbaa, old_dcbaa);
+
+    const size_t disables_before = disable_slot_commands();
+    old_state.reset();
+    EXPECT_EQ(disable_slot_commands(), disables_before + 1u);
+    EXPECT_EQ(dcbaa()[slot], new_dcbaa);
+
+    ASSERT_OK(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*new_state, new_state)));
+    EXPECT_EQ(dcbaa()[slot], 0u);
+  }
+
+  // Asynchronous DisableSlotCommand(*state) (keep_alive == nullptr) uses
+  // kRequireEmptySlot, preserving dcbaa_[slot] when a replacement owns the slot
+  // and clearing it once device_state_ is empty.
+  {
+    SCOPED_TRACE("async keep_alive==nullptr DisableSlot preserves replacement dcbaa");
+    fbl::RefPtr<DeviceState> async_old = AddressNewState(slot, 1);
+    ASSERT_TRUE(async_old);
+    const uint64_t async_old_dcbaa = dcbaa()[slot];
+    ASSERT_NE(async_old_dcbaa, 0u);
+
+    set_hold_disable(true);
+    xhci()->ScheduleTask(0, xhci()->DisableSlotCommand(*async_old));
+    xhci()->RunUntilIdle();
+    ASSERT_TRUE(has_held_disable());
+    set_hold_disable(false);
+
+    fbl::RefPtr<DeviceState> replacement = InstallUnaddressedState(slot, 1);
+    ASSERT_TRUE(replacement);
+    ASSERT_NE(replacement.get(), async_old.get());
+    ASSERT_EQ(dcbaa()[slot], async_old_dcbaa);
+
+    async_old.reset();
+    EXPECT_EQ(dcbaa()[slot], async_old_dcbaa);
+
+    ASSERT_NO_FATAL_FAILURE(CompleteHeldDisable(success_event()));
+    EXPECT_EQ(dcbaa()[slot], async_old_dcbaa);
+
+    ResetAndClearState(replacement);
+    xhci()->ClearDcbaaEntryIfMatches(slot, UsbXhci::DcbaaClearPolicy::kRequireEmptySlot,
+                                     async_old_dcbaa);
+    EXPECT_EQ(dcbaa()[slot], 0u);
+  }
+  {
+    SCOPED_TRACE("async keep_alive==nullptr DisableSlot clears empty slot");
+    fbl::RefPtr<DeviceState> async_orphan = AddressNewState(slot, 1);
+    ASSERT_TRUE(async_orphan);
+    const uint64_t async_orphan_dcbaa = dcbaa()[slot];
+    ASSERT_NE(async_orphan_dcbaa, 0u);
+
+    set_hold_disable(true);
+    xhci()->ScheduleTask(0, xhci()->DisableSlotCommand(*async_orphan));
+    xhci()->RunUntilIdle();
+    ASSERT_TRUE(has_held_disable());
+    set_hold_disable(false);
+
+    xhci()->ClearDeviceStateIfMatches(async_orphan->device_id(), async_orphan.get());
+    async_orphan.reset();
+    EXPECT_EQ(dcbaa()[slot], async_orphan_dcbaa);
+
+    ASSERT_NO_FATAL_FAILURE(CompleteHeldDisable(success_event()));
+    EXPECT_EQ(dcbaa()[slot], 0u);
+  }
+}
+
+TEST_F(DcbaaGuardTest, SetAndClearDcbaaRejectInvalidSlotsAndStaleOwners) {
+  const uint8_t slot = AllocateSlot();
+
+  fbl::RefPtr<DeviceState> cleared = InstallUnaddressedState(slot, 1);
+  ASSERT_TRUE(cleared);
+
+  const uint64_t scratchpad_dcbaa = dcbaa()[0];
+  ASSERT_NE(scratchpad_dcbaa, 0u);
+  EXPECT_FALSE(xhci()->SetDcbaaEntryIfMatches(/*slot=*/0, cleared.get(), 0x1000u));
+  xhci()->ClearDcbaaEntryIfMatches(/*slot=*/0, UsbXhci::DcbaaClearPolicy::kContextPinned,
+                                   scratchpad_dcbaa);
+  xhci()->ClearDcbaaEntryIfMatches(/*slot=*/0, UsbXhci::DcbaaClearPolicy::kRequireEmptySlot,
+                                   scratchpad_dcbaa);
+  EXPECT_EQ(dcbaa()[0], scratchpad_dcbaa);
+
+  uint8_t out_of_range_slot = 1;
+  while (out_of_range_slot < std::numeric_limits<uint8_t>::max() &&
+         xhci()->IsValidSlotId(out_of_range_slot)) {
+    ++out_of_range_slot;
+  }
+  ASSERT_FALSE(xhci()->IsValidSlotId(out_of_range_slot));
+  constexpr uint64_t kOutOfRangeSentinelDcbaa = 0x1000u;
+  dcbaa()[out_of_range_slot] = kOutOfRangeSentinelDcbaa;
+  EXPECT_FALSE(xhci()->SetDcbaaEntryIfMatches(out_of_range_slot, cleared.get(),
+                                              kOutOfRangeSentinelDcbaa + 0x1000u));
+  xhci()->ClearDcbaaEntryIfMatches(out_of_range_slot, UsbXhci::DcbaaClearPolicy::kContextPinned,
+                                   kOutOfRangeSentinelDcbaa);
+  xhci()->ClearDcbaaEntryIfMatches(out_of_range_slot, UsbXhci::DcbaaClearPolicy::kRequireEmptySlot,
+                                   kOutOfRangeSentinelDcbaa);
+  EXPECT_EQ(dcbaa()[out_of_range_slot], kOutOfRangeSentinelDcbaa);
+  dcbaa()[out_of_range_slot] = 0u;
+
+  constexpr uint64_t kLiveSentinelDcbaa = 0x55550000u;
+  ASSERT_TRUE(xhci()->SetDcbaaEntryIfMatches(slot, cleared.get(), kLiveSentinelDcbaa));
+  ASSERT_EQ(dcbaa()[slot], kLiveSentinelDcbaa);
+  EXPECT_FALSE(xhci()->SetDcbaaEntryIfMatches(slot, cleared.get(), /*phys=*/0));
+  EXPECT_EQ(dcbaa()[slot], kLiveSentinelDcbaa);
+  xhci()->ClearDeviceStateIfMatches(cleared->device_id(), cleared.get());
+  EXPECT_FALSE(xhci()->SetDcbaaEntryIfMatches(slot, cleared.get(), 0x1000u));
+  EXPECT_FALSE(xhci()->SetDcbaaEntryIfMatches(slot, nullptr, 0x1000u));
+  EXPECT_EQ(dcbaa()[slot], kLiveSentinelDcbaa);
+  xhci()->ClearDcbaaEntryIfMatches(slot, UsbXhci::DcbaaClearPolicy::kRequireEmptySlot,
+                                   /*expected_phys=*/0u);
+  EXPECT_EQ(dcbaa()[slot], kLiveSentinelDcbaa);
+  xhci()->ClearDcbaaEntryIfMatches(slot, UsbXhci::DcbaaClearPolicy::kRequireEmptySlot,
+                                   kLiveSentinelDcbaa);
+  EXPECT_EQ(dcbaa()[slot], 0u);
+
+  // Exercise device_state_.size() bounds guards while max_slots_ > 0.
+  dcbaa()[slot] = kLiveSentinelDcbaa;
+  auto saved_states = xhci()->TakeAllDeviceStates();
+  EXPECT_EQ(xhci()->DeviceStateCount(), 0u);
+  EXPECT_FALSE(xhci()->SetDcbaaEntryIfMatches(slot, cleared.get(), 0x1000u));
+  EXPECT_EQ(dcbaa()[slot], kLiveSentinelDcbaa);
+  xhci()->ClearDcbaaEntryIfMatches(slot, UsbXhci::DcbaaClearPolicy::kRequireEmptySlot,
+                                   kLiveSentinelDcbaa);
+  EXPECT_EQ(dcbaa()[slot], 0u);
+  cleared->ResetHci();
+}
+
+TEST_F(DcbaaGuardTest, AddressDeviceCommandRejectsClearedAndDisplacedStates) {
+  const uint8_t slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> cleared = InstallUnaddressedState(slot, 1);
+  ASSERT_TRUE(cleared);
+  xhci()->ClearDeviceStateIfMatches(cleared->device_id(), cleared.get());
+  ASSERT_EQ(dcbaa()[slot], 0u);
+
+  fdf::MmioBuffer mmio = driver_test().RunInEnvironmentTypeContext<fdf::MmioBuffer>(
+      [](XhciTestEnvironment& env) { return env.fake_device().mmio(); });
+  EXPECT_STATUS(xhci()->RunSynchronously(
+                    0, cleared->AddressDeviceCommand(xhci(), slot, 1, std::nullopt, 0,
+                                                     xhci()->GetCommandRing(), &mmio, true)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(dcbaa()[slot], 0u);
+  {
+    fbl::AutoLock _(&cleared->transaction_lock());
+    EXPECT_FALSE(cleared->GetEndpoint().transfer_ring().active());
+    EXPECT_EQ(cleared->GetInputContext(), nullptr);
+    EXPECT_EQ(cleared->GetDeviceContext(), nullptr);
+  }
+  cleared->ResetHci();
+
+  fbl::RefPtr<DeviceState> displaced = InstallUnaddressedState(slot, 1);
+  ASSERT_TRUE(displaced);
+  fbl::RefPtr<DeviceState> replacement = AddressNewState(slot, 1);
+  ASSERT_TRUE(replacement);
+  const uint64_t replacement_dcbaa = dcbaa()[slot];
+  ASSERT_NE(replacement_dcbaa, 0u);
+  const uint8_t port_owner_slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> port_owner = AddressNewState(port_owner_slot, 1);
+  ASSERT_TRUE(port_owner);
+
+  EXPECT_STATUS(xhci()->RunSynchronously(
+                    0, displaced->AddressDeviceCommand(xhci(), slot, 1, std::nullopt, 0,
+                                                       xhci()->GetCommandRing(), &mmio, true)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(dcbaa()[slot], replacement_dcbaa);
+  {
+    fbl::AutoLock _(&displaced->transaction_lock());
+    EXPECT_FALSE(displaced->GetEndpoint().transfer_ring().active());
+    EXPECT_EQ(displaced->GetInputContext(), nullptr);
+    EXPECT_EQ(displaced->GetDeviceContext(), nullptr);
+  }
+  {
+    fbl::AutoLock _(&xhci()->port_state_mutex());
+    EXPECT_EQ(xhci()->GetPortState(1).slot_id, port_owner_slot);
+  }
+  displaced->ResetHci();
+  ASSERT_OK(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*port_owner, port_owner)));
+  ASSERT_OK(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*replacement, replacement)));
+  EXPECT_EQ(dcbaa()[slot], 0u);
+}
+
+TEST_F(DcbaaGuardTest, HaltedShutdownAndDrainGuardReplacementDcbaa) {
+  const uint8_t slot = AllocateSlot();
+
+  // On the halted IsHaltedOrStopping() early-exit path and the halted
+  // DrainAndResetDeviceOnInterrupter(..., clear_dcbaa=true) fallback inside
+  // DeviceOffline(), displaced DeviceStates must not clear the replacement's
+  // dcbaa_[slot].
+  fbl::RefPtr<DeviceState> offline_old = AddressNewState(slot, 1);
+  ASSERT_TRUE(offline_old);
+  const uint64_t offline_old_dcbaa = dcbaa()[slot];
+  ASSERT_NE(offline_old_dcbaa, 0u);
+  set_hold_disable(true);
+  auto offline = ScheduleDeviceOffline(xhci(), slot);
+  xhci()->RunUntilIdle();
+  ASSERT_TRUE(has_held_disable());
+  set_hold_disable(false);
+
+  fbl::RefPtr<DeviceState> offline_replacement = AddressNewState(slot, 1);
+  ASSERT_TRUE(offline_replacement);
+  const uint64_t offline_replacement_dcbaa = dcbaa()[slot];
+  ASSERT_NE(offline_replacement_dcbaa, 0u);
+  ASSERT_NE(offline_replacement_dcbaa, offline_old_dcbaa);
+
+  const uint8_t halted_slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> old_state = AddressNewState(halted_slot, 2);
+  ASSERT_TRUE(old_state);
+  fbl::RefPtr<DeviceState> new_state = AddressNewState(halted_slot, 2);
+  ASSERT_TRUE(new_state);
+  const uint64_t new_halted_dcbaa = dcbaa()[halted_slot];
+  ASSERT_NE(new_halted_dcbaa, 0u);
+
+  xhci()->Shutdown(ZX_OK);
+  ASSERT_TRUE(xhci()->IsControllerHalted());
+
+  // Fail offline_old's held DisableSlot while halted so DrainDisabledSubtree
+  // runs DrainAndResetDeviceOnInterrupter(offline_old, clear_dcbaa=true).
+  ASSERT_NO_FATAL_FAILURE(CompleteHeldDisable(error_event()));
+  ASSERT_OK(xhci()->FlushDdkCallbacksForTesting());
+  xhci()->RunUntilIdle();
+  EXPECT_TRUE(offline->done.load(std::memory_order_acquire));
+  EXPECT_FALSE(offline->is_error.load(std::memory_order_acquire));
+  EXPECT_OK(offline->status.load(std::memory_order_acquire));
+  EXPECT_EQ(dcbaa()[slot], offline_replacement_dcbaa);
+  EXPECT_EQ(xhci()->GetDeviceState(UsbXhci::SlotIdToDeviceId(slot)), offline_replacement);
+  {
+    fbl::AutoLock _(&offline_old->transaction_lock());
+    EXPECT_FALSE(offline_old->GetEndpoint().transfer_ring().active());
+  }
+  {
+    fbl::AutoLock _(&offline_replacement->transaction_lock());
+    EXPECT_TRUE(offline_replacement->GetEndpoint().transfer_ring().active());
+  }
+
+  EXPECT_STATUS(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*old_state, old_state)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(dcbaa()[halted_slot], new_halted_dcbaa);
+  old_state.reset();
+  EXPECT_EQ(dcbaa()[halted_slot], new_halted_dcbaa);
+  EXPECT_STATUS(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*new_state, new_state)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(dcbaa()[halted_slot], 0u);
+}
+
+TEST_F(DcbaaGuardTest, DeviceStateDestructorPreservesDcbaaOnFailedOrUnhaltedDisable) {
+  auto halt_ctrl = InstallHaltStatusControl();
+
+  // ~DeviceState() must quarantine DMA and preserve dcbaa_[slot] both when
+  // DisableSlot fails while Running() and when !Running() &&
+  // !IsControllerHalted(), then clear dcbaa_[slot] before unpinning on halt.
+  for (const bool running : {true, false}) {
+    SCOPED_TRACE(running ? "DisableSlot returns ZX_ERR_IO while Running()"
+                         : "!Running() and !IsControllerHalted()");
+    halt_ctrl->AllowHaltAfterReads(HaltStatusControl::kHoldUnhalted);
+    const uint8_t slot = AllocateSlot();
+    std::shared_ptr<DcbaaUnpinObservation> unpin_obs;
+    fbl::RefPtr<DeviceState> state = AddressNewStateObservingUnpin(slot, 1, &unpin_obs);
+    ASSERT_TRUE(state);
+    const uint64_t expected_dcbaa = dcbaa()[slot];
+    ASSERT_NE(expected_dcbaa, 0u);
+
+    auto restore_disable = fit::defer([&] {
+      if (running) {
+        set_disable_response(success_event());
+      }
+    });
+    auto restore_running = fit::defer([&] {
+      if (!running) {
+        xhci()->SetRunningForTesting(true);
+      }
+    });
+    if (running) {
+      set_disable_response(error_event());
+    } else {
+      xhci()->SetRunningForTesting(false);
+      ASSERT_FALSE(xhci()->IsControllerHalted());
+    }
+
+    const size_t disables_before = disable_slot_commands();
+    xhci()->ClearDeviceStateIfMatches(state->device_id(), state.get());
+    state.reset();
+    EXPECT_EQ(disable_slot_commands(), disables_before + (running ? 1u : 0u));
+    EXPECT_EQ(dcbaa()[slot], expected_dcbaa);
+    EXPECT_EQ(xhci()->QuarantinedEntryCountForTesting(), 2u);
+    EXPECT_FALSE(unpin_obs->observed_dcbaa.has_value());
+
+    // Once the controller halts and quarantined DMA is released, matching
+    // quarantined dcbaa_[slot] entries are cleared automatically before unpin.
+    halt_ctrl->AllowHaltAfterReads(0);
+    xhci()->AbortPendingCommands();
+    EXPECT_EQ(dcbaa()[slot], 0u);
+    EXPECT_EQ(xhci()->QuarantinedEntryCountForTesting(), 0u);
+    ASSERT_TRUE(unpin_obs->observed_dcbaa.has_value());
+    EXPECT_EQ(*unpin_obs->observed_dcbaa, 0u);
+  }
+}
+
+TEST_F(DcbaaGuardTest, QuarantinedReleasePreservesReplacementDcbaa) {
+  auto halt_ctrl = InstallHaltStatusControl();
+
+  // Releasing a quarantined bundle preserves an addressed replacement's
+  // dcbaa_[slot], and clears a stale old_dcbaa via kContextPinned before unpin
+  // when an unaddressed replacement occupies the slot.
+  for (const bool address_replacement : {true, false}) {
+    SCOPED_TRACE(address_replacement ? "addressed replacement" : "unaddressed replacement");
+    halt_ctrl->AllowHaltAfterReads(HaltStatusControl::kHoldUnhalted);
+    const uint8_t slot = AllocateSlot();
+    const uint8_t port = address_replacement ? 1 : 2;
+    std::shared_ptr<DcbaaUnpinObservation> unpin_obs;
+    fbl::RefPtr<DeviceState> old_state = AddressNewStateObservingUnpin(slot, port, &unpin_obs);
+    ASSERT_TRUE(old_state);
+    const uint64_t old_dcbaa = dcbaa()[slot];
+    ASSERT_NE(old_dcbaa, 0u);
+
+    xhci()->SetRunningForTesting(false);
+    auto restore_running = fit::defer([&] { xhci()->SetRunningForTesting(true); });
+    ASSERT_FALSE(xhci()->IsControllerHalted());
+    xhci()->ClearDeviceStateIfMatches(old_state->device_id(), old_state.get());
+    old_state.reset();
+    EXPECT_EQ(dcbaa()[slot], old_dcbaa);
+    EXPECT_EQ(xhci()->QuarantinedEntryCountForTesting(), 2u);
+    EXPECT_FALSE(unpin_obs->observed_dcbaa.has_value());
+
+    restore_running.call();
+    fbl::RefPtr<DeviceState> repl =
+        address_replacement ? AddressNewState(slot, port) : InstallUnaddressedState(slot, port);
+    ASSERT_TRUE(repl);
+    const uint64_t expected_after_release = address_replacement ? dcbaa()[slot] : 0u;
+    if (address_replacement) {
+      ASSERT_NE(expected_after_release, 0u);
+      ASSERT_NE(expected_after_release, old_dcbaa);
+    } else {
+      ASSERT_EQ(dcbaa()[slot], old_dcbaa);
+    }
+
+    halt_ctrl->AllowHaltAfterReads(0);
+    xhci()->AbortPendingCommands();
+    EXPECT_EQ(dcbaa()[slot], expected_after_release);
+    EXPECT_EQ(xhci()->QuarantinedEntryCountForTesting(), 0u);
+    ASSERT_TRUE(unpin_obs->observed_dcbaa.has_value());
+    EXPECT_EQ(*unpin_obs->observed_dcbaa, expected_after_release);
+    if (!address_replacement) {
+      EXPECT_EQ(xhci()->GetDeviceState(UsbXhci::SlotIdToDeviceId(slot)).get(), repl.get());
+    }
+
+    xhci()->ClearDeviceStateIfMatches(repl->device_id(), repl.get());
+    repl.reset();
+    EXPECT_EQ(dcbaa()[slot], 0u);
+  }
+}
+
+TEST_F(DcbaaGuardTest, DeviceStateDestructorClearsHaltedSlotWithReplacement) {
+  const uint8_t slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> old_state = AddressNewState(slot, 1);
+  ASSERT_TRUE(old_state);
+  const uint64_t old_dcbaa = dcbaa()[slot];
+  ASSERT_NE(old_dcbaa, 0u);
+
+  fbl::RefPtr<DeviceState> new_state = InstallUnaddressedState(slot, 1);
+  ASSERT_TRUE(new_state);
+  ASSERT_NE(new_state.get(), old_state.get());
+  ASSERT_EQ(dcbaa()[slot], old_dcbaa);
+
+  xhci()->Shutdown(ZX_OK);
+  ASSERT_FALSE(xhci()->Running());
+  ASSERT_TRUE(xhci()->IsControllerHalted());
+
+  const size_t disables_before = disable_slot_commands();
+  old_state.reset();
+  EXPECT_EQ(disable_slot_commands(), disables_before);
+  EXPECT_EQ(dcbaa()[slot], 0u);
+
+  ResetAndClearState(new_state);
+}
+
+TEST_F(DcbaaGuardTest, DeviceStateDestructorClearsDcbaaOnHaltedAbort) {
+  const uint8_t slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> old_state = AddressNewState(slot, 1);
+  ASSERT_TRUE(old_state);
+  const uint64_t old_dcbaa = dcbaa()[slot];
+  ASSERT_NE(old_dcbaa, 0u);
+
+  fbl::RefPtr<DeviceState> new_state = InstallUnaddressedState(slot, 1);
+  ASSERT_TRUE(new_state);
+  ASSERT_NE(new_state.get(), old_state.get());
+  ASSERT_EQ(dcbaa()[slot], old_dcbaa);
+
+  set_on_disable_slot([this](std::optional<fpromise::completer<TRB*, zx_status_t>>& completer) {
+    xhci()->Shutdown(ZX_OK);
+    if (completer.has_value()) {
+      completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
+    }
+    return true;
+  });
+
+  const size_t disables_before = disable_slot_commands();
+  old_state.reset();
+  EXPECT_EQ(disable_slot_commands(), disables_before + 1u);
+  EXPECT_TRUE(xhci()->IsControllerHalted());
+  EXPECT_EQ(dcbaa()[slot], 0u);
+
+  ResetAndClearState(new_state);
+}
+
+TEST_F(DcbaaGuardTest, DisableSlotHaltedOrStoppingEarlyExitRespectsHaltStateAndKeepAlive) {
+  auto halt_ctrl = InstallHaltStatusControl();
+
+  const uint8_t slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> state = AddressNewState(slot, 1);
+  ASSERT_TRUE(state);
+  const uint64_t expected_dcbaa = dcbaa()[slot];
+  ASSERT_NE(expected_dcbaa, 0u);
+
+  const uint8_t slot_no_keep = AllocateSlot();
+  fbl::RefPtr<DeviceState> old_no_keep = AddressNewState(slot_no_keep, 2);
+  ASSERT_TRUE(old_no_keep);
+  const uint64_t old_no_keep_dcbaa = dcbaa()[slot_no_keep];
+  ASSERT_NE(old_no_keep_dcbaa, 0u);
+  fbl::RefPtr<DeviceState> repl_no_keep = InstallUnaddressedState(slot_no_keep, 2);
+  ASSERT_TRUE(repl_no_keep);
+
+  const uint8_t slot_keep = AllocateSlot();
+  fbl::RefPtr<DeviceState> old_keep = AddressNewState(slot_keep, 3);
+  ASSERT_TRUE(old_keep);
+  const uint64_t old_keep_dcbaa = dcbaa()[slot_keep];
+  ASSERT_NE(old_keep_dcbaa, 0u);
+  fbl::RefPtr<DeviceState> repl_keep = InstallUnaddressedState(slot_keep, 3);
+  ASSERT_TRUE(repl_keep);
+
+  const uint8_t slot_empty_no_keep = AllocateSlot();
+  fbl::RefPtr<DeviceState> empty_no_keep = AddressNewState(slot_empty_no_keep, 4);
+  ASSERT_TRUE(empty_no_keep);
+  ASSERT_NE(dcbaa()[slot_empty_no_keep], 0u);
+  xhci()->ClearDeviceStateIfMatches(empty_no_keep->device_id(), empty_no_keep.get());
+
+  // While running_ && !USBCMD.ENABLE && !HCHalted (stopping before halt),
+  // DisableSlotCommand() rejects without queuing a command and keeps dcbaa_.
+  SetControllerEnabled(false);
+  auto restore_enable = fit::defer([this] { SetControllerEnabled(true); });
+  ASSERT_TRUE(xhci()->Running());
+  ASSERT_FALSE(xhci()->IsControllerHalted());
+  ASSERT_TRUE(xhci()->IsHaltedOrStopping());
+
+  // Clear the slot and pass null keep_alive so early-exit synchronicity and
+  // the IsControllerHalted() guard are both required (falling through to
+  // TrySubmitCommand() would leave slot_disabled_ unsignaled).
+  xhci()->ClearDeviceStateIfMatches(state->device_id(), state.get());
+  size_t disables_before = disable_slot_commands();
+  auto stopping_disable = xhci()->DisableSlotCommand(*state);
+  EXPECT_TRUE(state->slot_disabled_.signaled());
+  EXPECT_STATUS(xhci()->RunSynchronously(0, std::move(stopping_disable)), ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(disable_slot_commands(), disables_before);
+  EXPECT_EQ(dcbaa()[slot], expected_dcbaa);
+
+  restore_enable.call();
+
+  // While running_ && IsControllerHalted(), early exit clears dcbaa_[slot] only
+  // when permitted by clear_policy (kRequireEmptySlot vs kContextPinned).
+  halt_ctrl->AllowHaltAfterReads(0);
+  ASSERT_TRUE(xhci()->Running());
+  ASSERT_TRUE(xhci()->IsControllerHalted());
+
+  // Only the early exit completes a null-keep_alive state's slot disable, so
+  // checking slot_disabled_ distinguishes it from a halted command abort.
+  disables_before = disable_slot_commands();
+  EXPECT_STATUS(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*old_no_keep)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(old_no_keep->slot_disabled_.signaled());
+  EXPECT_EQ(dcbaa()[slot_no_keep], old_no_keep_dcbaa);
+
+  EXPECT_STATUS(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*old_keep, old_keep)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(dcbaa()[slot_keep], 0u);
+
+  EXPECT_STATUS(xhci()->RunSynchronously(0, xhci()->DisableSlotCommand(*empty_no_keep)),
+                ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(empty_no_keep->slot_disabled_.signaled());
+  EXPECT_EQ(disable_slot_commands(), disables_before);
+  EXPECT_EQ(dcbaa()[slot_empty_no_keep], 0u);
+
+  state.reset();
+  empty_no_keep.reset();
+  ResetAndClearState(repl_no_keep);
+  ResetAndClearState(repl_keep);
+}
+
+TEST_F(DcbaaGuardTest, DisableSlotCommandAssertsKeepAliveMatchesState) {
+  const uint8_t slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> state = InstallUnaddressedState(slot, 1);
+  ASSERT_TRUE(state);
+  const uint8_t other_slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> other = InstallUnaddressedState(other_slot, 2);
+  ASSERT_TRUE(other);
+
+  ASSERT_DEATH((void)xhci()->DisableSlotCommand(*state, other), "keep_alive");
+
+  ResetAndClearState(state);
+  ResetAndClearState(other);
+}
+
+TEST_F(DcbaaGuardTest, DisableSlotAbortedUnhaltedIoNotPresentPreservesDcbaa) {
+  const uint8_t slot = AllocateSlot();
+  fbl::RefPtr<DeviceState> state = AddressNewState(slot, 1);
+  ASSERT_TRUE(state);
+  const uint64_t expected_dcbaa = dcbaa()[slot];
+  ASSERT_NE(expected_dcbaa, 0u);
+
+  auto halt_ctrl = InstallHaltStatusControl();
+  set_hold_disable(true);
+  auto disable_result = ScheduleAsync(xhci()->DisableSlotCommand(*state, state));
+  ASSERT_TRUE(has_held_disable());
+  set_hold_disable(false);
+  ASSERT_FALSE(xhci()->IsControllerHalted());
+
+  // Abort the held command with ZX_ERR_IO_NOT_PRESENT while HCHalted == 0.
+  ASSERT_NO_FATAL_FAILURE(FailHeldDisable(ZX_ERR_IO_NOT_PRESENT));
+  EXPECT_TRUE(disable_result->done);
+  EXPECT_STATUS(disable_result->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(dcbaa()[slot], expected_dcbaa);
+
+  halt_ctrl->AllowHaltAfterReads(0);
+  xhci()->ClearDeviceStateIfMatches(state->device_id(), state.get());
+  state.reset();
+  EXPECT_EQ(dcbaa()[slot], 0u);
+}
+
+TEST_F(DcbaaGuardTest, DisableSlotAbortedHaltedIoNotPresentClearsDcbaaSynchronously) {
+  // In-flight DisableSlot aborted with ZX_ERR_IO_NOT_PRESENT once halted must
+  // clear old_dcbaa synchronously in the continuation (before ~DeviceState()),
+  // while respecting kRequireEmptySlot for keep_alive==nullptr, preserving an
+  // addressed replacement, and preserving dcbaa_ on non-IO_NOT_PRESENT errors.
+  const uint8_t slot_unaddressed_repl = AllocateSlot();
+  fbl::RefPtr<DeviceState> state_a = AddressNewState(slot_unaddressed_repl, 1);
+  ASSERT_TRUE(state_a);
+  ASSERT_NE(dcbaa()[slot_unaddressed_repl], 0u);
+
+  const uint8_t slot_addressed_repl = AllocateSlot();
+  fbl::RefPtr<DeviceState> state_b = AddressNewState(slot_addressed_repl, 2);
+  ASSERT_TRUE(state_b);
+
+  const uint8_t slot_empty_no_keep = AllocateSlot();
+  fbl::RefPtr<DeviceState> state_c = AddressNewState(slot_empty_no_keep, 3);
+  ASSERT_TRUE(state_c);
+  ASSERT_NE(dcbaa()[slot_empty_no_keep], 0u);
+
+  const uint8_t slot_repl_no_keep = AllocateSlot();
+  fbl::RefPtr<DeviceState> state_d = AddressNewState(slot_repl_no_keep, 4);
+  ASSERT_TRUE(state_d);
+  const uint64_t dcbaa_d = dcbaa()[slot_repl_no_keep];
+  ASSERT_NE(dcbaa_d, 0u);
+
+  const uint8_t slot_halted_io_err = AllocateSlot();
+  fbl::RefPtr<DeviceState> state_e = AddressNewState(slot_halted_io_err, 1);
+  ASSERT_TRUE(state_e);
+  const uint64_t dcbaa_e = dcbaa()[slot_halted_io_err];
+  ASSERT_NE(dcbaa_e, 0u);
+
+  auto start_disable = [&](const fbl::RefPtr<DeviceState>& state, bool pass_keep_alive) {
+    std::optional<fpromise::completer<TRB*, zx_status_t>> captured;
+    auto clear_hook = fit::defer([this] { set_on_disable_slot(nullptr); });
+    set_on_disable_slot(
+        [&captured](std::optional<fpromise::completer<TRB*, zx_status_t>>& completer) {
+          captured = std::move(completer);
+          return true;
+        });
+    auto outcome =
+        ScheduleAsync(xhci()->DisableSlotCommand(*state, pass_keep_alive ? state : nullptr));
+    return std::pair{std::move(captured), std::move(outcome)};
+  };
+
+  auto [completer_a, outcome_a] = start_disable(state_a, /*pass_keep_alive=*/true);
+  auto [completer_b, outcome_b] = start_disable(state_b, /*pass_keep_alive=*/true);
+  auto [completer_c, outcome_c] = start_disable(state_c, /*pass_keep_alive=*/false);
+  auto [completer_d, outcome_d] = start_disable(state_d, /*pass_keep_alive=*/false);
+  auto [completer_e, outcome_e] = start_disable(state_e, /*pass_keep_alive=*/true);
+
+  ASSERT_TRUE(completer_a.has_value());
+  ASSERT_TRUE(completer_b.has_value());
+  ASSERT_TRUE(completer_c.has_value());
+  ASSERT_TRUE(completer_d.has_value());
+  ASSERT_TRUE(completer_e.has_value());
+
+  fbl::RefPtr<DeviceState> unaddressed_repl = InstallUnaddressedState(slot_unaddressed_repl, 1);
+  ASSERT_TRUE(unaddressed_repl);
+
+  fbl::RefPtr<DeviceState> addressed_repl = AddressNewState(slot_addressed_repl, 2);
+  ASSERT_TRUE(addressed_repl);
+  const uint64_t addressed_repl_dcbaa = dcbaa()[slot_addressed_repl];
+  ASSERT_NE(addressed_repl_dcbaa, 0u);
+
+  xhci()->ClearDeviceStateIfMatches(state_c->device_id(), state_c.get());
+
+  fbl::RefPtr<DeviceState> repl_no_keep = InstallUnaddressedState(slot_repl_no_keep, 4);
+  ASSERT_TRUE(repl_no_keep);
+
+  xhci()->Shutdown(ZX_OK);
+  ASSERT_TRUE(xhci()->IsControllerHalted());
+
+  completer_a->complete_error(ZX_ERR_IO_NOT_PRESENT);
+  completer_b->complete_error(ZX_ERR_IO_NOT_PRESENT);
+  completer_c->complete_error(ZX_ERR_IO_NOT_PRESENT);
+  completer_d->complete_error(ZX_ERR_IO_NOT_PRESENT);
+  completer_e->complete_error(ZX_ERR_IO);
+  xhci()->RunUntilIdle();
+
+  EXPECT_TRUE(outcome_a->done);
+  EXPECT_STATUS(outcome_a->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(outcome_b->done);
+  EXPECT_STATUS(outcome_b->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(outcome_c->done);
+  EXPECT_STATUS(outcome_c->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(outcome_d->done);
+  EXPECT_STATUS(outcome_d->status, ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_TRUE(outcome_e->done);
+  EXPECT_STATUS(outcome_e->status, ZX_ERR_IO);
+  EXPECT_TRUE(state_a->slot_disabled_.signaled());
+  EXPECT_TRUE(state_b->slot_disabled_.signaled());
+  EXPECT_FALSE(state_c->slot_disabled_.signaled());
+  EXPECT_FALSE(state_d->slot_disabled_.signaled());
+  EXPECT_TRUE(state_e->slot_disabled_.signaled());
+
+  // state_a..state_e still have live refs: clearing happened synchronously in
+  // the DisableSlot continuation rather than waiting for ~DeviceState().
+  EXPECT_EQ(dcbaa()[slot_unaddressed_repl], 0u);
+  EXPECT_EQ(dcbaa()[slot_addressed_repl], addressed_repl_dcbaa);
+  EXPECT_EQ(dcbaa()[slot_empty_no_keep], 0u);
+  EXPECT_EQ(dcbaa()[slot_repl_no_keep], dcbaa_d);
+  EXPECT_EQ(dcbaa()[slot_halted_io_err], dcbaa_e);
+
+  ResetAndClearState(unaddressed_repl);
+  ResetAndClearState(repl_no_keep);
 }
 
 TEST_F(XhciMmioHarness, SetsMultiTtAndGuardsTtFieldsInSlotContext) {
@@ -12459,10 +13441,11 @@ TEST_F(XhciMmioHarness, DrainDisabledSubtreeShutsDownWhenHardwareClearedEnableWh
   EXPECT_TRUE(HasXhciChildNode());
   EXPECT_NE(dcbaa[slot_err], 0u);
 
-  // Now DisableSlotCommand() on |slot| hits SubmitCommand() -> ZX_ERR_IO_NOT_PRESENT while
-  // running_ && IsHaltedOrStopping(); DrainDisabledSubtree() must invoke
-  // Shutdown(ZX_ERR_IO_NOT_PRESENT), clear INTE/HSEE and IMAN(0).IE, wait for HCHalted, drain
-  // pending transfers, clear DCBAA, and remove the controller child node.
+  // Now DisableSlotCommand() on |slot| takes the IsHaltedOrStopping() early
+  // exit (-> ZX_ERR_IO_NOT_PRESENT) while running_ && IsHaltedOrStopping();
+  // DrainDisabledSubtree() must invoke Shutdown(ZX_ERR_IO_NOT_PRESENT), clear
+  // INTE/HSEE and IMAN(0).IE, wait for HCHalted, drain pending transfers, clear
+  // DCBAA, and remove the controller child node.
   auto offline = RunDeviceOfflineAndFlush(slot);
 
   EXPECT_OK(offline->status.load(std::memory_order_acquire));
@@ -13975,8 +14958,8 @@ TEST_F(XhciHCHaltedTimeoutHarness, DisableSlotFastPathAndStopRetriesHalt) {
   EXPECT_FALSE(xhci->Running());
   EXPECT_FALSE(xhci->IsControllerHalted());
 
-  // A DisableSlotCommand() hitting the !running_ fast path while USBSTS.HCHalted is still 0
-  // must keep dcbaa_[slot] and DeviceState intact rather than unlinking active DMA.
+  // A DisableSlotCommand() hitting the IsHaltedOrStopping() fast path while USBSTS.HCHalted is
+  // still 0 must keep dcbaa_[slot] and DeviceState intact rather than unlinking active DMA.
   EXPECT_STATUS(xhci->RunSynchronously(0, xhci->DisableSlotCommand(*state, state)),
                 ZX_ERR_IO_NOT_PRESENT);
   ASSERT_OK(xhci->FlushDdkCallbacksForTesting());

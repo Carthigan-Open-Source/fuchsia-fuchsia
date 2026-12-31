@@ -11,6 +11,7 @@
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
+#include <zircon/types.h>
 
 #include <atomic>
 #include <cstddef>
@@ -238,10 +239,13 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
     return device_context_;
   }
 
+  zx_paddr_t GetDeviceContextPhysLocked() const __TA_REQUIRES(transaction_lock_) {
+    return device_context_ ? device_context_->phys()[0] : 0;
+  }
+
   TRBPromise AddressDeviceCommand(UsbXhci* hci, uint8_t slot_id, uint8_t port_id,
-                                  std::optional<HubInfo> hub_info, uint64_t* dcbaa,
-                                  uint16_t interrupter_target, CommandRing* command_ring,
-                                  fdf::MmioBuffer* mmio, bool bsr);
+                                  std::optional<HubInfo> hub_info, uint16_t interrupter_target,
+                                  CommandRing* command_ring, fdf::MmioBuffer* mmio, bool bsr);
 
   fbl::Mutex& transaction_lock() __TA_RETURN_CAPABILITY(transaction_lock_) {
     return transaction_lock_;
@@ -251,6 +255,10 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
   // Preserves bus_registration_state_ so DeviceOffline() and UsbHciHubDeviceRemoved() on
   // ddk_interaction_dispatcher_ still know whether to call bus.RemoveDevice() after
   // DrainAndResetDeviceOnInterrupter() runs ResetHci().
+  // Leaves device_context_ pinned until ~DeviceState() so concurrent
+  // DisableSlotCommand(keep_alive) callers using
+  // DcbaaClearPolicy::kContextPinned stay free of physical-address ABA across
+  // ResetAllDevices().
   void ResetHci() {
     fbl::RefPtr<DeviceState> parent_hub;
     std::vector<fpromise::completer<void, zx_status_t>> waiters;
@@ -292,7 +300,7 @@ class DeviceState : public fbl::RefCounted<DeviceState> {
                                         std::optional<HubInfo>& hub_info,
                                         dma_buffer::PagedBuffer* slot_context_buffer)
       __TA_REQUIRES(transaction_lock_);
-  zx_status_t InitializeOutputContextBuffer(const UsbXhci& hci, uint8_t slot_id, uint64_t* dcbaa,
+  zx_status_t InitializeOutputContextBuffer(UsbXhci& hci, uint8_t slot_id,
                                             std::unique_ptr<dma_buffer::PagedBuffer>* out)
       __TA_REQUIRES(transaction_lock_);
 
