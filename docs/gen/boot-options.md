@@ -734,17 +734,6 @@ out of memory trigger an OOM response.
 This option specifies the free memory threshold at which the kernel will signal a Warning
 memory pressure event, signaling that processes should slow down memory allocations.
 
-### kernel.page-scanner.accessed-scan-interval-ms=\<u32>
-
-**Default:** `0xbb8`
-
-Sets the time, in milliseconds, between harvesting page access information. Lower values
-provide greater age fidelity and will improve accuracy of page reclamation choices at the
-expense of increased CPU time spent harvesting.
-
-There is no benefit to setting this to be lower than the
-`kernel.page-scanner.min-aging-interval-ms`.
-
 ### kernel.page-scanner.active-ratio-multiplier=\<u32>
 
 **Default:** `0x2`
