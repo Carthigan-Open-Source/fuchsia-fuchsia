@@ -1,0 +1,127 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.example.power",
+    srcs = ["fidl/power.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+rustc_library(
+    name = "lease_management",
+    srcs = [
+        "lib/flush_trigger.rs",
+        "lib/lib.rs",
+        "lib/sequence_client.rs",
+        "lib/sequence_server.rs",
+    ],
+    crate_root = "lib/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
+    deps = [
+        ":fuchsia.example.power_rust",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/trace/rust:trace",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+rustc_binary(
+    name = "server_bin",
+    srcs = ["src/server.rs"],
+    binary_name = "olm_server",
+    crate_root = "src/server.rs",
+    edition = "2024",
+    deps = [
+        ":fuchsia.example.power_rust",
+        ":lease_management",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/trace/rust:trace-provider",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "server_bin_packaged",
+    binary = ":server_bin",
+    binary_name = "olm_server",
+)
+
+fx_component_manifest(
+    name = "server_manifest",
+    component_name = "server",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/server.cml",
+)
+
+fx_component(
+    name = "server",
+    compiled_manifest = ":server_manifest",
+    deps = [":server_bin_packaged"],
+)
+
+rustc_binary(
+    name = "client_bin",
+    srcs = ["src/client.rs"],
+    binary_name = "olm_client",
+    crate_root = "src/client.rs",
+    edition = "2024",
+    deps = [
+        ":fuchsia.example.power_rust",
+        ":lease_management",
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/trace/rust:trace-provider",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "client_bin_packaged",
+    binary = ":client_bin",
+    binary_name = "olm_client",
+)
+
+fx_component_manifest(
+    name = "client_manifest",
+    component_name = "client",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/client.cml",
+)
+
+fx_component(
+    name = "client",
+    compiled_manifest = ":client_manifest",
+    deps = [":client_bin_packaged"],
+)

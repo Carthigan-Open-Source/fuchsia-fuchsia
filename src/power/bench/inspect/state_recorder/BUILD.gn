@@ -2,63 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/fidl/fidl.gni")
-import("//build/python/python_library.gni")
-import("//build/rust/rustc_binary.gni")
-import("//build/rust/rustc_test.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/testing/perf/test.gni")
 
-fidl("fuchsia.power.staterecorder.bench") {
-  sources = [ "control.test.fidl" ]
-}
-
-rustc_binary("worker_bin") {
-  name = "state_recorder_benchmark_worker"
-  edition = "2024"
-  source_root = "src/worker.rs"
-  sources = [ "src/worker.rs" ]
-  deps = [
-    ":fuchsia.power.staterecorder.bench_rust",
-    "//sdk/lib/power/state_recorder/rust",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-component",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:log",
-  ]
-}
-
-rustc_test("bin") {
-  name = "state_recorder_bench"
-  edition = "2024"
-  sources = [ "src/lib.rs" ]
-  deps = [
-    ":fuchsia.power.staterecorder.bench_rust",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-component",
-    "//third_party/rust_crates:argh",
-  ]
-}
-
-fuchsia_component("worker_component") {
+# Bridge Bazel packages for GN-only perf test wrappers while preserving exact
+# package names expected by tests/benchmark_state_recorder.py and
+# fuchsia_component_perf_test.
+bazel_fuchsia_package("package") {
   testonly = true
-  component_name = "worker"
-  manifest = "meta/worker.cml"
-  deps = [ ":worker_bin" ]
-}
-
-fuchsia_component("component") {
-  testonly = true
-  component_name = "state_recorder_bench"
-  manifest = "meta/state_recorder_bench.cml"
-  deps = [ ":bin" ]
-}
-
-fuchsia_test_package("package") {
+  bazel_config = "fuchsia_platform"
   package_name = "state_recorder_bench"
-  test_components = [ ":component" ]
-  deps = [ ":worker_component" ]
 }
 
 python_perf_test("power_framework_state_recorder_benchmarks") {
@@ -77,26 +30,9 @@ python_perf_test("power_framework_state_recorder_benchmarks") {
 }
 
 if (is_fuchsia) {
-  rustc_binary("state-recorder-perf-bin") {
-    name = "state_recorder_perf_benchmarks"
-    with_unit_tests = false
+  bazel_fuchsia_package("state_recorder_perf_benchmarks") {
     testonly = true
-    edition = "2024"
-    source_root = "src/main.rs"
-    sources = [ "src/main.rs" ]
-    deps = [
-      "//sdk/lib/power/state_recorder/rust",
-      "//src/developer/fuchsia-criterion",
-      "//src/lib/diagnostics/inspect/rust",
-      "//src/lib/fuchsia-async",
-      "//third_party/rust_crates:anyhow",
-    ]
-  }
-
-  fuchsia_package_with_single_component("state_recorder_perf_benchmarks") {
-    deps = [ ":state-recorder-perf-bin" ]
-    testonly = true
-    manifest = "meta/state-recorder-perf-benchmarks.cml"
+    bazel_config = "fuchsia_platform"
   }
 }
 

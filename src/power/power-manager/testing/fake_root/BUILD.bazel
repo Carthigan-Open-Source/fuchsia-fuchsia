@@ -1,0 +1,103 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.powermanager.root.test",
+    srcs = ["test.fidl"],
+)
+
+dml_outputs(
+    name = "root-dml",
+    disable_autobind = True,
+    dml = "meta/root.dml",
+    driver_name = "root",
+)
+
+driver_bind_bytecode(
+    name = "root_bind",
+    bind_output = "root.bindbc",
+    disable_autobind = True,
+)
+
+cc_driver(
+    name = "root_driver",
+    srcs = ["root_driver.cc"],
+    output_name = "power_manager_driver_root",
+    deps = [
+        ":fuchsia.powermanager.root.test_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/power/power-manager/testing/fuchsia.powermanager.driver.bind:powermanager_bindlib_cpp",
+    ],
+)
+
+driver_component(
+    name = "root",
+    dml = ":root-dml",
+    visibility = ["//src/power:__subpackages__"],
+    deps = [
+        ":root_bind",
+        ":root_driver",
+    ],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["test.rs"],
+    crate_name = "power_manager_driver_root_bin",
+    crate_root = "test.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.powermanager.root.test_rust",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_rust",
+        "//sdk/lib/device-watcher/rust",
+        "//sdk/lib/driver_test_realm/realm_builder/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_unittest_component(
+    name = "fake_root_test_component",
+    binary = ":bin",
+    component_name = "fake_root_test",
+)
+
+fx_package(
+    name = "fake_root_test",
+    testonly = True,
+    components = [":root"] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":fake_root_test_component"],
+)
+
+fx_test(
+    name = "fake_root_test_test",
+    max_log_severity = "ERROR",
+    package = ":fake_root_test",
+)
