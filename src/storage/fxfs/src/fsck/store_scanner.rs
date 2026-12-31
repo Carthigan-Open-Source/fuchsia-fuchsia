@@ -45,6 +45,12 @@ struct ScannedAttribute {
     observed_overwrite_extents: bool,
 }
 
+impl ScannedAttribute {
+    fn new(attribute_id: AttributeId, size: u64, has_overwrite_extents_flag: Option<bool>) -> Self {
+        Self { attribute_id, size, has_overwrite_extents_flag, observed_overwrite_extents: false }
+    }
+}
+
 // Information for scanned objects about their allocated attributes.
 #[derive(Debug)]
 struct ScannedAttributes {
@@ -73,6 +79,20 @@ enum VerifiedType {
     Internal(usize),
     // F2fs formatted with end of the range.
     F2fs(u64),
+}
+
+impl From<&FsverityMetadata> for VerifiedType {
+    fn from(fsverity_metadata: &FsverityMetadata) -> Self {
+        match fsverity_metadata {
+            FsverityMetadata::Internal(RootDigest::Sha256(root_hash), _) => {
+                VerifiedType::Internal(root_hash.len())
+            }
+            FsverityMetadata::Internal(RootDigest::Sha512(root_hash), _) => {
+                VerifiedType::Internal(root_hash.len())
+            }
+            FsverityMetadata::F2fs(range) => VerifiedType::F2fs(range.end),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -679,136 +699,77 @@ impl<'a> ScannedStore<'a> {
                 }
             },
             ObjectKeyData::Attribute(attribute_id, AttributeKey::Attribute) => {
-                match value {
-                    ObjectValue::Attribute { size, has_overwrite_extents } => {
-                        match self.objects.get_mut(&key.object_id) {
-                            Some(
-                                ScannedObject::File(ScannedFile { attributes, .. })
-                                | ScannedObject::Directory(ScannedDir { attributes, .. })
-                                | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
-                            ) => {
-                                attributes.attributes.push(ScannedAttribute {
-                                    attribute_id,
-                                    size: *size,
-                                    has_overwrite_extents_flag: Some(*has_overwrite_extents),
-                                    observed_overwrite_extents: false,
-                                });
-                            }
-                            Some(ScannedObject::Graveyard) => { /* NOP */ }
-                            Some(ScannedObject::Tombstone) => {
-                                self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                    self.store_id,
-                                    key.object_id,
-                                ))?;
-                            }
-                            None => {
-                                // We verify key ordering elsewhere, and Object records come before
-                                // Attribute records, so we should never find an attribute without
-                                // its object already encountered.  Thus, this is an orphaned
-                                // attribute.
-                                self.fsck.warning(FsckWarning::OrphanedAttribute(
-                                    self.store_id,
-                                    key.object_id,
-                                    attribute_id,
-                                ))?;
-                            }
+                let Some((attr, verified, allow_non_file)) = (match value {
+                    ObjectValue::Attribute { size, has_overwrite_extents } => Some((
+                        ScannedAttribute::new(attribute_id, *size, Some(*has_overwrite_extents)),
+                        None,
+                        true,
+                    )),
+                    ObjectValue::VerifiedAttribute { size, fsverity_metadata } => Some((
+                        ScannedAttribute::new(attribute_id, *size, None),
+                        Some(VerifiedType::from(fsverity_metadata)),
+                        false,
+                    )),
+                    ObjectValue::BlobMetadataAttribute { size, .. }
+                        if attribute_id == AttributeId::BLOB_METADATA =>
+                    {
+                        Some((ScannedAttribute::new(attribute_id, *size, Some(false)), None, false))
+                    }
+                    // Deleted attribute.
+                    ObjectValue::None => return Ok(()),
+                    _ => None,
+                }) else {
+                    self.fsck.error(FsckError::MalformedObjectRecord(
+                        self.store_id,
+                        key.into(),
+                        value.into(),
+                    ))?;
+                    return Ok(());
+                };
+                match self.objects.get_mut(&key.object_id) {
+                    Some(ScannedObject::File(ScannedFile {
+                        attributes,
+                        verified: is_verified,
+                        ..
+                    })) => {
+                        attributes.attributes.push(attr);
+                        if let Some(verified) = verified {
+                            *is_verified = verified;
                         }
                     }
-                    ObjectValue::VerifiedAttribute { size, fsverity_metadata } => {
-                        match self.objects.get_mut(&key.object_id) {
-                            Some(ScannedObject::File(ScannedFile {
-                                attributes,
-                                verified: is_verified,
-                                ..
-                            })) => {
-                                attributes.attributes.push(ScannedAttribute {
-                                    attribute_id,
-                                    size: *size,
-                                    has_overwrite_extents_flag: None,
-                                    observed_overwrite_extents: false,
-                                });
-                                *is_verified = match &fsverity_metadata {
-                                    FsverityMetadata::Internal(
-                                        RootDigest::Sha256(root_hash),
-                                        _,
-                                    ) => VerifiedType::Internal(root_hash.len()),
-                                    FsverityMetadata::Internal(
-                                        RootDigest::Sha512(root_hash),
-                                        _,
-                                    ) => VerifiedType::Internal(root_hash.len()),
-                                    FsverityMetadata::F2fs(range) => VerifiedType::F2fs(range.end),
-                                };
-                            }
-                            Some(ScannedObject::Directory(..) | ScannedObject::Symlink(..)) => {
-                                self.fsck.error(FsckError::NonFileMarkedAsVerified(
-                                    self.store_id,
-                                    key.object_id,
-                                ))?;
-                            }
-                            Some(ScannedObject::Graveyard) => { /* NOP */ }
-                            Some(ScannedObject::Tombstone) => {
-                                self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                    self.store_id,
-                                    key.object_id,
-                                ))?;
-                            }
-                            None => {
-                                self.fsck.warning(FsckWarning::OrphanedAttribute(
-                                    self.store_id,
-                                    key.object_id,
-                                    attribute_id,
-                                ))?;
-                            }
-                        }
+                    Some(
+                        ScannedObject::Directory(ScannedDir { attributes, .. })
+                        | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
+                    ) if allow_non_file => {
+                        attributes.attributes.push(attr);
                     }
-                    ObjectValue::BlobMetadataAttribute { size, .. } => {
-                        if attribute_id != AttributeId::BLOB_METADATA {
-                            self.fsck.error(FsckError::MalformedObjectRecord(
+                    Some(ScannedObject::Directory(..) | ScannedObject::Symlink(..)) => {
+                        let err = if matches!(value, ObjectValue::VerifiedAttribute { .. }) {
+                            FsckError::NonFileMarkedAsVerified(self.store_id, key.object_id)
+                        } else {
+                            FsckError::MalformedObjectRecord(
                                 self.store_id,
                                 key.into(),
                                 value.into(),
-                            ))?;
-                        } else {
-                            match self.objects.get_mut(&key.object_id) {
-                                Some(ScannedObject::File(ScannedFile { attributes, .. })) => {
-                                    attributes.attributes.push(ScannedAttribute {
-                                        attribute_id,
-                                        size: *size,
-                                        has_overwrite_extents_flag: Some(false),
-                                        observed_overwrite_extents: false,
-                                    });
-                                }
-                                Some(ScannedObject::Directory(..) | ScannedObject::Symlink(..)) => {
-                                    self.fsck.error(FsckError::MalformedObjectRecord(
-                                        self.store_id,
-                                        key.into(),
-                                        value.into(),
-                                    ))?;
-                                }
-                                Some(ScannedObject::Graveyard) => { /* NOP */ }
-                                Some(ScannedObject::Tombstone) => {
-                                    self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                        self.store_id,
-                                        key.object_id,
-                                    ))?;
-                                }
-                                None => {
-                                    self.fsck.warning(FsckWarning::OrphanedAttribute(
-                                        self.store_id,
-                                        key.object_id,
-                                        attribute_id,
-                                    ))?;
-                                }
-                            }
-                        }
+                            )
+                        };
+                        self.fsck.error(err)?;
                     }
-                    // Deleted attribute.
-                    ObjectValue::None => (),
-                    _ => {
-                        self.fsck.error(FsckError::MalformedObjectRecord(
+                    Some(ScannedObject::Graveyard) => { /* NOP */ }
+                    Some(ScannedObject::Tombstone) => {
+                        self.fsck.error(FsckError::TombstonedObjectHasRecords(
                             self.store_id,
-                            key.into(),
-                            value.into(),
+                            key.object_id,
+                        ))?;
+                    }
+                    None => {
+                        // We verify key ordering elsewhere, and Object records come before
+                        // Attribute records, so we should never find an attribute without
+                        // its object already encountered.  Thus, this is an orphaned attribute.
+                        self.fsck.warning(FsckWarning::OrphanedAttribute(
+                            self.store_id,
+                            key.object_id,
+                            attribute_id,
                         ))?;
                     }
                 }

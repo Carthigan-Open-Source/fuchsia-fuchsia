@@ -2031,11 +2031,12 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Returns `(found_id, size)` for the first `ObjectKeyData::Attribute` key of `object_id` with
-    /// id `>= min_attr_id`, where `size` is `Some` for a live
+    /// Returns `(found_id, aligned_size)` for the first `ObjectKeyData::Attribute` key of
+    /// `object_id` with id `>= min_attr_id`, where `aligned_size` is `Some` for a live
     /// `Attribute`/`VerifiedAttribute`/`BlobMetadataAttribute` and `None` otherwise (e.g. a
     /// tombstoned attribute). Returns `None` once past `Attribute` keys.
-    async fn next_attribute_size(
+    async fn next_attribute_aligned_size(
+        &self,
         merger: &mut Merger<'_, ObjectKey, ObjectValue>,
         object_id: u64,
         min_attr_id: AttributeId,
@@ -2062,16 +2063,16 @@ impl ObjectStore {
         if *key_object_id != object_id {
             return Ok(None);
         }
-        let size = match (found_attr_key, value) {
+        let aligned_size = match (found_attr_key, value) {
             (
                 AttributeKey::Attribute,
                 ObjectValue::Attribute { size, .. }
                 | ObjectValue::VerifiedAttribute { size, .. }
                 | ObjectValue::BlobMetadataAttribute { size, .. },
-            ) => Some(*size),
+            ) => Some(self.block_size.align_up(*size).ok_or(FxfsError::Inconsistent)?),
             _ => None,
         };
-        Ok(Some((*found_attr_id, size)))
+        Ok(Some((*found_attr_id, aligned_size)))
     }
 
     /// Removes the graveyard trim entry (or pre-V68 `ObjectValue::Trim` graveyard entry) for
@@ -2102,8 +2103,8 @@ impl ObjectStore {
                 next_attribute = attr_id.checked_next();
                 continue;
             }
-            let Some((found_attr_id, size)) =
-                Self::next_attribute_size(&mut merger, object_id, attr_id).await?
+            let Some((found_attr_id, aligned_size)) =
+                self.next_attribute_aligned_size(&mut merger, object_id, attr_id).await?
             else {
                 break;
             };
@@ -2111,10 +2112,9 @@ impl ObjectStore {
             if found_attr_id == trimmed_attribute_id {
                 continue;
             }
-            let Some(size) = size else {
+            let Some(aligned_size) = aligned_size else {
                 continue;
             };
-            let aligned_size = self.block_size.align_up(size).ok_or(FxfsError::Inconsistent)?;
             let mut extent_iter = merger
                 .query(Query::FullRange(&ObjectKey::from_extent(
                     object_id,
@@ -2211,10 +2211,11 @@ impl ObjectStore {
             }
             TrimMode::Tombstone(..) => 0,
             TrimMode::UseSize => {
-                match Self::next_attribute_size(&mut merger, object_id, attribute_id).await? {
+                match self.next_attribute_aligned_size(&mut merger, object_id, attribute_id).await?
+                {
                     None => return Ok(TrimResult::Done(None)),
-                    Some((found_id, Some(size))) if found_id == attribute_id => {
-                        self.block_size.align_up(size).ok_or(FxfsError::Inconsistent)?
+                    Some((found_id, Some(aligned_size))) if found_id == attribute_id => {
+                        aligned_size
                     }
                     // Found a different attribute; return so the caller can acquire its lock.
                     Some((found_id, Some(_))) => return Ok(TrimResult::Done(Some(found_id))),
