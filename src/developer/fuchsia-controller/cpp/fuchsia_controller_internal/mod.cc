@@ -14,9 +14,6 @@
 
 #include "error.h"
 
-// Defined in fuchsia_controller_py.cc
-extern struct PyModuleDef fuchsia_controller_internal;
-
 namespace fc = fuchsia_controller;
 
 namespace {

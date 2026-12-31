@@ -42,7 +42,10 @@ python_host_test("fuchsia_controller_encode_test") {
 
 python_host_test("fuchsia_controller_errors_test") {
   main_source = "errors.py"
-  libraries = [ "//src/developer/fuchsia-controller:fuchsia_controller_py" ]
+  libraries = [
+    "//src/developer/fuchsia-controller:fuchsia_controller_py",
+    "//src/developer/fuchsia-controller/cpp:fuchsia_controller_internal",
+  ]
   test_data_deps = [ ":fuchsia_controller_test_data" ]
 }
 

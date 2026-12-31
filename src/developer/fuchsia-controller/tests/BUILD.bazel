@@ -24,7 +24,10 @@ host_py_test(
     name = "fuchsia_controller_errors_test",
     srcs = ["errors.py"],
     main = "errors.py",
-    deps = ["//src/developer/fuchsia-controller:fuchsia_controller_py"],
+    deps = [
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/developer/fuchsia-controller/cpp:fuchsia_controller_internal",
+    ],
 )
 
 host_py_test(

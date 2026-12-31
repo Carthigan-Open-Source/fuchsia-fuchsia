@@ -4,7 +4,6 @@
 #include "error.h"
 
 #include <Python.h>
-#include <structmember.h>  // PyMemberDef.
 
 #include <sstream>
 #include <string>
@@ -234,32 +233,31 @@ std::string FcTransportStatus_reprstr_helper(PyObject *self) {
   return ss.str();
 }
 
-PyObject *FcTransportStatus_repr(PyObject *self, PyTypeObject *defining_class,
-                                 PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+PyObject *FcTransportStatus_repr(PyObject *self, PyObject *Py_UNUSED(ignored)) {
   return PyUnicode_FromString(FcTransportStatus_reprstr_helper(self).c_str());
 }
 
-PyObject *FcTransportStatus_str(PyObject *self) {
+PyObject *FcTransportStatus_str(PyObject *self, PyObject *Py_UNUSED(ignored)) {
   std::stringstream ss;
   ss << FcTransportStatus_reprstr_helper(self);
   return PyUnicode_FromString(ss.str().c_str());
 }
 
 PyMethodDef FcTransportStatus_repr_def = {
-    "__repr__",
-    _PyCFunction_CAST(FcTransportStatus_repr),
-    METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
-    nullptr,
+    .ml_name = "__repr__",
+    .ml_meth = FcTransportStatus_repr,
+    .ml_flags = METH_NOARGS,
+    .ml_doc = nullptr,
 };
 
 PyMethodDef FcTransportStatus_str_def = {
-    "__str__",
-    _PyCFunction_CAST(FcTransportStatus_str),
-    METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
-    nullptr,
+    .ml_name = "__str__",
+    .ml_meth = FcTransportStatus_str,
+    .ml_flags = METH_NOARGS,
+    .ml_doc = nullptr,
 };
 
-PyObject *ZxStatus_raw(PyObject *self) {
+PyObject *ZxStatus_raw(PyObject *self, PyObject *Py_UNUSED(ignored)) {
   auto args = fc::abi::utils::Object(PyObject_GetAttrString(self, "args"));
   if (args == nullptr) {
     return nullptr;
@@ -279,7 +277,7 @@ PyObject *ZxStatus_raw(PyObject *self) {
   return i;
 }
 
-PyObject *FcTransportStatus_desc(PyObject *self) {
+PyObject *FcTransportStatus_desc(PyObject *self, PyObject *Py_UNUSED(ignored)) {
   auto args = fc::abi::utils::Object(PyObject_GetAttrString(self, "args"));
   if (args == nullptr) {
     return nullptr;
@@ -306,17 +304,17 @@ PyObject *FcTransportStatus_desc(PyObject *self) {
 }
 
 PyMethodDef FcTransportStatus_desc_def = {
-    "desc",
-    _PyCFunction_CAST(FcTransportStatus_desc),
-    METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
-    nullptr,
+    .ml_name = "desc",
+    .ml_meth = FcTransportStatus_desc,
+    .ml_flags = METH_NOARGS,
+    .ml_doc = nullptr,
 };
 
 PyMethodDef FcTransportStatus_code_def = {
-    "code",
-    _PyCFunction_CAST(ZxStatus_raw),
-    METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
-    nullptr,
+    .ml_name = "code",
+    .ml_meth = ZxStatus_raw,
+    .ml_flags = METH_NOARGS,
+    .ml_doc = nullptr,
 };
 
 std::string ZxStatus_reprstr_helper(PyObject *self) {
@@ -336,36 +334,35 @@ std::string ZxStatus_reprstr_helper(PyObject *self) {
   return ss.str();
 }
 
-PyObject *ZxStatus_repr(PyObject *self, PyTypeObject *defining_class, PyObject *const *args,
-                        Py_ssize_t nargs, PyObject *kwnames) {
+PyObject *ZxStatus_repr(PyObject *self, PyObject *Py_UNUSED(ignored)) {
   return PyUnicode_FromString(ZxStatus_reprstr_helper(self).c_str());
 }
 
-PyObject *ZxStatus_str(PyObject *self) {
+PyObject *ZxStatus_str(PyObject *self, PyObject *Py_UNUSED(ignored)) {
   std::stringstream ss;
   ss << "FIDL status: " << ZxStatus_reprstr_helper(self);
   return PyUnicode_FromString(ss.str().c_str());
 }
 
 PyMethodDef ZxStatus_repr_def = {
-    "__repr__",
-    _PyCFunction_CAST(ZxStatus_repr),
-    METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
-    nullptr,
+    .ml_name = "__repr__",
+    .ml_meth = ZxStatus_repr,
+    .ml_flags = METH_NOARGS,
+    .ml_doc = nullptr,
 };
 
 PyMethodDef ZxStatus_str_def = {
-    "__str__",
-    _PyCFunction_CAST(ZxStatus_str),
-    METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
-    nullptr,
+    .ml_name = "__str__",
+    .ml_meth = ZxStatus_str,
+    .ml_flags = METH_NOARGS,
+    .ml_doc = nullptr,
 };
 
 PyMethodDef ZxStatus_raw_def = {
-    "raw",
-    _PyCFunction_CAST(ZxStatus_raw),
-    METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
-    nullptr,
+    .ml_name = "raw",
+    .ml_meth = ZxStatus_raw,
+    .ml_flags = METH_NOARGS,
+    .ml_doc = nullptr,
 };
 
 // This was copied and macro'd from the rust zx_status files.
