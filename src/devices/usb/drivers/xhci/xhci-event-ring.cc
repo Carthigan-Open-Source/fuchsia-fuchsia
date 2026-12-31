@@ -10,6 +10,7 @@
 #include <lib/fit/defer.h>
 #include <lib/fpromise/promise.h>
 #include <lib/zx/clock.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
@@ -17,6 +18,7 @@
 #include <array>
 #include <limits>
 #include <optional>
+#include <utility>
 
 #include <fbl/ref_ptr.h>
 
@@ -229,8 +231,98 @@ zx_status_t EventRing::AddSegment(bool initialization) {
   return ZX_OK;
 }
 
+zx_status_t EventRing::ClearPortChangeBits(uint8_t port_id, const PORTSC& sc) {
+  ZX_DEBUG_ASSERT(sc.reg_value() != UINT32_MAX);
+  if (sc.OCC()) {
+    bool overcurrent = sc.OCA();
+    PORTSC::Get(cap_length_, port_id)
+        .FromValue(0)
+        .set_CCS(sc.CCS())
+        .set_PortSpeed(sc.PortSpeed())
+        .set_PIC(sc.PIC())
+        .set_PLS(sc.PLS())
+        .set_PP(sc.PP())
+        .set_OCC(1)
+        .WriteTo(mmio_);
+    if (overcurrent) {
+      fdf::error("Port {} has overcurrent active.", static_cast<int>(port_id));
+    } else {
+      fdf::error("Overcurrent event on port {} cleared.", static_cast<int>(port_id));
+    }
+  }
+  if (sc.CSC()) {
+    // Connect status change
+    fbl::AutoLock l(&hci_->port_state_mutex());
+    hci_->GetPortState(port_id).retry = false;
+  }
+  // Per Intel xHCI 1.2 §§4.19.2 and 5.4.8 (Table 5-27), Port Status Change
+  // Event Generation (PSCEG) is the logical OR of all PORTSC change bits (CSC,
+  // PEC, WRC, OCC, PRC, PLC, CEC), and the xHC emits a Port Status Change
+  // Event TRB only on a 0-to-1 transition of PSCEG. Clear PLC and CEC even
+  // when CSC is 0 so an uncleared bit cannot leave PSCEG latched.
+  if (sc.CSC() || sc.PLC() || sc.CEC()) {
+    PORTSC::Get(cap_length_, port_id)
+        .FromValue(0)
+        .set_CCS(sc.CCS())
+        .set_CEC(sc.CEC())
+        .set_PLC(sc.PLC())
+        .set_PortSpeed(sc.PortSpeed())
+        .set_PIC(sc.PIC())
+        .set_PLS(sc.PLS())
+        .set_PP(sc.PP())
+        .set_CSC(sc.CSC())
+        .WriteTo(mmio_);
+    if (sc.CEC()) {
+      fdf::warn("Port {} config error change cleared.", static_cast<int>(port_id));
+    }
+  }
+  if (sc.PEC()) {
+    return ZX_ERR_BAD_STATE;
+  }
+  if (sc.PRC() || sc.WRC()) {
+    PORTSC::Get(cap_length_, port_id)
+        .FromValue(0)
+        .set_CCS(sc.CCS())
+        .set_PortSpeed(sc.PortSpeed())
+        .set_PIC(sc.PIC())
+        .set_PLS(sc.PLS())
+        .set_PP(sc.PP())
+        .set_PRC(sc.PRC())
+        .set_WRC(sc.WRC())
+        .WriteTo(mmio_);
+  }
+  return ZX_OK;
+}
+
+void EventRing::DisconnectPort(uint8_t port_id) {
+  // Clear slot_id here rather than relying on DeviceOffline() to do it, so it
+  // cannot go stale. DeviceOffline() disables the slot, and for a hub every
+  // slot below it, before removing those devices from the bus.
+  uint8_t slot_id = 0;
+  {
+    fbl::AutoLock l(&hci_->port_state_mutex());
+    PortState& port_state = hci_->GetPortState(port_id);
+    port_state.retry = false;
+    port_state.link_active = false;
+    port_state.is_connected = false;
+    port_state.is_USB3 = false;
+    slot_id = std::exchange(port_state.slot_id, 0);
+  }
+  if (slot_id) {
+    ScheduleTask(hci_->DeviceOffline(slot_id));
+  }
+}
+
 fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint8_t port_id) {
   auto sc = PORTSC::Get(cap_length_, port_id).ReadFrom(mmio_);
+  if (sc.reg_value() == UINT32_MAX) {
+    if (hci_->Running()) {
+      fdf::warn("PORTSC read 0xFFFFFFFF during port status change (port {}); shutting down",
+                port_id);
+      hci_->Shutdown(ZX_ERR_IO_NOT_PRESENT);
+    }
+    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
+  }
   fdf::info(
       "xhci: HandlePortStatusChangeEvent port={} PORTSC=0x{:08x} (CCS={} PED={} PR={} PLS={} Speed={} CSC={} PRC={} PLC={} CEC={})",
       port_id, sc.reg_value(), sc.CCS(), sc.PED(), sc.PR(), static_cast<uint32_t>(sc.PLS()),
@@ -323,83 +415,12 @@ fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint
     }
 
   } else {
-    // For hubs, we need to take the device offline from the bus's standpoint before tearing down
-    // the hub. This means that the slot has to be kept alive until the hub driver is removed.
-    uint8_t slot_id = 0;
-    {
-      fbl::AutoLock l(&hci_->port_state_mutex());
-      PortState& port_state = hci_->GetPortState(port_id);
-      port_state.retry = false;
-      port_state.link_active = false;
-      port_state.is_connected = false;
-      port_state.is_USB3 = false;
-      slot_id = port_state.slot_id;
-    }
-    if (slot_id) {
-      ScheduleTask(hci_->DeviceOffline(slot_id));
-    }
+    DisconnectPort(port_id);
   }
 
-  // Update registers if not init
-  if (sc.OCC()) {
-    bool overcurrent = sc.OCA();
-    PORTSC::Get(cap_length_, port_id)
-        .FromValue(0)
-        .set_CCS(sc.CCS())
-        .set_PortSpeed(sc.PortSpeed())
-        .set_PIC(sc.PIC())
-        .set_PLS(sc.PLS())
-        .set_PP(sc.PP())
-        .set_OCC(1)
-        .WriteTo(mmio_);
-    if (overcurrent) {
-      fdf::error("Port {} has overcurrent active.", static_cast<int>(port_id));
-    } else {
-      fdf::error("Overcurrent event on port {} cleared.", static_cast<int>(port_id));
-    }
-  }
-  if (sc.CSC()) {
-    // Connect status change
-    fbl::AutoLock l(&hci_->port_state_mutex());
-    hci_->GetPortState(port_id).retry = false;
-  }
-  // Per Intel xHCI 1.2 Specification Section 4.19.2 and Section 5.4.8 (Table 5-27,
-  // https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
-  // Port Status Change Event Generation (PSCEG) is the logical OR of all PORTSC change bits
-  // (CSC, PEC, WRC, OCC, PRC, PLC, CEC), and the controller only emits a Port Status Change Event
-  // TRB on a 0-to-1 transition of PSCEG. Clear PLC and CEC even when CSC is 0 so an uncleared
-  // link-state or config-error change bit cannot leave PSCEG asserted and suppress future port
-  // status change events.
-  if (sc.CSC() || sc.PLC() || sc.CEC()) {
-    PORTSC::Get(cap_length_, port_id)
-        .FromValue(0)
-        .set_CCS(sc.CCS())
-        .set_CEC(sc.CEC())
-        .set_PLC(sc.PLC())
-        .set_PortSpeed(sc.PortSpeed())
-        .set_PIC(sc.PIC())
-        .set_PLS(sc.PLS())
-        .set_PP(sc.PP())
-        .set_CSC(sc.CSC())
-        .WriteTo(mmio_);
-    if (sc.CEC()) {
-      fdf::warn("Port {} config error change cleared.", static_cast<int>(port_id));
-    }
-  }
-  if (sc.PEC()) {
-    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_BAD_STATE);
-  }
-  if (sc.PRC() || sc.WRC()) {
-    PORTSC::Get(cap_length_, port_id)
-        .FromValue(0)
-        .set_CCS(sc.CCS())
-        .set_PortSpeed(sc.PortSpeed())
-        .set_PIC(sc.PIC())
-        .set_PLS(sc.PLS())
-        .set_PP(sc.PP())
-        .set_PRC(sc.PRC())
-        .set_WRC(sc.WRC())
-        .WriteTo(mmio_);
+  const zx_status_t clear_status = ClearPortChangeBits(port_id, sc);
+  if (clear_status != ZX_OK) {
+    return fpromise::make_error_promise<zx_status_t>(clear_status);
   }
   if (pending_enumeration.has_value()) {
     return *std::move(pending_enumeration);
@@ -417,8 +438,16 @@ fpromise::promise<void, zx_status_t> EventRing::HandlePortStatusChangeEvent(uint
 }
 
 fpromise::promise<void, zx_status_t> EventRing::WaitForPortStatusChange(uint8_t port_id) {
-  fpromise::bridge<TRB*, zx_status_t> bridge;
   auto context = hci_->GetCommandRing()->AllocateContext();
+  if (!context) {
+    if (hci_->Running()) {
+      fdf::error("No memory allocating port status change wait context for port {}; shutting down",
+                 port_id);
+      hci_->Shutdown(ZX_ERR_NO_MEMORY);
+    }
+    return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NO_MEMORY);
+  }
+  fpromise::bridge<TRB*, zx_status_t> bridge;
   context->completer = std::move(bridge.completer);
   uint64_t generation = 0;
   // Destroyed after releasing port_state_mutex_ so abandoning its completer cannot re-enter.
@@ -533,30 +562,47 @@ void EventRing::CallPortStatusChanged(fbl::RefPtr<PortStatusChangeState> state) 
   }
 }
 
+bool EventRing::EnqueuePortStatusChangeLocked(std::unique_ptr<TRBContext> ctx, bool preempt) {
+  ZX_DEBUG_ASSERT(ctx != nullptr && ctx->completer.has_value() && ctx->port_number >= 1);
+  if (preempt) {
+    enumeration_queue_.push_front(std::move(ctx));
+  } else {
+    enumeration_queue_.push_back(std::move(ctx));
+  }
+  if (!enumerating_) {
+    enumerating_ = true;
+    return true;
+  }
+  return false;
+}
+
+void EventRing::StartQueuedPortStatusChange(fpromise::consumer<TRB*, zx_status_t> consumer,
+                                            bool should_start) {
+  ScheduleTask(consumer.promise().discard_value());
+  if (should_start) {
+    CallPortStatusChanged(fbl::MakeRefCounted<PortStatusChangeState>(0, 0));
+  }
+}
+
 void EventRing::SchedulePortStatusChange(uint8_t port_id, bool preempt) {
   auto ctx = hci_->GetCommandRing()->AllocateContext();
+  if (!ctx) {
+    if (hci_->Running()) {
+      fdf::error("No memory allocating port status change context for port {}; shutting down",
+                 port_id);
+      hci_->Shutdown(ZX_ERR_NO_MEMORY);
+    }
+    return;
+  }
   ctx->port_number = port_id;
   fpromise::bridge<TRB*, zx_status_t> bridge;
   ctx->completer = std::move(bridge.completer);
-  ScheduleTask(bridge.consumer.promise().then(
-      [=](fpromise::result<TRB*, zx_status_t>& result) { return result; }));
   bool should_start = false;
   {
     fbl::AutoLock l(&enumeration_mutex_);
-    if (preempt) {
-      enumeration_queue_.push_front(std::move(ctx));
-    } else {
-      enumeration_queue_.push_back(std::move(ctx));
-    }
-    if (!enumerating_) {
-      enumerating_ = true;
-      should_start = true;
-    }
+    should_start = EnqueuePortStatusChangeLocked(std::move(ctx), preempt);
   }
-  if (should_start) {
-    auto state = fbl::MakeRefCounted<PortStatusChangeState>(0, 0);
-    CallPortStatusChanged(std::move(state));
-  }
+  StartQueuedPortStatusChange(std::move(bridge.consumer), should_start);
 }
 
 zx_status_t EventRing::Ring0Bringup() {

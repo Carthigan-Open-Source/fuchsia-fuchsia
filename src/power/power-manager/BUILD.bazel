@@ -3,12 +3,20 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
-load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/json:validate_json.bzl", "validate_json5")
 load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
 
 package(default_applicable_licenses = ["//:license"])
@@ -185,6 +193,7 @@ rustc_test(
         "//third_party/rust_crates/vendor:async-trait",
         "//third_party/rust_crates/vendor:serde_derive",
     ],
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":power-manager-config-lib",
@@ -326,4 +335,140 @@ rustc_binary(
         "//third_party/rust_crates/vendor:serde_json5",
         "//third_party/rust_crates/vendor:thiserror",
     ],
+)
+
+# `bazel2gn` does not translate `validate_json5()`; the matching GN
+# `node_config()` targets stay above the sentinel for the dual-built test
+# package.
+# LINT.IfChange(node_configs)
+# @bazel2gn:skip
+validate_json5(
+    name = "astro_validate_json",
+    testonly = True,
+    data = "//src/power/power-manager/node_config:astro_node_config.json5",
+    schema = "//src/power/power-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "astro",
+    testonly = True,
+    src = "//src/power/power-manager/node_config:astro_node_config.json5",
+    dest = "config/astro_node_config.json5",
+    validations = [":astro_validate_json"],
+)
+
+# @bazel2gn:skip
+validate_json5(
+    name = "base_validate_json",
+    testonly = True,
+    data = "//src/power/power-manager/node_config:base_node_config.json5",
+    schema = "//src/power/power-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "base",
+    testonly = True,
+    src = "//src/power/power-manager/node_config:base_node_config.json5",
+    dest = "config/base_node_config.json5",
+    validations = [":base_validate_json"],
+)
+
+# @bazel2gn:skip
+validate_json5(
+    name = "nelson_validate_json",
+    testonly = True,
+    data = "//src/power/power-manager/node_config:nelson_node_config.json5",
+    schema = "//src/power/power-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "nelson",
+    testonly = True,
+    src = "//src/power/power-manager/node_config:nelson_node_config.json5",
+    dest = "config/nelson_node_config.json5",
+    validations = [":nelson_validate_json"],
+)
+
+# @bazel2gn:skip
+validate_json5(
+    name = "sherlock_validate_json",
+    testonly = True,
+    data = "//src/power/power-manager/node_config:sherlock_node_config.json5",
+    schema = "//src/power/power-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "sherlock",
+    testonly = True,
+    src = "//src/power/power-manager/node_config:sherlock_node_config.json5",
+    dest = "config/sherlock_node_config.json5",
+    validations = [":sherlock_validate_json"],
+)
+
+# @bazel2gn:skip
+validate_json5(
+    name = "vim3_devicetree_validate_json",
+    testonly = True,
+    data = "//src/power/power-manager/node_config:vim3_devicetree_node_config.json5",
+    schema = "//src/power/power-manager/node_config:node_config.schema.json",
+)
+
+# @bazel2gn:skip
+resource(
+    name = "vim3_devicetree",
+    testonly = True,
+    src = "//src/power/power-manager/node_config:vim3_devicetree_node_config.json5",
+    dest = "config/vim3_devicetree_node_config.json5",
+    validations = [":vim3_devicetree_validate_json"],
+)
+
+# LINT.ThenChange(BUILD.gn:node_configs)
+
+fx_packaged_binary(
+    name = "power_manager_bin_test_packaged",
+    testonly = True,
+    binary = ":bin_test",
+    binary_name = "power_manager_bin_test",
+)
+
+fx_component_manifest(
+    name = "power-manager-tests-manifest",
+    testonly = True,
+    component_name = "power-manager-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/power_manager_bin_test.cml",
+)
+
+fx_test_component(
+    name = "power-manager-tests-component",
+    compiled_manifest = ":power-manager-tests-manifest",
+    deps = [":power_manager_bin_test_packaged"],
+)
+
+fx_package(
+    name = "power-manager-tests-package",
+    package_name = "power-manager-tests",
+    testonly = True,
+    resources = [
+        ":astro",
+        ":base",
+        ":nelson",
+        ":sherlock",
+        ":vim3_devicetree",
+    ],
+    test_components = [":power-manager-tests-component"],
+)
+
+fx_test(
+    name = "power-manager-tests_test",
+    max_log_severity = "ERROR",
+    package = ":power-manager-tests-package",
 )

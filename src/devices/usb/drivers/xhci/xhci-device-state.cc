@@ -4,6 +4,8 @@
 
 #include "src/devices/usb/drivers/xhci/xhci-device-state.h"
 
+#include <lib/dma-buffer/buffer.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/zx/result.h>
@@ -13,7 +15,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
-#include <variant>
+#include <vector>
 
 #include <fbl/intrusive_double_list.h>
 #include <fbl/ref_ptr.h>
@@ -29,22 +31,18 @@ UsbXhci* RequireHci(UsbXhci* hci) {
   return hci;
 }
 
-// Completes aborted Banjo requests with ZX_ERR_IO_NOT_PRESENT and drops
-// FidlRequests (releasing their handles/shared VMO pins without re-entering
-// EndpointServer) without allocating in ~DeviceState(). Bypasses
-// Endpoint::RequestComplete() (and needs no ScopedTransferCompletion) because
-// refcount is 0 and no FIDL binding is live after Endpoint::OnUnbound(). Frees
-// each TRBContext node before invoking its completion callback. Callers must
-// hold no locks because Banjo completion callbacks may re-enter the driver.
+// Completes aborted Banjo requests and drops FidlRequests without allocating in
+// ~DeviceState(). Bypasses Endpoint::RequestComplete() (and needs no
+// ScopedTransferCompletion) because refcount is 0 and no FIDL binding is live
+// after Endpoint::OnUnbound(). Frees each TRBContext before invoking its
+// callback; callers must hold no locks.
 void CompleteAbortedRequests(fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> drained_trbs) {
   while (!drained_trbs.is_empty()) {
     std::unique_ptr<TRBContext> trb = drained_trbs.pop_front();
     std::optional<usb::RequestVariant> req = std::move(trb->request);
     trb.reset();
     if (req.has_value()) {
-      if (auto* banjo_req = std::get_if<Request>(&*req)) {
-        banjo_req->Complete(ZX_ERR_IO_NOT_PRESENT, 0);
-      }
+      UsbXhci::CompleteAbortedRequest(std::move(*req));
     }
   }
 }
@@ -82,28 +80,36 @@ DeviceState::~DeviceState() {
     }
   }
 
-  // Only drain and abort pending requests (completing Banjo requests and
-  // dropping FIDL requests) when UsbXhci is torn down, or for an assigned slot
-  // whose Disable Slot succeeded or while the controller is halted (skipping
-  // the USBSTS MMIO read, barrier, and ring scan when slot == 0). Otherwise
-  // leave pending_trbs_ untouched so ~BorrowedOperation() asserts for Banjo
-  // requests (contexts, rings, client VMOs, and pending FidlRequests are still
-  // released below until https://fxrev.dev/2046277 quarantines live DMA).
-  const bool can_complete_pending =
-      !hci_alive || (slot != 0 && (slot_disabled || hci_->IsControllerHalted()));
-  if (can_complete_pending) {
-    // Order prior halt/disable observation before releasing DMA or completing
-    // requests.
+  // Hardware may still DMA to an assigned slot's contexts, rings, requests, and
+  // VMOs until the slot is disabled or the controller halts; quarantine them
+  // (and defer Banjo completion / VMO unpinning until halt) when UsbXhci is
+  // still alive and neither halt nor Disable Slot is confirmed. Skip the USBSTS
+  // MMIO read, barrier, and ring scan when hci_alive && slot == 0.
+  const bool quarantine_dma =
+      hci_alive && slot != 0 && !slot_disabled && !hci_->IsControllerHalted();
+  if (!hci_alive || (slot != 0 && !quarantine_dma)) {
+    // Order prior teardown/disable/halt observation before releasing DMA or
+    // completing requests.
     BarrierBeforeRelease();
   }
 
+  UsbXhci::QuarantinedDma dma;
   fbl::RefPtr<DeviceState> parent_hub;
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> drained_trbs;
   {
     fbl::AutoLock _(&transaction_lock_);
     disconnecting_ = true;
-    input_context_.reset();
-    device_context_.reset();
+    if (quarantine_dma) {
+      if (input_context_) {
+        dma.context_buffers.push_back(std::move(input_context_));
+      }
+      if (device_context_) {
+        dma.context_buffers.push_back(std::move(device_context_));
+      }
+    } else {
+      input_context_.reset();
+      device_context_.reset();
+    }
     if (hub_.has_value()) {
       // hub_state is the only HubInfo member with non-trivial destruction.
       parent_hub = std::move(hub_->hub_state);
@@ -115,9 +121,21 @@ DeviceState::~DeviceState() {
         // so detach EventRing pointers before ~Endpoint() -> DeinitIfActive().
         ep.transfer_ring().DetachEventRing();
       }
-      if (can_complete_pending) {
+      if (!hci_alive || slot != 0) {
+        // Drain pending_trbs_ so ~TransferRing() never destroys an uncompleted
+        // BorrowedRequest.
         auto trbs = ep.transfer_ring().TakePendingTRBs();
         drained_trbs.splice(drained_trbs.end(), trbs);
+      }
+      if (quarantine_dma) {
+        ep.transfer_ring().TakeBuffersAndDeinitIfActive(&dma.ring_buffers);
+        // Endpoint::Connect() keeps a DeviceState reference in binding_refs_
+        // until OnUnbound(), so any EndpointServer binding has already been
+        // retired here (the same precondition ~EndpointServer() relies on).
+        auto vmos = ep.TakePinnedVmosForQuarantine();
+        for (auto& vmo : vmos) {
+          dma.pinned_vmos.push_back(std::move(vmo));
+        }
       }
     };
     drain_endpoint(tr_);
@@ -128,9 +146,22 @@ DeviceState::~DeviceState() {
     }
     slot_ = 0;
   }
-  // Complete drained child requests and free their TRBContexts before
-  // dropping parent_hub so teardown runs bottom-up.
-  CompleteAbortedRequests(std::move(drained_trbs));
+  // Free drained TRBContexts (before ~TransferRing() destroys their slab
+  // allocator) and either deposit quarantined DMA or complete requests inline
+  // before dropping parent_hub so teardown runs bottom-up. In the quarantine
+  // branch, pending requests stay deferred past parent_hub.reset() unless
+  // QuarantineDeviceStateDma() observes a concurrent halt and releases inline.
+  if (quarantine_dma) {
+    while (!drained_trbs.is_empty()) {
+      std::unique_ptr<TRBContext> trb = drained_trbs.pop_front();
+      if (trb->request.has_value()) {
+        dma.pending_requests.push_back(std::move(*trb->request));
+      }
+    }
+    hci_->QuarantineDeviceStateDma(slot, std::move(dma));
+  } else {
+    CompleteAbortedRequests(std::move(drained_trbs));
+  }
   parent_hub.reset();
 }
 

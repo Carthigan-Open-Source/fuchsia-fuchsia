@@ -33,7 +33,9 @@ impl HeaderSet {
     }
 
     pub fn from_header(header: Header) -> Self {
-        Self::from_headers(vec![header]).expect("single header always valid")
+        let mut set = Self::new();
+        let _ = set.ids.insert(header.identifier(), header);
+        set
     }
 
     /// Returns true if the provided `id` must be encoded in a particular order in the OBEX packet.
@@ -59,7 +61,7 @@ impl HeaderSet {
     }
 
     #[cfg(test)]
-    pub fn contains_headers(&self, ids: &Vec<HeaderIdentifier>) -> bool {
+    pub(crate) fn contains_headers(&self, ids: &Vec<HeaderIdentifier>) -> bool {
         for id in ids {
             if !self.contains_header(id) {
                 return false;
@@ -156,7 +158,7 @@ impl HeaderSet {
     }
 
     /// Returns the `SingleResponseModeParameters` header value if present in the set.
-    pub fn srmp(&self) -> Option<SingleResponseModeParameters> {
+    pub(crate) fn srmp(&self) -> Option<SingleResponseModeParameters> {
         match self.get(&HeaderIdentifier::SingleResponseModeParameters) {
             Some(Header::SingleResponseModeParameters(srmp)) => Some(*srmp),
             _ => None,
@@ -176,7 +178,10 @@ impl HeaderSet {
     /// Returns the SingleResponseMode value that was added to the set on success, Error if it
     /// couldn't be added or there was an incompatibility between the current set and `local`
     /// preferences.
-    pub fn try_add_srm(&mut self, local: SingleResponseMode) -> Result<SingleResponseMode, Error> {
+    pub(crate) fn try_add_srm(
+        &mut self,
+        local: SingleResponseMode,
+    ) -> Result<SingleResponseMode, Error> {
         // The current set has a preference for SRM. Verify it is compatible with the `local` mode.
         if let Some(Header::SingleResponseMode(srm)) =
             self.get(&HeaderIdentifier::SingleResponseMode)
@@ -199,7 +204,7 @@ impl HeaderSet {
         Ok(local)
     }
 
-    pub fn try_add_connection_id(
+    pub(crate) fn try_add_connection_id(
         &mut self,
         id: &Option<ConnectionIdentifier>,
     ) -> Result<(), Error> {
@@ -290,7 +295,7 @@ impl Decodable for HeaderSet {
 
 #[cfg(test)]
 #[track_caller]
-pub fn expect_body(headers: &HeaderSet, expected: Vec<u8>) {
+pub(crate) fn expect_body(headers: &HeaderSet, expected: Vec<u8>) {
     match headers.get(&HeaderIdentifier::Body).expect("contains body") {
         Header::Body(v) => assert_eq!(v, &expected),
         x => panic!("Expected body, got: {x:?}"),
@@ -299,7 +304,7 @@ pub fn expect_body(headers: &HeaderSet, expected: Vec<u8>) {
 
 #[cfg(test)]
 #[track_caller]
-pub fn expect_end_of_body(headers: &HeaderSet, expected: Vec<u8>) {
+pub(crate) fn expect_end_of_body(headers: &HeaderSet, expected: Vec<u8>) {
     match headers.get(&HeaderIdentifier::EndOfBody).expect("contains end of body") {
         Header::EndOfBody(v) => assert_eq!(v, &expected),
         x => panic!("Expected end of body, got: {x:?}"),

@@ -37,6 +37,10 @@ FFX_GLOBAL_VALUE_FLAGS = frozenset(
 )
 _DIRECT_HOST_TOOLS = frozenset({"dldist", "test_list_tool"})
 
+# Environment variable exported to E2E test processes pointing to the per-run
+# target registry file (`targets.json`).
+FUCHSIA_TEST_FFX_REGISTERED_TARGETS = "FUCHSIA_TEST_FFX_REGISTERED_TARGETS"
+
 
 def _parse_ffx_global_args(
     ffx_args: Sequence[str],

@@ -14,6 +14,11 @@ from shared.protocol.handles import HandlesRequest, HandlesResponse
 from shared.protocol.libs import LibModuleEntry, LibsRequest, LibsResponse
 from shared.protocol.mem_read import MemReadRequest, MemReadResponse
 from shared.protocol.modules import ModulesRequest, ModulesResponse
+from shared.protocol.sym_search import (
+    SymSearchModuleResult,
+    SymSearchRequest,
+    SymSearchResponse,
+)
 from shared.protocol.sym_stat import SymStatRequest, SymStatResponse
 from zxdb_dap import (
     ZxdbAddressRegion,
@@ -29,8 +34,12 @@ from zxdb_dap import (
     ZxdbLibsResponse,
     ZxdbLibsResponseBody,
     ZxdbModuleInfo,
+    ZxdbModuleSymbolSearchResults,
     ZxdbModuleSymbolStatus,
     ZxdbSymbolIndexStatus,
+    ZxdbSymSearchArguments,
+    ZxdbSymSearchResponse,
+    ZxdbSymSearchResponseBody,
     ZxdbSymStatArguments,
     ZxdbSymStatResponse,
     ZxdbSymStatResponseBody,
@@ -1312,6 +1321,188 @@ class TestHandlesHandler(DaemonTestCase):
         resp = await daemon.registry.handle("handles", HandlesRequest(pid=1001))
         self.assertFalse(resp.success)
         self.assertIn("Failed to get handles", resp.message or "")
+
+
+class TestSymSearchHandler(DaemonTestCase):
+    @staticmethod
+    def _make_daemon(*pids: int, connected: bool = True) -> Daemon:
+        daemon = Daemon(port=15678)
+        daemon.zxdb_writer = Mock() if connected else None
+        for pid in pids:
+            daemon.get_or_create_process(pid, name=f"proc_{pid}")
+        return daemon
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_search_success_single_process(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(1001)
+
+        mock_dap_client.zxdb_sym_search = AsyncMock(
+            return_value=ZxdbSymSearchResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.SymSearch",
+                body=ZxdbSymSearchResponseBody(
+                    modules=[
+                        ZxdbModuleSymbolSearchResults(
+                            module_name="libzero.so",
+                            base_address=0,
+                            matches=["zero::my_func"],
+                        ),
+                        ZxdbModuleSymbolSearchResults(
+                            module_name="libfoo.so",
+                            base_address=0x1000,
+                            matches=["foo::my_func"],
+                        ),
+                        ZxdbModuleSymbolSearchResults(
+                            module_name="zircon.elf",
+                            base_address=-0x7FFFE000,
+                            matches=["kernel::my_func"],
+                        ),
+                    ],
+                    truncated=False,
+                ),
+            )
+        )
+
+        resp = await daemon.registry.handle(
+            "sym-search", SymSearchRequest(pattern="my_func")
+        )
+        self.assertTrue(resp.success)
+        assert isinstance(resp.body, SymSearchResponse)
+        self.assertEqual(resp.body.process_id, 1001)
+        self.assertEqual(
+            resp.body.modules,
+            [
+                SymSearchModuleResult(
+                    module_name="libzero.so",
+                    base_address="0x0",
+                    matches=["zero::my_func"],
+                ),
+                SymSearchModuleResult(
+                    module_name="libfoo.so",
+                    base_address="0x1000",
+                    matches=["foo::my_func"],
+                ),
+                SymSearchModuleResult(
+                    module_name="zircon.elf",
+                    base_address="0xffffffff80002000",
+                    matches=["kernel::my_func"],
+                ),
+            ],
+        )
+        self.assertFalse(resp.body.truncated)
+        mock_dap_client.zxdb_sym_search.assert_called_once_with(
+            ZxdbSymSearchArguments(
+                process_id=1001,
+                pattern="my_func",
+                all=None,
+            )
+        )
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_search_explicit_pid_and_flags(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(1001, 1002)
+
+        mock_dap_client.zxdb_sym_search = AsyncMock(
+            return_value=ZxdbSymSearchResponse(
+                seq=1,
+                type="response",
+                request_seq=1,
+                success=True,
+                command="zxdb.SymSearch",
+                body=ZxdbSymSearchResponseBody(
+                    modules=[],
+                    truncated=True,
+                ),
+            )
+        )
+
+        resp = await daemon.registry.handle(
+            "sym-search",
+            SymSearchRequest(pid=1002, pattern="vec", all=True),
+        )
+        self.assertTrue(resp.success)
+        assert isinstance(resp.body, SymSearchResponse)
+        self.assertEqual(resp.body.process_id, 1002)
+        self.assertEqual(resp.body.modules, [])
+        self.assertTrue(resp.body.truncated)
+        mock_dap_client.zxdb_sym_search.assert_called_once_with(
+            ZxdbSymSearchArguments(
+                process_id=1002,
+                pattern="vec",
+                all=True,
+            )
+        )
+
+    @patch("daemon.daemon.ZxdbDapClient")
+    async def test_handle_sym_search_errors(
+        self, mock_dap_client_class: Mock
+    ) -> None:
+        mock_dap_client = mock_dap_client_class.return_value
+        daemon = self._make_daemon(connected=False)
+
+        resp_disc = await daemon.registry.handle(
+            "sym-search", SymSearchRequest()
+        )
+        self.assertFalse(resp_disc.success)
+        self.assertIn("Not connected", resp_disc.message or "")
+
+        daemon.zxdb_writer = Mock()
+        resp_no_proc = await daemon.registry.handle(
+            "sym-search", SymSearchRequest()
+        )
+        self.assertFalse(resp_no_proc.success)
+        self.assertIn("No active processes found", resp_no_proc.message or "")
+
+        daemon.get_or_create_process(1001, name="proc_1001")
+        resp_unknown_pid = await daemon.registry.handle(
+            "sym-search", SymSearchRequest(pid=9999)
+        )
+        self.assertFalse(resp_unknown_pid.success)
+        self.assertIn("Process 9999 not found", resp_unknown_pid.message or "")
+
+        daemon.get_or_create_process(1002, name="proc_1002")
+        resp_multi = await daemon.registry.handle(
+            "sym-search", SymSearchRequest()
+        )
+        self.assertFalse(resp_multi.success)
+        self.assertIn("Multiple processes active", resp_multi.message or "")
+
+        mock_dap_client.zxdb_sym_search = AsyncMock(
+            return_value=ZxdbSymSearchResponse(
+                seq=2,
+                type="response",
+                request_seq=2,
+                success=False,
+                command="zxdb.SymSearch",
+                message="Could not initialize regex [.",
+                body=ZxdbSymSearchResponseBody(),
+            )
+        )
+        resp_unsuccessful = await daemon.registry.handle(
+            "sym-search", SymSearchRequest(pid=1001, pattern="[")
+        )
+        self.assertFalse(resp_unsuccessful.success)
+        self.assertEqual(
+            resp_unsuccessful.message, "Could not initialize regex [."
+        )
+
+        mock_dap_client.zxdb_sym_search = AsyncMock(
+            side_effect=DapError("DAP request zxdb.SymSearch failed")
+        )
+        resp_dap_err = await daemon.registry.handle(
+            "sym-search", SymSearchRequest(pid=1001, pattern="[")
+        )
+        self.assertFalse(resp_dap_err.success)
+        self.assertIn("Failed to search symbols", resp_dap_err.message or "")
 
 
 if __name__ == "__main__":

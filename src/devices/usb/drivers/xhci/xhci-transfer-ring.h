@@ -44,12 +44,20 @@ class TransferRing {
   TransferRing() : trb_context_allocator_(-1, true) {}
   bool IsIsochronous() { return isochronous_; }
   void SetIsochronous() { isochronous_ = true; }
-  // Monotonic counter incremented on every dequeue_trb_ update. Callers
-  // pairing this with PeekEnqueueCommandRingControlRegister() or
-  // AdvanceDequeueIfUnchanged() must hold DeviceState::transaction_lock().
+  // Monotonic counter incremented on dequeue_trb_ updates via
+  // SetDequeueTrbLocked(); CompleteCancelToSnapshot() leaves it unchanged and
+  // orders overlapping cancels with last_cancel_dequeue_seq_ (do not mix with
+  // AdvanceDequeueIfUnchanged() on the same ring). Prefer
+  // PeekEnqueueSnapshot() when reading enqueue CRCR and dequeue_generation
+  // together under a single mutex_ acquisition; endpoint-ring callers must
+  // also hold DeviceState::transaction_lock().
   uint64_t dequeue_generation() {
     fbl::AutoLock l(&mutex_);
     return dequeue_generation_;
+  }
+  bool HasPendingTRBsForTesting() {
+    fbl::AutoLock l(&mutex_);
+    return !pending_trbs_.is_empty();
   }
   bool IsDequeueAtEnqueueForTesting() {
     fbl::AutoLock l(&mutex_);
@@ -63,8 +71,8 @@ class TransferRing {
   // Callers of set_resynchronize() and TakeResynchronize() must hold
   // DeviceState::transaction_lock() for atomicity with CompleteTRB() and
   // TakePendingTRBsUntil(). Writes serialize under mutex_ with Init(),
-  // DeinitLocked(), and TakePendingTRBs(); the fast-path acquire load avoids
-  // locking mutex_ on normal completions when resynchronize_ is false.
+  // DeinitLocked(), TakePendingTRBs(), and CompleteCancelToSnapshot(); the
+  // fast-path acquire load avoids locking mutex_ when resynchronize_ is false.
   void set_resynchronize(bool resynchronize) {
     fbl::AutoLock l(&mutex_);
     resynchronize_.store(resynchronize, std::memory_order_release);
@@ -158,13 +166,111 @@ class TransferRing {
   // Retrieves the current enqueue pointer and PCS without mutating or expanding
   // the ring. Returns ZX_ERR_BAD_STATE when the ring is inactive, unmapped,
   // misaligned, or parked on a Link TRB.
-  zx::result<CRCR> PeekEnqueueCommandRingControlRegister(uint8_t cap_length);
+  zx::result<CRCR> PeekEnqueueCommandRingControlRegister(uint8_t cap_length) {
+    fbl::AutoLock l(&mutex_);
+    return PeekEnqueueCommandRingControlRegisterLocked(cap_length);
+  }
   // Advances dequeue_trb_ to dequeue_phys when the ring is active,
   // dequeue_generation_ still equals expected_generation, and dequeue_phys
   // is non-zero and maps to a 16-byte-aligned non-Link TRB different from
   // dequeue_trb_. Caller must pass a snapshot captured and applied under
-  // DeviceState::transaction_lock() after draining pending TRBs.
+  // DeviceState::transaction_lock() after draining pending TRBs. Do not mix
+  // with CompleteCancelToSnapshot() on the same ring.
   void AdvanceDequeueIfUnchanged(uint64_t expected_generation, zx_paddr_t dequeue_phys);
+  // Non-mutating enqueue snapshot captured before SetTRDequeuePointer so
+  // completion drains only the canceled prefix and advances dequeue_trb_
+  // without rewinding past completions or corrupting a re-initialized ring.
+  struct EnqueueSnapshot {
+    CRCR crcr{};
+    uint64_t ring_token = 0;
+    uint64_t dequeue_generation = 0;
+    uint64_t last_pending_seq = 0;
+  };
+  // Retrieves current enqueue pointer, PCS, ring token, dequeue generation,
+  // and latest pending sequence (0 when pending_trbs_ is empty or holds only
+  // prior-token entries) under a single mutex_ acquisition without mutating or
+  // expanding the ring. Endpoint-ring callers must hold
+  // DeviceState::transaction_lock() so snapshots cannot split a TD between
+  // AllocateTRB() and AssignContext(). Returns ZX_ERR_BAD_STATE when the ring
+  // is inactive, unmapped, misaligned, or parked on a Link TRB.
+  zx::result<EnqueueSnapshot> PeekEnqueueSnapshot(uint8_t cap_length) {
+    fbl::AutoLock l(&mutex_);
+    zx::result<CRCR> cr = PeekEnqueueCommandRingControlRegisterLocked(cap_length);
+    if (cr.is_error()) {
+      return cr.take_error();
+    }
+    return zx::ok(EnqueueSnapshot{
+        .crcr = cr.value(),
+        .ring_token = token_,
+        .dequeue_generation = dequeue_generation_,
+        .last_pending_seq = (!pending_trbs_.is_empty() && pending_trbs_.back().token == token_)
+                                ? pending_trbs_.back().pending_seq
+                                : 0,
+    });
+  }
+  // Retires pending TRBs up to |snapshot| (must originate from this ring;
+  // callers must destroy returned TRBContexts before ~TransferRing() and hold
+  // DeviceState::transaction_lock() on endpoint rings):
+  // - |snapshot.ring_token| > token_: returns empty without touching state.
+  // - |snapshot.ring_token| < token_: drains orphaned leading entries with
+  //   token <= |snapshot.ring_token| and pending_seq <= last_pending_seq
+  //   without touching resynchronize_ or dequeue_trb_.
+  // - |snapshot.ring_token| == token_:
+  //   - Drains leading entries with pending_seq <= last_pending_seq.
+  //   - Advances dequeue_trb_ only when |advance_dequeue| is true (no default),
+  //     the ring is active, dequeue_generation matches, last_pending_seq
+  //     exceeds last_cancel_dequeue_seq_ (last_pending_seq == 0 never advances
+  //     because last_cancel_dequeue_seq_ starts at 0; snapshot before draining
+  //     pending_trbs_), and PTR() is non-zero and maps to a non-Link in-ring
+  //     TRB different from dequeue_trb_.
+  //   - Caller precondition for |advance_dequeue| == true: endpoint is stopped
+  //     or halted at |snapshot.crcr|, or hardware dequeue will be updated to
+  //     |snapshot.crcr| before new TRBs execute.
+  //   - Skips SetDequeueTrbLocked() so dequeue_generation_ stays unchanged and
+  //     overlapping FIFO cancels advance monotonically via
+  //     last_cancel_dequeue_seq_ (do not mix with AdvanceDequeueIfUnchanged()
+  //     on the same ring).
+  //   - Clears resynchronize_ only when dequeue_trb_ advances (relying on the
+  //     stopped/halted precondition above, so a running ring strictly past
+  //     |snapshot.crcr| after a MissedServiceError does not lose it) or when
+  //     retiring entries empties pending_trbs_ (matching TakePendingTRBs()).
+  [[nodiscard]] fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> CompleteCancelToSnapshot(
+      const EnqueueSnapshot& snapshot, bool advance_dequeue) {
+    fbl::AutoLock l(&mutex_);
+    fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
+    if (snapshot.ring_token > token_) {
+      return trbs;
+    }
+    // Drain leading entries up to the snapshot (only superseded tokens when
+    // snapshot.ring_token < token_).
+    while (!pending_trbs_.is_empty() && pending_trbs_.front().token <= snapshot.ring_token &&
+           pending_trbs_.front().pending_seq <= snapshot.last_pending_seq) {
+      trbs.push_back(pending_trbs_.pop_front());
+    }
+    if (token_ != snapshot.ring_token) {
+      return trbs;
+    }
+    bool dequeue_advanced = false;
+    const zx_paddr_t target_phys = snapshot.crcr.PTR();
+    if (advance_dequeue && trbs_ != nullptr && dequeue_generation_ == snapshot.dequeue_generation &&
+        snapshot.last_pending_seq > last_cancel_dequeue_seq_ && target_phys != 0) {
+      // Subsequent ring expansion can turn target_phys into a Link TRB;
+      // leave dequeue_trb_ unchanged rather than pointing at a Link TRB.
+      if (TRB* virt = PhysToVirtLocked(target_phys);
+          virt != nullptr && virt != dequeue_trb_ &&
+          Control::FromTRB(virt).Type() != Control::Link) {
+        // Skip SetDequeueTrbLocked() so overlapping FIFO snapshots from one
+        // generation advance monotonically via last_cancel_dequeue_seq_.
+        dequeue_trb_ = virt;
+        last_cancel_dequeue_seq_ = snapshot.last_pending_seq;
+        dequeue_advanced = true;
+      }
+    }
+    if (dequeue_advanced || (!trbs.is_empty() && pending_trbs_.is_empty())) {
+      resynchronize_.store(false, std::memory_order_release);
+    }
+    return trbs;
+  }
   zx_paddr_t VirtToPhys(TRB* trb);
   zx_paddr_t VirtToPhysLocked(TRB* trb) __TA_REQUIRES(mutex_);
   TRB* PhysToVirt(zx_paddr_t paddr);
@@ -237,12 +343,17 @@ class TransferRing {
   TRB* AdvancePointerHelper(TRB* trb) __TA_REQUIRES(mutex_);
   // Checks if TRB is in range, start and end inclusive.
   bool IsTRBInRange(TRB* trb, TRB* start, TRB* end) __TA_REQUIRES(mutex_);
+  zx::result<CRCR> PeekEnqueueCommandRingControlRegisterLocked(uint8_t cap_length)
+      __TA_REQUIRES(mutex_);
   void SetDequeueTrbLocked(TRB* trb) __TA_REQUIRES(mutex_) {
     dequeue_trb_ = trb;
     ++dequeue_generation_;
   }
   fbl::Mutex mutex_;
   uint64_t token_ __TA_GUARDED(mutex_) = 0;
+  // Monotonic across Init()/Deinit(); kept unreset so orphan drains stay
+  // ordered and never collide with prior sequences.
+  uint64_t next_pending_seq_ __TA_GUARDED(mutex_) = 0;
   AllocatorType trb_context_allocator_ __TA_GUARDED(mutex_);
   // Declare after trb_context_allocator_ so ~TransferRing() destroys queued
   // TRBContext nodes before tearing down their backing slab allocator.
@@ -259,6 +370,9 @@ class TransferRing {
   bool pcs_ __TA_GUARDED(mutex_) = true;
   TRB* dequeue_trb_ __TA_GUARDED(mutex_) = nullptr;
   uint64_t dequeue_generation_ __TA_GUARDED(mutex_) = 0;
+  // High-water mark of last_pending_seq used to advance dequeue_trb_; kept
+  // unreset alongside next_pending_seq_ across Init()/Deinit().
+  uint64_t last_cancel_dequeue_seq_ __TA_GUARDED(mutex_) = 0;
   // Capacity (number of TRBs, including link TRBs in ring)
   size_t capacity_ __TA_GUARDED(mutex_) = 0;
   size_t page_size_ __TA_GUARDED(mutex_);

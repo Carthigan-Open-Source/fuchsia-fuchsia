@@ -26,6 +26,9 @@ pub enum Error {
     #[error("Obex error: {:?}", .0)]
     Obex(#[from] ObexError),
 
+    #[error("Invalid OBEX object: {:?}", .0)]
+    Object(#[from] ObexObjectError),
+
     #[error("Invalid message type")]
     InvalidMessageType,
 
@@ -82,7 +85,7 @@ impl From<&Error> for fidl_bt_map::Error {
                 response: ResponseCode::Unauthorized | ResponseCode::Forbidden,
                 ..
             }) => fidl_bt_map::Error::Unauthorized,
-            Error::Obex(_) => fidl_bt_map::Error::Unavailable,
+            Error::Obex(_) | Error::Object(_) => fidl_bt_map::Error::Unavailable,
             Error::InvalidMessageType => fidl_bt_map::Error::Unknown,
             Error::InvalidSdp(_) => fidl_bt_map::Error::Unavailable,
             Error::NotGoepInteroperable => fidl_bt_map::Error::Unavailable,
@@ -300,6 +303,10 @@ mod tests {
         }
         assert_eq!(
             fidl_bt_map::Error::from(&Error::Obex(ObexError::other("other"))),
+            fidl_bt_map::Error::Unavailable
+        );
+        assert_eq!(
+            fidl_bt_map::Error::from(&Error::Object(ObexObjectError::invalid_data("bad object"))),
             fidl_bt_map::Error::Unavailable
         );
         assert_eq!(

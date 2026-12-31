@@ -846,6 +846,47 @@ def _detect_elf_gtest_runner(
     return None
 
 
+def _resolve_test_entry_path(
+    test: test_list_file.Test, out_dir: str
+) -> pathlib.Path | None:
+    raw_path = test.build.test.path
+    if not raw_path:
+        return None
+    return (
+        pathlib.Path(raw_path)
+        if os.path.isabs(raw_path)
+        else pathlib.Path(out_dir) / raw_path
+    )
+
+
+def _read_wrapper_command_tokens(
+    entry_path: pathlib.Path,
+    *,
+    check_shebang: bool = True,
+) -> tuple[Sequence[str], Sequence[str]] | None:
+    """Parse the final `exec` command tokens and lines from a `#!` wrapper script."""
+    if not entry_path.is_file():
+        return None
+    if check_shebang:
+        try:
+            with entry_path.open("rb") as f:
+                if f.read(2) != b"#!":
+                    return None
+        except OSError:
+            return None
+    script_text = _read_bounded_text(entry_path)
+    if script_text is None:
+        return None
+    lines = tuple(raw.strip() for raw in script_text.splitlines())
+    exec_tokens = _extract_exec_tokens(lines)
+    if len(exec_tokens) < 2:
+        return None
+    command_tokens = _strip_exec_env_prefix(exec_tokens)
+    if not command_tokens:
+        return None
+    return (command_tokens, lines)
+
+
 # TODO(https://fxbug.dev/589905525): Emit explicit host test runner metadata in
 # `tests.json` for Bazel host tests (directly from non-C++ rules and via a
 # transitive C++ framework aspect on `host_test.binary`) and prefer it here.
@@ -856,19 +897,12 @@ def detect_host_test_runner(
     test: test_list_file.Test, out_dir: str
 ) -> HostTestRunner | None:
     """Identify the host/E2E test framework backing a path-based test."""
-    if (
-        test.is_pure_device_test()
-        or test.info.execution is not None
-        or not test.build.test.path
-    ):
+    if test.is_pure_device_test() or test.info.execution is not None:
         return None
 
-    raw_path = test.build.test.path
-    entry_path = (
-        pathlib.Path(raw_path)
-        if os.path.isabs(raw_path)
-        else pathlib.Path(out_dir) / raw_path
-    )
+    entry_path = _resolve_test_entry_path(test, out_dir)
+    if entry_path is None:
+        return None
 
     list_cases_arg = test.build.test.list_cases_argument
     if list_cases_arg == "list_mobly_tests":
@@ -894,18 +928,10 @@ def detect_host_test_runner(
     if not prefix.startswith(b"#!"):
         return None
 
-    script_text = _read_bounded_text(entry_path)
-    if script_text is None:
+    parsed = _read_wrapper_command_tokens(entry_path, check_shebang=False)
+    if parsed is None:
         return None
-
-    lines = tuple(raw.strip() for raw in script_text.splitlines())
-    exec_tokens = _extract_exec_tokens(lines)
-    if len(exec_tokens) < 2:
-        return None
-
-    command_tokens = _strip_exec_env_prefix(exec_tokens)
-    if not command_tokens:
-        return None
+    command_tokens, lines = parsed
 
     tool_token = command_tokens[0]
     remaining_tokens = command_tokens[1:]
@@ -931,3 +957,27 @@ def detect_host_test_runner(
     if candidate_binary.is_file():
         return _detect_elf_gtest_runner(candidate_binary)
     return None
+
+
+def is_multi_device_test(
+    test: test_list_file.Test,
+    out_dir: str,
+    extra_args: Sequence[str] = (),
+) -> bool:
+    """Return True if `test` is an E2E test configured with `--multi-device`.
+
+    Checks both CLI `-- <extra_args>` forwarded by `fx test` and arguments baked
+    into the GN or Bazel host test wrapper script at `test.build.test.path`.
+    """
+    if not test.is_e2e_test():
+        return False
+    if "--multi-device" in extra_args:
+        return True
+    entry_path = _resolve_test_entry_path(test, out_dir)
+    if entry_path is None:
+        return False
+    parsed = _read_wrapper_command_tokens(entry_path)
+    if parsed is None:
+        return False
+    command_tokens, _ = parsed
+    return "--multi-device" in command_tokens[1:]

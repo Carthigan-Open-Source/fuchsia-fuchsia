@@ -14,7 +14,8 @@ use crate::header::{
     ConnectionIdentifier, Header, HeaderIdentifier, HeaderSet, SingleResponseMode,
 };
 use crate::operation::{
-    MIN_MAX_PACKET_SIZE, OpCode, RequestPacket, ResponseCode, ResponsePacket, SetPathFlags,
+    ConnectData, MIN_MAX_PACKET_SIZE, OpCode, RequestPacket, ResponseCode, ResponsePacket,
+    SetPathFlags,
 };
 use crate::transport::{ObexTransport, TransportType};
 
@@ -35,7 +36,7 @@ use put::PutOperation;
 
 /// Represents a request to be handled by the OBEX Server during a multi-step operation.
 #[derive(Debug)]
-pub enum OperationRequest {
+enum OperationRequest {
     /// Send a response packet to the remote peer.
     SendPacket(ResponsePacket),
     /// Reject the request with a library-generated reason that can be sent to the peer.
@@ -55,7 +56,7 @@ pub enum OperationRequest {
 
 /// Represents a response from the upper layer application during a multi-step operation.
 #[derive(Debug)]
-pub enum ApplicationResponse {
+enum ApplicationResponse {
     /// The application responded successfully to get GET information request by providing
     /// informational headers.
     GetInfo(HeaderSet),
@@ -88,7 +89,7 @@ impl ApplicationResponse {
 /// needs the profile to act, the server calls the profile and passes its result to
 /// [`Self::handle_application_result`]. A single profile result can produce several OBEX packets.
 #[async_trait]
-pub trait ServerOperation: Send {
+trait ServerOperation: Send {
     /// Returns the current SRM mode of the operation.
     fn srm_status(&self) -> SingleResponseMode;
 
@@ -246,11 +247,8 @@ impl<C: Channel> ObexServer<C> {
     }
 
     async fn connect_request(&mut self, request: RequestPacket) -> Result<ResponsePacket, Error> {
-        // Parse the additional data first - the data length is already validated during decoding.
-        let data = request.data();
-        let version = data[0];
-        let flags = data[1];
-        let peer_max_packet_size = u16::from_be_bytes(data[2..4].try_into().unwrap());
+        let ConnectData { version, flags, max_packet_size: peer_max_packet_size } =
+            ConnectData::decode(request.data())?;
         trace!(version, flags, peer_max_packet_size; "Additional data in CONNECT request");
         if usize::from(peer_max_packet_size) < MIN_MAX_PACKET_SIZE {
             warn!(peer_max_packet_size; "Peer CONNECT max packet size below minimum");
@@ -306,12 +304,10 @@ impl<C: Channel> ObexServer<C> {
 
     /// Handles a SetPath request made by the remote OBEX client.
     /// Returns a response packet to be sent to the peer.
-    async fn setpath_request(&mut self, request: RequestPacket) -> ResponsePacket {
+    async fn setpath_request(&mut self, request: RequestPacket) -> Result<ResponsePacket, Error> {
         debug_assert!(self.is_connected());
-        // Parse the additional data first - the data length is already validated during decoding.
         // Only the `flags` field is used in OBEX 1.5. `constants` is RFA.
-        let data = request.data();
-        let flags = SetPathFlags::from_bits_truncate(data[0]);
+        let flags = SetPathFlags::decode(request.data())?;
         let backup = flags.contains(SetPathFlags::BACKUP);
         let create = !flags.contains(SetPathFlags::DONT_CREATE);
 
@@ -326,7 +322,7 @@ impl<C: Channel> ObexServer<C> {
                 reject_parameters
             }
         };
-        ResponsePacket::new_setpath(code, response_headers)
+        Ok(ResponsePacket::new_setpath(code, response_headers))
     }
 
     /// Handles an Abort request made by the remote OBEX client.
@@ -440,7 +436,7 @@ impl<C: Channel> ObexServer<C> {
         let response = match code {
             OpCode::Connect => self.connect_request(decoded).await?,
             OpCode::Disconnect => self.disconnect_request(decoded).await,
-            OpCode::SetPath => self.setpath_request(decoded).await,
+            OpCode::SetPath => self.setpath_request(decoded).await?,
             OpCode::Put | OpCode::PutFinal | OpCode::Get | OpCode::GetFinal => {
                 return self.multistep_request(decoded).await;
             }

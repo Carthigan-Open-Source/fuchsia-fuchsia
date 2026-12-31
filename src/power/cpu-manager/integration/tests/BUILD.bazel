@@ -1,0 +1,106 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "fuchsia_package_resource_group")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fuchsia_package_resource_group(
+    name = "domain-controller-integration-test-resources",
+    srcs = [
+        "config_files/domain_controller_test/cpu_manager_boot_sequence_node_config.json5",
+        "config_files/domain_controller_test/cpu_manager_node_config.json5",
+        "config_files/domain_controller_test/power_manager_node_config.json5",
+        "config_files/domain_controller_test/thermal_config.json5",
+    ],
+    basename_only = True,
+    dest = "domain_controller_test",
+)
+
+rustc_test(
+    name = "domain-controller-integration-test-bin",
+    srcs = ["src/domain_controller_test.rs"],
+    crate_name = "domain_controller_integration_test",
+    crate_root = "src/domain_controller_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_rust",
+        "//sdk/fidl/fuchsia.power.cpu:fuchsia.power.cpu_rust",
+        "//sdk/fidl/fuchsia.power.cpu.manager:fuchsia.power.cpu.manager_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/power/power-manager/integration/lib",
+    ],
+)
+
+fx_packaged_binary(
+    name = "domain-controller-integration-test-bin_packaged",
+    testonly = True,
+    binary = ":domain-controller-integration-test-bin",
+    binary_name = "domain_controller_integration_test",
+)
+
+fx_component_manifest(
+    name = "domain-controller-integration-test_manifest",
+    testonly = True,
+    component_name = "domain-controller-integration-test",
+    includes = [
+        "//sdk/lib/driver_test_realm/realm_builder:client.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/domain-controller-integration-test.cml",
+)
+
+fx_test_component(
+    name = "domain-controller-integration-test_component",
+    compiled_manifest = ":domain-controller-integration-test_manifest",
+    deps = [":domain-controller-integration-test-bin_packaged"],
+)
+
+fx_package(
+    name = "domain-controller-integration-test",
+    testonly = True,
+    components = [
+        "//src/cobalt/bin/testing/fake_cobalt:component_v2",
+        "//src/lib/fake-clock/svc",
+        "//src/power/broker:component",
+        "//src/power/power-manager/integration/lib:integration-component",
+        "//src/power/power-manager/testing/fake_driver:component",
+        "//src/power/power-manager/testing/fake_driver:fake-cpu-ctrl-component",
+        "//src/power/power-manager/testing/fake_root:root",
+    ] + DRIVER_TEST_REALM_COMPONENTS,
+    resources = [
+        ":domain-controller-integration-test-resources",
+    ] + DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":domain-controller-integration-test_component"],
+)
+
+fx_test(
+    name = "domain-controller-integration-test_test",
+    # CpuManager emits "Expected positive total_time_delta" error message
+    max_log_severity = "ERROR",
+    package = ":domain-controller-integration-test",
+)

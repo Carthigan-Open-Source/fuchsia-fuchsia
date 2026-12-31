@@ -28,6 +28,7 @@
 #include <lib/zx/profile.h>
 #include <lib/zx/result.h>
 #include <unistd.h>
+#include <zircon/assert.h>
 
 #include <atomic>
 #include <limits>
@@ -35,9 +36,12 @@
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include <fbl/array.h>
 #include <fbl/auto_lock.h>
+#include <fbl/intrusive_double_list.h>
 #include <fbl/mutex.h>
 #include <fbl/ref_ptr.h>
 
@@ -49,6 +53,7 @@
 #include "src/devices/usb/drivers/xhci/xhci-port-state.h"
 #include "src/devices/usb/drivers/xhci/xhci-transfer-ring.h"
 #include "src/devices/usb/drivers/xhci/xhci_config.h"
+#include "src/devices/usb/lib/usb-endpoint/include/usb-endpoint/usb-endpoint-server.h"
 
 namespace usb_xhci {
 
@@ -381,6 +386,46 @@ class UsbXhci : public fdf::DriverBase2,
 
   std::shared_ptr<const std::atomic<bool>> alive_token() const { return alive_token_; }
 
+  struct QuarantinedDma {
+    std::vector<std::unique_ptr<dma_buffer::PagedBuffer>> context_buffers;
+    fbl::DoublyLinkedList<std::unique_ptr<dma_buffer::ContiguousBuffer>> ring_buffers;
+    // Extracted from TRBContext, which is slab-allocated by TransferRing and
+    // must be freed before ~TransferRing().
+    std::vector<usb::RequestVariant> pending_requests;
+    std::vector<std::shared_ptr<const void>> pinned_vmos;
+
+    bool empty() const {
+      return context_buffers.empty() && ring_buffers.is_empty() && pending_requests.empty() &&
+             pinned_vmos.empty();
+    }
+
+    size_t entry_count() const {
+      return context_buffers.size() + ring_buffers.size_slow() + pending_requests.size() +
+             pinned_vmos.size();
+    }
+  };
+
+  // Quarantines slot context, transfer ring, pending request, and pinned VMO
+  // DMA resources when DeviceState is destroyed while the controller is
+  // unhalted without a confirmed Disable Slot completion. Re-checks halt state
+  // after unlocking and may release/complete callbacks inline, so callers must
+  // hold no locks across this call.
+  void QuarantineDeviceStateDma(uint8_t slot, QuarantinedDma dma) __TA_EXCLUDES(quarantine_lock_);
+
+  // Completes an aborted Banjo request with ZX_ERR_IO_NOT_PRESENT and drops a
+  // FidlRequest (releasing its handles/shared VMO pins without re-entering
+  // EndpointServer). Shared between xhci-device-state.cc and usb-xhci.cc.
+  // Callers must free any owning TRBContext first and hold no locks because
+  // Banjo completion callbacks may re-enter the driver.
+  static void CompleteAbortedRequest(usb::RequestVariant req) {
+    if (auto* banjo_req = std::get_if<Request>(&req)) {
+      banjo_req->Complete(ZX_ERR_IO_NOT_PRESENT, 0);
+    }
+  }
+
+  size_t QuarantinedEntryCountForTesting() const __TA_EXCLUDES(quarantine_lock_);
+  void DrainUntilQuiescentForTesting() { DrainUntilQuiescent(); }
+
   void InitDeviceState(fbl::Array<fbl::RefPtr<DeviceState>> states) {
     fbl::Array<fbl::RefPtr<DeviceState>> old_states;
     {
@@ -691,7 +736,22 @@ class UsbXhci : public fdf::DriverBase2,
   }
   void TeardownHardwareAndDispatchers(std::string_view caller, bool wait_for_halt,
                                       bool remask_after_stop);
-  void FinalizeTeardown() {
+  bool HasQuarantinedDma() const __TA_EXCLUDES(quarantine_lock_) {
+    fbl::AutoLock _(&quarantine_lock_);
+    return !quarantined_dma_.empty();
+  }
+  bool HasPendingDma() const __TA_EXCLUDES(quarantine_lock_) {
+    return HasDeviceState() || HasQuarantinedDma();
+  }
+  // Completes and frees quarantined DMA buffers/VMOs/requests. Caller must
+  // confirm IsControllerHalted() and issue BarrierBeforeRelease() first.
+  // Returns true if any quarantined pending requests were drained.
+  bool ReleaseQuarantinedDeviceStateDma() __TA_EXCLUDES(quarantine_lock_);
+  void FinalizeTeardown() __TA_EXCLUDES(quarantine_lock_) {
+    // Callers with mmio_ and HasPendingDma() halt (or self-terminate) and drain
+    // first, or Stop() already did (stopped_cleanly_); !mmio_ never quarantines
+    // because IsControllerHalted() returns true.
+    ZX_ASSERT(!HasQuarantinedDma());
     // Mark UsbXhci dead before dropping DeviceStates so ~DeviceState() neither
     // re-enters hci_ nor touches destroyed interrupters_.
     alive_token_->store(false, std::memory_order_release);
@@ -838,6 +898,21 @@ class UsbXhci : public fdf::DriverBase2,
 
   // BTI for retrieving physical memory addresses from IO buffers.
   zx::bti bti_;
+
+  // Leaf lock and single-bag storage for DeviceState DMA quarantined while the
+  // controller is unhalted. Released only once IsControllerHalted() holds (by
+  // DrainPendingOnce() and QuarantineDeviceStateDma(), assuming a halted
+  // controller is not restarted without HCRST, matching
+  // DrainAllDeviceTransferRings()). Intentionally, a Banjo request quarantined
+  // while the controller keeps running stays pending (and FIDL requests,
+  // buffers, and VMOs stay pinned) until halt (such as Stop(), Shutdown(), or
+  // ~UsbXhci()), and an in-flight Disable Slot that later succeeds does not
+  // release its slot's DMA. Teardown gates check HasPendingDma() so callers
+  // halt or self-terminate and drain via DrainUntilQuiescent() before
+  // FinalizeTeardown(). Never hold quarantine_lock_ across transaction_lock_,
+  // callbacks, request completion, or VMO unpinning.
+  mutable fbl::Mutex quarantine_lock_;
+  QuarantinedDma quarantined_dma_ __TA_GUARDED(quarantine_lock_);
 
   // xHCI scratchpad buffers (see xHCI section 4.20)
   fbl::Array<std::unique_ptr<dma_buffer::ContiguousBuffer>> scratchpad_buffers_;

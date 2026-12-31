@@ -160,6 +160,13 @@ def _analyze_core_utilization_from_counters(
     legacy per-CPU 'Rate:CPU:N' counters under the 'kernel' process. The values
     are on a normalized scale (1000 = 100% max frequency). Legacy 'Rate:CPU:N'
     tracks are only used for CPUs not covered by any 'CpuMask:Rate:M' track.
+
+    `avg_rate_pct` is the rate time-averaged from the CPU's first rate sample
+    to the trace end, idle time included. `active_rate_pct` is the rate
+    averaged over the time the CPU ran non-idle threads. `effective_load_pct`
+    weights each running interval by the rate at that moment, divided by the
+    trace duration. Running time before a CPU's first rate sample counts at
+    that first rate.
     """
     required_tables = {
         "trace_bounds",
@@ -182,24 +189,25 @@ def _analyze_core_utilization_from_counters(
             "cpu_mask_tracks(cpu, track_id) AS (SELECT NULL, NULL WHERE 0)"
         )
     query = f"""
-    WITH trace_window AS (
-      SELECT (end_ts - start_ts) AS total_dur, end_ts FROM trace_bounds
-    ),
-    core_util AS (
-      SELECT
-        ts.cpu,
-        ROUND(SUM(ts.dur) / 1e6, 2) AS running_ms,
-        ROUND((CAST(SUM(ts.dur) AS DOUBLE) / (SELECT total_dur FROM trace_window)) * 100.0, 2) AS running_pct
-      FROM thread_state ts
-      JOIN thread t USING (utid)
-      LEFT JOIN process p USING (upid)
-      WHERE ts.state = 'Running'
-        AND ts.cpu IS NOT NULL
-        AND (p.name IS NULL OR p.name != 'idle')
-        AND (t.name IS NULL OR t.name != 'idle')
-      GROUP BY ts.cpu
-    ),
-    {cpu_mask_cte},
+    INCLUDE PERFETTO MODULE intervals.intersect;
+
+    CREATE OR REPLACE PERFETTO TABLE _pa_cpu_running AS
+    SELECT
+      ts.id,
+      ts.ts,
+      ts.dur,
+      ts.cpu
+    FROM thread_state ts
+    JOIN thread t USING (utid)
+    LEFT JOIN process p USING (upid)
+    WHERE ts.state = 'Running'
+      AND ts.cpu IS NOT NULL
+      AND ts.dur > 0
+      AND (p.name IS NULL OR p.name != 'idle')
+      AND (t.name IS NULL OR t.name != 'idle');
+
+    CREATE OR REPLACE PERFETTO TABLE _pa_cpu_rate_steps AS
+    WITH {cpu_mask_cte},
     rate_tracks AS (
       SELECT cpu, track_id FROM cpu_mask_tracks
       UNION ALL
@@ -218,34 +226,92 @@ def _analyze_core_utilization_from_counters(
     kernel_rate_raw AS (
       SELECT
         rt.cpu,
+        c.ts,
         c.value AS rate_val,
-        (LEAD(c.ts, 1, (SELECT end_ts FROM trace_window)) OVER (
+        (LEAD(c.ts, 1, (SELECT end_ts FROM trace_bounds)) OVER (
           PARTITION BY rt.cpu ORDER BY c.ts, c.id ASC
         ) - c.ts) AS step_dur
       FROM rate_tracks rt
       JOIN counter c ON c.track_id = rt.track_id
       WHERE rt.cpu IS NOT NULL
     ),
+    steps AS (
+      SELECT cpu, ts, step_dur AS dur, rate_val
+      FROM kernel_rate_raw
+      WHERE step_dur > 0
+    )
+    SELECT
+      ROW_NUMBER() OVER (ORDER BY cpu, ts) AS id,
+      cpu,
+      ts,
+      dur,
+      rate_val
+    FROM steps;
+
+    -- Running time before the first rate sample counts at the first rate, so
+    -- each CPU's first step extends back to the trace start.
+    CREATE OR REPLACE PERFETTO TABLE _pa_cpu_rate_spans AS
+    WITH clamped AS (
+      SELECT
+        id,
+        cpu,
+        ts + dur AS end_ts,
+        rate_val,
+        CASE
+          WHEN ts = MIN(ts) OVER (PARTITION BY cpu)
+            THEN (SELECT start_ts FROM trace_bounds)
+          ELSE ts
+        END AS ts
+      FROM _pa_cpu_rate_steps
+    )
+    SELECT id, cpu, ts, end_ts - ts AS dur, rate_val
+    FROM clamped;
+
+    WITH trace_window AS (
+      SELECT (end_ts - start_ts) AS total_dur FROM trace_bounds
+    ),
+    core_util AS (
+      SELECT cpu, SUM(dur) AS running_dur
+      FROM _pa_cpu_running
+      GROUP BY cpu
+    ),
     core_rate AS (
       SELECT
         cpu,
-        ROUND(SUM(rate_val * step_dur) / CAST(SUM(step_dur) AS DOUBLE) / 10.0, 1) AS avg_rate_pct,
+        ROUND(SUM(rate_val * dur) / CAST(SUM(dur) AS DOUBLE) / 10.0, 1) AS avg_rate_pct,
         ROUND(MIN(rate_val) / 10.0, 1) AS min_rate_pct,
         ROUND(MAX(rate_val) / 10.0, 1) AS max_rate_pct
-      FROM kernel_rate_raw
-      WHERE step_dur > 0
+      FROM _pa_cpu_rate_steps
       GROUP BY cpu
+    ),
+    busy_rate AS (
+      SELECT
+        ii.cpu,
+        SUM(ii.dur) AS rated_running_dur,
+        SUM(ii.dur * rs.rate_val) AS rate_weighted_running_dur
+      FROM _interval_intersect!((_pa_cpu_running, _pa_cpu_rate_spans), (cpu)) ii
+      JOIN _pa_cpu_rate_spans rs ON rs.id = ii.id_1
+      WHERE ii.dur > 0
+      GROUP BY ii.cpu
     )
     SELECT
       u.cpu,
-      u.running_ms,
-      u.running_pct,
+      ROUND(u.running_dur / 1e6, 2) AS running_ms,
+      ROUND((CAST(u.running_dur AS DOUBLE) / (SELECT total_dur FROM trace_window)) * 100.0, 2) AS running_pct,
       r.avg_rate_pct,
+      ROUND(b.rate_weighted_running_dur / CAST(b.rated_running_dur AS DOUBLE) / 10.0, 1) AS active_rate_pct,
       r.min_rate_pct,
       r.max_rate_pct,
-      ROUND(u.running_pct * COALESCE(r.avg_rate_pct, 100.0) / 100.0, 2) AS effective_load_pct
+      ROUND(
+        COALESCE(
+          b.rate_weighted_running_dur / 1000.0,
+          CAST(u.running_dur AS DOUBLE)
+        ) / (SELECT total_dur FROM trace_window) * 100.0,
+        2
+      ) AS effective_load_pct
     FROM core_util u
     LEFT JOIN core_rate r USING (cpu)
+    LEFT JOIN busy_rate b USING (cpu)
     ORDER BY u.cpu;
     """
     return _perform_analysis_query(
@@ -272,6 +338,7 @@ def _analyze_core_utilization_from_average(
       ROUND(SUM(ts.dur) / 1e6, 2) AS running_ms,
       ROUND((CAST(SUM(ts.dur) AS DOUBLE) / (SELECT total_dur FROM trace_window)) * 100.0, 2) AS running_pct,
       NULL AS avg_rate_pct,
+      NULL AS active_rate_pct,
       NULL AS min_rate_pct,
       NULL AS max_rate_pct,
       ROUND((CAST(SUM(ts.dur) AS DOUBLE) / (SELECT total_dur FROM trace_window)) * 100.0, 2) AS effective_load_pct

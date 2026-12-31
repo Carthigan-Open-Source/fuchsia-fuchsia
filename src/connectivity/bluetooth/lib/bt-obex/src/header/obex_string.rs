@@ -18,7 +18,8 @@ impl ObexString {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.to_be_bytes().len()
+        // UTF-16BE code units plus the 2-byte null terminator.
+        (self.0.encode_utf16().count() + 1) * 2
     }
 
     pub(crate) fn to_be_bytes(&self) -> Vec<u8> {
@@ -91,6 +92,14 @@ mod tests {
 
     fn expect_strings_equal(s1: ObexString, s2: String) {
         assert_eq!(s1.0, s2);
+    }
+
+    #[fuchsia::test]
+    fn obex_string_len_matches_encoded_bytes() {
+        for s in ["", "hello", "😀"] {
+            let obex_str = ObexString::from(s);
+            assert_eq!(obex_str.len(), obex_str.to_be_bytes().len());
+        }
     }
 
     #[fuchsia::test]

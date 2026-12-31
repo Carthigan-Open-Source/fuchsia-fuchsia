@@ -45,6 +45,7 @@ source_set("hwreg-i2c") {
   visibility = [
     ":*",
     "//src/devices/i2c/lib/hwreg-i2c/test:*",
+    "//src/devices/lib/hwreg-inspect:*",
     "//src/devices/power/drivers/fusb302:*",
     "//src/media/audio/drivers/codecs/da7219:*",
   ]

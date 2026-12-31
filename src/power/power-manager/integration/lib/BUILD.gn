@@ -157,6 +157,10 @@ fuchsia_component_manifest("integration-cpu-manager-manifest") {
 fuchsia_component("integration-component") {
   testonly = true
   cm_label = ":integration-power-manager-manifest"
+  visibility = [
+    ":*",
+    "//src/power/cpu-manager/integration/tests:*",
+  ]
   deps = [
     ":integration-cpu-manager-manifest",
     "//src/power/cpu-manager:bin_with_fake_time",

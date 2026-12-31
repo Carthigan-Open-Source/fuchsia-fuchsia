@@ -15,8 +15,6 @@
 #include "macros.h"
 #include "mod.h"
 
-extern struct PyModuleDef fuchsia_controller_internal;
-
 namespace {
 
 namespace fc = fuchsia_controller;
@@ -335,7 +333,7 @@ T *HandleCast(InternalHandle *handle) {
 /// Specializations for Channels and Sockets
 /// which Python expects handles to be implicitly convertible into.
 PythonChannel *DowncastChannel(PyObject *object) {
-  if (object->ob_type != InternalHandleType) {
+  if (!Py_IS_TYPE(object, InternalHandleType)) {
     SetDowncastError(object, "channel");
     return nullptr;
   }
@@ -353,7 +351,7 @@ PythonChannel *DowncastChannel(PyObject *object) {
 }
 
 PythonSocket *DowncastSocket(PyObject *object) {
-  if (object->ob_type != InternalHandleType) {
+  if (!Py_IS_TYPE(object, InternalHandleType)) {
     SetDowncastError(object, "socket");
     return nullptr;
   }
@@ -371,7 +369,7 @@ PythonSocket *DowncastSocket(PyObject *object) {
 }
 
 PythonEvent *DowncastEvent(PyObject *object) {
-  if (object->ob_type != InternalHandleType) {
+  if (!Py_IS_TYPE(object, InternalHandleType)) {
     SetDowncastError(object, "event");
     return nullptr;
   }
@@ -392,7 +390,7 @@ PythonEvent *DowncastEvent(PyObject *object) {
 /// Python retains ownership of the object.
 template <typename T>
 T *DowncastPyObject(PyObject *object) {
-  if (object->ob_type != InternalHandleType) {
+  if (!Py_IS_TYPE(object, InternalHandleType)) {
     // Object is not a valid handle.
     return nullptr;
   }
@@ -1154,7 +1152,21 @@ int InternalHandleTypeInit() {
   return mod::GenericTypeInit(&InternalHandleType, &InternalHandleType_Spec);
 }
 
-PyMODINIT_FUNC PyInit_libfuchsia_controller_internal() {
+}  // namespace
+
+struct PyModuleDef fuchsia_controller_internal = {
+    .m_base = PyModuleDef_HEAD_INIT,
+    .m_name = "fuchsia_controller_internal",
+    .m_doc = nullptr,
+    .m_size = sizeof(mod::FuchsiaControllerState),
+    .m_methods = FuchsiaControllerMethods,
+    .m_clear = FuchsiaControllerModule_clear,
+};
+
+PyMODINIT_FUNC PyInit_fuchsia_controller_internal() {
+  if (PyObject *existing = PyState_FindModule(&fuchsia_controller_internal); existing != nullptr) {
+    return Py_NewRef(existing);
+  }
   if (InternalHandleTypeInit() < 0) {
     return nullptr;
   }
@@ -1188,13 +1200,8 @@ PyMODINIT_FUNC PyInit_libfuchsia_controller_internal() {
   return m.take();
 }
 
-}  // namespace
-
-struct PyModuleDef fuchsia_controller_internal = {
-    .m_base = PyModuleDef_HEAD_INIT,
-    .m_name = "fuchsia_controller_internal",
-    .m_doc = nullptr,
-    .m_size = sizeof(mod::FuchsiaControllerState),
-    .m_methods = FuchsiaControllerMethods,
-    .m_clear = FuchsiaControllerModule_clear,
-};
+// Compatibility entry point for in-tree python_c_extension targets that load
+// libfuchsia_controller_internal.so via create_c_extension_import_hook.py.
+PyMODINIT_FUNC PyInit_libfuchsia_controller_internal() {
+  return PyInit_fuchsia_controller_internal();
+}

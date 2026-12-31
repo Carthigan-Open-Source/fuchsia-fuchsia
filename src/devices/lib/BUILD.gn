@@ -21,6 +21,7 @@ group("tests") {
     "driver:tests",
     "fidl-ir:tests",
     "goldfish/pipe_io:tests",
+    "hwreg-inspect:tests",
     "io-buffer:tests",
     "synchronous-executor:tests",
     "thermal:tests",

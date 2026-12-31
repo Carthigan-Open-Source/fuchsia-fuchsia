@@ -4,8 +4,15 @@
 
 package(default_applicable_licenses = ["//:license"])
 
-exports_files([
-    "astro_node_config.json5",
-    "sherlock_node_config.json5",
-    "vim3_node_config.json5",
-])
+exports_files(
+    [
+        "astro_node_config.json5",
+        "node_config.schema.json",
+        "sherlock_node_config.json5",
+        "vim3_node_config.json5",
+    ],
+    visibility = [
+        "//src/power:__subpackages__",
+        "//vendor/google/boards:__subpackages__",
+    ],
+)

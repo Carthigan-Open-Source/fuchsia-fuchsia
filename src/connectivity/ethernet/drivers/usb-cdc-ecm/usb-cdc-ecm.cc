@@ -803,7 +803,11 @@ zx_status_t UsbCdcEcm::SetPacketFilterMode(uint16_t mode, bool on) {
                       comm_intf_num_);
 
   if (status != ZX_OK) {
-    fdf::error("Set packet filter failed: {}", status);
+    if (status == ZX_ERR_IO_NOT_PRESENT) {
+      fdf::debug("Set packet filter aborted on disconnect: {}", zx_status_get_string(status));
+    } else {
+      fdf::error("Set packet filter failed: {}", status);
+    }
     return status;
   }
   rx_packet_filter_ = bits;
@@ -1210,9 +1214,6 @@ void UsbCdcEcm::ReadComplete(std::vector<fendpoint::Completion> completions) {
     if (stopped || saw_disconnect_or_canceled || IsTerminalUsbStatus(response_status) ||
         IsNonRetryableUsbStatus(response_status)) {
       if (IsDisconnectOrCanceledUsbStatus(response_status)) {
-        if (response_status == ZX_ERR_IO_NOT_PRESENT) {
-          fdf::warn("USB device not present");
-        }
         saw_disconnect_or_canceled = true;
       } else if (!stopped && !saw_disconnect_or_canceled) {
         fdf::warn("USB request status: {}", zx_status_get_string(response_status));

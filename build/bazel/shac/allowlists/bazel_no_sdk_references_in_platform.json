@@ -219,22 +219,6 @@
             ]
         },
         {
-            "path": "src/fonts/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "fonts_configurable_for_test",
-                "fonts_hermetic_for_test"
-            ]
-        },
-        {
-            "path": "src/fonts/asset_providers/BUILD.bazel",
-            "bug": "https://fxbug.dev/570203009",
-            "targets": [
-                "open-fonts-collection",
-                "small-open-fonts-collection"
-            ]
-        },
-        {
             "path": "src/graphics/display/testing/fake-display-stack-host/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009",
             "targets": [

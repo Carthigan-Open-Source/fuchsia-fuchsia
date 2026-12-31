@@ -394,6 +394,57 @@ class ZxdbTracepointEvent(Event):
 # LINT.ThenChange(//src/developer/debug/zxdb/debug_adapter/handlers/request_tracepoint.h)
 
 
+class ZxdbModuleSymbolSearchResults(DapBaseModel):
+    """Per-module symbol search results returned by `zxdb.SymSearch`.
+
+    Attributes:
+        module_name: Name of the loaded module.
+        base_address: Load base address of the module.
+        matches: "::"-joined names of matching symbols in the module.
+    """
+
+    module_name: str
+    base_address: int
+    matches: list[str] = Field(default_factory=list)
+
+
+class ZxdbSymSearchArguments(DapBaseModel):
+    """Arguments for `zxdb.SymSearch` request.
+
+    Attributes:
+        process_id: Positive process ID (KOID) to search symbols in.
+        pattern: Optional case-insensitive RE2 regular expression pattern
+            (omitted or empty runs an unfiltered search).
+        all: Optional flag to return all matches. Without it, results may be
+            truncated; see `ZxdbSymSearchResponseBody.truncated`.
+    """
+
+    process_id: int
+    pattern: str | None = None
+    all: bool | None = None
+
+
+class ZxdbSymSearchResponseBody(DapBaseModel):
+    """Body of response to `zxdb.SymSearch` request.
+
+    Attributes:
+        modules: Per-module symbol search results sorted alphabetically by
+            `module_name` (tie-broken by numeric load address), omitting
+            unloaded or zero-match modules.
+        truncated: True if more symbols matched than were returned. Only
+            possible when `all` is not set.
+    """
+
+    modules: list[ZxdbModuleSymbolSearchResults] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class ZxdbSymSearchResponse(Response):
+    """Response to `zxdb.SymSearch` request."""
+
+    body: ZxdbSymSearchResponseBody
+
+
 class ZxdbHandleVmoInfo(DapBaseModel):
     """VMO-specific metadata for a Zircon handle or mapped VMO.
 

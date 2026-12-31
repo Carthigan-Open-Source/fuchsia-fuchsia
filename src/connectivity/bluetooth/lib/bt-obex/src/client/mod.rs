@@ -12,7 +12,8 @@ use crate::header::{
     ConnectionIdentifier, Header, HeaderIdentifier, HeaderSet, SingleResponseMode,
 };
 use crate::operation::{
-    MIN_MAX_PACKET_SIZE, OpCode, RequestPacket, ResponseCode, ResponsePacket, SetPathFlags,
+    ConnectData, MIN_MAX_PACKET_SIZE, OpCode, RequestPacket, ResponseCode, ResponsePacket,
+    SetPathFlags,
 };
 use crate::transport::{ObexTransport, TransportType};
 
@@ -137,10 +138,9 @@ impl<C: Channel> ObexClient<C> {
 
         // Expect the 4 bytes of additional data. We negotiate the max packet length based on what
         // the peer requests. See OBEX 1.5 Section 3.4.1.
-        if response.data().len() != request.response_data_length() {
-            return Err(Error::response(request, "Invalid CONNECT data"));
-        }
-        let peer_max_rx_packet_size = u16::from_be_bytes(response.data()[2..4].try_into().unwrap());
+        let peer_max_rx_packet_size = ConnectData::decode(response.data())
+            .map_err(|_| Error::response(request, "Invalid CONNECT data"))?
+            .max_packet_size;
         if usize::from(peer_max_rx_packet_size) < MIN_MAX_PACKET_SIZE {
             return Err(Error::response(request, "peer max packet size below minimum"));
         }

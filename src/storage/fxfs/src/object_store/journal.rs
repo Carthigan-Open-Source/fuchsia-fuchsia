@@ -1218,7 +1218,7 @@ impl Journal {
                 .context("Failed to replay mutations")?;
         }
 
-        allocator.on_replay_complete().await.context("Failed to complete replay for allocator")?;
+        allocator.on_replay_complete();
 
         let discarded_to =
             if last_checkpoint.file_offset != reader.journal_file_checkpoint().file_offset {

@@ -1,0 +1,169 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.power.staterecorder.bench",
+    srcs = ["control.test.fidl"],
+)
+
+rustc_binary(
+    name = "worker_bin",
+    srcs = ["src/worker.rs"],
+    binary_name = "state_recorder_benchmark_worker",
+    crate_root = "src/worker.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.power.staterecorder.bench_rust",
+        "//sdk/lib/power/state_recorder/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "worker_bin_packaged",
+    binary = ":worker_bin",
+    binary_name = "state_recorder_benchmark_worker",
+)
+
+fx_component_manifest(
+    name = "worker_component_manifest",
+    testonly = True,
+    component_name = "worker",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/worker.cml",
+)
+
+fx_component(
+    name = "worker_component",
+    testonly = True,
+    compiled_manifest = ":worker_component_manifest",
+    deps = [":worker_bin_packaged"],
+)
+
+rustc_test(
+    name = "bin",
+    srcs = ["src/lib.rs"],
+    crate_name = "state_recorder_bench",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":fuchsia.power.staterecorder.bench_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "state_recorder_bench",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "state_recorder_bench",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/state_recorder_bench.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "state_recorder_bench",
+    testonly = True,
+    components = [":worker_component"],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "package_test",
+    # Driven by host-side tests/benchmark_state_recorder.py via `ffx test run`
+    # and intentionally blocks in `std::future::pending()` until killed after
+    # memory profiling.
+    build_only = True,
+    package = ":package",
+)
+
+rustc_binary(
+    name = "state-recorder-perf-bin",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "state_recorder_perf_benchmarks",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/power/state_recorder/rust",
+        "//src/developer/fuchsia-criterion",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_packaged_binary(
+    name = "state-recorder-perf-bin_packaged",
+    testonly = True,
+    binary = ":state-recorder-perf-bin",
+    binary_name = "state_recorder_perf_benchmarks",
+)
+
+fx_component_manifest(
+    name = "state_recorder_perf_benchmarks_manifest",
+    testonly = True,
+    component_name = "state_recorder_perf_benchmarks",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/state-recorder-perf-benchmarks.cml",
+)
+
+fx_component(
+    name = "state_recorder_perf_benchmarks_component",
+    testonly = True,
+    compiled_manifest = ":state_recorder_perf_benchmarks_manifest",
+    deps = [":state-recorder-perf-bin_packaged"],
+)
+
+fx_package(
+    name = "state_recorder_perf_benchmarks",
+    testonly = True,
+    components = [":state_recorder_perf_benchmarks_component"],
+)

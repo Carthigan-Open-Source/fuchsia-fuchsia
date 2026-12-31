@@ -115,6 +115,7 @@ also accepts `--max-matching-frames`. In `--json` requests, you can omit
 | --- | --- | --- |
 | `modules` | `modules [-p <pid>] [-f/--filter <filter>] [-r/--reload]` | `{"command": "modules", "pid": <opt_pid>, "filter": "<opt_substr>", "force_reload": <opt_bool>}` |
 | `libs` | `libs [-p <pid>] [-r/--reload]` | `{"command": "libs", "pid": <opt_pid>, "reload": <opt_bool>}` |
+| `sym-search` (`sym_search`, `symSearch`) | `sym-search [<pattern>] [-p <pid>] [-a/--all]` | `{"command": "sym-search", "pattern": "<opt_regex>", "pid": <opt_pid>, "all": <opt_bool>}` |
 | `sym-stat` (`sym_stat`, `symStat`) | `sym-stat [-p <pid>]` | `{"command": "sym-stat", "pid": <opt_pid>}` |
 | `aspace` (`as`) | `aspace [<addr>] [-p <pid>] [-f/--filter <filter>]` | `{"command": "aspace", "pid": <opt_pid>, "address": "<opt_addr>", "filter": "<opt_substr>"}` |
 | `handles` (`handle`) | `handles [-p <pid>] [-f/--filter <filter>] [--handle <val> \| -k <koid>]` | `{"command": "handles", "pid": <opt_pid>, "filter": "<opt_substr>", "handle": <opt_handle>, "koid": <opt_koid>}` (`"handle"` and `"koid"` are mutually exclusive) |

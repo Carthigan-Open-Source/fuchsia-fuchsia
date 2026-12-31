@@ -9,13 +9,15 @@ load("//build/bazel/rules/python:python_c_extension.bzl", "python_c_extension")
 package(default_applicable_licenses = ["//:license"])
 
 # LINT.IfChange(python_config)
+_PYTHON_DEFINES = [
+    "Py_LIMITED_API=0x030c0000",
+    "PY_SSIZE_T_CLEAN",
+]
+
 # @bazel2gn:skip
 build_flags(
     name = "python_config",
-    defines = [
-        "Py_LIMITED_API=0x030b00f0",
-        "PY_SSIZE_T_CLEAN",
-    ],
+    defines = _PYTHON_DEFINES,
 )
 # LINT.ThenChange(BUILD.gn:python_config)
 
@@ -38,10 +40,7 @@ fx_cc_library(
         ":python_config",
     ],
     # Propagate defines and include path to Bazel dependents, matching GN public_configs.
-    defines = [
-        "Py_LIMITED_API=0x030b00f0",
-        "PY_SSIZE_T_CLEAN",
-    ],
+    defines = _PYTHON_DEFINES,
     includes = ["."],
     # If you need to add include directories, use `public_configs` or `configs`
     public_configs = [

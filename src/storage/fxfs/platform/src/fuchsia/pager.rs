@@ -11,6 +11,7 @@ use fidl_fuchsia_io as fio;
 use fuchsia_async::epoch::{Epoch, EpochGuard};
 use fuchsia_async::{self as fasync};
 use fuchsia_sync::{Mutex, MutexGuard};
+use fxfs::filesystem::MAX_FILE_SIZE;
 use fxfs::future_with_guard::FutureWithGuard;
 use fxfs::log::*;
 use fxfs::range::RangeExt;
@@ -612,7 +613,15 @@ pub fn default_page_in<P: PagerBacked>(
     static ZERO_VMO: std::sync::LazyLock<zx::Vmo> =
         std::sync::LazyLock::new(|| zx::Vmo::create(ZERO_VMO_SIZE).unwrap());
 
-    assert!(pager_range.end() < i64::MAX as u64);
+    // Unbounded VMOs (and `REFERENCE` children handed out by `create_child_vmo`) allow clients to
+    // fault at offsets >= `MAX_FILE_SIZE`. Fail any out-of-range tail instead of panicking.
+    let (valid_pages, invalid_pages) = pager_range.split(MAX_FILE_SIZE);
+    if let Some(invalid_pages) = invalid_pages {
+        invalid_pages.report_failure(zx::Status::FILE_BIG);
+    }
+    let Some(pager_range) = valid_pages else {
+        return;
+    };
 
     // Two important subtleties to consider in this space:
     //
@@ -629,7 +638,7 @@ pub fn default_page_in<P: PagerBacked>(
     // take care to never supply additional pages beyond `page_aligned_size` as there is a chance
     // that we might serve a range outside of the VMO and fail to supply anything at all.
 
-    let page_aligned_size = page_size().align_up(this.byte_size()).unwrap();
+    let page_aligned_size = page_size().align_up(this.byte_size().min(MAX_FILE_SIZE)).unwrap();
 
     // Zero-pad the tail if the requested range exceeds the size of the thing we're reading. This
     // can happen when we truncate and there are outstanding pager requests that the kernel was not
@@ -954,6 +963,7 @@ impl<T: PagerBacked, U: PagerRequestType> PagerRange<T, U> {
     /// The returned iterator will panic if it's dropped without being fully consumed. `chunk_size`
     /// must a multiple of the page size.
     pub fn chunks(mut self, chunk_size: u64) -> PagerRangeChunksIter<T, U> {
+        assert!(chunk_size > 0, "chunk_size must be non-zero");
         debug_assert!(
             page_size().is_aligned(chunk_size),
             "{chunk_size} is not a multiple of the page size"
@@ -1045,31 +1055,14 @@ impl<T: PagerBacked, U: PagerRequestType> Iterator for PagerRangeChunksIter<T, U
     type Item = PagerRange<T, U>;
     fn next(&mut self) -> Option<Self::Item> {
         if self.start == self.end {
-            None
-        } else if self.start + self.chunk_size >= self.end {
-            let range = self.start..self.end;
-            let fault_range = intersect_fault_range(&self.fault_range, &range);
-            let next = Self::Item {
-                range,
-                fault_range,
-                inner: self.inner.take(),
-                _request_type: PhantomData,
-            };
-            self.start = self.end;
-            Some(next)
-        } else {
-            let next_end = self.start + self.chunk_size;
-            let range = self.start..next_end;
-            let fault_range = intersect_fault_range(&self.fault_range, &range);
-            let next = Self::Item {
-                range,
-                fault_range,
-                inner: self.inner.clone(),
-                _request_type: PhantomData,
-            };
-            self.start = next_end;
-            Some(next)
+            return None;
         }
+        let next_end = self.start.saturating_add(self.chunk_size).min(self.end);
+        let range = self.start..next_end;
+        let fault_range = intersect_fault_range(&self.fault_range, &range);
+        self.start = next_end;
+        let inner = if self.start == self.end { self.inner.take() } else { self.inner.clone() };
+        Some(Self::Item { range, fault_range, inner, _request_type: PhantomData })
     }
 }
 
@@ -2261,5 +2254,154 @@ mod tests {
         pager.report_failure(file.vmo(), 0..page_size(), zx::Status::BAD_STATE);
 
         scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_default_page_in_past_max_file_size() {
+        #[derive(ToWeakNode)]
+        struct DefaultPageInFile {
+            vmo: zx::Vmo,
+            pager: Arc<Pager>,
+            pager_packet_receiver_registration: PagerPacketReceiverRegistration<Self>,
+        }
+
+        impl FxNode for DefaultPageInFile {
+            fn object_id(&self) -> u64 {
+                unimplemented!();
+            }
+
+            fn parent(&self) -> Option<Arc<crate::directory::FxDirectory>> {
+                unimplemented!();
+            }
+
+            fn set_parent(&self, _parent: Arc<crate::directory::FxDirectory>) {
+                unimplemented!();
+            }
+
+            fn open_count_add_one(&self) {}
+
+            fn open_count_sub_one(self: Arc<Self>) {}
+
+            fn object_descriptor(&self) -> fxfs::object_store::ObjectDescriptor {
+                unimplemented!();
+            }
+        }
+
+        impl PagerBacked for DefaultPageInFile {
+            fn try_keep_open(self: Arc<Self>) -> Result<OpenedNode<Self>, Arc<Self>> {
+                Ok(OpenedNode(self))
+            }
+
+            fn pager(&self) -> &Pager {
+                &self.pager
+            }
+
+            fn pager_packet_receiver_registration(&self) -> &PagerPacketReceiverRegistration<Self> {
+                &self.pager_packet_receiver_registration
+            }
+
+            fn vmo(&self) -> &zx::Vmo {
+                &self.vmo
+            }
+
+            fn page_in(self: Arc<Self>, range: PageInRange<Self>) {
+                default_page_in(self, range, page_size() * 8);
+            }
+
+            fn mark_dirty(self: Arc<Self>, _range: MarkDirtyRange<Self>) {
+                unreachable!();
+            }
+
+            fn on_zero_children(self: Arc<Self>) {}
+
+            fn byte_size(&self) -> u64 {
+                0
+            }
+
+            async fn aligned_read(
+                &self,
+                _aligned_byte_range: std::ops::Range<u64>,
+            ) -> Result<buffer::Buffer<'_>, Error> {
+                unreachable!();
+            }
+        }
+
+        let scope = ExecutionScope::new();
+        let pager = Arc::new(Pager::new(scope.clone()).unwrap());
+        let page = page_size();
+        // Create the VMO with `initial_size` past `MAX_FILE_SIZE` so Zircon does not cover these
+        // offsets with an untracked zero interval, allowing reads to dispatch real
+        // `ZX_PAGER_VMO_READ` packets through `default_page_in`.
+        let file = Arc::new_cyclic(|weak| {
+            let (vmo, pager_packet_receiver_registration) = pager
+                .create_vmo(
+                    weak.clone(),
+                    MAX_FILE_SIZE + page * 17,
+                    zx::VmoOptions::UNBOUNDED | zx::VmoOptions::TRAP_DIRTY,
+                )
+                .unwrap();
+            DefaultPageInFile { vmo, pager: pager.clone(), pager_packet_receiver_registration }
+        });
+
+        let child = create_child_vmo(file.as_ref(), fio::VmoFlags::READ, true).unwrap();
+        fasync::unblock(move || {
+            let mut buf = [0u8; 16];
+            assert_eq!(child.read(&mut buf, MAX_FILE_SIZE), Err(zx::Status::BUFFER_TOO_SMALL));
+            assert_eq!(
+                child.read(&mut buf, MAX_FILE_SIZE + page * 16),
+                Err(zx::Status::BUFFER_TOO_SMALL)
+            );
+
+            let mut straddle_buf = vec![0u8; (page * 2) as usize];
+            assert_eq!(
+                child.read(&mut straddle_buf, MAX_FILE_SIZE - page),
+                Err(zx::Status::BUFFER_TOO_SMALL)
+            );
+
+            let mut valid_buf = vec![0xffu8; page as usize];
+            child.read(&mut valid_buf, MAX_FILE_SIZE - page * 2).unwrap();
+            assert_eq!(valid_buf, vec![0u8; page as usize]);
+        })
+        .await;
+
+        file.pager_packet_receiver_registration.stop_watching_for_zero_children();
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_pager_range_chunks_iter_near_u64_max() {
+        let scope = ExecutionScope::new();
+        let pager = Arc::new(Pager::new(scope).unwrap());
+        let file = MockFile::new(pager.clone());
+
+        let page = page_size();
+        // Largest page-aligned offset below u64::MAX.
+        let end = u64::MAX - (page - 1);
+        let start = end - page * 3;
+        let pager_range =
+            PageInRange::new(start..end, OpenedNode::new(file.clone()), Epoch::global().guard());
+        let ranges: Vec<Range<u64>> = pager_range
+            .chunks(page * 2)
+            .map(|chunk| {
+                let range = chunk.range();
+                chunk.consume();
+                range
+            })
+            .collect();
+        assert_eq!(ranges, [start..start + page * 2, start + page * 2..end]);
+
+        // Single chunk whose `start + chunk_size` overflows u64 immediately.
+        let single_start = end - page;
+        let pager_range =
+            PageInRange::new(single_start..end, OpenedNode::new(file), Epoch::global().guard());
+        let ranges: Vec<Range<u64>> = pager_range
+            .chunks(page * 2)
+            .map(|chunk| {
+                let range = chunk.range();
+                chunk.consume();
+                range
+            })
+            .collect();
+        assert_eq!(ranges, [single_start..end]);
     }
 }

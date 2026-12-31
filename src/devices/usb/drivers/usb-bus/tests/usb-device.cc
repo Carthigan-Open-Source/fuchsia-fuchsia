@@ -25,7 +25,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <tuple>
 #include <vector>
 
 #include <fbl/auto_lock.h>
@@ -106,22 +105,11 @@ class DeviceTest : public zxtest::Test {
     EXPECT_TRUE(result.is_ok());
   }
 
-  void StopCallbackDispatcher() {
+  void StopHciDispatcher() {
     auto result = fdf::RunOnDispatcherSync((*dispatcher_)->async_dispatcher(),
-                                           [&]() { device_->StopCallbackDispatcher(); });
+                                           [&] { device_->StopHciDispatcher(); });
     EXPECT_TRUE(result.is_ok());
   }
-
-  size_t GetEndpointPendingCount(uint8_t ep_address) {
-    auto* ep = device_->GetEndpoint(ep_address);
-    ZX_ASSERT(ep != nullptr);
-    fbl::AutoLock lock(&ep->lock);
-    return ep->pending_reqs.size();
-  }
-
-  void CancelAll() { ASSERT_OK(device_->UsbCancelAll(1)); }
-
-  size_t get_parent_request_size() { return device_->UsbGetRequestSize(); }
 
   // Fetch the Banjo protocols the same way a child driver would, through the compat callbacks.
   static ddk::UsbProtocolClient GetUsbProtocol(UsbDevice& device) {
@@ -178,21 +166,6 @@ class DeviceTest : public zxtest::Test {
   std::optional<ScopedHciServer> hci_server_;
   fbl::RefPtr<UsbDevice> device_;
 };
-
-// CancelAll-specific test
-
-TEST_F(DeviceTest, CancelAllCancelsAllRequestsThenReturns) {
-  using Request = usb::CallbackRequest<sizeof(max_align_t)>;
-  std::atomic<size_t> completed = 0;
-  for (size_t i = 0; i < 500; i++) {
-    std::optional<Request> request;
-    Request::Alloc(&request, 0, 1, get_parent_request_size(),
-                   [&](Request request) { completed++; });
-    request->Queue(get_usb_protocol());
-  }
-  CancelAll();
-  ASSERT_EQ(completed.load(), 500);
-}
 
 // USB protocol tests
 TEST_F(DeviceTest, ControlOut) {
@@ -251,83 +224,6 @@ TEST_F(DeviceTest, ControlIn) {
   ASSERT_OK(usb.ControlIn(5 | fdescriptor::EndpointDirection::kIn, 97, 8, 12, 9001, buffer,
                           sizeof(buffer), &actual));
   ASSERT_EQ(0, memcmp(buffer, const_data, sizeof(buffer)));
-}
-
-TEST_F(DeviceTest, RequestQueue) {
-  auto usb = get_usb_protocol();
-  using Request = usb::CallbackRequest<sizeof(max_align_t)>;
-  std::optional<Request> request;
-  sync_completion_t completion;
-  usb_request_t* request_ptr;
-  Request::Alloc(&request, 0, 1, get_parent_request_size(), [&](Request owned_request) {
-    ASSERT_EQ(owned_request.request(), request_ptr);
-    sync_completion_signal(&completion);
-  });
-  request_ptr = request->request();
-  request->Queue(usb);
-  auto requests = get_pending_requests();
-  auto usb_request = requests.pop();
-  usb_request->Complete(ZX_OK, 0);
-  sync_completion_wait(&completion, ZX_TIME_INFINITE);
-}
-
-TEST_F(DeviceTest, DestructionCancelsPendingHciRequestsWithoutClientCallback) {
-  auto usb = get_usb_protocol();
-
-  std::optional<usb::Request<>> out_req;
-  std::optional<usb::Request<>> in_req;
-  ASSERT_OK(usb::Request<>::Alloc(&out_req, 0, 0x01, get_parent_request_size()));
-  ASSERT_OK(usb::Request<>::Alloc(&in_req, 0, 0x82, get_parent_request_size()));
-
-  bool callback_called = false;
-  usb_request_complete_callback_t complete_cb = {
-      .callback = [](void* ctx, usb_request_t*) { *static_cast<bool*>(ctx) = true; },
-      .ctx = &callback_called,
-  };
-  usb.RequestQueue(out_req->request(), &complete_cb);
-  usb.RequestQueue(in_req->request(), &complete_cb);
-
-  // Destroying the device must cancel both endpoints in the HCI without invoking client callbacks.
-  ResetDevice();
-
-  EXPECT_TRUE(get_pending_requests().is_empty());
-  EXPECT_FALSE(callback_called);
-}
-
-TEST_F(DeviceTest, StopCallbackDispatcherDrainsPendingRequestsWhenCancelAllFails) {
-  auto usb = get_usb_protocol();
-
-  std::optional<usb::Request<>> out_req;
-  std::optional<usb::Request<>> in_req;
-  ASSERT_OK(usb::Request<>::Alloc(&out_req, 0, 0x01, get_parent_request_size()));
-  ASSERT_OK(usb::Request<>::Alloc(&in_req, 0, 0x82, get_parent_request_size()));
-
-  bool callback_called = false;
-  usb_request_complete_callback_t complete_cb = {
-      .callback = [](void* ctx, usb_request_t*) { *static_cast<bool*>(ctx) = true; },
-      .ctx = &callback_called,
-  };
-  usb.RequestQueue(out_req->request(), &complete_cb);
-  usb.RequestQueue(in_req->request(), &complete_cb);
-  EXPECT_EQ(GetEndpointPendingCount(0x01), 1u);
-  EXPECT_EQ(GetEndpointPendingCount(0x82), 1u);
-
-  hci().set_cancel_all_status(ZX_ERR_IO_NOT_PRESENT);
-  StopCallbackDispatcher();
-
-  EXPECT_EQ(GetEndpointPendingCount(0x01), 0u);
-  EXPECT_EQ(GetEndpointPendingCount(0x82), 0u);
-  EXPECT_FALSE(callback_called);
-
-  // Drop the uncompleted requests from FakeHci and free the client requests before ~UsbDevice()
-  // runs to verify no dangling intrusive nodes remain in Endpoint::pending_reqs.
-  auto hci_reqs = get_pending_requests();
-  for (auto req = hci_reqs.pop(); req; req = hci_reqs.pop()) {
-    std::ignore = req->take();
-  }
-  out_req.reset();
-  in_req.reset();
-  ResetDevice();
 }
 
 TEST_F(DeviceTest, GetSpeed) {
@@ -448,11 +344,6 @@ TEST_F(DeviceTest, GetDescriptors) {
 TEST_F(DeviceTest, GetCurrentFrame) {
   auto usb = get_usb_protocol();
   ASSERT_EQ(usb.GetCurrentFrame(), kCurrentFrame);
-}
-
-TEST_F(DeviceTest, GetRequestSize) {
-  auto usb = get_usb_protocol();
-  ASSERT_EQ(usb.GetRequestSize(), kRequestSize);
 }
 
 TEST_F(DeviceTest, FidlGetSpeed) {
@@ -2767,35 +2658,6 @@ struct Ep0ResetGateState {
   std::atomic<size_t> max_concurrent_ep0_ops = 0;
 };
 
-struct ResetCbState {
-  sync_completion_t done;
-  std::atomic<zx_status_t> status{ZX_ERR_INTERNAL};
-};
-
-using ProbeRequest = usb::CallbackRequest<sizeof(max_align_t)>;
-
-zx_status_t AllocResetProbeRequest(size_t req_size, uint8_t ep_address,
-                                   std::optional<ProbeRequest>* out_req,
-                                   std::shared_ptr<ResetCbState>* out_state) {
-  auto cb_state = std::make_shared<ResetCbState>();
-  const zx_status_t status =
-      ProbeRequest::Alloc(out_req, 0, 0, req_size, [cb_state](ProbeRequest r) {
-        cb_state->status.store(r.request()->response.status);
-        sync_completion_signal(&cb_state->done);
-      });
-  if (status != ZX_OK) {
-    return status;
-  }
-  if (!out_req->has_value()) {
-    return ZX_ERR_NO_MEMORY;
-  }
-  ProbeRequest& req = **out_req;
-  req.request()->reset = true;
-  req.request()->reset_address = ep_address;
-  *out_state = std::move(cb_state);
-  return ZX_OK;
-}
-
 std::shared_ptr<Ep0ResetGateState> InstallEp0ResetGateHook(FakeHci* hci) {
   auto state = std::make_shared<Ep0ResetGateState>();
   hci->set_reset_endpoint_hook([state](uint32_t, uint8_t ep_address) {
@@ -2881,31 +2743,6 @@ TEST_F(StandaloneDeviceTest, UsbResetEndpointZeroSerializesAndAllowsNonZeroEndpo
   EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
 }
 
-TEST_F(StandaloneDeviceTest, CallbackDispatcherResetZeroSerializesUnderEp0CancelLock) {
-  StandaloneUsbDevice fixture;
-  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
-  ddk::UsbProtocolClient usb_proto = fixture.usb_protocol();
-
-  std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
-  std::shared_ptr<ResetCbState> cb_state;
-  std::optional<ProbeRequest> reset0_req;
-  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 0, &reset0_req, &cb_state));
-  if (!reset0_req.has_value()) {
-    return;
-  }
-
-  auto release_reset0 = fit::defer([&] { sync_completion_signal(&state->release_reset0); });
-  reset0_req->Queue(usb_proto);
-  ASSERT_OK(sync_completion_wait(&state->reset0_entered, kTestTimeout.get()));
-
-  ASSERT_NO_FATAL_FAILURE(AssertReset0ContenderBlocks(usb_proto, state));
-  release_reset0.cancel();
-  ASSERT_OK(sync_completion_wait(&cb_state->done, kTestTimeout.get()));
-  EXPECT_OK(cb_state->status.load());
-  EXPECT_EQ(state->reset0_calls.load(), 2u);
-  EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
-}
-
 TEST_F(StandaloneDeviceTest, ControlErrorRecoveryResetZeroSerializesUnderEp0CancelLock) {
   StandaloneUsbDevice fixture;
   ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
@@ -2940,84 +2777,6 @@ TEST_F(StandaloneDeviceTest, ControlErrorRecoveryResetZeroSerializesUnderEp0Canc
   fixture.hci->SetErrorState(ZX_OK);
   EXPECT_EQ(control_status.load(), ZX_ERR_IO_REFUSED);
   EXPECT_EQ(state->reset0_calls.load(), 2u);
-  EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
-}
-
-TEST_F(StandaloneDeviceTest, UsbCancelAllDrainsResetRequestsUnderEp0CancelLock) {
-  StandaloneUsbDevice fixture;
-  ASSERT_NO_FATAL_FAILURE(fixture.Init(dispatcher()));
-  ddk::UsbProtocolClient usb_proto = fixture.usb_protocol();
-
-  std::shared_ptr<Ep0ResetGateState> state = InstallEp0ResetGateHook(fixture.hci.get());
-
-  std::shared_ptr<ResetCbState> drain_reset0_state;
-  std::optional<ProbeRequest> drain_reset0_req;
-  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 0, &drain_reset0_req,
-                                   &drain_reset0_state));
-  if (!drain_reset0_req.has_value()) {
-    return;
-  }
-  ProbeRequest& drain_reset0 = *drain_reset0_req;
-
-  std::shared_ptr<ResetCbState> drain_reset1_state;
-  std::optional<ProbeRequest> drain_reset1_req;
-  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 1, &drain_reset1_req,
-                                   &drain_reset1_state));
-  if (!drain_reset1_req.has_value()) {
-    return;
-  }
-  ProbeRequest& drain_reset1 = *drain_reset1_req;
-
-  std::shared_ptr<ResetCbState> extra_reset_state;
-  std::optional<ProbeRequest> extra_reset_req;
-  ASSERT_OK(AllocResetProbeRequest(fixture.dev->UsbGetRequestSize(), 3, &extra_reset_req,
-                                   &extra_reset_state));
-  if (!extra_reset_req.has_value()) {
-    return;
-  }
-  ProbeRequest& extra_reset = *extra_reset_req;
-
-  std::atomic<zx_status_t> cancel_status = ZX_ERR_INTERNAL;
-  std::thread t_cancel;
-  // Declared before `join_cancel` (so destroyed after `join_cancel` joins `t_cancel`), ensuring
-  // `fixture.Release()` shuts down `callback_dispatcher_` before `drain_reset*` and `extra_reset`
-  // unwind even on early failure.
-  auto release_fixture = fit::defer([&] { fixture.Release(); });
-  auto join_cancel = fit::defer([&] {
-    sync_completion_signal(&state->release_reset0);
-    if (t_cancel.joinable()) {
-      t_cancel.join();
-    }
-  });
-
-  // Queue reset requests during `hci_.CancelAll()` so `UsbCancelAll()` must drain them on
-  // `callback_dispatcher_` before returning.
-  fixture.hci->set_cancel_all_hook([&](uint32_t, uint8_t) {
-    drain_reset0.Queue(usb_proto);
-    drain_reset1.Queue(usb_proto);
-    return ZX_OK;
-  });
-
-  t_cancel = std::thread([&] { cancel_status.store(usb_proto.CancelAll(0)); });
-
-  ASSERT_OK(sync_completion_wait(&state->reset0_entered, kTestTimeout.get()));
-
-  // Verify `CompleteQueuedRequests()` dropped `callback_lock_` before calling `UsbResetEndpoint()`:
-  // `Queue(usb_proto)` acquires `callback_lock_` via `RequestComplete()` -> `QueueCallback()`.
-  extra_reset.Queue(usb_proto);
-
-  ASSERT_NO_FATAL_FAILURE(AssertReset0ContenderBlocks(usb_proto, state));
-  t_cancel.join();
-  join_cancel.cancel();
-  EXPECT_TRUE(sync_completion_signaled(&drain_reset0_state->done));
-  EXPECT_TRUE(sync_completion_signaled(&drain_reset1_state->done));
-  ASSERT_OK(sync_completion_wait(&extra_reset_state->done, kTestTimeout.get()));
-  EXPECT_OK(cancel_status.load());
-  EXPECT_OK(drain_reset0_state->status.load());
-  EXPECT_OK(drain_reset1_state->status.load());
-  EXPECT_EQ(extra_reset_state->status.load(), ZX_ERR_BAD_STATE);
-  EXPECT_EQ(state->reset0_calls.load(), 2u);
-  EXPECT_EQ(state->reset_nonzero_calls.load(), 1u);
   EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
 }
 
@@ -3630,7 +3389,7 @@ TEST_F(StandaloneDeviceTest, UsbServiceGetDescriptorsBeforeInitReturnsBadState) 
   EXPECT_EQ(desc_res->error_value(), ZX_ERR_BAD_STATE);
 }
 
-TEST_F(DeviceTest, StopCallbackDispatcherCancelsAbandonedControlTransfer) {
+TEST_F(DeviceTest, StopHciDispatcherCancelsAbandonedControlTransfer) {
   ScopedControlMock mock(hci(), timer());
   set_timeout_handler([this](sync_completion_t*, zx_duration_t) {
     EXPECT_TRUE(hci().WaitUntilPendingRequestQueued(kTestTimeout));
@@ -3645,20 +3404,19 @@ TEST_F(DeviceTest, StopCallbackDispatcherCancelsAbandonedControlTransfer) {
   ASSERT_TRUE(res.ok());
   ASSERT_TRUE(res->is_error());
   EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
-  EXPECT_EQ(GetEndpointPendingCount(0), 0u);
 
-  // Clear the failing hook so `StopCallbackDispatcher()`'s `CancelEp0InHci()` drains the
-  // abandoned control transfer even though `eps_[0].pending_reqs` is empty.
+  // Clear the failing hook so `StopHciDispatcher()`'s `CancelEp0InHci()` drains the
+  // abandoned control transfer.
   hci().ClearHooks();
   const size_t cancel_before_stop = hci().cancel_all_count();
-  StopCallbackDispatcher();
+  StopHciDispatcher();
   EXPECT_EQ(hci().cancel_all_count(), cancel_before_stop + 1u);
   EXPECT_EQ(hci().last_cancel_all(),
             (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0u}}));
   EXPECT_TRUE(get_pending_requests().is_empty());
 }
 
-TEST_F(DeviceTest, StopCallbackDispatcherSkipsEp0CancelWhenNoTransferAbandoned) {
+TEST_F(DeviceTest, StopHciDispatcherSkipsEp0CancelWhenNoTransferAbandoned) {
   // Normal control transfer completion and a timed-out control transfer that completes during
   // `CancelAll(0)` must leave `has_abandoned_control_` false so teardown skips `CancelAll(0)`.
   {
@@ -3688,9 +3446,8 @@ TEST_F(DeviceTest, StopCallbackDispatcherSkipsEp0CancelWhenNoTransferAbandoned) 
     ASSERT_TRUE(timed_out->is_error());
     EXPECT_EQ(timed_out->error_value(), ZX_ERR_TIMED_OUT);
   }
-  EXPECT_EQ(GetEndpointPendingCount(0), 0u);
   const size_t cancel_before_stop = hci().cancel_all_count();
-  StopCallbackDispatcher();
+  StopHciDispatcher();
   EXPECT_EQ(hci().cancel_all_count(), cancel_before_stop);
 }
 
@@ -4178,329 +3935,27 @@ void AssertEp0CancelSerializesWithResetEndpoint(ddk::UsbProtocolClient usb, Fake
   EXPECT_EQ(state->max_concurrent_ep0_ops.load(), 1u);
 }
 
-TEST_F(DeviceTest, CancelEp0TimeoutAndUsbCancelAllZeroSerializeUnderEp0CancelLock) {
-  auto usb = get_usb_protocol();
-  for (const bool via_control_timeout : {true, false}) {
-    ScopedControlMock mock(hci(), timer());
-    std::atomic<size_t> wait_calls = 0;
-    set_timeout_handler(
-        [via_control_timeout, &wait_calls](sync_completion_t* completion, zx_duration_t duration) {
-          if (via_control_timeout && wait_calls.fetch_add(1) == 0) {
-            return ZX_ERR_TIMED_OUT;
-          }
-          return sync_completion_wait(completion, duration);
-        });
-    std::atomic<zx_status_t> cancel_status = ZX_ERR_INTERNAL;
-    ASSERT_NO_FATAL_FAILURE(
-        AssertEp0CancelSerializesWithResetEndpoint(usb, hci(), ZX_ERR_CANCELED, [&] {
-          if (via_control_timeout) {
-            uint8_t buf[sizeof(usb_device_descriptor_t)] = {};
-            size_t actual = 0;
-            cancel_status.store(usb.ControlIn(
-                kStandardDeviceIn, fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
-                usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice, 0), 0, ZX_MSEC(10),
-                buf, sizeof(buf), &actual));
-          } else {
-            cancel_status.store(usb.CancelAll(0));
-          }
-        }));
-    EXPECT_EQ(cancel_status.load(), ZX_ERR_CANCELED);
-  }
-}
-
-TEST_F(DeviceTest, StopCallbackDispatcherSerializesEp0CancelUnderEp0CancelLock) {
-  auto usb = get_usb_protocol();
-  std::optional<usb::Request<>> ep0_req;
-  ASSERT_OK(usb::Request<>::Alloc(&ep0_req, 0, 0, get_parent_request_size()));
-  ASSERT_TRUE(ep0_req.has_value());
-  if (!ep0_req.has_value()) {
-    return;
-  }
-  std::atomic<bool> callback_called = false;
-  usb_request_complete_callback_t complete_cb = {
-      .callback = [](void* ctx, usb_request_t*) {
-        static_cast<std::atomic<bool>*>(ctx)->store(true);
-      },
-      .ctx = &callback_called,
-  };
-
-  auto stop_dispatcher = fit::defer([&] { StopCallbackDispatcher(); });
-  ScopedControlMock mock(hci(), timer());
-  usb.RequestQueue(ep0_req->request(), &complete_cb);
-  ASSERT_EQ(GetEndpointPendingCount(0), 1u);
-
-  ASSERT_NO_FATAL_FAILURE(AssertEp0CancelSerializesWithResetEndpoint(
-      usb, hci(), ZX_OK, [&] { StopCallbackDispatcher(); }));
-  EXPECT_EQ(GetEndpointPendingCount(0), 0u);
-  EXPECT_TRUE(get_pending_requests().is_empty());
-  EXPECT_FALSE(callback_called.load());
-}
-
-TEST_F(DeviceTest, UsbRequestQueueRejectsInvalidEndpointAddress) {
-  auto usb = get_usb_protocol();
-  const std::thread::id caller_thread = std::this_thread::get_id();
-
-  struct CallbackState {
-    sync_completion_t done;
-    fbl::Mutex lock;
-    zx_status_t status __TA_GUARDED(lock) = ZX_OK;
-    zx_off_t actual __TA_GUARDED(lock) = 0;
-    uint64_t silent_completions_count __TA_GUARDED(lock) = 0;
-    std::thread::id cb_thread __TA_GUARDED(lock);
-  };
-
-  auto make_complete_cb = [](CallbackState* state) -> usb_request_complete_callback_t {
-    return {
-        .callback = [](void* ctx, usb_request_t* completed) {
-          auto* s = static_cast<CallbackState*>(ctx);
-          {
-            fbl::AutoLock guard(&s->lock);
-            s->status = completed->response.status;
-            s->actual = completed->response.actual;
-            s->silent_completions_count = completed->response.silent_completions_count;
-            s->cb_thread = std::this_thread::get_id();
-          }
-          sync_completion_signal(&s->done);
-        },
-        .ctx = state,
-    };
-  };
-
-  constexpr uint8_t kBadEndpoints[] = {
-      0x10, 0x11, 0x21, 0x41, 0x7f, 0x80, 0x90, 0x91, 0xa1, 0xc1, 0xff,
-  };
-  const size_t initial_hci_queues = hci().request_queue_count();
-  for (uint8_t bad_ep : kBadEndpoints) {
-    std::optional<usb::Request<>> req;
-    ASSERT_OK(usb::Request<>::Alloc(&req, 0, bad_ep, get_parent_request_size()));
-    ASSERT_TRUE(req.has_value());
-    if (!req.has_value()) {
-      return;
-    }
-    // Seed non-error response fields so omitting the status/actual/silent-count
-    // overwrite fails the assertions below, and exercise cb_on_error_only = true
-    // to ensure error rejections still invoke the callback.
-    req->request()->cb_on_error_only = (bad_ep == 0x80);
-    req->request()->response.status = ZX_OK;
-    req->request()->response.actual = 42;
-    req->request()->response.silent_completions_count = 9;
-
-    CallbackState state;
-    // If an assertion fails before the callback completes, complete any queued
-    // HCI requests and stop callback_dispatcher_ before |req| and |state|
-    // leave scope.
-    auto stop_on_unwind = fit::defer([&] {
-      hci().pending_requests().CompleteAll(ZX_ERR_CANCELED, 0);
-      StopCallbackDispatcher();
-    });
-    usb_request_complete_callback_t complete_cb = make_complete_cb(&state);
-
-    usb.RequestQueue(req->request(), &complete_cb);
-    ASSERT_OK(sync_completion_wait(&state.done, kTestTimeout.get()));
-    stop_on_unwind.cancel();
-
-    {
-      fbl::AutoLock guard(&state.lock);
-      EXPECT_EQ(state.status, ZX_ERR_INVALID_ARGS);
-      EXPECT_EQ(state.actual, 0u);
-      EXPECT_EQ(state.silent_completions_count, 0u);
-      // Non-direct rejections must still complete on callback_dispatcher_, not
-      // synchronously inline on the caller's stack.
-      EXPECT_NE(state.cb_thread, caller_thread);
-    }
-    EXPECT_EQ(hci().request_queue_count(), initial_hci_queues);
-    EXPECT_TRUE(get_pending_requests().is_empty());
-    EXPECT_EQ(GetEndpointPendingCount(0x00), 0u);
-  }
-
-  // Verify valid boundary endpoint addresses (EP0, EP1 OUT/IN, EP15 OUT/IN)
-  // still enqueue and complete normally.
-  constexpr uint8_t kGoodEndpoints[] = {0x00, 0x01, 0x81, 0x0f, 0x8f};
-  for (uint8_t good_ep : kGoodEndpoints) {
-    constexpr size_t kExpectedActual = 7;
-    std::optional<usb::Request<>> req;
-    const size_t alloc_size = good_ep == 0x00 ? kExpectedActual : 0;
-    ASSERT_OK(usb::Request<>::Alloc(&req, alloc_size, good_ep, get_parent_request_size()));
-    ASSERT_TRUE(req.has_value());
-    if (!req.has_value()) {
-      return;
-    }
-    if (good_ep == 0x00) {
-      req->request()->setup.bm_request_type = kStandardDeviceIn;
-      req->request()->setup.w_length = kExpectedActual;
-    }
-
-    CallbackState state;
-    auto stop_on_unwind = fit::defer([&] {
-      hci().pending_requests().CompleteAll(ZX_ERR_CANCELED, 0);
-      StopCallbackDispatcher();
-    });
-    ScopedControlMock mock(hci(), timer());
-    usb_request_complete_callback_t complete_cb = make_complete_cb(&state);
-
-    usb.RequestQueue(req->request(), &complete_cb);
-    ASSERT_EQ(GetEndpointPendingCount(good_ep), 1u);
-
-    auto hci_req = hci().WaitForPendingRequest(kTestTimeout);
-    ASSERT_TRUE(hci_req.has_value());
-    if (!hci_req.has_value()) {
-      return;
-    }
-    hci_req->Complete(ZX_OK, 7);
-
-    ASSERT_OK(sync_completion_wait(&state.done, kTestTimeout.get()));
-    stop_on_unwind.cancel();
-    {
-      fbl::AutoLock guard(&state.lock);
-      EXPECT_OK(state.status);
-      EXPECT_EQ(state.actual, 7u);
-    }
-    EXPECT_EQ(GetEndpointPendingCount(good_ep), 0u);
-  }
-}
-
-TEST_F(DeviceTest, ControlRequestQueueRejectsInvalidBufferGeometry) {
-  auto usb = get_usb_protocol();
-  const size_t initial_hci_queues = hci().request_queue_count();
-
-  enum class InvalidCase : uint8_t {
-    kHeaderTooSmall,
-    kNullVirt,
-    kOffsetPastSize,
-    kRemainingTooSmall,
-  };
-  constexpr InvalidCase kCases[] = {
-      InvalidCase::kHeaderTooSmall,
-      InvalidCase::kNullVirt,
-      InvalidCase::kOffsetPastSize,
-      InvalidCase::kRemainingTooSmall,
-  };
-
-  for (bool is_in : {false, true}) {
-    for (bool direct : {false, true}) {
-      for (InvalidCase bad_case : kCases) {
-        std::optional<usb::Request<>> req;
-        ASSERT_OK(usb::Request<>::Alloc(&req, 8, 0, get_parent_request_size()));
-        ASSERT_TRUE(req.has_value());
-
-        usb_request_t* raw = req->request();
-        const zx_vaddr_t orig_virt = raw->virt;
-        const zx_off_t orig_offset = raw->offset;
-        const uint64_t orig_size = raw->size;
-        auto restore = fit::defer([&] {
-          raw->virt = orig_virt;
-          raw->offset = orig_offset;
-          raw->size = orig_size;
-        });
-
-        raw->direct = direct;
-        raw->header.ep_address = 0;
-        raw->header.length = 8;
-        raw->setup.bm_request_type = is_in ? kStandardDeviceIn : kStandardDeviceOut;
-        raw->setup.w_length = 8;
-        switch (bad_case) {
-          case InvalidCase::kHeaderTooSmall:
-            raw->header.length = 4;
-            break;
-          case InvalidCase::kNullVirt:
-            raw->virt = 0;
-            break;
-          case InvalidCase::kOffsetPastSize:
-            raw->offset = raw->size + 1;
-            break;
-          case InvalidCase::kRemainingTooSmall:
-            raw->offset = raw->size - 4;
-            break;
-        }
-
-        sync_completion_t done;
-        std::atomic<zx_status_t> status = ZX_OK;
-        std::atomic<size_t> actual = 99;
-        struct Ctx {
-          sync_completion_t* done;
-          std::atomic<zx_status_t>* status;
-          std::atomic<size_t>* actual;
-        } ctx{&done, &status, &actual};
-        usb_request_complete_callback_t cb = {
-            .callback = [](void* raw_ctx, usb_request_t* completed) {
-              auto* c = static_cast<Ctx*>(raw_ctx);
-              c->status->store(completed->response.status);
-              c->actual->store(completed->response.actual);
-              sync_completion_signal(c->done);
-            },
-            .ctx = &ctx,
-        };
-
-        usb.RequestQueue(raw, &cb);
-        ASSERT_OK(sync_completion_wait(&done, kTestTimeout.get()));
-        EXPECT_EQ(status.load(), ZX_ERR_BUFFER_TOO_SMALL);
-        EXPECT_EQ(actual.load(), 0u);
-      }
-    }
-  }
-  EXPECT_EQ(hci().request_queue_count(), initial_hci_queues);
-}
-
-TEST_F(DeviceTest, CancelAllEp0DrainsHciAndCallbackDispatchersBeforeReturning) {
+TEST_F(DeviceTest, CancelEp0TimeoutSerializesUnderEp0CancelLock) {
   auto usb = get_usb_protocol();
   ScopedControlMock mock(hci(), timer());
-
-  constexpr size_t kNumReqs = 32;
-  for (bool direct : {false, true}) {
-    using Request = usb::CallbackRequest<sizeof(max_align_t)>;
-    std::atomic<size_t> completed = 0;
-    std::atomic<size_t> canceled = 0;
-    const size_t base_count = hci().pending_enqueued_count();
-
-    for (size_t i = 0; i < kNumReqs; ++i) {
-      std::optional<Request> req;
-      ASSERT_OK(Request::Alloc(&req, 0, 0, get_parent_request_size(), [&](Request owned) {
-        if (owned.request()->response.status == ZX_ERR_CANCELED) {
-          canceled.fetch_add(1);
-        }
-        completed.fetch_add(1);
+  std::atomic<size_t> wait_calls = 0;
+  set_timeout_handler([&wait_calls](sync_completion_t* completion, zx_duration_t duration) {
+    if (wait_calls.fetch_add(1) == 0) {
+      return ZX_ERR_TIMED_OUT;
+    }
+    return sync_completion_wait(completion, duration);
+  });
+  std::atomic<zx_status_t> cancel_status = ZX_ERR_INTERNAL;
+  ASSERT_NO_FATAL_FAILURE(
+      AssertEp0CancelSerializesWithResetEndpoint(usb, hci(), ZX_ERR_CANCELED, [&] {
+        uint8_t buf[sizeof(usb_device_descriptor_t)] = {};
+        size_t actual = 0;
+        cancel_status.store(usb.ControlIn(
+            kStandardDeviceIn, fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+            usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice, 0), 0, ZX_MSEC(10), buf,
+            sizeof(buf), &actual));
       }));
-      req->request()->direct = direct;
-      req->request()->setup.bm_request_type = kStandardDeviceOut;
-      req->request()->setup.w_length = 0;
-      req->Queue(usb);
-    }
-
-    ASSERT_TRUE(hci().WaitUntilPendingEnqueuedCount(base_count + kNumReqs, kTestTimeout));
-    ASSERT_OK(usb.CancelAll(0));
-    EXPECT_EQ(completed.load(), kNumReqs);
-    EXPECT_EQ(canceled.load(), kNumReqs);
-    EXPECT_EQ(GetEndpointPendingCount(0), 0u);
-  }
-}
-
-TEST_F(DeviceTest, StopCallbackDispatcherCancelsActiveDirectEp0Request) {
-  auto usb = get_usb_protocol();
-  ScopedControlMock mock(hci(), timer());
-
-  std::optional<usb::Request<>> req;
-  ASSERT_OK(usb::Request<>::Alloc(&req, 0, 0, get_parent_request_size()));
-  req->request()->direct = true;
-  req->request()->setup.bm_request_type = kStandardDeviceOut;
-  req->request()->setup.w_length = 0;
-
-  usb_request_complete_callback_t cb = {
-      .callback = [](void*, usb_request_t*) {},
-      .ctx = nullptr,
-  };
-  usb.RequestQueue(req->request(), &cb);
-
-  ASSERT_TRUE(hci().WaitUntilPendingRequestQueued(kTestTimeout));
-  // Direct EP0 requests bypass eps_[0].pending_reqs, so teardown must still cancel EP0 via
-  // active_direct_ep0_reqs_.
-  EXPECT_EQ(GetEndpointPendingCount(0), 0u);
-
-  const size_t cancel_before_stop = hci().cancel_all_count();
-  StopCallbackDispatcher();
-  EXPECT_EQ(hci().cancel_all_count(), cancel_before_stop + 1u);
-  EXPECT_EQ(hci().last_cancel_all(),
-            (std::optional<std::pair<uint32_t, uint8_t>>{{kDeviceId, 0u}}));
-  EXPECT_TRUE(get_pending_requests().is_empty());
+  EXPECT_EQ(cancel_status.load(), ZX_ERR_CANCELED);
 }
 
 }  // namespace

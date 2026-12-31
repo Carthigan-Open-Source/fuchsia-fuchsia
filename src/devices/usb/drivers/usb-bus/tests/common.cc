@@ -253,7 +253,6 @@ void FakeHci::UsbHciRequestQueue(usb_request_t* usb_request_,
     return;
   }
   pending_requests_.push(std::move(request));
-  pending_enqueued_count_.fetch_add(1, std::memory_order_release);
   sync_completion_signal(&request_queued_completion_);
 }
 

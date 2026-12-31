@@ -21,7 +21,6 @@
 #include <fbl/array.h>
 #include <fbl/macros.h>
 #include <fbl/ref_ptr.h>
-#include <usb/usb-request.h>
 #include <usb/usb.h>
 
 namespace usb_bus {

@@ -15,6 +15,8 @@ visibility([
     "//src/developer/ffx/lib/profiler/...",
     "//src/memory/lib/pprof/...",
     "//src/memory/sampler/...",
+    "//src/power/broker/...",
+    "//src/power/system-activity-governor/...",
     "//src/starnix/modules/perfetto_consumer/lib/perfetto/...",
     "//src/sys/pkg/lib/update-package/...",
     "//vendor/...",

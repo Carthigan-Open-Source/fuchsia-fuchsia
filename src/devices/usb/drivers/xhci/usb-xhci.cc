@@ -1226,7 +1226,7 @@ void UsbXhci::WaitForControllerHalt(std::string_view caller) {
 
 bool UsbXhci::AssertControllerHaltedOrTerminate(std::string_view caller) const {
   const bool halted = IsControllerHalted();
-  if (HasDeviceState() && mmio_.has_value() && !halted) {
+  if (HasPendingDma() && mmio_.has_value() && !halted) {
     fdf::error(
         "xHCI controller did not halt during {}; self-terminating to quarantine pinned DMA pages",
         caller);
@@ -1354,10 +1354,13 @@ void UsbXhci::TeardownHardwareAndDispatchers(std::string_view caller, bool wait_
   // guarantees Zircon closes the BTI and quarantines all pinned DMA pages instead of hanging
   // driver_host or unpinning active DMA in destructors.
   (void)AssertControllerHaltedOrTerminate(caller);
-  if (HasDeviceState() && mmio_.has_value()) {
+  // Order AssertControllerHaltedOrTerminate()'s USBSTS.HCH MMIO read before
+  // HasPendingDma() acquires quarantine_lock_ (matching DrainPendingOnce()).
+  ReadDataSynchronizationBarrier();
+  if (HasPendingDma() && mmio_.has_value()) {
     // Re-drain before ShutdownDdkInteractionDispatcher() in case hardware asserted USBSTS.HCHalted
-    // after the first DrainUntilQuiescent() skipped transfer rings, so any in-flight
-    // bus.AddDevice() waiting on EP0 is unblocked first.
+    // after the first DrainUntilQuiescent() skipped transfer rings or quarantined DMA, so any
+    // in-flight bus.AddDevice() waiting on EP0 is unblocked first.
     DrainUntilQuiescent();
   }
   ShutdownDdkInteractionDispatcher();
@@ -1366,7 +1369,7 @@ void UsbXhci::TeardownHardwareAndDispatchers(std::string_view caller, bool wait_
 }
 
 void UsbXhci::CleanupFailedInit() {
-  const bool has_hardware = HasDeviceState() && mmio_.has_value();
+  const bool has_hardware = HasPendingDma() && mmio_.has_value();
   fdf::info(
       "xhci: Init() failed, signaling bringup_ and stopping {} interrupters (has_hardware={})",
       interrupters_.size(), has_hardware);
@@ -1392,7 +1395,7 @@ void UsbXhci::Stop(fdf::StopCompleter completer) {
   sync_completion_signal(&bringup_);
   CancelDeferredHaltPollOnDispatcher();
   CancelSetInterfaceStartPollOnDispatcher(ZX_ERR_BAD_STATE);
-  const bool has_hardware = HasDeviceState() && mmio_.has_value();
+  const bool has_hardware = HasPendingDma() && mmio_.has_value();
   TeardownHardwareAndDispatchers("Stop", /*wait_for_halt=*/has_hardware,
                                  /*remask_after_stop=*/has_hardware);
   stopped_cleanly_.store(true, std::memory_order_release);
@@ -1401,14 +1404,10 @@ void UsbXhci::Stop(fdf::StopCompleter completer) {
   completer(zx::ok());
 }
 
-// Per the Intel xHCI 1.2 Specification, Sections 5.4.1 (Table 5-20, USBCMD.R/S) and 5.4.2 (Table
-// 5-21, USBSTS.HCH,
-// https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf),
-// clearing R/S stops the xHC within 16 ms after pending pipelined USB transactions finish,
-// asserting HCH = 1. Only complete/unpin endpoint Transfer Ring requests once HCH = 1 is confirmed;
-// if a halt timed out, leave active transfer rings and client DMA buffers pinned (quarantined).
+// Caller must confirm IsControllerHalted() and issue BarrierBeforeRelease()
+// before draining active rings.
 bool UsbXhci::DrainAllDeviceTransferRings() const {
-  if (!HasDeviceState() || !IsControllerHalted()) {
+  if (!HasDeviceState()) {
     return false;
   }
   bool pending = false;
@@ -1431,8 +1430,85 @@ bool UsbXhci::DrainPendingOnce() {
       trb.completer.value().complete_error(ZX_ERR_IO_NOT_PRESENT);
     }
   }
-  pending |= DrainAllDeviceTransferRings();
+  // Per Intel xHCI 1.2 §§5.4.1-5.4.2 (USBCMD.R/S, USBSTS.HCH), clearing R/S
+  // stops the xHC within 16 ms after pipelined transactions finish, asserting
+  // HCH = 1. Order any caller's prior USBSTS.HCH = 1 MMIO read before
+  // HasPendingDma() touches quarantine_lock_ (DSB on AArch64; fence ir,iorw
+  // on RISC-V RVWMO because main-memory mutex ops do not order device I/O),
+  // and skip reading USBSTS when empty.
+  ReadDataSynchronizationBarrier();
+  if (HasPendingDma() && IsControllerHalted()) {
+    // Order the halt observation to completion before acquiring
+    // quarantine_lock_, completing requests, or unpinning DMA in
+    // DrainAllDeviceTransferRings(), ReleaseQuarantinedDeviceStateDma(), or a
+    // subsequent ResetAllDevices().
+    BarrierBeforeRelease();
+    pending |= DrainAllDeviceTransferRings();
+    pending |= ReleaseQuarantinedDeviceStateDma();
+  }
   return pending;
+}
+
+// Intentionally stored in a single halt-released bag (matching
+// DrainDisabledSubtree() not escalating a failed Disable Slot on a running
+// unhalted controller to Shutdown()): a Banjo request quarantined while the
+// controller keeps running stays pending (and quarantined FIDL requests,
+// buffers, and VMOs stay pinned) until halt (such as Stop(), Shutdown(), or
+// ~UsbXhci()), and an in-flight Disable Slot that later succeeds does not
+// release its slot's DMA.
+void UsbXhci::QuarantineDeviceStateDma(uint8_t slot, QuarantinedDma dma) {
+  if (dma.empty()) {
+    return;
+  }
+  fdf::warn(
+      "Quarantining DMA for slot {} on DeviceState destruction while controller is unhalted "
+      "({} contexts, {} ring buffers, {} pending requests, {} VMOs)",
+      slot, dma.context_buffers.size(), dma.ring_buffers.size_slow(), dma.pending_requests.size(),
+      dma.pinned_vmos.size());
+  {
+    auto append = [](auto& dst, auto& src) {
+      dst.reserve(dst.size() + src.size());
+      for (auto& item : src) {
+        dst.push_back(std::move(item));
+      }
+    };
+    fbl::AutoLock _(&quarantine_lock_);
+    append(quarantined_dma_.context_buffers, dma.context_buffers);
+    quarantined_dma_.ring_buffers.splice(quarantined_dma_.ring_buffers.end(), dma.ring_buffers);
+    append(quarantined_dma_.pending_requests, dma.pending_requests);
+    append(quarantined_dma_.pinned_vmos, dma.pinned_vmos);
+  }
+  // Re-check halt state after dropping quarantine_lock_ so entries deposited
+  // concurrently with a DrainPendingOnce() halt transition do not stay pinned.
+  // Order the mutex unlock before the USBSTS.HCH MMIO read (DSB on AArch64;
+  // fence iorw,iorw on RISC-V RVWMO because main-memory release does not
+  // order device I/O). Only DrainPendingOnce() needs the drained-requests
+  // result.
+  DataSynchronizationBarrier();
+  if (IsControllerHalted()) {
+    // Order the halt observation to completion before acquiring
+    // quarantine_lock_, completing requests, or unpinning quarantined DMA.
+    BarrierBeforeRelease();
+    (void)ReleaseQuarantinedDeviceStateDma();
+  }
+}
+
+bool UsbXhci::ReleaseQuarantinedDeviceStateDma() {
+  QuarantinedDma released;
+  {
+    fbl::AutoLock _(&quarantine_lock_);
+    released = std::exchange(quarantined_dma_, {});
+  }
+  const bool drained_requests = !released.pending_requests.empty();
+  for (auto& req : released.pending_requests) {
+    CompleteAbortedRequest(std::move(req));
+  }
+  return drained_requests;
+}
+
+size_t UsbXhci::QuarantinedEntryCountForTesting() const {
+  fbl::AutoLock _(&quarantine_lock_);
+  return quarantined_dma_.entry_count();
 }
 
 void UsbXhci::DrainUntilQuiescent() {
@@ -1457,7 +1533,7 @@ UsbXhci::~UsbXhci() {
   running_ = false;
   sync_completion_signal(&bringup_);
   CancelSetInterfaceStartPollOnDispatcher(ZX_ERR_BAD_STATE);
-  if (!mmio_.has_value() || !HasDeviceState()) {
+  if (!mmio_.has_value() || !HasPendingDma()) {
     ShutdownDdkInteractionDispatcher();
     FinalizeTeardown();
     return;
@@ -1523,7 +1599,7 @@ void UsbXhci::UsbHciRequestQueue(usb_request_t* usb_request,
       ep = &state->GetEndpoint(ep_index - 1);
     }
   }
-  if (!ep->QueueRequest(std::move(request))) {
+  if (!ep->QueueRequestOnState(*state, std::move(request))) {
     return;
   }
   if (!running_) {
@@ -2404,11 +2480,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
             // We can now move everything off of the transfer ring starting at the dequeue pointer
             Endpoint::ScopedTransferCompletion completion_guard;
             fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
-            struct DequeueSnapshot {
-              CRCR crcr;
-              uint64_t dequeue_generation;
-            };
-            std::optional<zx::result<DequeueSnapshot>> new_dequeue;
+            std::optional<zx::result<TransferRing::EnqueueSnapshot>> new_dequeue;
             Endpoint* ep = nullptr;
             {
               fbl::AutoLock _(&state->transaction_lock());
@@ -2427,21 +2499,17 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
                 auto& transfer_ring = ep->transfer_ring();
                 trbs = TakeCancelableTrbsLocked(*state, ep, completion_guard);
                 if (!trbs.is_empty()) {
-                  // Capture the enqueue pointer, PCS, and dequeue generation under
-                  // transaction_lock() before CompleteCanceledTrbs() without
-                  // expanding the ring so re-entrant queues cannot move
-                  // SetTRDequeuePointer past them (endpoint doorbell fencing is
-                  // tracked separately).
-                  zx::result<CRCR> enqueue =
-                      transfer_ring.PeekEnqueueCommandRingControlRegister(CapLength());
-                  if (enqueue.is_error()) {
-                    new_dequeue = enqueue.take_error();
-                  } else {
-                    new_dequeue = zx::ok(DequeueSnapshot{
-                        .crcr = enqueue.value(),
-                        .dequeue_generation = transfer_ring.dequeue_generation(),
-                    });
-                  }
+                  // Capture enqueue pointer, PCS, and dequeue generation under
+                  // transaction_lock() and a single TransferRing::mutex_ lock
+                  // before CompleteCanceledTrbs() without expanding the ring so
+                  // re-entrant queues cannot move SetTRDequeuePointer past them
+                  // (endpoint doorbell fencing is tracked separately).
+                  // Draining above leaves last_pending_seq == 0; only crcr
+                  // and dequeue_generation are used below.
+                  // TODO(https://fxrev.dev/2011901): Snapshot before
+                  // draining for CompleteCancelToSnapshot() and retire
+                  // AdvanceDequeueIfUnchanged().
+                  new_dequeue = transfer_ring.PeekEnqueueSnapshot(CapLength());
                 }
               }
             }

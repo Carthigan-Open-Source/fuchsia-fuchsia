@@ -37,6 +37,8 @@ struct TRBContext : fbl::DoublyLinkedListable<std::unique_ptr<TRBContext>>,
   std::optional<usb::RequestVariant> request;
   std::optional<fpromise::completer<TRB*, zx_status_t>> completer;
   uint64_t token;
+  // Monotonic per-TransferRing sequence assigned when queued to pending_trbs_.
+  uint64_t pending_seq = 0;
 
   // The last TRB in the TD, i.e. the TRB with IOC (interrupt on completion) set to true. This is
   // the TRB that will pointed to by a transfer event on completion.

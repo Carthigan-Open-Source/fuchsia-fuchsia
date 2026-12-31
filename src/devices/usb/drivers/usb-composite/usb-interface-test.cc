@@ -334,19 +334,6 @@ TEST_F(NoAssociationInterfaceTest, UsbProtocolTest) {
   EXPECT_EQ(actual, read_buffer.size());
   EXPECT_BYTES_EQ(read_buffer.data(), expected_read_buffer.data(), actual);
 
-  usb_request_t expected_req = {
-      .header = {
-          .ep_address = kTestInterface.ep1.b_endpoint_address,
-      },
-      .size = 1243,
-      .offset = 235,
-  };
-  usb_request_complete_callback_t expected_callback = {
-      .ctx = &expected_req,
-  };
-  usb_.ExpectRequestQueue(expected_req, expected_callback);
-  usb_client_.RequestQueue(&expected_req, &expected_callback);
-
   usb_.ExpectGetSpeed(USB_SPEED_SUPER);
   EXPECT_EQ(usb_client_.GetSpeed(), USB_SPEED_SUPER);
 
@@ -401,14 +388,8 @@ TEST_F(NoAssociationInterfaceTest, UsbProtocolTest) {
   EXPECT_EQ(actual, expected_config.size());
   EXPECT_BYTES_EQ(expected_config.data(), config.data(), expected_config.size());
 
-  usb_.ExpectCancelAll(ZX_OK, kTestInterface.ep1.b_endpoint_address);
-  EXPECT_OK(usb_client_.CancelAll(kTestInterface.ep1.b_endpoint_address));
-
   usb_.ExpectGetCurrentFrame(52);
   EXPECT_EQ(usb_client_.GetCurrentFrame(), 52);
-
-  usb_.ExpectGetRequestSize(983);
-  EXPECT_EQ(usb_client_.GetRequestSize(), 983);
 
   ExpectSetInterface(0, 1, dut_.get());
   EXPECT_OK(usb_client_.SetInterface(0, 1));
@@ -431,114 +412,6 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
   EXPECT_FALSE(dut_->ContainsEndpoint(kForeignEp));
   EXPECT_FALSE(dut_->ContainsEndpoint(kReservedAliasEp));
   EXPECT_FALSE(dut_->ContainsEndpoint(kReservedAliasEp2));
-
-  // Banjo RequestQueue: owned endpoints (including alternate settings) succeed.
-  {
-    usb_request_t req = {.header = {.ep_address = kOwnedAltEp}};
-    usb_request_complete_callback_t cb = {};
-    usb_.ExpectRequestQueue(req, cb);
-    usb_client_.RequestQueue(&req, &cb);
-  }
-
-  auto expect_rejected = [&](usb_request_t req, zx_status_t expected_status = ZX_ERR_INVALID_ARGS) {
-    struct CallbackCtx {
-      bool completed = false;
-      zx_status_t expected_status;
-    } ctx{.expected_status = expected_status};
-    usb_request_complete_callback_t cb = {
-        .callback = [](void* raw_ctx, usb_request_t* request) {
-          auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
-          EXPECT_STATUS(request->response.status, cb_ctx->expected_status);
-          cb_ctx->completed = true;
-        },
-        .ctx = &ctx,
-    };
-    usb_client_.RequestQueue(&req, &cb);
-    EXPECT_TRUE(ctx.completed);
-  };
-
-  // Banjo RequestQueue: foreign, invalid, and reserved-bit aliased endpoints are rejected.
-  for (uint8_t bad_ep : {kForeignEp, uint8_t{0x80}, kReservedAliasEp, kReservedAliasEp2}) {
-    expect_rejected({.header = {.ep_address = bad_ep}});
-  }
-
-  // Banjo RequestQueue: reset request validates reset_address even when header.ep_address is owned.
-  {
-    usb_request_t req = {
-        .header = {.ep_address = kOwnedEp0},
-        .reset = true,
-        .reset_address = kForeignEp,
-    };
-    expect_rejected(req);
-
-    // Owned reset_address and EP0 reset_address are forwarded.
-    usb_request_complete_callback_t cb = {};
-    req.reset_address = kOwnedEp0;
-    usb_.ExpectRequestQueue(req, cb);
-    usb_client_.RequestQueue(&req, &cb);
-
-    req.reset_address = 0;
-    usb_.ExpectRequestQueue(req, cb);
-    usb_client_.RequestQueue(&req, &cb);
-  }
-
-  // Banjo RequestQueue: EP0 raw control transfers enforce control recipient checks.
-  {
-    usb_request_t req = {
-        .header = {.ep_address = 0},
-        .setup = {
-            .bm_request_type = kStandardInterfaceOut,
-            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
-            .w_value = 0,
-            .w_index = 1,
-        },
-    };
-    expect_rejected(req);
-
-    // Raw standard SET_INTERFACE on an owned interface is rejected so callers use UsbSetInterface.
-    req.setup.w_index = 0;
-    expect_rejected(req, ZX_ERR_NOT_SUPPORTED);
-
-    // Direction bit D7 is ignored for zero-length control transfers; IN SET_INTERFACE is also
-    // rejected.
-    req.setup.bm_request_type = kStandardInterfaceIn;
-    expect_rejected(req, ZX_ERR_INVALID_ARGS);
-
-    // Foreign endpoint recipient via raw EP0 request is rejected.
-    req.setup = {
-        .bm_request_type = kStandardEndpointOut,
-        .b_request = 1,
-        .w_value = 0,
-        .w_index = kForeignEp,
-    };
-    expect_rejected(req);
-
-    // Standard SET_CONFIGURATION via raw EP0 request is blocked.
-    req.setup = {
-        .bm_request_type = kStandardDeviceOut,
-        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
-        .w_value = 1,
-        .w_index = 0,
-    };
-    expect_rejected(req, ZX_ERR_NOT_SUPPORTED);
-
-    // Mismatched header.length vs setup.w_length on EP0 is rejected.
-    req.setup = {
-        .bm_request_type = kClassInterfaceOut,
-        .b_request = 1,
-        .w_value = 0,
-        .w_index = 0,
-        .w_length = 4,
-    };
-    req.header.length = 0;
-    expect_rejected(req, ZX_ERR_INVALID_ARGS);
-
-    // Valid EP0 control request for owned interface is forwarded.
-    req.setup.w_length = 0;
-    usb_request_complete_callback_t cb = {};
-    usb_.ExpectRequestQueue(req, cb);
-    usb_client_.RequestQueue(&req, &cb);
-  }
 
   // ControlOut / ControlIn: interface recipient checks low byte of wIndex (allowing entity ID in
   // high byte for class requests such as USB Audio/Video).
@@ -698,7 +571,7 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
     }
   }
 
-  // Banjo SetInterface, ResetEndpoint, CancelAll, GetMaxTransferSize.
+  // Banjo SetInterface, ResetEndpoint, GetMaxTransferSize.
   EXPECT_EQ(usb_client_.SetInterface(1, 0), ZX_ERR_INVALID_ARGS);
 
   usb_.ExpectResetEndpoint(ZX_OK, 0);
@@ -706,13 +579,6 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
   EXPECT_EQ(usb_client_.ResetEndpoint(0x80), ZX_ERR_INVALID_ARGS);
   EXPECT_EQ(usb_client_.ResetEndpoint(kForeignEp), ZX_ERR_INVALID_ARGS);
   EXPECT_EQ(usb_client_.ResetEndpoint(kReservedAliasEp), ZX_ERR_INVALID_ARGS);
-
-  EXPECT_EQ(usb_client_.CancelAll(0), ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(usb_client_.CancelAll(0x80), ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(usb_client_.CancelAll(kForeignEp), ZX_ERR_INVALID_ARGS);
-  EXPECT_EQ(usb_client_.CancelAll(kReservedAliasEp), ZX_ERR_INVALID_ARGS);
-  usb_.ExpectCancelAll(ZX_OK, kOwnedAltEp);
-  EXPECT_OK(usb_client_.CancelAll(kOwnedAltEp));
 
   usb_.ExpectGetMaxTransferSize(64, 0);
   EXPECT_EQ(usb_client_.GetMaxTransferSize(0), 64u);
@@ -932,12 +798,6 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
   dut_->AsyncRemove();
   EXPECT_FALSE(dut_->ContainsInterface(0));
   EXPECT_FALSE(dut_->ContainsEndpoint(kOwnedEp0));
-  expect_rejected({.header = {.ep_address = kOwnedEp0}}, ZX_ERR_IO_NOT_PRESENT);
-  expect_rejected({.header = {.ep_address = 0}}, ZX_ERR_IO_NOT_PRESENT);
-  expect_rejected({.header = {.ep_address = kOwnedEp0}, .reset = true, .reset_address = kOwnedEp0},
-                  ZX_ERR_IO_NOT_PRESENT);
-  expect_rejected({.header = {.ep_address = kOwnedEp0}, .reset = true, .reset_address = 0},
-                  ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(usb_client_.ControlOut(kClassInterfaceOut, 1, 0, 0, ZX_TIME_INFINITE, nullptr, 0),
             ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(usb_client_.ControlOut(kVendorDeviceOut, 1, 0, 0, ZX_TIME_INFINITE, nullptr, 0),
@@ -961,7 +821,6 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
   EXPECT_EQ(usb_client_.SetInterface(0, 1), ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(usb_client_.ResetEndpoint(0), ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(usb_client_.ResetEndpoint(kOwnedEp0), ZX_ERR_IO_NOT_PRESENT);
-  EXPECT_EQ(usb_client_.CancelAll(kOwnedEp0), ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(usb_client_.GetMaxTransferSize(0), 0u);
   EXPECT_EQ(usb_client_.GetMaxTransferSize(kOwnedEp0), 0u);
 

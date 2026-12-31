@@ -4055,14 +4055,12 @@ From //build/bazel/bazel_build_action_labels.gni:11
 
 ### extra_kernel_test_images
 
-Each kernel_zbi_test() will stamp out a zbi_test() per entry in the provided
-list of kernel images; this list unconditionally extends that selection.
-This enables devs and builders to introduce more kinds of tests in the GN
-graph without affecting gen times by default.
+TODO(https://fxbug.dev/562626906): Deprecated no-op; remove once external
+callers (e.g., integration) stop setting this build arg.
 
 **Current value (from the default):** `[]`
 
-From //build/testing/boot_tests/kernel_zbi_test.gni:33
+From //build/testing/boot_tests/kernel_zbi_test.gni:28
 
 ### extra_package_labels
 
@@ -9185,13 +9183,12 @@ From //build/toolchain/ccache.gni:9
 
 ### use_common_extra_kernel_test_images
 
-Run tests against the common set of kernel images that are useful for
-testing outside of eng. This controls the default value of
-extra_kernel_test_images.
+TODO(https://fxbug.dev/562626906): Deprecated no-op; remove once external
+callers (e.g., integration) stop setting this build arg.
 
 **Current value (from the default):** `false`
 
-From //build/testing/boot_tests/kernel_zbi_test.gni:25
+From //build/testing/boot_tests/kernel_zbi_test.gni:24
 
 ### use_direct_for_carnelian_examples
 

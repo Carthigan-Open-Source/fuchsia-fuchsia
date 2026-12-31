@@ -4,5 +4,7 @@
 
 //! Service Registration Protocol (SRP) integration tests.
 
+mod conflicts;
 mod helpers;
 mod leases;
+mod registration;

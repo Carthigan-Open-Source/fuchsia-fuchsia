@@ -9,6 +9,9 @@
 
 #include "fuchsia_controller.h"
 
+// Defined in fuchsia_controller_py.cc.
+extern struct PyModuleDef fuchsia_controller_internal;
+
 namespace mod {
 
 // Definition of the module-wide state.

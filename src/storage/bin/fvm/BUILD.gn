@@ -4,16 +4,40 @@
 
 import("//build/bazel/bazel_inputs.gni")
 import("//build/sdk/sdk_host_tool.gni")
+import("//build/testing/host_test_data.gni")
 
-sdk_host_tool("fvm_sdk") {
-  category = "partner"
-  output_name = "fvm"
-  deps = [ ":fvm" ]
+if (is_host) {
+  sdk_host_tool("fvm_sdk") {
+    category = "partner"
+    output_name = "fvm"
+    deps = [ ":fvm" ]
+  }
+
+  bazel_input_file("bazel_input") {
+    generator = ":fvm"
+    outputs = [ "${root_out_dir}/fvm" ]
+  }
+
+  # bazel2gn does not translate host_test_data_files() referencing binary
+  # targets.
+  host_test_data("fvm_host_test_data") {
+    sources = [
+      "$root_out_dir/blobfs",
+      "$root_out_dir/fvm",
+      "$root_out_dir/minfs",
+    ]
+    deps = [
+      ":fvm",
+      "//src/storage/blobfs/tools:blobfs",
+      "//src/storage/minfs/tools:minfs",
+    ]
+    outputs = [ "$root_out_dir/fvm_test_data/{{source_file_part}}" ]
+  }
 }
 
-bazel_input_file("bazel_input") {
-  generator = ":fvm"
-  outputs = [ "${root_out_dir}/fvm" ]
+group("tests") {
+  testonly = true
+  deps = [ ":fvm_host_test($host_toolchain)" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -60,4 +84,17 @@ executable("fvm") {
     "//zircon/system/ulib/fbl",
     "//zircon/third_party/ulib/safemath",
   ]
+}
+if (is_host) {
+  rustc_test("fvm_host_test") {
+    sources = [ "src/fvm_test.rs" ]
+    source_root = "src/fvm_test.rs"
+    edition = "2024"
+    data_deps = [ ":fvm_host_test_data" ]
+    deps = [
+      "//src/storage/fvm:fvm_lib",
+      "//third_party/rust_crates:tempfile",
+      "//third_party/rust_crates:zerocopy",
+    ]
+  }
 }

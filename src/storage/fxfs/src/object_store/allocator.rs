@@ -987,20 +987,23 @@ impl Allocator {
         Ok(())
     }
 
-    pub async fn on_replay_complete(self: &Arc<Self>) -> Result<(), Error> {
+    pub fn on_replay_complete(&self) {
         // When opened writable, the device is flushed before any writes.
-        {
-            let mut inner = self.inner.lock();
-            inner.volumes_deleted_pending_sync.clear();
-            inner.marked_for_deletion = inner.info.marked_for_deletion.clone();
-        }
+        let mut inner = self.inner.lock();
+        inner.volumes_deleted_pending_sync.clear();
+        inner.marked_for_deletion = inner.info.marked_for_deletion.clone();
+        assert_eq!(std::mem::replace(&mut inner.opened, true), false);
+    }
 
-        // Build free extent structure from disk.
-        if !self.rebuild_strategy().await.context("Build free extents")? {
-            info!("Device contains no free space.");
+    /// Rebuilds the in-memory free-extent strategy from the allocator tree and verifies that the
+    /// device has free space available for writes.  Returns `FxfsError::Inconsistent` if any live
+    /// allocation is malformed or extends past `self.device_size`, or if no free space remains.
+    pub(crate) async fn init_free_space(self: &Arc<Self>) -> Result<(), Error> {
+        let _guard = self.allocation_mutex.lock().await;
+        self.rebuild_strategy().await.context("Build free extents")?;
+        if !self.inner.lock().strategy.has_free_space() {
+            return Err(FxfsError::Inconsistent).context("Device appears to contain no free space");
         }
-
-        assert_eq!(std::mem::replace(&mut self.inner.lock().opened, true), false);
         Ok(())
     }
 
@@ -1057,16 +1060,6 @@ impl Allocator {
         Ok(())
     }
 
-    /// Returns an error if the in-memory free extents are empty, which is only authoritative right
-    /// after they have been rebuilt (e.g. after replay).  For now, we expect writable filesystems
-    /// to have *some* free space at all times.
-    pub fn ensure_free_space(&self) -> Result<(), Error> {
-        if !self.inner.lock().strategy.has_free_space() {
-            return Err(FxfsError::Inconsistent).context("Device appears to contain no free space");
-        }
-        Ok(())
-    }
-
     /// Removes `range` from `self.temporary_allocations`, splitting its enclosing entry into
     /// `existing.start..range.start` and/or `range.end..existing.end` when `range` is a strict
     /// sub-range (as for [`Preallocation`] takes and unused tails).  Requires holding `self.inner`
@@ -1107,6 +1100,17 @@ impl Allocator {
         }
     }
 
+    fn validate_allocation_range(&self, device_range: &Extent) -> Result<(), Error> {
+        ensure!(
+            device_range.start < device_range.end && device_range.end <= self.device_size,
+            anyhow!(FxfsError::Inconsistent).context(format!(
+                "Allocation {device_range:?} is invalid for device size {}",
+                self.device_size
+            ))
+        );
+        Ok(())
+    }
+
     /// Walk all allocations to generate the set of free regions between allocations.
     /// It is safe to re-run this on live filesystems but it should not be called concurrently
     /// with allocations, trims or other rebuild_strategy invocations -- use allocation_mutex.
@@ -1124,33 +1128,21 @@ impl Allocator {
         let mut merger = layer_set.merger();
         let mut iter = self.filter(merger.query(Query::FullScan).await?, false).await?;
         let mut last_offset = 0;
-        while last_offset < self.device_size {
-            let next_range = match iter.get() {
-                None => {
-                    assert!(last_offset <= self.device_size);
-                    let range = last_offset..self.device_size;
-                    last_offset = self.device_size;
-                    iter.advance().await?;
-                    range
-                }
-                Some(ItemRef { key, .. }) => {
-                    let device_range = &key.device_range;
-                    if device_range.end < last_offset {
-                        iter.advance().await?;
-                        continue;
-                    }
-                    if device_range.start <= last_offset {
-                        last_offset = device_range.end;
-                        iter.advance().await?;
-                        continue;
-                    }
-                    let range = last_offset..device_range.start;
-                    last_offset = device_range.end;
-                    iter.advance().await?;
-                    range
-                }
-            };
-            to_add.push(next_range);
+        while let Some(ItemRef { key, .. }) = iter.get() {
+            let device_range = &key.device_range;
+            self.validate_allocation_range(device_range)?;
+            if device_range.end <= last_offset {
+                iter.advance().await?;
+                continue;
+            }
+            if device_range.start <= last_offset {
+                last_offset = device_range.end;
+                iter.advance().await?;
+                continue;
+            }
+            to_add.push(last_offset..device_range.start);
+            last_offset = device_range.end;
+            iter.advance().await?;
             // Avoid taking a lock on inner for every free range.
             if to_add.len() > 100 {
                 let mut inner = self.inner.lock();
@@ -1158,6 +1150,9 @@ impl Allocator {
                     changed |= inner.strategy.force_free(range)?;
                 }
             }
+        }
+        if last_offset < self.device_size {
+            to_add.push(last_offset..self.device_size);
         }
         let mut inner = self.inner.lock();
         for range in to_add {
@@ -1237,6 +1232,7 @@ impl Allocator {
                         range
                     }
                     Some(ItemRef { key: AllocatorKey { device_range, .. }, .. }) => {
+                        self.validate_allocation_range(device_range)?;
                         let (start, end) = (device_range.start, device_range.end);
                         if end <= last_offset {
                             iter.advance().await?;
@@ -5506,5 +5502,140 @@ mod tests {
             assert_eq!(inner.committed_deallocated_bytes, 0);
         }
         fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_rebuild_strategy_rejects_out_of_bounds_and_malformed_allocations() {
+        const STORE_OBJECT_ID: u64 = 99;
+        const BS: u64 = 4096;
+
+        // 1. Allocation completely past `device_size` (leaving a gap before `device_size`) must
+        // fail and must never add out-of-bounds free space to `BestFit`.
+        {
+            let (fs, allocator) = test_fs().await;
+            let device_size = allocator.get_disk_bytes();
+            allocator
+                .tree
+                .insert(Item::new(
+                    AllocatorKey { device_range: (device_size + BS..device_size + 2 * BS).into() },
+                    AllocatorValue::Abs { count: 1, owner_object_id: STORE_OBJECT_ID },
+                ))
+                .expect("insert oob");
+            allocator.inner.lock().strategy = super::strategy::BestFit::default();
+            let err = {
+                let _guard = allocator.allocation_mutex.lock().await;
+                allocator.rebuild_strategy().await.expect_err("rebuild_strategy should fail")
+            };
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+            {
+                let mut inner = allocator.inner.lock();
+                while let Ok(range) = inner.strategy.allocate(BS) {
+                    assert!(
+                        range.end <= device_size,
+                        "BestFit handed out OOB range {range:?} for device_size {device_size}"
+                    );
+                }
+            }
+            fs.close().await.expect("close failed");
+        }
+
+        // 2. Allocation straddling `device_size` must fail.
+        {
+            let (fs, allocator) = test_fs().await;
+            let device_size = allocator.get_disk_bytes();
+            allocator
+                .tree
+                .insert(Item::new(
+                    AllocatorKey { device_range: (device_size - BS..device_size + BS).into() },
+                    AllocatorValue::Abs { count: 1, owner_object_id: STORE_OBJECT_ID },
+                ))
+                .expect("insert straddling");
+            let err = {
+                let _guard = allocator.allocation_mutex.lock().await;
+                allocator.rebuild_strategy().await.expect_err("rebuild_strategy should fail")
+            };
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+            fs.close().await.expect("close failed");
+        }
+
+        // 3. Allocation starting at `device_size` when earlier allocations already reach
+        // `device_size` must still be scanned and rejected.
+        {
+            let (fs, allocator) = test_fs().await;
+            let device_size = allocator.get_disk_bytes();
+            let last_end = collect_allocations(&allocator).await.last().map(|r| r.end).unwrap_or(0);
+            allocator
+                .tree
+                .insert(Item::new(
+                    AllocatorKey { device_range: (last_end..device_size).into() },
+                    AllocatorValue::Abs { count: 1, owner_object_id: STORE_OBJECT_ID },
+                ))
+                .expect("insert tail");
+            allocator
+                .tree
+                .insert(Item::new(
+                    AllocatorKey { device_range: (device_size..device_size + BS).into() },
+                    AllocatorValue::Abs { count: 1, owner_object_id: STORE_OBJECT_ID },
+                ))
+                .expect("insert trailing oob");
+            let err = {
+                let _guard = allocator.allocation_mutex.lock().await;
+                allocator.rebuild_strategy().await.expect_err("rebuild_strategy should fail")
+            };
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+            fs.close().await.expect("close failed");
+        }
+
+        // 4. Empty (`start == end`) and inverted (`start > end`) allocations must fail.
+        #[allow(clippy::reversed_empty_ranges)]
+        let bad_ranges = [BS * 200..BS * 200, BS * 201..BS * 200];
+        for bad_range in bad_ranges {
+            let (fs, allocator) = test_fs().await;
+            allocator
+                .tree
+                .insert(Item::new(
+                    AllocatorKey { device_range: bad_range.into() },
+                    AllocatorValue::Abs { count: 1, owner_object_id: STORE_OBJECT_ID },
+                ))
+                .expect("insert malformed");
+            let err = {
+                let _guard = allocator.allocation_mutex.lock().await;
+                allocator.rebuild_strategy().await.expect_err("rebuild_strategy should fail")
+            };
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+            fs.close().await.expect("close failed");
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_take_for_trimming_rejects_out_of_bounds_and_malformed_allocations() {
+        const STORE_OBJECT_ID: u64 = 99;
+        const BS: u64 = 4096;
+
+        let make_bad_ranges: [fn(u64) -> Range<u64>; 4] = [
+            |device_size| device_size + BS..device_size + 2 * BS,
+            |device_size| device_size - BS..device_size + BS,
+            |device_size| device_size - BS..device_size - BS,
+            |device_size| device_size..device_size - BS,
+        ];
+        for make_bad_range in make_bad_ranges {
+            let (fs, allocator) = test_fs().await;
+            let device_size = allocator.get_disk_bytes();
+            allocator
+                .tree
+                .insert(Item::new(
+                    AllocatorKey { device_range: make_bad_range(device_size).into() },
+                    AllocatorValue::Abs { count: 1, owner_object_id: STORE_OBJECT_ID },
+                ))
+                .expect("insert bad allocation");
+            let err = allocator
+                .take_for_trimming(0, device_size, usize::MAX, u64::MAX)
+                .await
+                .map(|_| ())
+                .expect_err("take_for_trimming should fail");
+            assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+            assert_eq!(allocator.trim_reserved_bytes(), 0);
+            fs.close().await.expect("close failed");
+        }
     }
 }

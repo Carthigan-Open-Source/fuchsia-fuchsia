@@ -27,8 +27,18 @@ pub const WLAN_INTERFACE_NAME: &str = "wlan0";
 /// Name of the netstack child of a realm.
 pub(crate) const NETSTACK_CHILD: &str = "netstack";
 
+/// Name of the mDNS child of a realm that runs `mdns`.
+pub(crate) const MDNS_CHILD: &str = "mdns";
+
 /// The netstack subpackage's component URL, relative to the test package.
 const NETSTACK_URL: &str = "netstack-debug#meta/netstack3-debug.cm";
+
+/// The mDNS subpackage's component URL, relative to the test package.
+const MDNS_URL: &str = "mdns#meta/mdns.cm";
+
+/// Protocols `mdns` exposes to a realm when tests connect to it directly.
+const MDNS_PROTOCOLS: &[&str] =
+    &["fuchsia.net.mdns.ProxyHostPublisher", "fuchsia.net.mdns.ServiceSubscriber2"];
 
 /// What netstack exposes to the realm. A subset of what it serves: the protocols the node
 /// components and the fixture use.
@@ -62,6 +72,31 @@ pub(crate) fn data_storage() -> fnetemul::Capability {
 
 pub(crate) fn to_strings(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
+}
+
+pub(crate) fn protocol_dep(child: &str, protocol: &str) -> fnetemul::Capability {
+    fnetemul::Capability::ChildDep(fnetemul::ChildDep {
+        name: Some(child.to_string()),
+        capability: Some(fnetemul::ExposedCapability::Protocol(protocol.to_string())),
+        ..Default::default()
+    })
+}
+
+/// The mDNS child of a realm, named [`MDNS_CHILD`], obtaining its host name from
+/// `name_provider_child`.
+pub(crate) fn mdns_child(name_provider_child: &str) -> fnetemul::ChildDef {
+    fnetemul::ChildDef {
+        source: Some(fnetemul::ChildSource::Component(MDNS_URL.to_string())),
+        name: Some(MDNS_CHILD.to_string()),
+        exposes: Some(to_strings(MDNS_PROTOCOLS)),
+        uses: Some(fnetemul::ChildUses::Capabilities(vec![
+            log_sink(),
+            protocol_dep(NETSTACK_CHILD, "fuchsia.net.interfaces.State"),
+            protocol_dep(NETSTACK_CHILD, "fuchsia.posix.socket.Provider"),
+            protocol_dep(name_provider_child, "fuchsia.device.NameProvider"),
+        ])),
+        ..Default::default()
+    }
 }
 
 /// The netstack child of a realm, named [`NETSTACK_CHILD`].

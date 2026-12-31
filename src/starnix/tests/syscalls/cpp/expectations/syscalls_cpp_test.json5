@@ -94,6 +94,12 @@
                 // TODO(https://fxbug.dev/495916611)
                 "ProcfsTest.ProcSysNetInvalidWriteReturnsEinval",
 
+                // TODO(https://fxbug.dev/600148456): Read-only ELF `.text`
+                // (`ZX_VMO_CHILD_REFERENCE` from package blob; see https://fxbug.dev/485996618)
+                // and `[vdso]` (`SNAPSHOT_AT_LEAST_ON_WRITE` child of pager-backed `libvdso.so`)
+                // currently report `Rss: 0 kB` via `ZX_INFO_VMAR_MAPS` on Starnix.
+                "ProcTestBase.SmapsElfTextAndVdsoAccounting",
+
                 // TODO(https://fxbug.dev/445790710): Implement ptrace poke across 2 mappings.
                 "PtraceTest.PokeAcrossMappings",
 

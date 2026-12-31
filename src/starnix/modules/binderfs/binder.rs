@@ -1166,6 +1166,18 @@ impl BinderDriver {
                             })?;
                         }
 
+                        // Drain any delayed releases queued during the write phase (for example,
+                        // files closed by `BC_FREE_BUFFER`, failed transactions, or unused
+                        // `ResolvedSourceFiles`) before `handle_thread_read` potentially blocks
+                        // waiting for the next command. Flush any staged swap first when releases
+                        // are pending so closing a slow file (such as a FUSE file) cannot delay a
+                        // staged local call or reply in the same batch; when nothing is pending,
+                        // keep the staged swap intact for `handle_thread_read`.
+                        if current_task.has_pending_delayed_releasers() {
+                            context.flush_staged_swaps();
+                            current_task.trigger_delayed_releaser();
+                        }
+
                         if input.read_size > input.read_consumed {
                             // The calling thread wants to read some data from the binder driver,
                             // blocking if there is nothing immediately available.

@@ -24,6 +24,7 @@ fx_cc_library(
     name = "hwreg-i2c",
     visibility = [
         "//src/devices/i2c/lib/hwreg-i2c/test:__pkg__",
+        "//src/devices/lib/hwreg-inspect:__pkg__",
         "//src/devices/power/drivers/fusb302:__pkg__",
         "//src/media/audio/drivers/codecs/da7219:__pkg__",
     ],

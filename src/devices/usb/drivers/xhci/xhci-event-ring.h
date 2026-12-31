@@ -7,6 +7,7 @@
 
 #include <lib/dma-buffer/buffer.h>
 #include <lib/driver/mmio/cpp/mmio.h>
+#include <lib/fpromise/bridge.h>
 #include <lib/fpromise/promise.h>
 #include <lib/synchronous-executor/executor.h>
 #include <lib/trace/event.h>
@@ -21,6 +22,7 @@
 #include <fbl/ref_ptr.h>
 #include <usb/usb.h>
 
+#include "src/devices/usb/drivers/xhci/registers.h"
 #include "src/devices/usb/drivers/xhci/xhci-context.h"
 #include "src/devices/usb/drivers/xhci/xhci-hub.h"
 #include "src/devices/usb/drivers/xhci/xhci-port-state.h"
@@ -125,7 +127,28 @@ class EventRing {
   // bursts cannot starve other realtime interrupter dispatcher tasks.
   static constexpr size_t kMaxAvoidYieldLoops = 8;
 
+  // Marks |port_id| disconnected, clears its slot_id, and schedules
+  // DeviceOffline() when the prior slot_id is nonzero. Acquires
+  // hci_->port_state_mutex(); callers must not hold it or enumeration_mutex_.
+  void DisconnectPort(uint8_t port_id) __TA_EXCLUDES(enumeration_mutex_);
+  // Queues non-null |ctx| (with populated completer and 1-based port_number),
+  // at the front if |preempt|. Returns true if the caller must start
+  // CallPortStatusChanged() after releasing enumeration_mutex_.
+  [[nodiscard]] bool EnqueuePortStatusChangeLocked(std::unique_ptr<TRBContext> ctx, bool preempt)
+      __TA_REQUIRES(enumeration_mutex_);
+  // Schedules |consumer| (ScheduleTask() logs non-IO_NOT_PRESENT errors;
+  // CallPortStatusChanged() abandons the completer on ZX_ERR_BAD_STATE) and
+  // starts CallPortStatusChanged() if |should_start|. Callers must not hold
+  // enumeration_mutex_ or hci_->port_state_mutex().
+  void StartQueuedPortStatusChange(fpromise::consumer<TRB*, zx_status_t> consumer,
+                                   bool should_start) __TA_EXCLUDES(enumeration_mutex_);
   void SchedulePortStatusChange(uint8_t port_id, bool preempt = false);
+  // Clears the PORTSC change bits set in |sc|; callers must reject 0xFFFFFFFF
+  // reads first. When CSC=1, acquires hci_->port_state_mutex() to clear
+  // PortState::retry; callers must not hold it or enumeration_mutex_. If PEC=1,
+  // clears only OCC, CSC, PLC, and CEC, then returns ZX_ERR_BAD_STATE.
+  [[nodiscard]] zx_status_t ClearPortChangeBits(uint8_t port_id, const PORTSC& sc)
+      __TA_EXCLUDES(enumeration_mutex_);
   fpromise::promise<void, zx_status_t> HandlePortStatusChangeEvent(uint8_t port_id);
   fpromise::promise<void, zx_status_t> WaitForPortStatusChange(uint8_t port_id);
   void SchedulePortStatusChangePoll(uint8_t port_id, uint64_t wait_generation, uint32_t attempt);

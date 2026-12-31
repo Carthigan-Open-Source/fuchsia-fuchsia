@@ -150,6 +150,17 @@ class EventRingTestPeer {
     return ring.AddSegment();
   }
   static bool Reevaluate(const EventRing& ring) { return ring.reevaluate_; }
+  static fpromise::promise<void, zx_status_t> HandlePortStatusChangeEvent(EventRing& ring,
+                                                                          uint8_t port_id) {
+    return ring.HandlePortStatusChangeEvent(port_id);
+  }
+  static fpromise::promise<void, zx_status_t> WaitForPortStatusChange(EventRing& ring,
+                                                                      uint8_t port_id) {
+    return ring.WaitForPortStatusChange(port_id);
+  }
+  static void SchedulePortStatusChange(EventRing& ring, uint8_t port_id, bool preempt = false) {
+    ring.SchedulePortStatusChange(port_id, preempt);
+  }
 };
 
 namespace {
@@ -342,7 +353,7 @@ class EventRingHarness : public ::testing::Test {
 
   void TearDown() override { ASSERT_TRUE(driver_test().StopDriver().is_ok()); }
 
-  void Interrupt() { ring_->HandleIRQ(); }
+  zx_status_t Interrupt() { return ring_->HandleIRQ(); }
 
   zx_status_t Ring0Bringup() {
     zx_status_t status = ring_->Ring0Bringup();
@@ -746,8 +757,18 @@ class EventRingHarness : public ::testing::Test {
   }
   void SetControllerEnabled(bool enabled) { controller_enabled_ = enabled; }
   void SetControllerHalted(bool halted) { controller_halted_ = halted; }
-  void RecordShutdown() { shutdown_called_ = true; }
-  bool shutdown_called() const { return shutdown_called_; }
+  // Like UsbXhci::Shutdown(), only the first call's status takes effect.
+  void RecordShutdown(zx_status_t status) {
+    shutdown_count_++;
+    if (!shutdown_status_.has_value()) {
+      shutdown_status_ = status;
+    }
+  }
+  bool shutdown_called() const { return shutdown_status_.has_value(); }
+  size_t shutdown_count() const { return shutdown_count_; }
+  std::optional<zx_status_t> shutdown_status() const { return shutdown_status_; }
+  void RecordDeviceOffline(uint32_t slot) { offline_slots_.push_back(slot); }
+  const std::vector<uint32_t>& offline_slots() const { return offline_slots_; }
 
   fdf_testing::ForegroundDriverTest<EventRingTestConfig>& driver_test() { return driver_test_; }
   PORTSC& port_sc() { return port_sc_; }
@@ -870,6 +891,20 @@ class EventRingHarness : public ::testing::Test {
     return res->status.load(std::memory_order_acquire);
   }
 
+  // Runs |promise| on the event ring executor until idle. Returns its status,
+  // or std::nullopt if it is still pending or abandoned.
+  std::optional<zx_status_t> RunPromiseUntilIdle(fpromise::promise<void, zx_status_t> promise) {
+    using Result = fpromise::result<void, zx_status_t>;
+    auto status = std::make_shared<std::optional<zx_status_t>>();
+    auto record_status = [status](Result& result) -> Result {
+      *status = result.is_ok() ? ZX_OK : result.error();
+      return fpromise::ok();
+    };
+    event_ring()->ScheduleTask(promise.then(std::move(record_status)).box());
+    event_ring()->RunUntilIdle();
+    return *status;
+  }
+
   size_t ActivityGovernorConnectCount() {
     return driver_test().RunInEnvironmentTypeContext<size_t>(
         [](EventRingTestEnvironment& env) { return env.activity_governor().connect_count(); });
@@ -932,7 +967,9 @@ class EventRingHarness : public ::testing::Test {
   std::optional<fake_mmio::FakeMmioRegRegion> controller_region_;
   bool controller_enabled_ = true;
   bool controller_halted_ = false;
-  bool shutdown_called_ = false;
+  std::optional<zx_status_t> shutdown_status_;
+  size_t shutdown_count_ = 0;
+  std::vector<uint32_t> offline_slots_;
   bool defer_delayed_tasks_ = false;
   size_t delayed_task_count_ = 0;
   uint16_t last_delayed_task_interrupter_ = UINT16_MAX;
@@ -1028,12 +1065,13 @@ zx_status_t UsbXhci::PostDelayedTask(uint16_t target_interrupter, zx::time deadl
 }
 
 fpromise::promise<void, zx_status_t> UsbXhci::DeviceOffline(uint32_t slot) {
+  GetTestHarness<EventRingHarness>()->RecordDeviceOffline(slot);
   return fpromise::make_error_promise<zx_status_t>(ZX_ERR_NOT_SUPPORTED);
 }
 
 void UsbXhci::Shutdown(zx_status_t status) {
   running_ = false;
-  GetTestHarness<EventRingHarness>()->RecordShutdown();
+  GetTestHarness<EventRingHarness>()->RecordShutdown(status);
 }
 
 // TransferRing Methods
@@ -4395,6 +4433,191 @@ TEST_F(EventRingHarness, LostTrbDrainsWithoutAdvancingDequeuePointer) {
 
   endpoints.client.reset();
   driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(SinglePortEventRingHarness, PortStatusChangeEventShutsDownOnSurpriseRemoval) {
+  PORTSC port1_sc;
+  size_t port1_writes = 0;
+  BindPortScReg(1, &port1_sc, nullptr, &port1_writes);
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+
+  port1_sc.set_reg_value(UINT32_MAX);
+  InsertPortStatusChangeEvent(1);
+  EXPECT_OK(Interrupt());
+  EXPECT_EQ(shutdown_status(), std::optional<zx_status_t>(ZX_ERR_IO_NOT_PRESENT));
+  EXPECT_EQ(shutdown_count(), 1u);
+  EXPECT_FALSE(driver_test().driver()->Running());
+  EXPECT_EQ(port1_writes, 0u);
+  EXPECT_FALSE(HasCommand());
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    const PortState& ps1 = driver_test().driver()->GetPortState(1);
+    EXPECT_FALSE(ps1.is_connected);
+    EXPECT_FALSE(ps1.is_USB3);
+  }
+  // HandlePortStatusChangeEvent() itself fails with ZX_ERR_IO_NOT_PRESENT
+  // rather than leaving its promise pending, and does not shut down again.
+  EXPECT_EQ(RunPromiseUntilIdle(EventRingTestPeer::HandlePortStatusChangeEvent(*event_ring(), 1)),
+            std::optional<zx_status_t>(ZX_ERR_IO_NOT_PRESENT));
+  EXPECT_EQ(shutdown_count(), 1u);
+  EXPECT_EQ(port1_writes, 0u);
+}
+
+TEST_F(SinglePortEventRingHarness, DisconnectClearsSlotId) {
+  PORTSC port1_sc;
+  BindPortScReg(1, &port1_sc, nullptr, nullptr);
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    PortState& ps1 = driver_test().driver()->GetPortState(1);
+    ps1.is_connected = true;
+    ps1.link_active = true;
+    ps1.is_USB3 = true;
+    ps1.slot_id = 7;
+  }
+
+  port1_sc.set_CCS(false).set_CSC(true).set_PED(false);
+  InsertPortStatusChangeEvent(1);
+  EXPECT_OK(Interrupt());
+  EXPECT_EQ(offline_slots(), (std::vector<uint32_t>{7u}));
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    const PortState& ps1 = driver_test().driver()->GetPortState(1);
+    EXPECT_FALSE(ps1.is_connected);
+    EXPECT_FALSE(ps1.link_active);
+    EXPECT_FALSE(ps1.is_USB3);
+    EXPECT_EQ(ps1.slot_id, 0u);
+  }
+
+  // A second disconnect on the same port must not call DeviceOffline() again.
+  // The fake DeviceOffline() never clears slot_id (the real one normally does
+  // via DisableSlotCommand()), so this checks DisconnectPort()'s own clear.
+  port1_sc.set_CCS(false).set_CSC(true).set_PED(false);
+  InsertPortStatusChangeEvent(1);
+  EXPECT_OK(Interrupt());
+  EXPECT_EQ(offline_slots(), (std::vector<uint32_t>{7u}));
+}
+
+TEST_F(SinglePortEventRingHarness, SchedulePortStatusChangeShutsDownOnAllocateContextOom) {
+  PORTSC port1_sc;
+  size_t port1_reads = 0;
+  size_t port1_writes = 0;
+  BindPortScReg(1, &port1_sc, &port1_reads, &port1_writes);
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+  ASSERT_EQ(pending_delayed_task_count(), 1u);
+
+  const size_t reads_before = port1_reads;
+  auto restore_alloc = fit::defer([this] {
+    driver_test().driver()->GetCommandRing()->SetFailAllocateContextForTesting(false);
+  });
+  driver_test().driver()->GetCommandRing()->SetFailAllocateContextForTesting(true);
+  port1_sc.set_CCS(true).set_CSC(true).set_PED(true).set_PLS(PORTSC::U0).set_PortSpeed(4);
+  ASSERT_TRUE(RunNextDelayedTask());
+  EXPECT_EQ(shutdown_status(), std::optional<zx_status_t>(ZX_ERR_NO_MEMORY));
+  EXPECT_EQ(shutdown_count(), 1u);
+  // Only ScheduleInitialConnectPoll() read PORTSC; SchedulePortStatusChange()
+  // shut down on OOM without scheduling HandlePortStatusChangeEvent().
+  EXPECT_EQ(port1_reads, reads_before + 1u);
+  EXPECT_EQ(port1_writes, 0u);
+  EXPECT_FALSE(HasCommand());
+  EXPECT_EQ(pending_delayed_task_count(), 0u);
+
+  // A subsequent OOM once no longer running does not invoke Shutdown() again.
+  EventRingTestPeer::SchedulePortStatusChange(*event_ring(), 1);
+  EXPECT_EQ(shutdown_count(), 1u);
+}
+
+TEST_F(SinglePortEventRingHarness, SchedulePortStatusChangeRetryShutsDownOnAllocateContextOom) {
+  PORTSC port1_sc;
+  size_t port1_writes = 0;
+  BindPortScReg(1, &port1_sc, nullptr, &port1_writes);
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+
+  // Leave port 1 connected (is_connected = true, so IsPortPollable() is false)
+  // and parked in WaitForPortStatusChange().
+  port1_sc.set_CCS(true)
+      .set_CSC(true)
+      .set_PED(false)
+      .set_PR(false)
+      .set_PLS(PORTSC::Polling)
+      .set_PortSpeed(3);
+  InsertPortStatusChangeEvent(1);
+  EXPECT_OK(Interrupt());
+  ASSERT_FALSE(HasCommand());
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    const PortState& ps1 = driver_test().driver()->GetPortState(1);
+    ASSERT_TRUE(ps1.is_connected);
+    ASSERT_NE(ps1.wait_for_port_status_change_, nullptr);
+  }
+
+  // Complete the wait while AllocateContext() fails; the retry call to
+  // SchedulePortStatusChange(1, /*preempt=*/true) must shut down with
+  // ZX_ERR_NO_MEMORY rather than silently dropping the retry.
+  const size_t writes_before_retry = port1_writes;
+  auto restore_alloc = fit::defer([this] {
+    driver_test().driver()->GetCommandRing()->SetFailAllocateContextForTesting(false);
+  });
+  driver_test().driver()->GetCommandRing()->SetFailAllocateContextForTesting(true);
+  port1_sc.set_PR(false).set_PRC(true).set_PED(true).set_PLS(PORTSC::U0).set_PortSpeed(3);
+  InsertPortStatusChangeEvent(1);
+  EXPECT_OK(Interrupt());
+  EXPECT_EQ(shutdown_status(), std::optional<zx_status_t>(ZX_ERR_NO_MEMORY));
+  EXPECT_EQ(shutdown_count(), 1u);
+  EXPECT_EQ(port1_writes, writes_before_retry);
+  EXPECT_FALSE(HasCommand());
+}
+
+TEST_F(SinglePortEventRingHarness, WaitForPortStatusChangeShutsDownOnAllocateContextOom) {
+  PORTSC port1_sc;
+  bool fail_next_alloc = false;
+  auto restore_alloc = fit::defer([this] {
+    driver_test().driver()->GetCommandRing()->SetFailAllocateContextForTesting(false);
+  });
+  BindPortScReg(1, &port1_sc, nullptr, nullptr, [&] {
+    if (fail_next_alloc) {
+      fail_next_alloc = false;
+      driver_test().driver()->GetCommandRing()->SetFailAllocateContextForTesting(true);
+    }
+  });
+  set_defer_delayed_tasks(true);
+  driver_test().driver()->SignalBringupForTesting();
+  ASSERT_OK(Ring0Bringup());
+
+  // Trigger needs_enum (USB 2.0 Polling) and inject AllocateContext() OOM just
+  // before WaitForPortStatusChange() allocates its wait context.
+  port1_sc.set_CCS(true)
+      .set_CSC(true)
+      .set_PED(false)
+      .set_PR(false)
+      .set_PLS(PORTSC::Polling)
+      .set_PortSpeed(3);
+  InsertPortStatusChangeEvent(1);
+  fail_next_alloc = true;
+  EXPECT_OK(Interrupt());
+  EXPECT_FALSE(fail_next_alloc);
+  EXPECT_EQ(shutdown_status(), std::optional<zx_status_t>(ZX_ERR_NO_MEMORY));
+  EXPECT_EQ(shutdown_count(), 1u);
+  EXPECT_FALSE(HasCommand());
+  {
+    fbl::AutoLock l(&driver_test().driver()->port_state_mutex());
+    const PortState& ps1 = driver_test().driver()->GetPortState(1);
+    EXPECT_TRUE(ps1.is_connected);
+    EXPECT_EQ(ps1.wait_for_port_status_change_, nullptr);
+  }
+  // A direct call once stopped still propagates ZX_ERR_NO_MEMORY without
+  // invoking Shutdown() a second time.
+  EXPECT_EQ(RunPromiseUntilIdle(EventRingTestPeer::WaitForPortStatusChange(*event_ring(), 1)),
+            std::optional<zx_status_t>(ZX_ERR_NO_MEMORY));
+  EXPECT_EQ(shutdown_count(), 1u);
 }
 
 }  // namespace

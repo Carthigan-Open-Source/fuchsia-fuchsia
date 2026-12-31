@@ -5,7 +5,7 @@
 # LINT.IfChange(python_config)
 config("python_config") {
   defines = [
-    "Py_LIMITED_API=0x030b00f0",
+    "Py_LIMITED_API=0x030c0000",
     "PY_SSIZE_T_CLEAN",
   ]
 }
@@ -44,6 +44,15 @@ config("fuchsia_controller_abi_config") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+_PYTHON_DEFINES = [
+  "Py_LIMITED_API=0x030c0000",
+  "PY_SSIZE_T_CLEAN",
+]
+
+# To avoid "Assignment had no effect" from GN.
+# It's possible this variable is only used in if conditions (e.g. is_host).
+not_needed([ "_PYTHON_DEFINES" ])
+
 static_library("fuchsia_controller_abi") {
   public = [
     "fuchsia_controller_abi/abi.h",
@@ -53,10 +62,7 @@ static_library("fuchsia_controller_abi") {
     ":fuchsia_controller_abi_config",
     ":python_config",
   ]
-  defines = [
-    "Py_LIMITED_API=0x030b00f0",
-    "PY_SSIZE_T_CLEAN",
-  ]
+  defines = _PYTHON_DEFINES
   public_configs = [
     ":fuchsia_controller_abi_config",
     ":python_config",

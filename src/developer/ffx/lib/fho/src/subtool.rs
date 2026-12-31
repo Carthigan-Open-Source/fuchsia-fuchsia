@@ -193,7 +193,7 @@ struct FhoTool<M: FfxTool> {
     redacted_args: Vec<String>,
     subcommand_chain: Vec<String>,
     enhanced_args: Option<Vec<String>>,
-    main: M,
+    cmd: M::Command,
 }
 
 pub(crate) struct MetadataRunner {
@@ -202,6 +202,10 @@ pub(crate) struct MetadataRunner {
 }
 
 impl ToolRunner for MetadataRunner {
+    fn logs_strict_equivalent(&self) -> bool {
+        false
+    }
+
     fn run<'a>(self: Box<Self>, _metrics: MetricsSession) -> LocalBoxFuture<'a, Result<ExitStatus>>
     where
         Self: 'a,
@@ -226,25 +230,41 @@ impl<T: FfxTool> ToolRunner for FhoTool<T> {
             let writer = <<T as FfxMain>::Writer as TryFromEnv>::try_from_env(&self.env)
                 .await
                 .map_err(|e| Error::Unexpected(anyhow::Error::new(e)))?;
-            let res: Result<ExitStatus> = if self.env.ffx_command().global.schema {
-                if self.main.has_schema() {
-                    self.main
-                        .try_print_schema(writer)
-                        .await
-                        .map(|_| ExitStatus::from_raw(0))
-                        .map_err(|e| e.into())
-                } else {
-                    Err(user_error!("--schema is not supported for this command (subtool)."))
-                }
-            } else {
-                let r = self.main.main(writer).await;
-                match r {
-                    Ok(()) => Ok(ExitStatus::from_raw(0)),
-                    Err(e) => {
-                        let fho_err: Error = e.into();
-                        log::error!("[{}]: {:?}", fho_err.diagnostic_code(), fho_err);
-                        Err(fho_err)
+            let res: Result<ExitStatus> = match Box::pin(T::from_env(self.env.clone(), self.cmd))
+                .await
+            {
+                Ok(main) => {
+                    if self.env.ffx_command().global.schema {
+                        if main.has_schema() {
+                            main.try_print_schema(writer)
+                                .await
+                                .map(|_| ExitStatus::from_raw(0))
+                                .map_err(|e| e.into())
+                        } else {
+                            Err(user_error!(
+                                "--schema is not supported for this command (subtool)."
+                            ))
+                        }
+                    } else {
+                        match self.env.update_log_file(main.log_basename()) {
+                            Ok(()) => match main.main(writer).await {
+                                Ok(()) => Ok(ExitStatus::from_raw(0)),
+                                Err(e) => {
+                                    let fho_err: Error = e.into();
+                                    log::error!("[{}]: {:?}", fho_err.diagnostic_code(), fho_err);
+                                    Err(fho_err)
+                                }
+                            },
+                            Err(e) => {
+                                log::error!("[{}]: {:?}", e.diagnostic_code(), e);
+                                Err(e)
+                            }
+                        }
                     }
+                }
+                Err(e) => {
+                    log::error!("[{}]: {:?}", e.diagnostic_code(), e);
+                    Err(e)
                 }
             };
             let res = metrics
@@ -278,9 +298,8 @@ impl<T: FfxTool> FhoTool<T> {
             false => None,
             true => Some(ffx.unredacted_args_for_analytics()),
         };
-        let main = Box::pin(T::from_env(env.clone(), tool)).await?;
 
-        let found = FhoTool { env, redacted_args, subcommand_chain, enhanced_args, main };
+        let found = FhoTool { env, redacted_args, subcommand_chain, enhanced_args, cmd: tool };
         Ok(Box::new(found))
     }
 }
@@ -410,6 +429,7 @@ mod tests {
         let output_path = tmpdir.path().join("metadata.json");
         let cmd = MetadataCmd { output_path: Some(output_path.clone()) };
         let tool = Box::new(MetadataRunner { cmd, info: FakeCommand::COMMAND });
+        assert!(!tool.logs_strict_equivalent());
         let metrics = MetricsSession::start(&test_env.context).await.expect("Session start");
 
         tool.run(metrics).await.expect("running metadata command");
@@ -567,5 +587,130 @@ mod tests {
             "fake",
             "fake command"
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_fho_tool_defers_from_env_and_handles_update_log_file() {
+        use std::cell::Cell;
+
+        thread_local! {
+            static EVENTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+            static MAIN_RAN: Cell<bool> = const { Cell::new(false) };
+        }
+
+        struct WrapError;
+
+        impl crate::EnvironmentInterface for WrapError {
+            fn wrap_main_errors(&self, err: Error) -> Error {
+                EVENTS.with(|e| e.borrow_mut().push("wrap"));
+                user_error!("wrapped: {err}")
+            }
+        }
+
+        struct RegisterWrap();
+
+        impl crate::CheckEnv for RegisterWrap {
+            async fn check_env(self, env: &FhoEnvironment) -> Result<()> {
+                env.set_interface(WrapError);
+                Ok(())
+            }
+        }
+
+        // 1. Failing `from_env` is deferred until `FhoTool::run` (not `try_from_args`), so
+        //    `ffx_command::run` still logs the strict equivalent and errors are wrapped.
+        #[derive(FfxTool)]
+        #[check(RegisterWrap())]
+        #[check(SimpleCheck(false))]
+        struct FailingSetupTool {
+            #[command]
+            _cmd: FakeCommand,
+        }
+
+        impl FfxMain for FailingSetupTool {
+            type Writer = TestWriter;
+            type Error = Error;
+            async fn main(self, _writer: Self::Writer) -> Result<()> {
+                panic!("main should not run when from_env fails")
+            }
+        }
+
+        EVENTS.with(|e| e.borrow_mut().clear());
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::logging::LOG_ENABLED, true)
+            .build()
+            .unwrap();
+        let ffx = FfxCommandLine::new(None, &["ffx", "fake", "stuff"]).unwrap();
+        let suite = FhoSuite::<FailingSetupTool>::from_env(&env.context).unwrap();
+        let runner = suite
+            .try_from_args(&ffx)
+            .await
+            .expect("from_env failure should be deferred to run")
+            .expect("runner");
+        assert!(runner.logs_strict_equivalent());
+        let metrics = MetricsSession::start(&env.context).await.unwrap();
+        let err = runner.run(metrics).await.unwrap_err();
+        assert!(err.to_string().starts_with("wrapped: "), "got: {err}");
+        assert_eq!(EVENTS.with(|e| e.borrow().clone()), vec!["wrap"]);
+
+        // 2. `update_log_file` runs before `main`: `log_basename()` executes prior to `main`,
+        //    and a valid basename allows `main` to run.
+        #[derive(FfxTool)]
+        struct CustomLogOkTool {
+            #[command]
+            _cmd: FakeCommand,
+        }
+
+        impl FfxMain for CustomLogOkTool {
+            type Writer = TestWriter;
+            type Error = Error;
+            fn log_basename(&self) -> Option<String> {
+                EVENTS.with(|e| e.borrow_mut().push("log_basename"));
+                Some(ffx_config::logging::LOG_BASENAME.to_string())
+            }
+            async fn main(self, _writer: Self::Writer) -> Result<()> {
+                EVENTS.with(|e| e.borrow_mut().push("main"));
+                Ok(())
+            }
+        }
+
+        EVENTS.with(|e| e.borrow_mut().clear());
+        let suite_ok = FhoSuite::<CustomLogOkTool>::from_env(&env.context).unwrap();
+        let runner_ok = suite_ok.try_from_args(&ffx).await.unwrap().expect("runner");
+        let metrics_ok = MetricsSession::start(&env.context).await.unwrap();
+        runner_ok.run(metrics_ok).await.expect("run ok");
+        assert_eq!(EVENTS.with(|e| e.borrow().clone()), vec!["log_basename", "main"]);
+
+        // 3. When `update_log_file` fails (empty basename with logging enabled), `main` is
+        //    skipped while `metrics.command_finished` and `wrap_main_result` still execute.
+        #[derive(FfxTool)]
+        #[check(RegisterWrap())]
+        struct CustomLogErrTool {
+            #[command]
+            _cmd: FakeCommand,
+        }
+
+        impl FfxMain for CustomLogErrTool {
+            type Writer = TestWriter;
+            type Error = Error;
+            fn log_basename(&self) -> Option<String> {
+                EVENTS.with(|e| e.borrow_mut().push("log_basename"));
+                Some(String::new())
+            }
+            async fn main(self, _writer: Self::Writer) -> Result<()> {
+                MAIN_RAN.with(|m| m.set(true));
+                Ok(())
+            }
+        }
+
+        EVENTS.with(|e| e.borrow_mut().clear());
+        MAIN_RAN.with(|m| m.set(false));
+        let suite_err = FhoSuite::<CustomLogErrTool>::from_env(&env.context).unwrap();
+        let runner_err = suite_err.try_from_args(&ffx).await.unwrap().expect("runner");
+        let metrics_err = MetricsSession::start(&env.context).await.unwrap();
+        let err = runner_err.run(metrics_err).await.unwrap_err();
+        assert!(!MAIN_RAN.with(Cell::get), "main should be skipped on update_log_file failure");
+        assert!(err.to_string().contains("basename cannot be empty"), "got: {err}");
+        assert!(err.to_string().starts_with("wrapped: "), "got: {err}");
+        assert_eq!(EVENTS.with(|e| e.borrow().clone()), vec!["log_basename", "wrap"]);
     }
 }

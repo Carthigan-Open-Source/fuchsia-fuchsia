@@ -1,8 +1,13 @@
 # Copyright 2023 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
+import importlib.machinery
+import importlib.util
+import subprocess
+import sys
 import unittest
 
+import fuchsia_controller_internal
 from fuchsia_controller_py import FcTransportStatus, ZxStatus
 
 
@@ -85,3 +90,70 @@ class Errors(unittest.TestCase):
         # But we want to prevent making this check overly fragile.
         self.assertTrue("UNKNOWN" in s)
         self.assertTrue("ZX_ERR_PEER_CLOSED" in s)
+
+    def test_str_and_repr_formatting(self) -> None:
+        zx_err = ZxStatus(ZxStatus.ZX_ERR_PEER_CLOSED)
+        self.assertEqual(str(zx_err), "FIDL status: ZX_ERR_PEER_CLOSED")
+        self.assertEqual(repr(zx_err), "ZX_ERR_PEER_CLOSED")
+
+        fc_err = FcTransportStatus(FcTransportStatus.FC_ERR_INTERNAL)
+        self.assertEqual(repr(fc_err), "FC_ERR_INTERNAL")
+        self.assertEqual(str(fc_err), "FC_ERR_INTERNAL")
+
+    def test_noargs_methods_reject_extra_arguments(self) -> None:
+        zx_err = ZxStatus(ZxStatus.ZX_ERR_NEXT)
+        fc_err = FcTransportStatus(FcTransportStatus.FC_ERR_INTERNAL)
+        for obj, method_name in (
+            (zx_err, "raw"),
+            (zx_err, "__str__"),
+            (zx_err, "__repr__"),
+            (fc_err, "code"),
+            (fc_err, "desc"),
+            (fc_err, "__str__"),
+            (fc_err, "__repr__"),
+        ):
+            with self.assertRaises(TypeError):
+                getattr(obj, method_name)(1)
+
+    def test_direct_and_coexistent_pyinit_entry_points(self) -> None:
+        so_path = fuchsia_controller_internal.__file__
+        assert so_path is not None
+
+        # Loading via PyInit_fuchsia_controller_internal after the in-tree
+        # import hook (PyInit_libfuchsia_controller_internal) must reuse the
+        # existing module state rather than double-initializing.
+        loader = importlib.machinery.ExtensionFileLoader(
+            "fuchsia_controller_internal", so_path
+        )
+        spec = importlib.util.spec_from_loader(
+            "fuchsia_controller_internal", loader
+        )
+        assert spec is not None
+        direct_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(direct_mod)
+        self.assertIs(direct_mod.ZxStatus, ZxStatus)
+        self.assertIs(direct_mod.FcTransportStatus, FcTransportStatus)
+
+        # Also verify direct PyInit_fuchsia_controller_internal initialization
+        # first in a fresh interpreter, followed by PyInit_libfuchsia_controller_internal.
+        script = (
+            "import importlib.machinery, importlib.util, sys\n"
+            "so_path = sys.argv[1]\n"
+            "def load(name):\n"
+            "    loader = importlib.machinery.ExtensionFileLoader(name, so_path)\n"
+            "    spec = importlib.util.spec_from_loader(name, loader)\n"
+            "    mod = importlib.util.module_from_spec(spec)\n"
+            "    loader.exec_module(mod)\n"
+            "    return mod\n"
+            "m1 = load('fuchsia_controller_internal')\n"
+            "m2 = load('libfuchsia_controller_internal')\n"
+            "assert m1 is m2\n"
+            "assert str(m1.ZxStatus(m1.ZxStatus.ZX_ERR_NEXT)) == 'FIDL status: ZX_ERR_NEXT'\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script, so_path],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)

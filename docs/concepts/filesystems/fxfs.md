@@ -96,9 +96,13 @@ container-specific capabilities and behaviors:
   [`fuchsia.fxfs.RemoteVolume`][fxfs-fidl].
 
 See [`startup.fidl`][startup-fidl] and [`fxfs.fidl`][fxfs-fidl] for full
-protocol definitions, options, and error behavior.
+protocol definitions, options, and error behavior. For guidance on crash-safe
+file updates and data migrations on Fxfs and other Fuchsia filesystems, see
+[Atomic file updates and safe migrations][atomic-updates-doc].
 
 <!-- Reference links -->
+
+[atomic-updates-doc]: /docs/development/storage/atomic-updates-and-migrations.md
 
 [fxfs-src]: /src/storage/fxfs
 [fxfs-cml]: /src/storage/fxfs/meta/fxfs.cml

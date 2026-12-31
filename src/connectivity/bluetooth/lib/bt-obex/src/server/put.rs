@@ -22,7 +22,7 @@ enum State {
 }
 
 /// An in-progress PUT operation.
-pub struct PutOperation {
+pub(super) struct PutOperation {
     /// Whether SRM is locally supported.
     srm_supported: bool,
     /// The current SRM status for this operation. This is None if it has not been negotiated
@@ -35,7 +35,7 @@ pub struct PutOperation {
 }
 
 impl PutOperation {
-    pub fn new(srm_supported: bool) -> Self {
+    pub(super) fn new(srm_supported: bool) -> Self {
         Self::new_with_max_size(srm_supported, MAX_OBJECT_SIZE)
     }
 

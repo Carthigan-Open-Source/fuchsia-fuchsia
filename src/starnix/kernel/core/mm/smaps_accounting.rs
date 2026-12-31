@@ -240,7 +240,9 @@ impl MappingClassification {
         let name = mapping.name();
         let private_anonymous = mapping.private_anonymous();
         let is_ram_shmem = match name {
-            MappingNameRef::File(file) => file.node().downcast_ops::<MemoryRegularNode>().is_some(),
+            MappingNameRef::File(file) => {
+                file.node().downcast_ops::<MemoryRegularNode>().is_some_and(|node| node.is_shmem())
+            }
             MappingNameRef::Ashmem(_) => !private_anonymous,
             _ => false,
         };
@@ -390,6 +392,11 @@ mod tests {
     use super::*;
     use crate::mm::{DesiredAddress, MappingName, MappingOptions, ProtectionFlags};
     use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::{FileMapping, FsNodeInfo, NamespaceNode, OpenAccessCheck, anon_fs, new_memfd};
+    use starnix_uapi::auth::FsCred;
+    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::seal_flags::SealFlags;
     use std::sync::Arc;
 
     #[::fuchsia::test]
@@ -764,6 +771,98 @@ mod tests {
             let info =
                 memory_user_share_count(Some(&shadow), &mem, &mut cache).expect("share_count");
             assert_eq!(info.share_count, 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn from_memory_node_is_not_classified_as_shmem() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            // A `MemoryRegularNode::from_memory` node (such as `/sys/fs/selinux/status`) is not
+            // shmem, so both `MAP_PRIVATE` and `MAP_SHARED` mappings must report `!is_ram_shmem`,
+            // `!is_shmem()`, and clean accounting.
+            let ro_mem = Arc::new(MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap()));
+            let ro_node = anon_fs(current_task.kernel()).create_node_and_allocate_node_id(
+                MemoryRegularNode::from_memory(ro_mem.clone()),
+                FsNodeInfo::new(mode!(IFREG, 0o444), FsCred::root()),
+            );
+            let ro_file = NamespaceNode::new_anonymous_unrooted(current_task, ro_node)
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::RDONLY))
+                .expect("open ro_node");
+            let ro_file_mapping = FileMapping::new(ro_file, None).expect("ro_file_mapping");
+            let ro_priv_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    ro_mem.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::empty(),
+                    MappingName::File(ro_file_mapping.clone()),
+                )
+                .expect("map ro_mem private");
+            let ro_shared_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    ro_mem,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::File(ro_file_mapping),
+                )
+                .expect("map ro_mem shared");
+
+            // By contrast, a `memfd` `MemoryRegularNode` reports `is_ram_shmem` and `is_shmem()`.
+            let memfd = new_memfd(
+                current_task,
+                "shmem_classification".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            let shmem_mem =
+                Arc::new(MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap()));
+            let shmem_file_mapping = FileMapping::new(memfd, None).expect("shmem_file_mapping");
+            let shmem_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    shmem_mem,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::empty(),
+                    MappingName::File(shmem_file_mapping),
+                )
+                .expect("map shmem");
+
+            let slice = ZxMappingSlice {
+                committed_bytes: page_size as u64,
+                cow_scaled_shifted: (page_size as u128) << PSS_FRAC_BITS,
+                cow_private_bytes: page_size as u64,
+                ..Default::default()
+            };
+
+            let state = mm.state.read();
+            for addr in [ro_priv_addr, ro_shared_addr] {
+                let (_, ro_mapping) = state.mappings.get(addr).expect("ro mapping present");
+                let ro_class = MappingClassification::from_mapping(ro_mapping);
+                assert!(!ro_class.is_ram_shmem);
+                assert!(!ro_class.is_shmem());
+                let acc = MappingAccounting::compute(slice, VmoShareInfo::default(), ro_class);
+                assert_eq!(acc.pss_dirty_shifted, 0);
+                assert_eq!(acc.private_dirty_bytes, 0);
+                assert_eq!(acc.shared_dirty_bytes, 0);
+                assert_eq!(acc.private_clean_bytes + acc.shared_clean_bytes, slice.committed_bytes);
+            }
+
+            let (_, shmem_mapping) = state.mappings.get(shmem_addr).expect("shmem mapping present");
+            let shmem_class = MappingClassification::from_mapping(shmem_mapping);
+            assert!(shmem_class.is_ram_shmem);
+            assert!(shmem_class.is_shmem());
         })
         .await;
     }

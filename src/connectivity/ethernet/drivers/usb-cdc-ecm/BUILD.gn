@@ -19,45 +19,48 @@ driver_bind_rules("ethernet_usb_cdc_ecm_bind") {
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
-fuchsia_cc_driver("usb-cdc-ecm-driver") {
-  output_name = "usb-cdc-ecm"
-  public = []
+source_set("usb-cdc-ecm-common") {
+  visibility = [ ":*" ]
   configs += [
     "//build/config:all_source",
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
-  sources = [
-    "usb-cdc-ecm.cc",
-    "usb-cdc-ecm.h",
-  ]
-  deps = [
-    ":ethernet_usb_cdc_ecm_bind",
+  public = [ "usb-cdc-ecm.h" ]
+  sources = [ "usb-cdc-ecm.cc" ]
+  public_deps = [
     ":usb-cdc-ecm-lib",
     "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
-    "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
-    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
     "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
-    "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
-    "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
-    "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
-    "//sdk/lib/driver/logging/cpp",
-    "//sdk/lib/fdio",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
-    "//src/devices/lib/driver:driver_runtime",
-    "//src/devices/usb/lib/usb:cdc",
-    "//src/devices/usb/lib/usb:descriptors",
-    "//src/devices/usb/lib/usb:interface-list",
     "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
     "//zircon/system/public",
     "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/pretty",
-    "//zircon/system/ulib/zircon-internal:headers",
+  ]
+  deps = [
+    "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/fit",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/lib/driver:driver_runtime",
+    "//src/devices/usb/lib/usb:cdc",
+    "//src/devices/usb/lib/usb:descriptors",
+    "//src/devices/usb/lib/usb:interface-list",
+  ]
+}
+
+fuchsia_cc_driver("usb-cdc-ecm-driver") {
+  output_name = "usb-cdc-ecm"
+  public = []
+  deps = [
+    ":ethernet_usb_cdc_ecm_bind",
+    ":usb-cdc-ecm-common",
   ]
 }
 
@@ -101,47 +104,67 @@ source_set("usb-cdc-ecm-lib") {
   ]
 }
 
-test("usb-cdc-ecm-unittest") {
-  public = []
-  sources = [
-    "usb-cdc-ecm-unittest.cc",
-    "usb-cdc-ecm.cc",
-    "usb-cdc-ecm.h",
-  ]
-  deps = [
-    ":ethernet_usb_cdc_ecm_bind",
-    ":usb-cdc-ecm-lib",
-    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
-    "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+source_set("usb-cdc-ecm-test-fixture") {
+  visibility = [ ":*" ]
+  testonly = true
+  public = [ "usb-cdc-ecm-test-fixture.h" ]
+  sources = [ "usb-cdc-ecm-test-fixture.cc" ]
+  public_deps = [
+    ":usb-cdc-ecm-common",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+    "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
     "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
     "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/async",
     "//sdk/lib/driver/compat/cpp",
-    "//sdk/lib/driver/component/cpp",
-    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/outgoing/cpp",
     "//sdk/lib/driver/testing/cpp",
-    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
-    "//sdk/lib/fdio",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
-    "//src/devices/lib/driver:driver_runtime",
+    "//sdk/lib/fit",
+    "//third_party/googletest:gtest",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
+  ]
+  deps = [
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/usb/lib/usb:cdc",
     "//src/devices/usb/lib/usb:descriptors",
-    "//src/devices/usb/lib/usb:interface-list",
-    "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
-    "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+    "//src/lib/ddk",
+    "//src/lib/testing/predicates",
+  ]
+}
+
+test("usb-cdc-ecm-unittest") {
+  public = []
+  sources = [ "usb-cdc-ecm-unittest.cc" ]
+  deps = [
+    ":usb-cdc-ecm-common",
+    ":usb-cdc-ecm-lib",
+    ":usb-cdc-ecm-test-fixture",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//sdk/lib/fit",
+    "//src/devices/usb/lib/usb:cdc",
+    "//src/devices/usb/lib/usb:descriptors",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
     "//zircon/system/public",
     "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/pretty",
     "//zircon/system/ulib/sync",
-    "//zircon/system/ulib/zircon-internal:headers",
   ]
 }
 
@@ -154,6 +177,35 @@ fuchsia_unittest_package("usb-cdc-ecm-unittest-package") {
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
+    }
+  }
+}
+
+test("usb-cdc-ecm-unplug-log-unittest") {
+  public = []
+  sources = [ "usb-cdc-ecm-unplug-log-unittest.cc" ]
+  deps = [
+    ":usb-cdc-ecm-common",
+    ":usb-cdc-ecm-test-fixture",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/fit",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/public",
+  ]
+}
+
+fuchsia_unittest_package("usb-cdc-ecm-unplug-log-unittest-package") {
+  package_name = "usb-cdc-ecm-unplug-log-unittest"
+  deps = [ ":usb-cdc-ecm-unplug-log-unittest" ]
+
+  # Enforce that unplug disconnect paths emit neither WARN nor ERROR logs.
+  test_specs = {
+    log_settings = {
+      max_severity = "INFO"
     }
   }
 }
@@ -239,5 +291,6 @@ group("tests") {
     ":usb-cdc-ecm-fuzzers",
     ":usb-cdc-ecm-integration-test",
     ":usb-cdc-ecm-unittest-package",
+    ":usb-cdc-ecm-unplug-log-unittest-package",
   ]
 }

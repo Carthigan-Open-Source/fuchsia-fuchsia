@@ -623,32 +623,11 @@ zx_status_t UsbInterface::UsbControlIn(uint8_t request_type, uint8_t request, ui
 
 void UsbInterface::UsbRequestQueue(usb_request_t* usb_request,
                                    const usb_request_complete_callback_t* complete_cb) {
-  if (usb_request == nullptr) {
-    return;
+  fdf::error("Unexpected call to deprecated Banjo UsbRequestQueue (ep={:#x})",
+             usb_request != nullptr ? usb_request->header.ep_address : 0);
+  if (usb_request != nullptr) {
+    usb_request_complete(usb_request, ZX_ERR_NOT_SUPPORTED, 0, complete_cb);
   }
-  if (usb_request->reset) {
-    if (zx_status_t status = CheckEndpointOrEp0Access(usb_request->reset_address);
-        status != ZX_OK) {
-      usb_request_complete(usb_request, status, 0, complete_cb);
-      return;
-    }
-  } else if (usb_request->header.ep_address == 0) {
-    zx_status_t status =
-        ValidateControlRequest(usb_request->setup.bm_request_type, usb_request->setup.b_request,
-                               usb_request->setup.w_value, usb_request->setup.w_index);
-    if (status == ZX_OK && usb_request->header.length != usb_request->setup.w_length) {
-      status = ZX_ERR_INVALID_ARGS;
-    }
-    if (status != ZX_OK) {
-      usb_request_complete(usb_request, status, 0, complete_cb);
-      return;
-    }
-  } else if (zx_status_t status = CheckEndpointAccess(usb_request->header.ep_address);
-             status != ZX_OK) {
-    usb_request_complete(usb_request, status, 0, complete_cb);
-    return;
-  }
-  usb_.RequestQueue(usb_request, complete_cb);
 }
 
 usb_speed_t UsbInterface::UsbGetSpeed() { return usb_.GetSpeed(); }
@@ -764,15 +743,16 @@ zx_status_t UsbInterface::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_
 }
 
 zx_status_t UsbInterface::UsbCancelAll(uint8_t ep_address) {
-  if (zx_status_t status = CheckEndpointAccess(ep_address); status != ZX_OK) {
-    return status;
-  }
-  return usb_.CancelAll(ep_address);
+  fdf::error("Unexpected call to deprecated Banjo UsbCancelAll (ep={:#x})", ep_address);
+  return ZX_ERR_NOT_SUPPORTED;
 }
 
 uint64_t UsbInterface::UsbGetCurrentFrame() { return usb_.GetCurrentFrame(); }
 
-size_t UsbInterface::UsbGetRequestSize() { return usb_.GetRequestSize(); }
+size_t UsbInterface::UsbGetRequestSize() {
+  fdf::error("Unexpected call to deprecated Banjo UsbGetRequestSize");
+  return 0;
+}
 
 zx::result<UsbInterface::ValidatedClaim> UsbInterface::FindClaimableInterface(
     uint8_t target_interface) const {

@@ -246,8 +246,9 @@ pub async fn setup_fake_resolution(host_address: Option<String>) -> Resolution {
 mod tests {
     use super::*;
     use crate::{
-        FDomainConnection, TargetConnection, TargetConnectionError, TargetInfo, TransportConnector,
-        get_discovery_cache_file, info, register_targets,
+        FDomainConnection, KnockError, KnockNonCriticalError, TargetConnection,
+        TargetConnectionError, TargetInfo, TransportConnector, get_discovery_cache_file, info,
+        register_targets,
     };
     use discovery::{DiscoveryBuilder, TargetEvent, TargetHandle, TargetState};
     use ffx_config::keys::{DISCOVERY_CACHE_DIR_CONFIG, SSH_PRIVATE_KEY, TARGET_DEFAULT_KEY};
@@ -503,52 +504,80 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_target_connector_strict_mode_reconnect_reloads_targets_json() {
-        let mut builder = test_env();
-        let temp_dir = builder.isolate_root();
-        let fake_key = temp_dir.join("fake_ssh_key");
-        std::fs::write(&fake_key, "fake").unwrap();
+        let ssh_dir = tempfile::tempdir().unwrap();
+        let stalling_ssh =
+            crate::ssh_connector::test::write_mock_ssh(&ssh_dir, "#!/bin/sh\nexec sleep 60\n");
 
-        let runtime_args = serde_json::json!({
-            "shared_data": temp_dir.to_str().unwrap(),
-            "target": { "default": "id:04012C12D45E" },
-            "ssh": {
-                "path": "/bin/false",
-                "priv": fake_key.to_str().unwrap()
+        for (ssh_path, connect_timeout_secs, expect_timeout) in
+            [("/bin/false", None, false), (stalling_ssh.to_str().unwrap(), Some(0.05), true)]
+        {
+            let mut builder = test_env();
+            let temp_dir = builder.isolate_root();
+            let fake_key = temp_dir.join("fake_ssh_key");
+            std::fs::write(&fake_key, "fake").unwrap();
+
+            let mut target_cfg = serde_json::json!({ "default": "id:04012C12D45E" });
+            if let Some(secs) = connect_timeout_secs {
+                target_cfg["connect_timeout_secs"] = serde_json::json!(secs);
             }
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, runtime_args).unwrap();
+            let runtime_args = serde_json::json!({
+                "shared_data": temp_dir.to_str().unwrap(),
+                "target": target_cfg,
+                "ssh": {
+                    "path": ssh_path,
+                    "priv": fake_key.to_str().unwrap(),
+                    "controlmaster": { "mode": "none" }
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let strict_ctx =
+                EnvironmentContext::strict(ExecutableKind::Test, runtime_args).unwrap();
 
-        let mut target_v1 = TargetInfo::default();
-        target_v1.nodename = Some("fuchsia-node".to_string());
-        target_v1.serial_number = Some("04012C12D45E".to_string());
-        target_v1.target_state = info::TargetState::Product;
-        target_v1.addresses = vec![addr::TargetAddr::from_str("127.0.0.1:8082").unwrap()];
-        register_targets(&strict_ctx, &[target_v1]).unwrap();
+            let make_target = |addr: &str| TargetInfo {
+                nodename: Some("fuchsia-node".to_string()),
+                serial_number: Some("04012C12D45E".to_string()),
+                target_state: info::TargetState::Product,
+                addresses: vec![addr::TargetAddr::from_str(addr).unwrap()],
+                ..Default::default()
+            };
+            register_targets(&strict_ctx, &[make_target("127.0.0.1:8082")]).unwrap();
 
-        let connector = TargetConnector::new(&strict_ctx);
+            let connector = TargetConnector::new(&strict_ctx);
 
-        // 1. Initial resolution resolves to 127.0.0.1:8082 from $SHARED_DATA/targets.json.
-        let res1 = connector.resolution().await.unwrap();
-        assert_eq!(res1.target_spec(), "127.0.0.1:8082");
+            // 1. Initial resolution resolves to 127.0.0.1:8082 from $SHARED_DATA/targets.json.
+            let res1 = connector.resolution().await.unwrap();
+            assert_eq!(res1.target_spec(), "127.0.0.1:8082");
 
-        // 2. Simulate connection failure (non-fatal SSH exit status 1 from /bin/false).
-        let conn_err = res1.get_connection(&strict_ctx).await.unwrap_err();
-        assert!(conn_err.into_command_error().downcast_non_fatal().is_ok());
+            // 2. Simulate connection failure (non-fatal SSH exit status 1 or connect timeout).
+            let conn_err = res1.get_connection(&strict_ctx).await.unwrap_err();
+            if expect_timeout {
+                assert!(
+                    matches!(
+                        &conn_err,
+                        FfxTargetCrateError::Knock(KnockError::NonCritical(
+                            KnockNonCriticalError::RegisteredTargetUnreachable {
+                                query,
+                                target_spec,
+                                source,
+                            }
+                        )) if query == "id:04012C12D45E"
+                            && target_spec == "127.0.0.1:8082"
+                            && matches!(source.as_ref(), KnockNonCriticalError::Timeout { .. })
+                    ),
+                    "{conn_err:?}"
+                );
+            }
+            assert!(conn_err.into_command_error().downcast_non_fatal().is_ok());
 
-        // 3. Orchestrator atomically updates $SHARED_DATA/targets.json with new address after reboot.
-        let mut target_v2 = TargetInfo::default();
-        target_v2.nodename = Some("fuchsia-node".to_string());
-        target_v2.serial_number = Some("04012C12D45E".to_string());
-        target_v2.target_state = info::TargetState::Product;
-        target_v2.addresses = vec![addr::TargetAddr::from_str("127.0.0.1:8083").unwrap()];
-        register_targets(&strict_ctx, &[target_v2]).unwrap();
+            // 3. Orchestrator atomically updates $SHARED_DATA/targets.json with new address after reboot.
+            register_targets(&strict_ctx, &[make_target("127.0.0.1:8083")]).unwrap();
 
-        // 4. Subsequent `connector.resolution()` re-reads $SHARED_DATA/targets.json and resolves to 127.0.0.1:8083.
-        let res2 = connector.resolution().await.unwrap();
-        assert_eq!(res2.target_spec(), "127.0.0.1:8083");
+            // 4. Subsequent `connector.resolution()` re-reads $SHARED_DATA/targets.json and resolves to 127.0.0.1:8083.
+            let res2 = connector.resolution().await.unwrap();
+            assert_eq!(res2.target_spec(), "127.0.0.1:8083");
+        }
     }
 
     fn setup_stale_cache_connector(

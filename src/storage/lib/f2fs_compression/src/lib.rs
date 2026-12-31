@@ -34,6 +34,45 @@ const COMPRESS_FLAGS_SUPPORTED: u16 = COMPRESS_FLAG_CHKSUM | 0xFF00;
 pub const COMPRESS_ALGORITHM_LZ4: u8 = 1;
 pub const COMPRESS_ALGORITHM_ZSTD: u8 = 2;
 
+/// Recognized compression codecs in the F2FS compressed cluster format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Algorithm {
+    Lz4 = COMPRESS_ALGORITHM_LZ4,
+    Zstd = COMPRESS_ALGORITHM_ZSTD,
+}
+
+impl Algorithm {
+    const fn from_raw(algorithm: u8) -> Option<Self> {
+        match algorithm {
+            COMPRESS_ALGORITHM_LZ4 => Some(Self::Lz4),
+            COMPRESS_ALGORITHM_ZSTD => Some(Self::Zstd),
+            _ => None,
+        }
+    }
+}
+
+impl TryFrom<u8> for Algorithm {
+    type Error = CompressionError;
+
+    fn try_from(algorithm: u8) -> Result<Self, Self::Error> {
+        Self::from_raw(algorithm).ok_or(CompressionError::NotSupported { algorithm, flags: 0 })
+    }
+}
+
+impl From<Algorithm> for u8 {
+    fn from(algorithm: Algorithm) -> Self {
+        algorithm as u8
+    }
+}
+
+/// Whether compressed cluster headers carry a CRC-32 payload checksum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Checksum {
+    Disabled,
+    Enabled,
+}
+
 /// Errors returned when validating cluster parameters or encoding/decoding a compressed cluster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Error)]
 pub enum CompressionError {
@@ -81,6 +120,36 @@ impl ClusterParams {
             return Err(CompressionError::InvalidLogClusterSize(log_cluster_size));
         }
         Ok(Self { algorithm, log_block_size, log_cluster_size, flags })
+    }
+
+    /// Creates cluster parameters from a typed codec and checksum mode.
+    pub const fn from_codec(
+        algorithm: Algorithm,
+        log_block_size: u8,
+        log_cluster_size: u8,
+        checksum: Checksum,
+    ) -> Result<Self, CompressionError> {
+        let flags = match checksum {
+            Checksum::Disabled => 0,
+            Checksum::Enabled => COMPRESS_FLAG_CHKSUM,
+        };
+        Self::new(algorithm as u8, log_block_size, log_cluster_size, flags)
+    }
+
+    /// Returns the recognized codec if `self` has a known algorithm and no unknown flag bits.
+    pub const fn codec(&self) -> Result<Algorithm, CompressionError> {
+        if (self.flags & !COMPRESS_FLAGS_SUPPORTED) != 0 {
+            return Err(CompressionError::NotSupported {
+                algorithm: self.algorithm,
+                flags: self.flags,
+            });
+        }
+        match Algorithm::from_raw(self.algorithm) {
+            Some(algorithm) => Ok(algorithm),
+            None => {
+                Err(CompressionError::NotSupported { algorithm: self.algorithm, flags: self.flags })
+            }
+        }
     }
 
     /// Raw F2FS `i_compress_algorithm` ID.
@@ -419,6 +488,37 @@ mod tests {
         assert_eq!(
             zstd.decompress_into(&[0u8; 4096], &mut out),
             Err(CompressionError::NotSupported { algorithm: COMPRESS_ALGORITHM_ZSTD, flags })
+        );
+
+        assert_eq!(Algorithm::try_from(COMPRESS_ALGORITHM_LZ4), Ok(Algorithm::Lz4));
+        assert_eq!(Algorithm::try_from(COMPRESS_ALGORITHM_ZSTD), Ok(Algorithm::Zstd));
+        assert_eq!(
+            Algorithm::try_from(99),
+            Err(CompressionError::NotSupported { algorithm: 99, flags: 0 })
+        );
+        assert_eq!(u8::from(Algorithm::Lz4), COMPRESS_ALGORITHM_LZ4);
+        assert_eq!(u8::from(Algorithm::Zstd), COMPRESS_ALGORITHM_ZSTD);
+
+        let typed = ClusterParams::from_codec(Algorithm::Lz4, 12, 2, Checksum::Enabled).unwrap();
+        assert_eq!(typed.codec(), Ok(Algorithm::Lz4));
+        assert!(typed.has_checksum());
+        let no_chksum =
+            ClusterParams::from_codec(Algorithm::Zstd, 12, 2, Checksum::Disabled).unwrap();
+        assert_eq!(no_chksum.codec(), Ok(Algorithm::Zstd));
+        assert!(!no_chksum.has_checksum());
+        assert_eq!(p.codec(), Ok(Algorithm::Lz4));
+        assert_eq!(zstd.codec(), Ok(Algorithm::Zstd));
+        assert_eq!(
+            bad_flags.codec(),
+            Err(CompressionError::NotSupported {
+                algorithm: COMPRESS_ALGORITHM_LZ4,
+                flags: 0x0002
+            })
+        );
+        let unknown_alg = ClusterParams::new(99, 12, 2, 0).unwrap();
+        assert_eq!(
+            unknown_alg.codec(),
+            Err(CompressionError::NotSupported { algorithm: 99, flags: 0 })
         );
     }
 

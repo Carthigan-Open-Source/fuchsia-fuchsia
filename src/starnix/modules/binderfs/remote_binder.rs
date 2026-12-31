@@ -1540,6 +1540,9 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
                         .pending_requests
                         .insert(current_task.tid.clone(), PendingRequest::None);
                     let interruption = must_interrupt(&result);
+                    // Release any files dropped by the ioctl now rather than at syscall exit,
+                    // before the client sees the result (matching `handle_thread_channel_ioctl`).
+                    current_task.trigger_delayed_releaser();
                     responder(result).map_err(|_| errno!(EINVAL))?;
                     interruption
                 }
@@ -2902,6 +2905,111 @@ mod tests {
                 remote_binder_handle.get_next_task(&worker_task),
                 Ok(TaskRequest::Return { spawn_thread: false })
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn task_request_ioctl_drains_delayed_releaser_before_responder() {
+        spawn_kernel_and_run(async move |current_task| {
+            let device = BinderDevice::default();
+            let (process_accessor_client_end, _process_accessor_server_end) =
+                create_endpoints::<fbinder::ProcessAccessorMarker>();
+            let process = fuchsia_runtime::process_self()
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("process");
+            let remote_binder_connection = BinderDriver::open_remote(
+                &device,
+                current_task,
+                process_accessor_client_end,
+                process,
+            );
+
+            let remote_binder_handle =
+                RemoteBinderHandle::<TestRemoteControllerConnector>::new(current_task.kernel());
+            let worker_task = current_task.clone_task_for_test(
+                (uapi::CLONE_THREAD | uapi::CLONE_VM | uapi::CLONE_SIGHAND) as u64,
+                None,
+            );
+
+            // Send an unknown write command so `BinderDriver::ioctl` returns `EINVAL` before
+            // reaching the read phase, leaving the prefetched remote socket on the delayed
+            // releaser for `TaskRequest::Ioctl` to drain before invoking `responder`.
+            let unknown_command: u32 = 0xdead_beef;
+            let bwr_address: u64 = 0x1000;
+            let write_buffer_address: u64 = 0x2000;
+            let bwr = uapi::binder_write_read {
+                write_size: std::mem::size_of_val(&unknown_command) as u64,
+                write_consumed: 0,
+                write_buffer: write_buffer_address,
+                read_size: 0,
+                read_consumed: 0,
+                read_buffer: 0,
+            };
+            let bwr_size = std::mem::size_of_val(&bwr) as u64;
+            let vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create");
+            vmo.write(bwr.as_bytes(), 0).expect("write bwr");
+            vmo.write(unknown_command.as_bytes(), bwr_size).expect("write command");
+            let ioctl_reads = vec![
+                fbinder::IoctlReadWrite { address: bwr_address, offset: 0, length: bwr_size },
+                fbinder::IoctlReadWrite {
+                    address: write_buffer_address,
+                    offset: bwr_size,
+                    length: bwr.write_size,
+                },
+            ];
+
+            let (remote_socket, peer_socket) = zx::Socket::create_stream();
+            let files = vec![fbinder::FileHandle {
+                handle: Some(remote_socket.into()),
+                flags: Some(fbinder::FileFlags::RIGHT_READABLE),
+                fd: Some(99),
+                ..Default::default()
+            }];
+
+            let responder_called = Arc::new(AtomicBool::new(false));
+            let handle_for_responder = remote_binder_handle.clone();
+            let responder_called_clone = Arc::clone(&responder_called);
+            remote_binder_handle.enqueue_task_request(BoundTaskRequest {
+                koid: Some(1),
+                request: TaskRequest::Ioctl {
+                    remote_binder_connection: remote_binder_connection.clone(),
+                    request: uapi::BINDER_WRITE_READ,
+                    arg: bwr_address,
+                    koid: 1,
+                    vmo,
+                    ioctl_reads,
+                    files,
+                    responder: Box::new(move |result| {
+                        assert_eq!(result, Err(errno!(EINVAL)));
+                        let peer_signals = peer_socket
+                            .wait_one(
+                                zx::Signals::SOCKET_PEER_CLOSED,
+                                zx::MonotonicInstant::INFINITE_PAST,
+                            )
+                            .to_result()
+                            .expect("prefetched socket was not released before responder");
+                        assert!(
+                            peer_signals.contains(zx::Signals::SOCKET_PEER_CLOSED),
+                            "expected SOCKET_PEER_CLOSED, got {peer_signals:?}"
+                        );
+                        responder_called_clone.store(true, Ordering::SeqCst);
+                        handle_for_responder.exit(Ok(()));
+                        Ok(())
+                    }),
+                },
+            });
+
+            let wait_command_address = map_memory(
+                &worker_task,
+                UserAddress::default(),
+                std::mem::size_of::<uapi::remote_binder_wait_command>() as u64,
+            );
+            let wait_command_ref =
+                UserRef::<uapi::remote_binder_wait_command>::new(wait_command_address);
+            remote_binder_handle.wait(&worker_task, wait_command_ref).expect("wait");
+            assert!(responder_called.load(Ordering::SeqCst));
+            remote_binder_connection.close(current_task.kernel());
         })
         .await;
     }

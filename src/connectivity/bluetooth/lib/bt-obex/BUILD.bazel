@@ -43,7 +43,6 @@ rustc_library(
         "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
         "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
         "//src/connectivity/bluetooth/lib/bt-channel",
-        "//src/connectivity/bluetooth/lib/bt-obex/objects",
         "//src/connectivity/bluetooth/lib/bt-rfcomm",
         "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
         "//src/connectivity/bluetooth/lib/packet-encoding",

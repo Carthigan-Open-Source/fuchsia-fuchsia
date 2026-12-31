@@ -3,8 +3,9 @@
 // found in the LICENSE file.
 
 use std::convert::Infallible;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU32;
 use std::pin::pin;
+use std::sync::Arc;
 
 use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_endpoint as fusb_endpoint;
@@ -20,6 +21,7 @@ use usb::{AlternateSetting, EndpointAddress, InterfaceNumber, SetupRequestType};
 use zerocopy::byteorder::little_endian::{U16, U32};
 use zerocopy::{FromBytes, IntoBytes};
 
+use crate::UsbNcmState;
 use crate::cdc::{
     CdcRequest, MIN_NTB_INPUT_SIZE, NCM_SPEED, NTB_FORMAT_16, NcmNtbInputSize, NcmParameters,
     NetworkConnectionState, USB_TYPE_CLASS_INTERFACE_IN, USB_TYPE_CLASS_INTERFACE_OUT,
@@ -27,11 +29,12 @@ use crate::cdc::{
 };
 use crate::endpoint::{
     self, CANCEL_IDLE_WAIT_TIMEOUT, CancelOutcome, CompletionKind, IntInEndpoint, MakeRequestError,
+    QuarantineReason,
 };
 
 /// USB function lifecycle state across `SetConfigured` and data-interface `SetInterface`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-enum UsbLinkState {
+pub(crate) enum UsbLinkState {
     #[default]
     Unconfigured,
     ConfiguredAlt0,
@@ -39,11 +42,11 @@ enum UsbLinkState {
 }
 
 impl UsbLinkState {
-    const fn is_configured(self) -> bool {
+    pub(crate) const fn is_configured(self) -> bool {
         matches!(self, Self::ConfiguredAlt0 | Self::OnlineAlt1)
     }
 
-    const fn is_online(self) -> bool {
+    pub(crate) const fn is_online(self) -> bool {
         matches!(self, Self::OnlineAlt1)
     }
 }
@@ -81,6 +84,27 @@ impl ControlReply {
     }
 }
 
+/// Valid alternate settings for the CDC-NCM data interface (CDC NCM 1.0 §5.3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DataAltSetting {
+    /// Inactive data interface (no bulk endpoints).
+    Alt0,
+    /// Active data interface (Bulk IN + Bulk OUT enabled).
+    Alt1,
+}
+
+impl TryFrom<AlternateSetting> for DataAltSetting {
+    type Error = zx::Status;
+
+    fn try_from(value: AlternateSetting) -> Result<Self, Self::Error> {
+        match value.get() {
+            0 => Ok(Self::Alt0),
+            1 => Ok(Self::Alt1),
+            _ => Err(zx::Status::NOT_SUPPORTED),
+        }
+    }
+}
+
 /// A USB lifecycle transition requested through `UsbFunctionInterface`.
 #[derive(Debug)]
 enum Transition {
@@ -90,7 +114,7 @@ enum Transition {
     },
     /// `SetInterface` on the data interface, which enables or disables the bulk endpoints.
     SetDataInterface {
-        alt_setting: AlternateSetting,
+        alt_setting: DataAltSetting,
         responder: fusb_function::UsbFunctionInterfaceSetInterfaceResponder,
     },
 }
@@ -125,13 +149,10 @@ impl From<Interrupt> for Abort {
 }
 
 pub(crate) struct ControlActorArgs {
+    pub(crate) state: Arc<UsbNcmState>,
     pub(crate) comm_intf: InterfaceNumber,
     pub(crate) data_intf: InterfaceNumber,
     pub(crate) int_ep_addr: EndpointAddress,
-    pub(crate) bulk_out_ep_addr: EndpointAddress,
-    pub(crate) bulk_in_ep_addr: EndpointAddress,
-    pub(crate) ntb_in_max_size: NonZeroU32,
-    pub(crate) ntb_out_max_size: NonZeroU32,
     pub(crate) function: fusb_function::UsbFunctionProxy,
     pub(crate) iface_stream: fusb_function::UsbFunctionInterfaceRequestStream,
     pub(crate) int_ep_proxy: fusb_endpoint::EndpointProxy,
@@ -149,13 +170,10 @@ pub(crate) fn spawn(args: ControlActorArgs, guard: ScopeActiveGuard) {
     let scope = guard.to_handle();
     let int_events = args.int_ep_proxy.take_event_stream().fuse();
     let actor = ControlActor {
+        state: args.state,
         comm_intf: args.comm_intf,
         data_intf: args.data_intf,
         int_ep_addr: args.int_ep_addr,
-        bulk_out_ep_addr: args.bulk_out_ep_addr,
-        bulk_in_ep_addr: args.bulk_in_ep_addr,
-        ntb_in_max_size: args.ntb_in_max_size,
-        ntb_out_max_size: args.ntb_out_max_size,
         function: args.function,
         iface_stream: Some(args.iface_stream),
         int_ep_proxy: args.int_ep_proxy,
@@ -164,9 +182,6 @@ pub(crate) fn spawn(args: ControlActorArgs, guard: ScopeActiveGuard) {
         pending_int_notify: PendingIntNotify::None,
         pending_endpoint_disable: false,
         pending_disconnect_notify: false,
-        link: UsbLinkState::Unconfigured,
-        ntb_input_size: args.ntb_in_max_size,
-        ntb_in_max_datagrams: None,
         guard,
         serving: true,
     };
@@ -186,13 +201,10 @@ pub(crate) fn spawn(args: ControlActorArgs, guard: ScopeActiveGuard) {
 /// completions, and a newer transition or driver stop interrupts the one in flight, which then
 /// replies `ZX_ERR_CANCELED`.
 struct ControlActor {
+    state: Arc<UsbNcmState>,
     comm_intf: InterfaceNumber,
     data_intf: InterfaceNumber,
     int_ep_addr: EndpointAddress,
-    bulk_out_ep_addr: EndpointAddress,
-    bulk_in_ep_addr: EndpointAddress,
-    ntb_in_max_size: NonZeroU32,
-    ntb_out_max_size: NonZeroU32,
 
     function: fusb_function::UsbFunctionProxy,
     /// `Some` while serving or waiting for EOF; dropped immediately on a stream error so Rust FIDL
@@ -217,9 +229,6 @@ struct ControlActor {
     /// `OnlineAlt1`. Preserved across interrupted transitions so a failing superseding Alt 0 or
     /// Alt 1 still notifies the host that the link went offline.
     pending_disconnect_notify: bool,
-    link: UsbLinkState,
-    ntb_input_size: NonZeroU32,
-    ntb_in_max_datagrams: Option<NonZeroU16>,
 
     /// Keeps the driver scope, cancelled by `Driver::stop`, from finishing before `teardown`.
     guard: ScopeActiveGuard,
@@ -231,25 +240,21 @@ struct ControlActor {
 
 impl ControlActor {
     fn bulk_endpoints(&self) -> [EndpointAddress; 2] {
-        [self.bulk_out_ep_addr, self.bulk_in_ep_addr]
+        [self.state.bulk_out_ep_addr, self.state.bulk_in_ep_addr]
     }
 
     fn all_endpoints(&self) -> [EndpointAddress; 3] {
-        [self.int_ep_addr, self.bulk_out_ep_addr, self.bulk_in_ep_addr]
+        [self.int_ep_addr, self.state.bulk_out_ep_addr, self.state.bulk_in_ep_addr]
     }
 
     fn reset_configuration_defaults(&mut self) {
-        self.link = UsbLinkState::Unconfigured;
-        self.ntb_input_size = self.ntb_in_max_size;
-        self.ntb_in_max_datagrams = None;
+        self.state.lock_io().reset_configuration_defaults(self.state.ntb_in_max_size);
         self.pending_int_notify = PendingIntNotify::None;
         self.pending_disconnect_notify = false;
     }
 
     fn reset_data_interface(&mut self) {
-        if self.link == UsbLinkState::OnlineAlt1 {
-            self.link = UsbLinkState::ConfiguredAlt0;
-        }
+        self.state.lock_io().reset_data_interface();
         self.pending_int_notify = PendingIntNotify::None;
     }
 
@@ -258,6 +263,7 @@ impl ControlActor {
         setup: &fusb_descriptor::UsbSetup,
         write: &[u8],
     ) -> Result<ControlReply, zx::Status> {
+        let mut io = self.state.lock_io();
         let &fusb_descriptor::UsbSetup { bm_request_type, b_request, w_value, w_index, w_length } =
             setup;
         let request_type = SetupRequestType::from_raw(bm_request_type);
@@ -277,7 +283,8 @@ impl ControlActor {
         }
         match (request_type, request) {
             (USB_TYPE_CLASS_INTERFACE_IN, CdcRequest::GetNtbParameters) => {
-                let params = NcmParameters::new(self.ntb_in_max_size, self.ntb_out_max_size);
+                let params =
+                    NcmParameters::new(self.state.ntb_in_max_size, self.state.ntb_out_max_size);
                 // CDC NCM 1.0 Section 6.2.1: `wValue` must be 0 and `wLength` must be at least 28.
                 if w_value != 0 || usize::from(w_length) < size_of_val(&params) {
                     return Err(zx::Status::INVALID_ARGS);
@@ -292,7 +299,7 @@ impl ControlActor {
                 Ok(ControlReply::NtbFormat(format))
             }
             (USB_TYPE_CLASS_INTERFACE_OUT, CdcRequest::SetNtbFormat) => {
-                if self.link.is_online() {
+                if io.link.is_online() {
                     return Err(zx::Status::BAD_STATE);
                 }
                 if w_length != 0 || !write.is_empty() {
@@ -309,15 +316,15 @@ impl ControlActor {
                 }
                 if usize::from(w_length) >= size_of::<NcmNtbInputSize>() {
                     Ok(ControlReply::NtbInputSize(NcmNtbInputSize::new(
-                        self.ntb_input_size,
-                        self.ntb_in_max_datagrams,
+                        io.ntb_input_size,
+                        io.ntb_in_max_datagrams,
                     )))
                 } else {
-                    Ok(ControlReply::NtbInputSizeShort(U32::new(self.ntb_input_size.get())))
+                    Ok(ControlReply::NtbInputSizeShort(U32::new(io.ntb_input_size.get())))
                 }
             }
             (USB_TYPE_CLASS_INTERFACE_OUT, CdcRequest::SetNtbInputSize) => {
-                if self.link.is_online() {
+                if io.link.is_online() {
                     return Err(zx::Status::BAD_STATE);
                 }
                 if w_value != 0 || usize::from(w_length) != write.len() {
@@ -334,11 +341,11 @@ impl ControlActor {
                 let Some(requested_size) = requested_size else {
                     return Err(zx::Status::INVALID_ARGS);
                 };
-                if !(MIN_NTB_INPUT_SIZE..=self.ntb_in_max_size).contains(&requested_size) {
+                if !(MIN_NTB_INPUT_SIZE..=self.state.ntb_in_max_size).contains(&requested_size) {
                     return Err(zx::Status::INVALID_ARGS);
                 }
-                self.ntb_input_size = requested_size;
-                self.ntb_in_max_datagrams = max_datagrams;
+                io.ntb_input_size = requested_size;
+                io.ntb_in_max_datagrams = max_datagrams;
                 Ok(ControlReply::Empty)
             }
             (USB_TYPE_CLASS_INTERFACE_OUT, CdcRequest::SetEthernetPacketFilter) => {
@@ -436,13 +443,19 @@ impl ControlActor {
         };
 
         let suppress_drain = self.complete_int_entries(completion);
-        if !self.link.is_configured() || suppress_drain {
+        let link = self.state.lock_io().link;
+        if !link.is_configured() || suppress_drain {
             return;
         }
-        self.drain_pending_int_notify("deferred interrupt IN");
+        let conn_state = if link.is_online() {
+            NetworkConnectionState::Connected
+        } else {
+            NetworkConnectionState::Disconnected
+        };
+        self.drain_pending_int_notify(conn_state, "deferred interrupt IN");
     }
 
-    fn drain_pending_int_notify(&mut self, label: &str) {
+    fn drain_pending_int_notify(&mut self, conn_state: NetworkConnectionState, label: &str) {
         let try_next = |this: &mut Self,
                         data: &[u8],
                         next_state: PendingIntNotify,
@@ -458,7 +471,7 @@ impl ControlActor {
                     this.pending_int_notify = PendingIntNotify::None;
                     None
                 }
-                Err(err @ (MakeRequestError::VmoWrite(_) | MakeRequestError::VmoCacheClean(_))) => {
+                Err(err @ MakeRequestError::CacheClean(_)) => {
                     error!("Failed to prepare {kind} Interrupt IN request: {err:?}");
                     this.pending_int_notify = PendingIntNotify::None;
                     None
@@ -466,11 +479,6 @@ impl ControlActor {
             }
         };
 
-        let conn_state = if self.link.is_online() {
-            NetworkConnectionState::Connected
-        } else {
-            NetworkConnectionState::Disconnected
-        };
         let conn_notif = UsbCdcNotification::network_connection(self.comm_intf, conn_state);
 
         let (first, second) = match self.pending_int_notify {
@@ -518,13 +526,7 @@ impl ControlActor {
         {
             CancelOutcome::Closed => self.int_ep.mark_closed(),
             CancelOutcome::Failed => {
-                let quarantined = self.int_ep.quarantine_in_flight();
-                if quarantined > 0 {
-                    warn!(
-                        "Quarantining {quarantined} Interrupt IN transfer(s) after CancelAll \
-                         failure"
-                    );
-                }
+                self.int_ep.quarantine_in_flight(QuarantineReason::CancelAllFailed);
             }
             CancelOutcome::Canceled => {
                 // `step` returns each time `handle_int_event` has returned completed transfers
@@ -532,11 +534,7 @@ impl ControlActor {
                 let mut timeout = pin!(Timer::new(CANCEL_IDLE_WAIT_TIMEOUT).fuse());
                 while self.int_ep.in_flight_count() > 0 {
                     if self.step(&mut timeout).await?.is_some() {
-                        let quarantined = self.int_ep.quarantine_in_flight();
-                        warn!(
-                            "Timed out waiting for {quarantined} canceled Interrupt IN \
-                             transfer(s) to complete; quarantining VMO ID(s)"
-                        );
+                        self.int_ep.quarantine_in_flight(QuarantineReason::CancelIdleTimeout);
                     }
                 }
             }
@@ -556,8 +554,14 @@ impl ControlActor {
             return res.map_err(Abort::Failed);
         }
 
-        let prev_link = self.link;
-        self.reset_configuration_defaults();
+        let prev_link = {
+            let mut io = self.state.lock_io();
+            let prev_link = io.link;
+            io.reset_configuration_defaults(self.state.ntb_in_max_size);
+            prev_link
+        };
+        self.pending_int_notify = PendingIntNotify::None;
+        self.pending_disconnect_notify = false;
         // Even though `usb-peripheral` normally sends `SetConfigured(false)` before
         // `SetConfigured(true)`, active or stale endpoints still need teardown here for two
         // reasons: (1) if an earlier `SetConfigured(false)` failed `DisableEndpoint`,
@@ -593,15 +597,15 @@ impl ControlActor {
         let int_cfg = int_endpoint_config();
         self.interruptible(endpoint::configure_endpoint(&function, self.int_ep_addr, &int_cfg))
             .await??;
-        self.link = UsbLinkState::ConfiguredAlt0;
+        self.state.lock_io().link = UsbLinkState::ConfiguredAlt0;
         Ok(())
     }
 
     fn notify_pending_disconnect(&mut self) {
         if std::mem::take(&mut self.pending_disconnect_notify) {
-            debug_assert!(!self.link.is_online());
+            assert!(!self.state.lock_io().link.is_online());
             self.pending_int_notify = PendingIntNotify::Connection;
-            self.drain_pending_int_notify("interrupt IN");
+            self.drain_pending_int_notify(NetworkConnectionState::Disconnected, "interrupt IN");
         }
     }
 
@@ -622,13 +626,13 @@ impl ControlActor {
         self.pending_disconnect_notify = false;
         self.reset_data_interface();
         self.pending_int_notify = PendingIntNotify::Connection;
-        self.drain_pending_int_notify("interrupt IN");
+        self.drain_pending_int_notify(NetworkConnectionState::Disconnected, "interrupt IN");
         Ok(())
     }
 
     async fn handle_set_interface_alt1(&mut self) -> Result<(), Abort> {
         let function = self.function.clone();
-        let was_online = self.link.is_online() || self.pending_disconnect_notify;
+        let was_online = self.state.lock_io().link.is_online() || self.pending_disconnect_notify;
         if was_online || self.pending_endpoint_disable {
             match self
                 .interruptible(endpoint::disable_endpoints(&function, self.bulk_endpoints()))
@@ -649,23 +653,21 @@ impl ControlActor {
         }
 
         let bulk_cfg = bulk_endpoint_config();
+        let bulk_out_ep_addr = self.state.bulk_out_ep_addr;
+        let bulk_in_ep_addr = self.state.bulk_in_ep_addr;
         let configure_res: Result<(), Abort> = async {
             self.interruptible(endpoint::configure_endpoint(
                 &function,
-                self.bulk_out_ep_addr,
+                bulk_out_ep_addr,
                 &bulk_cfg,
             ))
             .await??;
             if let Err(status) = self
-                .interruptible(endpoint::configure_endpoint(
-                    &function,
-                    self.bulk_in_ep_addr,
-                    &bulk_cfg,
-                ))
+                .interruptible(endpoint::configure_endpoint(&function, bulk_in_ep_addr, &bulk_cfg))
                 .await?
             {
                 if let Err(rollback_err) = self
-                    .interruptible(endpoint::disable_endpoint(&function, self.bulk_out_ep_addr))
+                    .interruptible(endpoint::disable_endpoint(&function, bulk_out_ep_addr))
                     .await?
                 {
                     self.pending_endpoint_disable = true;
@@ -689,20 +691,22 @@ impl ControlActor {
             return Err(abort);
         }
 
-        self.link = UsbLinkState::OnlineAlt1;
+        self.state.lock_io().link = UsbLinkState::OnlineAlt1;
         self.pending_disconnect_notify = false;
         self.pending_int_notify = PendingIntNotify::SpeedAndConnection;
-        self.drain_pending_int_notify("interrupt IN");
+        self.drain_pending_int_notify(NetworkConnectionState::Connected, "interrupt IN");
         Ok(())
     }
 
-    /// Validates a `SetInterface` request against the current link state.
+    /// Validates a `SetInterface` request against the current link state, returning `Some` for a
+    /// data-interface transition and `None` for the communication interface (which needs no
+    /// transition).
     fn check_set_interface(
         &self,
         interface: InterfaceNumber,
         alt_setting: AlternateSetting,
-    ) -> Result<(), zx::Status> {
-        let configured = self.link.is_configured();
+    ) -> Result<Option<DataAltSetting>, zx::Status> {
+        let configured = self.state.lock_io().link.is_configured();
 
         if interface == self.comm_intf {
             if alt_setting != AlternateSetting::DEFAULT {
@@ -711,16 +715,17 @@ impl ControlActor {
             if !configured {
                 return Err(zx::Status::BAD_STATE);
             }
-            return Ok(());
+            return Ok(None);
         }
 
-        if interface != self.data_intf || alt_setting > AlternateSetting::new(1) {
+        if interface != self.data_intf {
             return Err(zx::Status::NOT_SUPPORTED);
         }
+        let data_alt = DataAltSetting::try_from(alt_setting)?;
         if !configured {
             return Err(zx::Status::BAD_STATE);
         }
-        Ok(())
+        Ok(Some(data_alt))
     }
 
     /// Replies to `req` unless it starts a lifecycle transition, which is returned instead.
@@ -755,19 +760,17 @@ impl ControlActor {
             } => {
                 let interface = InterfaceNumber::new(interface);
                 let alt_setting = AlternateSetting::new(alt_setting);
-                match self.check_set_interface(interface, alt_setting) {
-                    Ok(()) if interface == self.data_intf => {
-                        Some(Transition::SetDataInterface { alt_setting, responder })
+                let reply = match self.check_set_interface(interface, alt_setting) {
+                    Ok(Some(alt_setting)) => {
+                        return Some(Transition::SetDataInterface { alt_setting, responder });
                     }
-                    res => {
-                        if let Err(err) = responder.send(res.map_err(zx::Status::into_raw)) {
-                            warn!(
-                                "Failed to send UsbFunctionInterface::SetInterface reply: {err:?}"
-                            );
-                        }
-                        None
-                    }
+                    Ok(None) => Ok(()),
+                    Err(status) => Err(status.into_raw()),
+                };
+                if let Err(err) = responder.send(reply) {
+                    warn!("Failed to send UsbFunctionInterface::SetInterface reply: {err:?}");
                 }
+                None
             }
             fusb_function::UsbFunctionInterfaceRequest::_UnknownMethod { ordinal, .. } => {
                 warn!("Ignoring unknown UsbFunctionInterface method ordinal {ordinal:#x}");
@@ -784,8 +787,8 @@ impl ControlActor {
                 self.handle_set_configured(*configured).await
             }
             Transition::SetDataInterface { alt_setting, .. } => match *alt_setting {
-                AlternateSetting::DEFAULT => self.handle_set_interface_alt0().await,
-                _ => self.handle_set_interface_alt1().await,
+                DataAltSetting::Alt0 => self.handle_set_interface_alt0().await,
+                DataAltSetting::Alt1 => self.handle_set_interface_alt1().await,
             },
         };
         let (reply, interrupt) = match res {
@@ -901,15 +904,12 @@ impl ControlActor {
         // Cancel and drain in-flight Interrupt IN requests, disable endpoints, unregister idle
         // VMOs, and deconfigure the USB function while `self.iface_stream` is still open so
         // `usb-peripheral` teardown does not race in-flight `cancel_all()` calls.
-        match self.cancel_and_wait_int().await {
-            Ok(()) => {}
-            Err(interrupt) => unreachable!("interrupted while not serving: {interrupt:?}"),
-        }
+        self.cancel_and_wait_int().await.expect("interrupted while not serving");
         if let Err(status) = endpoint::disable_endpoints(&self.function, self.all_endpoints()).await
         {
             warn!("Continuing teardown after endpoint disable failure: {status:?}");
         }
-        self.int_ep.unregister_free(&self.int_ep_proxy, self.int_ep_addr).await;
+        self.int_ep.unregister_free(&self.int_ep_proxy).await;
         deconfigure_function(&self.function).await;
     }
 

@@ -462,3 +462,225 @@ open protocol CpuElementManager {
         2: power_level fuchsia.power.broker.PowerLevel;
     }) -> () error AddExecutionStateDependencyError;
 };
+
+/// Error codes for responses from [`fuchsia.power.system/SuspendController`].
+@available(added=HEAD)
+type SuspendControllerError = flexible enum : uint32 {
+    /// The service encountered an error while handling the request.
+    INTERNAL = 1;
+    /// The system is shutting down and will not suspend.
+    SHUTTING_DOWN = 2;
+};
+
+/// Counters that describe the Application Activity leases held by clients of
+/// [`fuchsia.power.system/ActivityGovernor`].
+///
+/// The implicit controller lease held by SAG for each
+/// [`fuchsia.power.system/SuspendController`] connection is not counted.
+///
+/// When a lease ends (either because every handle to its token was closed or
+/// because acquisition failed), `completed` is incremented before `active` is
+/// decremented. Readers must check `active` before reading `completed`, so
+/// that observing `active` non-positive guarantees a subsequent read of
+/// `completed` will not miss a transient lease.
+@available(added=HEAD)
+type LeaseCounters = resource table {
+    /// The number of Application Activity leases that are currently held.
+    ///
+    /// A lease is counted from the moment SAG begins acquiring it, before the
+    /// request is answered, until every handle to its token is closed (or
+    /// acquisition fails). Wait for `ZX_COUNTER_POSITIVE` to learn that a
+    /// client needs Application Activity, and for `ZX_COUNTER_NON_POSITIVE` to
+    /// learn that no client does.
+    /// [`fuchsia.power.system/SuspendController.Suspend`] aborts while this is
+    /// positive.
+    ///
+    /// Always set.
+    1: active zx.Handle:<COUNTER, zx.RIGHTS_BASIC | zx.Rights.READ>;
+    /// The number of Application Activity leases that have ended (dropped or
+    /// failed during acquisition). This value only increases.
+    ///
+    /// Always set.
+    2: completed zx.Handle:<COUNTER, zx.RIGHTS_BASIC | zx.Rights.READ>;
+};
+
+/// The maximum number of reasons reported by one
+/// [`fuchsia.power.system/SuspendController.Suspend`] call. If more than
+/// `MAX_SUSPEND_REASONS` distinct lease names occur, only the oldest
+/// `MAX_SUSPEND_REASONS` are reported and any further names are omitted.
+@available(added=HEAD)
+const MAX_SUSPEND_REASONS uint32 = 32;
+
+/// Configuration options for system suspension. Provided for future
+/// extensibility.
+@available(added=HEAD)
+type SuspendOptions = table {};
+
+/// Information returned when a suspend request ran to completion.
+@available(added=HEAD)
+type CompletedSuspendOutcome = table {
+    /// The amount of time the hardware platform spent suspended during the
+    /// call, summed over every time it suspended. This is zero if Application
+    /// Activity was requested again before the hardware platform suspended, or
+    /// if something else, such as a wake lease, kept it from suspending. The
+    /// hardware platform is never suspended when the reply is sent, so the
+    /// value is complete.
+    ///
+    /// Always set.
+    1: suspend_duration zx.Duration;
+    /// Names of the counted Application Activity leases that ended the
+    /// suspension, oldest first. Each reason is an Application Activity lease
+    /// name (bounded by [`fuchsia.power.system/MAX_ELEMENT_NAME_LEN`]). These
+    /// are the counted leases whose acquisition began between when SAG began
+    /// handling the dequeued request and when it replies. A lease is listed
+    /// even if it has already been dropped. Repeated names are listed once. If
+    /// more than [`fuchsia.power.system/MAX_SUSPEND_REASONS`] distinct names
+    /// occur, only the oldest `MAX_SUSPEND_REASONS` are included and the rest
+    /// are omitted.
+    ///
+    /// Always set and non-empty.
+    2: wake_reasons vector<string:MAX_ELEMENT_NAME_LEN>:MAX_SUSPEND_REASONS;
+};
+
+/// Information returned when a suspend request was not attempted.
+@available(added=HEAD)
+type AbortedSuspendOutcome = table {
+    /// Names of the counted Application Activity leases that aborted
+    /// suspension, oldest first. Each reason is an Application Activity lease
+    /// name (bounded by [`fuchsia.power.system/MAX_ELEMENT_NAME_LEN`]). These
+    /// are the counted leases whose acquisition had begun and whose tokens had
+    /// not yet closed when SAG began handling the dequeued request (matching
+    /// [`fuchsia.power.system/LeaseCounters.active`]). Repeated names are
+    /// listed once. If more than [`fuchsia.power.system/MAX_SUSPEND_REASONS`]
+    /// distinct names occur, only the oldest `MAX_SUSPEND_REASONS` are included
+    /// and the rest are omitted.
+    ///
+    /// Always set and non-empty.
+    1: reasons vector<string:MAX_ELEMENT_NAME_LEN>:MAX_SUSPEND_REASONS;
+};
+
+/// The outcome of a [`fuchsia.power.system/SuspendController.Suspend`]
+/// call.
+@available(added=HEAD)
+type SuspendOutcome = flexible union {
+    1: completed CompletedSuspendOutcome;
+    2: aborted AbortedSuspendOutcome;
+};
+
+/// A service for a component that applies its own suspend policy on top of
+/// SAG's, such as the runner or kernel of a Starnix container.
+///
+/// Connecting to this protocol makes the client a controller: SAG implicitly
+/// holds an uncounted Application Activity lease (the _controller lease_) on
+/// behalf of the connection from connect until disconnect, except while a
+/// `Suspend` call on that connection is in progress (or after `Suspend` fails
+/// to re-acquire it and closes the connection). The controller uses the
+/// lease counters to learn when another component needs Application Activity
+/// (and thus when a `Suspend` call will abort), and calls `Suspend` to give up
+/// the controller lease.
+///
+/// Requests on one connection (both `GetLeaseCounters` and `Suspend`) are
+/// queued until SAG has registered its power elements and this connection's
+/// implicit controller lease is in effect: no hardware suspend is in
+/// flight, the hardware platform will not suspend while the lease is held,
+/// and Application Activity has been requested so it rises as soon as its
+/// dependencies allow (it need not be active yet). After that, requests are
+/// handled in order: a request sent while a `Suspend` call is in progress
+/// is handled after that call has been answered.
+@available(added=HEAD)
+@discoverable
+open protocol SuspendController {
+    /// Gets the lease counters. The returned handles can be read and waited
+    /// on, but not written.
+    ///
+    /// This method also serves as a start-up barrier: because requests on the
+    /// connection are queued until SAG's power elements exist and the implicit
+    /// controller lease is in effect, the response confirms both.
+    ///
+    /// ## Error
+    ///
+    /// * [`fuchsia.power.system/SuspendControllerError.INTERNAL`]: Failed to
+    ///   duplicate the counter handles. Does not release the controller lease
+    ///   or close the connection. Does not return
+    ///   [`fuchsia.power.system/SuspendControllerError.SHUTTING_DOWN`].
+    flexible GetLeaseCounters() -> (LeaseCounters) error SuspendControllerError;
+
+    /// Gives up the connection's implicit controller lease so that the system
+    /// can suspend, and replies once another component needs Application
+    /// Activity.
+    ///
+    /// As with [`fuchsia.power.system/SuspendController.GetLeaseCounters`], a
+    /// call made before SAG's power elements exist and the connection's initial
+    /// controller lease is in effect is queued until both are ready.
+    ///
+    /// If any counted Application Activity lease is active when SAG begins
+    /// handling the dequeued request (including a lease whose acquisition has
+    /// begun, matching [`fuchsia.power.system/LeaseCounters.active`]), the call
+    /// returns at once with [`fuchsia.power.system/SuspendOutcome.aborted`],
+    /// which names the leases. The controller lease is not released in that
+    /// case.
+    ///
+    /// Otherwise SAG drops the controller lease. If nothing else keeps
+    /// Application Activity active, it falls to its inactive level and the
+    /// hardware platform suspends as usual. The call does not return merely
+    /// because the hardware platform resumed. It returns once a client begins
+    /// acquiring a counted Application Activity lease: SAG then requests the
+    /// controller lease again and replies with
+    /// [`fuchsia.power.system/SuspendOutcome.completed`], which names the
+    /// counted leases whose acquisition began during the call.
+    ///
+    /// SAG replies once the re-acquired controller lease is in effect. It does
+    /// _not_ wait for the lease to be satisfied. When the reply arrives:
+    ///
+    ///   * The hardware platform is not suspended, and it will not suspend
+    ///     again before the next `Suspend` call on this connection, even if
+    ///     the leases that ended the call have been dropped.
+    ///   * Application Activity has been requested on behalf of the
+    ///     controller, and rises to its active level as soon as its
+    ///     dependencies allow. It may not be active yet: drivers and other
+    ///     dependencies of Application Activity may still be resuming.
+    ///
+    /// A controller that needs Application Activity to be active has to wait
+    /// for it in some other way, for example by calling
+    /// [`fuchsia.power.system/ActivityGovernor.TakeApplicationActivityLease`],
+    /// awaiting its reply, and dropping the returned token before calling
+    /// `Suspend` again. Because closing that token delivers
+    /// `ZX_EVENTPAIR_PEER_CLOSED` out-of-band with `SuspendController`
+    /// requests, `LeaseCounters.active` stays positive until SAG observes it;
+    /// wait for `ZX_COUNTER_NON_POSITIVE` on `LeaseCounters.active` (or handle
+    /// `SuspendOutcome.aborted` naming that lease) before calling `Suspend`.
+    /// A controller whose subsystem is itself a dependency of Application
+    /// Activity, such as a Starnix kernel, is told to resume through its power
+    /// element and does not need to.
+    ///
+    /// A controller may call `Suspend` again while the controller lease is
+    /// still waiting to be satisfied. SAG then drops the lease as it would a
+    /// satisfied one, and the system suspends again without Application
+    /// Activity having become active in between.
+    ///
+    /// Leases that are not counted do not abort the call and do not end it:
+    /// wake leases and the implicit controller leases of other connections.
+    /// While one of them is held the hardware platform does not suspend, and
+    /// the call keeps waiting.
+    ///
+    /// If shutdown has already begun when `Suspend` is handled, SAG returns
+    /// [`fuchsia.power.system/SuspendControllerError.SHUTTING_DOWN`] (taking
+    /// precedence over `SuspendOutcome.aborted`) without releasing the
+    /// controller lease. If shutdown begins while a `Suspend` call is already
+    /// waiting with the controller lease released, the call does not return
+    /// unless a client requests a counted Application Activity lease; the
+    /// controller's subsystem remains suspended until shutdown terminates it.
+    ///
+    /// ## Error
+    ///
+    /// * [`fuchsia.power.system/SuspendControllerError.SHUTTING_DOWN`]: The
+    ///   system has begun to shut down when this request is handled. The
+    ///   controller lease is not released.
+    /// * [`fuchsia.power.system/SuspendControllerError.INTERNAL`]: An internal
+    ///   error occurred while handling the request (for example, failing to
+    ///   re-acquire the controller lease). If re-acquiring the controller lease
+    ///   fails after it was dropped, no controller lease is held anymore (though
+    ///   other active leases continue to block hardware suspension) and SAG
+    ///   closes the connection after sending this error.
+    flexible Suspend(SuspendOptions) -> (SuspendOutcome) error SuspendControllerError;
+};

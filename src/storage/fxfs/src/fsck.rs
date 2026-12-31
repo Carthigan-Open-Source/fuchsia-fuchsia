@@ -43,6 +43,11 @@ mod tests;
 /// General stats about filesystem fragmentation
 pub const NUM_FRAGMENTATION_HISTOGRAM_SLOTS: usize = 12;
 
+/// Target extent size (512 KiB, matching `FLUSH_BATCH_SIZE`) at or above which extents are
+/// treated as unfragmented when computing [`FragmentationStats::extra_extents`] and
+/// [`FragmentationStats::max_extra_extents`].
+pub const IDEAL_EXTENT_SIZE_BYTES: u64 = 512 * 1024;
+
 /// Exponential histogram parameters matching [`FragmentationStats::extent_size`] and
 /// [`FragmentationStats::free_space`] bucket boundaries in bytes:
 /// `[0, 8 KiB), [8 KiB, 16 KiB), ..., [4 MiB, 8 MiB), [8 MiB, +inf)`.
@@ -54,7 +59,7 @@ pub const FRAGMENTATION_SIZE_HISTOGRAM_PARAMS: ExponentialHistogramParams<u64> =
         buckets: NUM_FRAGMENTATION_HISTOGRAM_SLOTS - 1,
     };
 
-/// Exponential histogram parameters matching [`FragmentationStats::extent_count`] bucket
+/// Exponential histogram parameters matching [`FragmentationStats::extra_extents`] bucket
 /// boundaries: `[0, 2), [2, 4), ..., [1024, 2048), [2048, +inf)`.
 pub const FRAGMENTATION_COUNT_HISTOGRAM_PARAMS: ExponentialHistogramParams<u64> =
     ExponentialHistogramParams {
@@ -66,18 +71,22 @@ pub const FRAGMENTATION_COUNT_HISTOGRAM_PARAMS: ExponentialHistogramParams<u64> 
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct FragmentationStats {
-    /// Histogram of extent size in bytes. Slot `i` covers `[2^i, 2^(i+1) - 1]` 4 KiB blocks
+    /// Histogram of extent size in bytes for multi-extent attributes (`> 1` allocated extent on
+    /// the same `(object_id, attribute_id)`). Slot `i` covers `[2^i, 2^(i+1) - 1]` 4 KiB blocks
     /// (with slot 0 covering `<= 4 KiB` and slot 11 covering `>= 8 MiB`):
     /// `<=4 KiB, 8..12 KiB, 16..28 KiB, ..., 4..8 MiB, >=8 MiB`.
+    /// Excludes unfragmented single-extent attributes (such as small 4 KiB files).
     pub extent_size: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
-    /// Histogram of extents per file. Slot `i` covers `[2^i, 2^(i+1) - 1]` extents
-    /// (with slot 0 covering `<= 1` and slot 11 covering `>= 2048`):
-    /// `<=1, 2..3, 4..7, ..., 1024..2047, >=2048`.
-    pub extent_count: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
+    /// Histogram of extra extents per attribute (`> 0`). Extents `>= IDEAL_EXTENT_SIZE_BYTES`
+    /// (512 KiB) contribute 0 extra extents; smaller extents contribute
+    /// `small_extents.saturating_sub(small_bytes.div_ceil(IDEAL_EXTENT_SIZE_BYTES))`.
+    /// Slot `i` covers `[2^i, 2^(i+1) - 1]` extra extents: `1, 2..3, 4..7, ..., >=2048`.
+    /// Excludes single-extent files and files composed solely of `>= 512 KiB` extents.
+    pub extra_extents: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
     /// Histogram of free space in bytes, using the same bucket boundaries as `extent_size`.
     pub free_space: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
-    /// Maximum number of allocated extents observed on any single object.
-    pub max_extent_count: u64,
+    /// Maximum number of extra extents observed on any single attribute.
+    pub max_extra_extents: u64,
     /// Objects with a tombstone or pending-trim graveyard entry and at least one allocated extent.
     pub graveyard_objects: u64,
     /// Total allocated extents on those objects (excludes attribute-only graveyard entries).
@@ -89,21 +98,24 @@ impl FragmentationStats {
     pub fn get_histogram_bucket_for_size(size: u64) -> usize {
         return Self::get_histogram_bucket_for_count(size / 4096);
     }
-    /// Returns the histogram bucket for extent_count.
+    /// Returns the histogram bucket for extra_extents.
     pub fn get_histogram_bucket_for_count(count: u64) -> usize {
         let log_count = (64 - count.leading_zeros()) as usize;
         return log_count.clamp(1, NUM_FRAGMENTATION_HISTOGRAM_SLOTS) - 1;
     }
-    /// Records an object's aggregate extent count and graveyard totals.
-    fn record_object(&mut self, extents: u64, in_graveyard: bool) {
-        if extents == 0 {
-            return;
-        }
-        self.extent_count[Self::get_histogram_bucket_for_count(extents)] += 1;
-        self.max_extent_count = self.max_extent_count.max(extents);
-        if in_graveyard {
+    /// Records a graveyard object's total allocated extent count.
+    fn record_graveyard_object(&mut self, extents: u64) {
+        if extents > 0 {
             self.graveyard_objects += 1;
             self.graveyard_extents += extents;
+        }
+    }
+
+    /// Records a multi-extent attribute's extra-extent count when non-zero.
+    fn record_extra_extents(&mut self, extra_extents: u64) {
+        if extra_extents > 0 {
+            self.extra_extents[Self::get_histogram_bucket_for_count(extra_extents)] += 1;
+            self.max_extra_extents = self.max_extra_extents.max(extra_extents);
         }
     }
 
@@ -118,9 +130,9 @@ impl FragmentationStats {
         );
         record_fragmentation_histogram(
             node,
-            "extent_count",
+            "extra_extents",
             FRAGMENTATION_COUNT_HISTOGRAM_PARAMS,
-            &self.extent_count,
+            &self.extra_extents,
             1,
         );
         record_fragmentation_histogram(
@@ -130,7 +142,7 @@ impl FragmentationStats {
             &self.free_space,
             4096,
         );
-        node.record_uint("max_extent_count", self.max_extent_count);
+        node.record_uint("max_extra_extents", self.max_extra_extents);
         node.record_uint("graveyard_objects", self.graveyard_objects);
         node.record_uint("graveyard_extents", self.graveyard_extents);
     }
@@ -813,7 +825,7 @@ impl<'a> Fsck<'a> {
         .expect("filter failed");
         let mut observed_allocations =
             CoalescingIterator::new(self.allocations.seek(Bound::Unbounded)).await?;
-        let mut observed_owner_allocated_bytes = BTreeMap::new();
+        let mut observed_owner_allocated_bytes: BTreeMap<u64, u64> = BTreeMap::new();
         let mut extra_allocations: Vec<errors::Allocation> = vec![];
         let bs = filesystem.block_size();
         let device_size = filesystem.device().size();
@@ -822,8 +834,13 @@ impl<'a> Fsck<'a> {
             let r = &allocation.key.device_range;
             if !bs.is_aligned(r) {
                 self.error(FsckError::MisalignedAllocation(allocation.into()))?;
-            } else if r.start >= r.end || r.end > device_size {
+            }
+            if r.start >= r.end || r.end > device_size {
                 self.error(FsckError::MalformedAllocation(allocation.into()))?;
+                if r.start >= r.end {
+                    stored_allocations.advance().await?;
+                    continue;
+                }
             }
             let owner_object_id = match allocation.value {
                 AllocatorValue::None => INVALID_OBJECT_ID,
@@ -832,15 +849,17 @@ impl<'a> Fsck<'a> {
 
             // 'None' allocator values represent free space so should be ignored here.
             if allocation.value != &AllocatorValue::None {
-                if r.start > previous_allocation_end {
-                    let size = r.start - previous_allocation_end;
+                let start = r.start.min(device_size);
+                if start > previous_allocation_end {
+                    let size = start - previous_allocation_end;
                     result.fragmentation.free_space
                         [FragmentationStats::get_histogram_bucket_for_size(size)] += 1;
                 }
-                previous_allocation_end = r.end;
+                previous_allocation_end = r.end.min(device_size).max(previous_allocation_end);
             }
 
-            *observed_owner_allocated_bytes.entry(owner_object_id).or_insert(0) += r.end - r.start;
+            let entry = observed_owner_allocated_bytes.entry(owner_object_id).or_insert(0);
+            *entry = entry.saturating_add(r.end - r.start);
             if !store_object_ids.contains(&owner_object_id) {
                 if filesystem.object_manager().store(owner_object_id).is_none() {
                     self.error(FsckError::AllocationForNonexistentOwner(allocation.into()))?;
@@ -889,7 +908,8 @@ impl<'a> Fsck<'a> {
             observed_allocations.advance().await?;
             continue;
         }
-        let expected_allocated_bytes = observed_owner_allocated_bytes.values().sum::<u64>();
+        let expected_allocated_bytes =
+            observed_owner_allocated_bytes.values().copied().fold(0u64, u64::saturating_add);
         self.verbose(format!(
             "Found {} bytes allocated (expected {} bytes). Total device size is {} bytes.",
             allocator.get_allocated_bytes(),

@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.hardware.usb.hci/cpp/wire.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
-#include <lib/fit/defer.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/hierarchy.h>
 #include <lib/inspect/cpp/reader.h>
@@ -24,7 +23,6 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
-#include <usb/request-cpp.h>
 #include <zxtest/zxtest.h>
 
 #include "src/devices/usb/drivers/usb-bus/tests/common.h"
@@ -161,18 +159,6 @@ class BusTest : public zxtest::Test {
       return UINT64_MAX;
     }
     const auto* prop = bus_node->node().get_property<inspect::UintPropertyValue>(name);
-    EXPECT_NOT_NULL(prop);
-    return prop ? prop->value() : UINT64_MAX;
-  }
-
-  uint64_t ReadDeviceUintProperty(uint32_t device_id, const std::string& name) {
-    auto hierarchy = ReadInspect();
-    const auto* dev_node = hierarchy.GetByPath({"usb_bus", "devices", std::to_string(device_id)});
-    EXPECT_NOT_NULL(dev_node);
-    if (!dev_node) {
-      return UINT64_MAX;
-    }
-    const auto* prop = dev_node->node().get_property<inspect::UintPropertyValue>(name);
     EXPECT_NOT_NULL(prop);
     return prop ? prop->value() : UINT64_MAX;
   }
@@ -500,16 +486,6 @@ TEST_F(BusTest, InspectDiagnostics) {
   EXPECT_EQ(descriptor_retries->value(), 0u);
   EXPECT_NULL(dev_node->node().get_property<inspect::UintPropertyValue>("descriptor_errors"));
 
-  const auto* max_queue_depth =
-      dev_node->node().get_property<inspect::UintPropertyValue>("max_callback_queue_depth");
-  ASSERT_NOT_NULL(max_queue_depth);
-  EXPECT_EQ(max_queue_depth->value(), 0u);
-
-  const auto* queue_depth =
-      dev_node->node().get_property<inspect::UintPropertyValue>("callback_queue_depth");
-  ASSERT_NOT_NULL(queue_depth);
-  EXPECT_EQ(queue_depth->value(), 0u);
-
   // 2. Remove device 1 and verify node cleanup and total_devices decrement.
   auto remove_result = CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::RemoveDevice>(
       [](auto& client) { return client->RemoveDevice(1); });
@@ -585,90 +561,6 @@ TEST_F(BusTest, InspectCountersValidation) {
   EXPECT_EQ(ReadBusUintProperty("descriptor_errors"), 1u);
   EXPECT_EQ(ReadBusUintProperty("enumeration_failures"), 1u);
   EXPECT_NULL(ReadInspect().GetByPath({"usb_bus", "devices", "2"}));
-}
-
-TEST_F(BusTest, LazyCallbackQueueDepth) {
-  AddDeviceFidl(1, 0, fdescriptor::UsbSpeed::kFull);
-  fbl::RefPtr<UsbDevice> dev = GetDevice(1);
-  ASSERT_NOT_NULL(dev);
-  auto release_dev = fit::defer([&] { ReleaseDevice(std::move(dev)); });
-
-  const size_t parent_req_size = dev->UsbGetRequestSize();
-  std::optional<usb::Request<>> req1;
-  std::optional<usb::Request<>> req2;
-  std::optional<usb::Request<>> req3;
-  ASSERT_OK(usb::Request<>::Alloc(&req1, 0, 1, parent_req_size));
-  ASSERT_OK(usb::Request<>::Alloc(&req2, 0, 1, parent_req_size));
-  ASSERT_OK(usb::Request<>::Alloc(&req3, 0, 1, parent_req_size));
-
-  struct CallbackState {
-    size_t parent_req_size;
-    libsync::Completion cb1_entered;
-    libsync::Completion unblock_cb1;
-    libsync::Completion cb2_done;
-    libsync::Completion cb3_done;
-  } state{.parent_req_size = parent_req_size};
-
-  auto unblock_guard = fit::defer([&] { state.unblock_cb1.Signal(); });
-
-  usb_request_complete_callback_t cb1 = {
-      .callback = [](void* ctx, usb_request_t* req) {
-        auto* s = static_cast<CallbackState*>(ctx);
-        usb::Request<> owned(req, s->parent_req_size);
-        s->cb1_entered.Signal();
-        s->unblock_cb1.Wait();
-      },
-      .ctx = &state,
-  };
-  usb_request_complete_callback_t cb2 = {
-      .callback = [](void* ctx, usb_request_t* req) {
-        auto* s = static_cast<CallbackState*>(ctx);
-        usb::Request<> owned(req, s->parent_req_size);
-        s->cb2_done.Signal();
-      },
-      .ctx = &state,
-  };
-  usb_request_complete_callback_t cb3 = {
-      .callback = [](void* ctx, usb_request_t* req) {
-        auto* s = static_cast<CallbackState*>(ctx);
-        usb::Request<> owned(req, s->parent_req_size);
-        s->cb3_done.Signal();
-      },
-      .ctx = &state,
-  };
-
-  dev->UsbRequestQueue(req1->take(), &cb1);
-  dev->UsbRequestQueue(req2->take(), &cb2);
-  dev->UsbRequestQueue(req3->take(), &cb3);
-
-  auto pending = driver_test_.RunInEnvironmentTypeContext<usb::BorrowedRequestQueue<void>>(
-      [](Environment& env) { return env.hci().pending_requests(); });
-
-  auto p1 = pending.pop();
-  auto p2 = pending.pop();
-  auto p3 = pending.pop();
-  ASSERT_TRUE(p1.has_value());
-  ASSERT_TRUE(p2.has_value());
-  ASSERT_TRUE(p3.has_value());
-
-  // Complete request 1 and wait until the callback dispatcher is stalled inside cb1.
-  p1->Complete(ZX_OK, 0);
-  state.cb1_entered.Wait();
-
-  // Complete requests 2 and 3 while cb1 holds the callback dispatcher; both remain queued.
-  p2->Complete(ZX_OK, 0);
-  p3->Complete(ZX_OK, 0);
-
-  EXPECT_EQ(ReadDeviceUintProperty(1, "callback_queue_depth"), 2u);
-  EXPECT_EQ(ReadDeviceUintProperty(1, "max_callback_queue_depth"), 2u);
-
-  // Unblock cb1 and wait for the queued completions to drain.
-  state.unblock_cb1.Signal();
-  state.cb2_done.Wait();
-  state.cb3_done.Wait();
-
-  EXPECT_EQ(ReadDeviceUintProperty(1, "callback_queue_depth"), 0u);
-  EXPECT_EQ(ReadDeviceUintProperty(1, "max_callback_queue_depth"), 2u);
 }
 
 }  // namespace usb_bus

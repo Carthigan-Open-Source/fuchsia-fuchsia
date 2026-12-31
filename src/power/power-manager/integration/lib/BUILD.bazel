@@ -141,6 +141,7 @@ fx_component(
     name = "integration-component",
     testonly = True,
     compiled_manifest = ":integration-power-manager-manifest",
+    visibility = ["//src/power/cpu-manager/integration/tests:__pkg__"],
     deps = [
         # TODO(https://fxbug.dev/584478592): bazel2gn only unwraps
         # fx_packaged_binary targets defined for a binary in the same package.

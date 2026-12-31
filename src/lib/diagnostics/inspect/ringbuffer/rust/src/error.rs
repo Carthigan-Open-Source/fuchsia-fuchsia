@@ -37,8 +37,8 @@ pub enum WriteError {
     #[error("inspect blob operation failed: {0}")]
     Inspect(#[source] fuchsia_inspect::Error),
 
-    /// A record's varint length prefix encountered during eviction was invalid.
-    #[error("invalid record length prefix during eviction: {0}")]
+    /// A record's varint length prefix encountered while reading or evicting was invalid.
+    #[error("invalid record length prefix: {0}")]
     InvalidRecordLengthPrefix(#[source] ReadError),
 
     /// An internal ring buffer implementation invariant was violated.

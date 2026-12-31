@@ -11,7 +11,8 @@ mod mac;
 #[cfg(test)]
 mod tests;
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
 
 use fdf_component::{Driver, DriverContext, DriverError, Node, NodeBuilder, driver_register};
 use fidl::endpoints::create_endpoints;
@@ -22,6 +23,7 @@ use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
 use fidl_fuchsia_hardware_usb_endpoint as fusb_endpoint;
 use fidl_fuchsia_hardware_usb_function as fusb_function;
 use fuchsia_async::{Scope, ScopeHandle};
+use fuchsia_sync::{Mutex, MutexGuard};
 use log::{error, info};
 use net_types::UnicastAddr;
 use net_types::ethernet::Mac;
@@ -30,7 +32,7 @@ use usb::{EndpointAddress, InterfaceNumber, MaxPacketSize, StringDescriptorIndex
 use crate::cdc::{
     DEFAULT_NTB_MAX_SIZE, DescriptorBuilder, MIN_NTB_INPUT_SIZE, USB_INTR_MAX_PACKET_SIZE,
 };
-use crate::control::ControlActorArgs;
+use crate::control::{ControlActorArgs, UsbLinkState};
 use crate::endpoint::IntInEndpoint;
 use crate::mac::resolve_mac_address;
 
@@ -65,10 +67,53 @@ async fn probe_bulk_ntb_max_size(ep: &fusb_endpoint::EndpointProxy) -> NonZeroU3
 }
 
 struct InitializedFunction {
+    state: Arc<UsbNcmState>,
     comm_intf: InterfaceNumber,
     data_intf: InterfaceNumber,
-    ntb_in_max_size: NonZeroU32,
-    ntb_out_max_size: NonZeroU32,
+}
+
+/// Synchronous state shared across the control actor and (in subsequent changes) bulk datapath
+/// and Netdevice handlers. Guarded by `UsbNcmState`'s `fuchsia_sync::Mutex`, which is only held
+/// for brief, non-blocking updates and never across `.await` points.
+pub(crate) struct UsbIoState {
+    pub(crate) link: UsbLinkState,
+    pub(crate) ntb_input_size: NonZeroU32,
+    pub(crate) ntb_in_max_datagrams: Option<NonZeroU16>,
+}
+
+impl UsbIoState {
+    pub(crate) fn reset_configuration_defaults(&mut self, ntb_in_max_size: NonZeroU32) {
+        self.link = UsbLinkState::Unconfigured;
+        self.ntb_input_size = ntb_in_max_size;
+        self.ntb_in_max_datagrams = None;
+    }
+
+    pub(crate) fn reset_data_interface(&mut self) {
+        if self.link == UsbLinkState::OnlineAlt1 {
+            self.link = UsbLinkState::ConfiguredAlt0;
+        }
+    }
+}
+
+/// Shared state for the USB CDC-NCM function driver.
+///
+/// USB control operations (`UsbFunction`, `UsbFunctionInterface`, and Interrupt IN) remain owned
+/// exclusively by the control actor; mutable fields live behind a single short-held synchronous
+/// `fuchsia_sync::Mutex` (never held across `.await` points).
+pub(crate) struct UsbNcmState {
+    pub(crate) ntb_in_max_size: NonZeroU32,
+    pub(crate) ntb_out_max_size: NonZeroU32,
+
+    pub(crate) bulk_out_ep_addr: EndpointAddress,
+    pub(crate) bulk_in_ep_addr: EndpointAddress,
+
+    io: Mutex<UsbIoState>,
+}
+
+impl UsbNcmState {
+    pub(crate) fn lock_io(&self) -> MutexGuard<'_, UsbIoState> {
+        self.io.lock()
+    }
 }
 
 async fn init_with_function(
@@ -174,9 +219,13 @@ async fn init_with_function(
     let ntb_out_max_size = probe_bulk_ntb_max_size(&bulk_out_ep_proxy).await;
     let ntb_in_max_size = probe_bulk_ntb_max_size(&bulk_in_ep_proxy).await;
 
-    let mut int_ep =
-        IntInEndpoint::register(&int_ep_proxy, int_ep_addr, USB_INTR_POOL_SIZE, USB_INTR_BUF_SIZE)
-            .await?;
+    let mut int_ep = IntInEndpoint::register(
+        &int_ep_proxy,
+        int_ep_addr,
+        const { NonZeroUsize::new(USB_INTR_POOL_SIZE).unwrap() },
+        const { NonZeroUsize::new(USB_INTR_BUF_SIZE).unwrap() },
+    )
+    .await?;
 
     let descriptors = DescriptorBuilder {
         comm_intf,
@@ -204,19 +253,28 @@ async fn init_with_function(
         }
     };
     if let Err(status) = configure_res {
-        int_ep.unregister_free(&int_ep_proxy, int_ep_addr).await;
+        int_ep.unregister_free(&int_ep_proxy).await;
         return Err(status);
     }
 
+    let state = Arc::new(UsbNcmState {
+        ntb_in_max_size,
+        ntb_out_max_size,
+        bulk_out_ep_addr,
+        bulk_in_ep_addr,
+        io: Mutex::new(UsbIoState {
+            link: UsbLinkState::Unconfigured,
+            ntb_input_size: ntb_in_max_size,
+            ntb_in_max_datagrams: None,
+        }),
+    });
+
     control::spawn(
         ControlActorArgs {
+            state: Arc::clone(&state),
             comm_intf,
             data_intf,
             int_ep_addr,
-            bulk_out_ep_addr,
-            bulk_in_ep_addr,
-            ntb_in_max_size,
-            ntb_out_max_size,
             function,
             iface_stream: iface_server.into_stream(),
             int_ep_proxy,
@@ -225,7 +283,7 @@ async fn init_with_function(
         guard,
     );
 
-    Ok(InitializedFunction { comm_intf, data_intf, ntb_in_max_size, ntb_out_max_size })
+    Ok(InitializedFunction { state, comm_intf, data_intf })
 }
 
 struct UsbNcmDriver {
@@ -266,8 +324,8 @@ impl Driver for UsbNcmDriver {
             "USB CDC-NCM driver initialized on interfaces ({}, {}), NTB max sizes in={} out={}",
             initialized.comm_intf,
             initialized.data_intf,
-            initialized.ntb_in_max_size,
-            initialized.ntb_out_max_size,
+            initialized.state.ntb_in_max_size,
+            initialized.state.ntb_out_max_size,
         );
         Ok(Self { _node: node, scope })
     }

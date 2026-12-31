@@ -1,0 +1,70 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.hardware.sample",
+    srcs = ["sample.test.fidl"],
+    visibility = [
+        "//examples/drivers/driver_test_realm:__subpackages__",
+        "//src/devices/tests/device-controller-fidl:__pkg__",
+    ],
+)
+
+dml_outputs(
+    name = "sample_driver-dml",
+    dml = "meta/sample_driver.dml",
+    driver_name = "sample_driver",
+)
+
+driver_bind_bytecode(
+    name = "bind",
+    bind_output = "sample_driver.bindbc",
+    dml = ":sample_driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+# sample_driver.h is private to the driver loadable module; clear `public` so
+# private `deps` do not fail strict include checking.
+# @bazel2gn:raw_attribute:public = []
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "driver",
+    srcs = [
+        "sample_driver.cc",
+        "sample_driver.h",
+    ],
+    output_name = "sample_driver",
+    deps = [
+        ":fuchsia.hardware.sample_cpp",
+        "//src/devices/lib/driver",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "sample_driver",
+    dml = ":sample_driver-dml",
+    visibility = [
+        "//examples/drivers:__pkg__",
+        "//examples/drivers/driver_test_realm:__subpackages__",
+        "//src/devices/tests:__subpackages__",
+    ],
+    deps = [
+        ":bind",
+        ":driver",
+    ],
+)

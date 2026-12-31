@@ -1,0 +1,53 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library_headers(
+    name = "hwreg-inspect",
+    hdrs = ["include/hwreg/inspect.h"],
+    visibility = [
+        "//src/connectivity:__subpackages__",
+        "//src/devices:__subpackages__",
+        "//src/graphics:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        "//zircon/system/ulib/hwreg:headers",
+        "//zircon/system/ulib/inspect",
+    ],
+)
+
+resource(
+    name = "testdata",
+    testonly = True,
+    src = "testdata/golden.json",
+    dest = "data/golden.json",
+)
+
+fx_cc_test_binary(
+    name = "hwreg-inspect-test-bin",
+    srcs = ["inspect-test.cc"],
+    gn_output_name = "hwreg-inspect-test",
+    deps = [
+        ":hwreg-inspect",
+        "//src/devices/i2c/lib/hwreg-i2c",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/hwreg:headers",
+        "//zircon/system/ulib/inspect",
+        "@com_google_googletest//:gtest",
+        "@rapidjson",
+    ],
+)
+
+fx_unittest_package(
+    name = "hwreg-inspect-test",
+    resources = [":testdata"],
+    unit_tests = [":hwreg-inspect-test-bin"],
+)

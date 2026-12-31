@@ -24,6 +24,8 @@ from zxdb_dap.models import (
     ZxdbSetTracepointsArguments,
     ZxdbSetTracepointsResponse,
     ZxdbStackTraceResponse,
+    ZxdbSymSearchArguments,
+    ZxdbSymSearchResponse,
     ZxdbSymStatArguments,
     ZxdbSymStatResponse,
     ZxdbThreadsResponse,
@@ -237,6 +239,22 @@ class ZxdbDapMixin:
             "zxdb.SymStat", args or ZxdbSymStatArguments()
         )
         return ZxdbSymStatResponse.model_validate(resp)
+
+    async def zxdb_sym_search(
+        self: SupportsSendRequest,
+        args: ZxdbSymSearchArguments,
+    ) -> ZxdbSymSearchResponse:
+        """Sends a custom zxdb.SymSearch request.
+
+        Args:
+            args: Arguments containing process_id and optional search options.
+
+        Returns:
+            ZxdbSymSearchResponse: Response containing per-module symbol
+                matches.
+        """
+        resp = await self._send_request("zxdb.SymSearch", args)
+        return ZxdbSymSearchResponse.model_validate(resp)
 
     async def zxdb_handles(
         self: SupportsSendRequest,

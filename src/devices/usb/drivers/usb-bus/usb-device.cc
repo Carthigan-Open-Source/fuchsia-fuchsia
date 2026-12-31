@@ -8,11 +8,9 @@
 #include <fidl/fuchsia.hardware.usb.device/cpp/wire.h>
 #include <fuchsia/hardware/usb/bus/c/banjo.h>
 #include <fuchsia/hardware/usb/c/banjo.h>
-#include <lib/async/cpp/task.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
-#include <lib/fpromise/promise.h>
 #include <lib/utf_conversion/utf_conversion.h>
 #include <lib/zx/time.h>
 #include <stdio.h>
@@ -52,18 +50,6 @@ constexpr zx::duration kCancelRetryInitialInterval = zx::msec(10);
 constexpr zx::duration kCancelRetryMaxInterval = zx::msec(250);
 constexpr size_t kMaxCancelAttempts = 10;
 
-uint8_t IndexToEndpointAddress(uint8_t index) {
-  if (index == 0) {
-    return 0;
-  }
-  if (index % 2 == 1) {
-    return static_cast<uint8_t>(((index + 1) / 2) |
-                                fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut));
-  }
-  return static_cast<uint8_t>((index / 2) |
-                              fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn));
-}
-
 // Per USB 2.0 section 9.6.6 (Table 9-13), bEndpointAddress bits [6:4] are
 // reserved and must be zero; bit 7 is ignored for control endpoints, and
 // matching xhci we require EP0 to be addressed as 0x00 (0x80 is rejected).
@@ -73,9 +59,6 @@ bool IsValidEndpointAddress(uint8_t ep_address) {
   const uint8_t ep_num = ep_address & fdescriptor::kEndpointNumberMask;
   return (ep_address & kReservedMask) == 0 && (ep_num != 0 || ep_address == 0);
 }
-
-static_assert(2 * fdescriptor::kEndpointNumberMask < USB_MAX_EPS,
-              "Max GetEndpoint() index must fit in UsbDevice::eps_");
 
 }  // namespace
 
@@ -107,272 +90,25 @@ static const UsbConfigOverride config_overrides[] = {
     {0, 0, 0},
 };
 
-// Requests from our client are completed on |callback_dispatcher_|. We do this on a separate
-// dispatcher because it is unsafe to call out on our own completion callback, which is called on
-// the main thread of the USB HCI driver.
-void UsbDevice::CompleteQueuedRequests() {
-  TRACE_DURATION("usb-bus", "UsbDevice::ProcessCallbacks", "device_id", device_id_);
-  UnownedRequestQueue temp_queue;
-  {
-    fbl::AutoLock lock(&callback_lock_);
-    // Copy completed requests to a temp list so we can process them outside of our lock.
-    temp_queue = std::move(completed_reqs_);
-    callback_queue_depth_.store(0, std::memory_order_relaxed);
-  }
-
-  // Call completion callbacks outside of the lock.
-  for (auto req = temp_queue.pop(); req; req = temp_queue.pop()) {
-    if (req->operation()->reset) {
-      req->Complete(UsbResetEndpoint(req->operation()->reset_address), 0,
-                    req->private_storage()->silent_completions_count);
-      continue;
-    }
-    const auto& response = req->request()->response;
-    req->Complete(response.status, response.actual,
-                  req->private_storage()->silent_completions_count);
-  }
-}
-
-zx_status_t UsbDevice::StartCallbackDispatcher() {
-  // TODO(voydanoff) Once we have a way of knowing when a driver has bound to us, move the
-  // dispatcher creation there so we don't have to create one unless we know we will need it.
-  //
-  // Client completion callbacks may block, so allow sync calls.
-  zx::result dispatcher = fdf::SynchronizedDispatcher::Create(
-      fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "usb-device-callback",
-      [this](fdf_dispatcher_t*) { sync_completion_signal(&callback_dispatcher_shutdown_); });
-  if (dispatcher.is_error()) {
-    fdf::error("Failed to create callback dispatcher: {}", dispatcher);
-    return dispatcher.status_value();
-  }
-  callback_dispatcher_ = std::move(*dispatcher);
-  return ZX_OK;
-}
-
-void UsbDevice::StopCallbackDispatcher() {
-  if (callback_dispatcher_.get() == nullptr) {
-    return;
-  }
-
-  {
-    fbl::AutoLock lock(&callback_lock_);
-    callback_stopped_ = true;
-  }
-
-  callback_dispatcher_.ShutdownAsync();
-  sync_completion_wait(&callback_dispatcher_shutdown_, ZX_TIME_INFINITE);
-  callback_dispatcher_.reset();
-
-  // Complete any requests whose drain task was cancelled by the shutdown.
-  CompleteQueuedRequests();
-
-  for (uint8_t i = 0; i < USB_MAX_EPS; i++) {
-    bool has_pending;
-    {
-      fbl::AutoLock lock(&eps_[i].lock);
-      has_pending = eps_[i].pending_reqs.size() > 0;
-    }
-    if (i == 0 && (has_abandoned_control_.exchange(false, std::memory_order_acq_rel) ||
-                   active_direct_ep0_reqs_.load(std::memory_order_acquire) > 0)) {
-      has_pending = true;
-    }
-
-    // Avoid holding lock here.
-    if (has_pending) {
-      const uint8_t ep_addr = IndexToEndpointAddress(i);
-      const zx_status_t status =
-          ep_addr == 0 ? CancelEp0InHci() : hci_.CancelAll(device_id_, ep_addr);
-      if (status != ZX_OK) {
-        if (status == ZX_ERR_IO_NOT_PRESENT) {
-          fdf::debug("CancelAll(device_id={}, ep={:#x}) during stop returned {}", device_id_,
-                     ep_addr, zx_status_get_string(status));
-        } else {
-          fdf::warn("CancelAll(device_id={}, ep={:#x}) during stop failed: {}", device_id_, ep_addr,
-                    zx_status_get_string(status));
-        }
+void UsbDevice::StopHciDispatcher() {
+  if (has_abandoned_control_.exchange(false, std::memory_order_acq_rel)) {
+    const zx_status_t status = CancelEp0InHci();
+    if (status != ZX_OK) {
+      if (status == ZX_ERR_IO_NOT_PRESENT) {
+        fdf::debug("CancelAll(device_id={}, ep=0x0) during stop returned {}", device_id_,
+                   zx_status_get_string(status));
+      } else {
+        fdf::warn("CancelAll(device_id={}, ep=0x0) during stop failed: {}", device_id_,
+                  zx_status_get_string(status));
       }
     }
   }
-
-  // Shut down |hci_dispatcher_| after cancelling EP0 so no in-flight FIDL Control callbacks can
-  // race with |pending_reqs.Release()| below.
-  StopHciDispatcher();
-
-  // CancelAll may have failed, leaving requests whose completion callbacks never ran. Drain and
-  // discard any remaining requests on each endpoint.
-  for (auto& ep : eps_) {
-    fbl::AutoLock lock(&ep.lock);
-    ep.pending_reqs.Release();
-  }
-}
-
-void UsbDevice::StopHciDispatcher() {
   if (hci_dispatcher_.get() == nullptr) {
     return;
   }
   hci_dispatcher_.ShutdownAsync();
   sync_completion_wait(&hci_dispatcher_shutdown_, ZX_TIME_INFINITE);
   hci_dispatcher_.reset();
-}
-
-zx_status_t UsbDevice::DrainHciDispatcher() {
-  if (hci_dispatcher_.get() == nullptr) {
-    return ZX_ERR_BAD_STATE;
-  }
-  if (fdf::Dispatcher::GetCurrent()->get() == hci_dispatcher_.get()) {
-    return ZX_OK;
-  }
-  sync_completion_t done;
-  auto drain = [this](auto& self, fit::deferred_callback signal) -> void {
-    if (hci_event_handler_.HasUnreadMessages()) {
-      // Wait for the FIDL ChannelWaiter on |hci_dispatcher_| to read and dispatch all cancelled
-      // UsbHci.Control replies already queued in the channel before releasing the barrier.
-      if (async::PostTask(hci_dispatcher_.async_dispatcher(),
-                          [self, signal = std::move(signal)]() mutable {
-                            self(self, std::move(signal));
-                          }) == ZX_OK) {
-        return;
-      }
-    }
-    // |signal| runs on scope exit (or if PostTask fails / is cancelled by dispatcher shutdown).
-  };
-  zx_status_t status = async::PostTask(hci_dispatcher_.async_dispatcher(),
-                                       [drain, signal = fit::defer_callback([&done]() {
-                                                 sync_completion_signal(&done);
-                                               })]() mutable { drain(drain, std::move(signal)); });
-  if (status != ZX_OK) {
-    return status;
-  }
-  sync_completion_wait(&done, ZX_TIME_INFINITE);
-  return ZX_OK;
-}
-
-UsbDevice::Endpoint* UsbDevice::GetEndpoint(uint8_t ep_address) {
-  if (!IsValidEndpointAddress(ep_address)) {
-    return nullptr;
-  }
-  uint8_t index = 0;
-  if (ep_address > 0) {
-    index = static_cast<uint8_t>(2 * (ep_address & fdescriptor::kEndpointNumberMask));
-    if ((ep_address & fdescriptor::kEndpointDirectionMask) ==
-        fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut)) {
-      index--;
-    }
-  }
-  return &eps_[index];
-}
-
-bool UsbDevice::UpdateEndpoint(Endpoint* ep, usb_request_t* completed_req) {
-  fbl::AutoLock lock(&ep->lock);
-
-  auto unowned = UnownedRequest(completed_req, parent_req_size_, /* allow_destruct */ false);
-
-  std::optional<size_t> completed_req_idx = ep->pending_reqs.find(&unowned);
-  if (!completed_req_idx.has_value()) {
-    fdf::error("could not find completed req {} in pending list of endpoint: {:#x}",
-               static_cast<void*>(unowned.request()), completed_req->header.ep_address);
-    // This should never happen, but we should probably still do a callback.
-    return true;
-  }
-
-  auto* storage = unowned.private_storage();
-  storage->ready_for_client = true;
-
-  auto opt_prev = ep->pending_reqs.prev(&unowned);
-  // If all requests in the pending list prior to this one are ready for a callback,
-  // then this request has completed in order. Since we do an immediate callback
-  // for out of order requests, we just have to check the request before this one.
-  bool completed_in_order = !opt_prev.has_value() || opt_prev->private_storage()->ready_for_client;
-
-  if (!storage->require_callback && completed_in_order && completed_req->response.status == ZX_OK) {
-    // Skipping unwanted callback since the request completed successfully and in order.
-    // Don't remove the request from the list until we do the next callback.
-    return false;
-  }
-
-  if (completed_in_order) {
-    // Remove all requests up to the current request from the pending list.
-    auto opt_req = ep->pending_reqs.begin();
-    while (opt_req) {
-      auto req = *std::move(opt_req);
-      auto opt_next = ep->pending_reqs.next(&req);
-
-      ZX_DEBUG_ASSERT(req.private_storage()->ready_for_client);
-
-      ep->pending_reqs.erase(&req);
-      if (req.request() == completed_req) {
-        break;
-      }
-      opt_req = std::move(opt_next);
-    }
-  } else {
-    // The request completed out of order. Only remove the single request.
-    ep->pending_reqs.erase(&unowned);
-    // If this request was supposed to do a callback, make sure the previous request
-    // will do a callback.
-    ZX_DEBUG_ASSERT(opt_prev.has_value());  // Must be populated if we completed out of order.
-    if (unowned.private_storage()->require_callback) {
-      opt_prev->private_storage()->require_callback = true;
-    }
-  }
-  unowned.private_storage()->silent_completions_count =
-      completed_in_order ? completed_req_idx.value() : 0;
-  return true;
-}
-
-// usb request completion for the requests passed down to the HCI driver
-void UsbDevice::RequestComplete(usb_request_t* req) {
-  if (req->reset) {
-    QueueCallback(req);
-    return;
-  }
-  auto* ep = GetEndpoint(req->header.ep_address);
-  if (!ep) {
-    fdf::error("could not find endpoint with address {:#x}", req->header.ep_address);
-    // This should never happen, but we should probably still do a callback.
-    QueueCallback(req);
-    return;
-  }
-
-  bool do_callback = UpdateEndpoint(ep, req);
-  if (do_callback) {
-    QueueCallback(req);
-  }
-}
-
-void UsbDevice::QueueCallback(usb_request_t* req) {
-  fbl::AutoLock lock(&callback_lock_);
-  if (callback_stopped_) {
-    return;
-  }
-
-  // move original request to completed_reqs list so it can be completed on the
-  // callback_dispatcher
-  completed_reqs_.push(UnownedRequest(req, parent_req_size_));
-  const size_t depth = callback_queue_depth_.load(std::memory_order_relaxed) + 1;
-  callback_queue_depth_.store(depth, std::memory_order_relaxed);
-  if (depth > max_callback_queue_depth_) {
-    max_callback_queue_depth_ = depth;
-    if (inspect_node_) {
-      max_callback_queue_depth_property_.Set(max_callback_queue_depth_);
-    }
-  }
-  if (callback_task_pending_) {
-    return;
-  }
-  callback_task_pending_ = true;
-  zx_status_t status = async::PostTask(callback_dispatcher_.async_dispatcher(), [this]() {
-    {
-      fbl::AutoLock lock(&callback_lock_);
-      callback_task_pending_ = false;
-    }
-    CompleteQueuedRequests();
-  });
-  if (status != ZX_OK) {
-    callback_task_pending_ = false;
-    // The dispatcher is shutting down. StopCallbackDispatcher() completes the queued requests.
-    fdf::warn("Failed to post callback task: {}", zx_status_get_string(status));
-  }
 }
 
 void UsbDevice::SetHubInterface(const usb_hub_interface_protocol_t* hub_intf) {
@@ -419,7 +155,6 @@ UsbDevice::~UsbDevice() {
     }
   }
   StopServing();
-  StopCallbackDispatcher();
   StopHciDispatcher();
 }
 
@@ -821,181 +556,13 @@ zx_status_t UsbDevice::UsbControlIn(uint8_t request_type, uint8_t request, uint1
                  read_size, out_read_actual);
 }
 
-void UsbDevice::ControlRequestQueue(usb_request_t* req,
-                                    const usb_request_complete_callback_t* complete_cb) {
-  auto fail = [&](zx_status_t status) {
-    if (req->direct) {
-      usb_request_complete(req, status, 0, complete_cb);
-      return;
-    }
-    UnownedRequest request(req, *complete_cb, parent_req_size_);
-    *request.private_storage() = {
-        .ready_for_client = false,
-        .require_callback = !req->cb_on_error_only,
-        .silent_completions_count = 0,
-    };
-    req->response.status = status;
-    req->response.actual = 0;
-    QueueCallback(request.take());
-  };
-
-  const usb_setup_t& banjo_setup = req->setup;
-  const bool is_in = usb_request_is_in(banjo_setup.bm_request_type);
-  const uint16_t length = banjo_setup.w_length;
-  if (length > fuchsia_hardware_usb_hci::kMaxControlRequestLen) {
-    fail(ZX_ERR_OUT_OF_RANGE);
-    return;
-  }
-  if (length > 0 && (req->header.length < length || req->virt == 0 || req->offset > req->size ||
-                     req->size - req->offset < length)) {
-    fail(ZX_ERR_BUFFER_TOO_SMALL);
-    return;
-  }
-
-  fdescriptor::UsbSetup setup{{
-      .bm_request_type = banjo_setup.bm_request_type,
-      .b_request = banjo_setup.b_request,
-      .w_value = banjo_setup.w_value,
-      .w_index = banjo_setup.w_index,
-      .w_length = length,
-  }};
-
-  std::vector<uint8_t> write_data;
-  if (!is_in && length > 0) {
-    write_data.resize(length);
-    const size_t copied = usb_request_copy_from(req, write_data.data(), length, 0);
-    if (copied != length) {
-      fail(ZX_ERR_IO);
-      return;
-    }
-  }
-
-  const bool direct = req->direct;
-  usb_request_complete_callback_t direct_cb = {};
-  usb_request_t* raw_req = req;
-  if (direct) {
-    direct_cb = *complete_cb;
-    active_direct_ep0_reqs_.fetch_add(1, std::memory_order_acq_rel);
-  } else {
-    UnownedRequest request(req, *complete_cb, parent_req_size_);
-    *request.private_storage() = {
-        .ready_for_client = false,
-        .require_callback = !req->cb_on_error_only,
-        .silent_completions_count = 0,
-    };
-
-    auto* ep = GetEndpoint(0);
-    {
-      fbl::AutoLock lock(&ep->lock);
-      ep->pending_reqs.push_back(&request);
-    }
-    raw_req = request.take();
-  }
-
-  auto release_direct = fit::defer([this, direct] {
-    if (direct) {
-      active_direct_ep0_reqs_.fetch_sub(1, std::memory_order_acq_rel);
-    }
-  });
-
-  hci_new_
-      ->Control({{
-          .device_id = device_id_,
-          .setup = setup,
-          .write = std::move(write_data),
-      }})
-      .Then([this, raw_req, direct, direct_cb, is_in, length,
-             release_direct = std::move(release_direct)](
-                fidl::Result<fuchsia_hardware_usb_hci::UsbHci::Control>& result) mutable {
-        zx_status_t status = ZX_OK;
-        size_t actual = 0;
-        if (result.is_error()) {
-          const auto& err = result.error_value();
-          status = err.is_domain_error() ? err.domain_error() : err.framework_error().status();
-        } else if (is_in && length > 0) {
-          const auto& read = result->read();
-          actual = std::min<size_t>(read.size(), length);
-          if (actual > 0) {
-            const size_t copied = usb_request_copy_to(raw_req, read.data(), actual, 0);
-            if (copied != actual) {
-              status = ZX_ERR_IO;
-              actual = 0;
-            }
-          }
-        } else {
-          actual = is_in ? 0 : length;
-        }
-
-        if (direct) {
-          release_direct.call();
-          usb_request_complete(raw_req, status, actual, &direct_cb);
-          return;
-        }
-        raw_req->response.status = status;
-        raw_req->response.actual = actual;
-        RequestComplete(raw_req);
-      });
-}
-
 void UsbDevice::UsbRequestQueue(usb_request_t* req,
                                 const usb_request_complete_callback_t* complete_cb) {
-  TRACE_DURATION("usb-bus", "UsbDevice::UsbRequestQueue", "device_id", device_id_, "ep",
-                 req->header.ep_address);
-  req->header.device_id = device_id_;
-  if (req->reset) {
-    // Save client's callback in private storage.
-    UnownedRequest request(req, *complete_cb, parent_req_size_);
-    *request.private_storage() = {
-        .ready_for_client = false,
-        .require_callback = !req->cb_on_error_only,
-        .silent_completions_count = 0,
-    };
-    RequestComplete(request.take());
-    return;
+  fdf::error("Unexpected call to deprecated Banjo UsbRequestQueue (device_id={}, ep={:#x})",
+             device_id_, req != nullptr ? req->header.ep_address : 0);
+  if (req != nullptr) {
+    usb_request_complete(req, ZX_ERR_NOT_SUPPORTED, 0, complete_cb);
   }
-  if (req->header.ep_address == 0) {
-    ControlRequestQueue(req, complete_cb);
-    return;
-  }
-  if (req->direct) {
-    hci_.RequestQueue(req, complete_cb);
-    return;
-  }
-
-  // Queue to HCI driver with our own completion callback so we can call client's completion
-  // on our own thread, to avoid drivers from deadlocking the HCI driver's interrupt thread.
-  usb_request_complete_callback_t complete = {
-      .callback = [](void* ctx, usb_request_t* req) {
-        static_cast<UsbDevice*>(ctx)->RequestComplete(req);
-      },
-      .ctx = this,
-  };
-
-  // Save client's callback in private storage.
-  UnownedRequest request(req, *complete_cb, parent_req_size_);
-  *request.private_storage() = {
-      .ready_for_client = false,
-      .require_callback = !req->cb_on_error_only,
-      .silent_completions_count = 0,
-  };
-
-  auto* ep = GetEndpoint(req->header.ep_address);
-  if (!ep) {
-    fdf::warn("could not find endpoint with address {:#x}", req->header.ep_address);
-    req->response.status = ZX_ERR_INVALID_ARGS;
-    req->response.actual = 0;
-    QueueCallback(request.take());
-    return;
-  }
-
-  {
-    // RequestQueue may callback before it returns, so make sure to release the endpoint lock.
-    fbl::AutoLock lock(&ep->lock);
-    ep->pending_reqs.push_back(&request);
-  }
-
-  // Queue with our callback instead.
-  hci_.RequestQueue(request.take(), &complete);
 }
 
 usb_speed_t UsbDevice::UsbGetSpeed() { return speed_; }
@@ -1269,47 +836,17 @@ zx_status_t UsbDevice::UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id,
 }
 
 zx_status_t UsbDevice::UsbCancelAll(uint8_t ep_address) {
-  zx_status_t status = ep_address == 0 ? CancelEp0InHci() : hci_.CancelAll(device_id_, ep_address);
-  if (status != ZX_OK) {
-    return status;
-  }
-  if (ep_address == 0) {
-    status = DrainHciDispatcher();
-    if (status != ZX_OK) {
-      return status;
-    }
-  }
-  // Complete all outstanding requests (host controller should have invoked all of the callbacks
-  // at this layer in the stack) before returning. The drain runs on the callback dispatcher so
-  // that it is serialized with, and ordered after, any callbacks already in flight.
-  if (callback_dispatcher_.get() == nullptr) {
-    return ZX_ERR_BAD_STATE;
-  }
-  if (fdf::Dispatcher::GetCurrent()->get() == callback_dispatcher_.get()) {
-    CompleteQueuedRequests();
-  } else {
-    sync_completion_t done;
-    // |signal| runs whether the task runs or is cancelled by dispatcher shutdown.
-    status = async::PostTask(callback_dispatcher_.async_dispatcher(),
-                             [this, signal = fit::defer([&done]() {
-                                      sync_completion_signal(&done);
-                                    })]() { CompleteQueuedRequests(); });
-    if (status != ZX_OK) {
-      return status;
-    }
-    sync_completion_wait(&done, ZX_TIME_INFINITE);
-  }
-
-  // TODO(jocelyndang): after cancelling, we should check if the ep pending_reqs has any items.
-  // We may have to do callbacks now if the requests already completed before the cancel
-  // occurred, but the client did not request any callbacks.
-
-  return ZX_OK;
+  fdf::error("Unexpected call to deprecated Banjo UsbCancelAll (device_id={}, ep={:#x})",
+             device_id_, ep_address);
+  return ZX_ERR_NOT_SUPPORTED;
 }
 
 uint64_t UsbDevice::UsbGetCurrentFrame() { return hci_.GetCurrentFrame(); }
 
-size_t UsbDevice::UsbGetRequestSize() { return UnownedRequest::RequestSize(parent_req_size_); }
+size_t UsbDevice::UsbGetRequestSize() {
+  fdf::error("Unexpected call to deprecated Banjo UsbGetRequestSize (device_id={})", device_id_);
+  return 0;
+}
 
 void UsbDevice::GetDeviceSpeed(GetDeviceSpeedCompleter::Sync& completer) {
   completer.Reply(speed_);
@@ -1743,17 +1280,7 @@ zx_status_t UsbDevice::Init(inspect::UintProperty* descriptor_errors) {
     reinit_without_reset_errors_property_ =
         inspect_node_.CreateUint("reinit_without_reset_errors", 0);
     descriptor_retries_property_ = inspect_node_.CreateUint("descriptor_retries", 0);
-    max_callback_queue_depth_property_ = inspect_node_.CreateUint("max_callback_queue_depth", 0);
-    callback_queue_lazy_values_ = inspect_node_.CreateLazyValues("callback_queue", [this] {
-      inspect::Inspector inspector;
-      inspector.GetRoot().CreateUint("callback_queue_depth",
-                                     callback_queue_depth_.load(std::memory_order_relaxed),
-                                     &inspector);
-      return fpromise::make_ok_promise(std::move(inspector));
-    });
   }
-
-  parent_req_size_ = hci_.GetRequestSize();
 
   // read device descriptor
   auto get_descriptor_with_retry = [&](fdescriptor::DescriptorType type, uint8_t index, void* data,
@@ -1927,9 +1454,7 @@ zx_status_t UsbDevice::Init(inspect::UintProperty* descriptor_errors) {
             device_desc_.id_vendor, device_desc_.id_product, device_desc_.bcd_usb >> 8,
             device_desc_.bcd_usb & 0xff, configuration);
 
-  // Callback dispatcher must be created before the child node is added since drivers may bind to it
-  // immediately.
-  return StartCallbackDispatcher();
+  return ZX_OK;
 }
 
 zx_status_t UsbDevice::Reinitialize() {

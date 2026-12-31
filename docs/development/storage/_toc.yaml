@@ -1,3 +1,5 @@
 toc:
 - title: "Routing storage partitions to components"
   path: /docs/development/storage/storage-partition-routing.md
+- title: "Atomic file updates and safe migrations"
+  path: /docs/development/storage/atomic-updates-and-migrations.md

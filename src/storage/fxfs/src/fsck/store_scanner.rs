@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::fsck::errors::{FsckError, FsckFatal, FsckWarning};
-use crate::fsck::{FragmentationStats, Fsck, FsckResult};
+use crate::fsck::{FragmentationStats, Fsck, FsckResult, IDEAL_EXTENT_SIZE_BYTES};
 use crate::lsm_tree::Query;
 use crate::lsm_tree::types::{Item, ItemRef, LayerIterator};
 use crate::object_handle::INVALID_OBJECT_ID;
@@ -45,6 +45,12 @@ struct ScannedAttribute {
     observed_overwrite_extents: bool,
 }
 
+impl ScannedAttribute {
+    fn new(attribute_id: AttributeId, size: u64, has_overwrite_extents_flag: Option<bool>) -> Self {
+        Self { attribute_id, size, has_overwrite_extents_flag, observed_overwrite_extents: false }
+    }
+}
+
 // Information for scanned objects about their allocated attributes.
 #[derive(Debug)]
 struct ScannedAttributes {
@@ -73,6 +79,20 @@ enum VerifiedType {
     Internal(usize),
     // F2fs formatted with end of the range.
     F2fs(u64),
+}
+
+impl From<&FsverityMetadata> for VerifiedType {
+    fn from(fsverity_metadata: &FsverityMetadata) -> Self {
+        match fsverity_metadata {
+            FsverityMetadata::Internal(RootDigest::Sha256(root_hash), _) => {
+                VerifiedType::Internal(root_hash.len())
+            }
+            FsverityMetadata::Internal(RootDigest::Sha512(root_hash), _) => {
+                VerifiedType::Internal(root_hash.len())
+            }
+            FsverityMetadata::F2fs(range) => VerifiedType::F2fs(range.end),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -679,136 +699,77 @@ impl<'a> ScannedStore<'a> {
                 }
             },
             ObjectKeyData::Attribute(attribute_id, AttributeKey::Attribute) => {
-                match value {
-                    ObjectValue::Attribute { size, has_overwrite_extents } => {
-                        match self.objects.get_mut(&key.object_id) {
-                            Some(
-                                ScannedObject::File(ScannedFile { attributes, .. })
-                                | ScannedObject::Directory(ScannedDir { attributes, .. })
-                                | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
-                            ) => {
-                                attributes.attributes.push(ScannedAttribute {
-                                    attribute_id,
-                                    size: *size,
-                                    has_overwrite_extents_flag: Some(*has_overwrite_extents),
-                                    observed_overwrite_extents: false,
-                                });
-                            }
-                            Some(ScannedObject::Graveyard) => { /* NOP */ }
-                            Some(ScannedObject::Tombstone) => {
-                                self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                    self.store_id,
-                                    key.object_id,
-                                ))?;
-                            }
-                            None => {
-                                // We verify key ordering elsewhere, and Object records come before
-                                // Attribute records, so we should never find an attribute without
-                                // its object already encountered.  Thus, this is an orphaned
-                                // attribute.
-                                self.fsck.warning(FsckWarning::OrphanedAttribute(
-                                    self.store_id,
-                                    key.object_id,
-                                    attribute_id,
-                                ))?;
-                            }
+                let Some((attr, verified, allow_non_file)) = (match value {
+                    ObjectValue::Attribute { size, has_overwrite_extents } => Some((
+                        ScannedAttribute::new(attribute_id, *size, Some(*has_overwrite_extents)),
+                        None,
+                        true,
+                    )),
+                    ObjectValue::VerifiedAttribute { size, fsverity_metadata } => Some((
+                        ScannedAttribute::new(attribute_id, *size, None),
+                        Some(VerifiedType::from(fsverity_metadata)),
+                        false,
+                    )),
+                    ObjectValue::BlobMetadataAttribute { size, .. }
+                        if attribute_id == AttributeId::BLOB_METADATA =>
+                    {
+                        Some((ScannedAttribute::new(attribute_id, *size, Some(false)), None, false))
+                    }
+                    // Deleted attribute.
+                    ObjectValue::None => return Ok(()),
+                    _ => None,
+                }) else {
+                    self.fsck.error(FsckError::MalformedObjectRecord(
+                        self.store_id,
+                        key.into(),
+                        value.into(),
+                    ))?;
+                    return Ok(());
+                };
+                match self.objects.get_mut(&key.object_id) {
+                    Some(ScannedObject::File(ScannedFile {
+                        attributes,
+                        verified: is_verified,
+                        ..
+                    })) => {
+                        attributes.attributes.push(attr);
+                        if let Some(verified) = verified {
+                            *is_verified = verified;
                         }
                     }
-                    ObjectValue::VerifiedAttribute { size, fsverity_metadata } => {
-                        match self.objects.get_mut(&key.object_id) {
-                            Some(ScannedObject::File(ScannedFile {
-                                attributes,
-                                verified: is_verified,
-                                ..
-                            })) => {
-                                attributes.attributes.push(ScannedAttribute {
-                                    attribute_id,
-                                    size: *size,
-                                    has_overwrite_extents_flag: None,
-                                    observed_overwrite_extents: false,
-                                });
-                                *is_verified = match &fsverity_metadata {
-                                    FsverityMetadata::Internal(
-                                        RootDigest::Sha256(root_hash),
-                                        _,
-                                    ) => VerifiedType::Internal(root_hash.len()),
-                                    FsverityMetadata::Internal(
-                                        RootDigest::Sha512(root_hash),
-                                        _,
-                                    ) => VerifiedType::Internal(root_hash.len()),
-                                    FsverityMetadata::F2fs(range) => VerifiedType::F2fs(range.end),
-                                };
-                            }
-                            Some(ScannedObject::Directory(..) | ScannedObject::Symlink(..)) => {
-                                self.fsck.error(FsckError::NonFileMarkedAsVerified(
-                                    self.store_id,
-                                    key.object_id,
-                                ))?;
-                            }
-                            Some(ScannedObject::Graveyard) => { /* NOP */ }
-                            Some(ScannedObject::Tombstone) => {
-                                self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                    self.store_id,
-                                    key.object_id,
-                                ))?;
-                            }
-                            None => {
-                                self.fsck.warning(FsckWarning::OrphanedAttribute(
-                                    self.store_id,
-                                    key.object_id,
-                                    attribute_id,
-                                ))?;
-                            }
-                        }
+                    Some(
+                        ScannedObject::Directory(ScannedDir { attributes, .. })
+                        | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
+                    ) if allow_non_file => {
+                        attributes.attributes.push(attr);
                     }
-                    ObjectValue::BlobMetadataAttribute { size, .. } => {
-                        if attribute_id != AttributeId::BLOB_METADATA {
-                            self.fsck.error(FsckError::MalformedObjectRecord(
+                    Some(ScannedObject::Directory(..) | ScannedObject::Symlink(..)) => {
+                        let err = if matches!(value, ObjectValue::VerifiedAttribute { .. }) {
+                            FsckError::NonFileMarkedAsVerified(self.store_id, key.object_id)
+                        } else {
+                            FsckError::MalformedObjectRecord(
                                 self.store_id,
                                 key.into(),
                                 value.into(),
-                            ))?;
-                        } else {
-                            match self.objects.get_mut(&key.object_id) {
-                                Some(ScannedObject::File(ScannedFile { attributes, .. })) => {
-                                    attributes.attributes.push(ScannedAttribute {
-                                        attribute_id,
-                                        size: *size,
-                                        has_overwrite_extents_flag: Some(false),
-                                        observed_overwrite_extents: false,
-                                    });
-                                }
-                                Some(ScannedObject::Directory(..) | ScannedObject::Symlink(..)) => {
-                                    self.fsck.error(FsckError::MalformedObjectRecord(
-                                        self.store_id,
-                                        key.into(),
-                                        value.into(),
-                                    ))?;
-                                }
-                                Some(ScannedObject::Graveyard) => { /* NOP */ }
-                                Some(ScannedObject::Tombstone) => {
-                                    self.fsck.error(FsckError::TombstonedObjectHasRecords(
-                                        self.store_id,
-                                        key.object_id,
-                                    ))?;
-                                }
-                                None => {
-                                    self.fsck.warning(FsckWarning::OrphanedAttribute(
-                                        self.store_id,
-                                        key.object_id,
-                                        attribute_id,
-                                    ))?;
-                                }
-                            }
-                        }
+                            )
+                        };
+                        self.fsck.error(err)?;
                     }
-                    // Deleted attribute.
-                    ObjectValue::None => (),
-                    _ => {
-                        self.fsck.error(FsckError::MalformedObjectRecord(
+                    Some(ScannedObject::Graveyard) => { /* NOP */ }
+                    Some(ScannedObject::Tombstone) => {
+                        self.fsck.error(FsckError::TombstonedObjectHasRecords(
                             self.store_id,
-                            key.into(),
-                            value.into(),
+                            key.object_id,
+                        ))?;
+                    }
+                    None => {
+                        // We verify key ordering elsewhere, and Object records come before
+                        // Attribute records, so we should never find an attribute without
+                        // its object already encountered.  Thus, this is an orphaned attribute.
+                        self.fsck.warning(FsckWarning::OrphanedAttribute(
+                            self.store_id,
+                            key.object_id,
+                            attribute_id,
                         ))?;
                     }
                 }
@@ -1305,6 +1266,7 @@ impl<'a> ScannedStore<'a> {
         range: &Range<u64>,
         device_offset: u64,
         bs: BlockSize,
+        device_size: u64,
         is_overwrite_extent: bool,
     ) -> Result<(), Error> {
         if !bs.is_aligned(range) {
@@ -1380,8 +1342,18 @@ impl<'a> ScannedStore<'a> {
                 device_offset,
             ))?;
         }
+        let Some(device_end) = device_offset.checked_add(len).filter(|&end| end <= device_size)
+        else {
+            self.fsck.error(FsckError::MalformedExtent(
+                self.store_id,
+                object_id,
+                range.clone(),
+                device_offset,
+            ))?;
+            return Ok(());
+        };
         let item = Item::new(
-            AllocatorKey { device_range: Extent(device_offset..device_offset + len) },
+            AllocatorKey { device_range: Extent(device_offset..device_end) },
             AllocatorValue::Abs { count: 1, owner_object_id: self.store_id },
         );
         let lower_bound: AllocatorKey = item.key.lower_bound_for_merge_into();
@@ -1513,22 +1485,68 @@ impl<'a> ScannedStore<'a> {
     }
 }
 
-// Scans extents and directory child entries in the store, emitting synthesized allocations into
-// |fsck.allocations|, updating the sizes for files in |scanned| and performing checks on directory
-// children.
-// TODO(https://fxbug.dev/294053037): Roll the extent scanning back into main function.
+/// Accumulates per-attribute extent statistics during a sorted extent scan so single-extent
+/// attributes (such as small 4 KiB files, single-extent merkle trees, or single-extent xattrs)
+/// are excluded from `FragmentationStats::extent_size` and `extra_extents`.
+#[derive(Default)]
+struct AttrFragmentationTracker {
+    extent_count: u64,
+    small_extents: u64,
+    small_bytes: u64,
+    first_bucket: usize,
+}
+
+impl AttrFragmentationTracker {
+    fn record_extent(&mut self, size: u64, stats: &mut FragmentationStats) {
+        let bucket = FragmentationStats::get_histogram_bucket_for_size(size);
+        match self.extent_count {
+            0 => self.first_bucket = bucket,
+            1 => {
+                stats.extent_size[self.first_bucket] += 1;
+                stats.extent_size[bucket] += 1;
+            }
+            _ => stats.extent_size[bucket] += 1,
+        }
+        self.extent_count += 1;
+        if size < IDEAL_EXTENT_SIZE_BYTES {
+            self.small_extents += 1;
+            self.small_bytes = self.small_bytes.saturating_add(size);
+        }
+    }
+
+    fn flush(&mut self, stats: &mut FragmentationStats) {
+        if self.extent_count > 1 {
+            let min_extents = self.small_bytes.div_ceil(IDEAL_EXTENT_SIZE_BYTES);
+            let extra_extents = self.small_extents.saturating_sub(min_extents);
+            stats.record_extra_extents(extra_extents);
+        }
+        *self = Self::default();
+    }
+}
+
+// Second pass over the store to scan extents and directory child entries, emitting synthesized
+// allocations into `fsck.allocations`, updating the sizes for files in `scanned`, and performing
+// checks on directory children.
+//
+// This intentionally runs after `scan_store`'s object scan and graveyard scan: directory child
+// checks require all parent and child objects to already be populated in `scanned.objects` (to
+// avoid buffering edges in memory), and `process_extent` / fragmentation stats rely on graveyard
+// membership and `tombstoned_attributes` from the graveyard scan.
 async fn scan_extents_and_directory_children<'a>(
     store: &ObjectStore,
     scanned: &mut ScannedStore<'a>,
     result: &mut FsckResult,
 ) -> Result<(), Error> {
     let bs = store.block_size();
+    let device_size = store.device().size();
     let layer_set = store.tree().layer_set();
     let mut merger = layer_set.merger();
     let mut iter = merger.query(Query::FullScan).await?;
     let mut allocated_bytes = 0;
     let mut extent_count = 0;
     let mut previous_object_id = INVALID_OBJECT_ID;
+    let mut previous_attribute_id: Option<AttributeId> = None;
+    let mut attr_tracker = AttrFragmentationTracker::default();
     while let Some(itemref) = iter.get() {
         match itemref {
             ItemRef {
@@ -1546,19 +1564,25 @@ async fn scan_extents_and_directory_children<'a>(
                     let size = extent_key.length().unwrap_or(0);
                     allocated_bytes += size;
 
+                    if previous_object_id != *object_id
+                        || previous_attribute_id != Some(*attribute_id)
+                    {
+                        attr_tracker.flush(&mut result.fragmentation);
+                        previous_attribute_id = Some(*attribute_id);
+                    }
                     if previous_object_id != *object_id {
-                        if previous_object_id != INVALID_OBJECT_ID {
-                            let in_graveyard = scanned
+                        if previous_object_id != INVALID_OBJECT_ID
+                            && scanned
                                 .objects
                                 .get(&previous_object_id)
-                                .is_some_and(ScannedObject::in_graveyard);
-                            result.fragmentation.record_object(extent_count, in_graveyard);
+                                .is_some_and(ScannedObject::in_graveyard)
+                        {
+                            result.fragmentation.record_graveyard_object(extent_count);
                         }
                         extent_count = 0;
                         previous_object_id = *object_id;
                     }
-                    result.fragmentation.extent_size
-                        [FragmentationStats::get_histogram_bucket_for_size(size)] += 1;
+                    attr_tracker.record_extent(size, &mut result.fragmentation);
                     extent_count += 1;
 
                     let is_overwrite_extent =
@@ -1570,6 +1594,7 @@ async fn scan_extents_and_directory_children<'a>(
                         extent_key,
                         *device_offset,
                         bs,
+                        device_size,
                         is_overwrite_extent,
                     )?;
                 };
@@ -1596,10 +1621,12 @@ async fn scan_extents_and_directory_children<'a>(
         }
         iter.advance().await?;
     }
-    if extent_count != 0 && previous_object_id != INVALID_OBJECT_ID {
-        let in_graveyard =
-            scanned.objects.get(&previous_object_id).is_some_and(ScannedObject::in_graveyard);
-        result.fragmentation.record_object(extent_count, in_graveyard);
+    attr_tracker.flush(&mut result.fragmentation);
+    if extent_count != 0
+        && previous_object_id != INVALID_OBJECT_ID
+        && scanned.objects.get(&previous_object_id).is_some_and(ScannedObject::in_graveyard)
+    {
+        result.fragmentation.record_graveyard_object(extent_count);
     }
     scanned.fsck.verbose(format!(
         "Store {} has {} bytes allocated",

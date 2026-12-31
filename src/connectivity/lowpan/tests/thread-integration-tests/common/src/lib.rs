@@ -15,8 +15,8 @@
 //! * Thread end devices ([`ThreadNodeKind::EndDevice`]) likewise have no WLAN interface, and run
 //!   in non-router `"rn"` mode so they stay children of a router or border router.
 //!
-//! It can also run Wi-Fi nodes ([`WifiNode`]): a netstack alone, with a WLAN client interface on
-//! that same network.
+//! It can also run Wi-Fi nodes ([`WifiNode`]): a netstack (and optionally `mdns`), with a WLAN
+//! client interface on that same network.
 //!
 //! The WLAN can have a router ([`ThreadTestNetworkBuilder::add_wlan_router`]), a netstack alone
 //! too, standing for the home Wi-Fi router and the internet behind it ([`INTERNET_HOST_V6`]). It
@@ -36,6 +36,7 @@
 //! `client.shard.cml` to generated test manifests (`fuchsia_unittest_package`).
 //! Tests end with [`ThreadTestNetwork::shutdown`]; dropping the network without it panics.
 
+pub mod dnssd;
 mod medium;
 mod node;
 mod realm;
@@ -75,7 +76,7 @@ enum NodeSpec {
     /// A Thread node, built into a [`Node`].
     Thread(ThreadNodeKind),
     /// A Wi-Fi node, built into a [`WifiNode`]: it runs no Thread stack, so it is not a [`Node`].
-    Wifi,
+    Wifi { mdns: bool },
 }
 
 /// Describes a [`ThreadTestNetwork`] to build. The Thread nodes' `node_id`s follow the order they
@@ -110,7 +111,12 @@ impl ThreadTestNetworkBuilder {
 
     /// Adds a Wi-Fi node named `name`. Names must be unique.
     pub fn add_wifi_node(self, name: impl Into<String>) -> Self {
-        self.add(name, NodeSpec::Wifi)
+        self.add(name, NodeSpec::Wifi { mdns: false })
+    }
+
+    /// Adds a Wi-Fi node named `name` that also runs Fuchsia's `mdns` component.
+    pub fn add_wifi_node_with_mdns(self, name: impl Into<String>) -> Self {
+        self.add(name, NodeSpec::Wifi { mdns: true })
     }
 
     fn add(mut self, name: impl Into<String>, spec: NodeSpec) -> Self {
@@ -186,10 +192,13 @@ impl ThreadTestNetworkBuilder {
                     nodes.push(node);
                     nodes.last().expect("just pushed").wlan_interface()
                 }
-                NodeSpec::Wifi => {
-                    let node = WifiNode::new(sandbox, &wlan, &name)
-                        .await
-                        .unwrap_or_else(|e| panic!("creating Wi-Fi node {name:?}: {e:?}"));
+                NodeSpec::Wifi { mdns } => {
+                    let node = if mdns {
+                        WifiNode::new_with_mdns(sandbox, &wlan, &name).await
+                    } else {
+                        WifiNode::new(sandbox, &wlan, &name).await
+                    }
+                    .unwrap_or_else(|e| panic!("creating Wi-Fi node {name:?}: {e:?}"));
                     wifi_nodes.push(node);
                     Some(wifi_nodes.last().expect("just pushed").wlan_interface())
                 }
@@ -273,6 +282,12 @@ impl<'a> ThreadTestNetwork<'a> {
             node.stop_mdns()
                 .await
                 .unwrap_or_else(|e| panic!("stopping node {:?}: {e:?}", node.name()));
+        }
+        for wifi_node in &self.wifi_nodes {
+            wifi_node
+                .stop_mdns()
+                .await
+                .unwrap_or_else(|e| panic!("stopping Wi-Fi node {:?}: {e:?}", wifi_node.name()));
         }
         self.shutdown_called = true;
     }

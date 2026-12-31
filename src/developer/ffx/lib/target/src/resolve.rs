@@ -37,6 +37,46 @@ const SHARED_DATA_CONFIG_KEY: &str = "shared_data";
 
 const TARGET_DEFAULT_PORT: u16 = 22;
 const DEFAULT_SSH_TIMEOUT_MS: u64 = 10000;
+// LINT.IfChange
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+// LINT.ThenChange(//src/developer/ffx/data/config.json, //src/developer/ffx/docs/configuration.md)
+// Upper bound chosen to avoid `std::time::Instant` overflow in host timers and to stay within
+// OpenSSH's signed 32-bit `ConnectTimeout` limit.
+const MAX_CONNECT_TIMEOUT_SECS: u64 = i32::MAX as u64;
+
+/// Returns the per-attempt target connection deadline (`target.connect_timeout_secs`), falling back
+/// to [`DEFAULT_CONNECT_TIMEOUT_SECS`] when unset (including under `ffx --strict`) or invalid.
+pub(crate) fn target_connect_timeout(context: &EnvironmentContext) -> Duration {
+    let default = Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS);
+    match context.get::<f64, _>(keys::TARGET_CONNECT_TIMEOUT_SECS) {
+        Ok(secs) => {
+            if secs > 0.0
+                && secs <= MAX_CONNECT_TIMEOUT_SECS as f64
+                && let Ok(duration) = Duration::try_from_secs_f64(secs)
+                && std::time::Instant::now().checked_add(duration).is_some()
+            {
+                duration
+            } else {
+                log::warn!(
+                    "Invalid '{}' value {secs}; must be in (0, {MAX_CONNECT_TIMEOUT_SECS}]; \
+                     using default of {DEFAULT_CONNECT_TIMEOUT_SECS}s",
+                    keys::TARGET_CONNECT_TIMEOUT_SECS,
+                );
+                default
+            }
+        }
+        Err(ffx_config::ConfigError::KeyNotFound | ffx_config::ConfigError::NoValueSet(_)) => {
+            default
+        }
+        Err(err) => {
+            log::warn!(
+                "Failed to read '{}': {err}; using default of {DEFAULT_CONNECT_TIMEOUT_SECS}s",
+                keys::TARGET_CONNECT_TIMEOUT_SECS,
+            );
+            default
+        }
+    }
+}
 
 #[cfg(test)]
 use {mockall::mock, mockall::predicate::*};
@@ -1508,14 +1548,21 @@ impl Resolution {
         context: &EnvironmentContext,
     ) -> std::result::Result<(), crate::FfxTargetCrateError> {
         let target_spec = self.target_spec();
-        let timeout_ms = context.get(CONFIG_TARGET_SSH_TIMEOUT).unwrap_or(DEFAULT_SSH_TIMEOUT_MS);
-        let answer = async {
+        let answer_fut = async {
             let rcs_proxy = conn.rcs_proxy().await.map_err(|e| e.to_string())?;
             let res = rcs_proxy.identify_host().await.map_err(|e| e.to_string())?;
             Ok::<_, String>((rcs_proxy, res))
-        }
-        .on_timeout(Duration::from_millis(timeout_ms), || Err("timed out".into()))
-        .await;
+        };
+        // Only apply an explicit legacy `target.host_pipe_ssh_timeout` override here; `connect_new`
+        // bounds the overall connection attempt with `target.connect_timeout_secs`.
+        let answer = match context.get::<u64, _>(CONFIG_TARGET_SSH_TIMEOUT) {
+            Ok(timeout_ms) => {
+                answer_fut
+                    .on_timeout(Duration::from_millis(timeout_ms), || Err("timed out".into()))
+                    .await
+            }
+            Err(_) => answer_fut.await,
+        };
         let (rcs_proxy, identify) = match answer {
             Ok((rcs_proxy, Ok(identify))) => (rcs_proxy, identify),
             Ok((rcs_proxy, Err(e))) => {
@@ -1555,48 +1602,62 @@ impl Resolution {
         &self,
         context: &EnvironmentContext,
     ) -> std::result::Result<Arc<Connection>, crate::FfxTargetCrateError> {
-        let transport = TransportConfig::from_context(context);
-        let conn = match &self.target {
-            ResolutionTarget::Addr(socket_addr) => {
-                if !transport.network {
-                    return Err(crate::error::TargetResolutionError::NetworkDisabled.into());
+        let timeout = target_connect_timeout(context);
+        let target_spec = self.target_spec();
+        async {
+            let transport = TransportConfig::from_context(context);
+            let conn = match &self.target {
+                ResolutionTarget::Addr(socket_addr) => {
+                    if !transport.network {
+                        return Err(crate::error::TargetResolutionError::NetworkDisabled.into());
+                    }
+                    let connector = SshConnector::new(
+                        netext::ScopedSocketAddr::from_socket_addr(*socket_addr)?,
+                        context,
+                    )?;
+                    emit_target_connection_event("SSH").await;
+                    Connection::new(connector).await.map_err(crate::KnockError::from)?
                 }
-                let connector = SshConnector::new(
-                    netext::ScopedSocketAddr::from_socket_addr(*socket_addr)?,
-                    context,
-                )?;
-                emit_target_connection_event("SSH").await;
-                Connection::new(connector).await.map_err(crate::KnockError::from)?
-            }
-            ResolutionTarget::Usb(cid) => {
-                if !transport.usb {
-                    return Err(crate::error::TargetResolutionError::UsbDisabled.into());
+                ResolutionTarget::Usb(cid) => {
+                    if !transport.usb {
+                        return Err(crate::error::TargetResolutionError::UsbDisabled.into());
+                    }
+                    let connector = UsbConnector::new(*cid, context).await?;
+                    emit_target_connection_event("USB").await;
+                    Connection::new(connector).await.map_err(crate::KnockError::from)?
                 }
-                let connector = UsbConnector::new(*cid, context).await?;
-                emit_target_connection_event("USB").await;
-                Connection::new(connector).await.map_err(crate::KnockError::from)?
-            }
-            ResolutionTarget::Vsock(cid) => {
-                if !transport.vsock {
-                    return Err(crate::error::TargetResolutionError::VsockDisabled.into());
+                ResolutionTarget::Vsock(cid) => {
+                    if !transport.vsock {
+                        return Err(crate::error::TargetResolutionError::VsockDisabled.into());
+                    }
+                    let connector = VSockConnector::new(*cid);
+                    emit_target_connection_event("VSOCK").await;
+                    Connection::new(connector).await.map_err(crate::KnockError::from)?
                 }
-                let connector = VSockConnector::new(*cid);
-                emit_target_connection_event("VSOCK").await;
-                Connection::new(connector).await.map_err(crate::KnockError::from)?
-            }
-            ResolutionTarget::Uart(endpoint) => {
-                let connector = UartConnector::new(endpoint.clone(), context)?;
-                emit_target_connection_event("UART").await;
-                Connection::new(connector).await.map_err(crate::KnockError::from)?
-            }
-            ResolutionTarget::TestMock(f) => f()?,
-            ResolutionTarget::TestMockAsync(f) => f().await?,
-        };
+                ResolutionTarget::Uart(endpoint) => {
+                    let connector = UartConnector::new(endpoint.clone(), context)?;
+                    emit_target_connection_event("UART").await;
+                    Connection::new(connector).await.map_err(crate::KnockError::from)?
+                }
+                ResolutionTarget::TestMock(f) => f()?,
+                ResolutionTarget::TestMockAsync(f) => f().await?,
+            };
 
-        if let Some(query) = &self.expected_query {
-            self.verify_identity(&conn, query, context).await?;
+            if let Some(query) = &self.expected_query {
+                self.verify_identity(&conn, query, context).await?;
+            }
+            Ok(Arc::new(conn))
         }
-        Ok(Arc::new(conn))
+        .on_timeout(timeout, || {
+            Err(crate::KnockError::NonCritical(crate::KnockNonCriticalError::Timeout {
+                detail: format!(
+                    "timed out connecting to {} after {timeout:?}",
+                    safe_string::TermSafe::from_str_escaped(&target_spec),
+                ),
+            })
+            .into())
+        })
+        .await
     }
 
     pub fn get_connection_if_already_established(&self) -> Option<Arc<Connection>> {
@@ -1728,11 +1789,18 @@ impl TryFromEnvContext for Resolution {
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
+    use crate::ssh_connector::test::write_mock_ssh;
     use fdomain_client::fidl::Proxy as _;
     use fdomain_fuchsia_developer_remotecontrol as rcs_fidl;
     use ffx_config::environment::ExecutableKind;
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::sys::wait::{WaitPidFlag, waitpid};
+    use nix::unistd::Pid;
     use std::cmp::Ordering;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::time::Instant;
 
     #[fuchsia::test]
     fn test_resolution_target_from_target_addr() {
@@ -2643,6 +2711,205 @@ pub(crate) mod test {
         assert!(
             !resolution.is_usable().await,
             "Resolution should be marked unusable if get_connection is cancelled by a timeout"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_target_connect_timeout_defaults_and_overrides() {
+        let strict_ctx =
+            EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
+        assert_eq!(
+            target_connect_timeout(&strict_ctx),
+            Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)
+        );
+
+        let default_env = ffx_config::test_env().build().unwrap();
+        assert_eq!(
+            target_connect_timeout(&default_env.context),
+            Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)
+        );
+
+        for (raw, expected) in [
+            (serde_json::json!(5), Duration::from_secs(5)),
+            (serde_json::json!(0.05), Duration::from_millis(50)),
+            (serde_json::json!(i32::MAX), Duration::from_secs(i32::MAX as u64)),
+            (
+                serde_json::json!(i64::from(i32::MAX) + 1),
+                Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            ),
+            (serde_json::json!(1e19), Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
+            (serde_json::json!(0), Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
+            (serde_json::json!(-1), Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)),
+        ] {
+            let env = ffx_config::test_env()
+                .runtime_config(keys::TARGET_CONNECT_TIMEOUT_SECS, raw.clone())
+                .build()
+                .unwrap();
+            assert_eq!(target_connect_timeout(&env.context), expected, "raw={raw:?}");
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_get_connection_times_out_within_connect_timeout_and_marks_unusable() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let env = ffx_config::test_env()
+            .runtime_config(keys::TARGET_CONNECT_TIMEOUT_SECS, 0.05)
+            .build()
+            .unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped);
+        let resolution = Resolution::mock_async(move || {
+            let flag = DropFlag(Arc::clone(&dropped_clone));
+            async move {
+                let _flag = flag;
+                futures::future::pending::<Result<Connection>>().await
+            }
+        });
+
+        let start = Instant::now();
+        let err = resolution.get_connection(&env.context).await.unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(5), "elapsed={:?}", start.elapsed());
+        assert!(
+            matches!(
+                &err,
+                crate::FfxTargetCrateError::Knock(crate::KnockError::NonCritical(
+                    crate::KnockNonCriticalError::Timeout { detail }
+                )) if detail.contains("timed out") && detail.contains("mock_target")
+            ),
+            "{err:?}"
+        );
+        assert!(dropped.load(AtomicOrdering::SeqCst), "in-flight connect future was not dropped");
+        assert!(!resolution.is_usable().await, "Resolution must be unusable after connect timeout");
+        assert!(err.into_command_error().downcast_non_fatal().is_ok());
+    }
+
+    #[fuchsia::test]
+    async fn test_get_connection_timeout_covers_identify_host_and_wraps_strict_mode() {
+        let runtime_args = serde_json::json!({
+            "target": { "connect_timeout_secs": 0.05 }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let strict_ctx = EnvironmentContext::strict(ExecutableKind::Test, runtime_args).unwrap();
+        let (resolution, res, _) =
+            connect_to_fake_rcs(&strict_ctx, Some("id:SER123"), FakeIdentify::Stall).await;
+        let err = res.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::FfxTargetCrateError::Knock(crate::KnockError::NonCritical(
+                    crate::KnockNonCriticalError::RegisteredTargetUnreachable {
+                        query,
+                        target_spec,
+                        source,
+                    }
+                )) if query == "id:SER123"
+                    && target_spec == "mock_target"
+                    && matches!(
+                        source.as_ref(),
+                        crate::KnockNonCriticalError::Timeout { detail }
+                            if detail.contains("timed out")
+                    )
+            ),
+            "{err:?}"
+        );
+        assert!(!resolution.is_usable().await);
+        let cmd_err = err.into_command_error();
+        assert!(
+            cmd_err.to_string().contains("Cannot reach 'id:SER123' at mock_target"),
+            "{cmd_err}"
+        );
+        assert!(cmd_err.downcast_non_fatal().is_ok());
+    }
+
+    #[fuchsia::test]
+    async fn test_get_connection_timeout_does_not_bound_post_connect_connection() {
+        let env = ffx_config::test_env()
+            .runtime_config(keys::TARGET_CONNECT_TIMEOUT_SECS, 0.05)
+            .build()
+            .unwrap();
+        let (resolution, _) = fake_rcs_resolution(None, fake_identity("a-node", "SER123"));
+        let conn = resolution.get_connection(&env.context).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert!(!conn.is_terminated());
+        assert!(resolution.is_usable().await);
+        assert!(Arc::ptr_eq(&conn, &resolution.get_connection(&env.context).await.unwrap()));
+        let rcs = conn.rcs_proxy().await.unwrap();
+        assert_eq!(
+            rcs.identify_host().await.unwrap().unwrap().serial_number.as_deref(),
+            Some("SER123")
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_get_connection_timeout_reaps_ssh_child_on_stalled_verify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let priv_key_path = tmp.path().join("fake_key");
+        std::fs::write(&priv_key_path, "fake").unwrap();
+
+        // Stalled during identity verification after FDomain ack: dropping the connection aborts
+        // the FidlPipe task and kills/reaps the underlying ssh child.
+        let verify_pid_file = tmp.path().join("verify.pid");
+        let verify_pid_str = verify_pid_file.to_str().unwrap();
+        let stall_verify_ssh = write_mock_ssh(
+            &tmp,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{verify_pid_str}.tmp'\nmv '{verify_pid_str}.tmp' '{verify_pid_str}'\nprintf 'OK\\n'\nexec sleep 3600\n"
+            ),
+        );
+        let verify_env = ffx_config::test_env()
+            .runtime_config("ssh.path", stall_verify_ssh.to_str().unwrap())
+            .runtime_config("ssh.priv", priv_key_path.to_str().unwrap())
+            .runtime_config("ssh.controlmaster.mode", "none")
+            .runtime_config(keys::TARGET_CONNECT_TIMEOUT_SECS, 0.05)
+            .build()
+            .unwrap();
+        let addr: SocketAddr = "127.0.0.1:2201".parse().unwrap();
+        let connector = SshConnector::new(
+            netext::ScopedSocketAddr::from_socket_addr(addr).unwrap(),
+            &verify_env.context,
+        )
+        .unwrap();
+        let conn = std::sync::Mutex::new(Some(Connection::new(connector).await.unwrap()));
+        let pid = Pid::from_raw(
+            std::fs::read_to_string(&verify_pid_file).unwrap().trim().parse::<i32>().unwrap(),
+        );
+        let mut verify_resolution =
+            Resolution::mock(move || Ok(conn.lock().unwrap().take().unwrap()));
+        verify_resolution.expected_query = Some(TargetInfoQuery::Id("SER123".into()));
+
+        let err = verify_resolution.get_connection(&verify_env.context).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                crate::FfxTargetCrateError::Knock(crate::KnockError::NonCritical(
+                    crate::KnockNonCriticalError::Timeout { .. }
+                ))
+            ),
+            "{err:?}"
+        );
+        assert!(!verify_resolution.is_usable().await);
+        // `FidlPipe::drop` aborts its local task; yield so Tokio drops the task and `SshConnector`.
+        for _ in 0..10 {
+            if kill(pid, None) == Err(Errno::ESRCH) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(kill(pid, None), Err(Errno::ESRCH), "ssh child {pid} still exists or is zombie");
+        assert_eq!(
+            waitpid(pid, Some(WaitPidFlag::WNOHANG)),
+            Err(Errno::ECHILD),
+            "ssh child {pid} was not reaped"
         );
     }
     #[fuchsia::test]

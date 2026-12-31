@@ -492,24 +492,6 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
     EXPECT_EQ(res.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
   }
 
-  auto expect_rejected = [](UsbInterface* intf, usb_request_t req,
-                            zx_status_t expected_status = ZX_ERR_INVALID_ARGS) {
-    struct CallbackCtx {
-      bool callback_called = false;
-      zx_status_t expected_status;
-    } ctx{.expected_status = expected_status};
-    usb_request_complete_callback_t cb = {
-        .callback = [](void* raw_ctx, usb_request_t* request) {
-          auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
-          EXPECT_EQ(request->response.status, cb_ctx->expected_status);
-          cb_ctx->callback_called = true;
-        },
-        .ctx = &ctx,
-    };
-    intf->UsbRequestQueue(&req, &cb);
-    EXPECT_TRUE(ctx.callback_called);
-  };
-
   // Banjo cross-interface checks on ifc-000.
   driver_test_.RunInDriverContext([&](UsbComposite& driver) {
     UsbInterface* intf0 = GetInterface(driver, 0);
@@ -519,9 +501,6 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
     EXPECT_EQ(driver.SetInterface(1, 1, intf0), ZX_ERR_INVALID_ARGS);
 
     // 0x82 belongs to interface 1, not interface 0.
-    expect_rejected(intf0, {.header = {.ep_address = 0x82}});
-
-    EXPECT_EQ(intf0->UsbCancelAll(0x82), ZX_ERR_INVALID_ARGS);
     EXPECT_EQ(intf0->UsbResetEndpoint(0x82), ZX_ERR_INVALID_ARGS);
     EXPECT_EQ(intf0->UsbGetMaxTransferSize(0x82), 0u);
     EXPECT_EQ(intf0->UsbSetInterface(1, 1), ZX_ERR_INVALID_ARGS);
@@ -565,14 +544,7 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
     // ifc-001 has been marked for removal and immediately loses access to interface 1 and EP0.
     EXPECT_FALSE(intf1->ContainsInterface(1));
     EXPECT_FALSE(intf1->ContainsEndpoint(0x82));
-    expect_rejected(intf1, {.header = {.ep_address = 0x82}}, ZX_ERR_IO_NOT_PRESENT);
-    expect_rejected(intf1, {.header = {.ep_address = 0x00}}, ZX_ERR_IO_NOT_PRESENT);
-    expect_rejected(intf1, {.header = {.ep_address = 0x82}, .reset = true, .reset_address = 0x82},
-                    ZX_ERR_IO_NOT_PRESENT);
-    expect_rejected(intf1, {.header = {.ep_address = 0x82}, .reset = true, .reset_address = 0x00},
-                    ZX_ERR_IO_NOT_PRESENT);
     EXPECT_EQ(intf1->UsbSetInterface(1, 1), ZX_ERR_IO_NOT_PRESENT);
-    EXPECT_EQ(intf1->UsbCancelAll(0x82), ZX_ERR_IO_NOT_PRESENT);
     EXPECT_EQ(intf1->UsbResetEndpoint(0x82), ZX_ERR_IO_NOT_PRESENT);
     EXPECT_EQ(intf1->UsbResetEndpoint(0x00), ZX_ERR_IO_NOT_PRESENT);
     EXPECT_EQ(intf1->UsbGetMaxTransferSize(0x82), 0u);

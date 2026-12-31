@@ -246,6 +246,7 @@ if (is_host) {
       "handlers/start.py",
       "handlers/step_in.py",
       "handlers/stop.py",
+      "handlers/sym_search.py",
       "handlers/sym_stat.py",
       "handlers/threads.py",
       "handlers/tracepoint.py",

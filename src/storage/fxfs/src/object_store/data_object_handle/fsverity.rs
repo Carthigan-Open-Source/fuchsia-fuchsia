@@ -125,6 +125,44 @@ impl FsverityStateInner {
     }
 }
 
+/// Serializes `tree`'s non-root levels (top-down, block-padded) followed by a block-padded
+/// `FsVerityDescriptorRaw` for `AttributeId::FSVERITY_MERKLE`.
+pub(crate) fn serialize_verity_tree(
+    block_size: BlockSize,
+    file_size: u64,
+    hash_alg: fio::HashAlgorithm,
+    salt: &[u8],
+    tree: &MerkleTree,
+) -> Result<Vec<u8>, Error> {
+    // This will include a block for the root layer, which will be used to house the descriptor.
+    let tree_data_len = tree
+        .levels()
+        .iter()
+        .map(|layer| block_size.align_up(layer.len() as u64).unwrap() as usize)
+        .sum();
+    let mut merkle_tree_data = Vec::<u8>::with_capacity(tree_data_len);
+    let root_len = tree.root().len();
+    // Iterating from the top layers down to the leaves.
+    for layer in tree.levels().iter().rev() {
+        // Skip the root layer.
+        if layer.len() <= root_len {
+            continue;
+        }
+        merkle_tree_data.extend_from_slice(layer);
+        // Pad to the end of the block.
+        let padded_size = block_size.align_up(merkle_tree_data.len() as u64).unwrap() as usize;
+        merkle_tree_data.resize(padded_size, 0);
+    }
+
+    // Zero the last block, then write the descriptor to the start of it.
+    let descriptor_offset = merkle_tree_data.len();
+    merkle_tree_data.resize(descriptor_offset + block_size.get() as usize, 0);
+    let descriptor =
+        FsVerityDescriptorRaw::new(hash_alg, block_size.get(), file_size, tree.root(), salt)?;
+    descriptor.write_to_slice(&mut merkle_tree_data[descriptor_offset..])?;
+    Ok(merkle_tree_data)
+}
+
 impl<S: LocalHandleOwner> DataObjectHandle<S> {
     pub fn is_verified_file(&self) -> bool {
         matches!(
@@ -454,7 +492,6 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         hash_alg: fio::HashAlgorithm,
         salt: &[u8],
     ) -> Result<(MerkleTree, Vec<u8>), Error> {
-        let hash_len = hasher.hash_size();
         let mut builder = MerkleTreeBuilder::<D>::new(hasher);
         let mut offset = 0;
         let size = self.get_size();
@@ -476,38 +513,8 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             offset += read;
         }
         let tree = builder.finish();
-        // This will include a block for the root layer, which will be used to house the descriptor.
-        let tree_data_len = tree
-            .levels()
-            .iter()
-            .map(|layer| self.block_size().align_up(layer.len() as u64).unwrap() as usize)
-            .sum();
-        let mut merkle_tree_data = Vec::<u8>::with_capacity(tree_data_len);
-        // Iterating from the top layers down to the leaves.
-        for layer in tree.levels().iter().rev() {
-            // Skip the root layer.
-            if layer.len() <= hash_len {
-                continue;
-            }
-            merkle_tree_data.extend_from_slice(layer);
-            // Pad to the end of the block.
-            let padded_size =
-                self.block_size().align_up(merkle_tree_data.len() as u64).unwrap() as usize;
-            merkle_tree_data.resize(padded_size, 0);
-        }
-
-        // Zero the last block, then write the descriptor to the start of it.
-        let descriptor_offset = merkle_tree_data.len();
-        merkle_tree_data.resize(descriptor_offset + self.block_size().get() as usize, 0);
-        let descriptor = FsVerityDescriptorRaw::new(
-            hash_alg,
-            self.block_size().get(),
-            self.get_size(),
-            tree.root(),
-            salt,
-        )?;
-        descriptor.write_to_slice(&mut merkle_tree_data[descriptor_offset..])?;
-
+        let merkle_tree_data =
+            serialize_verity_tree(self.block_size(), self.get_size(), hash_alg, salt, &tree)?;
         Ok((tree, merkle_tree_data))
     }
 

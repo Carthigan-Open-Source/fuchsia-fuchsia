@@ -5,8 +5,8 @@
 use crate::error::WriteError;
 use fuchsia_inspect::{BlobProperty, Node};
 use inspect_ringbuffer_format::__internal::{
-    CircularSliceMut, decode_varint, encode_varint, header_as_bytes, header_new,
-    header_record_append, header_record_eviction, header_validate,
+    CircularSlice, CircularSliceMut, advance_offset, decode_varint, encode_varint, header_as_bytes,
+    header_new, header_record_append, header_record_eviction, header_validate,
 };
 use inspect_ringbuffer_format::{
     MAX_CAPACITY, MAX_RECORD_SIZE, MAX_VARINT_BYTES, RING_BUFFER_HEADER_SIZE_BYTES,
@@ -220,6 +220,35 @@ impl RingBuffer {
             .map_err(map_inspect_error)?
     }
 
+    /// Returns a copy of the oldest live record at `header.read_head()`, or `Ok(None)` if the ring
+    /// buffer is empty.
+    ///
+    /// Reads directly from the backing [`BlobProperty`] without maintaining a duplicate in-memory
+    /// copy of buffered records. When `self.live_records() == 0`, returns `Ok(None)` without
+    /// locking the backing [`BlobProperty`].
+    ///
+    /// # Errors
+    ///
+    /// - [`WriteError::NoOp`] if the backing [`BlobProperty`] is a no-op.
+    /// - [`WriteError::BufferTooSmall`] if the backing [`BlobProperty`] slice is shorter than
+    ///   `RING_BUFFER_HEADER_SIZE_BYTES + 1` (33 bytes).
+    /// - [`WriteError::CorruptedHeader`] if the ring buffer header is invalid or inconsistent with
+    ///   the backing payload.
+    /// - [`WriteError::InvalidRecordLengthPrefix`] if the oldest record's varint length prefix is
+    ///   invalid.
+    /// - [`WriteError::InvariantFailed`] if the oldest record's frame bounds are inconsistent with
+    ///   the header's occupied bytes.
+    /// - [`WriteError::ArithmeticOverflow`] if checked offset or length arithmetic overflows.
+    /// - [`WriteError::Inspect`] if [`BlobProperty::atomic_read`] returns an unexpected error.
+    pub fn peek_oldest(&self) -> Result<Option<Vec<u8>>, WriteError> {
+        if self.header.live_records() == 0 {
+            return Ok(None);
+        }
+        self.blob
+            .atomic_read(|bytes| peek_oldest_from_slice(&self.header, bytes))
+            .map_err(map_inspect_error)?
+    }
+
     /// Returns the usable ring payload capacity in bytes (excluding both `"BLOB"` and `"RB01"`
     /// headers).
     #[inline]
@@ -264,6 +293,20 @@ fn map_inspect_error(error: fuchsia_inspect::Error) -> WriteError {
 // `RingBuffer` so `RingBuffer::append` can pass `&mut self.header` into
 // `BlobProperty::atomic_write` without conflicting borrows on `self`, and so unit tests can
 // exercise raw `&mut [u8]` slices directly without setting up an `Inspector` or backing VMO.
+
+/// Splits `buffer` into the 32-byte `"RB01"` header slice and the non-empty ring payload slice.
+///
+/// # Errors
+///
+/// - [`WriteError::BufferTooSmall`] if `buffer.len() < MIN_BUFFER_SIZE` (`RING_BUFFER_HEADER_SIZE_BYTES + 1`,
+///   33 bytes).
+fn split_header_and_payload(buffer: &[u8]) -> Result<(&[u8], &[u8]), WriteError> {
+    let buffer_length = buffer.len();
+    buffer
+        .split_at_checked(RING_BUFFER_HEADER_SIZE_BYTES)
+        .filter(|(_, payload)| !payload.is_empty())
+        .ok_or(WriteError::BufferTooSmall { actual: buffer_length, min: MIN_BUFFER_SIZE })
+}
 
 /// Splits `buffer` into the 32-byte `"RB01"` header slice and the non-empty ring payload slice.
 ///
@@ -481,6 +524,54 @@ fn clear_and_zero_slice(
     *header = fresh_header;
     *dirty_payload_bytes = 0;
     Ok(())
+}
+
+/// Reads the single oldest live record at `header.read_head()` from `buffer`, returning
+/// `Ok(None)` when `header.live_records() == 0`.
+///
+/// # Errors
+///
+/// - [`WriteError::BufferTooSmall`] if `buffer.len() < RING_BUFFER_HEADER_SIZE_BYTES + 1`
+///   (33 bytes).
+/// - [`WriteError::CorruptedHeader`] if `header` is invalid or inconsistent with `buffer`.
+/// - [`WriteError::InvalidRecordLengthPrefix`] if the oldest record's varint length prefix is
+///   invalid.
+/// - [`WriteError::InvariantFailed`] if the oldest record's frame bounds are inconsistent with
+///   `used_bytes`.
+/// - [`WriteError::ArithmeticOverflow`] if checked offset or length arithmetic overflows.
+fn peek_oldest_from_slice(
+    header: &RingBufferHeader,
+    buffer: &[u8],
+) -> Result<Option<Vec<u8>>, WriteError> {
+    let (_, payload_bytes) = split_header_and_payload(buffer)?;
+    let used_bytes =
+        header_validate(header, payload_bytes.len()).map_err(|_| WriteError::CorruptedHeader)?;
+    if header.live_records() == 0 {
+        return Ok(None);
+    }
+
+    let circular_payload = CircularSlice::new(payload_bytes).ok_or(WriteError::CorruptedHeader)?;
+    // `header_validate` above guarantees `header.read_head() < capacity` and
+    // `used_bytes <= capacity == circular_payload.capacity()`, so `decode_varint` cannot return
+    // `ReadError::OffsetOutOfBounds` and only fails on an invalid varint length prefix.
+    let (record_length, varint_length) =
+        decode_varint(circular_payload, header.read_head(), used_bytes)
+            .map_err(WriteError::InvalidRecordLengthPrefix)?;
+    let frame_length =
+        varint_length.checked_add(record_length).ok_or(WriteError::ArithmeticOverflow)?;
+    let remaining_bytes =
+        used_bytes.checked_sub(frame_length).ok_or(WriteError::InvariantFailed)?;
+    let remaining_records = header.live_records() - 1;
+    if (remaining_records == 0 && remaining_bytes != 0) || remaining_bytes < remaining_records {
+        return Err(WriteError::InvariantFailed);
+    }
+
+    let (payload_offset, _) = advance_offset(header.read_head(), varint_length, header.capacity())
+        .ok_or(WriteError::ArithmeticOverflow)?;
+    let payload = circular_payload
+        .read_cow(payload_offset, record_length)
+        .map_err(|_| WriteError::InvariantFailed)?;
+    Ok(Some(payload.into_owned()))
 }
 
 #[cfg(test)]
@@ -1706,5 +1797,162 @@ mod tests {
         assert_eq!(header, header_new(16));
         assert!(records.is_empty());
         assert_eq!(&buffer[RING_BUFFER_HEADER_SIZE_BYTES..], &[0u8; 16]);
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_empty_ring_returns_none() {
+        let inspector = Inspector::default();
+        let ring = RingBuffer::new(inspector.root(), "events", 16).unwrap();
+        assert_eq!(ring.peek_oldest(), Ok(None));
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_single_record_returns_payload() {
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 16).unwrap();
+        ring.append(b"only").unwrap();
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"only".to_vec())));
+        assert_eq!(ring.live_records(), 1);
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_single_zero_length_record_in_one_byte_ring() {
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 1).unwrap();
+        ring.append(b"").unwrap();
+        assert_eq!(ring.peek_oldest(), Ok(Some(vec![])));
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_contiguous_records_returns_oldest_without_mutating() {
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 32).unwrap();
+        ring.append(b"first").unwrap();
+        ring.append(b"second").unwrap();
+        ring.append(b"third").unwrap();
+
+        let header_before = *ring.header();
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"first".to_vec())));
+        assert_eq!(*ring.header(), header_before);
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_wrapped_varint_length_prefix() {
+        // Capacity 140: append a 137-byte record (2-byte varint + 137 = 139 bytes, leaving
+        // `write_head = 139`). Then append a 128-byte record (2-byte varint `[0x80, 0x01]` +
+        // 128 bytes = 130 bytes), which evicts the first record so `read_head = 139 = capacity - 1`
+        // and the 2-byte varint wraps across offset `139 -> 0`, while the 128-byte payload sits
+        // contiguously at `1..129`.
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 140).unwrap();
+        ring.append(&[0xAAu8; 137]).unwrap();
+        assert_eq!(ring.header().write_head(), 139);
+
+        let wrapped_varint_payload: Vec<u8> = (0u8..128).collect();
+        ring.append(&wrapped_varint_payload).unwrap();
+        assert_eq!(ring.header().read_head(), 139);
+        assert_eq!(ring.live_records(), 1);
+        assert_eq!(ring.dropped_records(), 1);
+
+        assert_eq!(ring.peek_oldest(), Ok(Some(wrapped_varint_payload)));
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_wrapped_record_payload() {
+        // Capacity 10:
+        // 1. `"12345"` (6 bytes) -> [0..6], `read_head = 0`, `write_head = 6`
+        // 2. `"abcdef"` (7 bytes) -> evicts `"12345"`, writes varint at 6, payload at `7..10` +
+        //    `0..3` (`read_head = 6`, `write_head = 3`).
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 10).unwrap();
+        ring.append(b"12345").unwrap();
+        ring.append(b"abcdef").unwrap();
+        assert_eq!(ring.header().read_head(), 6);
+        assert_eq!(ring.header().write_head(), 3);
+        assert_eq!(ring.live_records(), 1);
+
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"abcdef".to_vec())));
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_tracks_oldest_record_across_evictions() {
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 8).unwrap();
+        ring.append(b"aa").unwrap(); // 3 bytes -> [0..3]
+        ring.append(b"bb").unwrap(); // 3 bytes -> [3..6]
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"aa".to_vec())));
+
+        // Evicts `"aa"`, writes `"cc"` wrapped at `[6..8, 0..1]`; oldest is now `"bb"`.
+        ring.append(b"cc").unwrap();
+        assert_eq!(ring.dropped_records(), 1);
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"bb".to_vec())));
+
+        // Evicts `"bb"`, writes `"dddd"` at `[1..6]`; oldest is now wrapped `"cc"`.
+        ring.append(b"dddd").unwrap();
+        assert_eq!(ring.dropped_records(), 2);
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"cc".to_vec())));
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_after_clear_and_zero_returns_none_then_new_record() {
+        let inspector = Inspector::default();
+        let mut ring = RingBuffer::new(inspector.root(), "events", 16).unwrap();
+        ring.append(b"before-clear").unwrap();
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"before-clear".to_vec())));
+
+        ring.clear_and_zero().unwrap();
+        assert_eq!(ring.peek_oldest(), Ok(None));
+
+        ring.append(b"after-clear").unwrap();
+        assert_eq!(ring.peek_oldest(), Ok(Some(b"after-clear".to_vec())));
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_returns_noop_for_non_empty_noop_blob() {
+        let mut header = header_new(8);
+        header = patch_header_fields(&header, &[(WRITE_HEAD_OFFSET, 3), (LIVE_RECORDS_OFFSET, 1)]);
+        let ring = RingBuffer { blob: BlobProperty::default(), header, dirty_payload_bytes: 3 };
+        assert_eq!(ring.peek_oldest(), Err(WriteError::NoOp));
+    }
+
+    #[fuchsia::test]
+    fn peek_oldest_from_slice_detects_corruption_errors() {
+        // Buffer too small.
+        let header = header_new(8);
+        assert_eq!(
+            peek_oldest_from_slice(&header, &[0u8; RING_BUFFER_HEADER_SIZE_BYTES]),
+            Err(WriteError::BufferTooSmall {
+                actual: RING_BUFFER_HEADER_SIZE_BYTES,
+                min: MIN_BUFFER_SIZE,
+            })
+        );
+
+        // Truncated record payload exceeding `used_bytes`.
+        let mut buffer = vec![0u8; RING_BUFFER_HEADER_SIZE_BYTES + 8];
+        let mut header = initialize_slice(&mut buffer).unwrap();
+        header = patch_header_fields(&header, &[(WRITE_HEAD_OFFSET, 3), (LIVE_RECORDS_OFFSET, 1)]);
+        buffer[RING_BUFFER_HEADER_SIZE_BYTES] = 5; // declares 5 payload bytes with only 2 remaining
+        assert_eq!(peek_oldest_from_slice(&header, &buffer), Err(WriteError::InvariantFailed));
+
+        // Single live record not consuming all `used_bytes`.
+        buffer[RING_BUFFER_HEADER_SIZE_BYTES] = 1; // frame_length = 2, used_bytes = 3
+        assert_eq!(peek_oldest_from_slice(&header, &buffer), Err(WriteError::InvariantFailed));
+
+        // Multiple live records leaving fewer remaining bytes than remaining records.
+        let multi_header =
+            patch_header_fields(&header, &[(WRITE_HEAD_OFFSET, 3), (LIVE_RECORDS_OFFSET, 2)]);
+        buffer[RING_BUFFER_HEADER_SIZE_BYTES] = 2; // frame_length = 3, remaining_bytes = 0 < 1
+        assert_eq!(
+            peek_oldest_from_slice(&multi_header, &buffer),
+            Err(WriteError::InvariantFailed)
+        );
+
+        // Non-canonical varint.
+        buffer[RING_BUFFER_HEADER_SIZE_BYTES] = 0x80;
+        buffer[RING_BUFFER_HEADER_SIZE_BYTES + 1] = 0x00;
+        assert_eq!(
+            peek_oldest_from_slice(&header, &buffer),
+            Err(WriteError::InvalidRecordLengthPrefix(ReadError::NonCanonicalVarint))
+        );
     }
 }

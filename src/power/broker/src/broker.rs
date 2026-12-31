@@ -3028,18 +3028,6 @@ mod tests {
             )
             .unwrap();
 
-        // lease_a is powering down, so the new dependency must not have been claimed on its
-        // behalf. Such a claim would be pending on a lease that has already dropped its pending
-        // claims, leaving C required forever.
-        assert!(
-            !broker
-                .catalog
-                .lease_dependencies
-                .get(&lease_a.id)
-                .is_some_and(|deps| deps.iter().any(|d| d.requires.element_id == element_c)),
-            "powering-down lease must not claim the newly added dependency"
-        );
-
         broker.drop_lease(provisional_lease.id).unwrap();
 
         // Complete power-down of A and B to OFF.
@@ -5557,19 +5545,7 @@ mod tests {
             .acquire_direct_lease("L".to_string(), dependencies, zx::Koid::from_raw(123))
             .expect("acquire_direct_lease failed");
 
-        // Five claims, not six: the root claims on B and C, the claims on M
-        // from each of B and C, and a single deduped claim on A.
-        let pending = broker.catalog.pending_for_lease(lease.id);
-        let enforced: Vec<Dependency> =
-            broker.catalog.enforced_for_lease(lease.id).cloned().collect();
-        let all_claims: Vec<_> = pending.into_iter().chain(enforced.into_iter()).collect();
-        assert_eq!(all_claims.len(), 5);
-        let claims_on_a: Vec<_> =
-            all_claims.iter().filter(|dep| dep.requires.element_id == element_a).collect();
-        assert_eq!(claims_on_a.len(), 1);
-        assert_eq!(claims_on_a[0].requires.level, TWO);
-
-        // A is a root element, so its claim activates immediately at the
+        // A is a root element, so it is required immediately at the
         // higher of the two levels its descendants require.
         assert_eq!(broker.get_required_level(&element_a), Some(TWO));
         assert_eq!(broker.get_required_level(&element_m), Some(ZERO));
@@ -5804,7 +5780,6 @@ mod tests {
             assert_eq!(broker.get_required_level(&element_a), Some(ZERO), "{case_kind:?}");
             assert_eq!(broker.get_required_level(&element_b), Some(OFF), "{case_kind:?}");
             assert_lease_cleaned_up(&broker.catalog, LeaseID(raw_koid));
-            broker.catalog.assert_claims_consistent();
             assert_data_tree!(inspect, root: contains {
                 test: contains {
                     leases: {},
@@ -6537,19 +6512,11 @@ mod tests {
         settle_levels(&mut broker, &all);
         assert_eq!(broker.get_lease_status(lease1.id), Some(LeaseStatus::Satisfied));
 
-        // R stays ON, so L1 keeps its claim on R -> A while powering down.
+        // R stays ON, so L1 keeps A held while powering down.
         broker.drop_lease(lease1.id).unwrap();
         assert_eq!(broker.get_lease_status(lease1.id), Some(LeaseStatus::PoweringDown));
-        assert!(
-            !broker
-                .catalog
-                .is_claim_enforced(&create_test_dependency(a, ON.level, e, ON.level), lease1.id)
-        );
-        assert!(
-            broker
-                .catalog
-                .is_claim_enforced(&create_test_dependency(r, ON.level, a, ON.level), lease1.id)
-        );
+        assert_eq!(broker.get_required_level(&r), Some(OFF));
+        assert_eq!(broker.get_required_level(&a), Some(ON));
 
         broker.update_current_level(e, OFF);
         assert_lease_cleaned_up(&broker.catalog, lease1.id);
@@ -6974,7 +6941,6 @@ mod tests {
         assert_eq!(broker.get_required_level(&element_b), Some(ON));
 
         remove_on_dependency(&mut broker, element_a, &token_b).expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
 
         // B is no longer required, but A still is, and the leases on it are still satisfied.
         assert_eq!(
@@ -6985,8 +6951,6 @@ mod tests {
         assert_eq!(broker.get_required_level(&element_a), Some(ON));
         assert_eq!(broker.get_lease_status(lease1.id), Some(LeaseStatus::Satisfied));
         assert_eq!(broker.get_lease_status(lease2.id), Some(LeaseStatus::Satisfied));
-        assert_eq!(broker.catalog.enforced_for_lease(lease1.id).count(), 1);
-        assert_eq!(broker.catalog.enforced_for_lease(lease2.id).count(), 1);
 
         // B powers down while A stays on.
         broker.update_current_level(element_b, OFF);
@@ -7000,7 +6964,6 @@ mod tests {
             .expect("acquire failed");
         assert_eq!(broker.get_lease_status(lease3.id), Some(LeaseStatus::Satisfied));
         assert_eq!(broker.get_required_level(&element_b), Some(OFF));
-        broker.catalog.assert_claims_consistent();
 
         for lease in [&lease1, &lease2, &lease3] {
             broker.drop_lease(lease.id).expect("drop failed");
@@ -7009,7 +6972,6 @@ mod tests {
         for lease in [&lease1, &lease2, &lease3] {
             assert_lease_cleaned_up(&broker.catalog, lease.id);
         }
-        broker.catalog.assert_claims_consistent();
     }
 
     // Removing a dependency fails if the dependency is not valid, if the token is not registered, or
@@ -7058,12 +7020,11 @@ mod tests {
         assert!(matches!(res, Err(ModifyDependencyError::NotFound(_))), "{res:?}");
 
         // None of the failures changed anything.
-        broker.catalog.assert_claims_consistent();
         assert_eq!(
             broker.catalog.topology.dependencies_for_dependent_element(element_a).count(),
             1
         );
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 1);
+        assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Pending));
         assert_eq!(broker.get_required_level(&element_b), Some(ON));
 
         // The dependency can be removed once.
@@ -7134,8 +7095,9 @@ mod tests {
                 0
             );
             // The dependency of the other element is not affected.
+            let other = if index == 0 { element_a2 } else { element_a };
             assert_eq!(
-                broker.catalog.all_dependencies_for_required_element(element_b).count(),
+                broker.catalog.topology.dependencies_for_dependent_element(other).count(),
                 1 - index
             );
         }
@@ -7155,7 +7117,6 @@ mod tests {
             assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
             broker.drop_lease(lease.id).expect("drop failed");
         }
-        broker.catalog.assert_claims_consistent();
     }
 
     // The elements that were only required through the removed dependency are lowered in order,
@@ -7168,21 +7129,16 @@ mod tests {
         let lease = chain.lease_and_power_up(&mut broker);
 
         chain.remove_a_requires_b(&mut broker);
-        broker.catalog.assert_claims_consistent();
 
         // B is lowered, and C is still required by B's deactivated claim on it.
         assert_eq!(broker.get_required_level(&chain.a), Some(ON));
         assert_eq!(broker.get_required_level(&chain.b), Some(OFF));
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
 
         // C is lowered once B has been.
         broker.update_current_level(chain.b, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&chain.c), Some(OFF));
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 1);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
         broker.update_current_level(chain.c, OFF);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
@@ -7190,7 +7146,6 @@ mod tests {
         broker.drop_lease(lease.id).expect("drop failed");
         assert_eq!(broker.get_required_level(&chain.a), Some(OFF));
         assert_lease_cleaned_up(&broker.catalog, lease.id);
-        broker.catalog.assert_claims_consistent();
     }
 
     // When B is still powering up while the dependency on it is removed, it is lowered once it
@@ -7210,13 +7165,11 @@ mod tests {
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Pending));
 
         chain.remove_a_requires_b(&mut broker);
-        broker.catalog.assert_claims_consistent();
 
         // The lease no longer waits for B, so A is required. B stays required until it reports.
         assert_eq!(broker.get_required_level(&chain.a), Some(ON));
         assert_eq!(broker.get_required_level(&chain.b), Some(ON));
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Pending));
 
         // B is lowered when it reports being on, and C when B has been lowered.
@@ -7224,13 +7177,10 @@ mod tests {
         assert_eq!(broker.get_required_level(&chain.b), Some(OFF));
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
         broker.update_current_level(chain.b, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&chain.c), Some(OFF));
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
 
         broker.update_current_level(chain.a, ON);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 1);
     }
 
     // A lease that is pending because of the removed dependency is no longer blocked by it, and
@@ -7254,21 +7204,18 @@ mod tests {
             .acquire_lease(element_a, ON, zx::Koid::from_raw(1), "A_lease")
             .expect("acquire failed");
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Pending));
-        assert_eq!(broker.catalog.pending_for_lease(lease.id).len(), 3);
         assert_eq!(broker.get_required_level(&element_a), Some(OFF));
         assert_eq!(broker.get_required_level(&element_b), Some(OFF));
         assert_eq!(broker.get_required_level(&element_c), Some(OFF));
         assert_eq!(broker.get_required_level(&element_d), Some(ON));
 
         remove_on_dependency(&mut broker, element_a, &token_b).expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
 
         // A no longer waits for B, and is required. The claims on B and C were dropped.
         assert_eq!(broker.get_required_level(&element_a), Some(ON));
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Pending));
-        assert!(broker.catalog.pending_for_lease(lease.id).is_empty());
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 1);
+        assert_eq!(broker.get_required_level(&element_b), Some(OFF));
+        assert_eq!(broker.get_required_level(&element_c), Some(OFF));
 
         // D was already powering up, and is lowered once it has reported its level.
         assert_eq!(broker.get_required_level(&element_d), Some(ON));
@@ -7278,7 +7225,6 @@ mod tests {
 
         broker.update_current_level(element_a, ON);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
-        broker.catalog.assert_claims_consistent();
     }
 
     // A dependency can be removed while the claim on it is being deactivated. It takes effect right
@@ -7306,25 +7252,20 @@ mod tests {
         // The claims of B on C and of C on D are deactivated. C and D are held until the elements
         // above them are lowered.
         remove_on_dependency(&mut broker, element_a, &token_b).expect("remove_dependency failed");
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 2);
         assert_eq!(broker.get_required_level(&element_b), Some(OFF));
         assert_eq!(broker.get_required_level(&element_c), Some(ON));
         assert_eq!(broker.get_required_level(&element_d), Some(ON));
 
         // C no longer requires D, so D is lowered even though C is still on.
         remove_on_dependency(&mut broker, element_c, &token_d).expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
         assert_eq!(broker.get_required_level(&element_c), Some(ON));
         assert_eq!(broker.get_required_level(&element_d), Some(OFF));
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
 
         // C is lowered once B has been.
         broker.update_current_level(element_b, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(OFF));
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 1);
+        assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
     }
 
     // A claim that the lease can still reach through another dependency is not deactivated.
@@ -7348,24 +7289,17 @@ mod tests {
             broker.update_current_level(element, ON);
         }
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 5);
 
         remove_on_dependency(&mut broker, element_a, &token_b).expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
 
-        // B is lowered. Its claim on D is deactivated, but D is still required through C.
+        // B is lowered, while C and D remain required through C.
         assert_eq!(broker.get_required_level(&element_b), Some(OFF));
         assert_eq!(broker.get_required_level(&element_c), Some(ON));
         assert_eq!(broker.get_required_level(&element_d), Some(ON));
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 4);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
 
         broker.update_current_level(element_b, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_d), Some(ON));
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 3);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
     }
 
@@ -7399,14 +7333,12 @@ mod tests {
         broker.update_current_level(element_b, ONE);
         broker.update_current_level(element_a, TWO);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
-        broker.catalog.assert_claims_consistent();
 
         // The dependency at level 2 is gone, but the one at level 1 can still be removed.
         let res = remove_level_dependency(&mut broker, element_a, 2, &token_b, 2);
         assert!(matches!(res, Err(ModifyDependencyError::NotFound(_))), "{res:?}");
         remove_level_dependency(&mut broker, element_a, 1, &token_b, 1)
             .expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(
             broker.catalog.topology.dependencies_for_dependent_element(element_a).count(),
             0
@@ -7695,7 +7627,6 @@ mod tests {
         assert_eq!(broker.get_lease_status(lease_b.id), Some(LeaseStatus::Satisfied));
 
         remove_on_dependency(&mut broker, element_a, &token_b).expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_b), Some(ON));
         assert_eq!(broker.get_lease_status(lease_a.id), Some(LeaseStatus::Satisfied));
         assert_eq!(broker.get_lease_status(lease_b.id), Some(LeaseStatus::Satisfied));
@@ -7723,7 +7654,6 @@ mod tests {
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
 
         chain.remove_a_requires_b(&mut broker);
-        broker.catalog.assert_claims_consistent();
 
         // B can be lowered without waiting for A, but C is still held until B has been lowered.
         assert_eq!(broker.get_required_level(&chain.b), Some(OFF));
@@ -7733,7 +7663,6 @@ mod tests {
         broker.update_current_level(chain.b, OFF);
         assert_eq!(broker.get_required_level(&chain.c), Some(OFF));
         assert_lease_cleaned_up(&broker.catalog, lease.id);
-        broker.catalog.assert_claims_consistent();
     }
 
     // When the dependency is added again before the elements that were only required through it
@@ -7747,25 +7676,20 @@ mod tests {
         let lease = chain.lease_and_power_up(&mut broker);
 
         chain.remove_a_requires_b(&mut broker);
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
         assert_eq!(broker.get_required_level(&chain.b), Some(OFF));
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
 
         broker
             .add_dependency(chain.a, chain.a_requires_b(), &mut EagerInspectWriter)
             .expect("add_dependency failed");
-        broker.catalog.assert_claims_consistent();
 
         // The lease claims everything again. B, which was being lowered, is raised again once it
         // has reported being off.
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
-        assert_eq!(broker.catalog.enforced_for_lease(lease.id).count(), 3);
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
         broker.0.update_current_level(chain.b, OFF);
         assert_eq!(broker.0.get_required_level(&chain.b), Some(ON));
         assert_eq!(broker.0.get_required_level(&chain.c), Some(ON));
         broker.0.update_current_level(chain.b, ON);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
 
@@ -7779,7 +7703,6 @@ mod tests {
         broker.update_current_level(chain.b, OFF);
         assert_eq!(broker.get_required_level(&chain.c), Some(OFF));
         assert_lease_cleaned_up(&broker.catalog, lease.id);
-        broker.catalog.assert_claims_consistent();
     }
 
     // When A ==> B is removed while B and C are powered, B ==> C@1 enters deactivating state.
@@ -7894,24 +7817,18 @@ mod tests {
         broker.update_current_level(chain.a, ON);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
 
-        // Remove A ==> B. B ==> C becomes deactivating while B is still ON.
+        // Remove A ==> B. C remains held while B is still ON.
         chain.remove_a_requires_b(&mut broker);
-        broker.catalog.assert_claims_consistent();
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
         assert_eq!(broker.get_required_level(&chain.b), Some(OFF));
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
 
-        // Removing unrelated element X must not drop the deactivating claim for B ==> C.
+        // Removing unrelated element X must not drop the hold on C.
         broker.remove_element(&element_x);
-        broker.catalog.assert_claims_consistent();
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
         assert_eq!(broker.get_required_level(&chain.c), Some(ON));
 
         // C's required level lowers to OFF once B lowers to OFF.
         broker.update_current_level(chain.b, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&chain.c), Some(OFF));
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
     }
 
@@ -7938,19 +7855,15 @@ mod tests {
             .acquire_lease(element_a, ON, zx::Koid::from_raw(1), "A_lease")
             .expect("acquire failed");
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Pending));
-        assert_eq!(broker.catalog.pending_for_lease(lease.id).len(), 2);
         assert_eq!(broker.get_required_level(&element_a), Some(OFF));
         assert_eq!(broker.get_required_level(&element_b), Some(OFF));
         assert_eq!(broker.get_required_level(&element_c), Some(ON));
 
-        // Removing B removes A ==> B, deactivates/drops transitive claim on B ==> C,
-        // and activates the claim on A so that A is no longer blocked.
+        // Removing B removes A ==> B, drops the transitive requirement on C once it reports,
+        // and allows A to become required.
         broker.remove_element(&element_b);
-        broker.catalog.assert_claims_consistent();
 
         assert_eq!(broker.get_required_level(&element_a), Some(ON));
-        assert!(broker.catalog.pending_for_lease(lease.id).is_empty());
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
 
         // C was already powering up, and is lowered once it has reported its level.
         assert_eq!(broker.get_required_level(&element_c), Some(ON));
@@ -7960,7 +7873,6 @@ mod tests {
 
         // Powering up A satisfies the lease.
         broker.update_current_level(element_a, ON);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
     }
 
@@ -7996,17 +7908,15 @@ mod tests {
         // Acquire lease on A@ON. All elements start at 0/OFF.
         // A@ON ==> C@1, C@2 ==> D@ON, and C@2 ==> E@ON activate, so C transitions 0 -> 1 and D/E
         // are required at ON while B@ON ==> C@2 remains pending on E@ON.
-        let lease = broker
+        let _lease = broker
             .acquire_lease(element_a, ON, zx::Koid::from_raw(1), "A_lease")
             .expect("acquire failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_d), Some(ON));
         assert_eq!(broker.get_required_level(&element_e), Some(ON));
         assert_eq!(broker.get_required_level(&element_c), Some(ONE));
 
         // Power up D to ON so D is satisfied and no longer in transition while C is still 0 -> 1.
         broker.update_current_level(element_d, ON);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.in_transition.get(&element_c), Some(&ONE));
         assert_eq!(broker.get_current_level(&element_c), Some(ZERO));
         assert_eq!(broker.get_required_level(&element_b), Some(OFF));
@@ -8017,13 +7927,10 @@ mod tests {
         // immediately, and E (still in_transition to ON) lowers to OFF once it reports ON.
         remove_level_dependency(&mut broker, element_b, ON.level, &token_c, 2)
             .expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(ONE));
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
         assert_eq!(broker.get_required_level(&element_d), Some(OFF));
         assert_eq!(broker.get_required_level(&element_e), Some(ON));
         broker.update_current_level(element_e, ON);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_e), Some(OFF));
     }
 
@@ -8052,7 +7959,6 @@ mod tests {
         let lease_a = broker
             .acquire_lease(element_a, TWO, zx::Koid::from_raw(1), "lease_a")
             .expect("acquire lease_a failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(TWO));
         assert_eq!(broker.catalog.leases.len(), 1);
 
@@ -8072,7 +7978,6 @@ mod tests {
                     broker.add_dependency(dependent, invalid, &mut EagerInspectWriter),
                     Err(ModifyDependencyError::Invalid)
                 ));
-                broker.catalog.assert_claims_consistent();
             };
 
         // A self-loop on C (required at 2 while at 0) and closing the 3-element cycle C ==> A
@@ -8085,7 +7990,6 @@ mod tests {
         // Advance C to 2 so B's required level becomes 2 (`need_provisional_lease == true` on B@1
         // and B@2).
         broker.update_current_level(element_c, TWO);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_b), Some(TWO));
 
         // Closing the 2-element cycle B ==> A must also fail without creating a provisional lease,
@@ -8096,14 +8000,12 @@ mod tests {
         // Existing lease still powers up and tears down cleanly.
         broker.update_current_level(element_b, TWO);
         broker.update_current_level(element_a, TWO);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_lease_status(lease_a.id), Some(LeaseStatus::Satisfied));
 
         broker.drop_lease(lease_a.id).expect("drop_lease failed");
         broker.update_current_level(element_a, ZERO);
         broker.update_current_level(element_b, ZERO);
         broker.update_current_level(element_c, ZERO);
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, lease_a.id);
     }
 
@@ -8126,26 +8028,21 @@ mod tests {
         // Removing `A@ON ==> B@ON` breaks the `A ==> B` path so `B@ON ==> A@ON` becomes valid.
         remove_level_dependency(&mut broker, element_a, ON.level, &token_b, ON.level)
             .expect("remove A@ON ==> B@ON failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.prepare_add_dependency(element_b, &b_to_a).expect("prepare B->A"), None);
         broker
             .add_dependency(element_b, b_to_a, &mut EagerInspectWriter)
             .expect("add_dependency B@ON ==> A@ON after removal failed");
-        broker.catalog.assert_claims_consistent();
 
         let lease_b = broker
             .acquire_lease(element_b, ON, zx::Koid::from_raw(1), "lease_b")
             .expect("acquire lease_b failed");
-        broker.catalog.assert_claims_consistent();
         broker.update_current_level(element_a, ON);
         broker.update_current_level(element_b, ON);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_lease_status(lease_b.id), Some(LeaseStatus::Satisfied));
 
         broker.drop_lease(lease_b.id).expect("drop_lease lease_b failed");
         broker.update_current_level(element_b, OFF);
         broker.update_current_level(element_a, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, lease_b.id);
     }
 
@@ -8166,7 +8063,6 @@ mod tests {
         let lease_b = broker
             .acquire_lease(element_b, ON, zx::Koid::from_raw(2), "lease_b")
             .expect("acquire lease_b failed");
-        broker.catalog.assert_claims_consistent();
 
         let a_to_b = level_dependency(ON.level, &token_b, ON.level);
         let b_to_a = level_dependency(ON.level, &token_a, ON.level);
@@ -8179,25 +8075,20 @@ mod tests {
             .prepare_add_dependency(element_b, &b_to_a)
             .expect("prepare B->A failed")
             .expect("expected provisional lease on A@ON");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.catalog.leases.len(), 4);
 
         // Satisfy B first so A's provisional lease completes and commits `A@ON ==> B@ON`.
         broker.update_current_level(element_b, ON);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_lease_status(provisional_a.id), Some(LeaseStatus::Satisfied));
         broker
             .add_dependency(element_a, a_to_b, &mut EagerInspectWriter)
             .expect("add_dependency A@ON ==> B@ON failed");
-        broker.catalog.assert_claims_consistent();
         broker.drop_lease(provisional_a.id).expect("drop provisional_a failed");
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, provisional_a.id);
 
         // Satisfy A; when B's `AddDependency` resumes and calls `add_dependency`, re-validation
         // must reject `B@ON ==> A@ON` with `Invalid`.
         broker.update_current_level(element_a, ON);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_lease_status(provisional_b.id), Some(LeaseStatus::Satisfied));
         assert!(matches!(
             broker.add_dependency(element_b, b_to_a, &mut EagerInspectWriter),
@@ -8215,9 +8106,7 @@ mod tests {
                 .topology
                 .contains_dependency(&Dependency { dependent: Some(b_on), requires: a_on })
         );
-        broker.catalog.assert_claims_consistent();
         broker.drop_lease(provisional_b.id).expect("drop provisional_b failed");
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, provisional_b.id);
 
         assert_eq!(broker.get_lease_status(lease_a.id), Some(LeaseStatus::Satisfied));
@@ -8227,7 +8116,6 @@ mod tests {
         broker.drop_lease(lease_b.id).expect("drop lease_b failed");
         broker.update_current_level(element_a, OFF);
         broker.update_current_level(element_b, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, lease_a.id);
         assert_lease_cleaned_up(&broker.catalog, lease_b.id);
     }
@@ -8352,13 +8240,11 @@ mod tests {
         let _lease = broker
             .acquire_lease(element_d, ON, zx::Koid::from_raw(1), "D_lease")
             .expect("acquire failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_b), Some(ZERO));
 
         // Remove B@1 ==> C@1.
         remove_level_dependency(&mut broker, element_b, 1, &token_c, 1)
             .expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
 
         // B's required level should now be ONE because A@ON ==> B@1 activated.
         assert_eq!(broker.get_required_level(&element_b), Some(ONE));
@@ -8408,24 +8294,28 @@ mod tests {
         broker.update_current_level(element_e, ON);
         broker.update_current_level(element_a, ON);
         assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
+        assert_eq!(broker.get_required_level(&element_d), Some(ON));
 
         // Remove B@1 ==> C@1.
         remove_level_dependency(&mut broker, element_b, 1, &token_c, 1)
             .expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
 
-        // Higher levels cumulatively inherit dependencies of lower levels in Power Broker
-        // (via decrement_element_level_index in Topology::all_direct_and_indirect_dependencies).
-        // Therefore, C@2 still requires C@1 ==> D@ON, so C@1 ==> D@ON remains active.
-        assert!(broker.catalog.deactivating_for_lease(lease.id).is_empty());
+        // Higher levels cumulatively inherit dependencies of lower levels in Power Broker.
+        // C@2 still requires C@1 ==> D@ON, so D remains required even after B@1 ==> C@1 is removed.
+        assert_eq!(broker.get_required_level(&element_c), Some(TWO));
+        assert_eq!(broker.get_required_level(&element_d), Some(ON));
 
-        // Once B@2 ==> C@2 is also removed, C@1 ==> D@ON is no longer reachable from A@ON
-        // and transitions to deactivating.
+        // Once B@2 ==> C@2 is also removed, B remains at 2 via E@ON ==> B@2, C is lowered to 0,
+        // and D remains held until C lowers.
         remove_level_dependency(&mut broker, element_b, 2, &token_c, 2)
             .expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
-        assert_eq!(broker.catalog.deactivating_for_lease(lease.id).len(), 1);
+        assert_eq!(broker.get_required_level(&element_b), Some(TWO));
+        assert_eq!(broker.get_required_level(&element_c), Some(ZERO));
+        assert_eq!(broker.get_required_level(&element_d), Some(ON));
+
+        // Once C lowers to 0, D is no longer held and drops to OFF.
+        broker.update_current_level(element_c, ZERO);
+        assert_eq!(broker.get_required_level(&element_d), Some(OFF));
     }
 
     // Claim downgrading on remove_dependency:
@@ -8473,7 +8363,6 @@ mod tests {
         // Remove A@ON ==> X@ON while X stays ON (so X@ON ==> B@1 and B@1 ==> C@1 are deactivating, B stays at 1).
         remove_level_dependency(&mut broker, element_a, ON.level, &token_x, ON.level)
             .expect("remove_dependency failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(ONE));
 
         // Add A@ON ==> B@2 and power up C to 2 (B@2 ==> C@2 activates while A@ON ==> B@2 stays pending on E).
@@ -8561,7 +8450,6 @@ mod tests {
 
         // Call drop_lease.
         broker.drop_lease(lease.id).expect("drop_lease failed");
-        broker.catalog.assert_claims_consistent();
 
         // Because A is ON, A@ON ==> B@1 stays deactivating (holding B at 1).
         // C's required level was downgraded to ONE while B is at ONE.
@@ -8614,39 +8502,24 @@ mod tests {
         assert_eq!(broker.get_lease_status(lease_1.id), Some(LeaseStatus::Satisfied));
         assert_eq!(broker.get_lease_status(lease_2.id), Some(LeaseStatus::Satisfied));
 
-        // Dropping `lease_1` while `lease_2` holds `B@3 ==> C@2` active downgrades `lease_1`'s
-        // `B@1 ==> C@2` claim once to `B@2 ==> C@1`, then drops `B@2 ==> C@1` without cycling back
-        // to `B@1 ==> C@2`, leaving only `A@ON ==> B@2` deactivating on `lease_1`.
+        // Dropping `lease_1` while `lease_2` holds `B@3 ==> C@2` active keeps `B` at `3` and `C`
+        // at `2`, and leaves `lease_1` powering down until `A` lowers to `OFF`.
         broker.drop_lease(lease_1.id).expect("drop_lease lease_a failed");
-        broker.catalog.assert_claims_consistent();
-        assert_eq!(
-            broker.catalog.deactivating_for_lease(lease_1.id),
-            vec![(
-                Dependency {
-                    dependent: Some(ElementLevel { element_id: element_a, level: ON }),
-                    requires: ElementLevel { element_id: element_b, level: TWO },
-                },
-                lease_1.id,
-            )]
-        );
+        assert_eq!(broker.get_lease_status(lease_1.id), Some(LeaseStatus::PoweringDown));
         assert_eq!(broker.get_required_level(&element_a), Some(OFF));
         assert_eq!(broker.get_required_level(&element_b), Some(THREE));
         assert_eq!(broker.get_required_level(&element_c), Some(TWO));
 
         broker.update_current_level(element_a, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, lease_1.id);
 
         broker.drop_lease(lease_2.id).expect("drop_lease lease_b failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_b), Some(ZERO));
         assert_eq!(broker.get_required_level(&element_c), Some(TWO));
 
         broker.update_current_level(element_b, ZERO);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(ZERO));
         broker.update_current_level(element_c, ZERO);
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, lease_2.id);
     }
 
@@ -8684,7 +8557,6 @@ mod tests {
 
         // Drop `lease` while `A` stays ON so `A@ON ==> B@3` and `B@1 ==> C@3` remain deactivating.
         broker.drop_lease(lease.id).expect("drop_lease failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_a), Some(OFF));
         assert_eq!(broker.get_required_level(&element_b), Some(THREE));
         assert_eq!(broker.get_required_level(&element_c), Some(THREE));
@@ -8694,30 +8566,23 @@ mod tests {
         // holding `C` at `2`.
         remove_level_dependency(&mut broker, element_b, 1, &token_c, 3)
             .expect("remove_dependency B@1==>C@3 failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(TWO));
         broker.update_current_level(element_c, TWO);
-        broker.catalog.assert_claims_consistent();
 
         // Removing `B@3 ==> C@2` next must downgrade to `B@2 ==> C@1`, holding `C` at `1` until
         // `B` powers down below `2`.
         remove_level_dependency(&mut broker, element_b, 3, &token_c, 2)
             .expect("remove_dependency B@3==>C@2 failed");
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(ONE));
 
         broker.update_current_level(element_c, ONE);
-        broker.catalog.assert_claims_consistent();
         broker.update_current_level(element_a, OFF);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_b), Some(ZERO));
         assert_eq!(broker.get_required_level(&element_c), Some(ONE));
 
         broker.update_current_level(element_b, ZERO);
-        broker.catalog.assert_claims_consistent();
         assert_eq!(broker.get_required_level(&element_c), Some(ZERO));
         broker.update_current_level(element_c, ZERO);
-        broker.catalog.assert_claims_consistent();
         assert_lease_cleaned_up(&broker.catalog, lease.id);
     }
 

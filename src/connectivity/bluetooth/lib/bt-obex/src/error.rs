@@ -3,8 +3,6 @@
 // found in the LICENSE file.
 
 use anyhow::format_err;
-
-use objects::ObexObjectError;
 use thiserror::Error;
 
 use crate::header::HeaderIdentifier;
@@ -21,8 +19,6 @@ pub enum Error {
     IncompatibleHeaders(HeaderIdentifier, HeaderIdentifier),
     #[error("Encountered an IO Error: {}", .0)]
     IOError(#[source] Box<dyn std::error::Error + Send + Sync>),
-    #[error("Invalid OBEX object: {:?}", .0)]
-    Object(#[from] ObexObjectError),
     #[error("Internal error during {:?}: {:?}", .operation, .msg)]
     OperationError { operation: OpCode, msg: String },
     #[error("Single Response Mode is not supported")]
@@ -82,7 +78,6 @@ impl Error {
             Self::Packet(e) => e.description(),
             Self::AlreadyExists(_) => "Conflicting values for the same header",
             Self::IncompatibleHeaders(..) => "Incompatible request headers",
-            Self::Object(_) => "Invalid OBEX object",
             Self::OperationError { .. } => "Request is invalid for the current operation",
             Self::SrmNotSupported => "Single Response Mode is not supported",
             Self::NotImplemented { .. } => "Operation is not implemented",
@@ -185,10 +180,6 @@ mod tests {
         assert_eq!(
             Error::operation(OpCode::Get, INTERNAL).description(),
             "Request is invalid for the current operation",
-        );
-        assert_eq!(
-            Error::from(ObexObjectError::invalid_data(INTERNAL)).description(),
-            "Invalid OBEX object",
         );
         assert_eq!(Error::authentication_failed(INTERNAL).description(), "Authentication failed",);
         for error in [
