@@ -11,7 +11,7 @@ mod mac;
 #[cfg(test)]
 mod tests;
 
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 
 use fdf_component::{Driver, DriverContext, DriverError, Node, NodeBuilder, driver_register};
@@ -219,9 +219,13 @@ async fn init_with_function(
     let ntb_out_max_size = probe_bulk_ntb_max_size(&bulk_out_ep_proxy).await;
     let ntb_in_max_size = probe_bulk_ntb_max_size(&bulk_in_ep_proxy).await;
 
-    let mut int_ep =
-        IntInEndpoint::register(&int_ep_proxy, int_ep_addr, USB_INTR_POOL_SIZE, USB_INTR_BUF_SIZE)
-            .await?;
+    let mut int_ep = IntInEndpoint::register(
+        &int_ep_proxy,
+        int_ep_addr,
+        const { NonZeroUsize::new(USB_INTR_POOL_SIZE).unwrap() },
+        const { NonZeroUsize::new(USB_INTR_BUF_SIZE).unwrap() },
+    )
+    .await?;
 
     let descriptors = DescriptorBuilder {
         comm_intf,
@@ -249,7 +253,7 @@ async fn init_with_function(
         }
     };
     if let Err(status) = configure_res {
-        int_ep.unregister_free(&int_ep_proxy, int_ep_addr).await;
+        int_ep.unregister_free(&int_ep_proxy).await;
         return Err(status);
     }
 

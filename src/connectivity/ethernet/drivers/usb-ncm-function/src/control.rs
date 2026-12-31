@@ -29,6 +29,7 @@ use crate::cdc::{
 };
 use crate::endpoint::{
     self, CANCEL_IDLE_WAIT_TIMEOUT, CancelOutcome, CompletionKind, IntInEndpoint, MakeRequestError,
+    QuarantineReason,
 };
 
 /// USB function lifecycle state across `SetConfigured` and data-interface `SetInterface`.
@@ -470,7 +471,7 @@ impl ControlActor {
                     this.pending_int_notify = PendingIntNotify::None;
                     None
                 }
-                Err(err @ (MakeRequestError::VmoWrite(_) | MakeRequestError::VmoCacheClean(_))) => {
+                Err(err @ MakeRequestError::CacheClean(_)) => {
                     error!("Failed to prepare {kind} Interrupt IN request: {err:?}");
                     this.pending_int_notify = PendingIntNotify::None;
                     None
@@ -525,13 +526,7 @@ impl ControlActor {
         {
             CancelOutcome::Closed => self.int_ep.mark_closed(),
             CancelOutcome::Failed => {
-                let quarantined = self.int_ep.quarantine_in_flight();
-                if quarantined > 0 {
-                    warn!(
-                        "Quarantining {quarantined} Interrupt IN transfer(s) after CancelAll \
-                         failure"
-                    );
-                }
+                self.int_ep.quarantine_in_flight(QuarantineReason::CancelAllFailed);
             }
             CancelOutcome::Canceled => {
                 // `step` returns each time `handle_int_event` has returned completed transfers
@@ -539,11 +534,7 @@ impl ControlActor {
                 let mut timeout = pin!(Timer::new(CANCEL_IDLE_WAIT_TIMEOUT).fuse());
                 while self.int_ep.in_flight_count() > 0 {
                     if self.step(&mut timeout).await?.is_some() {
-                        let quarantined = self.int_ep.quarantine_in_flight();
-                        warn!(
-                            "Timed out waiting for {quarantined} canceled Interrupt IN \
-                             transfer(s) to complete; quarantining VMO ID(s)"
-                        );
+                        self.int_ep.quarantine_in_flight(QuarantineReason::CancelIdleTimeout);
                     }
                 }
             }
@@ -918,7 +909,7 @@ impl ControlActor {
         {
             warn!("Continuing teardown after endpoint disable failure: {status:?}");
         }
-        self.int_ep.unregister_free(&self.int_ep_proxy, self.int_ep_addr).await;
+        self.int_ep.unregister_free(&self.int_ep_proxy).await;
         deconfigure_function(&self.function).await;
     }
 
