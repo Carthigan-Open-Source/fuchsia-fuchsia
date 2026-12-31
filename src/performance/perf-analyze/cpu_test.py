@@ -434,9 +434,11 @@ class CpuPluginTest(unittest.TestCase):
         # merge chronologically per CPU rather than dropping the second track).
         # CpuMask (1 << 63) covers CPU 63 at t=0 (rate=900), verifying unsigned
         # 64-bit counter_id formatting through fxt.Builder and Perfetto.
-        #   CPU 0: 500 for [0, 50ms], 800 for [50ms, 100ms] -> avg=65.0%, min=50.0%, max=80.0%, eff=32.5%
-        #   CPU 1: 500 for [0, 50ms], 1000 for [50ms, 100ms] -> avg=75.0%, min=50.0%, max=100.0%, eff=37.5%
-        #   CPU 63: 900 for [0, 100ms] -> avg=90.0%, min=90.0%, max=90.0%, eff=45.0%
+        #   CPU 0: 500 for [0, 50ms], 800 for [50ms, 100ms] -> avg=65.0%, min=50.0%, max=80.0%
+        #   CPU 1: 500 for [0, 50ms], 1000 for [50ms, 100ms] -> avg=75.0%, min=50.0%, max=100.0%
+        #   CPU 63: 900 for [0, 100ms] -> avg=90.0%, min=90.0%, max=90.0%
+        # Each CPU runs during [0, 50ms], so active_rate is the rate in that
+        # interval and effective_load = 50% * active_rate.
         builder.add_counter(
             "kernel:power",
             "CpuMask",
@@ -511,24 +513,27 @@ class CpuPluginTest(unittest.TestCase):
                     "running_ms": 50.0,
                     "running_pct": 50.0,
                     "avg_rate_pct": 65.0,
+                    "active_rate_pct": 50.0,
                     "min_rate_pct": 50.0,
                     "max_rate_pct": 80.0,
-                    "effective_load_pct": 32.5,
+                    "effective_load_pct": 25.0,
                 },
                 {
                     "cpu": 1,
                     "running_ms": 50.0,
                     "running_pct": 50.0,
                     "avg_rate_pct": 75.0,
+                    "active_rate_pct": 50.0,
                     "min_rate_pct": 50.0,
                     "max_rate_pct": 100.0,
-                    "effective_load_pct": 37.5,
+                    "effective_load_pct": 25.0,
                 },
                 {
                     "cpu": 2,
                     "running_ms": 50.0,
                     "running_pct": 50.0,
                     "avg_rate_pct": 40.0,
+                    "active_rate_pct": 40.0,
                     "min_rate_pct": 40.0,
                     "max_rate_pct": 40.0,
                     "effective_load_pct": 20.0,
@@ -538,6 +543,7 @@ class CpuPluginTest(unittest.TestCase):
                     "running_ms": 50.0,
                     "running_pct": 50.0,
                     "avg_rate_pct": 90.0,
+                    "active_rate_pct": 90.0,
                     "min_rate_pct": 90.0,
                     "max_rate_pct": 90.0,
                     "effective_load_pct": 45.0,
@@ -602,6 +608,7 @@ class CpuPluginTest(unittest.TestCase):
 
         self.assertIsNone(section.error)
         # CPU 0: 500 for [0, 50ms], 900 for [50ms, 100ms] -> avg=70.0%, min=50.0%, max=90.0%.
+        # It runs during [0, 50ms] at 500 -> active=50.0%, effective_load=25.0%.
         self.assertEqual(
             section.results,
             [
@@ -610,10 +617,112 @@ class CpuPluginTest(unittest.TestCase):
                     "running_ms": 50.0,
                     "running_pct": 50.0,
                     "avg_rate_pct": 70.0,
+                    "active_rate_pct": 50.0,
                     "min_rate_pct": 50.0,
                     "max_rate_pct": 90.0,
-                    "effective_load_pct": 35.0,
+                    "effective_load_pct": 25.0,
                 }
+            ],
+        )
+
+    def test_analyze_core_utilization_weights_running_time_by_current_rate(
+        self,
+    ) -> None:
+        """Verifies effective_load_pct uses the rate while running, not the rate over idle time."""
+        builder = fxt.Builder()
+        builder.add_process(0, "kernel")
+        builder.add_thread(0, 1, "cpu-0")
+        # Name tid 0 "idle" so its Running slices between workers count as idle.
+        builder.add_thread(0, 0, "idle")
+        builder.add_process(100, "app.cm")
+        builder.add_thread(100, 101, "worker0")
+        builder.add_thread(100, 102, "worker1")
+        builder.add_thread(100, 103, "worker2")
+
+        # Trace window: [0ms, 100ms].
+        # CPU 0 runs during [50ms, 80ms]. CPU 1 runs during [0ms, 10ms].
+        # CPU 2 runs during [20ms, 30ms] and has no rate counters.
+        builder.add_context_switch(50_000_000, 0, 3, 0, 101, 0, 20)
+        builder.add_context_switch(80_000_000, 0, 3, 101, 0, 20, 0)
+        builder.add_context_switch(0, 1, 3, 0, 102, 0, 20)
+        builder.add_context_switch(10_000_000, 1, 3, 102, 0, 20, 0)
+        builder.add_context_switch(20_000_000, 2, 3, 0, 103, 0, 20)
+        builder.add_context_switch(30_000_000, 2, 3, 103, 0, 20, 0)
+        builder.add_instant("app", "end", 100_000_000, 100, 101)
+
+        # CPU 0 idles at 200 and ramps to 1000 after it starts running, so its
+        # running slice straddles a rate step:
+        #   200 for [0, 60ms], 1000 for [60ms, 80ms], 200 for [80ms, 100ms]
+        #   -> avg=36.0%, active=(10ms * 200 + 20ms * 1000) / 30ms = 73.3%,
+        #      effective_load=22ms / 100ms = 22.0%.
+        # The time-averaged formula would report 30% * 36% = 10.8%, and taking
+        # the rate at the slice start would report 30% * 20% = 6.0%.
+        for ts, rate in ((0, 200), (60_000_000, 1000), (80_000_000, 200)):
+            builder.add_counter(
+                "kernel:power",
+                "CpuMask",
+                ts,
+                0,
+                1,
+                args={"Rate": rate, "Freq": rate * 1000, "OPP": 0},
+                counter_id=0b01,
+            )
+        # CPU 1's first (legacy) rate sample arrives at 20ms, after it ran.
+        # Running time before the first sample counts at that first rate:
+        #   -> avg=60.0% over [20ms, 100ms], active=60.0%, effective_load=6.0%.
+        builder.add_counter(
+            "kernel:power",
+            "Rate",
+            20_000_000,
+            0,
+            1,
+            args={"CPU": 600},
+            counter_id=1,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trace_path = pathlib.Path(tmpdir) / "cpu_busy_rate.fxt"
+            trace_path.write_bytes(builder.to_bytes())
+
+            with PerfettoTraceProcessor(str(trace_path), cache=False) as tp:
+                db_objects = tp.get_tables()
+                section = _analyze_core_utilization_and_rate(tp, db_objects)
+
+        self.assertIsNone(section.error)
+        self.assertEqual(
+            section.results,
+            [
+                {
+                    "cpu": 0,
+                    "running_ms": 30.0,
+                    "running_pct": 30.0,
+                    "avg_rate_pct": 36.0,
+                    "active_rate_pct": 73.3,
+                    "min_rate_pct": 20.0,
+                    "max_rate_pct": 100.0,
+                    "effective_load_pct": 22.0,
+                },
+                {
+                    "cpu": 1,
+                    "running_ms": 10.0,
+                    "running_pct": 10.0,
+                    "avg_rate_pct": 60.0,
+                    "active_rate_pct": 60.0,
+                    "min_rate_pct": 60.0,
+                    "max_rate_pct": 60.0,
+                    "effective_load_pct": 6.0,
+                },
+                # Without rate counters, effective_load_pct falls back to running_pct.
+                {
+                    "cpu": 2,
+                    "running_ms": 10.0,
+                    "running_pct": 10.0,
+                    "avg_rate_pct": None,
+                    "active_rate_pct": None,
+                    "min_rate_pct": None,
+                    "max_rate_pct": None,
+                    "effective_load_pct": 10.0,
+                },
             ],
         )
 
