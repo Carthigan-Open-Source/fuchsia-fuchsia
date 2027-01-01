@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -866,7 +867,8 @@ License File: declared.cc
 	if len(findings1[0].Replacements) != 1 {
 		t.Fatalf("Expected 1 replacement, got %d", len(findings1[0].Replacements))
 	}
-	if !strings.Contains(findings1[0].Replacements[0], "Copyright 2026 The Fuchsia Authors") {
+	expectedCopyright := fmt.Sprintf("Copyright %d The Fuchsia Authors", time.Now().Year())
+	if !strings.Contains(findings1[0].Replacements[0], expectedCopyright) {
 		t.Errorf("Expected copyright header in replacement, got:\n%s", findings1[0].Replacements[0])
 	}
 	if !strings.Contains(findings1[0].Replacements[0], "int missing() { return 0; }") {
