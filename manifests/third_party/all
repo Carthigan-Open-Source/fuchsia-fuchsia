@@ -286,7 +286,7 @@
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="c3ad0fa987a3f20be60788fbd7e1f754c315aa9a"/>
+             revision="a14201856581971b0746c1d593305fc244648e57"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
@@ -401,7 +401,7 @@
              path="third_party/perfetto/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/perfetto"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="6e22e37dfee158ce2c9e745c70e5959679e936d0" />
+             revision="615e61ba984c2c92c7796936189f0846eaa4fb9c" />
     <project name="third_party/pigweed"
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"

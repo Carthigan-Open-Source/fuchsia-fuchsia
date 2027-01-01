@@ -334,8 +334,7 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
   {
     fbl::AutoLock _(&state->transaction_lock());
     state->SetDeviceInformation(kSlot, kPort, std::nullopt);
-    state->AddressDeviceCommand(this, kSlot, kPort, std::nullopt, nullptr, 0, nullptr, nullptr,
-                                false);
+    state->AddressDeviceCommand(this, kSlot, kPort, std::nullopt, 0, nullptr, nullptr, false);
   }
   SetDeviceState(kDeviceId, std::move(state));
 
@@ -396,10 +395,10 @@ void UsbXhci::RingDoorbell(uint8_t slot, uint8_t target) {
 }
 
 // Fake implementations of DeviceState
-TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot_id, uint8_t port_id,
-                                             std::optional<HubInfo> hub_info, uint64_t* dcbaa,
-                                             uint16_t interrupter_target, CommandRing* command_ring,
-                                             fdf::MmioBuffer* mmio, bool bsr) {
+TRBPromise DeviceState::AddressDeviceCommand(
+    UsbXhci* hci, uint8_t slot_id, uint8_t port_id,
+    std::optional<HubInfo> hub_info,  // NOLINT(performance-unnecessary-value-param)
+    uint16_t interrupter_target, CommandRing* command_ring, fdf::MmioBuffer* mmio, bool bsr) {
   interrupter_target_ = interrupter_target;
   EXPECT_OK(hci->buffer_factory().CreatePaged(
       hci->bti(), zx_system_get_page_size(), dma_buffer::CacheOptions::kDisabled, &input_context_));
@@ -997,8 +996,7 @@ fbl::RefPtr<DeviceState> MakeAddressedDeviceState(UsbXhci* xhci, bool set_slot =
   if (set_slot) {
     state->SetDeviceInformation(kSlot, kPort, std::nullopt);
   }
-  (void)state->AddressDeviceCommand(xhci, kSlot, kPort, std::nullopt, nullptr, 0, nullptr, nullptr,
-                                    false);
+  (void)state->AddressDeviceCommand(xhci, kSlot, kPort, std::nullopt, 0, nullptr, nullptr, false);
   return state;
 }
 

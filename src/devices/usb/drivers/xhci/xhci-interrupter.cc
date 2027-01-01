@@ -12,8 +12,8 @@ namespace usb_xhci {
 
 zx_status_t Interrupter::Init(uint16_t interrupter, size_t page_size, fdf::MmioBuffer* buffer,
                               const RuntimeRegisterOffset& offset, uint32_t erst_max,
-                              DoorbellOffset doorbell_offset, UsbXhci* hci, HCCPARAMS1 hcc_params_1,
-                              uint64_t* dcbaa) {
+                              DoorbellOffset doorbell_offset, UsbXhci* hci,
+                              HCCPARAMS1 hcc_params_1) {
   if (active_) {
     // Already active;
     return ZX_OK;
@@ -34,7 +34,7 @@ zx_status_t Interrupter::Init(uint16_t interrupter, size_t page_size, fdf::MmioB
                           ERDP::Get(offset, interrupter_).ReadFrom(buffer),
                           IMAN::Get(offset, interrupter_).FromValue(0), hci_->CapLength(),
                           HCSPARAMS1::Get().ReadFrom(buffer), hci_->GetCommandRing(),
-                          doorbell_offset, hci, hcc_params_1, dcbaa, interrupter_, &inspect_root_);
+                          doorbell_offset, hci, hcc_params_1, interrupter_, &inspect_root_);
 }
 
 zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset, fdf::MmioView mmio_view) {

@@ -21,6 +21,7 @@ from shared.protocol.libs import LibsRequest
 from shared.protocol.mem_read import MemReadRequest
 from shared.protocol.modules import ModulesRequest
 from shared.protocol.stack_trace import StackTraceRequest
+from shared.protocol.sym_near import SymNearRequest
 from shared.protocol.sym_search import SymSearchRequest
 from shared.protocol.sym_stat import SymStatRequest
 from shared.protocol.threads import ThreadsRequest
@@ -851,6 +852,103 @@ class TestInspectionCommands(CLITestCase):
                     all=True,
                 )
             )
+
+    @patch("cli.cli.send_command")
+    async def test_sym_near_command_and_aliases(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        for cmd in ["sym-near", "sn", "sym_near", "symNear"]:
+            mock_send.reset_mock()
+            exit_code = await main([cmd, "0x101024"])
+            self.assertEqual(exit_code, 0)
+            mock_send.assert_called_once_with(
+                SymNearRequest(
+                    command="sym-near",
+                    address="0x101024",
+                    pid=None,
+                    thread_id=None,
+                    frame_index=0,
+                )
+            )
+
+    @patch("cli.cli.send_command")
+    async def test_sym_near_command_options_and_expression(
+        self, mock_send: Mock
+    ) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(
+            [
+                "sym-near",
+                "-t",
+                "5678",
+                "-f",
+                "2",
+                "$reg(rax)",
+                "+",
+                "8",
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            SymNearRequest(
+                address="$reg(rax) + 8",
+                thread_id=5678,
+                frame_index=2,
+            )
+        )
+
+    @patch("cli.cli.send_command")
+    async def test_sym_near_command_invalid_args(self, mock_send: Mock) -> None:
+        for bad_args in (
+            ["sym-near", "   "],
+            ["sym-near", "-p", "1234", "-f", "1", "0x1000"],
+            ["sym-near", "-t", "5", "-f", "-1", "0x1000"],
+            ["sym-near", "-t", "0", "0x1000"],
+            ["sym-near", "-p", "1234", "-t", "5", "0x1000"],
+        ):
+            mock_send.reset_mock()
+            with contextlib.redirect_stderr(StringIO()):
+                exit_code = await main(bad_args)
+            self.assertEqual(exit_code, 1, bad_args)
+            mock_send.assert_not_called()
+
+    @patch("cli.cli.send_command")
+    async def test_json_option_sym_near(self, mock_send: Mock) -> None:
+        mock_send.return_value = 0
+        exit_code = await main(
+            [
+                "--json",
+                '{"command": "sym-near", "pid": 1234, "address": "0x101024"}',
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            SymNearRequest(pid=1234, address="0x101024")
+        )
+
+        mock_send.reset_mock()
+        exit_code = await main(
+            [
+                "--json",
+                (
+                    '{"command": "sn", "address": "$rip", "threadId": 5,'
+                    ' "frame_index": 1}'
+                ),
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+        mock_send.assert_called_once_with(
+            SymNearRequest(address="$rip", thread_id=5, frame_index=1)
+        )
+
+        for bad_json in (
+            '{"command": "sym-near", "address": "   "}',
+            '{"command": "sym-near", "address": "0x1000", "frame_index": 1}',
+        ):
+            mock_send.reset_mock()
+            with contextlib.redirect_stderr(StringIO()):
+                exit_code = await main(["--json", bad_json])
+            self.assertEqual(exit_code, 1, bad_json)
+            mock_send.assert_not_called()
 
 
 if __name__ == "__main__":

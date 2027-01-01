@@ -25,6 +25,7 @@ from shared.protocol import (
     ResponseType,
     StackTraceRequest,
     StepInRequest,
+    SymNearRequest,
     TracepointRequest,
     VariablesRequest,
     WatchRequest,
@@ -161,6 +162,10 @@ class TestProtocolRegistryAndFraming(ProtocolTestCase):
             ({"command": "pause", "threadId": 7}, PauseRequest),
             ({"command": "stack-trace", "threadId": 7}, StackTraceRequest),
             ({"command": "step-in", "threadId": 7}, StepInRequest),
+            (
+                {"command": "sym-near", "address": "0x1000", "threadId": 7},
+                SymNearRequest,
+            ),
             (
                 {"command": "tracepoint", "watch": "x", "threadId": 7},
                 TracepointRequest,

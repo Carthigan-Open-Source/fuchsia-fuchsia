@@ -28,6 +28,9 @@ from zxdb_dap import (
     ZxdbProcessStoppedEvent,
     ZxdbSetTracepointsArguments,
     ZxdbStackTraceArguments,
+    ZxdbSymNearArguments,
+    ZxdbSymNearResponse,
+    ZxdbSymNearResponseBody,
     ZxdbSymSearchArguments,
     ZxdbSymStatArguments,
     ZxdbThread,
@@ -2081,6 +2084,168 @@ class TestZxdbDapMixin(unittest.IsolatedAsyncioTestCase):
             "request_seq": seq,
             "success": False,
             "command": "zxdb.Libs",
+            "message": "Process not found",
+        }
+
+        feed_dap_response(reader, response)
+
+        with self.assertRaises(DapError) as ctx:
+            await send_task
+        self.assertIn("Process not found", str(ctx.exception))
+
+    async def test_zxdb_sym_near_numeric_address(self) -> None:
+        """Tests sending zxdb.SymNear with a numeric literal and symbolized response."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymNearArguments(process_id=1234, expression="0x101024")
+
+        send_task = asyncio.create_task(client.zxdb_sym_near(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.SymNear")
+        self.assertEqual(
+            req_val["arguments"],
+            {
+                "processId": 1234,
+                "expression": "0x101024",
+            },
+        )
+
+        response: dict[str, Any] = {
+            "seq": 30,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.SymNear",
+            "body": {
+                "address": 0x101024,
+                "symbolName": "MyNamespace::MyFunction",
+                "symbolOffset": "0x24",
+                "file": "src/my_file.cc",
+                "line": 42,
+                "column": 8,
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.body.address, 0x101024)
+        self.assertEqual(resp.body.symbol_name, "MyNamespace::MyFunction")
+        self.assertEqual(resp.body.symbol_offset, "0x24")
+        self.assertEqual(resp.body.file, "src/my_file.cc")
+        self.assertEqual(resp.body.line, 42)
+        self.assertEqual(resp.body.column, 8)
+
+    async def test_zxdb_sym_near_with_expression_and_frame_id_only(
+        self,
+    ) -> None:
+        """Tests frame-scoped zxdb.SymNear expression and signed-64 kernel address."""
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymNearArguments(expression="$reg(rax)", frame_id=7)
+
+        send_task = asyncio.create_task(client.zxdb_sym_near(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        self.assertEqual(req_val["command"], "zxdb.SymNear")
+        self.assertEqual(
+            req_val["arguments"],
+            {
+                "expression": "$reg(rax)",
+                "frameId": 7,
+            },
+        )
+        self.assertNotIn("processId", req_val["arguments"])
+
+        high_addr_signed = 0xFFFF800000101024 - (1 << 64)
+        response: dict[str, Any] = {
+            "seq": 31,
+            "type": "response",
+            "request_seq": seq,
+            "success": True,
+            "command": "zxdb.SymNear",
+            "body": {
+                "address": high_addr_signed,
+            },
+        }
+
+        feed_dap_response(reader, response)
+
+        resp = await send_task
+        self.assertTrue(resp.success)
+        self.assertEqual(resp.body.address, high_addr_signed)
+        self.assertIsNone(resp.body.symbol_name)
+        self.assertIsNone(resp.body.symbol_offset)
+        self.assertIsNone(resp.body.file)
+        self.assertIsNone(resp.body.line)
+        self.assertIsNone(resp.body.column)
+
+    async def test_zxdb_sym_near_validation_and_failure(self) -> None:
+        """Tests strict argument/response validation and DAP errors for zxdb.SymNear."""
+        # Invalid request arguments.
+        bad_args_cases: tuple[dict[str, Any], ...] = (
+            {"process_id": 1234},
+            {"process_id": 1234, "expression": ""},
+            {"process_id": 1234, "expression": "   "},
+            {"process_id": 1234, "expression": " \t\n\r"},
+            {"expression": "0x1000"},
+            {"process_id": 1234, "frame_id": 7, "expression": "$rip"},
+        )
+        for bad_args in bad_args_cases:
+            with self.assertRaises(ValidationError, msg=str(bad_args)):
+                ZxdbSymNearArguments.model_validate(bad_args)
+
+        # The response body requires the resolved address.
+        with self.assertRaises(ValidationError):
+            ZxdbSymNearResponseBody.model_validate({})
+
+        # Omitting body raises ValidationError.
+        for success in (True, False):
+            with self.assertRaises(ValidationError):
+                ZxdbSymNearResponse.model_validate(
+                    {
+                        "seq": 33,
+                        "type": "response",
+                        "request_seq": 1,
+                        "success": success,
+                        "command": "zxdb.SymNear",
+                    }
+                )
+
+        # Wire error response raises DapError.
+        client = ZxdbDapClient()
+        reader, writer = self._start_client(client)
+        args = ZxdbSymNearArguments(process_id=9999, expression="0x1000")
+
+        send_task = asyncio.create_task(client.zxdb_sym_near(args))
+
+        await asyncio.wait_for(writer.drained.wait(), timeout=2.0)
+
+        buffer_val = writer.buffer.getvalue()
+        _headers, body = buffer_val.split(b"\r\n\r\n", 1)
+        req_val = json.loads(body.decode("utf-8"))
+        seq = req_val["seq"]
+
+        response: dict[str, Any] = {
+            "seq": 35,
+            "type": "response",
+            "request_seq": seq,
+            "success": False,
+            "command": "zxdb.SymNear",
             "message": "Process not found",
         }
 

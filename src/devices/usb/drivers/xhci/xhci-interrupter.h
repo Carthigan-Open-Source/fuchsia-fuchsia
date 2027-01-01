@@ -36,8 +36,7 @@ class Interrupter {
 
   zx_status_t Init(uint16_t interrupter, size_t page_size, fdf::MmioBuffer* buffer,
                    const RuntimeRegisterOffset& offset, uint32_t erst_max,
-                   DoorbellOffset doorbell_offset, UsbXhci* hci, HCCPARAMS1 hcc_params_1,
-                   uint64_t* dcbaa);
+                   DoorbellOffset doorbell_offset, UsbXhci* hci, HCCPARAMS1 hcc_params_1);
 
   // NOLINTNEXTLINE(readability-inconsistent-declaration-parameter-name)
   zx_status_t Start(const RuntimeRegisterOffset& offset, fdf::MmioView interrupter_regs);

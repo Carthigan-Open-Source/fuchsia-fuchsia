@@ -559,7 +559,7 @@ class EventRingHarness : public ::testing::Test {
         IMAN::Get(regoffset, 0).ReadFrom(&buffer), CapLength::Get().ReadFrom(&buffer).Length(),
         HCSPARAMS1::Get().ReadFrom(&buffer), &command_ring_,
         DoorbellOffset::Get().ReadFrom(&buffer), driver_test().driver(),
-        HCCPARAMS1::Get().ReadFrom(&buffer), dcbaa_, 0, nullptr);
+        HCCPARAMS1::Get().ReadFrom(&buffer), 0, nullptr);
     if (status != ZX_OK) {
       return status;
     }
@@ -862,7 +862,6 @@ class EventRingHarness : public ::testing::Test {
     ZX_ASSERT(buffer_.has_value());
     return &buffer_.value();
   }
-  uint64_t* dcbaa() { return dcbaa_; }
 
   struct TimeoutResult {
     std::atomic<zx_status_t> status{ZX_ERR_INTERNAL};
@@ -957,7 +956,6 @@ class EventRingHarness : public ::testing::Test {
   PORTSC port_sc_;
   PORTSC second_port_sc_;
   CommandRing command_ring_;
-  uint64_t dcbaa_[128];
 
   Split64Reg erdp_reg_state_;
   Split64Reg erstba1_reg_state_;
@@ -2470,7 +2468,7 @@ TEST_F(EventRingHarness, InterrupterTimeoutAndConcurrentStop) {
   const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
   ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
                              DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
-                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer())));
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
   auto stop_interrupter = fit::defer([&interrupter] { interrupter.Stop(); });
 
@@ -2631,7 +2629,7 @@ TEST_F(EventRingSuspendHarness, InterrupterStartFailureAndIrqBeginFailureResetAc
 
   ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
                              DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
-                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer())));
 
   // Leave the interrupter without a valid IRQ handle so StartIrqThread() fails asynchronously
   // with ZX_ERR_BAD_HANDLE and Start()'s error path clears IMAN.IE and active_ without connecting
@@ -2656,7 +2654,7 @@ TEST_F(EventRingSuspendHarness, InterrupterStartFailureAndIrqBeginFailureResetAc
   // irq_handler_, clear IMAN.IE and active_, and avoid connecting to ActivityGovernor.
   ASSERT_OK(interrupter0.Init(0, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
                               DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
-                              HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+                              HCCPARAMS1::Get().ReadFrom(mmio_buffer())));
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter0.GetIrq()));
   driver_test().driver()->SignalBringupForTesting();
   driver_test().driver()->SetRunningForTesting(false);
@@ -2705,11 +2703,11 @@ TEST_F(EventRingSuspendHarness, InterrupterMultiInterrupterAndRestartConnectActi
 
   ASSERT_OK(interrupter1.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
                               DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
-                              HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+                              HCCPARAMS1::Get().ReadFrom(mmio_buffer())));
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter1.GetIrq()));
   ASSERT_OK(interrupter2.Init(2, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
                               DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
-                              HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+                              HCCPARAMS1::Get().ReadFrom(mmio_buffer())));
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter2.GetIrq()));
 
   ASSERT_OK(interrupter1.Start(regoffset, mmio_buffer()->View(0)));
@@ -2743,7 +2741,7 @@ TEST_F(EventRingHarness, InterrupterConcurrentStartAndStopDuringStartingState) {
   const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
   ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
                              DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
-                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer())));
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
 
   // Run Start() on a driver-runtime background dispatcher rather than a plain std::thread so
@@ -2853,7 +2851,7 @@ TEST_F(EventRingHarness, WritesErdpHiBeforeLoOnNonCoherentController) {
   Interrupter interrupter;
   ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), rt_offset, kErstMax,
                              DoorbellOffset::Get().FromValue(0), driver_test().driver(),
-                             HCCPARAMS1::Get().FromValue(0), dcbaa()));
+                             HCCPARAMS1::Get().FromValue(0)));
   ASSERT_OK(interrupter.ring().AddSegmentIfNoneLock());
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
   ASSERT_OK(interrupter.Start(rt_offset, mmio_buffer()->View(0)));
@@ -2883,8 +2881,7 @@ TEST_F(EventRingHarness, WritesErdpHiBeforeLoOnNonCoherentController) {
   Interrupter coherent_interrupter;
   ASSERT_OK(coherent_interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), rt_offset,
                                       kErstMax, DoorbellOffset::Get().FromValue(0),
-                                      driver_test().driver(), HCCPARAMS1::Get().FromValue(0),
-                                      dcbaa()));
+                                      driver_test().driver(), HCCPARAMS1::Get().FromValue(0)));
   ASSERT_OK(coherent_interrupter.ring().AddSegmentIfNoneLock());
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL,
                                   &coherent_interrupter.GetIrq()));
@@ -3253,7 +3250,7 @@ TEST_F(EventRingHarness, HandleIrqUpdatesAvoidYieldLoopsInspectProperty) {
       ERSTSZ::Get(regoffset, 1).ReadFrom(buffer), ERDP::Get(regoffset, 1).ReadFrom(buffer),
       IMAN::Get(regoffset, 1).ReadFrom(buffer), CapLength::Get().ReadFrom(buffer).Length(),
       HCSPARAMS1::Get().ReadFrom(buffer), nullptr, DoorbellOffset::Get().ReadFrom(buffer),
-      driver_test().driver(), HCCPARAMS1::Get().ReadFrom(buffer), dcbaa(), 1, &node));
+      driver_test().driver(), HCCPARAMS1::Get().ReadFrom(buffer), 1, &node));
   ASSERT_OK(ring.AddSegmentIfNoneLock());
 
   auto expect_avoid_yield_loops = [&](uint64_t expected) {
@@ -3799,7 +3796,7 @@ TEST_F(EventRingHarness, InterrupterStopCancelsPendingPostDelayedTask) {
   const RuntimeRegisterOffset regoffset = RuntimeRegisterOffset::Get().ReadFrom(mmio_buffer());
   ASSERT_OK(interrupter.Init(1, zx_system_get_page_size(), mmio_buffer(), regoffset, kErstMax,
                              DoorbellOffset::Get().ReadFrom(mmio_buffer()), driver_test().driver(),
-                             HCCPARAMS1::Get().ReadFrom(mmio_buffer()), dcbaa()));
+                             HCCPARAMS1::Get().ReadFrom(mmio_buffer())));
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupter.GetIrq()));
   libsync::Completion fired_done;
   libsync::Completion restarted_done;
