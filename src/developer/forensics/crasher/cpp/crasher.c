@@ -171,7 +171,7 @@ int thread_func(void* arg) { return deep_sleep((deep_sleep_args_t*)arg); }
 
 int blind_write_multithreaded(volatile unsigned int* addr) {
   // Start 5 separate threads that will recurse a bit then sleep.
-  int kThreads = 5;
+  enum { kThreads = 5 };
   thrd_t threads[kThreads];
   deep_sleep_args_t args[kThreads];
   for (int i = 0; i < kThreads; ++i) {
