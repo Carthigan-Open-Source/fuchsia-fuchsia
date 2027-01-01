@@ -28,6 +28,7 @@
     "zx_debug_read",
     "zx_debug_resume",
     "zx_debug_send_command",
+    "zx_debug_set_suspend_policy",
     "zx_debug_suspend",
     "zx_debug_write",
     "zx_debuglog_create",

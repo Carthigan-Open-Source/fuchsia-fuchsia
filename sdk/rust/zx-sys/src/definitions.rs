@@ -149,6 +149,11 @@ unsafe extern "C" {
         buffer_size: usize,
     ) -> zx_status_t;
 
+    pub fn zx_debug_set_suspend_policy(
+        resource: zx_handle_t,
+        policy: zx_debug_suspend_policy_t,
+    ) -> zx_status_t;
+
     pub fn zx_debug_suspend(resource: zx_handle_t) -> zx_status_t;
 
     pub fn zx_debug_write(buffer: *const u8, buffer_size: usize) -> zx_status_t;
