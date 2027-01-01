@@ -89,6 +89,7 @@ static_assert(kAliasCheck<elfldltl::ElfClass::k32, elfldltl::ElfData::k2Msb>);
 static_assert(kAliasCheck<elfldltl::ElfClass::k64, elfldltl::ElfData::k2Msb>);
 static_assert(kAliasCheck<elfldltl::ElfClass::k32, elfldltl::ElfData::k2Lsb>);
 static_assert(kAliasCheck<elfldltl::ElfClass::k64, elfldltl::ElfData::k2Lsb>);
+static_assert(std::is_aggregate_v<elfldltl::ElfNote>);
 
 TEST(ElfldltlNoteTests, Empty) {
   constexpr elfldltl::ElfNote::Bytes kData{};
@@ -130,6 +131,13 @@ struct alignas(4) InMemoryNote {
            note.desc.size() == header.descsz && !memcmp(note.desc.data(), desc.data(), desc.size());
   }
 };
+
+TEST(ElfldltlNoteTests, FromHeader) {
+  constexpr std::array<std::byte, 4> kDesc{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+  const InMemoryNote<4, 4> raw(7u, "GNU", kDesc);
+  const elfldltl::ElfNote note = elfldltl::ElfNote::FromHeader(raw.header, raw.asBytes());
+  EXPECT_EQ(raw, note);
+}
 
 TEST(ElfldltlNoteTests, BuildId) {
   static const InMemoryNote<4, 8> noteData{
