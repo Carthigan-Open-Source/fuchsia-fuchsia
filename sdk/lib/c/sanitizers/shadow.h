@@ -8,27 +8,27 @@
 #include <zircon/sanitizer.h>
 #include <zircon/types.h>
 
+#include <string_view>
+
+#include "../asm-linkage.h"
 #include "src/__support/macros/config.h"
 
 namespace LIBC_NAMESPACE_DECL {
 
-#if __has_feature(address_sanitizer)
-#define ASAN_SHADOW_SHIFT 3
-#define SHADOW_VMO_NAME "asan-shadow"
-#elif __has_feature(hwaddress_sanitizer)
-// This represents the granule size. For every 2^4 bytes of data, we will have one byte of shadow
-// for recording the tag.
-#define ASAN_SHADOW_SHIFT 4
-#define SHADOW_VMO_NAME "hwasan-shadow"
-#endif
-
-inline constexpr char kBadDepsMessage[] =
+inline constexpr std::string_view kBadDepsMessage =
     "module compiled with -fsanitize=[hw]address loaded in process without it";
 
-// Shared shadow state defined in __asan_early_init.cc (in .data.rel.ro).
-extern sanitizer_shadow_bounds_t shadow_bounds;
-extern zx_handle_t shadow_vmo;
+// Shared shadow state defined in __asan_early_init.cc and referenced across
+// hermetic basic_abi targets via asm linkage.
+extern sanitizer_shadow_bounds_t gShadowBounds LIBC_ASM_LINKAGE_DECLARE(gShadowBounds);
+extern zx_handle_t gShadowVmo LIBC_ASM_LINKAGE_DECLARE(gShadowVmo);
+
+void SanitizerShadowEarlyInit() LIBC_ASM_LINKAGE_DECLARE(SanitizerShadowEarlyInit);
 
 }  // namespace LIBC_NAMESPACE_DECL
+
+// Legacy entry point called from musl's dynlink.c (defined only in shadow
+// sanitizer builds).
+extern "C" void __asan_early_init();
 
 #endif  // LIB_C_SANITIZERS_SHADOW_H_
