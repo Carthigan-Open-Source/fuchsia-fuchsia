@@ -46,8 +46,6 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
             reproducibility.
     """
 
-    dut: android_device.AndroidDevice
-
     async def pre_run(self) -> None:
         test_arg_tuple_list: list[tuple[int]] = []
         num_iterations = int(self.user_params.get("num_iterations", 20))
@@ -63,8 +61,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def setup_class(self) -> None:
         await super().setup_class()
         assert isinstance(self.dut, android_device.AndroidDevice)
+        self._android_dut: android_device.AndroidDevice = self.dut
         # Ensure ADB is supported and enabled on this device.
-        _ = self.dut.adb
+        _ = self._android_dut.adb
 
         # Seed the random generator for reproducibility.
         seed = self.user_params.get("random_seed")
@@ -77,10 +76,10 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Determine expected device serial number for validation.
         assert (
-            hasattr(self.dut.adb, "_serial_number")
-            and self.dut.adb._serial_number
+            hasattr(self._android_dut.adb, "_serial_number")
+            and self._android_dut.adb._serial_number
         ), "DUT ADB transport missing valid _serial_number"
-        self._expected_serial: str = self.dut.adb._serial_number
+        self._expected_serial: str = self._android_dut.adb._serial_number
         _LOGGER.info("Expected device serial: %s", self._expected_serial)
 
         # Build weighted list of candidate operations: (method, weight).
@@ -97,7 +96,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 (self._cmd_devices_l, 10),
             ]
         )
-        if self.dut.adb._adb_server is not None:
+        if self._android_dut.adb._adb_server is not None:
             self._operations.append((self._cmd_server_restart, 1))
 
         # Category 2: Shell variants beyond echo.
@@ -113,7 +112,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Probe getprop support.
         try:
-            self.dut.adb.run(["shell", "getprop", "sys.boot_completed"])
+            self._android_dut.adb.run(
+                ["shell", "getprop", "sys.boot_completed"]
+            )
             self._operations.append((self._cmd_shell_getprop, 10))
             _LOGGER.info("ADB shell getprop is supported")
         except Exception as e:
@@ -121,7 +122,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Probe dumpsys usb support.
         try:
-            self.dut.adb.run(["shell", "dumpsys", "usb"])
+            self._android_dut.adb.run(["shell", "dumpsys", "usb"])
             self._operations.append((self._cmd_shell_dumpsys_usb, 5))
             _LOGGER.info("ADB shell dumpsys usb is supported")
         except Exception as e:
@@ -147,7 +148,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
             probe_remote = "/tmp/adb_probe_comp.txt"
             for algo in ("brotli", "lz4", "zstd"):
                 try:
-                    self.dut.adb.run(
+                    self._android_dut.adb.run(
                         ["push", "-z", algo, probe_file, probe_remote]
                     )
                     self._supported_compressions.append(algo)
@@ -158,7 +159,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                     )
                 finally:
                     try:
-                        self.dut.adb.run(["shell", "rm", "-f", probe_remote])
+                        self._android_dut.adb.run(
+                            ["shell", "rm", "-f", probe_remote]
+                        )
                     except Exception:
                         pass
 
@@ -175,7 +178,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Probe logcat support.
         try:
-            self.dut.adb.run(["logcat", "-d"])
+            self._android_dut.adb.run(["logcat", "-d"])
             self._operations.append((self._cmd_logcat, 5))
             _LOGGER.info("ADB logcat is supported")
         except Exception as e:
@@ -203,7 +206,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_shell_echo(self) -> None:
         """Runs a shell echo command and asserts expected stdout."""
         _LOGGER.info("Running: adb shell echo")
-        output = self.dut.adb.run(["shell", "echo", "hello"])
+        output = self._android_dut.adb.run(["shell", "echo", "hello"])
         asserts.assert_in(
             "hello",
             output,
@@ -213,19 +216,19 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_reboot(self) -> None:
         """Reboots the device via ADB and waits for recovery."""
         _LOGGER.info("Running: adb reboot")
-        self.dut.ffx.notify_intentional_disconnect()
-        self.dut.adb.run(["reboot"])
+        self._android_dut.ffx.notify_intentional_disconnect()
+        self._android_dut.adb.run(["reboot"])
         _LOGGER.info("Waiting for device to go offline...")
-        await asyncio.to_thread(self.dut.wait_for_offline)
+        await asyncio.to_thread(self._android_dut.wait_for_offline)
         _LOGGER.info("Waiting for device to go online...")
-        await self.dut.wait_for_online()
-        await self.dut.on_device_boot()
+        await self._android_dut.wait_for_online()
+        await self._android_dut.on_device_boot()
         _LOGGER.info("Device is back online after reboot.")
 
     async def _cmd_root_unroot_toggle(self) -> None:
         """Toggles between root and shell user via adb root/unroot."""
         _LOGGER.info("Running: adb root/unroot toggle")
-        output = self.dut.adb.run(["shell", "id"])
+        output = self._android_dut.adb.run(["shell", "id"])
         if "uid=0(root)" in output:
             await self._unroot()
         else:
@@ -233,8 +236,8 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
     async def _root(self) -> None:
         _LOGGER.info("Switching to root")
-        self.dut.adb.root()
-        output = self.dut.adb.run(["shell", "id"])
+        self._android_dut.adb.root()
+        output = self._android_dut.adb.run(["shell", "id"])
         asserts.assert_in(
             "uid=0(root)",
             output,
@@ -243,8 +246,8 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
     async def _unroot(self) -> None:
         _LOGGER.info("Switching to unroot")
-        self.dut.adb.unroot()
-        output = self.dut.adb.run(["shell", "id"])
+        self._android_dut.adb.unroot()
+        output = self._android_dut.adb.run(["shell", "id"])
         asserts.assert_in(
             "uid=2000(shell)",
             output,
@@ -268,13 +271,13 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 f.write(content)
 
             try:
-                self.dut.adb.run(["push", local_file, remote_file])
+                self._android_dut.adb.run(["push", local_file, remote_file])
 
                 # To test pull, ensure pulling into a clean state by removing
                 # the local file first.
                 os.remove(local_file)
 
-                self.dut.adb.run(["pull", remote_file, local_file])
+                self._android_dut.adb.run(["pull", remote_file, local_file])
                 with open(local_file, encoding="utf-8") as f_in:
                     pulled_content = f_in.read()
 
@@ -287,7 +290,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 # Clean up the remote file; local files in tmpdir are
                 # automatically removed on exiting the with block.
                 try:
-                    self.dut.adb.run(["shell", "rm", "-f", remote_file])
+                    self._android_dut.adb.run(
+                        ["shell", "rm", "-f", remote_file]
+                    )
                 except Exception as e:
                     _LOGGER.warning(
                         "Failed to clean up remote file %s: %s",
@@ -298,7 +303,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_logcat(self) -> None:
         """Runs adb logcat -d and verifies non-empty output."""
         _LOGGER.info("Running: adb logcat -d")
-        output = self.dut.adb.run(["logcat", "-d"])
+        output = self._android_dut.adb.run(["logcat", "-d"])
         asserts.assert_is_not_none(output, msg="Logcat output was None")
         _LOGGER.info(
             "Logcat returned %d chars of output (preview: %s...)",
@@ -311,8 +316,8 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_wait_for_device(self) -> None:
         """Runs adb wait-for-device and confirms device state."""
         _LOGGER.info("Running: adb wait-for-device")
-        self.dut.adb.run(["wait-for-device"])
-        state = self.dut.adb.run(["get-state"]).strip()
+        self._android_dut.adb.run(["wait-for-device"])
+        state = self._android_dut.adb.run(["get-state"]).strip()
         asserts.assert_equal(
             state, "device", msg=f"Unexpected device state: {state}"
         )
@@ -320,7 +325,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_get_state(self) -> None:
         """Verifies adb get-state output matches 'device'."""
         _LOGGER.info("Running: adb get-state")
-        state = self.dut.adb.run(["get-state"]).strip()
+        state = self._android_dut.adb.run(["get-state"]).strip()
         asserts.assert_equal(
             state, "device", msg=f"Device state is not 'device': {state}"
         )
@@ -328,7 +333,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_get_serialno(self) -> None:
         """Verifies adb get-serialno matches expected serial."""
         _LOGGER.info("Running: adb get-serialno")
-        serial = self.dut.adb.run(["get-serialno"]).strip()
+        serial = self._android_dut.adb.run(["get-serialno"]).strip()
         asserts.assert_equal(
             serial,
             self._expected_serial,
@@ -341,7 +346,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_devices_l(self) -> None:
         """Runs adb devices -l and verifies target enumeration."""
         _LOGGER.info("Running: adb devices -l")
-        output = self.dut.adb.run(
+        output = self._android_dut.adb.run(
             ["devices", "-l"],
             include_serial=False,
         )
@@ -360,18 +365,18 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_server_restart(self) -> None:
         """Restarts the host-side isolated ADB server and re-attaches."""
         _LOGGER.info("Running low-weight: isolated ADB server restart")
-        adb_server = self.dut.adb._adb_server
+        adb_server = self._android_dut.adb._adb_server
         assert adb_server is not None
         adb_server.reset_restart_count()
         adb_server.restart()
-        self.dut.adb.run(["wait-for-device"])
-        state = self.dut.adb.run(["get-state"]).strip()
+        self._android_dut.adb.run(["wait-for-device"])
+        state = self._android_dut.adb.run(["get-state"]).strip()
         asserts.assert_equal(state, "device")
 
     async def _cmd_shell_large_stdout(self) -> None:
         """Streams large stdout to verify buffered pipe transport handling."""
         _LOGGER.info("Running: adb shell large stdout streaming")
-        output = self.dut.adb.run(["shell", "seq", "1", "1000"])
+        output = self._android_dut.adb.run(["shell", "seq", "1", "1000"])
         lines = [line.strip() for line in output.strip().splitlines() if line]
         asserts.assert_equal(
             len(lines),
@@ -385,7 +390,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
         _LOGGER.info("Running: adb shell non-zero exit code propagation")
         exit_code = random.choice([7, 42, 101])
         try:
-            self.dut.adb.run(["shell", "sh", "-c", f'"exit {exit_code}"'])
+            self._android_dut.adb.run(
+                ["shell", "sh", "-c", f'"exit {exit_code}"']
+            )
             asserts.fail(
                 f"Expected shell exit {exit_code} to raise AdbCommandError"
             )
@@ -400,8 +407,10 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
         """Pipes stdin to non-interactive shell command and verifies output."""
         _LOGGER.info("Running: adb shell stdin pipe to cat")
         payload = f"stdin_stress_payload_{uuid.uuid4().hex}\n"
-        cmd = self.dut.adb._build_adb_cmd(["shell", "cat"], include_serial=True)
-        env = self.dut.adb._get_command_env()
+        cmd = self._android_dut.adb._build_adb_cmd(
+            ["shell", "cat"], include_serial=True
+        )
+        env = self._android_dut.adb._get_command_env()
         proc = subprocess.run(
             cmd,
             input=payload,
@@ -426,7 +435,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_shell_getprop(self) -> None:
         """Runs adb shell getprop and verifies property output."""
         _LOGGER.info("Running: adb shell getprop")
-        output = self.dut.adb.run(
+        output = self._android_dut.adb.run(
             ["shell", "getprop", "sys.boot_completed"]
         ).strip()
         asserts.assert_in(
@@ -438,7 +447,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def _cmd_shell_dumpsys_usb(self) -> None:
         """Runs adb shell dumpsys usb to mirror developer options queries."""
         _LOGGER.info("Running: adb shell dumpsys usb")
-        output = self.dut.adb.run(["shell", "dumpsys", "usb"])
+        output = self._android_dut.adb.run(["shell", "dumpsys", "usb"])
         asserts.assert_true(
             len(output) > 0, msg="dumpsys usb returned empty output"
         )
@@ -458,9 +467,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 pass
 
             try:
-                self.dut.adb.run(["push", local_file, remote_file])
+                self._android_dut.adb.run(["push", local_file, remote_file])
                 os.remove(local_file)
-                self.dut.adb.run(["pull", remote_file, local_file])
+                self._android_dut.adb.run(["pull", remote_file, local_file])
                 asserts.assert_equal(
                     os.path.getsize(local_file),
                     0,
@@ -468,7 +477,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             finally:
                 try:
-                    self.dut.adb.run(["shell", "rm", "-f", remote_file])
+                    self._android_dut.adb.run(
+                        ["shell", "rm", "-f", remote_file]
+                    )
                 except Exception:
                     pass
 
@@ -486,9 +497,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 f.write(payload)
 
             try:
-                self.dut.adb.run(["push", local_file, remote_file])
+                self._android_dut.adb.run(["push", local_file, remote_file])
                 os.remove(local_file)
-                self.dut.adb.run(["pull", remote_file, local_file])
+                self._android_dut.adb.run(["pull", remote_file, local_file])
                 with open(local_file, "rb") as f_in:
                     pulled_hash = hashlib.sha256(f_in.read()).hexdigest()
                 asserts.assert_equal(
@@ -498,7 +509,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             finally:
                 try:
-                    self.dut.adb.run(["shell", "rm", "-f", remote_file])
+                    self._android_dut.adb.run(
+                        ["shell", "rm", "-f", remote_file]
+                    )
                 except Exception:
                     pass
 
@@ -516,9 +529,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 f.write(content)
 
             try:
-                self.dut.adb.run(["push", local_file, remote_file])
+                self._android_dut.adb.run(["push", local_file, remote_file])
                 os.remove(local_file)
-                self.dut.adb.run(["pull", remote_file, local_file])
+                self._android_dut.adb.run(["pull", remote_file, local_file])
                 with open(local_file, encoding="utf-8") as f_in:
                     pulled_content = f_in.read()
                 asserts.assert_equal(
@@ -528,7 +541,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             finally:
                 try:
-                    self.dut.adb.run(["shell", "rm", "-f", remote_file])
+                    self._android_dut.adb.run(
+                        ["shell", "rm", "-f", remote_file]
+                    )
                 except Exception:
                     pass
 
@@ -556,8 +571,8 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                     f.write(data)
 
             try:
-                self.dut.adb.run(["push", src_dir, remote_dir])
-                self.dut.adb.run(["pull", remote_dir, dst_dir])
+                self._android_dut.adb.run(["push", src_dir, remote_dir])
+                self._android_dut.adb.run(["pull", remote_dir, dst_dir])
                 pulled_root = os.path.join(
                     dst_dir, os.path.basename(remote_dir)
                 )
@@ -575,7 +590,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                         )
             finally:
                 try:
-                    self.dut.adb.run(["shell", "rm", "-rf", remote_dir])
+                    self._android_dut.adb.run(
+                        ["shell", "rm", "-rf", remote_dir]
+                    )
                 except Exception:
                     pass
 
@@ -595,9 +612,11 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 f.write(content)
 
             try:
-                self.dut.adb.run(["push", "-z", algo, local_file, remote_file])
+                self._android_dut.adb.run(
+                    ["push", "-z", algo, local_file, remote_file]
+                )
                 os.remove(local_file)
-                self.dut.adb.run(["pull", remote_file, local_file])
+                self._android_dut.adb.run(["pull", remote_file, local_file])
                 with open(local_file, encoding="utf-8") as f_in:
                     pulled = f_in.read()
                 asserts.assert_equal(
@@ -607,7 +626,9 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 )
             finally:
                 try:
-                    self.dut.adb.run(["shell", "rm", "-f", remote_file])
+                    self._android_dut.adb.run(
+                        ["shell", "rm", "-f", remote_file]
+                    )
                 except Exception:
                     pass
 

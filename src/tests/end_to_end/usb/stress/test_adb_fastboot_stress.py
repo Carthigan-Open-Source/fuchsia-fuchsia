@@ -20,8 +20,6 @@ class AdbFastbootStressTest(fuchsia_base_test.FuchsiaBaseTest):
         num_iterations (int): Number of times to execute the transition.
     """
 
-    dut: android_device.AndroidDevice
-
     async def pre_run(self) -> None:
         test_arg_tuple_list: list[tuple[int]] = []
         num_iterations = int(self.user_params.get("num_iterations", 10))
@@ -37,9 +35,10 @@ class AdbFastbootStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def setup_class(self) -> None:
         await super().setup_class()
         assert isinstance(self.dut, android_device.AndroidDevice)
+        self._android_dut: android_device.AndroidDevice = self.dut
         # Ensure ADB is supported and enabled on this device before starting the test
         # (raises NotSupportedError or NotEnabledError otherwise).
-        _ = self.dut.adb
+        _ = self._android_dut.adb
 
     async def _test_logic(self, iteration: int) -> None:
         _LOGGER.info(
@@ -47,21 +46,21 @@ class AdbFastbootStressTest(fuchsia_base_test.FuchsiaBaseTest):
         )
 
         # Ensure device is online in Fuchsia
-        await self.dut.wait_for_online()
+        await self._android_dut.wait_for_online()
 
         _LOGGER.info("Rebooting to bootloader via ADB...")
-        self.dut.ffx.notify_intentional_disconnect()
+        self._android_dut.ffx.notify_intentional_disconnect()
         # adb reboot-bootloader usually returns immediately or quickly
-        self.dut.adb.run(["reboot-bootloader"])
+        self._android_dut.adb.run(["reboot-bootloader"])
 
         _LOGGER.info("Waiting for device to enter fastboot mode...")
-        self.dut.fastboot.wait_for_fastboot_mode()
+        self._android_dut.fastboot.wait_for_fastboot_mode()
 
         _LOGGER.info("Booting back to Fuchsia via fastboot continue...")
-        await self.dut.fastboot.boot_to_fuchsia_mode(
+        await self._android_dut.fastboot.boot_to_fuchsia_mode(
             method=fastboot_types.BootToFuchsiaMethod.CONTINUE
         )
-        await self.dut.wait_for_online()
+        await self._android_dut.wait_for_online()
 
         _LOGGER.info(
             "Successfully ended the ADB/Fastboot transition test iteration# %s",
