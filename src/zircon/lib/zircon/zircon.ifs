@@ -31,6 +31,7 @@ Symbols:
   - { Name: _zx_debug_read, Type: Func }
   - { Name: _zx_debug_resume, Type: Func }
   - { Name: _zx_debug_send_command, Type: Func }
+  - { Name: _zx_debug_set_suspend_policy, Type: Func }
   - { Name: _zx_debug_suspend, Type: Func }
   - { Name: _zx_debug_write, Type: Func }
   - { Name: _zx_debuglog_create, Type: Func }
@@ -253,6 +254,7 @@ Symbols:
   - { Name: zx_debug_read, Type: Func, Weak: true }
   - { Name: zx_debug_resume, Type: Func, Weak: true }
   - { Name: zx_debug_send_command, Type: Func, Weak: true }
+  - { Name: zx_debug_set_suspend_policy, Type: Func, Weak: true }
   - { Name: zx_debug_suspend, Type: Func, Weak: true }
   - { Name: zx_debug_write, Type: Func, Weak: true }
   - { Name: zx_debuglog_create, Type: Func, Weak: true }

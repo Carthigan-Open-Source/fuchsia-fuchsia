@@ -60,7 +60,6 @@ _TEST_SCREEN_OFF_TIMEOUT_MS: str = "600000"
 class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
     """End-to-end test for Iris PowerStats display residency and cpuidle."""
 
-    dut: android_device.AndroidDevice
     _display_asleep: bool = False
     _saved_screen_off_timeout: str | None = None
 
@@ -69,7 +68,8 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
         await super().setup_class()
         self.dut.fuchsia_controller.create_context()
         assert isinstance(self.dut, android_device.AndroidDevice)
-        _ = self.dut.adb
+        self._android_dut: android_device.AndroidDevice = self.dut
+        _ = self._android_dut.adb
         self._display_asleep = False
         self._saved_screen_off_timeout = None
         self._restore_display_awake(check=False)
@@ -85,7 +85,9 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
     def _restore_display_awake(self, *, check: bool) -> None:
         """Wakes the display via `KEYCODE_WAKEUP` and clears `_display_asleep`."""
         try:
-            self.dut.adb.run(["shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+            self._android_dut.adb.run(
+                ["shell", "input", "keyevent", "KEYCODE_WAKEUP"]
+            )
             self._display_asleep = False
         except errors.HoneydewError as err:
             if check:
@@ -117,7 +119,7 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
                 "screen_off_timeout",
             ]
         try:
-            self.dut.adb.run(cmd)
+            self._android_dut.adb.run(cmd)
             self._saved_screen_off_timeout = None
         except errors.HoneydewError as err:
             if check:
@@ -131,10 +133,10 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
         # Step 1: Capture baseline Starnix cpuidle C1 (`state0`) and C2
         # (`state1`) names, residency durations, and entry counts.
         s0_name, s0_time_before, s0_usage_before = utils.read_cpuidle_state(
-            self.dut, "state0"
+            self._android_dut, "state0"
         )
         s1_name, s1_time_before, s1_usage_before = utils.read_cpuidle_state(
-            self.dut, "state1"
+            self._android_dut, "state1"
         )
         _LOGGER.info(
             "Initial cpuidle: %s(time=%d, usage=%d), %s(time=%d, usage=%d)",
@@ -160,7 +162,7 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
         # unset/"null", falling back to the device overlay), which routes
         # `KEYCODE_SLEEP` to `PowerMode::DOZE` -> `LPM:<w>x<h>@1` instead of
         # `PowerMode::OFF` -> `OFF`.
-        doze_always_on_raw = self.dut.adb.run(
+        doze_always_on_raw = self._android_dut.adb.run(
             ["shell", "settings", "get", "secure", "doze_always_on"]
         ).strip()
         doze_always_on = doze_always_on_raw != "0"
@@ -174,10 +176,10 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
         # ON (`KEYCODE_WAKEUP`) and 15s OFF/DOZE (`KEYCODE_SLEEP`) dwell windows
         # under root. (`teardown_test()` restores `screen_off_timeout` and
         # `KEYCODE_WAKEUP` if interrupted.)
-        self._saved_screen_off_timeout = self.dut.adb.run(
+        self._saved_screen_off_timeout = self._android_dut.adb.run(
             ["shell", "settings", "get", "system", "screen_off_timeout"]
         ).strip()
-        self.dut.adb.run(
+        self._android_dut.adb.run(
             [
                 "shell",
                 "settings",
@@ -187,12 +189,16 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
                 _TEST_SCREEN_OFF_TIMEOUT_MS,
             ]
         )
-        self.dut.adb.run(["shell", "input", "keyevent", "KEYCODE_WAKEUP"])
-        self.dut.adb.run(["shell", "wm", "dismiss-keyguard"])
+        self._android_dut.adb.run(
+            ["shell", "input", "keyevent", "KEYCODE_WAKEUP"]
+        )
+        self._android_dut.adb.run(["shell", "wm", "dismiss-keyguard"])
         await control_flows.sleep_for_duration(_WAKE_SETTLE_DELAY)
 
-        with self.dut.adb.use_adb_root():
-            residency_before_on = utils.read_display_state_residencies(self.dut)
+        with self._android_dut.adb.use_adb_root():
+            residency_before_on = utils.read_display_state_residencies(
+                self._android_dut
+            )
             _LOGGER.info(
                 "Display residency before ON dwell: %s",
                 residency_before_on,
@@ -226,16 +232,22 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
             )
 
             await control_flows.sleep_for_duration(_DISPLAY_DWELL)
-            residency_after_on = utils.read_display_state_residencies(self.dut)
+            residency_after_on = utils.read_display_state_residencies(
+                self._android_dut
+            )
             _LOGGER.info(
                 "Display residency after ON dwell: %s",
                 residency_after_on,
             )
 
             self._display_asleep = True
-            self.dut.adb.run(["shell", "input", "keyevent", "KEYCODE_SLEEP"])
+            self._android_dut.adb.run(
+                ["shell", "input", "keyevent", "KEYCODE_SLEEP"]
+            )
             await control_flows.sleep_for_duration(_DISPLAY_DWELL)
-            residency_after_off = utils.read_display_state_residencies(self.dut)
+            residency_after_off = utils.read_display_state_residencies(
+                self._android_dut
+            )
             _LOGGER.info(
                 "Display residency after OFF dwell: %s",
                 residency_after_off,
@@ -308,10 +320,10 @@ class PowerstatsAndCpuidleTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Step 4: Re-sample C1/C2 cpuidle counters and assert monotonic growth.
         _, s0_time_after, s0_usage_after = utils.read_cpuidle_state(
-            self.dut, "state0"
+            self._android_dut, "state0"
         )
         _, s1_time_after, s1_usage_after = utils.read_cpuidle_state(
-            self.dut, "state1"
+            self._android_dut, "state1"
         )
         _LOGGER.info(
             "Post-dwell cpuidle: state0(time=%d, usage=%d), "

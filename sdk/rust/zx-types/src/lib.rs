@@ -14,6 +14,7 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 pub type zx_addr_t = usize;
 pub type zx_stream_seek_origin_t = u32;
 pub type zx_clock_t = u32;
+pub type zx_debug_suspend_policy_t = u32;
 pub type zx_duration_t = i64;
 pub type zx_duration_mono_t = i64;
 pub type zx_duration_mono_ticks_t = i64;
@@ -353,6 +354,13 @@ multiconst!(u32, [
 
 multiconst!(u32, [
     ZX_SYSTEM_BARRIER_DATA_MEMORY = 0;
+]);
+
+// From //zircon/system/public/zircon/syscalls-next.h
+// Policies for zx_debug_set_suspend_policy().
+multiconst!(zx_debug_suspend_policy_t, [
+    ZX_DEBUG_SUSPEND_POLICY_BLOCK = 0;
+    ZX_DEBUG_SUSPEND_POLICY_DISCARD = 1;
 ]);
 
 // From //zircon/system/public/zircon/syscalls-next.h

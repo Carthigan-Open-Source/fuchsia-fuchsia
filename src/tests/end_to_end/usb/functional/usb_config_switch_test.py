@@ -28,6 +28,7 @@ switch, so the Mobly config must provide `serial_socket`.
 import contextlib
 import logging
 import time
+import typing
 from collections.abc import Iterator
 from typing import Any
 
@@ -92,15 +93,13 @@ def _expect_no_raises(message: str) -> Iterator[None]:
 class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
     """Switches through every USB config and checks that each one works."""
 
-    dut: android_device.AndroidDevice
-
     async def setup_test(self) -> None:
         # Set these first, because Mobly runs teardown_test even if
         # setup_test fails.
         self._initial: list[str] = []
         self._current: list[str] = []
         self._switched: bool = False
-        self._has_adb: bool = False
+        self._android_dut: android_device.AndroidDevice | None = None
         self._ffx_function: str = "cdc"
         self._ffx_config: Any = None
         await super().setup_test()
@@ -129,9 +128,11 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         if len(self._initial) < 2:
             asserts.skip(f"Need two or more USB functions, got {self._initial}")
         if "adb" in self._initial:
+            asserts.assert_is_instance(self.dut, android_device.AndroidDevice)
+            android_dut = typing.cast(android_device.AndroidDevice, self.dut)
             # Honeydew can only set up ADB while the DUT exposes it.
-            _ = self.dut.adb
-            self._has_adb = True
+            _ = android_dut.adb
+            self._android_dut = android_dut
 
     def test_usb_config_switch(self) -> None:
         """Switches to every config made from the starting functions."""
@@ -202,8 +203,8 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         finally:
             self.dut.ffx.set_available(True)
             self.dut.fuchsia_controller.set_available(True)
-            if self._has_adb:
-                self.dut.adb.set_available(True)
+            if self._android_dut is not None:
+                self._android_dut.adb.set_available(True)
             # Its health check needs FFX and ADB, so restore first.
             await super().teardown_test()
 
@@ -214,8 +215,8 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         ffx_available = self._ffx_function in config
         self.dut.ffx.set_available(ffx_available)
         self.dut.fuchsia_controller.set_available(ffx_available)
-        if self._has_adb:
-            self.dut.adb.set_available("adb" in config)
+        if self._android_dut is not None:
+            self._android_dut.adb.set_available("adb" in config)
 
     def _switch_to(self, config: list[str]) -> None:
         """Switches to `config`, and waits until the DUT is back.
@@ -261,10 +262,11 @@ class UsbConfigSwitchTest(fuchsia_base_test.FuchsiaBaseTest):
         self._set_transports_for_config(config)
         try:
             if "adb" in config:
+                assert self._android_dut is not None
                 # Wait up to _RECONNECT_TIMEOUT_SEC for adbd before
                 # after_connect(), whose health_check() (called directly or
                 # via resolve_device_address()) caps ADB at 30s.
-                self.dut.adb.check_connection(
+                self._android_dut.adb.check_connection(
                     timeout=_RECONNECT_TIMEOUT_SEC, attempts=1
                 )
             self.dut.usb.after_connect(timeout=_RECONNECT_TIMEOUT_SEC)

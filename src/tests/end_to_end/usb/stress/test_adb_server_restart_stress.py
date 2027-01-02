@@ -62,8 +62,6 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             Defaults to 60.0 seconds.
     """
 
-    dut: android_device.AndroidDevice
-
     async def pre_run(self) -> None:
         test_arg_tuple_list: list[tuple[int]] = []
         num_iterations = int(self.user_params.get("num_iterations", 10))
@@ -79,15 +77,16 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def setup_class(self) -> None:
         await super().setup_class()
         assert isinstance(self.dut, android_device.AndroidDevice)
+        self._android_dut: android_device.AndroidDevice = self.dut
         # Ensure ADB is supported and enabled on this device.
-        assert hasattr(self.dut, "adb")
+        assert hasattr(self._android_dut, "adb")
 
         # Verify that an isolated ADB server is active.
         assert (
-            self.dut.adb._adb_server is not None
+            self._android_dut.adb._adb_server is not None
         ), "Isolated ADB server is required for this stress test"
         asserts.assert_is_not_none(
-            self.dut.adb._adb_server,
+            self._android_dut.adb._adb_server,
             msg="Isolated ADB server is required for this stress test",
         )
 
@@ -131,7 +130,7 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         """Executes one iteration of isolated ADB server restart."""
         _LOGGER.info("Starting ADB Server Restart iteration# %d", iteration)
 
-        adb_server = self.dut.adb._adb_server
+        adb_server = self._android_dut.adb._adb_server
         assert adb_server is not None, "Isolated ADB server is required"
         asserts.assert_is_not_none(adb_server)
 
@@ -140,15 +139,15 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         expected_root = iteration % 2 == 1
         if expected_root:
             _LOGGER.info("Setting up root state for iteration %d", iteration)
-            self.dut.adb.root(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
-            pre_id = self.dut.adb.run(
+            self._android_dut.adb.root(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
+            pre_id = self._android_dut.adb.run(
                 ["shell", "id"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
             )
             asserts.assert_in("uid=0(root)", pre_id)
         else:
             _LOGGER.info("Setting up shell state for iteration %d", iteration)
-            self.dut.adb.unroot(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
-            pre_id = self.dut.adb.run(
+            self._android_dut.adb.unroot(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
+            pre_id = self._android_dut.adb.run(
                 ["shell", "id"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
             )
             asserts.assert_in("uid=2000(shell)", pre_id)
@@ -189,7 +188,7 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             "Waiting for device to re-attach (timeout=%.1fs)...",
             self._recovery_timeout,
         )
-        self.dut.adb.run(
+        self._android_dut.adb.run(
             ["wait-for-device"],
             attempts=1,
             timeout=self._recovery_timeout,
@@ -237,7 +236,7 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         )
 
         # Verify device state: must be 'device', not offline or unauthorized.
-        state_output = self.dut.adb.run(
+        state_output = self._android_dut.adb.run(
             ["get-state"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
         ).strip()
         asserts.assert_equal(
@@ -246,7 +245,7 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             msg=f"Device in unexpected state after restart: {state_output}",
         )
 
-        devices_output = self.dut.adb.run(
+        devices_output = self._android_dut.adb.run(
             ["devices", "-l"],
             timeout=_DEFAULT_CMD_TIMEOUT_SEC,
             include_serial=False,
@@ -266,7 +265,7 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Verify representative command execution.
         echo_marker = f"restart_check_iter_{iteration}"
-        output = self.dut.adb.run(
+        output = self._android_dut.adb.run(
             ["shell", "echo", echo_marker],
             timeout=_DEFAULT_CMD_TIMEOUT_SEC,
         )
@@ -277,7 +276,7 @@ class AdbServerRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         )
 
         # Verify root state was preserved across server restart.
-        post_id = self.dut.adb.run(
+        post_id = self._android_dut.adb.run(
             ["shell", "id"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
         )
         if expected_root:

@@ -31,10 +31,6 @@ python_mobly_test(
     params = {
         "num_iterations": 10,
     },
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (bad-override-mutable-attribute on AdbFastbootStressTest.dut) and remove
-    # "no-pyrefly".
-    tags = ["no-pyrefly"],
     timeout_secs = 1200,
 )
 
@@ -50,10 +46,6 @@ python_mobly_test(
     params = {
         "num_iterations": 20,
     },
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (bad-override-mutable-attribute on AdbRandomStressTest.dut) and remove
-    # "no-pyrefly".
-    tags = ["no-pyrefly"],
     timeout_secs = 840,
 )
 
@@ -71,10 +63,6 @@ python_mobly_test(
         "recovery_timeout_sec": 90,
         "max_acceptable_recovery_sec": 60,
     },
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (bad-override-mutable-attribute on AdbServerRestartStressTest.dut) and
-    # remove "no-pyrefly".
-    tags = ["no-pyrefly"],
     timeout_secs = 1200,
 )
 
@@ -91,10 +79,6 @@ python_mobly_test(
         "num_iterations": 10,
         "respawn_timeout_sec": 60,
     },
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (bad-override-mutable-attribute on AdbdRestartStressTest.dut) and remove
-    # "no-pyrefly".
-    tags = ["no-pyrefly"],
     timeout_secs = 700,
 )
 

@@ -130,8 +130,13 @@ zx_startup_handles_t Processargs::GetHandles(zx_handle_t bootstrap_handle) {
   }
 
   // Use stack space for the message and handles buffers.
+#pragma GCC diagnostic push
+#ifdef __clang__
+#pragma GCC diagnostic ignored "-Wvla-cxx-extension"
+#endif
   alignas(Processargs::Buffer) std::byte buffer[actual.bytes];
   zx_handle_t handles_buffer[actual.handles];
+#pragma GCC diagnostic pop
   Processargs::Buffer* message = new (buffer) Processargs::Buffer;
   std::span handles{handles_buffer, actual.handles};
 

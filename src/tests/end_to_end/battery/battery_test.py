@@ -13,6 +13,9 @@ from honeydew import errors as honeydew_errors
 from honeydew.affordances.drivers.battery import errors as battery_errors
 from honeydew.affordances.drivers.battery import types as battery_types
 from honeydew.affordances.drivers.charger import types as charger_types
+from honeydew.affordances.drivers.fake_battery import (
+    fake_battery as fake_battery_affordance,
+)
 from honeydew.utils import control_flows
 from honeydew.utils.deadline import Deadline
 from mobly import asserts, test_runner
@@ -60,7 +63,7 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
         self._skip_reboot_test: bool = utils.parse_bool_param(
             self.user_params, "skip_reboot_test", default=False
         )
-        self.fake_battery = None
+        self.fake_battery: fake_battery_affordance.FakeBattery | None = None
         try:
             self.fake_battery = self.dut.fake_battery
         except honeydew_errors.NotSupportedError:

@@ -19,9 +19,6 @@ python_mobly_test(
     params = {
         "has_real_battery": False,
     },
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (implicit-any-attribute in battery_test.py) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
 )
 
 # (3) Real-battery test bench & (4) Real device with physical battery
@@ -38,9 +35,6 @@ python_mobly_test(
         "has_real_battery": True,
         "skip_reboot_test": True,
     },
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (implicit-any-attribute in battery_test.py) and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
 )
 
 python_mobly_test(

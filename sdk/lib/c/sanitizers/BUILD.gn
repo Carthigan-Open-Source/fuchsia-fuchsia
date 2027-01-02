@@ -8,11 +8,8 @@ import("../libc.gni")
 if (zircon_toolchain != false) {
   libc_source_set("sanitizers") {
     sources = [
-      "__asan_early_init.cc",
       "__sanitizer_change_code_protection.cc",
       "__sanitizer_fast_backtrace.cc",
-      "__sanitizer_fill_shadow.cc",
-      "__sanitizer_shadow_bounds.cc",
       "hooks.cc",
       "safestack.cc",
     ]
@@ -24,8 +21,17 @@ if (zircon_toolchain != false) {
       "../threads:thread-storage",
     ]
 
+    if (toolchain_variant.tags + [ "asan" ] - [ "asan" ] !=
+        toolchain_variant.tags) {
+      libc_deps += [ ":asan-shadow" ]
+    } else if (toolchain_variant.tags + [ "hwasan" ] - [ "hwasan" ] !=
+               toolchain_variant.tags) {
+      libc_deps += [ ":hwasan-shadow" ]
+    } else {
+      libc_deps += [ ":no-shadow" ]
+    }
+
     deps = [
-      ":shadow.headers",
       "//zircon/system/ulib/zircon-internal",
       "//zircon/system/ulib/zx",
       "//zircon/third_party/ulib/musl:musl_internal",
@@ -121,7 +127,15 @@ if (zircon_toolchain != false) {
 
   source_set("shadow.headers") {
     visibility = [ ":*" ]
-    public = [ "shadow.h" ]
+    public = [
+      "__sanitizer_fill_shadow.h",
+      "__sanitizer_shadow_bounds.h",
+      "shadow.h",
+    ]
+    public_deps = [
+      "..:asm-linkage",
+      "../include:headers",
+    ]
   }
 
   libc_source_set("debugdata") {
@@ -141,6 +155,105 @@ if (zircon_toolchain != false) {
     sources = [ "sancov-stubs.cc" ]
     configs += [ "//build/config/sanitizers:no_sanitizers" ]
     deps = [ "//zircon/system/ulib/zircon-internal" ]
+  }
+
+  foreach(variant,
+          [
+            {
+              name = "asan-shadow"
+              dir = "asan"
+              has_shadow = true
+            },
+            {
+              name = "hwasan-shadow"
+              dir = "hwasan"
+              has_shadow = true
+            },
+            {
+              name = "no-shadow"
+              dir = "no-shadow"
+              has_shadow = false
+            },
+          ]) {
+    config("${variant.name}.config") {
+      visibility = [ ":*" ]
+      include_dirs = [ variant.dir ]
+    }
+
+    source_set("${variant.name}.headers") {
+      visibility = [ ":*" ]
+      public = [ "${variant.dir}/shadow-traits.h" ]
+      public_configs = [ ":${variant.name}.config" ]
+    }
+
+    libc_source_set(variant.name) {
+      visibility = [ ":*" ]
+      sources = []
+      libc_deps = [
+        ":${variant.name}.__sanitizer_fill_shadow",
+        ":${variant.name}.__sanitizer_shadow_bounds",
+      ]
+      if (variant.has_shadow) {
+        libc_deps += [ ":${variant.name}.__asan_early_init" ]
+      }
+    }
+
+    if (variant.has_shadow) {
+      libc_source_set("${variant.name}.__asan_early_init") {
+        visibility = [ ":*" ]
+        basic_abi = true
+        global_symbols = [
+          "${libc_asm_namespace}_SanitizerShadowEarlyInit",
+          "__asan_early_init",
+          "${libc_asm_namespace}_gShadowBounds",
+          "${libc_asm_namespace}_gShadowVmo",
+        ]
+        undefined_symbols = [ "_zx_vmar_root_self" ]
+        sources = [ "__asan_early_init.cc" ]
+        deps = [
+          ":${variant.name}.headers",
+          ":shadow.headers",
+          "//zircon/system/ulib/zircon-internal",
+        ]
+      }
+    }
+
+    libc_source_set("${variant.name}.__sanitizer_fill_shadow") {
+      visibility = [ ":*" ]
+      basic_abi = true
+      global_symbols = [ "__sanitizer_fill_shadow" ]
+      if (variant.has_shadow) {
+        undefined_symbols = [
+          "${libc_asm_namespace}_gShadowBounds",
+          "${libc_asm_namespace}_gShadowVmo",
+        ]
+      } else {
+        undefined_symbols = [ "__sanitizer_log_write" ]
+      }
+      sources = [ "__sanitizer_fill_shadow.cc" ]
+      deps = [
+        ":${variant.name}.headers",
+        ":shadow.headers",
+        "//zircon/system/ulib/zircon-internal",
+      ]
+    }
+
+    libc_source_set("${variant.name}.__sanitizer_shadow_bounds") {
+      visibility = [ ":*" ]
+      basic_abi = true
+      global_symbols = [ "__sanitizer_shadow_bounds" ]
+      if (variant.has_shadow) {
+        undefined_symbols = [ "${libc_asm_namespace}_gShadowBounds" ]
+      } else {
+        undefined_symbols = [ "__sanitizer_log_write" ]
+      }
+      sources = [ "__sanitizer_shadow_bounds.cc" ]
+      deps = [
+        ":${variant.name}.headers",
+        ":shadow.headers",
+        "//zircon/system/ulib/zircon-internal",
+      ]
+    }
   }
 }
 

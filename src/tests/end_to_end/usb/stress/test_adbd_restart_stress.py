@@ -61,8 +61,6 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             respawn. Defaults to 60.0 seconds.
     """
 
-    dut: android_device.AndroidDevice
-
     async def pre_run(self) -> None:
         test_arg_tuple_list: list[tuple[int]] = []
         num_iterations = int(self.user_params.get("num_iterations", 10))
@@ -78,8 +76,9 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
     async def setup_class(self) -> None:
         await super().setup_class()
         assert isinstance(self.dut, android_device.AndroidDevice)
+        self._android_dut: android_device.AndroidDevice = self.dut
         # Ensure ADB is supported and enabled on this device.
-        _ = self.dut.adb
+        _ = self._android_dut.adb
 
         self._respawn_timeout = float(
             self.user_params.get(
@@ -93,7 +92,7 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Validate initial adbd PID.
         initial_pids = (
-            self.dut.adb.run(
+            self._android_dut.adb.run(
                 ["shell", "pidof", "adbd"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
             )
             .strip()
@@ -139,22 +138,22 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         was_rooted = iteration % 2 == 1
         if was_rooted:
             _LOGGER.info("Ensuring root privileges before kill...")
-            self.dut.adb.root(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
-            pre_id = self.dut.adb.run(
+            self._android_dut.adb.root(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
+            pre_id = self._android_dut.adb.run(
                 ["shell", "id"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
             )
             asserts.assert_in("uid=0(root)", pre_id)
         else:
             _LOGGER.info("Ensuring shell privileges before kill...")
-            self.dut.adb.unroot(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
-            pre_id = self.dut.adb.run(
+            self._android_dut.adb.unroot(timeout=_DEFAULT_ROOT_TIMEOUT_SEC)
+            pre_id = self._android_dut.adb.run(
                 ["shell", "id"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
             )
             asserts.assert_in("uid=2000(shell)", pre_id)
 
         # Cache existing target adbd PID and host server process PID.
         pre_pids = (
-            self.dut.adb.run(
+            self._android_dut.adb.run(
                 ["shell", "pidof", "adbd"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
             )
             .strip()
@@ -168,8 +167,8 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         old_pid = pre_pids[0]
 
         host_server_process = (
-            self.dut.adb._adb_server._process
-            if self.dut.adb._adb_server
+            self._android_dut.adb._adb_server._process
+            if self._android_dut.adb._adb_server
             else None
         )
         host_pid_before = (
@@ -182,7 +181,7 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             "Killing remote adbd (pid=%s) out-of-band via FFX...", old_pid
         )
         try:
-            self.dut.ffx.run(
+            self._android_dut.ffx.run(
                 ["starnix", "kill", "-p", old_pid, "-s", "9"],
                 timeout=self._ffx_timeout,
             )
@@ -193,7 +192,7 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
                 ffx_err,
             )
             try:
-                self.dut.adb.run(
+                self._android_dut.adb.run(
                     ["shell", "kill", "-9", old_pid],
                     timeout=_DEFAULT_CMD_TIMEOUT_SEC,
                     attempts=1,
@@ -218,13 +217,13 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             remaining_time = deadline - time.monotonic()
             poll_budget = min(5.0, max(1.0, remaining_time))
             try:
-                self.dut.adb.run(
+                self._android_dut.adb.run(
                     ["wait-for-device"],
                     timeout=poll_budget,
                     attempts=1,
                 )
                 cur_pids = (
-                    self.dut.adb.run(
+                    self._android_dut.adb.run(
                         ["shell", "pidof", "adbd"],
                         timeout=poll_budget,
                         attempts=1,
@@ -265,12 +264,13 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         # Verify other transports (FFX) remain healthy.
         _LOGGER.info("Verifying FFX transport health post-recovery...")
-        self.dut.ffx.check_connection(timeout=self._ffx_timeout)
+        self._android_dut.ffx.check_connection(timeout=self._ffx_timeout)
 
         # Verify that recovery did not require host-side ADB server restart.
         host_pid_after = (
-            self.dut.adb._adb_server._process.pid
-            if self.dut.adb._adb_server and self.dut.adb._adb_server._process
+            self._android_dut.adb._adb_server._process.pid
+            if self._android_dut.adb._adb_server
+            and self._android_dut.adb._adb_server._process
             else None
         )
         asserts.assert_equal(
@@ -285,7 +285,7 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
         # Android's init respawns adbd preserving the root/shell state
         # configured in init (service.adb.root). Verify the user matches the
         # pre-kill state.
-        respawn_id = self.dut.adb.run(
+        respawn_id = self._android_dut.adb.run(
             ["shell", "id"], timeout=_DEFAULT_CMD_TIMEOUT_SEC
         )
         if was_rooted:
@@ -302,16 +302,16 @@ class AdbdRestartStressTest(fuchsia_base_test.FuchsiaBaseTest):
             )
 
         # Update Honeydew's cached adbd PID and verify it matches the new PID.
-        self.dut.adb._cache_adbd_pid()
+        self._android_dut.adb._cache_adbd_pid()
         asserts.assert_equal(
-            self.dut.adb._cached_adbd_pid,
+            self._android_dut.adb._cached_adbd_pid,
             new_pid,
             msg="Honeydew cached adbd PID was not updated after respawn",
         )
 
         # Run representative command to verify transport stability.
         echo_marker = f"adbd_restart_iter_{iteration}"
-        echo_out = self.dut.adb.run(
+        echo_out = self._android_dut.adb.run(
             ["shell", "echo", echo_marker],
             timeout=_DEFAULT_CMD_TIMEOUT_SEC,
         )

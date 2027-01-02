@@ -41,6 +41,7 @@ class ThreadPool : public fbl::WAVLTreeContainable<std::unique_ptr<ThreadPool>> 
   zx_status_t OnDispatcherSealed();
 
   // Updates the number of threads needed in the thread pool. Starts a new thread if needed.
+  // Leaves dispatcher counts unchanged on failure.
   zx_status_t OnDispatcherAdded(Dispatcher& dispatcher);
   // Updates the number of threads needed in the thread pool.
   void OnDispatcherRemoved(Dispatcher& dispatcher);
@@ -202,11 +203,17 @@ class ThreadPool : public fbl::WAVLTreeContainable<std::unique_ptr<ThreadPool>> 
   // - one thread for every dispatcher.
   // - the user-settable |thread_limit_|.
   uint32_t MaxThreadsLocked() const __TA_REQUIRES(&lock_) {
-    return std::min({allow_sync_call_dispatchers_ + 1, num_dispatchers_, thread_limit_});
+    return MaxThreadsForLocked(allow_sync_call_dispatchers_, num_dispatchers_);
   }
 
-  // Starts a new thread on the thread pool unconditionally. The caller should check if
-  // we're not at maximum with |MaxThreadsLocked|.
+  // Same as |MaxThreadsLocked|, evaluated for candidate dispatcher counts.
+  uint32_t MaxThreadsForLocked(uint32_t allow_sync_call_dispatchers, uint32_t num_dispatchers) const
+      __TA_REQUIRES(&lock_) {
+    return std::min({allow_sync_call_dispatchers + 1, num_dispatchers, thread_limit_});
+  }
+
+  // Starts a new thread unconditionally without reading dispatcher counts.
+  // Callers should check |MaxThreadsLocked| or |MaxThreadsForLocked| first.
   zx_status_t AddThreadLocked() __TA_REQUIRES(&lock_);
 
   std::string scheduler_role_;

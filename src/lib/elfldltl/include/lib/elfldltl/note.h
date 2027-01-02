@@ -30,18 +30,17 @@ namespace elfldltl {
 struct ElfNote {
   using Bytes = std::span<const std::byte>;
 
-  constexpr ElfNote() = default;
-
-  constexpr ElfNote(const ElfNote&) = default;
-
+  // Construct an ElfNote referencing the name and desc slices within `note`
+  // described by a previously validated note header `nhdr`.
   template <typename Header>
-  ElfNote(const Header& nhdr, Bytes note)
-      : name(std::string_view{reinterpret_cast<const char*>(note.data()), note.size()}.substr(
-            nhdr.name_offset(), nhdr.namesz)),
-        desc(note.subspan(nhdr.desc_offset(), nhdr.descsz)),
-        type(nhdr.type) {}
-
-  constexpr ElfNote& operator=(const ElfNote& other) = default;
+  static ElfNote FromHeader(const Header& nhdr, Bytes note) {
+    return {
+        .name = std::string_view{reinterpret_cast<const char*>(note.data()), note.size()}.substr(
+            nhdr.name_offset(), nhdr.namesz),
+        .desc = note.subspan(nhdr.desc_offset(), nhdr.descsz),
+        .type = nhdr.type,
+    };
+  }
 
   // Match against an expected name.
   template <size_t N>
@@ -117,7 +116,7 @@ class ElfNoteSegment {
 
     ElfNote operator*() const {
       assert(Check(notes_));
-      return {Header(notes_), notes_};
+      return ElfNote::FromHeader(Header(notes_), notes_);
     }
 
     iterator& operator++() {  // prefix

@@ -187,33 +187,35 @@ zx_status_t ThreadPool::OnDispatcherSealed() {
 
 zx_status_t ThreadPool::OnDispatcherAdded(Dispatcher& dispatcher) {
   fbl::AutoLock lock(&lock_);
-  if (dispatcher.allow_sync_calls()) {
-    if ((allow_sync_call_dispatchers_ + 1) > thread_limit_) {
-      LOGF(WARNING,
-           "Dispatcher that allows sync calls created when already at thread pool thread limit");
-      return ZX_ERR_NO_RESOURCES;
+  const bool allow_sync_calls = dispatcher.allow_sync_calls();
+  if (allow_sync_calls && (allow_sync_call_dispatchers_ + 1) > thread_limit_) {
+    LOGF(WARNING,
+         "Dispatcher that allows sync calls created when already at thread pool thread limit");
+    return ZX_ERR_NO_RESOURCES;
+  }
+
+  const uint32_t new_sync_dispatchers = allow_sync_call_dispatchers_ + (allow_sync_calls ? 1 : 0);
+  const uint32_t new_num_dispatchers = num_dispatchers_ + 1;
+
+  // Only start a new thread if we're not dynamically managing threads.
+  if (!DispatcherCoordinator::dynamic_thread_spawning()) {
+    // We only want to spawn a thread if we don't have more threads than we should need to service
+    // the types of dispatchers we have. See |MaxThreadsLocked| for the criteria we use to decide
+    // on the maximum thread count.
+    const uint32_t max_threads = MaxThreadsForLocked(new_sync_dispatchers, new_num_dispatchers);
+    if (num_threads_ >= max_threads) [[likely]] {
+      LOGF(
+          DEBUG,
+          "Not spawning thread on thread pool (role: %s) because it would add more threads (%d) than dispatchers (%d) or max threads (%d)",
+          scheduler_role_.c_str(), num_threads_, new_num_dispatchers, max_threads);
+    } else if (zx_status_t status = AddThreadLocked(); status != ZX_OK) {
+      return status;
     }
-    ++allow_sync_call_dispatchers_;
   }
 
-  ++num_dispatchers_;
-
-  if (DispatcherCoordinator::dynamic_thread_spawning()) {
-    // only start a new thread if we're not dynamically managing threads
-    return ZX_OK;
-  }
-
-  // We only want to spawn a thread if we don't have more threads than we should need to service
-  // the types of dispatchers we have. See |MaxThreadsLocked| for the criteria we use to decide
-  // on the maximum thread count.
-  if (num_threads_ >= MaxThreadsLocked()) [[likely]] {
-    LOGF(
-        DEBUG,
-        "Not spawning thread on thread pool (role: %s) because it would add more threads (%d) than dispatchers (%d) or max threads (%d)",
-        scheduler_role_.c_str(), num_threads_, num_dispatchers_, MaxThreadsLocked());
-    return ZX_OK;
-  }
-  return AddThreadLocked();
+  allow_sync_call_dispatchers_ = new_sync_dispatchers;
+  num_dispatchers_ = new_num_dispatchers;
+  return ZX_OK;
 }
 
 void ThreadPool::OnDispatcherRemoved(Dispatcher& dispatcher) {

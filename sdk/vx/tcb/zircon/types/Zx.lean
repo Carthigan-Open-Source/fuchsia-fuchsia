@@ -117,6 +117,7 @@ abbrev ZxSystemSuspendOption := BitVec 64
 abbrev ZxSystemWakeReportEntryFlag := BitVec 32
 abbrev ZxHandleOp := BitVec 32
 abbrev ZxClock := BitVec 32
+abbrev ZxDebugSuspendPolicy := BitVec 32
 abbrev ZxRsrcKind := BitVec 32
 abbrev ZxStreamSeekOrigin := BitVec 32
 abbrev ZxCpuPerfLimitType := BitVec 32
@@ -392,6 +393,11 @@ def ZX_HANDLE_OP_DUPLICATE : ZxHandleOp := BitVec.ofNat 32 1
 
 def ZX_CLOCK_MONOTONIC : ZxClock := BitVec.ofNat 32 0
 def ZX_CLOCK_BOOT : ZxClock := BitVec.ofNat 32 1
+
+/-! ## Enum (`zx/DebugSuspendPolicy`) -/
+
+def ZX_DEBUG_SUSPEND_POLICY_BLOCK : ZxDebugSuspendPolicy := BitVec.ofNat 32 0
+def ZX_DEBUG_SUSPEND_POLICY_DISCARD : ZxDebugSuspendPolicy := BitVec.ofNat 32 1
 
 /-! ## Enum (`zx/RsrcKind`) -/
 

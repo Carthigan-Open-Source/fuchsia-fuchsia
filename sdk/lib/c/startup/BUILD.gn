@@ -368,8 +368,6 @@ libc_source_set("processargs-get-handles") {
     "//sdk/lib/ld:processargs",
     "//zircon/system/ulib/zircon-internal",
   ]
-
-  configs = [ "//build/config:Wno-vla-cxx-extension" ]
 }
 
 # This is used in the second half of __libc_start_main, with the full ABI.
