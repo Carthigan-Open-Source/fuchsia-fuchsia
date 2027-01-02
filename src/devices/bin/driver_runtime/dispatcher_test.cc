@@ -35,6 +35,7 @@
 #include "src/devices/bin/driver_runtime/dispatcher_coordinator.h"
 #include "src/devices/bin/driver_runtime/runtime_test_case.h"
 #include "src/devices/bin/driver_runtime/thread_context.h"
+#include "src/devices/bin/driver_runtime/thread_pool.h"
 
 namespace driver_runtime {
 extern DispatcherCoordinator& GetDispatcherCoordinator();
@@ -3535,6 +3536,163 @@ TEST_F(DispatcherTest, FailedFirstDispatcherDoesNotLeakDriverState) {
   // Both DestroyAllDispatchers() and Reset() require DispatcherCoordinator::drivers_ to be empty.
   driver_runtime::DispatcherCoordinator::DestroyAllDispatchers();
   driver_runtime::GetDispatcherCoordinator().Reset();
+}
+
+// Creates an unmanaged dispatcher solely to carry |allow_sync_calls()|; it
+// stays on the unmanaged pool while the local |ThreadPool| only counts it.
+void CreateCarrierDispatcher(DispatcherTest* test, const void* driver, std::string_view name,
+                             uint32_t options, driver_runtime::Dispatcher** out) {
+  fdf_dispatcher_t* raw = nullptr;
+  ASSERT_NO_FATAL_FAILURE(test->CreateUnmanagedDispatcher(options, name, driver, &raw));
+  *out = raw->GetDispatcher();
+}
+
+TEST_F(DispatcherTest, OnDispatcherAddedLeavesCountsUnchangedFromEmpty) {
+  const void* driver = CreateFakeDriver();
+  driver_runtime::Dispatcher* async_disp = nullptr;
+  driver_runtime::Dispatcher* sync_disp = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(this, driver, __func__, 0, &async_disp));
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(
+      this, driver, __func__, FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, &sync_disp));
+
+  driver_runtime::ThreadPool pool;
+  ASSERT_OK(pool.set_thread_limit(1));
+  // Shut down the loop so AddThreadLocked() fails deterministically.
+  pool.loop()->Shutdown();
+
+  EXPECT_STATUS(pool.OnDispatcherAdded(*async_disp), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(pool.num_dispatchers(), 0u);
+  EXPECT_EQ(pool.num_threads(), 0u);
+
+  EXPECT_STATUS(pool.OnDispatcherAdded(*sync_disp), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(pool.num_dispatchers(), 0u);
+  EXPECT_EQ(pool.num_threads(), 0u);
+  // A leaked sync-call count hits thread_limit_ (ZX_ERR_NO_RESOURCES) and
+  // rejects FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS.
+  EXPECT_STATUS(pool.OnDispatcherAdded(*sync_disp), ZX_ERR_BAD_STATE);
+  ASSERT_OK(pool.set_scheduler_role_options(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
+  pool.Reset();
+}
+
+TEST_F(DispatcherTest, OnDispatcherAddedLeavesCountsUnchangedWithSyncDispatcher) {
+  const void* driver = CreateFakeDriver();
+  driver_runtime::Dispatcher* sync_disp = nullptr;
+  driver_runtime::Dispatcher* second_sync_disp = nullptr;
+  driver_runtime::Dispatcher* async_disp = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(
+      this, driver, __func__, FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, &sync_disp));
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(
+      this, driver, __func__, FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, &second_sync_disp));
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(this, driver, __func__, 0, &async_disp));
+
+  driver_runtime::ThreadPool pool;
+  ASSERT_OK(pool.set_thread_limit(2));
+  ASSERT_OK(pool.OnDispatcherAdded(*sync_disp));
+  ASSERT_EQ(pool.num_threads(), 1u);
+  ASSERT_EQ(pool.num_dispatchers(), 1u);
+
+  // Shut down the loop so growing from 1 to 2 threads fails deterministically.
+  pool.loop()->Shutdown();
+
+  // Failing to add a non-sync dispatcher must leave num_dispatchers_ and
+  // allow_sync_call_dispatchers_ at 1.
+  EXPECT_STATUS(pool.OnDispatcherAdded(*async_disp), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(pool.num_dispatchers(), 1u);
+  EXPECT_EQ(pool.num_threads(), 1u);
+  EXPECT_STATUS(pool.set_scheduler_role_options(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS),
+                ZX_ERR_NOT_SUPPORTED);
+
+  // Failing to add a second sync dispatcher must leave both counters at 1.
+  EXPECT_STATUS(pool.OnDispatcherAdded(*second_sync_disp), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(pool.num_dispatchers(), 1u);
+  EXPECT_EQ(pool.num_threads(), 1u);
+  // A leaked sync-call count hits thread_limit_ (2 + 1 > 2) and returns
+  // ZX_ERR_NO_RESOURCES.
+  EXPECT_STATUS(pool.OnDispatcherAdded(*second_sync_disp), ZX_ERR_BAD_STATE);
+  ASSERT_EQ(pool.num_dispatchers(), 1u);
+  ASSERT_STATUS(pool.set_scheduler_role_options(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS),
+                ZX_ERR_NOT_SUPPORTED);
+
+  pool.OnDispatcherRemoved(*sync_disp);
+  EXPECT_EQ(pool.num_dispatchers(), 0u);
+  ASSERT_OK(pool.set_scheduler_role_options(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
+  pool.Reset();
+}
+
+TEST_F(DispatcherTest, OnDispatcherAddedUsesCandidateCountsForThreadCeiling) {
+  const void* driver = CreateFakeDriver();
+  driver_runtime::Dispatcher* async_disp = nullptr;
+  driver_runtime::Dispatcher* second_async_disp = nullptr;
+  driver_runtime::Dispatcher* sync_disp = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(this, driver, __func__, 0, &async_disp));
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(this, driver, __func__, 0, &second_async_disp));
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(
+      this, driver, __func__, FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, &sync_disp));
+
+  driver_runtime::ThreadPool pool;
+  ASSERT_OK(pool.set_thread_limit(2));
+  ASSERT_OK(pool.OnDispatcherAdded(*async_disp));
+  ASSERT_EQ(pool.num_threads(), 1u);
+  ASSERT_EQ(pool.num_dispatchers(), 1u);
+
+  // Shut down the loop so any attempt to spawn a second thread fails.
+  pool.loop()->Shutdown();
+
+  // A second non-sync dispatcher keeps the ceiling at 1, so it succeeds without
+  // spawning and still increments num_dispatchers_.
+  ASSERT_OK(pool.OnDispatcherAdded(*second_async_disp));
+  ASSERT_EQ(pool.num_dispatchers(), 2u);
+  EXPECT_EQ(pool.num_threads(), 1u);
+  pool.OnDispatcherRemoved(*second_async_disp);
+  ASSERT_EQ(pool.num_dispatchers(), 1u);
+
+  // Adding a sync-call dispatcher raises the candidate ceiling from 1 to 2,
+  // forcing AddThreadLocked() to run and fail without changing either counter.
+  EXPECT_STATUS(pool.OnDispatcherAdded(*sync_disp), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(pool.num_threads(), 1u);
+  ASSERT_EQ(pool.num_dispatchers(), 1u);
+  ASSERT_OK(pool.set_scheduler_role_options(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
+
+  pool.OnDispatcherRemoved(*async_disp);
+  EXPECT_EQ(pool.num_dispatchers(), 0u);
+  pool.Reset();
+}
+
+TEST_F(DynamicEnvDispatcherTest, OnDispatcherAddedCommitsCountsWithoutSpawning) {
+  const void* driver = CreateFakeDriver();
+  driver_runtime::Dispatcher* sync_disp = nullptr;
+  driver_runtime::Dispatcher* second_sync_disp = nullptr;
+  driver_runtime::Dispatcher* async_disp = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(
+      this, driver, __func__, FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, &sync_disp));
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(
+      this, driver, __func__, FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS, &second_sync_disp));
+  ASSERT_NO_FATAL_FAILURE(CreateCarrierDispatcher(this, driver, __func__, 0, &async_disp));
+
+  driver_runtime::ThreadPool pool;
+  ASSERT_OK(pool.set_thread_limit(1));
+  // Shut down the loop so any eager spawn fails with ZX_ERR_BAD_STATE.
+  pool.loop()->Shutdown();
+
+  ASSERT_OK(pool.OnDispatcherAdded(*sync_disp));
+  ASSERT_EQ(pool.num_dispatchers(), 1u);
+  EXPECT_EQ(pool.num_threads(), 0u);
+  ASSERT_STATUS(pool.set_scheduler_role_options(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS),
+                ZX_ERR_NOT_SUPPORTED);
+  EXPECT_STATUS(pool.OnDispatcherAdded(*second_sync_disp), ZX_ERR_NO_RESOURCES);
+  EXPECT_EQ(pool.num_dispatchers(), 1u);
+
+  // A non-sync dispatcher is still admitted at the sync-call limit without
+  // spawning or bumping allow_sync_call_dispatchers_.
+  ASSERT_OK(pool.OnDispatcherAdded(*async_disp));
+  ASSERT_EQ(pool.num_dispatchers(), 2u);
+  EXPECT_EQ(pool.num_threads(), 0u);
+
+  pool.OnDispatcherRemoved(*async_disp);
+  pool.OnDispatcherRemoved(*sync_disp);
+  EXPECT_EQ(pool.num_dispatchers(), 0u);
+  ASSERT_OK(pool.set_scheduler_role_options(FDF_SCHEDULER_ROLE_OPTION_NO_SYNC_CALLS));
+  pool.Reset();
 }
 
 }  // namespace
