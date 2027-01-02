@@ -19,10 +19,6 @@ python_mobly_test(
         "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
     ],
     main = "powerstats_and_cpuidle_test.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (bad-override-mutable-attribute on PowerstatsAndCpuidleTest.dut) and
-    # remove "no-pyrefly".
-    tags = ["no-pyrefly"],
 )
 
 python_mobly_test(
