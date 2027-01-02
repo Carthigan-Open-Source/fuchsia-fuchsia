@@ -31,6 +31,13 @@ _LIBCXX_SHARED_LIBS = (
     "libunwind.so.1",
 )
 
+# When adding a variant whose binaries request `<variant>/ld.so.1`, add it to
+# `CLANG_RUNTIME_VARIANTS` (and `CLANG_RUNTIME_FEATURE_FLAGS`) in
+# `@fuchsia_rules_common//build_flags:variant_defs.bzl` with `dest =
+# "lib/<variant>"`. Omitting an entry lets `"//conditions:default"` (`"lib"`)
+# build cleanly while placing sysroot `ld.so.1` under `lib/` instead of
+# `lib/<variant>/`, causing `ZX_ERR_NOT_FOUND` at launch; set `runtime_lib`
+# only if Clang ships a shared `libclang_rt.*.so` runtime.
 def _build_libcxx_srcs_map():
     # Only the runtimes listed by the `dist` entries of Clang's runtime.json are
     # installed, like in GN. In particular, the `asan+noexcept` and

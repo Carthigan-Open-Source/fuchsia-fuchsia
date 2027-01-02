@@ -172,6 +172,14 @@ sysroot_variants = [
   "asan",
 ]
 
+# Instrumented variants whose runtime dynamic linker must be exported for
+# in-tree Bazel packages, unlike GN builds which resolve each binary's C
+# library directly within its active variant toolchain.
+#
+# These entries populate `//zircon/public/sysroot_sdk` for
+# `@fuchsia_platform_sysroot` and `@fuchsia_in_tree_idk`, whereas GN binaries
+# use `//zircon/public/sysroot:data` (see
+# `//zircon/public/sysroot_sdk/README.md`).
 _optional_sysroot_variants = [
   "asan-sancov",
   "asan-ubsan",
@@ -200,14 +208,16 @@ if (_sysroot_cpu == "arm64") {
 
 # Only build the extra instrumented C library variants when they are
 # actually requested for Fuchsia userland targets via `select_variant`,
-# avoiding the build time overhead of compiling all 5 (or 7 on arm64)
-# variants in default builds.
+# avoiding the build time overhead of compiling all optional variants in
+# default builds.
 #
 # Only plain global variants are eligible (marked by fuchsia_toolchain_candidate
 # in //build/config/BUILDCONFIG.gn), matching how the Fuchsia default toolchain
 # variant is selected. Selectors with target-subsetting filters (e.g. dir,
 # target_type, output_name, testonly) or host/kernel selectors cannot and
-# should not trigger sysroot variant additions.
+# should not trigger sysroot variant additions; as a result, enabling an
+# optional variant only per-target or via a standalone Bazel transition in an
+# uninstrumented build will not export `<variant>/ld.so.1` to Bazel sysroots.
 foreach(selector, select_variant_canonical) {
   if (selector.variant != false &&
       defined(selector.fuchsia_toolchain_candidate)) {
@@ -283,7 +293,10 @@ foreach(variant, sysroot_variants) {
 # Keep in sync with:
 #   //build/bazel/scripts/workspace_utils.py
 #   //build/bazel/toolchains/clang/BUILD.bazel
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl
 #   //build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/sdk_templates/generate_sdk_build_rules.bzl
+#   //build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl (sysroot_variants)
+#   //build/bazel_sdk/fuchsia_rules_common/packages/clang_package_resources.bzl
 # LINT.ThenChange(
 #   //sdk/lib/c/BUILD.gn:sysroot_variants,
 #   //build/toolchain/zircon/BUILD.gn:sysroot_variants,

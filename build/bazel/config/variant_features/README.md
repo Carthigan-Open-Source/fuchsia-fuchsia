@@ -228,20 +228,20 @@ need to query:
    `//build/toolchain/variant_tags.gni` and define the variant in
    `known_variants` (`//build/config/BUILDCONFIG.gn`). Avoid choosing a Bazel
    feature name reserved by upstream Bazel (such as `"thin_lto"`).
+
 2. **GN -> Bazel forwarding**: Update `//build/bazel/config/bazel_args.gni` to
    detect the tag in `toolchain_variant.tags` and/or config label in
    `toolchain_variant.configs` and append the leaf Bazel feature name to
    `_enabled_features`.
+
 3. **Canonical metadata (`variant_defs.bzl`)**: Add the feature to
    `SUPPORTED_VARIANT_FEATURES`, `FEATURE_TO_IMPLIED_GN_TAGS`, and (if
    instrumented) `INSTRUMENTED_TAG_FEATURES` in
-   `//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl` (if it
-   adds a new runtime/sysroot directory, also add it to
-   `CLANG_RUNTIME_FEATURE_FLAGS`, `DYNAMIC_LINKER_OVERRIDE_FEATURES`, and
-   `CLANG_RUNTIME_VARIANTS`). `//build/bazel/config/variant_features/BUILD.bazel`,
-   `sanitizer_default_options.bzl`, `sanitizer.bzl`, `clang_package_resources.bzl`,
-   and `//build/bazel/toolchains/clang/BUILD.bazel` derive their targets from
-   `variant_defs.bzl` automatically.
+   `//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl`.
+   `//build/bazel/config/variant_features/BUILD.bazel` and
+   `sanitizer_default_options.bzl` derive their targets from `variant_defs.bzl`
+   automatically.
+
 4. **Toolchain registration and variant flags**:
    - Ensure a `feature(name = "<feature>", ...)` is created in
      `//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl`
@@ -251,6 +251,21 @@ need to query:
      `extra_linker_flags()` target for executable runtime deps if needed) and
      wire it into `//build/config:default_variant_build_flags` (and
      `//build/config:default_variant_executable_deps`).
+
+5. **Runtime sysroot registration (when applicable)**: If binaries built under
+   the variant request a variant-specific runtime dynamic linker path
+   (`<variant>/ld.so.1`), export the variant for Bazel packaging (see
+   `//zircon/public/sysroot_sdk/README.md`):
+
+   - **GN sysroot export**: Add the variant to the `sysroot_variants`
+     `LINT.IfChange` group in `//sdk/lib/c/sysroot_entries.gni` and follow
+     its `LINT.ThenChange` targets.
+
+   - **Bazel sysroot & runtime packaging**: Add the variant to
+     `CLANG_RUNTIME_FEATURE_FLAGS`, `DYNAMIC_LINKER_OVERRIDE_FEATURES`, and
+     the `sysroot_variants` `LINT.IfChange` group (`CLANG_RUNTIME_VARIANTS`)
+     in `//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl`,
+     and follow its `LINT.ThenChange` targets.
 
 ## Usage Example
 
