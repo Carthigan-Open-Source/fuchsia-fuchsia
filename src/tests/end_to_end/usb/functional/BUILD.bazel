@@ -29,10 +29,6 @@ python_mobly_test(
         "//src/tests/end_to_end/usb/lib:usb_lib",
     ],
     main = "usb_config_switch_test.py",
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors
-    # (bad-override-mutable-attribute on UsbConfigSwitchTest.dut) and remove
-    # "no-pyrefly".
-    tags = ["no-pyrefly"],
 )
 
 python_mobly_test(
